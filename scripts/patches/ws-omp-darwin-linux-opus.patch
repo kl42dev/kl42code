@@ -1,0 +1,38 @@
+diff --git a/MODULE.bazel b/MODULE.bazel
+index 0e7e04213f..c71e1d8072 100644
+--- a/MODULE.bazel
++++ b/MODULE.bazel
+@@ -200,6 +200,7 @@ crate.annotation(
+         "CMAKE_TOOLCHAIN_FILE_x86_64_pc_windows_msvc": "$${pwd}/external/+msvc_cc_repository+msvc_cc/toolchain.cmake",
+         "CMAKE_TOOLCHAIN_FILE_aarch64_pc_windows_msvc": "$${pwd}/external/+msvc_cc_repository+msvc_cc_arm64/toolchain.cmake",
+         "CFLAGS": "-fno-sanitize=undefined",
++        "WS_OMP_CMAKE_AR": "$${pwd}/external/hermetic_cc_toolchain++toolchains+zig_config/tools/ar",
+         "PATH": "/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin:/run/current-system/sw/bin",
+     },
+     crate = "opusic-sys",
+diff --git a/bazel/patches/opusic-sys-install-libdir.patch b/bazel/patches/opusic-sys-install-libdir.patch
+index 528b8eb822..03676e7e5f 100644
+--- a/bazel/patches/opusic-sys-install-libdir.patch
++++ b/bazel/patches/opusic-sys-install-libdir.patch
+@@ -6,6 +6,21 @@ Search only the directory explicitly configured for installation.
+ diff --git a/build.rs b/build.rs
+ --- a/build.rs
+ +++ b/build.rs
++@@ -234,6 +234,14 @@
++         cmake.generator("Ninja");
++     }
++ 
+++    if std::env::var("HOST").unwrap_or_default().contains("apple-darwin")
+++        && std::env::var("TARGET").unwrap_or_default().contains("linux")
+++    {
+++        if let Ok(ar) = std::env::var("WS_OMP_CMAKE_AR") {
+++            cmake.define("CMAKE_AR", ar);
+++            cmake.define("CMAKE_C_ARCHIVE_FINISH", "<CMAKE_AR> s <TARGET>");
+++        }
+++    }
++     let mut out_dir = cmake.build();
++ 
++     println!("cargo:rustc-link-lib=static=opus");
+ @@ -240,14 +240,6 @@
+  
+      out_dir.push("lib");

@@ -13,6 +13,7 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
@@ -37,6 +38,7 @@ import {
 } from "@t3tools/provider-core/server/maintenanceResolver";
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
 import type { ProviderMaintenanceCapabilities } from "@t3tools/provider-core/server/maintenanceResolver";
+import { ServerSettingsService } from "../serverSettings.ts";
 import { collectUint8StreamText } from "@t3tools/provider-core/server/collectStreamText";
 const isServerProviderUpdateError = Schema.is(ServerProviderUpdateError);
 
@@ -229,6 +231,8 @@ export function toProgressLine(line: string): string | null {
 }
 
 function describeCommand(command: ProviderMaintenanceCommandAction): string {
+  if (command.binaryPathAfterUpdate || command.lockKey.startsWith("ws-omp:"))
+    return command.command;
   const executable = command.executable.split(/[\\/]/).pop() || command.executable;
   return [executable, ...command.args].join(" ");
 }
@@ -439,6 +443,14 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
               ).pipe(Effect.asVoid);
             yield* setRunningMessage("Checking for the latest version");
 
+            const settingsBefore = yield* Effect.serviceOption(ServerSettingsService).pipe(
+              Effect.flatMap((service) =>
+                Option.isSome(service)
+                  ? service.value.getSettings.pipe(Effect.asSome)
+                  : Effect.succeedNone,
+              ),
+            );
+
             // Recheck ownership after acquiring the cached lock in case the executable changed.
             const fresh = yield* providerRegistry.getProviderMaintenanceCapabilitiesForInstance(
               instanceId,
@@ -556,6 +568,55 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
             }
 
             yield* setRunningMessage("Verifying the installed version");
+            const binaryPathChange = command.binaryPathAfterUpdate;
+            if (binaryPathChange) {
+              const changeBinaryPath = Effect.gen(function* () {
+                const settingsServiceOption = yield* Effect.serviceOption(ServerSettingsService);
+                if (Option.isNone(settingsServiceOption))
+                  return yield* new ServerProviderUpdateError({
+                    provider,
+                    reason: "Provider settings service is unavailable.",
+                  });
+                const settingsService = settingsServiceOption.value;
+                const current = yield* settingsService.getSettings;
+                const instance = current.providerInstances[instanceId];
+                const config = instance?.config ?? {};
+                if (
+                  Option.isNone(settingsBefore) ||
+                  !Equal.equals(
+                    current.providerInstances,
+                    settingsBefore.value.providerInstances,
+                  ) ||
+                  instance?.driver !== provider ||
+                  typeof config !== "object" ||
+                  config === null ||
+                  Array.isArray(config) ||
+                  (("binaryPath" in config && typeof config.binaryPath === "string"
+                    ? config.binaryPath.trim()
+                    : "") || binaryPathChange.fallback) !== binaryPathChange.expected
+                ) {
+                  return yield* new ServerProviderUpdateError({
+                    provider,
+                    reason: "Provider settings changed during installation. Refresh and try again.",
+                  });
+                }
+                yield* settingsService.updateSettings(
+                  {
+                    providerInstances: {
+                      ...current.providerInstances,
+                      [instanceId]: {
+                        ...instance,
+                        config: { ...config, binaryPath: binaryPathChange.installed },
+                      },
+                    },
+                  },
+                  (next) => Equal.equals(next.providerInstances, current.providerInstances),
+                );
+              });
+              yield* command.withRuntimeChange
+                ? command.withRuntimeChange(changeBinaryPath)
+                : changeBinaryPath;
+            }
             const verified = yield* providerRegistry.getProviderMaintenanceCapabilitiesForInstance(
               instanceId,
               provider,

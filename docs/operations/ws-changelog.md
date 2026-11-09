@@ -1,0 +1,26 @@
+# WS changelog
+
+## Unreleased — candidate 0.1.8-nightly.20261109.ws-900003.1
+
+- Manually selected upstream baseline `4c8eb1dfd503fa94986c51b84532604c2abe54bb`
+  ([PR #4](https://github.com/klukacin/t3code-ws/pull/4)).
+- Native OMP Plan review and child approval integration, pinned to
+  `890661d9c220d1c7aafbbbd722d9a222f08a39a8`
+  ([PR #5](https://github.com/klukacin/t3code-ws/pull/5)).
+- Reviewed project setup proposals in existing Actions
+  ([PR #6](https://github.com/klukacin/t3code-ws/pull/6)).
+- Private WS OMP install/update through the existing provider, preserving local
+  configuration and sessions; upstream self-update disabled in WS artifacts.
+- Private SSH runtime bootstrap and verified downloads
+  ([PR #3](https://github.com/klukacin/t3code-ws/pull/3)).
+
+This section records source changes, not deployment proof. Studio builds,
+platform smoke tests, signing, connected clients and installed provider paths
+must be verified in the release manifest. Mobile native Setup, bulk import and
+NetBird acceptance are still separate; a source merge is not an IPA upload.
+
+## 0.1.8-nightly.20261109.ws-900002.1
+
+First private WS naming-policy release: signed Mac desktop and Mac/Linux server
+archives, with authenticated manual distribution. The built-in desktop updater
+was not enabled. Published artifacts remain immutable.

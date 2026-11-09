@@ -262,6 +262,7 @@ export class ServerSettingsService extends Context.Service<
 
     readonly getSettings: Effect.Effect<ServerSettings, ServerSettingsError>;
 
+    /** The precondition sees the same materialized, effective settings as getSettings. */
     readonly updateSettings: (
       patch: ServerSettingsPatch,
       precondition?: (current: ServerSettings) => boolean,
@@ -1374,10 +1375,20 @@ const make = Effect.gen(function* () {
     getSettings: getMaterializedSettings,
     updateSettings: (patch, precondition) =>
       updateAndPersistSettings(patch, (current) =>
-        (precondition && !precondition(current)
-          ? Effect.fail(new ServerSettingsError({ settingsPath, operation: "write-file" }))
-          : ensureSecretProviderWritesAllowed(patch, settingsPath)
-        ).pipe(Effect.as(applyServerSettingsPatch(current, patch))),
+        (precondition
+          ? materializeSettingsSecrets(current).pipe(
+              Effect.map(toEffective),
+              Effect.flatMap((effective) =>
+                precondition(effective)
+                  ? Effect.void
+                  : Effect.fail(new ServerSettingsError({ settingsPath, operation: "write-file" })),
+              ),
+            )
+          : Effect.void
+        ).pipe(
+          Effect.andThen(ensureSecretProviderWritesAllowed(patch, settingsPath)),
+          Effect.as(applyServerSettingsPatch(current, patch)),
+        ),
       ),
     updateProviderInstance: (mutation, patch = {}) =>
       updateAndPersistSettings(patch, (current) =>

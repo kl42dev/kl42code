@@ -1,0 +1,27 @@
+# WS OMP runtime ownership
+
+Status: accepted for the private WS fork.
+
+The WS OMP fork adds protocol capabilities that the public OMP package does not
+provide. Updating that executable through upstream npm, Bun or `omp update` would
+silently remove those capabilities. WS installations therefore use authenticated
+assets from `klukacin/t3code-ws-releases`, independently of the T3 server binary.
+The public OMP source pin contains no private distribution configuration.
+
+An existing OMP instance keeps its identity, environment, local configuration,
+credentials and sessions. Only its binary path changes on initial adoption. The
+installer verifies the archive and probes the executable with an isolated RPC
+handshake before activating it. It sends no model prompt. Old version directories
+remain available for running processes and explicit rollback.
+
+Changing a provider's configured binary path closes its old instance scope. The
+initial switch consequently claims the driver's runtime-change guard only when
+it has no open sessions; the guard rejects new opens until the settings change
+finishes. A busy instance defers adoption instead of stopping its agents. Later
+updates keep the stable launcher path and atomically change its active version.
+
+The launcher preserves the user's runtime environment and intercepts updates.
+The private build overlay also disables upstream checks and self-update inside
+the compiled executable, including interactive and background entry points.
+Publishing a source pin does not install a runtime: every release records the
+T3 commit, OMP commit, build overlay, platform and artifact digests separately.
