@@ -152,9 +152,12 @@ that session open.
 
 On macOS, check **System Settings → General → Login Items** if the service no
 longer starts at login. If agent work cannot access Desktop, Documents, or
-Downloads, it may need Full Disk Access for the `t3` executable listed in
-`ProgramArguments` in
-`~/Library/LaunchAgents/com.t3tools.t3code.service.plist`.
+Downloads, or cannot reach devices on your local network, allow it under
+**System Settings → Privacy & Security** (Files and Folders or Full Disk Access,
+and Local Network) for the `t3` executable listed in `ProgramArguments` in
+`~/Library/LaunchAgents/com.t3tools.t3code.service.plist`. The service runs
+from a fixed path, `<T3 home>/runtime/launcher/t3`, so signed releases keep
+these permissions across updates.
 
 For failures after signing in to T3 Connect, see
 [connection troubleshooting](./t3-connect-troubleshooting.md).

@@ -1,7 +1,11 @@
 #!/usr/bin/env node
 // @effect-diagnostics nodeBuiltinImport:off - Node's typed junction API avoids Windows symlink privileges while keeping the probe isolated.
 
-import { desktopUpdateChannelOf, isWsReleaseVersion } from "@t3tools/shared/cliRelease";
+import {
+  desktopUpdateChannelOf,
+  isWsReleaseVersion,
+  WS_APP_NAME,
+} from "@t3tools/shared/cliRelease";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeCrypto from "node:crypto";
 import * as NodeModule from "node:module";
@@ -1372,10 +1376,7 @@ export function renderMacPasskeyEntitlements(
     <true/>`
     : "";
 
-  return `<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-  <dict>
+  return renderMacAppEntitlements(`
     <key>com.apple.application-identifier</key>
     <string>${escapeXml(`${configuration.teamId}.${configuration.appId}`)}</string>
     <key>com.apple.developer.team-identifier</key>
@@ -1383,13 +1384,28 @@ export function renderMacPasskeyEntitlements(
     <key>com.apple.developer.associated-domains</key>
     <array>
 ${associatedDomains}
-    </array>${keychainAccessGroups}${browserPasskeys}
+    </array>${keychainAccessGroups}${browserPasskeys}`);
+}
+
+const MAC_RUNTIME_ENTITLEMENTS = `
     <key>com.apple.security.cs.allow-jit</key>
     <true/>
     <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
     <true/>
     <key>com.apple.security.cs.disable-library-validation</key>
-    <true/>
+    <true/>`;
+
+const renderEntitlementsPlist = (keys: string) => `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+  <dict>${keys}
+  </dict>
+</plist>
+`;
+
+/** Main app bundle entitlements; `extraKeys` adds signing-path-specific keys such as passkeys. */
+export const renderMacAppEntitlements = (extraKeys = "") =>
+  renderEntitlementsPlist(`${extraKeys}${MAC_RUNTIME_ENTITLEMENTS}
     <!-- The hardened runtime denies camera and microphone to the app and every
          child process, with no prompt, unless the app claims these. Terminals
          and coding agents inherit the app's TCC identity, so without these a
@@ -1397,11 +1413,10 @@ ${associatedDomains}
     <key>com.apple.security.device.camera</key>
     <true/>
     <key>com.apple.security.device.audio-input</key>
-    <true/>
-  </dict>
-</plist>
-`;
-}
+    <true/>`);
+
+/** Electron helpers; TCC checks device entitlements on the responsible main app. */
+export const renderMacHelperEntitlements = () => renderEntitlementsPlist(MAC_RUNTIME_ENTITLEMENTS);
 
 export function resolveFffNativeDependencies(
   platform: typeof BuildPlatform.Type,
@@ -2759,6 +2774,7 @@ export function resolvePackageManagerUserAgent(packageManager: string): string {
 }
 
 export function resolveDesktopProductName(version: string): string {
+  if (isWsReleaseVersion(version)) return WS_APP_NAME;
   return resolveDesktopUpdateChannel(version) === "nightly"
     ? "T3 Code (Nightly)"
     : (desktopPackageJson.productName ?? "T3 Code");
