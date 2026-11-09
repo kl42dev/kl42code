@@ -50,6 +50,9 @@ import {
   type AcpRegistryListProvidersInput,
   type AcpRegistryListSessionsInput,
   type AcpRegistrySetProviderInput,
+  OmpConfigOperationError,
+  type OmpSetModelRoleInput,
+  type OmpSetSettingInput,
   OrchestrationGetFullThreadDiffError,
   OrchestrationSearchThreadsError,
   OrchestrationV2SearchThreadError,
@@ -1796,6 +1799,59 @@ export const layerWsRpc = (
         );
       });
 
+      const ompConfiguration = Effect.fn("ws.ompConfiguration.target")(function* (input: {
+        readonly instanceId: ProviderInstanceId;
+        readonly projectId: ProjectId | null;
+      }) {
+        const instance = yield* providerInstances.getInstance(input.instanceId);
+        if (instance?.ompConfiguration === undefined) {
+          return yield* new OmpConfigOperationError({
+            reason: "instance_not_found",
+            message: `Provider instance ${input.instanceId} does not expose OMP configuration.`,
+          });
+        }
+        if (input.projectId === null) return { configuration: instance.ompConfiguration };
+        const projectId = input.projectId;
+        const project = yield* projectService.getById(projectId).pipe(
+          Effect.map(Option.getOrUndefined),
+          Effect.orElseSucceed(() => undefined),
+        );
+        if (project === undefined) {
+          return yield* new OmpConfigOperationError({
+            reason: "project_not_found",
+            message: `Project ${projectId} was not found.`,
+          });
+        }
+        return { configuration: instance.ompConfiguration, cwd: project.workspaceRoot };
+      });
+
+      const setOmpSetting = Effect.fn("ws.ompConfiguration.setSetting")(function* (
+        input: OmpSetSettingInput,
+      ) {
+        const { configuration, cwd } = yield* ompConfiguration(input);
+        return yield* configuration.setSetting({
+          cwd,
+          path: input.path,
+          ...("value" in input ? { value: input.value } : {}),
+        });
+      });
+
+      const setOmpModelRole = Effect.fn("ws.ompConfiguration.setModelRole")(function* (
+        input: OmpSetModelRoleInput,
+      ) {
+        const { configuration, cwd } = yield* ompConfiguration(input);
+        const roles = yield* configuration.setModelRole({
+          cwd,
+          role: input.role,
+          model: input.model,
+          ...(input.scope === undefined ? {} : { scope: input.scope }),
+        });
+        // The picker's "Omp default" entry names the default role's model.
+        if (input.role === "default")
+          yield* providerRegistry.refreshInstance(input.instanceId).pipe(Effect.ignore);
+        return roles;
+      });
+
       const listAcpRegistryProviders = Effect.fn("ws.acpRegistry.listProviders")(function* (
         input: AcpRegistryListProvidersInput,
       ) {
@@ -2444,6 +2500,26 @@ export const layerWsRpc = (
             "provider.instance_id": input.instanceId,
             "project.id": input.projectId,
           }).pipe(Effect.andThen(listAcpRegistryProviders(input))),
+        [WS_METHODS.serverGetOmpSettings]: (input) =>
+          Effect.annotateCurrentSpan({ "provider.instance_id": input.instanceId }).pipe(
+            Effect.andThen(ompConfiguration(input)),
+            Effect.flatMap(({ configuration, cwd }) => configuration.getSettings(cwd)),
+          ),
+        [WS_METHODS.serverSetOmpSetting]: (input) =>
+          Effect.annotateCurrentSpan({
+            "provider.instance_id": input.instanceId,
+            "omp.setting": input.path,
+          }).pipe(Effect.andThen(setOmpSetting(input))),
+        [WS_METHODS.serverGetOmpModelRoles]: (input) =>
+          Effect.annotateCurrentSpan({ "provider.instance_id": input.instanceId }).pipe(
+            Effect.andThen(ompConfiguration(input)),
+            Effect.flatMap(({ configuration, cwd }) => configuration.getModelRoles(cwd)),
+          ),
+        [WS_METHODS.serverSetOmpModelRole]: (input) =>
+          Effect.annotateCurrentSpan({
+            "provider.instance_id": input.instanceId,
+            "omp.role": input.role,
+          }).pipe(Effect.andThen(setOmpModelRole(input))),
         [WS_METHODS.serverSetAcpRegistryProvider]: (input) =>
           Effect.annotateCurrentSpan({
             "provider.instance_id": input.instanceId,

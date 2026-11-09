@@ -5,6 +5,11 @@ import type {
   AcpRegistryListProvidersResult,
   AcpRegistryOperationError,
   AcpRegistrySetProviderInput,
+  OmpConfigOperationError,
+  OmpModelRoleScope,
+  OmpModelRolesState,
+  OmpSettingEntry,
+  OmpSettingsState,
   ProviderDriverKind,
   ResolvedProviderInstanceEnvironment,
   ProviderInstanceId,
@@ -74,6 +79,27 @@ export interface ProviderInstance {
       readonly cwd: string;
       readonly providerId: string;
     }) => Effect.Effect<void, AcpRegistryOperationError>;
+  };
+  /** OMP's own settings and model roles; `cwd` selects the project layer OMP reads. */
+  readonly ompConfiguration?: {
+    readonly getSettings: (
+      cwd: string | undefined,
+    ) => Effect.Effect<OmpSettingsState, OmpConfigOperationError>;
+    /** An absent `value` removes the stored one. */
+    readonly setSetting: (input: {
+      readonly cwd: string | undefined;
+      readonly path: string;
+      readonly value?: unknown;
+    }) => Effect.Effect<OmpSettingEntry, OmpConfigOperationError>;
+    readonly getModelRoles: (
+      cwd: string | undefined,
+    ) => Effect.Effect<OmpModelRolesState, OmpConfigOperationError>;
+    readonly setModelRole: (input: {
+      readonly cwd: string | undefined;
+      readonly role: string;
+      readonly model: string | null;
+      readonly scope?: OmpModelRoleScope;
+    }) => Effect.Effect<OmpModelRolesState, OmpConfigOperationError>;
   };
 }
 

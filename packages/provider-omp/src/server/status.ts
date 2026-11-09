@@ -131,7 +131,7 @@ function parseDiscoveredModels(
   return Result.succeed(parsed);
 }
 
-const makeOmpDiscoveryConnection = Effect.fnUntraced(function* (
+export const makeOmpDiscoveryConnection = Effect.fnUntraced(function* (
   ompSettings: OmpSettings,
   environment: NodeJS.ProcessEnv,
   launchArgs: ReadonlyArray<string>,

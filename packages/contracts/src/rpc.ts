@@ -87,6 +87,16 @@ import {
   AcpRegistrySetProviderInput,
   AcpRegistrySetProviderResult,
 } from "./acpRegistry.ts";
+import {
+  OmpConfigOperationError,
+  OmpGetModelRolesInput,
+  OmpGetSettingsInput,
+  OmpModelRolesState,
+  OmpSetModelRoleInput,
+  OmpSetSettingInput,
+  OmpSettingEntry,
+  OmpSettingsState,
+} from "./ompConfig.ts";
 import { ExternalLauncherError, LaunchEditorInput } from "./editor.ts";
 import {
   AuthAccessStreamError,
@@ -548,6 +558,10 @@ export const WS_METHODS = {
   serverDeleteAcpRegistrySession: "server.deleteAcpRegistrySession",
   serverListAcpRegistryProviders: "server.listAcpRegistryProviders",
   serverSetAcpRegistryProvider: "server.setAcpRegistryProvider",
+  serverGetOmpSettings: "server.getOmpSettings",
+  serverSetOmpSetting: "server.setOmpSetting",
+  serverGetOmpModelRoles: "server.getOmpModelRoles",
+  serverSetOmpModelRole: "server.setOmpModelRole",
   serverDisableAcpRegistryProvider: "server.disableAcpRegistryProvider",
   serverLogoutAcpRegistry: "server.logoutAcpRegistry",
   serverGetTraceDiagnostics: "server.getTraceDiagnostics",
@@ -931,6 +945,32 @@ const WsServerSetAcpRegistryProviderRpc = Rpc.make(WS_METHODS.serverSetAcpRegist
   payload: AcpRegistrySetProviderInput,
   success: AcpRegistrySetProviderResult,
   error: Schema.Union([AcpRegistryOperationError, EnvironmentAuthorizationError]),
+});
+
+const OmpConfigRpcError = Schema.Union([OmpConfigOperationError, EnvironmentAuthorizationError]);
+
+const WsServerGetOmpSettingsRpc = Rpc.make(WS_METHODS.serverGetOmpSettings, {
+  payload: OmpGetSettingsInput,
+  success: OmpSettingsState,
+  error: OmpConfigRpcError,
+});
+
+const WsServerSetOmpSettingRpc = Rpc.make(WS_METHODS.serverSetOmpSetting, {
+  payload: OmpSetSettingInput,
+  success: OmpSettingEntry,
+  error: OmpConfigRpcError,
+});
+
+const WsServerGetOmpModelRolesRpc = Rpc.make(WS_METHODS.serverGetOmpModelRoles, {
+  payload: OmpGetModelRolesInput,
+  success: OmpModelRolesState,
+  error: OmpConfigRpcError,
+});
+
+const WsServerSetOmpModelRoleRpc = Rpc.make(WS_METHODS.serverSetOmpModelRole, {
+  payload: OmpSetModelRoleInput,
+  success: OmpModelRolesState,
+  error: OmpConfigRpcError,
 });
 
 const WsServerDisableAcpRegistryProviderRpc = Rpc.make(
@@ -2154,6 +2194,10 @@ export const WsRpcGroup = RpcGroup.make(
   WsServerDeleteAcpRegistrySessionRpc,
   WsServerListAcpRegistryProvidersRpc,
   WsServerSetAcpRegistryProviderRpc,
+  WsServerGetOmpSettingsRpc,
+  WsServerSetOmpSettingRpc,
+  WsServerGetOmpModelRolesRpc,
+  WsServerSetOmpModelRoleRpc,
   WsServerDisableAcpRegistryProviderRpc,
   WsServerLogoutAcpRegistryRpc,
   WsServerGetTraceDiagnosticsRpc,
