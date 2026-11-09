@@ -136,6 +136,8 @@ export function EnvironmentTransferPanel({
   ).length;
 
   function setRoutes(keys: ReadonlyArray<string>, checked: boolean) {
+    // An export belongs to the selection it was made from; never offer it for a different one.
+    setExported(null);
     setSelected((previous) => {
       const next = new Set(previous);
       for (const key of keys) {
@@ -511,7 +513,10 @@ export function EnvironmentTransferPanel({
               size="sm"
               disabled={working}
               onClick={() => {
+                // The pasted JSON holds pairing codes; do not keep it after cancelling.
                 setPreview(null);
+                setJson("");
+                setImportError("");
               }}
             >
               Cancel

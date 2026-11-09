@@ -99,6 +99,8 @@ export function EnvironmentTransferPanel({
   ).length;
 
   function setRoutes(keys: ReadonlyArray<string>, checked: boolean) {
+    // An export belongs to the selection it was made from; never offer it for a different one.
+    setExported(null);
     setSelected((previous) => {
       const next = new Set(previous);
       for (const key of keys) {
@@ -269,9 +271,11 @@ export function EnvironmentTransferPanel({
                   icon="server.rack"
                   title={candidate.label}
                   subtitle={
-                    allowed
-                      ? `All ${plural(candidate.routes.length, "address")}`
-                      : "Requires access management permission"
+                    !allowed
+                      ? "Requires access management permission"
+                      : chosen > 0 && chosen < keys.length
+                        ? `${chosen} of ${plural(keys.length, "address")} selected`
+                        : `All ${plural(candidate.routes.length, "address")}`
                   }
                   selected={chosen === keys.length}
                   disabled={working || !allowed}
@@ -409,7 +413,16 @@ export function EnvironmentTransferPanel({
             loading={busy === "import"}
             onPress={() => void importSelected()}
           />
-          <ListActionRow label="Cancel" disabled={working} onPress={() => setPreview(null)} />
+          <ListActionRow
+            label="Cancel"
+            disabled={working}
+            onPress={() => {
+              // The pasted JSON holds pairing codes; do not keep it after cancelling.
+              setPreview(null);
+              setJson("");
+              setImportError("");
+            }}
+          />
         </SettingsSection>
       ) : null}
       {imported ? (
