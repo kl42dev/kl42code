@@ -129,7 +129,6 @@ export function SettingsEnvironmentsRouteScreen() {
           ) : undefined
         }
       >
-        <EnvironmentTransferPanel />
         <LocalEnvironmentList
           environments={localEnvironments}
           expandedId={null}
@@ -153,6 +152,11 @@ export function SettingsEnvironmentsRouteScreen() {
                 showcaseSignedIn: true,
               }
             : {})}
+        />
+        <EnvironmentTransferPanel
+          onAddRoute={(environmentId) =>
+            navigation.navigate("SettingsEnvironmentNew", { routeFor: environmentId })
+          }
         />
         <PullRequestRoutingSettings />
       </ScrollView>
