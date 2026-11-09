@@ -26,10 +26,15 @@ export function parseOmpCompactCommand(text: string): OmpCompactCommand | null {
 
 export function withOmpBuiltinSlashCommands(
   commands: ReadonlyArray<ServerProviderSlashCommand>,
+  nativePlanReview = false,
 ): ReadonlyArray<ServerProviderSlashCommand> {
-  return commands.some((command) => command.name === "compact")
-    ? commands
-    : [OMP_COMPACT_SLASH_COMMAND, ...commands];
+  const available =
+    nativePlanReview && !commands.some((command) => command.name === "plan-review")
+      ? [...commands, { name: "plan-review", description: "Review the current OMP plan" }]
+      : commands;
+  return available.some((command) => command.name === "compact")
+    ? available
+    : [OMP_COMPACT_SLASH_COMMAND, ...available];
 }
 
 export interface OmpDiscoveredCommands {

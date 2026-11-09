@@ -74,4 +74,10 @@ it("retains custom compaction instructions and the native advertised mode hints"
   });
   const commands = [{ name: "compact", input: { hint: "soft|remote|snapcompact" } }];
   expect(withOmpBuiltinSlashCommands(commands)).toEqual(commands);
+  expect(withOmpBuiltinSlashCommands(commands, true).map((command) => command.name)).toEqual([
+    "compact",
+    "plan-review",
+  ]);
+  const native = [...commands, { name: "plan-review", description: "Native review" }];
+  expect(withOmpBuiltinSlashCommands(native, true)).toEqual(native);
 });

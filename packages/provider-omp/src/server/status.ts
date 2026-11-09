@@ -70,6 +70,7 @@ const OMP_DEFAULT_MODEL: ServerProviderModel = {
 interface OmpDiscovery extends OmpDiscoveredCommands {
   readonly models: ReadonlyArray<ServerProviderModel>;
   readonly authenticated: boolean;
+  readonly nativePlanReview: boolean;
   /** Omp's active model when Omp lists no model of its provider, so it cannot start a turn. */
   readonly unavailableActiveModel: { readonly provider: string; readonly id: string } | undefined;
 }
@@ -175,8 +176,12 @@ const discoverOmpViaRpc = Effect.fn("OmpProviderStatus.discoverOmpViaRpc")(funct
   const activeModelId = recordString(activeModel, "id");
   return {
     models: discoveredModels,
-    slashCommands: withOmpBuiltinSlashCommands(slashCommands),
+    slashCommands: withOmpBuiltinSlashCommands(
+      slashCommands,
+      recordField(recordField(stateData, "capabilities"), "nativePlanReview") === 1,
+    ),
     skills,
+    nativePlanReview: recordField(recordField(stateData, "capabilities"), "nativePlanReview") === 1,
     authenticated: discoveredModels.length > 0,
     unavailableActiveModel:
       activeProvider !== undefined &&
@@ -202,7 +207,14 @@ export const discoverOmpCommandsForCwd = Effect.fn("discoverOmpCommandsForCwd")(
     // A failed read must not replace a previously usable workspace catalog with an empty one.
     const commandsData = yield* connection.request({ type: "get_available_commands" });
     const { slashCommands, skills } = parseOmpDiscoveredCommands(commandsData);
-    return { slashCommands: withOmpBuiltinSlashCommands(slashCommands), skills };
+    const state = yield* connection.request({ type: "get_state" });
+    return {
+      slashCommands: withOmpBuiltinSlashCommands(
+        slashCommands,
+        recordField(recordField(state, "capabilities"), "nativePlanReview") === 1,
+      ),
+      skills,
+    };
   },
   Effect.scoped,
   Effect.timeoutOrElse({
@@ -448,7 +460,7 @@ export const checkOmpProviderStatus = Effect.fn("checkOmpProviderStatus")(functi
       ? undefined
       : `Omp default (${discovery.unavailableActiveModel.provider}/${discovery.unavailableActiveModel.id}) is unavailable. Choose another model or configure that provider in OMP.`;
   return buildServerProvider({
-    presentation: OMP_PRESENTATION,
+    presentation: { ...OMP_PRESENTATION, showInteractionModeToggle: discovery.nativePlanReview },
     enabled: ompSettings.enabled,
     checkedAt,
     models,

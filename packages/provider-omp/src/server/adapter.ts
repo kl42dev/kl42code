@@ -12,7 +12,7 @@ import * as Predicate from "effect/Predicate";
 import {
   ProviderDriverKind,
   type ChatAttachment,
-  type PlanId,
+  PlanId,
   type ModelSelection,
   type OrchestrationV2ExecutionNode,
   type OrchestrationV2ProviderCapabilities,
@@ -391,6 +391,13 @@ interface OmpTurnTreeRefs {
 
 interface PendingOmpPrompt {
   readonly nativeRequestId: string;
+  readonly review?: {
+    sessionId: string;
+    reviewId: string;
+    choices: ReadonlyArray<string>;
+    roles: ReadonlyArray<string>;
+  };
+  submitted?: boolean;
   readonly method: "select" | "confirm" | "input" | "editor" | "ask";
   readonly questions: ReadonlyArray<OrchestrationV2UserInputQuestion>;
   readonly questionId: string;
@@ -545,6 +552,9 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
       >();
       const pendingPrompts = new Map<string, PendingOmpPrompt>();
       const sessionApprovals = new Set<string>();
+      let nativePlanReview = false;
+      let childApprovals = false;
+      let nativeSessionId: string | undefined;
       // Omp can settle immediately after dialog response; serialize so terminal cannot overtake request resolution.
       const sessionEventPermit = yield* Semaphore.make(1);
       const childReadPermit = yield* Semaphore.make(1);
@@ -1389,6 +1399,15 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           const progress =
             !finished && outputText.length > 0 ? { progress: outputText.slice(0, 200) } : {};
           const resultText = finished && outputText.length > 0 ? outputText.slice(0, 10_000) : null;
+          yield* emitItemNode(
+            turn,
+            nativeTaskId,
+            "subagent",
+            status,
+            startedAt,
+            finished ? emittedAt : null,
+            toolCallId === nativeTaskId ? undefined : toolCallId,
+          );
           yield* emit({
             type: "subagent.updated",
             driver: OMP_PROVIDER,
@@ -1442,13 +1461,14 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         resolvedAt: DateTime.Utc,
       ) {
         if (pending.expirationFiber !== null) yield* Fiber.interrupt(pending.expirationFiber);
-        yield* connection
-          .send({
-            type: "extension_ui_response",
-            id: pending.nativeRequestId,
-            cancelled: true,
-          })
-          .pipe(Effect.ignore);
+        if (pending.review === undefined)
+          yield* connection
+            .send({
+              type: "extension_ui_response",
+              id: pending.nativeRequestId,
+              cancelled: true,
+            })
+            .pipe(Effect.ignore);
         pending.runtimeRequest = {
           ...pending.runtimeRequest,
           status: "cancelled",
@@ -1540,7 +1560,10 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         );
       });
 
-      const handleExtensionUiRequest = Effect.fnUntraced(function* (event: OmpRpcRecord) {
+      const handleExtensionUiRequest = Effect.fnUntraced(function* (
+        event: OmpRpcRecord,
+        reviewQuestions?: ReadonlyArray<OrchestrationV2UserInputQuestion>,
+      ) {
         const method = recordString(event, "method");
         const nativeRequestId = recordString(event, "id");
         if (method === undefined) return;
@@ -1576,8 +1599,32 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           return;
         }
         if (nativeRequestId === undefined) return;
+        const child = recordField(event, "subagent");
+        const childId = recordString(child, "agentId");
+        const childSessionId = recordString(child, "sessionId");
+        if (
+          child !== undefined &&
+          (!childApprovals ||
+            childId === undefined ||
+            childSessionId === undefined ||
+            recordString(event, "rootSessionId") !== nativeSessionId)
+        ) {
+          yield* connection.send({
+            type: "extension_ui_response",
+            id: nativeRequestId,
+            cancelled: true,
+          });
+          return;
+        }
         const approvalTitle = recordString(event, "title") ?? "";
-        const approvalKey = `${approvalTitle.length}:${approvalTitle}${recordString(event, "message") ?? ""}`;
+        const approvalKey = [
+          childId ?? "",
+          childSessionId ?? "",
+          approvalTitle,
+          recordString(event, "message") ?? "",
+        ]
+          .map((value) => `${value.length}:${value}`)
+          .join("");
         if (method === "confirm" && sessionApprovals.has(approvalKey)) {
           yield* connection.send({
             type: "extension_ui_response",
@@ -1587,7 +1634,10 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           return;
         }
         const state = threadState;
-        const turn = state?.activeTurn ?? null;
+        const turn =
+          childId === undefined
+            ? (state?.activeTurn ?? null)
+            : (nativeChildDescriptions.get(childId)?.owner ?? null);
         const createdAt = yield* DateTime.now;
         const timeout = recordNumber(event, "timeout");
         // Omp treats zero as no timeout and negative durations as immediate expiry.
@@ -1621,8 +1671,21 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           id: nodeId,
           threadId,
           runId: turn?.turnInput.runId ?? null,
-          parentNodeId: turn?.turnInput.rootNodeId ?? null,
-          rootNodeId: turn?.turnInput.rootNodeId ?? nodeId,
+          parentNodeId:
+            childId === undefined
+              ? (turn?.turnInput.rootNodeId ?? null)
+              : idAllocator.derive.nodeFromProviderItem({
+                  driver: OMP_PROVIDER,
+                  nativeItemId: childId,
+                }),
+          rootNodeId:
+            turn?.turnInput.rootNodeId ??
+            (childId === undefined
+              ? nodeId
+              : idAllocator.derive.nodeFromProviderItem({
+                  driver: OMP_PROVIDER,
+                  nativeItemId: childId,
+                })),
           kind: method === "confirm" ? "approval_request" : "user_input_request",
           status: "waiting",
           countsForRun: false,
@@ -1664,9 +1727,10 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
                 type: "user_input_request",
                 requestId,
                 questions:
-                  method === "ask"
+                  reviewQuestions ??
+                  (method === "ask"
                     ? ompAskQuestions(event)
-                    : [ompQuestion(nativeRequestId, method, title, event)],
+                    : [ompQuestion(nativeRequestId, method, title, event)]),
               };
         const pending: PendingOmpPrompt = {
           nativeRequestId,
@@ -1681,6 +1745,35 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           turnItem,
         };
         pendingPrompts.set(String(requestId), pending);
+        if (childId !== undefined) {
+          const childNodeId = idAllocator.derive.nodeFromProviderItem({
+            driver: OMP_PROVIDER,
+            nativeItemId: childId,
+          });
+          const parentAgentId = recordString(child, "parentAgentId");
+          const knownParent =
+            parentAgentId === undefined ? undefined : nativeChildDescriptions.get(parentAgentId);
+          yield* emit({
+            type: "node.updated",
+            driver: OMP_PROVIDER,
+            node: {
+              ...node,
+              id: childNodeId,
+              parentNodeId:
+                knownParent === undefined
+                  ? (turn?.turnInput.rootNodeId ?? null)
+                  : idAllocator.derive.nodeFromProviderItem({
+                      driver: OMP_PROVIDER,
+                      nativeItemId: parentAgentId!,
+                    }),
+              rootNodeId: turn?.turnInput.rootNodeId ?? childNodeId,
+              kind: "subagent",
+              status: "running",
+              nativeItemRef: providerRef(childId),
+              runtimeRequestId: null,
+            },
+          });
+        }
         yield* emit({
           type: "runtime_request.updated",
           driver: OMP_PROVIDER,
@@ -1794,6 +1887,12 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
       const finalizeTurn = Effect.fnUntraced(function* (state: OmpThreadState, readUsage = true) {
         const turn = state.activeTurn;
         if (turn === null) return;
+        if (
+          readUsage &&
+          !turn.interrupted &&
+          Array.from(pendingPrompts.values()).some((p) => p.review !== undefined)
+        )
+          return;
         state.activeTurn = null;
         const interrupted = turn.interrupted || turn.nativeAborted;
         const completedAt = yield* DateTime.now;
@@ -1946,7 +2045,190 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         yield* connection.terminate;
       });
 
+      const handlePlanReview = Effect.fn("OmpAdapter.handlePlanReview")(function* (
+        event: OmpRpcRecord,
+      ) {
+        const reviewId = recordString(event, "reviewId");
+        const sessionId = recordString(event, "sessionId");
+        if (
+          !nativePlanReview ||
+          reviewId === undefined ||
+          sessionId === undefined ||
+          sessionId !== nativeSessionId
+        )
+          return;
+        if (Array.from(pendingPrompts.values()).some((p) => p.review?.reviewId === reviewId))
+          return;
+        const options = recordField(event, "options");
+        const choices = Array.isArray(options)
+          ? options
+              .filter((o) => recordField(o, "disabled") !== true)
+              .flatMap((o) => {
+                const id = recordString(o, "id");
+                return id === undefined
+                  ? []
+                  : [{ label: recordString(o, "label") ?? id, value: id, description: id }];
+              })
+          : [];
+        const tiers = recordField(event, "tiers");
+        const roles = Array.isArray(tiers)
+          ? tiers.flatMap((t) => {
+              const role = recordString(t, "role");
+              return role === undefined ? [] : [role];
+            })
+          : [];
+        if (threadState?.activeTurn != null) {
+          threadState.activeTurn.nativeAborted = false;
+          threadState.activeTurn.settleProbeGeneration += 1;
+        }
+        const id = `plan-review:${sessionId}:${reviewId}`;
+        const questions: OrchestrationV2UserInputQuestion[] = [
+          {
+            id: "choice",
+            header: "Plan",
+            question:
+              threadState?.activeTurn == null
+                ? `${recordString(event, "planContent") ?? ""}\n\nHow should OMP continue?`
+                : "How should OMP continue?",
+            multiSelect: false,
+            allowCustomAnswer: false,
+            options: choices,
+          },
+          {
+            id: "feedback",
+            required: false,
+            header: "Feedback",
+            question: "Feedback for refinement (optional)",
+            multiSelect: false,
+            allowCustomAnswer: true,
+            options: [],
+          },
+          ...(roles.length === 0
+            ? []
+            : [
+                {
+                  id: "role",
+                  required: false,
+                  header: "Execution tier",
+                  question: "Execution tier (optional)",
+                  multiSelect: false,
+                  allowCustomAnswer: false,
+                  options: roles.map((role) => ({ label: role, value: role, description: role })),
+                },
+              ]),
+        ];
+        yield* handleExtensionUiRequest(
+          {
+            type: "extension_ui_request",
+            id,
+            method: "ask",
+            title: recordString(event, "title") ?? "Plan review",
+            questions: [],
+          },
+          questions,
+        );
+        const pending = Array.from(pendingPrompts.values()).find((p) => p.nativeRequestId === id);
+        if (pending === undefined || pending.turnItem.type !== "user_input_request") return;
+        const turnItem = {
+          ...pending.turnItem,
+          type: "user_input_request" as const,
+          requestId: pending.runtimeRequest.id,
+          questions,
+        };
+        pendingPrompts.set(String(pending.runtimeRequest.id), {
+          ...pending,
+          questions,
+          turnItem,
+          review: { sessionId, reviewId, choices: choices.map((c) => c.value), roles },
+        });
+        const planId = PlanId.make(`omp:${input.providerSessionId}:${id}`);
+        const planNodeId = idAllocator.derive.nodeFromProviderItem({
+          driver: OMP_PROVIDER,
+          nativeItemId: `${id}:plan`,
+        });
+        const completedAt = yield* DateTime.now;
+        const markdown = recordString(event, "planContent") ?? "";
+        yield* emit({
+          type: "node.updated",
+          driver: OMP_PROVIDER,
+          node: {
+            ...pending.node,
+            id: planNodeId,
+            kind: "plan",
+            status: "completed",
+            runtimeRequestId: null,
+            completedAt,
+          },
+        });
+        yield* emit({
+          type: "plan.updated",
+          driver: OMP_PROVIDER,
+          plan: {
+            id: planId,
+            threadId: pending.node.threadId,
+            runId: pending.node.runId,
+            nodeId: planNodeId,
+            kind: "proposed_plan",
+            status: "completed",
+            markdown,
+          },
+        });
+        yield* emit({
+          type: "turn_item.updated",
+          driver: OMP_PROVIDER,
+          turnItem: {
+            ...pending.turnItem,
+            id: idAllocator.derive.turnItemFromProviderItem({
+              driver: OMP_PROVIDER,
+              nativeItemId: `${id}:plan`,
+            }),
+            type: "proposed_plan",
+            nodeId: planNodeId,
+            status: "completed",
+            completedAt,
+            planId,
+            markdown,
+            streaming: false,
+          },
+        });
+        yield* emit({ type: "turn_item.updated", driver: OMP_PROVIDER, turnItem });
+      });
+
       const handleSessionEvent = Effect.fnUntraced(function* (event: OmpRpcRecord) {
+        if (event["type"] === "session_identity_changed") {
+          const state = threadState;
+          const sessionId = recordString(event, "sessionId");
+          const sessionFile = recordString(event, "sessionFile");
+          if (
+            !nativePlanReview ||
+            state === null ||
+            sessionId === undefined ||
+            sessionFile === undefined
+          )
+            return;
+          if (
+            sessionId === nativeSessionId &&
+            sessionFile === state.providerThread.nativeThreadRef?.nativeId
+          )
+            return;
+          yield* cancelPendingPrompts(yield* DateTime.now);
+          nativeSessionId = sessionId;
+          if (state.activeTurn !== null) state.activeTurn.settleProbeGeneration += 1;
+          lastNativeThreadId = sessionFile;
+          nativeChildDescriptions.clear();
+          sessionApprovals.clear();
+          lastKnownLeaf = null;
+          leafCursorStale = true;
+          appliedSessionName = null;
+          const nativeMetadata = { ...state.providerThread.nativeMetadata };
+          delete nativeMetadata.ompImportSource;
+          yield* updateProviderThread(state, {
+            nativeThreadRef: providerRef(sessionFile),
+            nativeConversationHeadRef: null,
+            nativeMetadata,
+          });
+          return;
+        }
         if (event["type"] === "t3.extension_status_reset") {
           const reset = extensionStatusReset;
           if (reset !== null && event["reset"] === reset) {
@@ -1965,11 +2247,15 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         // Model hooks can show dialogs before turn ownership; keep requests session-scoped and buffer output.
         const interactiveUiRequest =
           event["type"] === "extension_ui_request" &&
-          ["select", "confirm", "input", "editor"].includes(String(event["method"]));
+          ["select", "confirm", "input", "editor", "ask", "cancel"].includes(
+            String(event["method"]),
+          );
         if (
           threadState?.activeTurn === null &&
           pendingWake !== null &&
           !interactiveUiRequest &&
+          event["type"] !== "plan_review_requested" &&
+          event["type"] !== "plan_review_resolved" &&
           !String(event["type"]).startsWith("t3.") &&
           event["type"] !== "response"
         ) {
@@ -2277,6 +2563,50 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
             yield* emitProviderRetry(turn, providerRetry, "failed", emittedAt);
             return;
           }
+          case "plan_review_requested":
+            yield* handlePlanReview(event);
+            return;
+          case "plan_review_resolved": {
+            for (const [id, pending] of pendingPrompts) {
+              if (
+                pending.review?.reviewId !== recordString(event, "reviewId") ||
+                pending.review?.sessionId !== recordString(event, "sessionId")
+              )
+                continue;
+              pendingPrompts.delete(id);
+              if (turn !== null) {
+                turn.nativeAborted = false;
+                turn.settleProbeGeneration += 1;
+              }
+              const resolvedAt = yield* DateTime.now;
+              if (recordString(event, "choice") === undefined) {
+                yield* cancelPrompt(pending, resolvedAt);
+                continue;
+              }
+              yield* emit({
+                type: "runtime_request.updated",
+                driver: OMP_PROVIDER,
+                threadId: pending.node.threadId,
+                runtimeRequest: { ...pending.runtimeRequest, status: "resolved", resolvedAt },
+              });
+              yield* emit({
+                type: "node.updated",
+                driver: OMP_PROVIDER,
+                node: { ...pending.node, status: "completed", completedAt: resolvedAt },
+              });
+              yield* emit({
+                type: "turn_item.updated",
+                driver: OMP_PROVIDER,
+                turnItem: {
+                  ...pending.turnItem,
+                  status: "completed",
+                  completedAt: resolvedAt,
+                  updatedAt: resolvedAt,
+                },
+              });
+            }
+            return;
+          }
           case "extension_ui_request":
             yield* handleExtensionUiRequest(event);
             return;
@@ -2290,8 +2620,11 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
             const progress = recordField(payload, "progress");
             const id = recordString(payload, "id") ?? recordString(progress, "id");
             if (id === undefined) return;
-            const previous = nativeChildDescriptions.get(id);
-            if (previous?.owner === null) return;
+            const retained = nativeChildDescriptions.get(id);
+            const restarting =
+              retained?.owner === null && recordString(payload, "status") === "started";
+            if (retained?.owner === null && !restarting) return;
+            const previous = retained;
             const owner = previous?.owner ?? turn;
             if (owner === null) return;
             const description = {
@@ -2304,7 +2637,9 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
               parentToolCallId:
                 recordString(payload, "parentToolCallId") ?? previous?.parentToolCallId ?? id,
               owner,
-              startedAt: previous?.startedAt ?? (yield* DateTime.now),
+              startedAt: restarting
+                ? yield* DateTime.now
+                : (previous?.startedAt ?? (yield* DateTime.now)),
             };
             nativeChildDescriptions.set(id, description);
             owner.toolStartedAt.set(id, description.startedAt);
@@ -2857,6 +3192,38 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
                 updatedAt: createdAt,
               };
         threadState = { providerThread, activeTurn: null };
+        nativeSessionId = recordString(stateData, "sessionId");
+        nativePlanReview =
+          recordField(recordField(stateData, "capabilities"), "nativePlanReview") === 1;
+        childApprovals =
+          recordField(recordField(stateData, "capabilities"), "childApprovals") === 1;
+        sessionEntity = {
+          ...sessionEntity,
+          capabilities: {
+            ...OmpProviderCapabilitiesV2,
+            planning: {
+              ...OmpProviderCapabilitiesV2.planning,
+              emitsProposedPlan: nativePlanReview,
+            },
+            approvals: {
+              ...OmpProviderCapabilitiesV2.approvals,
+              approvalsCanOriginateFromSubagents: childApprovals,
+            },
+          },
+        };
+        yield* emit({
+          type: "provider_session.updated",
+          driver: OMP_PROVIDER,
+          providerSession: sessionEntity,
+        });
+        if (nativePlanReview) {
+          const pending = recordField(
+            yield* request({ type: "get_pending_plan_review" }),
+            "review",
+          );
+          if (pending !== null && typeof pending === "object")
+            yield* handlePlanReview(pending as OmpRpcRecord);
+        }
         const baselineEntries = yield* request({ type: "get_entries" }).pipe(
           Effect.orElseSucceed(() => undefined),
         );
@@ -3152,7 +3519,16 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
             const continuation =
               turnInput.message.createdBy === "agent" &&
               turnInput.message.creationSource === "provider";
-            if (!continuation) yield* applySelection(turnInput.modelSelection);
+            const openPlanReview =
+              nativePlanReview && !continuation && turnInput.message.text.trim() === "/plan-review";
+            if (!continuation) {
+              yield* applySelection(turnInput.modelSelection);
+              if (nativePlanReview && !openPlanReview)
+                yield* request({
+                  type: "set_plan_mode",
+                  enabled: turnInput.runtimePolicy.interactionMode === "plan",
+                });
+            }
             if (turnInput.appThread.title !== appliedSessionName) {
               yield* request({
                 type: "set_session_name",
@@ -3170,7 +3546,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
               ? null
               : parseOmpCompactCommand(turnInput.message.text);
             const payload =
-              !continuation && compactCommand === null
+              !continuation && compactCommand === null && !openPlanReview
                 ? yield* resolvePromptPayload(turnInput.message.text, turnInput.message.attachments)
                 : null;
             const todoState = yield* request({ type: "get_state" });
@@ -3206,7 +3582,9 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
               sawAgentActivity: false,
               adoptedWake: false,
               promptMayBeCommandOnly:
-                compactCommand !== null || (payload?.message.trimStart().startsWith("/") ?? false),
+                openPlanReview ||
+                compactCommand !== null ||
+                (payload?.message.trimStart().startsWith("/") ?? false),
               latestCompactionAfterTokens: null,
               lastLiveUsedTokens: null,
               settleProbeGeneration: 0,
@@ -3239,7 +3617,16 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
               state.providerThread = turnInput.providerThread;
               state.activeTurn = activeTurn;
               activeTurn.adoptedWake = wake !== null && !continuation;
-              if (compactCommand !== null) {
+              if (openPlanReview) {
+                const result = yield* request({ type: "open_plan_review" });
+                if (recordField(result, "opened") !== true)
+                  yield* emitSystemNotice(
+                    activeTurn,
+                    `plan-review-unavailable:${providerTurn.id}`,
+                    "OMP has no active saved plan to review. Enter plan mode and create a plan first.",
+                  );
+                yield* scheduleSettleProbe(activeTurn);
+              } else if (compactCommand !== null) {
                 yield* connection.send(compactRpcRecord(compactCommand));
                 pendingCompactResponses.push({
                   providerTurnId: providerTurn.id,
@@ -3431,6 +3818,38 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
               return yield* protocolError(
                 `No pending Omp extension request ${requestInput.requestId}`,
               );
+            }
+            if (pending.review !== undefined) {
+              if (pending.submitted)
+                return yield* protocolError("OMP plan review response already submitted");
+              const answer = (key: string) => {
+                const value = requestInput.answers?.[key];
+                return typeof value === "string"
+                  ? value
+                  : Array.isArray(value) && typeof value[0] === "string"
+                    ? value[0]
+                    : undefined;
+              };
+              const choice = answer("choice");
+              const role = answer("role");
+              if (
+                choice === undefined ||
+                !pending.review.choices.includes(choice) ||
+                (role !== undefined && !pending.review.roles.includes(role))
+              )
+                return yield* protocolError("Invalid OMP plan review choice or role");
+              const result = yield* request({
+                type: "resolve_plan_review",
+                sessionId: pending.review.sessionId,
+                reviewId: pending.review.reviewId,
+                choice,
+                ...(role === undefined ? {} : { role }),
+                ...(answer("feedback") === undefined ? {} : { feedback: answer("feedback") }),
+              });
+              if (recordField(result, "accepted") !== true)
+                return yield* protocolError("OMP plan review is stale or no longer pending");
+              pending.submitted = true;
+              return;
             }
             const answeredAt = yield* DateTime.now;
             if (
