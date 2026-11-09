@@ -6,6 +6,9 @@
   entitlements; the macOS server is signed with the stable identifier `t3`.
 - The macOS background service starts from `<T3 home>/runtime/launcher/t3`,
   so Local Network and folder permissions survive server updates.
+- WS builds are named `t3code-ws` (app bundle, About, menus, window titles).
+  The bundle ID, T3 home, keychain item, service, CLI and URL schemes are
+  unchanged, so existing settings and permissions carry over.
 
 ## Unreleased — candidate 0.1.8-nightly.20261109.ws-900003.1
 
