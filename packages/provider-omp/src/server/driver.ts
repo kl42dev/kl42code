@@ -1,4 +1,6 @@
-import { ompMaintenance } from "./maintenance.ts";
+import { makeRuntimeChangeGuard } from "./runtimeChangeGuard.ts";
+import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import { resolveWsOmpMaintenance } from "./wsMaintenance.ts";
 import { ProviderDriverKind, type ServerProvider } from "@t3tools/contracts";
 import { OmpSettings } from "../settings.ts";
 import * as Effect from "effect/Effect";
@@ -28,10 +30,7 @@ import {
 } from "@t3tools/provider-core/server/driver";
 import type { ServerProviderDraft } from "@t3tools/provider-core/server/snapshotProbe";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
-import {
-  makeCachedProviderMaintenanceResolution,
-  resolveProviderMaintenanceCapabilitiesEffect,
-} from "@t3tools/provider-core/server/maintenanceResolver";
+import { makeCachedProviderMaintenanceResolution } from "@t3tools/provider-core/server/maintenanceResolver";
 import {
   haveProviderSnapshotSettingsChanged,
   makeProviderSnapshotSettingsSource,
@@ -102,9 +101,12 @@ export const OmpDriver: ProviderDriver<OmpSettings, OmpDriverEnv, Path.Path> = {
       accentColor,
       continuationGroupKey: continuationIdentity.continuationKey,
     });
+    const runtimeGuard = yield* makeRuntimeChangeGuard();
     const effectiveConfig = { ...config, enabled } satisfies OmpSettings;
     const resolveMaintenance = yield* makeCachedProviderMaintenanceResolution(
-      resolveProviderMaintenanceCapabilitiesEffect(ompMaintenance, {
+      resolveWsOmpMaintenance({
+        baseDir: host.paths.baseDir,
+        withRuntimeChange: runtimeGuard.change,
         binaryPath: effectiveConfig.binaryPath,
         env: processEnv,
       }).pipe(
@@ -205,7 +207,21 @@ export const OmpDriver: ProviderDriver<OmpSettings, OmpDriverEnv, Path.Path> = {
                 slashCommandsPending: false,
               })),
             ),
-      orchestrationAdapter,
+      orchestrationAdapter: {
+        ...orchestrationAdapter,
+        openSession: (input) =>
+          runtimeGuard.withSession(orchestrationAdapter.openSession(input)).pipe(
+            Effect.catchTags({
+              ServerProviderUpdateError: (cause) =>
+                Effect.fail(
+                  new ProviderAdapter.ProviderAdapterProtocolError({
+                    driver: DRIVER_KIND,
+                    detail: cause.reason,
+                  }),
+                ),
+            }),
+          ),
+      },
       textGeneration,
     } satisfies ProviderInstance;
   }),

@@ -53,6 +53,34 @@ Remote installations require an idle-work check and desktop launcher coordinatio
 
 ## OMP source and builds
 
+WS OMP installation and update use the existing provider's Update action. The
+destination host needs Python 3.12+ and GitHub CLI authenticated for the private
+artifact repository. First adoption changes only that instance's binary path;
+open OMP sessions defer this step. Existing configuration, environment variables,
+credentials and session directories are retained. Subsequent updates keep a
+stable launcher under `<T3 home>/runtime/ws-omp/omp`. Its `update`, `check` and
+`rollback` commands use only the private channel; there is no upstream fallback.
+
+Publish `ws-omp-channel.json` on the `ws-channel` release with `schemaVersion: 1`,
+the fork `version` (for example `18.18.3-ws.900003.1`), immutable `releaseTag`,
+`ompCommit`, `t3Commit`, and `archives`. Each archive specifies `platform`
+(`darwin-arm64` or `linux-x64`), `file`, `sha256`, and `bytes`. Archives contain the
+dist files at their root, including executable `omp`; symlinks and special files
+are rejected. Retain companion files and executable permissions. Apply
+`scripts/ws-omp-build-overlay.py` only to a disposable exact-pin build checkout
+before compilation; record its before/after hashes. The overlay disables the
+raw executable's public startup checks and interactive/background self-update.
+Never apply it to the public source fork or relabel existing binaries.
+
+For Linux native builds hosted on macOS, also apply
+`scripts/ws-omp-linux-overlay.py` before Bazel runs. It verifies the OMP pin and
+applies the private Opus cross-archiver patch; record its patch digest. The patch
+uses the target Zig archiver instead of Apple `ar`, which otherwise produced an
+empty Linux archive. Native execution on Linux remains a separate release smoke.
+
+See [runtime ownership decision](../internals/ws-omp-runtime.md) and
+[WS changelog](ws-changelog.md). T3 automatic update feeds remain a separate concern.
+
 `omp/` is a submodule of the public `klukacin/oh-my-pi` contribution fork. Its Git commit, not a floating branch or an installed global CLI, identifies the OMP source for a WS build. OMP dependencies and tests are separate from the T3 workspace. Keep private T3 changes and credentials out of the public fork.
 
 Initialize the pinned checkout with `vp run omp:install`. Use the Bun version required by `omp/packages/natives/package.json` and the Rust toolchain in `omp/rust-toolchain.toml`; the selected native build also requires the host platform's compiler tools. `vp run omp:build` builds the host native addon and executable under `omp/packages/coding-agent/dist/`. It does not install over a global `omp` or publish artifacts. To test a candidate, explicitly select that executable in the OMP provider's binary path on an isolated T3 environment. Record the T3 commit, OMP commit, toolchain versions and executable digest with each build. A submodule pointer alone does not prove the running provider uses that binary.

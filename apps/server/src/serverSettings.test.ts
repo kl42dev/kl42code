@@ -20,6 +20,7 @@ import { createModelSelection } from "@t3tools/shared/model";
 import { assert, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 import * as FileSystem from "effect/FileSystem";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -539,6 +540,41 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
           (yield* serverSettings.getSettings).providerInstances[instanceId]?.displayName ?? "",
         ),
       );
+    }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect("checks update preconditions against materialized secrets and preserves them", () =>
+    Effect.gen(function* () {
+      const settings = yield* ServerSettingsModule.ServerSettingsService;
+      const id = ProviderInstanceId.make("omp");
+      yield* settings.updateProviderInstance({
+        operation: "upsert",
+        instanceId: id,
+        instance: {
+          driver: ProviderDriverKind.make("omp"),
+          config: { binaryPath: "/old/omp" },
+          environment: [{ name: "API_TOKEN", value: "fixture-token", sensitive: true }],
+        },
+      });
+      const before = yield* settings.getSettings;
+      const instance = before.providerInstances[id]!;
+      const after = yield* settings.updateSettings(
+        {
+          providerInstances: {
+            ...before.providerInstances,
+            [id]: { ...instance, config: { binaryPath: "/ws/omp" } },
+          },
+        },
+        (current) => Equal.equals(current.providerInstances, before.providerInstances),
+      );
+      assert.deepEqual(after.providerInstances[id]?.environment, instance.environment);
+      assert.deepEqual(after.providerInstances[id]?.config, { binaryPath: "/ws/omp" });
+      const failure = yield* settings
+        .updateSettings({}, (current) =>
+          Equal.equals(current.providerInstances, before.providerInstances),
+        )
+        .pipe(Effect.flip);
+      assert.equal(failure.operation, "write-file");
     }).pipe(Effect.provide(layerServerSettings())),
   );
 

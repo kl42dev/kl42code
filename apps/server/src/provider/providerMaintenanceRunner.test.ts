@@ -22,6 +22,7 @@ import { ChildProcessSpawner } from "effect/process";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";
 
+import { ServerSettingsService } from "../serverSettings.ts";
 import * as ProviderRegistry from "./ProviderRegistry.ts";
 import * as ModelManifest from "./ModelManifest.ts";
 import * as ProviderMaintenanceRunner from "./providerMaintenanceRunner.ts";
@@ -274,6 +275,79 @@ function layerFailingLatestLookupAfterFirst() {
 }
 
 describe("providerMaintenanceRunner", () => {
+  it.effect.each([0, 1, 2, 3, 4])(
+    "changes only the selected binary path after successful installation (exit %s)",
+    (exitCode) =>
+      Effect.gen(function* () {
+        const settings = yield* ServerSettingsService;
+        const before = yield* settings.getSettings;
+        const { registry } = yield* makeRegistry(baseNativeCliProvider);
+        const base = lifecycleFor(NATIVE_CLI_DRIVER);
+        assert.ok(base.update);
+        const capabilities = {
+          ...base,
+          update: {
+            ...base.update,
+            binaryPathAfterUpdate: {
+              expected:
+                exitCode === 2 ? "/concurrently-changed/omp" : exitCode >= 3 ? "omp" : "/old/omp",
+              fallback: "omp",
+              installed: "/managed/omp",
+            },
+          },
+        };
+        const updater = yield* makeTestRunner({
+          ...registry,
+          getProviderMaintenanceCapabilitiesForInstance: () => Effect.succeed(capabilities),
+        });
+        yield* updater.updateProvider(NATIVE_CLI_DRIVER);
+        const after = yield* settings.getSettings;
+        assert.deepStrictEqual(
+          after.providerInstances,
+          exitCode === 0 || exitCode >= 3
+            ? {
+                ...before.providerInstances,
+                [NATIVE_CLI_INSTANCE_ID]: {
+                  ...before.providerInstances[NATIVE_CLI_INSTANCE_ID],
+                  config: {
+                    binaryPath: "/managed/omp",
+                    launchArgs: "--settings local.yml",
+                    customModels: [],
+                  },
+                },
+              }
+            : before.providerInstances,
+        );
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            ServerSettingsService.layerTest({
+              providerInstances: {
+                [NATIVE_CLI_INSTANCE_ID]: {
+                  driver: NATIVE_CLI_DRIVER,
+                  enabled: true,
+                  environment: [
+                    { name: "PI_CODING_AGENT_DIR", value: "/existing/home", sensitive: false },
+                  ],
+                  config: {
+                    ...(exitCode === 4 ? {} : { binaryPath: exitCode === 3 ? "" : "/old/omp" }),
+                    launchArgs: "--settings local.yml",
+                    customModels: [],
+                  },
+                },
+              },
+            }),
+            layerNonWindowsPlatform,
+            layerLatestVersionHttpClient("1.0.0"),
+            layerMockSpawner(() => ({
+              stdout: "installed",
+              exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(exitCode === 1 ? 1 : 0)),
+            })),
+          ),
+        ),
+      ),
+  );
+
   it.effect("runs the allowlisted provider update command and records success", () => {
     const calls: Array<{ command: string; args: ReadonlyArray<string> }> = [];
     return Effect.gen(function* () {

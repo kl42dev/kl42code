@@ -1,4 +1,4 @@
-import type { ProviderDriverKind } from "@t3tools/contracts";
+import type { ServerProviderUpdateError, ProviderDriverKind } from "@t3tools/contracts";
 import type * as Effect from "effect/Effect";
 
 export interface ProviderMaintenanceCapabilities {
@@ -28,4 +28,12 @@ export interface ProviderMaintenanceCommandAction {
   readonly lockKey: string;
   /** The provider's environment, including its PATH and custom home. */
   readonly env?: NodeJS.ProcessEnv;
+  readonly withRuntimeChange?: <A, E, R>(
+    effect: Effect.Effect<A, E, R>,
+  ) => Effect.Effect<A, E | ServerProviderUpdateError, R>;
+  readonly binaryPathAfterUpdate?: {
+    readonly expected: string;
+    readonly fallback: string;
+    readonly installed: string;
+  };
 }
