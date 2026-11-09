@@ -2662,7 +2662,7 @@ describe("UsageService", () => {
             60 + 20 * (version === 4 ? 1 : 2),
           );
           yield* upgraded.awaitPersisted;
-          assert.strictEqual(SCAN_CACHE_FILE_NAME, "usage-scan-cache-v11.json");
+          assert.strictEqual(SCAN_CACHE_FILE_NAME, "usage-scan-cache-v12.json");
           assert.strictEqual(
             yield* Effect.promise(() => NodeFSP.readFile(legacyPath, "utf8")),
             legacy,
@@ -2783,6 +2783,103 @@ describe("UsageService", () => {
             ratesDocument: {
               "gpt-6-astra": { input_cost_per_token: 0, output_cost_per_token: 1 },
             },
+          }),
+        ),
+      );
+    }).pipe(Effect.scoped),
+  );
+
+  it.live("re-reads OMP transcripts cached before model_usage counted, keeping deleted ones", () =>
+    Effect.gen(function* () {
+      const { home, settings } = yield* setup;
+      // A profile gives OMP its own sessions directory; PI_CODING_AGENT_DIR is shared with Pi.
+      const sessions = NodePath.join(home, ".omp", "profiles", "t3", "agent", "sessions", "proj");
+      const live = NodePath.join(sessions, "live.jsonl");
+      const deleted = NodePath.join(sessions, "deleted.jsonl");
+      const usage = (input: number, output: number) => ({
+        input,
+        output,
+        cacheRead: 0,
+        cacheWrite: 0,
+        cost: { total: 0 },
+      });
+      const assistant = (id: string, second: number, input: number, output: number) => ({
+        type: "message",
+        id,
+        timestamp: `2026-08-01T10:00:0${second}Z`,
+        message: {
+          role: "assistant",
+          provider: "anthropic",
+          model: "omp-main",
+          usage: usage(input, output),
+        },
+      });
+      const lines = (values: readonly unknown[]) =>
+        values.map((value) => `${encodeUnknownJsonString(value)}\n`).join("");
+      yield* Effect.promise(async () => {
+        await NodeFSP.mkdir(sessions, { recursive: true });
+        await NodeFSP.writeFile(
+          live,
+          lines([
+            { type: "session", id: "live" },
+            assistant("a1", 1, 100, 20),
+            {
+              type: "model_usage",
+              id: "t1",
+              timestamp: "2026-08-01T10:00:02Z",
+              purpose: "title",
+              api: "anthropic-messages",
+              provider: "anthropic",
+              model: "omp-title",
+              usage: usage(7, 3),
+              stopReason: "stop",
+            },
+          ]),
+        );
+        await NodeFSP.writeFile(
+          deleted,
+          lines([{ type: "session", id: "deleted" }, assistant("d1", 3, 50, 10)]),
+        );
+      });
+
+      yield* Effect.gen(function* () {
+        const { stateDir } = yield* ServerConfig.ServerConfig;
+        const ompTokens = (summary: UsageSummary) =>
+          summary.buckets
+            .filter((bucket) => bucket.provider === "omp")
+            .reduce((sum, bucket) => sum + totalTokens(bucket.totals), 0);
+        const first = yield* UsageService.make;
+        assert.strictEqual(ompTokens(yield* first.readSummary(WINDOW)), 190);
+        yield* first.awaitPersisted;
+
+        yield* Effect.promise(async () => {
+          const cachePath = NodePath.join(stateDir, SCAN_CACHE_FILE_NAME);
+          const document = decodeUnknownJsonString(await NodeFSP.readFile(cachePath, "utf8")) as {
+            files: Record<string, { p: string; r: unknown[][] }>;
+          };
+          // What the v11 parser saved: no record for the model_usage line.
+          for (const file of Object.values(document.files)) {
+            if (file.p === "omp") file.r = file.r.filter((row) => !String(row[8]).includes("t1"));
+          }
+          await NodeFSP.rm(cachePath);
+          await NodeFSP.writeFile(
+            NodePath.join(stateDir, "usage-scan-cache-v11.json"),
+            encodeUnknownJsonString({ ...document, version: 11 }),
+          );
+          await NodeFSP.rm(deleted);
+          await NodeFSP.appendFile(live, lines([assistant("a2", 4, 30, 5)]));
+        });
+
+        const upgraded = yield* UsageService.make;
+        // live: 120 + 10 (title) + 35; deleted: 60 kept from the saved history.
+        assert.strictEqual(ompTokens(yield* upgraded.readSummary(WINDOW)), 225);
+      }).pipe(
+        Effect.provide(
+          layerService({
+            prefix: "usage-service-omp-model-usage-test",
+            home,
+            settings,
+            environment: { OMP_PROFILE: "t3" },
           }),
         ),
       );

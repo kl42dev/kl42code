@@ -261,6 +261,31 @@ describe("scan cache round trip", () => {
     });
   });
 
+  it("re-parses OMP transcripts cached before model_usage was counted, and only those", () => {
+    const original = cacheWith([
+      ["/omp.jsonl", 100, [record({ provider: "omp", model: "anthropic/claude-fable-5" })]],
+      ["/claude.jsonl", 200, [record()]],
+    ]);
+    original.set("/omp.jsonl", {
+      ...original.get("/omp.jsonl")!,
+      provider: "omp",
+      position: position({ state: { sessionId: "session-1" } }),
+    });
+    const v11 = { ...JSON.parse(makeScanCacheWriter()(original, {})), version: 11 };
+
+    const restored = decodeScanCache(JSON.parse(JSON.stringify(v11)), TEST_FORMAT_MAP);
+    expect(restored.get("/omp.jsonl")).toEqual({
+      ...original.get("/omp.jsonl"),
+      size: -1,
+      position: { resumeOffset: 0, guardLength: 0, guardHash: 0, state: null },
+    });
+    expect(restored.get("/claude.jsonl")).toEqual(original.get("/claude.jsonl"));
+    // Entries written by this version resume as before.
+    expect(
+      decodeScanCache(JSON.parse(makeScanCacheWriter()(original, {})), TEST_FORMAT_MAP),
+    ).toEqual(original);
+  });
+
   it("rewrites only changed entries and still restores the whole cache", () => {
     const write = makeScanCacheWriter();
     const cache = cacheWith([
