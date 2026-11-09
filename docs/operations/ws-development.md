@@ -35,7 +35,11 @@ WS releases are built locally, without GitHub Actions. Studio is the dedicated b
 
 macOS artifacts use `Developer ID Application: WEB rjesenja d.o.o. (5X68L55TNU)`. Studio stores this identity in the separate `~/Library/Keychains/ws-build.keychain-db` keychain. Keep its unlock credential and any identity transfer files outside the repository; remove encrypted transfer files after verified import. Unlock the build keychain in the same SSH session that signs the artifact.
 
-The upstream `--signed` recipe also requires its passkey provisioning configuration. WS builds without that profile package first, then use the repository's `@electron/osx-sign` dependency with the Developer ID identity, hardened runtime, and Electron entitlements. Verify the complete app with `codesign --verify --deep --strict` and check the expected TeamIdentifier before archiving or installing. Signing and Apple notarization are separate checks; a valid signature does not establish notarization or successful remote-environment connections.
+The upstream `--signed` recipe also requires its passkey provisioning configuration. WS builds without that profile package with `--target dir`, then sign with `node scripts/ws-sign-macos-app.ts --app <App.app> --identity <Developer ID name> --keychain <ws-build keychain>`. Do not substitute electron-builder's generic entitlements template: under the hardened runtime, an app without `com.apple.security.device.audio-input` and `com.apple.security.device.camera` is denied the microphone and camera with no prompt. The script fails unless the signed app has the WS TeamIdentifier, the hardened runtime and both device entitlements.
+
+Set `T3CODE_CLI_MAC_SIGN_IDENTITY` for `scripts/build-cli-archive.ts`, preferably to the certificate's SHA-1 because the same identity can exist in more than one keychain. Otherwise the server archive is signed ad hoc. Check `codesign -dvv t3` reports `Identifier=t3`, the WS TeamIdentifier and the `runtime` flag. macOS keys Local Network permission on that identifier and the executable's versioned path, so each server version needs one approval per Mac, under Privacy & Security → Local Network if no prompt appears.
+
+Signing and Apple notarization are separate checks; a valid signature does not establish notarization or successful remote-environment connections.
 
 ## Private distribution
 

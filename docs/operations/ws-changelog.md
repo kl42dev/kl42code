@@ -1,5 +1,10 @@
 # WS changelog
 
+## Unreleased
+
+- Developer ID signing keeps the desktop app's microphone and camera
+  entitlements; the macOS server is signed with the stable identifier `t3`.
+
 ## Unreleased — candidate 0.1.8-nightly.20261109.ws-900003.1
 
 - Manually selected upstream baseline `4c8eb1dfd503fa94986c51b84532604c2abe54bb`
