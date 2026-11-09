@@ -50,3 +50,13 @@ The channel downloader and SSH bootstrap are not an automatic desktop updater. B
 GitHub Actions in the private source repository remain disabled until the inherited schedules, publishing destinations, credentials, and WS release workflow are reviewed. In particular, upstream release schedules must not publish unintended WS builds.
 
 Remote installations require an idle-work check and desktop launcher coordination. Upgrade the supervising environment last from a persisted external-terminal handoff. Never stop active agents or write directly to live T3 userdata to make a rollout pass.
+
+## OMP source and builds
+
+`omp/` is a submodule of the public `klukacin/oh-my-pi` contribution fork. Its Git commit, not a floating branch or an installed global CLI, identifies the OMP source for a WS build. OMP dependencies and tests are separate from the T3 workspace. Keep private T3 changes and credentials out of the public fork.
+
+Initialize the pinned checkout with `vp run omp:install`. Use the Bun version required by `omp/packages/natives/package.json` and the Rust toolchain in `omp/rust-toolchain.toml`; the selected native build also requires the host platform's compiler tools. `vp run omp:build` builds the host native addon and executable under `omp/packages/coding-agent/dist/`. It does not install over a global `omp` or publish artifacts. To test a candidate, explicitly select that executable in the OMP provider's binary path on an isolated T3 environment. Record the T3 commit, OMP commit, toolchain versions and executable digest with each build. A submodule pointer alone does not prove the running provider uses that binary.
+
+Maintain OMP changes on `t3/rpc-support`. Configure `upstream` in that checkout as `https://github.com/can1357/oh-my-pi.git`. Fetch and merge an explicitly selected upstream tag into that branch, resolve conflicts, and run the focused protocol/lifecycle regressions before building. Preserve the fork's `main` branch. Push the OMP branch before committing its new gitlink in T3, so another machine can fetch the pinned revision. Review that gitlink update in a private `t3code-ws` PR; do not run `git submodule update --remote` in a release build.
+
+For upstream contributions, select only the OMP commits relevant to that contribution and target the original repository after explicit publication approval. Once upstream includes an equivalent fix, integrate it and retire our corresponding patch. Keep upstream licenses in the submodule. Do not publish OMP binaries or activate a WS update channel as a side effect of a source PR.

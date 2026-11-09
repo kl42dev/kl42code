@@ -288,7 +288,8 @@ function sessionScopedRuntimeRequestThreadId(
     case "runtime_request.updated":
       return event.runtimeRequest.providerTurnId === null ? event.threadId : undefined;
     case "node.updated":
-      return event.node.runId === null && event.node.runtimeRequestId !== null
+      return event.node.runId === null &&
+        (event.node.runtimeRequestId !== null || event.node.kind === "subagent")
         ? event.node.threadId
         : undefined;
     case "turn_item.updated":
@@ -2184,6 +2185,97 @@ export const layerWithOptions = (
           ),
       );
 
+      const persistIdleNativeIdentity = Effect.fn(
+        "ProviderSessionManager.persistIdleNativeIdentity",
+      )(
+        function* (
+          entry: LiveSessionEntry,
+          event: Extract<
+            ProviderAdapter.ProviderAdapterV2Event,
+            { readonly type: "provider_thread.updated" }
+          >,
+        ) {
+          const incoming = event.providerThread;
+          const threadId = incoming.appThreadId;
+          if (
+            threadId === null ||
+            incoming.nativeThreadRef === null ||
+            incoming.nativeThreadRef.driver !== entry.runtime.driver ||
+            event.driver !== entry.runtime.driver ||
+            incoming.driver !== entry.runtime.driver ||
+            incoming.providerSessionId !== entry.runtime.providerSessionId ||
+            incoming.providerInstanceId !== entry.runtime.instanceId
+          )
+            return false;
+          for (let attempt = 0; attempt < 3; attempt++) {
+            const current = (yield* Ref.get(sessions)).get(
+              sessionKey(entry.runtime.providerSessionId),
+            );
+            if (
+              current?.runtime !== entry.runtime ||
+              !current.attachedThreadIds.has(threadId) ||
+              hasBusyTurn(current, incoming.id)
+            )
+              return false;
+            const stored: OrchestrationV2ProviderThread | undefined = yield* projectionStore
+              .getThreadRecords(threadId, ["providerThreads"])
+              .pipe(
+                Effect.map((projection) =>
+                  projection.providerThreads.find((thread) => thread.id === incoming.id),
+                ),
+              );
+            if (
+              stored === undefined ||
+              stored.driver !== incoming.driver ||
+              stored.providerSessionId !== incoming.providerSessionId ||
+              stored.providerInstanceId !== incoming.providerInstanceId ||
+              stored.appThreadId !== threadId ||
+              providerThreadRuntimeKey(stored) === providerThreadRuntimeKey(incoming)
+            )
+              return false;
+            const { committed } = yield* eventSink.writeIfProviderThreadUnchanged({
+              expected: stored,
+              events: [
+                {
+                  id: yield* idAllocator.allocate.event({
+                    threadId,
+                    providerSessionId: entry.runtime.providerSessionId,
+                  }),
+                  type: "provider-thread.updated",
+                  threadId,
+                  driver: incoming.driver,
+                  providerInstanceId: incoming.providerInstanceId,
+                  occurredAt: yield* DateTime.now,
+                  payload: {
+                    ...stored,
+                    nativeThreadRef: incoming.nativeThreadRef,
+                    nativeConversationHeadRef: incoming.nativeConversationHeadRef,
+                    nativeMetadata: incoming.nativeMetadata,
+                    updatedAt: incoming.updatedAt,
+                  },
+                },
+              ],
+            });
+            if (committed) return true;
+          }
+          yield* Effect.logWarning("orchestration-v2.driver-session.identity-change-raced", {
+            providerSessionId: entry.runtime.providerSessionId,
+          });
+          return true;
+        },
+        (effect, entry) =>
+          effect.pipe(
+            Effect.mapError(
+              (cause) =>
+                new ProviderAdapter.ProviderAdapterEventStreamError({
+                  driver: entry.runtime.driver,
+                  providerSessionId: entry.runtime.providerSessionId,
+                  cause,
+                }),
+            ),
+          ),
+      );
+
       const startEventPump = (entry: LiveSessionEntry) => {
         let stoppedByProvider = false;
         let lastSessionStatus = entry.runtime.providerSession.status;
@@ -2261,6 +2353,14 @@ export const layerWithOptions = (
                       });
                     });
                   }
+                  // Native review choices can replace an idle session without a run subscriber.
+                  if (
+                    event.type === "provider_thread.updated" &&
+                    (yield* persistIdleNativeIdentity(entry, event).pipe(
+                      entry.requestEventPermit.withPermits(1),
+                    ))
+                  )
+                    return;
                   // Some providers can block before a run subscriber exists
                   // (project trust, login, or session-switch hooks). Persist
                   // their runless request artifacts directly so the normal T3
