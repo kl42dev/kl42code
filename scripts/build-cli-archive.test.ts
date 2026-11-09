@@ -196,6 +196,38 @@ it.layer(NodeServices.layer)("build-cli-archive notarization", (it) => {
     }).pipe(Effect.scoped),
   );
 
+  it.effect("signs the server executables with stable identifiers", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const content = yield* makeContent();
+      const monitorDir = path.join(content.contentDir, "resource-monitor");
+      yield* fs.makeDirectory(monitorDir);
+      yield* fs.writeFileString(path.join(monitorDir, "t3-resource-monitor"), "monitor");
+      const stub = stubSpawner(() => ({ exitCode: 0 }));
+
+      // Ad hoc is where codesign otherwise derives `t3-<Mach-O UUID>`.
+      yield* withStubs(
+        signMacArchiveContents({
+          repoRoot: content.root,
+          contentDir: content.contentDir,
+          executablePath: content.executablePath,
+          notarySubmissionFile: Option.none(),
+        }),
+        stub,
+        {},
+      );
+      const identifierOf = (name: string) => {
+        const argv = stub.calls.find(
+          (call) => call[0] === "codesign" && call.at(-1)?.endsWith(`/${name}`),
+        );
+        return argv?.[argv.indexOf("--identifier") + 1];
+      };
+      assert.equal(identifierOf("t3"), "t3");
+      assert.equal(identifierOf("t3-resource-monitor"), "t3-resource-monitor");
+    }).pipe(Effect.scoped),
+  );
+
   it.effect("fails a standalone build whose waited submission is not Accepted", () =>
     Effect.gen(function* () {
       const content = yield* makeContent();

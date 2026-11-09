@@ -13,7 +13,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ProcessRunner from "../processRunner.ts";
 import * as BootService from "./bootService.ts";
-import { pinnedRuntimePaths } from "./pinnedRuntime.ts";
+import { pinnedRuntimePaths, serviceLauncherPaths } from "./pinnedRuntime.ts";
 import {
   parseServiceState,
   SERVICE_ENV_FILE,
@@ -560,7 +560,13 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
           protocol: SERVICE_LAUNCHER_PROTOCOL,
           activeVersion: "1.2.4",
         });
-        expect(yield* fs.readFileString(plan.unitPath)).toContain("versions/1.2.4/t3");
+        if (platform === "darwin") {
+          const launcher = serviceLauncherPaths(path, baseDir);
+          expect(plan.program[0]).toBe(launcher.entryPath);
+          expect((yield* fs.readFileString(launcher.versionPath)).trim()).toBe("1.2.4");
+        } else {
+          expect(yield* fs.readFileString(plan.unitPath)).toContain("versions/1.2.4/t3");
+        }
         expect(
           commands.filter(
             (command) =>
@@ -839,8 +845,10 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
 
   it.effect("installs, reports current state, and uninstalls on macOS", () =>
     Effect.gen(function* () {
-      const { service, fs, statePath, commands, timeouts, runtime } = yield* makeHarness("darwin");
+      const { service, makeService, fs, baseDir, statePath, commands, timeouts, runtime } =
+        yield* makeHarness("darwin");
       const path = yield* Path.Path;
+      const launcher = serviceLauncherPaths(path, baseDir);
       const plan = yield* service.install();
 
       expect(
@@ -855,15 +863,33 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
         protocol: SERVICE_LAUNCHER_PROTOCOL,
         activeVersion: "1.2.3",
       });
+      // launchd starts a copy at a fixed path, so macOS privacy grants survive updates.
       expect(yield* fs.readFileString(plan.unitPath)).toContain(
-        `    <string>${runtime.entryPath}</string>\n    <string>__service-launcher</string>`,
+        `    <string>${launcher.entryPath}</string>\n    <string>__service-launcher</string>`,
+      );
+      expect(yield* fs.readFileString(launcher.entryPath)).toBe(
+        yield* fs.readFileString(runtime.entryPath),
       );
       expect(yield* service.status).toMatchObject({
         current: true,
         installedVersion: "1.2.3",
       });
+
+      const updated = yield* makeService(macInstallerPath, "1.2.4");
+      yield* fs.writeFileString(
+        statePath,
+        `${JSON.stringify({ protocol: SERVICE_LAUNCHER_PROTOCOL, activeVersion: "1.2.4" })}\n`,
+      );
+      // A remote update activated 1.2.4 under the 1.2.3 launcher.
+      expect((yield* updated.status).current).toBe(false);
+      const updatedPlan = yield* updated.install();
+      expect(updatedPlan.program[0]).toBe(launcher.entryPath);
+      expect((yield* fs.readFileString(launcher.versionPath)).trim()).toBe("1.2.4");
+      expect((yield* updated.status).current).toBe(true);
+
       expect(yield* service.uninstall).toBe(true);
       expect((yield* service.status).installed).toBe(false);
+      expect(yield* fs.exists(launcher.directory)).toBe(false);
       expect(commands.some((command) => command.startsWith("systemctl "))).toBe(false);
       // launchd can take 90s to bootout; the runner's 60s default could let bootstrap race it.
       expect(timeouts.get("launchctl bootout --wait gui/501/com.t3tools.t3code.service")).toEqual(
