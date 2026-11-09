@@ -5,7 +5,7 @@
   "contributionRepository": "https://github.com/klukacin/t3code",
   "upstream": {
     "repository": "https://github.com/pingdotgg/t3code",
-    "commit": "4c8eb1dfd503fa94986c51b84532604c2abe54bb",
+    "commit": "ff7aa5ace311c70587631dcedb43f1d92068c342",
     "integrationMode": "manual"
   },
   "versionPolicy": {
