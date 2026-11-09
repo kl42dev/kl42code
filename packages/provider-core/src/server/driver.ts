@@ -80,7 +80,7 @@ export interface ProviderInstance {
       readonly providerId: string;
     }) => Effect.Effect<void, AcpRegistryOperationError>;
   };
-  /** OMP's own settings and model roles; `cwd` selects the project layer OMP reads. */
+  /** OMP's own settings and model roles; `cwd` selects the project layer, undefined means none. */
   readonly ompConfiguration?: {
     readonly getSettings: (
       cwd: string | undefined,

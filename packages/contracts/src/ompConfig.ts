@@ -65,7 +65,7 @@ export const OmpModelRolesState = Schema.Struct({
 });
 export type OmpModelRolesState = typeof OmpModelRolesState.Type;
 
-// OMP reads project settings from its working directory; null runs it outside any project.
+// OMP reads project settings from its working directory; null runs it in an empty directory.
 const OmpConfigTarget = {
   instanceId: ProviderInstanceId,
   projectId: Schema.NullOr(ProjectId),
@@ -96,7 +96,13 @@ export type OmpSetModelRoleInput = typeof OmpSetModelRoleInput.Type;
 export class OmpConfigOperationError extends Schema.TaggedError<OmpConfigOperationError>()(
   "OmpConfigOperationError",
   {
-    reason: Schema.Literals(["instance_not_found", "project_not_found", "unsupported", "failed"]),
+    reason: Schema.Literals([
+      "instance_not_found",
+      "project_not_found",
+      "project_required",
+      "unsupported",
+      "failed",
+    ]),
     message: Schema.String,
     cause: Schema.optionalKey(Schema.Defect()),
   },

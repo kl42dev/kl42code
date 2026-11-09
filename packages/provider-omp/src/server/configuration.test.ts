@@ -1,10 +1,15 @@
+import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
 import { assert, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import { makeOmpConfiguration } from "./configuration.ts";
@@ -23,25 +28,41 @@ const STORAGE_SETTING = {
   isSet: true,
   visible: true,
 };
+const ROLES = { storage: "global", roles: [] };
 
-/** Answers each command from `replies`; a command without one is unknown to this runtime. */
-const makeFakeOmp = (replies: Record<string, unknown>) =>
+/** The process never answers this command. */
+const HANG = Symbol("hang");
+/** The process exits with code 1 instead of answering this command. */
+const EXIT = Symbol("exit");
+
+/**
+ * Answers each command from `replies`, after `gate` opens when one is given; a command without a
+ * reply is unknown to this runtime. Each spawn is recorded with the number of processes alive then.
+ */
+const makeFakeOmp = (replies: Record<string, unknown>, gate?: Deferred.Deferred<void>) =>
   Effect.gen(function* () {
-    const stdout = yield* Queue.unbounded<Uint8Array, Cause.Done>();
     const received: Array<Record<string, unknown>> = [];
-    const emit = (record: Record<string, unknown>) =>
-      Queue.offer(stdout, new TextEncoder().encode(`${encodeJsonLine(record)}\n`));
-    let buffered = "";
+    const spawns: Array<{ cwd: string | undefined; alive: number; command?: string }> = [];
+    let alive = 0;
+    let maxAlive = 0;
     const spawner = ChildProcessSpawner.make((command) =>
       Effect.gen(function* () {
-        received.push({
-          cwd: command._tag === "StandardCommand" ? command.options.cwd : undefined,
-        });
+        const cwd = command._tag === "StandardCommand" ? command.options.cwd : undefined;
+        const spawn: (typeof spawns)[number] = { cwd, alive };
+        spawns.push(spawn);
+        alive += 1;
+        maxAlive = Math.max(maxAlive, alive);
+        yield* Effect.addFinalizer(() => Effect.sync(() => (alive -= 1)));
+        const stdout = yield* Queue.unbounded<Uint8Array, Cause.Done>();
+        const exitCode = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
+        const emit = (record: Record<string, unknown>) =>
+          Queue.offer(stdout, new TextEncoder().encode(`${encodeJsonLine(record)}\n`));
+        let buffered = "";
         yield* emit({ type: "ready", protocolVersion: 1 });
         return ChildProcessSpawner.makeHandle({
           // Outside the valid pid range, so OmpRpc's process-group kill never lands.
           pid: ChildProcessSpawner.ProcessId(999_999_999),
-          exitCode: Effect.never,
+          exitCode: Deferred.await(exitCode),
           isRunning: Effect.succeed(true),
           kill: () => Effect.void,
           unref: Effect.succeed(Effect.void),
@@ -54,10 +75,19 @@ const makeFakeOmp = (replies: Record<string, unknown>) =>
                 const record = decodeJsonLine(line) as Record<string, unknown>;
                 received.push(record);
                 const type = String(record["type"]);
+                spawn.command = type;
+                const reply = replies[type];
+                if (reply === HANG) continue;
+                if (reply === EXIT) {
+                  yield* Deferred.succeed(exitCode, ChildProcessSpawner.ExitCode(1));
+                  yield* Queue.end(stdout);
+                  continue;
+                }
+                if (gate !== undefined) yield* Deferred.await(gate);
                 const response = { type: "response", id: record["id"], command: type };
                 yield* emit(
                   type in replies
-                    ? { ...response, success: true, data: replies[type] }
+                    ? { ...response, success: true, data: reply }
                     : { ...response, success: false, error: `Unknown command: ${type}` },
                 );
               }
@@ -75,9 +105,21 @@ const makeFakeOmp = (replies: Record<string, unknown>) =>
       { enabled: true, binaryPath: "omp", launchArgs: "", customModels: [] },
       {},
     );
-    const run = <A, E>(effect: Effect.Effect<A, E, ChildProcessSpawner.ChildProcessSpawner>) =>
-      effect.pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
-    return { configuration, received, run };
+    const run = <A, E>(
+      effect: Effect.Effect<A, E, ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem>,
+    ) =>
+      effect.pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        Effect.provide(NodeFileSystem.layer),
+      );
+    return {
+      configuration,
+      received,
+      spawns,
+      run,
+      alive: () => alive,
+      maxAlive: () => maxAlive,
+    };
   });
 
 it.effect("writes a setting in the project's directory and clears it when no value is given", () =>
@@ -99,10 +141,42 @@ it.effect("writes a setting in the project's directory and clears it when no val
     );
     assert.equal(cleared.value, "global");
     assert.deepEqual(
-      omp.received.map((record) => ("cwd" in record ? record["cwd"] : record["type"])),
-      ["/work/app", "set_setting", "/work/app", "unset_setting"],
+      omp.spawns.map((spawn) => spawn.cwd),
+      ["/work/app", "/work/app"],
     );
-    assert.deepInclude(omp.received[1], { path: "modelRoleStorage", value: "project" });
+    assert.deepEqual(
+      omp.received.map((record) => record["type"]),
+      ["set_setting", "unset_setting"],
+    );
+    assert.deepInclude(omp.received[0], { path: "modelRoleStorage", value: "project" });
+  }),
+);
+
+it.effect("runs machine-scope requests in an empty directory and writes roles globally", () =>
+  Effect.gen(function* () {
+    const omp = yield* makeFakeOmp({ get_model_roles: ROLES, set_model_role: ROLES });
+    yield* omp.run(omp.configuration.getModelRoles(undefined));
+    const cwd = omp.spawns[0]?.cwd;
+    assert.isString(cwd);
+    assert.notEqual(cwd, process.cwd());
+    const fileSystem = yield* FileSystem.FileSystem.pipe(Effect.provide(NodeFileSystem.layer));
+    assert.isFalse(yield* fileSystem.exists(cwd ?? ""));
+
+    const rejected = yield* omp
+      .run(
+        omp.configuration.setModelRole({
+          cwd: undefined,
+          role: "smol",
+          model: "a/b",
+          scope: "project",
+        }),
+      )
+      .pipe(Effect.flip);
+    assert.equal(rejected.reason, "project_required");
+    assert.equal(omp.spawns.length, 1);
+
+    yield* omp.run(omp.configuration.setModelRole({ cwd: undefined, role: "smol", model: "a/b" }));
+    assert.deepInclude(omp.received.at(-1), { type: "set_model_role", scope: "global" });
   }),
 );
 
@@ -110,15 +184,70 @@ it.effect("reports a runtime without settings RPC as unsupported, and rejects ma
   Effect.gen(function* () {
     const old = yield* makeFakeOmp({});
     const unsupported = yield* old
-      .run(old.configuration.getModelRoles(undefined))
+      .run(old.configuration.getModelRoles("/work/app"))
       .pipe(Effect.flip);
     assert.equal(unsupported.reason, "unsupported");
     assert.include(unsupported.message, "get_model_roles");
 
     const broken = yield* makeFakeOmp({ get_model_roles: { storage: "elsewhere", roles: [] } });
     const failed = yield* broken
-      .run(broken.configuration.getModelRoles(undefined))
+      .run(broken.configuration.getModelRoles("/work/app"))
       .pipe(Effect.flip);
     assert.equal(failed.reason, "failed");
+  }),
+);
+
+it.effect("fails and stops OMP when it hangs or exits before answering", () =>
+  Effect.gen(function* () {
+    const omp = yield* makeFakeOmp({ get_settings: HANG, get_model_roles: EXIT });
+    const pending = yield* omp
+      .run(omp.configuration.getSettings("/work/app"))
+      .pipe(Effect.flip, Effect.forkChild);
+    yield* TestClock.adjust("30 seconds");
+    const hung = yield* Fiber.join(pending);
+    assert.equal(hung.reason, "failed");
+    assert.include(hung.message, "timed out");
+    assert.equal(omp.alive(), 0);
+
+    const exited = yield* omp.run(omp.configuration.getModelRoles("/work/app")).pipe(Effect.flip);
+    assert.equal(exited.reason, "failed");
+    assert.include(exited.message, "exited with code 1");
+    assert.equal(omp.alive(), 0);
+  }),
+);
+
+it.effect("runs at most two OMP processes per instance and gives a write its own", () =>
+  Effect.gen(function* () {
+    const gate = yield* Deferred.make<void>();
+    const omp = yield* makeFakeOmp(
+      {
+        get_settings: { tabs: [], settings: [] },
+        get_model_roles: ROLES,
+        set_setting: STORAGE_SETTING,
+      },
+      gate,
+    );
+    const requests = yield* Effect.all(
+      [
+        omp.run(omp.configuration.getSettings("/work/app")),
+        omp.run(omp.configuration.getModelRoles("/work/app")),
+        omp.run(omp.configuration.getModelRoles("/work/app")),
+        omp.run(
+          omp.configuration.setSetting({
+            cwd: "/work/app",
+            path: "modelRoleStorage",
+            value: "project",
+          }),
+        ),
+      ],
+      { concurrency: "unbounded" },
+    ).pipe(Effect.forkChild);
+    yield* TestClock.adjust("1 second");
+    assert.equal(omp.alive(), 2);
+    yield* Deferred.succeed(gate, undefined);
+    yield* Fiber.join(requests);
+    assert.equal(omp.spawns.length, 4);
+    assert.equal(omp.maxAlive(), 2);
+    assert.equal(omp.spawns.find((spawn) => spawn.command === "set_setting")?.alive, 0);
   }),
 );

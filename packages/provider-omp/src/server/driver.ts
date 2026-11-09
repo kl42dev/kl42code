@@ -178,8 +178,12 @@ export const OmpDriver: ProviderDriver<OmpSettings, OmpDriverEnv, Path.Path> = {
 
     const configuration = makeOmpConfiguration(effectiveConfig, processEnv);
     const provideSpawner = <A, E>(
-      effect: Effect.Effect<A, E, ChildProcessSpawner.ChildProcessSpawner>,
-    ) => effect.pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
+      effect: Effect.Effect<A, E, ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem>,
+    ) =>
+      effect.pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+      );
     return {
       instanceId,
       driverKind: DRIVER_KIND,
