@@ -1,6 +1,14 @@
 import { expect, it } from "@effect/vitest";
 import { decodeEnvironmentTransfer } from "@t3tools/contracts";
-import { previewEnvironmentTransfer } from "./transfer.ts";
+import {
+  environmentTransferRouteLabel,
+  environmentTransferUnavailableReason,
+  previewEnvironmentTransfer,
+} from "./transfer.ts";
+import { EnvironmentId } from "@t3tools/contracts";
+import * as Option from "effect/Option";
+import { BearerConnectionProfile, type ConnectionRoute } from "./catalog.ts";
+import { BearerConnectionTarget, RelayConnectionTarget, SshConnectionTarget } from "./model.ts";
 import { importEnvironmentTransfer } from "./transfer.ts";
 import * as Effect from "effect/Effect";
 import { ConnectionBlockedError, ConnectionTransientError } from "./model.ts";
@@ -79,4 +87,48 @@ it("previews duplicates and expiration without redeeming credentials", () => {
       Date.parse("2026-11-09T12:05:00Z"),
     ).map((row) => row.status),
   ).toEqual(["duplicate", "duplicate", "expired"]);
+});
+
+it("labels exported routes by the network a receiving device needs", () => {
+  expect(
+    [
+      { kind: "lan", url: "http://192.168.0.111:3773" },
+      { kind: "tailscale", url: "https://mac.tail1234.ts.net" },
+      { kind: "netbird", url: "http://100.80.1.1:3773" },
+      { kind: "other", url: "http://100.101.9.107:3773/" },
+      { kind: "other", url: "https://box.ts.net" },
+      { kind: "other", url: "https://t3.example.com" },
+    ].map((route) => environmentTransferRouteLabel(route as never)),
+  ).toEqual(["LAN", "Tailscale", "NetBird", "VPN", "Tailscale", "Public"]);
+});
+
+it("explains why an environment has no address to transfer", () => {
+  const environmentId = EnvironmentId.make("desk");
+  const loopback: ConnectionRoute = {
+    target: new BearerConnectionTarget({ environmentId, label: "Desk", connectionId: "local" }),
+    profile: Option.some(
+      new BearerConnectionProfile({
+        connectionId: "local",
+        environmentId,
+        label: "Desk",
+        httpBaseUrl: "http://127.0.0.1:3773/",
+        wsBaseUrl: "ws://127.0.0.1:3773/",
+      }),
+    ),
+  };
+  const ssh: ConnectionRoute = {
+    target: new SshConnectionTarget({ environmentId, label: "Desk", connectionId: "ssh" }),
+    profile: Option.none(),
+  };
+  const relay: ConnectionRoute = {
+    target: new RelayConnectionTarget({ environmentId, label: "Desk" }),
+    profile: Option.none(),
+  };
+  const reason = (first: ConnectionRoute, ...rest: ConnectionRoute[]) =>
+    environmentTransferUnavailableReason({ ...first, alternateRoutes: rest, enabled: true });
+  expect([reason(ssh, loopback), reason(relay), reason(loopback, relay)]).toEqual([
+    "SSH or local only, no address to transfer",
+    "T3 Connect only, no address to transfer",
+    "Local or T3 Connect only, no address to transfer",
+  ]);
 });

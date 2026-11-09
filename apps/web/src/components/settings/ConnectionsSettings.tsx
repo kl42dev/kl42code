@@ -341,6 +341,11 @@ function ConnectionsSettingsContent({
       setSavedBackendError(null);
     }
   };
+  const openAddRoute = (target: EnvironmentPresentation) => {
+    setRouteTarget(target);
+    setSavedBackendError(null);
+    setAddBackendDialogOpen(true);
+  };
   const [removingSavedEnvironmentId, setRemovingSavedEnvironmentId] =
     useState<EnvironmentId | null>(null);
   const [isUpdatingDesktopServerExposure, setIsUpdatingDesktopServerExposure] = useState(false);
@@ -1611,7 +1616,6 @@ function ConnectionsSettingsContent({
           </div>
         }
       >
-        <EnvironmentTransferPanel />
         {listedEnvironments.map((environment) => (
           <SavedBackendListRow
             key={environment.environmentId}
@@ -1619,11 +1623,7 @@ function ConnectionsSettingsContent({
             removingEnvironmentId={removingSavedEnvironmentId}
             onSetEnabled={handleSetSavedBackendEnabled}
             onRemove={handleRemoveSavedBackend}
-            onAddRoute={(target) => {
-              setRouteTarget(target);
-              setSavedBackendError(null);
-              setAddBackendDialogOpen(true);
-            }}
+            onAddRoute={openAddRoute}
           />
         ))}
         <CloudRemoteEnvironmentRows
@@ -1631,6 +1631,7 @@ function ConnectionsSettingsContent({
           savedEnvironments={savedEnvironments}
         />
       </SettingsSection>
+      <EnvironmentTransferPanel environments={environments} onAddRoute={openAddRoute} />
       {hasCloudPublicConfig() ? (
         <RemoveT3ConnectEnvironmentDialog
           environmentLabel={pendingT3ConnectRemoval?.label ?? null}
