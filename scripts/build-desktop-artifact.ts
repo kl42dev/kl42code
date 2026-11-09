@@ -1,7 +1,11 @@
 #!/usr/bin/env node
 // @effect-diagnostics nodeBuiltinImport:off - Node's typed junction API avoids Windows symlink privileges while keeping the probe isolated.
 
-import { desktopUpdateChannelOf, isWsReleaseVersion } from "@t3tools/shared/cliRelease";
+import {
+  desktopUpdateChannelOf,
+  isWsReleaseVersion,
+  WS_APP_NAME,
+} from "@t3tools/shared/cliRelease";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeCrypto from "node:crypto";
 import * as NodeModule from "node:module";
@@ -2759,6 +2763,7 @@ export function resolvePackageManagerUserAgent(packageManager: string): string {
 }
 
 export function resolveDesktopProductName(version: string): string {
+  if (isWsReleaseVersion(version)) return WS_APP_NAME;
   return resolveDesktopUpdateChannel(version) === "nightly"
     ? "T3 Code (Nightly)"
     : (desktopPackageJson.productName ?? "T3 Code");
