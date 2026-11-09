@@ -69,6 +69,8 @@ const makeFakeOmp = Effect.gen(function* () {
     Queue.offer(stdout, new TextEncoder().encode(`${encodeJsonLine(record)}\n`));
   const startup = yield* Deferred.make<void>();
   let slowStartup = false;
+  const sessionStarted = yield* Deferred.make<void>();
+  let slowSessionStart = false;
   let buffered = "";
   let todoPhases: unknown = [];
   let capabilities: unknown = {};
@@ -100,6 +102,8 @@ const makeFakeOmp = Effect.gen(function* () {
               const record = decodeJsonLine(line) as OmpRpcRecord;
               yield* Queue.offer(requests, record);
               if (record["type"] === "extension_ui_response") continue;
+              if (slowSessionStart && record["type"] !== "set_ask_dialog")
+                yield* Deferred.await(sessionStarted);
               if (record["type"] === "set_session_name" && relocateOnTitle) {
                 sessionFile = `${sessionFile}.sibling`;
                 sessionClaimed = true;
@@ -166,6 +170,10 @@ const makeFakeOmp = Effect.gen(function* () {
     });
   return {
     spawner,
+    delaySessionStart: () => {
+      slowSessionStart = true;
+    },
+    finishSessionStart: Deferred.succeed(sessionStarted, undefined),
     delayStartup: () => {
       slowStartup = true;
     },
@@ -318,6 +326,25 @@ describe("OmpAdapterV2", () => {
       assert.equal(thread.nativeThreadRef?.nativeId, FAKE_SESSION_FILE);
       const dialog = yield* fake.takeRequest("set_ask_dialog");
       assert.equal(dialog["enabled"], true);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+  it.effect("waits beyond the command deadline for session_start after ready", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeOmp;
+      fake.delaySessionStart();
+      const { runtime } = yield* openRuntime(fake);
+      const registration = yield* runtime
+        .ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: modelSelection("default"),
+          runtimePolicy,
+        })
+        .pipe(Effect.forkScoped);
+      yield* fake.takeRequest("set_subagent_subscription");
+      yield* TestClock.adjust("20 seconds");
+      yield* fake.finishSessionStart;
+      const thread = yield* Fiber.join(registration);
+      assert.equal(thread.nativeThreadRef?.nativeId, FAKE_SESSION_FILE);
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
   it.effect("reports a startup timeout when OMP never becomes ready", () =>
@@ -1026,6 +1053,77 @@ describe("OmpAdapterV2", () => {
       getInputFd: () => Sink.drain,
       getOutputFd: () => Stream.empty,
     });
+
+  it.effect("notices exit during startup even when a descendant holds stdout open", () =>
+    Effect.gen(function* () {
+      const exited = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
+      const connection = yield* makeOmpRpcConnection({
+        command: "omp",
+        args: [],
+        cwd: undefined,
+        env: {},
+      }).pipe(
+        Effect.provideService(
+          ChildProcessSpawner.ChildProcessSpawner,
+          ChildProcessSpawner.make(() =>
+            Effect.succeed({
+              ...makeHandle({ exitCode: Deferred.await(exited), stderr: Stream.empty }),
+              stdout: Stream.never,
+            }),
+          ),
+        ),
+      );
+      const waiting = yield* connection.ready.pipe(Effect.flip, Effect.forkScoped);
+      yield* Deferred.succeed(exited, ChildProcessSpawner.ExitCode(7));
+      yield* TestClock.adjust("60 seconds");
+      const error = yield* Fiber.join(waiting);
+      assert.equal(error._tag, "OmpRpcError");
+      assert.include(error.message, "exited with code 7");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("includes safe startup progress in timeout errors without leaking stderr secrets", () =>
+    Effect.gen(function* () {
+      const read = yield* Deferred.make<void>();
+      const connection = yield* makeOmpRpcConnection({
+        command: "omp",
+        args: [],
+        cwd: undefined,
+        env: { API_KEY: "secret-value" },
+      }).pipe(
+        Effect.provideService(
+          ChildProcessSpawner.ChildProcessSpawner,
+          ChildProcessSpawner.make(() =>
+            Effect.succeed({
+              ...makeHandle({
+                exitCode: Effect.never,
+                stderr: Stream.succeed(
+                  new TextEncoder().encode(
+                    "API_KEY=secret-value\nStill starting after 20s — phase: main > createAgentSession\n",
+                  ),
+                ).pipe(Stream.tap(() => Deferred.succeed(read, undefined))),
+              }),
+              stdout: Stream.never,
+            }),
+          ),
+        ),
+      );
+      yield* Deferred.await(read);
+      const waiting = yield* connection.ready.pipe(Effect.flip, Effect.forkScoped);
+      yield* TestClock.adjust("60 seconds");
+      const error = yield* Fiber.join(waiting);
+      assert.include(error.message, "phase: main > createAgentSession");
+      assert.notInclude(error.message, "secret-value");
+      const requesting = yield* connection
+        .request({ type: "set_ask_dialog", enabled: true }, 15_000)
+        .pipe(Effect.asVoid, Effect.flip, Effect.forkScoped);
+      yield* TestClock.adjust("15 seconds");
+      const requestError = yield* Fiber.join(requesting);
+      assert.include(requestError.message, "timed out after 15000ms");
+      assert.include(requestError.message, "phase: main > createAgentSession");
+      assert.notInclude(requestError.message, "secret-value");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
 
   it.effect("fails closed when OMP cannot load the required permission bridge", () =>
     Effect.gen(function* () {
