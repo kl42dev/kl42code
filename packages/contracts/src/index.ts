@@ -4,6 +4,7 @@ export * from "./composerContext.ts";
 export * from "./composerContextClipboard.ts";
 export * from "./background.ts";
 export * from "./acpRegistry.ts";
+export * from "./ompConfig.ts";
 export * from "./auth.ts";
 export * from "./environment.ts";
 export * from "./environmentTransfer.ts";

@@ -79,7 +79,10 @@ const makeFakeOmp = Effect.gen(function* () {
   let nativeSessionId = "fixture-session";
   let planModeEnabled = true;
   let relocateOnTitle = false;
+  let claimOnTitle = false;
   let sessionClaimed = false;
+  let model: unknown;
+  let modelAfterSwitch: unknown;
   const spawner = ChildProcessSpawner.make(() =>
     Effect.gen(function* () {
       if (!slowStartup) {
@@ -108,6 +111,11 @@ const makeFakeOmp = Effect.gen(function* () {
                 sessionFile = `${sessionFile}.sibling`;
                 sessionClaimed = true;
               }
+              if (record["type"] === "set_session_name" && claimOnTitle) sessionClaimed = true;
+              if (record["type"] === "switch_session" && modelAfterSwitch !== undefined)
+                model = modelAfterSwitch;
+              if (record["type"] === "set_model")
+                model = { provider: record["provider"], id: record["modelId"] };
               if (record["type"] === "set_plan_mode") planModeEnabled = record["enabled"] === true;
               if (
                 record["type"] === "open_plan_review" &&
@@ -129,6 +137,7 @@ const makeFakeOmp = Effect.gen(function* () {
                           : record["type"] === "get_state"
                             ? {
                                 capabilities,
+                                model,
                                 pendingPlanReview,
                                 sessionFile,
                                 sessionId: nativeSessionId,
@@ -142,7 +151,9 @@ const makeFakeOmp = Effect.gen(function* () {
                               ? { entries: [], leafId: null }
                               : record["type"] === "get_available_models"
                                 ? { models: [] }
-                                : {};
+                                : record["type"] === "set_model"
+                                  ? model
+                                  : {};
               yield* emit({
                 type: "response",
                 id: record["id"],
@@ -185,6 +196,13 @@ const makeFakeOmp = Effect.gen(function* () {
       nativeSessionId = id;
       sessionFile = path;
     },
+    setModel: (value: unknown) => {
+      model = value;
+    },
+    restoreModelOnSwitch: (value: unknown) => {
+      modelAfterSwitch = value;
+      claimOnTitle = true;
+    },
     setCapabilities: (value: unknown) => {
       capabilities = value;
     },
@@ -198,6 +216,13 @@ const makeFakeOmp = Effect.gen(function* () {
         while (true) {
           const record = yield* Queue.take(requests);
           if (["prompt", "open_plan_review"].includes(String(record["type"]))) return record;
+        }
+      }),
+    takeCommandOrModel: () =>
+      Effect.gen(function* () {
+        while (true) {
+          const record = yield* Queue.take(requests);
+          if (["prompt", "set_model"].includes(String(record["type"]))) return record;
         }
       }),
     relocateOnClaim: (path: string) => {
@@ -548,6 +573,121 @@ describe("OmpAdapterV2", () => {
         yield* fake.takeRequest("prompt");
       }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
+  it.effect("reports the model and usage of a turn OMP moved to a fallback model", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeOmp;
+      fake.setModel({ provider: "anthropic", id: "primary", contextWindow: 200000 });
+      const { runtime, takeEvent } = yield* openRuntime(fake);
+      const providerThread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      assert.equal(providerThread.nativeMetadata?.modelSelection?.model, "anthropic/primary");
+      yield* startTurn(runtime, providerThread);
+      yield* fake.takeRequest("prompt");
+      const started = yield* takeEvent((event) => event.type === "provider_turn.updated");
+      assert.isTrue(
+        started.type === "provider_turn.updated" &&
+          started.providerTurn.model === "anthropic/primary",
+      );
+      yield* fake.emit({ type: "agent_start" });
+      fake.setModel({ provider: "openai", id: "fallback", contextWindow: 100000 });
+      yield* fake.emit({
+        type: "retry_fallback_applied",
+        from: "anthropic/primary",
+        to: "openai/fallback",
+        role: "default",
+      });
+      const notice = yield* takeEvent(
+        (event) => event.type === "turn_item.updated" && event.turnItem.type === "system_notice",
+      );
+      assert.isTrue(
+        notice.type === "turn_item.updated" &&
+          notice.turnItem.type === "system_notice" &&
+          notice.turnItem.message === "OMP fell back from anthropic/primary to openai/fallback.",
+      );
+      const reported = yield* takeEvent((event) => event.type === "provider_thread.updated");
+      assert.isTrue(
+        reported.type === "provider_thread.updated" &&
+          reported.providerThread.nativeMetadata?.modelSelection?.model === "openai/fallback",
+      );
+      const switched = yield* takeEvent((event) => event.type === "provider_turn.updated");
+      assert.isTrue(
+        switched.type === "provider_turn.updated" &&
+          switched.providerTurn.model === "openai/fallback",
+      );
+      for (const usage of [
+        { input: 100, output: 20, cacheRead: 1000, cacheWrite: 50, reasoning: 5 },
+        { input: 10, output: 30, cacheRead: 2000, cacheWrite: 0 },
+      ]) {
+        yield* fake.emit({
+          type: "message_end",
+          message: { role: "assistant", provider: "openai", model: "fallback", usage },
+        });
+      }
+      yield* fake.emit({ type: "prompt_result", status: "completed", sessionSettled: false });
+      yield* fake.emit({ type: "session_settled" });
+      const completed = yield* takeEvent(
+        (event) =>
+          event.type === "provider_turn.updated" && event.providerTurn.status === "completed",
+      );
+      assert.isTrue(completed.type === "provider_turn.updated");
+      if (completed.type === "provider_turn.updated") {
+        assert.equal(completed.providerTurn.model, "openai/fallback");
+        assert.deepEqual(completed.providerTurn.turnTokenUsage, {
+          usageScope: "main_agent",
+          usageStatus: "complete",
+          hasSubagents: false,
+          inputTokens: 3160,
+          outputTokens: 50,
+          cachedInputTokens: 3000,
+          cacheCreationTokens: 50,
+          reasoningTokens: 5,
+          models: ["openai/fallback"],
+        });
+      }
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("returns a resumed session T3 pinned to OMP's configured default", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const directory = yield* fs.makeTempDirectoryScoped();
+      const path = `${directory}/native.jsonl`;
+      yield* fs.writeFileString(path, '{"type":"session","id":"fixture-session"}\n');
+      const canonical = yield* fs.realPath(path);
+      const fake = yield* makeFakeOmp;
+      fake.setModel({ provider: "anthropic", id: "configured" });
+      const { runtime } = yield* openRuntime(fake);
+      const original = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      fake.setNativeSession("fixture-session", canonical);
+      fake.restoreModelOnSwitch({ provider: "openai", id: "pinned" });
+      const resumed = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+        existingProviderThread: {
+          ...original,
+          nativeThreadRef: { ...original.nativeThreadRef!, nativeId: canonical },
+          nativeMetadata: { ompPinnedModel: "openai/pinned" },
+        },
+      });
+      assert.equal(resumed.nativeMetadata?.modelSelection?.model, "openai/pinned");
+      yield* startTurn(runtime, resumed);
+      const requests: Array<unknown> = [];
+      while (requests.at(-1) !== "prompt") {
+        const record = yield* fake.takeCommandOrModel();
+        requests.push(record["type"] === "set_model" ? record["modelId"] : record["type"]);
+      }
+      assert.deepEqual(requests, ["configured", "prompt"]);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
   it.effect("keeps background work open until OMP reports session settlement", () =>
     Effect.gen(function* () {
       const fake = yield* makeFakeOmp;

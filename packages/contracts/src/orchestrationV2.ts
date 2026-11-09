@@ -1075,6 +1075,8 @@ export const OrchestrationV2ProviderThreadNativeMetadata = Schema.Struct({
       }),
     ),
   ),
+  /** The model T3 last pinned in the native OMP session; null once OMP's own choice stands. */
+  ompPinnedModel: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
   modelSelection: Schema.optional(ModelSelection),
   title: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
   updatedAt: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),

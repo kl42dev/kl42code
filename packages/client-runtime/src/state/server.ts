@@ -1536,6 +1536,41 @@ export function createServerEnvironmentAtoms<R, E>(
           `${environmentId}:${input.instanceId}:${input.projectId}:${input.providerId}`,
       },
     }),
+    getOmpSettings: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:omp:get-settings",
+      tag: WS_METHODS.serverGetOmpSettings,
+      concurrency: {
+        mode: "singleFlight",
+        key: ({ environmentId, input }) =>
+          `${environmentId}:${input.instanceId}:${input.projectId}`,
+      },
+    }),
+    setOmpSetting: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:omp:set-setting",
+      tag: WS_METHODS.serverSetOmpSetting,
+      concurrency: {
+        mode: "singleFlight",
+        key: ({ environmentId, input }) => `${environmentId}:${input.instanceId}:${input.path}`,
+      },
+    }),
+    getOmpModelRoles: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:omp:get-model-roles",
+      tag: WS_METHODS.serverGetOmpModelRoles,
+      concurrency: {
+        mode: "singleFlight",
+        key: ({ environmentId, input }) =>
+          `${environmentId}:${input.instanceId}:${input.projectId}`,
+      },
+    }),
+    setOmpModelRole: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:omp:set-model-role",
+      tag: WS_METHODS.serverSetOmpModelRole,
+      concurrency: {
+        mode: "singleFlight",
+        key: ({ environmentId, input }) =>
+          `${environmentId}:${input.instanceId}:${input.projectId}:${input.role}`,
+      },
+    }),
     disableAcpRegistryProvider: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:acp-registry:disable-provider",
       tag: WS_METHODS.serverDisableAcpRegistryProvider,

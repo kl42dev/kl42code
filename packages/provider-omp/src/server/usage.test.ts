@@ -3,7 +3,33 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
-import { resolveOmpSessionsDir } from "./usage.ts";
+import { ompUsageFormat, resolveOmpSessionsDir } from "./usage.ts";
+
+it("counts model calls OMP journals outside the transcript, such as title generation", () => {
+  const state = { sessionId: "" };
+  ompUsageFormat.parseLine(JSON.stringify({ type: "session", id: "session-1" }), state);
+  const [record] = ompUsageFormat.parseLine(
+    JSON.stringify({
+      type: "model_usage",
+      id: "a1b2c3d4",
+      timestamp: "2026-11-09T10:00:00.000Z",
+      purpose: "title",
+      role: "smol",
+      api: "anthropic-messages",
+      provider: "anthropic",
+      model: "claude-haiku-4-5",
+      usage: { input: 120, output: 8, cacheRead: 0, cacheWrite: 0, cost: { total: 0.0002 } },
+      stopReason: "stop",
+    }),
+    state,
+  );
+  expect(record).toMatchObject({
+    model: "anthropic/claude-haiku-4-5",
+    sessionId: "session-1",
+    totals: { uncachedInputTokens: 120, outputTokens: 8 },
+    reportedCostUsd: 0.0002,
+  });
+});
 
 it.effect("resolves profile roots, explicit session overrides and existing XDG data roots", () =>
   Effect.gen(function* () {

@@ -13,6 +13,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { ompUsageReader } from "./usage.ts";
+import { makeOmpConfiguration } from "./configuration.ts";
 import { makeOmpTextGeneration } from "./textGeneration.ts";
 import { OmpAdapterV2Driver, type OmpAdapterV2DriverEnv } from "./adapter.ts";
 import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
@@ -175,6 +176,14 @@ export const OmpDriver: ProviderDriver<OmpSettings, OmpDriverEnv, Path.Path> = {
       ),
     );
 
+    const configuration = makeOmpConfiguration(effectiveConfig, processEnv);
+    const provideSpawner = <A, E>(
+      effect: Effect.Effect<A, E, ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem>,
+    ) =>
+      effect.pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+      );
     return {
       instanceId,
       driverKind: DRIVER_KIND,
@@ -223,6 +232,12 @@ export const OmpDriver: ProviderDriver<OmpSettings, OmpDriverEnv, Path.Path> = {
           ),
       },
       textGeneration,
+      ompConfiguration: {
+        getSettings: (cwd) => provideSpawner(configuration.getSettings(cwd)),
+        setSetting: (input) => provideSpawner(configuration.setSetting(input)),
+        getModelRoles: (cwd) => provideSpawner(configuration.getModelRoles(cwd)),
+        setModelRole: (input) => provideSpawner(configuration.setModelRole(input)),
+      },
     } satisfies ProviderInstance;
   }),
 };
