@@ -6,7 +6,7 @@ import { isOmpSessionSettled, ompPromptFailure, ompForkMessageParent } from "./l
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeUtil from "node:util";
 import { AgentScope } from "@t3tools/shared/AgentScope";
-import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
+import { getModelSelectionStringOptionValue, modelSelectionsEqual } from "@t3tools/shared/model";
 import { readToolOutputImage } from "@t3tools/shared/toolOutput";
 import * as Predicate from "effect/Predicate";
 import {
@@ -354,7 +354,7 @@ function compactionTitle(status: OmpCompactionStatus): string {
 
 interface ActiveOmpTurn {
   readonly turnInput: ProviderAdapter.ProviderAdapterV2TurnInput;
-  readonly providerTurn: OrchestrationV2ProviderTurn;
+  providerTurn: OrchestrationV2ProviderTurn;
   readonly startedAt: DateTime.Utc;
   readonly itemOrdinals: Map<string, number>;
   nextItemOrdinal: number;
@@ -370,6 +370,9 @@ interface ActiveOmpTurn {
   readonly promptMayBeCommandOnly: boolean;
   latestCompactionAfterTokens: number | null;
   lastLiveUsedTokens: number | null;
+  /** Main-agent usage summed from this turn's assistant messages; null until one reports usage. */
+  messageUsage: OmpTurnMessageUsage | null;
+  sawSubagent: boolean;
   settleProbeGeneration: number;
   /** An extension may start compaction immediately after Omp emits session_settled. */
   settleWhenIdle: boolean;
@@ -380,6 +383,15 @@ interface ActiveOmpTurn {
   failure: ReturnType<typeof makeProviderFailure> | null;
   rejectedPromptFailure: ReturnType<typeof makeProviderFailure> | null;
   stopTreeRefs?: OmpTurnTreeRefs | null;
+}
+
+interface OmpTurnMessageUsage {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  reasoning: number;
+  readonly models: Set<string>;
 }
 
 interface OmpTurnTreeRefs {
@@ -605,6 +617,13 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
       let baselineModel: { provider: string; modelId: string } | null = null;
       let baselineThinking: string | null = null;
       let contextWindow: number | null = null;
+      // What Omp reports running, which its own commands, roles and fallbacks change without T3.
+      let activeModel: string | null = null;
+      let activeThinking: string | null = null;
+      // Set only by T3's own set_model, so a restart can tell a T3 pin from a native choice.
+      let pinnedModel: string | null = null;
+      // A resumed session restores its last model; the fresh process still shows Omp's configured default.
+      let processDefaultModel: { provider: string; modelId: string } | null | undefined;
       const modelContextWindows = new Map<string, number>();
       let modelsDiscovered = false;
       // Prompt ACKs lack IDs; retain session send order and ownership so late ACKs cannot affect new turns.
@@ -764,6 +783,73 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         }
         return null;
       };
+
+      const setActiveModel = (model: unknown, thinkingLevel: string | undefined) => {
+        const provider = recordString(model, "provider");
+        const id = recordString(model, "id");
+        if (provider === undefined || id === undefined) return;
+        activeModel = `${provider}/${id}`;
+        activeThinking = thinkingLevel ?? null;
+        contextWindow = rememberModelContextWindow(model);
+      };
+
+      const reportedModelSelection = (): ModelSelection | undefined =>
+        activeModel === null
+          ? undefined
+          : {
+              instanceId: options.instanceId,
+              model: activeModel,
+              ...(activeThinking === null
+                ? {}
+                : { options: [{ id: "thinking", value: activeThinking }] }),
+            };
+
+      const withModelMetadata = (
+        nativeMetadata: OrchestrationV2ProviderThread["nativeMetadata"],
+      ): OrchestrationV2ProviderThread["nativeMetadata"] => {
+        const modelSelection = reportedModelSelection();
+        return {
+          ...nativeMetadata,
+          ompPinnedModel: pinnedModel,
+          ...(modelSelection === undefined ? {} : { modelSelection }),
+        };
+      };
+
+      const publishActiveModel = Effect.fnUntraced(function* () {
+        const state = threadState;
+        if (state === null) return;
+        const current = state.providerThread.nativeMetadata;
+        const reported = reportedModelSelection();
+        if (
+          (current?.ompPinnedModel ?? null) !== pinnedModel ||
+          (reported !== undefined &&
+            (current?.modelSelection === undefined ||
+              !modelSelectionsEqual(current.modelSelection, reported)))
+        ) {
+          yield* updateProviderThread(state, { nativeMetadata: withModelMetadata(current) });
+        }
+        const turn = state.activeTurn;
+        if (turn !== null && activeModel !== null && turn.providerTurn.model !== activeModel) {
+          turn.providerTurn = { ...turn.providerTurn, model: activeModel };
+          yield* emit({
+            type: "provider_turn.updated",
+            driver: OMP_PROVIDER,
+            threadId: turn.turnInput.threadId,
+            providerTurn: turn.providerTurn,
+          });
+        }
+      });
+
+      // model_changed carries no model, and roles and fallbacks switch it without a config_update.
+      const syncActiveModel = Effect.fnUntraced(function* () {
+        if (threadState === null) return;
+        const current = yield* request({ type: "get_state" }, 2_000).pipe(
+          Effect.orElseSucceed(() => undefined),
+        );
+        if (current === undefined) return;
+        setActiveModel(recordField(current, "model"), recordString(current, "thinkingLevel"));
+        yield* publishActiveModel();
+      });
 
       const lifecycleRequest = Effect.fn("OmpAdapter.lifecycleRequest")(
         function* (record: OmpRpcRecord) {
@@ -1930,6 +2016,28 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
             status: interrupted ? "interrupted" : failure !== null ? "failed" : "completed",
             completedAt,
             ...(tokenUsage === undefined ? {} : { tokenUsage }),
+            ...(turn.messageUsage === null
+              ? {}
+              : {
+                  turnTokenUsage: {
+                    usageScope: "main_agent" as const,
+                    usageStatus: "complete" as const,
+                    hasSubagents: turn.sawSubagent,
+                    // Omp counts cache reads and writes apart from input; the contract folds them in.
+                    inputTokens:
+                      turn.messageUsage.input +
+                      turn.messageUsage.cacheRead +
+                      turn.messageUsage.cacheWrite,
+                    outputTokens: turn.messageUsage.output,
+                    cachedInputTokens: turn.messageUsage.cacheRead,
+                    cacheCreationTokens: turn.messageUsage.cacheWrite,
+                    reasoningTokens: Math.min(
+                      turn.messageUsage.output,
+                      turn.messageUsage.reasoning,
+                    ),
+                    models: [...turn.messageUsage.models],
+                  },
+                }),
           },
         });
         yield* updateProviderThread(
@@ -2289,6 +2397,9 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
             baselineThinking = recordString(event, "thinkingLevel") ?? null;
             appliedThinking = baselineThinking;
             contextWindow = rememberModelContextWindow(model);
+            pinnedModel = null;
+            setActiveModel(model, baselineThinking ?? undefined);
+            yield* publishActiveModel();
             if (appliedModel !== null) {
               const updatedAt = yield* DateTime.now;
               sessionEntity = { ...sessionEntity, model: appliedModel, updatedAt };
@@ -2298,6 +2409,24 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
                 providerSession: sessionEntity,
               });
             }
+            return;
+          }
+          case "model_changed":
+          case "thinking_level_changed":
+          case "retry_fallback_succeeded":
+            yield* syncActiveModel();
+            return;
+          case "retry_fallback_applied": {
+            const from = recordString(event, "from");
+            const to = recordString(event, "to");
+            if (turn !== null && from !== undefined && to !== undefined) {
+              yield* emitSystemNotice(
+                turn,
+                `model-fallback:${turn.providerTurn.id}:${turn.nextItemOrdinal}`,
+                `OMP fell back from ${from} to ${to}.`,
+              );
+            }
+            yield* syncActiveModel();
             return;
           }
           case "agent_start": {
@@ -2392,6 +2521,26 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
             if (turn === null) return;
             const message = event["message"];
             if (recordString(message, "role") !== "assistant") return;
+            const usage = recordField(message, "usage");
+            const provider = recordString(message, "provider");
+            const model = recordString(message, "responseModel") ?? recordString(message, "model");
+            if (usage !== undefined && usage !== null) {
+              const totals = (turn.messageUsage ??= {
+                input: 0,
+                output: 0,
+                cacheRead: 0,
+                cacheWrite: 0,
+                reasoning: 0,
+                models: new Set(),
+              });
+              totals.input += nonNegativeInteger(usage, "input") ?? 0;
+              totals.output += nonNegativeInteger(usage, "output") ?? 0;
+              totals.cacheRead += nonNegativeInteger(usage, "cacheRead") ?? 0;
+              totals.cacheWrite += nonNegativeInteger(usage, "cacheWrite") ?? 0;
+              totals.reasoning += nonNegativeInteger(usage, "reasoning") ?? 0;
+              if (provider !== undefined && model !== undefined)
+                totals.models.add(`${provider}/${model}`);
+            }
             yield* completeOpenStreamItems(turn);
             if (recordString(message, "stopReason") === "error" && turn.failure === null) {
               turn.failure = makeProviderFailure({
@@ -2616,6 +2765,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           }
           case "subagent_lifecycle":
           case "subagent_progress": {
+            if (turn !== null) turn.sawSubagent = true;
             const payload = recordField(event, "payload");
             const progress = recordField(payload, "progress");
             const id = recordString(payload, "id") ?? recordString(progress, "id");
@@ -3089,6 +3239,19 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           baselineModel = null;
           baselineThinking = null;
           contextWindow = null;
+          activeModel = null;
+          activeThinking = null;
+          pinnedModel = null;
+          if (processDefaultModel === undefined) {
+            const pristine = recordField(
+              yield* request({ type: "get_state" }).pipe(Effect.orElseSucceed(() => undefined)),
+              "model",
+            );
+            const provider = recordString(pristine, "provider");
+            const modelId = recordString(pristine, "id");
+            processDefaultModel =
+              provider !== undefined && modelId !== undefined ? { provider, modelId } : null;
+          }
           const result = yield* lifecycleRequest(
             resumeId != null
               ? { type: "switch_session", sessionPath: resumeId }
@@ -3137,14 +3300,26 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
             modelsDiscovered = true;
           }
         }
-        contextWindow = rememberModelContextWindow(recordField(stateData, "model"));
+        setActiveModel(recordField(stateData, "model"), recordString(stateData, "thinkingLevel"));
         // Capture each baseline before applying selections so our own choices cannot become Omp defaults.
         if (baselineModel === null && appliedModel === null) {
           const stateModel = recordField(stateData, "model");
           const provider = recordString(stateModel, "provider");
           const modelId = recordString(stateModel, "id");
-          if (provider !== undefined && modelId !== undefined) {
+          if (processDefaultModel === undefined) {
+            processDefaultModel =
+              provider !== undefined && modelId !== undefined ? { provider, modelId } : null;
+          }
+          if (processDefaultModel != null) {
+            baselineModel = processDefaultModel;
+          } else if (provider !== undefined && modelId !== undefined) {
             baselineModel = { provider, modelId };
+          }
+          // The session restored the model T3 pinned earlier, so Omp default must undo that pin.
+          const pinned = existing?.nativeMetadata?.ompPinnedModel ?? null;
+          if (resumeId != null && pinned !== null && pinned === activeModel) {
+            appliedModel = pinned;
+            pinnedModel = pinned;
           }
         }
         if (baselineThinking === null && appliedThinking === null) {
@@ -3165,7 +3340,10 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           existing !== undefined
             ? {
                 ...existing,
-                nativeMetadata: { ...existing.nativeMetadata, ompImportSource: null },
+                nativeMetadata: {
+                  ...withModelMetadata(existing.nativeMetadata),
+                  ompImportSource: null,
+                },
                 providerSessionId: input.providerSessionId,
                 nativeThreadRef: providerRef(nativeId),
                 ...(needsNewSession ? { nativeConversationHeadRef: null, contextUsage: null } : {}),
@@ -3190,6 +3368,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
                 handoffIds: [],
                 forkedFrom: null,
                 pendingBackgroundTasks: [],
+                nativeMetadata: withModelMetadata(null),
                 createdAt,
                 updatedAt: createdAt,
               };
@@ -3246,8 +3425,9 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           if (appliedModel !== null && baselineModel !== null) {
             const restoredModel = yield* request({ type: "set_model", ...baselineModel });
             appliedThinking = null;
-            contextWindow = rememberModelContextWindow(restoredModel);
+            setActiveModel(restoredModel, undefined);
             appliedModel = null;
+            pinnedModel = null;
             const updatedAt = yield* DateTime.now;
             sessionEntity = { ...sessionEntity, model: OMP_INHERIT_MODEL_SLUG, updatedAt };
             yield* emit({
@@ -3278,8 +3458,9 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           });
           // Omp resets thinking to the target model's configured default on set_model.
           appliedThinking = null;
-          contextWindow = rememberModelContextWindow(selectedModel);
+          setActiveModel(selectedModel, undefined);
           appliedModel = modelSelection.model;
+          pinnedModel = modelSelection.model;
           const updatedAt = yield* DateTime.now;
           sessionEntity = { ...sessionEntity, model: modelSelection.model, updatedAt };
           yield* emit({
@@ -3456,9 +3637,11 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           if (selection.instanceId !== options.instanceId) return undefined;
           const slug =
             selection.model === OMP_INHERIT_MODEL_SLUG
-              ? baselineModel === null
-                ? undefined
-                : `${baselineModel.provider}/${baselineModel.modelId}`
+              ? appliedModel === null && activeModel !== null
+                ? activeModel
+                : baselineModel === null
+                  ? undefined
+                  : `${baselineModel.provider}/${baselineModel.modelId}`
               : selection.model;
           return slug === undefined ? undefined : modelContextWindows.get(slug);
         },
@@ -3552,6 +3735,10 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
                 ? yield* resolvePromptPayload(turnInput.message.text, turnInput.message.attachments)
                 : null;
             const todoState = yield* request({ type: "get_state" });
+            setActiveModel(
+              recordField(todoState, "model"),
+              recordString(todoState, "thinkingLevel"),
+            );
             const startedAt = yield* DateTime.now;
             const syntheticNativeTurnId = `${state.providerThread.id}:attempt:${turnInput.attemptId}`;
             const providerTurn: OrchestrationV2ProviderTurn = {
@@ -3567,6 +3754,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
               status: "running",
               startedAt,
               completedAt: null,
+              ...(activeModel === null ? {} : { model: activeModel }),
             };
             const activeTurn: ActiveOmpTurn = {
               turnInput,
@@ -3589,6 +3777,8 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
                 (payload?.message.trimStart().startsWith("/") ?? false),
               latestCompactionAfterTokens: null,
               lastLiveUsedTokens: null,
+              messageUsage: null,
+              sawSubagent: false,
               settleProbeGeneration: 0,
               settleWhenIdle: false,
               sawCompaction: false,
@@ -3618,6 +3808,8 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
               pendingWake = null;
               state.providerThread = turnInput.providerThread;
               state.activeTurn = activeTurn;
+              // The orchestrator's row predates anything this start changed.
+              yield* publishActiveModel();
               activeTurn.adoptedWake = wake !== null && !continuation;
               if (openPlanReview) {
                 const result = yield* request({ type: "open_plan_review" });
