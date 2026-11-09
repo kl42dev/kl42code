@@ -84,6 +84,8 @@ export const CLI_RELEASE_CHANNELS: ReadonlyArray<CliReleaseChannel> = [
   "preview",
 ];
 
+export const WS_APP_NAME = "t3code-ws";
+
 export function isWsReleaseVersion(version: string): boolean {
   return /^\d+\.\d+\.\d+-nightly\.\d{8}\.ws-\d{6}\.[1-9]\d*$/.test(version);
 }

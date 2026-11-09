@@ -540,7 +540,7 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
         undefined,
       );
       assert.isNull(ws.publish);
-      assert.equal(ws.productName, "T3 Code (Nightly)");
+      assert.equal(ws.productName, "t3code-ws");
       assert.isNull(preview.publish);
       assert.isNull(previewChannel.publish);
       assert.deepStrictEqual(release.publish, [
