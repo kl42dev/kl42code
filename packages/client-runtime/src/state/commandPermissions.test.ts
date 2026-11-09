@@ -7,6 +7,8 @@ import type { RpcSession } from "../rpc/session.ts";
 import { describe, expect, it } from "@effect/vitest";
 import { vi } from "vite-plus/test";
 import {
+  AuthFilesystemReadScope,
+  AuthFilesystemWriteScope,
   AuthAccessReadScope,
   AuthAccessWriteScope,
   AuthEnvironmentMaintainScope,
@@ -301,6 +303,43 @@ describe("command permissions", () => {
     }
   });
 });
+
+it.effect.each([
+  { method: WS_METHODS.projectSetupApply, filesystem: AuthFilesystemWriteScope },
+  { method: WS_METHODS.projectSetupAdvise, filesystem: AuthFilesystemReadScope },
+])("requires both setup grants on the destination for $method", ({ method, filesystem }) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const registry = yield* setup;
+      const command = createCommandPermissions(runtime, method);
+      for (const permissions of [[filesystem], [AuthSettingsWriteScope]]) {
+        registry.set(
+          sessions(env),
+          AsyncResult.success({ ...grant(false), scopes: permissions, permissions }),
+        );
+        expect(registry.get(command.permissionAtom(env))).toBe(false);
+        expect((yield* command.authorize(registry, env).pipe(Effect.flip))._tag).toBe(
+          "EnvironmentAuthorizationError",
+        );
+      }
+      const permissions = [filesystem, AuthSettingsWriteScope];
+      registry.set(
+        sessions(env),
+        AsyncResult.success({ ...grant(false), scopes: permissions, permissions }),
+      );
+      expect(registry.get(command.permissionAtom(env))).toBe(true);
+      yield* command.authorize(registry, env);
+      registry.set(sessions(other), AsyncResult.success(grant(false)));
+      expect((yield* command.authorize(registry, other).pipe(Effect.flip))._tag).toBe(
+        "EnvironmentAuthorizationError",
+      );
+      registry.set(sessions(env), AsyncResult.success(grant(false)));
+      expect((yield* command.authorize(registry, env).pipe(Effect.flip))._tag).toBe(
+        "EnvironmentAuthorizationError",
+      );
+    }),
+  ),
+);
 
 it.effect(
   "requires source control alone for git, and both grants when attaching a worktree to a thread",

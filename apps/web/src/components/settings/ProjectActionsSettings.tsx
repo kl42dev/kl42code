@@ -28,6 +28,7 @@ import {
   MenuSeparator,
   MenuTrigger,
 } from "../ui/menu";
+import { ProjectSetupDialog } from "./ProjectSetupDialog";
 import { ProjectActionsList } from "./ProjectActionsList";
 import { useProjectScriptSettings } from "./useProjectScriptSettings";
 import { SettingsRow, SettingsSection } from "./settingsLayout";
@@ -48,6 +49,7 @@ export function ProjectActionsSettings() {
       JSON.stringify(candidate.settings.defaultProjectScripts) !== JSON.stringify(scripts),
   );
   const canWriteSettings = useScopedSettingsWriteAllowed();
+  const [setupOpen, setSetupOpen] = useState(false);
   const [request, setRequest] = useState<ProjectScriptEditorRequest | null>(null);
   const memberById = new Map(
     isProjectScope ? scope.members.map((member) => [member.id, member]) : [],
@@ -118,6 +120,16 @@ export function ProjectActionsSettings() {
         onResetOverride={() => void persist(() => null)}
         control={
           <div className="flex flex-wrap items-center gap-1.5">
+            {representativeMember && targets.length === 1 && (
+              <Button
+                size="xs"
+                variant="outline"
+                disabled={saving || !canWriteSettings}
+                onClick={() => setSetupOpen(true)}
+              >
+                Suggest setup
+              </Button>
+            )}
             {importableScripts.length > 0 ? (
               <Menu>
                 <MenuTrigger
@@ -191,6 +203,14 @@ export function ProjectActionsSettings() {
           className="text-warning"
         />
       ) : null}
+      {setupOpen && representativeMember && targets.length === 1 && (
+        <ProjectSetupDialog
+          key={`${representativeMember.environmentId}:${representativeMember.id}`}
+          environmentId={representativeMember.environmentId}
+          projectId={representativeMember.id}
+          onClose={() => setSetupOpen(false)}
+        />
+      )}
       {target && (
         <ProjectScriptEditorDialog
           environmentId={target.environmentId}

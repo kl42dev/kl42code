@@ -1,7 +1,8 @@
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import type { ModelSelection, ProviderInstanceId } from "@t3tools/contracts";
+import * as FileSystem from "effect/FileSystem";
+import type { ModelSelection, ProviderInstanceId, ProjectId } from "@t3tools/contracts";
 import {
   isProviderAvailable,
   isProviderTextGenerationCapable,
@@ -39,11 +40,20 @@ export type {
   TranscriptionPostProcessingResult,
 } from "@t3tools/provider-core/server/textGeneration";
 
-export class TextGeneration extends Context.Service<TextGeneration, ProviderTextGeneration>()(
-  "t3/textGeneration/TextGeneration",
-) {}
+export class TextGeneration extends Context.Service<
+  TextGeneration,
+  ProviderTextGeneration & {
+    readonly listProjectSetupProviders?: (
+      projectId: ProjectId,
+    ) => Effect.Effect<
+      ReadonlyArray<{ id: ProviderInstanceId; name: string }>,
+      TextGenerationError
+    >;
+  }
+>()("t3/textGeneration/TextGeneration") {}
 
 type TextGenerationOp =
+  | "generateProjectSetup"
   | "generateCommitMessage"
   | "generatePrContent"
   | "generateBranchName"
@@ -78,6 +88,48 @@ export const make = Effect.gen(function* () {
   const sourceControl = yield* SourceControlProviderRegistry.SourceControlProviderRegistry;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const textGenerators = yield* TextGenerators.TextGenerators;
+  const fs = yield* FileSystem.FileSystem;
+  const listProjectSetupProviders = Effect.fn("TextGeneration.listProjectSetupProviders")(
+    function* (projectId: ProjectId) {
+      const settings = yield* serverSettings.getSettings.pipe(
+        Effect.mapError(
+          (cause) =>
+            new TextGenerationError({
+              operation: "generateProjectSetup",
+              detail: "Could not read provider settings.",
+              cause,
+            }),
+        ),
+      );
+      const entries = Object.entries(
+        serverSettings.managedPolicy?.limits?.providers?.allowedDrivers !== undefined
+          ? {}
+          : settings.textGenerators,
+      )
+        .filter(([, config]) => config.enabled)
+        .map(([id, config]) => ({
+          id: id as ProviderInstanceId,
+          name: config.label ?? config.kind,
+        }));
+      for (const instance of yield* registry.listInstances) {
+        if (!instance.enabled || !["omp", "claudeAgent"].includes(instance.driverKind)) continue;
+        const snapshot = yield* instance.snapshot.getSnapshot;
+        if (
+          snapshot.status !== "ready" ||
+          !snapshot.installed ||
+          snapshot.auth.status === "unauthenticated" ||
+          !isProviderAvailable(snapshot) ||
+          !resolveProjectProviderInstanceEnabled(settings, projectId, instance.instanceId)
+        )
+          continue;
+        entries.push({
+          id: instance.instanceId,
+          name: instance.displayName ?? (instance.driverKind === "claudeAgent" ? "Claude" : "OMP"),
+        });
+      }
+      return entries;
+    },
+  );
   const generate = Effect.fn("TextGeneration.generate")(function* <A>(
     operation: TextGenerationOp,
     selection: ModelSelection,
@@ -154,6 +206,55 @@ export const make = Effect.gen(function* () {
     );
   });
   return TextGeneration.of({
+    listProjectSetupProviders,
+    generateProjectSetup: Effect.fn("TextGeneration.generateProjectSetup")(function* (input) {
+      if (
+        input.projectId &&
+        !(yield* listProjectSetupProviders(input.projectId)).some(
+          (provider) => provider.id === input.modelSelection.instanceId,
+        )
+      )
+        return yield* new TextGenerationError({
+          operation: "generateProjectSetup",
+          detail: "The selected provider is disabled or unavailable for this project.",
+        });
+      const runner = yield* textGenerators.runner(input.modelSelection.instanceId);
+      if (!runner) {
+        const instance = yield* registry.getInstance(input.modelSelection.instanceId);
+        const snapshot = instance ? yield* instance.snapshot.getSnapshot : undefined;
+        if (
+          !instance?.enabled ||
+          !["omp", "claudeAgent"].includes(instance.driverKind) ||
+          snapshot?.status !== "ready" ||
+          !snapshot.installed ||
+          snapshot.auth.status === "unauthenticated" ||
+          !isProviderAvailable(snapshot)
+        )
+          return yield* new TextGenerationError({
+            operation: "generateProjectSetup",
+            detail: "The selected provider is unavailable for tool-free setup analysis.",
+          });
+      }
+      const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-setup-advice-" }).pipe(
+        Effect.mapError(
+          (cause) =>
+            new TextGenerationError({
+              operation: "generateProjectSetup",
+              detail: "Could not create isolated analysis directory.",
+              cause,
+            }),
+        ),
+      );
+      const service = runner
+        ? TextGenerationOperations.fromRunner("TextGenerator", runner, true)
+        : yield* resolveInstance(registry, "generateProjectSetup", input.modelSelection.instanceId);
+      if (!service.generateProjectSetup)
+        return yield* new TextGenerationError({
+          operation: "generateProjectSetup",
+          detail: "The selected provider does not support tool-free setup analysis.",
+        });
+      return yield* service.generateProjectSetup({ ...input, cwd });
+    }, Effect.scoped),
     generateCommitMessage: Effect.fn("TextGeneration.generateCommitMessage")(function (input) {
       return generate("generateCommitMessage", input.modelSelection, (service, modelSelection) =>
         service.generateCommitMessage({ ...input, modelSelection }),

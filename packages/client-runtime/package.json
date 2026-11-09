@@ -546,6 +546,10 @@
     "./provider-instance-ids": {
       "types": "./src/providerInstanceIds.ts",
       "default": "./src/providerInstanceIds.ts"
+    },
+    "./state/projectSetup": {
+      "types": "./src/state/projectSetup.ts",
+      "default": "./src/state/projectSetup.ts"
     }
   },
   "scripts": {

@@ -1,3 +1,4 @@
+import * as ProjectSetupService from "./project/ProjectSetupService.ts";
 import { OrchestrationDispatchCommandError } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -1417,6 +1418,7 @@ export const layerWsRpc = (
       const applicationEvents = yield* OrchestrationEventStore.OrchestrationEventStore;
       const projectStore = yield* ProjectStore.ProjectStoreV2;
       const projectService = yield* ProjectService.ProjectService;
+      const projectSetup = yield* ProjectSetupService.ProjectSetupService;
       const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
       const scratchThreadPromotion = yield* ScratchThreadPromotion.ScratchThreadPromotion;
       const eventLoopMonitor = yield* EventLoopMonitor.EventLoopMonitor;
@@ -2923,6 +2925,10 @@ export const layerWsRpc = (
               (cause) => new OrchestrationDispatchCommandError({ message: cause.message, cause }),
             ),
           ),
+        [WS_METHODS.projectSetupInspect]: (input) => projectSetup.inspect(input),
+        [WS_METHODS.projectSetupPreview]: (input) => projectSetup.preview(input),
+        [WS_METHODS.projectSetupApply]: (input) => projectSetup.apply(input),
+        [WS_METHODS.projectSetupAdvise]: (input) => projectSetup.advise(input),
         [WS_METHODS.projectsCreateNew]: (input) =>
           managedFolders
             .createNamedProject(input)

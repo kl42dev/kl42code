@@ -147,5 +147,6 @@ export const makeOmpTextGeneration = Effect.fn("makeOmpTextGeneration")(function
   return TextGenerationOperations.fromRunner(
     "OmpTextGeneration",
     TextGenerationOperations.withoutInvestigation("Omp", runOmpJson),
+    true,
   );
 });

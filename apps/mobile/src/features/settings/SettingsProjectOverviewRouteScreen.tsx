@@ -44,6 +44,7 @@ import { leaveSettingsPage } from "./settings-navigation";
 import { workspaceHasColumns } from "../layout/workspace/workspace-selection-store";
 import { DEFAULT_SETTINGS_PAGE } from "../layout/workspace/workspace-tab-navigation";
 import { readUnloadedThreadCount } from "../../state/olderSettledShelf";
+import { ProjectSetupAssistant } from "./components/ProjectSetupAssistant";
 
 export function SettingsProjectOverviewRouteScreen() {
   const environmentMenu = useSettingsEnvironmentMenu();
@@ -372,6 +373,18 @@ function ProjectOverviewContent(props: {
         </SettingsSection>
       ) : null}
 
+      <SettingsSection title="Actions">
+        {props.members.map((member) => (
+          <ProjectSetupAssistant
+            key={`${member.environmentId}:${member.id}`}
+            project={member}
+            environmentLabel={
+              props.environments.find((entry) => entry.environmentId === member.environmentId)
+                ?.label ?? member.environmentId
+            }
+          />
+        ))}
+      </SettingsSection>
       <SettingsSection title="Checkouts">
         {props.members.map((member, index) => {
           const environment = props.environments.find(

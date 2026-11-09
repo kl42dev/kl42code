@@ -63,6 +63,7 @@ it.effect.each([
       expect(new Headers(init?.headers).get(api.auth[0])).toBe(api.auth[1]);
       const body = JSON.parse(String(init?.body));
       expect(body.model).toBe("some/model");
+      expect(body.tools).toBeUndefined();
       expect(body.messages).toEqual([{ role: "user", content: "Name this thread." }]);
       return Response.json(api.reply);
     });

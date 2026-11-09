@@ -110,6 +110,34 @@ function withFakeClaudeEnv<A, E, R>(
 }
 
 it.layer(layerClaudeTextGenerationTest)("ClaudeTextGeneration", (it) => {
+  it.effect("setup keeps tools and MCP disabled without disabling structured output", () =>
+    withFakeClaudeEnv(
+      {
+        output: JSON.stringify({
+          structured_output: {
+            steps: [],
+            envCandidates: [],
+            questions: [],
+            integrationNotes: [],
+            warnings: [],
+          },
+        }),
+        argsMustContain:
+          '--tools  --setting-sources  --mcp-config {"mcpServers":{}} --disable-slash-commands',
+        argsMustNotContain: "--disallowedTools *",
+      },
+      (generation) =>
+        generation.generateProjectSetup!({
+          cwd: process.cwd(),
+          prompt: "metadata only",
+          modelSelection: {
+            instanceId: ProviderInstanceId.make("claudeAgent"),
+            model: SYNTHETIC_CLAUDE_STANDARD_MODEL,
+          },
+        }),
+    ),
+  );
+
   it.effect(
     "keeps canonical built-in capabilities when a custom model collides with its alias",
     () =>
