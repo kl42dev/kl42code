@@ -41,7 +41,11 @@ The upstream `--signed` recipe also requires its passkey provisioning configurat
 
 Artifact publication and automatic updater activation are separate. Private GitHub release URLs require authentication; a release page is not a generic Electron update feed. Keep credentials out of source, artifacts, manifests, and logs. Never route WS installations to the public upstream feed by default.
 
-Before enabling automatic WS updates, adapt and test the desktop/server version parsers, channel detection, version ordering, exact-version SSH launchers, updater manifests, and authenticated downloads. Verify update and rollback with an actual candidate build. The agreed WS suffix is not yet supported end to end by the current updater. `docs/operations/ws-release.json` is a policy/provenance record, not an implemented build input.
+WS SSH launchers reuse an installed exact-version runtime first. A missing WS runtime is fetched with `gh release download` from `klukacin/t3code-ws-releases`, using the complete WS version as the release tag (without a `v` prefix). GitHub CLI must be installed and authenticated for that private repository on the remote host. Credentials stay on that host; they are not embedded in the launcher. A missing CLI, inaccessible release, or authentication failure stops with setup instructions rather than falling back to public upstream artifacts. Coordinated rollout can preinstall the exact runtime so SSH does not need to download it.
+
+From a private source checkout, use `python3 scripts/ws-distribution.py check` to inspect the authenticated `ws-channel` pointer, or `python3 scripts/ws-distribution.py fetch` to download the current platform's archives into `~/.t3-ws-downloads/<version>`. `--platform darwin-arm64|linux-x64` selects another target. Downloads are checked against channel SHA-256 digests and sizes; existing mismatched files are not overwritten. These commands do not install or restart servers.
+
+The channel downloader and SSH bootstrap are not an automatic desktop updater. Before enabling automatic WS updates, verify authenticated updater manifests and update/rollback with a candidate build. `docs/operations/ws-release.json` records version policy and provenance; it is not an implemented build input.
 
 GitHub Actions in the private source repository remain disabled until the inherited schedules, publishing destinations, credentials, and WS release workflow are reviewed. In particular, upstream release schedules must not publish unintended WS builds.
 
