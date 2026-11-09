@@ -316,7 +316,14 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
     return true;
   }
 
-  const present = yield* Effect.filter(files, (file) => fs.exists(inRoot(file)));
+  // Regular files only: a submodule or nested repository is listed as a directory, and its own
+  // repository owns its checks.
+  const present = yield* Effect.filter(files, (file) =>
+    fs.stat(inRoot(file)).pipe(
+      Effect.map((info) => info.type === "File"),
+      Effect.orElseSucceed(() => false),
+    ),
+  );
   const code = present.filter((file) => CODE.test(file));
   const packages = readWorkspace();
   const { affected, outputs } = decide(files, packages, false);

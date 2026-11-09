@@ -446,6 +446,35 @@ it("checks changed source paths through the Windows launcher", () => {
   expect(result.stdout).toContain("fixture stderr: lint");
 });
 
+it("leaves a changed submodule's files to its own repository", () => {
+  using project = launcherFixture();
+  const identity = ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid"];
+  const git = (cwd: string, ...args: Array<string>) =>
+    NodeChildProcess.execFileSync(
+      "git",
+      [...identity, "-c", "commit.gpgsign=false", "-c", "core.hooksPath=", ...args],
+      { cwd, stdio: "pipe" },
+    );
+  const vendor = NodePath.join(project.root, "vendor");
+  project.write("vendor/unformatted.ts", "export const   value=1\n");
+  git(vendor, "init");
+  git(vendor, "add", ".");
+  git(vendor, "commit", "-m", "vendor");
+  git(project.root, "add", "vendor");
+  git(project.root, "commit", "-m", "pin vendor");
+  project.write("vendor/unformatted.ts", "export const   value=2\n");
+  git(vendor, "commit", "-am", "move vendor");
+  project.write(project.source, "export const value = 2;\n");
+  const result = project.run();
+  expect(result.status, result.stdout + result.stderr).toBe(0);
+  expect(project.calls().find(({ args }) => args[0] === "fmt")?.args).toEqual([
+    "fmt",
+    "--check",
+    "--no-error-on-unmatched-pattern",
+    project.source,
+  ]);
+});
+
 it("lints an Astro component and runs knip when only it changed", () => {
   using project = launcherFixture();
   const page = "packages/example/Page.astro";
