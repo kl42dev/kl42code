@@ -105,13 +105,16 @@ in the receiving app. Connection settings are under **Settings → Environments*
 on web and desktop and **Settings → Environments** on mobile. A loopback address
 such as `127.0.0.1` reaches only the device opening the link.
 
-To add several environments on another device, use **Transfer environments** in
+To add several environments on another device, use **Export environments** in
 **Settings → Environments**. Select the saved addresses that device can reach,
 then export the JSON and transfer it privately. Each environment grants standard
 client access through a single-use code that expires after five minutes; creating
-codes requires access-management permission and the scopes being granted.
+codes requires access-management permission and the scopes being granted. An
+environment reachable only over SSH, T3 Connect, or from this device has no
+address to export; use **Add route** to give it a LAN or VPN address first.
 
-Open or paste the JSON on the receiving device and preview it before importing.
+On the receiving device, open or paste the JSON under **Import environments** and
+preview it before importing.
 Choose a reachable route for each environment, connecting NetBird or Tailscale
 when needed. Already saved environments and duplicate entries are skipped.
 Successful imports remain saved if another fails. An unavailable route can be

@@ -1,82 +1,181 @@
 import { useRef, useState } from "react";
 import { useAtomValue } from "@effect/atom-react";
+import { CheckIcon, CopyIcon, DownloadIcon, FileJsonIcon, PlusIcon } from "lucide-react";
 import {
   AuthAccessWriteScope,
   AuthStandardClientScopes,
   decodeEnvironmentTransfer,
+  type EnvironmentId,
   type EnvironmentTransfer,
+  resolveEnvironmentMachineKind,
 } from "@t3tools/contracts";
 import {
+  type EnvironmentTransferStatus,
+  environmentTransferRouteLabel,
   environmentTransferRoutes,
+  environmentTransferStatusLabel,
+  environmentTransferUnavailableReason,
   previewEnvironmentTransfer,
 } from "@t3tools/client-runtime/connection";
 import * as DateTime from "effect/DateTime";
 import { environmentCatalog } from "../../connection/catalog";
+import { isDesktopLocalConnectionTarget } from "../../connection/desktopLocal";
+import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
+import type { EnvironmentPresentation } from "../../state/environments";
 import { transferAuth, importTransfer } from "../../state/environmentTransfer";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useEnvironmentsWithScope } from "../../state/session";
+import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
+import { Checkbox } from "../ui/checkbox";
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Textarea } from "../ui/textarea";
+import { stackedThreadToast, toastManager } from "../ui/toast";
+import { EnvironmentRow } from "./EnvironmentRow";
+import { SettingsRow, SettingsSection } from "./settingsLayout";
+
+const STATUS_BADGE: Record<
+  EnvironmentTransferStatus,
+  "success" | "secondary" | "warning" | "error"
+> = {
+  ready: "success",
+  imported: "success",
+  duplicate: "secondary",
+  expired: "warning",
+  "route-unavailable": "warning",
+  "code-rejected": "error",
+  failed: "error",
+};
+
+const INTERRUPTED = "Transfer interrupted. Check saved environments before trying again.";
 
 async function settleTransfer(operation: () => Promise<void>, report: (message: string) => void) {
   try {
     await operation();
   } catch {
-    report("Transfer interrupted. Check saved environments before trying again.");
+    report(INTERRUPTED);
   }
 }
 
-export function EnvironmentTransferPanel() {
+function formatExpiry(iso: string) {
+  return new Date(iso).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+}
+
+function plural(count: number, noun: string) {
+  return `${count} ${count === 1 ? noun : noun.endsWith("s") ? `${noun}es` : `${noun}s`}`;
+}
+
+interface ExportResult {
+  readonly json: string | null;
+  readonly count: number;
+  readonly failed: ReadonlyArray<string>;
+  readonly expiresAt: string | null;
+}
+
+interface ImportResult {
+  readonly rows: ReadonlyArray<{
+    readonly key: string;
+    readonly label: string;
+    readonly status: EnvironmentTransferStatus;
+  }>;
+}
+
+export function EnvironmentTransferPanel({
+  environments,
+  onAddRoute,
+}: {
+  readonly environments: ReadonlyArray<EnvironmentPresentation>;
+  readonly onAddRoute: (environment: EnvironmentPresentation) => void;
+}) {
   const catalog = useAtomValue(environmentCatalog.catalogValueAtom);
   const candidates = [...catalog.entries.values()].map((entry) => ({
     environmentId: entry.target.environmentId,
     label: entry.target.label,
     routes: environmentTransferRoutes(entry),
+    entry,
   }));
+  const presentations = new Map(
+    environments.map((environment) => [environment.environmentId, environment]),
+  );
   const permitted = useEnvironmentsWithScope(candidates, AuthAccessWriteScope);
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
+  const [exported, setExported] = useState<ExportResult | null>(null);
+  const [exportError, setExportError] = useState("");
   const [json, setJson] = useState("");
   const [preview, setPreview] = useState<EnvironmentTransfer | null>(null);
-  const [message, setMessage] = useState("");
   const [previewTime, setPreviewTime] = useState(0);
-  const [busy, setBusy] = useState(false);
+  const [importError, setImportError] = useState("");
+  const [imported, setImported] = useState<ImportResult | null>(null);
+  const [busy, setBusy] = useState<false | "export" | "import">(false);
+  const working = busy !== false;
   const running = useRef(false);
+  const fileInput = useRef<HTMLInputElement>(null);
   const mint = useAtomCommand(transferAuth.createPairingCredential, { reportFailure: false });
   const importEnvironments = useAtomCommand(importTransfer, { reportFailure: false });
+  const { copyToClipboard, isCopied } = useCopyToClipboard({
+    target: "environment JSON",
+    onError: (error) => {
+      toastManager.add(
+        stackedThreadToast({
+          type: "error",
+          title: "Could not copy environment JSON",
+          description: error.message,
+        }),
+      );
+    },
+  });
   const rows = preview
     ? previewEnvironmentTransfer(preview, new Set(catalog.entries.keys()), previewTime)
     : [];
-  function toggle(key: string) {
+  const readyCount = rows.filter((row) => row.status === "ready").length;
+  const routeKey = (environmentId: EnvironmentId, url: string) => `${environmentId}:${url}`;
+  const selectedRoutes = (candidate: (typeof candidates)[number]) =>
+    candidate.routes.filter((route) => selected.has(routeKey(candidate.environmentId, route.url)));
+  const exportCount = candidates.filter(
+    (candidate) => permitted.has(candidate.environmentId) && selectedRoutes(candidate).length > 0,
+  ).length;
+
+  function setRoutes(keys: ReadonlyArray<string>, checked: boolean) {
+    // An export belongs to the selection it was made from; never offer it for a different one.
+    setExported(null);
     setSelected((previous) => {
       const next = new Set(previous);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
+      for (const key of keys) {
+        if (checked) next.add(key);
+        else next.delete(key);
+      }
       return next;
     });
   }
+  function changeJson(value: string) {
+    setJson(value);
+    setPreview(null);
+    setImportError("");
+  }
   function inspect() {
     setPreviewTime(Date.now());
+    setImported(null);
     try {
       setPreview(decodeEnvironmentTransfer(json));
-      setMessage("");
+      setImportError("");
     } catch {
       setPreview(null);
-      setMessage("Invalid environment JSON. Check the version, addresses and expiration dates.");
+      setImportError(
+        "Invalid environment JSON. Check the version, addresses and expiration dates.",
+      );
     }
   }
   async function exportSelected() {
     if (running.current) return;
     running.current = true;
-    setBusy(true);
-    setPreview(null);
-    setJson("");
+    setBusy("export");
+    setExported(null);
+    setExportError("");
     const environments: EnvironmentTransfer["environments"][number][] = [];
     const failed: string[] = [];
     await settleTransfer(async () => {
       for (const candidate of candidates) {
-        const routes = candidate.routes.filter((route) =>
-          selected.has(`${candidate.environmentId}:${route.url}`),
-        );
+        const routes = selectedRoutes(candidate);
         if (!routes.length || !permitted.has(candidate.environmentId)) continue;
         const result = await mint({
           environmentId: candidate.environmentId,
@@ -92,165 +191,372 @@ export function EnvironmentTransferPanel() {
           });
         else failed.push(candidate.label);
       }
-      if (environments.length) setJson(JSON.stringify({ version: 1, environments }, null, 2));
-      setMessage(
-        `${environments.length} exported.${failed.length ? ` Could not export: ${failed.join(", ")}. Access management and standard client permissions are required.` : " Codes expire in five minutes and can be used once. Transfer this JSON privately."}`,
-      );
-    }, setMessage);
+      setExported({
+        json: environments.length ? JSON.stringify({ version: 1, environments }, null, 2) : null,
+        count: environments.length,
+        failed,
+        expiresAt: environments.map((environment) => environment.expiresAt).sort()[0] ?? null,
+      });
+    }, setExportError);
     running.current = false;
     setBusy(false);
   }
   async function importSelected() {
     if (!preview || running.current) return;
     running.current = true;
-    setBusy(true);
+    setBusy("import");
     await settleTransfer(async () => {
       const result = await importEnvironments(preview);
-      setMessage(
-        result._tag === "Success"
-          ? result.value
-              .map((row, index) => `${preview.environments[index]!.label}: ${row.status}`)
-              .join("\n") +
-              "\nFor failures, check the selected route and request a fresh code if it expired or was already used. Successful imports are saved."
-          : "Import interrupted. Check saved environments before retrying.",
-      );
+      if (result._tag === "Success")
+        setImported({
+          rows: result.value.map((row, index) => ({
+            key: `${row.environmentId}:${index}`,
+            label: preview.environments[index]!.label,
+            status: row.status,
+          })),
+        });
+      else setImportError("Import interrupted. Check saved environments before retrying.");
       setPreview(null);
       setJson("");
-    }, setMessage);
+    }, setImportError);
     running.current = false;
     setBusy(false);
   }
-  function chooseRoute(index: number, routeIndex: number) {
+  function chooseRoute(index: number, url: string) {
     setPreview((current) =>
       current
         ? {
             ...current,
-            environments: current.environments.map((entry, i) =>
-              i === index
-                ? {
-                    ...entry,
-                    routes: [
-                      entry.routes[routeIndex]!,
-                      ...entry.routes.filter((_, r) => r !== routeIndex),
-                    ],
-                  }
-                : entry,
-            ),
+            environments: current.environments.map((entry, i) => {
+              if (i !== index) return entry;
+              const routeIndex = entry.routes.findIndex((route) => route.url === url);
+              if (routeIndex < 0) return entry;
+              return {
+                ...entry,
+                routes: [
+                  entry.routes[routeIndex]!,
+                  ...entry.routes.filter((_, r) => r !== routeIndex),
+                ],
+              };
+            }),
           }
         : null,
     );
   }
+  function downloadJson(value: string) {
+    const url = URL.createObjectURL(new Blob([value], { type: "application/json" }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "t3-environments.json";
+    link.click();
+    URL.revokeObjectURL(url);
+  }
+  const importFailed = imported?.rows.some(
+    (row) => row.status !== "imported" && row.status !== "duplicate",
+  );
+
   return (
-    <div className="flex flex-col gap-3 py-4">
-      <h3>Transfer environments</h3>
-      <p>
-        Select addresses reachable from the receiving device. VPN addresses may require NetBird or
-        Tailscale.
-      </p>
-      {candidates.map((candidate) => (
-        <fieldset
-          key={candidate.environmentId}
-          disabled={busy || !permitted.has(candidate.environmentId)}
-        >
-          <legend>{candidate.label}</legend>
-          {candidate.routes.map((route) => {
-            const key = `${candidate.environmentId}:${route.url}`;
-            return (
-              <label key={key} className="flex gap-2">
-                <input type="checkbox" checked={selected.has(key)} onChange={() => toggle(key)} />
-                {route.kind}: {route.url}
-              </label>
-            );
-          })}
-        </fieldset>
-      ))}
-      <Button disabled={busy || !selected.size} onClick={() => void exportSelected()}>
-        Export selected
-      </Button>
-      <label>
-        Open JSON file
-        <input
-          type="file"
-          accept="application/json,.json"
-          disabled={busy}
-          onChange={(event) => {
-            const file = event.target.files?.[0];
-            if (!file) return;
-            if (file.size > 1_000_000) {
-              setMessage("File is too large.");
-              return;
-            }
-            void file
-              .text()
-              .then((value) => {
-                setJson(value);
-                setPreview(null);
-              })
-              .catch(() => setMessage("Could not read file."));
-          }}
+    <>
+      <SettingsSection title="Export environments">
+        <SettingsRow
+          title="Share with another device"
+          description="Choose addresses the receiving device can reach; VPN addresses need NetBird or Tailscale there too. Each environment gets a one-time code valid for five minutes. Sign-ins and SSH settings stay here."
+          control={
+            <Button disabled={working || exportCount === 0} onClick={() => void exportSelected()}>
+              {busy === "export"
+                ? "Exporting…"
+                : exportCount > 1
+                  ? `Export ${exportCount}`
+                  : "Export"}
+            </Button>
+          }
         />
-      </label>
-      <Button
-        disabled={busy || !json || preview !== null}
-        onClick={() => {
-          const url = URL.createObjectURL(new Blob([json], { type: "application/json" }));
-          const link = document.createElement("a");
-          link.href = url;
-          link.download = "t3-environments.json";
-          link.click();
-          URL.revokeObjectURL(url);
-        }}
-      >
-        Download JSON
-      </Button>
-      <Textarea
-        aria-label="Environment transfer JSON"
-        value={json}
-        disabled={busy}
-        onChange={(event) => {
-          setJson(event.target.value);
-          setPreview(null);
-        }}
-        rows={6}
-      />
-      <Button disabled={busy || !json} onClick={inspect}>
-        Preview import
-      </Button>
-      {rows.map(({ entry, status, key }, index) => (
-        <div key={key}>
-          <p>
-            {entry.label}: {status} · expires {entry.expiresAt}
-          </p>
-          <select
-            aria-label={`Route for ${entry.label}`}
-            disabled={busy || status !== "ready"}
-            value={entry.routes[0]!.url}
-            onChange={(event) =>
-              chooseRoute(
-                index,
-                entry.routes.findIndex((route) => route.url === event.target.value),
+        {candidates.map((candidate) => {
+          const presentation = presentations.get(candidate.environmentId);
+          const allowed = permitted.has(candidate.environmentId);
+          const keys = candidate.routes.map((route) =>
+            routeKey(candidate.environmentId, route.url),
+          );
+          const chosen = keys.filter((key) => selected.has(key)).length;
+          const canAddRoute =
+            presentation !== undefined &&
+            presentation.entry.target._tag !== "PrimaryConnectionTarget" &&
+            !isDesktopLocalConnectionTarget(presentation.entry.target);
+          return (
+            <EnvironmentRow
+              key={candidate.environmentId}
+              kind={resolveEnvironmentMachineKind(presentation?.serverConfig ?? null)}
+              label={candidate.label}
+              dimmed={candidate.routes.length === 0}
+              subtitle={
+                candidate.routes.length === 0 ? (
+                  // The reason is the whole point of this row, so it wraps instead of truncating.
+                  <span className="whitespace-normal">
+                    {environmentTransferUnavailableReason(candidate.entry)}
+                  </span>
+                ) : !allowed ? (
+                  "Requires access management permission"
+                ) : chosen > 0 ? (
+                  `${chosen} of ${plural(candidate.routes.length, "address")} selected`
+                ) : (
+                  plural(candidate.routes.length, "address")
+                )
+              }
+              detail={
+                candidate.routes.length > 0 ? (
+                  <ul className="pt-1.5" aria-label={`Addresses for ${candidate.label}`}>
+                    {candidate.routes.map((route, index) => (
+                      <li key={route.url}>
+                        <label className="flex min-w-0 cursor-pointer items-center gap-2.5 py-1 has-data-disabled:cursor-default">
+                          <Checkbox
+                            checked={selected.has(keys[index]!)}
+                            disabled={working || !allowed}
+                            onCheckedChange={(checked) => setRoutes([keys[index]!], checked)}
+                          />
+                          <span className="w-16 shrink-0 text-xs font-medium text-foreground">
+                            {environmentTransferRouteLabel(route)}
+                          </span>
+                          <span className="min-w-0 truncate text-xs text-muted-foreground">
+                            {route.url}
+                          </span>
+                        </label>
+                      </li>
+                    ))}
+                  </ul>
+                ) : null
+              }
+            >
+              {candidate.routes.length > 1 ? (
+                <label className="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground has-data-disabled:cursor-default">
+                  All
+                  <Checkbox
+                    aria-label={`All addresses for ${candidate.label}`}
+                    checked={chosen === keys.length}
+                    indeterminate={chosen > 0 && chosen < keys.length}
+                    disabled={working || !allowed}
+                    onCheckedChange={(checked) => setRoutes(keys, checked)}
+                  />
+                </label>
+              ) : candidate.routes.length === 0 && canAddRoute ? (
+                <Button size="xs" variant="ghost-muted" onClick={() => onAddRoute(presentation)}>
+                  <PlusIcon className="size-3" />
+                  Add route
+                </Button>
+              ) : null}
+            </EnvironmentRow>
+          );
+        })}
+        {exported || exportError ? (
+          <SettingsRow
+            role="status"
+            title={
+              exportError
+                ? "Export interrupted"
+                : exported!.count > 0
+                  ? `${plural(exported!.count, "environment")} exported`
+                  : "Nothing exported"
+            }
+            description={
+              exportError ||
+              (exported!.expiresAt
+                ? `Codes work once and expire at ${formatExpiry(exported!.expiresAt)}. Send this JSON privately.`
+                : undefined)
+            }
+            status={
+              exported && exported.failed.length > 0 ? (
+                <span className="text-destructive-foreground">
+                  Could not export {exported.failed.join(", ")}. Access management and standard
+                  client permissions are required.
+                </span>
+              ) : undefined
+            }
+            control={
+              exported?.json ? (
+                <>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => copyToClipboard(exported.json!, undefined)}
+                  >
+                    {isCopied ? <CheckIcon /> : <CopyIcon />}
+                    {isCopied ? "Copied" : "Copy JSON"}
+                  </Button>
+                  <Button variant="outline" size="sm" onClick={() => downloadJson(exported.json!)}>
+                    <DownloadIcon />
+                    Download JSON
+                  </Button>
+                </>
+              ) : undefined
+            }
+          />
+        ) : null}
+      </SettingsSection>
+      <SettingsSection title="Import environments">
+        <SettingsRow
+          title="Environment JSON"
+          description="Open the file exported on another device or paste its contents. You can review each environment before anything is saved."
+          control={
+            <>
+              <input
+                ref={fileInput}
+                type="file"
+                accept="application/json,.json"
+                className="sr-only"
+                tabIndex={-1}
+                aria-hidden
+                disabled={working}
+                onChange={(event) => {
+                  const file = event.target.files?.[0];
+                  event.target.value = "";
+                  if (!file) return;
+                  if (file.size > 1_000_000) {
+                    setImportError("File is too large.");
+                    return;
+                  }
+                  void file
+                    .text()
+                    .then(changeJson)
+                    .catch(() => setImportError("Could not read file."));
+                }}
+              />
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={working}
+                onClick={() => fileInput.current?.click()}
+              >
+                <FileJsonIcon />
+                Open file
+              </Button>
+            </>
+          }
+        >
+          <div className="space-y-2 pt-1 pb-2">
+            <Textarea
+              aria-label="Environment transfer JSON"
+              placeholder="Or paste the exported JSON here"
+              value={json}
+              disabled={working}
+              onChange={(event) => changeJson(event.target.value)}
+              rows={4}
+            />
+            {importError ? (
+              <p role="alert" className="text-xs text-destructive-foreground">
+                {importError}
+              </p>
+            ) : null}
+            {preview === null ? (
+              <div className="flex justify-end">
+                <Button variant="secondary" size="sm" disabled={working || !json} onClick={inspect}>
+                  Preview import
+                </Button>
+              </div>
+            ) : null}
+          </div>
+        </SettingsRow>
+        {rows.map(({ entry, status, key }, index) => (
+          <EnvironmentRow
+            key={key}
+            kind="server"
+            label={entry.label}
+            dimmed={status !== "ready"}
+            subtitle={
+              status === "ready"
+                ? `Code expires at ${formatExpiry(entry.expiresAt)}`
+                : status === "duplicate"
+                  ? "Already on this device, will be skipped"
+                  : "Ask for a fresh export"
+            }
+            detail={
+              status === "ready" && entry.routes.length > 1 ? (
+                <div className="max-w-md pt-1.5">
+                  <Select
+                    value={entry.routes[0]!.url}
+                    disabled={working}
+                    onValueChange={(url) => {
+                      if (url !== null) chooseRoute(index, url as string);
+                    }}
+                  >
+                    <SelectTrigger size="sm" aria-label={`Route for ${entry.label}`}>
+                      <SelectValue>
+                        {(url: string) => {
+                          const route = entry.routes.find((candidate) => candidate.url === url);
+                          return route
+                            ? `${environmentTransferRouteLabel(route)} · ${route.url}`
+                            : url;
+                        }}
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectPopup>
+                      {entry.routes.map((route) => (
+                        <SelectItem key={route.url} value={route.url}>
+                          {environmentTransferRouteLabel(route)} · {route.url}
+                        </SelectItem>
+                      ))}
+                    </SelectPopup>
+                  </Select>
+                </div>
+              ) : (
+                <p className="truncate text-xs text-muted-foreground">
+                  {environmentTransferRouteLabel(entry.routes[0]!)} · {entry.routes[0]!.url}
+                </p>
               )
             }
           >
-            {entry.routes.map((route) => (
-              <option key={route.url} value={route.url}>
-                {route.kind}: {route.url}
-              </option>
-            ))}
-          </select>
-        </div>
-      ))}
-      {preview && (
-        <Button
-          disabled={busy || !rows.some((row) => row.status === "ready")}
-          onClick={() => void importSelected()}
-        >
-          Import ready environments
-        </Button>
-      )}
-      <p role="status" className="whitespace-pre-wrap">
-        {message}
-      </p>
-    </div>
+            <Badge variant={STATUS_BADGE[status]}>{environmentTransferStatusLabel[status]}</Badge>
+          </EnvironmentRow>
+        ))}
+        {preview ? (
+          <div className="flex items-center justify-end gap-2 px-3 py-3 sm:px-4">
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={working}
+              onClick={() => {
+                // The pasted JSON holds pairing codes; do not keep it after cancelling.
+                setPreview(null);
+                setJson("");
+                setImportError("");
+              }}
+            >
+              Cancel
+            </Button>
+            <Button
+              size="sm"
+              disabled={working || readyCount === 0}
+              onClick={() => void importSelected()}
+            >
+              {busy === "import"
+                ? "Importing…"
+                : readyCount > 0
+                  ? `Import ${plural(readyCount, "environment")}`
+                  : "Nothing to import"}
+            </Button>
+          </div>
+        ) : null}
+        {imported ? (
+          <SettingsRow
+            role="status"
+            title="Import finished"
+            description={
+              importFailed
+                ? "Successful imports are saved. For failures, check that the address is reachable from this device and ask for a fresh code if it expired or was already used."
+                : undefined
+            }
+          >
+            <ul className="pb-2">
+              {imported.rows.map((row) => (
+                <li key={row.key} className="flex items-center justify-between gap-3 py-1 text-xs">
+                  <span className="min-w-0 truncate text-foreground">{row.label}</span>
+                  <Badge variant={STATUS_BADGE[row.status]}>
+                    {environmentTransferStatusLabel[row.status]}
+                  </Badge>
+                </li>
+              ))}
+            </ul>
+          </SettingsRow>
+        ) : null}
+      </SettingsSection>
+    </>
   );
 }

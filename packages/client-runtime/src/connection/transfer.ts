@@ -6,6 +6,11 @@ import { ConnectionBlockedError, ConnectionTransientError } from "./model.ts";
 import type { PairingConnectionInput } from "./onboarding.ts";
 import type { ConnectionCatalogEntry } from "./catalog.ts";
 import { connectionRoutes, connectionRouteKind, routeHttpBaseUrl } from "./routes.ts";
+import {
+  isPrivateNetworkHost,
+  isSharedAddressSpaceHost,
+  isTailnetHost,
+} from "@t3tools/shared/hostClassification";
 
 const isTransientError = Schema.is(ConnectionTransientError);
 const isBlockedError = Schema.is(ConnectionBlockedError);
@@ -32,6 +37,53 @@ export function environmentTransferRoutes(entry: ConnectionCatalogEntry) {
       (route, index, routes) => routes.findIndex((other) => other.url === route.url) === index,
     );
 }
+
+/** Why an environment offers nothing to export, named by the only ways it can be reached. */
+export function environmentTransferUnavailableReason(entry: ConnectionCatalogEntry): string {
+  const kinds = new Set(connectionRoutes(entry).map(connectionRouteKind));
+  const only = [
+    kinds.has("ssh") && "SSH",
+    kinds.has("loopback") && "local",
+    kinds.has("relay") && "T3 Connect",
+  ].filter((value) => value !== false);
+  if (only.length === 0) return "No address to transfer";
+  const reach = only.join(" or ");
+  return `${reach[0]!.toUpperCase()}${reach.slice(1)} only, no address to transfer`;
+}
+
+type EnvironmentTransferRoute = EnvironmentTransfer["environments"][number]["routes"][number];
+
+/** "other" covers both VPN overlays (100.64.0.0/10, e.g. NetBird) and public hosts. */
+export function environmentTransferRouteLabel(route: EnvironmentTransferRoute): string {
+  switch (route.kind) {
+    case "lan":
+      return "LAN";
+    case "tailscale":
+      return "Tailscale";
+    case "netbird":
+      return "NetBird";
+    case "other": {
+      const hostname = new URL(route.url).hostname;
+      if (isTailnetHost(hostname)) return "Tailscale";
+      if (isSharedAddressSpaceHost(hostname)) return "VPN";
+      return isPrivateNetworkHost(hostname) ? "LAN" : "Public";
+    }
+  }
+}
+
+export type EnvironmentTransferStatus =
+  | ReturnType<typeof previewEnvironmentTransfer>[number]["status"]
+  | Effect.Success<ReturnType<typeof importEnvironmentTransfer>>[number]["status"];
+
+export const environmentTransferStatusLabel: Record<EnvironmentTransferStatus, string> = {
+  ready: "Ready",
+  duplicate: "Already saved",
+  expired: "Code expired",
+  imported: "Imported",
+  "code-rejected": "Code rejected",
+  "route-unavailable": "Address unreachable",
+  failed: "Failed",
+};
 
 export const importEnvironmentTransfer = Effect.fn("connection.importEnvironmentTransfer")(
   function* <E, R>(
