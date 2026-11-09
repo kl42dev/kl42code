@@ -260,7 +260,7 @@ const config: ExpoConfig = {
     supportsTablet: true,
     requireFullScreen: process.env.T3_SHOWCASE_CAPTURE_BUILD === "1",
     bundleIdentifier: iosBundleIdentifier,
-    ...(APP_VARIANT === "wsagency" ? { buildNumber: "1" } : {}),
+    ...(APP_VARIANT === "wsagency" ? { buildNumber: "2" } : {}),
     // Avoid Personal Team fallback: it cannot sign App Groups, Apple sign-in or push entitlements.
     appleTeamId: APP_VARIANT === "wsagency" ? "5X68L55TNU" : "ARK85ZXQ4Z",
     associatedDomains:
