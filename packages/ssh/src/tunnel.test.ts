@@ -1,5 +1,12 @@
+// @effect-diagnostics nodeBuiltinImport:off - The archive fixture runs the generated installer in an isolated child home.
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as NodePath from "node:path";
+import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
 import { assert, describe, it } from "@effect/vitest";
-import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as PlatformNodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NetService from "@t3tools/shared/Net";
 import * as Deferred from "effect/Deferred";
@@ -86,6 +93,147 @@ function commandArgs(command: ChildProcess.Command): ReadonlyArray<string> {
 const ARCHIVE = { archiveVersion: "1.2.3-preview.20260911.4" } as const;
 
 describe("ssh tunnel scripts", () => {
+  it.runIf(HostProcess.Platform.defaultValue() !== "win32")(
+    "installs a private WS archive through authenticated gh and verifies its checksum",
+    () => {
+      const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-ws-archive-"));
+      try {
+        const version = "0.1.8-nightly.20261109.ws-900002.2";
+        const platform = HostProcess.Platform.defaultValue() === "darwin" ? "darwin" : "linux";
+        const arch = HostProcess.Architecture.defaultValue() === "arm64" ? "arm64" : "x64";
+        const stem = `t3-${version}-${platform}-${arch}`;
+        const bin = NodePath.join(root, "bin");
+        const payload = NodePath.join(root, "payload", stem);
+        NodeFS.mkdirSync(bin, { recursive: true });
+        NodeFS.mkdirSync(payload, { recursive: true });
+        NodeFS.writeFileSync(
+          NodePath.join(payload, "t3"),
+          `#!/bin/sh\nprintf 't3 v${version}\\n'\n`,
+          {
+            mode: 0o755,
+          },
+        );
+        const archive = NodePath.join(root, `${stem}.tar.gz`);
+        assert.equal(
+          NodeChildProcess.spawnSync("tar", [
+            "-czf",
+            archive,
+            "-C",
+            NodePath.join(root, "payload"),
+            stem,
+          ]).status,
+          0,
+        );
+        const hash = NodeCrypto.createHash("sha256")
+          .update(NodeFS.readFileSync(archive))
+          .digest("hex");
+        NodeFS.writeFileSync(NodePath.join(root, "SHA256SUMS"), `${hash}  ${stem}.tar.gz\n`);
+        NodeFS.writeFileSync(
+          NodePath.join(bin, "gh"),
+          `#!/bin/sh
+set -eu
+[ "$1 $2 $3" = "release download ${version}" ]
+shift 3
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --repo) [ "$2" = "klukacin/t3code-ws-releases" ]; shift 2 ;;
+    --dir) destination="$2"; shift 2 ;;
+    --pattern) shift 2 ;;
+    *) exit 88 ;;
+  esac
+done
+cp "$WS_FIXTURE/SHA256SUMS" "$WS_FIXTURE/${stem}.tar.gz" "$destination/"
+`,
+          { mode: 0o755 },
+        );
+        for (const command of ["curl", "wget"]) {
+          NodeFS.writeFileSync(
+            NodePath.join(bin, command),
+            '#!/bin/sh\ntouch "$WS_FIXTURE/public-fetch"\nexit 77\n',
+            { mode: 0o755 },
+          );
+        }
+        const script = SshTunnel.buildRemoteT3RunnerScript({ archiveVersion: version });
+        const env = {
+          ...process.env,
+          HOME: NodePath.join(root, "home"),
+          PATH: `${bin}:/usr/bin:/bin`,
+          WS_FIXTURE: root,
+        };
+        const result = NodeChildProcess.spawnSync(
+          "/bin/sh",
+          ["-c", script, "runner", "--version"],
+          {
+            env,
+            encoding: "utf8",
+          },
+        );
+        assert.equal(result.status, 0, result.stderr);
+        assert.equal(result.stdout.trim(), `t3 v${version}`);
+        const installed = NodePath.join(env.HOME, ".t3/runtime/versions", version);
+        assert.equal(
+          NodeFS.readFileSync(NodePath.join(installed, ".install-complete"), "utf8").trim(),
+          version,
+        );
+        assert.isFalse(NodeFS.existsSync(NodePath.join(root, "public-fetch")));
+        const gh = NodePath.join(bin, "gh");
+        const authenticatedGh = NodeFS.readFileSync(gh, "utf8");
+        NodeFS.writeFileSync(gh, "#!/bin/sh\nexit 4\n", { mode: 0o755 });
+        const cached = NodeChildProcess.spawnSync(
+          "/bin/sh",
+          ["-c", script, "runner", "--version"],
+          {
+            env,
+            encoding: "utf8",
+          },
+        );
+        assert.equal(cached.status, 0, cached.stderr);
+        NodeFS.rmSync(installed, { recursive: true });
+        const denied = NodeChildProcess.spawnSync(
+          "/bin/sh",
+          ["-c", script, "runner", "--version"],
+          {
+            env,
+            encoding: "utf8",
+          },
+        );
+        assert.notEqual(denied.status, 0);
+        assert.include(denied.stderr, "Check gh authentication");
+        assert.isFalse(NodeFS.existsSync(NodePath.join(root, "public-fetch")));
+        NodeFS.rmSync(gh);
+        const missing = NodeChildProcess.spawnSync(
+          "/bin/sh",
+          ["-c", script, "runner", "--version"],
+          {
+            env,
+            encoding: "utf8",
+          },
+        );
+        assert.notEqual(missing.status, 0);
+        assert.include(missing.stderr, "requires GitHub CLI authenticated");
+        assert.isFalse(NodeFS.existsSync(NodePath.join(root, "public-fetch")));
+        NodeFS.writeFileSync(gh, authenticatedGh, { mode: 0o755 });
+        NodeFS.writeFileSync(
+          NodePath.join(root, "SHA256SUMS"),
+          `${"0".repeat(64)}  ${stem}.tar.gz\n`,
+        );
+        const corrupted = NodeChildProcess.spawnSync(
+          "/bin/sh",
+          ["-c", script, "runner", "--version"],
+          {
+            env,
+            encoding: "utf8",
+          },
+        );
+        assert.notEqual(corrupted.status, 0);
+        assert.include(corrupted.stderr, "Checksum mismatch");
+        assert.isFalse(NodeFS.existsSync(NodePath.join(installed, ".install-complete")));
+      } finally {
+        NodeFS.rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
+
   it("rejects archive versions that are not a single exact version segment", () => {
     for (const archiveVersion of [
       "../other",
@@ -124,7 +272,7 @@ describe("ssh tunnel scripts", () => {
     );
     const layerSpawner = Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner);
     const layerProcess = Layer.merge(
-      Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
+      Layer.mergeAll(NodeServices.layer, PlatformNodeCrypto.layer),
       layerSpawner,
     );
 
@@ -157,7 +305,7 @@ describe("ssh tunnel scripts", () => {
     );
     const layerSpawner = Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner);
     const layerProcess = Layer.merge(
-      Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
+      Layer.mergeAll(NodeServices.layer, PlatformNodeCrypto.layer),
       layerSpawner,
     );
     return Effect.gen(function* () {
@@ -185,7 +333,7 @@ describe("ssh tunnel scripts", () => {
       );
       const layer = Layer.mergeAll(
         NodeServices.layer,
-        NodeCrypto.layer,
+        PlatformNodeCrypto.layer,
         Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
         Layer.succeed(HttpClient.HttpClient, hangingHttpClient),
         Layer.succeed(NetService.NetService, testNetService),
@@ -243,7 +391,7 @@ describe("ssh tunnel scripts", () => {
       );
       const layer = Layer.mergeAll(
         NodeServices.layer,
-        NodeCrypto.layer,
+        PlatformNodeCrypto.layer,
         Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
         Layer.succeed(HttpClient.HttpClient, hangingHttpClient),
         Layer.succeed(NetService.NetService, testNetService),
@@ -308,7 +456,7 @@ describe("ssh tunnel scripts", () => {
       );
       const layer = Layer.mergeAll(
         NodeServices.layer,
-        NodeCrypto.layer,
+        PlatformNodeCrypto.layer,
         Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
         Layer.succeed(HttpClient.HttpClient, testHttpClient),
         Layer.succeed(NetService.NetService, testNetService),
@@ -413,7 +561,7 @@ describe("ssh tunnel scripts", () => {
         );
         const layer = Layer.mergeAll(
           NodeServices.layer,
-          NodeCrypto.layer,
+          PlatformNodeCrypto.layer,
           Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
           Layer.succeed(HttpClient.HttpClient, testHttpClient),
           Layer.succeed(NetService.NetService, testNetService),
