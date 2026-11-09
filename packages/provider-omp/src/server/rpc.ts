@@ -78,12 +78,14 @@ export interface OmpRpcConnection {
     record: OmpRpcRecord,
     timeoutMs?: number,
   ) => Effect.Effect<unknown, OmpRpcError | OmpRpcTimeoutError>;
+  readonly ready: Effect.Effect<void, OmpRpcError | OmpRpcTimeoutError>;
   readonly events: Queue.Queue<OmpRpcRecord, OmpRpcError>;
   readonly exited: Effect.Effect<number, OmpRpcError>;
   readonly terminate: Effect.Effect<void>;
 }
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+const STARTUP_TIMEOUT_MS = 60_000;
 const TERMINATION_GRACE = Duration.seconds(1);
 
 interface PendingOmpRequest {
@@ -251,6 +253,7 @@ export const makeOmpRpcConnection = Effect.fnUntraced(function* (options: OmpRpc
   const events = yield* Queue.unbounded<OmpRpcRecord, OmpRpcError>();
   const outgoing = yield* Queue.unbounded<Uint8Array, OmpRpcError>();
   const transportDown = yield* Deferred.make<never, OmpRpcError>();
+  const ready = yield* Deferred.make<void>();
   const exitDeferred = yield* Deferred.make<number, OmpRpcError>();
   let nextRequestId = 0;
 
@@ -268,6 +271,7 @@ export const makeOmpRpcConnection = Effect.fnUntraced(function* (options: OmpRpc
   const routeRecord =
     /* Protocol records and writes include streaming deltas; avoid a span per record. */
     Effect.fnUntraced(function* (record: OmpRpcRecord) {
+      if (record["type"] === "ready") yield* Deferred.succeed(ready, undefined);
       if (record["type"] === "response" && typeof record["id"] === "string") {
         const pending = pendingRequests.get(record["id"]);
         if (pending !== undefined) {
@@ -440,6 +444,19 @@ export const makeOmpRpcConnection = Effect.fnUntraced(function* (options: OmpRpc
   return {
     send,
     request,
+    ready: Effect.raceFirst(Deferred.await(ready), Deferred.await(transportDown)).pipe(
+      Effect.timeoutOrElse({
+        duration: Duration.millis(STARTUP_TIMEOUT_MS),
+        orElse: () =>
+          Effect.fail(
+            new OmpRpcTimeoutError({
+              operation: "startup",
+              timeoutMs: STARTUP_TIMEOUT_MS,
+            }),
+          ),
+      }),
+      Effect.withSpan("OmpRpc.awaitReady"),
+    ),
     events,
     exited: Deferred.await(exitDeferred),
     terminate: failTransport(

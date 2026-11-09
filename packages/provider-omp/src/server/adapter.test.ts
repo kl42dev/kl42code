@@ -16,6 +16,9 @@ import {
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Deferred from "effect/Deferred";
+import * as Fiber from "effect/Fiber";
+import * as TestClock from "effect/testing/TestClock";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
@@ -64,6 +67,8 @@ const makeFakeOmp = Effect.gen(function* () {
   const requests = yield* Queue.unbounded<OmpRpcRecord>();
   const emit = (record: OmpRpcRecord) =>
     Queue.offer(stdout, new TextEncoder().encode(`${encodeJsonLine(record)}\n`));
+  const startup = yield* Deferred.make<void>();
+  let slowStartup = false;
   let buffered = "";
   let todoPhases: unknown = [];
   let capabilities: unknown = {};
@@ -74,8 +79,12 @@ const makeFakeOmp = Effect.gen(function* () {
   let relocateOnTitle = false;
   let sessionClaimed = false;
   const spawner = ChildProcessSpawner.make(() =>
-    Effect.succeed(
-      ChildProcessSpawner.makeHandle({
+    Effect.gen(function* () {
+      if (!slowStartup) {
+        yield* emit({ type: "ready", protocolVersion: 1 });
+        yield* Deferred.succeed(startup, undefined);
+      }
+      return ChildProcessSpawner.makeHandle({
         pid: ChildProcessSpawner.ProcessId(FAKE_PID),
         exitCode: Effect.never,
         isRunning: Effect.succeed(true),
@@ -83,6 +92,7 @@ const makeFakeOmp = Effect.gen(function* () {
         unref: Effect.succeed(Effect.void),
         stdin: Sink.forEach((chunk: Uint8Array) =>
           Effect.gen(function* () {
+            yield* Deferred.await(startup);
             buffered += new TextDecoder().decode(chunk);
             const lines = buffered.split("\n");
             buffered = lines.pop() ?? "";
@@ -144,8 +154,8 @@ const makeFakeOmp = Effect.gen(function* () {
         all: Stream.empty,
         getInputFd: () => Sink.drain,
         getOutputFd: () => Stream.empty,
-      }),
-    ),
+      });
+    }),
   );
   const takeRequest = (type: string) =>
     Effect.gen(function* () {
@@ -156,6 +166,12 @@ const makeFakeOmp = Effect.gen(function* () {
     });
   return {
     spawner,
+    delayStartup: () => {
+      slowStartup = true;
+    },
+    finishStartup: emit({ type: "ready", protocolVersion: 1 }).pipe(
+      Effect.andThen(Deferred.succeed(startup, undefined)),
+    ),
     getPlanMode: () => planModeEnabled,
     setNativeSession: (id: string, path: string) => {
       nativeSessionId = id;
@@ -284,6 +300,43 @@ const startTurn = Effect.fnUntraced(function* (
 });
 
 describe("OmpAdapterV2", () => {
+  it.effect("allows startup to exceed the command deadline before enabling ask dialogs", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeOmp;
+      fake.delayStartup();
+      const { runtime } = yield* openRuntime(fake);
+      const registration = yield* runtime
+        .ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: modelSelection("default"),
+          runtimePolicy,
+        })
+        .pipe(Effect.forkScoped);
+      yield* TestClock.adjust("20 seconds");
+      yield* fake.finishStartup;
+      const thread = yield* Fiber.join(registration);
+      assert.equal(thread.nativeThreadRef?.nativeId, FAKE_SESSION_FILE);
+      const dialog = yield* fake.takeRequest("set_ask_dialog");
+      assert.equal(dialog["enabled"], true);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+  it.effect("reports a startup timeout when OMP never becomes ready", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeOmp;
+      fake.delayStartup();
+      const { runtime } = yield* openRuntime(fake);
+      const registration = yield* runtime
+        .ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: modelSelection("default"),
+          runtimePolicy,
+        })
+        .pipe(Effect.flip, Effect.forkScoped);
+      yield* TestClock.adjust("60 seconds");
+      const failure = yield* Fiber.join(registration);
+      assert.include(String(failure.cause), "Omp RPC startup failed: timed out after 60000ms.");
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
   it.effect("refuses to bind a native resume that relocates during the ownership claim", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -1002,6 +1055,8 @@ describe("OmpAdapterV2", () => {
         ),
       );
       const error = yield* Queue.take(connection.events).pipe(Effect.flip);
+      const startupError = yield* connection.ready.pipe(Effect.flip);
+      assert.equal(startupError, error);
       assert.equal(error.operation, "extension");
       assert.notInclude(error.message, "secret-token");
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),

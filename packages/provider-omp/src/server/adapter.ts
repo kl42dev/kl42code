@@ -2993,6 +2993,8 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
             "Cannot switch Omp threads while native work is awaiting a turn",
           );
         }
+        // OMP loads extensions and MCP before accepting RPC; startup has its own deadline.
+        yield* connection.ready;
         const existing = threadInput.existingProviderThread;
         let resumeId = existing?.nativeThreadRef?.nativeId;
         let resumeSessionId: string | undefined;
