@@ -51,6 +51,17 @@ function reportFailure(title: string, result: AtomCommandResult<unknown, unknown
   });
 }
 
+interface LoadedConfiguration {
+  readonly projectId: ProjectId | null;
+  readonly roles: OmpModelRolesState;
+  readonly settings: OmpSettingsState | null;
+}
+
+// OMP lists -1 as "default" among numeric choices and accepts either spelling back.
+function choiceMatches(option: string, value: unknown): boolean {
+  return (option === "default" ? -1 : Number(option)) === value;
+}
+
 function settingText(value: unknown): string {
   if (value === undefined || value === null) return "";
   return typeof value === "object" ? JSON.stringify(value) : String(value);
@@ -87,14 +98,18 @@ function OmpSettingControl(props: {
     );
   }
   if ((entry.kind === "enum" || entry.kind === "submenu") && (entry.options?.length ?? 0) > 0) {
-    const current = settingText(entry.value);
+    const current =
+      entry.valueType === "number"
+        ? (entry.options?.find((option) => choiceMatches(option.value, entry.value))?.value ??
+          settingText(entry.value))
+        : settingText(entry.value);
     return (
       <Select
         value={current}
         disabled={props.disabled}
         onValueChange={(value) => {
           if (value === null || value === current) return;
-          props.onChange(entry.valueType === "number" ? Number(value) : value);
+          props.onChange(value);
         }}
       >
         <SelectTrigger aria-label={entry.label} className="w-44" size="sm">
@@ -197,13 +212,16 @@ export function OmpConfigurationSection(props: OmpConfigurationSectionProps) {
   const setSetting = useAtomCommand(serverEnvironment.setOmpSetting, { reportFailure: false });
 
   const [projectId, setProjectId] = useState<ProjectId | null>(null);
-  const [roles, setRoles] = useState<OmpModelRolesState | null>(null);
-  const [settings, setSettings] = useState<OmpSettingsState | null>(null);
+  const [loaded, setLoaded] = useState<LoadedConfiguration | null>(null);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState<string | null>(null);
   const [tab, setTab] = useState("model");
   const [query, setQuery] = useState("");
 
+  // Only what was read for the selected target is shown or edited; another target's values never are.
+  const current = loaded !== null && loaded.projectId === projectId ? loaded : null;
+  const roles = current?.roles ?? null;
+  const settings = current?.settings ?? null;
   const target = { instanceId, projectId };
   const canEdit = canManage && !props.readOnly;
   const busy = loading || saving !== null;
@@ -218,11 +236,20 @@ export function OmpConfigurationSection(props: OmpConfigurationSectionProps) {
       canManage ? getSettings({ environmentId, input }) : Promise.resolve(null),
     ]);
     setLoading(false);
-    if (nextRoles._tag === "Success") setRoles(nextRoles.value);
-    else reportFailure("Could not read OMP model roles", nextRoles);
-    if (nextSettings === null) return;
-    if (nextSettings._tag === "Success") setSettings(nextSettings.value);
-    else reportFailure("Could not read OMP settings", nextSettings);
+    if (nextRoles._tag !== "Success") reportFailure("Could not read OMP model roles", nextRoles);
+    if (nextSettings !== null && nextSettings._tag !== "Success") {
+      reportFailure("Could not read OMP settings", nextSettings);
+    }
+    setLoaded((previous) => {
+      const same = previous !== null && previous.projectId === nextProjectId ? previous : null;
+      const nextRoleState = nextRoles._tag === "Success" ? nextRoles.value : same?.roles;
+      if (nextRoleState === undefined) return null;
+      return {
+        projectId: nextProjectId,
+        roles: nextRoleState,
+        settings: nextSettings?._tag === "Success" ? nextSettings.value : (same?.settings ?? null),
+      };
+    });
   };
 
   const changeSetting = async (entry: OmpSettingEntry, change: { readonly value?: unknown }) => {
@@ -236,14 +263,17 @@ export function OmpConfigurationSection(props: OmpConfigurationSectionProps) {
       reportFailure(`Could not change ${entry.label}`, result);
       return;
     }
-    setSettings((current) =>
-      current === null
-        ? current
+    setLoaded((previous) =>
+      previous === null || previous.projectId !== target.projectId || previous.settings === null
+        ? previous
         : {
-            ...current,
-            settings: current.settings.map((candidate) =>
-              candidate.path === entry.path ? result.value : candidate,
-            ),
+            ...previous,
+            settings: {
+              ...previous.settings,
+              settings: previous.settings.settings.map((candidate) =>
+                candidate.path === entry.path ? result.value : candidate,
+              ),
+            },
           },
     );
   };
@@ -266,8 +296,13 @@ export function OmpConfigurationSection(props: OmpConfigurationSectionProps) {
       input: { ...target, role: role.role, model, scope: projectRoles ? "project" : "global" },
     });
     setSaving(null);
-    if (result._tag === "Success") setRoles(result.value);
-    else reportFailure(`Could not change the ${role.name} model`, result);
+    if (result._tag === "Success") {
+      setLoaded((previous) =>
+        previous === null || previous.projectId !== target.projectId
+          ? previous
+          : { ...previous, roles: result.value },
+      );
+    } else reportFailure(`Could not change the ${role.name} model`, result);
   };
 
   if (!canReadRoles) return null;
@@ -297,7 +332,7 @@ export function OmpConfigurationSection(props: OmpConfigurationSectionProps) {
               if (value === null) return;
               const next = value === MACHINE ? null : (value as ProjectId);
               setProjectId(next);
-              if (roles !== null) void load(next);
+              if (loaded !== null) void load(next);
             }}
           >
             <SelectTrigger aria-label="Where OMP model roles apply" className="w-44" size="sm">
@@ -428,7 +463,9 @@ export function OmpConfigurationSection(props: OmpConfigurationSectionProps) {
                   resetAction={
                     entry.isSet &&
                     canEdit &&
-                    settingText(entry.value) !== settingText(entry.defaultValue) ? (
+                    // OMP withholds a stored credential's value, so it never matches a default.
+                    (entry.secret === true ||
+                      settingText(entry.value) !== settingText(entry.defaultValue)) ? (
                       <Button
                         type="button"
                         size="xs"
