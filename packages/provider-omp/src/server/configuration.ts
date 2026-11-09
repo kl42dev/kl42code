@@ -98,10 +98,21 @@ const decodeRoles = Schema.decodeUnknownEffect(OmpModelRolesState);
 
 export function makeOmpConfiguration(settings: OmpSettings, environment: NodeJS.ProcessEnv) {
   const permits = Semaphore.makeUnsafe(OMP_CONFIGURATION_PERMITS);
+  // A semaphore wakes the first waiter that fits, so reads would overtake a waiting write.
+  // Callers take their permits one at a time, in arrival order.
+  const admission = Semaphore.makeUnsafe(1);
+  const holding =
+    (held: number) =>
+    <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+      Effect.uninterruptibleMask((restore) =>
+        restore(admission.withPermit(Semaphore.take(permits, held))).pipe(
+          Effect.andThen(restore(effect).pipe(Effect.ensuring(Semaphore.release(permits, held)))),
+        ),
+      );
   // The deadline includes queueing, so a hung OMP cannot keep later callers waiting unanswered.
   const run = (cwd: string | undefined, record: OmpRpcRecord, held: number) =>
     request({ settings, environment, cwd, record }).pipe(
-      Semaphore.withPermits(permits, held),
+      holding(held),
       Effect.timeoutOrElse({
         duration: OMP_CONFIGURATION_TIMEOUT_MS,
         orElse: () => {

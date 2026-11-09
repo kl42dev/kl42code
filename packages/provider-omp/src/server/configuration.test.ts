@@ -36,10 +36,13 @@ const HANG = Symbol("hang");
 const EXIT = Symbol("exit");
 
 /**
- * Answers each command from `replies`, after `gate` opens when one is given; a command without a
+ * Answers each command from `replies`, after its entry in `gates` opens; a command without a
  * reply is unknown to this runtime. Each spawn is recorded with the number of processes alive then.
  */
-const makeFakeOmp = (replies: Record<string, unknown>, gate?: Deferred.Deferred<void>) =>
+const makeFakeOmp = (
+  replies: Record<string, unknown>,
+  gates: Record<string, Deferred.Deferred<void>> = {},
+) =>
   Effect.sync(() => {
     const received: Array<Record<string, unknown>> = [];
     const spawns: Array<{ cwd: string | undefined; alive: number; command?: string }> = [];
@@ -83,6 +86,7 @@ const makeFakeOmp = (replies: Record<string, unknown>, gate?: Deferred.Deferred<
                   yield* Queue.end(stdout);
                   continue;
                 }
+                const gate = gates[type];
                 if (gate !== undefined) yield* Deferred.await(gate);
                 const response = { type: "response", id: record["id"], command: type };
                 yield* emit(
@@ -225,7 +229,7 @@ it.effect("runs at most two OMP processes per instance and gives a write its own
         get_model_roles: ROLES,
         set_setting: STORAGE_SETTING,
       },
-      gate,
+      { get_settings: gate, get_model_roles: gate, set_setting: gate },
     );
     const requests = yield* Effect.all(
       [
@@ -249,5 +253,96 @@ it.effect("runs at most two OMP processes per instance and gives a write its own
     assert.equal(omp.spawns.length, 4);
     assert.equal(omp.maxAlive(), 2);
     assert.equal(omp.spawns.find((spawn) => spawn.command === "set_setting")?.alive, 0);
+  }),
+);
+
+it.effect("does not let reads that arrive after a waiting write overtake it", () =>
+  Effect.gen(function* () {
+    const settingsGate = yield* Deferred.make<void>();
+    const rolesGate = yield* Deferred.make<void>();
+    const omp = yield* makeFakeOmp(
+      {
+        get_settings: { tabs: [], settings: [] },
+        get_model_roles: ROLES,
+        set_setting: STORAGE_SETTING,
+      },
+      { get_settings: settingsGate, get_model_roles: rolesGate },
+    );
+    const settle = TestClock.adjust("1 second");
+    const firstRead = yield* Effect.forkChild(omp.run(omp.configuration.getSettings("/work/app")));
+    yield* settle;
+    const secondRead = yield* Effect.forkChild(
+      omp.run(omp.configuration.getModelRoles("/work/app")),
+    );
+    yield* settle;
+    const write = yield* Effect.forkChild(
+      omp.run(
+        omp.configuration.setSetting({
+          cwd: "/work/app",
+          path: "modelRoleStorage",
+          value: "project",
+        }),
+      ),
+    );
+    yield* settle;
+    const laterRead = yield* Effect.forkChild(omp.run(omp.configuration.getSettings("/work/app")));
+    yield* settle;
+
+    // One read finishes while the other still holds its permit: the write still cannot run,
+    // and the read that came after it must keep waiting behind it.
+    yield* Deferred.succeed(settingsGate, undefined);
+    yield* Fiber.join(firstRead);
+    yield* settle;
+    assert.deepEqual(
+      omp.spawns.map((spawn) => spawn.command),
+      ["get_settings", "get_model_roles"],
+    );
+
+    yield* Deferred.succeed(rolesGate, undefined);
+    yield* Fiber.join(secondRead);
+    yield* Fiber.join(write);
+    yield* Fiber.join(laterRead);
+    assert.deepEqual(
+      omp.spawns.map((spawn) => spawn.command),
+      ["get_settings", "get_model_roles", "set_setting", "get_settings"],
+    );
+    assert.equal(omp.spawns[2]?.alive, 0);
+  }),
+);
+
+it.effect("frees the queue when requests waiting behind a hung OMP time out", () =>
+  Effect.gen(function* () {
+    const omp = yield* makeFakeOmp({
+      get_model_roles: HANG,
+      set_setting: HANG,
+      get_settings: { tabs: [], settings: [] },
+    });
+    const queued = yield* Effect.all(
+      [
+        Effect.flip(omp.run(omp.configuration.getModelRoles("/work/app"))),
+        Effect.flip(omp.run(omp.configuration.getModelRoles("/work/app"))),
+        Effect.flip(
+          omp.run(
+            omp.configuration.setSetting({
+              cwd: "/work/app",
+              path: "modelRoleStorage",
+              value: "project",
+            }),
+          ),
+        ),
+        Effect.flip(omp.run(omp.configuration.getModelRoles("/work/app"))),
+      ],
+      { concurrency: "unbounded" },
+    ).pipe(Effect.forkChild);
+    yield* TestClock.adjust("30 seconds");
+    const failures = yield* Fiber.join(queued);
+    assert.deepEqual(
+      failures.map((failure) => failure.reason),
+      ["failed", "failed", "failed", "failed"],
+    );
+    assert.equal(omp.alive(), 0);
+
+    const settings = yield* omp.run(omp.configuration.getSettings("/work/app"));
+    assert.deepEqual(settings.settings, []);
   }),
 );
