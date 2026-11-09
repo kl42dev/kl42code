@@ -1264,8 +1264,8 @@ function ProviderInstanceRow({
 }) {
   const allProjects = useProjects();
   const secretSources = useSecretSources(environmentId);
-  const acpProjects =
-    mode === "editor" && liveProvider?.driver === "acpRegistry"
+  const instanceProjects =
+    mode === "editor" && (liveProvider?.driver === "acpRegistry" || liveProvider?.driver === "omp")
       ? allProjects.filter((project) => project.environmentId === environmentId)
       : undefined;
   const instance = explicitInstance ?? { driver };
@@ -1303,7 +1303,7 @@ function ProviderInstanceRow({
     <ProviderInstanceCard
       environmentId={environmentId}
       secretSources={secretSources}
-      acpProjects={acpProjects}
+      instanceProjects={instanceProjects}
       projectOverride={projectOverride}
       onAcceptUrlAuth={
         readOnly ? undefined : (action) => actions.acceptUrlAuthentication(instanceId, action)

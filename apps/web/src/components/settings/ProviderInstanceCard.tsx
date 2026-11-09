@@ -68,6 +68,7 @@ import { ProviderAccentColorPicker } from "./ProviderAccentColorPicker";
 import { RedactedSensitiveText } from "./RedactedSensitiveText";
 import { SettingResetButton, SettingsRow, SettingsSection } from "./settingsLayout";
 import { AcpSessionManagementSection } from "./AcpSessionManagementSection";
+import { OmpConfigurationSection } from "./OmpConfigurationSection";
 import { FoldedSettingsSection } from "./FoldedSettingsSection";
 import { readCodexSetupMode } from "./CodexSetupSection.logic";
 import {
@@ -679,7 +680,7 @@ interface ProviderInstanceCardProps {
   readonly environmentId?: EnvironmentId | undefined;
   readonly secretSources?: ReadonlyArray<SecretSource>;
   readonly projectOverride?: ProjectOverrideControl | undefined;
-  readonly acpProjects?:
+  readonly instanceProjects?:
     | ReadonlyArray<{
         readonly id: ProjectId;
         readonly title: string;
@@ -688,7 +689,7 @@ interface ProviderInstanceCardProps {
     | undefined;
 }
 
-const EMPTY_ACP_PROJECTS: NonNullable<ProviderInstanceCardProps["acpProjects"]> = [];
+const NO_INSTANCE_PROJECTS: NonNullable<ProviderInstanceCardProps["instanceProjects"]> = [];
 const NO_SECRET_SOURCES: ReadonlyArray<SecretSource> = [];
 const NO_CUSTOM_MODELS: ReadonlyArray<CustomModelDefinition> = [];
 
@@ -721,7 +722,7 @@ export function ProviderInstanceCard({
   isUpdating = false,
   onAcceptUrlAuth,
   environmentId,
-  acpProjects = EMPTY_ACP_PROJECTS,
+  instanceProjects = NO_INSTANCE_PROJECTS,
   secretSources = NO_SECRET_SOURCES,
   projectOverride,
 }: ProviderInstanceCardProps) {
@@ -1367,7 +1368,15 @@ export function ProviderInstanceCard({
           environmentId={environmentId}
           instanceId={instanceId}
           provider={liveProvider}
-          projects={acpProjects}
+          projects={instanceProjects}
+          readOnly={readOnly}
+        />
+      ) : null}
+      {environmentId !== undefined && liveProvider?.driver === "omp" && liveProvider.enabled ? (
+        <OmpConfigurationSection
+          environmentId={environmentId}
+          instanceId={instanceId}
+          projects={instanceProjects}
           readOnly={readOnly}
         />
       ) : null}
