@@ -16,6 +16,10 @@ import { act, render } from "../../../test/render";
 
 type SessionResult = AsyncResult.AsyncResult<AuthSessionState, Error>;
 type Project = { id: ProjectId; environmentId: EnvironmentId; workspaceRoot: string };
+type CreateProjectInput = {
+  environmentId: EnvironmentId;
+  input: { projectId: ProjectId; workspaceRoot: string };
+};
 const state = vi.hoisted(() => ({
   selectedEnvironment: "primary",
   addedEnvironments: [] as string[],
@@ -164,6 +168,35 @@ function candidate(path: string): AgentSessionProjectCandidate {
   };
 }
 
+function recordProject({ environmentId, input }: CreateProjectInput) {
+  appAtomRegistry.set(projectsAtom(), [
+    ...appAtomRegistry.get(projectsAtom()),
+    { id: input.projectId, environmentId, workspaceRoot: input.workspaceRoot },
+  ]);
+  return AsyncResult.success(undefined);
+}
+
+// Resolves once the project reaches the mocked projects atom; the real helper's timeout is
+// replaced per test with a rejection.
+function waitForRecordedProject(ref: { environmentId: EnvironmentId; projectId: string }) {
+  const find = () =>
+    appAtomRegistry
+      .get(projectsAtom())
+      .find(
+        (project) => project.id === ref.projectId && project.environmentId === ref.environmentId,
+      );
+  return new Promise<Project>((resolve) => {
+    const current = find();
+    if (current) return resolve(current);
+    const unsubscribe = appAtomRegistry.subscribe(projectsAtom(), () => {
+      const project = find();
+      if (!project) return;
+      unsubscribe();
+      resolve(project);
+    });
+  });
+}
+
 function button(label: string) {
   const found = [...document.querySelectorAll("button")].find(
     (element) => element.textContent?.trim() === label,
@@ -197,7 +230,9 @@ function setup() {
   state.providers = Atom.make<ReadonlyArray<never>>([]).pipe(Atom.keepAlive);
   state.config = Atom.make(null).pipe(Atom.keepAlive);
   state.candidates = [candidate("/projects/first"), candidate("/projects/second")];
-  state.createProject.mockReset();
+  state.createProject
+    .mockReset()
+    .mockImplementation(async (input: CreateProjectInput) => recordProject(input));
   state.importThreads
     .mockReset()
     .mockResolvedValue(AsyncResult.success({ importedCount: 1, skippedCount: 0 }));
@@ -205,7 +240,7 @@ function setup() {
   state.completeOnboarding.mockReset().mockResolvedValue(undefined);
   state.scan.mockReset();
   state.refreshScan.mockReset();
-  state.waitForProject.mockReset();
+  state.waitForProject.mockReset().mockImplementation(waitForRecordedProject);
   return now;
 }
 
