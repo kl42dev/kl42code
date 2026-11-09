@@ -1,3 +1,4 @@
+import * as NodeModule from "node:module";
 import * as NodeURL from "node:url";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -6,6 +7,8 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+
+import { cliUndiciPlugin } from "./cli-undici-plugin.ts";
 
 import { findEsmImportsOfExternalPackages } from "./cli-executable-imports.ts";
 
@@ -268,4 +271,25 @@ describe("findEsmImportsOfExternalPackages", () => {
     const source = 'const { FileFinder } = createRequire(import.meta.url)("@ff-labs/fff-node");';
     assert.deepStrictEqual(findEsmImportsOfExternalPackages(source), []);
   });
+});
+
+it("loads Effect's Undici facade through the same file-backed runtime module", async () => {
+  const require = NodeModule.createRequire(import.meta.url);
+  const facadePath = require.resolve("@effect/platform-node/Undici");
+  const source = 'import Undici from "undici"; export * from "undici"; export default Undici;';
+  const transformed = cliUndiciPlugin().transform(source, facadePath);
+  assert.ok(transformed);
+  assert.deepStrictEqual(findEsmImportsOfExternalPackages(transformed.code), []);
+  const runtime = NodeModule.createRequire(facadePath)("undici");
+  const executable = transformed.code.replaceAll(
+    "import.meta.url",
+    JSON.stringify(NodeURL.pathToFileURL(facadePath).href),
+  );
+  const facade = await import(
+    /* @vite-ignore */ `data:text/javascript,${encodeURIComponent(executable)}`
+  );
+  assert.strictEqual(facade.default, runtime);
+  for (const name of Object.keys(runtime)) {
+    assert.strictEqual(facade[name], runtime[name], name);
+  }
 });
