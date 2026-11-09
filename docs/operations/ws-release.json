@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "sourceRepository": "https://github.com/klukacin/t3code-ws",
+  "artifactRepository": "https://github.com/klukacin/t3code-ws-releases",
+  "contributionRepository": "https://github.com/klukacin/t3code",
+  "upstream": {
+    "repository": "https://github.com/pingdotgg/t3code",
+    "commit": "4c8eb1dfd503fa94986c51b84532604c2abe54bb",
+    "integrationMode": "manual"
+  },
+  "versionPolicy": {
+    "format": "<base-version>-nightly.<baseline-date>.ws-<series>.<revision>",
+    "baseVersion": "0.1.8",
+    "baselineDate": "20261109",
+    "series": 900003,
+    "nextRevision": 1,
+    "nextVersion": "0.1.8-nightly.20261109.ws-900003.1"
+  },
+  "legacyRelease": "0.1.8-nightly.20261109.900002",
+  "automaticFeedEnabled": false,
+  "latestPublishedRelease": "0.1.8-nightly.20261109.ws-900002.1"
+}

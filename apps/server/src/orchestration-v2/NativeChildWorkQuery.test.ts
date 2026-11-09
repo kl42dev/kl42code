@@ -4,6 +4,9 @@ import { expect, it } from "@effect/vitest";
 import { ProviderInstanceId, ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as ProviderSessionManager from "./ProviderSessionManager.ts";
+import { NodeId } from "@t3tools/contracts";
 
 import * as ServerConfig from "../config.ts";
 import { resolveAntigravityInstanceDirectories } from "../provider/antigravityAuthSupport.ts";
@@ -79,6 +82,11 @@ const readChildren = (olderRun: string) =>
     Effect.provide(
       NativeChildWorkQuery.layer.pipe(
         Layer.provide(
+          Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+            get: () => Effect.succeedNone,
+          }),
+        ),
+        Layer.provide(
           Layer.mock(ThreadManagement.ThreadManagementService)({
             getThreadRecords: () => Effect.succeed(records(olderRun) as never),
           }),
@@ -96,6 +104,102 @@ it.layer(
     ),
   ),
 )("NativeChildWorkQuery", (it) => {
+  it.effect(
+    "routes only owned native children to the live session and refuses finished steering",
+    () =>
+      Effect.gen(function* () {
+        const parentId = ThreadId.make("parent");
+        const childId = NodeId.make("child");
+        let status = "running";
+        let owner = parentId;
+        let available = true;
+        let reads = 0;
+        let steers = 0;
+        const query = yield* NativeChildWorkQuery.NativeChildWorkQuery.pipe(
+          Effect.provide(
+            NativeChildWorkQuery.layer.pipe(
+              Layer.provide(
+                Layer.mock(ThreadManagement.ThreadManagementService)({
+                  getThreadRecords: () =>
+                    Effect.succeed({
+                      thread: { id: parentId },
+                      subagents: [
+                        {
+                          id: childId,
+                          threadId: owner,
+                          origin: "provider_native",
+                          driver: "omp",
+                          providerInstanceId: "omp",
+                          runId: "run",
+                          nativeTaskRef: { nativeId: "native" },
+                          status,
+                        },
+                      ],
+                      runs: [{ id: "run", providerThreadId: "provider" }],
+                      providerThreads: [
+                        {
+                          id: "provider",
+                          appThreadId: parentId,
+                          driver: "omp",
+                          providerInstanceId: "omp",
+                          providerSessionId: "session",
+                        },
+                      ],
+                    } as never),
+                }),
+              ),
+              Layer.provide(
+                Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+                  get: () =>
+                    Effect.succeed(
+                      available
+                        ? Option.some({
+                            driver: "omp",
+                            instanceId: "omp",
+                            providerSessionId: "session",
+                            readSubagentWork: () =>
+                              Effect.sync(() => {
+                                reads++;
+                                return {
+                                  conversationId: "native",
+                                  role: "worker",
+                                  prompt: "",
+                                  steps: [],
+                                  truncated: false,
+                                  canSteer: true,
+                                };
+                              }),
+                            steerSubagent: () =>
+                              Effect.sync(() => {
+                                steers++;
+                              }),
+                          } as never)
+                        : Option.none(),
+                    ),
+                }),
+              ),
+            ),
+          ),
+        );
+        const target = { threadId: parentId, subagentId: childId };
+        expect((yield* query.getNativeChildWork(target)).children).toHaveLength(1);
+        yield* query.steerNativeChild({ ...target, message: "Continue" });
+        status = "completed";
+        expect((yield* query.getNativeChildWork(target)).children[0]?.canSteer).toBe(false);
+        expect(
+          (yield* query.steerNativeChild({ ...target, message: "Too late" }).pipe(Effect.exit))
+            ._tag,
+        ).toBe("Failure");
+        owner = ThreadId.make("other");
+        expect((yield* query.getNativeChildWork(target).pipe(Effect.exit))._tag).toBe("Failure");
+        owner = parentId;
+        available = false;
+        expect((yield* query.getNativeChildWork(target).pipe(Effect.exit))._tag).toBe("Failure");
+        expect(reads).toBe(2);
+        expect(steers).toBe(1);
+      }),
+  );
+
   it.effect("weighs only batches from the same agent session", () =>
     Effect.gen(function* () {
       const { stateDir } = yield* ServerConfig.ServerConfig;

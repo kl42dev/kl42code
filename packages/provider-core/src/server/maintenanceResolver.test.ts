@@ -1160,28 +1160,49 @@ it.layer(
   );
 
   it.effect.skipIf(windowsHost)(
-    "switches to bun updates when the resolved binary lives in bun's global bin",
+    "proves the Bun package root and selects its executable over another installation",
     () =>
       Effect.gen(function* () {
         const tempDir = yield* makeTempDir("t3-bun-capabilities");
-        const bunBinDir = NodePath.join(tempDir, ".bun", "bin");
-        writeExecutable(NodePath.join(bunBinDir, "package-tool"));
-
-        const capabilities = yield* resolveProviderMaintenanceCapabilitiesEffect(
-          packageToolUpdate,
-          {
-            binaryPath: "package-tool",
-            env: { PATH: bunBinDir },
-          },
-        ).pipe(
-          Effect.provideService(HostProcess.Platform, "darwin"),
-          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn),
-        );
-
-        expect(capabilities.update).toMatchObject({
-          command: "bun i -g @example/package-tool@latest",
-          lockKey: "bun-global",
-        });
+        const bin = NodePath.join(tempDir, "custom", "bin");
+        const other = NodePath.join(tempDir, "other", "bin");
+        const root = NodePath.join(tempDir, "custom-global");
+        const packageRoot = NodePath.join(root, "node_modules/@example/package-tool");
+        writeExecutable(NodePath.join(bin, "bun"));
+        writeExecutable(NodePath.join(other, "bun"));
+        writeExecutable(NodePath.join(packageRoot, "cli.js"));
+        for (const reportedRoot of [root, NodePath.join(tempDir, "wrong-root")]) {
+          const capabilities = yield* resolvePackageManagedProviderMaintenance(
+            {
+              provider: driver("packageTool"),
+              npmPackageName: "@example/package-tool",
+              nativeUpdate: null,
+            },
+            {
+              binaryPath: NodePath.join(bin, "package-tool"),
+              resolvedCommandPath: NodePath.join(bin, "package-tool"),
+              realCommandPath: NodePath.join(packageRoot, "cli.js"),
+              env: { PATH: other, BUN_INSTALL: NodePath.join(tempDir, "custom") },
+              platform: "darwin",
+            },
+          ).pipe(
+            Effect.provideService(
+              ChildProcessSpawner.ChildProcessSpawner,
+              stdoutSpawner((command, args) => {
+                if (args.join(" ") !== "pm ls -g") return "";
+                return `${command === NodePath.join(bin, "bun") ? reportedRoot : NodePath.join(tempDir, "other-global")} node_modules (1 installed)\n`;
+              }),
+            ),
+          );
+          if (reportedRoot === root) {
+            expect(capabilities.update).toMatchObject({
+              executable: NodePath.join(bin, "bun"),
+              args: ["i", "-g", "@example/package-tool@latest"],
+            });
+          } else {
+            expect(capabilities.update).toBeNull();
+          }
+        }
       }),
   );
 

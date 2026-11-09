@@ -150,6 +150,7 @@ function AgentRow(props: {
       <SubagentRow
         environmentId={props.environmentId}
         subagent={subagent}
+        {...(subagent.origin === "provider_native" ? { nativeSubagentId: subagent.id } : {})}
         canOpenRemote={target !== null}
         elapsed={<AgentElapsed subagent={subagent} tickSeconds={props.tickSeconds} />}
       />

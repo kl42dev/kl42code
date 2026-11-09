@@ -457,6 +457,97 @@ it.effect(
           lastError: null,
         },
       });
+      yield* projections.apply({
+        id: EventId.make("mode-control-no-switch-capability"),
+        type: "provider-session.attached",
+        threadId,
+        occurredAt: now,
+        payload: {
+          ...(yield* projections.getThreadProviderContext(threadId)).providerSessions[0]!,
+          capabilities: {
+            ...CodexProviderCapabilitiesV2,
+            sessions: {
+              ...CodexProviderCapabilitiesV2.sessions,
+              supportsRuntimeModeSwitchInSession: false,
+            },
+          },
+        },
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.runtime-mode.set",
+        commandId: CommandId.make("mode-control-unchanged"),
+        threadId,
+        runtimeMode: "approval-required",
+      });
+      assert.equal(
+        (yield* projections.getThreadProviderContext(threadId)).providerSessions[0]?.status,
+        "ready",
+      );
+      const modeRequestId = CommandId.make("mode-control-restart");
+      yield* orchestrator.dispatch({
+        type: "thread.runtime-mode.set",
+        commandId: modeRequestId,
+        threadId,
+        runtimeMode: "full-access",
+      });
+      const applying = yield* projections.getThread(threadId);
+      assert.equal(applying.runtimeMode, "approval-required");
+      assert.equal(applying.runtimeModeChange?.status, "applying");
+      assert.equal(
+        (yield* projections.getThreadShell(threadId))?.runtimeModeChange?.requestId,
+        modeRequestId,
+      );
+      yield* orchestrator.dispatch({
+        type: "thread.runtime-mode.complete",
+        commandId: CommandId.make("mode-control-restart-failed"),
+        threadId,
+        requestId: modeRequestId,
+        error: "Provider could not resume",
+      });
+      assert.equal((yield* projections.getThread(threadId)).runtimeMode, "approval-required");
+      assert.equal((yield* projections.getThread(threadId)).runtimeModeChange?.status, "failed");
+      yield* orchestrator.dispatch({
+        type: "thread.runtime-mode.set",
+        commandId: CommandId.make("mode-control-cancel"),
+        threadId,
+        runtimeMode: "approval-required",
+        apply: "cancel",
+      });
+      assert.equal((yield* projections.getThread(threadId)).runtimeModeChange, null);
+      const recoveredRequestId = CommandId.make("mode-control-recovery");
+      yield* projections.apply({
+        id: EventId.make("mode-control-persisted-wait"),
+        type: "thread.runtime-mode-updated",
+        threadId,
+        occurredAt: now,
+        payload: {
+          ...(yield* projections.getThread(threadId)),
+          runtimeModeChange: {
+            requestId: recoveredRequestId,
+            requestedMode: "full-access",
+            status: "waiting",
+          },
+        },
+      });
+      assert.include(yield* projections.getRecoveryThreadIds("runtime-mode-changes"), threadId);
+      yield* orchestrator.resumeQueuedRuns;
+      assert.equal((yield* projections.getThread(threadId)).runtimeModeChange?.status, "applying");
+      yield* orchestrator.dispatch({
+        type: "thread.runtime-mode.complete",
+        commandId: CommandId.make("mode-control-stale-completion"),
+        threadId,
+        requestId: modeRequestId,
+      });
+      assert.equal((yield* projections.getThread(threadId)).runtimeMode, "approval-required");
+      yield* orchestrator.dispatch({
+        type: "thread.runtime-mode.complete",
+        commandId: CommandId.make("mode-control-recovered-completion"),
+        threadId,
+        requestId: recoveredRequestId,
+      });
+      assert.equal((yield* projections.getThread(threadId)).runtimeMode, "full-access");
+      assert.equal((yield* projections.getThread(threadId)).runtimeModeChange?.status, "applied");
+
       for (const mode of ["live", "message"] as const) {
         const requestId = RuntimeRequestId.make(`request:${mode}`);
         yield* projections.apply({
@@ -621,7 +712,7 @@ it.effect(
       const thread = yield* projections.getThread(threadId);
       assert.equal(thread.title, "After");
       assert.equal(thread.modelSelection.model, "gpt-6");
-      assert.equal(thread.runtimeMode, "approval-required");
+      assert.equal(thread.runtimeMode, "full-access");
       assert.deepEqual(
         (yield* projections.getThreadProviderContext(threadId)).providerSessions,
         [],

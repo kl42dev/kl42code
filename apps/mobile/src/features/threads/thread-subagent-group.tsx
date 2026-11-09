@@ -231,6 +231,9 @@ export function ThreadSubagentGroup(props: {
                 <SubagentRow
                   environmentId={props.environmentId}
                   subagent={agent}
+                  {...(agent.origin === "provider_native"
+                    ? { nativeSubagentId: agent.subagentId }
+                    : {})}
                   canOpenRemote={target !== null}
                   elapsed={<SubagentElapsed agents={[agent]} />}
                 />

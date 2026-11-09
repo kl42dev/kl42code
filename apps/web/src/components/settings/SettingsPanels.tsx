@@ -1,3 +1,4 @@
+import { openSessionImportDialog } from "../onboarding/sessionImportDialogState";
 import { useAtomValue } from "@effect/atom-react";
 import { NotificationSettings } from "./NotificationSettings";
 import { PRIVACY_POLICY_URL } from "../../legalLinks";
@@ -1576,6 +1577,17 @@ export function ThreadsSettingsPanel() {
 
   return (
     <SettingsPageContainer>
+      <SettingsSection id="existing-sessions" title="Existing sessions">
+        <SettingsRow
+          {...searchableSetting("import-existing-sessions")}
+          description="Import Claude Code, Codex, Pi and OMP conversations into new or existing projects."
+          control={
+            <Button size="sm" variant="outline" onClick={openSessionImportDialog}>
+              Import existing sessions
+            </Button>
+          }
+        />
+      </SettingsSection>
       <SettingsSection id="new-projects" title="New projects">
         <SettingsRow
           serverScoped

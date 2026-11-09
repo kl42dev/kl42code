@@ -44,6 +44,8 @@ import { PullRequestGlyph } from "../pull-requests/pullRequestGlyphs";
 import { AutoSettleSettingsRows } from "./ThreadSettingsSections";
 import { supportsSharedSettingsSync } from "@t3tools/client-runtime/state/shared-settings";
 
+import { SessionImportSection } from "./SessionImportSection";
+
 type SettingsPage = "threads" | "source-control" | "worktrees" | "maintenance";
 
 const PAGE_TITLES: Record<SettingsPage, string> = {
@@ -311,6 +313,7 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
             ) : null}
             {props.page === "threads" ? (
               <>
+                <SessionImportSection />
                 <SettingsSection
                   title="Default workspace"
                   footer={managed("defaultThreadEnvMode")}

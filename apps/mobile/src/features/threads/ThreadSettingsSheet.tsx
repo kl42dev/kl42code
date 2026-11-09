@@ -1,3 +1,5 @@
+import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
+import { useEnvironmentScope } from "../../state/session";
 import {
   getPromptControlledTraits,
   getTraitSelectChange,
@@ -94,6 +96,8 @@ import { threadAllowsProviderSwitch } from "../../state/thread-provider-switchin
 import { environmentServerConfigsAtom, serverEnvironment } from "../../state/server";
 import { mobilePreferencesAtom } from "../../state/preferences";
 import { useAtomCommand } from "../../state/use-atom-command";
+import { threadEnvironment } from "../../state/threads";
+import { threadRuntimeIsActive } from "@t3tools/client-runtime/state/models";
 import { useNewTaskFlow } from "./new-task-flow-provider";
 import { ScreenContent } from "../../components/ui/ScreenContent";
 import {
@@ -1303,6 +1307,11 @@ export function ExistingThreadSettingsRouteScreen({
   // Reads the same environmentId/threadId params as the Thread route beneath it.
   const { selectedThread, selectedThreadDetailRef, selectedEnvironmentRuntime } =
     useThreadSelection();
+  const setRuntimeMode = useAtomCommand(threadEnvironment.setRuntimeMode);
+  const canChangeRuntimeMode = useEnvironmentScope(
+    route.params.environmentId,
+    AuthOrchestrationOperateScope,
+  );
   // Streamed text would otherwise re-render the whole model picker on every delta.
   const structure = useQuietThreadStructure(selectedThreadDetailRef);
   const reportedModelSelection = useThreadReportedModelSelection(selectedThreadDetailRef);
@@ -1340,31 +1349,102 @@ export function ExistingThreadSettingsRouteScreen({
   const updateModelSelection = (selection: ModelSelection) =>
     selectThreadModel(route.params, selection);
 
+  const requestRuntimeMode = async (
+    runtimeMode: RuntimeMode,
+    apply: "interrupt" | "when-idle" | "cancel",
+  ) => {
+    if (!canChangeRuntimeMode || selectedThread.runtimeModeChange?.status === "applying") return;
+    const result = await setRuntimeMode({
+      environmentId: selectedThread.environmentId,
+      input: { threadId: selectedThread.id, runtimeMode, apply },
+    });
+    if (result._tag === "Success")
+      updateComposerDraftSettings(threadKey, { runtimeMode: undefined });
+  };
+  const change = selectedThread.runtimeModeChange;
+  const chooseRuntimeMode = (mode: RuntimeMode) => {
+    if (!canChangeRuntimeMode || change?.status === "applying") return;
+    if (draftKey !== threadKey || selectedThread.runtimeModeChange === undefined) {
+      updateComposerDraftSettings(draftKey, { runtimeMode: mode });
+      return;
+    }
+    if (mode === selectedThread.runtimeMode && !change) return;
+    if (
+      !threadRuntimeIsActive(selectedThread.runtime) &&
+      selectedThread.pendingBackgroundTasks.length === 0
+    ) {
+      void requestRuntimeMode(mode, "when-idle");
+      return;
+    }
+    Dialog.alert(
+      "Change permissions?",
+      "Stop current work and apply the new permissions now, or wait until it finishes. Current permissions remain active until confirmed.",
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Stop and change now",
+          style: "destructive",
+          onPress: () => void requestRuntimeMode(mode, "interrupt"),
+        },
+        { text: "Wait until finished", onPress: () => void requestRuntimeMode(mode, "when-idle") },
+      ],
+    );
+  };
   return (
-    <ThreadSettingsPickerScreen
-      environmentId={selectedThread.environmentId}
-      projectId={selectedThread.projectId}
-      providerInstanceId={modelSelection.instanceId}
-      {...(lockedProviderInstanceId ? { lockedProviderInstanceId } : {})}
-      providerGroups={groupByProvider(modelOptions)}
-      selectedModel={modelSelection}
-      prompt={prompt}
-      onPromptChange={(text) => setComposerDraftText(draftKey, text)}
-      reportedModelSelection={reportedModelSelection}
-      onSelectModel={(option) => updateModelSelection(withRememberedModelOptions(option.selection))}
-      restoreSelection={withRememberedModelOptions}
-      optionDescriptors={resolveProviderOptionDescriptors({
-        capabilities: currentModelOption?.capabilities,
-        selections: modelSelection.options,
-      })}
-      onUpdateOptionSelections={(options) => {
-        rememberModelOptions(modelSelection.instanceId, modelSelection.model, options ?? []);
-        updateModelSelection({ ...modelSelection, options });
-      }}
-      runtimeMode={draftSettings.runtimeMode ?? selectedThread.runtimeMode}
-      onUpdateRuntimeMode={(runtimeMode) => updateComposerDraftSettings(threadKey, { runtimeMode })}
-      onClose={() => navigation.goBack()}
-    />
+    <View className="flex-1">
+      {change && (
+        <View className="gap-2 px-4 py-2">
+          <Text accessibilityLiveRegion="polite">
+            {change.status === "waiting"
+              ? "Permission change is waiting for current work to finish."
+              : change.status === "applying"
+                ? "Applying permission change…"
+                : change.status === "failed"
+                  ? `Permission change failed: ${change.error ?? "Try again."}`
+                  : "Permission change applied."}
+          </Text>
+          {(change.status === "waiting" || change.status === "failed") && (
+            <Pressable
+              accessibilityRole="button"
+              disabled={!canChangeRuntimeMode}
+              onPress={() => void requestRuntimeMode(change.requestedMode, "cancel")}
+            >
+              <Text>Cancel change</Text>
+            </Pressable>
+          )}
+        </View>
+      )}
+      <ThreadSettingsPickerScreen
+        environmentId={selectedThread.environmentId}
+        projectId={selectedThread.projectId}
+        providerInstanceId={modelSelection.instanceId}
+        {...(lockedProviderInstanceId ? { lockedProviderInstanceId } : {})}
+        providerGroups={groupByProvider(modelOptions)}
+        selectedModel={modelSelection}
+        prompt={prompt}
+        onPromptChange={(text) => setComposerDraftText(draftKey, text)}
+        reportedModelSelection={reportedModelSelection}
+        onSelectModel={(option) =>
+          updateModelSelection(withRememberedModelOptions(option.selection))
+        }
+        restoreSelection={withRememberedModelOptions}
+        optionDescriptors={resolveProviderOptionDescriptors({
+          capabilities: currentModelOption?.capabilities,
+          selections: modelSelection.options,
+        })}
+        onUpdateOptionSelections={(options) => {
+          rememberModelOptions(modelSelection.instanceId, modelSelection.model, options ?? []);
+          updateModelSelection({ ...modelSelection, options });
+        }}
+        runtimeMode={
+          draftKey === threadKey && selectedThread.runtimeModeChange !== undefined
+            ? selectedThread.runtimeMode
+            : (draftSettings.runtimeMode ?? selectedThread.runtimeMode)
+        }
+        onUpdateRuntimeMode={chooseRuntimeMode}
+        onClose={() => navigation.goBack()}
+      />
+    </View>
   );
 }
 

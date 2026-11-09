@@ -235,6 +235,34 @@ it.layer(layerWithCeiling)("runtime mode ceiling", (it) => {
         runtimeMode: "auto-accept-edits",
       });
       assert.equal((yield* projections.getThreadShell(threadId))?.runtimeMode, "auto-accept-edits");
+      yield* projections.apply({
+        id: EventId.make("ceiling:pending-mode"),
+        type: "thread.runtime-mode-updated",
+        threadId,
+        occurredAt: yield* DateTime.now,
+        payload: {
+          ...(yield* projections.getThread(threadId)),
+          runtimeModeChange: {
+            requestId: CommandId.make("pending:ceiling"),
+            requestedMode: "approval-required",
+            status: "waiting",
+          },
+        },
+      });
+      const pendingRaise = yield* orchestrator
+        .dispatch({
+          type: "thread.runtime-mode.set",
+          commandId: CommandId.make("pending:raise-above-ceiling"),
+          threadId,
+          runtimeMode: "full-access",
+          apply: "when-idle",
+        })
+        .pipe(Effect.flip);
+      assert.equal(pendingRaise._tag, "OrchestratorRuntimeModeAboveCeilingError");
+      assert.equal(
+        (yield* projections.getThread(threadId)).runtimeModeChange?.requestId,
+        "pending:ceiling",
+      );
     }),
   );
 

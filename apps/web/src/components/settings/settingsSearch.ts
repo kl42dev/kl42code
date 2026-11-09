@@ -265,6 +265,12 @@ export const SETTINGS_SEARCH_ITEMS = [
     ],
   },
   {
+    id: "import-existing-sessions",
+    title: "Import existing sessions",
+    to: "/settings/threads",
+    searchTerms: ["import history conversations Claude Codex Pi OMP existing projects"],
+  },
+  {
     id: "project-defaults",
     title: "Project defaults and overrides",
     to: "/settings/threads",

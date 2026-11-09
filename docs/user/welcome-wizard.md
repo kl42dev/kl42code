@@ -59,7 +59,7 @@ terminal metadata while the terminal process can use them.
 
 ## Import your projects
 
-T3 Code finds directories that Claude Code, Codex or Pi has used. Git repositories
+T3 Code finds directories that Claude Code, Codex, Pi or OMP has used. Git repositories
 are listed first, newest activity on top. When the remote is on GitHub, the
 group shows the repository as `owner/name`. Clones with the same remote share
 one group. Directories that are not git repositories sit under "Other folders".
@@ -74,9 +74,14 @@ offered.
 A large or malformed history can reach the scan limit. T3 Code keeps the
 projects it found and warns when projects or conversations may be missing.
 
-Imported projects include Claude, Codex and Pi conversations active within the last
-30 days. You can continue those conversations in T3 Code. Pi is off by default:
-enable it in Settings, then open `/welcome` to import its sessions. Pi sessions
+You can import again at any time from **Settings → Threads → Import existing sessions**
+or by searching for **Import existing sessions** in the command palette. Choose the
+connected computers to scan, then the projects to import. Existing projects can receive
+new conversations; importing again does not duplicate sessions or rerun setup.
+
+Imported projects include Claude, Codex, Pi and OMP conversations active within the last
+30 days. You can continue those conversations in T3 Code. Pi and OMP are off by default:
+enable the provider in Settings, then choose **Import existing sessions**. Pi sessions
 are read from each enabled Pi provider's session directory, which follows
 `PI_CODING_AGENT_SESSION_DIR` and `PI_CODING_AGENT_DIR` in its environment. A
 Pi conversation imports its active branch, the one Pi reopens.

@@ -1,11 +1,21 @@
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
-import { canMaintainEnvironment, findEnvironmentUpdate } from "./environment-maintenance";
+import {
+  canMaintainEnvironment,
+  findEnvironmentUpdate,
+  supportsExactEnvironmentUpdate,
+} from "./environment-maintenance";
 
 afterEach(() => vi.unstubAllGlobals());
 
 describe("environment maintenance access", () => {
+  it("offers exact versions only for the background service that honors the target", () => {
+    expect(supportsExactEnvironmentUpdate({ serverSelfUpdate: "boot-service" })).toBe(true);
+    expect(supportsExactEnvironmentUpdate({ serverSelfUpdate: "desktop-managed" })).toBe(false);
+    expect(supportsExactEnvironmentUpdate({ serverSelfUpdate: "respawn" })).toBe(false);
+    expect(supportsExactEnvironmentUpdate({})).toBe(false);
+  });
   it("requires a connected authenticated session with operate permission", () => {
     const session = {
       authenticated: true,

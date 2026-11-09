@@ -2,6 +2,7 @@ import { EnvironmentId, type ServerSelfUpdateCapability } from "@t3tools/contrac
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  isAppHostedServer,
   collectChannelSwitchTargets,
   collectRestartingMachines,
   localSwitchBlockReason,
@@ -400,5 +401,16 @@ describe("describeUpdateCapsule", () => {
     expect(describeUpdateCapsule({ ...run, trackSwitch: true }, [failed], null, 0).action).toBe(
       "dismiss",
     );
+  });
+});
+
+describe("isAppHostedServer", () => {
+  it("only treats desktop-managed local connections as hosted by this app", () => {
+    const service = machine("local-service", "0.0.40", "boot-service").serverConfig!.environment;
+    const desktop = machine("local-desktop", "0.0.40", "desktop-managed").serverConfig!.environment;
+    expect(isAppHostedServer(true, service)).toBe(false);
+    expect(isAppHostedServer(true, desktop)).toBe(true);
+    expect(isAppHostedServer(false, desktop)).toBe(false);
+    expect(isAppHostedServer(true, undefined)).toBe(false);
   });
 });

@@ -1256,9 +1256,15 @@ it.effect("thread.stop marks a turn it cannot interrupt so a late agent watch is
   }).pipe(Effect.provide(layerTest)),
 );
 
-it.effect.each(["missing session", "completed", "failed", "cancelled"] as const)(
-  "a native child Stop only settles a confirmed %s outcome and preserves its owner and sibling",
-  (providerState) =>
+it.effect.each([
+  ...(["missing session", "completed", "failed", "cancelled"] as const).map((providerState) => ({
+    providerState,
+    driver: CLAUDE_PROVIDER,
+  })),
+  { providerState: "cancelled" as const, driver: ProviderDriverKind.make("omp") },
+])(
+  "a native child Stop only settles a confirmed $driver $providerState outcome and preserves its owner and sibling",
+  ({ providerState, driver }) =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const projections = yield* ProjectionStore.ProjectionStoreV2;
@@ -1273,10 +1279,10 @@ it.effect.each(["missing session", "completed", "failed", "cancelled"] as const)
       const subagent = {
         ...before.subagents[0]!,
         origin: "provider_native" as const,
-        driver: CLAUDE_PROVIDER,
-        providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+        driver,
+        providerInstanceId: ProviderInstanceId.make(driver),
         nativeTaskRef: {
-          driver: CLAUDE_PROVIDER,
+          driver,
           nativeId: "claude-task",
           strength: "strong" as const,
         },
@@ -1364,8 +1370,8 @@ it.effect.each(["missing session", "completed", "failed", "cancelled"] as const)
         occurredAt: now,
         payload: {
           ...providerThread,
-          driver: CLAUDE_PROVIDER,
-          providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+          driver,
+          providerInstanceId: ProviderInstanceId.make(driver),
           providerSessionId: ProviderSessionId.make("session:native-child-stop"),
         },
       });

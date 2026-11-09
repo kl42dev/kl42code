@@ -84,7 +84,12 @@ export const CLI_RELEASE_CHANNELS: ReadonlyArray<CliReleaseChannel> = [
   "preview",
 ];
 
+export function isWsReleaseVersion(version: string): boolean {
+  return /^\d+\.\d+\.\d+-nightly\.\d{8}\.ws-\d{6}\.[1-9]\d*$/.test(version);
+}
+
 export function cliReleaseChannelOf(version: string): CliReleaseChannel {
+  if (isWsReleaseVersion(version)) return "nightly";
   const channel = /^[^-+]+-(nightly|preview)\.\d{8}\.\d+$/.exec(version)?.[1];
   return channel === "nightly" || channel === "preview" ? channel : "stable";
 }

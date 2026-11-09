@@ -585,6 +585,7 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
     case "thread.pull-request.sync":
     case "thread.title.regeneration.complete":
     case "thread.project.adopt-folder":
+    case "thread.runtime-mode.complete":
     case "thread.runtime-mode.set":
     case "thread.interaction-mode.set":
     case "thread.model-selection.set":
@@ -1758,6 +1759,56 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ]);
   });
 
+  const reconcileRuntimeModeChange = Effect.fn("Orchestrator.reconcileRuntimeModeChange")(
+    function* (threadId: ThreadId) {
+      const thread = yield* projectionStore.getThread(threadId);
+      const change = thread.runtimeModeChange;
+      if (change?.status !== "waiting" || thread.deletedAt !== null || thread.archivedAt !== null)
+        return;
+      const records = yield* projectionStore.getThreadRecords(
+        threadId,
+        ["runs", "turnItems", "providerThreads", "subagents"],
+        {
+          turnItemTypes: ["command_execution", "dynamic_tool", "subagent"],
+          turnItemStatuses: ["pending", "running", "waiting"],
+        },
+      );
+      if (
+        records.runs.some(isActiveRun) ||
+        pendingBackgroundTurnItems(records).length > 0 ||
+        records.providerThreads.some((thread) =>
+          backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? []),
+        ) ||
+        records.subagents.some((task) => isOrchestrationV2WorkActive(task.status))
+      )
+        return;
+      const now = yield* DateTime.now;
+      yield* writeSystemEvents(
+        [
+          {
+            type: "thread.runtime-mode-updated",
+            threadId,
+            providerInstanceId: thread.providerInstanceId,
+            occurredAt: now,
+            payload: {
+              ...thread,
+              updatedAt: now,
+              runtimeModeChange: { ...change, status: "applying" },
+            },
+          },
+        ],
+        [
+          {
+            id: `effect:${change.requestId}:thread.runtime-mode.apply`,
+            commandId: change.requestId,
+            threadId,
+            request: { type: "thread.runtime-mode.apply", requestId: change.requestId },
+          },
+        ],
+      );
+    },
+  );
+
   const startNextQueuedRun = Effect.fn("Orchestrator.startNextQueuedRun")(
     function* (
       threadId: ThreadId,
@@ -1767,6 +1818,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         readonly queuedRunId?: RunId;
       },
     ) {
+      yield* reconcileRuntimeModeChange(threadId);
       if (!(yield* projectionStore.canStartQueuedRun(threadId))) return;
       const projection = yield* readCommandProjection(threadId);
       if (
@@ -2622,6 +2674,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   });
 
   const resumeQueuedRuns = Effect.gen(function* () {
+    for (const threadId of yield* projectionStore.getRecoveryThreadIds("runtime-mode-changes")) {
+      yield* threadDispatch.withLock(threadId, reconcileRuntimeModeChange(threadId));
+    }
     const threadIds = yield* projectionStore.getRecoveryThreadIds("queued-runs");
     let resumed = 0;
     for (const threadId of threadIds) {
@@ -3639,6 +3694,83 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
     }
 
+    if (command.type === "thread.runtime-mode.set") {
+      if (
+        command.apply !== "cancel" &&
+        runtimeModeCeiling !== undefined &&
+        isRuntimeModeAbove(command.runtimeMode, runtimeModeCeiling.maxRuntimeMode)
+      ) {
+        return yield* new OrchestratorRuntimeModeAboveCeilingError({
+          commandId: command.commandId,
+          threadId: command.threadId,
+          runtimeMode: command.runtimeMode,
+          refused: "mode",
+          ...runtimeModeCeiling,
+        });
+      }
+      if (command.apply !== "cancel")
+        yield* refuseAboveDispatchModeLimit(command, command.threadId, {
+          runtimeMode: command.runtimeMode,
+          interactionMode: thread.interactionMode,
+        });
+      const context = yield* projectionStore
+        .getThreadProviderContext(command.threadId)
+        .pipe(mapDispatchError(command));
+      if (
+        context.providerSessions.length > 0 ||
+        (thread.runtimeModeChange != null && thread.runtimeModeChange.status !== "applied")
+      ) {
+        if (thread.runtimeModeChange?.status === "applying") {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: "A permission mode change is already being applied. Wait for its result.",
+          });
+        }
+        const cancel = command.apply === "cancel" || command.runtimeMode === thread.runtimeMode;
+        const now = yield* DateTime.now;
+        yield* emit(
+          events,
+          command,
+        )({
+          type: "thread.runtime-mode-updated",
+          threadId: command.threadId,
+          providerInstanceId: thread.providerInstanceId,
+          occurredAt: now,
+          payload: {
+            ...thread,
+            updatedAt: now,
+            runtimeModeChange: cancel
+              ? null
+              : {
+                  requestId: command.commandId,
+                  requestedMode: command.runtimeMode,
+                  status: "waiting",
+                },
+          },
+        });
+        return;
+      }
+      if (command.apply === "cancel") return;
+    }
+
+    if (
+      (thread.runtimeModeChange?.status === "applying" ||
+        thread.runtimeModeChange?.status === "waiting") &&
+      (command.type === "provider.switch" ||
+        command.type === "thread.model-selection.set" ||
+        (command.type === "thread.metadata.update" &&
+          command.worktreePath !== undefined &&
+          command.worktreePath !== thread.worktreePath))
+    ) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause:
+          "Wait for or cancel the permission mode change before changing provider, model, or workspace.",
+      });
+    }
+
     const needsProviderState =
       command.type === "thread.runtime-mode.set" ||
       command.type === "thread.model-selection.set" ||
@@ -4223,7 +4355,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               }
             : thread;
         case "thread.runtime-mode.set":
-          return { ...thread, runtimeMode: command.runtimeMode, updatedAt: now };
+          return {
+            ...thread,
+            runtimeMode: command.runtimeMode,
+            updatedAt: now,
+            runtimeModeChange: {
+              requestId: command.commandId,
+              requestedMode: command.runtimeMode,
+              status: "applied" as const,
+            },
+          };
         case "thread.interaction-mode.set":
           return { ...thread, interactionMode: command.interactionMode, updatedAt: now };
         case "thread.model-selection.set":
@@ -4435,7 +4576,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             command.worktreePath !== thread.worktreePath
           ? (providerContext?.providerSessions ?? []).map((session) => session.id)
           : command.type === "thread.runtime-mode.set"
-            ? (providerContext?.providerSessions ?? [])
+            ? (command.runtimeMode === thread.runtimeMode
+                ? []
+                : (providerContext?.providerSessions ?? [])
+              )
                 .filter(
                   (session) => !session.capabilities.sessions.supportsRuntimeModeSwitchInSession,
                 )
@@ -4652,7 +4796,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     command: OrchestrationV2ServerCommand,
     events: ReadonlyArray<OrchestrationV2DomainEvent>,
   ) {
-    if (runtimeModeCeiling === undefined) return;
+    if (
+      runtimeModeCeiling === undefined ||
+      (command.type === "thread.runtime-mode.complete" && command.error !== undefined) ||
+      (command.type === "thread.runtime-mode.set" && command.apply === "cancel")
+    )
+      return;
     const runtimeModes = new Map<ThreadId, RuntimeMode>();
     for (const threadId of threadsStartingWork(events)) {
       const thread = yield* projectionStore.getThread(threadId).pipe(
@@ -6161,6 +6310,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             payload: { ...sourcePlan, status: "completed" },
           });
 
+    const runtimeModePending =
+      projection.thread.runtimeModeChange != null &&
+      projection.thread.runtimeModeChange.status !== "applied";
+    if (runtimeModePending) dispatchMode = { type: "queue_after_active" };
+
     if (dispatchMode.type === "steer_active" || dispatchMode.type === "restart_active") {
       yield* dispatchSteerIntoRun({
         command,
@@ -6213,7 +6367,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       dispatchMode.type === "defer_start" ||
       dispatchMode.type === "start_immediately" ||
       dispatchMode.type === "queue_after_active";
-    const shouldQueue = queueBehindRun !== undefined && startsOrQueuesRun;
+    const shouldQueue = (queueBehindRun !== undefined || runtimeModePending) && startsOrQueuesRun;
     // Client messages resume held queues; server continuations and scheduled tasks do not.
     // Provider failure or usage limits re-hold the queue.
     const worktreeSetupUnresolved = worktreeSetupPending(projection);
@@ -6250,13 +6404,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const queueProviderThread =
         activeProviderThread ??
         projection.providerThreads.find(
-          (candidate) => candidate.id === queueBehindRun.providerThreadId,
+          (candidate) => candidate.id === queueBehindRun?.providerThreadId,
         );
       if (queueProviderThread === undefined) {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
           commandType: command.type,
-          cause: `Active run ${queueBehindRun.id} has no provider thread for queued dispatch.`,
+          cause: `Active run ${queueBehindRun?.id} has no provider thread for queued dispatch.`,
         });
       }
       const now = yield* DateTime.now;
@@ -6311,7 +6465,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const attemptId = idAllocator.derive.runAttempt({ runId, attemptOrdinal: 1 });
       const rootNodeId = idAllocator.derive.rootNode({ runId });
       const checkpointScope =
-        queueBehindRun.status === "preparing" || worktreeMissingRun !== undefined
+        queueBehindRun?.status === "preparing" || worktreeMissingRun !== undefined
           ? null
           : yield* runtimePolicy.resolve({ thread: projection.thread, modelSelection }).pipe(
               Effect.flatMap((resolvedRuntimePolicy) =>
@@ -11580,7 +11734,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       subagent === undefined ||
       subagent.runId !== command.runId ||
       subagent.origin !== "provider_native" ||
-      subagent.driver !== "claudeAgent" ||
+      (subagent.driver !== "claudeAgent" && subagent.driver !== "omp") ||
       subagent.nativeTaskRef?.strength !== "strong" ||
       subagent.nativeTaskRef.nativeId === null
     ) {
@@ -13535,6 +13689,63 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           effects: plans.flatMap((plan) => plan.effects),
         };
       }
+      case "thread.runtime-mode.set": {
+        yield* dispatchThreadMutation(command, events, effects);
+        if (command.apply === "interrupt") {
+          const records = yield* projectionStore
+            .getThreadRecords(command.threadId, ["runs", "subagents"])
+            .pipe(mapDispatchError(command));
+          if (records.thread.runtimeMode !== command.runtimeMode) {
+            const run =
+              records.runs.find(isActiveRun) ??
+              records.runs.findLast((run) => run.status !== "queued");
+            if (run !== undefined) {
+              const interrupt = {
+                type: "run.interrupt" as const,
+                commandId: command.commandId,
+                threadId: command.threadId,
+                runId: run.id,
+                reason: "Changing permission mode.",
+              };
+              cancelUnsettledEffects = yield* dispatchRunInterrupt(interrupt, events, effects);
+              if (records.subagents.some((task) => isOrchestrationV2WorkActive(task.status)))
+                yield* Ref.update(effects, (existing) => [
+                  ...existing,
+                  delegatedTasksStopEffect(interrupt),
+                ]);
+            }
+          }
+        }
+        break;
+      }
+      case "thread.runtime-mode.complete": {
+        const thread = yield* projectionStore
+          .getThread(command.threadId)
+          .pipe(mapDispatchError(command));
+        const change = thread.runtimeModeChange;
+        if (change?.requestId !== command.requestId || change.status !== "applying") break;
+        const now = yield* DateTime.now;
+        yield* emit(
+          events,
+          command,
+        )({
+          type: "thread.runtime-mode-updated",
+          threadId: command.threadId,
+          providerInstanceId: thread.providerInstanceId,
+          occurredAt: now,
+          payload: {
+            ...thread,
+            updatedAt: now,
+            runtimeMode: command.error === undefined ? change.requestedMode : thread.runtimeMode,
+            runtimeModeChange: {
+              ...change,
+              status: command.error === undefined ? "applied" : "failed",
+              ...(command.error === undefined ? {} : { error: command.error }),
+            },
+          },
+        });
+        break;
+      }
       case "thread.archive":
       case "thread.unarchive":
       case "thread.settle":
@@ -13555,7 +13766,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       case "thread.pull-request.watch":
       case "thread.pull-request.sync":
       case "thread.title.regeneration.complete":
-      case "thread.runtime-mode.set":
       case "thread.interaction-mode.set":
       case "thread.model-selection.set":
       case "provider.switch":
@@ -13916,6 +14126,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         (planned) =>
           planned.events.length > 0 ||
           isUnobservedAcknowledgement(command) ||
+          command.type === "thread.runtime-mode.complete" ||
+          command.type === "thread.runtime-mode.set" ||
           command.type === "thread.background-work.settle" ||
           command.type === "thread.interrupt.unresponsive" ||
           command.type === "thread.stop" ||
@@ -14077,7 +14289,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (
       command.type === "queue.resume" ||
       command.type === "queued-run.start" ||
-      (command.type === "thread.runtime-mode.set" && runtimeModeCeiling !== undefined)
+      command.type === "thread.runtime-mode.set" ||
+      command.type === "thread.runtime-mode.complete"
     ) {
       yield* mapDispatchError(command)(
         startNextQueuedRun(
@@ -14086,6 +14299,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ),
       );
     }
+    if (command.type === "thread.unarchive")
+      yield* mapDispatchError(command)(reconcileRuntimeModeChange(command.threadId));
     if (command.type === "notification.delivery.accept") {
       yield* mapDispatchError(command)(offerDelegatedCompletionDeliveries(command.threadId));
     }
@@ -14242,6 +14457,30 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       Effect.forkScoped,
     );
 
+  yield* eventSink
+    .stream({ afterSequence: terminalEventsAfterSequence, eventType: "turn-item.updated" })
+    .pipe(
+      Stream.filter(
+        (stored) =>
+          stored.event.type === "turn-item.updated" &&
+          ["command_execution", "dynamic_tool", "subagent"].includes(stored.event.payload.type) &&
+          !["pending", "running", "waiting"].includes(stored.event.payload.status),
+      ),
+      Stream.runForEach((stored) =>
+        threadDispatch
+          .withLock(stored.event.threadId, reconcileRuntimeModeChange(stored.event.threadId))
+          .pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Failed to apply permission mode after background work settled", {
+                threadId: stored.event.threadId,
+                cause,
+              }),
+            ),
+          ),
+      ),
+      Effect.forkScoped,
+    );
+
   // A child whose run ends while its background tasks or its own subagents still run has no
   // result yet. When that work settles there is no run update to finalize it, so these events
   // do it. A background roster counts once it stops holding after it was seen holding.
@@ -14268,6 +14507,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     Stream.runForEach((stored) =>
       Effect.gen(function* () {
         const childThreadId = stored.event.threadId;
+        yield* threadDispatch.withLock(childThreadId, startNextQueuedRun(childThreadId));
         const parentThreadId = yield* appOwnedSubagentParentThreadId(childThreadId);
         if (parentThreadId === undefined) return;
         yield* threadDispatch.withLock(parentThreadId, finalizeAppOwnedSubagent(childThreadId));

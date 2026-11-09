@@ -1,3 +1,4 @@
+import { openSessionImportDialog } from "./onboarding/sessionImportDialogState";
 import { threadPullRequestLinkMode } from "@t3tools/client-runtime/thread-pull-request-compatibility";
 import { visibleThreadPullRequests } from "@t3tools/shared/threadPullRequests";
 
@@ -1553,6 +1554,14 @@ function OpenCommandPaletteDialog(props: {
     },
   };
   actionItems.push(addProjectAction);
+  actionItems.push({
+    kind: "action",
+    value: "action:import-existing-sessions",
+    title: "Import existing sessions",
+    searchTerms: ["import", "sessions", "history", "Claude", "Codex", "Pi", "OMP"],
+    icon: <FolderPlusIcon className={ITEM_ICON_CLASS} />,
+    run: async () => openSessionImportDialog(),
+  });
 
   if (wslAddProjectEnvironmentOption) {
     actionItems.push({

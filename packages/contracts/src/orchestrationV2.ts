@@ -441,6 +441,13 @@ const LenientThreadOpens = Schema.NullOr(OrchestrationV2ThreadOpens).pipe(
   Schema.catchDecoding(() => Effect.succeedSome(null)),
 );
 
+const OrchestrationV2RuntimeModeChange = Schema.Struct({
+  requestId: CommandId,
+  requestedMode: RuntimeMode,
+  status: Schema.Literals(["waiting", "applying", "applied", "failed"]),
+  error: Schema.optional(Schema.String),
+});
+
 export const OrchestrationV2AppThread = Schema.Struct({
   ...OrchestrationV2CreationFields,
   id: ThreadId,
@@ -449,6 +456,7 @@ export const OrchestrationV2AppThread = Schema.Struct({
   providerInstanceId: ProviderInstanceId,
   modelSelection: ModelSelection,
   runtimeMode: RuntimeMode,
+  runtimeModeChange: Schema.optional(Schema.NullOr(OrchestrationV2RuntimeModeChange)),
   interactionMode: ProviderInteractionMode,
   branch: Schema.NullOr(TrimmedNonEmptyString),
   worktreePath: Schema.NullOr(TrimmedNonEmptyString),
@@ -1058,6 +1066,15 @@ export const OrchestrationV2PendingBackgroundTask = kindUnionWithFallback(
 export type OrchestrationV2PendingBackgroundTask = typeof OrchestrationV2PendingBackgroundTask.Type;
 
 export const OrchestrationV2ProviderThreadNativeMetadata = Schema.Struct({
+  ompImportSource: Schema.optional(
+    Schema.NullOr(
+      Schema.Struct({
+        sessionId: TrimmedNonEmptyString,
+        size: NonNegativeInt,
+        mtimeMs: Schema.NullOr(Schema.Number),
+      }),
+    ),
+  ),
   modelSelection: Schema.optional(ModelSelection),
   title: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
   updatedAt: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
@@ -2101,6 +2118,7 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   providerInstanceId: ProviderInstanceId,
   modelSelection: ModelSelection,
   runtimeMode: RuntimeMode,
+  runtimeModeChange: Schema.optional(Schema.NullOr(OrchestrationV2RuntimeModeChange)),
   interactionMode: ProviderInteractionMode,
   branch: Schema.NullOr(TrimmedNonEmptyString),
   worktreePath: Schema.NullOr(TrimmedNonEmptyString),
@@ -3156,6 +3174,7 @@ export const OrchestrationV2Command = Schema.Union([
     commandId: CommandId,
     threadId: ThreadId,
     runtimeMode: RuntimeMode,
+    apply: Schema.optional(Schema.Literals(["interrupt", "when-idle", "cancel"])),
   }),
   Schema.Struct({
     type: Schema.Literal("thread.interaction-mode.set"),
@@ -3409,6 +3428,13 @@ export type OrchestrationV2Command = typeof OrchestrationV2Command.Type;
 
 // Excluded from dispatchCommand so only the server can send these.
 const OrchestrationV2InternalCommand = Schema.Union([
+  Schema.Struct({
+    type: Schema.Literal("thread.runtime-mode.complete"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    requestId: CommandId,
+    error: Schema.optional(Schema.String),
+  }),
   // Guest share commands the server issues after checking T3 Connect and the guest token.
   Schema.Struct({
     type: Schema.Literal("thread.guest-share.open"),
@@ -3623,6 +3649,7 @@ export const ORCHESTRATION_V2_WS_METHODS = {
   getThreadProjection: "orchestration.getThreadProjection",
   getWorkflowScript: "orchestration.getWorkflowScript",
   getNativeChildWork: "orchestration.getNativeChildWork",
+  steerNativeChild: "orchestration.steerNativeChild",
   stopWorkflow: "orchestration.stopWorkflow",
   forceStopThread: "orchestration.forceStopThread",
   getTurnItem: "orchestration.getTurnItem",
@@ -4094,6 +4121,7 @@ export type OrchestrationV2GetWorkflowScriptResult =
 /** Names a provider-native subagent's child thread. */
 export const OrchestrationV2GetNativeChildWorkInput = Schema.Struct({
   threadId: ThreadId,
+  subagentId: Schema.optional(NodeId),
 });
 export type OrchestrationV2GetNativeChildWorkInput =
   typeof OrchestrationV2GetNativeChildWorkInput.Type;
@@ -4107,9 +4135,10 @@ export const OrchestrationV2NativeChildStep = Schema.Struct({
 });
 export type OrchestrationV2NativeChildStep = typeof OrchestrationV2NativeChildStep.Type;
 
-/** Read-only: native children cannot take messages. */
+/** Native child transcript with provider-supported controls. */
 export const OrchestrationV2NativeChildWork = Schema.Struct({
   conversationId: TrimmedNonEmptyString,
+  canSteer: Schema.optional(Schema.Boolean),
   role: Schema.String,
   prompt: Schema.String,
   /** Null when the provider has no readable transcript for this child. */
@@ -4135,6 +4164,21 @@ export class OrchestrationV2GetNativeChildWorkError extends Schema.TaggedError<O
 ) {
   override get message(): string {
     return "Failed to read the subagent's work.";
+  }
+}
+
+export const OrchestrationV2SteerNativeChildInput = Schema.Struct({
+  threadId: ThreadId,
+  subagentId: NodeId,
+  message: TrimmedNonEmptyString.check(Schema.isMaxLength(16384)),
+});
+export type OrchestrationV2SteerNativeChildInput = typeof OrchestrationV2SteerNativeChildInput.Type;
+export class OrchestrationV2SteerNativeChildError extends Schema.TaggedError<OrchestrationV2SteerNativeChildError>()(
+  "OrchestrationV2SteerNativeChildError",
+  { threadId: ThreadId, cause: Schema.Defect() },
+) {
+  override get message(): string {
+    return "Failed to send a message to the subagent.";
   }
 }
 
@@ -4325,6 +4369,7 @@ export const OrchestrationV2RpcSchemas = {
     input: OrchestrationV2GetWorkflowScriptInput,
     output: OrchestrationV2GetWorkflowScriptResult,
   },
+  steerNativeChild: { input: OrchestrationV2SteerNativeChildInput, output: Schema.Void },
   getNativeChildWork: {
     input: OrchestrationV2GetNativeChildWorkInput,
     output: OrchestrationV2GetNativeChildWorkResult,

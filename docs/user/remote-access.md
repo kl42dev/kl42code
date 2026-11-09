@@ -64,6 +64,18 @@ opens and approve. The new limit applies the next time you add a machine. If you
 cancel or downgrade T3 Chat, machines you already linked stay linked, but you
 cannot add more until you are under the limit again.
 
+## NetBird
+
+Connect the host and client to the same NetBird network. On the desktop host,
+ensure the `netbird` CLI is on PATH, then enable **Settings → Sharing & access →
+Network access**. Create a pairing link using **NetBird IP**. Turn Network access
+off to stop direct access. NetBird access policies must allow the client to reach
+the host's T3 Code port.
+
+The direct endpoint uses HTTP inside the encrypted NetBird connection. It does
+not configure an HTTPS proxy; a hosted HTTPS web client needs a separately
+configured HTTPS endpoint. Desktop and mobile clients can use the direct address.
+
 ## Pair over a LAN or private network
 
 Use direct pairing when the other device can reach the host's network address.
@@ -92,6 +104,19 @@ Scan the QR code on your phone or paste the pairing URL into **Add environment**
 in the receiving app. Connection settings are under **Settings → Environments**
 on web and desktop and **Settings → Environments** on mobile. A loopback address
 such as `127.0.0.1` reaches only the device opening the link.
+
+To add several environments on another device, use **Transfer environments** in
+**Settings → Environments**. Select the saved addresses that device can reach,
+then export the JSON and transfer it privately. Each environment grants standard
+client access through a single-use code that expires after five minutes; creating
+codes requires access-management permission and the scopes being granted.
+
+Open or paste the JSON on the receiving device and preview it before importing.
+Choose a reachable route for each environment, connecting NetBird or Tailscale
+when needed. Already saved environments and duplicate entries are skipped.
+Successful imports remain saved if another fails. An unavailable route can be
+retried after restoring connectivity; a rejected code may be expired or already
+used and requires a fresh export. Previewing does not redeem codes.
 
 On a computer with the desktop app, you can open the printed `t3code://pair`
 app link instead. The desktop app asks you to confirm the server address, then

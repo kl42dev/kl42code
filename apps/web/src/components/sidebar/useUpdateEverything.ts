@@ -12,6 +12,7 @@ import { getProviderUpdateRunOutcome } from "../ProviderUpdateLaunchNotification
 import { useProviderUpdates } from "../ProviderUpdatesAction";
 import { canUpdateServer, type ServerUpdateOutcome, useServerUpdate } from "../ServerUpdateAction";
 import {
+  isAppHostedServer,
   type ChannelSwitchRelease,
   closeFinishedUpdateRun,
   collectChannelSwitchTargets,
@@ -38,10 +39,11 @@ const UPDATE_RESTART_DELAY_MS = 5_000;
 export function isHostedByThisApp(
   environment: ReturnType<typeof useEnvironments>["environments"][number],
 ) {
-  return (
+  return isAppHostedServer(
     isElectron &&
-    (environment.entry.target._tag === "PrimaryConnectionTarget" ||
-      isDesktopLocalConnectionTarget(environment.entry.target))
+      (environment.entry.target._tag === "PrimaryConnectionTarget" ||
+        isDesktopLocalConnectionTarget(environment.entry.target)),
+    environment.serverConfig?.environment,
   );
 }
 

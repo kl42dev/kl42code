@@ -6,8 +6,10 @@ import {
 } from "@t3tools/client-runtime/state/provider-instance-display";
 import { resolveSubagentMetadata } from "@t3tools/client-runtime/state/subagent-display";
 import { formatSubagentEffort } from "@t3tools/client-runtime/state/thread-execution";
-import type { EnvironmentId, OrchestrationV2Subagent } from "@t3tools/contracts";
-import type { ReactNode } from "react";
+import type { EnvironmentId, NodeId, OrchestrationV2Subagent } from "@t3tools/contracts";
+import { useState, type ReactNode } from "react";
+import { Button } from "../../components/ui/Button";
+import { NativeChildWorkSheet } from "./NativeChildWorkSheet";
 import { View } from "react-native";
 
 import { AppText as Text } from "../../components/ui/AppText";
@@ -37,11 +39,13 @@ type SubagentRowSubagent = Pick<
 
 export function SubagentRow(props: {
   readonly environmentId: EnvironmentId;
+  readonly nativeSubagentId?: NodeId;
   readonly subagent: SubagentRowSubagent;
   readonly elapsed: ReactNode;
   /** The task runs in a linked environment this app is connected to. */
   readonly canOpenRemote?: boolean;
 }) {
+  const [inspecting, setInspecting] = useState(false);
   const presentation = resolveSubagentRowPresentation(props.subagent, props.canOpenRemote);
   const detail = subagentCardDetail(presentation.detail);
   return (
@@ -85,6 +89,18 @@ export function SubagentRow(props: {
           ) : null}
         </View>
         <SubagentMetadata environmentId={props.environmentId} subagent={props.subagent} />
+        {props.subagent.driver === "omp" && props.nativeSubagentId !== undefined ? (
+          <Button label="Work" tone="secondary" onPress={() => setInspecting(true)} />
+        ) : null}
+        {inspecting && props.nativeSubagentId !== undefined ? (
+          <NativeChildWorkSheet
+            key={`${props.environmentId}:${props.subagent.threadId}:${props.nativeSubagentId}`}
+            environmentId={props.environmentId}
+            threadId={props.subagent.threadId}
+            subagentId={props.nativeSubagentId}
+            onClose={() => setInspecting(false)}
+          />
+        ) : null}
         {detail ? (
           <Text
             numberOfLines={3}

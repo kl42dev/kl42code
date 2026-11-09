@@ -17,6 +17,13 @@ import {
 } from "~/versionSkew";
 import type { ServerUpdateOutcome, ServerUpdateTarget } from "../ServerUpdateAction";
 
+export function isAppHostedServer(
+  localConnection: boolean,
+  environment: ServerConfig["environment"] | undefined,
+) {
+  return localConnection && environment?.capabilities?.serverSelfUpdate === "desktop-managed";
+}
+
 export interface UpdateEverythingMachine {
   readonly environmentId: EnvironmentId;
   readonly label: string;
