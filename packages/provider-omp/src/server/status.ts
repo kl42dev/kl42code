@@ -11,6 +11,8 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
 import * as Exit from "effect/Exit";
+import * as Cause from "effect/Cause";
+import * as Schema from "effect/Schema";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as HttpClient from "effect/http/HttpClient";
@@ -57,6 +59,7 @@ const OMP_PRESENTATION = {
 
 const VERSION_PROBE_TIMEOUT_MS = 10_000;
 const OMP_RPC_DISCOVERY_TIMEOUT_MS = 30_000;
+const isOmpRpcTimeoutError = Schema.is(OmpRpcTimeoutError);
 // Minimum version verified against the native RPC protocol.
 export const MINIMUM_OMP_VERSION = "18.18.3";
 
@@ -162,34 +165,49 @@ const discoverOmpViaRpc = Effect.fn("OmpProviderStatus.discoverOmpViaRpc")(funct
   cwd?: string,
 ) {
   const connection = yield* makeOmpDiscoveryConnection(ompSettings, environment, launchArgs, cwd);
-  const stateData = yield* connection.request({ type: "get_state" });
-  const modelsData = yield* connection.request({ type: "get_available_models" });
-  const commandsData = yield* connection
-    .request({ type: "get_available_commands" })
-    .pipe(Effect.orElseSucceed(() => undefined));
-  const discoveredModels = yield* Effect.fromResult(parseDiscoveredModels(modelsData, stateData));
-  const { slashCommands, skills } = parseOmpDiscoveredCommands(commandsData);
-  // Omp lists only models of providers it holds credentials for, including extension, virtual and
-  // --api-key ones. Turns need only the provider's credentials, so uncatalogued model ids still run.
-  const activeModel = recordField(stateData, "model");
-  const activeProvider = recordString(activeModel, "provider");
-  const activeModelId = recordString(activeModel, "id");
-  return {
-    models: discoveredModels,
-    slashCommands: withOmpBuiltinSlashCommands(
-      slashCommands,
-      recordField(recordField(stateData, "capabilities"), "nativePlanReview") === 1,
-    ),
-    skills,
-    nativePlanReview: recordField(recordField(stateData, "capabilities"), "nativePlanReview") === 1,
-    authenticated: discoveredModels.length > 0,
-    unavailableActiveModel:
-      activeProvider !== undefined &&
-      activeModelId !== undefined &&
-      !discoveredModels.some((model) => model.subProvider === activeProvider)
-        ? { provider: activeProvider, id: activeModelId }
-        : undefined,
-  } satisfies OmpDiscovery;
+  return yield* Effect.gen(function* () {
+    const stateData = yield* connection.request({ type: "get_state" });
+    const modelsData = yield* connection.request({ type: "get_available_models" });
+    const commandsData = yield* connection
+      .request({ type: "get_available_commands" })
+      .pipe(Effect.orElseSucceed(() => undefined));
+    const discoveredModels = yield* Effect.fromResult(parseDiscoveredModels(modelsData, stateData));
+    const { slashCommands, skills } = parseOmpDiscoveredCommands(commandsData);
+    // Omp lists only models of providers it holds credentials for, including extension, virtual and
+    // --api-key ones. Turns need only the provider's credentials, so uncatalogued model ids still run.
+    const activeModel = recordField(stateData, "model");
+    const activeProvider = recordString(activeModel, "provider");
+    const activeModelId = recordString(activeModel, "id");
+    return {
+      models: discoveredModels,
+      slashCommands: withOmpBuiltinSlashCommands(
+        slashCommands,
+        recordField(recordField(stateData, "capabilities"), "nativePlanReview") === 1,
+      ),
+      skills,
+      nativePlanReview:
+        recordField(recordField(stateData, "capabilities"), "nativePlanReview") === 1,
+      authenticated: discoveredModels.length > 0,
+      unavailableActiveModel:
+        activeProvider !== undefined &&
+        activeModelId !== undefined &&
+        !discoveredModels.some((model) => model.subProvider === activeProvider)
+          ? { provider: activeProvider, id: activeModelId }
+          : undefined,
+    } satisfies OmpDiscovery;
+  }).pipe(
+    Effect.timeoutOrElse({
+      duration: OMP_RPC_DISCOVERY_TIMEOUT_MS,
+      orElse: () =>
+        Effect.fail(
+          new OmpRpcTimeoutError({
+            operation: "discovery",
+            timeoutMs: OMP_RPC_DISCOVERY_TIMEOUT_MS,
+            stderr: connection.stderrSummary(),
+          }),
+        ),
+    }),
+  );
 }, Effect.scoped);
 
 export const discoverOmpCommandsForCwd = Effect.fn("discoverOmpCommandsForCwd")(
@@ -415,7 +433,7 @@ export const checkOmpProviderStatus = Effect.fn("checkOmpProviderStatus")(functi
     environment,
     resolvedLaunchArgs.args,
     cwd,
-  ).pipe(Effect.timeoutOption(OMP_RPC_DISCOVERY_TIMEOUT_MS), Effect.exit);
+  ).pipe(Effect.exit);
   if (Exit.isFailure(discoveryExit)) {
     yield* Effect.logWarning("Omp RPC discovery failed.", {
       errorTag: causeErrorTag(discoveryExit.cause),
@@ -430,29 +448,12 @@ export const checkOmpProviderStatus = Effect.fn("checkOmpProviderStatus")(functi
         version,
         status: "ready",
         auth: { status: "unknown" },
-        message:
-          "Omp is available, but T3 Code could not refresh its models and commands. The live session will retry startup.",
-      },
-    });
-  }
-  if (Option.isNone(discoveryExit.value)) {
-    return buildServerProvider({
-      presentation: OMP_PRESENTATION,
-      enabled: ompSettings.enabled,
-      checkedAt,
-      models: fallbackModels,
-      probe: {
-        installed: true,
-        version,
-        status: "ready",
-        auth: { status: "unknown" },
-        message:
-          "Omp is available, but model and command discovery needs interactive input. The live session will handle it.",
+        message: `Omp is available, but T3 Code could not refresh its models and commands. ${isOmpRpcTimeoutError(Cause.squash(discoveryExit.cause)) ? String(Cause.squash(discoveryExit.cause)) : "The live session will retry startup."}`,
       },
     });
   }
 
-  const discovery = discoveryExit.value.value;
+  const discovery = discoveryExit.value;
   const models = ompModelsFromSettings(ompSettings.customModels, discovery.models);
   const message = !discovery.authenticated
     ? "Omp has no usable models. Run `omp` in a terminal and use /login, or configure an API key in ~/.omp/agent."

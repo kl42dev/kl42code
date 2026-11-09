@@ -2993,6 +2993,8 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
             "Cannot switch Omp threads while native work is awaiting a turn",
           );
         }
+        // Ready enables dialog opt-in; the first held RPC also waits for session_start and goal reconciliation.
+        yield* connection.ready;
         const existing = threadInput.existingProviderThread;
         let resumeId = existing?.nativeThreadRef?.nativeId;
         let resumeSessionId: string | undefined;

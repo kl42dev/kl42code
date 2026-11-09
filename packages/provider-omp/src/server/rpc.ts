@@ -18,6 +18,8 @@ import {
   MAX_TOOL_OUTPUT_IMAGE_BASE64_LENGTH,
 } from "@t3tools/shared/toolOutput";
 
+import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
+
 import { signalProcessGroup } from "@t3tools/provider-core/server/processGroup";
 
 export class OmpRpcError extends Schema.TaggedError<OmpRpcError>()("OmpRpcError", {
@@ -34,11 +36,12 @@ export class OmpRpcTimeoutError extends Schema.TaggedError<OmpRpcTimeoutError>()
   "OmpRpcTimeoutError",
   {
     operation: Schema.String,
+    stderr: Schema.optional(Schema.String),
     timeoutMs: Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER })),
   },
 ) {
   override get message(): string {
-    return `Omp RPC ${this.operation} failed: timed out after ${this.timeoutMs}ms.`;
+    return `Omp RPC ${this.operation} failed: timed out after ${this.timeoutMs}ms.${this.stderr ? ` OMP stderr: ${this.stderr}` : ""}`;
   }
 }
 
@@ -78,12 +81,15 @@ export interface OmpRpcConnection {
     record: OmpRpcRecord,
     timeoutMs?: number,
   ) => Effect.Effect<unknown, OmpRpcError | OmpRpcTimeoutError>;
+  readonly stderrSummary: () => string;
+  readonly ready: Effect.Effect<void, OmpRpcError | OmpRpcTimeoutError>;
   readonly events: Queue.Queue<OmpRpcRecord, OmpRpcError>;
   readonly exited: Effect.Effect<number, OmpRpcError>;
   readonly terminate: Effect.Effect<void>;
 }
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+const STARTUP_TIMEOUT_MS = 60_000;
 const TERMINATION_GRACE = Duration.seconds(1);
 
 interface PendingOmpRequest {
@@ -205,6 +211,18 @@ export const makeOmpRpcConnection = Effect.fnUntraced(function* (options: OmpRpc
     )
     .pipe(Effect.mapError((cause) => new OmpRpcError({ operation: "spawn", cause })));
 
+  let stderrTail = "";
+  const stderrSummary = () => {
+    let text = stderrTail;
+    for (const [key, value] of Object.entries(options.env)) {
+      if (value && /key|token|secret|password|credential|authorization/i.test(key))
+        text = text.replaceAll(value, "[REDACTED]");
+    }
+    return text.trim() === ""
+      ? ""
+      : makeProviderFailure({ message: text.split("\n").slice(-8).join("\n") }).message;
+  };
+  let startupPending = true;
   let childExited = false;
   let diagnosingStdoutClose = false;
 
@@ -251,6 +269,7 @@ export const makeOmpRpcConnection = Effect.fnUntraced(function* (options: OmpRpc
   const events = yield* Queue.unbounded<OmpRpcRecord, OmpRpcError>();
   const outgoing = yield* Queue.unbounded<Uint8Array, OmpRpcError>();
   const transportDown = yield* Deferred.make<never, OmpRpcError>();
+  const ready = yield* Deferred.make<void>();
   const exitDeferred = yield* Deferred.make<number, OmpRpcError>();
   let nextRequestId = 0;
 
@@ -268,6 +287,7 @@ export const makeOmpRpcConnection = Effect.fnUntraced(function* (options: OmpRpc
   const routeRecord =
     /* Protocol records and writes include streaming deltas; avoid a span per record. */
     Effect.fnUntraced(function* (record: OmpRpcRecord) {
+      if (record["type"] === "ready") yield* Deferred.succeed(ready, undefined);
       if (record["type"] === "response" && typeof record["id"] === "string") {
         const pending = pendingRequests.get(record["id"]);
         if (pending !== undefined) {
@@ -363,7 +383,6 @@ export const makeOmpRpcConnection = Effect.fnUntraced(function* (options: OmpRpc
     Effect.forkIn(scope),
   );
 
-  let stderrTail = "";
   yield* child.stderr.pipe(
     Stream.decodeText(),
     Stream.runForEach((chunk) => {
@@ -415,6 +434,8 @@ export const makeOmpRpcConnection = Effect.fnUntraced(function* (options: OmpRpc
     record: OmpRpcRecord,
     timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
   ): Effect.fn.Return<unknown, OmpRpcError | OmpRpcTimeoutError> {
+    const startupRequest = startupPending && record["type"] !== "set_ask_dialog";
+    if (startupRequest) timeoutMs = Math.max(timeoutMs, STARTUP_TIMEOUT_MS);
     const id = `t3-${nextRequestId++}`;
     const deferred = yield* Deferred.make<unknown, OmpRpcError>();
     pendingRequests.set(id, { deferred });
@@ -429,9 +450,15 @@ export const makeOmpRpcConnection = Effect.fnUntraced(function* (options: OmpRpc
             new OmpRpcTimeoutError({
               operation: String(record["type"] ?? "request"),
               timeoutMs,
+              stderr: stderrSummary(),
             }),
           ),
       }),
+      Effect.tap(() =>
+        Effect.sync(() => {
+          if (startupRequest) startupPending = false;
+        }),
+      ),
       Effect.onInterrupt(() => Effect.sync(() => pendingRequests.delete(id))),
       Effect.onError(() => Effect.sync(() => pendingRequests.delete(id))),
     );
@@ -440,6 +467,30 @@ export const makeOmpRpcConnection = Effect.fnUntraced(function* (options: OmpRpc
   return {
     send,
     request,
+    stderrSummary,
+    ready: Effect.raceFirst(
+      Effect.raceFirst(Deferred.await(ready), Deferred.await(transportDown)),
+      Deferred.await(exitDeferred).pipe(
+        Effect.flatMap((code) =>
+          Effect.fail(
+            new OmpRpcError({ operation: "startup", detail: describeOmpStdoutClosure(code) }),
+          ),
+        ),
+      ),
+    ).pipe(
+      Effect.timeoutOrElse({
+        duration: Duration.millis(STARTUP_TIMEOUT_MS),
+        orElse: () =>
+          Effect.fail(
+            new OmpRpcTimeoutError({
+              operation: "startup",
+              timeoutMs: STARTUP_TIMEOUT_MS,
+              stderr: stderrSummary(),
+            }),
+          ),
+      }),
+      Effect.withSpan("OmpRpc.awaitReady"),
+    ),
     events,
     exited: Deferred.await(exitDeferred),
     terminate: failTransport(
