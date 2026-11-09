@@ -142,6 +142,7 @@ export interface EnvironmentThreadShell {
   readonly providerInstanceId: ProviderInstanceId;
   readonly modelSelection: OrchestrationV2ThreadShell["modelSelection"];
   readonly runtimeMode: OrchestrationV2ThreadShell["runtimeMode"];
+  readonly runtimeModeChange?: OrchestrationV2ThreadShell["runtimeModeChange"];
   readonly interactionMode: OrchestrationV2ThreadShell["interactionMode"];
   readonly branch: string | null;
   readonly worktreePath: string | null;
@@ -289,6 +290,7 @@ export function presentThreadShell(
     providerInstanceId: thread.providerInstanceId,
     modelSelection: thread.modelSelection,
     runtimeMode: thread.runtimeMode,
+    runtimeModeChange: thread.runtimeModeChange,
     interactionMode: thread.interactionMode,
     branch: thread.branch,
     worktreePath: thread.worktreePath,

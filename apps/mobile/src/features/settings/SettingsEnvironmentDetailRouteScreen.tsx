@@ -14,7 +14,7 @@ import * as Cause from "effect/Cause";
 import * as Exit from "effect/Exit";
 import { AsyncResult } from "effect/reactivity";
 import { useRef, useState } from "react";
-import { Linking, View } from "react-native";
+import { Linking, TextInput, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { AppText as Text } from "../../components/ui/AppText";
@@ -36,6 +36,7 @@ import {
   canMaintainEnvironment,
   canUpdateEnvironmentProvider,
   supportsEnvironmentUpdate,
+  supportsExactEnvironmentUpdate,
 } from "./environment-maintenance";
 import { environmentReleaseCheckAtom, releaseCheckValue } from "./environmentUpdateCheck";
 
@@ -73,6 +74,7 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
   const [pending, setPending] = useState<string | null>(null);
   const pendingRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
+  const [exactVersion, setExactVersion] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
   const [releaseCheck, checkRelease] = useAtom(environmentReleaseCheckAtom(environmentId), {
     mode: "promiseExit",
@@ -117,8 +119,8 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
     }
   }
 
-  function requestServerUpdate() {
-    const targetVersion = checkedRelease?.targetVersion;
+  function requestServerUpdate(targetVersion: string | null | undefined, exact = false) {
+    if (exact && (!capabilities || !supportsExactEnvironmentUpdate(capabilities))) return;
     if (disabled || !targetVersion || !capabilities || !supportsEnvironmentUpdate(capabilities))
       return;
     Dialog.alert(
@@ -240,6 +242,11 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
                         Managed by {managedPolicy.organization}
                       </Text>
                     ) : null}
+                    {config.environment.buildLabel ? (
+                      <Text className="text-sm text-foreground-muted">
+                        {config.environment.buildLabel}
+                      </Text>
+                    ) : null}
                     {updatesDenial ? (
                       <Text className="text-sm text-foreground-muted">{updatesDenial}</Text>
                     ) : null}
@@ -257,8 +264,8 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
                     {checkedRelease && !updatesDenial ? (
                       <Text className="text-sm text-foreground-muted">
                         {checkedRelease.targetVersion
-                          ? `Version ${checkedRelease.targetVersion} is available.`
-                          : "You are up to date."}
+                          ? `Public version ${checkedRelease.targetVersion} is available.`
+                          : "No newer public release was found."}
                       </Text>
                     ) : null}
                     {checkedRelease?.targetVersion &&
@@ -281,7 +288,7 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
                   {updatesDenial ? null : (
                     <SettingsActionRow
                       icon="arrow.clockwise"
-                      label="Check for updates"
+                      label="Check public releases"
                       disabled={disabled}
                       loading={pending === "check"}
                       onPress={() => {
@@ -303,8 +310,45 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
                       label={`Update to ${checkedRelease.targetVersion}`}
                       disabled={disabled}
                       loading={pending === "server" || running}
-                      onPress={requestServerUpdate}
+                      onPress={() => requestServerUpdate(checkedRelease?.targetVersion)}
                     />
+                  ) : null}
+                  {!updatesDenial &&
+                  supportsExactEnvironmentUpdate(config.environment.capabilities) ? (
+                    <View className="gap-2 p-4">
+                      <Text className="text-base text-foreground">Install an exact version</Text>
+                      <Text className="text-sm text-foreground-muted">
+                        Enter the version of your desktop build to align this server. Downloads use
+                        this machine's configured update source. Private builds require its private
+                        mirror to be configured first; public release checks do not discover them.
+                      </Text>
+                      <TextInput
+                        accessibilityLabel="Exact server version"
+                        value={exactVersion}
+                        onChangeText={setExactVersion}
+                        autoCapitalize="none"
+                        autoCorrect={false}
+                        editable={!disabled}
+                        placeholder="Exact version from your desktop build"
+                        className="rounded-lg border border-border p-3 text-foreground"
+                      />
+                      <SettingsActionRow
+                        icon="arrow.up.circle"
+                        label="Install exact version"
+                        disabled={
+                          disabled ||
+                          exactVersion.trim().length === 0 ||
+                          exactVersion.trim() === version
+                        }
+                        onPress={() => requestServerUpdate(exactVersion.trim(), true)}
+                      />
+                    </View>
+                  ) : null}
+                  {capabilities?.serverSelfUpdate === "desktop-managed" ? (
+                    <Text className="px-4 pb-4 text-sm text-foreground-muted">
+                      Exact-version installation is unavailable for desktop-managed servers. Install
+                      the matching desktop build on this machine.
+                    </Text>
                   ) : null}
                 </SettingsSection>
                 <SettingsSection title="Providers">

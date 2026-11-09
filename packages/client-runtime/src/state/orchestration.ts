@@ -133,6 +133,10 @@ export function createOrchestrationEnvironmentAtoms<R, E>(
       staleTimeMs: 0,
       idleTtlMs: 0,
     }),
+    steerNativeChild: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:orchestration:steer-native-child",
+      tag: ORCHESTRATION_V2_WS_METHODS.steerNativeChild,
+    }),
     stopWorkflow: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:orchestration:stop-workflow",
       tag: ORCHESTRATION_V2_WS_METHODS.stopWorkflow,

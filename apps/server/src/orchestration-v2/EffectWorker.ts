@@ -118,6 +118,41 @@ export const layerExecutor: Layer.Layer<
               ),
             );
           }
+          case "thread.runtime-mode.apply": {
+            const requestId = effect.request.requestId;
+            return Effect.gen(function* () {
+              const result = yield* Effect.exit(
+                providerTurnStart.applyRuntimeModeChange({ threadId: effect.threadId, requestId }),
+              );
+              if (result._tag === "Failure")
+                yield* Effect.logWarning("Provider could not apply permission mode", {
+                  threadId: effect.threadId,
+                  requestId,
+                  cause: result.cause,
+                });
+              yield* threads.dispatch({
+                type: "thread.runtime-mode.complete",
+                commandId: CommandId.make(`${requestId}:complete`),
+                threadId: effect.threadId,
+                requestId,
+                ...(result._tag === "Failure"
+                  ? {
+                      error:
+                        "The provider could not apply the permission mode. Retry or cancel the change.",
+                    }
+                  : {}),
+              });
+            }).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new OrchestrationEffectExecutionError({
+                    effectId: effect.id,
+                    effectType: effect.request.type,
+                    cause,
+                  }),
+              ),
+            );
+          }
           case "provider-session.detach":
             return providerSessions
               .detach({

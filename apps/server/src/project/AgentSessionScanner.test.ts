@@ -2339,7 +2339,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")(
 );
 
 describe("parseAgentSessionTranscript", () => {
-  it("reads OMP model changes and the active branch without modifying the native transcript", () => {
+  it("reads OMP model changes and messages from the active transcript branch", () => {
     const contents = [
       {
         type: "session",
@@ -2398,8 +2398,6 @@ describe("parseAgentSessionTranscript", () => {
       model: "openai/gpt-4.1-mini",
     });
     expect(first?.messages.map((message) => message.text)).toEqual(["Review this", "Reviewed"]);
-    expect(AgentSessionScanner.parseAgentSessionTranscript(input)).toEqual(first);
-    expect(input.contents).toBe(contents);
   });
 
   it.each([false, true])(

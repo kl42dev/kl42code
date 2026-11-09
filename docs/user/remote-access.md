@@ -64,6 +64,18 @@ opens and approve. The new limit applies the next time you add a machine. If you
 cancel or downgrade T3 Chat, machines you already linked stay linked, but you
 cannot add more until you are under the limit again.
 
+## NetBird
+
+Connect the host and client to the same NetBird network. On the desktop host,
+ensure the `netbird` CLI is on PATH, then enable **Settings → Sharing & access →
+Network access**. Create a pairing link using **NetBird IP**. Turn Network access
+off to stop direct access. NetBird access policies must allow the client to reach
+the host's T3 Code port.
+
+The direct endpoint uses HTTP inside the encrypted NetBird connection. It does
+not configure an HTTPS proxy; a hosted HTTPS web client needs a separately
+configured HTTPS endpoint. Desktop and mobile clients can use the direct address.
+
 ## Pair over a LAN or private network
 
 Use direct pairing when the other device can reach the host's network address.

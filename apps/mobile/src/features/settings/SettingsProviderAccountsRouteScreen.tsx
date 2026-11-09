@@ -35,6 +35,8 @@ import { AddClaudeAccount, ClaudeAccount } from "./ClaudeAccounts";
 import { CLAUDE_DRIVER } from "./claude-accounts";
 import { useSettingsEnvironmentFilter, type SettingsTarget } from "./settings-environment-filter";
 
+import { OmpProviderSettings } from "./OmpProviderSettings";
+
 export function SettingsProviderAccountsRouteScreen() {
   const environmentMenu = useSettingsEnvironmentMenu();
   const { selectedTargets } = useSettingsEnvironmentFilter();
@@ -93,6 +95,15 @@ function EnvironmentProviders({
   );
   return (
     <>
+      {providers
+        .filter((provider) => provider.driver === "omp")
+        .map((provider) => (
+          <OmpProviderSettings
+            key={provider.instanceId}
+            environment={environment}
+            provider={provider}
+          />
+        ))}
       {accounts.map((provider, index) => (
         <ProviderAccount
           key={provider.instanceId}

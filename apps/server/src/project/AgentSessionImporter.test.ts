@@ -473,3 +473,45 @@ it.effect("imports under a policy ceiling in the project's default, kept under t
     );
   }).pipe(Effect.scoped, Effect.provide(persistence)),
 );
+
+it.effect(
+  "refreshes an unstarted OMP import with appended native history without duplicating messages",
+  () =>
+    Effect.gen(function* () {
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const source = candidate(
+        { instanceId: ProviderInstanceId.make("omp"), model: "default" },
+        "native-refresh",
+        "omp",
+      );
+      const importer = yield* makeImporter([source]);
+      expect(yield* importer.run).toEqual({ importedCount: 1, skippedCount: 0 });
+      source.thread.messages.push({ role: "user", text: "Native follow-up", createdAt: timestamp });
+      source.source.size += 100;
+      source.source.mtimeMs += 1;
+      expect(yield* importer.run).toEqual({ importedCount: 1, skippedCount: 0 });
+      const records = yield* projections.getThreadRecords(importId(source), [
+        "messages",
+        "providerThreads",
+      ]);
+      expect(yield* importer.run).toEqual({ importedCount: 1, skippedCount: 0 });
+      expect(records.messages.map((message) => message.text)).toEqual([
+        "Fix it",
+        "Fixed",
+        "Native follow-up",
+      ]);
+      expect(records.providerThreads[0]?.nativeMetadata?.ompImportSource).toEqual({
+        sessionId: "native-refresh",
+        size: 200,
+        mtimeMs: 3,
+      });
+      source.thread.messages[0]!.text = "Changed branch";
+      source.source.size += 1;
+      expect(yield* importer.run).toEqual({ importedCount: 0, skippedCount: 1 });
+      expect(
+        (yield* projections.getThreadRecords(importId(source), ["messages"])).messages.map(
+          (message) => message.text,
+        ),
+      ).toEqual(["Fix it", "Fixed", "Native follow-up"]);
+    }).pipe(Effect.scoped, Effect.provide(persistence)),
+);

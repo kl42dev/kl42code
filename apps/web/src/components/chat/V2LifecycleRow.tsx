@@ -1,3 +1,4 @@
+import { NativeChildWorkDialog } from "./NativeChildWorkDialog";
 import { ThreadHoverCardPopup } from "../ThreadHoverCard";
 import { AgentElapsed } from "./AgentElapsed";
 import { projectedSubagentsToRuntime } from "@t3tools/client-runtime/state/subagentRuntime";
@@ -511,6 +512,13 @@ function SubagentTimelineLink(props: {
           open === null ? (
             <div data-v2-item-type="subagent" aria-description={statusLabel} className={className}>
               {content}
+              {props.driver === "omp" && props.origin === "provider_native" ? (
+                <NativeChildWorkDialog
+                  environmentId={props.parentRef.environmentId}
+                  threadId={props.parentRef.threadId}
+                  subagentId={props.subagentId}
+                />
+              ) : null}
             </div>
           ) : (
             <button

@@ -6,7 +6,7 @@ import {
   withOmpBuiltinSlashCommands,
 } from "./commands.ts";
 
-it("maps current Omp skill metadata to T3's user and project skill scopes", () => {
+it("maps OMP skill scopes and preserves native command hints", () => {
   expect(
     parseOmpDiscoveredCommands({
       commands: [
@@ -28,7 +28,12 @@ it("maps current Omp skill metadata to T3's user and project skill scopes", () =
             scope: "project",
           },
         },
-        { name: "hello", description: "Say hello.", source: "extension" },
+        {
+          name: "hello",
+          description: "Say hello.",
+          source: "extension",
+          input: { hint: "[name]" },
+        },
       ],
     }),
   ).toEqual({
@@ -48,23 +53,8 @@ it("maps current Omp skill metadata to T3's user and project skill scopes", () =
         enabled: true,
       },
     ],
-    slashCommands: [{ name: "hello", description: "Say hello." }],
+    slashCommands: [{ name: "hello", description: "Say hello.", input: { hint: "[name]" } }],
   });
-});
-
-it("preserves OMP native command hints and exact thinking metadata", () => {
-  expect(
-    parseOmpDiscoveredCommands({
-      commands: [
-        {
-          name: "switch",
-          source: "builtin",
-          description: "Switch model",
-          input: { hint: "[model]" },
-        },
-      ],
-    }).slashCommands,
-  ).toEqual([{ name: "switch", description: "Switch model", input: { hint: "[model]" } }]);
 });
 
 it.each([

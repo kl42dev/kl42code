@@ -308,6 +308,11 @@ export function SavedBackendListRow({
       }
       below={
         <>
+          {environment.serverConfig?.environment.buildLabel ? (
+            <div className="text-xs text-muted-foreground">
+              {environment.serverConfig.environment.buildLabel}
+            </div>
+          ) : null}
           {diagnosis ? (
             <ConnectionDiagnosisSummary
               diagnosis={diagnosis}

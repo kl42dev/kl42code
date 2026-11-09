@@ -270,6 +270,7 @@ import {
   openBranchRestoreConfirm,
   PullRequestThreadDialogHost,
   RevertConfirmHost,
+  RuntimeModeChangeHost,
 } from "./chat/ChatOverlayHosts";
 import type { AssistantCitationRequest } from "./chat/AssistantCitationSource";
 import { useCitedHistory } from "./chat/citationProcedure";
@@ -2864,6 +2865,8 @@ export default function ChatView(props: ChatViewProps) {
     openProviderSetupStable,
     toggleInteractionModeStable,
   } = useComposerSelection({
+    editingQueuedRun: queuedRunEdit.editingRunId !== null,
+    threadKey: routeThreadKey,
     environmentId,
     composerDraftTarget,
     draftThread,
@@ -3402,6 +3405,11 @@ export default function ChatView(props: ChatViewProps) {
           >
             <ThreadFind onClose={focusComposerStable} />
             {isWorkspaceFileDragActive ? <WorkspaceFileDropOverlay /> : null}
+            <RuntimeModeChangeHost
+              threadKey={routeThreadKey}
+              environmentId={environmentId}
+              thread={activeThread}
+            />
             <ChatBannerLane
               environmentId={activeThread.environmentId}
               providerStatus={visibleProviderStatus}

@@ -22,6 +22,31 @@ import {
 } from "./modelOptions";
 
 describe("mobile model options", () => {
+  it("keeps OMP models on their OMP instance with an honest fallback label", () => {
+    const config = {
+      providers: [
+        {
+          instanceId: "omp",
+          driver: "omp",
+          enabled: true,
+          installed: true,
+          auth: { status: "authenticated" },
+          models: [{ slug: "openai/gpt-6", name: "GPT-6", isCustom: false, capabilities: null }],
+        },
+      ],
+    } as unknown as ServerConfig;
+    const options = buildModelOptions(config, null, undefined, null);
+    expect(options).toMatchObject([
+      {
+        providerLabel: "OMP",
+        selection: {
+          instanceId: "omp",
+          model: "openai/gpt-6",
+        },
+      },
+    ]);
+  });
+
   it("distinguishes same-name OpenCode models without changing their routing", () => {
     const sources = [
       { id: "anthropic", label: "Anthropic" },

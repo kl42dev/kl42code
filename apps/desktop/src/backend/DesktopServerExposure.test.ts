@@ -46,9 +46,10 @@ const tailnetNetworkInterfaces: DesktopNetworkInterfaces.NetworkInterfaces = {
 function layerMockSpawner(statusJson: string | (() => string) = "{}", onSpawn?: () => void) {
   return Layer.succeed(
     ChildProcessSpawner.ChildProcessSpawner,
-    ChildProcessSpawner.make(() =>
+    ChildProcessSpawner.make((command) =>
       Effect.sync(() => {
-        onSpawn?.();
+        const isNetbird = command._tag === "StandardCommand" && command.command === "netbird";
+        if (!isNetbird) onSpawn?.();
         return ChildProcessSpawner.makeHandle({
           pid: ChildProcessSpawner.ProcessId(1),
           exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
@@ -57,7 +58,9 @@ function layerMockSpawner(statusJson: string | (() => string) = "{}", onSpawn?: 
           unref: Effect.succeed(Effect.void),
           stdin: Sink.drain,
           stdout: Stream.make(
-            encoder.encode(typeof statusJson === "string" ? statusJson : statusJson()),
+            encoder.encode(
+              isNetbird ? "{}" : typeof statusJson === "string" ? statusJson : statusJson(),
+            ),
           ),
           stderr: Stream.empty,
           all: Stream.empty,

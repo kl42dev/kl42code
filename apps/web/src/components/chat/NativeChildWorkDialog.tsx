@@ -1,5 +1,11 @@
+import { requestConfirmDialog } from "../../confirmDialog";
+import { threadEnvironment } from "../../state/threads";
+import { useAtomValue } from "@effect/atom-react";
+import { useAtomCommand } from "../../state/use-atom-command";
+import { Textarea } from "../ui/textarea";
 import type {
   EnvironmentId,
+  NodeId,
   OrchestrationV2GetNativeChildWorkResult,
   OrchestrationV2NativeChildStep,
   OrchestrationV2NativeChildWork,
@@ -26,10 +32,11 @@ const stepLabel = (type: string) => {
   return words.charAt(0).toUpperCase() + words.slice(1);
 };
 
-/** Read-only view of what a provider-native subagent's children did. Loads only while open. */
+/** Loads provider-owned work only while open. */
 export function NativeChildWorkDialog(props: {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
+  readonly subagentId?: NodeId;
 }) {
   const [open, setOpen] = useState(false);
   return (
@@ -41,9 +48,14 @@ export function NativeChildWorkDialog(props: {
       <DialogPopup className="max-w-2xl">
         <DialogHeader>
           <DialogTitle>Subagent work</DialogTitle>
-          <DialogDescription>Read only. These subagents cannot take messages.</DialogDescription>
+          <DialogDescription>Inspect the provider’s recorded work.</DialogDescription>
         </DialogHeader>
-        {open ? <NativeChildWorkContent {...props} /> : null}
+        {open ? (
+          <NativeChildWorkContent
+            key={`${props.environmentId}:${props.threadId}:${props.subagentId ?? ""}`}
+            {...props}
+          />
+        ) : null}
       </DialogPopup>
     </Dialog>
   );
@@ -52,11 +64,15 @@ export function NativeChildWorkDialog(props: {
 function NativeChildWorkContent(props: {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
+  readonly subagentId?: NodeId;
 }) {
   const query = useEnvironmentQuery<OrchestrationV2GetNativeChildWorkResult, unknown>(
     orchestrationEnvironment.nativeChildWork({
       environmentId: props.environmentId,
-      input: { threadId: props.threadId },
+      input: {
+        threadId: props.threadId,
+        ...(props.subagentId === undefined ? {} : { subagentId: props.subagentId }),
+      },
     }),
   );
   const children = query.data?.children;
@@ -75,6 +91,14 @@ function NativeChildWorkContent(props: {
           children.map((child) => <NativeChild key={child.conversationId} child={child} />)
         )}
       </DialogPanel>
+      {props.subagentId !== undefined && children?.some((child) => child.canSteer) ? (
+        <NativeChildSteering
+          environmentId={props.environmentId}
+          threadId={props.threadId}
+          subagentId={props.subagentId}
+          onSent={query.refresh}
+        />
+      ) : null}
       <DialogFooter variant="bare">
         <Button size="sm" variant="outline" disabled={query.isPending} onClick={query.refresh}>
           Refresh
@@ -127,5 +151,85 @@ function NativeChildStep(props: { readonly step: OrchestrationV2NativeChildStep 
         </pre>
       )}
     </li>
+  );
+}
+
+function NativeChildSteering(props: {
+  environmentId: EnvironmentId;
+  threadId: ThreadId;
+  subagentId: NodeId;
+  onSent: () => void;
+}) {
+  const allowed = useAtomValue(
+    orchestrationEnvironment.steerNativeChild.permissionAtom(props.environmentId),
+  );
+  const steer = useAtomCommand(orchestrationEnvironment.steerNativeChild);
+  const interrupt = useAtomCommand(threadEnvironment.interruptTurn);
+  const [error, setError] = useState<string | null>(null);
+  const [message, setMessage] = useState("");
+  const [sending, setSending] = useState(false);
+  const send = async () => {
+    if (!allowed || sending || !message.trim()) return;
+    setSending(true);
+    setError(null);
+    const result = await steer({
+      environmentId: props.environmentId,
+      input: { threadId: props.threadId, subagentId: props.subagentId, message: message.trim() },
+    }).finally(() => setSending(false));
+    if (result._tag === "Success") {
+      setMessage("");
+      props.onSent();
+    } else if (result._tag === "Failure") setError("Could not send the message.");
+  };
+  const stop = async () => {
+    if (
+      !allowed ||
+      sending ||
+      !(await requestConfirmDialog("Stop this subagent?", { variant: "destructive" }))
+    )
+      return;
+    setSending(true);
+    setError(null);
+    const result = await interrupt({
+      environmentId: props.environmentId,
+      input: { threadId: props.threadId, subagentId: props.subagentId },
+    }).finally(() => setSending(false));
+    if (result._tag === "Failure") setError("Could not stop the subagent.");
+    else props.onSent();
+  };
+  return (
+    <DialogPanel>
+      <div className="flex flex-col gap-2">
+        {error ? (
+          <p role="alert" className="text-sm text-destructive-foreground">
+            {error}
+          </p>
+        ) : null}
+        <Textarea
+          aria-label="Message subagent"
+          placeholder="Message this subagent…"
+          value={message}
+          maxLength={16384}
+          disabled={!allowed || sending}
+          onChange={(event) => setMessage(event.target.value)}
+        />
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={!allowed || sending || !message.trim()}
+          onClick={() => void send()}
+        >
+          {sending ? "Working…" : "Send message"}
+        </Button>
+        <Button
+          size="sm"
+          variant="destructive-outline"
+          disabled={!allowed || sending}
+          onClick={() => void stop()}
+        >
+          Stop subagent
+        </Button>
+      </div>
+    </DialogPanel>
   );
 }

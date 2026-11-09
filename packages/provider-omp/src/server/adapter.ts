@@ -1,3 +1,6 @@
+import { mergeOmpSubagentTranscript, type OmpSubagentTranscript } from "./subagentWork.ts";
+import { ompTodoSteps } from "./todo.ts";
+import { ompSessionLease, ompSessionIdentityMatches, ompSessionHeaderId } from "./takeover.ts";
 import { ompAskQuestions, ompAskResponse } from "./questions.ts";
 import { isOmpSessionSettled, ompPromptFailure, ompForkMessageParent } from "./lifecycle.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -9,6 +12,7 @@ import * as Predicate from "effect/Predicate";
 import {
   ProviderDriverKind,
   type ChatAttachment,
+  type PlanId,
   type ModelSelection,
   type OrchestrationV2ExecutionNode,
   type OrchestrationV2ProviderCapabilities,
@@ -148,7 +152,7 @@ const OmpProviderCapabilitiesV2 = {
   },
   planning: {
     emitsPlanUpdated: false,
-    emitsTodoList: false,
+    emitsTodoList: true,
     emitsProposedPlan: false,
     supportsStructuredQuestions: true,
     planDeltasHaveItemIds: false,
@@ -354,6 +358,7 @@ interface ActiveOmpTurn {
   readonly startedAt: DateTime.Utc;
   readonly itemOrdinals: Map<string, number>;
   nextItemOrdinal: number;
+  todoPlanId: PlanId | null;
   messageOrdinal: number;
   readonly streamItems: Map<string, OmpStreamItemState>;
   readonly toolArgs: Map<string, unknown>;
@@ -542,6 +547,8 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
       const sessionApprovals = new Set<string>();
       // Omp can settle immediately after dialog response; serialize so terminal cannot overtake request resolution.
       const sessionEventPermit = yield* Semaphore.make(1);
+      const childReadPermit = yield* Semaphore.make(1);
+      const childTranscripts = new Map<string, OmpSubagentTranscript>();
       let threadState: OmpThreadState | null = null;
       let registrationAttempted = false;
       let lastNativeThreadId: string | null = null;
@@ -1168,6 +1175,63 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           { discard: true },
         );
 
+      const emitTodoList = Effect.fn("OmpAdapter.emitTodoList")(function* (
+        turn: ActiveOmpTurn,
+        phases: unknown,
+      ) {
+        const steps = ompTodoSteps(phases);
+        if (steps === undefined || (steps.length === 0 && turn.todoPlanId === null)) return;
+        const now = yield* DateTime.now;
+        const nativeItemId = `todo:${turn.providerTurn.id}`;
+        const base = baseItemFields(turn, nativeItemId, turn.startedAt, now);
+        const planId =
+          turn.todoPlanId ??
+          (yield* idAllocator.allocate
+            .plan({
+              threadId: turn.turnInput.threadId,
+              runId: turn.turnInput.runId,
+              driver: OMP_PROVIDER,
+            })
+            .pipe(
+              Effect.mapError(
+                (cause) =>
+                  new ProviderAdapter.ProviderAdapterProtocolError({
+                    driver: OMP_PROVIDER,
+                    detail: "Cannot allocate Omp todo list",
+                    cause,
+                  }),
+              ),
+            ));
+        turn.todoPlanId = planId;
+        yield* emit({
+          type: "plan.updated",
+          driver: OMP_PROVIDER,
+          plan: {
+            id: planId,
+            threadId: base.threadId,
+            runId: base.runId,
+            nodeId: base.nodeId,
+            kind: "todo_list",
+            status: steps.every((step) => step.status === "completed") ? "completed" : "active",
+            steps,
+          },
+        });
+        yield* emitItemNode(turn, nativeItemId, "todo_list", "completed", turn.startedAt, now);
+        yield* emit({
+          type: "turn_item.updated",
+          driver: OMP_PROVIDER,
+          turnItem: {
+            ...base,
+            type: "todo_list",
+            status: "completed",
+            title: null,
+            completedAt: now,
+            planId,
+            steps,
+          },
+        });
+      });
+
       const emitToolItem = Effect.fnUntraced(function* (
         turn: ActiveOmpTurn,
         event: OmpRpcRecord,
@@ -1269,6 +1333,17 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           yield* emitSubagentTasks(turn, toolCallId, resultRecord, completed);
         }
       });
+
+      const nativeChildDescriptions = new Map<
+        string,
+        {
+          agent: string;
+          task: string;
+          parentToolCallId: string;
+          owner: ActiveOmpTurn | null;
+          startedAt: DateTime.Utc;
+        }
+      >();
 
       const emitSubagentTasks = Effect.fnUntraced(function* (
         turn: ActiveOmpTurn,
@@ -2050,7 +2125,15 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
             if (turn !== null) yield* emitToolItem(turn, event, "update");
             return;
           case "tool_execution_end":
-            if (turn !== null) yield* emitToolItem(turn, event, "end");
+            if (turn !== null) {
+              yield* emitToolItem(turn, event, "end");
+              if (event["toolName"] === "todo" && event["isError"] !== true) {
+                yield* emitTodoList(
+                  turn,
+                  recordField(recordField(event["result"], "details"), "phases"),
+                );
+              }
+            }
             return;
           case "compaction_start": {
             if (turn === null) return;
@@ -2203,24 +2286,40 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           }
           case "subagent_lifecycle":
           case "subagent_progress": {
-            if (turn === null) return;
             const payload = recordField(event, "payload");
             const progress = recordField(payload, "progress");
             const id = recordString(payload, "id") ?? recordString(progress, "id");
             if (id === undefined) return;
+            const previous = nativeChildDescriptions.get(id);
+            if (previous?.owner === null) return;
+            const owner = previous?.owner ?? turn;
+            if (owner === null) return;
+            const description = {
+              agent: recordString(payload, "agent") ?? previous?.agent ?? "OMP subagent",
+              task:
+                recordString(payload, "task") ??
+                recordString(payload, "description") ??
+                previous?.task ??
+                "",
+              parentToolCallId:
+                recordString(payload, "parentToolCallId") ?? previous?.parentToolCallId ?? id,
+              owner,
+              startedAt: previous?.startedAt ?? (yield* DateTime.now),
+            };
+            nativeChildDescriptions.set(id, description);
+            owner.toolStartedAt.set(id, description.startedAt);
             const status = recordString(payload, "status") ?? recordString(progress, "status");
             const finished = status === "completed" || status === "failed" || status === "aborted";
             yield* emitSubagentTasks(
-              turn,
-              recordString(payload, "parentToolCallId") ?? id,
+              owner,
+              description.parentToolCallId,
               {
                 details: {
                   results: [
                     {
                       nativeId: id,
-                      agent: recordString(payload, "agent") ?? "OMP subagent",
-                      task:
-                        recordString(payload, "task") ?? recordString(payload, "description") ?? "",
+                      agent: description.agent,
+                      task: description.task,
                       finished,
                       stopReason:
                         status === "failed"
@@ -2242,6 +2341,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
               },
               finished,
             );
+            if (finished) nativeChildDescriptions.set(id, { ...description, owner: null });
             return;
           }
           case "prompt_result": {
@@ -2560,6 +2660,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         }
         const existing = threadInput.existingProviderThread;
         let resumeId = existing?.nativeThreadRef?.nativeId;
+        let resumeSessionId: string | undefined;
         if (resumeId != null) {
           const sessionDir = `${host.paths.stateDir}/omp-sessions`;
           if (!resumeId.startsWith(`${sessionDir}/`)) {
@@ -2567,22 +2668,75 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
               driver: OMP_PROVIDER,
               nativeThreadId: resumeId,
             });
-            const copy = `${sessionDir}/${encodeURIComponent(threadInput.threadId)}-${encodeURIComponent(sourceIdentity)}.jsonl`;
-            yield* fileSystem
-              .makeDirectory(sessionDir, { recursive: true })
+            const legacyCopy = `${sessionDir}/${encodeURIComponent(threadInput.threadId)}-${encodeURIComponent(sourceIdentity)}.jsonl`;
+            if (yield* fileSystem.exists(legacyCopy)) resumeId = legacyCopy;
+          }
+          resumeId = yield* fileSystem
+            .realPath(resumeId)
+            .pipe(
+              Effect.mapError((cause) =>
+                protocolError("Cannot resolve the native OMP session", cause),
+              ),
+            );
+          const canonicalResumePath = resumeId;
+          const content = yield* Effect.scoped(
+            Effect.gen(function* () {
+              const file = yield* fileSystem.open(canonicalResumePath, { flag: "r" });
+              const bytes = yield* file.readAlloc(64 * 1024);
+              return Option.match(bytes, {
+                onNone: () => "",
+                onSome: (value) => new TextDecoder().decode(value),
+              });
+            }),
+          ).pipe(
+            Effect.mapError((cause) => protocolError("Cannot read the native OMP session", cause)),
+          );
+          resumeSessionId = ompSessionHeaderId(content);
+          if (resumeSessionId === undefined) {
+            return yield* protocolError("Invalid native OMP session identity");
+          }
+          const imported = existing?.nativeMetadata?.ompImportSource;
+          if (imported != null && !resumeId.startsWith(`${sessionDir}/`)) {
+            const stats = yield* fileSystem
+              .stat(resumeId)
               .pipe(
-                Effect.mapError((cause) => protocolError("Cannot prepare OMP session copy", cause)),
+                Effect.mapError((cause) =>
+                  protocolError("Cannot inspect the native OMP session", cause),
+                ),
               );
-            if (!(yield* fileSystem.exists(copy))) {
-              yield* fileSystem
-                .copyFile(resumeId, copy)
-                .pipe(
-                  Effect.mapError((cause) =>
-                    protocolError("Cannot copy the native OMP session", cause),
-                  ),
-                );
+            const mtimeMs = Option.match(stats.mtime, {
+              onNone: () => null,
+              onSome: (date) => date.getTime(),
+            });
+            if (
+              imported.sessionId !== resumeSessionId ||
+              imported.size !== Number(stats.size) ||
+              imported.mtimeMs !== mtimeMs
+            ) {
+              return yield* protocolError(
+                "The native OMP session changed after import. Import its latest history before resuming.",
+              );
             }
-            resumeId = copy;
+          } else if (
+            existing?.providerSessionId === null &&
+            !resumeId.startsWith(`${sessionDir}/`)
+          ) {
+            return yield* protocolError(
+              "This OMP import has no source revision. Import its latest history before native takeover.",
+            );
+          }
+          if (threadState?.providerThread.nativeThreadRef?.nativeId !== resumeId) {
+            const lease = ompSessionLease(
+              yield* request({ type: "get_session_lease", sessionIds: [resumeSessionId] }),
+              resumeSessionId,
+            );
+            if (lease !== "free") {
+              return yield* protocolError(
+                lease === "held"
+                  ? "The native OMP session is still owned by another process. Close it in OMP before resuming in T3."
+                  : "Cannot verify native OMP session ownership; takeover was refused.",
+              );
+            }
           }
         }
         const needsNewSession = resumeId == null && registrationAttempted;
@@ -2591,6 +2745,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           lastNativeThreadId = resumeId ?? lastNativeThreadId;
           // Failed lifecycle operations can still change native sessions; invalidate bindings and defaults.
           threadState = null;
+          nativeChildDescriptions.clear();
           appliedModel = null;
           appliedThinking = null;
           appliedSessionName = null;
@@ -2608,7 +2763,33 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         }
         yield* request({ type: "set_ask_dialog", enabled: true });
         yield* request({ type: "set_subagent_subscription", level: "progress" });
-        const stateData = yield* request({ type: "get_state" });
+        let stateData = yield* request({ type: "get_state" });
+        if (resumeId != null && resumeSessionId !== undefined) {
+          if (!ompSessionIdentityMatches(stateData, resumeId, resumeSessionId)) {
+            return yield* protocolError(
+              "OMP switched to a different session; native takeover was refused.",
+            );
+          }
+          // OMP claims ownership on writes; an unchanged title still persists a title_change entry.
+          yield* request({
+            type: "set_session_name",
+            name:
+              recordString(stateData, "sessionName") ?? threadInput.title ?? "Imported OMP session",
+          });
+          stateData = yield* request({ type: "get_state" });
+          const lease = ompSessionLease(
+            yield* request({ type: "get_session_lease", sessionIds: [resumeSessionId] }),
+            resumeSessionId,
+          );
+          if (
+            !ompSessionIdentityMatches(stateData, resumeId, resumeSessionId) ||
+            lease !== "held"
+          ) {
+            return yield* protocolError(
+              "OMP could not acquire the original session exclusively; native takeover was refused.",
+            );
+          }
+        }
         if (!modelsDiscovered) {
           const modelsData = yield* request({ type: "get_available_models" }).pipe(
             Effect.orElseSucceed(() => undefined),
@@ -2647,6 +2828,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           existing !== undefined
             ? {
                 ...existing,
+                nativeMetadata: { ...existing.nativeMetadata, ompImportSource: null },
                 providerSessionId: input.providerSessionId,
                 nativeThreadRef: providerRef(nativeId),
                 ...(needsNewSession ? { nativeConversationHeadRef: null, contextUsage: null } : {}),
@@ -2781,6 +2963,121 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           return sessionEntity;
         },
         events: Stream.fromQueue(events),
+        readSubagentWork: Effect.fn("OmpAdapter.readSubagentWork")(function* (childInput) {
+          const owner = threadState;
+          const description = nativeChildDescriptions.get(childInput.nativeTaskId);
+          if (
+            closed ||
+            owner === null ||
+            owner.providerThread.id !== childInput.providerThread.id ||
+            owner.providerThread.nativeThreadRef?.nativeId !==
+              childInput.providerThread.nativeThreadRef?.nativeId ||
+            description === undefined
+          ) {
+            return yield* protocolError("Unknown OMP child ownership");
+          }
+          const listed = yield* request({ type: "get_subagents" }).pipe(
+            Effect.mapError((cause) => protocolError("Cannot inspect OMP children", cause)),
+          );
+          const children = recordField(listed, "subagents");
+          const child = Array.isArray(children)
+            ? children.find(
+                (candidate) => recordString(candidate, "id") === childInput.nativeTaskId,
+              )
+            : undefined;
+          if (
+            child === undefined ||
+            threadState !== owner ||
+            nativeChildDescriptions.get(childInput.nativeTaskId)?.startedAt !==
+              description.startedAt
+          )
+            return yield* protocolError("OMP no longer owns this child");
+          const key = `${childInput.providerThread.id}:${childInput.providerThread.nativeThreadRef?.nativeId}:${childInput.nativeTaskId}:${DateTime.toEpochMillis(description.startedAt)}`;
+          const result = yield* request({
+            type: "get_subagent_messages",
+            subagentId: childInput.nativeTaskId,
+            fromByte: childTranscripts.get(key)?.nextByte ?? 0,
+          }).pipe(
+            Effect.mapError((cause) => protocolError("Cannot read OMP child transcript", cause)),
+          );
+          if (
+            threadState !== owner ||
+            nativeChildDescriptions.get(childInput.nativeTaskId)?.startedAt !==
+              description.startedAt
+          )
+            return yield* protocolError("OMP child changed during transcript read");
+          const transcript = yield* Effect.try({
+            try: () => mergeOmpSubagentTranscript(childTranscripts.get(key), result),
+            catch: (cause) => protocolError("Invalid OMP child transcript", cause),
+          });
+          childTranscripts.delete(key);
+          childTranscripts.set(key, transcript);
+          if (childTranscripts.size > 32) {
+            const oldest = childTranscripts.keys().next().value;
+            if (oldest !== undefined) childTranscripts.delete(oldest);
+          }
+          return {
+            conversationId: childInput.nativeTaskId,
+            role: recordString(child, "agent") ?? "Subagent",
+            prompt: recordString(child, "task") ?? "",
+            steps: transcript.steps,
+            truncated: transcript.truncated,
+            canSteer:
+              recordString(child, "status") === "running" &&
+              nativeChildDescriptions.get(childInput.nativeTaskId)?.owner != null,
+          };
+        }, childReadPermit.withPermits(1)),
+        steerSubagent: Effect.fn("OmpAdapter.steerSubagent")(function* (childInput) {
+          const child = nativeChildDescriptions.get(childInput.nativeTaskId);
+          if (
+            closed ||
+            threadState?.providerThread.id !== childInput.providerThread.id ||
+            threadState.providerThread.nativeThreadRef?.nativeId !==
+              childInput.providerThread.nativeThreadRef?.nativeId ||
+            child?.owner == null ||
+            child.owner.turnInput.providerThread.id !== childInput.providerThread.id
+          ) {
+            return yield* protocolError("OMP child is no longer running on this thread");
+          }
+          yield* request({
+            type: "steer_subagent",
+            subagentId: childInput.nativeTaskId,
+            message: childInput.message,
+          }).pipe(Effect.mapError((cause) => protocolError("Cannot steer OMP child", cause)));
+        }),
+        stopSubagent: Effect.fn("OmpAdapter.stopSubagent")(function* (stopInput) {
+          if (threadState?.providerThread.id !== stopInput.providerThread.id) {
+            return yield* protocolError("Cannot stop a child belonging to another OMP thread");
+          }
+          const child = nativeChildDescriptions.get(stopInput.nativeTaskId);
+          if (child === undefined) {
+            return yield* protocolError("Unknown OMP child identity");
+          }
+          if (child.owner === null) return yield* protocolError("OMP child was already finished");
+          if (child.owner.turnInput.providerThread.id !== stopInput.providerThread.id) {
+            return yield* protocolError("Cannot stop a child belonging to another OMP thread");
+          }
+          if (
+            stopInput.requestedAt !== undefined &&
+            DateTime.toEpochMillis(stopInput.requestedAt) < DateTime.toEpochMillis(child.startedAt)
+          ) {
+            return yield* protocolError("Stop request predates the current OMP child");
+          }
+          const result = yield* request({
+            type: "cancel_subagent",
+            subagentId: stopInput.nativeTaskId,
+          }).pipe(Effect.mapError((cause) => protocolError("Cannot cancel OMP child", cause)));
+          const cancelled = recordField(result, "cancelled");
+          if (typeof cancelled !== "boolean") {
+            return yield* protocolError(
+              "OMP returned an invalid child cancellation result",
+              result,
+            );
+          }
+          if (!cancelled)
+            return yield* protocolError("OMP child was already finished or no longer exists");
+          return { status: "cancelled", completedAt: yield* DateTime.now, result: null };
+        }),
         hasPendingBackgroundWork: Effect.sync(() => pendingWake !== null),
         hasPendingBackgroundWorkForThread: (providerThread) =>
           Effect.sync(
@@ -2876,6 +3173,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
               !continuation && compactCommand === null
                 ? yield* resolvePromptPayload(turnInput.message.text, turnInput.message.attachments)
                 : null;
+            const todoState = yield* request({ type: "get_state" });
             const startedAt = yield* DateTime.now;
             const syntheticNativeTurnId = `${state.providerThread.id}:attempt:${turnInput.attemptId}`;
             const providerTurn: OrchestrationV2ProviderTurn = {
@@ -2899,6 +3197,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
               itemOrdinals: new Map(),
               nextItemOrdinal: turnInput.providerTurnOrdinal * 100 + 1,
               messageOrdinal: 0,
+              todoPlanId: null,
               streamItems: new Map(),
               toolArgs: new Map(),
               toolStartedAt: new Map(),
@@ -2970,6 +3269,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
                 lastRunOrdinal: turnInput.runOrdinal,
               });
               yield* updateProviderSession("running", null);
+              yield* emitTodoList(activeTurn, recordField(todoState, "todoPhases"));
               if (wake !== null) {
                 for (const event of wake.events) {
                   if (!continuation && event["type"] === "session_settled") {

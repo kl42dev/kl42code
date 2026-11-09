@@ -1,7 +1,11 @@
+import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
+import { useEnvironmentScope } from "../../state/session";
 import type {
   DeviceServiceState,
   EnvironmentId,
   MessageId,
+  OrchestrationV2ThreadShell,
+  RuntimeMode,
   ScopedThreadRef,
   ThreadId,
 } from "@t3tools/contracts";
@@ -22,6 +26,8 @@ import {
   AlertDialogTitle,
 } from "../ui/alert-dialog";
 import { Button } from "../ui/button";
+import { threadEnvironment } from "../../state/threads";
+import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import { Dialog } from "../ui/dialog";
 import { WizardPopup } from "../ui/wizard";
 import { registerThreadOverlay } from "./threadOverlayRetention";
@@ -224,5 +230,90 @@ export function RevertConfirmHost(props: {
         </AlertDialogFooter>
       </AlertDialogPopup>
     </AlertDialog>
+  );
+}
+
+const runtimeModeChangeAtom = makeThreadOverlayAtom<RuntimeMode>("runtime-mode-change");
+
+export function openRuntimeModeChange(threadKey: string, mode: RuntimeMode): void {
+  appAtomRegistry.set(runtimeModeChangeAtom, { threadKey, value: mode });
+}
+
+export function RuntimeModeChangeHost(props: {
+  readonly threadKey: string;
+  readonly environmentId: EnvironmentId;
+  readonly thread: Pick<OrchestrationV2ThreadShell, "id" | "runtimeModeChange">;
+}) {
+  const selectedMode = useThreadOverlay(runtimeModeChangeAtom, props.threadKey);
+  const setMode = useOrchestrationCommand(threadEnvironment.setRuntimeMode);
+  const canChange = useEnvironmentScope(props.environmentId, AuthOrchestrationOperateScope);
+  const change = props.thread.runtimeModeChange;
+  const disabled = !canChange || change?.status === "applying";
+  const request = async (runtimeMode: RuntimeMode, apply: "interrupt" | "when-idle" | "cancel") => {
+    if (disabled) return;
+    const result = await setMode({
+      environmentId: props.environmentId,
+      input: { threadId: props.thread.id, runtimeMode, apply },
+    });
+    if (result._tag === "Success") closeThreadOverlay(runtimeModeChangeAtom);
+  };
+  return (
+    <>
+      {change && (
+        <div className="flex items-center gap-2 px-4 py-2 text-sm" role="status">
+          <span>
+            {change.status === "waiting"
+              ? "Permission change is waiting for current work to finish."
+              : change.status === "applying"
+                ? "Applying permission change…"
+                : change.status === "failed"
+                  ? `Permission change failed: ${change.error ?? "Try again."}`
+                  : "Permission change applied."}
+          </span>
+          {(change.status === "waiting" || change.status === "failed") && (
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={disabled}
+              onClick={() => void request(change.requestedMode, "cancel")}
+            >
+              Cancel change
+            </Button>
+          )}
+        </div>
+      )}
+      <AlertDialog
+        open={selectedMode !== null}
+        onOpenChange={(open) => {
+          if (!open) closeThreadOverlay(runtimeModeChangeAtom);
+        }}
+      >
+        <AlertDialogPopup>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Change permissions?</AlertDialogTitle>
+            <AlertDialogDescription>
+              Work is still active. Stop it and apply the new permissions now, or wait until it
+              finishes. The current permissions remain active until the change is confirmed.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogClose render={<Button variant="outline" />}>Cancel</AlertDialogClose>
+            <Button
+              variant="destructive-outline"
+              disabled={disabled}
+              onClick={() => selectedMode && void request(selectedMode, "interrupt")}
+            >
+              Stop and change now
+            </Button>
+            <Button
+              disabled={disabled}
+              onClick={() => selectedMode && void request(selectedMode, "when-idle")}
+            >
+              Wait until finished
+            </Button>
+          </AlertDialogFooter>
+        </AlertDialogPopup>
+      </AlertDialog>
+    </>
   );
 }

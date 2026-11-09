@@ -243,10 +243,6 @@ function isVitePlusGlobalCommandPath(commandPath: string): boolean {
   );
 }
 
-function isBunGlobalCommandPath(commandPath: string): boolean {
-  return normalizeCommandPath(commandPath).includes("/.bun/bin/");
-}
-
 function isYarnGlobalCommandPath(commandPath: string): boolean {
   return /\/yarn\/(?:data\/)?global\/node_modules\//.test(normalizeCommandPath(commandPath));
 }
@@ -688,11 +684,11 @@ export const resolvePackageManagedProviderMaintenance = Effect.fn(
           : {}),
       })
     : manual;
-  // A native-looking launcher can still delegate to an npm-owned install.
+  // A native-looking launcher can still delegate to a package-managed install.
   if (
     nativeUpdate?.isCommandPath &&
     commandPaths.some(nativeUpdate.isCommandPath) &&
-    !npmGlobalPrefixFromCommandPath(context.realCommandPath, packageName)
+    !normalizeCommandPath(context.realCommandPath).includes("/node_modules/")
   ) {
     return native;
   }
@@ -713,11 +709,32 @@ export const resolvePackageManagedProviderMaintenance = Effect.fn(
       env: context.env,
     });
   }
-  if (commandPaths.some(isBunGlobalCommandPath)) {
+  const bunPath = yield* Path.Path;
+  const bunFs = yield* FileSystem.FileSystem;
+  const bunCandidates = [
+    bunPath.join(
+      bunPath.dirname(context.resolvedCommandPath),
+      context.platform === "win32" ? "bun.exe" : "bun",
+    ),
+    yield* resolveCommandPath("bun", { env: context.env }),
+  ];
+  for (const candidate of new Set(bunCandidates)) {
+    if (!candidate) continue;
+    const bun = yield* resolveCommandPath(candidate, { env: context.env });
+    if (!bun) continue;
+    // The global bin can be configured independently of the package root.
+    const listing = yield* runProbe(bun, ["pm", "ls", "-g"], context.env);
+    const root = listing?.split(/\r?\n/, 1)[0]?.match(/^(.*) node_modules \(\d+ installed\)$/)?.[1];
+    if (!root || !bunPath.isAbsolute(root)) continue;
+    const packageRoot = yield* bunFs
+      .realPath(bunPath.join(root, "node_modules", packageName))
+      .pipe(Effect.orElseSucceed(() => ""));
+    if (!packageRoot || !context.realCommandPath.startsWith(`${packageRoot}${bunPath.sep}`))
+      continue;
     return makeProviderMaintenanceCapabilities({
       provider: definition.provider,
       packageName,
-      updateExecutable: "bun",
+      updateExecutable: bun,
       updateArgs: ["i", "-g", `${packageName}@latest`],
       updateLockKey: "bun-global",
       env: context.env,

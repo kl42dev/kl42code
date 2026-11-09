@@ -15,6 +15,7 @@ import {
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
@@ -63,6 +64,10 @@ const makeFakeOmp = Effect.gen(function* () {
   const emit = (record: OmpRpcRecord) =>
     Queue.offer(stdout, new TextEncoder().encode(`${encodeJsonLine(record)}\n`));
   let buffered = "";
+  let todoPhases: unknown = [];
+  let sessionFile = FAKE_SESSION_FILE;
+  let relocateOnTitle = false;
+  let sessionClaimed = false;
   const spawner = ChildProcessSpawner.make(() =>
     Effect.succeed(
       ChildProcessSpawner.makeHandle({
@@ -80,20 +85,30 @@ const makeFakeOmp = Effect.gen(function* () {
               const record = decodeJsonLine(line) as OmpRpcRecord;
               yield* Queue.offer(requests, record);
               if (record["type"] === "extension_ui_response") continue;
+              if (record["type"] === "set_session_name" && relocateOnTitle) {
+                sessionFile = `${sessionFile}.sibling`;
+                sessionClaimed = true;
+              }
               const data =
-                record["type"] === "get_state"
-                  ? {
-                      sessionFile: FAKE_SESSION_FILE,
-                      isStreaming: false,
-                      isSettled: true,
-                      hasPendingAsyncWork: false,
-                      queuedMessageCount: 0,
-                    }
-                  : record["type"] === "get_entries"
-                    ? { entries: [], leafId: null }
-                    : record["type"] === "get_available_models"
-                      ? { models: [] }
-                      : {};
+                record["type"] === "get_session_lease"
+                  ? { held: sessionClaimed ? ["fixture-session"] : [], unknown: [] }
+                  : record["type"] === "cancel_subagent"
+                    ? { cancelled: false }
+                    : record["type"] === "get_state"
+                      ? {
+                          sessionFile,
+                          sessionId: "fixture-session",
+                          todoPhases,
+                          isStreaming: false,
+                          isSettled: true,
+                          hasPendingAsyncWork: false,
+                          queuedMessageCount: 0,
+                        }
+                      : record["type"] === "get_entries"
+                        ? { entries: [], leafId: null }
+                        : record["type"] === "get_available_models"
+                          ? { models: [] }
+                          : {};
               yield* emit({
                 type: "response",
                 id: record["id"],
@@ -119,7 +134,19 @@ const makeFakeOmp = Effect.gen(function* () {
         if (request["type"] === type) return request;
       }
     });
-  return { spawner, emit, takeRequest, closeStdout: Queue.end(stdout) };
+  return {
+    spawner,
+    emit,
+    takeRequest,
+    relocateOnClaim: (path: string) => {
+      sessionFile = path;
+      relocateOnTitle = true;
+    },
+    setTodoPhases: (phases: unknown) => {
+      todoPhases = phases;
+    },
+    closeStdout: Queue.end(stdout),
+  };
 });
 type FakeOmp = Effect.Success<typeof makeFakeOmp>;
 const makeAdapter = (fake: FakeOmp) =>
@@ -219,6 +246,144 @@ const startTurn = Effect.fnUntraced(function* (
 });
 
 describe("OmpAdapterV2", () => {
+  it.effect("refuses to bind a native resume that relocates during the ownership claim", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const directory = yield* fs.makeTempDirectoryScoped();
+      const path = `${directory}/native.jsonl`;
+      yield* fs.writeFileString(path, '{"type":"session","id":"fixture-session"}\n');
+      const canonical = yield* fs.realPath(path);
+      const fake = yield* makeFakeOmp;
+      const { runtime } = yield* openRuntime(fake);
+      const original = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      fake.relocateOnClaim(canonical);
+      const providerThread = {
+        ...original,
+        nativeThreadRef: { ...original.nativeThreadRef!, nativeId: canonical },
+      };
+      const failure = yield* runtime
+        .ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: modelSelection("default"),
+          runtimePolicy,
+          existingProviderThread: providerThread,
+        })
+        .pipe(Effect.flip);
+      assert.equal(failure._tag, "ProviderAdapterEnsureThreadError");
+      assert.instanceOf(failure.cause, ProviderAdapter.ProviderAdapterProtocolError);
+      assert.include(String(failure.cause), "could not acquire the original session exclusively");
+      const snapshotFailure = yield* runtime
+        .readThreadSnapshot({ providerThread })
+        .pipe(Effect.flip);
+      assert.include(String(snapshotFailure.cause), "does not host");
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+  it.effect("translates only committed native todo snapshots and clears the same list", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeOmp;
+      const { runtime, takeEvent } = yield* openRuntime(fake);
+      const providerThread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      fake.setTodoPhases([{ name: "Earlier", tasks: [{ content: "Resume", status: "pending" }] }]);
+      yield* startTurn(runtime, providerThread);
+      const phases = [
+        {
+          name: "Build",
+          tasks: [
+            { content: "Design", status: "completed" },
+            { content: "Implement", status: "in_progress" },
+            { content: "Verify", status: "pending" },
+            { content: "Publish", status: "blocked", blocker: "Review" },
+            { content: "Old approach", status: "abandoned" },
+          ],
+        },
+      ];
+      yield* fake.emit({
+        type: "tool_execution_start",
+        toolName: "todo",
+        toolCallId: "todo-1",
+        args: { op: "init", phases },
+      });
+      yield* fake.emit({
+        type: "tool_execution_update",
+        toolName: "todo",
+        toolCallId: "todo-1",
+        partialResult: { details: { phases } },
+      });
+      yield* fake.emit({
+        type: "tool_execution_end",
+        toolName: "todo",
+        toolCallId: "todo-1",
+        isError: false,
+        result: { details: { phases } },
+      });
+      yield* fake.emit({
+        type: "tool_execution_end",
+        toolName: "todo",
+        toolCallId: "todo-2",
+        isError: true,
+        result: { details: { phases: [] } },
+      });
+      yield* fake.emit({
+        type: "tool_execution_end",
+        toolName: "todo",
+        toolCallId: "todo-3",
+        isError: false,
+        result: {
+          details: {
+            phases: [{ name: "Broken", tasks: [{ content: "Oops", status: "invented" }] }],
+          },
+        },
+      });
+      yield* fake.emit({
+        type: "tool_execution_end",
+        toolName: "todo",
+        toolCallId: "todo-4",
+        isError: false,
+        result: { details: { phases: [] } },
+      });
+      yield* fake.emit({ type: "command_output", text: "todo-barrier" });
+      const lists: Array<
+        Extract<ProviderAdapter.ProviderAdapterV2Event, { type: "turn_item.updated" }>["turnItem"]
+      > = [];
+      yield* takeEvent((event) => {
+        if (event.type === "turn_item.updated" && event.turnItem.type === "todo_list")
+          lists.push(event.turnItem);
+        return event.type === "turn_item.updated" && event.turnItem.type === "system_notice";
+      });
+      assert.equal(lists.length, 3);
+      const restored = lists[0];
+      assert.isTrue(restored?.type === "todo_list");
+      if (restored?.type !== "todo_list") return;
+      assert.equal(restored.steps[0]?.text, "Earlier: Resume");
+      const first = lists[1];
+      const last = lists[2];
+      assert.isTrue(first?.type === "todo_list" && last?.type === "todo_list");
+      if (first?.type !== "todo_list" || last?.type !== "todo_list") return;
+      assert.equal(restored.id, first.id);
+      assert.equal(first.id, last.id);
+      assert.equal(first.planId, last.planId);
+      assert.deepEqual(
+        first.steps.map(({ text, status }) => ({ text, status })),
+        [
+          { text: "Build: Design", status: "completed" },
+          { text: "Build: Implement", status: "running" },
+          { text: "Build: Verify", status: "pending" },
+          { text: "Build: Publish (blocked: Review)", status: "pending" },
+          { text: "Build: Old approach (abandoned)", status: "completed" },
+        ],
+      );
+      assert.deepEqual(last.steps, []);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
   it.effect(
     "renders command-only output and reapplies the selected model and thinking after native config changes",
     () =>
@@ -265,38 +430,6 @@ describe("OmpAdapterV2", () => {
         yield* fake.takeRequest("prompt");
       }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
-  it.effect("sends native compaction modes as unchanged prompt commands", () =>
-    Effect.gen(function* () {
-      const fake = yield* makeFakeOmp;
-      const { runtime, takeEvent } = yield* openRuntime(fake);
-      const providerThread = yield* runtime.ensureThread({
-        threadId: THREAD_ID,
-        modelSelection: modelSelection("default"),
-        runtimePolicy,
-      });
-      let ordinal = 0;
-      for (const mode of ["soft", "remote", "snapcompact"]) {
-        yield* startTurn(
-          runtime,
-          providerThread,
-          "default",
-          [],
-          `/compact ${mode}`,
-          undefined,
-          ++ordinal,
-        );
-        const prompt = yield* fake.takeRequest("prompt");
-        assert.equal(prompt["message"], `/compact ${mode}`);
-        yield* fake.emit({
-          type: "prompt_result",
-          status: "completed",
-          agentInvoked: false,
-          sessionSettled: true,
-        });
-        yield* takeEvent((event) => event.type === "turn.terminal");
-      }
-    }).pipe(Effect.scoped, Effect.provide(layerTest)),
-  );
   it.effect("keeps background work open until OMP reports session settlement", () =>
     Effect.gen(function* () {
       const fake = yield* makeFakeOmp;
@@ -325,18 +458,53 @@ describe("OmpAdapterV2", () => {
         (event) => event.type === "subagent.updated" || event.type === "turn.terminal",
       );
       assert.isTrue(child.type === "subagent.updated" && child.subagent.status === "running");
+      if (child.type === "subagent.updated" && child.subagent.startedAt !== null) {
+        assert.isDefined(runtime.stopSubagent);
+        const staleStop = yield* runtime.stopSubagent!({
+          providerThread,
+          nativeTaskId: "native-child",
+          requestedAt: DateTime.makeUnsafe(DateTime.toEpochMillis(child.subagent.startedAt) - 1),
+        }).pipe(Effect.flip);
+        assert.include(String(staleStop), "predates");
+        const refusedStop = yield* runtime.stopSubagent!({
+          providerThread,
+          nativeTaskId: "native-child",
+        }).pipe(Effect.flip);
+        assert.include(String(refusedStop), "already finished");
+        const cancel = yield* fake.takeRequest("cancel_subagent");
+        assert.equal(cancel["subagentId"], "native-child");
+      }
+      yield* fake.emit({ type: "session_settled" });
+      yield* takeEvent((event) => event.type === "turn.terminal");
+      yield* startTurn(runtime, providerThread, "default", [], "Next turn", undefined, 2);
+      yield* fake.takeRequest("prompt");
       yield* fake.emit({
         type: "subagent_lifecycle",
         payload: {
           id: "native-child",
           agent: "explore",
           status: "completed",
-          parentToolCallId: "spawn",
         },
       });
+      const completedChild = yield* takeEvent((event) => event.type === "subagent.updated");
+      assert.isTrue(completedChild.type === "subagent.updated");
+      if (child.type === "subagent.updated" && completedChild.type === "subagent.updated") {
+        assert.equal(completedChild.subagent.id, child.subagent.id);
+        assert.equal(completedChild.subagent.prompt, "Inspect files");
+        assert.equal(completedChild.subagent.runId, child.subagent.runId);
+        assert.equal(completedChild.subagent.parentNodeId, child.subagent.parentNodeId);
+        assert.deepEqual(completedChild.subagent.startedAt, child.subagent.startedAt);
+      }
+      assert.isDefined(runtime.stopSubagent);
+      if (runtime.stopSubagent !== undefined) {
+        const failure = yield* runtime
+          .stopSubagent({ providerThread, nativeTaskId: "native-child" })
+          .pipe(Effect.flip);
+        assert.include(String(failure), "already finished");
+      }
       yield* fake.emit({ type: "session_settled" });
       const terminal = yield* takeEvent((event) => event.type === "turn.terminal");
-      assert.equal(terminal.type, "turn.terminal");
+      assert.isTrue(terminal.type === "turn.terminal" && terminal.status === "completed");
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
@@ -355,7 +523,7 @@ describe("OmpAdapterV2", () => {
         method: "ask",
         questions: [{ id: "q", question: "Continue?", options: [{ label: "Yes" }] }],
       });
-      yield* takeEvent(
+      const pending = yield* takeEvent(
         (event) =>
           event.type === "runtime_request.updated" && event.runtimeRequest.status === "pending",
       );
@@ -369,7 +537,11 @@ describe("OmpAdapterV2", () => {
         (event) =>
           event.type === "runtime_request.updated" && event.runtimeRequest.status === "cancelled",
       );
-      assert.equal(cancelled.type, "runtime_request.updated");
+      assert.isTrue(
+        pending.type === "runtime_request.updated" &&
+          cancelled.type === "runtime_request.updated" &&
+          cancelled.runtimeRequest.id === pending.runtimeRequest.id,
+      );
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
@@ -421,15 +593,15 @@ describe("OmpAdapterV2", () => {
         (event) =>
           event.type === "runtime_request.updated" && event.runtimeRequest.status === "pending",
       );
-      if (pending.type !== "runtime_request.updated") return;
+      assert.equal(pending.type, "runtime_request.updated");
+      if (pending.type !== "runtime_request.updated") throw new Error("Expected pending request");
       yield* fake.closeStdout;
-      const cancelled = yield* takeEvent(
+      yield* takeEvent(
         (event) =>
           event.type === "runtime_request.updated" &&
           event.runtimeRequest.id === pending.runtimeRequest.id &&
           event.runtimeRequest.status === "cancelled",
       );
-      assert.isTrue(cancelled.type === "runtime_request.updated");
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 

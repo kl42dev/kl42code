@@ -305,6 +305,13 @@ export function CommandPalette(props: {
         run: () => navigation.navigate("AddProject"),
       },
       {
+        key: "import-sessions",
+        kind: "action",
+        title: "Import existing sessions",
+        searchTerms: ["OMP", "Pi", "Claude", "Codex", "history", "threads"],
+        run: () => openSettings(navigation, "SettingsThreads"),
+      },
+      {
         key: "settings",
         kind: "action",
         title: "Open settings",

@@ -133,6 +133,7 @@ vi.mock(import("../settings/ChatGptWelcomeCoordinator"), async (original) => ({
 
 import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { WelcomeWizard } from "./WelcomeWizard";
+import SessionImportDialog from "./SessionImportDialog";
 
 const primaryId = EnvironmentId.make("primary");
 const remoteId = EnvironmentId.make("remote");
@@ -262,6 +263,7 @@ async function mountImport(remote = false) {
 // Returns the clock spy so each test can `using` it; the spy would otherwise outlive the test.
 function setup() {
   const now = vi.spyOn(Date, "now").mockReturnValue(NOW);
+  state.selectedEnvironment = "primary";
   state.addedEnvironments = [];
   state.sessions.clear();
   for (const id of [primaryId, remoteId]) {
@@ -385,4 +387,90 @@ it("finishes setup without landing when the imported project never reaches the c
   await click("Import 1 project");
   await vi.waitFor(() => expect(state.onDone).toHaveBeenCalledOnce());
   expect(state.onDone).toHaveBeenCalledWith(undefined);
+});
+
+it("imports into an existing project directly without completing onboarding, and can be reopened", async () => {
+  using _now = setup();
+  const existingId = ProjectId.make("existing-project");
+  state.candidates = [
+    {
+      ...candidate("/projects/existing"),
+      alreadyImported: true,
+      projectId: existingId,
+      sources: ["omp"],
+    },
+  ];
+  appAtomRegistry.set(projectsAtom(), [
+    { id: existingId, environmentId: primaryId, workspaceRoot: "/projects/existing" },
+  ]);
+  const onClose = vi.fn();
+  await using screen = await render(
+    <RegistryContext.Provider value={appAtomRegistry}>
+      <SessionImportDialog onClose={onClose} />
+    </RegistryContext.Provider>,
+  );
+  await expect.element(screen.getByText("Import existing sessions", { exact: true })).toBeVisible();
+  expect(state.refreshProviders).not.toHaveBeenCalled();
+  await click("Import 1 project");
+  await vi.waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+  expect(state.createProject).not.toHaveBeenCalled();
+  expect(state.importThreads).toHaveBeenCalledWith({
+    environmentId: primaryId,
+    input: { projectId: existingId, expectedWorkspaceRoot: "/projects/existing" },
+  });
+  expect(state.completeOnboarding).not.toHaveBeenCalled();
+  await screen.rerender(
+    <RegistryContext.Provider value={appAtomRegistry}>
+      <SessionImportDialog key="reopened" onClose={onClose} />
+    </RegistryContext.Provider>,
+  );
+  await click("Import 1 project");
+  await vi.waitFor(() => expect(onClose).toHaveBeenCalledTimes(2));
+  expect(state.importThreads).toHaveBeenCalledTimes(2);
+  expect(state.createProject).not.toHaveBeenCalled();
+  expect(state.completeOnboarding).not.toHaveBeenCalled();
+});
+
+it("lets repeat import choose the destination computer and cancel without setup changes", async () => {
+  using _now = setup();
+  state.addedEnvironments = ["remote"];
+  state.candidates = [candidate("/projects/existing")];
+  const onClose = vi.fn();
+  await using screen = await render(
+    <RegistryContext.Provider value={appAtomRegistry}>
+      <SessionImportDialog onClose={onClose} />
+    </RegistryContext.Provider>,
+  );
+  await screen.getByRole("checkbox", { name: "primary", exact: true }).click();
+  await click("Import 1 project");
+  await vi.waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+  expect(state.importThreads).toHaveBeenCalledWith(
+    expect.objectContaining({ environmentId: remoteId }),
+  );
+  expect(state.importThreads).toHaveBeenCalledTimes(1);
+  await screen.rerender(
+    <RegistryContext.Provider value={appAtomRegistry}>
+      <SessionImportDialog key="cancel" onClose={onClose} />
+    </RegistryContext.Provider>,
+  );
+  await click("Cancel");
+  expect(onClose).toHaveBeenCalledTimes(2);
+  expect(state.completeOnboarding).not.toHaveBeenCalled();
+  expect(state.refreshProviders).not.toHaveBeenCalled();
+});
+
+it("keeps read-only computers out of repeat import", async () => {
+  using _now = setup();
+  setGrant(primaryId, false);
+  await using screen = await render(
+    <RegistryContext.Provider value={appAtomRegistry}>
+      <SessionImportDialog onClose={vi.fn()} />
+    </RegistryContext.Provider>,
+  );
+  await expect
+    .element(screen.getByRole("checkbox", { name: "primary (read only)" }))
+    .toBeDisabled();
+  expect(button("Import 0 projects").disabled).toBe(true);
+  expect(state.scan).not.toHaveBeenCalled();
+  expect(state.completeOnboarding).not.toHaveBeenCalled();
 });

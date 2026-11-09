@@ -224,6 +224,7 @@ import {
   ORCHESTRATION_V2_WS_METHODS,
   OrchestrationGetWorkflowScriptError,
   OrchestrationV2GetNativeChildWorkError,
+  OrchestrationV2SteerNativeChildError,
   OrchestrationV2StopWorkflowError,
   OrchestrationV2ForceStopThreadError,
   OrchestrationV2DispatchCommandError,
@@ -1843,6 +1844,15 @@ const WsOrchestrationV2GetWorkflowScriptRpc = Rpc.make(
   },
 );
 
+const WsOrchestrationV2SteerNativeChildRpc = Rpc.make(
+  ORCHESTRATION_V2_WS_METHODS.steerNativeChild,
+  {
+    payload: OrchestrationV2RpcSchemas.steerNativeChild.input,
+    success: OrchestrationV2RpcSchemas.steerNativeChild.output,
+    error: Schema.Union([OrchestrationV2SteerNativeChildError, EnvironmentAuthorizationError]),
+  },
+);
+
 const WsOrchestrationV2GetNativeChildWorkRpc = Rpc.make(
   ORCHESTRATION_V2_WS_METHODS.getNativeChildWork,
   {
@@ -2202,6 +2212,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsOrchestrationV2DispatchCommandRpc,
   WsOrchestrationV2GetWorkflowScriptRpc,
   WsOrchestrationV2GetNativeChildWorkRpc,
+  WsOrchestrationV2SteerNativeChildRpc,
   WsOrchestrationV2StopWorkflowRpc,
   WsOrchestrationV2ForceStopThreadRpc,
   WsOrchestrationV2GetTurnItemRpc,

@@ -304,6 +304,77 @@ const make = Effect.gen(function* () {
             if (existing.value.thread.historyOrigin !== "v1_import") {
               return yield* new AgentSessionThreadModifiedError({ threadId });
             }
+            if (thread.source === "omp") {
+              yield* eventSink.withProviderBatch(
+                Effect.gen(function* () {
+                  const current = yield* orchestrator.getThreadRecords(threadId, [
+                    "messages",
+                    "providerThreads",
+                    "runs",
+                  ]);
+                  const providerThread = current.providerThreads.find(
+                    (row) => row.id === current.thread.activeProviderThreadId,
+                  );
+                  if (
+                    providerThread === undefined ||
+                    providerThread.providerSessionId !== null ||
+                    current.runs.length > 0 ||
+                    current.messages.length > thread.messages.length ||
+                    current.messages.some((message, index) => {
+                      const incoming = thread.messages[index];
+                      return (
+                        incoming === undefined ||
+                        message.role !== incoming.role ||
+                        message.text !== incoming.text ||
+                        DateTime.formatIso(message.createdAt) !== incoming.createdAt
+                      );
+                    })
+                  ) {
+                    return yield* new AgentSessionThreadModifiedError({ threadId });
+                  }
+                  const revision = providerThread.nativeMetadata?.ompImportSource;
+                  if (
+                    current.messages.length === thread.messages.length &&
+                    revision?.size === source.size &&
+                    revision.mtimeMs === source.mtimeMs &&
+                    revision.sessionId === thread.providerSessionId
+                  )
+                    return;
+                  yield* eventSink.write({
+                    events: [
+                      ...thread.messages.slice(current.messages.length).flatMap((message, index) =>
+                        messageEvents({
+                          threadId,
+                          index: current.messages.length + index,
+                          message,
+                        }),
+                      ),
+                      {
+                        id: EventId.make(
+                          `${IMPORT_EVENT_PREFIX}:refresh:${providerThread.id}:${source.size}:${source.mtimeMs}`,
+                        ),
+                        type: "provider-thread.updated",
+                        threadId,
+                        driver,
+                        providerInstanceId: thread.providerInstanceId,
+                        occurredAt: dateTime(thread.updatedAt),
+                        payload: {
+                          ...providerThread,
+                          nativeMetadata: {
+                            ...providerThread.nativeMetadata,
+                            ompImportSource: {
+                              sessionId: thread.providerSessionId,
+                              size: source.size,
+                              mtimeMs: source.mtimeMs,
+                            },
+                          },
+                        },
+                      },
+                    ],
+                  });
+                }),
+              );
+            }
             yield* persistRuntime;
             yield* runtimes.recordImportedTranscript({ threadId, source });
             return true;
@@ -365,6 +436,17 @@ const make = Effect.gen(function* () {
               nativeId: nativeThreadId,
               strength: "strong",
             },
+            ...(thread.source === "omp"
+              ? {
+                  nativeMetadata: {
+                    ompImportSource: {
+                      sessionId: thread.providerSessionId,
+                      size: source.size,
+                      mtimeMs: source.mtimeMs,
+                    },
+                  },
+                }
+              : {}),
             nativeConversationHeadRef: null,
             status: "idle",
             firstRunOrdinal: null,

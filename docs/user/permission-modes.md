@@ -5,6 +5,11 @@ composer; it applies to that thread. A new thread names its mode under the compo
 on your default mode, open the model picker and choose **Permissions** at its bottom, or press
 `mod+shift+a`. A thread on another mode shows the mode next to the model.
 
+When work is active, choose whether to stop it and change permissions now, wait for it to finish,
+or cancel. T3 Code confirms when the provider has applied the change. Until then, the current mode
+remains active and queued messages wait. If applying the change fails, retry or cancel it to keep
+the previous mode and release the queue. You can also cancel a change while it is waiting.
+
 Set the default for new threads in **Settings → Threads → New threads → Permissions**.
 Projects can override the environment default. New threads use this setting rather than the
 mode of the thread you were viewing. The initial default is **Full access**; existing threads

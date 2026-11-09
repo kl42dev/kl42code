@@ -25,7 +25,14 @@ import {
   deriveLockedProvider,
   makeModelDisabledReason,
 } from "../ChatView.logic";
+import { threadRuntimeIsActive } from "@t3tools/client-runtime/state/models";
+import { openRuntimeModeChange } from "./ChatOverlayHosts";
+import { threadEnvironment } from "../../state/threads";
+import { useOrchestrationCommand } from "../../state/use-orchestration-command";
+
 interface ComposerSelectionInput {
+  readonly threadKey: string;
+  readonly editingQueuedRun: boolean;
   readonly environmentId: EnvironmentId;
   readonly composerDraftTarget: ComposerThreadTarget;
   readonly draftThread: DraftSessionState | null;
@@ -80,6 +87,7 @@ export function useComposerSelection(input: ComposerSelectionInput) {
     scheduleComposerFocus,
   } = input;
   const navigate = useNavigate();
+  const requestRuntimeMode = useOrchestrationCommand(threadEnvironment.setRuntimeMode);
   const setStickyComposerModelSelection = useComposerDraftStore(
     (store) => store.setStickyModelSelection,
   );
@@ -92,6 +100,25 @@ export function useComposerSelection(input: ComposerSelectionInput) {
 
   const handleRuntimeModeChange = (mode: RuntimeMode) => {
     if (mode === runtimeMode) return;
+    if (
+      !isLocalDraftThread &&
+      !input.editingQueuedRun &&
+      activeThread?.runtimeModeChange !== undefined
+    ) {
+      setComposerDraftRuntimeMode(composerDraftTarget, null);
+      if (
+        threadRuntimeIsActive(activeThread.runtime) ||
+        activeThread.pendingBackgroundTasks.length > 0
+      ) {
+        openRuntimeModeChange(input.threadKey, mode);
+      } else {
+        void requestRuntimeMode({
+          environmentId,
+          input: { threadId: activeThread.id, runtimeMode: mode, apply: "when-idle" },
+        });
+      }
+      return;
+    }
     setComposerDraftRuntimeMode(composerDraftTarget, mode);
     if (isLocalDraftThread) {
       setDraftThreadContext(composerDraftTarget, { runtimeMode: mode });

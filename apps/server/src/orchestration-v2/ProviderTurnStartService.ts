@@ -115,7 +115,16 @@ const refusedBeforePrompt = (error: unknown): boolean =>
   PROMPT_REFUSAL_TAGS.some((tag) => Predicate.isTagged(error, tag)) ||
   (Predicate.hasProperty(error, "cause") && refusedBeforePrompt(error.cause));
 
+export class ProviderRuntimeModeChangeError extends Schema.TaggedError<ProviderRuntimeModeChangeError>()(
+  "ProviderRuntimeModeChangeError",
+  { threadId: ThreadId, cause: Schema.Defect() },
+) {}
+
 export interface ProviderTurnStartServiceV2Shape {
+  readonly applyRuntimeModeChange: (input: {
+    readonly threadId: ThreadId;
+    readonly requestId: CommandId;
+  }) => Effect.Effect<void, ProviderRuntimeModeChangeError>;
   readonly start: (input: {
     readonly threadId: ThreadId;
     readonly runId: RunId;
@@ -1724,6 +1733,142 @@ export const layer: Layer.Layer<
     });
 
     return ProviderTurnStartServiceV2.of({
+      applyRuntimeModeChange: Effect.fn("ProviderTurnStartService.applyRuntimeModeChange")(
+        function* (input) {
+          const projection = yield* projectionStore.getThreadRecords(input.threadId, [
+            "providerThreads",
+            "providerSessions",
+            "runs",
+          ]);
+          const change = projection.thread.runtimeModeChange;
+          if (change?.requestId !== input.requestId || change.status !== "applying") return;
+          if (projection.runs.some(isActiveRun))
+            return yield* new ProviderRuntimeModeChangeError({
+              threadId: input.threadId,
+              cause: "The previous turn has not settled.",
+            });
+          const providerThread = projection.providerThreads.find(
+            (thread) => thread.id === projection.thread.activeProviderThreadId,
+          );
+          if (providerThread === undefined)
+            return yield* new ProviderRuntimeModeChangeError({
+              threadId: input.threadId,
+              cause: "The provider thread to resume is unavailable.",
+            });
+          const providerSessionId =
+            providerThread.providerSessionId ??
+            projection.providerSessions.findLast(
+              (session) => session.providerInstanceId === providerThread.providerInstanceId,
+            )?.id;
+          if (providerSessionId === undefined)
+            return yield* new ProviderRuntimeModeChangeError({
+              threadId: input.threadId,
+              cause: "The provider session to resume is unavailable.",
+            });
+          const existing = projection.providerSessions.find(
+            (session) => session.id === providerSessionId,
+          );
+          const policy = yield* runtimePolicy.resolve({
+            thread: { ...projection.thread, runtimeMode: change.requestedMode },
+            modelSelection: projection.thread.modelSelection,
+          });
+          if (policy.runtimeMode !== change.requestedMode)
+            return yield* new ProviderRuntimeModeChangeError({
+              threadId: input.threadId,
+              cause: "The requested permission mode is not supported by this provider.",
+            });
+          const otherThreads = yield* providerSessions.otherWorkingThreads({
+            providerSessionId,
+            threadId: input.threadId,
+          });
+          if (otherThreads.length > 0)
+            return yield* new ProviderRuntimeModeChangeError({
+              threadId: input.threadId,
+              cause: "Another thread is using this provider session.",
+            });
+          const detach = Effect.fn("ProviderTurnStartService.detachForRuntimeMode")(function* () {
+            yield* providerSessions.detach({
+              providerSessionId,
+              threadId: input.threadId,
+              detail: "Applying permission mode.",
+            });
+            const detachedAt = yield* DateTime.now;
+            yield* eventSink.write({
+              events: [
+                {
+                  id: yield* idAllocator.allocate.event({ threadId: input.threadId }),
+                  type: "provider-session.detached",
+                  threadId: input.threadId,
+                  driver: providerThread.driver,
+                  providerInstanceId: providerThread.providerInstanceId,
+                  occurredAt: detachedAt,
+                  payload: { providerSessionId, detachedAt, reason: "Permission mode transition." },
+                },
+              ],
+            });
+          });
+          if (existing?.capabilities.sessions.supportsRuntimeModeSwitchInSession !== true)
+            yield* detach();
+          const session = yield* providerSessions.open({
+            threadId: input.threadId,
+            providerSessionId,
+            modelSelection: projection.thread.modelSelection,
+            runtimePolicy: policy,
+            ...(existing === undefined ? {} : { resumeFromSession: existing }),
+            ...(providerThread.nativeThreadRef?.nativeId == null
+              ? {}
+              : { initialNativeThreadId: providerThread.nativeThreadRef.nativeId }),
+            ...(providerThread.nativeMetadata?.itemIdentityVersion === undefined
+              ? {}
+              : {
+                  initialProviderItemIdentityVersion:
+                    providerThread.nativeMetadata.itemIdentityVersion,
+                }),
+          });
+          yield* Effect.gen(function* () {
+            const loaded = yield* session.ensureThread({
+              threadId: input.threadId,
+              title: projection.thread.title,
+              modelSelection: projection.thread.modelSelection,
+              runtimePolicy: policy,
+              providerSessionId,
+              existingProviderThread: { ...providerThread, forkedFrom: null },
+            });
+            const current = yield* projectionStore.getThread(input.threadId);
+            if (
+              current.deletedAt !== null ||
+              current.archivedAt !== null ||
+              current.runtimeModeChange?.requestId !== input.requestId ||
+              current.runtimeModeChange.status !== "applying"
+            ) {
+              return yield* new ProviderRuntimeModeChangeError({
+                threadId: input.threadId,
+                cause: "The permission mode request is no longer active.",
+              });
+            }
+            const now = yield* DateTime.now;
+            yield* eventSink.write({
+              events: [
+                {
+                  id: yield* idAllocator.allocate.event({ threadId: input.threadId }),
+                  type: "provider-thread.updated",
+                  threadId: input.threadId,
+                  driver: session.driver,
+                  providerInstanceId: projection.thread.providerInstanceId,
+                  occurredAt: now,
+                  payload: loaded,
+                },
+              ],
+            });
+          }).pipe(Effect.onError(() => detach().pipe(Effect.ignore)));
+        },
+        (effect, input) =>
+          effect.pipe(
+            Effect.mapError(
+              (cause) => new ProviderRuntimeModeChangeError({ threadId: input.threadId, cause }),
+            ),
+          ),
+      ),
       start: Effect.fn("ProviderTurnStartService.start")(
         function* (input) {
           // Storage cleanup removes worktrees under the same lease. Only startup

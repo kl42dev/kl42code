@@ -55,6 +55,9 @@ const SETTINGS_SEARCH_TERMS = {
     "last project",
   ],
   SettingsThreads: [
+    "import existing sessions",
+    "OMP history",
+    "Pi history",
     "new threads",
     "default workspace",
     "default permissions",

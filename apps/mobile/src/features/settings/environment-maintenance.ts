@@ -31,6 +31,12 @@ export function supportsEnvironmentUpdate(
   );
 }
 
+export function supportsExactEnvironmentUpdate(
+  capabilities: Pick<ExecutionEnvironmentCapabilities, "serverSelfUpdate">,
+) {
+  return capabilities.serverSelfUpdate === "boot-service";
+}
+
 export function canUpdateEnvironmentProvider(provider: ServerProvider) {
   const compatibility = provider.compatibilityAdvisory?.latestVersionStatus;
   return (

@@ -98,6 +98,7 @@ export const make = Effect.gen(function* () {
     yield* electronApp.setAboutPanelOptions({
       applicationName: environment.displayName,
       applicationVersion: environment.appVersion,
+      credits: "WS version · OMP support",
       version: Option.getOrElse(commitHash, () => "unknown"),
     });
 

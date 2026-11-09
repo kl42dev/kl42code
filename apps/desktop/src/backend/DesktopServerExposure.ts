@@ -28,6 +28,11 @@ import * as DesktopConfig from "../app/DesktopConfig.ts";
 import * as DesktopNetworkInterfaces from "./DesktopNetworkInterfaces.ts";
 import { resolveTailscaleAdvertisedEndpoints } from "./tailscaleEndpointProvider.ts";
 
+import {
+  readNetbirdAddress,
+  resolveNetbirdAdvertisedEndpoints,
+} from "./netbirdEndpointProvider.ts";
+
 const TAILSCALE_STATUS_CACHE_TTL = Duration.seconds(60);
 
 const DESKTOP_LOOPBACK_HOST = "127.0.0.1";
@@ -481,6 +486,15 @@ export const make = Effect.gen(function* () {
       ),
   });
 
+  const netbirdStatusCache = yield* Cache.make({
+    capacity: 1,
+    timeToLive: Duration.seconds(60),
+    lookup: (_addresses: string) =>
+      readNetbirdAddress.pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, childProcessSpawner),
+      ),
+  });
+
   const readNetworkInterfaces = networkInterfaces.read;
 
   // The server refuses to bind wider than the policy's clients allow, so network access or Serve
@@ -628,7 +642,21 @@ export const make = Effect.gen(function* () {
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, childProcessSpawner),
       Effect.provideService(HttpClient.HttpClient, httpClient),
     );
-    return [...coreEndpoints, ...tailscaleEndpoints];
+    const netbirdEndpoints =
+      state.mode === "network-accessible"
+        ? resolveNetbirdAdvertisedEndpoints({
+            port: state.port,
+            networkInterfaces: currentNetworkInterfaces,
+            address: yield* Cache.get(
+              netbirdStatusCache,
+              Object.values(currentNetworkInterfaces)
+                .flatMap((addresses) => addresses?.map((entry) => entry.address) ?? [])
+                .toSorted()
+                .join(","),
+            ),
+          })
+        : [];
+    return [...coreEndpoints, ...tailscaleEndpoints, ...netbirdEndpoints];
   }).pipe(Effect.withSpan("desktop.serverExposure.getAdvertisedEndpoints"));
 
   return DesktopServerExposure.of({

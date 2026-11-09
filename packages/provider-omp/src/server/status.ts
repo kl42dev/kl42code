@@ -58,7 +58,7 @@ const OMP_PRESENTATION = {
 const VERSION_PROBE_TIMEOUT_MS = 10_000;
 const OMP_RPC_DISCOVERY_TIMEOUT_MS = 30_000;
 // Minimum version verified against the native RPC protocol.
-export const MINIMUM_OMP_VERSION = "18.16.0";
+export const MINIMUM_OMP_VERSION = "18.18.3";
 
 const OMP_DEFAULT_MODEL: ServerProviderModel = {
   slug: "default",

@@ -18,6 +18,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -72,10 +73,12 @@ interface RestartAdapterState {
   readonly opened: ReadonlyArray<{
     readonly model: string | null;
     readonly cwd: string | null;
+    readonly runtimeMode: string;
   }>;
   readonly started: ReadonlyArray<{
     readonly model: string;
     readonly cwd: string | null;
+    readonly runtimeMode: string;
     readonly attemptId: string;
   }>;
   readonly closedSessionCount: number;
@@ -86,6 +89,9 @@ function makeRestartAdapter(
   state: Ref.Ref<RestartAdapterState>,
   sessionCapabilities: OrchestrationV2ProviderCapabilities = pooledCapabilities,
   providerInstanceId = initialSelection.instanceId,
+  beforeEnsure?: (
+    input: ProviderAdapter.ProviderAdapterV2EnsureThreadInput,
+  ) => Effect.Effect<void, ProviderAdapter.ProviderAdapterV2Error>,
 ): ProviderAdapter.ProviderAdapterV2["Service"] {
   return {
     instanceId: providerInstanceId,
@@ -113,6 +119,7 @@ function makeRestartAdapter(
                 {
                   model: sessionInput.modelSelection.model,
                   cwd: sessionInput.runtimePolicy.cwd,
+                  runtimeMode: sessionInput.runtimePolicy.runtimeMode,
                 },
               ],
             },
@@ -189,6 +196,7 @@ function makeRestartAdapter(
           events: Stream.fromQueue(events),
           ensureThread: (threadInput) =>
             Effect.gen(function* () {
+              if (beforeEnsure !== undefined) yield* beforeEnsure(threadInput);
               const createdAt = yield* DateTime.now;
               return {
                 id: ProviderThreadId.make(`provider-thread:${threadInput.threadId}`),
@@ -222,6 +230,7 @@ function makeRestartAdapter(
                   {
                     model: input.modelSelection.model,
                     cwd: input.runtimePolicy.cwd,
+                    runtimeMode: input.runtimePolicy.runtimeMode,
                     attemptId: input.attemptId,
                   },
                 ],
@@ -894,6 +903,226 @@ it.live.each(["active", "idle", "selection-command", "pooled", "separate-home"] 
           assert.isEmpty(third.contextHandoffs);
           assert.deepEqual(messages, ["first", "second", "third"]);
         }).pipe(Effect.provide(ProviderReplayHarness.layerWithRegistry({ name }, layerRegistry)));
+      }),
+    ),
+);
+
+it.live(
+  "holds queued turns until a requested permission mode has resumed, and can cancel or replace waiting changes",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const cwd = yield* checkpointWorkspace("runtime-mode-transition");
+        const threadId = ThreadId.make("thread:runtime-mode-transition");
+        const state = yield* Ref.make<RestartAdapterState>({
+          activeTurn: null,
+          opened: [],
+          started: [],
+          closedSessionCount: 0,
+          failedReplacementOpen: false,
+        });
+        const entered = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const failEnsure = yield* Ref.make(false);
+        const registry = ProviderAdapterRegistry.layerSingle(
+          makeRestartAdapter(
+            state,
+            {
+              ...exclusiveCapabilities,
+              sessions: {
+                ...exclusiveCapabilities.sessions,
+                supportsRuntimeModeSwitchInSession: false,
+              },
+            },
+            initialSelection.instanceId,
+            (input) =>
+              Effect.gen(function* () {
+                if (yield* Ref.getAndSet(failEnsure, false))
+                  return yield* new ProviderAdapter.ProviderAdapterEnsureThreadError({
+                    driver,
+                    threadId: input.threadId,
+                    cause: "simulated resume failure",
+                  });
+                if (input.runtimePolicy.runtimeMode === "approval-required") {
+                  yield* Deferred.succeed(entered, undefined);
+                  yield* Deferred.await(release);
+                }
+              }),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const sink = yield* EventSink.EventSinkV2;
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("mode:create"),
+            threadId,
+            projectId: ProjectId.make("mode:project"),
+            title: "Permission transition",
+            modelSelection: initialSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: cwd,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("mode:first"),
+            threadId,
+            messageId: MessageId.make("mode:first"),
+            text: "first",
+            attachments: [],
+            modelSelection: initialSelection,
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* worker.drain();
+          yield* orchestrator.dispatch({
+            type: "thread.runtime-mode.set",
+            commandId: CommandId.make("mode:wait"),
+            threadId,
+            runtimeMode: "approval-required",
+            apply: "when-idle",
+          });
+          let projection = yield* orchestrator.getThreadProjection(threadId);
+          assert.equal(projection.thread.runtimeModeChange?.status, "waiting");
+          assert.equal(projection.thread.runtimeMode, "full-access");
+          assert.equal((yield* Ref.get(state)).closedSessionCount, 0);
+          const changedProvider = yield* orchestrator
+            .dispatch({
+              type: "thread.model-selection.set",
+              commandId: CommandId.make("mode:conflicting-model"),
+              threadId,
+              modelSelection: replacementSelection,
+            })
+            .pipe(Effect.flip);
+          assert.equal(changedProvider._tag, "OrchestratorDispatchError");
+
+          yield* orchestrator.dispatch({
+            type: "thread.runtime-mode.set",
+            commandId: CommandId.make("mode:cancel"),
+            threadId,
+            runtimeMode: "full-access",
+            apply: "cancel",
+          });
+          assert.equal(
+            (yield* orchestrator.getThreadProjection(threadId)).thread.runtimeModeChange,
+            null,
+          );
+          yield* orchestrator.dispatch({
+            type: "thread.runtime-mode.set",
+            commandId: CommandId.make("mode:wait-again"),
+            threadId,
+            runtimeMode: "approval-required",
+            apply: "when-idle",
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("mode:queued"),
+            threadId,
+            messageId: MessageId.make("mode:queued"),
+            text: "queued",
+            attachments: [],
+            modelSelection: { ...initialSelection, model: "complete" },
+            dispatchMode: { type: "queue_after_active" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          const completed = yield* sink
+            .stream({ threadId, afterSequence: yield* sink.latestSequence({ threadId }) })
+            .pipe(
+              Stream.filter(
+                (stored) =>
+                  stored.event.type === "run.updated" &&
+                  stored.event.payload.status === "completed",
+              ),
+              Stream.take(1),
+              Stream.runDrain,
+              Effect.forkScoped,
+            );
+          yield* orchestrator.dispatch({
+            type: "thread.runtime-mode.set",
+            commandId: CommandId.make("mode:interrupt"),
+            threadId,
+            runtimeMode: "approval-required",
+            apply: "interrupt",
+          });
+          yield* Deferred.await(entered);
+          projection = yield* orchestrator.getThreadProjection(threadId);
+          assert.equal(projection.thread.runtimeModeChange?.status, "applying");
+          assert.equal(projection.thread.runtimeMode, "full-access");
+          assert.equal((yield* Ref.get(state)).started.length, 1);
+          assert.equal(projection.runs.at(-1)?.status, "queued");
+          yield* Deferred.succeed(release, undefined);
+          yield* Fiber.join(completed);
+          yield* worker.drain();
+          projection = yield* orchestrator.getThreadProjection(threadId);
+          assert.equal(projection.thread.runtimeModeChange?.status, "applied");
+          assert.equal(projection.thread.runtimeModeChange?.requestId, "mode:interrupt");
+          assert.equal(projection.thread.runtimeMode, "approval-required");
+          assert.deepEqual(
+            (yield* Ref.get(state)).started.map((turn) => turn.runtimeMode),
+            ["full-access", "approval-required"],
+          );
+          const failedMode = yield* sink
+            .stream({ threadId, afterSequence: yield* sink.latestSequence({ threadId }) })
+            .pipe(
+              Stream.filter(
+                (stored) =>
+                  stored.event.type === "thread.runtime-mode-updated" &&
+                  stored.event.payload.runtimeModeChange?.requestId === "mode:failure" &&
+                  stored.event.payload.runtimeModeChange.status === "failed",
+              ),
+              Stream.take(1),
+              Stream.runDrain,
+              Effect.forkScoped,
+            );
+          yield* Ref.set(failEnsure, true);
+          yield* orchestrator.dispatch({
+            type: "thread.runtime-mode.set",
+            commandId: CommandId.make("mode:failure"),
+            threadId,
+            runtimeMode: "full-access",
+          });
+          yield* Fiber.join(failedMode);
+          yield* worker.drain();
+          projection = yield* orchestrator.getThreadProjection(threadId);
+          assert.equal(projection.thread.runtimeMode, "approval-required");
+          assert.equal(projection.thread.runtimeModeChange?.status, "failed");
+          assert.isFalse(projection.providerSessions.some((session) => session.status === "ready"));
+          const retriedMode = yield* sink
+            .stream({ threadId, afterSequence: yield* sink.latestSequence({ threadId }) })
+            .pipe(
+              Stream.filter(
+                (stored) =>
+                  stored.event.type === "thread.runtime-mode-updated" &&
+                  stored.event.payload.runtimeModeChange?.requestId === "mode:retry" &&
+                  stored.event.payload.runtimeModeChange.status === "applied",
+              ),
+              Stream.take(1),
+              Stream.runDrain,
+              Effect.forkScoped,
+            );
+          yield* orchestrator.dispatch({
+            type: "thread.runtime-mode.set",
+            commandId: CommandId.make("mode:retry"),
+            threadId,
+            runtimeMode: "full-access",
+          });
+          yield* Fiber.join(retriedMode);
+          yield* worker.drain();
+          projection = yield* orchestrator.getThreadProjection(threadId);
+          assert.equal(projection.thread.runtimeMode, "full-access");
+          assert.equal(projection.thread.runtimeModeChange?.status, "applied");
+        }).pipe(
+          Effect.provide(
+            ProviderReplayHarness.layerWithRegistry({ name: "runtime-mode-transition" }, registry),
+          ),
+        );
       }),
     ),
 );
