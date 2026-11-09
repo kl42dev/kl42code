@@ -1,11 +1,13 @@
 # WS changelog
 
-## Unreleased
+## Unreleased — candidate 0.1.8-nightly.20261109.ws-900004.1
 
 - Manually selected upstream baseline `ff7aa5ace311c70587631dcedb43f1d92068c342`
   (55 commits after `4c8eb1dfd5`). The first-run Welcome wizard is now upstream's
   single Welcome page; it lists OMP history, and repeat import stays in
-  **Settings → Threads → Import existing sessions**. Version series unchanged.
+  **Settings → Threads → Import existing sessions**. The new upstream baseline
+  advances the WS series to `900004`, starting at revision 1
+  ([PR #12](https://github.com/klukacin/t3code-ws/pull/12)).
 - Developer ID signing keeps the desktop app's microphone and camera
   entitlements; the macOS server is signed with the stable identifier `t3`.
 - The macOS background service starts from `<T3 home>/runtime/launcher/t3`,
