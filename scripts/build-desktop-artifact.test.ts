@@ -37,6 +37,8 @@ import {
   MissingMacPasskeyProvisioningProfileError,
   packWindowsServerAsar,
   preflightWindowsDesktopBuild,
+  renderMacAppEntitlements,
+  renderMacHelperEntitlements,
   renderMacPasskeyEntitlements,
   resolveMacFileExclusions,
   resolveMacWebAuthnEntitlements,
@@ -1487,6 +1489,15 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
     assert.match(entitlements, /<key>com\.apple\.security\.device\.audio-input<\/key>\s*<true\/>/u);
     assert.notInclude(entitlements, "keychain-access-groups");
     assert.notInclude(entitlements, "com.apple.developer.web-browser.public-key-credential");
+
+    // Signing without passkeys (WS Developer ID) still needs the device entitlements.
+    const appEntitlements = renderMacAppEntitlements();
+    assert.include(appEntitlements, "<key>com.apple.security.device.audio-input</key>");
+    assert.include(appEntitlements, "<key>com.apple.security.device.camera</key>");
+    assert.notInclude(appEntitlements, "com.apple.developer.associated-domains");
+    const helperEntitlements = renderMacHelperEntitlements();
+    assert.include(helperEntitlements, "<key>com.apple.security.cs.allow-jit</key>");
+    assert.notInclude(helperEntitlements, "com.apple.security.device.");
   });
 
   it("grants in-app browser passkey entitlements only when the provisioning profile does", () => {

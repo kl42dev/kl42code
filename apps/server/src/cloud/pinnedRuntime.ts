@@ -64,6 +64,19 @@ export function pinnedRuntimePaths(
   };
 }
 
+/**
+ * macOS keys TCC and Local Network grants for a bare executable on its path, and the launcher is
+ * the process they are attributed to. A fixed path keeps them across updates.
+ */
+export function serviceLauncherPaths(path: Path.Path, baseDir: string) {
+  const directory = path.join(baseDir, PINNED_RUNTIME_DIR, "launcher");
+  return {
+    directory,
+    entryPath: path.join(directory, "t3"),
+    versionPath: path.join(directory, "version"),
+  };
+}
+
 export class PinnedRuntimeInstallError extends Schema.TaggedError<PinnedRuntimeInstallError>()(
   "PinnedRuntimeInstallError",
   {

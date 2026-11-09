@@ -437,12 +437,18 @@ export const signMacArchiveContents = Effect.fn("signMacArchiveContents")(functi
     .map((entry) => path.join(input.contentDir, entry));
 
   for (const target of [...libraries, input.executablePath]) {
+    const executableName = path.basename(target);
     yield* runCommand(
       ChildProcess.make("codesign", [
         "--force",
         "--sign",
         identity,
         ...(identity === "-" ? [] : ["--options", "runtime", "--timestamp"]),
+        // Local Network rules key on this identifier; ad hoc signing would derive
+        // one from Node's Mach-O UUID instead of the executable name.
+        ...(target === input.executablePath || executableName === "t3-resource-monitor"
+          ? ["--identifier", executableName]
+          : []),
         ...(target === input.executablePath ? ["--entitlements", entitlements] : []),
         target,
       ]),
