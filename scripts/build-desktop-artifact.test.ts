@@ -497,7 +497,7 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
     }),
   );
 
-  it.effect("omits update feeds for pull request preview builds", () =>
+  it.effect("omits public update feeds for preview and private WS builds", () =>
     Effect.gen(function* () {
       const preview = yield* createBuildConfig(
         "mac",
@@ -528,6 +528,17 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
         undefined,
       );
 
+      const ws = yield* createBuildConfig(
+        "mac",
+        "dmg",
+        "0.1.8-nightly.20261109.ws-900002.1",
+        false,
+        false,
+        undefined,
+        undefined,
+      );
+      assert.isNull(ws.publish);
+      assert.equal(ws.productName, "T3 Code (Nightly)");
       assert.isNull(preview.publish);
       assert.isNull(previewChannel.publish);
       assert.deepStrictEqual(release.publish, [
