@@ -1,5 +1,7 @@
 # Release Checklist
 
+For the private WS fork, follow [WS development and releases](ws-development.md). The upstream workflows below are reference material and are not the WS publication procedure.
+
 > For maintainers. Using T3 Code? See [docs/user](../user/).
 
 This document covers the unified release workflow for stable and nightly desktop releases.

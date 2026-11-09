@@ -1,5 +1,11 @@
 # T3 Code
 
+## WS fork policy
+
+This checkout carries WS development. Read [WS development and releases](docs/operations/ws-development.md) before integrating upstream, changing versions, publishing, or opening a PR. The authoritative WS source repository is `klukacin/t3code-ws` (private); `klukacin/t3code` is the public upstream contribution fork and `klukacin/t3code-ws-releases` holds private artifacts. A remote named `origin` in an older checkout may still point upstream: verify the destination before pushing.
+
+Upstream integration is manual and explicitly selected by the maintainer. WS feature releases increment the WS revision without silently moving the upstream baseline. Use `docs/operations/ws-release.json` for the baseline and version policy; never relabel existing artifacts. Do not enable inherited upstream release workflows or publish private WS changes to the public fork by default. Do not change shared Git remotes from a worktree without authorization covering the other checkouts.
+
 T3 Code is a minimal GUI for coding agents. A Node WebSocket server wraps provider CLIs and agents (Codex, Claude Code, Cursor, Grok, OpenCode, Antigravity, Kiro) and serves web, desktop, and mobile clients.
 
 You can think of T3 Code as an open source "bring-your-own-subscription" alternative to apps like Claude Desktop, Codex App, Cursor Glass and Conductor.
