@@ -23,6 +23,7 @@ import {
   pinnedRuntimePaths,
   pinnedRuntimeVersionsDir,
   PinnedRuntimeInstallError,
+  serviceLauncherPaths,
 } from "./pinnedRuntime.ts";
 import {
   SERVICE_LAUNCHER_PROTOCOL,
@@ -681,12 +682,29 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
         );
       }),
     ).pipe(Effect.mapError((cause) => new BootServiceInstallError({ cause })));
+  // Linux keeps the versioned path: its runtime loads bundled libraries relative to itself.
+  const launcher = platform === "darwin" ? serviceLauncherPaths(path, input.baseDir) : undefined;
   const plan: BootServicePlan = {
-    program: [runtimePaths.entryPath, "__service-launcher"],
+    program: [launcher?.entryPath ?? runtimePaths.entryPath, "__service-launcher"],
     baseDir: input.baseDir,
     logPath,
     unitPath,
   };
+  const installLauncher = Effect.scoped(
+    Effect.gen(function* () {
+      if (launcher === undefined) return;
+      yield* fs.makeDirectory(launcher.directory, { recursive: true });
+      const tempPath = yield* fs.makeTempFileScoped({
+        directory: launcher.directory,
+        prefix: ".launcher-",
+      });
+      yield* fs.copyFile(runtimePaths.entryPath, tempPath);
+      yield* fs.chmod(tempPath, 0o755);
+      // Replace by rename: rewriting a running signed executable in place gets it killed.
+      yield* fs.rename(tempPath, launcher.entryPath);
+      yield* writeDurably(launcher.versionPath, `${input.cliVersion}\n`);
+    }),
+  );
 
   const requireManager = Effect.suspend(() =>
     detectedManager === undefined
@@ -950,6 +968,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
           return yield* new BootServiceUpdatePendingError();
         }
       }
+      yield* installLauncher;
       yield* writeDurably(unitPath, manager.render(plan));
 
       if (start) {
@@ -1058,6 +1077,11 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     yield* fs
       .remove(unitPath)
       .pipe(Effect.mapError((cause) => new BootServiceInstallError({ cause })));
+    if (launcher !== undefined) {
+      yield* fs
+        .remove(launcher.directory, { recursive: true, force: true })
+        .pipe(Effect.mapError((cause) => new BootServiceInstallError({ cause })));
+    }
     yield* runSteps(manager.finalize);
     return true;
   }).pipe(Effect.withSpan("cloud.boot_service.uninstall"));
@@ -1069,12 +1093,19 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     if (!(yield* fs.exists(unitPath))) {
       return { supported: true, installed: false, current: false, unitPath, logPath };
     }
-    const [unit, runtimeEntryExists, runtimeSentinel, stateText] = yield* Effect.all([
-      fs.readFileString(unitPath),
-      fs.exists(runtimePaths.entryPath),
-      fs.readFileString(runtimePaths.sentinelPath).pipe(Effect.option),
-      fs.readFileString(statePath).pipe(Effect.option),
-    ]);
+    const [unit, runtimeEntryExists, runtimeSentinel, stateText, launcherVersion] =
+      yield* Effect.all([
+        fs.readFileString(unitPath),
+        fs.exists(runtimePaths.entryPath),
+        fs.readFileString(runtimePaths.sentinelPath).pipe(Effect.option),
+        fs.readFileString(statePath).pipe(Effect.option),
+        launcher === undefined
+          ? Effect.succeedSome(input.cliVersion)
+          : fs.readFileString(launcher.versionPath).pipe(
+              Effect.map((text) => text.trim()),
+              Effect.option,
+            ),
+      ]);
     const state = Option.isSome(stateText) ? parseServiceState(stateText.value) : undefined;
     const installedVersion = Option.isSome(stateText)
       ? serviceStateActiveVersion(stateText.value)
@@ -1099,6 +1130,8 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
         problems.length === 0 &&
         normalizeUnit(unit) === normalizeUnit(detectedManager.render(plan)) &&
         runtimeEntryExists &&
+        // A remote update activates a version without replacing the launcher it runs under.
+        Option.getOrUndefined(launcherVersion) === input.cliVersion &&
         Option.isSome(runtimeSentinel) &&
         runtimeSentinel.value.trim() === input.cliVersion &&
         state?.activeVersion === input.cliVersion &&
