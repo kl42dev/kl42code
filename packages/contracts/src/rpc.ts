@@ -1,4 +1,15 @@
 import {
+  ProjectSetupInspectInput,
+  ProjectSetupInventory,
+  ProjectSetupPreviewInput,
+  ProjectSetupPreview,
+  ProjectSetupApplyInput,
+  ProjectSetupApplyResult,
+  ProjectSetupAdviseInput,
+  ProjectSetupAdvice,
+  ProjectSetupError,
+} from "./projectSetup.ts";
+import {
   OrchestrationV2SearchThreadError,
   OrchestrationV2SearchThreadInput,
   OrchestrationV2SearchThreadResult,
@@ -414,6 +425,10 @@ import { VcsError } from "./vcs.ts";
 import { Project, ProjectMutation, ProjectMutationError } from "./project.ts";
 
 export const WS_METHODS = {
+  projectSetupInspect: "projectSetup.inspect",
+  projectSetupPreview: "projectSetup.preview",
+  projectSetupApply: "projectSetup.apply",
+  projectSetupAdvise: "projectSetup.advise",
   projectsListEntries: "projects.listEntries",
   projectsListIgnoredFiles: "projects.listIgnoredFiles",
   projectsReadFile: "projects.readFile",
@@ -1359,6 +1374,30 @@ const WsProjectsReadFileRpc = Rpc.make(WS_METHODS.projectsReadFile, {
   error: Schema.Union([ProjectReadFileError, EnvironmentAuthorizationError]),
 });
 
+const WsProjectSetupInspectRpc = Rpc.make(WS_METHODS.projectSetupInspect, {
+  payload: ProjectSetupInspectInput,
+  success: ProjectSetupInventory,
+  error: Schema.Union([ProjectSetupError, EnvironmentAuthorizationError]),
+});
+
+const WsProjectSetupPreviewRpc = Rpc.make(WS_METHODS.projectSetupPreview, {
+  payload: ProjectSetupPreviewInput,
+  success: ProjectSetupPreview,
+  error: Schema.Union([ProjectSetupError, EnvironmentAuthorizationError]),
+});
+
+const WsProjectSetupApplyRpc = Rpc.make(WS_METHODS.projectSetupApply, {
+  payload: ProjectSetupApplyInput,
+  success: ProjectSetupApplyResult,
+  error: Schema.Union([ProjectSetupError, EnvironmentAuthorizationError]),
+});
+
+const WsProjectSetupAdviseRpc = Rpc.make(WS_METHODS.projectSetupAdvise, {
+  payload: ProjectSetupAdviseInput,
+  success: ProjectSetupAdvice,
+  error: Schema.Union([ProjectSetupError, EnvironmentAuthorizationError]),
+});
+
 const WsProjectsWriteFileRpc = Rpc.make(WS_METHODS.projectsWriteFile, {
   payload: ProjectWriteFileInput,
   success: ProjectWriteFileResult,
@@ -2194,6 +2233,10 @@ export const WsRpcGroup = RpcGroup.make(
   WsProjectsSearchContentsRpc,
   WsProjectsSearchEntriesRpc,
   WsProjectsEnsureScratchRpc,
+  WsProjectSetupInspectRpc,
+  WsProjectSetupPreviewRpc,
+  WsProjectSetupApplyRpc,
+  WsProjectSetupAdviseRpc,
   WsProjectsCreateNewRpc,
   WsProjectsCreateFromThreadRpc,
   WsProjectsWriteFileRpc,

@@ -1,0 +1,383 @@
+import { useAtomValue } from "@effect/atom-react";
+import { useRef, useState } from "react";
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts";
+import { createProjectSetupCommands } from "@t3tools/client-runtime/state/projectSetup";
+import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+import { connectionAtomRuntime } from "../../connection/runtime";
+import { useAtomCommand } from "../../state/use-atom-command";
+import { Button } from "../ui/button";
+import { Input } from "../ui/input";
+import { Textarea } from "../ui/textarea";
+import {
+  Dialog,
+  DialogPopup,
+  DialogHeader,
+  DialogTitle,
+  DialogDescription,
+  DialogPanel,
+  DialogFooter,
+} from "../ui/dialog";
+
+const commands = createProjectSetupCommands(connectionAtomRuntime);
+
+export function ProjectSetupDialog({
+  environmentId,
+  projectId,
+  onClose,
+}: {
+  environmentId: EnvironmentId;
+  projectId: ProjectId;
+  onClose: () => void;
+}) {
+  const canInspect = useAtomValue(commands.inspect.permissionAtom(environmentId));
+  const canPreview = useAtomValue(commands.preview.permissionAtom(environmentId));
+  const canAdvise = useAtomValue(commands.advise.permissionAtom(environmentId));
+  const busyRef = useRef(false);
+  const canSave = useAtomValue(commands.apply.permissionAtom(environmentId));
+  const advise = useAtomCommand(commands.advise, { reportFailure: false });
+  const inspect = useAtomCommand(commands.inspect, { reportFailure: false });
+  const preview = useAtomCommand(commands.preview, { reportFailure: false });
+  const apply = useAtomCommand(commands.apply, { reportFailure: false });
+  type Inventory = Extract<Awaited<ReturnType<typeof inspect>>, { _tag: "Success" }>["value"];
+  type Preview = Extract<Awaited<ReturnType<typeof preview>>, { _tag: "Success" }>["value"];
+  type Advice = Extract<Awaited<ReturnType<typeof advise>>, { _tag: "Success" }>["value"];
+  const [advice, setAdvice] = useState<Advice | null>(null);
+  const [generator, setGenerator] = useState("");
+  const [model, setModel] = useState("");
+  const [inventory, setInventory] = useState<Inventory | null>(null);
+  const [review, setReview] = useState<Preview | null>(null);
+  const [command, setCommand] = useState("");
+  const [envPaths, setEnvPaths] = useState<string[]>([]);
+  const [activate, setActivate] = useState(false);
+  const [replace, setReplace] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [saved, setSaved] = useState<string | null>(null);
+  const existingSetup = inventory?.actionsBefore.find((action) => action.runOnWorktreeCreate);
+
+  const run = async (task: () => Promise<void>) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setBusy(true);
+    setError(null);
+    try {
+      await task();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    }
+    busyRef.current = false;
+    setBusy(false);
+  };
+  const load = () =>
+    run(async () => {
+      const result = await inspect({ environmentId, input: { projectId } });
+      if (result._tag === "Failure") throw squashAtomCommandFailure(result);
+      setSaved(null);
+      setAdvice(null);
+      setActivate(false);
+      setReplace(false);
+      setInventory(result.value);
+      setCommand(result.value.suggestedCommand ?? "");
+      setEnvPaths([]);
+      setReview(null);
+    });
+  const askAi = () =>
+    run(async () => {
+      const selected = inventory?.aiGenerators.find((entry) => entry.id === generator);
+      if (!inventory || !selected) return;
+      const result = await advise({
+        environmentId,
+        input: {
+          projectId,
+          inventoryRevision: inventory.inventoryRevision,
+          generatorId: selected.id,
+          model,
+        },
+      });
+      if (result._tag === "Failure") throw squashAtomCommandFailure(result);
+      setAdvice(result.value);
+    });
+  const buildPreview = () =>
+    run(async () => {
+      if (!inventory) return;
+      const result = await preview({
+        environmentId,
+        input: {
+          projectId,
+          inventoryRevision: inventory.inventoryRevision,
+          command,
+          envFiles: envPaths.map((path) => ({ path, required: true })),
+          activation: activate ? "activateForProject" : "repositoryOnly",
+          ...(replace && existingSetup ? { replaceSetupActionId: existingSetup.id } : {}),
+        },
+      });
+      if (result._tag === "Failure") throw squashAtomCommandFailure(result);
+      setReview(result.value);
+    });
+  const save = () =>
+    run(async () => {
+      if (!review) return;
+      const result = await apply({
+        environmentId,
+        input: { projectId, previewRevision: review.previewRevision },
+      });
+      if (result._tag === "Failure") throw squashAtomCommandFailure(result);
+      setSaved(
+        `${result.value.filesSaved.length} files saved. ${result.value.actionActivated ? "Setup action activated for this project." : "Setup action has not been activated."} ${result.value.warnings.join(" ")}`,
+      );
+      setReview(null);
+    });
+
+  return (
+    <Dialog
+      open
+      onOpenChange={(open) => {
+        if (!open && !busy) onClose();
+      }}
+    >
+      <DialogPopup>
+        <DialogHeader>
+          <DialogTitle>Suggest setup</DialogTitle>
+          <DialogDescription>
+            Prepare a setup action for this project's environment. Saving does not run the command.
+          </DialogDescription>
+        </DialogHeader>
+        <DialogPanel>
+          <div className="flex flex-col gap-4">
+            {error && (
+              <p role="alert" className="text-sm text-destructive">
+                {error}
+              </p>
+            )}
+            {saved ? (
+              <p role="status">{saved}</p>
+            ) : review ? (
+              <>
+                <p className="text-sm">
+                  Review every file before saving.{" "}
+                  {review.activation === "activateForProject"
+                    ? "The project action will also be activated on this environment."
+                    : "Only repository files will be saved."}
+                </p>
+                {review.warnings.map((warning) => (
+                  <p key={warning} className="text-sm">
+                    {warning}
+                  </p>
+                ))}
+                {review.files.map((file) => (
+                  <section key={file.path}>
+                    <h3 className="font-mono text-sm font-semibold">{file.path}</h3>
+                    <details>
+                      <summary>Before</summary>
+                      <pre className="overflow-auto whitespace-pre-wrap text-xs">
+                        {file.before ?? "New file"}
+                      </pre>
+                    </details>
+                    <pre className="max-h-72 overflow-auto whitespace-pre-wrap rounded border p-3 text-xs">
+                      {file.diff}
+                    </pre>
+                  </section>
+                ))}
+                <details>
+                  <summary>Active actions before and after</summary>
+                  <pre className="overflow-auto whitespace-pre-wrap text-xs">
+                    {JSON.stringify(
+                      { before: review.actionsBefore, after: review.actionsAfter },
+                      null,
+                      2,
+                    )}
+                  </pre>
+                </details>
+              </>
+            ) : inventory ? (
+              <>
+                <p className="break-all text-sm">{inventory.root}</p>
+                {inventory.warnings.map((warning) => (
+                  <p key={warning} className="text-sm">
+                    {warning}
+                  </p>
+                ))}
+                <details>
+                  <summary>Project evidence and AI proposal</summary>
+                  <p className="text-sm">
+                    Only the summaries and filenames below are sent to the selected model API. This
+                    may incur API charges. No agent tools or environment file contents are included.
+                  </p>
+                  <pre className="overflow-auto whitespace-pre-wrap text-xs">
+                    {JSON.stringify(
+                      {
+                        manifests: inventory.manifests,
+                        lockfiles: inventory.lockfiles,
+                        envCandidates: inventory.envCandidates,
+                      },
+                      null,
+                      2,
+                    )}
+                  </pre>
+                  {inventory.aiGenerators.length ? (
+                    <div className="flex flex-col gap-2">
+                      <label className="text-sm">
+                        Text generator
+                        <select
+                          value={generator}
+                          disabled={busy}
+                          onChange={(event) => setGenerator(event.target.value)}
+                        >
+                          <option value="">Choose a generator</option>
+                          {inventory.aiGenerators.map((entry) => (
+                            <option key={entry.id} value={entry.id}>
+                              {entry.name}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className="text-sm">
+                        Model
+                        <Input
+                          value={model}
+                          disabled={busy}
+                          onChange={(event) => setModel(event.target.value)}
+                          placeholder="Model ID"
+                        />
+                      </label>
+                      <Button
+                        variant="outline"
+                        disabled={busy || !canAdvise || !generator || !model.trim()}
+                        onClick={() => void askAi()}
+                      >
+                        Request AI proposal
+                      </Button>
+                    </div>
+                  ) : (
+                    <p className="text-sm">
+                      Configure a text generator in Settings to enable AI proposals. You can
+                      continue with the install command below.
+                    </p>
+                  )}
+                  {advice && (
+                    <div className="flex flex-col gap-2 text-sm">
+                      {advice.steps.map((step) => (
+                        <div key={step.id}>
+                          <p>{step.purpose}</p>
+                          <pre className="whitespace-pre-wrap">
+                            {step.cwd}: {step.command}
+                          </pre>
+                          {step.cwd === "." && (
+                            <Button
+                              size="xs"
+                              variant="outline"
+                              disabled={busy}
+                              onClick={() => setCommand(step.command)}
+                            >
+                              Use this command
+                            </Button>
+                          )}
+                        </div>
+                      ))}
+                      {advice.questions.map((question) => (
+                        <p key={question.id}>{question.text}</p>
+                      ))}
+                      {[...advice.integrationNotes, ...advice.warnings].map((note) => (
+                        <p key={note}>{note}</p>
+                      ))}
+                    </div>
+                  )}
+                </details>
+                <label className="flex flex-col gap-2 text-sm">
+                  Install command
+                  <Textarea
+                    value={command}
+                    onChange={(event) => setCommand(event.target.value)}
+                    disabled={busy}
+                  />
+                </label>
+                <fieldset className="flex flex-col gap-2 text-sm">
+                  <legend>Environment links</legend>
+                  <p>
+                    Selected files are shared with the original checkout. Editing a link changes the
+                    original file. Contents are never read for this proposal.
+                  </p>
+                  {inventory.envCandidates.map(({ path }) => (
+                    <label key={path} className="flex items-center gap-2">
+                      <input
+                        type="checkbox"
+                        disabled={busy}
+                        checked={envPaths.includes(path)}
+                        onChange={(event) =>
+                          setEnvPaths(
+                            event.target.checked
+                              ? [...envPaths, path]
+                              : envPaths.filter((entry) => entry !== path),
+                          )
+                        }
+                      />
+                      {path}
+                    </label>
+                  ))}
+                  {inventory.envCandidates.length === 0 && <p>No environment files found.</p>}
+                </fieldset>
+                <label className="flex items-center gap-2 text-sm">
+                  <input
+                    type="checkbox"
+                    checked={activate}
+                    disabled={busy}
+                    onChange={(event) => setActivate(event.target.checked)}
+                  />
+                  Activate for this project on this environment
+                </label>
+                {existingSetup && (
+                  <label className="flex items-center gap-2 text-sm">
+                    <input
+                      type="checkbox"
+                      checked={replace}
+                      disabled={busy}
+                      onChange={(event) => setReplace(event.target.checked)}
+                    />
+                    Replace the setup role of “{existingSetup.name}”
+                  </label>
+                )}
+              </>
+            ) : (
+              <p className="text-sm">
+                Inspect package manifests, lockfile names and environment file paths to prepare a
+                proposal.
+              </p>
+            )}
+          </div>
+        </DialogPanel>
+        <DialogFooter>
+          {inventory && (
+            <Button variant="outline" disabled={busy || !canInspect} onClick={() => void load()}>
+              Inspect again
+            </Button>
+          )}
+          <Button variant="outline" disabled={busy} onClick={onClose}>
+            {saved ? "Close" : "Cancel"}
+          </Button>
+          {!saved &&
+            (review ? (
+              <>
+                <Button variant="outline" disabled={busy} onClick={() => setReview(null)}>
+                  Back
+                </Button>
+                <Button disabled={busy || !canSave} onClick={() => void save()}>
+                  Save reviewed changes
+                </Button>
+              </>
+            ) : inventory ? (
+              <Button
+                disabled={busy || !canPreview || !command.trim()}
+                onClick={() => void buildPreview()}
+              >
+                Review changes
+              </Button>
+            ) : (
+              <Button disabled={busy || !canInspect} onClick={() => void load()}>
+                Inspect project
+              </Button>
+            ))}
+        </DialogFooter>
+      </DialogPopup>
+    </Dialog>
+  );
+}

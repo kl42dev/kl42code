@@ -233,3 +233,44 @@ it.effect("checks unsaved settings, keeping the saved key behind a redaction mar
     expect(seen).toHaveLength(requestsBefore);
   }),
 );
+
+it.effect("explicit generation sends no tools and never falls back from the requested model", () =>
+  Effect.gen(function* () {
+    const upstream = vi.fn<typeof fetch>(async (_url, init) => {
+      const body = JSON.parse(String(init?.body));
+      expect(body.model).toBe("chosen-model");
+      expect(body.tools).toBeUndefined();
+      expect(body.messages).toEqual([{ role: "user", content: "Only supplied metadata." }]);
+      return Response.json({
+        choices: [{ finish_reason: "stop", message: { content: '{"ok":true}' } }],
+      });
+    });
+    const generators = yield* TextGenerators.TextGenerators.pipe(
+      Effect.provide(layer({ apiKey: "secret" })),
+    );
+    const input = {
+      id: ID,
+      model: "chosen-model",
+      prompt: "Only supplied metadata.",
+      outputSchema: Schema.Struct({ ok: Schema.Boolean }),
+    };
+    expect(
+      yield* generators
+        .generate(input)
+        .pipe(Effect.provideService(FetchHttpClient.Fetch, upstream)),
+    ).toEqual({ ok: true });
+    upstream.mockResolvedValueOnce(
+      Response.json({ error: { message: "model unavailable" } }, { status: 404 }),
+    );
+    yield* Effect.flip(
+      generators.generate(input).pipe(Effect.provideService(FetchHttpClient.Fetch, upstream)),
+    );
+    expect(upstream).toHaveBeenCalledTimes(2);
+    yield* Effect.flip(
+      generators
+        .generate({ ...input, id: ProviderInstanceId.make("codex") })
+        .pipe(Effect.provideService(FetchHttpClient.Fetch, upstream)),
+    );
+    expect(upstream).toHaveBeenCalledTimes(2);
+  }),
+);

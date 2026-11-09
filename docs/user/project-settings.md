@@ -194,6 +194,20 @@ itself, or **Skip** to leave them for a setup script. It resolves in the same or
 workspace default: a `"worktreeSubmodules"` value in the `t3.json` of the branch being checked out
 applies when the project and environment are both on **Inherit**.
 
+## Prepare a setup action
+
+Select a project and one connected environment in **Settings → Projects → Actions**, then choose **Suggest setup**. On mobile, open the Actions section for the checkout you want to prepare. Inspection suggests an install command from package manager metadata and lockfile names. Conflicting or unsupported projects need a command you choose yourself.
+
+Environment files start unselected. Selected files become symlinks to the original checkout when setup runs: editing either path changes the same file. Inspection does not read their contents. Existing real files in a worktree are preserved; conflicting symlinks fail setup. Windows requires permission to create symlinks; setup does not silently copy files instead.
+
+An optional AI proposal uses a configured text generator and the model you select. Review the displayed context before requesting it; the request may incur API charges. Advice does not select environment files, save changes, or run commands. You can continue without AI.
+
+Review the generated script, `t3.json` changes and Actions changes before saving. **Activate for this project** updates only the selected environment's project override. Saving repository files alone does not activate an action that is overridden by environment settings. Existing setup configuration requires manual integration when it cannot be safely preserved.
+
+Commit both generated files into the branch used to create new worktrees before using the action. Saving and activation do not create a commit, and a new worktree cannot run an uncommitted script.
+
+Saving does not install dependencies. The setup action runs through the normal worktree setup flow, and waits for completion before the agent starts. Install hooks execute as part of the command, so review it before creating a worktree. If files or Actions changed after the preview, inspect again. A partial save reports which files were saved and whether activation succeeded.
+
 ## Worktree location
 
 New worktrees go in the `worktrees` folder of the T3 home directory. To put them somewhere else,
