@@ -44,7 +44,13 @@ const Entry = Schema.Union([
       Schema.Struct({ role: Schema.Literal("toolResult"), usage: Usage }),
     ]),
   }),
-  Schema.Struct({ ...Identity, ...Model, type: Schema.Literal("usage"), usage: Usage }),
+  // `model_usage` journals calls outside the transcript, such as title generation.
+  Schema.Struct({
+    ...Identity,
+    ...Model,
+    type: Schema.Literals(["usage", "model_usage"]),
+    usage: Usage,
+  }),
   Schema.Struct({
     ...Identity,
     type: Schema.Literals(["compaction", "branch_summary"]),
