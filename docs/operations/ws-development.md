@@ -29,6 +29,14 @@ Fetch upstream into an isolated integration branch, select the upstream commit w
 
 WS-only changes branch from private `main` and retain the baseline. Record the WS source commit, upstream commit, complete version, archive digests, and acceptance evidence with each release. Uncommitted build inputs require explicit dirty-source provenance; prefer committed source for future WS releases.
 
+## Local build host
+
+WS releases are built locally, without GitHub Actions. Studio is the dedicated build host; M5Air remains the supervising client and must not restart itself during an active agent turn. Use a version-specific build directory with a frozen source inventory and separate smoke-test homes. Studio has Xcode, Node 26, Rust, Python with safe tar extraction, and GitHub CLI. Pin the Node binary used for each release rather than inheriting a later Homebrew upgrade.
+
+macOS artifacts use `Developer ID Application: WEB rjesenja d.o.o. (5X68L55TNU)`. Studio stores this identity in the separate `~/Library/Keychains/ws-build.keychain-db` keychain. Keep its unlock credential and any identity transfer files outside the repository; remove encrypted transfer files after verified import. Unlock the build keychain in the same SSH session that signs the artifact.
+
+The upstream `--signed` recipe also requires its passkey provisioning configuration. WS builds without that profile package first, then use the repository's `@electron/osx-sign` dependency with the Developer ID identity, hardened runtime, and Electron entitlements. Verify the complete app with `codesign --verify --deep --strict` and check the expected TeamIdentifier before archiving or installing. Signing and Apple notarization are separate checks; a valid signature does not establish notarization or successful remote-environment connections.
+
 ## Private distribution
 
 Artifact publication and automatic updater activation are separate. Private GitHub release URLs require authentication; a release page is not a generic Electron update feed. Keep credentials out of source, artifacts, manifests, and logs. Never route WS installations to the public upstream feed by default.
