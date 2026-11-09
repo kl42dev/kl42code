@@ -40,7 +40,7 @@ const EXIT = Symbol("exit");
  * reply is unknown to this runtime. Each spawn is recorded with the number of processes alive then.
  */
 const makeFakeOmp = (replies: Record<string, unknown>, gate?: Deferred.Deferred<void>) =>
-  Effect.gen(function* () {
+  Effect.sync(() => {
     const received: Array<Record<string, unknown>> = [];
     const spawns: Array<{ cwd: string | undefined; alive: number; command?: string }> = [];
     let alive = 0;
