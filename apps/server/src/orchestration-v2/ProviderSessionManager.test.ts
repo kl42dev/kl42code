@@ -3627,7 +3627,17 @@ it.effect("ProviderSessionManagerV2 persists session-scoped runtime requests wit
       });
 
       yield* eventSink.write({
-        events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+        events: [
+          yield* makeThreadCreatedEvent({ idAllocator, threadId, now }),
+          {
+            id: yield* idAllocator.allocate.event({ threadId, providerSessionId }),
+            type: "provider-thread.updated",
+            threadId,
+            occurredAt: now,
+            driver: CODEX_DRIVER,
+            payload: providerThread,
+          },
+        ],
       });
       yield* manager.open({
         threadId,
@@ -3642,12 +3652,27 @@ it.effect("ProviderSessionManagerV2 persists session-scoped runtime requests wit
         providerThread,
         now,
       });
+      const childNodeId = idAllocator.derive.nodeFromProviderItem({
+        driver: CODEX_DRIVER,
+        nativeItemId: "child-awaiting-approval",
+      });
+      const approvalNodeEvent = pendingRequest.providerEvents.find(
+        (event) => event.type === "node.updated",
+      )!;
+      const childNode = {
+        ...approvalNodeEvent.node,
+        id: childNodeId,
+        rootNodeId: childNodeId,
+        kind: "subagent" as const,
+        status: "running" as const,
+        runtimeRequestId: null,
+      };
       const afterSequence = yield* eventSink.latestSequence({ threadId });
       const persistedFiber = yield* eventSink.stream({ threadId, afterSequence }).pipe(
         Stream.filter(
           (stored) =>
             stored.event.type === "runtime-request.updated" ||
-            stored.event.type === "node.updated" ||
+            (stored.event.type === "node.updated" && stored.event.payload.id !== childNodeId) ||
             stored.event.type === "turn-item.updated",
         ),
         Stream.take(3),
@@ -3656,7 +3681,43 @@ it.effect("ProviderSessionManagerV2 persists session-scoped runtime requests wit
       );
       const adapterEvents = (yield* Ref.get(state)).eventQueues.get(String(providerSessionId));
       assert.isDefined(adapterEvents);
-      yield* Queue.offerAll(adapterEvents!, pendingRequest.providerEvents);
+      const updatedThread = {
+        ...providerThread,
+        nativeThreadRef: {
+          driver: CODEX_DRIVER,
+          nativeId: "replacement-native-session",
+          strength: "strong" as const,
+        },
+      };
+      const foreignSessionId = yield* idAllocator.allocate.providerSession({
+        providerInstanceId: modelSelection.instanceId,
+        threadId: ThreadId.make("foreign-owner"),
+      });
+      yield* Queue.offerAll(adapterEvents!, [
+        { type: "provider_thread.updated", driver: CODEX_DRIVER, providerThread: updatedThread },
+        {
+          type: "provider_thread.updated",
+          driver: CODEX_DRIVER,
+          providerThread: {
+            ...updatedThread,
+            providerSessionId: foreignSessionId,
+            nativeThreadRef: {
+              driver: CODEX_DRIVER,
+              nativeId: "foreign-native-session",
+              strength: "strong",
+            },
+          },
+        },
+        { type: "node.updated", driver: CODEX_DRIVER, node: childNode },
+        ...pendingRequest.providerEvents.map((event) =>
+          event.type === "node.updated"
+            ? {
+                ...event,
+                node: { ...event.node, parentNodeId: childNodeId, rootNodeId: childNodeId },
+              }
+            : event,
+        ),
+      ]);
       const persisted = Array.from(yield* Fiber.join(persistedFiber));
 
       assert.sameMembers(
@@ -3664,6 +3725,16 @@ it.effect("ProviderSessionManagerV2 persists session-scoped runtime requests wit
         ["runtime-request.updated", "node.updated", "turn-item.updated"],
       );
       const projection = yield* projectionStore.getThreadProjection(threadId);
+      assert.equal(
+        projection.providerThreads.find((thread) => thread.id === providerThread.id)
+          ?.nativeThreadRef?.nativeId,
+        "replacement-native-session",
+      );
+      assert.equal(
+        projection.providerThreads.find((thread) => thread.id === providerThread.id)
+          ?.providerSessionId,
+        providerSessionId,
+      );
       const request = projection.runtimeRequests.find(
         (candidate) => candidate.id === pendingRequest.requestId,
       );
@@ -3676,6 +3747,11 @@ it.effect("ProviderSessionManagerV2 persists session-scoped runtime requests wit
       assert.equal(request?.providerTurnId, null);
       assert.equal(node?.runId, null);
       assert.equal(node?.status, "waiting");
+      assert.equal(node?.parentNodeId, childNodeId);
+      assert.equal(
+        projection.nodes.find((candidate) => candidate.id === childNodeId)?.kind,
+        "subagent",
+      );
       assert.equal(turnItem?.runId, null);
       assert.equal(turnItem?.status, "waiting");
     });

@@ -3,6 +3,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   NodeId,
   ProviderInstanceId,
+  ProviderDriverKind,
   ProviderSessionId,
   RunAttemptId,
   RunId,
@@ -65,7 +66,11 @@ const makeFakeOmp = Effect.gen(function* () {
     Queue.offer(stdout, new TextEncoder().encode(`${encodeJsonLine(record)}\n`));
   let buffered = "";
   let todoPhases: unknown = [];
+  let capabilities: unknown = {};
+  let pendingPlanReview: unknown = null;
   let sessionFile = FAKE_SESSION_FILE;
+  let nativeSessionId = "fixture-session";
+  let planModeEnabled = true;
   let relocateOnTitle = false;
   let sessionClaimed = false;
   const spawner = ChildProcessSpawner.make(() =>
@@ -89,26 +94,41 @@ const makeFakeOmp = Effect.gen(function* () {
                 sessionFile = `${sessionFile}.sibling`;
                 sessionClaimed = true;
               }
+              if (record["type"] === "set_plan_mode") planModeEnabled = record["enabled"] === true;
+              if (
+                record["type"] === "open_plan_review" &&
+                planModeEnabled &&
+                pendingPlanReview !== null
+              )
+                yield* emit(pendingPlanReview as OmpRpcRecord);
               const data =
-                record["type"] === "get_session_lease"
-                  ? { held: sessionClaimed ? ["fixture-session"] : [], unknown: [] }
-                  : record["type"] === "cancel_subagent"
-                    ? { cancelled: false }
-                    : record["type"] === "get_state"
-                      ? {
-                          sessionFile,
-                          sessionId: "fixture-session",
-                          todoPhases,
-                          isStreaming: false,
-                          isSettled: true,
-                          hasPendingAsyncWork: false,
-                          queuedMessageCount: 0,
-                        }
-                      : record["type"] === "get_entries"
-                        ? { entries: [], leafId: null }
-                        : record["type"] === "get_available_models"
-                          ? { models: [] }
-                          : {};
+                record["type"] === "open_plan_review"
+                  ? { opened: planModeEnabled && pendingPlanReview !== null }
+                  : record["type"] === "get_session_lease"
+                    ? { held: sessionClaimed ? ["fixture-session"] : [], unknown: [] }
+                    : record["type"] === "cancel_subagent"
+                      ? { cancelled: false }
+                      : record["type"] === "resolve_plan_review"
+                        ? { accepted: true }
+                        : record["type"] === "get_pending_plan_review"
+                          ? { review: pendingPlanReview }
+                          : record["type"] === "get_state"
+                            ? {
+                                capabilities,
+                                pendingPlanReview,
+                                sessionFile,
+                                sessionId: nativeSessionId,
+                                todoPhases,
+                                isStreaming: false,
+                                isSettled: true,
+                                hasPendingAsyncWork: false,
+                                queuedMessageCount: 0,
+                              }
+                            : record["type"] === "get_entries"
+                              ? { entries: [], leafId: null }
+                              : record["type"] === "get_available_models"
+                                ? { models: [] }
+                                : {};
               yield* emit({
                 type: "response",
                 id: record["id"],
@@ -136,8 +156,26 @@ const makeFakeOmp = Effect.gen(function* () {
     });
   return {
     spawner,
+    getPlanMode: () => planModeEnabled,
+    setNativeSession: (id: string, path: string) => {
+      nativeSessionId = id;
+      sessionFile = path;
+    },
+    setCapabilities: (value: unknown) => {
+      capabilities = value;
+    },
+    setPendingReview: (value: unknown) => {
+      pendingPlanReview = value;
+    },
     emit,
     takeRequest,
+    takeCommand: () =>
+      Effect.gen(function* () {
+        while (true) {
+          const record = yield* Queue.take(requests);
+          if (["prompt", "open_plan_review"].includes(String(record["type"]))) return record;
+        }
+      }),
     relocateOnClaim: (path: string) => {
       sessionFile = path;
       relocateOnTitle = true;
@@ -502,9 +540,291 @@ describe("OmpAdapterV2", () => {
           .pipe(Effect.flip);
         assert.include(String(failure), "already finished");
       }
+      yield* fake.emit({
+        type: "subagent_lifecycle",
+        payload: {
+          id: "native-child",
+          agent: "explore",
+          status: "started",
+          parentToolCallId: "revived-spawn",
+        },
+      });
+      yield* fake.emit({ type: "command_output", text: "revival processed" });
+      const revived = yield* takeEvent(
+        (event) =>
+          event.type === "subagent.updated" ||
+          (event.type === "turn_item.updated" && event.turnItem.type === "system_notice"),
+      );
+      assert.isTrue(revived.type === "subagent.updated");
+      if (revived.type === "subagent.updated") {
+        assert.equal(revived.subagent.runId, RunId.make(`run:${THREAD_ID}:2`));
+        assert.equal(revived.subagent.status, "running");
+      }
       yield* fake.emit({ type: "session_settled" });
       const terminal = yield* takeEvent((event) => event.type === "turn.terminal");
       assert.isTrue(terminal.type === "turn.terminal" && terminal.status === "completed");
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("negotiates native planning and resolves recovered reviews by native identity", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeOmp;
+      fake.setCapabilities({ nativePlanReview: 1, childApprovals: 1 });
+      fake.setPendingReview({
+        type: "plan_review_requested",
+        sessionId: "fixture-session",
+        reviewId: "review-1",
+        title: "Review",
+        planContent: "# Native plan",
+        planFilePath: "/plan.md",
+        options: [{ id: "refine", label: "Refine", disabled: false }],
+        tiers: [{ role: "fast", provider: "test", model: "small" }],
+      });
+      const { runtime, takeEvent } = yield* openRuntime(fake);
+      yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      assert.isTrue(runtime.providerSession.capabilities.planning.emitsProposedPlan);
+      const pending = yield* takeEvent(
+        (event) =>
+          event.type === "runtime_request.updated" && event.runtimeRequest.status === "pending",
+      );
+      if (pending.type !== "runtime_request.updated") throw new Error("Missing review");
+      const recovered = yield* takeEvent(
+        (event) =>
+          event.type === "turn_item.updated" && event.turnItem.type === "user_input_request",
+      );
+      assert.isTrue(
+        recovered.type === "turn_item.updated" &&
+          recovered.turnItem.type === "user_input_request" &&
+          recovered.turnItem.questions.some((question) =>
+            question.question.includes("# Native plan"),
+          ),
+      );
+
+      const invalid = yield* runtime
+        .respondToRuntimeRequest({
+          requestId: pending.runtimeRequest.id,
+          answers: { choice: "execute" },
+        })
+        .pipe(Effect.flip);
+      assert.include(String(invalid.cause), "Invalid OMP plan review");
+      yield* runtime.respondToRuntimeRequest({
+        requestId: pending.runtimeRequest.id,
+        answers: { choice: "refine", feedback: "More detail", role: "fast" },
+      });
+      const duplicate = yield* runtime
+        .respondToRuntimeRequest({
+          requestId: pending.runtimeRequest.id,
+          answers: { choice: "refine" },
+        })
+        .pipe(Effect.flip);
+      assert.include(String(duplicate.cause), "already submitted");
+      const response = yield* fake.takeRequest("resolve_plan_review");
+      assert.equal(response["sessionId"], "fixture-session");
+      assert.equal(response["reviewId"], "review-1");
+      assert.equal(response["feedback"], "More detail");
+      yield* fake.emit({
+        type: "plan_review_resolved",
+        sessionId: "fixture-session",
+        reviewId: "review-1",
+        choice: "refine",
+        by: "extension",
+      });
+      yield* takeEvent(
+        (event) =>
+          event.type === "runtime_request.updated" && event.runtimeRequest.status === "resolved",
+      );
+      const stale = yield* runtime
+        .respondToRuntimeRequest({
+          requestId: pending.runtimeRequest.id,
+          answers: { choice: "refine" },
+        })
+        .pipe(Effect.flip);
+      assert.include(String(stale.cause), "No pending");
+      fake.setNativeSession("next-session", "/fake/next-session.jsonl");
+      yield* fake.emit({
+        type: "session_identity_changed",
+        sessionId: "next-session",
+        sessionFile: "/fake/next-session.jsonl",
+      });
+
+      yield* fake.emit({
+        type: "extension_ui_request",
+        id: "identity-barrier",
+        method: "confirm",
+        title: "Barrier",
+        rootSessionId: "next-session",
+        subagent: { agentId: "new-child", sessionId: "new-child-session" },
+      });
+      const identity = yield* takeEvent(
+        (event) =>
+          event.type === "provider_thread.updated" ||
+          (event.type === "runtime_request.updated" && event.runtimeRequest.status === "pending"),
+      );
+      assert.isTrue(
+        identity.type === "provider_thread.updated" &&
+          identity.providerThread.nativeThreadRef?.nativeId === "/fake/next-session.jsonl",
+      );
+      yield* fake.emit({
+        type: "plan_review_requested",
+        sessionId: "next-session",
+        reviewId: "review-2",
+        planContent: "New plan",
+        options: [{ id: "save", label: "Save", disabled: false }],
+      });
+      yield* takeEvent(
+        (event) =>
+          event.type === "runtime_request.updated" &&
+          event.runtimeRequest.status === "pending" &&
+          event.runtimeRequest.nativeRequestRef?.nativeId === "identity-barrier",
+      );
+      const reopened = yield* takeEvent(
+        (event) =>
+          event.type === "runtime_request.updated" && event.runtimeRequest.status === "pending",
+      );
+      if (reopened.type !== "runtime_request.updated") throw new Error("Missing reopened review");
+      yield* fake.emit({
+        type: "plan_review_resolved",
+        sessionId: "next-session",
+        reviewId: "review-2",
+        by: "local",
+      });
+      const cancelled = yield* takeEvent(
+        (event) =>
+          event.type === "runtime_request.updated" && event.runtimeRequest.status === "cancelled",
+      );
+      assert.isTrue(
+        cancelled.type === "runtime_request.updated" &&
+          cancelled.runtimeRequest.id === reopened.runtimeRequest.id,
+      );
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("opens native plan review without submitting a model prompt", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeOmp;
+      fake.setCapabilities({ nativePlanReview: 1 });
+      const { runtime, takeEvent } = yield* openRuntime(fake);
+      const providerThread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      fake.setPendingReview({
+        type: "plan_review_requested",
+        sessionId: "fixture-session",
+        reviewId: "active-review",
+        planContent: "Plan",
+        options: [{ id: "save", label: "Save", disabled: false }],
+      });
+      yield* startTurn(runtime, providerThread, "default", [], "/plan-review");
+      assert.isTrue(fake.getPlanMode());
+      const command = yield* fake.takeCommand();
+      assert.equal(command["type"], "open_plan_review");
+      const pending = yield* takeEvent(
+        (event) =>
+          event.type === "runtime_request.updated" && event.runtimeRequest.status === "pending",
+      );
+      if (pending.type !== "runtime_request.updated") throw new Error("Missing native plan review");
+      yield* fake.emit({ type: "session_settled", aborted: true });
+      yield* fake.emit({ type: "command_output", text: "review still open" });
+      yield* takeEvent(
+        (event) => event.type === "turn_item.updated" && event.turnItem.type === "system_notice",
+      );
+      yield* runtime.respondToRuntimeRequest({
+        requestId: pending.runtimeRequest.id,
+        answers: { choice: "save" },
+      });
+      yield* fake.emit({
+        type: "plan_review_resolved",
+        sessionId: "fixture-session",
+        reviewId: "active-review",
+        choice: "save",
+        by: "extension",
+      });
+      yield* fake.emit({ type: "session_settled" });
+      const terminal = yield* takeEvent((event) => event.type === "turn.terminal");
+      assert.isTrue(terminal.type === "turn.terminal" && terminal.status === "completed");
+      fake.setPendingReview(null);
+      yield* startTurn(runtime, providerThread, "default", [], "/plan-review", undefined, 2);
+      const unavailable = yield* takeEvent(
+        (event) => event.type === "turn_item.updated" && event.turnItem.type === "system_notice",
+      );
+      assert.isTrue(
+        unavailable.type === "turn_item.updated" &&
+          unavailable.turnItem.type === "system_notice" &&
+          unavailable.turnItem.message.includes("no active saved plan"),
+      );
+      yield* fake.emit({ type: "session_settled" });
+      yield* takeEvent((event) => event.type === "turn.terminal");
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("keeps child approval grants scoped to the native child session", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeOmp;
+      fake.setCapabilities({ childApprovals: 1 });
+      const { runtime, takeEvent } = yield* openRuntime(fake);
+      yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      const allocator = yield* IdAllocator.IdAllocatorV2;
+      for (const [id, child] of [
+        ["root", undefined],
+        ["child-a", "a"],
+        ["child-b", "b"],
+      ] as const) {
+        yield* fake.emit({
+          type: "extension_ui_request",
+          id,
+          method: "confirm",
+          title: "Allow bash?",
+          message: "same",
+          ...(child === undefined
+            ? {}
+            : {
+                rootSessionId: "fixture-session",
+                subagent: { agentId: child, sessionId: `session-${child}` },
+              }),
+        });
+        if (child !== undefined) {
+          const childNode = yield* takeEvent((e) => e.type === "node.updated");
+          assert.isTrue(childNode.type === "node.updated" && childNode.node.kind === "subagent");
+        }
+        const pending = yield* takeEvent(
+          (e) => e.type === "runtime_request.updated" && e.runtimeRequest.status === "pending",
+        );
+        if (pending.type !== "runtime_request.updated") throw new Error("Missing approval");
+        const node = yield* takeEvent(
+          (e) => e.type === "node.updated" && e.node.id === pending.runtimeRequest.nodeId,
+        );
+        if (child !== undefined)
+          assert.isTrue(
+            node.type === "node.updated" &&
+              node.node.parentNodeId ===
+                allocator.derive.nodeFromProviderItem({
+                  driver: ProviderDriverKind.make("omp"),
+                  nativeItemId: child,
+                }),
+          );
+        yield* runtime.respondToRuntimeRequest({
+          requestId: pending.runtimeRequest.id,
+          decision: "acceptForSession",
+        });
+        const response = yield* fake.takeRequest("extension_ui_response");
+        assert.equal(response["id"], id);
+        yield* takeEvent(
+          (e) =>
+            e.type === "node.updated" &&
+            e.node.id === pending.runtimeRequest.nodeId &&
+            e.node.status === "completed",
+        );
+      }
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 

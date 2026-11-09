@@ -243,7 +243,7 @@ export default async function t3McpExtension(omp: ExtensionAPI) {
     if (mode === "full-access" || READ_ONLY_TOOLS.has(event.toolName) || readOnlyMcpTools.has(event.toolName)) return;
     if (mode === "auto-accept-edits" && FILE_CHANGE_TOOLS.has(event.toolName)) return;
     const approved = await ctx.ui.confirm(
-      \`Allow \${event.toolName}?\`, toolInputSummary(event.input), { signal: ctx.signal },
+      \`Allow \${event.toolName}?\`, toolInputSummary(event.input),
     );
     if (!approved) return { block: true, reason: \`\${event.toolName} was declined in T3 Code.\` };
   });
