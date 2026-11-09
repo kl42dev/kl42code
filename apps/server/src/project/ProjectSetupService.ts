@@ -24,11 +24,10 @@ import {
   type ProjectSetupApplyResult,
   type ProjectSetupAdviseInput,
   type ProjectScript,
-  ProviderInstanceId,
 } from "@t3tools/contracts";
 import * as ProjectService from "./ProjectService.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import * as TextGenerators from "../textGeneration/TextGenerators.ts";
+import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import { generateProjectSetupScript } from "./projectSetupScript.ts";
 import { appendSetupConfig, suggestSetupCommand } from "./projectSetupPlan.ts";
 
@@ -95,7 +94,7 @@ const make = Effect.gen(function* () {
   const path = yield* Path.Path;
   const projects = yield* ProjectService.ProjectService;
   const settingsService = yield* ServerSettings.ServerSettingsService;
-  const generators = yield* TextGenerators.TextGenerators;
+  const generators = yield* TextGeneration.TextGeneration;
   const locks = yield* KeyedLock.make<string>();
   const previews = new Map<
     string,
@@ -250,12 +249,9 @@ const make = Effect.gen(function* () {
       warnings,
       actionsSource,
       actionsBefore,
-      aiGenerators: Object.entries(settings.textGenerators)
-        .filter(([, config]) => config.enabled !== false)
-        .map(([id, config]) => ({
-          id: ProviderInstanceId.make(id),
-          name: config.label ?? config.kind,
-        })),
+      aiGenerators: generators.listProjectSetupProviders
+        ? yield* generators.listProjectSetupProviders(projectId)
+        : [],
     };
     return { inventory, sources, settings };
   });
@@ -517,17 +513,22 @@ const make = Effect.gen(function* () {
     if (!inventory.aiGenerators.some((generator) => generator.id === input.generatorId))
       return yield* new ProjectSetupError({
         reason: "ai",
-        message: "Choose an enabled text-only model API. Agent providers are not eligible.",
+        message: "Choose an available provider with tool-free setup analysis.",
       });
     const facts = {
       manifests: inventory.manifests,
       lockfiles: inventory.lockfiles,
       envCandidates: inventory.envCandidates,
     };
-    const advice = yield* generators.generate({
-      id: input.generatorId,
-      model: input.model,
-      outputSchema: ProjectSetupAdvice,
+    if (!generators.generateProjectSetup)
+      return yield* new ProjectSetupError({
+        reason: "ai",
+        message: "Setup analysis is unavailable.",
+      });
+    const advice = yield* generators.generateProjectSetup({
+      projectId: input.projectId,
+      cwd: inventory.root,
+      modelSelection: { instanceId: input.generatorId, model: input.model },
       prompt: projectSetupPrompt(facts),
     });
     const paths = new Set([

@@ -200,7 +200,7 @@ Select a project and one connected environment in **Settings → Projects → Ac
 
 Environment files start unselected. Selected files become symlinks to the original checkout when setup runs: editing either path changes the same file. Inspection does not read their contents. Existing real files in a worktree are preserved; conflicting symlinks fail setup. Windows requires permission to create symlinks; setup does not silently copy files instead.
 
-An optional AI proposal uses a configured text generator and the model you select. Review the displayed context before requesting it; the request may incur API charges. Advice does not select environment files, save changes, or run commands. You can continue without AI.
+An optional AI proposal uses an existing supported provider login or a configured text generator, with the model you select. Review the displayed context before requesting it; the request uses your provider allowance or API billing. Advice does not select environment files, save changes, or run commands. You can continue without AI.
 
 Review the generated script, `t3.json` changes and Actions changes before saving. **Activate for this project** updates only the selected environment's project override. Saving repository files alone does not activate an action that is overridden by environment settings. Existing setup configuration requires manual integration when it cannot be safely preserved.
 

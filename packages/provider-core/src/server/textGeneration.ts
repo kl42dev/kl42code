@@ -3,6 +3,8 @@ import type {
   ChatAttachment,
   ModelSelection,
   PullRequestReviewGuide,
+  ProjectSetupAdvice,
+  ProjectId,
   TextGenerationError,
 } from "@t3tools/contracts";
 import type * as Effect from "effect/Effect";
@@ -107,7 +109,18 @@ export interface TranscriptionPostProcessingResult {
   transcription: string;
 }
 
+export interface ProjectSetupGenerationInput {
+  projectId?: ProjectId;
+  cwd: string;
+  prompt: string;
+  modelSelection: ModelSelection;
+}
+
 export interface ProviderTextGeneration {
+  readonly generateProjectSetup?: (
+    input: ProjectSetupGenerationInput,
+  ) => Effect.Effect<typeof ProjectSetupAdvice.Type, TextGenerationError>;
+
   readonly generateTranscriptionPostProcessing: (
     input: TranscriptionPostProcessingInput,
   ) => Effect.Effect<TranscriptionPostProcessingResult, TextGenerationError>;

@@ -6,11 +6,10 @@ import { ProjectId, ProviderInstanceId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
-import * as Schema from "effect/Schema";
 import * as ProjectService from "./ProjectService.ts";
 import * as ProjectSetupService from "./ProjectSetupService.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import * as TextGenerators from "../textGeneration/TextGenerators.ts";
+import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 
 const projectId = ProjectId.make("setup-test");
 const action = {
@@ -63,7 +62,9 @@ const fixture = Effect.gen(function* () {
 const dependencies = Layer.mergeAll(
   NodeServices.layer,
   NodeCrypto.layer,
-  Layer.mock(TextGenerators.TextGenerators)({}),
+  Layer.mock(TextGeneration.TextGeneration)({
+    listProjectSetupProviders: () => Effect.succeed([]),
+  }),
   ServerSettings.layerTest({ projectSettingsFolded: true, defaultProjectScripts: [action] }),
 );
 
@@ -185,11 +186,16 @@ it.effect("AI uses only approved metadata and rejects unknown evidence and agent
     let evidence = "package.json";
     const { service, settings, fs, root } = yield* fixture.pipe(
       Effect.provide(
-        Layer.mock(TextGenerators.TextGenerators)({
-          generate: (input) => {
-            calls.push(input);
-            // oxlint-disable-next-line t3code/no-inline-schema-compile -- The mocked generic generator receives its schema at invocation.
-            return Schema.decodeEffect(input.outputSchema)({
+        Layer.mock(TextGeneration.TextGeneration)({
+          listProjectSetupProviders: () =>
+            Effect.succeed([{ id: ProviderInstanceId.make("text-api"), name: "API" }]),
+          generateProjectSetup: (input) => {
+            calls.push({
+              id: input.modelSelection.instanceId,
+              model: input.modelSelection.model,
+              prompt: input.prompt,
+            });
+            return Effect.succeed({
               steps: [
                 {
                   id: "install",
@@ -203,7 +209,7 @@ it.effect("AI uses only approved metadata and rejects unknown evidence and agent
               questions: [],
               integrationNotes: [],
               warnings: [],
-            }).pipe(Effect.orDie);
+            });
           },
         }),
       ),

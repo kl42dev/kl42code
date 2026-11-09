@@ -71,7 +71,17 @@ const makeFakeOmp = (
 
 it.effect("runs OMP helpers without tools or persistent sessions", () =>
   Effect.gen(function* () {
-    const omp = yield* makeFakeOmp(JSON.stringify({ subject: "Update README", body: "" }));
+    const omp = yield* makeFakeOmp(
+      JSON.stringify({
+        subject: "Update README",
+        body: "",
+        steps: [],
+        envCandidates: [],
+        questions: [],
+        integrationNotes: [],
+        warnings: [],
+      }),
+    );
     const launches: Array<ReadonlyArray<string>> = [];
     const spawner = ChildProcessSpawner.make((command) => {
       if (ChildProcess.isStandardCommand(command)) launches.push(command.args.map(String));
@@ -91,9 +101,21 @@ it.effect("runs OMP helpers without tools or persistent sessions", () =>
     });
 
     assert.equal(result.subject, "Update README");
+    yield* textGeneration.generateProjectSetup({
+      cwd: process.cwd(),
+      prompt: "supplied metadata",
+      modelSelection: createModelSelection(ProviderInstanceId.make("omp"), "default"),
+    });
     assert.deepEqual(
-      launches.map((args) => args.filter((arg) => arg === "--no-session" || arg === "--no-tools")),
-      [["--no-session", "--no-tools"]],
+      launches.map((args) =>
+        args.filter(
+          (arg) => arg === "--no-session" || arg === "--no-tools" || arg === "--no-extensions",
+        ),
+      ),
+      [
+        ["--no-session", "--no-extensions", "--no-tools"],
+        ["--no-session", "--no-extensions", "--no-tools"],
+      ],
     );
   }),
 );

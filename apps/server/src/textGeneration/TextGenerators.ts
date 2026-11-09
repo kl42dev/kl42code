@@ -15,8 +15,6 @@ import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
-import * as Schema from "effect/Schema";
-import { extractJsonObject } from "@t3tools/shared/schemaJson";
 import { FetchHttpClient, HttpClient } from "effect/http";
 
 import * as SecretResolverLayer from "../secrets/SecretResolver.ts";
@@ -37,12 +35,6 @@ export class TextGenerators extends Context.Service<
     readonly runner: (
       id: ProviderInstanceId,
     ) => Effect.Effect<TextGenerationOperations.Runner | undefined>;
-    readonly generate: <S extends Schema.Top>(input: {
-      readonly id: ProviderInstanceId;
-      readonly model: string;
-      readonly prompt: string;
-      readonly outputSchema: S;
-    }) => Effect.Effect<S["Type"], TextGeneratorError, S["DecodingServices"]>;
     readonly listModels: (
       input: ListTextGeneratorModelsInput,
     ) => Effect.Effect<ListTextGeneratorModelsResult, TextGeneratorError>;
@@ -190,33 +182,7 @@ export const make = Effect.gen(function* () {
     Effect.mapError((error) => new TextGeneratorError({ detail: error.detail })),
   );
 
-  const generate: TextGenerators["Service"]["generate"] = Effect.fn("TextGenerators.generate")(
-    function* (input) {
-      const config = yield* readConfig(input.id);
-      if (!config?.enabled)
-        return yield* new TextGeneratorRequestError({
-          detail: "The selected text generator is unavailable.",
-        });
-      const connection = yield* connect(config);
-      const text = yield* TEXT_GENERATOR_DRIVERS[config.kind]
-        .generate(connection, input.model, input.prompt)
-        .pipe(Effect.provideService(HttpClient.HttpClient, http));
-      // oxlint-disable-next-line t3code/no-inline-schema-compile -- The caller supplies the output schema for each request.
-      return yield* Schema.decodeEffect(Schema.fromJsonString(input.outputSchema))(
-        extractJsonObject(text),
-      ).pipe(
-        Effect.mapError(
-          (cause) =>
-            new TextGeneratorRequestError({
-              detail: "The model returned invalid structured output.",
-              cause,
-            }),
-        ),
-      );
-    },
-    Effect.mapError((error) => new TextGeneratorError({ detail: error.detail })),
-  );
-  return TextGenerators.of({ runner, listModels, generate });
+  return TextGenerators.of({ runner, listModels });
 });
 
 export const layer = Layer.effect(TextGenerators, make).pipe(

@@ -209,8 +209,9 @@ export function ProjectSetupAssistant({
               <Text className="text-base font-t3-medium text-foreground">Optional AI advice</Text>
               <Text className="text-sm text-foreground-muted">
                 The displayed manifest summaries, lockfile names and environment paths are sent to
-                the selected model API. No environment contents or agent tools are included. API
-                charges may apply. Review suggestions before changing the command.
+                the selected provider. No environment contents or tools are included. This uses your
+                provider allowance or API billing. Only providers that support proposals without
+                tools are listed. Review suggestions before changing the command.
               </Text>
               {inventory.aiGenerators.map((generator) => (
                 <SettingsSwitchRow

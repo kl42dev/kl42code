@@ -616,6 +616,7 @@ it.effect.each(PREFLIGHT_PRIMARY_STATES)("text generation preflight: %s", (prima
     const service = yield* TextGeneration.make.pipe(
       Effect.provide(
         Layer.mergeAll(
+          NodeServices.layer,
           Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
             listInstances: Effect.succeed(instances),
             getInstance: (id) =>
@@ -701,6 +702,7 @@ it.effect(
         TextGeneration.make.pipe(
           Effect.provide(
             Layer.mergeAll(
+              NodeServices.layer,
               Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
                 listInstances: Effect.succeed(instances),
                 getInstance: (id) =>

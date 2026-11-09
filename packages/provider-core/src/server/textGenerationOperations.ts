@@ -1,7 +1,12 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
-import { type ChatAttachment, type ModelSelection, TextGenerationError } from "@t3tools/contracts";
+import {
+  type ChatAttachment,
+  type ModelSelection,
+  TextGenerationError,
+  ProjectSetupAdvice,
+} from "@t3tools/contracts";
 import { formatGeneratedBranchName, sanitizeFeatureBranchName } from "@t3tools/shared/git";
 import { extractJsonObject } from "@t3tools/shared/schemaJson";
 
@@ -71,7 +76,11 @@ export const decodeJsonReply = <S extends Schema.Top>(
   );
 };
 
-export function fromRunner(name: string, run: Runner): ProviderTextGeneration {
+export function fromRunner(
+  name: string,
+  run: Runner,
+  supportsProjectSetup = false,
+): ProviderTextGeneration & Required<Pick<ProviderTextGeneration, "generateProjectSetup">> {
   const generateCommitMessage: ProviderTextGeneration["generateCommitMessage"] = Effect.fn(
     `${name}.generateCommitMessage`,
   )(function* (input) {
@@ -180,7 +189,24 @@ export function fromRunner(name: string, run: Runner): ProviderTextGeneration {
     });
   });
 
+  const generateProjectSetup: NonNullable<ProviderTextGeneration["generateProjectSetup"]> =
+    Effect.fn(`${name}.generateProjectSetup`)(function* (input) {
+      if (!supportsProjectSetup)
+        return yield* new TextGenerationError({
+          operation: "generateProjectSetup",
+          detail: `${name} cannot guarantee tool-free setup analysis.`,
+        });
+      return yield* run({
+        operation: "generateProjectSetup",
+        cwd: input.cwd,
+        prompt: input.prompt,
+        outputSchema: ProjectSetupAdvice,
+        modelSelection: input.modelSelection,
+      });
+    });
+
   return {
+    generateProjectSetup,
     generateCommitMessage,
     generatePrContent,
     generateBranchName,

@@ -1,5 +1,8 @@
 import * as NodeUtil from "node:util";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { ClaudeSettings, ProviderInstanceId } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import { createModelSelection } from "@t3tools/shared/model";
 import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -7,6 +10,9 @@ import * as Path from "effect/Path";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import { makeClaudeTextGeneration } from "../../apps/server/src/textGeneration/ClaudeTextGeneration.ts";
+import { mergeClaudeProcessEnvironment } from "../../apps/server/src/provider/Drivers/ClaudeHome.ts";
+import { makeOmpTextGeneration } from "../../packages/provider-omp/src/server/textGeneration.ts";
 import { projectSetupPrompt } from "../../apps/server/src/project/projectSetupPrompt.ts";
 import { TEXT_GENERATOR_DRIVERS } from "../../apps/server/src/textGeneration/textGeneratorDrivers.ts";
 import { cases } from "./cases.ts";
@@ -22,6 +28,7 @@ const { values } = NodeUtil.parseArgs({
     out: { type: "string" },
     model: { type: "string" },
     provider: { type: "string" },
+    binary: { type: "string" },
     baseline: { type: "string" },
     case: { type: "string" },
     samples: { type: "string", default: "3" },
@@ -33,13 +40,16 @@ const fixtures = cases.filter((fixture) => !values.case || fixture.id === values
 if (
   !out ||
   !model ||
-  (provider !== "openai" && provider !== "anthropic") ||
+  (provider !== "openai" &&
+    provider !== "anthropic" &&
+    provider !== "claude" &&
+    provider !== "omp") ||
   !fixtures.length ||
   !Number.isSafeInteger(samples) ||
   samples < 1
 )
   throw new Error(
-    "Use --out <directory> --provider <openai|anthropic> --model <id> [--case <id>] [--samples <count>] [--baseline <results.json>].",
+    "Use --out <directory> --provider <claude|omp|openai|anthropic> --model <id> [--binary <path>] [--case <id>] [--samples <count>] [--baseline <results.json>].",
   );
 const decodeBaseline = Schema.decodeEffect(
   Schema.fromJsonString(
@@ -52,21 +62,13 @@ const decodeBaseline = Schema.decodeEffect(
     }),
   ),
 );
+const decodeClaudeSettings = Schema.decodeSync(ClaudeSettings);
 const encode = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 
 await Effect.runPromise(
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const keyName = provider === "openai" ? "OPENAI_API_KEY" : "ANTHROPIC_API_KEY";
-    const apiKey = yield* Config.Redacted(keyName).pipe(
-      Effect.mapError(
-        () =>
-          new EvalConfigurationError({
-            message: `Missing ${keyName}. Set it in the environment or the repository root .env; no model was called.`,
-          }),
-      ),
-    );
     const baseline = values.baseline
       ? yield* fs.readFileString(values.baseline).pipe(Effect.flatMap(decodeBaseline))
       : undefined;
@@ -74,12 +76,53 @@ await Effect.runPromise(
       throw new EvalConfigurationError({
         message: "Baseline must use the same provider and model.",
       });
-    const driver = TEXT_GENERATOR_DRIVERS[provider === "openai" ? "openaiCompatible" : "anthropic"];
-    const connection = {
-      baseUrl: provider === "openai" ? "https://api.openai.com/v1" : "https://api.anthropic.com/v1",
-      apiKey: Redacted.value(apiKey),
-      label: provider,
-    };
+    const generate = yield* Effect.gen(function* () {
+      if (provider === "claude" || provider === "omp") {
+        const environment = yield* HostProcess.Environment;
+        const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-setup-eval-" });
+        const modelSelection = createModelSelection(ProviderInstanceId.make(provider), model);
+        const claudeSettings = decodeClaudeSettings({
+          binaryPath: values.binary ?? "claude",
+        });
+        const generator =
+          provider === "claude"
+            ? yield* makeClaudeTextGeneration(
+                claudeSettings,
+                yield* mergeClaudeProcessEnvironment(claudeSettings, undefined, environment),
+              )
+            : yield* makeOmpTextGeneration(
+                {
+                  enabled: true,
+                  binaryPath: values.binary ?? "omp",
+                  launchArgs: "",
+                  customModels: [],
+                },
+                environment,
+              );
+        return (prompt: string) =>
+          generator
+            .generateProjectSetup({ cwd, prompt, modelSelection })
+            .pipe(Effect.flatMap(encode));
+      }
+      const keyName = provider === "openai" ? "OPENAI_API_KEY" : "ANTHROPIC_API_KEY";
+      const apiKey = yield* Config.Redacted(keyName).pipe(
+        Effect.mapError(
+          () =>
+            new EvalConfigurationError({
+              message: `Missing ${keyName}. Use --provider claude or omp for existing CLI login, or configure the API credential; no model was called.`,
+            }),
+        ),
+      );
+      const driver =
+        TEXT_GENERATOR_DRIVERS[provider === "openai" ? "openaiCompatible" : "anthropic"];
+      const connection = {
+        baseUrl:
+          provider === "openai" ? "https://api.openai.com/v1" : "https://api.anthropic.com/v1",
+        apiKey: Redacted.value(apiKey),
+        label: provider,
+      };
+      return (prompt: string) => driver.generate(connection, model, prompt);
+    });
     const rows: Array<{
       id: string;
       source: string;
@@ -99,7 +142,7 @@ await Effect.runPromise(
             message: `Missing baseline for ${fixture.id} sample ${sample}.`,
           });
         const prompt = projectSetupPrompt(fixture.inventory);
-        const text = yield* driver.generate(connection, model, prompt);
+        const text = yield* generate(prompt);
         rows.push({
           id: fixture.id,
           source: fixture.source,
@@ -134,5 +177,5 @@ await Effect.runPromise(
     yield* Effect.log(
       `${rows.filter((row) => row.passed).length}/${rows.length} samples passed; results in ${out}`,
     );
-  }).pipe(Effect.provide([NodeServices.layer, FetchHttpClient.layer])),
+  }).pipe(Effect.scoped, Effect.provide([NodeServices.layer, FetchHttpClient.layer])),
 );

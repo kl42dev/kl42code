@@ -200,8 +200,9 @@ export function ProjectSetupDialog({
                 <details>
                   <summary>Project evidence and AI proposal</summary>
                   <p className="text-sm">
-                    Only the summaries and filenames below are sent to the selected model API. This
-                    may incur API charges. No agent tools or environment file contents are included.
+                    The summaries and filenames below are sent to the selected provider. This uses
+                    your provider allowance or API billing. No tools or environment file contents
+                    are included.
                   </p>
                   <pre className="overflow-auto whitespace-pre-wrap text-xs">
                     {JSON.stringify(
@@ -216,14 +217,17 @@ export function ProjectSetupDialog({
                   </pre>
                   {inventory.aiGenerators.length ? (
                     <div className="flex flex-col gap-2">
+                      <p className="text-sm">
+                        Only providers that support proposals without tools are listed.
+                      </p>
                       <label className="text-sm">
-                        Text generator
+                        Provider
                         <select
                           value={generator}
                           disabled={busy}
                           onChange={(event) => setGenerator(event.target.value)}
                         >
-                          <option value="">Choose a generator</option>
+                          <option value="">Choose a provider</option>
                           {inventory.aiGenerators.map((entry) => (
                             <option key={entry.id} value={entry.id}>
                               {entry.name}
@@ -250,8 +254,8 @@ export function ProjectSetupDialog({
                     </div>
                   ) : (
                     <p className="text-sm">
-                      Configure a text generator in Settings to enable AI proposals. You can
-                      continue with the install command below.
+                      Enable a supported provider or text generator in Settings to use AI advice.
+                      You can continue with the install command below.
                     </p>
                   )}
                   {advice && (
