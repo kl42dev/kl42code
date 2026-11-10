@@ -23,8 +23,9 @@
   (`900005.1`) and Android `versionCode` (`900005001`); **About** shows the WS
   version. The app version defaults to the WS line's `3.0.0` unless
   `T3CODE_MOBILE_VERSION` overrides it. A local development or simulator build
-  of the variant sets `T3CODE_WS_LOCAL_BUILD=1` instead and gets no store
-  numbers.
+  of the variant sets `T3CODE_WS_LOCAL_BUILD=1` instead: it gets no store
+  numbers and is named **T3 Code WS Local**, with **About** showing "WS local
+  build".
 
 ## Unreleased — candidate 0.1.8-nightly.20261109.ws-900004.2
 

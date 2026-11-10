@@ -56,6 +56,7 @@ it("numbers WS store builds by series and revision", async () => {
   vi.stubEnv("T3CODE_WS_VERSION", "0.1.9-nightly.20261110.ws-900005.1");
   const config = await loadConfig("wsagency");
   expect(config.ios?.bundleIdentifier).toBe("io.wsagency.t3code");
+  expect(config.name).toBe("T3 Code WS");
   expect(config.version).toBe("3.0.0");
   expect(config.ios?.buildNumber).toBe("900005.1");
   expect(config.android?.versionCode).toBe(900005001);
@@ -76,6 +77,9 @@ it.each([undefined, "", " "])(
 
     vi.stubEnv("T3CODE_WS_LOCAL_BUILD", "1");
     const config = await loadConfig("wsagency");
+    expect(config.ios?.bundleIdentifier).toBe("io.wsagency.t3code");
+    expect(config.name).toBe("T3 Code WS Local");
+    expect(config.extra?.wsVersion).toBe("local build");
     expect(config.ios?.buildNumber).toBeUndefined();
     expect(config.android?.versionCode).toBeUndefined();
   },

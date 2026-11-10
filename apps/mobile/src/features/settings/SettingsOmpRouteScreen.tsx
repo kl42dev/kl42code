@@ -48,6 +48,13 @@ import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { SettingsScreen } from "./components/SettingsScreen";
 import { SettingsSection } from "./components/SettingsSection";
+import {
+  isOmpDraftUnsaved,
+  ompDraftKey,
+  reduceOmpSettingDrafts,
+  type OmpSettingDraftEvent,
+  type OmpSettingDrafts,
+} from "./ompSettingDrafts";
 
 const MACHINE = "machine";
 const UNASSIGNED = "unassigned";
@@ -139,9 +146,10 @@ function OmpConfiguration({
   const [error, setError] = useState<string | null>(null);
   const [tab, setTab] = useState("model");
   const [query, setQuery] = useState("");
-  // Drafts live here, keyed by target and path, so a row the list unmounts or reuses neither
-  // loses an unsaved edit nor shows it on another setting.
-  const [drafts, setDrafts] = useState<Readonly<Record<string, string>>>({});
+  // Drafts live here so a row the list unmounts or reuses neither loses nor leaks an edit.
+  const [drafts, setDrafts] = useState<OmpSettingDrafts>({});
+  const updateDrafts = (event: OmpSettingDraftEvent) =>
+    setDrafts((previous) => reduceOmpSettingDrafts(previous, event));
 
   // Only what was read for the selected target is shown or edited; another target's values never are.
   const current = loaded !== null && loaded.projectId === projectId ? loaded : null;
@@ -151,20 +159,9 @@ function OmpConfiguration({
   const busy = loading || saving !== null;
   const scopeLabel = projectId === null ? "this machine" : "this project";
 
-  const draftKey = (path: string) => `${projectId ?? MACHINE}:${path}`;
-  const setDraft = (path: string, text: string | null) =>
-    setDrafts((previous) => {
-      const key = draftKey(path);
-      if (text !== null) return { ...previous, [key]: text };
-      return Object.fromEntries(
-        Object.entries(previous).filter(([candidate]) => candidate !== key),
-      );
-    });
-
   const load = async (nextProjectId: ProjectId | null) => {
     setLoading(true);
     setError(null);
-    setDrafts({});
     const input = { instanceId, projectId: nextProjectId };
     const [nextRoles, nextSettings] = await Promise.all([
       getRoles({ environmentId, input }),
@@ -180,9 +177,20 @@ function OmpConfiguration({
     setLoaded((previous) =>
       nextLoadedOmpConfiguration(previous, nextProjectId, nextRoles, nextSettings),
     );
+    updateDrafts({
+      type: "load",
+      scope: nextProjectId,
+      settings: nextSettings?._tag === "Success" ? nextSettings.value.settings : null,
+    });
   };
 
-  const changeSetting = async (entry: OmpSettingEntry, change: { readonly value?: unknown }) => {
+  /** `text` is the draft being saved; a change without `value` resets the setting. */
+  const changeSetting = async (
+    entry: OmpSettingEntry,
+    change: { readonly value?: unknown },
+    text?: string,
+  ) => {
+    const scope = target.projectId;
     setSaving(entry.path);
     setError(null);
     const result = await setSetting({
@@ -190,6 +198,11 @@ function OmpConfiguration({
       input: { ...target, path: entry.path, ...change },
     });
     setSaving(null);
+    const succeeded = result._tag === "Success";
+    if (!("value" in change)) updateDrafts({ type: "reset", scope, path: entry.path, succeeded });
+    else if (text !== undefined) {
+      updateDrafts({ type: "save", scope, path: entry.path, text, succeeded });
+    }
     if (result._tag === "Success") {
       setLoaded((previous) => withOmpSetting(previous, target.projectId, result.value));
     } else setError(failureMessage(`Could not change ${entry.label}`, result));
@@ -394,9 +407,13 @@ function OmpConfiguration({
             entry={entry}
             disabled={!canEdit || busy}
             saving={saving === entry.path}
-            draft={drafts[draftKey(entry.path)] ?? null}
-            onDraft={(text) => setDraft(entry.path, text)}
-            onChange={(value) => void changeSetting(entry, { value })}
+            draft={drafts[ompDraftKey(projectId, entry.path)] ?? null}
+            onDraft={(text) =>
+              updateDrafts({ type: "edit", scope: projectId, path: entry.path, text })
+            }
+            onDiscard={() => updateDrafts({ type: "discard", scope: projectId, path: entry.path })}
+            onSettle={() => updateDrafts({ type: "settle", scope: projectId, entry })}
+            onChange={(value, text) => void changeSetting(entry, { value }, text)}
             onReset={() => void changeSetting(entry, {})}
             onInvalid={() => setError(`${entry.label} must be valid JSON.`)}
           />
@@ -503,16 +520,36 @@ function OmpSettingRow(props: {
   readonly disabled: boolean;
   readonly saving: boolean;
   readonly draft: string | null;
-  readonly onDraft: (text: string | null) => void;
-  readonly onChange: (value: unknown) => void;
+  readonly onDraft: (text: string) => void;
+  readonly onDiscard: () => void;
+  readonly onSettle: () => void;
+  readonly onChange: (value: unknown, text?: string) => void;
   readonly onReset: () => void;
   readonly onInvalid: () => void;
 }) {
   const { entry, draft } = props;
   const status = props.saving ? "Saving…" : entry.warning;
+  const unsaved = isOmpDraftUnsaved(entry, draft);
   const meta =
-    status !== undefined || (!props.disabled && canResetOmpSetting(entry)) ? (
+    status !== undefined || unsaved || (!props.disabled && canResetOmpSetting(entry)) ? (
       <View className="flex-row flex-wrap items-center gap-3">
+        {unsaved ? (
+          <Text textRole="footnote" className="font-t3-medium text-warning-foreground">
+            Unsaved
+          </Text>
+        ) : null}
+        {unsaved ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`Discard unsaved ${entry.label}`}
+            hitSlop={8}
+            onPress={props.onDiscard}
+          >
+            <Text textRole="footnote" className="font-t3-medium text-primary-text">
+              Discard
+            </Text>
+          </Pressable>
+        ) : null}
         {status ? (
           <Text textRole="footnote" className="text-foreground-muted">
             {status}
@@ -597,14 +634,17 @@ function OmpSettingRow(props: {
   const stored = entry.secret === true ? "" : ompSettingText(entry.value);
   const text = draft ?? stored;
   const commit = () => {
-    if (draft === null || draft === stored) return;
+    if (draft === null) return;
+    if (!unsaved) {
+      props.onSettle();
+      return;
+    }
     const parsed = parseOmpSettingText(entry, draft);
     if (!parsed.ok) {
       props.onInvalid();
       return;
     }
-    props.onDraft(null);
-    props.onChange(parsed.value);
+    props.onChange(parsed.value, draft);
   };
   return (
     <View className={cn("gap-2 px-4 py-3", props.disabled && "opacity-45")}>

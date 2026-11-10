@@ -129,10 +129,9 @@ function resolveAppVariant(value: string | undefined): AppVariant {
 const variant = VARIANT_CONFIG[APP_VARIANT];
 // The WS store line started at 3.0.0; upstream's lower default would move it backwards.
 const WS_MOBILE_VERSION = "3.0.0";
+const isWsLocalBuild = APP_VARIANT === "wsagency" && repoEnv.T3CODE_WS_LOCAL_BUILD === "1";
 const wsRelease =
-  APP_VARIANT === "wsagency" && repoEnv.T3CODE_WS_LOCAL_BUILD !== "1"
-    ? parseWsVersion(repoEnv.T3CODE_WS_VERSION)
-    : null;
+  APP_VARIANT === "wsagency" && !isWsLocalBuild ? parseWsVersion(repoEnv.T3CODE_WS_VERSION) : null;
 
 // Store build numbers must grow with every WS build, so they come from the series and revision.
 // Config is read at prebuild and inside Debug and Release native builds alike, so only an
@@ -272,7 +271,8 @@ const sharingPlugin: NonNullable<ExpoConfig["plugins"]>[number] = [
 // Match iOS PostScript names on Android so RN and the native composer share fonts before runtime loading.
 
 const config: ExpoConfig = {
-  name: variant.appName,
+  // A local build shares the release IDs, so its name is the only outward difference.
+  name: isWsLocalBuild ? `${variant.appName} Local` : variant.appName,
   slug: "t3-code",
   platforms: ["ios", "android"],
   scheme: variant.scheme,
@@ -509,7 +509,7 @@ const config: ExpoConfig = {
   ],
   extra: {
     appVariant: APP_VARIANT,
-    wsVersion: wsRelease?.version ?? null,
+    wsVersion: isWsLocalBuild ? "local build" : (wsRelease?.version ?? null),
     secretsFeatureEnabled: ["1", "true"].includes(
       process.env.T3CODE_FEATURE_SECRETS?.trim().toLowerCase() ?? "",
     ),
