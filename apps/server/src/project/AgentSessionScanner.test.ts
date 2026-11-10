@@ -948,6 +948,11 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
               const gitDir = path.join(bareGitDir, "worktrees", path.basename(cwd));
               yield* fileSystem.makeDirectory(gitDir, { recursive: true });
               yield* fileSystem.writeFileString(path.join(gitDir, "commondir"), "../..\n");
+              if (cwd === dev)
+                yield* fileSystem.writeFileString(
+                  path.join(gitDir, "t3code-created"),
+                  "This worktree was created by T3 Code.\n",
+                );
               yield* fileSystem.makeDirectory(cwd, { recursive: true });
               yield* fileSystem.writeFileString(path.join(cwd, ".git"), `gitdir: ${gitDir}\n`);
             }
@@ -981,7 +986,6 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
             result.candidates.map((candidate) => ({ path: candidate.path, git: candidate.git })),
           ).toEqual([
             { path: bare, git },
-            { path: dev, git },
             { path: prod, git },
           ]);
           const threads = yield* runRecentThreads({ ...input, workspaceRoot: dev });
@@ -1078,15 +1082,21 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
         }),
     );
 
-    it.effect.each(["separate git dir", "submodule"] as const)(
-      "imports a linked worktree of a repository with a %s into its main checkout",
-      (layout) =>
+    // Git records no link from a separate git dir to its checkout, so discovery finds it only
+    // from a worktree inside it; importing into an existing project finds it either way.
+    it.effect.each([
+      { layout: "separate git dir", inside: true, discovered: true },
+      { layout: "separate git dir", inside: false, discovered: false },
+      { layout: "submodule", inside: false, discovered: true },
+    ] as const)(
+      "imports a linked worktree of a repository with a $layout (inside: $inside) into its main checkout",
+      ({ layout, inside, discovered }) =>
         Effect.gen(function* () {
           const path = yield* Path.Path;
+          const fileSystem = yield* FileSystem.FileSystem;
           const nowMs = Date.parse("2026-08-24T12:00:00.000Z");
           yield* TestClock.setTime(nowMs);
           const base = yield* makeTempDir("t3code-separate-git-");
-          const worktree = path.join(base, "feature");
           const git = (args: ReadonlyArray<string>) =>
             NodeChildProcess.execFileSync("git", [...args], { stdio: "ignore" });
           const commit = ["-c", "user.name=QA", "-c", "user.email=qa@example.com", "commit", "-q"];
@@ -1112,6 +1122,7 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
             repo = path.join(repo, "vendor");
           }
           git(["-C", repo, ...commit, "--allow-empty", "-m", "work"]);
+          const worktree = inside ? path.join(repo, ".wt", "feature") : path.join(base, "feature");
           git(["-C", repo, "worktree", "add", "-q", "-b", "feature", worktree]);
           const claudeHomePath = yield* makeTempDir("t3code-claude-home-");
           const codexHomePath = yield* makeTempDir("t3code-codex-home-");
@@ -1129,6 +1140,11 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
             ].join("\n"),
             mtimeMs: nowMs - 1000,
           });
+          const discovery = yield* runScan({ claudeHomePath, codexHomePath });
+          const discoveredPaths = yield* Effect.forEach(discovery.candidates, (candidate) =>
+            fileSystem.realPath(candidate.path),
+          );
+          expect(discoveredPaths.includes(yield* fileSystem.realPath(repo))).toBe(discovered);
           const outcomes = yield* runRecentThreadOutcomes({
             claudeHomePath,
             codexHomePath,

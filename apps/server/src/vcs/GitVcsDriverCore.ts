@@ -45,6 +45,7 @@ import { removeEmptyDirectory, type RemoveEmptyDirectoryError } from "./removeEm
 import { explicitBareRepositoryEnv, gitConfigEnv } from "./VcsProcess.ts";
 import { makeWorktreeCheckoutCache } from "./worktreeCheckoutCache.ts";
 import { removeLinkedWorktree } from "./worktreeRemoval.ts";
+import { parseGitFile, resolveMainCheckout } from "./mainCheckout.ts";
 import { makeReadProjectWorktreesDirectory } from "../projectWorktreesDirectory.ts";
 import { resolveWorktreesDirectory, T3_WORKTREE_MARKER } from "../worktreesDirectory.ts";
 import {
@@ -4223,31 +4224,21 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     },
   );
 
-  // Without the marker the worktree counts as T3's only by location, so cleanup keeps it.
-  const markT3CreatedWorktree = Effect.fn("markT3CreatedWorktree")(
-    function* (worktreePath: string) {
-      // The worktree's private Git directory, so Git deletes the marker with the worktree.
-      const result = yield* executeGitWithStableDiagnostics(
-        "GitVcsDriver.createWorktree.markerPath",
-        worktreePath,
-        ["rev-parse", "--git-path", T3_WORKTREE_MARKER],
-        { timeoutMs: 5_000 },
-      );
-      yield* fileSystem.writeFileString(
-        path.resolve(worktreePath, result.stdout.trim()),
-        "This worktree was created by T3 Code.\n",
-      );
-    },
-    (effect, worktreePath) =>
-      effect.pipe(
-        Effect.catch((cause) =>
-          Effect.logWarning("could not mark the worktree as created by T3 Code", {
-            worktreePath,
-            cause,
-          }),
-        ),
-      ),
-  );
+  // Written into the worktree's private Git directory, so Git deletes it with the worktree.
+  const markT3CreatedWorktree = Effect.fn("markT3CreatedWorktree")(function* (
+    worktreePath: string,
+  ) {
+    const result = yield* executeGitWithStableDiagnostics(
+      "GitVcsDriver.createWorktree.markerPath",
+      worktreePath,
+      ["rev-parse", "--git-path", T3_WORKTREE_MARKER],
+      { timeoutMs: 5_000 },
+    );
+    yield* fileSystem.writeFileString(
+      path.resolve(worktreePath, result.stdout.trim()),
+      "This worktree was created by T3 Code.\n",
+    );
+  });
 
   const createWorktree: GitVcsDriver.GitVcsDriver["Service"]["createWorktree"] = Effect.fn(
     "createWorktree",
@@ -4261,10 +4252,22 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     if (worktreePath == null) {
       // Every consumer reads the main checkout's t3.json, also for projects in a subfolder.
       const commonDir = yield* readGitCommonDir(input.cwd);
+      const checkout = (yield* readWorktreeRoot(input.cwd)) ?? input.cwd;
+      const readText = (file: string) =>
+        fileSystem.readFileString(file).pipe(Effect.orElseSucceed(() => ""));
       const mainCheckout =
-        commonDir !== null && path.basename(commonDir) === ".git"
-          ? path.dirname(commonDir)
-          : ((yield* readWorktreeRoot(input.cwd)) ?? input.cwd);
+        (commonDir === null
+          ? null
+          : yield* resolveMainCheckout({
+              path,
+              commonDir,
+              config: yield* readText(path.join(commonDir, "config")),
+              checkout,
+              readGitFile: (directory) =>
+                readText(path.join(directory, ".git")).pipe(
+                  Effect.map((text) => parseGitFile(text, directory, path)),
+                ),
+            })) ?? checkout;
       const projectDirectory = yield* readProjectWorktreesDirectory(mainCheckout);
       const parentDir =
         projectDirectory === undefined
@@ -4402,10 +4405,37 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           : Effect.void,
       ),
     );
+    // An unmarked worktree outside the server-wide location would never be cleaned up or
+    // recovered, so creation fails and takes the checkout and its new branch back out.
+    yield* markT3CreatedWorktree(worktreePath).pipe(
+      Effect.catch((cause) =>
+        removeWorktree({ cwd: input.cwd, path: worktreePath, force: true }).pipe(
+          Effect.andThen(
+            newRefName
+              ? deleteLocalBranch({ cwd: input.cwd, refName: newRefName, force: true })
+              : Effect.void,
+          ),
+          Effect.catch((cleanup) =>
+            Effect.logWarning("could not remove a worktree T3 Code failed to mark", {
+              worktreePath,
+              cause: cleanup,
+            }),
+          ),
+          Effect.andThen(
+            new GitCommandError({
+              operation: "GitVcsDriver.createWorktree",
+              command: "git worktree add",
+              cwd: input.cwd,
+              detail: `Could not mark ${worktreePath} as created by T3 Code, so it was removed again.`,
+              cause,
+            }),
+          ),
+        ),
+      ),
+    );
     if (fastCheckout) {
       yield* checkoutCache.schedule(worktreePath, cacheGeneration);
     }
-    yield* markT3CreatedWorktree(worktreePath);
 
     if (progress?.onWorktreeClaimed) {
       yield* progress.onWorktreeClaimed(worktreePath);

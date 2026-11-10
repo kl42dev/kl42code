@@ -1,5 +1,6 @@
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { projectWorktreesDirectoryRelativePath } from "../projectWorktreesDirectory.ts";
+import { parseGitFile, resolveMainCheckout } from "../vcs/mainCheckout.ts";
 import { createPatch } from "diff";
 import * as Digest from "effect/crypto/Digest";
 import * as Hex from "effect/encoding/Hex";
@@ -335,18 +336,29 @@ const make = Effect.gen(function* () {
       ]))
         .trim()
         .split(/\r?\n/);
-      const mainCheckout =
+      const readText = (file: string) =>
+        fs.readFileString(file).pipe(Effect.orElseSucceed(() => ""));
+      const found =
         commonDir === undefined || topLevel === undefined
           ? null
-          : yield* fs
-              .realPath(path.basename(commonDir) === ".git" ? path.dirname(commonDir) : topLevel)
-              .pipe(Effect.orElseSucceed(() => null));
+          : yield* resolveMainCheckout({
+              path,
+              commonDir,
+              config: yield* readText(path.join(commonDir, "config")),
+              checkout: topLevel,
+              readGitFile: (directory) =>
+                readText(path.join(directory, ".git")).pipe(
+                  Effect.map((text) => parseGitFile(text, directory, path)),
+                ),
+            });
+      const mainCheckout =
+        found === null ? null : yield* fs.realPath(found).pipe(Effect.orElseSucceed(() => null));
       if (mainCheckout !== inventory.root)
         return yield* new ProjectSetupError({
           reason: "invalid",
           message:
             mainCheckout === null
-              ? "A project worktree location needs a Git repository."
+              ? "A project worktree location needs a Git repository with a main checkout."
               : `Only the repository's main checkout can set a project worktree location. Add "worktreesDirectory" to ${path.join(mainCheckout, "t3.json")} instead.`,
         });
       const ignoreRule = `${relative.split(path.sep).join("/")}/`;

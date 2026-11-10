@@ -41,6 +41,7 @@ import { resolveOmpSessionsDir } from "@t3tools/provider-omp/server/usage";
 import { resolvePiSessionsDir } from "@t3tools/provider-pi/server/usage";
 import * as ServerSettings from "../serverSettings.ts";
 import { managedWorktreesDirectories, T3_WORKTREE_MARKER } from "../worktreesDirectory.ts";
+import { parseGitFile, resolveMainCheckout } from "../vcs/mainCheckout.ts";
 import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
 import {
   createTranscriptJsonReader,
@@ -990,12 +991,17 @@ export const make = Effect.gen(function* () {
     const configTexts = yield* readGitFiles(
       repositories.map(({ gitDir }) => path.join(gitDir, "config")),
     );
-    // Checkouts whose `.git` names a repository directory: a separate git dir or a submodule.
-    const checkoutsByGitDir = new Map(
-      repositories.flatMap(({ directory, gitDir, linkedWorktree }) =>
-        linkedWorktree === null ? [[gitDir, directory] as const] : [],
-      ),
+    // Checkouts whose `.git` file names a repository directory, such as a separate git dir.
+    const knownCheckouts = repositories.flatMap(({ directory, linkedWorktree }) =>
+      linkedWorktree === null ? [directory] : [],
     );
+    const readGitFile = Effect.fn("AgentSessionScanner.readGitFile")(function* (directory: string) {
+      const gitPath = path.join(directory, ".git");
+      const stats = yield* statOption(gitPath);
+      if (Option.isNone(stats) || stats.value.type !== "File") return null;
+      const texts = yield* readGitFiles([gitPath]);
+      return parseGitFile(texts.get(gitPath) ?? "", directory, path);
+    });
     for (const { directory, gitDir, linkedWorktree } of repositories) {
       const configText = configTexts.get(path.join(gitDir, "config")) ?? "";
       const originUrl = parseOriginUrlFromGitConfig(configText);
@@ -1004,20 +1010,33 @@ export const make = Effect.gen(function* () {
           originUrl === null ? null : sourceControlDefinitions.repositoryKeyFromRemote(originUrl),
         repository: repositoryPathFromRemoteUrl(originUrl),
       };
-      // Bare repositories have no main checkout, so offer their linked worktrees independently.
-      if (linkedWorktree !== null && !isBareGitConfig(configText)) {
-        // A submodule's repository records its checkout; a separate git dir is known only
-        // through a checkout that points at it.
-        const coreWorktree = /^\s*worktree\s*=\s*(.+?)\s*$/m.exec(configText)?.[1];
+      const branch =
+        linkedWorktree === null
+          ? null
+          : /^ref:\s*refs\/heads\/(.+)$/m.exec(linkedWorktree.head)?.[1]?.trim() || null;
+      // Bare repositories have no main checkout, so offer their linked worktrees independently,
+      // except the ones T3 created.
+      if (linkedWorktree !== null && isBareGitConfig(configText)) {
+        identities.set(
+          directory,
+          linkedWorktree.t3Created
+            ? { _tag: "Worktree", mainCheckout: null, branch, t3Created: true, git }
+            : { _tag: "Repository", git },
+        );
+        continue;
+      }
+      if (linkedWorktree !== null) {
         identities.set(directory, {
           _tag: "Worktree",
-          mainCheckout:
-            path.basename(gitDir) === ".git"
-              ? path.dirname(gitDir)
-              : coreWorktree !== undefined
-                ? path.resolve(gitDir, coreWorktree)
-                : (checkoutsByGitDir.get(gitDir) ?? null),
-          branch: /^ref:\s*refs\/heads\/(.+)$/m.exec(linkedWorktree.head)?.[1]?.trim() || null,
+          mainCheckout: yield* resolveMainCheckout({
+            path,
+            commonDir: gitDir,
+            config: configText,
+            checkout: directory,
+            knownCheckouts,
+            readGitFile,
+          }),
+          branch,
           t3Created: linkedWorktree.t3Created,
           git,
         });

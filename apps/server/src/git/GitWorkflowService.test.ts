@@ -94,6 +94,15 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("GitWorkflowServi
         .pipe(Effect.flip);
       assert.match(refused.message, /did not create this worktree/);
       assert.isTrue(yield* fileSystem.exists(mine));
+      // Removing it recursively would take a worktree nested inside it along.
+      const nestedUser = path.join(removed, ".wt", "user-owned");
+      yield* git(["worktree", "add", "-b", "nested-user", nestedUser]);
+      const nested = yield* workflow
+        .removeWorktree({ cwd: repo, path: removed, force: true })
+        .pipe(Effect.flip);
+      assert.match(nested.message, /Another worktree is inside this one/);
+      assert.isTrue(yield* fileSystem.exists(nestedUser));
+      yield* git(["worktree", "remove", nestedUser]);
       yield* workflow.removeWorktree({ cwd: repo, path: removed, force: true });
       assert.isFalse(yield* fileSystem.exists(removed));
 

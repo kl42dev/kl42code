@@ -33,7 +33,7 @@ import * as GitManager from "./GitManager.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import { withWorkspaceLease } from "../workspace/workspaceLease.ts";
-import { makeIsT3CreatedWorktree } from "../worktreesDirectory.ts";
+import { makeIsT3CreatedWorktree, makeNestedWorktrees } from "../worktreesDirectory.ts";
 
 export class GitWorkflowService extends Context.Service<
   GitWorkflowService,
@@ -178,6 +178,7 @@ export const make = Effect.gen(function* () {
   const gitManager = yield* GitManager.GitManager;
   const fileSystem = yield* FileSystem.FileSystem;
   const isT3CreatedWorktree = yield* makeIsT3CreatedWorktree;
+  const nestedWorktrees = yield* makeNestedWorktrees;
 
   // Nested projects and path aliases must share the checkout's branch-mutation lease.
   const withCheckoutLease = <A, E, R>(rootPath: string, effect: Effect.Effect<A, E, R>) =>
@@ -466,6 +467,15 @@ export const make = Effect.gen(function* () {
           command: "git worktree remove",
           cwd: input.cwd,
           detail: "T3 Code did not create this worktree, so it does not remove it.",
+        });
+      }
+      const nested = yield* nestedWorktrees(input.path, yield* git.listWorktreePaths(input.cwd));
+      if (nested.length > 0) {
+        return yield* new GitCommandError({
+          operation: "GitWorkflowService.removeWorktree",
+          command: "git worktree remove",
+          cwd: input.cwd,
+          detail: `Another worktree is inside this one (${nested[0]}). Remove or move it first.`,
         });
       }
       return yield* git.removeWorktree(input);

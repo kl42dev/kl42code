@@ -6,6 +6,7 @@ import * as Path from "effect/Path";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 
 import * as ServerConfig from "./config.ts";
+import { parseGitFile } from "./vcs/mainCheckout.ts";
 import * as ServerSettings from "./serverSettings.ts";
 
 /** Null for filesystem roots or settings not absolute on this host, including synced foreign-platform paths. */
@@ -44,10 +45,39 @@ export function managedWorktreesDirectories(
   return [...directories];
 }
 
+/**
+ * Registered worktrees that exist strictly inside `worktreePath`. Removing or cleaning it
+ * recursively would delete them, whoever created them, so callers keep it instead.
+ */
+export const makeNestedWorktrees = Effect.gen(function* () {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  return Effect.fn("worktreesDirectory.nestedWorktrees")(function* (
+    worktreePath: string,
+    registered: ReadonlyArray<string>,
+  ) {
+    const parent = yield* fileSystem
+      .realPath(worktreePath)
+      .pipe(Effect.orElseSucceed(() => worktreePath));
+    const nested: string[] = [];
+    for (const candidate of registered) {
+      const real = yield* fileSystem.realPath(candidate).pipe(Effect.orElseSucceed(() => null));
+      if (real === null) continue;
+      const relative = path.relative(parent, real);
+      if (
+        relative !== "" &&
+        relative !== ".." &&
+        !relative.startsWith(`..${path.sep}`) &&
+        !path.isAbsolute(relative)
+      )
+        nested.push(candidate);
+    }
+    return nested;
+  });
+});
+
 /** Written into a worktree's private Git directory, so Git removes it with the worktree. */
 export const T3_WORKTREE_MARKER = "t3code-created";
-
-const GITDIR_LINE = /^gitdir:\s*(.+?)\s*$/m;
 
 /**
  * Whether T3 Code created a worktree: it carries T3's marker, or it lies in the server-wide worktree
@@ -73,10 +103,7 @@ export const makeIsT3CreatedWorktree = Effect.gen(function* () {
     );
   const readGitDir = (directory: string) =>
     fileSystem.readFileString(path.join(directory, ".git")).pipe(
-      Effect.map((text) => {
-        const target = GITDIR_LINE.exec(text)?.[1];
-        return target === undefined ? null : path.resolve(directory, target);
-      }),
+      Effect.map((text) => parseGitFile(text, directory, path)),
       Effect.orElseSucceed(() => null),
     );
 

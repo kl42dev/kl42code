@@ -1598,6 +1598,29 @@ describe("orphan worktree reports", () => {
     ),
   );
 
+  it.live("keeps a T3-created worktree that another worktree sits inside", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const fixture = yield* cleanupFixture({
+          ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+          worktreeOnDelete: true,
+          worktreeKeepWhen: "tracked-changes",
+        });
+        const nested = `${fixture.worktree}/.wt/user-owned`;
+        yield* fixture.command(fixture.repo, ["worktree", "add", "-b", "user-owned", nested]);
+        yield* fixture.fs.writeFileString(`${nested}/.env`, "SECRET=1\n");
+        fixture.setDeletedThreads([shell({ branch: "feature", worktreePath: fixture.worktree })]);
+        fixture.setThreads([]);
+        const report = yield* fixture.service.runNow;
+        expect(report.entries.find((entry) => entry.path === fixture.worktree)).toMatchObject({
+          outcome: "kept",
+          reason: "Another worktree is inside it",
+        });
+        expect(yield* fixture.fs.exists(`${nested}/.env`)).toBe(true);
+      }),
+    ),
+  );
+
   it.live("reports unused worktrees T3 created in a project's worktree directory", () =>
     runCleanupTest(
       Effect.gen(function* () {

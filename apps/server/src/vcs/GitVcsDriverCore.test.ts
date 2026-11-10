@@ -1604,6 +1604,9 @@ it.effect("does not fetch for status when the branch tracks a local branch", () 
   ).pipe(Effect.provide(layerTest)),
 );
 
+// Mocked Git answers `rev-parse --git-path` with a path beside the mocked worktree.
+const MARKER_PATH = "../t3code-created\n";
+
 it.effect("lets a worktree checkout that is still working run past five minutes", () =>
   Effect.gen(function* () {
     const checkoutStarted = yield* Deferred.make<void>();
@@ -1612,6 +1615,7 @@ it.effect("lets a worktree checkout that is still working run past five minutes"
       Effect.gen(function* () {
         if (!ChildProcess.isStandardCommand(command))
           return yield* Effect.die("expected Git command");
+        if (command.args.includes("--git-path")) return makeSuccessfulHandle(MARKER_PATH);
         if (!command.args.includes("worktree")) return makeSuccessfulHandle("");
         yield* Deferred.succeed(checkoutStarted, undefined);
         return ChildProcessSpawner.makeHandle({
@@ -1682,6 +1686,8 @@ it.effect("cancels a slow submodule checkout without reporting best-effort succe
           () => Deferred.succeed(updateStopped, undefined),
         );
       }
+      if (ChildProcess.isStandardCommand(command) && command.args.includes("--git-path"))
+        return Effect.succeed(makeSuccessfulHandle(MARKER_PATH));
       return Effect.succeed(makeSuccessfulHandle(""));
     });
     const driver = yield* makeGitVcsDriverCore().pipe(
@@ -5029,6 +5035,57 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
       }),
     );
 
+    it.effect("uses the main checkout's t3.json from a linked checkout of a separate git dir", () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const cwd = yield* makeTmpDir();
+        const gitDir = yield* makeTmpDir("qa-separate-git-");
+        yield* git(cwd, ["init", "-b", "main", `--separate-git-dir=${gitDir}`]);
+        yield* fs.writeFileString(path.join(cwd, "t3.json"), '{"worktreesDirectory":".wt"}');
+        yield* fs.writeFileString(path.join(cwd, ".gitignore"), "/.wt/\n");
+        yield* git(cwd, ["add", "."]);
+        yield* git(cwd, ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-m", "init"]);
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        const first = yield* driver.createWorktree({
+          cwd,
+          path: null,
+          refName: "main",
+          newRefName: "first",
+        });
+        const second = yield* driver.createWorktree({
+          cwd: first.worktree.path,
+          path: null,
+          refName: "main",
+          newRefName: "second",
+        });
+        assert.equal(path.dirname(second.worktree.path), path.join(yield* fs.realPath(cwd), ".wt"));
+      }),
+    );
+
+    it.effect("removes a new worktree and its branch when it cannot be marked as T3's", () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const cwd = yield* makeTmpDir();
+        const { initialBranch } = yield* initRepoWithCommit(cwd);
+        // A directory where the marker file belongs makes writing it fail.
+        const hook = path.join(cwd, ".git", "hooks", "post-checkout");
+        yield* fs.writeFileString(
+          hook,
+          '#!/bin/sh\nmkdir "$(git rev-parse --git-path t3code-created)"\n',
+        );
+        yield* fs.chmod(hook, 0o755);
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        const error = yield* driver
+          .createWorktree({ cwd, path: null, refName: initialBranch, newRefName: "unmarked" })
+          .pipe(Effect.flip);
+        assert.match(error.message, /Could not mark/);
+        assert.deepEqual(yield* driver.listWorktreePaths(cwd), [yield* fs.realPath(cwd)]);
+        assert.equal(yield* git(cwd, ["branch", "--list", "unmarked"]), "");
+      }),
+    );
+
     it.effect("uses the main project's t3.json for nested worktree creation", () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
@@ -5140,6 +5197,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
 
     it.effect("keeps generated worktree folders short without changing long branch names", () =>
       Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
         const pathService = yield* Path.Path;
         const cwd = yield* makeTmpDir();
         const { initialBranch } = yield* initRepoWithCommit(cwd);
@@ -5167,7 +5225,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
           assert.equal(yield* git(created.worktree.path, ["branch", "--show-current"]), branch);
           assert.include(
             yield* git(cwd, ["-c", "core.quotePath=false", "worktree", "list", "--porcelain"]),
-            `worktree ${created.worktree.path}`,
+            `worktree ${yield* fileSystem.realPath(created.worktree.path)}`,
           );
           folders.add(folder);
         }

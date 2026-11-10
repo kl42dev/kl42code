@@ -98,9 +98,9 @@ Conversations from a linked Git worktree belong to the project of that repositor
 checkout, including worktrees inside the project's `worktreesDirectory`, repositories with a
 separate Git directory, and submodules. The imported thread stays attached to the worktree and
 its branch, so continuing it works there. T3 Code never removes a worktree it did not create.
-Worktrees that no longer exist, and worktrees T3 Code created itself, are skipped. A worktree of
-a separate Git directory is found only when its main checkout is the project or has
-conversations of its own.
+Worktrees that no longer exist, and worktrees T3 Code created itself, are skipped. Git does not
+record where the main checkout of a separate Git directory is, so a worktree outside that checkout
+is found only when the checkout is the project you import into or has conversations of its own.
 
 Conversation import is best effort. T3 Code keeps the first user prompt and the
 newest remaining visible user and assistant messages, with 200 messages total.
