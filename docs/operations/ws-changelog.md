@@ -13,7 +13,8 @@
   a removed worktree keeps its project's skills). In WS a removed worktree
   borrows its project's skills only if T3 created it, the same check that lets
   the next turn recreate it. The new upstream baseline advances the WS series to
-  `900005`, starting at revision 1.
+  `900005`, starting at revision 1
+  ([PR #24](https://github.com/klukacin/t3code-ws/pull/24)).
 
 ## Unreleased — candidate 0.1.8-nightly.20261109.ws-900004.2
 
