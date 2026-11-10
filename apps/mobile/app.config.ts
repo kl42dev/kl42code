@@ -135,7 +135,7 @@ function parseWsVersion(value: string | undefined) {
   const match = /^\d+\.\d+\.\d+-nightly\.\d{8}\.ws-(\d{6})\.([1-9]\d{0,2})$/.exec(value);
   if (!match) {
     throw new Error(
-      "T3CODE_WS_VERSION must be a WS version such as 0.1.8-nightly.20261109.ws-900004.3.",
+      "T3CODE_WS_VERSION must be a WS version such as 0.1.9-nightly.20261110.ws-900005.1.",
     );
   }
   const series = Number(match[1]);
@@ -265,7 +265,7 @@ const config: ExpoConfig = {
   slug: "t3-code",
   platforms: ["ios", "android"],
   scheme: variant.scheme,
-  version: repoEnv.T3CODE_MOBILE_VERSION ?? "2.2.0",
+  version: repoEnv.T3CODE_MOBILE_VERSION ?? "2.3.0",
   runtimeVersion: {
     // Skip costly fingerprinting on dev launches; preview and production OTAs require matching native projects.
     policy: runtimeVersionPolicy,
