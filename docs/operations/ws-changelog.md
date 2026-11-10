@@ -1,5 +1,20 @@
 # WS changelog
 
+## Unreleased — candidate 0.1.9-nightly.20261110.ws-900005.1
+
+- Manually selected upstream baseline `20c3dd3689782bfcb1a04332086d08017028c718`
+  (nightly `v0.1.9-nightly.20261110.4478`, 84 commits after `ff7aa5ace3`), plus
+  three later upstream fixes, so the baseline is not the unmodified nightly:
+  `e5b0718a8a` ([upstream #32374](https://github.com/pingdotgg/t3code/pull/32374),
+  checkpoints no longer drop new files when `.gitignore` has blank lines),
+  `3cdc504cc9` ([upstream #32359](https://github.com/pingdotgg/t3code/pull/32359),
+  linked projects keep their repository identity while it refreshes) and
+  `81c3da3856` ([upstream #32471](https://github.com/pingdotgg/t3code/pull/32471),
+  a removed worktree keeps its project's skills). In WS a removed worktree
+  borrows its project's skills only if T3 created it, the same check that lets
+  the next turn recreate it. The new upstream baseline advances the WS series to
+  `900005`, starting at revision 1.
+
 ## Unreleased — candidate 0.1.8-nightly.20261109.ws-900004.2
 
 - **Import existing sessions** now finds sessions recorded in linked git
