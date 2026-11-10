@@ -395,6 +395,23 @@ async function runtimeExists(baseDir: string, version: string): Promise<boolean>
   }
 }
 
+export async function resolveLauncherCliRuntime(
+  executablePath: string,
+): Promise<string | undefined> {
+  const directory = NodePath.dirname(await NodeFSP.realpath(executablePath));
+  const runtimeDir = NodePath.dirname(directory);
+  if (NodePath.basename(directory) !== "launcher" || NodePath.basename(runtimeDir) !== "runtime") {
+    return undefined;
+  }
+  // The launcher belongs to its install even when CLI flags or T3CODE_HOME select another home.
+  const baseDir = NodePath.dirname(runtimeDir);
+  const { activeVersion } = await readServiceState(NodePath.join(runtimeDir, SERVICE_STATE_FILE));
+  if (!(await runtimeExists(baseDir, activeVersion))) {
+    throw new Error(`Selected t3@${activeVersion} runtime is missing or incomplete.`);
+  }
+  return runtimePaths(baseDir, activeVersion).entryPath;
+}
+
 function terminalUpdate<S extends TerminalStatus>(input: {
   readonly pending: PendingServiceUpdate;
   readonly status: S;

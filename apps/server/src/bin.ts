@@ -9,6 +9,11 @@ import { isEntrypoint } from "./entrypoint.ts";
 async function loadCliMain(): Promise<typeof import("./binMain.ts")> {
   if (!NodeSea.isSea()) return import("./binMain.ts");
 
+  const { resolveLauncherCliRuntime } = await import("./serviceLauncher.ts");
+  const runtime = await resolveLauncherCliRuntime(process.execPath);
+  if (runtime !== undefined)
+    process.execve!(runtime, [runtime, ...process.argv.slice(2)], process.env);
+
   // Keep the executable's module URL so the CLI finds the web client and native packages beside it.
   const require = NodeModule.createRequire(import.meta.url);
   // require() resolves links in the executable path, such as a Windows junction.
