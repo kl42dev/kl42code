@@ -2315,6 +2315,8 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             }),
             hasT3Mcp: mcpServers !== undefined,
             hasDeviceTools,
+            linkedEnvironmentsEnabled:
+              (yield* mcpSessions.read(turnInput.threadId))?.linkedEnvironmentsEnabled ?? false,
             orchestrationDelivered: delivered.orchestration,
             deviceInstructionsDelivered: delivered.device,
           });

@@ -32,7 +32,12 @@ import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpApi from "effect/http-api/HttpApi";
 import * as HttpApiClient from "effect/http-api/HttpApiClient";
-import { isLocalLoopbackHost, isTailnetHost } from "@t3tools/shared/hostClassification";
+import {
+  isLocalLoopbackHost,
+  isTailnetHost,
+  isSharedAddressSpaceHost,
+  normalizeHostname,
+} from "@t3tools/shared/hostClassification";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -155,9 +160,12 @@ const failStorage = (cause: unknown) =>
 /**
  * The base URL a peer is reached at, normalised to its origin. The pairing
  * code and then the link's token travel to it, so plain http is accepted only
- * where the network already encrypts: this machine, or a Tailscale address.
+ * for loopback and trusted overlay addresses or names.
  */
-const peerOrigin = (url: string) => {
+export const peerOrigin = (
+  url: string,
+  trustedOverlayDomainSuffixes: ReadonlyArray<string> = [],
+) => {
   const parsed = URL.parse(url);
   if (parsed === null || (parsed.protocol !== "https:" && parsed.protocol !== "http:")) {
     return Effect.fail(
@@ -170,12 +178,19 @@ const peerOrigin = (url: string) => {
   if (
     parsed.protocol === "http:" &&
     !isLocalLoopbackHost(parsed.hostname) &&
-    !isTailnetHost(parsed.hostname)
+    !isTailnetHost(parsed.hostname) &&
+    // CGNAT space is trusted as an overlay by convention, not proven encrypted.
+    !isSharedAddressSpaceHost(parsed.hostname) &&
+    !trustedOverlayDomainSuffixes.some((suffix) => {
+      const domain = normalizeHostname(suffix.trim()).replace(/^\.+/u, "");
+      const host = normalizeHostname(parsed.hostname);
+      return domain.length > 0 && (host === domain || host.endsWith(`.${domain}`));
+    })
   ) {
     return Effect.fail(
       new PeerLinkError({
         reason: "unreachable",
-        message: `${url} is plain http, which would send the link's credentials unencrypted. Use its https address, or its Tailscale address.`,
+        message: `${url} is plain http, which would send the link's credentials unencrypted. Use HTTPS, loopback, a Tailscale host, or a 100.64.0.0/10 overlay address. For other overlay names, configure trustedOverlayDomainSuffixes in server settings.json.`,
       }),
     );
   }
@@ -194,6 +209,12 @@ const make = Effect.gen(function* () {
   const httpClient = yield* HttpClient.HttpClient;
   const environment = yield* ServerEnvironment.ServerEnvironment;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
+  const checkedPeerOrigin = (url: string) =>
+    serverSettings.getSettings.pipe(
+      Effect.map((settings) => settings.trustedOverlayDomainSuffixes),
+      Effect.orElseSucceed(() => []),
+      Effect.flatMap((suffixes) => peerOrigin(url, suffixes)),
+    );
   const enabled = serverSettings.getSettings.pipe(
     Effect.map((settings) => settings.linkedEnvironmentsEnabled),
     Effect.orElseSucceed(() => false),
@@ -407,7 +428,7 @@ const make = Effect.gen(function* () {
       urls,
       (url) =>
         Effect.gen(function* () {
-          const origin = yield* peerOrigin(url);
+          const origin = yield* checkedPeerOrigin(url);
           return { origin, descriptor: yield* describe(origin) };
         }).pipe(Effect.result),
       { concurrency: "unbounded" },
@@ -439,7 +460,7 @@ const make = Effect.gen(function* () {
 
   /** The peer at `url`, with every address checked for credentials first. */
   const answeringAt = Effect.fn("PeerLinks.answeringAt")(function* (urls: ReadonlyArray<string>) {
-    const origins = yield* Effect.forEach(urls, peerOrigin);
+    const origins = yield* Effect.forEach(urls, checkedPeerOrigin);
     const primary = origins[0]!;
     const descriptor = yield* describe(primary);
     if (Option.isNone(descriptor)) {
@@ -532,7 +553,7 @@ const make = Effect.gen(function* () {
   });
 
   const describeUrl: PeerLinks["Service"]["describe"] = (url) =>
-    peerOrigin(url).pipe(
+    checkedPeerOrigin(url).pipe(
       Effect.flatMap(describe),
       Effect.map(Option.map((peer) => ({ environmentId: peer.environmentId, label: peer.label }))),
       Effect.orElseSucceed(() => Option.none()),

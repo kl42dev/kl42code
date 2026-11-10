@@ -1,5 +1,5 @@
 // No T3 imports inside the string; resolve Omp and typebox from the user's Omp install.
-import { T3_CODE_ORCHESTRATION_INSTRUCTIONS } from "@t3tools/provider-core/server/orchestrationInstructions";
+import { t3OrchestrationInstructions } from "@t3tools/provider-core/server/orchestrationInstructions";
 
 export const OMP_T3_MCP_EXTENSION_FILENAME = "omp-t3-mcp-extension.ts";
 
@@ -19,7 +19,8 @@ import { Type } from "@sinclair/typebox";
 const URL_ENV = ${JSON.stringify(T3_MCP_URL_ENV)};
 const TOKEN_ENV = ${JSON.stringify(T3_MCP_BEARER_ENV)};
 const RUNTIME_MODE_ENV = ${JSON.stringify(T3_OMP_RUNTIME_MODE_ENV)};
-const ORCHESTRATION_INSTRUCTIONS = ${JSON.stringify(T3_CODE_ORCHESTRATION_INSTRUCTIONS.trim())};
+const ORCHESTRATION_INSTRUCTIONS = ${JSON.stringify(t3OrchestrationInstructions(false).trim())};
+const LINKED_ORCHESTRATION_INSTRUCTIONS = ${JSON.stringify(t3OrchestrationInstructions(true).trim())};
 const PROTOCOL = "2025-06-18";
 const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls"]);
 const FILE_CHANGE_TOOLS = new Set(${JSON.stringify(OMP_FILE_CHANGE_TOOLS)});
@@ -271,7 +272,7 @@ export default async function t3McpExtension(omp: ExtensionAPI) {
     });
   }
   omp.on("before_agent_start", (event) => ({
-    systemPrompt: event.systemPrompt + "\\n\\n" + ORCHESTRATION_INSTRUCTIONS,
+    systemPrompt: event.systemPrompt + "\\n\\n" + (process.env.T3_LINKED_ENVIRONMENTS === "true" ? LINKED_ORCHESTRATION_INSTRUCTIONS : ORCHESTRATION_INSTRUCTIONS),
   }));
 }
 `;

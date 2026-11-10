@@ -35,8 +35,14 @@ describe("isPublicFaviconHost", () => {
     }
   });
 
-  it("detects the Tailscale 100.64.0.0/10 range", () => {
-    for (const host of ["100.64.0.1", "100.100.100.100", "100.126.17.15", "100.127.255.255"]) {
+  it("detects the shared overlay 100.64.0.0/10 range", () => {
+    for (const host of [
+      "100.101.82.239",
+      "100.64.0.1",
+      "100.100.100.100",
+      "100.126.17.15",
+      "100.127.255.255",
+    ]) {
       expect(isPublicFaviconHost(host), host).toBe(false);
     }
     expect(isPublicFaviconHost("100.63.255.255")).toBe(true);

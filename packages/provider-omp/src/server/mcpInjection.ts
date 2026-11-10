@@ -298,6 +298,7 @@ export function buildOmpRpcLaunch(input: {
   }
   const environment = { ...input.environment };
   // MCP credentials belong to this T3 session; discard inherited server/parent credentials.
+  delete environment.T3_LINKED_ENVIRONMENTS;
   delete environment[T3_MCP_URL_ENV];
   delete environment[T3_MCP_BEARER_ENV];
   delete environment[T3_OMP_MCP_EXTENSION_PATH_ENV];
@@ -317,6 +318,7 @@ export function buildOmpRpcLaunch(input: {
         : {}),
       ...(hasT3Mcp && input.mcpSession !== undefined
         ? {
+            T3_LINKED_ENVIRONMENTS: String(input.mcpSession.linkedEnvironmentsEnabled === true),
             [T3_MCP_URL_ENV]: input.mcpSession.endpoint,
             [T3_MCP_BEARER_ENV]: bearerTokenFromAuthorizationHeader(
               input.mcpSession.authorizationHeader,
