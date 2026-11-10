@@ -1,6 +1,30 @@
 # WS changelog
 
-## Unreleased — candidate 0.1.8-nightly.20261109.ws-900004.1
+## Unreleased — candidate 0.1.8-nightly.20261109.ws-900004.2
+
+- **Import existing sessions** now finds sessions recorded in linked git
+  worktrees and attaches imported threads to their worktree. Projects can set
+  `worktreesDirectory` in `t3.json`; cleanup and recovery only manage worktrees
+  created by T3 ([PR #18](https://github.com/klukacin/t3code-ws/pull/18)).
+- Environment links accept NetBird and other `100.64.0.0/10` overlay addresses.
+  Custom trusted overlay domain suffixes can be configured with
+  `trustedOverlayDomainSuffixes` in `settings.json`. Agents receive link-tool
+  guidance only when the Labs setting is enabled
+  ([PR #19](https://github.com/klukacin/t3code-ws/pull/19)).
+
+## 0.1.8-nightly.20261109.ws-900004.1
+
+- OMP starts more reliably and waits for RPC readiness before accepting work
+  ([PR #11](https://github.com/klukacin/t3code-ws/pull/11)).
+- The redesigned **Transfer environments** panel on web and mobile explains
+  which routes can be transferred
+  ([PR #13](https://github.com/klukacin/t3code-ws/pull/13)).
+- OMP model roles and provider settings are available in **Settings**, with
+  model tracking and usage reporting. The bundled OMP runtime is 18.18.5
+  ([PR #14](https://github.com/klukacin/t3code-ws/pull/14)).
+- Linux server archives built on macOS include their own `libatomic`, so the
+  target machine does not need to supply it
+  ([PR #15](https://github.com/klukacin/t3code-ws/pull/15)).
 
 - Manually selected upstream baseline `ff7aa5ace311c70587631dcedb43f1d92068c342`
   (55 commits after `4c8eb1dfd5`). The first-run Welcome wizard is now upstream's
