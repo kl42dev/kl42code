@@ -33,7 +33,29 @@ export function suggestSetupCommand(
 export function appendSetupConfig(
   before: string | null,
   script: Omit<ProjectScript, "id">,
+  worktreesDirectory?: string,
 ): string {
+  if (worktreesDirectory !== undefined) {
+    const original = before === null ? {} : JSON.parse(before);
+    if (
+      original.worktreesDirectory !== undefined &&
+      original.worktreesDirectory !== worktreesDirectory
+    )
+      throw new ProjectSetupError({
+        reason: "conflict",
+        message: "t3.json already sets worktreesDirectory. Edit it manually to change it.",
+      });
+    const after = appendSetupConfig(before, script);
+    if (original.worktreesDirectory !== undefined) return after;
+    const end = after.lastIndexOf("}");
+    return (
+      after.slice(0, end) +
+      ',\n  "worktreesDirectory": ' +
+      JSON.stringify(worktreesDirectory) +
+      "\n" +
+      after.slice(end)
+    );
+  }
   if (before === null) return JSON.stringify({ scripts: [script] }, null, 2) + "\n";
   let parsed: unknown;
   try {

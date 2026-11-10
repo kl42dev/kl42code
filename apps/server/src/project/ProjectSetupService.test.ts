@@ -1,3 +1,4 @@
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { it } from "@effect/vitest";
 import { expect } from "vite-plus/test";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -325,4 +326,46 @@ it.effect.each([
       expect(yield* fs.readFileString(`${root}/t3.json`)).toBe(external);
     }
   }).pipe(Effect.provide(dependencies)),
+);
+
+it.effect(
+  "previews and saves an ignored project-local worktree directory without changing existing ignore rules",
+  () =>
+    Effect.gen(function* () {
+      const { fs, root, service } = yield* fixture;
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      yield* spawner.exitCode(ChildProcess.make("git", ["init", "--quiet"], { cwd: root }));
+      yield* fs.writeFileString(`${root}/.gitignore`, "# keep this\nnode_modules/");
+      const inventory = yield* service.inspect({ projectId });
+      const preview = yield* service.preview({
+        projectId,
+        inventoryRevision: inventory.inventoryRevision,
+        command: "npm ci",
+        envFiles: [],
+        activation: "repositoryOnly",
+        worktreesDirectory: ".wt",
+      });
+      expect(preview.files.find((file) => file.path === ".gitignore")?.after).toBe(
+        "# keep this\nnode_modules/\n/.wt/\n",
+      );
+      const saved = yield* service.apply({ projectId, previewRevision: preview.previewRevision });
+      expect(saved.filesSaved).toContain(".gitignore");
+      expect(JSON.parse(yield* fs.readFileString(`${root}/t3.json`)).worktreesDirectory).toBe(
+        ".wt",
+      );
+      yield* fs.remove(`${root}/scripts/t3-worktree-setup.mjs`);
+      yield* fs.remove(`${root}/t3.json`);
+      for (const location of [".wt", "/outside/worktrees"]) {
+        const current = yield* service.inspect({ projectId });
+        const next = yield* service.preview({
+          projectId,
+          inventoryRevision: current.inventoryRevision,
+          command: "npm ci",
+          envFiles: [],
+          activation: "repositoryOnly",
+          worktreesDirectory: location,
+        });
+        expect(next.files.some((file) => file.path === ".gitignore")).toBe(false);
+      }
+    }).pipe(Effect.provide(dependencies)),
 );

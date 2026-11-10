@@ -45,6 +45,7 @@ import { removeEmptyDirectory, type RemoveEmptyDirectoryError } from "./removeEm
 import { explicitBareRepositoryEnv, gitConfigEnv } from "./VcsProcess.ts";
 import { makeWorktreeCheckoutCache } from "./worktreeCheckoutCache.ts";
 import { removeLinkedWorktree } from "./worktreeRemoval.ts";
+import { makeReadProjectWorktreesDirectory } from "../projectWorktreesDirectory.ts";
 import { resolveWorktreesDirectory } from "../worktreesDirectory.ts";
 import {
   parseRemoteNames,
@@ -944,6 +945,7 @@ export const windowsLongPathConfigEnv = (
 
 export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
+  const readProjectWorktreesDirectory = yield* makeReadProjectWorktreesDirectory;
   const path = yield* Path.Path;
   const commandSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const { worktreesDir, worktreeCheckoutCacheDir } = yield* ServerConfig.ServerConfig;
@@ -4231,19 +4233,54 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     const repoName = path.basename(path.resolve(input.cwd));
     let worktreePath = input.path;
     if (worktreePath == null) {
-      const parentDir = resolveWorktreesDirectory(
-        options?.worktreesDirectory ?? "",
-        worktreesDir,
-        path,
-        yield* HostProcess.HomeDirectory,
-      );
+      const commonDir = yield* readGitCommonDir(input.cwd);
+      const projectRoot =
+        commonDir !== null && path.basename(commonDir) === ".git"
+          ? path.dirname(commonDir)
+          : input.cwd;
+      const projectDirectory = yield* readProjectWorktreesDirectory(projectRoot);
+      const parentDir =
+        projectDirectory === undefined
+          ? resolveWorktreesDirectory(
+              options?.worktreesDirectory ?? "",
+              worktreesDir,
+              path,
+              yield* HostProcess.HomeDirectory,
+            )
+          : projectDirectory;
       if (parentDir === null) {
         return yield* new GitCommandError({
           operation: "GitVcsDriver.createWorktree",
           command: "git worktree add",
           cwd: input.cwd,
-          detail: `The worktree location "${options?.worktreesDirectory}" must be an absolute folder on this machine, not a drive root. Change it in Settings → Worktrees.`,
+          detail:
+            projectDirectory === undefined
+              ? `The worktree location "${options?.worktreesDirectory}" must be an absolute folder on this machine, not a drive root. Change it in Settings → Worktrees.`
+              : "The project worktree location in t3.json is invalid. Use a child directory or an absolute path outside the project, without tilde, parent traversal, or symlinks.",
         });
+      }
+      if (projectDirectory != null) {
+        const relative = path.relative(projectRoot, projectDirectory);
+        if (
+          relative !== ".." &&
+          !relative.startsWith(`..${path.sep}`) &&
+          !path.isAbsolute(relative)
+        ) {
+          const ignored = yield* executeGitWithStableDiagnostics(
+            "GitVcsDriver.createWorktree.checkIgnore",
+            projectRoot,
+            ["check-ignore", "--quiet", "--", relative + "/"],
+            { allowNonZeroExit: true },
+          );
+          if (ignored.exitCode !== 0)
+            return yield* new GitCommandError({
+              operation: "GitVcsDriver.createWorktree",
+              command: "git worktree add",
+              cwd: input.cwd,
+              detail:
+                "The project worktree location is not ignored. Add it to the project's .gitignore before creating a worktree.",
+            });
+        }
       }
       const identity = `${yield* readGitCommonDir(input.cwd)}\0${targetBranch}`;
       const hash = yield* digest.digest(Digest.sha256, new TextEncoder().encode(identity));
@@ -4254,7 +4291,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         prefix += character;
       }
       const directoryName = `${prefix}-${Hex.encode(hash).slice(0, 16)}`;
-      worktreePath = path.join(parentDir, repoName, directoryName);
+      worktreePath =
+        projectDirectory === undefined
+          ? path.join(parentDir, repoName, directoryName)
+          : path.join(parentDir, directoryName);
     }
     const newRefName = input.newRefName;
     if (newRefName) {

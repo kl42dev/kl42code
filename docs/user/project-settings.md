@@ -215,6 +215,18 @@ such as another drive, set **Settings → Worktrees → Worktree location** to a
 `D:\worktrees` or `~/worktrees`. The setting is per machine. Existing worktrees stay where they
 are, and cleanup covers both the default folder and the custom one.
 
+For a repository-specific location, set `"worktreesDirectory": ".wt"` in the main checkout's
+`t3.json`. New worktrees go directly inside that directory, including delegated agents' worktrees.
+Relative paths resolve against the main checkout; absolute paths are accepted. `~`, `..` segments,
+symlinks, Git metadata paths, the project root and its ancestors are rejected. Omit the field to
+use Settings → Worktrees again. Existing worktrees stay where they are; keep the setting until
+worktrees there have been removed if you want automatic cleanup and missing-worktree recovery.
+
+**Suggest setup** offers **Create worktrees in .wt inside this project** on desktop, web and mobile.
+Review and save the proposed `t3.json` and `.gitignore` changes together. Existing ignore rules are
+preserved. If you edit `t3.json` by hand, add the in-project directory to `.gitignore` yourself:
+creation refuses an unignored directory. Outside-project locations do not change `.gitignore`.
+
 ## Fast worktree checkout on macOS
 
 Fast worktree checkout is a beta. Turn it on for each Mac in **Settings → Labs → Fast worktree

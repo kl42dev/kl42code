@@ -38,6 +38,7 @@ export function ProjectSetupAssistant({
   const [proposal, setProposal] = useState<ProjectSetupPreview | null>(null);
   const [advice, setAdvice] = useState<typeof ProjectSetupAdvice.Type | null>(null);
   const [command, setCommand] = useState("");
+  const [localWorktrees, setLocalWorktrees] = useState(false);
   const [envFiles, setEnvFiles] = useState<readonly string[]>([]);
   const [activate, setActivate] = useState(false);
   const [replaceId, setReplaceId] = useState<string | undefined>();
@@ -138,6 +139,15 @@ export function ProjectSetupAssistant({
               {warning}
             </Text>
           ))}
+          <SettingsSwitchRow
+            label="Create worktrees in .wt inside this project"
+            value={localWorktrees}
+            disabled={pending}
+            onValueChange={(value) => {
+              setLocalWorktrees(value);
+              invalidate();
+            }}
+          />
           <Text className="text-base font-t3-medium text-foreground">Setup command</Text>
           <AppTextInput
             accessibilityLabel="Setup command"
@@ -273,6 +283,7 @@ export function ProjectSetupAssistant({
                       projectId: project.id,
                       inventoryRevision: inventory.inventoryRevision,
                       command: command.trim(),
+                      ...(localWorktrees ? { worktreesDirectory: ".wt" } : {}),
                       envFiles: envFiles.map((path) => ({ path, required: true })),
                       activation: activate ? "activateForProject" : "repositoryOnly",
                       ...(replaceId ? { replaceSetupActionId: replaceId } : {}),

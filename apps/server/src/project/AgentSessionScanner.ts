@@ -1,3 +1,4 @@
+import { makeReadProjectWorktreesDirectory } from "../projectWorktreesDirectory.ts";
 import * as NodeOS from "node:os";
 
 import {
@@ -771,6 +772,7 @@ function sameTranscriptIdentity(left: TranscriptIdentity, right: TranscriptIdent
 /** @public */
 export const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
+  const readProjectWorktreesDirectory = yield* makeReadProjectWorktreesDirectory;
   const processRunner = yield* ProcessRunner.ProcessRunner;
   // Concurrent client imports must not hold multiple selected-history budgets.
   const importReadLock = yield* Semaphore.make(1);
@@ -795,6 +797,7 @@ export const make = Effect.gen(function* () {
     path.join(homeDir, "Documents", "Codex"),
   ];
 
+  let projectWorktreeRoots: string[] = [];
   const isExcludedProjectPath = (candidatePath: string) =>
     excludedProjectRoots.has(normalizeProjectPathForComparison(candidatePath)) ||
     excludedProjectAncestors.some((ancestor) =>
@@ -805,7 +808,9 @@ export const make = Effect.gen(function* () {
     normalizeForWorktreeMatch(candidatePath, foldWorktreeCase).startsWith(
       normalizeForWorktreeMatch(baseDir, foldWorktreeCase),
     ) ||
-    isT3ManagedWorktree(candidatePath, worktreesDir, foldWorktreeCase);
+    [worktreesDir, ...projectWorktreeRoots].some((root) =>
+      isT3ManagedWorktree(candidatePath, root, foldWorktreeCase),
+    );
 
   const listDirectory = (directory: string) =>
     fileSystem.readDirectory(directory).pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []));
@@ -1537,6 +1542,10 @@ export const make = Effect.gen(function* () {
   let cachedCandidates: ReadonlyArray<RawCandidate> | null = null;
 
   const scan: AgentSessionScanner["Service"]["scan"] = Effect.gen(function* () {
+    projectWorktreeRoots = (yield* Effect.forEach(
+      yield* projectStore.listShells().pipe(Effect.orElseSucceed(() => [])),
+      (project) => readProjectWorktreesDirectory(project.workspaceRoot),
+    )).filter((root) => root != null);
     const { candidates: raw, truncated } = yield* collectCandidates();
     cachedCandidates = raw;
 

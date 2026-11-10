@@ -138,6 +138,14 @@ function startWithMissingWorktree(
         Layer.mock(EventSink.EventSinkV2)({ writeIfRunCurrent }),
         IdAllocator.layer,
         Layer.succeed(FileSystem.FileSystem, {
+          readFileString: () =>
+            Effect.fail(
+              PlatformError.systemError({
+                _tag: "NotFound",
+                module: "FileSystem",
+                method: "readFileString",
+              }),
+            ),
           exists: () => Effect.succeed(false),
           realPath: (target: string) =>
             normalize(target) in realPaths

@@ -45,6 +45,7 @@ import { threadHasQueuedTurnStart } from "./orchestration-v2/ThreadSettlementSer
 import { forkParked } from "./serverActivation.ts";
 import * as Settings from "./serverSettings.ts";
 import * as TerminalManager from "./terminal/Manager.ts";
+import { makeReadProjectWorktreesDirectory } from "./projectWorktreesDirectory.ts";
 import { isFilesystemRoot, managedWorktreesDirectories } from "./worktreesDirectory.ts";
 import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
 import { removeLinkedWorktree } from "./vcs/worktreeRemoval.ts";
@@ -304,6 +305,7 @@ const make = Effect.gen(function* () {
   const gitManager = yield* GitManager.GitManager;
   const terminals = yield* TerminalManager.TerminalManager;
   const fs = yield* FileSystem.FileSystem;
+  const readProjectWorktreesDirectory = yield* makeReadProjectWorktreesDirectory;
   const path = yield* Path.Path;
   const liveTerminals = new Map<string, Map<string, TerminalSummary>>();
   const orphanSizes = new Map<string, number | null>();
@@ -835,6 +837,10 @@ const make = Effect.gen(function* () {
         Effect.orElseSucceed(() => null),
       );
       if (root !== null && !isFilesystemRoot(root, path)) roots.push(root);
+    }
+    for (const project of yield* projectStore.list({ includeDeleted: true })) {
+      const directory = yield* readProjectWorktreesDirectory(project.workspaceRoot);
+      if (directory != null && (yield* fs.exists(directory))) roots.push(directory);
     }
     const worktreePathReason = Effect.fn("StorageCleanup.worktreePathReason")(function* (
       worktreePath: string,
