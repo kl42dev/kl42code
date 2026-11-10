@@ -19,7 +19,7 @@ import * as Schema from "effect/Schema";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import type * as ServerConfig from "../config.ts";
 import type * as ServerSettings from "../serverSettings.ts";
-import { makeIsManagedWorktreePath } from "../worktreesDirectory.ts";
+import { makeIsT3CreatedWorktree } from "../worktreesDirectory.ts";
 import { withWorkspaceLease } from "../workspace/workspaceLease.ts";
 import {
   isCheckpointRestoreIsolated,
@@ -134,7 +134,7 @@ export const layer: Layer.Layer<
     const projects = yield* ProjectStore.ProjectStoreV2;
     const path = yield* Path.Path;
     const threadCommands = yield* ThreadCommandExecutor.ThreadCommandExecutor;
-    const isManagedWorktreePath = yield* makeIsManagedWorktreePath;
+    const isT3CreatedWorktree = yield* makeIsT3CreatedWorktree;
 
     const execute = Effect.fn("orchestrationV2.checkpointRollback.execute")(function* (input: {
       readonly threadId: ThreadId;
@@ -216,15 +216,13 @@ export const layer: Layer.Layer<
             });
 
       const { worktreePath, branch } = context.thread;
-      // Recreated only where the server would have made it, as turn start does.
-      if (
-        worktreePath != null &&
-        branch != null &&
-        !(yield* fileSystem.exists(worktreePath)) &&
-        (yield* isManagedWorktreePath(worktreePath))
-      ) {
+      // Recreated only when T3 Code created it, as turn start does.
+      if (worktreePath != null && branch != null && !(yield* fileSystem.exists(worktreePath))) {
         const project = yield* projects.get(context.thread.projectId);
-        if (Option.isSome(project)) {
+        if (
+          Option.isSome(project) &&
+          (yield* isT3CreatedWorktree(worktreePath, project.value.workspaceRoot))
+        ) {
           yield* gitWorkflow.pruneWorktrees({ cwd: project.value.workspaceRoot });
           yield* gitWorkflow.createWorktree({
             cwd: project.value.workspaceRoot,

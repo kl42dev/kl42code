@@ -81,6 +81,15 @@ export const T3ProjectFile = Schema.Struct({
       description: `URL of the JSON Schema for this file, typically "${T3_PROJECT_FILE_SCHEMA_URL}".`,
     }),
   ),
+  worktreesDirectory: Schema.optionalKey(
+    trimmedNonEmpty(
+      {
+        description:
+          'Folder for this repository’s new worktrees, relative to the main checkout, such as ".wt". It overrides the environment’s worktree location. Absolute paths, tilde, parent traversal, symlinks and Git metadata are not allowed.',
+      },
+      T3_PROJECT_FILE_PATH_MAX_LENGTH,
+    ),
+  ),
   iconPath: Schema.optionalKey(
     trimmedNonEmpty(
       {

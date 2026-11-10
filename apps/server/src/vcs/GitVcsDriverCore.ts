@@ -45,7 +45,9 @@ import { removeEmptyDirectory, type RemoveEmptyDirectoryError } from "./removeEm
 import { explicitBareRepositoryEnv, gitConfigEnv } from "./VcsProcess.ts";
 import { makeWorktreeCheckoutCache } from "./worktreeCheckoutCache.ts";
 import { removeLinkedWorktree } from "./worktreeRemoval.ts";
-import { resolveWorktreesDirectory } from "../worktreesDirectory.ts";
+import { makeReadGitEntry, resolveMainCheckout } from "./mainCheckout.ts";
+import { makeReadProjectWorktreesDirectory } from "../projectWorktreesDirectory.ts";
+import { resolveWorktreesDirectory, T3_WORKTREE_MARKER } from "../worktreesDirectory.ts";
 import {
   parseRemoteNames,
   parseRemoteNamesInGitOrder,
@@ -944,6 +946,8 @@ export const windowsLongPathConfigEnv = (
 
 export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
+  const readProjectWorktreesDirectory = yield* makeReadProjectWorktreesDirectory;
+  const readGitEntry = yield* makeReadGitEntry;
   const path = yield* Path.Path;
   const commandSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const { worktreesDir, worktreeCheckoutCacheDir } = yield* ServerConfig.ServerConfig;
@@ -4221,6 +4225,22 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     },
   );
 
+  // Written into the worktree's private Git directory, so Git deletes it with the worktree.
+  const markT3CreatedWorktree = Effect.fn("markT3CreatedWorktree")(function* (
+    worktreePath: string,
+  ) {
+    const result = yield* executeGitWithStableDiagnostics(
+      "GitVcsDriver.createWorktree.markerPath",
+      worktreePath,
+      ["rev-parse", "--git-path", T3_WORKTREE_MARKER],
+      { timeoutMs: 5_000 },
+    );
+    yield* fileSystem.writeFileString(
+      path.resolve(worktreePath, result.stdout.trim()),
+      "This worktree was created by T3 Code.\n",
+    );
+  });
+
   const createWorktree: GitVcsDriver.GitVcsDriver["Service"]["createWorktree"] = Effect.fn(
     "createWorktree",
   )(function* (input, options) {
@@ -4231,19 +4251,71 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     const repoName = path.basename(path.resolve(input.cwd));
     let worktreePath = input.path;
     if (worktreePath == null) {
-      const parentDir = resolveWorktreesDirectory(
-        options?.worktreesDirectory ?? "",
-        worktreesDir,
-        path,
-        yield* HostProcess.HomeDirectory,
-      );
+      // Every consumer reads the main checkout's t3.json, also for projects in a subfolder.
+      const commonDir = yield* readGitCommonDir(input.cwd);
+      const checkout = (yield* readWorktreeRoot(input.cwd)) ?? input.cwd;
+      // An unknown main checkout (a bare repository, or one Git keeps no record of) has no
+      // t3.json to follow; the environment's location applies.
+      const mainCheckout =
+        commonDir === null
+          ? null
+          : yield* resolveMainCheckout({
+              path,
+              commonDir,
+              config: yield* fileSystem
+                .readFileString(path.join(commonDir, "config"))
+                .pipe(Effect.orElseSucceed(() => "")),
+              checkout,
+              readGitEntry,
+            });
+      const projectDirectory =
+        mainCheckout === null ? undefined : yield* readProjectWorktreesDirectory(mainCheckout);
+      const parentDir =
+        projectDirectory === undefined
+          ? resolveWorktreesDirectory(
+              options?.worktreesDirectory ?? "",
+              worktreesDir,
+              path,
+              yield* HostProcess.HomeDirectory,
+            )
+          : projectDirectory;
       if (parentDir === null) {
         return yield* new GitCommandError({
           operation: "GitVcsDriver.createWorktree",
           command: "git worktree add",
           cwd: input.cwd,
-          detail: `The worktree location "${options?.worktreesDirectory}" must be an absolute folder on this machine, not a drive root. Change it in Settings → Worktrees.`,
+          detail:
+            projectDirectory === undefined
+              ? `The worktree location "${options?.worktreesDirectory}" must be an absolute folder on this machine, not a drive root. Change it in Settings → Worktrees.`
+              : 'The "worktreesDirectory" in t3.json must be a folder inside the repository, such as ".wt", without "~", "..", symlinks or Git metadata.',
         });
+      }
+      if (projectDirectory != null && mainCheckout !== null) {
+        const ignored = yield* executeGitWithStableDiagnostics(
+          "GitVcsDriver.createWorktree.checkIgnore",
+          mainCheckout,
+          [
+            "check-ignore",
+            "--quiet",
+            "--no-index",
+            "--",
+            `${path.relative(
+              yield* fileSystem
+                .realPath(mainCheckout)
+                .pipe(Effect.orElseSucceed(() => mainCheckout)),
+              projectDirectory,
+            )}/`,
+          ],
+          { allowNonZeroExit: true },
+        );
+        if (ignored.exitCode !== 0)
+          return yield* new GitCommandError({
+            operation: "GitVcsDriver.createWorktree",
+            command: "git worktree add",
+            cwd: input.cwd,
+            detail:
+              "The project worktree location is not ignored. Add it to the project's .gitignore before creating a worktree.",
+          });
       }
       const identity = `${yield* readGitCommonDir(input.cwd)}\0${targetBranch}`;
       const hash = yield* digest.digest(Digest.sha256, new TextEncoder().encode(identity));
@@ -4254,7 +4326,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         prefix += character;
       }
       const directoryName = `${prefix}-${Hex.encode(hash).slice(0, 16)}`;
-      worktreePath = path.join(parentDir, repoName, directoryName);
+      worktreePath =
+        projectDirectory === undefined
+          ? path.join(parentDir, repoName, directoryName)
+          : path.join(parentDir, directoryName);
     }
     const newRefName = input.newRefName;
     if (newRefName) {
@@ -4329,6 +4404,34 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               ),
             )
           : Effect.void,
+      ),
+    );
+    // An unmarked worktree outside the server-wide location would never be cleaned up or
+    // recovered, so creation fails and takes the checkout and its new branch back out.
+    yield* markT3CreatedWorktree(worktreePath).pipe(
+      Effect.catch((cause) =>
+        removeWorktree({ cwd: input.cwd, path: worktreePath, force: true }).pipe(
+          Effect.andThen(
+            newRefName
+              ? deleteLocalBranch({ cwd: input.cwd, refName: newRefName, force: true })
+              : Effect.void,
+          ),
+          Effect.catch((cleanup) =>
+            Effect.logWarning("could not remove a worktree T3 Code failed to mark", {
+              worktreePath,
+              cause: cleanup,
+            }),
+          ),
+          Effect.andThen(
+            new GitCommandError({
+              operation: "GitVcsDriver.createWorktree",
+              command: "git worktree add",
+              cwd: input.cwd,
+              detail: `Could not mark ${worktreePath} as created by T3 Code, so it was removed again.`,
+              cause,
+            }),
+          ),
+        ),
       ),
     );
     if (fastCheckout) {

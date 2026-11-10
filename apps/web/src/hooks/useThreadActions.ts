@@ -512,7 +512,8 @@ export function useThreadActions() {
       threadRef.threadId,
     );
     // A shell that leaves idle subagent children out cannot prove nobody else uses the worktree,
-    // so the server's list decides. A failed read keeps the worktree.
+    // so the server's list decides, and it says whether T3 created the worktree. A failed read
+    // keeps the worktree.
     if (orphanedWorktreePath !== null && environmentConfig?.shellThreadFamilies === true) {
       const occupants = await loadWorktreeThreadIds({
         environmentId: threadRef.environmentId,
@@ -520,6 +521,7 @@ export function useThreadActions() {
       });
       if (
         occupants._tag !== "Success" ||
+        occupants.value.createdByT3 === false ||
         occupants.value.threadIds.some(
           (threadId) => threadId !== threadRef.threadId && deletedIds?.has(threadId) !== true,
         )

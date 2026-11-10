@@ -1,5 +1,6 @@
 import { expect, it } from "@effect/vitest";
 import {
+  type AgentSessionImportSource,
   type AgentSessionSource,
   type ServerSettingsError,
   EventId,
@@ -83,6 +84,7 @@ function candidate(
         { role: "assistant" as const, text: "Fixed", createdAt: timestamp },
       ],
     },
+    worktree: null as AgentSessionScanner.AgentSessionWorktree | null,
   } satisfies AgentSessionScanner.AgentSessionRecentThread;
 }
 
@@ -183,6 +185,7 @@ const makeImporter = Effect.fn(function* (
   const events = yield* EventStore.EventStoreV2;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const published: Array<ApplicationStoredEvent> = [];
+  const completedSourceCalls: Array<ReadonlyArray<AgentSessionImportSource>> = [];
   const withTransaction: typeof sql.withTransaction = (effect) =>
     beforeTransaction.pipe(Effect.andThen(sql.withTransaction(effect)));
   const importSql = new Proxy(sql, {
@@ -220,7 +223,10 @@ const makeImporter = Effect.fn(function* (
             yield* ProviderSessionRuntime.ProviderSessionRuntimeRepository,
           ),
           Layer.mock(AgentSessionScanner.AgentSessionScanner)({
-            recentThreads: () => Stream.fromIterable(candidates),
+            recentThreads: (_workspaceRoot, completedSources = []) => {
+              completedSourceCalls.push(completedSources);
+              return Stream.fromIterable(candidates);
+            },
           }),
           Layer.mock(ProjectService.ProjectService)({
             getById: () =>
@@ -250,7 +256,11 @@ const makeImporter = Effect.fn(function* (
     ),
   );
   const importer = Context.get(context, AgentSessionImporter.AgentSessionImporter);
-  return { run: importer.importRecentAgentThreads({ projectId }), published };
+  return {
+    run: importer.importRecentAgentThreads({ projectId }),
+    published,
+    completedSourceCalls,
+  };
 });
 
 it.effect(
@@ -513,5 +523,40 @@ it.effect(
           (message) => message.text,
         ),
       ).toEqual(["Fix it", "Fixed", "Native follow-up"]);
+    }).pipe(Effect.scoped, Effect.provide(persistence)),
+);
+
+it.effect(
+  "attaches threads imported from linked worktrees and recognizes them on repeat imports",
+  () =>
+    Effect.gen(function* () {
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const runtimes = yield* ProviderSessionRuntime.ProviderSessionRuntimeRepository;
+      const onBranch = candidate(CODEX_MODEL_SELECTION, "worktree-branch");
+      onBranch.worktree = { path: "/workspace/project/.wt/feature", branch: "feature/x" };
+      const detached = candidate(CODEX_MODEL_SELECTION, "worktree-detached");
+      detached.worktree = { path: "/workspace/detached", branch: null };
+      const root = candidate(CODEX_MODEL_SELECTION, "project-root");
+      const importer = yield* makeImporter([onBranch, detached, root]);
+      expect(yield* importer.run).toEqual({ importedCount: 3, skippedCount: 0 });
+
+      for (const [source, worktreePath, branch] of [
+        [onBranch, "/workspace/project/.wt/feature", "feature/x"],
+        [detached, "/workspace/detached", null],
+        [root, null, null],
+      ] as const) {
+        const threadId = importId(source);
+        expect(yield* projections.getThread(threadId)).toMatchObject({ worktreePath, branch });
+        expect(Option.getOrThrow(yield* runtimes.getByThreadId({ threadId }))).toMatchObject({
+          runtimePayload: {
+            cwd: worktreePath ?? "/workspace/project",
+            importedTranscripts: [source.source],
+          },
+        });
+      }
+      expect(yield* importer.run).toEqual({ importedCount: 3, skippedCount: 0 });
+      expect(importer.completedSourceCalls.at(-1)).toEqual(
+        expect.arrayContaining([onBranch.source, detached.source, root.source]),
+      );
     }).pipe(Effect.scoped, Effect.provide(persistence)),
 );

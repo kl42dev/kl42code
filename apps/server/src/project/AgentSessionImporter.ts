@@ -8,6 +8,7 @@ import {
   AgentSessionImportProjectNotFoundError,
   AgentSessionImportSource,
   AgentSessionScanError,
+  agentSessionImportThreadId,
   AgentSessionSource,
   EventId,
   MessageId,
@@ -46,7 +47,6 @@ const CLAUDE_SESSION_ID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const decodeImportedTranscriptPayload = Schema.decodeUnknownOption(
   Schema.Struct({
-    cwd: Schema.optional(Schema.String),
     importedTranscripts: Schema.optional(Schema.Array(AgentSessionImportSource)),
   }),
 );
@@ -219,18 +219,14 @@ const make = Effect.gen(function* () {
           (cause) => new AgentSessionScanError({ operation: "read-projects", cause }),
         ),
       );
-    const completedSources = runtimeRows.flatMap((runtime) => {
-      const payload = decodeImportedTranscriptPayload(runtime.runtimePayload);
-      if (
-        Option.isNone(payload) ||
-        payload.value.cwd === undefined ||
-        normalizeProjectPathForComparison(payload.value.cwd) !==
-          normalizeProjectPathForComparison(project.workspaceRoot)
-      ) {
-        return [];
-      }
-      return payload.value.importedTranscripts ?? [];
-    });
+    // The scanner consults these only for transcripts in this project's checkout or its
+    // linked worktrees, so an unchanged transcript imported anywhere is not imported again.
+    const completedSources = runtimeRows.flatMap((runtime) =>
+      Option.match(decodeImportedTranscriptPayload(runtime.runtimePayload), {
+        onNone: () => [],
+        onSome: (payload) => payload.importedTranscripts ?? [],
+      }),
+    );
     const outcomes = scanner.recentThreads(project.workspaceRoot, completedSources);
     const importedThreadIds = new Set<ThreadId>();
     let importedCount = 0;
@@ -243,9 +239,7 @@ const make = Effect.gen(function* () {
           return;
         }
         const source = outcome.source;
-        const threadId = ThreadId.make(
-          `import:${source.providerInstanceId}:${source.providerSessionId}`,
-        );
+        const threadId = agentSessionImportThreadId(source);
         if (outcome._tag === "AlreadyImported") {
           importedThreadIds.add(threadId);
           importedCount += 1;
@@ -260,6 +254,7 @@ const make = Effect.gen(function* () {
 
         const imported = yield* Effect.gen(function* () {
           const thread = outcome.thread;
+          const cwd = outcome.worktree?.path ?? project.workspaceRoot;
           if (
             thread.source === "claudeAgent" &&
             !CLAUDE_SESSION_ID_PATTERN.test(thread.providerSessionId)
@@ -288,7 +283,7 @@ const make = Effect.gen(function* () {
                 thread.source === "claudeAgent"
                   ? { threadId, resume: thread.providerSessionId }
                   : { threadId: nativeThreadId },
-              runtimePayload: { cwd: project.workspaceRoot },
+              runtimePayload: { cwd },
             },
             { onConflict: "ignore" },
           );
@@ -398,8 +393,8 @@ const make = Effect.gen(function* () {
             modelSelection: { instanceId: thread.providerInstanceId, model },
             runtimeMode,
             interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
-            branch: null,
-            worktreePath: null,
+            branch: outcome.worktree?.branch ?? null,
+            worktreePath: outcome.worktree?.path ?? null,
             linkedPullRequest: null,
             branchPullRequest: null,
             activeProviderThreadId: providerThreadId,

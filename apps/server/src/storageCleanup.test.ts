@@ -24,6 +24,7 @@ import {
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as ServerConfig from "./config.ts";
 import * as StorageCleanup from "./storageCleanup.ts";
+import { T3_WORKTREE_MARKER } from "./worktreesDirectory.ts";
 import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
 import * as GitManager from "./git/GitManager.ts";
 import * as Settings from "./serverSettings.ts";
@@ -1551,6 +1552,99 @@ describe("deleted thread worktrees", () => {
 });
 
 describe("orphan worktree reports", () => {
+  it.live("acts only on worktrees T3 created inside a project's worktree directory", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const fixture = yield* cleanupFixture({
+          ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+          worktreeOnDelete: true,
+        });
+        // Being inside the configured folder never counts; T3's marker does.
+        yield* fixture.fs.writeFileString(
+          `${fixture.repo}/t3.json`,
+          '{"worktreesDirectory":".wt"}',
+        );
+        yield* fixture.fs.makeDirectory(`${fixture.repo}/.wt/hub`, { recursive: true });
+        const created = `${fixture.repo}/.wt/feature`;
+        yield* fixture.command(fixture.repo, ["worktree", "move", fixture.worktree, created]);
+        const markerPath = yield* fixture.command(created, [
+          "rev-parse",
+          "--git-path",
+          T3_WORKTREE_MARKER,
+        ]);
+        yield* fixture.fs.writeFileString(markerPath.stdout.trim(), "created\n");
+        const mine = `${fixture.repo}/.wt/hub/mine`;
+        yield* fixture.command(fixture.repo, ["worktree", "add", "-b", "mine", mine]);
+        yield* fixture.fs.writeFileString(`${mine}/.env`, "SECRET=1\n");
+        const unused = `${fixture.repo}/.wt/hub/unused`;
+        yield* fixture.command(fixture.repo, ["worktree", "add", "-b", "unused", unused]);
+        yield* fixture.fs.utimes(unused, 1, 1);
+        fixture.setStoredWorktreePaths([created, mine]);
+        fixture.setDeletedThreads([
+          shell({ branch: "feature", worktreePath: created }),
+          shell({ id: ThreadId.make("user-worktree-thread"), branch: "mine", worktreePath: mine }),
+        ]);
+        fixture.setThreads([]);
+        const report = yield* fixture.service.runNow;
+        expect(report.entries.find((entry) => entry.path === created)?.outcome).toBe("removed");
+        expect(yield* fixture.fs.exists(created)).toBe(false);
+        expect(report.entries.find((entry) => entry.path === mine)).toMatchObject({
+          outcome: "kept",
+          reason: "T3 Code did not create this worktree",
+        });
+        expect(yield* fixture.fs.exists(`${mine}/.env`)).toBe(true);
+        expect(report.entries.some((entry) => entry.path === unused)).toBe(false);
+      }),
+    ),
+  );
+
+  it.live("keeps a T3-created worktree that another worktree sits inside", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const fixture = yield* cleanupFixture({
+          ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+          worktreeOnDelete: true,
+          worktreeKeepWhen: "tracked-changes",
+        });
+        const nested = `${fixture.worktree}/.wt/user-owned`;
+        yield* fixture.command(fixture.repo, ["worktree", "add", "-b", "user-owned", nested]);
+        yield* fixture.fs.writeFileString(`${nested}/.env`, "SECRET=1\n");
+        fixture.setDeletedThreads([shell({ branch: "feature", worktreePath: fixture.worktree })]);
+        fixture.setThreads([]);
+        const report = yield* fixture.service.runNow;
+        expect(report.entries.find((entry) => entry.path === fixture.worktree)).toMatchObject({
+          outcome: "kept",
+          reason: "Another worktree is inside it",
+        });
+        expect(yield* fixture.fs.exists(`${nested}/.env`)).toBe(true);
+      }),
+    ),
+  );
+
+  it.live("reports unused worktrees T3 created in a project's worktree directory", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const fixture = yield* cleanupFixture();
+        const created = `${fixture.repo}/.wt/feature`;
+        yield* fixture.fs.makeDirectory(`${fixture.repo}/.wt`);
+        yield* fixture.command(fixture.repo, ["worktree", "move", fixture.worktree, created]);
+        const markerPath = yield* fixture.command(created, [
+          "rev-parse",
+          "--git-path",
+          T3_WORKTREE_MARKER,
+        ]);
+        yield* fixture.fs.writeFileString(markerPath.stdout.trim(), "created\n");
+        yield* fixture.fs.utimes(created, 1, 1);
+        fixture.setStoredWorktreePaths([]);
+        fixture.setThreads([]);
+        const report = yield* fixture.service.runNow;
+        expect(report.entries.find((entry) => entry.path === created)?.reason).toBe(
+          "No thread uses this worktree",
+        );
+      }),
+    ),
+  );
+
   it.live("keeps orphan results visible when thread results fill the report", () =>
     runCleanupTest(
       Effect.gen(function* () {
@@ -2103,6 +2197,26 @@ describe("storage cleanup reports and local file policies", () => {
             },
           ],
         });
+        expect(yield* fixture.fs.exists(fixture.worktree)).toBe(false);
+      }),
+    ),
+  );
+  it.live("removes a T3-created worktree an imported thread moved into", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const fixture = yield* cleanupFixture();
+        const id = ThreadId.make("import:omp:01a1a0d2-d186-776b-baab-ccb67f455adb");
+        fixture.setDeletedThreads([
+          shell({
+            id,
+            lineage: { rootThreadId: id, parentThreadId: null, relationshipToParent: null },
+            branch: "feature",
+            worktreePath: fixture.worktree,
+          }),
+        ]);
+        fixture.setThreads([]);
+        const report = yield* fixture.service.runNow;
+        expect(report.entries.find((entry) => entry.threadId === id)?.outcome).toBe("removed");
         expect(yield* fixture.fs.exists(fixture.worktree)).toBe(false);
       }),
     ),

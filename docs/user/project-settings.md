@@ -184,7 +184,9 @@ on each selected environment, and reset returns to the environment's shared list
 
 Settings a repository can also declare in `t3.json`, such as the workspace for new threads,
 resolve in one order: a project override, then the environment setting, then `t3.json`, then the
-built-in default. Leave a setting on **Inherit** to let the next tier decide.
+built-in default. Leave a setting on **Inherit** to let the next tier decide. The worktree location
+is the exception: `"worktreesDirectory"` in `t3.json` overrides the environment setting (see
+[Worktree location](#worktree-location)).
 Browser access changes apply when an agent session next starts.
 
 New worktrees initialize git submodules recursively. If that step is slow because the repository
@@ -215,6 +217,24 @@ such as another drive, set **Settings → Worktrees → Worktree location** to a
 `D:\worktrees` or `~/worktrees`. The setting is per machine. Existing worktrees stay where they
 are, and cleanup covers both the default folder and the custom one.
 
+A repository can keep its worktrees inside itself instead: set `"worktreesDirectory": ".wt"` in
+the `t3.json` of the main checkout. Unlike the settings above, this repository setting overrides the
+environment's **Worktree location**: when the field is present, that project's new worktrees,
+including delegated agents' worktrees, go directly inside the folder on every machine. When it is
+absent, the environment's location applies. Only a folder inside the repository is accepted;
+absolute paths, `~`, `..`, the repository root, symlinks and Git metadata are rejected. Creation
+refuses a folder the repository does not ignore.
+
+T3 Code cleans up, recovers and offers to delete only worktrees it created. Worktrees you made
+yourself in the same folder are left alone, and worktrees T3 Code created stay cleanable after
+you change or remove `worktreesDirectory`.
+
+**Suggest setup** offers **Create worktrees in .wt inside this project** on desktop, web and mobile
+for a project at the repository's main checkout. Review and save the proposed `t3.json` and
+`.gitignore` changes together. The `.gitignore` entry is added unless the repository's own ignore
+files already cover the folder, because your global excludes and `.git/info/exclude` do not reach
+other clones. Commit both files.
+
 ## Fast worktree checkout on macOS
 
 Fast worktree checkout is a beta. Turn it on for each Mac in **Settings → Labs → Fast worktree
@@ -243,12 +263,14 @@ Worktrees can be removed after a chosen number of inactive days, after a thread 
 merging, or when they have no commits beyond the default branch. Set settled retention to 0 days
 to remove a worktree at the next cleanup after settlement. In repositories without remotes,
 unchanged-worktree cleanup compares against the branch checked out in the project workspace;
-if that checkout has a detached HEAD, the worktree is kept. Only T3-managed worktrees are eligible.
+if that checkout has a detached HEAD, the worktree is kept. Only worktrees T3 Code created are eligible.
 Active sessions and shared worktrees prevent removal. **Keep worktrees with local changes** defaults
 to **Uncommitted changes**, which protects tracked edits and untracked files but deletes ignored
 files such as `.env` and build output. **Any local files** also protects ignored files other than
 `node_modules`. **Edited tracked files** protects only tracked edits and allows untracked and
-ignored files to be deleted. Branches and thread history stay; starting another turn recreates the checkout.
+ignored files to be deleted. Removing a worktree T3 Code created removes everything inside it,
+including other repositories you placed there; only a worktree of the same repository inside it
+keeps it from being removed. Branches and thread history stay; starting another turn recreates the checkout.
 Merge cleanup requires a merged pull request whose commits are included in the remote default
 branch. A squash or rebase merge on GitHub also counts when the pull request targeted the default
 branch and the worktree is still at the pull request's last commit.

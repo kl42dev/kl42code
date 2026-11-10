@@ -21,6 +21,7 @@ export type ProjectSetupInventory = typeof ProjectSetupInventory.Type;
 export const ProjectSetupPreviewInput = Schema.Struct({
   projectId: ProjectId,
   inventoryRevision: Schema.String,
+  worktreesDirectory: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(512))),
   command: TrimmedNonEmptyString.check(Schema.isMaxLength(8192)),
   envFiles: Schema.Array(Schema.Struct({ path: Schema.String, required: Schema.Boolean })).check(
     Schema.isMaxLength(64),

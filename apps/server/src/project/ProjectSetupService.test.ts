@@ -1,3 +1,4 @@
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { it } from "@effect/vitest";
 import { expect } from "vite-plus/test";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -325,4 +326,69 @@ it.effect.each([
       expect(yield* fs.readFileString(`${root}/t3.json`)).toBe(external);
     }
   }).pipe(Effect.provide(dependencies)),
+);
+
+it.effect(
+  "adds a project worktree folder to .gitignore unless the repository's own ignore rules cover it",
+  () =>
+    Effect.gen(function* () {
+      const { fs, root, service } = yield* fixture;
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const git = (cwd: string, args: ReadonlyArray<string>) =>
+        spawner.exitCode(ChildProcess.make("git", [...args], { cwd }));
+      yield* git(root, ["init", "--quiet"]);
+      // Rules only this machine has: other clones would still see .wt as untracked.
+      yield* fs.writeFileString(`${root}/.git/info/exclude`, ".wt/\n");
+      yield* fs.writeFileString(`${root}/.gitignore`, "# keep this\nnode_modules/");
+      const previewWith = (worktreesDirectory: string) =>
+        Effect.gen(function* () {
+          const inventory = yield* service.inspect({ projectId });
+          return yield* service.preview({
+            projectId,
+            inventoryRevision: inventory.inventoryRevision,
+            command: "npm ci",
+            envFiles: [],
+            activation: "repositoryOnly",
+            worktreesDirectory,
+          });
+        });
+      const preview = yield* previewWith(".wt");
+      expect(preview.files.find((file) => file.path === ".gitignore")?.after).toBe(
+        "# keep this\nnode_modules/\n/.wt/\n",
+      );
+      const saved = yield* service.apply({ projectId, previewRevision: preview.previewRevision });
+      expect(saved.filesSaved).toContain(".gitignore");
+      expect(JSON.parse(yield* fs.readFileString(`${root}/t3.json`)).worktreesDirectory).toBe(
+        ".wt",
+      );
+      yield* fs.remove(`${root}/scripts/t3-worktree-setup.mjs`);
+      yield* fs.remove(`${root}/t3.json`);
+      const covered = yield* previewWith(".wt");
+      expect(covered.files.some((file) => file.path === ".gitignore")).toBe(false);
+
+      for (const location of ["/outside/worktrees", "../worktrees", "~/worktrees", "."]) {
+        const error = yield* previewWith(location).pipe(Effect.flip);
+        expect(error.message, location).toMatch(/folder inside the project/);
+      }
+
+      // A checkout that is not the main one: creation would never read its t3.json.
+      const other = yield* fs.makeTempDirectoryScoped();
+      yield* git(other, ["init", "--quiet"]);
+      yield* git(other, [
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@t",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "i",
+      ]);
+      yield* git(other, ["worktree", "add", "--quiet", "--detach", `${other}/linked`]);
+      yield* fs.remove(`${root}/.git`, { recursive: true });
+      yield* fs.writeFileString(`${root}/.git`, `gitdir: ${other}/.git/worktrees/linked\n`);
+      const linked = yield* previewWith(".wt").pipe(Effect.flip);
+      expect(linked.message).toMatch(/main checkout/);
+    }).pipe(Effect.scoped, Effect.provide(dependencies)),
 );
