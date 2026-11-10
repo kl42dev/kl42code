@@ -48,6 +48,7 @@ export function ProjectSetupDialog({
   const [review, setReview] = useState<Preview | null>(null);
   const [command, setCommand] = useState("");
   const [envPaths, setEnvPaths] = useState<string[]>([]);
+  const [localWorktrees, setLocalWorktrees] = useState(false);
   const [activate, setActivate] = useState(false);
   const [replace, setReplace] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -106,6 +107,7 @@ export function ProjectSetupDialog({
           projectId,
           inventoryRevision: inventory.inventoryRevision,
           command,
+          ...(localWorktrees ? { worktreesDirectory: ".wt" } : {}),
           envFiles: envPaths.map((path) => ({ path, required: true })),
           activation: activate ? "activateForProject" : "repositoryOnly",
           ...(replace && existingSetup ? { replaceSetupActionId: existingSetup.id } : {}),
@@ -191,6 +193,15 @@ export function ProjectSetupDialog({
               </>
             ) : inventory ? (
               <>
+                <label className="flex items-center gap-2 text-sm">
+                  <input
+                    type="checkbox"
+                    checked={localWorktrees}
+                    disabled={busy}
+                    onChange={(event) => setLocalWorktrees(event.target.checked)}
+                  />
+                  Create worktrees in .wt inside this project (adds .wt to .gitignore)
+                </label>
                 <p className="break-all text-sm">{inventory.root}</p>
                 {inventory.warnings.map((warning) => (
                   <p key={warning} className="text-sm">

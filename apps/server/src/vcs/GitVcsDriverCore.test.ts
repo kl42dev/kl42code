@@ -5029,6 +5029,41 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
       }),
     );
 
+    it.effect("uses the main project's t3.json for nested worktree creation", () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const cwd = yield* makeTmpDir();
+        const { initialBranch } = yield* initRepoWithCommit(cwd);
+        yield* fs.writeFileString(path.join(cwd, "t3.json"), '{"worktreesDirectory":".wt"}');
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        const unignored = yield* driver
+          .createWorktree({ cwd, path: null, refName: initialBranch, newRefName: "unignored" })
+          .pipe(Effect.flip);
+        assert.match(unignored.message, /not ignored/);
+        yield* fs.writeFileString(path.join(cwd, ".gitignore"), "/.wt/\n");
+        const first = yield* driver.createWorktree({
+          cwd,
+          path: null,
+          refName: initialBranch,
+          newRefName: "first",
+        });
+        assert.equal(path.dirname(first.worktree.path), path.join(cwd, ".wt"));
+        const second = yield* driver.createWorktree({
+          cwd: first.worktree.path,
+          path: null,
+          refName: initialBranch,
+          newRefName: "second",
+        });
+        assert.equal(path.dirname(second.worktree.path), path.join(cwd, ".wt"));
+        yield* fs.writeFileString(path.join(cwd, "t3.json"), '{"worktreesDirectory":"."}');
+        const error = yield* driver
+          .createWorktree({ cwd, path: null, refName: initialBranch, newRefName: "invalid" })
+          .pipe(Effect.flip);
+        assert.match(error.message, /worktree location/i);
+      }),
+    );
+
     it.effect("creates worktrees under the configured worktrees directory", () =>
       Effect.gen(function* () {
         const fileSystem = yield* FileSystem.FileSystem;

@@ -5,6 +5,8 @@ import * as Path from "effect/Path";
 
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 
+import { makeReadProjectWorktreesDirectory } from "./projectWorktreesDirectory.ts";
+
 import * as ServerConfig from "./config.ts";
 import * as ServerSettings from "./serverSettings.ts";
 
@@ -47,6 +49,7 @@ export function managedWorktreesDirectories(
 // Client paths/branches are untrusted; recreate only real paths matching managed-folder/repo/branch.
 export const makeIsManagedWorktreePath = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
+  const readProjectWorktreesDirectory = yield* makeReadProjectWorktreesDirectory;
   const path = yield* Path.Path;
   const serverConfig = yield* ServerConfig.ServerConfig;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
@@ -62,7 +65,10 @@ export const makeIsManagedWorktreePath = Effect.gen(function* () {
       }),
     );
 
-  return Effect.fn("worktreesDirectory.isManagedWorktreePath")(function* (worktreePath: string) {
+  return Effect.fn("worktreesDirectory.isManagedWorktreePath")(function* (
+    worktreePath: string,
+    projectRoot?: string,
+  ) {
     // git resolves a relative path against the project, not the server cwd.
     if (!path.isAbsolute(worktreePath)) return false;
     // Require normalized paths; Git and realPath disagree on .. after symlink traversal.
@@ -83,6 +89,10 @@ export const makeIsManagedWorktreePath = Effect.gen(function* () {
       realLocation,
     );
     const candidate = yield* realLocation(worktreePath);
+    if (projectRoot !== undefined) {
+      const root = yield* readProjectWorktreesDirectory(projectRoot);
+      if (root != null && path.dirname(candidate) === root) return true;
+    }
     return roots.some((root) => {
       if (isFilesystemRoot(root, path)) return false;
       const relative = path.relative(root, candidate);

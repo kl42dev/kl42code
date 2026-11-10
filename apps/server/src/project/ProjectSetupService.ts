@@ -1,3 +1,5 @@
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import { resolveProjectWorktreesDirectory } from "../projectWorktreesDirectory.ts";
 import { createPatch } from "diff";
 import * as Digest from "effect/crypto/Digest";
 import * as Hex from "effect/encoding/Hex";
@@ -89,6 +91,7 @@ export class ProjectSetupService extends Context.Service<
 
 const make = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const random = yield* SecureRandom.SecureRandom;
   const digest = yield* Digest.Digest;
   const path = yield* Path.Path;
@@ -203,6 +206,7 @@ const make = Effect.gen(function* () {
         envMetadata.push({ path: relative, size: String(stat.size), mtime: stat.mtime });
       }
     }
+    sources[".gitignore"] = yield* read(root, ".gitignore");
     sources["t3.json"] = yield* read(root, "t3.json");
     sources[SCRIPT_PATH] = yield* read(root, SCRIPT_PATH);
     const warnings = [
@@ -305,9 +309,60 @@ const make = Effect.gen(function* () {
     };
     const { id: _id, ...repositoryScript } = script;
     const after = yield* Effect.try({
-      try: () => appendSetupConfig(sources["t3.json"] ?? null, repositoryScript),
+      try: () =>
+        appendSetupConfig(sources["t3.json"] ?? null, repositoryScript, input.worktreesDirectory),
       catch: failure,
     });
+    let ignoreFile: ProjectSetupPreview["files"][number] | undefined;
+    if (input.worktreesDirectory !== undefined) {
+      const directory = resolveProjectWorktreesDirectory(
+        input.worktreesDirectory,
+        inventory.root,
+        path,
+      );
+      if (directory === null)
+        return yield* new ProjectSetupError({
+          reason: "invalid",
+          message:
+            "Invalid project worktree location. Use a child directory such as .wt or an absolute path outside the project; tilde and parent traversal are not supported.",
+        });
+      const relative = path.relative(inventory.root, directory);
+      if (
+        relative !== ".." &&
+        !relative.startsWith(`..${path.sep}`) &&
+        !path.isAbsolute(relative)
+      ) {
+        const ignored = yield* spawner
+          .exitCode(
+            ChildProcess.make("git", ["check-ignore", "--quiet", "--", relative + "/"], {
+              cwd: inventory.root,
+            }),
+          )
+          .pipe(
+            Effect.map((code) => Number(code) === 0),
+            Effect.orElseSucceed(() => false),
+          );
+        if (!ignored) {
+          const before = sources[".gitignore"] ?? null;
+          const newline = before?.includes("\r\n") ? "\r\n" : "\n";
+          const entry =
+            "/" +
+            relative
+              .split(path.sep)
+              .join("/")
+              .replace(/[\\*?[\] !#]/g, "\\$&") +
+            "/";
+          const after =
+            (before ?? "") + (before && !before.endsWith("\n") ? newline : "") + entry + newline;
+          ignoreFile = {
+            path: ".gitignore",
+            before,
+            after,
+            diff: createPatch(".gitignore", before ?? "", after),
+          };
+        }
+      }
+    }
     const generated = yield* Effect.try({
       try: () => generateProjectSetupScript({ command: input.command, envFiles: input.envFiles }),
       catch: failure,
@@ -326,6 +381,7 @@ const make = Effect.gen(function* () {
     const result: ProjectSetupPreview = {
       previewRevision: yield* random.uuidV4(),
       files: [
+        ...(ignoreFile ? [ignoreFile] : []),
         {
           path: SCRIPT_PATH,
           before: null,

@@ -1551,6 +1551,29 @@ describe("deleted thread worktrees", () => {
 });
 
 describe("orphan worktree reports", () => {
+  it.live("cleans deleted threads in a project's configured worktree directory", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const fixture = yield* cleanupFixture({
+          ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+          worktreeOnDelete: true,
+        });
+        const local = `${fixture.repo}/.wt/feature`;
+        yield* fixture.fs.writeFileString(
+          `${fixture.repo}/t3.json`,
+          '{"worktreesDirectory":".wt"}',
+        );
+        yield* fixture.fs.makeDirectory(`${fixture.repo}/.wt`);
+        yield* fixture.command(fixture.repo, ["worktree", "move", fixture.worktree, local]);
+        fixture.setDeletedThreads([shell({ branch: "feature", worktreePath: local })]);
+        fixture.setThreads([]);
+        const report = yield* fixture.service.runNow;
+        expect(report.entries.find((entry) => entry.path === local)?.outcome).toBe("removed");
+        expect(yield* fixture.fs.exists(local)).toBe(false);
+      }),
+    ),
+  );
+
   it.live("keeps orphan results visible when thread results fill the report", () =>
     runCleanupTest(
       Effect.gen(function* () {
