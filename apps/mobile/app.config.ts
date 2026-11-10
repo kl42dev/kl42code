@@ -127,6 +127,35 @@ function resolveAppVariant(value: string | undefined): AppVariant {
 }
 
 const variant = VARIANT_CONFIG[APP_VARIANT];
+// The WS store line started at 3.0.0; upstream's lower default would move it backwards.
+const WS_MOBILE_VERSION = "3.0.0";
+const isWsLocalBuild = APP_VARIANT === "wsagency" && repoEnv.T3CODE_WS_LOCAL_BUILD === "1";
+const wsRelease =
+  APP_VARIANT === "wsagency" && !isWsLocalBuild ? parseWsVersion(repoEnv.T3CODE_WS_VERSION) : null;
+
+// Store build numbers must grow with every WS build, so they come from the series and revision.
+// Config is read at prebuild and inside Debug and Release native builds alike, so only an
+// explicit flag can mark a local build that needs no store numbers.
+function parseWsVersion(value: string | undefined) {
+  if (!value?.trim()) {
+    throw new Error(
+      "APP_VARIANT=wsagency builds need T3CODE_WS_VERSION, such as 0.1.9-nightly.20261110.ws-900005.1. For a local development or simulator build, set T3CODE_WS_LOCAL_BUILD=1.",
+    );
+  }
+  const match = /^\d+\.\d+\.\d+-nightly\.\d{8}\.ws-(\d{6})\.([1-9]\d{0,2})$/.exec(value);
+  if (!match) {
+    throw new Error(
+      "T3CODE_WS_VERSION must be a WS version such as 0.1.9-nightly.20261110.ws-900005.1.",
+    );
+  }
+  const series = Number(match[1]);
+  const revision = Number(match[2]);
+  return {
+    version: value,
+    buildNumber: `${series}.${revision}`,
+    versionCode: series * 1000 + revision,
+  };
+}
 // Copied thread links open the app. app.t3.codes/.well-known lists every variant's identifiers.
 const HOSTED_APP_HOST = "app.t3.codes";
 const iosBundleIdentifier = isIosPersonalTeamBuild
@@ -242,11 +271,13 @@ const sharingPlugin: NonNullable<ExpoConfig["plugins"]>[number] = [
 // Match iOS PostScript names on Android so RN and the native composer share fonts before runtime loading.
 
 const config: ExpoConfig = {
-  name: variant.appName,
+  // A local build shares the release IDs, so its name is the only outward difference.
+  name: isWsLocalBuild ? `${variant.appName} Local` : variant.appName,
   slug: "t3-code",
   platforms: ["ios", "android"],
   scheme: variant.scheme,
-  version: repoEnv.T3CODE_MOBILE_VERSION ?? "2.3.0",
+  version:
+    repoEnv.T3CODE_MOBILE_VERSION ?? (APP_VARIANT === "wsagency" ? WS_MOBILE_VERSION : "2.3.0"),
   runtimeVersion: {
     // Skip costly fingerprinting on dev launches; preview and production OTAs require matching native projects.
     policy: runtimeVersionPolicy,
@@ -265,7 +296,7 @@ const config: ExpoConfig = {
     supportsTablet: true,
     requireFullScreen: process.env.T3_SHOWCASE_CAPTURE_BUILD === "1",
     bundleIdentifier: iosBundleIdentifier,
-    ...(APP_VARIANT === "wsagency" ? { buildNumber: "2" } : {}),
+    ...(wsRelease ? { buildNumber: wsRelease.buildNumber } : {}),
     // Avoid Personal Team fallback: it cannot sign App Groups, Apple sign-in or push entitlements.
     appleTeamId: APP_VARIANT === "wsagency" ? "5X68L55TNU" : "ARK85ZXQ4Z",
     associatedDomains:
@@ -310,6 +341,7 @@ const config: ExpoConfig = {
   android: {
     icon: variant.assets.appIcon,
     package: variant.androidPackage,
+    ...(wsRelease ? { versionCode: wsRelease.versionCode } : {}),
     ...(repoEnv.T3CODE_ANDROID_GOOGLE_SERVICES_FILE
       ? { googleServicesFile: repoEnv.T3CODE_ANDROID_GOOGLE_SERVICES_FILE }
       : {}),
@@ -477,6 +509,7 @@ const config: ExpoConfig = {
   ],
   extra: {
     appVariant: APP_VARIANT,
+    wsVersion: isWsLocalBuild ? "local build" : (wsRelease?.version ?? null),
     secretsFeatureEnabled: ["1", "true"].includes(
       process.env.T3CODE_FEATURE_SECRETS?.trim().toLowerCase() ?? "",
     ),

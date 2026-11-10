@@ -86,6 +86,8 @@ const SETTINGS_SEARCH_TERMS = {
     "claude",
     "cursor",
     "opencode",
+    "OMP",
+    "model roles",
     "sign in",
     "login",
     "auth",

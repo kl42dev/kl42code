@@ -1,8 +1,10 @@
 import { useAtomValue } from "@effect/atom-react";
+import { useNavigation } from "@react-navigation/native";
 import { isManagedSettingPath, type ServerProvider } from "@t3tools/contracts";
 import { useState } from "react";
 import { View } from "react-native";
 import { AppText as Text } from "../../components/ui/AppText";
+import { ListRow } from "../../components/ui/ListRow";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { SettingsSwitchRow } from "./components/SettingsSwitchRow";
@@ -15,9 +17,13 @@ export function OmpProviderSettings({
   readonly environment: SettingsTarget;
   readonly provider: ServerProvider;
 }) {
+  const navigation = useNavigation();
   const mutate = useAtomCommand(serverEnvironment.mutateProviderInstance);
   const allowed = useAtomValue(
     serverEnvironment.mutateProviderInstance.permissionAtom(environment.environmentId),
+  );
+  const canReadConfiguration = useAtomValue(
+    serverEnvironment.getOmpModelRoles.permissionAtom(environment.environmentId),
   );
   const [pending, setPending] = useState(false);
   const instance = environment.serverConfig.settings.providerInstances[provider.instanceId];
@@ -52,13 +58,25 @@ export function OmpProviderSettings({
           }).finally(() => setPending(false));
         }}
       />
+      {provider.enabled && canReadConfiguration ? (
+        <ListRow
+          icon="slider.horizontal.3"
+          label="Models and settings"
+          description="Model roles and OMP's own settings, for this machine or a project."
+          onPress={() =>
+            navigation.navigate("SettingsOmp", {
+              environmentId: environment.environmentId,
+              instanceId: provider.instanceId,
+            })
+          }
+        />
+      ) : null}
       <Text className="px-4 text-sm text-foreground-muted">
         {provider.installed ? "Installed" : "Not installed on this machine"} ·{" "}
         {provider.auth.status === "authenticated"
           ? "Signed in"
           : "Sign in with OMP on this machine"}
         . Binary path, launch arguments and custom models are configured in web or desktop Settings.
-        Model and runtime options follow this server's capabilities.
       </Text>
     </View>
   );
