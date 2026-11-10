@@ -39,6 +39,18 @@ The upstream `--signed` recipe also requires its passkey provisioning configurat
 
 Set `T3CODE_CLI_MAC_SIGN_IDENTITY` for `scripts/build-cli-archive.ts`, preferably to the certificate's SHA-1 because the same identity can exist in more than one keychain. Otherwise the server archive is signed ad hoc. Check `codesign -dvv t3` reports `Identifier=t3`, the WS TeamIdentifier and the `runtime` flag. macOS keys Local Network and Files and Folders grants for the service on the launcher's path plus its signing requirement. The service runs from `<T3 home>/runtime/launcher/t3`, so a Developer ID signed server keeps one approval per Mac across updates; an ad hoc server loses them with every new build.
 
+The Linux server archive is packaged on Studio from the cross-compiled `t3-linux-x64` executable. A Linux host reads libatomic and its Ubuntu package with `ldd` and `dpkg-query`; any other host needs `T3CODE_CLI_LINUX_LIBATOMIC_DIR` set to a bundle prepared from a Linux build, and stops naming that variable without one. Prepare it once per libatomic source and keep it with the build inputs:
+
+```sh
+node scripts/build-cli-archive.ts prepare-linux-libatomic \
+  --from <Linux-built t3-…-linux-x64.tar.gz, or the directory holding its lib/> \
+  --output-dir <build dir>/inputs/libatomic-linux-x64
+```
+
+The bundle holds `libatomic.so.1`, its `libatomic.so.1.LICENSE` (Ubuntu package, version and source link, then the vendored license text, as a native build writes it) and `provenance.json` (those values, the architecture, the source archive's name and SHA-256, and both files' SHA-256). Packaging rejects a bundle with missing, extra or linked entries, a library for another architecture, a different notice, or files that no longer match `provenance.json`. It copies the two files into the archive's `lib/` and logs the provenance. Record that log line in the release manifest.
+
+Cross-packaging still sets `t3`'s RUNPATH to `$ORIGIN/lib`, which needs `patchelf` on the host (`brew install patchelf`). macOS `tar` lacks `--hard-dereference`, so packaging gives hardlinked files separate copies before archiving. The `ldd` check in `scripts/smoke-cli-archive.ts` runs only on Linux, so smoke-test a cross-packaged archive on a Linux host before publishing.
+
 Signing and Apple notarization are separate checks; a valid signature does not establish notarization or successful remote-environment connections.
 
 ## Private distribution
