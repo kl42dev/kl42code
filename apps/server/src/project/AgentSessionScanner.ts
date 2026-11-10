@@ -836,6 +836,9 @@ export const make = Effect.gen(function* () {
   const listDirectory = (directory: string) =>
     fileSystem.readDirectory(directory).pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []));
 
+  const realPathOr = (target: string) =>
+    fileSystem.realPath(target).pipe(Effect.orElseSucceed(() => target));
+
   const statOption = (target: string) =>
     fileSystem.stat(target).pipe(Effect.asSome, Effect.orElseSucceed(Option.none));
 
@@ -995,12 +998,17 @@ export const make = Effect.gen(function* () {
     const knownCheckouts = repositories.flatMap(({ directory, linkedWorktree }) =>
       linkedWorktree === null ? [directory] : [],
     );
-    const readGitFile = Effect.fn("AgentSessionScanner.readGitFile")(function* (directory: string) {
+    const readGitEntry = Effect.fn("AgentSessionScanner.readGitEntry")(function* (
+      directory: string,
+    ) {
       const gitPath = path.join(directory, ".git");
       const stats = yield* statOption(gitPath);
-      if (Option.isNone(stats) || stats.value.type !== "File") return null;
-      const texts = yield* readGitFiles([gitPath]);
-      return parseGitFile(texts.get(gitPath) ?? "", directory, path);
+      if (Option.isNone(stats)) return null;
+      const target =
+        stats.value.type === "Directory"
+          ? gitPath
+          : parseGitFile((yield* readGitFiles([gitPath])).get(gitPath) ?? "", directory, path);
+      return target === null ? null : yield* realPathOr(target);
     });
     for (const { directory, gitDir, linkedWorktree } of repositories) {
       const configText = configTexts.get(path.join(gitDir, "config")) ?? "";
@@ -1030,11 +1038,11 @@ export const make = Effect.gen(function* () {
           _tag: "Worktree",
           mainCheckout: yield* resolveMainCheckout({
             path,
-            commonDir: gitDir,
+            commonDir: yield* realPathOr(gitDir),
             config: configText,
             checkout: directory,
             knownCheckouts,
-            readGitFile,
+            readGitEntry,
           }),
           branch,
           t3Created: linkedWorktree.t3Created,

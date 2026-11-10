@@ -46,8 +46,8 @@ export function managedWorktreesDirectories(
 }
 
 /**
- * Registered worktrees that exist strictly inside `worktreePath`. Removing or cleaning it
- * recursively would delete them, whoever created them, so callers keep it instead.
+ * Registered worktrees that exist strictly inside `worktreePath`, or cannot be placed. Removing
+ * or cleaning it recursively would delete them, whoever created them, so callers keep it instead.
  */
 export const makeNestedWorktrees = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
@@ -62,7 +62,12 @@ export const makeNestedWorktrees = Effect.gen(function* () {
     const nested: string[] = [];
     for (const candidate of registered) {
       const real = yield* fileSystem.realPath(candidate).pipe(Effect.orElseSucceed(() => null));
-      if (real === null) continue;
+      if (real === null) {
+        // A folder that exists but cannot be resolved might be inside, so it counts.
+        const exists = yield* fileSystem.exists(candidate).pipe(Effect.orElseSucceed(() => true));
+        if (exists) nested.push(candidate);
+        continue;
+      }
       const relative = path.relative(parent, real);
       if (
         relative !== "" &&

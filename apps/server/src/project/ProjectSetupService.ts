@@ -1,6 +1,6 @@
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { projectWorktreesDirectoryRelativePath } from "../projectWorktreesDirectory.ts";
-import { parseGitFile, resolveMainCheckout } from "../vcs/mainCheckout.ts";
+import { makeReadGitEntry, resolveMainCheckout } from "../vcs/mainCheckout.ts";
 import { createPatch } from "diff";
 import * as Digest from "effect/crypto/Digest";
 import * as Hex from "effect/encoding/Hex";
@@ -93,6 +93,7 @@ export class ProjectSetupService extends Context.Service<
 const make = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const readGitEntry = yield* makeReadGitEntry;
   const random = yield* SecureRandom.SecureRandom;
   const digest = yield* Digest.Digest;
   const path = yield* Path.Path;
@@ -336,20 +337,17 @@ const make = Effect.gen(function* () {
       ]))
         .trim()
         .split(/\r?\n/);
-      const readText = (file: string) =>
-        fs.readFileString(file).pipe(Effect.orElseSucceed(() => ""));
       const found =
         commonDir === undefined || topLevel === undefined
           ? null
           : yield* resolveMainCheckout({
               path,
-              commonDir,
-              config: yield* readText(path.join(commonDir, "config")),
+              commonDir: yield* fs.realPath(commonDir).pipe(Effect.orElseSucceed(() => commonDir)),
+              config: yield* fs
+                .readFileString(path.join(commonDir, "config"))
+                .pipe(Effect.orElseSucceed(() => "")),
               checkout: topLevel,
-              readGitFile: (directory) =>
-                readText(path.join(directory, ".git")).pipe(
-                  Effect.map((text) => parseGitFile(text, directory, path)),
-                ),
+              readGitEntry,
             });
       const mainCheckout =
         found === null ? null : yield* fs.realPath(found).pipe(Effect.orElseSucceed(() => null));

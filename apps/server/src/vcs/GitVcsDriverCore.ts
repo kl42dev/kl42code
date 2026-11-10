@@ -45,7 +45,7 @@ import { removeEmptyDirectory, type RemoveEmptyDirectoryError } from "./removeEm
 import { explicitBareRepositoryEnv, gitConfigEnv } from "./VcsProcess.ts";
 import { makeWorktreeCheckoutCache } from "./worktreeCheckoutCache.ts";
 import { removeLinkedWorktree } from "./worktreeRemoval.ts";
-import { parseGitFile, resolveMainCheckout } from "./mainCheckout.ts";
+import { makeReadGitEntry, resolveMainCheckout } from "./mainCheckout.ts";
 import { makeReadProjectWorktreesDirectory } from "../projectWorktreesDirectory.ts";
 import { resolveWorktreesDirectory, T3_WORKTREE_MARKER } from "../worktreesDirectory.ts";
 import {
@@ -947,6 +947,7 @@ export const windowsLongPathConfigEnv = (
 export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const readProjectWorktreesDirectory = yield* makeReadProjectWorktreesDirectory;
+  const readGitEntry = yield* makeReadGitEntry;
   const path = yield* Path.Path;
   const commandSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const { worktreesDir, worktreeCheckoutCacheDir } = yield* ServerConfig.ServerConfig;
@@ -4253,22 +4254,22 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       // Every consumer reads the main checkout's t3.json, also for projects in a subfolder.
       const commonDir = yield* readGitCommonDir(input.cwd);
       const checkout = (yield* readWorktreeRoot(input.cwd)) ?? input.cwd;
-      const readText = (file: string) =>
-        fileSystem.readFileString(file).pipe(Effect.orElseSucceed(() => ""));
+      // An unknown main checkout (a bare repository, or one Git keeps no record of) has no
+      // t3.json to follow; the environment's location applies.
       const mainCheckout =
-        (commonDir === null
+        commonDir === null
           ? null
           : yield* resolveMainCheckout({
               path,
               commonDir,
-              config: yield* readText(path.join(commonDir, "config")),
+              config: yield* fileSystem
+                .readFileString(path.join(commonDir, "config"))
+                .pipe(Effect.orElseSucceed(() => "")),
               checkout,
-              readGitFile: (directory) =>
-                readText(path.join(directory, ".git")).pipe(
-                  Effect.map((text) => parseGitFile(text, directory, path)),
-                ),
-            })) ?? checkout;
-      const projectDirectory = yield* readProjectWorktreesDirectory(mainCheckout);
+              readGitEntry,
+            });
+      const projectDirectory =
+        mainCheckout === null ? undefined : yield* readProjectWorktreesDirectory(mainCheckout);
       const parentDir =
         projectDirectory === undefined
           ? resolveWorktreesDirectory(
@@ -4289,7 +4290,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               : 'The "worktreesDirectory" in t3.json must be a folder inside the repository, such as ".wt", without "~", "..", symlinks or Git metadata.',
         });
       }
-      if (projectDirectory != null) {
+      if (projectDirectory != null && mainCheckout !== null) {
         const ignored = yield* executeGitWithStableDiagnostics(
           "GitVcsDriver.createWorktree.checkIgnore",
           mainCheckout,
