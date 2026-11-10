@@ -40,6 +40,7 @@ import { OmpSettings } from "@t3tools/provider-omp/settings";
 import { resolveOmpSessionsDir } from "@t3tools/provider-omp/server/usage";
 import { resolvePiSessionsDir } from "@t3tools/provider-pi/server/usage";
 import * as ServerSettings from "../serverSettings.ts";
+import { managedWorktreesDirectories } from "../worktreesDirectory.ts";
 import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
 import {
   createTranscriptJsonReader,
@@ -195,11 +196,18 @@ export interface AgentSessionThread {
   readonly omittedMessageCount: number;
 }
 
+/** A linked worktree a session ran in; branch is null for a detached HEAD. */
+export interface AgentSessionWorktree {
+  readonly path: string;
+  readonly branch: string | null;
+}
+
 export type AgentSessionRecentThread =
   | {
       readonly _tag: "Importable";
       readonly thread: AgentSessionThread;
       readonly source: AgentSessionImportSource;
+      readonly worktree: AgentSessionWorktree | null;
     }
   | { readonly _tag: "AlreadyImported"; readonly source: AgentSessionImportSource }
   | { readonly _tag: "Duplicate"; readonly source: AgentSessionImportSource }
@@ -217,6 +225,21 @@ export class AgentSessionScanner extends Context.Service<
 >()("t3/project/AgentSessionScanner") {}
 
 type AgentSessionSource = AgentSessionProjectCandidate["sources"][number];
+
+type GitIdentity =
+  | { readonly _tag: "Repository"; readonly git: AgentSessionProjectGit | null }
+  | {
+      readonly _tag: "Worktree";
+      readonly mainCheckout: string | null;
+      readonly branch: string | null;
+      readonly git: AgentSessionProjectGit | null;
+    }
+  | { readonly _tag: "NotGit" };
+
+interface WorktreeRoots {
+  readonly own: ReadonlyArray<string>;
+  readonly managed: ReadonlyArray<string>;
+}
 
 interface RawCandidate {
   readonly cwd: string;
@@ -684,13 +707,14 @@ function normalizeForWorktreeMatch(value: string, caseFold: boolean): string {
 
 function isT3ManagedWorktree(
   candidatePath: string,
-  worktreesDir: string,
+  worktreesDirs: ReadonlyArray<string>,
   caseFold: boolean,
 ): boolean {
   const normalized = normalizeForWorktreeMatch(candidatePath, caseFold);
   return (
-    normalized.startsWith(normalizeForWorktreeMatch(worktreesDir, caseFold)) ||
-    normalized.includes("/.t3/worktrees/")
+    worktreesDirs.some((directory) =>
+      normalized.startsWith(normalizeForWorktreeMatch(directory, caseFold)),
+    ) || normalized.includes("/.t3/worktrees/")
   );
 }
 
@@ -795,7 +819,7 @@ export const make = Effect.gen(function* () {
     path.join(homeDir, "Documents", "Codex"),
   ];
 
-  const isExcludedProjectPath = (candidatePath: string) =>
+  const isExcludedProjectPath = (candidatePath: string, worktreesDirs: ReadonlyArray<string>) =>
     excludedProjectRoots.has(normalizeProjectPathForComparison(candidatePath)) ||
     excludedProjectAncestors.some((ancestor) =>
       normalizeForWorktreeMatch(candidatePath, foldWorktreeCase).startsWith(
@@ -805,13 +829,38 @@ export const make = Effect.gen(function* () {
     normalizeForWorktreeMatch(candidatePath, foldWorktreeCase).startsWith(
       normalizeForWorktreeMatch(baseDir, foldWorktreeCase),
     ) ||
-    isT3ManagedWorktree(candidatePath, worktreesDir, foldWorktreeCase);
+    isT3ManagedWorktree(candidatePath, worktreesDirs, foldWorktreeCase);
 
   const listDirectory = (directory: string) =>
     fileSystem.readDirectory(directory).pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []));
 
   const statOption = (target: string) =>
     fileSystem.stat(target).pipe(Effect.asSome, Effect.orElseSucceed(Option.none));
+
+  /**
+   * T3's worktree folders, with real paths because candidates are re-checked
+   * after resolving symlinks. `managed` adds the configured folders, whose
+   * linked worktrees are not attributed to their repository.
+   */
+  const readWorktreeRoots = Effect.fn("AgentSessionScanner.readWorktreeRoots")(function* () {
+    const withRealPaths = (directories: ReadonlyArray<string>) =>
+      Effect.forEach(directories, (directory) =>
+        fileSystem.realPath(directory).pipe(
+          Effect.map((realPath) => [directory, realPath]),
+          Effect.orElseSucceed(() => [directory]),
+        ),
+      ).pipe(Effect.map((paths) => paths.flat()));
+    const settings = yield* serverSettings.getSettings.pipe(Effect.option);
+    return {
+      own: yield* withRealPaths([worktreesDir]),
+      managed: yield* withRealPaths(
+        Option.match(settings, {
+          onNone: () => [worktreesDir],
+          onSome: (value) => managedWorktreesDirectories(value, worktreesDir, path, homeDir),
+        }),
+      ),
+    };
+  });
 
   const directoryIdentity = Effect.fn("AgentSessionScanner.directoryIdentity")(function* (
     target: string,
@@ -879,19 +928,19 @@ export const make = Effect.gen(function* () {
   const readGitIdentities = Effect.fn("AgentSessionScanner.readGitIdentities")(function* (
     directories: ReadonlyArray<string>,
   ) {
-    type GitIdentity =
-      | { readonly _tag: "Repository"; readonly git: AgentSessionProjectGit | null }
-      | { readonly _tag: "Worktree" }
-      | { readonly _tag: "NotGit" };
     const identities = new Map<string, GitIdentity>();
-    const repositories: Array<{ directory: string; gitDir: string; linkedWorktree: boolean }> = [];
+    const repositories: Array<{
+      directory: string;
+      gitDir: string;
+      linkedWorktreeHead: string | null;
+    }> = [];
     const pointers: Array<{ directory: string; gitPath: string }> = [];
     for (const directory of directories) {
       const gitPath = path.join(directory, ".git");
       const gitStats = yield* statOption(gitPath);
       if (Option.isNone(gitStats)) identities.set(directory, { _tag: "NotGit" });
       else if (gitStats.value.type === "Directory") {
-        repositories.push({ directory, gitDir: gitPath, linkedWorktree: false });
+        repositories.push({ directory, gitDir: gitPath, linkedWorktreeHead: null });
       } else pointers.push({ directory, gitPath });
     }
 
@@ -906,44 +955,99 @@ export const make = Effect.gen(function* () {
       const gitDir = path.resolve(directory, target);
       if (/[\\/]worktrees[\\/][^\\/]+[\\/]?$/.test(gitDir)) {
         linkedWorktrees.push({ directory, gitDir });
-      } else repositories.push({ directory, gitDir, linkedWorktree: false });
+      } else repositories.push({ directory, gitDir, linkedWorktreeHead: null });
     }
 
-    const commonDirTexts = yield* readGitFiles(
-      linkedWorktrees.map(({ gitDir }) => path.join(gitDir, "commondir")),
+    const worktreeTexts = yield* readGitFiles(
+      linkedWorktrees.flatMap(({ gitDir }) => [
+        path.join(gitDir, "commondir"),
+        path.join(gitDir, "HEAD"),
+      ]),
     );
     for (const { directory, gitDir } of linkedWorktrees) {
-      const commonDir = (commonDirTexts.get(path.join(gitDir, "commondir")) ?? "").trim();
-      if (commonDir.length === 0) identities.set(directory, { _tag: "Worktree" });
+      const commonDir = (worktreeTexts.get(path.join(gitDir, "commondir")) ?? "").trim();
+      if (commonDir.length === 0)
+        identities.set(directory, {
+          _tag: "Worktree",
+          mainCheckout: null,
+          branch: null,
+          git: null,
+        });
       else
         repositories.push({
           directory,
           gitDir: path.resolve(gitDir, commonDir),
-          linkedWorktree: true,
+          linkedWorktreeHead: worktreeTexts.get(path.join(gitDir, "HEAD")) ?? "",
         });
     }
 
     const configTexts = yield* readGitFiles(
       repositories.map(({ gitDir }) => path.join(gitDir, "config")),
     );
-    for (const { directory, gitDir, linkedWorktree } of repositories) {
+    for (const { directory, gitDir, linkedWorktreeHead } of repositories) {
       const configText = configTexts.get(path.join(gitDir, "config")) ?? "";
+      const originUrl = parseOriginUrlFromGitConfig(configText);
+      const git = {
+        remoteKey:
+          originUrl === null ? null : sourceControlDefinitions.repositoryKeyFromRemote(originUrl),
+        repository: repositoryPathFromRemoteUrl(originUrl),
+      };
       // Bare repositories have no main checkout, so offer their linked worktrees independently.
-      if (linkedWorktree && !isBareGitConfig(configText)) {
-        identities.set(directory, { _tag: "Worktree" });
+      if (linkedWorktreeHead !== null && !isBareGitConfig(configText)) {
+        identities.set(directory, {
+          _tag: "Worktree",
+          // A non-bare repository's common directory is its main checkout's `.git`.
+          mainCheckout: path.basename(gitDir) === ".git" ? path.dirname(gitDir) : null,
+          branch: /^ref:\s*refs\/heads\/(.+)$/m.exec(linkedWorktreeHead)?.[1]?.trim() || null,
+          git,
+        });
         continue;
       }
-      const originUrl = parseOriginUrlFromGitConfig(configText);
-      identities.set(directory, {
-        _tag: "Repository",
-        git: {
-          remoteKey:
-            originUrl === null ? null : sourceControlDefinitions.repositoryKeyFromRemote(originUrl),
-          repository: repositoryPathFromRemoteUrl(originUrl),
-        },
-      });
+      identities.set(directory, { _tag: "Repository", git });
     }
     return identities;
+  });
+
+  /** Resolves a candidate cwd to an existing directory that is not excluded. */
+  const candidateDirectory = Effect.fn("AgentSessionScanner.candidateDirectory")(function* (
+    resolved: string,
+    roots: WorktreeRoots,
+  ) {
+    if (isExcludedProjectPath(resolved, roots.own)) return Option.none();
+    const stats = yield* statOption(resolved);
+    if (Option.isNone(stats) || stats.value.type !== "Directory") return Option.none();
+    const realPath = yield* fileSystem
+      .realPath(resolved)
+      .pipe(Effect.orElseSucceed(() => resolved));
+    // Symlinks can disguise excluded worktree paths; re-check their targets.
+    return isExcludedProjectPath(realPath, roots.own)
+      ? Option.none()
+      : Option.some({ stats: stats.value, realPath });
+  });
+
+  /** The main checkout whose project owns a linked worktree's sessions, unless T3 manages it. */
+  const linkedWorktreeOwner = Effect.fn("AgentSessionScanner.linkedWorktreeOwner")(function* (
+    directory: { readonly path: string; readonly realPath: string },
+    identity: GitIdentity | undefined,
+    roots: WorktreeRoots,
+  ) {
+    if (identity?._tag !== "Worktree" || identity.mainCheckout === null) return null;
+    if (
+      [directory.path, directory.realPath].some((candidate) =>
+        isT3ManagedWorktree(candidate, roots.managed, foldWorktreeCase),
+      ) ||
+      isExcludedProjectPath(identity.mainCheckout, roots.own)
+    ) {
+      return null;
+    }
+    const stats = yield* statOption(identity.mainCheckout);
+    if (Option.isNone(stats) || stats.value.type !== "Directory") return null;
+    return {
+      path: identity.mainCheckout,
+      key: yield* directoryIdentity(identity.mainCheckout, stats.value),
+      branch: identity.branch,
+      git: identity.git,
+    };
   });
 
   const readCwd = Effect.fn("AgentSessionScanner.readCwd")(function* (
@@ -1544,68 +1648,87 @@ export const make = Effect.gen(function* () {
       string,
       {
         path: string;
+        pathFromWorktree: boolean;
         sources: Array<AgentSessionSource>;
         threadCount: number;
         lastActiveAtMs: number | null;
         git: AgentSessionProjectGit | null;
       }
     >();
+    const roots = yield* readWorktreeRoots();
     // Resolve every candidate directory first so one batch reads all git identities.
-    const directories = new Map<string, Option.Option<FileSystem.File.Info>>();
+    const directories = new Map<
+      string,
+      Option.Option<{ readonly stats: FileSystem.File.Info; readonly realPath: string }>
+    >();
     for (const candidate of raw) {
       const expanded = expandHomePath(candidate.cwd.trim(), homeDir);
       if (!path.isAbsolute(expanded)) continue;
       const resolved = path.resolve(expanded);
-      if (directories.has(resolved) || isExcludedProjectPath(resolved)) continue;
-      const stats = yield* statOption(resolved);
-      if (Option.isNone(stats) || stats.value.type !== "Directory") {
-        directories.set(resolved, Option.none());
-        continue;
-      }
-      const realPath = yield* fileSystem
-        .realPath(resolved)
-        .pipe(Effect.orElseSucceed(() => resolved));
-      // Symlinks can disguise excluded worktree paths; re-check their targets.
-      directories.set(resolved, isExcludedProjectPath(realPath) ? Option.none() : stats);
+      if (directories.has(resolved)) continue;
+      directories.set(resolved, yield* candidateDirectory(resolved, roots));
     }
     const directoryGitIdentities = yield* readGitIdentities(
-      Array.from(directories).flatMap(([directory, stats]) =>
-        Option.isSome(stats) ? [directory] : [],
+      Array.from(directories).flatMap(([directory, resolved]) =>
+        Option.isSome(resolved) ? [directory] : [],
       ),
     );
 
-    const directoryKeys = new Map<string, string>();
+    const directoryOwners = new Map<string, { readonly key: string; readonly path: string }>();
     const gitIdentities = new Map<string, AgentSessionProjectGit | null>();
 
     for (const candidate of raw) {
       const expanded = expandHomePath(candidate.cwd.trim(), homeDir);
       if (!path.isAbsolute(expanded)) continue;
       const resolved = path.resolve(expanded);
-      const stats = directories.get(resolved);
-      if (stats === undefined || Option.isNone(stats)) continue;
-      let key = directoryKeys.get(resolved);
-      if (key === undefined) {
+      const directory = directories.get(resolved);
+      if (directory === undefined || Option.isNone(directory)) continue;
+      let owner = directoryOwners.get(resolved);
+      if (owner === undefined) {
         const gitIdentity = directoryGitIdentities.get(resolved);
-        if (gitIdentity === undefined || gitIdentity._tag === "Worktree") {
-          key = "";
+        if (gitIdentity === undefined) {
+          owner = { key: "", path: resolved };
+        } else if (gitIdentity._tag === "Worktree") {
+          const mainCheckout = yield* linkedWorktreeOwner(
+            { path: resolved, realPath: directory.value.realPath },
+            gitIdentity,
+            roots,
+          );
+          owner =
+            mainCheckout === null
+              ? { key: "", path: resolved }
+              : { key: mainCheckout.key, path: mainCheckout.path };
+          if (mainCheckout !== null && !gitIdentities.has(mainCheckout.key)) {
+            gitIdentities.set(mainCheckout.key, mainCheckout.git);
+          }
         } else {
-          key = yield* directoryIdentity(resolved, stats.value);
-          gitIdentities.set(key, gitIdentity._tag === "Repository" ? gitIdentity.git : null);
+          owner = {
+            key: yield* directoryIdentity(resolved, directory.value.stats),
+            path: resolved,
+          };
+          gitIdentities.set(owner.key, gitIdentity._tag === "Repository" ? gitIdentity.git : null);
         }
-        directoryKeys.set(resolved, key);
+        directoryOwners.set(resolved, owner);
       }
+      const key = owner.key;
       if (key === "") continue;
 
       const existing = merged.get(key);
       if (!existing) {
         merged.set(key, {
-          path: resolved,
+          path: owner.path,
+          pathFromWorktree: owner.path !== resolved,
           sources: [candidate.source],
           threadCount: candidate.threadCount,
           lastActiveAtMs: candidate.lastActiveAtMs,
           git: gitIdentities.get(key) ?? null,
         });
         continue;
+      }
+      // Prefer the path a session used over the one git metadata gave for a worktree's checkout.
+      if (existing.pathFromWorktree && owner.path === resolved) {
+        existing.path = resolved;
+        existing.pathFromWorktree = false;
       }
       if (!existing.sources.includes(candidate.source)) {
         existing.sources.push(candidate.source);
@@ -1673,7 +1796,10 @@ export const make = Effect.gen(function* () {
   ) {
     const root = path.resolve(expandHomePath(workspaceRoot, homeDir));
     const realRoot = yield* fileSystem.realPath(root).pipe(Effect.orElseSucceed(() => root));
-    if (isExcludedProjectPath(root) || isExcludedProjectPath(realRoot)) return Stream.empty;
+    const roots = yield* readWorktreeRoots();
+    if (isExcludedProjectPath(root, roots.own) || isExcludedProjectPath(realRoot, roots.own)) {
+      return Stream.empty;
+    }
     const rootIdentity = yield* directoryIdentity(root);
     const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
     const cutoffMs = nowMs - RECENT_THREAD_WINDOW_MS;
@@ -1684,12 +1810,56 @@ export const make = Effect.gen(function* () {
     const eligibleTranscripts: Array<{
       readonly candidate: RawCandidate;
       readonly transcript: RawCandidate["transcripts"][number] & { readonly mtimeMs: number };
+      readonly cwdIdentity: string;
+      readonly worktree: AgentSessionWorktree | null;
     }> = [];
+    // Other cwds may be linked worktrees of this project's repository.
+    const cwdIdentities = new Map<string, string>();
+    const otherDirectories = new Map<string, { realPath: string; identity: string } | null>();
     for (const candidate of candidates) {
       const expanded = expandHomePath(candidate.cwd.trim(), homeDir);
       if (!path.isAbsolute(expanded)) continue;
       const resolved = path.resolve(expanded);
-      if ((yield* directoryIdentity(resolved)) !== rootIdentity) continue;
+      if (cwdIdentities.has(resolved)) continue;
+      const identity = yield* directoryIdentity(resolved);
+      cwdIdentities.set(resolved, identity);
+      if (identity === rootIdentity) continue;
+      const directory = yield* candidateDirectory(resolved, roots);
+      const gitFile = yield* statOption(path.join(resolved, ".git"));
+      otherDirectories.set(
+        resolved,
+        Option.isSome(directory) && Option.isSome(gitFile) && gitFile.value.type === "File"
+          ? { realPath: directory.value.realPath, identity }
+          : null,
+      );
+    }
+    const otherGitIdentities = yield* readGitIdentities(
+      Array.from(otherDirectories).flatMap(([directory, value]) =>
+        value === null ? [] : [directory],
+      ),
+    );
+    const worktrees = new Map<string, { identity: string; worktree: AgentSessionWorktree }>();
+    for (const [directory, value] of otherDirectories) {
+      if (value === null) continue;
+      const owner = yield* linkedWorktreeOwner(
+        { path: directory, realPath: value.realPath },
+        otherGitIdentities.get(directory),
+        roots,
+      );
+      if (owner?.key === rootIdentity) {
+        worktrees.set(directory, {
+          identity: value.identity,
+          worktree: { path: directory, branch: owner.branch },
+        });
+      }
+    }
+
+    for (const candidate of candidates) {
+      const expanded = expandHomePath(candidate.cwd.trim(), homeDir);
+      if (!path.isAbsolute(expanded)) continue;
+      const resolved = path.resolve(expanded);
+      const linkedWorktree = worktrees.get(resolved);
+      if (linkedWorktree === undefined && cwdIdentities.get(resolved) !== rootIdentity) continue;
 
       for (const transcript of candidate.transcripts) {
         if (
@@ -1702,6 +1872,8 @@ export const make = Effect.gen(function* () {
         eligibleTranscripts.push({
           candidate,
           transcript: { ...transcript, mtimeMs: transcript.mtimeMs },
+          cwdIdentity: linkedWorktree?.identity ?? rootIdentity,
+          worktree: linkedWorktree?.worktree ?? null,
         });
       }
     }
@@ -1772,7 +1944,7 @@ export const make = Effect.gen(function* () {
       return prefixes.flat();
     });
     return Stream.fromIteratorSucceed(eligibleTranscripts.values(), 1).pipe(
-      Stream.mapEffect(({ candidate, transcript }) =>
+      Stream.mapEffect(({ candidate, transcript, cwdIdentity, worktree }) =>
         Effect.gen(function* () {
           const completed = completedByFile.get(
             `${candidate.providerInstanceId}\0${transcript.filePath}`,
@@ -1818,7 +1990,7 @@ export const make = Effect.gen(function* () {
           const expandedCwd = expandHomePath(snapshot.cwd.value.trim(), homeDir);
           if (
             !path.isAbsolute(expandedCwd) ||
-            (yield* directoryIdentity(path.resolve(expandedCwd))) !== rootIdentity
+            (yield* directoryIdentity(path.resolve(expandedCwd))) !== cwdIdentity
           ) {
             return Option.some<AgentSessionRecentThread>({ _tag: "Skipped" });
           }
@@ -1871,6 +2043,7 @@ export const make = Effect.gen(function* () {
             thread:
               savedTitle === undefined ? parsedThread : { ...parsedThread, title: savedTitle },
             source,
+            worktree,
           });
         }).pipe(importReadLock.withPermits(1)),
       ),

@@ -58,6 +58,7 @@ interface ScannerTestInput {
   readonly importedWorkspaceRoots?: ReadonlyArray<string>;
   readonly configBaseDir?: string;
   readonly providerInstances?: ContractServerSettings["providerInstances"];
+  readonly worktreesDirectory?: string;
   readonly processRunner?: Layer.Layer<ProcessRunner.ProcessRunner>;
 }
 
@@ -71,6 +72,9 @@ const layerScannerTest = (input: ScannerTestInput) =>
     Layer.provide(
       Layer.mergeAll(
         ServerSettings.layerTest({
+          ...(input.worktreesDirectory === undefined
+            ? {}
+            : { worktreesDirectory: input.worktreesDirectory }),
           providerInstances: {
             [ProviderInstanceId.make("claudeAgent")]: {
               driver: ProviderDriverKind.make("claudeAgent"),
@@ -826,7 +830,7 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
       }),
     );
 
-    it.effect("skips linked git worktrees and reports the origin of real checkouts", () =>
+    it.effect("counts linked git worktrees toward their main checkout and reports origins", () =>
       Effect.gen(function* () {
         const path = yield* Path.Path;
         const fileSystem = yield* FileSystem.FileSystem;
@@ -850,7 +854,17 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
           path.join(worktree, ".git"),
           `gitdir: ${worktreeGitDir}\n`,
         );
-        yield* fileSystem.makeDirectory(path.join(noRemote, ".git"));
+        // A checkout whose sessions all ran in a worktree nested inside it.
+        const nestedWorktree = path.join(noRemote, ".wt", "wt-1");
+        const nestedGitDir = path.join(noRemote, ".git", "worktrees", "wt-1");
+        yield* fileSystem.makeDirectory(nestedGitDir, { recursive: true });
+        yield* fileSystem.writeFileString(path.join(nestedGitDir, "commondir"), "../..\n");
+        yield* fileSystem.makeDirectory(nestedWorktree, { recursive: true });
+        yield* fileSystem.writeFileString(
+          path.join(nestedWorktree, ".git"),
+          `gitdir: ${nestedGitDir}\n`,
+        );
+        yield* fileSystem.makeDirectory(path.join(noRemote, ".git"), { recursive: true });
         yield* fileSystem.writeFileString(path.join(noRemote, ".git", "config"), "[core]\n");
         const submoduleGitDir = path.join(repo, ".git", "modules", "vendor");
         yield* fileSystem.makeDirectory(submoduleGitDir, { recursive: true });
@@ -863,7 +877,7 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
           `gitdir: ${submoduleGitDir}\n`,
         );
 
-        for (const [index, cwd] of [repo, worktree, plain, noRemote, submodule].entries()) {
+        for (const [index, cwd] of [repo, worktree, plain, nestedWorktree, submodule].entries()) {
           yield* writeTranscript({
             filePath: path.join(claudeHomePath, "projects", `-slug-${index}`, "a.jsonl"),
             contents: claudeSessionLine(cwd),
@@ -874,7 +888,12 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
         const result = yield* runScan({ claudeHomePath, codexHomePath });
 
         expect(
-          result.candidates.map((candidate) => ({ path: candidate.path, git: candidate.git })),
+          result.candidates.map((candidate) => ({
+            path: candidate.path,
+            git: candidate.git,
+            threadCount: candidate.threadCount,
+            lastActiveAt: candidate.lastActiveAt,
+          })),
         ).toEqual([
           {
             path: submodule,
@@ -882,12 +901,21 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
               remoteKey: "gitlab.com/pingdotgg/libs/vendor",
               repository: "pingdotgg/libs/vendor",
             },
+            threadCount: 1,
+            lastActiveAt: "2026-01-05T00:00:00.000Z",
           },
-          { path: noRemote, git: { remoteKey: null, repository: null } },
-          { path: plain, git: null },
+          {
+            path: noRemote,
+            git: { remoteKey: null, repository: null },
+            threadCount: 1,
+            lastActiveAt: "2026-01-04T00:00:00.000Z",
+          },
+          { path: plain, git: null, threadCount: 1, lastActiveAt: "2026-01-03T00:00:00.000Z" },
           {
             path: repo,
             git: { remoteKey: "github.com/pingdotgg/t3code", repository: "pingdotgg/t3code" },
+            threadCount: 2,
+            lastActiveAt: "2026-01-02T00:00:00.000Z",
           },
         ]);
       }),
@@ -959,6 +987,87 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
           expect(threads.map((thread) => thread.providerSessionId)).toEqual(["session-1"]);
           const managedThreads = yield* runRecentThreads({ ...input, workspaceRoot: managed });
           expect(managedThreads).toEqual([]);
+        }),
+    );
+
+    it.effect(
+      "imports linked worktree sessions into the main checkout with their worktree and branch",
+      () =>
+        Effect.gen(function* () {
+          const path = yield* Path.Path;
+          const fileSystem = yield* FileSystem.FileSystem;
+          const nowMs = Date.parse("2026-08-24T12:00:00.000Z");
+          yield* TestClock.setTime(nowMs);
+          const claudeHomePath = yield* makeTempDir("t3code-claude-home-");
+          const codexHomePath = yield* makeTempDir("t3code-codex-home-");
+          const configBaseDir = yield* makeTempDir("t3code-scanner-base-");
+          const customWorktrees = yield* makeTempDir("t3code-custom-worktrees-");
+          const repo = yield* makeTempDir("t3code-workspace-repo-");
+          const sibling = yield* makeTempDir("t3code-workspace-sibling-");
+          yield* fileSystem.makeDirectory(path.join(repo, ".git", "worktrees"), {
+            recursive: true,
+          });
+          yield* fileSystem.writeFileString(path.join(repo, ".git", "config"), "[core]\n");
+          const onBranch = path.join(repo, ".wt", "feature");
+          const detached = path.join(sibling, "detached");
+          const managed = path.join(configBaseDir, "worktrees", "t3code", "sandbox");
+          const customManaged = path.join(customWorktrees, "t3code", "sandbox");
+          const heads = new Map([
+            [onBranch, "ref: refs/heads/feature/x\n"],
+            [detached, "0123456789abcdef0123456789abcdef01234567\n"],
+            [managed, "ref: refs/heads/t3/managed\n"],
+            [customManaged, "ref: refs/heads/t3/custom\n"],
+          ]);
+          for (const [index, [cwd, head]] of [...heads].entries()) {
+            const gitDir = path.join(repo, ".git", "worktrees", `wt-${index}`);
+            yield* fileSystem.makeDirectory(gitDir, { recursive: true });
+            yield* fileSystem.writeFileString(path.join(gitDir, "commondir"), "../..\n");
+            yield* fileSystem.writeFileString(path.join(gitDir, "HEAD"), head);
+            yield* fileSystem.makeDirectory(cwd, { recursive: true });
+            yield* fileSystem.writeFileString(path.join(cwd, ".git"), `gitdir: ${gitDir}\n`);
+          }
+          for (const [index, cwd] of [repo, ...heads.keys()].entries()) {
+            yield* writeTranscript({
+              filePath: path.join(
+                codexHomePath,
+                "sessions",
+                "2026",
+                "08",
+                "24",
+                `rollout-${index}.jsonl`,
+              ),
+              contents: [
+                encodeTranscriptRecord({
+                  type: "session_meta",
+                  payload: { id: `session-${index}`, cwd },
+                }),
+                encodeTranscriptRecord({
+                  type: "event_msg",
+                  payload: { type: "user_message", message: `Work in ${cwd}` },
+                }),
+              ].join("\n"),
+              mtimeMs: nowMs - index * 1_000,
+            });
+          }
+
+          const outcomes = yield* runRecentThreadOutcomes({
+            claudeHomePath,
+            codexHomePath,
+            configBaseDir,
+            worktreesDirectory: customWorktrees,
+            workspaceRoot: repo,
+          });
+          expect(
+            outcomes.flatMap((outcome) =>
+              outcome._tag === "Importable"
+                ? [[outcome.thread.providerSessionId, outcome.worktree]]
+                : [],
+            ),
+          ).toEqual([
+            ["session-0", null],
+            ["session-1", { path: onBranch, branch: "feature/x" }],
+            ["session-2", { path: detached, branch: null }],
+          ]);
         }),
     );
 

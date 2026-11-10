@@ -36,6 +36,16 @@ function makeThread(overrides: Partial<Thread> = {}): Thread {
 }
 
 describe("getOrphanedWorktreePathForThread", () => {
+  it("never offers the worktree of a thread imported from an agent session", () => {
+    const threads = [
+      makeThread({
+        id: ThreadId.make("import:omp:01a1a0d2-d186-776b-baab-ccb67f455adb"),
+        worktreePath: "/repo/.wt/feature-a",
+      }),
+    ];
+    expect(getOrphanedWorktreePathForThread(threads, threads[0]!.id)).toBeNull();
+  });
+
   it("returns null when another thread links to the same worktree", () => {
     const threads = [
       makeThread({

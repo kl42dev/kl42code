@@ -1,5 +1,11 @@
 import * as Schema from "effect/Schema";
-import { IsoDateTime, NonNegativeInt, ProjectId, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import {
+  IsoDateTime,
+  NonNegativeInt,
+  ProjectId,
+  ThreadId,
+  TrimmedNonEmptyString,
+} from "./baseSchemas.ts";
 import { ProviderInstanceId } from "./providerInstance.ts";
 
 export const AgentSessionSource = Schema.Literals(["claudeAgent", "codex", "pi", "omp"]);
@@ -19,6 +25,20 @@ export const AgentSessionImportSource = Schema.Struct({
   birthtimeMs: Schema.NullOr(Schema.Number),
 });
 export type AgentSessionImportSource = typeof AgentSessionImportSource.Type;
+
+const AGENT_SESSION_IMPORT_THREAD_PREFIX = "import:";
+
+/** Deterministic, so a session imported again lands on the same thread. */
+export const agentSessionImportThreadId = (
+  source: Pick<AgentSessionImportSource, "providerInstanceId" | "providerSessionId">,
+): ThreadId =>
+  ThreadId.make(
+    `${AGENT_SESSION_IMPORT_THREAD_PREFIX}${source.providerInstanceId}:${source.providerSessionId}`,
+  );
+
+/** Imported threads may sit in a worktree T3 did not create, so T3 never offers to remove it. */
+export const isAgentSessionImportThreadId = (threadId: ThreadId): boolean =>
+  threadId.startsWith(AGENT_SESSION_IMPORT_THREAD_PREFIX);
 
 export const AgentSessionScanInput = Schema.Struct({});
 export type AgentSessionScanInput = typeof AgentSessionScanInput.Type;

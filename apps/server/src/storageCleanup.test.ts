@@ -2107,6 +2107,36 @@ describe("storage cleanup reports and local file policies", () => {
       }),
     ),
   );
+  it.effect("keeps the checkout of a thread imported from an agent session", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW_MS);
+        const fixture = yield* cleanupFixture();
+        const id = ThreadId.make("import:omp:01a1a0d2-d186-776b-baab-ccb67f455adb");
+        fixture.setThreads([
+          shell({
+            id,
+            lineage: { rootThreadId: id, parentThreadId: null, relationshipToParent: null },
+            branch: "feature",
+            worktreePath: fixture.worktree,
+            archivedAt: at(-DAY_MS),
+          }),
+        ]);
+        yield* fixture.activate(Stream.empty);
+        const [report] = yield* fixture.service.reports.pipe(
+          Stream.filter((report) => report !== null),
+          Stream.take(1),
+          Stream.runCollect,
+        );
+        yield* fixture.service.drain;
+        expect(report).toMatchObject({
+          counts: { removed: 0, kept: 1, failed: 0 },
+          entries: [{ threadId: id, outcome: "kept", reason: "Imported from an agent session" }],
+        });
+        expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
+      }),
+    ),
+  );
   it.live.each(["before-check", "while-measuring"] as const)(
     "keeps a worktree protected by a missing project root (%s)",
     (timing) =>

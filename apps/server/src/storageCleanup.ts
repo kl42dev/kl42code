@@ -1,5 +1,6 @@
 import {
   GitCommandError,
+  isAgentSessionImportThreadId,
   OrchestrationV2AppThreadJson,
   OrchestrationV2ProviderSessionJson,
 } from "@t3tools/contracts";
@@ -927,6 +928,9 @@ const make = Effect.gen(function* () {
       yield* Effect.gen(function* () {
         if (!(yield* fs.exists(worktreePath))) return;
         if (deleted && !settings.worktreeOnDelete) return keep("no rules apply");
+        // Import attaches the session's existing worktree, which T3 did not create.
+        if (members.some((member) => isAgentSessionImportThreadId(member.id)))
+          return keep("imported from an agent session");
         if (members.length > 1 && worktreeOwner(members) === undefined)
           return keep(`shared by ${members.length} threads`);
         if (project === undefined) return keep("project is unavailable");
