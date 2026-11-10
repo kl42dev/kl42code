@@ -18,9 +18,13 @@
 - The mobile app edits OMP model roles and OMP settings, for the machine or a
   project, from **Settings → Providers → OMP → Models and settings**
   ([PR #22](https://github.com/klukacin/t3code-ws/pull/22)).
-- WS mobile builds take the full WS version from `T3CODE_WS_VERSION` and use
-  its series and revision for the iOS build number (`900005.1`) and Android
-  `versionCode` (`900005001`). **About** shows the WS version.
+- WS mobile builds (`APP_VARIANT=wsagency`) require the full WS version in
+  `T3CODE_WS_VERSION` and use its series and revision for the iOS build number
+  (`900005.1`) and Android `versionCode` (`900005001`); **About** shows the WS
+  version. The app version defaults to the WS line's `3.0.0` unless
+  `T3CODE_MOBILE_VERSION` overrides it. A local development or simulator build
+  of the variant sets `T3CODE_WS_LOCAL_BUILD=1` instead and gets no store
+  numbers.
 
 ## Unreleased — candidate 0.1.8-nightly.20261109.ws-900004.2
 
