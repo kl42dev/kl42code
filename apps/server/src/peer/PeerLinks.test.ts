@@ -87,8 +87,9 @@ const serveB = (descriptor: ExecutionEnvironmentDescriptor) =>
 const makeA = (
   descriptor: ExecutionEnvironmentDescriptor,
   secrets?: typeof ServerSecretStore.layer,
+  settings?: ReturnType<typeof ServerSettings.layerTest>,
 ) =>
-  layerLinkingEnvironment(descriptor, secrets).pipe(
+  layerLinkingEnvironment(descriptor, secrets, undefined, settings).pipe(
     Layer.build,
     Effect.map((context) => ({
       links: Context.get(context, PeerLinks.PeerLinks),
@@ -715,3 +716,88 @@ it("reads Node's TLS verification code from anywhere in a cause chain", () => {
   expect(PeerLinks.certificateErrorCode({ cause: { code: "ECONNREFUSED" } })).toBeUndefined();
   expect(PeerLinks.certificateErrorCode(new Error("timed out"))).toBeUndefined();
 });
+
+it.effect("accepts overlay HTTP origins and keeps public HTTP refused", () =>
+  Effect.gen(function* () {
+    for (const host of [
+      "100.101.82.239",
+      "100.64.0.0",
+      "100.127.255.255",
+      "box.ts.net",
+      "[fd7a:115c:a1e0::1]",
+      "localhost",
+      "127.0.0.1",
+      "[::1]",
+    ]) {
+      expect(yield* PeerLinks.peerOrigin(`http://${host}:3773`)).toBe(`http://${host}:3773`);
+    }
+    for (const host of [
+      "8.8.8.8",
+      "100.63.255.255",
+      "100.128.0.0",
+      "studio.nb.dev.lukacin.com",
+      "evilnb.dev.lukacin.com",
+    ]) {
+      expect(
+        (yield* PeerLinks.peerOrigin(`http://${host}:3773`).pipe(Effect.flip)).message,
+      ).toContain("plain http");
+    }
+    expect(
+      yield* PeerLinks.peerOrigin("http://studio.nb.dev.lukacin.com:3773", ["NB.DEV.LUKACIN.COM."]),
+    ).toBe("http://studio.nb.dev.lukacin.com:3773");
+    expect(
+      (yield* PeerLinks.peerOrigin("http://evilnb.dev.lukacin.com:3773", [
+        "nb.dev.lukacin.com",
+      ]).pipe(Effect.flip)).message,
+    ).toContain("plain http");
+  }),
+);
+
+it.effect("ignores IP and single-label overlay suffix trust", () =>
+  Effect.gen(function* () {
+    for (const [host, suffix] of [
+      ["8.8.8.8", "8.8"],
+      ["10.0.0.1", "0.0.1"],
+      ["[2001:4860:4860::8888]", "4860::8888"],
+      ["public.example.com", "com"],
+    ]) {
+      expect(
+        (yield* PeerLinks.peerOrigin(`http://${host}:3773`, [suffix!]).pipe(Effect.flip)).message,
+      ).toContain("plain http");
+    }
+  }),
+);
+
+it.effect("refuses a stored HTTP link after overlay suffix trust is removed", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const b = yield* serveB(box);
+      const suffixes = yield* Ref.make<ReadonlyArray<string>>(["overlay.example.com"]);
+      const settings = Layer.effect(
+        ServerSettings.ServerSettingsService,
+        Effect.gen(function* () {
+          const base = yield* ServerSettings.ServerSettingsService;
+          return {
+            ...base,
+            getSettings: Effect.gen(function* () {
+              return {
+                ...(yield* base.getSettings),
+                trustedOverlayDomainSuffixes: yield* Ref.get(suffixes),
+              };
+            }),
+          };
+        }),
+      ).pipe(Layer.provide(ServerSettings.layerTest({ linkedEnvironmentsEnabled: true })));
+      const a = yield* makeA(laptop, undefined, settings);
+      const pairing = yield* b.auth.issuePairingCredential();
+      yield* a.links.link({ url: b.url, pairingCode: pairing.credential, access: "auto" });
+      const url = "http://studio.overlay.example.com:3773";
+      expect(yield* PeerLinks.peerOrigin(url, ["overlay.example.com"])).toBe(url);
+      yield* a.sql`UPDATE peer_environment_links SET urls_json = ${JSON.stringify([url])}`;
+      yield* Ref.set(suffixes, []);
+      const refused = yield* a.links.resolve(box.environmentId).pipe(Effect.flip);
+      expect(refused.message).toContain("trustedOverlayDomainSuffixes");
+      expect((yield* a.links.list)[0]?.status).toBe("unreachable");
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);

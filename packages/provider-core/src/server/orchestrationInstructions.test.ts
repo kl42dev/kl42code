@@ -83,3 +83,12 @@ describe("T3 device instructions", () => {
     assert.notInclude(t3AcpPromptWithInstructions({ prompt: "Hi.", state }), "## T3 Code devices");
   });
 });
+
+it("only names linked environment tools when enabled", () => {
+  for (const enabled of [false, true]) {
+    const text = t3OrchestrationSystemPrompt(true, false, enabled)!;
+    for (const tool of ["t3_environment_links", "t3_environment_link"]) {
+      assert.equal(text.includes(tool), enabled);
+    }
+  }
+});

@@ -366,6 +366,14 @@ makes the pairing code itself; otherwise paste one from that machine's
 **Settings → Sharing & access**. From a terminal, use
 `t3 environment link <address> --pairing-code <code> --access <mode>`.
 
+Links accept HTTPS, or plain HTTP for loopback, Tailscale hosts and overlay
+addresses in `100.64.0.0/10`. This shared range is also carrier-grade NAT space;
+T3 trusts it as an overlay by convention, without proving encryption. For custom
+overlay names, set `"trustedOverlayDomainSuffixes": ["overlay.example.com"]` in
+the linking server's `settings.json`; changes are picked up automatically. The list defaults to empty;
+it trusts each listed domain and its subdomains without checking DNS results.
+Only list domains whose routes you trust to protect the link's credentials.
+
 You can also ask an agent to link a machine by name, such as "delegate this to
 my vps". It shows a card in the thread where you pick the machine the same way
 and the access, then approve.
