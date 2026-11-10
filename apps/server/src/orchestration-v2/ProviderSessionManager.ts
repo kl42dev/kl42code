@@ -513,8 +513,7 @@ export const layerWithOptions = (
                     resolved.thread.providerInstanceId === providerInstanceId &&
                     resolved.capabilities.has("preview") === browserToolsAvailable &&
                     resolved.capabilities.has("device") === deviceToolsAvailable &&
-                    (yield* mcpSessions.read(threadId))?.linkedEnvironmentsEnabled ===
-                      linkedEnvironmentsEnabled &&
+                    existing.linkedEnvironmentsEnabled === linkedEnvironmentsEnabled &&
                     // A credential issued while the lineage read failed is replaced once it works.
                     (resolved.thread.subagent === true) === subagent
                   ) {

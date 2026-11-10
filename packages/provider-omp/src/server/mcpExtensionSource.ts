@@ -1,3 +1,4 @@
+import { T3_LINKED_ENVIRONMENTS_ENV } from "@t3tools/provider-core/server/mcpSession";
 // No T3 imports inside the string; resolve Omp and typebox from the user's Omp install.
 import { t3OrchestrationInstructions } from "@t3tools/provider-core/server/orchestrationInstructions";
 
@@ -272,7 +273,7 @@ export default async function t3McpExtension(omp: ExtensionAPI) {
     });
   }
   omp.on("before_agent_start", (event) => ({
-    systemPrompt: event.systemPrompt + "\\n\\n" + (process.env.T3_LINKED_ENVIRONMENTS === "true" ? LINKED_ORCHESTRATION_INSTRUCTIONS : ORCHESTRATION_INSTRUCTIONS),
+    systemPrompt: event.systemPrompt + "\\n\\n" + (process.env[${JSON.stringify(T3_LINKED_ENVIRONMENTS_ENV)}] === "true" ? LINKED_ORCHESTRATION_INSTRUCTIONS : ORCHESTRATION_INSTRUCTIONS),
   }));
 }
 `;

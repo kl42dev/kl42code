@@ -53,6 +53,17 @@ async function loadHooks(
 }
 
 describe("Pi orchestration prompt section", () => {
+  it.each([false, true])(
+    "gates linking guidance when enabled=%s",
+    async (linkedEnvironmentsEnabled) => {
+      const bridge = await loadMcpBridge({ linkedEnvironmentsEnabled });
+      const hook = bridge.handlers.get("before_agent_start")!;
+      const result = await hook({ systemPrompt: "base" }, { ui: { notify: assert.fail } });
+      for (const tool of ["t3_environment_links", "t3_environment_link"]) {
+        assert.equal(result!.systemPrompt.includes(tool), linkedEnvironmentsEnabled);
+      }
+    },
+  );
   it.each([
     {
       name: "on Pi builds without prompt sections",

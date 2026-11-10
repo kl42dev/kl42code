@@ -1,3 +1,4 @@
+import * as NodeNet from "node:net";
 import {
   AuthMcpClientAccess,
   AuthMcpRegistrationError,
@@ -181,11 +182,18 @@ export const peerOrigin = (
     !isTailnetHost(parsed.hostname) &&
     // CGNAT space is trusted as an overlay by convention, not proven encrypted.
     !isSharedAddressSpaceHost(parsed.hostname) &&
-    !trustedOverlayDomainSuffixes.some((suffix) => {
-      const domain = normalizeHostname(suffix.trim()).replace(/^\.+/u, "");
-      const host = normalizeHostname(parsed.hostname);
-      return domain.length > 0 && (host === domain || host.endsWith(`.${domain}`));
-    })
+    !(
+      NodeNet.isIP(normalizeHostname(parsed.hostname)) === 0 &&
+      trustedOverlayDomainSuffixes.some((suffix) => {
+        const domain = normalizeHostname(suffix.trim()).replace(/^\.+/u, "");
+        const host = normalizeHostname(parsed.hostname);
+        return (
+          domain.split(".").length >= 2 &&
+          domain.split(".").every((label) => /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/u.test(label)) &&
+          (host === domain || host.endsWith(`.${domain}`))
+        );
+      })
+    )
   ) {
     return Effect.fail(
       new PeerLinkError({
@@ -573,6 +581,9 @@ const make = Effect.gen(function* () {
     now: DateTime.Utc,
   ): Effect.fn.Return<PeerLinkSummary> {
     if (DateTime.isLessThanOrEqualTo(link.expiresAt, now)) return { ...link, status: "expired" };
+    const checked = yield* Effect.forEach(link.urls, checkedPeerOrigin).pipe(Effect.result);
+    if (Result.isFailure(checked))
+      return { ...link, status: "unreachable", lastError: checked.failure.message };
     let label = link.label;
     const answered = yield* Effect.findFirst(link.urls, (url) =>
       answersAs(url, link.environmentId).pipe(
@@ -634,6 +645,7 @@ const make = Effect.gen(function* () {
           message: `The link to ${link.label} expired. Link it again with a new pairing code from ${link.label}.`,
         });
       }
+      yield* Effect.forEach(link.urls, checkedPeerOrigin);
       const stored = yield* secrets.get(row.value.secret_name).pipe(Effect.catch(failStorage));
       if (Option.isNone(stored)) {
         return yield* new PeerLinkError({

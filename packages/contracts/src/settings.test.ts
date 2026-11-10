@@ -538,3 +538,11 @@ describe("server model preferences", () => {
     expect(decodeServerSettingsPatch(input)).toEqual(input);
   });
 });
+
+it("keeps trusted overlay suffixes in the settings file only", () => {
+  const input = { trustedOverlayDomainSuffixes: ["overlay.example.com"] };
+  expect(decodeServerSettings(input).trustedOverlayDomainSuffixes).toEqual(
+    input.trustedOverlayDomainSuffixes,
+  );
+  expect(decodeServerSettingsPatch(input)).toEqual({});
+});
