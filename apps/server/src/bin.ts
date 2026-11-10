@@ -6,11 +6,19 @@ import * as NodeURL from "node:url";
 import { isEntrypoint } from "./entrypoint.ts";
 
 // Loads the CLI outside the launcher's module graph. Packaged builds embed it as a raw asset.
-async function loadCliMain(): Promise<typeof import("./binMain.ts")> {
+async function loadCliMain(): Promise<typeof import("./binMain.ts") | undefined> {
   if (!NodeSea.isSea()) return import("./binMain.ts");
 
   const { resolveLauncherCliRuntime } = await import("./serviceLauncher.ts");
-  const runtime = await resolveLauncherCliRuntime(process.execPath);
+  let runtime: string | undefined;
+  try {
+    runtime = await resolveLauncherCliRuntime(process.execPath);
+  } catch (cause) {
+    const message = cause instanceof Error ? cause.message : String(cause);
+    process.stderr.write(`${message}\n`);
+    process.exitCode = 1;
+    return;
+  }
   if (runtime !== undefined)
     process.execve!(runtime, [runtime, ...process.argv.slice(2)], process.env);
 
@@ -48,7 +56,7 @@ if (
     const { runServiceLauncherCli } = await import("./cli/serviceLauncher.ts");
     await runServiceLauncherCli();
   } else {
-    const { runCliCommand } = await loadCliMain();
-    await runCliCommand();
+    const cli = await loadCliMain();
+    await cli?.runCliCommand();
   }
 }

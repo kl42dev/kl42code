@@ -405,9 +405,18 @@ export async function resolveLauncherCliRuntime(
   }
   // The launcher belongs to its install even when CLI flags or T3CODE_HOME select another home.
   const baseDir = NodePath.dirname(runtimeDir);
-  const { activeVersion } = await readServiceState(NodePath.join(runtimeDir, SERVICE_STATE_FILE));
+  const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+  const recovery = `Run ${quote(runtimePaths(baseDir, "<version>").entryPath)} service install --base-dir ${quote(baseDir)} (replace <version> with a complete installed version).`;
+  const statePath = NodePath.join(runtimeDir, SERVICE_STATE_FILE);
+  const { activeVersion } = await readServiceState(statePath).catch((cause: unknown) => {
+    const missing = cause instanceof Error && "code" in cause && cause.code === "ENOENT";
+    const reason = missing
+      ? `Service state is missing at ${statePath}.`
+      : `Service state at ${statePath} is invalid or unreadable.`;
+    throw new Error(`${reason} ${recovery}`);
+  });
   if (!(await runtimeExists(baseDir, activeVersion))) {
-    throw new Error(`Selected t3@${activeVersion} runtime is missing or incomplete.`);
+    throw new Error(`Selected t3@${activeVersion} runtime is missing or incomplete. ${recovery}`);
   }
   return runtimePaths(baseDir, activeVersion).entryPath;
 }

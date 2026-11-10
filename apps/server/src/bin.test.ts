@@ -20,13 +20,38 @@ const collect = <E>(stream: Stream.Stream<Uint8Array, E>) =>
 
 it.live.runIf(HostProcess.Platform.defaultValue() !== "win32")(
   "runs CLI commands from the active runtime after installation, upgrade, and rollback",
-  () =>
+  (context) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const root = yield* fs.realPath(
         yield* fs.makeTempDirectoryScoped({ prefix: "t3-launcher-cli-" }),
       );
+      const run = (executable: string, args: ReadonlyArray<string>) =>
+        Effect.gen(function* () {
+          const child = yield* spawner.spawn(
+            ChildProcess.make(executable, args, {
+              cwd: root,
+              env: { T3CODE_HOME: NodePath.join(root, "other home") },
+            }),
+          );
+          const [stdout, stderr, exitCode] = yield* Effect.all(
+            [collect(child.stdout), collect(child.stderr), child.exitCode],
+            { concurrency: "unbounded" },
+          );
+          return { stdout, stderr, exitCode: Number(exitCode) };
+        }).pipe(Effect.scoped);
+      // A missing config probes the build capability without generating another executable.
+      const probe = yield* run(process.execPath, [
+        "--build-sea",
+        NodePath.join(root, "missing.json"),
+      ]);
+      if (/Single executable application is disabled|bad option: --build-sea/.test(probe.stderr)) {
+        const reason = `This Node cannot build SEAs: ${probe.stderr.trim()}`;
+        process.stderr.write(`Skipping SEA regression: ${reason}\n`);
+        return context.skip(reason);
+      }
+      assert.include(probe.stderr, "Cannot read single executable configuration", probe.stderr);
       const launcherDir = NodePath.join(root, "runtime/launcher");
       const launcher = NodePath.join(launcherDir, "t3");
       const asset = NodePath.join(root, "binMain.mjs");
@@ -75,20 +100,6 @@ export function runCliCommand() {
         yield* fs.copy(undici, NodePath.join(runtime, "node_modules/undici"));
         yield* fs.writeFileString(NodePath.join(runtime, ".install-complete"), version);
       }
-      const run = (executable: string, args: ReadonlyArray<string>) =>
-        Effect.gen(function* () {
-          const child = yield* spawner.spawn(
-            ChildProcess.make(executable, args, {
-              cwd: root,
-              env: { T3CODE_HOME: NodePath.join(root, "other home") },
-            }),
-          );
-          const [stdout, stderr, exitCode] = yield* Effect.all(
-            [collect(child.stdout), collect(child.stderr), child.exitCode],
-            { concurrency: "unbounded" },
-          );
-          return { stdout, stderr, exitCode: Number(exitCode) };
-        }).pipe(Effect.scoped);
       for (const [activeVersion, status] of [
         ["1.0.0", "pending"],
         ["1.1.0", "committed"],
@@ -128,8 +139,27 @@ export function runCliCommand() {
         exitCode: 0,
       });
       yield* fs.remove(NodePath.join(root, "runtime/versions/1.0.0/.install-complete"));
-      const incomplete = yield* run(launcher, ["--version"]);
-      assert.equal(incomplete.exitCode, 1);
-      assert.include(incomplete.stderr, "Selected t3@1.0.0 runtime is missing or incomplete.");
+      const recovery = `Run '${NodePath.join(root, "runtime/versions/<version>/t3")}' service install --base-dir '${root}' (replace <version> with a complete installed version).`;
+      const runtimeFailure = {
+        stdout: "",
+        stderr: `Selected t3@1.0.0 runtime is missing or incomplete. ${recovery}\n`,
+        exitCode: 1,
+      };
+      assert.deepEqual(yield* run(launcher, ["--version"]), runtimeFailure);
+      yield* fs.remove(NodePath.join(root, "runtime/versions/1.0.0"), { recursive: true });
+      assert.deepEqual(yield* run(launcher, ["--version"]), runtimeFailure);
+      const statePath = NodePath.join(root, "runtime/service-state.json");
+      yield* fs.writeFileString(statePath, "{broken");
+      assert.deepEqual(yield* run(launcher, ["--version"]), {
+        stdout: "",
+        stderr: `Service state at ${statePath} is invalid or unreadable. ${recovery}\n`,
+        exitCode: 1,
+      });
+      yield* fs.remove(statePath);
+      assert.deepEqual(yield* run(launcher, ["--version"]), {
+        stdout: "",
+        stderr: `Service state is missing at ${statePath}. ${recovery}\n`,
+        exitCode: 1,
+      });
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
