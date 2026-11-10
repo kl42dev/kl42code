@@ -6,7 +6,10 @@ import assetLinks from "../web/public/.well-known/assetlinks.json";
 
 // Keep config parsing independent of local env files and build credentials.
 vi.mock("../../scripts/lib/public-config.ts", () => ({
-  loadRepoEnv: () => ({ APP_VARIANT: process.env.APP_VARIANT }),
+  loadRepoEnv: () => ({
+    APP_VARIANT: process.env.APP_VARIANT,
+    T3CODE_WS_VERSION: process.env.T3CODE_WS_VERSION,
+  }),
 }));
 
 afterEach(() => {
@@ -44,4 +47,16 @@ it.each([
     { scheme: "https", host, pathPrefix: "/threads/" },
   ]);
   expect(assetLinks.map((link) => link.target.package_name)).toContain(identifier);
+});
+
+it("numbers WS store builds by series and revision", async () => {
+  vi.stubEnv("T3CODE_WS_VERSION", "0.1.8-nightly.20261109.ws-900004.3");
+  const config = await loadConfig("wsagency");
+  expect(config.ios?.bundleIdentifier).toBe("io.wsagency.t3code");
+  expect(config.ios?.buildNumber).toBe("900004.3");
+  expect(config.android?.versionCode).toBe(900004003);
+  expect(config.extra?.wsVersion).toBe("0.1.8-nightly.20261109.ws-900004.3");
+
+  vi.stubEnv("T3CODE_WS_VERSION", "0.1.8-nightly.20261109.900002");
+  await expect(loadConfig("wsagency")).rejects.toThrow("T3CODE_WS_VERSION must be a WS version");
 });

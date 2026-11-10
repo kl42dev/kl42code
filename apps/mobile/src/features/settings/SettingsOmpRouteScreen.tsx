@@ -1,0 +1,534 @@
+import { useAtomValue } from "@effect/atom-react";
+import type { StaticScreenProps } from "@react-navigation/native";
+import {
+  assignOmpModelRole,
+  canResetOmpSetting,
+  filterOmpSettings,
+  nextLoadedOmpConfiguration,
+  ompCurrentChoice,
+  ompRoleStatus,
+  ompSettingHasChoices,
+  ompSettingsTabs,
+  ompSettingText,
+  parseOmpSettingText,
+  withOmpSetting,
+  type LoadedOmpConfiguration,
+} from "@t3tools/client-runtime/omp-configuration";
+import {
+  isAtomCommandInterrupted,
+  squashAtomCommandFailure,
+  type AtomCommandResult,
+} from "@t3tools/client-runtime/state/runtime";
+import type {
+  EnvironmentId,
+  OmpModelRole,
+  OmpSettingEntry,
+  ProjectId,
+  ProviderInstanceId,
+} from "@t3tools/contracts";
+import type { MenuAction } from "@react-native-menu/menu";
+import { useState, type ReactNode } from "react";
+import { Pressable, TextInput, View } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
+
+import { SymbolView } from "../../components/ui/AppSymbol";
+import { AppText as Text } from "../../components/ui/AppText";
+import { ErrorBanner } from "../../components/ui/ErrorBanner";
+import { ListActionRow } from "../../components/ui/ListActionRow";
+import { ListRowLayout } from "../../components/ui/ListRowLayout";
+import { ListToggleRow } from "../../components/ui/ListToggleRow";
+import { Menu } from "../../components/ui/Menu";
+import { ScreenScrollView } from "../../components/ui/ScreenScrollView";
+import { cn } from "../../lib/cn";
+import { useProjects } from "../../state/entities";
+import { serverEnvironment } from "../../state/server";
+import { useAtomCommand } from "../../state/use-atom-command";
+import { SettingsScreen } from "./components/SettingsScreen";
+import { SettingsSection } from "./components/SettingsSection";
+
+const MACHINE = "machine";
+const UNASSIGNED = "unassigned";
+
+function failureMessage(title: string, result: AtomCommandResult<unknown, unknown>) {
+  if (result._tag !== "Failure" || isAtomCommandInterrupted(result)) return null;
+  const error = squashAtomCommandFailure(result);
+  return `${title}: ${error instanceof Error ? error.message : "The OMP operation failed."}`;
+}
+
+export function SettingsOmpRouteScreen({
+  route,
+}: StaticScreenProps<{
+  readonly environmentId: EnvironmentId;
+  readonly instanceId: ProviderInstanceId;
+}>) {
+  const { environmentId, instanceId } = route.params;
+  return (
+    <OmpConfiguration
+      key={`${environmentId}:${instanceId}`}
+      environmentId={environmentId}
+      instanceId={instanceId}
+    />
+  );
+}
+
+function OmpConfiguration({
+  environmentId,
+  instanceId,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly instanceId: ProviderInstanceId;
+}) {
+  const insets = useSafeAreaInsets();
+  const canReadRoles = useAtomValue(
+    serverEnvironment.getOmpModelRoles.permissionAtom(environmentId),
+  );
+  const canEdit = useAtomValue(serverEnvironment.setOmpSetting.permissionAtom(environmentId));
+  const commandOptions = { reportFailure: false };
+  const getRoles = useAtomCommand(serverEnvironment.getOmpModelRoles, commandOptions);
+  const setRole = useAtomCommand(serverEnvironment.setOmpModelRole, commandOptions);
+  const getSettings = useAtomCommand(serverEnvironment.getOmpSettings, commandOptions);
+  const setSetting = useAtomCommand(serverEnvironment.setOmpSetting, commandOptions);
+  const projects = useProjects().filter(
+    (project) => project.environmentId === environmentId && project.archivedAt == null,
+  );
+
+  const [projectId, setProjectId] = useState<ProjectId | null>(null);
+  const [loaded, setLoaded] = useState<LoadedOmpConfiguration | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [saving, setSaving] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [tab, setTab] = useState("model");
+  const [query, setQuery] = useState("");
+
+  // Only what was read for the selected target is shown or edited; another target's values never are.
+  const current = loaded !== null && loaded.projectId === projectId ? loaded : null;
+  const roles = current?.roles ?? null;
+  const settings = current?.settings ?? null;
+  const target = { instanceId, projectId };
+  const busy = loading || saving !== null;
+  const scopeLabel = projectId === null ? "this machine" : "this project";
+
+  const load = async (nextProjectId: ProjectId | null) => {
+    setLoading(true);
+    setError(null);
+    const input = { instanceId, projectId: nextProjectId };
+    const [nextRoles, nextSettings] = await Promise.all([
+      getRoles({ environmentId, input }),
+      canEdit ? getSettings({ environmentId, input }) : Promise.resolve(null),
+    ]);
+    setLoading(false);
+    setError(
+      failureMessage("Could not read OMP model roles", nextRoles) ??
+        (nextSettings === null
+          ? null
+          : failureMessage("Could not read OMP settings", nextSettings)),
+    );
+    setLoaded((previous) =>
+      nextLoadedOmpConfiguration(previous, nextProjectId, nextRoles, nextSettings),
+    );
+  };
+
+  const changeSetting = async (entry: OmpSettingEntry, change: { readonly value?: unknown }) => {
+    setSaving(entry.path);
+    setError(null);
+    const result = await setSetting({
+      environmentId,
+      input: { ...target, path: entry.path, ...change },
+    });
+    setSaving(null);
+    if (result._tag === "Success") {
+      setLoaded((previous) => withOmpSetting(previous, target.projectId, result.value));
+    } else setError(failureMessage(`Could not change ${entry.label}`, result));
+  };
+
+  const assignRole = async (role: OmpModelRole, model: string | null) => {
+    setSaving(role.role);
+    setError(null);
+    const { storageFailed, result } = await assignOmpModelRole({
+      target,
+      roles,
+      role,
+      model,
+      setSetting: (input) => setSetting({ environmentId, input }),
+      setRole: (input) => setRole({ environmentId, input }),
+    });
+    setSaving(null);
+    if (storageFailed) {
+      setError(failureMessage("Could not turn on per-project model roles", result));
+    } else if (result._tag === "Success") {
+      setLoaded((previous) =>
+        previous === null || previous.projectId !== target.projectId
+          ? previous
+          : { ...previous, roles: result.value },
+      );
+    } else setError(failureMessage(`Could not change the ${role.name} model`, result));
+  };
+
+  const visibleTabs = settings === null ? [] : ompSettingsTabs(settings);
+  const searching = query.trim().length > 0;
+  const shownSettings = settings === null ? [] : filterOmpSettings(settings, tab, query);
+
+  return (
+    <SettingsScreen
+      title="OMP"
+      refresh={{
+        accessibilityLabel: "Reload OMP models and settings",
+        disabled: busy || !canReadRoles,
+        onPress: () => void load(projectId),
+      }}
+    >
+      <ScreenScrollView
+        className="flex-1"
+        contentInsetAdjustmentBehavior="automatic"
+        keyboardShouldPersistTaps="handled"
+        contentContainerClassName="gap-6 px-5 pt-4"
+        contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 18) + 18 }}
+      >
+        {!canReadRoles ? (
+          <Text className="text-foreground-muted">
+            This session can't read OMP's configuration on this environment.
+          </Text>
+        ) : (
+          <>
+            {error ? <ErrorBanner message={error} /> : null}
+            <SettingsSection
+              title="Applies to"
+              footer="OMP keeps a model per role and its own settings, for this machine or per project."
+            >
+              <MenuRow
+                label="Scope"
+                value={
+                  projectId === null
+                    ? "This machine"
+                    : (projects.find((project) => project.id === projectId)?.title ?? "Project")
+                }
+                disabled={busy}
+                actions={[
+                  {
+                    id: MACHINE,
+                    title: "This machine",
+                    state: projectId === null ? "on" : undefined,
+                  },
+                  ...projects.map((project): MenuAction => ({
+                    id: project.id,
+                    title: project.title,
+                    state: project.id === projectId ? "on" : undefined,
+                  })),
+                ]}
+                onSelect={(id) => {
+                  const next =
+                    id === MACHINE
+                      ? null
+                      : (projects.find((project) => project.id === id)?.id ?? null);
+                  if (next === projectId) return;
+                  setProjectId(next);
+                  if (loaded !== null) void load(next);
+                }}
+              />
+            </SettingsSection>
+            {roles === null ? (
+              <SettingsSection title="Model roles">
+                <ListActionRow
+                  icon="arrow.down.circle"
+                  label={loading ? "Loading" : "Load models and settings"}
+                  description="Reads OMP's model roles and settings from this environment."
+                  loading={loading}
+                  disabled={busy}
+                  onPress={() => void load(projectId)}
+                />
+              </SettingsSection>
+            ) : (
+              <SettingsSection
+                title="Model roles"
+                footer={[
+                  roles.active === undefined ? null : `OMP currently starts on ${roles.active}.`,
+                  `Changes are saved for ${scopeLabel} and apply to threads that use “Omp default”.`,
+                ]
+                  .filter(Boolean)
+                  .join(" ")}
+              >
+                {roles.roles.map((role, index) => {
+                  const stored = projectId === null ? role.global : role.project;
+                  const models =
+                    stored !== undefined && !role.models.includes(stored)
+                      ? [stored, ...role.models]
+                      : role.models;
+                  return (
+                    <Separated key={role.role} index={index}>
+                      <MenuRow
+                        label={role.tag === undefined ? role.name : `${role.name} (${role.role})`}
+                        description={[role.effective ?? "OMP chooses", ompRoleStatus(role)]
+                          .filter(Boolean)
+                          .join(" · ")}
+                        value={saving === role.role ? "Saving" : (stored ?? "Not set here")}
+                        disabled={!canEdit || busy}
+                        actions={[
+                          {
+                            id: UNASSIGNED,
+                            title: "Not set here",
+                            state: stored === undefined ? "on" : undefined,
+                          },
+                          ...models.map((model): MenuAction => ({
+                            id: `model:${model}`,
+                            title: model,
+                            state: model === stored ? "on" : undefined,
+                          })),
+                        ]}
+                        onSelect={(id) => {
+                          const model = id === UNASSIGNED ? null : id.slice("model:".length);
+                          if (model === (stored ?? null)) return;
+                          void assignRole(role, model);
+                        }}
+                      />
+                    </Separated>
+                  );
+                })}
+              </SettingsSection>
+            )}
+            {settings === null ? null : (
+              <SettingsSection
+                title="Settings"
+                footer="OMP's own settings, saved in its configuration on this machine. Running threads may need a new session to pick up a change."
+              >
+                <View className="px-4 py-3">
+                  <TextInput
+                    accessibilityLabel="Search OMP settings"
+                    className="rounded-lg border border-border-subtle px-3 py-2 text-base text-foreground"
+                    placeholderTextColorClassName="accent-foreground-muted"
+                    placeholder="Search settings"
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    clearButtonMode="while-editing"
+                    value={query}
+                    onChangeText={setQuery}
+                  />
+                </View>
+                <Separated index={1}>
+                  <MenuRow
+                    label="Group"
+                    value={
+                      searching
+                        ? "All groups"
+                        : (visibleTabs.find((candidate) => candidate.id === tab)?.label ?? tab)
+                    }
+                    disabled={searching}
+                    actions={visibleTabs.map((candidate): MenuAction => ({
+                      id: candidate.id,
+                      title: candidate.label,
+                      state: candidate.id === tab ? "on" : undefined,
+                    }))}
+                    onSelect={setTab}
+                  />
+                </Separated>
+                {shownSettings.map((entry) => (
+                  <Separated key={entry.path} index={1}>
+                    <OmpSettingRow
+                      key={`${entry.path}:${ompSettingText(entry.value)}`}
+                      entry={entry}
+                      disabled={!canEdit || busy}
+                      saving={saving === entry.path}
+                      onChange={(value) => void changeSetting(entry, { value })}
+                      onReset={() => void changeSetting(entry, {})}
+                      onInvalid={() => setError(`${entry.label} must be valid JSON.`)}
+                    />
+                  </Separated>
+                ))}
+                {shownSettings.length === 0 ? (
+                  <Separated index={1}>
+                    <ListRowLayout
+                      label="No settings match"
+                      description="Try another search or group."
+                    />
+                  </Separated>
+                ) : null}
+              </SettingsSection>
+            )}
+          </>
+        )}
+      </ScreenScrollView>
+    </SettingsScreen>
+  );
+}
+
+function Separated(props: { readonly index: number; readonly children: ReactNode }) {
+  return (
+    <View className={cn(props.index > 0 && "border-t border-border-subtle")}>{props.children}</View>
+  );
+}
+
+function MenuRow(props: {
+  readonly label: string;
+  readonly description?: string;
+  readonly meta?: ReactNode;
+  readonly value: string;
+  readonly disabled?: boolean;
+  readonly actions: MenuAction[];
+  readonly onSelect: (id: string) => void;
+}) {
+  const row = (
+    <ListRowLayout
+      label={props.label}
+      description={props.description}
+      meta={props.meta}
+      detail={props.value}
+      disabled={props.disabled}
+      accessory={
+        <SymbolView
+          name="chevron.down"
+          size={14}
+          tintColorClassName="accent-chevron"
+          type="monochrome"
+        />
+      }
+    />
+  );
+  if (props.disabled || props.actions.length === 0) return row;
+  return (
+    <Menu
+      accessible
+      accessibilityRole="button"
+      accessibilityLabel={`${props.label}, ${props.value}`}
+      title={props.label}
+      actions={props.actions}
+      onPressAction={({ nativeEvent }) => props.onSelect(nativeEvent.event)}
+    >
+      <Pressable className="active:opacity-70">{row}</Pressable>
+    </Menu>
+  );
+}
+
+function OmpSettingRow(props: {
+  readonly entry: OmpSettingEntry;
+  readonly disabled: boolean;
+  readonly saving: boolean;
+  readonly onChange: (value: unknown) => void;
+  readonly onReset: () => void;
+  readonly onInvalid: () => void;
+}) {
+  const { entry } = props;
+  const [draft, setDraft] = useState<string | null>(null);
+  const status = props.saving ? "Saving…" : (entry.warning ?? entry.group);
+  const meta =
+    status !== undefined || (!props.disabled && canResetOmpSetting(entry)) ? (
+      <View className="flex-row flex-wrap items-center gap-3">
+        {status ? (
+          <Text textRole="footnote" className="text-foreground-muted">
+            {status}
+          </Text>
+        ) : null}
+        {!props.disabled && canResetOmpSetting(entry) ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`Reset ${entry.label}`}
+            hitSlop={8}
+            onPress={props.onReset}
+          >
+            <Text textRole="footnote" className="font-t3-medium text-primary-text">
+              Reset
+            </Text>
+          </Pressable>
+        ) : null}
+      </View>
+    ) : undefined;
+
+  if (entry.kind === "boolean") {
+    return (
+      <View>
+        <ListToggleRow
+          label={entry.label}
+          description={entry.description}
+          disabled={props.disabled}
+          value={entry.value === true}
+          onValueChange={(checked) => props.onChange(checked)}
+        />
+        {meta ? <View className="-mt-2 px-4 pb-3">{meta}</View> : null}
+      </View>
+    );
+  }
+  if (ompSettingHasChoices(entry)) {
+    const current = ompCurrentChoice(entry);
+    return (
+      <MenuRow
+        label={entry.label}
+        description={entry.description}
+        meta={meta}
+        value={entry.options?.find((option) => option.value === current)?.label ?? current}
+        disabled={props.disabled}
+        actions={(entry.options ?? []).map((option) => ({
+          id: option.value,
+          title: option.label,
+          state: option.value === current ? "on" : undefined,
+        }))}
+        onSelect={(value) => {
+          if (value !== current) props.onChange(value);
+        }}
+      />
+    );
+  }
+  if (entry.kind === "multiselect") {
+    const selected = Array.isArray(entry.value) ? entry.value.map(String) : [];
+    const labels = (entry.options ?? [])
+      .filter((option) => selected.includes(option.value))
+      .map((option) => option.label);
+    return (
+      <MenuRow
+        label={entry.label}
+        description={entry.description}
+        meta={meta}
+        value={labels.length === 0 ? "None" : labels.join(", ")}
+        disabled={props.disabled}
+        actions={(entry.options ?? []).map((option) => ({
+          id: option.value,
+          title: option.label,
+          state: selected.includes(option.value) ? "on" : undefined,
+        }))}
+        onSelect={(value) =>
+          props.onChange(
+            selected.includes(value)
+              ? selected.filter((candidate) => candidate !== value)
+              : [...selected, value],
+          )
+        }
+      />
+    );
+  }
+  const stored = entry.secret === true ? "" : ompSettingText(entry.value);
+  const text = draft ?? stored;
+  const commit = () => {
+    if (draft === null || draft === stored) return;
+    const parsed = parseOmpSettingText(entry, draft);
+    if (!parsed.ok) {
+      props.onInvalid();
+      return;
+    }
+    setDraft(null);
+    props.onChange(parsed.value);
+  };
+  return (
+    <View className={cn("gap-2 px-4 py-3", props.disabled && "opacity-45")}>
+      <Text textRole="body" className="text-foreground">
+        {entry.label}
+      </Text>
+      {entry.description ? (
+        <Text textRole="footnote" className="text-foreground-muted">
+          {entry.description}
+        </Text>
+      ) : null}
+      {meta}
+      <TextInput
+        accessibilityLabel={entry.label}
+        className="rounded-lg border border-border-subtle px-3 py-2 text-base text-foreground"
+        placeholderTextColorClassName="accent-foreground-muted"
+        placeholder={entry.secret === true && entry.isSet ? "Stored" : undefined}
+        secureTextEntry={entry.secret === true}
+        autoCapitalize="none"
+        autoCorrect={false}
+        editable={!props.disabled}
+        returnKeyType="done"
+        value={text}
+        onChangeText={setDraft}
+        onEndEditing={commit}
+      />
+    </View>
+  );
+}

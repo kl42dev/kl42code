@@ -1,5 +1,13 @@
 # WS changelog
 
+## Unreleased — candidate 0.1.8-nightly.20261109.ws-900004.3
+
+- The mobile app edits OMP model roles and OMP settings, for the machine or a
+  project, from **Settings → Providers → OMP → Models and settings**.
+- WS mobile builds take the full WS version from `T3CODE_WS_VERSION` and use
+  its series and revision for the iOS build number (`900004.3`) and Android
+  `versionCode` (`900004003`). **About** shows the WS version.
+
 ## Unreleased — candidate 0.1.8-nightly.20261109.ws-900004.2
 
 - **Import existing sessions** now finds sessions recorded in linked git

@@ -112,7 +112,11 @@ function AppSettingsSection() {
       <View className="items-end">
         <Text className="text-lg text-foreground-muted">{versionLabel}</Text>
         {Constants.expoConfig?.extra?.appVariant === "wsagency" ? (
-          <Text className="text-xs text-foreground-muted">WS · OMP support</Text>
+          <Text className="text-xs text-foreground-muted">
+            {Constants.expoConfig?.extra?.wsVersion
+              ? `WS ${Constants.expoConfig.extra.wsVersion} · OMP support`
+              : "WS · OMP support"}
+          </Text>
         ) : null}
         {statusLabel ? (
           <Text className="text-xs text-foreground-muted/70">{statusLabel}</Text>

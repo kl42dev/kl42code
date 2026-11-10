@@ -2,12 +2,24 @@ import { useAtomValue } from "@effect/atom-react";
 import type {
   EnvironmentId,
   OmpModelRole,
-  OmpModelRolesState,
   OmpSettingEntry,
-  OmpSettingsState,
   ProjectId,
   ProviderInstanceId,
 } from "@t3tools/contracts";
+import {
+  assignOmpModelRole,
+  canResetOmpSetting,
+  filterOmpSettings,
+  nextLoadedOmpConfiguration,
+  ompCurrentChoice,
+  ompRoleStatus,
+  ompSettingHasChoices,
+  ompSettingsTabs,
+  ompSettingText,
+  parseOmpSettingText,
+  withOmpSetting,
+  type LoadedOmpConfiguration,
+} from "@t3tools/client-runtime/omp-configuration";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
@@ -38,8 +50,6 @@ interface OmpConfigurationSectionProps {
 
 const MACHINE = "machine";
 const UNASSIGNED = "unassigned";
-// Terminal rendering and input settings change nothing in T3.
-const TERMINAL_ONLY_TABS: ReadonlySet<string> = new Set(["appearance"]);
 
 function reportFailure(title: string, result: AtomCommandResult<unknown, unknown>) {
   if (result._tag !== "Failure" || isAtomCommandInterrupted(result)) return;
@@ -49,35 +59,6 @@ function reportFailure(title: string, result: AtomCommandResult<unknown, unknown
     title,
     description: error instanceof Error ? error.message : "The OMP operation failed.",
   });
-}
-
-interface LoadedConfiguration {
-  readonly projectId: ProjectId | null;
-  readonly roles: OmpModelRolesState;
-  readonly settings: OmpSettingsState | null;
-}
-
-// OMP lists -1 as "default" among numeric choices and accepts either spelling back.
-function choiceMatches(option: string, value: unknown): boolean {
-  return (option === "default" ? -1 : Number(option)) === value;
-}
-
-function settingText(value: unknown): string {
-  if (value === undefined || value === null) return "";
-  return typeof value === "object" ? JSON.stringify(value) : String(value);
-}
-
-/** Text controls carry JSON for list and map settings; everything else is sent as typed. */
-function parseSettingText(
-  entry: OmpSettingEntry,
-  text: string,
-): { readonly ok: true; readonly value: unknown } | { readonly ok: false } {
-  if (entry.valueType !== "array" && entry.valueType !== "record") return { ok: true, value: text };
-  try {
-    return { ok: true, value: JSON.parse(text || (entry.valueType === "array" ? "[]" : "{}")) };
-  } catch {
-    return { ok: false };
-  }
 }
 
 function OmpSettingControl(props: {
@@ -97,12 +78,8 @@ function OmpSettingControl(props: {
       />
     );
   }
-  if ((entry.kind === "enum" || entry.kind === "submenu") && (entry.options?.length ?? 0) > 0) {
-    const current =
-      entry.valueType === "number"
-        ? (entry.options?.find((option) => choiceMatches(option.value, entry.value))?.value ??
-          settingText(entry.value))
-        : settingText(entry.value);
+  if (ompSettingHasChoices(entry)) {
+    const current = ompCurrentChoice(entry);
     return (
       <Select
         value={current}
@@ -156,11 +133,11 @@ function OmpSettingControl(props: {
       </div>
     );
   }
-  const stored = entry.secret === true ? "" : settingText(entry.value);
+  const stored = entry.secret === true ? "" : ompSettingText(entry.value);
   const text = draft ?? stored;
   const commit = () => {
     if (draft === null || draft === stored) return;
-    const parsed = parseSettingText(entry, draft);
+    const parsed = parseOmpSettingText(entry, draft);
     if (!parsed.ok) {
       toastManager.add({ type: "error", title: `${entry.label} must be valid JSON` });
       return;
@@ -187,19 +164,6 @@ function OmpSettingControl(props: {
   );
 }
 
-function roleStatus(role: OmpModelRole): string | undefined {
-  if (role.effective === undefined) return "Not assigned. OMP picks a model itself.";
-  const source =
-    role.provenance === "project"
-      ? "this project"
-      : role.provenance === "global"
-        ? "this machine"
-        : role.provenance;
-  return role.resolved === undefined
-    ? `${role.effective} from ${source} is unavailable.`
-    : `Set for ${source}.`;
-}
-
 export function OmpConfigurationSection(props: OmpConfigurationSectionProps) {
   const { environmentId, instanceId } = props;
   const canReadRoles = useAtomValue(
@@ -212,7 +176,7 @@ export function OmpConfigurationSection(props: OmpConfigurationSectionProps) {
   const setSetting = useAtomCommand(serverEnvironment.setOmpSetting, { reportFailure: false });
 
   const [projectId, setProjectId] = useState<ProjectId | null>(null);
-  const [loaded, setLoaded] = useState<LoadedConfiguration | null>(null);
+  const [loaded, setLoaded] = useState<LoadedOmpConfiguration | null>(null);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState<string | null>(null);
   const [tab, setTab] = useState("model");
@@ -240,16 +204,9 @@ export function OmpConfigurationSection(props: OmpConfigurationSectionProps) {
     if (nextSettings !== null && nextSettings._tag !== "Success") {
       reportFailure("Could not read OMP settings", nextSettings);
     }
-    setLoaded((previous) => {
-      const same = previous !== null && previous.projectId === nextProjectId ? previous : null;
-      const nextRoleState = nextRoles._tag === "Success" ? nextRoles.value : same?.roles;
-      if (nextRoleState === undefined) return null;
-      return {
-        projectId: nextProjectId,
-        roles: nextRoleState,
-        settings: nextSettings?._tag === "Success" ? nextSettings.value : (same?.settings ?? null),
-      };
-    });
+    setLoaded((previous) =>
+      nextLoadedOmpConfiguration(previous, nextProjectId, nextRoles, nextSettings),
+    );
   };
 
   const changeSetting = async (entry: OmpSettingEntry, change: { readonly value?: unknown }) => {
@@ -263,40 +220,23 @@ export function OmpConfigurationSection(props: OmpConfigurationSectionProps) {
       reportFailure(`Could not change ${entry.label}`, result);
       return;
     }
-    setLoaded((previous) =>
-      previous === null || previous.projectId !== target.projectId || previous.settings === null
-        ? previous
-        : {
-            ...previous,
-            settings: {
-              ...previous.settings,
-              settings: previous.settings.settings.map((candidate) =>
-                candidate.path === entry.path ? result.value : candidate,
-              ),
-            },
-          },
-    );
+    setLoaded((previous) => withOmpSetting(previous, target.projectId, result.value));
   };
 
   const assignRole = async (role: OmpModelRole, model: string | null) => {
     setSaving(role.role);
-    if (projectRoles && roles?.storage !== "project") {
-      const storage = await setSetting({
-        environmentId,
-        input: { ...target, path: "modelRoleStorage", value: "project" },
-      });
-      if (storage._tag !== "Success") {
-        setSaving(null);
-        reportFailure("Could not turn on per-project model roles", storage);
-        return;
-      }
-    }
-    const result = await setRole({
-      environmentId,
-      input: { ...target, role: role.role, model, scope: projectRoles ? "project" : "global" },
+    const { storageFailed, result } = await assignOmpModelRole({
+      target,
+      roles,
+      role,
+      model,
+      setSetting: (input) => setSetting({ environmentId, input }),
+      setRole: (input) => setRole({ environmentId, input }),
     });
     setSaving(null);
-    if (result._tag === "Success") {
+    if (storageFailed) {
+      reportFailure("Could not turn on per-project model roles", result);
+    } else if (result._tag === "Success") {
       setLoaded((previous) =>
         previous === null || previous.projectId !== target.projectId
           ? previous
@@ -308,17 +248,8 @@ export function OmpConfigurationSection(props: OmpConfigurationSectionProps) {
   if (!canReadRoles) return null;
 
   const scopeLabel = projectRoles ? "this project" : "this machine";
-  const visibleTabs = settings?.tabs.filter((candidate) => !TERMINAL_ONLY_TABS.has(candidate.id));
-  const needle = query.trim().toLowerCase();
-  const shownSettings =
-    settings?.settings.filter(
-      (entry) =>
-        entry.visible &&
-        !TERMINAL_ONLY_TABS.has(entry.tab) &&
-        (needle.length === 0
-          ? entry.tab === tab
-          : `${entry.label} ${entry.description} ${entry.path}`.toLowerCase().includes(needle)),
-    ) ?? [];
+  const visibleTabs = settings === null ? undefined : ompSettingsTabs(settings);
+  const shownSettings = settings === null ? [] : filterOmpSettings(settings, tab, query);
 
   return (
     <SettingsSection
@@ -384,7 +315,7 @@ export function OmpConfigurationSection(props: OmpConfigurationSectionProps) {
                 key={role.role}
                 title={role.tag === undefined ? role.name : `${role.name} (${role.role})`}
                 description={role.effective ?? "OMP chooses"}
-                status={roleStatus(role)}
+                status={ompRoleStatus(role)}
                 control={
                   <Select
                     value={stored ?? UNASSIGNED}
@@ -433,7 +364,7 @@ export function OmpConfigurationSection(props: OmpConfigurationSectionProps) {
                     </div>
                     <Select
                       value={tab}
-                      disabled={needle.length > 0}
+                      disabled={query.trim().length > 0}
                       onValueChange={(value) => {
                         if (value !== null) setTab(value);
                       }}
@@ -461,11 +392,7 @@ export function OmpConfigurationSection(props: OmpConfigurationSectionProps) {
                   description={entry.description}
                   status={entry.warning ?? entry.group}
                   resetAction={
-                    entry.isSet &&
-                    canEdit &&
-                    // OMP withholds a stored credential's value, so it never matches a default.
-                    (entry.secret === true ||
-                      settingText(entry.value) !== settingText(entry.defaultValue)) ? (
+                    canEdit && canResetOmpSetting(entry) ? (
                       <Button
                         type="button"
                         size="xs"
@@ -479,7 +406,7 @@ export function OmpConfigurationSection(props: OmpConfigurationSectionProps) {
                   }
                   control={
                     <OmpSettingControl
-                      key={`${entry.path}:${settingText(entry.value)}`}
+                      key={`${entry.path}:${ompSettingText(entry.value)}`}
                       entry={entry}
                       disabled={!canEdit || busy}
                       onChange={(value) => void changeSetting(entry, { value })}

@@ -127,6 +127,25 @@ function resolveAppVariant(value: string | undefined): AppVariant {
 }
 
 const variant = VARIANT_CONFIG[APP_VARIANT];
+const wsRelease = APP_VARIANT === "wsagency" ? parseWsVersion(repoEnv.T3CODE_WS_VERSION) : null;
+
+// Store build numbers must grow with every WS build, so they come from the series and revision.
+function parseWsVersion(value: string | undefined) {
+  if (!value) return null;
+  const match = /^\d+\.\d+\.\d+-nightly\.\d{8}\.ws-(\d{6})\.([1-9]\d{0,2})$/.exec(value);
+  if (!match) {
+    throw new Error(
+      "T3CODE_WS_VERSION must be a WS version such as 0.1.8-nightly.20261109.ws-900004.3.",
+    );
+  }
+  const series = Number(match[1]);
+  const revision = Number(match[2]);
+  return {
+    version: value,
+    buildNumber: `${series}.${revision}`,
+    versionCode: series * 1000 + revision,
+  };
+}
 // Copied thread links open the app. app.t3.codes/.well-known lists every variant's identifiers.
 const HOSTED_APP_HOST = "app.t3.codes";
 const iosBundleIdentifier = isIosPersonalTeamBuild
@@ -265,7 +284,7 @@ const config: ExpoConfig = {
     supportsTablet: true,
     requireFullScreen: process.env.T3_SHOWCASE_CAPTURE_BUILD === "1",
     bundleIdentifier: iosBundleIdentifier,
-    ...(APP_VARIANT === "wsagency" ? { buildNumber: "2" } : {}),
+    ...(APP_VARIANT === "wsagency" ? { buildNumber: wsRelease?.buildNumber ?? "2" } : {}),
     // Avoid Personal Team fallback: it cannot sign App Groups, Apple sign-in or push entitlements.
     appleTeamId: APP_VARIANT === "wsagency" ? "5X68L55TNU" : "ARK85ZXQ4Z",
     associatedDomains:
@@ -310,6 +329,7 @@ const config: ExpoConfig = {
   android: {
     icon: variant.assets.appIcon,
     package: variant.androidPackage,
+    ...(wsRelease ? { versionCode: wsRelease.versionCode } : {}),
     ...(repoEnv.T3CODE_ANDROID_GOOGLE_SERVICES_FILE
       ? { googleServicesFile: repoEnv.T3CODE_ANDROID_GOOGLE_SERVICES_FILE }
       : {}),
@@ -477,6 +497,7 @@ const config: ExpoConfig = {
   ],
   extra: {
     appVariant: APP_VARIANT,
+    wsVersion: wsRelease?.version ?? null,
     secretsFeatureEnabled: ["1", "true"].includes(
       process.env.T3CODE_FEATURE_SECRETS?.trim().toLowerCase() ?? "",
     ),
