@@ -3,6 +3,7 @@
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Config from "effect/Config";
+import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -87,6 +88,15 @@ export class CliArchiveInputMissingError extends Schema.TaggedError<CliArchiveIn
 ) {
   override get message(): string {
     return `Missing ${this.inputPath}. ${this.hint}`;
+  }
+}
+
+export class CliArchivePreparedLibatomicError extends Schema.TaggedError<CliArchivePreparedLibatomicError>()(
+  "CliArchivePreparedLibatomicError",
+  { dir: Schema.String, reason: Schema.String },
+) {
+  override get message(): string {
+    return `${this.dir} is not a usable libatomic bundle: ${this.reason}. Create one with \`node scripts/build-cli-archive.ts prepare-linux-libatomic\`.`;
   }
 }
 
@@ -261,6 +271,263 @@ const stageWebClient = Effect.fn("stageWebClient")(function* (source: string, ta
   }
 });
 
+interface LibatomicNotice {
+  readonly pkg: string;
+  readonly version: string;
+  readonly source: string;
+}
+
+const libatomicLicense = (notice: LibatomicNotice, license: string) =>
+  [
+    `libatomic.so.1 is copied from the Ubuntu package ${notice.pkg} ${notice.version}.`,
+    `Source: ${notice.source}`,
+    "",
+    license,
+  ].join("\n");
+
+const parseLibatomicNotice = (text: string): LibatomicNotice | undefined => {
+  const match =
+    /^libatomic\.so\.1 is copied from the Ubuntu package (\S+) (\S+)\.\nSource: (https:\/\/launchpad\.net\/ubuntu\/\+source\/\S+)\n\n/.exec(
+      text,
+    );
+  return match ? { pkg: match[1]!, version: match[2]!, source: match[3]! } : undefined;
+};
+
+// Vendored because CI runner images strip /usr/share/doc.
+const readVendoredLibatomicLicense = Effect.fn("readVendoredLibatomicLicense")(function* (
+  repoRoot: string,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  return yield* fs.readFileString(path.join(repoRoot, "scripts/licenses/libatomic.LICENSE"));
+});
+
+const ELF_MACHINE_ARCH: Readonly<Record<number, BuildArch>> = { 62: "x64", 183: "arm64" };
+
+/** The arch of a 64-bit little-endian ELF shared object, or undefined for anything else. */
+export function linuxSharedObjectArch(bytes: Uint8Array): BuildArch | undefined {
+  const isElf64Le =
+    bytes.length >= 20 &&
+    bytes[0] === 0x7f &&
+    bytes[1] === 0x45 &&
+    bytes[2] === 0x4c &&
+    bytes[3] === 0x46 &&
+    bytes[4] === 2 &&
+    bytes[5] === 1;
+  if (!isElf64Le) return undefined;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const sharedObject = view.getUint16(16, true) === 3;
+  return sharedObject ? ELF_MACHINE_ARCH[view.getUint16(18, true)] : undefined;
+}
+
+const sha256 = (bytes: Uint8Array) =>
+  Effect.flatMap(Effect.service(Digest.Digest), (digest) => digest.digestHex(Digest.sha256, bytes));
+
+export const LINUX_LIBATOMIC_DIR_ENV = "T3CODE_CLI_LINUX_LIBATOMIC_DIR";
+const LIBATOMIC = "libatomic.so.1";
+const LIBATOMIC_LICENSE = "libatomic.so.1.LICENSE";
+const LIBATOMIC_PROVENANCE = "provenance.json";
+
+const LibatomicProvenance = Schema.Struct({
+  package: Schema.String,
+  version: Schema.String,
+  source: Schema.String,
+  arch: BuildArch,
+  preparedFrom: Schema.Struct({ file: Schema.String, sha256: Schema.NullOr(Schema.String) }),
+  sha256: Schema.Struct({ [LIBATOMIC]: Schema.String, [LIBATOMIC_LICENSE]: Schema.String }),
+});
+const decodeLibatomicProvenance = Schema.decodeEffect(Schema.fromJsonString(LibatomicProvenance));
+const encodeLibatomicProvenance = Schema.encodeEffect(Schema.fromJsonString(LibatomicProvenance));
+
+/** Checks a prepared-libatomic bundle for the target arch; nothing in it may be a link or extra file. */
+export const readPreparedLibatomic = Effect.fn("readPreparedLibatomic")(function* (input: {
+  readonly dir: string;
+  readonly arch: BuildArch;
+  readonly repoRoot: string;
+}) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const reject = (reason: string) =>
+    Effect.fail(new CliArchivePreparedLibatomicError({ dir: input.dir, reason }));
+  const dirInfo = yield* fs.lstat(input.dir).pipe(Effect.option);
+  if (Option.isNone(dirInfo) || dirInfo.value.type !== "Directory") {
+    return yield* reject("it is not a directory");
+  }
+  const expected = [LIBATOMIC, LIBATOMIC_LICENSE, LIBATOMIC_PROVENANCE];
+  const unexpected = (yield* fs.readDirectory(input.dir)).filter(
+    (entry) => !expected.includes(entry),
+  );
+  if (unexpected.length > 0) {
+    return yield* reject(`unexpected entries ${unexpected.join(", ")}`);
+  }
+  for (const name of expected) {
+    const info = yield* fs.lstat(path.join(input.dir, name)).pipe(Effect.option);
+    if (Option.isNone(info)) return yield* reject(`missing ${name}`);
+    if (info.value.type !== "File") {
+      return yield* reject(`${name} is a ${info.value.type}, not a regular file`);
+    }
+  }
+
+  const libatomic = yield* fs.readFile(path.join(input.dir, LIBATOMIC));
+  const arch = linuxSharedObjectArch(libatomic);
+  if (arch !== input.arch) {
+    return yield* reject(
+      `${LIBATOMIC} is ${arch ? `a linux-${arch}` : "not a 64-bit little-endian ELF"} shared object, expected linux-${input.arch}`,
+    );
+  }
+  const licenseBytes = yield* fs.readFile(path.join(input.dir, LIBATOMIC_LICENSE));
+  const license = new TextDecoder().decode(licenseBytes);
+  const notice = parseLibatomicNotice(license);
+  if (
+    notice === undefined ||
+    license !== libatomicLicense(notice, yield* readVendoredLibatomicLicense(input.repoRoot))
+  ) {
+    return yield* reject(
+      `${LIBATOMIC_LICENSE} must be the Ubuntu package and source notice followed by scripts/licenses/libatomic.LICENSE`,
+    );
+  }
+  const provenance = yield* fs.readFileString(path.join(input.dir, LIBATOMIC_PROVENANCE)).pipe(
+    Effect.flatMap(decodeLibatomicProvenance),
+    Effect.catch(() => reject(`${LIBATOMIC_PROVENANCE} is not valid`)),
+  );
+  if (
+    provenance.arch !== input.arch ||
+    provenance.package !== notice.pkg ||
+    provenance.version !== notice.version ||
+    provenance.source !== notice.source ||
+    provenance.sha256[LIBATOMIC] !== (yield* sha256(libatomic)) ||
+    provenance.sha256[LIBATOMIC_LICENSE] !== (yield* sha256(licenseBytes))
+  ) {
+    return yield* reject(`${LIBATOMIC_PROVENANCE} does not match the bundled files`);
+  }
+  return { libatomic, license, provenance };
+});
+
+/** Turns libatomic from a Linux-built archive or its extracted tree into a bundle a non-Linux host can package. */
+export const prepareLinuxLibatomic = Effect.fn("prepareLinuxLibatomic")(function* (input: {
+  readonly from: string;
+  readonly outputDir: string;
+}) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const repoRoot = yield* RepoRoot;
+  const from = path.resolve(input.from);
+  const reject = (reason: string) =>
+    Effect.fail(new CliArchivePreparedLibatomicError({ dir: from, reason }));
+  const fromInfo = yield* fs.stat(from);
+  let root = from;
+  let archiveSha256: string | null = null;
+  if (fromInfo.type === "File") {
+    archiveSha256 = yield* sha256(yield* fs.readFile(from));
+    root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-libatomic-" });
+    yield* runCommand(ChildProcess.make("tar", ["-xzf", from, "-C", root]), "tar (extract)");
+  }
+  // Accept the archive's content directory or a directory holding only that.
+  const children = yield* fs.readDirectory(root);
+  const libDir =
+    !children.includes("lib") && children.length === 1
+      ? path.join(root, children[0]!, "lib")
+      : path.join(root, "lib");
+  for (const name of [LIBATOMIC, LIBATOMIC_LICENSE]) {
+    const info = yield* fs.lstat(path.join(libDir, name)).pipe(Effect.option);
+    if (Option.isNone(info) || info.value.type !== "File") {
+      return yield* reject(`${path.relative(root, path.join(libDir, name))} is not a regular file`);
+    }
+  }
+  const libatomic = yield* fs.readFile(path.join(libDir, LIBATOMIC));
+  const arch = linuxSharedObjectArch(libatomic);
+  const notice = parseLibatomicNotice(
+    yield* fs.readFileString(path.join(libDir, LIBATOMIC_LICENSE)),
+  );
+  if (arch === undefined) return yield* reject(`${LIBATOMIC} is not a 64-bit ELF shared object`);
+  if (notice === undefined) {
+    return yield* reject(`${LIBATOMIC_LICENSE} lacks the Ubuntu package and source notice`);
+  }
+
+  const outputDir = path.resolve(input.outputDir);
+  if ((yield* fs.readDirectory(outputDir).pipe(Effect.orElseSucceed(() => []))).length > 0) {
+    return yield* reject(`the output directory ${outputDir} is not empty`);
+  }
+  yield* fs.makeDirectory(outputDir, { recursive: true });
+  // The notice comes from the Linux build; the license text is this checkout's, as a native build writes it.
+  const license = new TextEncoder().encode(
+    libatomicLicense(notice, yield* readVendoredLibatomicLicense(repoRoot)),
+  );
+  yield* fs.writeFile(path.join(outputDir, LIBATOMIC), libatomic);
+  yield* fs.writeFile(path.join(outputDir, LIBATOMIC_LICENSE), license);
+  const provenance: typeof LibatomicProvenance.Type = {
+    package: notice.pkg,
+    version: notice.version,
+    source: notice.source,
+    arch,
+    preparedFrom: { file: path.basename(from), sha256: archiveSha256 },
+    sha256: {
+      [LIBATOMIC]: yield* sha256(libatomic),
+      [LIBATOMIC_LICENSE]: yield* sha256(license),
+    },
+  };
+  yield* fs.writeFileString(
+    path.join(outputDir, LIBATOMIC_PROVENANCE),
+    `${yield* encodeLibatomicProvenance(provenance)}\n`,
+  );
+  yield* Effect.log(
+    `[cli-archive] Prepared linux-${arch} ${LIBATOMIC} (${notice.pkg} ${notice.version}) in ${outputDir}.`,
+  );
+  return outputDir;
+}, Effect.scoped);
+
+/** A non-Linux host has no ldd or dpkg, so it ships a bundle prepared from a Linux build. */
+export const stagePreparedLinuxLibatomic = Effect.fn("stagePreparedLinuxLibatomic")(
+  function* (input: {
+    readonly repoRoot: string;
+    readonly contentDir: string;
+    readonly executablePath: string;
+    readonly arch: BuildArch;
+  }) {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const hostPlatform = yield* HostProcess.Platform;
+    const configured = yield* Config.String(LINUX_LIBATOMIC_DIR_ENV).pipe(Config.option);
+    if (Option.isNone(configured) || configured.value.trim() === "") {
+      return yield* new CliArchiveInputMissingError({
+        inputPath: LINUX_LIBATOMIC_DIR_ENV,
+        hint: `A Linux archive built on ${hostPlatform} needs libatomic from a Linux build. Set ${LINUX_LIBATOMIC_DIR_ENV} to a directory made by \`node scripts/build-cli-archive.ts prepare-linux-libatomic --from <Linux t3 archive> --output-dir <dir>\`.`,
+      });
+    }
+    const dir = path.resolve(configured.value.trim());
+    const bundle = yield* readPreparedLibatomic({
+      dir,
+      arch: input.arch,
+      repoRoot: input.repoRoot,
+    });
+    const libDir = path.join(input.contentDir, "lib");
+    yield* fs.makeDirectory(libDir);
+    yield* fs.writeFile(path.join(libDir, LIBATOMIC), bundle.libatomic);
+    yield* fs.writeFileString(path.join(libDir, LIBATOMIC_LICENSE), bundle.license);
+    for (const name of [LIBATOMIC, LIBATOMIC_LICENSE]) {
+      yield* fs.chmod(path.join(libDir, name), 0o644);
+    }
+    // patchelf edits ELF files on any host; Homebrew ships it for macOS.
+    yield* runCommand(
+      ChildProcess.make("patchelf", ["--set-rpath", "$ORIGIN/lib", input.executablePath]),
+      "patchelf --set-rpath",
+    ).pipe(
+      Effect.mapError((error) =>
+        error._tag === "PlatformError" && error.reason._tag === "NotFound"
+          ? new CliArchiveInputMissingError({
+              inputPath: "patchelf",
+              hint: "It sets t3's RUNPATH to the bundled libatomic. Install it, for example with `brew install patchelf`.",
+            })
+          : error,
+      ),
+    );
+    const { provenance } = bundle;
+    yield* Effect.log(
+      `[cli-archive] Cross-packaged on ${hostPlatform}: bundled ${LIBATOMIC} (${provenance.package} ${provenance.version}, sha256 ${provenance.sha256[LIBATOMIC]}) prepared from ${provenance.preparedFrom.file}${provenance.preparedFrom.sha256 ? ` (sha256 ${provenance.preparedFrom.sha256})` : ""}. ldd and dpkg checks did not run; smoke-test the archive on Linux.`,
+    );
+  },
+);
+
 /** Node links libatomic.so.1, which Ubuntu server and container images lack, so t3 carries its own. */
 const bundleLinuxLibatomic = Effect.fn("bundleLinuxLibatomic")(function* (input: {
   readonly repoRoot: string;
@@ -303,17 +570,16 @@ const bundleLinuxLibatomic = Effect.fn("bundleLinuxLibatomic")(function* (input:
       hint: "The archive copies libatomic's license and source reference from its Ubuntu package.",
     });
   }
-  const header = [
-    `libatomic.so.1 is copied from the Ubuntu package ${pkg} ${version}.`,
-    `Source: https://launchpad.net/ubuntu/+source/${sourcePackage}/${sourceVersion}`,
-  ].join("\n");
-  // Vendored because CI runner images strip /usr/share/doc.
-  const license = yield* fs.readFileString(
-    path.join(input.repoRoot, "scripts/licenses/libatomic.LICENSE"),
-  );
   yield* fs.writeFileString(
     path.join(input.contentDir, "lib/libatomic.so.1.LICENSE"),
-    `${header}\n\n${license}`,
+    libatomicLicense(
+      {
+        pkg,
+        version,
+        source: `https://launchpad.net/ubuntu/+source/${sourcePackage}/${sourceVersion}`,
+      },
+      yield* readVendoredLibatomicLicense(input.repoRoot),
+    ),
   );
 
   // RUNPATH resolves through symlinks and is not inherited by child processes, unlike LD_LIBRARY_PATH.
@@ -590,6 +856,39 @@ const signWindowsExecutable = Effect.fn("signWindowsExecutable")(function* (
   yield* Effect.log("[cli-archive] Signed t3.exe (Azure Trusted Signing).");
 });
 
+/** npm rejects Linux hardlink entries; macOS pnpm clones, and bsdtar lacks --hard-dereference. */
+export function cliArchiveTarArgs(input: {
+  readonly platform: BuildPlatform;
+  readonly gnuTar: boolean;
+  readonly archivePath: string;
+  readonly stageRoot: string;
+  readonly stem: string;
+}): ReadonlyArray<string> {
+  return [
+    ...(input.platform === "linux" && input.gnuTar ? ["--hard-dereference"] : []),
+    "-czf",
+    input.archivePath,
+    "-C",
+    input.stageRoot,
+    input.stem,
+  ];
+}
+
+/** Gives each hardlinked file its own inode, as GNU tar's --hard-dereference does in the archive. */
+export const dereferenceHardLinks = Effect.fn("dereferenceHardLinks")(function* (root: string) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  for (const entry of yield* fs.readDirectory(root, { recursive: true })) {
+    const target = path.join(root, entry);
+    const info = yield* fs.lstat(target);
+    if (info.type !== "File" || Option.getOrElse(info.nlink, () => 1n) <= 1n) continue;
+    const copy = `${target}.t3-unlink`;
+    yield* fs.copyFile(target, copy);
+    yield* fs.chmod(copy, info.mode & 0o7777);
+    yield* fs.rename(copy, target);
+  }
+});
+
 const buildCliArchive = Effect.fn("buildCliArchive")(function* (input: {
   readonly platform: BuildPlatform;
   readonly arch: BuildArch;
@@ -651,8 +950,10 @@ const buildCliArchive = Effect.fn("buildCliArchive")(function* (input: {
   });
 
   const executablePath = path.join(contentDir, executableName);
-  if (input.platform === "linux") {
+  if (input.platform === "linux" && hostPlatform === "linux") {
     yield* bundleLinuxLibatomic({ repoRoot, contentDir, executablePath });
+  } else if (input.platform === "linux") {
+    yield* stagePreparedLinuxLibatomic({ repoRoot, contentDir, executablePath, arch: input.arch });
   }
   // TEMPORARY one-time Node fix. Remove when fixed: https://github.com/nodejs/node/issues/67048
   if (input.platform === "linux" && input.arch === "arm64") {
@@ -698,16 +999,16 @@ const buildCliArchive = Effect.fn("buildCliArchive")(function* (input: {
       "tar (zip)",
     );
   } else {
-    // npm rejects Linux hardlink entries; macOS pnpm clones and bsdtar lacks this flag.
+    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const gnuTar = (yield* spawner.string(ChildProcess.make("tar", ["--version"]))).includes(
+      "GNU tar",
+    );
+    if (input.platform === "linux" && !gnuTar) yield* dereferenceHardLinks(contentDir);
     yield* runCommand(
-      ChildProcess.make("tar", [
-        ...(input.platform === "linux" ? ["--hard-dereference"] : []),
-        "-czf",
-        archivePath,
-        "-C",
-        stageRoot,
-        stem,
-      ]),
+      ChildProcess.make(
+        "tar",
+        cliArchiveTarArgs({ platform: input.platform, gnuTar, archivePath, stageRoot, stem }),
+      ),
       "tar (gzip)",
     );
   }
@@ -743,6 +1044,24 @@ const command = Command.make(
   Command.withDescription("Package the t3 single-executable into a per-platform archive."),
   Command.withSubcommands([
     Command.make(
+      "prepare-linux-libatomic",
+      {
+        from: Flag.String("from").pipe(
+          Flag.withDescription(
+            "A Linux-built t3 archive (.tar.gz), or a directory holding its lib/ folder.",
+          ),
+        ),
+        outputDir: Flag.String("output-dir").pipe(
+          Flag.withDescription(`Empty or new directory to use as ${LINUX_LIBATOMIC_DIR_ENV}.`),
+        ),
+      },
+      prepareLinuxLibatomic,
+    ).pipe(
+      Command.withDescription(
+        `Extract libatomic from a Linux build for packaging Linux archives on another host (${LINUX_LIBATOMIC_DIR_ENV}).`,
+      ),
+    ),
+    Command.make(
       "await-notarization",
       { submissionFile: Flag.String("submission-file") },
       (input) => awaitCliNotarization(input.submissionFile),
@@ -756,7 +1075,13 @@ const command = Command.make(
 
 if (import.meta.main) {
   Command.run(command, { version: "0.0.0" }).pipe(
-    Effect.provide(Layer.mergeAll(Logger.layer([Logger.consolePretty()]), NodeServices.layer)),
+    Effect.provide(
+      Layer.mergeAll(
+        Logger.layer([Logger.consolePretty()]),
+        NodeServices.layer,
+        Digest.layerWebCrypto,
+      ),
+    ),
     NodeRuntime.runMain,
   );
 }

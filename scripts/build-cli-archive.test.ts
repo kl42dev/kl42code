@@ -1,15 +1,29 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as ConfigProvider from "effect/ConfigProvider";
+import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import type * as PlatformError from "effect/PlatformError";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
-import { awaitCliNotarization, signMacArchiveContents } from "./build-cli-archive.ts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+
+import {
+  awaitCliNotarization,
+  cliArchiveTarArgs,
+  dereferenceHardLinks,
+  LINUX_LIBATOMIC_DIR_ENV,
+  prepareLinuxLibatomic,
+  readPreparedLibatomic,
+  signMacArchiveContents,
+  stagePreparedLinuxLibatomic,
+} from "./build-cli-archive.ts";
 
 const signedEnv = {
   T3CODE_CLI_MAC_SIGN_IDENTITY: "Developer ID Application: Test (TEAM)",
@@ -246,3 +260,243 @@ it.layer(NodeServices.layer)("build-cli-archive notarization", (it) => {
     }).pipe(Effect.scoped),
   );
 });
+
+/** The ELF header fields the bundle check reads: 64-bit, little-endian, shared object, machine. */
+const elfSharedObject = (machine: number) => {
+  const bytes = new Uint8Array(64);
+  bytes.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1]);
+  const view = new DataView(bytes.buffer);
+  view.setUint16(16, 3, true);
+  view.setUint16(18, machine, true);
+  return bytes;
+};
+const ELF_X64 = 62;
+const ELF_ARM64 = 183;
+const UBUNTU_NOTICE = [
+  "libatomic.so.1 is copied from the Ubuntu package libatomic1 14.2.0-4ubuntu2~24.04.1.",
+  "Source: https://launchpad.net/ubuntu/+source/gcc-14/14.2.0-4ubuntu2~24.04.1",
+  "",
+  "",
+].join("\n");
+
+/** Lays out lib/ as a Linux-built archive has it, then prepares a bundle from it. */
+const makePreparedBundle = Effect.fn("test.makePreparedBundle")(function* (machine = ELF_X64) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-libatomic-test-" });
+  const libDir = path.join(root, "linux/t3-test-linux-x64/lib");
+  yield* fs.makeDirectory(libDir, { recursive: true });
+  yield* fs.writeFile(path.join(libDir, "libatomic.so.1"), elfSharedObject(machine));
+  yield* fs.writeFileString(
+    path.join(libDir, "libatomic.so.1.LICENSE"),
+    `${UBUNTU_NOTICE}older license text`,
+  );
+  const bundle = path.join(root, "bundle");
+  yield* prepareLinuxLibatomic({ from: path.join(root, "linux"), outputDir: bundle });
+  return { root, bundle };
+});
+
+const repoRoot = Effect.flatMap(Effect.service(Path.Path), (path) =>
+  path.fromFileUrl(new URL("..", import.meta.url)),
+);
+
+it.layer(Layer.mergeAll(NodeServices.layer, Digest.layerWebCrypto))(
+  "build-cli-archive Linux packaging on other hosts",
+  (it) => {
+    it.effect("accepts only a complete bundle for the target architecture", () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* repoRoot;
+        const cases: ReadonlyArray<{
+          readonly name: string;
+          readonly arch?: "x64" | "arm64";
+          readonly machine?: number;
+          readonly mutate?: (
+            bundle: string,
+            scratch: string,
+          ) => Effect.Effect<void, PlatformError.PlatformError>;
+          readonly reason: string | undefined;
+        }> = [
+          { name: "prepared bundle", reason: undefined },
+          {
+            name: "missing library",
+            mutate: (bundle) => fs.remove(path.join(bundle, "libatomic.so.1")),
+            reason: "missing libatomic.so.1",
+          },
+          {
+            name: "wrong architecture",
+            machine: ELF_ARM64,
+            reason: "libatomic.so.1 is a linux-arm64 shared object, expected linux-x64",
+          },
+          {
+            name: "missing license",
+            mutate: (bundle) => fs.remove(path.join(bundle, "libatomic.so.1.LICENSE")),
+            reason: "missing libatomic.so.1.LICENSE",
+          },
+          {
+            name: "license without the source notice",
+            mutate: (bundle) =>
+              Effect.gen(function* () {
+                const license = path.join(bundle, "libatomic.so.1.LICENSE");
+                const text = yield* fs.readFileString(license);
+                yield* fs.writeFileString(license, text.slice(text.indexOf("\n\n") + 2));
+              }),
+            reason: "libatomic.so.1.LICENSE must be the Ubuntu package and source notice",
+          },
+          {
+            name: "library replaced after preparation",
+            mutate: (bundle) =>
+              fs.writeFile(
+                path.join(bundle, "libatomic.so.1"),
+                elfSharedObject(ELF_X64).fill(1, 40),
+              ),
+            reason: "provenance.json does not match the bundled files",
+          },
+          {
+            name: "symlink out of the bundle",
+            mutate: (bundle, scratch) =>
+              Effect.gen(function* () {
+                const outside = path.join(scratch, "outside.so");
+                yield* fs.rename(path.join(bundle, "libatomic.so.1"), outside);
+                yield* fs.symlink(outside, path.join(bundle, "libatomic.so.1"));
+              }),
+            reason: "libatomic.so.1 is a SymbolicLink, not a regular file",
+          },
+          {
+            name: "extra entry",
+            mutate: (bundle) => fs.writeFileString(path.join(bundle, "notes.txt"), ""),
+            reason: "unexpected entries notes.txt",
+          },
+        ];
+        for (const testCase of cases) {
+          const { root: scratch, bundle } = yield* makePreparedBundle(testCase.machine);
+          if (testCase.mutate) yield* testCase.mutate(bundle, scratch);
+          const result = yield* readPreparedLibatomic({
+            dir: bundle,
+            arch: testCase.arch ?? "x64",
+            repoRoot: root,
+          }).pipe(Effect.flip, Effect.option);
+          const error = Option.getOrUndefined(result);
+          if (testCase.reason === undefined) {
+            assert.isUndefined(error, testCase.name);
+          } else {
+            assert.equal(error?._tag, "CliArchivePreparedLibatomicError", testCase.name);
+            assert.include(error?.message ?? "", testCase.reason, testCase.name);
+          }
+        }
+      }).pipe(Effect.scoped),
+    );
+
+    it.effect("prepares from a Linux archive and records where the bytes came from", () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { root, bundle } = yield* makePreparedBundle();
+        const vendored = yield* fs.readFileString(
+          path.join(yield* repoRoot, "scripts/licenses/libatomic.LICENSE"),
+        );
+        // A native build at this checkout writes the notice followed by the vendored license.
+        assert.equal(
+          yield* fs.readFileString(path.join(bundle, "libatomic.so.1.LICENSE")),
+          `${UBUNTU_NOTICE}${vendored}`,
+        );
+
+        const archive = path.join(root, "t3-test-linux-x64.tar.gz");
+        const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        yield* spawner.exitCode(
+          ChildProcess.make("tar", ["-czf", archive, "-C", path.join(root, "linux"), "."]),
+        );
+        const fromArchive = path.join(root, "from-archive");
+        yield* prepareLinuxLibatomic({ from: archive, outputDir: fromArchive });
+        const provenance = yield* fs.readFileString(path.join(fromArchive, "provenance.json"));
+        const digest = yield* Digest.Digest;
+        const archiveSha256 = yield* digest.digestHex(Digest.sha256, yield* fs.readFile(archive));
+        assert.include(provenance, `"package":"libatomic1"`);
+        assert.include(provenance, `"version":"14.2.0-4ubuntu2~24.04.1"`);
+        assert.include(
+          provenance,
+          `"preparedFrom":{"file":"t3-test-linux-x64.tar.gz","sha256":"${archiveSha256}"}`,
+        );
+      }).pipe(Effect.scoped),
+    );
+
+    it.effect("stages a prepared bundle on a non-Linux host and requires one", () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { root, bundle } = yield* makePreparedBundle();
+        const contentDir = path.join(root, "content");
+        yield* fs.makeDirectory(contentDir);
+        const executablePath = path.join(contentDir, "t3");
+        yield* fs.writeFileString(executablePath, "t3");
+        const checkout = yield* repoRoot;
+        const stage = (env: Record<string, string>) => {
+          const stub = stubSpawner(() => ({ exitCode: 0 }));
+          return withStubs(
+            stagePreparedLinuxLibatomic({
+              repoRoot: checkout,
+              contentDir,
+              executablePath,
+              arch: "x64",
+            }).pipe(Effect.provideService(HostProcess.Platform, "darwin")),
+            stub,
+            env,
+          ).pipe(Effect.as(stub.calls));
+        };
+
+        const missing = yield* stage({}).pipe(Effect.flip);
+        assert.equal(missing._tag, "CliArchiveInputMissingError");
+        assert.include(missing.message, LINUX_LIBATOMIC_DIR_ENV);
+        assert.include(missing.message, "prepare-linux-libatomic");
+
+        const calls = yield* stage({ [LINUX_LIBATOMIC_DIR_ENV]: bundle });
+        assert.deepEqual(calls, [["patchelf", "--set-rpath", "$ORIGIN/lib", executablePath]]);
+        assert.deepEqual((yield* fs.readDirectory(path.join(contentDir, "lib"))).toSorted(), [
+          "libatomic.so.1",
+          "libatomic.so.1.LICENSE",
+        ]);
+        for (const name of ["libatomic.so.1", "libatomic.so.1.LICENSE"]) {
+          assert.equal((yield* fs.stat(path.join(contentDir, "lib", name))).mode & 0o777, 0o644);
+        }
+      }).pipe(Effect.scoped),
+    );
+
+    it("passes --hard-dereference only to GNU tar for Linux archives", () => {
+      const tarArgs = (platform: "linux" | "mac", gnuTar: boolean) =>
+        cliArchiveTarArgs({ platform, gnuTar, archivePath: "a.tgz", stageRoot: "/s", stem: "t3" });
+      assert.deepEqual(tarArgs("linux", true), [
+        "--hard-dereference",
+        "-czf",
+        "a.tgz",
+        "-C",
+        "/s",
+        "t3",
+      ]);
+      assert.deepEqual(tarArgs("linux", false), ["-czf", "a.tgz", "-C", "/s", "t3"]);
+      assert.deepEqual(tarArgs("mac", true), ["-czf", "a.tgz", "-C", "/s", "t3"]);
+    });
+
+    it.effect("gives hardlinked files their own inode with the same bytes and mode", () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-hardlink-" });
+        yield* fs.makeDirectory(path.join(root, "a"));
+        const first = path.join(root, "a/tool");
+        const second = path.join(root, "tool");
+        yield* fs.writeFileString(first, "#!/bin/sh\n");
+        yield* fs.chmod(first, 0o755);
+        yield* fs.link(first, second);
+
+        yield* dereferenceHardLinks(root);
+        for (const file of [first, second]) {
+          const info = yield* fs.lstat(file);
+          assert.equal(Option.getOrUndefined(info.nlink), 1n, file);
+          assert.equal(info.mode & 0o777, 0o755, file);
+          assert.equal(yield* fs.readFileString(file), "#!/bin/sh\n");
+        }
+      }).pipe(Effect.scoped),
+    );
+  },
+);
