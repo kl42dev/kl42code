@@ -27,7 +27,20 @@
   numbers and is named **T3 Code WS Local**, with **About** showing "WS local
   build".
 
-## Unreleased — candidate 0.1.8-nightly.20261109.ws-900004.2
+- The stable macOS launcher forwards CLI arguments again, including `--version`
+  ([PR #21](https://github.com/klukacin/t3code-ws/pull/21)). Existing Mac
+  installations need one `service install` from the new versioned binary to
+  replace the launcher; changing the runtime alone does not replace it.
+- The OMP runtime is 18.18.6, with the fork's RPC plan-review fixes for native
+  review, child approvals and resume
+  ([PR #23](https://github.com/klukacin/t3code-ws/pull/23),
+  [OMP PR #1](https://github.com/klukacin/oh-my-pi/pull/1)). WS runtime archives
+  use `18.18.6-ws.900005.1` and keep upstream self-update disabled.
+- SQLite JSON handling in migration 026 and development database seeding keeps
+  arrays as arrays when a subquery feeds `json_set`, including model options
+  and pull-request links.
+
+## 0.1.8-nightly.20261109.ws-900004.2
 
 - **Import existing sessions** now finds sessions recorded in linked git
   worktrees and attaches imported threads to their worktree. Projects can set
