@@ -95,9 +95,12 @@ are read from each enabled Pi provider's session directory, which follows
 Pi conversation imports its active branch, the one Pi reopens.
 
 Conversations from a linked Git worktree belong to the project of that repository's main
-checkout. The imported thread stays attached to the worktree and its branch, so continuing
-it works there. T3 Code never removes such a worktree when you delete or archive the
-thread. Worktrees that no longer exist, and worktrees T3 Code created itself, are skipped.
+checkout, including worktrees inside the project's `worktreesDirectory`, repositories with a
+separate Git directory, and submodules. The imported thread stays attached to the worktree and
+its branch, so continuing it works there. T3 Code never removes a worktree it did not create.
+Worktrees that no longer exist, and worktrees T3 Code created itself, are skipped. A worktree of
+a separate Git directory is found only when its main checkout is the project or has
+conversations of its own.
 
 Conversation import is best effort. T3 Code keeps the first user prompt and the
 newest remaining visible user and assistant messages, with 200 messages total.

@@ -31,6 +31,7 @@ import * as ServerConfig from "../config.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { T3_WORKTREE_MARKER } from "../worktreesDirectory.ts";
 import * as AgentSessionScanner from "./AgentSessionScanner.ts";
 
 const makeProjectShell = (workspaceRoot: string): OrchestrationProjectShell => ({
@@ -1009,11 +1010,14 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
           });
           yield* fileSystem.writeFileString(path.join(repo, ".git", "config"), "[core]\n");
           const onBranch = path.join(repo, ".wt", "feature");
+          // Created by T3 in the project's own worktree folder: marked, so not imported.
+          const marked = path.join(repo, ".wt", "t3-feature");
           const detached = path.join(sibling, "detached");
           const managed = path.join(configBaseDir, "worktrees", "t3code", "sandbox");
           const customManaged = path.join(customWorktrees, "t3code", "sandbox");
           const heads = new Map([
             [onBranch, "ref: refs/heads/feature/x\n"],
+            [marked, "ref: refs/heads/t3/marked\n"],
             [detached, "0123456789abcdef0123456789abcdef01234567\n"],
             [managed, "ref: refs/heads/t3/managed\n"],
             [customManaged, "ref: refs/heads/t3/custom\n"],
@@ -1023,6 +1027,9 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
             yield* fileSystem.makeDirectory(gitDir, { recursive: true });
             yield* fileSystem.writeFileString(path.join(gitDir, "commondir"), "../..\n");
             yield* fileSystem.writeFileString(path.join(gitDir, "HEAD"), head);
+            if (cwd === marked) {
+              yield* fileSystem.writeFileString(path.join(gitDir, T3_WORKTREE_MARKER), "created\n");
+            }
             yield* fileSystem.makeDirectory(cwd, { recursive: true });
             yield* fileSystem.writeFileString(path.join(cwd, ".git"), `gitdir: ${gitDir}\n`);
           }
@@ -1066,8 +1073,72 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
           ).toEqual([
             ["session-0", null],
             ["session-1", { path: onBranch, branch: "feature/x" }],
-            ["session-2", { path: detached, branch: null }],
+            ["session-3", { path: detached, branch: null }],
           ]);
+        }),
+    );
+
+    it.effect.each(["separate git dir", "submodule"] as const)(
+      "imports a linked worktree of a repository with a %s into its main checkout",
+      (layout) =>
+        Effect.gen(function* () {
+          const path = yield* Path.Path;
+          const nowMs = Date.parse("2026-08-24T12:00:00.000Z");
+          yield* TestClock.setTime(nowMs);
+          const base = yield* makeTempDir("t3code-separate-git-");
+          const worktree = path.join(base, "feature");
+          const git = (args: ReadonlyArray<string>) =>
+            NodeChildProcess.execFileSync("git", [...args], { stdio: "ignore" });
+          const commit = ["-c", "user.name=QA", "-c", "user.email=qa@example.com", "commit", "-q"];
+          let repo = path.join(base, "repo");
+          if (layout === "separate git dir") {
+            git(["init", "-q", "--separate-git-dir", path.join(base, "metadata"), repo]);
+          } else {
+            const library = path.join(base, "library");
+            git(["init", "-q", library]);
+            git(["-C", library, ...commit, "--allow-empty", "-m", "initial"]);
+            git(["init", "-q", repo]);
+            git([
+              "-C",
+              repo,
+              "-c",
+              "protocol.file.allow=always",
+              "submodule",
+              "add",
+              "-q",
+              library,
+              "vendor",
+            ]);
+            repo = path.join(repo, "vendor");
+          }
+          git(["-C", repo, ...commit, "--allow-empty", "-m", "work"]);
+          git(["-C", repo, "worktree", "add", "-q", "-b", "feature", worktree]);
+          const claudeHomePath = yield* makeTempDir("t3code-claude-home-");
+          const codexHomePath = yield* makeTempDir("t3code-codex-home-");
+          yield* writeTranscript({
+            filePath: path.join(codexHomePath, "sessions", "2026", "08", "24", "rollout-1.jsonl"),
+            contents: [
+              encodeTranscriptRecord({
+                type: "session_meta",
+                payload: { id: "separate-git-session", cwd: worktree },
+              }),
+              encodeTranscriptRecord({
+                type: "event_msg",
+                payload: { type: "user_message", message: "Work here" },
+              }),
+            ].join("\n"),
+            mtimeMs: nowMs - 1000,
+          });
+          const outcomes = yield* runRecentThreadOutcomes({
+            claudeHomePath,
+            codexHomePath,
+            workspaceRoot: repo,
+          });
+          expect(outcomes).toHaveLength(1);
+          expect(outcomes[0]).toMatchObject({
+            _tag: "Importable",
+            worktree: { path: worktree, branch: "feature" },
+          });
         }),
     );
 

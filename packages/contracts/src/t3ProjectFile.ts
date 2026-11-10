@@ -85,7 +85,7 @@ export const T3ProjectFile = Schema.Struct({
     trimmedNonEmpty(
       {
         description:
-          "Directory for this project’s worktrees, relative to the main checkout or absolute. Tilde, parent traversal, symlinks, Git metadata, and the project root or its ancestors are not allowed.",
+          'Folder for this repository’s new worktrees, relative to the main checkout, such as ".wt". It overrides the environment’s worktree location. Absolute paths, tilde, parent traversal, symlinks and Git metadata are not allowed.',
       },
       T3_PROJECT_FILE_PATH_MAX_LENGTH,
     ),

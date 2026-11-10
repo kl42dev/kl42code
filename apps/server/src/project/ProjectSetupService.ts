@@ -1,5 +1,5 @@
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
-import { resolveProjectWorktreesDirectory } from "../projectWorktreesDirectory.ts";
+import { projectWorktreesDirectoryRelativePath } from "../projectWorktreesDirectory.ts";
 import { createPatch } from "diff";
 import * as Digest from "effect/crypto/Digest";
 import * as Hex from "effect/encoding/Hex";
@@ -315,52 +315,65 @@ const make = Effect.gen(function* () {
     });
     let ignoreFile: ProjectSetupPreview["files"][number] | undefined;
     if (input.worktreesDirectory !== undefined) {
-      const directory = resolveProjectWorktreesDirectory(
-        input.worktreesDirectory,
-        inventory.root,
-        path,
-      );
-      if (directory === null)
+      const relative = projectWorktreesDirectoryRelativePath(input.worktreesDirectory, path);
+      if (relative === null)
         return yield* new ProjectSetupError({
           reason: "invalid",
           message:
-            "Invalid project worktree location. Use a child directory such as .wt or an absolute path outside the project; tilde and parent traversal are not supported.",
+            'Invalid project worktree location. Use a folder inside the project, such as ".wt", without "~", "..", an absolute path or Git metadata.',
         });
-      const relative = path.relative(inventory.root, directory);
-      if (
-        relative !== ".." &&
-        !relative.startsWith(`..${path.sep}`) &&
-        !path.isAbsolute(relative)
-      ) {
-        const ignored = yield* spawner
-          .exitCode(
-            ChildProcess.make("git", ["check-ignore", "--quiet", "--", relative + "/"], {
-              cwd: inventory.root,
-            }),
-          )
-          .pipe(
-            Effect.map((code) => Number(code) === 0),
-            Effect.orElseSucceed(() => false),
-          );
-        if (!ignored) {
-          const before = sources[".gitignore"] ?? null;
-          const newline = before?.includes("\r\n") ? "\r\n" : "\n";
-          const entry =
-            "/" +
-            relative
-              .split(path.sep)
-              .join("/")
-              .replace(/[\\*?[\] !#]/g, "\\$&") +
-            "/";
-          const after =
-            (before ?? "") + (before && !before.endsWith("\n") ? newline : "") + entry + newline;
-          ignoreFile = {
-            path: ".gitignore",
-            before,
-            after,
-            diff: createPatch(".gitignore", before ?? "", after),
-          };
-        }
+      const git = (args: ReadonlyArray<string>) =>
+        spawner
+          .string(ChildProcess.make("git", [...args], { cwd: inventory.root }))
+          .pipe(Effect.orElseSucceed(() => ""));
+      // Worktree creation reads the main checkout's t3.json, so only that one may set it.
+      const [commonDir, topLevel] = (yield* git([
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-common-dir",
+        "--show-toplevel",
+      ]))
+        .trim()
+        .split(/\r?\n/);
+      const mainCheckout =
+        commonDir === undefined || topLevel === undefined
+          ? null
+          : yield* fs
+              .realPath(path.basename(commonDir) === ".git" ? path.dirname(commonDir) : topLevel)
+              .pipe(Effect.orElseSucceed(() => null));
+      if (mainCheckout !== inventory.root)
+        return yield* new ProjectSetupError({
+          reason: "invalid",
+          message:
+            mainCheckout === null
+              ? "A project worktree location needs a Git repository."
+              : `Only the repository's main checkout can set a project worktree location. Add "worktreesDirectory" to ${path.join(mainCheckout, "t3.json")} instead.`,
+        });
+      const ignoreRule = `${relative.split(path.sep).join("/")}/`;
+      // Another machine shares only the repository's own ignore files, not info/exclude or the
+      // user's global excludes, so only a matching .gitignore counts.
+      const match = /^(.*?):\d+:(.*)\t/.exec(
+        yield* git(["check-ignore", "--verbose", "--no-index", "--", ignoreRule]),
+      );
+      const source = match?.[1] ?? "";
+      const covered =
+        match !== null &&
+        !match[2]!.startsWith("!") &&
+        !path.isAbsolute(source) &&
+        path.basename(source) === ".gitignore" &&
+        !source.split(/[\\/]/).includes(".git");
+      if (!covered) {
+        const before = sources[".gitignore"] ?? null;
+        const newline = before?.includes("\r\n") ? "\r\n" : "\n";
+        const entry = "/" + ignoreRule.replace(/[\\*?[\] !#]/g, "\\$&");
+        const after =
+          (before ?? "") + (before && !before.endsWith("\n") ? newline : "") + entry + newline;
+        ignoreFile = {
+          path: ".gitignore",
+          before,
+          after,
+          diff: createPatch(".gitignore", before ?? "", after),
+        };
       }
     }
     const generated = yield* Effect.try({

@@ -1,4 +1,3 @@
-import { isAgentSessionImportThreadId } from "@t3tools/contracts";
 import { normalizeProjectPathForComparison } from "@t3tools/shared/path";
 
 import type { ThreadShell } from "./types";
@@ -8,7 +7,7 @@ export function getOrphanedWorktreePathForThread(
   threadId: ThreadShell["id"],
 ): string | null {
   const targetThread = threads.find((thread) => thread.id === threadId);
-  if (!targetThread || isAgentSessionImportThreadId(targetThread.id)) {
+  if (!targetThread) {
     return null;
   }
 

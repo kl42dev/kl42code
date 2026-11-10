@@ -3863,6 +3863,8 @@ export type OrchestrationV2OlderSettledThreadsPage =
 /** Active threads on a worktree path, including subagent children a shell may leave out. */
 export const OrchestrationV2WorktreeThreadIds = Schema.Struct({
   threadIds: Schema.Array(ThreadId),
+  /** Whether T3 Code created the worktree; only those are offered for removal. Absent on older servers. */
+  createdByT3: Schema.optionalKey(Schema.Boolean),
 });
 export type OrchestrationV2WorktreeThreadIds = typeof OrchestrationV2WorktreeThreadIds.Type;
 

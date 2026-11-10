@@ -1,6 +1,5 @@
 import {
   GitCommandError,
-  isAgentSessionImportThreadId,
   OrchestrationV2AppThreadJson,
   OrchestrationV2ProviderSessionJson,
 } from "@t3tools/contracts";
@@ -46,8 +45,11 @@ import { threadHasQueuedTurnStart } from "./orchestration-v2/ThreadSettlementSer
 import { forkParked } from "./serverActivation.ts";
 import * as Settings from "./serverSettings.ts";
 import * as TerminalManager from "./terminal/Manager.ts";
-import { makeReadProjectWorktreesDirectory } from "./projectWorktreesDirectory.ts";
-import { isFilesystemRoot, managedWorktreesDirectories } from "./worktreesDirectory.ts";
+import {
+  isFilesystemRoot,
+  makeIsT3CreatedWorktree,
+  managedWorktreesDirectories,
+} from "./worktreesDirectory.ts";
 import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
 import { removeLinkedWorktree } from "./vcs/worktreeRemoval.ts";
 import { withWorkspaceLease } from "./workspace/workspaceLease.ts";
@@ -306,7 +308,7 @@ const make = Effect.gen(function* () {
   const gitManager = yield* GitManager.GitManager;
   const terminals = yield* TerminalManager.TerminalManager;
   const fs = yield* FileSystem.FileSystem;
-  const readProjectWorktreesDirectory = yield* makeReadProjectWorktreesDirectory;
+  const isT3CreatedWorktree = yield* makeIsT3CreatedWorktree;
   const path = yield* Path.Path;
   const liveTerminals = new Map<string, Map<string, TerminalSummary>>();
   const orphanSizes = new Map<string, number | null>();
@@ -585,6 +587,18 @@ const make = Effect.gen(function* () {
         }).pipe(Effect.orElseSucceed(() => undefined));
       }
     }
+    // Worktrees T3 created outside those folders, such as in a project's worktreesDirectory.
+    registered ??= (yield* Effect.forEach(new Set(projectRoots), (root) =>
+      git.listWorktreePaths(root).pipe(Effect.orElseSucceed((): string[] => [])),
+    )).flat();
+    for (const worktree of new Set(registered)) {
+      if (roots.some((root) => inside(root, worktree))) continue;
+      const created = yield* Effect.gen(function* () {
+        if (pathKey(yield* fs.realPath(worktree)) !== pathKey(worktree)) return false;
+        return yield* isT3CreatedWorktree(worktree);
+      }).pipe(Effect.orElseSucceed(() => false));
+      if (created) yield* report(worktree);
+    }
     for (const key of orphanSizes.keys()) {
       if (!reported.has(key)) orphanSizes.delete(key);
     }
@@ -839,10 +853,6 @@ const make = Effect.gen(function* () {
       );
       if (root !== null && !isFilesystemRoot(root, path)) roots.push(root);
     }
-    for (const project of yield* projectStore.list({ includeDeleted: true })) {
-      const directory = yield* readProjectWorktreesDirectory(project.workspaceRoot);
-      if (directory != null && (yield* fs.exists(directory))) roots.push(directory);
-    }
     const worktreePathReason = Effect.fn("StorageCleanup.worktreePathReason")(function* (
       worktreePath: string,
     ) {
@@ -851,8 +861,11 @@ const make = Effect.gen(function* () {
       const realParent = yield* fs.realPath(path.dirname(worktreePath));
       if (realPath !== path.join(realParent, path.basename(worktreePath)))
         return "worktree is a symbolic link";
-      if (!roots.some((root) => inside(root, realPath)))
-        return "outside the managed worktree folder";
+      if (
+        !roots.some((root) => inside(root, realPath)) &&
+        !(yield* isT3CreatedWorktree(worktreePath))
+      )
+        return "T3 Code did not create this worktree";
       if ((yield* fs.stat(path.join(worktreePath, ".git"))).type !== "File")
         return "not a linked worktree";
       return null;
@@ -934,9 +947,6 @@ const make = Effect.gen(function* () {
       yield* Effect.gen(function* () {
         if (!(yield* fs.exists(worktreePath))) return;
         if (deleted && !settings.worktreeOnDelete) return keep("no rules apply");
-        // Import attaches the session's existing worktree, which T3 did not create.
-        if (members.some((member) => isAgentSessionImportThreadId(member.id)))
-          return keep("imported from an agent session");
         if (members.length > 1 && worktreeOwner(members) === undefined)
           return keep(`shared by ${members.length} threads`);
         if (project === undefined) return keep("project is unavailable");

@@ -26,19 +26,10 @@ export const AgentSessionImportSource = Schema.Struct({
 });
 export type AgentSessionImportSource = typeof AgentSessionImportSource.Type;
 
-const AGENT_SESSION_IMPORT_THREAD_PREFIX = "import:";
-
 /** Deterministic, so a session imported again lands on the same thread. */
 export const agentSessionImportThreadId = (
   source: Pick<AgentSessionImportSource, "providerInstanceId" | "providerSessionId">,
-): ThreadId =>
-  ThreadId.make(
-    `${AGENT_SESSION_IMPORT_THREAD_PREFIX}${source.providerInstanceId}:${source.providerSessionId}`,
-  );
-
-/** Imported threads may sit in a worktree T3 did not create, so T3 never offers to remove it. */
-export const isAgentSessionImportThreadId = (threadId: ThreadId): boolean =>
-  threadId.startsWith(AGENT_SESSION_IMPORT_THREAD_PREFIX);
+): ThreadId => ThreadId.make(`import:${source.providerInstanceId}:${source.providerSessionId}`);
 
 export const AgentSessionScanInput = Schema.Struct({});
 export type AgentSessionScanInput = typeof AgentSessionScanInput.Type;

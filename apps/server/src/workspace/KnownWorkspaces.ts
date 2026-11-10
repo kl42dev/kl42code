@@ -9,7 +9,6 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import { makeReadProjectWorktreesDirectory } from "../projectWorktreesDirectory.ts";
 import * as ServerConfig from "../config.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -51,7 +50,6 @@ export class KnownWorkspaces extends Context.Service<
 export const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const fileSystem = yield* FileSystem.FileSystem;
-  const readProjectWorktreesDirectory = yield* makeReadProjectWorktreesDirectory;
   const path = yield* Path.Path;
   const settings = yield* ServerSettings.ServerSettingsService;
   const projectStore = yield* ProjectStore.ProjectStoreV2;
@@ -91,8 +89,6 @@ export const make = Effect.gen(function* () {
       const projects = yield* projectStore.listShells().pipe(Effect.orElseSucceed(() => []));
       for (const project of projects) {
         if (within(yield* resolveRoot(project.workspaceRoot))) return true;
-        const directory = yield* readProjectWorktreesDirectory(project.workspaceRoot);
-        if (directory != null && within(yield* resolveRoot(directory))) return true;
       }
 
       const threads = yield* sql<{ readonly worktreePath: string; readonly projectId: string }>`

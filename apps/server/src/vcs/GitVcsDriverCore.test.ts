@@ -5048,19 +5048,25 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
           refName: initialBranch,
           newRefName: "first",
         });
-        assert.equal(path.dirname(first.worktree.path), path.join(cwd, ".wt"));
+        const projectDirectory = path.join(yield* fs.realPath(cwd), ".wt");
+        assert.equal(path.dirname(first.worktree.path), projectDirectory);
         const second = yield* driver.createWorktree({
           cwd: first.worktree.path,
           path: null,
           refName: initialBranch,
           newRefName: "second",
         });
-        assert.equal(path.dirname(second.worktree.path), path.join(cwd, ".wt"));
-        yield* fs.writeFileString(path.join(cwd, "t3.json"), '{"worktreesDirectory":"."}');
-        const error = yield* driver
-          .createWorktree({ cwd, path: null, refName: initialBranch, newRefName: "invalid" })
-          .pipe(Effect.flip);
-        assert.match(error.message, /worktree location/i);
+        assert.equal(path.dirname(second.worktree.path), projectDirectory);
+        for (const setting of [".", path.join(cwd, "elsewhere")]) {
+          yield* fs.writeFileString(
+            path.join(cwd, "t3.json"),
+            JSON.stringify({ worktreesDirectory: setting }),
+          );
+          const error = yield* driver
+            .createWorktree({ cwd, path: null, refName: initialBranch, newRefName: "invalid" })
+            .pipe(Effect.flip);
+          assert.match(error.message, /folder inside the repository/);
+        }
       }),
     );
 

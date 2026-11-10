@@ -40,7 +40,7 @@ import { OmpSettings } from "@t3tools/provider-omp/settings";
 import { resolveOmpSessionsDir } from "@t3tools/provider-omp/server/usage";
 import { resolvePiSessionsDir } from "@t3tools/provider-pi/server/usage";
 import * as ServerSettings from "../serverSettings.ts";
-import { managedWorktreesDirectories } from "../worktreesDirectory.ts";
+import { managedWorktreesDirectories, T3_WORKTREE_MARKER } from "../worktreesDirectory.ts";
 import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
 import {
   createTranscriptJsonReader,
@@ -232,6 +232,7 @@ type GitIdentity =
       readonly _tag: "Worktree";
       readonly mainCheckout: string | null;
       readonly branch: string | null;
+      readonly t3Created: boolean;
       readonly git: AgentSessionProjectGit | null;
     }
   | { readonly _tag: "NotGit" };
@@ -932,7 +933,7 @@ export const make = Effect.gen(function* () {
     const repositories: Array<{
       directory: string;
       gitDir: string;
-      linkedWorktreeHead: string | null;
+      linkedWorktree: { readonly head: string; readonly t3Created: boolean } | null;
     }> = [];
     const pointers: Array<{ directory: string; gitPath: string }> = [];
     for (const directory of directories) {
@@ -940,7 +941,7 @@ export const make = Effect.gen(function* () {
       const gitStats = yield* statOption(gitPath);
       if (Option.isNone(gitStats)) identities.set(directory, { _tag: "NotGit" });
       else if (gitStats.value.type === "Directory") {
-        repositories.push({ directory, gitDir: gitPath, linkedWorktreeHead: null });
+        repositories.push({ directory, gitDir: gitPath, linkedWorktree: null });
       } else pointers.push({ directory, gitPath });
     }
 
@@ -955,13 +956,14 @@ export const make = Effect.gen(function* () {
       const gitDir = path.resolve(directory, target);
       if (/[\\/]worktrees[\\/][^\\/]+[\\/]?$/.test(gitDir)) {
         linkedWorktrees.push({ directory, gitDir });
-      } else repositories.push({ directory, gitDir, linkedWorktreeHead: null });
+      } else repositories.push({ directory, gitDir, linkedWorktree: null });
     }
 
     const worktreeTexts = yield* readGitFiles(
       linkedWorktrees.flatMap(({ gitDir }) => [
         path.join(gitDir, "commondir"),
         path.join(gitDir, "HEAD"),
+        path.join(gitDir, T3_WORKTREE_MARKER),
       ]),
     );
     for (const { directory, gitDir } of linkedWorktrees) {
@@ -971,20 +973,30 @@ export const make = Effect.gen(function* () {
           _tag: "Worktree",
           mainCheckout: null,
           branch: null,
+          t3Created: false,
           git: null,
         });
       else
         repositories.push({
           directory,
           gitDir: path.resolve(gitDir, commonDir),
-          linkedWorktreeHead: worktreeTexts.get(path.join(gitDir, "HEAD")) ?? "",
+          linkedWorktree: {
+            head: worktreeTexts.get(path.join(gitDir, "HEAD")) ?? "",
+            t3Created: (worktreeTexts.get(path.join(gitDir, T3_WORKTREE_MARKER)) ?? "") !== "",
+          },
         });
     }
 
     const configTexts = yield* readGitFiles(
       repositories.map(({ gitDir }) => path.join(gitDir, "config")),
     );
-    for (const { directory, gitDir, linkedWorktreeHead } of repositories) {
+    // Checkouts whose `.git` names a repository directory: a separate git dir or a submodule.
+    const checkoutsByGitDir = new Map(
+      repositories.flatMap(({ directory, gitDir, linkedWorktree }) =>
+        linkedWorktree === null ? [[gitDir, directory] as const] : [],
+      ),
+    );
+    for (const { directory, gitDir, linkedWorktree } of repositories) {
       const configText = configTexts.get(path.join(gitDir, "config")) ?? "";
       const originUrl = parseOriginUrlFromGitConfig(configText);
       const git = {
@@ -993,12 +1005,20 @@ export const make = Effect.gen(function* () {
         repository: repositoryPathFromRemoteUrl(originUrl),
       };
       // Bare repositories have no main checkout, so offer their linked worktrees independently.
-      if (linkedWorktreeHead !== null && !isBareGitConfig(configText)) {
+      if (linkedWorktree !== null && !isBareGitConfig(configText)) {
+        // A submodule's repository records its checkout; a separate git dir is known only
+        // through a checkout that points at it.
+        const coreWorktree = /^\s*worktree\s*=\s*(.+?)\s*$/m.exec(configText)?.[1];
         identities.set(directory, {
           _tag: "Worktree",
-          // A non-bare repository's common directory is its main checkout's `.git`.
-          mainCheckout: path.basename(gitDir) === ".git" ? path.dirname(gitDir) : null,
-          branch: /^ref:\s*refs\/heads\/(.+)$/m.exec(linkedWorktreeHead)?.[1]?.trim() || null,
+          mainCheckout:
+            path.basename(gitDir) === ".git"
+              ? path.dirname(gitDir)
+              : coreWorktree !== undefined
+                ? path.resolve(gitDir, coreWorktree)
+                : (checkoutsByGitDir.get(gitDir) ?? null),
+          branch: /^ref:\s*refs\/heads\/(.+)$/m.exec(linkedWorktree.head)?.[1]?.trim() || null,
+          t3Created: linkedWorktree.t3Created,
           git,
         });
         continue;
@@ -1025,7 +1045,7 @@ export const make = Effect.gen(function* () {
       : Option.some({ stats: stats.value, realPath });
   });
 
-  /** The main checkout whose project owns a linked worktree's sessions, unless T3 manages it. */
+  /** The main checkout whose project owns a linked worktree's sessions, unless T3 created it. */
   const linkedWorktreeOwner = Effect.fn("AgentSessionScanner.linkedWorktreeOwner")(function* (
     directory: { readonly path: string; readonly realPath: string },
     identity: GitIdentity | undefined,
@@ -1033,6 +1053,7 @@ export const make = Effect.gen(function* () {
   ) {
     if (identity?._tag !== "Worktree" || identity.mainCheckout === null) return null;
     if (
+      identity.t3Created ||
       [directory.path, directory.realPath].some((candidate) =>
         isT3ManagedWorktree(candidate, roots.managed, foldWorktreeCase),
       ) ||
@@ -1833,11 +1854,13 @@ export const make = Effect.gen(function* () {
           : null,
       );
     }
-    const otherGitIdentities = yield* readGitIdentities(
-      Array.from(otherDirectories).flatMap(([directory, value]) =>
+    // The root comes along so a worktree of a separate git dir finds it as its main checkout.
+    const otherGitIdentities = yield* readGitIdentities([
+      root,
+      ...Array.from(otherDirectories).flatMap(([directory, value]) =>
         value === null ? [] : [directory],
       ),
-    );
+    ]);
     const worktrees = new Map<string, { identity: string; worktree: AgentSessionWorktree }>();
     for (const [directory, value] of otherDirectories) {
       if (value === null) continue;
