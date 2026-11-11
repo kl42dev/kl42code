@@ -435,10 +435,17 @@ const make = Effect.gen(function* () {
 
       const defaultStartFromOrigin = yield* readDefaultStartFromOrigin(project.id);
 
+      const detachedHead =
+        projection.thread.branch === null && projection.thread.worktreePath !== null
+          ? (yield* gitWorkflow
+              .localStatus({ cwd: projection.thread.worktreePath })
+              .pipe(Effect.orElseSucceed(() => null)))?.detachedHead
+          : undefined;
       const result: WorktreeMcpStatusResult = {
         attached: projection.thread.worktreePath !== null,
         worktreePath: projection.thread.worktreePath,
         branch: projection.thread.branch,
+        ...(detachedHead ? { detachedHead } : {}),
         projectWorkspaceRoot: project.workspaceRoot,
         defaultStartFromOrigin,
       };

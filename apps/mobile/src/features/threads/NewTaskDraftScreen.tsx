@@ -533,7 +533,7 @@ export function NewTaskDraftScreen(props: {
   const selectedBranchName = resolveProjectThreadCreationBranch({
     workspaceMode: flow.workspaceMode,
     selectedBranch:
-      flow.selectedBranchName ??
+      flow.selectedBranchLabel ??
       (flow.workspaceMode === "worktree" ? availableCurrentBranchName : null),
     currentCheckoutBranch: flow.currentCheckoutBranchName,
   });

@@ -251,7 +251,11 @@ export function NewTaskBranchPickerRouteScreen() {
       branchWorktreePath: branch.worktreePath,
       workspaceMode: flow.workspaceMode,
     });
-    if (selectingBranchNameRef.current !== null || (needsCheckout && !canWriteSourceControl)) {
+    if (
+      (flow.workspaceMode === "worktree" && branch.detachedHead) ||
+      selectingBranchNameRef.current !== null ||
+      (needsCheckout && !canWriteSourceControl)
+    ) {
       return;
     }
     selectingBranchNameRef.current = branch.name;
@@ -304,7 +308,7 @@ export function NewTaskBranchPickerRouteScreen() {
       project={flow.selectedProject}
       branches={filterNewTaskBranches(branchState.refs, branchQuery)}
       selectedBranchName={
-        flow.selectedBranchName ??
+        flow.selectedBranchLabel ??
         flow.availableBranches.find((branch) => branch.current)?.name ??
         flow.availableBranches.find((branch) => branch.isDefault)?.name ??
         null
@@ -362,10 +366,13 @@ export function BranchPickerScreen(props: {
     compactToolbar: true,
   };
   const searchToolbarInset = useSearchToolbarInset(search);
+  const branches = props.worktree
+    ? props.branches.filter((branch) => !branch.detachedHead)
+    : props.branches;
   const selectedBranchName =
     props.selectedBranchName ??
-    props.branches.find((branch) => branch.current)?.name ??
-    props.branches.find((branch) => branch.isDefault)?.name ??
+    branches.find((branch) => branch.current)?.name ??
+    branches.find((branch) => branch.isDefault)?.name ??
     null;
   const branchListContentStyle = {
     paddingBottom: searchToolbarInset
@@ -382,7 +389,7 @@ export function BranchPickerScreen(props: {
       icon="arrow.triangle.branch"
       disabled={props.selectionDisabled ?? false}
       isFirst={index === 0}
-      isLast={index === props.branches.length - 1}
+      isLast={index === branches.length - 1}
       onPress={() => props.onSelect(item)}
       selected={selectedBranchName === item.name}
       subtitle={branchBadgeLabel({ branch: item, project: props.project })?.toUpperCase()}
@@ -397,6 +404,9 @@ export function BranchPickerScreen(props: {
         Platform.OS === "android" ? "rounded-[28px]" : "rounded-2xl",
       )}
     >
+      <Text className="px-4 pt-3 text-foreground-secondary text-sm">
+        Choose a branch as the base. Attach detached worktrees from Current checkout.
+      </Text>
       <ToggleRow
         onValueChange={props.worktree.onChangeStartFromOrigin}
         title="Start from remote"
@@ -406,7 +416,7 @@ export function BranchPickerScreen(props: {
   ) : null;
 
   const branchContent =
-    props.branches.length === 0 ? (
+    branches.length === 0 ? (
       <ScrollView
         className="flex-1 bg-sheet android:bg-sheet-solid"
         contentInsetAdjustmentBehavior="automatic"
@@ -447,7 +457,7 @@ export function BranchPickerScreen(props: {
         className="flex-1 bg-sheet android:bg-sheet-solid"
         contentInsetAdjustmentBehavior="automatic"
         contentContainerStyle={branchListContentStyle}
-        data={props.branches}
+        data={branches}
         keyboardDismissMode={Platform.OS === "ios" ? "interactive" : "on-drag"}
         keyboardShouldPersistTaps="handled"
         keyExtractor={(branch) =>

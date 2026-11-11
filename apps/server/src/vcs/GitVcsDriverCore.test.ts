@@ -557,8 +557,10 @@ it.effect.each(["branch", "detached", "nested", "aliased-root", "aliased-nested"
         const originalRefs = yield* driver.listRefs({ cwd: creationCwd });
         assert.equal(originalRefs.isAtRepositoryRoot, !isNested);
         assert.deepStrictEqual(
-          originalRefs.refs.filter((ref) => ref.current).map((ref) => ref.name),
-          location === "detached" ? [] : [initialBranch],
+          originalRefs.refs
+            .filter((ref) => ref.current)
+            .map((ref) => (ref.detachedHead ? null : ref.name)),
+          [location === "detached" ? null : initialBranch],
         );
         assert.equal(spawnedArgs.filter((args) => args.includes("--git-common-dir")).length, 1);
         const refs = yield* driver.listRefs({ cwd: worktreePath });
@@ -849,7 +851,7 @@ it.effect(
         const created = yield* Fiber.join(creation);
         assert.equal(created.worktree.path, worktreePath);
         const refs = yield* driver.listRefs({ cwd });
-        assert.isEmpty(refs.refs.filter((ref) => ref.current));
+        assert.equal(refs.refs.find((ref) => ref.current)?.detachedHead, commit);
         assert.isTrue(refs.refs.some((ref) => ref.name === "feature/concurrent"));
         assert.equal((yield* driver.statusDetailsLocal(cwd)).branch, null);
       }),
@@ -1331,7 +1333,7 @@ it.effect("ignores worktree metadata for directories that no longer exist", () =
   ),
 );
 
-it.effect("reads worktrees from git that rejects worktree list -z", () =>
+it.effect.each([false, true])("reads branch and detached worktrees with legacy Git=%s", (legacy) =>
   Effect.scoped(
     Effect.gen(function* () {
       const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -1341,7 +1343,7 @@ it.effect("reads worktrees from git that rejects worktree list -z", () =>
           if (!ChildProcess.isStandardCommand(command)) {
             return yield* Effect.die("expected a standard Git command");
           }
-          if (command.args.includes("worktree") && command.args.includes("-z")) {
+          if (legacy && command.args.includes("worktree") && command.args.includes("-z")) {
             return ChildProcessSpawner.makeHandle({
               pid: ChildProcessSpawner.ProcessId(1),
               exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(129)),
@@ -1369,7 +1371,27 @@ it.effect("reads worktrees from git that rejects worktree list -z", () =>
         Effect.provideService(GitVcsDriver.GitVcsDriver, driver),
       );
 
+      const detachedPath = NodeFS.realpathSync.native(yield* makeTmpDir("detached-worktree-"));
+      yield* git(cwd, ["worktree", "add", "--detach", detachedPath, "HEAD"]).pipe(
+        Effect.provideService(GitVcsDriver.GitVcsDriver, driver),
+      );
+      const head = (yield* driver.execute({
+        operation: "test.head",
+        cwd,
+        args: ["rev-parse", "HEAD"],
+      })).stdout.trim();
       const refs = yield* driver.listRefs({ cwd, refresh: true });
+      const detached = refs.refs.find((ref) => ref.worktreePath === detachedPath);
+      assert.equal(detached?.detachedHead, head);
+      assert.include(detached?.name ?? "", `detached @ ${head.slice(0, 7)}`);
+      assert.include(detached?.name ?? "", NodePath.basename(detachedPath));
+      const fromDetached = yield* driver.listRefs({ cwd: detachedPath });
+      assert.equal(fromDetached.refs.find((ref) => ref.current)?.worktreePath, detachedPath);
+      const status = yield* driver.status({ cwd: detachedPath });
+      assert.isNull(status.refName);
+      assert.equal(status.detachedHead, head);
+      const search = yield* driver.listRefs({ cwd, query: "detached-@" });
+      assert.isTrue(search.refs.some((ref) => ref.worktreePath === detachedPath));
       const listedPath = refs.refs.find((ref) => ref.name === "feature/old-git")?.worktreePath;
       assert.equal(listedPath && NodeFS.realpathSync.native(listedPath), worktreePath);
 

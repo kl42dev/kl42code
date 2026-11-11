@@ -1,3 +1,4 @@
+import { detachedHeadLabel } from "@t3tools/shared/git";
 import { ActiveNewTaskContext } from "../../state/active-new-task";
 import { resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
 import { useNowMinuteMs } from "../../lib/clock";
@@ -136,6 +137,7 @@ type NewTaskFlowContextValue = {
   readonly isGitRepoKnown: boolean;
   readonly canChooseWorkspace: boolean;
   readonly selectedBranchName: string | null;
+  readonly selectedBranchLabel: string | null;
   readonly selectedWorktreePath: string | null;
   readonly resolveWorkspaceSelection: (
     selection: ComposerDraftWorkspaceSelection | undefined,
@@ -401,6 +403,18 @@ export function NewTaskFlowProvider(
   const workspaceMode = workspaceSelection.mode;
   const selectedBranchName = workspaceSelection.branch;
   const selectedWorktreePath = workspaceSelection.worktreePath;
+  const selectedCheckoutStatus = useEnvironmentQuery(
+    props.active !== false &&
+      selectedProject !== null &&
+      workspaceMode === "local" &&
+      selectedWorktreePath !== null
+      ? vcsEnvironment.status({
+          environmentId: selectedProject.environmentId,
+          input: { cwd: selectedWorktreePath },
+        })
+      : null,
+  );
+  const checkoutStatus = selectedWorktreePath ? selectedCheckoutStatus.data : projectGitStatus.data;
   // Keep the user's explicit choice separate from the resolved display value:
   // only the explicit flag is ever written back to the draft, so the resolved
   // value keeps tracking the server setting when the config loads late.
@@ -644,7 +658,7 @@ export function NewTaskFlowProvider(
     updateComposerDraftSettings(selectedProjectDraftKey, {
       workspaceSelection: {
         mode: workspaceMode,
-        branch: branch.name,
+        branch: branch.detachedHead ? null : branch.name,
         worktreePath: resolveNewTaskBranchWorktreePath({
           workspaceMode,
           projectCwd: selectedProject.workspaceRoot,
@@ -744,7 +758,9 @@ export function NewTaskFlowProvider(
         branch: resolveProjectThreadCreationBranch({
           workspaceMode: mode,
           selectedBranch: workspaceSelection?.branch ?? null,
-          currentCheckoutBranch: options?.currentCheckoutBranch ?? null,
+          currentCheckoutBranch: workspaceSelection.worktreePath
+            ? null
+            : (options?.currentCheckoutBranch ?? null),
         }),
         worktreePath: mode === "worktree" ? null : (workspaceSelection?.worktreePath ?? null),
         ...((workspaceSelection?.startFromOrigin ?? startFromOrigin)
@@ -827,6 +843,17 @@ export function NewTaskFlowProvider(
     isGitRepoKnown: knownIsGitRepo !== null,
     canChooseWorkspace,
     selectedBranchName,
+    selectedBranchLabel:
+      selectedBranchName ??
+      (checkoutStatus?.detachedHead
+        ? detachedHeadLabel(checkoutStatus.detachedHead, selectedWorktreePath)
+        : null) ??
+      allBranchRefs.find(
+        (branch) =>
+          branch.detachedHead &&
+          (selectedWorktreePath ? branch.worktreePath === selectedWorktreePath : branch.current),
+      )?.name ??
+      null,
     selectedWorktreePath,
     resolveWorkspaceSelection,
     startFromOrigin,

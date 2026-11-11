@@ -9,6 +9,14 @@ import type {
 import * as Arr from "effect/Array";
 import * as Result from "effect/Result";
 
+export function detachedHeadLabel(
+  commit: string | undefined,
+  worktreePath?: string | null,
+): string {
+  const label = commit ? `detached @ ${commit.slice(0, 7)}` : "Detached HEAD";
+  return worktreePath ? `${label} (${worktreePath})` : label;
+}
+
 export const WORKTREE_BRANCH_PREFIX = "t3";
 const TEMP_WORKTREE_HEX_TOKEN = "[0-9a-f]{8}";
 const TEMP_WORKTREE_UUID_V4_TOKEN =
@@ -343,6 +351,7 @@ function toLocalStatusPart(status: VcsStatusResult): VcsStatusLocalResult {
     hasPrimaryRemote: status.hasPrimaryRemote,
     isDefaultRef: status.isDefaultRef,
     refName: status.refName,
+    ...(status.detachedHead ? { detachedHead: status.detachedHead } : {}),
     hasWorkingTreeChanges: status.hasWorkingTreeChanges,
     workingTree: status.workingTree,
     ...(status.branchChanges ? { branchChanges: status.branchChanges } : {}),

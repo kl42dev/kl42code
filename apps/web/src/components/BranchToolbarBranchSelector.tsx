@@ -1,3 +1,4 @@
+import { detachedHeadLabel } from "@t3tools/shared/git";
 import { ThreadDetailsControl } from "./chat/ThreadDetailsControl";
 import { ComposerContextLabel } from "./ComposerContextLabel";
 import { useSupportsMultiplePullRequests } from "~/hooks/useSupportsMultiplePullRequests";
@@ -238,12 +239,12 @@ export function BranchToolbarBranchSelector({
     // spaces.
     query: sanitizeNewRefName(trimmedBranchQuery),
   });
-  const refs = branchRefState.refs;
+  const isSelectingWorktreeBase =
+    effectiveEnvMode === "worktree" && !envLocked && !activeWorktreePath;
+  const refs = branchRefState.refs.filter((ref) => !isSelectingWorktreeBase || !ref.detachedHead);
   const branchByName = new Map(refs.map((refName) => [refName.name, refName] as const));
   const normalizedBranchQuery = trimmedBranchQuery.toLowerCase();
   const prReference = parsePullRequestReference(trimmedBranchQuery);
-  const isSelectingWorktreeBase =
-    effectiveEnvMode === "worktree" && !envLocked && !activeWorktreePath;
   const checkoutPullRequestItemValue =
     canChangeThreadBranch && prReference && onCheckoutPullRequestRequest
       ? `__checkout_pull_request__:${prReference}`
@@ -278,17 +279,22 @@ export function BranchToolbarBranchSelector({
   const isFetchingNextPage = branchRefState.isFetchingNextPage;
   const isInitialBranchesLoadPending = branchRefState.isPending && branchRefState.data === null;
   const currentGitBranch =
-    branchStatusQuery.data?.refName ?? refs.find((refName) => refName.current)?.name ?? null;
+    branchStatusQuery.data?.refName ??
+    refs.find((refName) => refName.current && !refName.detachedHead)?.name ??
+    null;
   const sourceControlPresentation = getSourceControlPresentation(
     branchStatusQuery.data?.sourceControlProvider,
   );
   const SourceControlIcon = sourceControlPresentation.Icon;
-  const canonicalActiveBranch = resolveBranchToolbarValue({
-    envMode: effectiveEnvMode,
-    activeWorktreePath,
-    activeThreadBranch,
-    currentGitBranch,
-  });
+  const canonicalActiveBranch =
+    branchStatusQuery.data?.detachedHead && !isSelectingWorktreeBase
+      ? null
+      : resolveBranchToolbarValue({
+          envMode: effectiveEnvMode,
+          activeWorktreePath,
+          activeThreadBranch,
+          currentGitBranch,
+        });
   const [resolvedActiveBranch, setOptimisticBranch] = useOptimistic(
     canonicalActiveBranch,
     (_currentBranch: string | null, optimisticBranch: string | null) => optimisticBranch,
@@ -324,7 +330,9 @@ export function BranchToolbarBranchSelector({
       ? "Loading more refs..."
       : hasNextPage
         ? `Showing ${refs.length} of ${totalBranchCount} refs`
-        : null;
+        : isSelectingWorktreeBase && branchRefState.refs.some((ref) => ref.detachedHead)
+          ? "Choose a branch as the base. Attach detached worktrees from Current checkout."
+          : null;
 
   const copyBranchName = (branchName: string) => {
     void writeTextToClipboard(branchName, "branch name").then(
@@ -387,6 +395,7 @@ export function BranchToolbarBranchSelector({
     if (!canUpdateThreadBranch || !branchCwd || !activeProjectCwd || isBranchActionPending) return;
 
     if (isSelectingWorktreeBase) {
+      if (refName.detachedHead) return;
       setThreadBranch(refName.name, null);
       setIsBranchMenuOpen(false);
       onComposerFocusRequest?.();
@@ -401,7 +410,7 @@ export function BranchToolbarBranchSelector({
     });
 
     if (selectionTarget.reuseExistingWorktree) {
-      setThreadBranch(refName.name, selectionTarget.nextWorktreePath);
+      setThreadBranch(refName.detachedHead ? null : refName.name, selectionTarget.nextWorktreePath);
       setIsBranchMenuOpen(false);
       onComposerFocusRequest?.();
       return;
@@ -530,13 +539,16 @@ export function BranchToolbarBranchSelector({
     [handleOpenChange, isBranchActionPending, isInitialBranchesLoadPending],
   );
 
-  const triggerLabel = resolveBranchTriggerLabel({
-    activeWorktreePath,
-    effectiveEnvMode,
-    resolvedActiveBranch,
-    resolvedActiveBranchIsRemote,
-    startFromOrigin,
-  });
+  const triggerLabel =
+    !resolvedActiveBranch && branchStatusQuery.data?.isRepo && !isSelectingWorktreeBase
+      ? detachedHeadLabel(branchStatusQuery.data.detachedHead, activeWorktreePath)
+      : resolveBranchTriggerLabel({
+          activeWorktreePath,
+          effectiveEnvMode,
+          resolvedActiveBranch,
+          resolvedActiveBranchIsRemote,
+          startFromOrigin,
+        });
 
   const branchPrBranch = resolveBranchToolbarPrBranch({
     activeThreadBranch,
@@ -644,7 +656,9 @@ export function BranchToolbarBranchSelector({
               }).reuseExistingWorktree))
         }
         onClick={() => selectPickerItem(itemValue)}
-        onContextMenu={(event) => handleBranchContextMenu(event, itemValue)}
+        onContextMenu={
+          refName.detachedHead ? undefined : (event) => handleBranchContextMenu(event, itemValue)
+        }
       />
     );
   }

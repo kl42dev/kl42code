@@ -32,7 +32,11 @@ import {
   type ReviewDiffPreviewSource,
   type VcsRef,
 } from "@t3tools/contracts";
-import { dedupeRemoteBranchesWithLocalMatches } from "@t3tools/shared/git";
+import {
+  dedupeRemoteBranchesWithLocalMatches,
+  detachedHeadLabel,
+  sanitizeNewRefName,
+} from "@t3tools/shared/git";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { compactTraceAttributes } from "@t3tools/shared/observability";
 import { decodeJsonResult } from "@t3tools/shared/schemaJson";
@@ -254,7 +258,11 @@ function filterBranchesForListQuery(
   }
 
   const normalizedQuery = query.toLowerCase();
-  return refs.filter((refName) => refName.name.toLowerCase().includes(normalizedQuery));
+  return refs.filter(
+    (refName) =>
+      refName.name.toLowerCase().includes(normalizedQuery) ||
+      sanitizeNewRefName(refName.name).toLowerCase().includes(normalizedQuery),
+  );
 }
 
 function paginateBranches(input: {
@@ -279,19 +287,31 @@ function paginateBranches(input: {
   };
 }
 
-function parseWorktreeBranchPaths(stdout: string): ReadonlyMap<string, string> {
-  const worktreePaths = new Map<string, string>();
+function parseWorktrees(stdout: string) {
+  const worktrees: Array<{ path: string; branch: string | null; detachedHead?: string }> = [];
   let currentPath: string | null = null;
   let currentBranch: string | null = null;
   let currentPrunable = false;
+  let currentHead: string | undefined;
+  let detached = false;
 
   const flush = () => {
-    if (currentPath !== null && currentBranch !== null && !currentPrunable) {
-      worktreePaths.set(currentBranch, currentPath);
+    if (
+      currentPath !== null &&
+      !currentPrunable &&
+      (currentBranch !== null || (detached && currentHead))
+    ) {
+      worktrees.push({
+        path: currentPath,
+        branch: currentBranch,
+        ...(detached && currentHead ? { detachedHead: currentHead } : {}),
+      });
     }
     currentPath = null;
     currentBranch = null;
     currentPrunable = false;
+    currentHead = undefined;
+    detached = false;
   };
 
   for (const field of stdout.split("\0")) {
@@ -299,6 +319,10 @@ function parseWorktreeBranchPaths(stdout: string): ReadonlyMap<string, string> {
       flush();
     } else if (field.startsWith("worktree ")) {
       currentPath = field.slice("worktree ".length);
+    } else if (field.startsWith("HEAD ")) {
+      currentHead = field.slice("HEAD ".length);
+    } else if (field === "detached") {
+      detached = true;
     } else if (field.startsWith("branch refs/heads/")) {
       currentBranch = field.slice("branch refs/heads/".length);
     } else if (field === "prunable" || field.startsWith("prunable ")) {
@@ -307,7 +331,7 @@ function parseWorktreeBranchPaths(stdout: string): ReadonlyMap<string, string> {
   }
   flush();
 
-  return worktreePaths;
+  return worktrees;
 }
 
 function splitNullSeparatedPaths(input: string, truncated: boolean): string[] {
@@ -2276,6 +2300,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     const statusStdout = statusResult.stdout;
 
     let refName: string | null = null;
+    let headCommit: string | undefined;
     let upstreamRef: string | null = null;
     let aheadCount = 0;
     let behindCount = 0;
@@ -2287,6 +2312,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     const statusRecords = statusStdout.split("\0");
     for (let index = 0; index < statusRecords.length; index++) {
       const line = statusRecords[index]!;
+      if (line.startsWith("# branch.oid ")) {
+        const value = line.slice("# branch.oid ".length).trim();
+        headCommit = value.startsWith("(") ? undefined : value;
+        continue;
+      }
       if (line.startsWith("# branch.head ")) {
         const value = line.slice("# branch.head ".length).trim();
         refName = value.startsWith("(") ? null : value;
@@ -2378,6 +2408,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       hasOriginRemote: hasPrimaryRemote,
       isDefaultBranch,
       branch: refName,
+      ...(refName === null && headCommit ? { detachedHead: headCommit } : {}),
       upstreamRef,
       hasWorkingTreeChanges,
       workingTree: {
@@ -2434,6 +2465,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         hasPrimaryRemote: details.hasOriginRemote,
         isDefaultRef: details.isDefaultBranch,
         refName: details.branch,
+        ...(details.detachedHead ? { detachedHead: details.detachedHead } : {}),
         hasWorkingTreeChanges: details.hasWorkingTreeChanges,
         workingTree: details.workingTree,
         hasUpstream: details.hasUpstream,
@@ -4003,25 +4035,29 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         : null;
     const parsedWorktreeEntries =
       worktreeListResult.exitCode === 0
-        ? [...parseWorktreeBranchPaths(worktreeListResult.stdout)].map(
-            ([branchName, worktreePath]) =>
-              [branchName, path.normalize(path.resolve(worktreePath))] as const,
-          )
+        ? parseWorktrees(worktreeListResult.stdout).map((worktree) => ({
+            ...worktree,
+            path: path.normalize(path.resolve(worktree.path)),
+          }))
         : [];
     // Without `core.worktree`, Git reports a separate git dir as the main checkout.
     const normalizedGitCommonDir = path.normalize(path.resolve(gitCommonDir));
     const existingWorktreeEntries = yield* Effect.filter(
       parsedWorktreeEntries,
-      ([, worktreePath]) =>
-        worktreePath === normalizedGitCommonDir
+      (worktree) =>
+        worktree.path === normalizedGitCommonDir
           ? Effect.succeed(false)
-          : fileSystem.stat(worktreePath).pipe(
+          : fileSystem.stat(worktree.path).pipe(
               Effect.as(true),
               Effect.orElseSucceed(() => false),
             ),
       { concurrency: 16 },
     );
-    const worktreeMap = new Map(existingWorktreeEntries);
+    const worktreeMap = new Map(
+      existingWorktreeEntries.flatMap((worktree) =>
+        worktree.branch === null ? [] : [[worktree.branch, worktree.path]],
+      ),
+    );
     const localBranches: Array<{ readonly ref: VcsRef; readonly lastCommit: number }> = [];
     const remoteBranches: Array<{ readonly ref: VcsRef; readonly lastCommit: number }> = [];
 
@@ -4063,6 +4099,21 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         ...(parsedRemoteRef ? { remoteName: parsedRemoteRef.remoteName } : {}),
       };
       remoteBranches.push({ ref: remoteBranch, lastCommit });
+    }
+
+    for (const worktree of existingWorktreeEntries) {
+      if (worktree.branch !== null || !worktree.detachedHead) continue;
+      localBranches.push({
+        ref: {
+          name: detachedHeadLabel(worktree.detachedHead, worktree.path),
+          detachedHead: worktree.detachedHead,
+          worktreePath: worktree.path,
+          current: false,
+          isRemote: false,
+          isDefault: false,
+        },
+        lastCommit: 0,
+      });
     }
 
     const byRecencyThenName = (

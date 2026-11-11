@@ -20,7 +20,6 @@ const make = Effect.gen(function* () {
     readonly cwd: string;
     readonly refName: string | null;
   }) {
-    if (input.refName === null) return;
     const paths = yield* projections.getThreadWorktreePaths({ includeArchived: true });
     const matchingPaths = new Set<string>();
     for (const worktreePath of new Set(paths.map((thread) => thread.worktreePath))) {

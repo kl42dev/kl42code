@@ -19,20 +19,22 @@ export function buildBaseRefChoices(
   remoteRefs: ReadonlyArray<VcsRef>,
 ): ReadonlyArray<BaseRefChoice> {
   const unusedRemoteRefs = new Set(remoteRefs);
-  const pairedChoices = localRefs.map((local) => {
-    const matches = remoteRefs.filter(
-      (remote) => unusedRemoteRefs.has(remote) && remoteBranchName(remote) === local.name,
-    );
-    const remote =
-      matches.find((candidate) => candidate.remoteName === "origin") ?? matches[0] ?? null;
-    if (remote) unusedRemoteRefs.delete(remote);
-    return {
-      id: `local:${local.name}`,
-      label: local.name,
-      local,
-      remote,
-    };
-  });
+  const pairedChoices = localRefs
+    .filter((local) => !local.detachedHead)
+    .map((local) => {
+      const matches = remoteRefs.filter(
+        (remote) => unusedRemoteRefs.has(remote) && remoteBranchName(remote) === local.name,
+      );
+      const remote =
+        matches.find((candidate) => candidate.remoteName === "origin") ?? matches[0] ?? null;
+      if (remote) unusedRemoteRefs.delete(remote);
+      return {
+        id: `local:${local.name}`,
+        label: local.name,
+        local,
+        remote,
+      };
+    });
 
   const remoteOnlyChoices = remoteRefs
     .filter((remote) => unusedRemoteRefs.has(remote))

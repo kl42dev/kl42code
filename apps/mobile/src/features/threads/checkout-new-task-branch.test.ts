@@ -6,6 +6,7 @@ import * as NodeUtil from "node:util";
 import { EnvironmentId, VcsListRefsInput } from "@t3tools/contracts";
 import { settlePromise, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import * as Schema from "effect/Schema";
+import { AsyncResult } from "effect/reactivity";
 import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
 
 import { checkoutNewTaskBranch } from "./checkout-new-task-branch";
@@ -206,6 +207,40 @@ describe("new-task branch checkout", () => {
     expect(await NodeFSP.readFile(NodePath.join(worktreePath, "file.txt"), "utf8")).toBe(
       "feature\n",
     );
+  });
+
+  it("attaches a detached worktree without checking out a branch", async () => {
+    const worktreePath = NodePath.join(directory, "detached");
+    await git("worktree", "add", "--detach", worktreePath, "HEAD");
+    const head = (await exec("git", ["-C", worktreePath, "rev-parse", "HEAD"])).stdout.trim();
+    const detached = {
+      ...branch,
+      name: `detached @ ${head.slice(0, 7)} (detached)`,
+      detachedHead: head,
+      worktreePath,
+    };
+    const result = await checkoutNewTaskBranch({
+      branch: detached,
+      project: { environmentId, workspaceRoot: cwd },
+      workspaceMode: "local",
+      readRefs: async () =>
+        AsyncResult.success({
+          refs: [detached],
+          isAtRepositoryRoot: true,
+          isRepo: true,
+          hasPrimaryRemote: false,
+          nextCursor: null,
+          totalCount: 1,
+        }),
+      switchRef: refuseSwitch,
+    });
+    expect(result._tag).toBe("Success");
+    if (result._tag !== "Success") throw new Error("Detached selection failed");
+    expect(result.value).toEqual(detached);
+    expect(
+      (await exec("git", ["-C", worktreePath, "branch", "--show-current"])).stdout.trim(),
+    ).toBe("");
+    expect((await exec("git", ["-C", worktreePath, "rev-parse", "HEAD"])).stdout.trim()).toBe(head);
   });
 
   it("reuses an occupied picker worktree when the project root is a symlink", async () => {

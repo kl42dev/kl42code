@@ -40,7 +40,6 @@ export function GitBranchesSheet(_props: GitBranchesSheetProps) {
       : null,
   );
 
-  const currentBranchLabel = gitStatus.data?.refName ?? selectedThread?.branch ?? "Detached HEAD";
   const currentWorktreePath = selectedThreadCwd;
   const availableBranches = gitState.selectedThreadBranches;
   const branchesLoading = gitState.selectedThreadBranchesLoading;
@@ -50,12 +49,18 @@ export function GitBranchesSheet(_props: GitBranchesSheetProps) {
   const [worktreeBaseBranchOverride, setWorktreeBaseBranchOverride] = useState<string | null>(null);
   const worktreeBaseBranch =
     worktreeBaseBranchOverride ??
-    (currentBranchLabel === "Detached HEAD" ? "main" : currentBranchLabel);
+    gitStatus.data?.refName ??
+    availableBranches.find((branch) => branch.isDefault)?.name ??
+    "";
   const [worktreeBranchName, setWorktreeBranchName] = useState("");
 
   const disabledExistingBranchNames: Array<string> = [];
   for (const branch of availableBranches) {
-    if (branch.worktreePath !== null && branch.worktreePath !== currentWorktreePath) {
+    if (
+      !branch.detachedHead &&
+      branch.worktreePath !== null &&
+      branch.worktreePath !== currentWorktreePath
+    ) {
       disabledExistingBranchNames.push(branch.name);
     }
   }
@@ -114,6 +119,11 @@ export function GitBranchesSheet(_props: GitBranchesSheetProps) {
             <Text className="android:text-foreground android:text-base android:font-t3-medium ios:text-foreground-secondary ios:text-2xs ios:font-t3-bold ios:tracking-[1px] ios:uppercase">
               New worktree
             </Text>
+            {!worktreeBaseBranch ? (
+              <Text className="text-foreground-secondary text-sm">
+                Detached HEAD has no base branch. Choose a branch to create a new worktree.
+              </Text>
+            ) : null}
             {Platform.OS === "android" ? (
               <Text className="text-foreground-secondary text-sm">Base branch</Text>
             ) : null}
@@ -196,7 +206,7 @@ export function GitBranchesSheet(_props: GitBranchesSheetProps) {
                   accessibilityState={{ selected: branch.current, disabled: busy || disabled }}
                   disabled={!canChangeThreadBranch || busy || disabled}
                   onPress={() => {
-                    void gitActions.onCheckoutSelectedThreadBranch(branch.name).then((result) => {
+                    void gitActions.onCheckoutSelectedThreadBranch(branch).then((result) => {
                       if (result === null) return;
                       navigation.goBack();
                     });

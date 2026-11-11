@@ -17,12 +17,14 @@ import * as Orchestrator from "./Orchestrator.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
 import * as WorktreeBranchSync from "./WorktreeBranchSync.ts";
 
-it.effect.each([false, true])(
-  "reconciles shared worktree branches without changing root checkouts or detached HEADs, conflict=%s",
-  (conflict) => {
+it.effect.each(
+  [false, true].flatMap((conflict) => ["union", null].map((branch) => ({ conflict, branch }))),
+)(
+  "reconciles shared worktree branches, conflict=$conflict, branch=$branch",
+  ({ conflict, branch }) => {
     const reconciled = Deferred.makeUnsafe<void>();
     const commands: OrchestrationV2ServerCommand[] = [];
-    const thread = (id: string, branch: string, worktreePath: string | null) =>
+    const thread = (id: string, branch: string | null, worktreePath: string | null) =>
       ({ id: ThreadId.make(id), branch, worktreePath }) as OrchestrationV2ThreadShell;
     const snapshot = {
       schemaVersion: 2,
@@ -30,7 +32,7 @@ it.effect.each([false, true])(
       threads: [
         thread("generated", "t3/unify-converter-branches", "/worktree"),
         thread("shared", "t3/bfc349ae", "/link/worktree"),
-        thread("current", "union", "/worktree"),
+        thread("current", branch, "/worktree"),
         thread("root", "main", null),
         thread("other", "feature", "/other"),
       ],
@@ -51,9 +53,9 @@ it.effect.each([false, true])(
           ];
         }),
         [
-          ["generated", "union", "t3/unify-converter-branches", "/worktree"],
-          ["shared", "union", "t3/bfc349ae", "/link/worktree"],
-          ["archived", "union", "t3/bfc349ae", "/worktree"],
+          ["generated", branch, "t3/unify-converter-branches", "/worktree"],
+          ["shared", branch, "t3/bfc349ae", "/link/worktree"],
+          ["archived", branch, "t3/bfc349ae", "/worktree"],
         ],
       );
     }).pipe(
@@ -73,7 +75,7 @@ it.effect.each([false, true])(
               ),
           }),
           Layer.mock(VcsStatusBroadcaster.VcsStatusBroadcaster)({
-            streamBranchChanges: Stream.fromIterable([null, "t3/bfc349ae", "union"]).pipe(
+            streamBranchChanges: Stream.fromIterable(["t3/bfc349ae", branch]).pipe(
               Stream.map((refName) => ({
                 cwd: "/worktree",
                 refName,
@@ -82,7 +84,7 @@ it.effect.each([false, true])(
             ),
           }),
           Layer.mock(GitWorkflowService.GitWorkflowService)({
-            currentBranch: () => Effect.succeed("union"),
+            currentBranch: () => Effect.succeed(branch),
           }),
           Layer.mock(ThreadManagement.ThreadManagementService)({
             getShellSnapshot: () => Effect.succeed(snapshot),
