@@ -115,6 +115,22 @@ export function resolveProviderInteractionMode(
     : interactionMode;
 }
 
+/** The mode the composer shows and its next message sends: an unsent pick, else the newest queued message's, else the thread's. */
+export function resolveComposerInteractionMode(input: {
+  readonly provider: Pick<ServerProvider, "showInteractionModeToggle"> | undefined;
+  readonly draftInteractionMode: ProviderInteractionModeType | undefined;
+  readonly queuedMessages: ReadonlyArray<Pick<QueuedThreadMessage, "interactionMode">>;
+  readonly threadInteractionMode: ProviderInteractionModeType;
+}): ProviderInteractionModeType {
+  const queued = input.queuedMessages.findLast(
+    (message) => message.interactionMode !== undefined,
+  )?.interactionMode;
+  return resolveProviderInteractionMode(
+    input.provider,
+    input.draftInteractionMode ?? queued ?? input.threadInteractionMode,
+  );
+}
+
 export function resolveQueuedThreadSettings(
   message: QueuedThreadMessage,
   thread: ThreadSettingsSnapshot,

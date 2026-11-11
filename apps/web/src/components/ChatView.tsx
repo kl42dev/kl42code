@@ -588,6 +588,11 @@ export default function ChatView(props: ChatViewProps) {
   const composerRuntimeMode = useComposerDraftStore(
     (store) => store.getComposerDraft(composerDraftTarget)?.runtimeMode ?? null,
   );
+  const releaseComposerDraftInteractionMode = useComposerDraftStore(
+    (store) => store.releaseInteractionMode,
+  );
+  const releaseComposerInteractionMode = (interactionMode: ProviderInteractionMode) =>
+    releaseComposerDraftInteractionMode(composerDraftTarget, interactionMode);
   const composerInteractionMode = useComposerDraftStore(
     (store) => store.getComposerDraft(composerDraftTarget)?.interactionMode ?? null,
   );
@@ -2091,6 +2096,8 @@ export default function ChatView(props: ChatViewProps) {
         () => undefined,
       );
     }
+    // Saved with this turn; a pick made while it was in flight waits for the next send.
+    if (result._tag === "Success") releaseComposerInteractionMode(input.interactionMode);
     return result;
   };
 

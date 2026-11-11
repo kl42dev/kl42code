@@ -1875,16 +1875,50 @@ describe("composerDraftStore interaction mode", () => {
     resetComposerDraftStore();
   });
 
-  it("releases a saved pick so the thread's mode shows, but keeps a newer pick", () => {
+  it("keeps a pick in memory only, so a reload follows the thread's saved mode", () => {
     const store = useComposerDraftStore.getState();
+    store.setPrompt(threadRef, "keep this draft");
     store.setInteractionMode(threadRef, "plan");
-    store.releaseInteractionMode(threadRef, "plan");
+    const persisted = partializeComposerDraftStoreState(useComposerDraftStore.getState());
+    const threadKey = threadKeyFor(threadRef.threadId, TEST_ENVIRONMENT_ID);
+    expect(persisted.draftsByThreadKey[threadKey]).not.toHaveProperty("interactionMode");
+
+    // Drafts saved before this change still carry the pick; hydration drops it.
+    const persistApi = useComposerDraftStore.persist as unknown as {
+      getOptions: () => {
+        merge: (
+          persistedState: unknown,
+          currentState: ReturnType<typeof useComposerDraftStore.getState>,
+        ) => ReturnType<typeof useComposerDraftStore.getState>;
+      };
+    };
+    const legacy = {
+      ...persisted,
+      draftsByThreadKey: {
+        ...persisted.draftsByThreadKey,
+        [threadKey]: { ...persisted.draftsByThreadKey[threadKey]!, interactionMode: "plan" },
+      },
+    };
+    const hydrated = persistApi.getOptions().merge(legacy, useComposerDraftStore.getState());
+    expect(hydrated.draftsByThreadKey[threadKey]?.prompt).toBe("keep this draft");
+    expect(hydrated.draftsByThreadKey[threadKey]?.interactionMode).toBeNull();
+  });
+
+  it("keeps the last of several picks until the send that saved it releases it", () => {
+    const store = useComposerDraftStore.getState();
+    // The thread is saved in Plan. Picks only change the composer; nothing is saved yet.
+    for (const pick of ["default", "plan", "default"] as const)
+      store.setInteractionMode(threadRef, pick);
+    expect(store.getComposerDraft(threadRef)?.interactionMode).toBe("default");
+
+    // The send saves the shown mode, then releases it so the thread's saved mode shows.
+    store.releaseInteractionMode(threadRef, "default");
     expect(store.getComposerDraft(threadRef)?.interactionMode ?? null).toBeNull();
 
+    // A pick made while that send was in flight waits for the next send.
     store.setInteractionMode(threadRef, "plan");
-    store.setInteractionMode(threadRef, "default");
-    store.releaseInteractionMode(threadRef, "plan");
-    expect(store.getComposerDraft(threadRef)?.interactionMode).toBe("default");
+    store.releaseInteractionMode(threadRef, "default");
+    expect(store.getComposerDraft(threadRef)?.interactionMode).toBe("plan");
   });
 });
 

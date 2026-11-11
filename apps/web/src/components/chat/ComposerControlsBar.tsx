@@ -58,6 +58,7 @@ export function ComposerControlsBar(props: {
   permissionsShownInStrip: boolean;
   planModeUiEnabled: boolean;
   interactionMode: ProviderInteractionMode;
+  interactionModeDisabledReason: string | null;
   compatibleRuntimeMode: RuntimeMode;
   defaultRuntimeMode: RuntimeMode | undefined;
   compatibleRuntimeModeOptions: ReadonlyArray<RuntimeModeOption>;
@@ -177,6 +178,7 @@ export function ComposerControlsBar(props: {
             <ComposerFooterModeControls
               showInteractionModeToggle={planModeUiEnabled}
               interactionMode={interactionMode}
+              interactionModeDisabledReason={props.interactionModeDisabledReason}
               runtimeMode={compatibleRuntimeMode}
               runtimeModeOptions={compatibleRuntimeModeOptions}
               size={controlSize}
@@ -307,6 +309,7 @@ export function ComposerControlsBar(props: {
         >
           <CompactComposerControlsMenu
             interactionMode={interactionMode}
+            interactionModeDisabled={props.interactionModeDisabledReason !== null}
             runtimeMode={compatibleRuntimeMode}
             runtimeModeOptions={compatibleRuntimeModeOptions}
             size={controlSize}

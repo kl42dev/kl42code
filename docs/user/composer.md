@@ -307,8 +307,8 @@ Claude instances can also compact idle threads for you. See
 When the provider supports it, the composer shows a **Build**/**Plan** switch.
 In Plan mode the agent plans instead of editing. Click the switch, press
 **Shift+Tab** on web and desktop, or pick `/plan` or `/default` from the slash menu. On mobile, tap
-the switch beside the model. The thread keeps the mode on every device, and it
-applies from the agent's next turn until you switch back.
+the switch beside the model. Your next message saves the mode on the thread, on
+every device, until you switch back.
 
 ## Goals
 

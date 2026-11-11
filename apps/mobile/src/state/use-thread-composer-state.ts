@@ -79,11 +79,12 @@ import {
   scheduleUnusedComposerAttachmentCleanup,
   setComposerDraftText,
   setFreshSessionPending,
+  releaseComposerDraftInteractionMode,
+  updateComposerDraftSettings,
   useComposerDraft,
   useComposerDraftSettings,
 } from "./use-composer-drafts";
-import { resolveProviderInteractionMode } from "./thread-outbox-model";
-import { selectThreadInteractionMode } from "./thread-interaction-mode";
+import { resolveComposerInteractionMode } from "./thread-outbox-model";
 import { isClearComposerCommand, parseSideChatCommand } from "@t3tools/shared/composerTrigger";
 import {
   resolveComposerDispatchMode,
@@ -317,10 +318,12 @@ export function useThreadComposerState(input: {
   const interactionModeAvailable =
     selectedProvider !== undefined && selectedProvider.showInteractionModeToggle !== false;
   const interactionMode = selectedThread
-    ? resolveProviderInteractionMode(
-        selectedProvider,
-        selectedDraft.interactionMode ?? selectedThread.interactionMode,
-      )
+    ? resolveComposerInteractionMode({
+        provider: selectedProvider,
+        draftInteractionMode: selectedDraft.interactionMode,
+        queuedMessages: selectedThreadQueuedMessages,
+        threadInteractionMode: selectedThread.interactionMode,
+      })
     : null;
   const canSwitchThreadProvider = threadAllowsProviderSwitch({
     thread: selectedThreadShell,
@@ -766,7 +769,14 @@ export function useThreadComposerState(input: {
       context: draft.context,
       modelSelection,
       runtimeMode: draft.runtimeMode ?? thread.runtimeMode,
-      interactionMode: draft.interactionMode ?? thread.interactionMode,
+      interactionMode: resolveComposerInteractionMode({
+        provider: serverConfig?.providers.find(
+          (provider) => provider.instanceId === modelSelection.instanceId,
+        ),
+        draftInteractionMode: draft.interactionMode,
+        queuedMessages: selectedThreadQueuedMessages,
+        threadInteractionMode: thread.interactionMode,
+      }),
       ...(compactBeforeSend
         ? { compactBeforeSend, dispatchMode: "queue" as const }
         : followUpDispatchMode === null
@@ -777,9 +787,17 @@ export function useThreadComposerState(input: {
     });
     clearComposerDraftContent(threadKey, { deferAttachmentCleanup: true });
     if (freshContext) setFreshSessionPending(threadKey, false);
+    // The queued message now carries the pick, and delivery saves it on the thread.
+    const sentPick = draft.interactionMode;
+    if (sentPick !== undefined) releaseComposerDraftInteractionMode(threadKey, sentPick);
     enqueuePromise.then(
       () => scheduleUnusedComposerAttachmentCleanup(attachments),
       (error: unknown) => {
+        if (
+          sentPick !== undefined &&
+          getComposerDraftSnapshot(threadKey).interactionMode === undefined
+        )
+          updateComposerDraftSettings(threadKey, { interactionMode: sentPick });
         // Restore with uncapped append; capped merge could drop attachments added during the failed write.
         void mergeComposerDraftContent(threadKey, {
           text,
@@ -839,11 +857,8 @@ export function useThreadComposerState(input: {
     });
 
   const onUpdateInteractionMode = (value: ProviderInteractionMode) => {
-    if (!selectedThreadShell) return;
-    selectThreadInteractionMode(
-      { environmentId: selectedThreadShell.environmentId, threadId: selectedThreadShell.id },
-      value,
-    );
+    if (!selectedThreadKey) return;
+    updateComposerDraftSettings(selectedThreadKey, { interactionMode: value });
   };
 
   const onRemoveDraftImage = (imageId: string) => {

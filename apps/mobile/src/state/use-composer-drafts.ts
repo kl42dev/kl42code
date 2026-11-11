@@ -703,6 +703,14 @@ export function migrateLegacyNewTaskDraft(
   ];
 }
 
+// A started thread's Build/Plan pick waits in memory for its send; after a restart the
+// thread's saved mode wins. Only a new task, which has no thread yet, keeps its pick.
+function withoutStartedThreadInteractionMode(key: string, draft: ComposerDraft): ComposerDraft {
+  if (isNewTaskDraftKey(key) || draft.interactionMode === undefined) return draft;
+  const { interactionMode: _interactionMode, ...rest } = draft;
+  return rest;
+}
+
 export function decodePersistedComposerState(value: unknown): {
   readonly drafts: Record<string, ComposerDraft>;
   readonly stickyModelSelection: ModelSelection | null;
@@ -729,6 +737,7 @@ export function decodePersistedComposerState(value: unknown): {
             now,
           ),
         )
+        .map(([key, draft]) => [key, withoutStartedThreadInteractionMode(key, draft)] as const)
         // Retain contentless drafts with import receipts to prevent re-importing native shares after restart.
         .filter(([, draft]) => !isEmptyDraft(draft) || (draft.importedShareIds?.length ?? 0) > 0)
         // Queued-edit sessions are memory-only; persisted drafts would outlive their run association and become unreachable.

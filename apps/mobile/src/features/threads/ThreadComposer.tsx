@@ -570,7 +570,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     hasThread: !props.isDraft,
     hasCompactableConversation: props.hasCompactableConversation,
     onChangeDraftMessage: props.onChangeDraftMessage,
-    onUpdateInteractionMode: props.onUpdateInteractionMode,
+    onUpdateInteractionMode: props.canOperateThread ? props.onUpdateInteractionMode : undefined,
     offersUsageLimits: usageLimitsOffered,
     onUsageLimits:
       usageLimitsOffered && draftAttachments.length === 0 ? openUsageLimits : undefined,
@@ -829,7 +829,14 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
         icon="list.number"
         label={planMode ? "Plan" : "Build"}
         accessibilityLabel={planMode ? "Plan mode" : "Build mode"}
-        accessibilityHint={planMode ? "Switches to build mode" : "Switches to plan mode"}
+        accessibilityHint={
+          !props.canOperateThread
+            ? "This connection cannot change threads."
+            : planMode
+              ? "Switches to build mode"
+              : "Switches to plan mode"
+        }
+        disabled={!props.canOperateThread}
         selected={planMode}
         iconOnly={!compactEditor.isExpanded}
         showChevron={false}

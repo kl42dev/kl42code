@@ -16,6 +16,7 @@ import { ComposerPermissionsSection, type RuntimeModeOption } from "./ComposerFo
 
 export const CompactComposerControlsMenu = memo(function CompactComposerControlsMenu(props: {
   interactionMode: ProviderInteractionMode;
+  interactionModeDisabled: boolean;
   runtimeMode: RuntimeMode;
   runtimeModeOptions: ReadonlyArray<RuntimeModeOption>;
   showInteractionModeToggle: boolean;
@@ -61,8 +62,12 @@ export const CompactComposerControlsMenu = memo(function CompactComposerControls
                 props.onToggleInteractionMode();
               }}
             >
-              <MenuRadioItem value="default">Build</MenuRadioItem>
-              <MenuRadioItem value="plan">Plan</MenuRadioItem>
+              <MenuRadioItem value="default" disabled={props.interactionModeDisabled}>
+                Build
+              </MenuRadioItem>
+              <MenuRadioItem value="plan" disabled={props.interactionModeDisabled}>
+                Plan
+              </MenuRadioItem>
             </MenuRadioGroup>
             {props.showPermissions !== false ? <MenuDivider /> : null}
           </>
