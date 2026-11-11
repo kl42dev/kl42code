@@ -671,6 +671,20 @@ export const setThreadInteractionMode = Effect.fn("EnvironmentCommands.setThread
   },
 );
 
+// A server that drops a dispatch's mode would run the turn in the thread's old one.
+const saveInteractionModeForOlderServer = Effect.fn(
+  "EnvironmentCommands.saveInteractionModeForOlderServer",
+)(function* (input: StartThreadTurnInput, commandId: CommandId) {
+  const config = yield* getInitialServerConfig();
+  if (config.environment.capabilities.messageInteractionMode === true) return;
+  yield* dispatch({
+    type: "thread.interaction-mode.set",
+    commandId: CommandId.make(`${commandId}:interaction-mode`),
+    threadId: input.threadId,
+    interactionMode: input.interactionMode,
+  });
+});
+
 export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(function* (
   input: StartThreadTurnInput,
 ) {
@@ -687,6 +701,8 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
   );
   const bootstrap = input.bootstrap?.createThread;
   const prepareWorktree = input.bootstrap?.prepareWorktree;
+  // A created thread starts in the launch's mode; an existing one may not have it yet.
+  if (bootstrap === undefined) yield* saveInteractionModeForOlderServer(input, commandId);
   if (bootstrap !== undefined || prepareWorktree !== undefined) {
     const existingProjection =
       bootstrap === undefined ? yield* getProjection(input.threadId) : null;

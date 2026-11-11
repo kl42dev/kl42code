@@ -62,6 +62,7 @@ const makeSupervisor = Effect.fn("TestEnvironmentCommands.makeSupervisor")(funct
   readonly projection?: OrchestrationV2ThreadProjection;
   readonly projectionRequests?: ThreadId[];
   readonly advertiseThreadStop?: boolean;
+  readonly advertiseMessageInteractionMode?: boolean;
 }) {
   const client = {
     [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command: OrchestrationV2Command) =>
@@ -110,6 +111,9 @@ const makeSupervisor = Effect.fn("TestEnvironmentCommands.makeSupervisor")(funct
         capabilities: {
           repositoryIdentity: true,
           ...(input.advertiseThreadStop === true ? { threadStop: true } : {}),
+          ...(input.advertiseMessageInteractionMode === false
+            ? {}
+            : { messageInteractionMode: true }),
         },
       },
     } as never),
@@ -294,6 +298,45 @@ describe("V2 environment commands", () => {
       }
       expect(projectionRequests).toEqual([]);
     }).pipe(Effect.provide(layerTestRandom)),
+  );
+
+  it.effect.each([
+    { advertised: true, saved: [] },
+    { advertised: false, saved: ["plan"] },
+  ])(
+    "saves the mode first only on a server that drops it (advertised: $advertised)",
+    ({ advertised, saved }) =>
+      Effect.gen(function* () {
+        const commands: OrchestrationV2Command[] = [];
+        const supervisor = yield* makeSupervisor({
+          commands,
+          projects: [],
+          advertiseMessageInteractionMode: advertised,
+        });
+        yield* startThreadTurn({
+          commandId: CommandId.make("command-plan"),
+          threadId: v2ThreadId,
+          message: {
+            messageId: MessageId.make("message-plan"),
+            role: "user",
+            text: "plan",
+            attachments: [],
+          },
+          runtimeMode: "full-access",
+          interactionMode: "plan",
+          dispatchMode: "queue",
+        }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
+
+        expect(
+          commands.flatMap((command) =>
+            command.type === "thread.interaction-mode.set" ? [command.interactionMode] : [],
+          ),
+        ).toEqual(saved);
+        expect(commands.at(-1)).toMatchObject({
+          type: "message.dispatch",
+          interactionMode: "plan",
+        });
+      }).pipe(Effect.provide(layerTestRandom)),
   );
 
   it.effect("Stop with no run left ends the thread's pull request watches", () =>

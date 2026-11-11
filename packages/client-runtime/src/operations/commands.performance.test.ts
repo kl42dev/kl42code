@@ -168,6 +168,7 @@ const makeSupervisor = Effect.fn("CommandPerformance.makeSupervisor")(function* 
         capabilities: {
           repositoryIdentity: true,
           serverResolvedCommandContext: true,
+          messageInteractionMode: true,
         },
       },
     } as never),
