@@ -1,3 +1,4 @@
+import { vcsRefKey } from "@t3tools/shared/git";
 import { useAtomValue } from "@effect/atom-react";
 import {
   type CheckpointDiffTarget,
@@ -169,6 +170,7 @@ function vcsRefPageAtom(targetKey: string, cursor: number | undefined) {
     environmentId,
     input: {
       cwd,
+      includeDetached: true,
       ...(query.length > 0 ? { query } : {}),
       ...(cursor === undefined ? {} : { cursor }),
       limit: VCS_REF_LIST_LIMIT,
@@ -213,7 +215,7 @@ export function usePaginatedBranches(target: VcsRefTarget) {
   const refs = new Map<string, VcsRef>();
   for (const value of values) {
     for (const ref of value.refs) {
-      refs.set(ref.name, ref);
+      refs.set(vcsRefKey(ref), ref);
     }
   }
   const first = values[0] ?? null;

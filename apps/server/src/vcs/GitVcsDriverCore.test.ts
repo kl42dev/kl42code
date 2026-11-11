@@ -557,10 +557,8 @@ it.effect.each(["branch", "detached", "nested", "aliased-root", "aliased-nested"
         const originalRefs = yield* driver.listRefs({ cwd: creationCwd });
         assert.equal(originalRefs.isAtRepositoryRoot, !isNested);
         assert.deepStrictEqual(
-          originalRefs.refs
-            .filter((ref) => ref.current)
-            .map((ref) => (ref.detachedHead ? null : ref.name)),
-          [location === "detached" ? null : initialBranch],
+          originalRefs.refs.filter((ref) => ref.current).map((ref) => ref.name),
+          location === "detached" ? [] : [initialBranch],
         );
         assert.equal(spawnedArgs.filter((args) => args.includes("--git-common-dir")).length, 1);
         const refs = yield* driver.listRefs({ cwd: worktreePath });
@@ -851,7 +849,7 @@ it.effect(
         const created = yield* Fiber.join(creation);
         assert.equal(created.worktree.path, worktreePath);
         const refs = yield* driver.listRefs({ cwd });
-        assert.equal(refs.refs.find((ref) => ref.current)?.detachedHead, commit);
+        assert.isEmpty(refs.refs.filter((ref) => ref.current));
         assert.isTrue(refs.refs.some((ref) => ref.name === "feature/concurrent"));
         assert.equal((yield* driver.statusDetailsLocal(cwd)).branch, null);
       }),
@@ -1380,17 +1378,38 @@ it.effect.each([false, true])("reads branch and detached worktrees with legacy G
         cwd,
         args: ["rev-parse", "HEAD"],
       })).stdout.trim();
-      const refs = yield* driver.listRefs({ cwd, refresh: true });
+      const collisionRoot = NodeFS.realpathSync.native(yield* makeTmpDir());
+      const twins = [
+        NodePath.join(collisionRoot, "parent-a", "foo"),
+        NodePath.join(collisionRoot, "parent-b", "foo"),
+      ];
+      for (const twin of twins) {
+        yield* git(cwd, ["worktree", "add", "--detach", twin, "HEAD"]).pipe(
+          Effect.provideService(GitVcsDriver.GitVcsDriver, driver),
+        );
+      }
+      const legacyRefs = yield* driver.listRefs({ cwd, refresh: true });
+      assert.isFalse(legacyRefs.refs.some((ref) => ref.detachedHead));
+      const refs = yield* driver.listRefs({ cwd, includeDetached: true });
       const detached = refs.refs.find((ref) => ref.worktreePath === detachedPath);
       assert.equal(detached?.detachedHead, head);
       assert.include(detached?.name ?? "", `detached @ ${head.slice(0, 7)}`);
-      assert.include(detached?.name ?? "", NodePath.basename(detachedPath));
-      const fromDetached = yield* driver.listRefs({ cwd: detachedPath });
+      assert.equal(
+        detached?.name,
+        `detached @ ${head.slice(0, 7)} (${NodePath.basename(detachedPath)})`,
+      );
+      for (const twin of twins) {
+        assert.equal(
+          refs.refs.find((ref) => ref.worktreePath === twin)?.name,
+          `detached @ ${head.slice(0, 7)} (${NodePath.basename(NodePath.dirname(twin))}/foo)`,
+        );
+      }
+      const fromDetached = yield* driver.listRefs({ cwd: detachedPath, includeDetached: true });
       assert.equal(fromDetached.refs.find((ref) => ref.current)?.worktreePath, detachedPath);
       const status = yield* driver.status({ cwd: detachedPath });
       assert.isNull(status.refName);
       assert.equal(status.detachedHead, head);
-      const search = yield* driver.listRefs({ cwd, query: "detached-@" });
+      const search = yield* driver.listRefs({ cwd, query: "detached-@", includeDetached: true });
       assert.isTrue(search.refs.some((ref) => ref.worktreePath === detachedPath));
       const listedPath = refs.refs.find((ref) => ref.name === "feature/old-git")?.worktreePath;
       assert.equal(listedPath && NodeFS.realpathSync.native(listedPath), worktreePath);
@@ -1408,6 +1427,45 @@ it.effect.each([false, true])("reads branch and detached worktrees with legacy G
       ),
     ),
   ),
+);
+
+it.effect.each(["rebase-merge", "rebase-apply", "bisect", "merge", "cherry-pick"])(
+  "keeps worktree branch occupancy during %s",
+  (operation) =>
+    Effect.gen(function* () {
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const cwd = yield* makeTmpDir();
+      yield* initRepoWithCommit(cwd);
+      const worktreePath = path.join(yield* makeTmpDir(), "topic");
+      yield* git(cwd, ["worktree", "add", "-b", "topic", worktreePath]);
+      const gitDir = yield* git(worktreePath, ["rev-parse", "--absolute-git-dir"]);
+      if (operation.startsWith("rebase") || operation === "bisect")
+        yield* git(worktreePath, ["checkout", "--detach"]);
+      if (operation.startsWith("rebase")) {
+        yield* fs.makeDirectory(path.join(gitDir, operation));
+        yield* fs.writeFileString(path.join(gitDir, operation, "head-name"), "refs/heads/topic\n");
+      } else {
+        yield* fs.writeFileString(
+          path.join(
+            gitDir,
+            operation === "bisect"
+              ? "BISECT_START"
+              : operation === "merge"
+                ? "MERGE_HEAD"
+                : "CHERRY_PICK_HEAD",
+          ),
+          operation === "bisect" ? "topic\n" : "0123456789012345678901234567890123456789\n",
+        );
+      }
+      const refs = yield* driver.listRefs({ cwd, refresh: true, includeDetached: true });
+      assert.isFalse(refs.refs.some((ref) => ref.detachedHead));
+      assert.equal(
+        refs.refs.find((ref) => ref.name === "topic")?.worktreePath,
+        NodeFS.realpathSync.native(worktreePath),
+      );
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
 );
 
 it.effect("does not report a separate git dir as the worktree of its branch", () =>

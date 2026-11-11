@@ -209,7 +209,7 @@ describe("new-task branch checkout", () => {
     );
   });
 
-  it("attaches a detached worktree without checking out a branch", async () => {
+  it("attaches a detached worktree by path after its commit and label change", async () => {
     const worktreePath = NodePath.join(directory, "detached");
     await git("worktree", "add", "--detach", worktreePath, "HEAD");
     const head = (await exec("git", ["-C", worktreePath, "rev-parse", "HEAD"])).stdout.trim();
@@ -219,28 +219,48 @@ describe("new-task branch checkout", () => {
       detachedHead: head,
       worktreePath,
     };
+    await exec("git", [
+      "-C",
+      worktreePath,
+      "commit",
+      "--allow-empty",
+      "-m",
+      "advance detached HEAD",
+    ]);
+    const newHead = (await exec("git", ["-C", worktreePath, "rev-parse", "HEAD"])).stdout.trim();
+    const fresh = {
+      ...detached,
+      name: `detached @ ${newHead.slice(0, 7)} (detached)`,
+      detachedHead: newHead,
+    };
     const result = await checkoutNewTaskBranch({
       branch: detached,
       project: { environmentId, workspaceRoot: cwd },
       workspaceMode: "local",
-      readRefs: async () =>
-        AsyncResult.success({
-          refs: [detached],
+      readRefs: async ({ input }) => {
+        expect(input.query).toBeUndefined();
+        expect(input.includeDetached).toBe(true);
+        const refs = input.cursor === undefined ? [branch] : [fresh];
+        return AsyncResult.success({
+          refs,
           isAtRepositoryRoot: true,
           isRepo: true,
           hasPrimaryRemote: false,
-          nextCursor: null,
-          totalCount: 1,
-        }),
+          nextCursor: input.cursor === undefined ? 1 : null,
+          totalCount: 2,
+        });
+      },
       switchRef: refuseSwitch,
     });
     expect(result._tag).toBe("Success");
     if (result._tag !== "Success") throw new Error("Detached selection failed");
-    expect(result.value).toEqual(detached);
+    expect(result.value).toEqual(fresh);
     expect(
       (await exec("git", ["-C", worktreePath, "branch", "--show-current"])).stdout.trim(),
     ).toBe("");
-    expect((await exec("git", ["-C", worktreePath, "rev-parse", "HEAD"])).stdout.trim()).toBe(head);
+    expect((await exec("git", ["-C", worktreePath, "rev-parse", "HEAD"])).stdout.trim()).toBe(
+      newHead,
+    );
   });
 
   it("reuses an occupied picker worktree when the project root is a symlink", async () => {

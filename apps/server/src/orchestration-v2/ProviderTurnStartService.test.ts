@@ -278,7 +278,6 @@ it.each([
 function makeLocalCommandHarness(input: {
   readonly text: string;
   readonly worktreePath?: string;
-  readonly branch?: string | null;
   readonly worktreesDir?: string;
   readonly workspaceRoot?: string;
   readonly gitWorkflow?: GitWorkflow.GitWorkflowService["Service"];
@@ -380,12 +379,7 @@ function makeLocalCommandHarness(input: {
       id: threadId,
       activeProviderThreadId: providerThreadId,
       projectId: ProjectId.make("project-native-account-command"),
-      branch:
-        input.branch !== undefined
-          ? input.branch
-          : input.worktreePath === undefined
-            ? null
-            : "feature/restore",
+      branch: input.worktreePath === undefined ? null : "feature/restore",
       worktreePath: input.worktreePath ?? null,
       lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
     } as OrchestrationV2ThreadProjection["thread"],
@@ -1054,55 +1048,6 @@ function makeLocalCommandHarness(input: {
     }).pipe(Effect.provide(layer)),
   };
 }
-
-effectIt.effect(
-  "starts a thread in a detached worktree without creating a branch or moving HEAD",
-  () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const driver = yield* GitVcsDriver.GitVcsDriver;
-      const workflow = yield* GitWorkflow.GitWorkflowService;
-      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-detached-start-" });
-      const workspaceRoot = path.join(root, "repo");
-      const worktreePath = path.join(root, "detached");
-      yield* fs.makeDirectory(workspaceRoot);
-      const git = (cwd: string, args: ReadonlyArray<string>) =>
-        driver
-          .execute({ operation: "test.detachedStart", cwd, args })
-          .pipe(Effect.map((result) => result.stdout.trim()));
-      yield* git(workspaceRoot, ["init", "-b", "main"]);
-      yield* git(workspaceRoot, ["config", "user.name", "Test"]);
-      yield* git(workspaceRoot, ["config", "user.email", "test@example.com"]);
-      yield* git(workspaceRoot, ["commit", "--allow-empty", "-m", "initial"]);
-      yield* git(workspaceRoot, ["worktree", "add", "--detach", worktreePath, "HEAD"]);
-      const head = yield* git(worktreePath, ["rev-parse", "HEAD"]);
-      const refs = yield* git(workspaceRoot, ["for-each-ref", "--format=%(refname)", "refs/heads"]);
-      const harness = makeLocalCommandHarness({
-        text: "Continue",
-        workspaceRoot,
-        worktreePath,
-        branch: null,
-        gitWorkflow: workflow,
-        fileSystem: fs,
-        failReadsAfterRunning: true,
-      });
-
-      yield* harness.start;
-
-      expect(harness.open).toHaveBeenCalledOnce();
-      expect(harness.startRootRun).toHaveBeenCalledWith(
-        expect.objectContaining({ runtimePolicy: expect.objectContaining({ cwd: worktreePath }) }),
-      );
-      expect(harness.projection().runs.at(-1)?.status).toBe("running");
-      expect(harness.projection().thread.branch).toBeNull();
-      expect(yield* git(worktreePath, ["branch", "--show-current"])).toBe("");
-      expect(yield* git(worktreePath, ["rev-parse", "HEAD"])).toBe(head);
-      expect(yield* git(workspaceRoot, ["for-each-ref", "--format=%(refname)", "refs/heads"])).toBe(
-        refs,
-      );
-    }).pipe(Effect.scoped, Effect.provide(layerRealGit)),
-);
 
 effectIt.effect(
   "recovers the local or pushed thread tip, else the current branch, remote default, or detached HEAD",

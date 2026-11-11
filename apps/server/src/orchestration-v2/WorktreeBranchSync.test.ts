@@ -1,3 +1,5 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as Path from "effect/Path";
 import { assert, it } from "@effect/vitest";
 import {
   ThreadId,
@@ -61,6 +63,7 @@ it.effect.each(
     }).pipe(
       Effect.provide(
         Layer.mergeAll(
+          Path.layer,
           FileSystem.layerNoop({
             realPath: (path) => Effect.succeed(path === "/link/worktree" ? "/worktree" : path),
           }),
@@ -110,4 +113,53 @@ it.effect.each(
       Effect.scoped,
     );
   },
+);
+
+it.effect.each(["rebase-merge", "rebase-apply", "BISECT_START", "MERGE_HEAD", "CHERRY_PICK_HEAD"])(
+  "preserves the saved branch while %s is in progress",
+  (marker) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "branch-sync-operation-" });
+      const gitDir = path.join(cwd, ".git");
+      yield* fs.makeDirectory(gitDir);
+      yield* fs.writeFileString(path.join(gitDir, marker), "in progress");
+      const reconciled = yield* Deferred.make<void>();
+      const commands: OrchestrationV2ServerCommand[] = [];
+      const threadId = ThreadId.make("operation-thread");
+      yield* Layer.build(
+        WorktreeBranchSync.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getThreadWorktreePaths: () => Effect.succeed([{ threadId, worktreePath: cwd }]),
+              }),
+              Layer.mock(VcsStatusBroadcaster.VcsStatusBroadcaster)({
+                streamBranchChanges: Stream.make({ cwd, refName: null }).pipe(
+                  Stream.ensuring(Deferred.succeed(reconciled, undefined)),
+                ),
+              }),
+              Layer.mock(GitWorkflowService.GitWorkflowService)({
+                currentBranch: () => Effect.succeed(null),
+              }),
+              Layer.mock(ThreadManagement.ThreadManagementService)({
+                getShellSnapshot: () =>
+                  Effect.succeed({
+                    threads: [{ id: threadId, branch: "topic", worktreePath: cwd }],
+                    archivedThreads: [],
+                  } as never),
+                dispatch: (command) =>
+                  Effect.sync(() => {
+                    commands.push(command);
+                    return { sequence: 1, storedEvents: [] };
+                  }),
+              }),
+            ),
+          ),
+        ),
+      );
+      yield* Deferred.await(reconciled);
+      assert.isEmpty(commands);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

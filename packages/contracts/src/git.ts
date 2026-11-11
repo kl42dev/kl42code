@@ -83,7 +83,11 @@ export type GitRunStackedActionToast = typeof GitRunStackedActionToast.Type;
 export const VcsRef = Schema.Struct({
   name: TrimmedNonEmptyStringSchema,
   // Detached entries use a display name; only their worktreePath identifies a checkout.
-  detachedHead: Schema.optional(TrimmedNonEmptyStringSchema),
+  detachedHead: Schema.optional(
+    TrimmedNonEmptyStringSchema.annotate({
+      description: "Commit SHA of a detached HEAD; not a branch name.",
+    }),
+  ),
   isRemote: Schema.optional(Schema.Boolean),
   remoteName: Schema.optional(TrimmedNonEmptyStringSchema),
   // Full Git ref, for example refs/remotes/origin/feature.
@@ -145,6 +149,7 @@ export const VcsListRefsInput = Schema.Struct({
   query: Schema.optional(TrimmedNonEmptyStringSchema.check(Schema.isMaxLength(256))),
   cursor: Schema.optional(NonNegativeInt),
   includeMatchingRemoteRefs: Schema.optional(Schema.Boolean),
+  includeDetached: Schema.optional(Schema.Boolean),
   refKind: Schema.optional(Schema.Literals(["all", "local", "remote"])),
   refresh: Schema.optional(Schema.Boolean),
   limit: Schema.optional(
@@ -224,7 +229,11 @@ const VcsStatusLocalShape = {
   hasPrimaryRemote: Schema.Boolean,
   isDefaultRef: Schema.Boolean,
   refName: Schema.NullOr(TrimmedNonEmptyStringSchema),
-  detachedHead: Schema.optional(TrimmedNonEmptyStringSchema),
+  detachedHead: Schema.optional(
+    TrimmedNonEmptyStringSchema.annotate({
+      description: "Commit SHA of a detached HEAD; not a branch name.",
+    }),
+  ),
   hasWorkingTreeChanges: Schema.Boolean,
   workingTree: Schema.Struct({
     // Absolute worktree root on the environment that every files[].path is

@@ -49,6 +49,7 @@ import { removeEmptyDirectory, type RemoveEmptyDirectoryError } from "./removeEm
 import { explicitBareRepositoryEnv, gitConfigEnv } from "./VcsProcess.ts";
 import { makeWorktreeCheckoutCache } from "./worktreeCheckoutCache.ts";
 import { removeLinkedWorktree } from "./worktreeRemoval.ts";
+import { makeReadGitOperation } from "./gitOperation.ts";
 import { makeReadGitEntry, resolveMainCheckout } from "./mainCheckout.ts";
 import { makeReadProjectWorktreesDirectory } from "../projectWorktreesDirectory.ts";
 import { resolveWorktreesDirectory, T3_WORKTREE_MARKER } from "../worktreesDirectory.ts";
@@ -972,6 +973,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   const fileSystem = yield* FileSystem.FileSystem;
   const readProjectWorktreesDirectory = yield* makeReadProjectWorktreesDirectory;
   const readGitEntry = yield* makeReadGitEntry;
+  const readOperation = yield* makeReadGitOperation;
   const path = yield* Path.Path;
   const commandSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const { worktreesDir, worktreeCheckoutCacheDir } = yield* ServerConfig.ServerConfig;
@@ -4053,8 +4055,20 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             ),
       { concurrency: 16 },
     );
+    const checkoutEntries = yield* Effect.forEach(
+      existingWorktreeEntries,
+      (worktree) =>
+        Effect.gen(function* () {
+          if (worktree.branch !== null) return worktree;
+          const operation = yield* readOperation(worktree.path);
+          return operation === null
+            ? worktree
+            : { ...worktree, branch: operation.branch, detachedHead: undefined };
+        }),
+      { concurrency: 16 },
+    );
     const worktreeMap = new Map(
-      existingWorktreeEntries.flatMap((worktree) =>
+      checkoutEntries.flatMap((worktree) =>
         worktree.branch === null ? [] : [[worktree.branch, worktree.path]],
       ),
     );
@@ -4101,11 +4115,19 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       remoteBranches.push({ ref: remoteBranch, lastCommit });
     }
 
-    for (const worktree of existingWorktreeEntries) {
+    for (const worktree of checkoutEntries) {
       if (worktree.branch !== null || !worktree.detachedHead) continue;
       localBranches.push({
         ref: {
-          name: detachedHeadLabel(worktree.detachedHead, worktree.path),
+          name: detachedHeadLabel(
+            worktree.detachedHead,
+            worktree.path,
+            checkoutEntries
+              .filter(
+                (peer) => peer.detachedHead?.slice(0, 7) === worktree.detachedHead?.slice(0, 7),
+              )
+              .map((peer) => peer.path),
+          ),
           detachedHead: worktree.detachedHead,
           worktreePath: worktree.path,
           current: false,
@@ -4260,15 +4282,17 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       const hasCurrentWorktreeBranch =
         repositoryPaths.worktreeRoot !== null &&
         snapshot.localBranches.some((ref) => ref.worktreePath === repositoryPaths.worktreeRoot);
-      const localBranches = snapshot.localBranches.map((ref) => ({
-        ...ref,
-        worktreePath:
-          ref.worktreePath ??
-          (ref.name === repositoryPaths.currentBranch ? repositoryPaths.worktreeRoot : null),
-        current: hasCurrentWorktreeBranch
-          ? ref.worktreePath === repositoryPaths.worktreeRoot
-          : ref.name === repositoryPaths.currentBranch,
-      }));
+      const localBranches = snapshot.localBranches
+        .filter((ref) => input.includeDetached === true || !ref.detachedHead)
+        .map((ref) => ({
+          ...ref,
+          worktreePath:
+            ref.worktreePath ??
+            (ref.name === repositoryPaths.currentBranch ? repositoryPaths.worktreeRoot : null),
+          current: hasCurrentWorktreeBranch
+            ? ref.worktreePath === repositoryPaths.worktreeRoot
+            : ref.name === repositoryPaths.currentBranch,
+        }));
       const combinedBranches = input.includeMatchingRemoteRefs
         ? [...localBranches, ...snapshot.remoteBranches]
         : dedupeRemoteBranchesWithLocalMatches([...localBranches, ...snapshot.remoteBranches]);

@@ -1,3 +1,4 @@
+import { vcsRefKey } from "@t3tools/shared/git";
 import { NativeScrollView } from "../../native/NativeScrollViewMarker";
 import { Button } from "../../components/ui/Button";
 import * as Dialog from "../../components/ui/Dialog";
@@ -258,7 +259,7 @@ export function NewTaskBranchPickerRouteScreen() {
     ) {
       return;
     }
-    selectingBranchNameRef.current = branch.name;
+    selectingBranchNameRef.current = vcsRefKey(branch);
     void Haptics.selectionAsync();
 
     const project = flow.selectedProject;
@@ -266,7 +267,7 @@ export function NewTaskBranchPickerRouteScreen() {
       selectingBranchNameRef.current = null;
       return;
     }
-    setSwitchingBranchName(branch.name);
+    setSwitchingBranchName(vcsRefKey(branch));
     // The guard belongs to this checkout: back actions are refused while it is
     // in flight, and our own goBack runs after it is lifted.
     const releaseRemovalGuard = navigation.addListener("beforeRemove", (event) => {
@@ -307,6 +308,7 @@ export function NewTaskBranchPickerRouteScreen() {
       title={flow.workspaceMode === "worktree" ? "Base branch" : "Branch"}
       project={flow.selectedProject}
       branches={filterNewTaskBranches(branchState.refs, branchQuery)}
+      selectedWorktreePath={flow.selectedWorktreePath}
       selectedBranchName={
         flow.selectedBranchLabel ??
         flow.availableBranches.find((branch) => branch.current)?.name ??
@@ -340,6 +342,7 @@ export function BranchPickerScreen(props: {
   readonly project: EnvironmentProject | null;
   readonly branches: readonly VcsRef[];
   readonly selectedBranchName: string | null;
+  readonly selectedWorktreePath?: string | null;
   readonly query: string;
   readonly onQueryChange: (query: string) => void;
   readonly loading: boolean;
@@ -391,7 +394,13 @@ export function BranchPickerScreen(props: {
       isFirst={index === 0}
       isLast={index === branches.length - 1}
       onPress={() => props.onSelect(item)}
-      selected={selectedBranchName === item.name}
+      selected={
+        item.detachedHead
+          ? props.selectedWorktreePath
+            ? item.worktreePath === props.selectedWorktreePath
+            : item.current
+          : selectedBranchName === item.name
+      }
       subtitle={branchBadgeLabel({ branch: item, project: props.project })?.toUpperCase()}
       title={item.name}
     />
@@ -460,9 +469,7 @@ export function BranchPickerScreen(props: {
         data={branches}
         keyboardDismissMode={Platform.OS === "ios" ? "interactive" : "on-drag"}
         keyboardShouldPersistTaps="handled"
-        keyExtractor={(branch) =>
-          `${branch.remoteName ?? "local"}:${branch.name}:${branch.worktreePath ?? ""}`
-        }
+        keyExtractor={vcsRefKey}
         ListHeaderComponent={branchListHeader}
         ListFooterComponent={
           props.refreshing ? (

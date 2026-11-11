@@ -78,7 +78,11 @@ export const WorktreeMcpStatusResult = Schema.Struct({
   attached: Schema.Boolean,
   worktreePath: Schema.NullOr(TrimmedNonEmptyString),
   branch: Schema.NullOr(TrimmedNonEmptyString),
-  detachedHead: Schema.optional(TrimmedNonEmptyString),
+  detachedHead: Schema.optional(
+    TrimmedNonEmptyString.annotate({
+      description: "Commit SHA of a detached HEAD; not a branch name.",
+    }),
+  ),
   projectWorkspaceRoot: TrimmedNonEmptyString,
   defaultStartFromOrigin: Schema.Boolean.annotate({
     description: "`startFromOrigin` default for `t3_worktree_handoff`.",

@@ -1,4 +1,4 @@
-import { detachedHeadLabel } from "@t3tools/shared/git";
+import { detachedHeadLabel, vcsRefKey } from "@t3tools/shared/git";
 import { ThreadDetailsControl } from "./chat/ThreadDetailsControl";
 import { ComposerContextLabel } from "./ComposerContextLabel";
 import { useSupportsMultiplePullRequests } from "~/hooks/useSupportsMultiplePullRequests";
@@ -242,7 +242,7 @@ export function BranchToolbarBranchSelector({
   const isSelectingWorktreeBase =
     effectiveEnvMode === "worktree" && !envLocked && !activeWorktreePath;
   const refs = branchRefState.refs.filter((ref) => !isSelectingWorktreeBase || !ref.detachedHead);
-  const branchByName = new Map(refs.map((refName) => [refName.name, refName] as const));
+  const branchByKey = new Map(refs.map((refName) => [vcsRefKey(refName), refName] as const));
   const normalizedBranchQuery = trimmedBranchQuery.toLowerCase();
   const prReference = parsePullRequestReference(trimmedBranchQuery);
   const checkoutPullRequestItemValue =
@@ -252,7 +252,7 @@ export function BranchToolbarBranchSelector({
   const canCreateBranch =
     canChangeThreadBranch && !isSelectingWorktreeBase && trimmedBranchQuery.length > 0;
   const newRefName = sanitizeNewRefName(trimmedBranchQuery);
-  const hasExactBranchMatch = branchByName.has(newRefName);
+  const hasExactBranchMatch = branchByKey.has(newRefName);
   const createBranchItemValue = canCreateBranch
     ? `__create_new_branch__:${trimmedBranchQuery}`
     : null;
@@ -260,7 +260,7 @@ export function BranchToolbarBranchSelector({
   const pickerCreateBranchItemValue = hasExactBranchMatch ? null : createBranchItemValue;
   const branchPickerItems = [
     ...(checkoutPullRequestItemValue ? [checkoutPullRequestItemValue] : []),
-    ...refs.map((refName) => refName.name),
+    ...refs.map(vcsRefKey),
     ...(pickerCreateBranchItemValue ? [pickerCreateBranchItemValue] : []),
   ];
   const filteredBranchPickerItems =
@@ -268,7 +268,7 @@ export function BranchToolbarBranchSelector({
       ? branchPickerItems
       : branchPickerItems.filter((itemValue) =>
           shouldIncludeBranchPickerItem({
-            itemValue,
+            itemValue: branchByKey.get(itemValue)?.name ?? itemValue,
             normalizedQuery: normalizedBranchQuery,
             createBranchItemValue: pickerCreateBranchItemValue,
             checkoutPullRequestItemValue,
@@ -300,7 +300,7 @@ export function BranchToolbarBranchSelector({
     (_currentBranch: string | null, optimisticBranch: string | null) => optimisticBranch,
   );
   const listedActiveBranch =
-    resolvedActiveBranch === null ? null : (branchByName.get(resolvedActiveBranch) ?? null);
+    resolvedActiveBranch === null ? null : (branchByKey.get(resolvedActiveBranch) ?? null);
   const activeBranchRefQuery = useEnvironmentQuery(
     branchCwd !== null && resolvedActiveBranch !== null
       ? vcsEnvironment.listRefs({
@@ -593,7 +593,7 @@ export function BranchToolbarBranchSelector({
     } else if (itemValue === createBranchItemValue) {
       createRef(trimmedBranchQuery);
     } else {
-      const refName = branchByName.get(itemValue);
+      const refName = branchByKey.get(itemValue);
       if (refName) selectBranch(refName);
     }
   }
@@ -634,7 +634,7 @@ export function BranchToolbarBranchSelector({
       );
     }
 
-    const refName = branchByName.get(itemValue);
+    const refName = branchByKey.get(itemValue);
     if (!refName) return null;
 
     return (
@@ -670,7 +670,11 @@ export function BranchToolbarBranchSelector({
       open={isBranchMenuOpen}
       onOpenChange={handleOpenChange}
       onSelectItem={selectPickerItem}
-      value={resolvedActiveBranch}
+      value={
+        branchStatusQuery.data?.detachedHead
+          ? (activeWorktreePath ?? activeProjectCheckoutRoot ?? null)
+          : resolvedActiveBranch
+      }
       query={branchQuery}
       onQueryChange={setBranchQuery}
       hasNextPage={hasNextPage}

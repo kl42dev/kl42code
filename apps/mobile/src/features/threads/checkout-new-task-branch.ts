@@ -41,7 +41,7 @@ export async function checkoutNewTaskBranch<E>(input: {
       ),
     );
   }
-  if (input.workspaceMode === "worktree" || input.branch.current) {
+  if (input.workspaceMode === "worktree" || (input.branch.current && !input.branch.detachedHead)) {
     return AsyncResult.success(
       input.branch.current ? { ...input.branch, worktreePath: null } : input.branch,
     );
@@ -56,7 +56,9 @@ export async function checkoutNewTaskBranch<E>(input: {
       input: {
         cwd: input.project.workspaceRoot,
         // Bound the substring query; compare the full name across every page.
-        query: localName.slice(0, VCS_REF_QUERY_MAX_LENGTH),
+        ...(input.branch.detachedHead
+          ? { includeDetached: true }
+          : { query: localName.slice(0, VCS_REF_QUERY_MAX_LENGTH) }),
         refKind: "local",
         ...(cursor === undefined ? { refresh: true } : { cursor }),
       },

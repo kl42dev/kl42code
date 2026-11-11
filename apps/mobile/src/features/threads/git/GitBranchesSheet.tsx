@@ -1,3 +1,4 @@
+import { vcsRefKey } from "@t3tools/shared/git";
 import { sanitizeFeatureBranchName } from "@t3tools/shared/git";
 import { useNavigation, type StaticScreenProps } from "@react-navigation/native";
 import { useState } from "react";
@@ -195,7 +196,7 @@ export function GitBranchesSheet(_props: GitBranchesSheetProps) {
 
               return (
                 <Pressable
-                  key={branch.name}
+                  key={vcsRefKey(branch)}
                   className={cn(
                     "gap-1 px-4 py-3 disabled:opacity-[0.45] android:rounded-[20px] android:active:bg-subtle ios:rounded-[18px] ios:border",
                     branch.current

@@ -1,3 +1,4 @@
+import { checkoutNewTaskBranch } from "../features/threads/checkout-new-task-branch";
 import { useAtomMount } from "@effect/atom-react";
 
 import { EnvironmentProject, EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
@@ -253,29 +254,20 @@ export function useSelectedThreadGitActions() {
         "switch_ref",
         "Attaching worktree",
         async ({ thread, project }) => {
-          const refs = await readRefs({
-            environmentId: thread.environmentId,
-            input: {
-              cwd: project.workspaceRoot,
-              query: selection.name.slice(0, 256),
-              refKind: "local",
-              refresh: true,
-            },
+          const result = await checkoutNewTaskBranch({
+            branch: selection,
+            project,
+            workspaceMode: "local",
+            readRefs,
+            switchRef,
           });
-          if (AsyncResult.isFailure(refs)) return AsyncResult.failure(refs.cause);
-          const worktree = refs.value.refs.find(
-            (ref) => ref.worktreePath === selection.worktreePath && ref.detachedHead,
-          );
-          if (!worktree?.worktreePath || !refs.value.isAtRepositoryRoot) {
+          if (AsyncResult.isFailure(result)) return AsyncResult.failure(result.cause);
+          const worktree = result.value;
+          if (!worktree.worktreePath && !worktree.current)
             return AsyncResult.failure(
-              Cause.fail(
-                new Error(
-                  "This detached worktree cannot be attached. Refresh the list and use a project at the repository root.",
-                ),
-              ),
+              Cause.fail(new Error("The worktree is no longer available.")),
             );
-          }
-          if (worktree.worktreePath !== selectedThreadCwd) {
+          if ((worktree.worktreePath ?? project.workspaceRoot) !== selectedThreadCwd) {
             const stopped = await stopThreadSession({
               environmentId: thread.environmentId,
               input: { threadId: thread.id },
@@ -284,10 +276,10 @@ export function useSelectedThreadGitActions() {
           }
           return syncSelectedThreadBranchState({
             thread,
-            cwd: worktree.worktreePath,
+            cwd: worktree.worktreePath ?? project.workspaceRoot,
             nextThreadState: {
-              branch: null,
-              worktreePath: worktree.current ? null : worktree.worktreePath,
+              branch: worktree.detachedHead ? null : worktree.name,
+              worktreePath: worktree.worktreePath,
             },
           });
         },

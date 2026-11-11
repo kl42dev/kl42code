@@ -60,7 +60,7 @@ const WorktreeStatusTool = Tool.make("t3_worktree_status", {
 
 const WorktreeListTool = Tool.make("t3_worktree_list", {
   description:
-    "List refs and worktrees. Detached entries have detachedHead, worktreePath, and a display-only name.",
+    "List refs/worktrees. Omit `threadId` for this thread. Detached entries: commit `detachedHead`, path, display-only name.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
     threadId: Schema.optional(ThreadId),
