@@ -69,6 +69,15 @@ it("orders exact semantic versions without treating build metadata as precedence
 });
 
 it("rejects contradictory service state", () => {
+  for (const previousVersion of ["../1.0.0", "latest", 123, null]) {
+    assert.isUndefined(
+      decodeServiceState({
+        protocol: SERVICE_LAUNCHER_PROTOCOL,
+        activeVersion: "1.0.0",
+        previousVersion,
+      }),
+    );
+  }
   assert.isUndefined(
     decodeServiceState({
       protocol: SERVICE_LAUNCHER_PROTOCOL,
@@ -305,6 +314,7 @@ if (context.update?.status === "pending") {
 
       const state = yield* Effect.promise(() => readServiceState(statePath));
       assert.equal(state.activeVersion, "1.1.0");
+      assert.equal(state.previousVersion, "1.0.0");
       assert.equal(state.update?.status, "committed");
     }),
   );

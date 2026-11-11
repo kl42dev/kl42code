@@ -924,14 +924,27 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     }
 
     yield* Effect.gen(function* () {
+      const previousStateText = yield* fs.readFileString(statePath).pipe(
+        Effect.asSome,
+        Effect.catchIf(
+          (error) => error.reason._tag === "NotFound",
+          () => Effect.succeed(Option.none<string>()),
+        ),
+      );
+      const previousState = Option.isSome(previousStateText)
+        ? parseServiceState(previousStateText.value)
+        : undefined;
+      // Read after stopping: a remote update may have committed since the status check.
+      const installedVersion = Option.isSome(previousStateText)
+        ? serviceStateActiveVersion(previousStateText.value)
+        : undefined;
+      const previousVersion =
+        installedVersion !== input.cliVersion ? installedVersion : previousState?.previousVersion;
       if (installed) {
-        const previousStateText = yield* fs.readFileString(statePath).pipe(Effect.option);
         if (Option.isSome(previousStateText)) {
           if (serviceStateHasPendingUpdate(previousStateText.value)) {
             return yield* new BootServiceUpdatePendingError();
           }
-          // Read the final version after stopping the launcher; a remote update may finish after the status check.
-          const installedVersion = serviceStateActiveVersion(previousStateText.value);
           if (
             installedVersion !== undefined &&
             options?.allowDowngrade !== true &&
@@ -956,6 +969,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
           {
             protocol: SERVICE_LAUNCHER_PROTOCOL,
             activeVersion: input.cliVersion,
+            ...(previousVersion === undefined ? {} : { previousVersion }),
           } satisfies ServiceState,
           null,
           2,

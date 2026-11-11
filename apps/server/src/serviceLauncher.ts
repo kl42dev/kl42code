@@ -758,6 +758,7 @@ export class Launcher {
     const next: ServiceState = {
       ...this.#state,
       activeVersion: pending.targetVersion,
+      previousVersion: pending.fromVersion,
       update: committed,
     };
     await writeServiceState(this.#statePath, next);
