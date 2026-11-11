@@ -713,7 +713,10 @@ export const layer: Layer.Layer<
 
       const resolvedPolicy = yield* runtimePolicy
         .resolve({
-          thread: projection.thread,
+          thread:
+            run.interactionMode === undefined
+              ? projection.thread
+              : { ...projection.thread, interactionMode: run.interactionMode },
           modelSelection: run.modelSelection,
         })
         .pipe(Effect.result);

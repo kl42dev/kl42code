@@ -198,6 +198,7 @@ import {
   mergeComposerDraftContentState,
   migrateLegacyNewTaskDraft,
   modelOptionMemoryAtom,
+  newTaskDraftKey,
   releaseUnusedComposerAttachmentFiles,
   removeComposerDraftsForEnvironment,
   replaceComposerDraftAttachments,
@@ -397,6 +398,24 @@ describe("mobile composer drafts", () => {
       await releaseUnusedComposerAttachmentFiles([file]);
     },
   );
+
+  it("drops a started thread's Build/Plan pick on load, signed out too, but keeps a new task's", () => {
+    const newTaskKey = newTaskDraftKey("draft-pick");
+    const drafts = {
+      thread: { ...DRAFT, interactionMode: "plan" },
+      [newTaskKey]: { ...DRAFT, interactionMode: "plan" },
+    } as const;
+    const decoded = decodePersistedComposerState({
+      schemaVersion: 1,
+      drafts,
+      // Drafts kept while signed out come back on sign-in, so they load the same way.
+      signedOutDrafts: { account: { drafts, queuedMessages: [] } },
+    });
+    for (const loaded of [decoded.drafts, decoded.cloudDrafts.signedOut.account!.drafts]) {
+      expect(loaded.thread).toEqual(DRAFT);
+      expect(loaded[newTaskKey]?.interactionMode).toBe("plan");
+    }
+  });
 
   it("restores a missing file reference without duplicating its record or replacing another record's id", () => {
     const file = {

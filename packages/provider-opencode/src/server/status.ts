@@ -575,10 +575,10 @@ export function openCode2CommandsToServerProviderSlashCommands(
   return slashCommands;
 }
 
-// OpenCode has no reviewer; Auto asks like Supervised.
+// OpenCode has no reviewer; Auto asks like Supervised. Its agent option already selects plan,
+// so a Build/Plan toggle would disagree with an explicit agent.
 const OPENCODE_2_PRESENTATION = {
   ...OPENCODE_PRESENTATION,
-  showInteractionModeToggle: true,
   supportedRuntimeModes: ["approval-required", "auto-accept-edits", "auto", "full-access"],
 } as const;
 

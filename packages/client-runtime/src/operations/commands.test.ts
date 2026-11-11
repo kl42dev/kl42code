@@ -62,6 +62,7 @@ const makeSupervisor = Effect.fn("TestEnvironmentCommands.makeSupervisor")(funct
   readonly projection?: OrchestrationV2ThreadProjection;
   readonly projectionRequests?: ThreadId[];
   readonly advertiseThreadStop?: boolean;
+  readonly advertiseMessageInteractionMode?: boolean;
 }) {
   const client = {
     [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command: OrchestrationV2Command) =>
@@ -110,6 +111,9 @@ const makeSupervisor = Effect.fn("TestEnvironmentCommands.makeSupervisor")(funct
         capabilities: {
           repositoryIdentity: true,
           ...(input.advertiseThreadStop === true ? { threadStop: true } : {}),
+          ...(input.advertiseMessageInteractionMode === false
+            ? {}
+            : { messageInteractionMode: true }),
         },
       },
     } as never),
@@ -263,11 +267,12 @@ describe("V2 environment commands", () => {
       const projectionRequests: ThreadId[] = [];
       const supervisor = yield* makeSupervisor({ commands, projects: [], projectionRequests });
 
-      for (const [mode, expectedType] of [
-        ["queue", "queue_after_active"],
-        ["auto", "start_immediately"],
-        ["steer", "start_immediately"],
-        ["restart", "start_immediately"],
+      for (const [mode, expectedType, interactionMode] of [
+        ["queue", "queue_after_active", "plan"],
+        ["auto", "start_immediately", "default"],
+        ["steer", "start_immediately", "plan"],
+        ["restart", "start_immediately", "default"],
+        ["start", "start_immediately", "plan"],
       ] as const) {
         yield* startThreadTurn({
           commandId: CommandId.make(`command-${mode}`),
@@ -279,18 +284,59 @@ describe("V2 environment commands", () => {
             attachments: [],
           },
           runtimeMode: "full-access",
-          interactionMode: "default",
+          interactionMode,
           dispatchMode: mode,
         }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
 
+        // Each message carries its own mode, so a later send cannot change an earlier turn's.
         expect(commands.at(-1)).toMatchObject({
           type: "message.dispatch",
           dispatchMode: { type: expectedType },
-          ...(mode === "queue" ? {} : { deliveryIntent: mode }),
+          interactionMode,
+          ...(mode === "queue" || mode === "start" ? {} : { deliveryIntent: mode }),
         });
       }
       expect(projectionRequests).toEqual([]);
     }).pipe(Effect.provide(layerTestRandom)),
+  );
+
+  it.effect.each([
+    { advertised: true, saved: [] },
+    { advertised: false, saved: ["plan"] },
+  ])(
+    "saves the mode first only on a server that drops it (advertised: $advertised)",
+    ({ advertised, saved }) =>
+      Effect.gen(function* () {
+        const commands: OrchestrationV2Command[] = [];
+        const supervisor = yield* makeSupervisor({
+          commands,
+          projects: [],
+          advertiseMessageInteractionMode: advertised,
+        });
+        yield* startThreadTurn({
+          commandId: CommandId.make("command-plan"),
+          threadId: v2ThreadId,
+          message: {
+            messageId: MessageId.make("message-plan"),
+            role: "user",
+            text: "plan",
+            attachments: [],
+          },
+          runtimeMode: "full-access",
+          interactionMode: "plan",
+          dispatchMode: "queue",
+        }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
+
+        expect(
+          commands.flatMap((command) =>
+            command.type === "thread.interaction-mode.set" ? [command.interactionMode] : [],
+          ),
+        ).toEqual(saved);
+        expect(commands.at(-1)).toMatchObject({
+          type: "message.dispatch",
+          interactionMode: "plan",
+        });
+      }).pipe(Effect.provide(layerTestRandom)),
   );
 
   it.effect("Stop with no run left ends the thread's pull request watches", () =>

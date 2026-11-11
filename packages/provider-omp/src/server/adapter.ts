@@ -2206,7 +2206,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
             id: "feedback",
             required: false,
             header: "Feedback",
-            question: "Feedback for refinement (optional)",
+            question: "Feedback (required to refine)",
             multiSelect: false,
             allowCustomAnswer: true,
             options: [],
@@ -4032,13 +4032,17 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
                 (role !== undefined && !pending.review.roles.includes(role))
               )
                 return yield* protocolError("Invalid OMP plan review choice or role");
+              const feedback = answer("feedback")?.trim() || undefined;
+              // OMP refuses an empty refinement as if the review were stale.
+              if (choice === "refine" && feedback === undefined)
+                return yield* protocolError("Refining an OMP plan needs feedback");
               const result = yield* request({
                 type: "resolve_plan_review",
                 sessionId: pending.review.sessionId,
                 reviewId: pending.review.reviewId,
                 choice,
                 ...(role === undefined ? {} : { role }),
-                ...(answer("feedback") === undefined ? {} : { feedback: answer("feedback") }),
+                ...(feedback === undefined ? {} : { feedback }),
               });
               if (recordField(result, "accepted") !== true)
                 return yield* protocolError("OMP plan review is stale or no longer pending");

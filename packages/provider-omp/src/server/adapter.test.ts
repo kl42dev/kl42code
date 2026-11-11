@@ -308,6 +308,7 @@ const startTurn = Effect.fnUntraced(function* (
   runOrdinal = 1,
   threadId = THREAD_ID,
   continuation = false,
+  interactionMode: ProviderAdapter.ProviderAdapterV2RuntimePolicy["interactionMode"] = "default",
 ) {
   const appThread = yield* makeAppThread(model, threadId);
   const runId = RunId.make(`run:${threadId}:${runOrdinal}`);
@@ -328,7 +329,10 @@ const startTurn = Effect.fnUntraced(function* (
       creationSource: continuation ? "provider" : "web",
     },
     modelSelection: selection ?? modelSelection(model),
-    runtimePolicy,
+    runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+      ...runtimePolicy,
+      interactionMode,
+    }),
   });
 });
 
@@ -831,6 +835,13 @@ describe("OmpAdapterV2", () => {
         })
         .pipe(Effect.flip);
       assert.include(String(invalid.cause), "Invalid OMP plan review");
+      const emptyRefine = yield* runtime
+        .respondToRuntimeRequest({
+          requestId: pending.runtimeRequest.id,
+          answers: { choice: "refine", feedback: "  " },
+        })
+        .pipe(Effect.flip);
+      assert.include(String(emptyRefine.cause), "needs feedback");
       yield* runtime.respondToRuntimeRequest({
         requestId: pending.runtimeRequest.id,
         answers: { choice: "refine", feedback: "More detail", role: "fast" },
@@ -920,6 +931,40 @@ describe("OmpAdapterV2", () => {
         cancelled.type === "runtime_request.updated" &&
           cancelled.runtimeRequest.id === reopened.runtimeRequest.id,
       );
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("sets native plan mode to each turn's interaction mode", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeOmp;
+      fake.setCapabilities({ nativePlanReview: 1 });
+      const { runtime, takeEvent } = yield* openRuntime(fake);
+      const providerThread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      for (const [runOrdinal, mode] of [
+        [1, "plan"],
+        [2, "default"],
+      ] as const) {
+        yield* startTurn(
+          runtime,
+          providerThread,
+          "default",
+          [],
+          "Hello omp",
+          undefined,
+          runOrdinal,
+          THREAD_ID,
+          false,
+          mode,
+        );
+        const request = yield* fake.takeRequest("set_plan_mode");
+        assert.equal(request["enabled"], mode === "plan");
+        yield* fake.emit({ type: "session_settled" });
+        yield* takeEvent((event) => event.type === "turn.terminal");
+      }
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 

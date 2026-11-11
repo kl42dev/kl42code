@@ -106,13 +106,29 @@ export interface ThreadSettingsSnapshot {
 }
 
 // Providers without a Build/Plan toggle always run in build mode.
-function resolveProviderInteractionMode(
+export function resolveProviderInteractionMode(
   provider: Pick<ServerProvider, "showInteractionModeToggle"> | undefined,
   interactionMode: ProviderInteractionModeType,
 ): ProviderInteractionModeType {
   return provider?.showInteractionModeToggle === false
     ? DEFAULT_PROVIDER_INTERACTION_MODE
     : interactionMode;
+}
+
+/** The mode the composer shows and its next message sends: an unsent pick, else the newest queued message's, else the thread's. */
+export function resolveComposerInteractionMode(input: {
+  readonly provider: Pick<ServerProvider, "showInteractionModeToggle"> | undefined;
+  readonly draftInteractionMode: ProviderInteractionModeType | undefined;
+  readonly queuedMessages: ReadonlyArray<Pick<QueuedThreadMessage, "interactionMode">>;
+  readonly threadInteractionMode: ProviderInteractionModeType;
+}): ProviderInteractionModeType {
+  const queued = input.queuedMessages.findLast(
+    (message) => message.interactionMode !== undefined,
+  )?.interactionMode;
+  return resolveProviderInteractionMode(
+    input.provider,
+    input.draftInteractionMode ?? queued ?? input.threadInteractionMode,
+  );
 }
 
 export function resolveQueuedThreadSettings(

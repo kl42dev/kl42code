@@ -359,6 +359,11 @@ export const OrchestratorV2Error = Schema.Union([
 ]);
 export type OrchestratorV2Error = typeof OrchestratorV2Error.Type;
 
+/** A run a message dispatch creates always records its Build/Plan mode. */
+type DispatchedRun = OrchestrationV2Run & {
+  readonly interactionMode: NonNullable<OrchestrationV2Run["interactionMode"]>;
+};
+
 export interface OrchestratorV2DispatchResult {
   readonly sequence: number;
   readonly storedEvents: ReadonlyArray<OrchestrationV2StoredEvent>;
@@ -716,6 +721,22 @@ function mayStartSubagentFollowup(
 }
 
 /** Waiting runs only drain post-terminal output; their agent turn is over and still needs a wake. */
+/**
+ * A message joins a running turn only in that turn's Build/Plan mode. A message with no mode of
+ * its own, such as a notification or wake, follows the turn it joins. A run without a recorded
+ * mode runs in the thread's, which cannot change while it is live without recording it first.
+ */
+function messageMayJoinRun(
+  run: Pick<OrchestrationV2Run, "interactionMode">,
+  threadInteractionMode: ProviderInteractionMode,
+  messageInteractionMode: ProviderInteractionMode | undefined,
+): boolean {
+  return (
+    messageInteractionMode === undefined ||
+    (run.interactionMode ?? threadInteractionMode) === messageInteractionMode
+  );
+}
+
 function isLiveRun(run: OrchestrationV2Run): boolean {
   return run.status === "preparing" || run.status === "starting" || run.status === "running";
 }
@@ -4563,6 +4584,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           return "thread.provider-switched" as const;
       }
     })();
+    if (
+      command.type === "thread.interaction-mode.set" &&
+      command.interactionMode !== thread.interactionMode
+    ) {
+      const { runs } = yield* loadProjectionForCommand(command, ["runs"]);
+      yield* recordRunModesBeforeThreadModeChange(command, events, { thread, runs });
+    }
     yield* emit(
       events,
       command,
@@ -4879,6 +4907,40 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       occurredAt: now,
       payload: { ...thread, projectId: command.projectId, worktreePath: null, updatedAt: now },
     });
+  });
+
+  // A run without a recorded mode runs in the thread's; record it before that mode changes.
+  const recordRunModesBeforeThreadModeChange = Effect.fn(
+    "orchestrationV2.dispatch.recordRunModesBeforeThreadModeChange",
+  )(function* (
+    command: OrchestrationV2ServerCommand,
+    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+    projection: {
+      readonly thread: Pick<OrchestrationV2AppThread, "interactionMode">;
+      readonly runs: ReadonlyArray<OrchestrationV2Run>;
+    },
+  ) {
+    const recorded: OrchestrationV2DomainEvent[] = [];
+    const now = yield* DateTime.now;
+    for (const run of projection.runs) {
+      if (run.interactionMode !== undefined || !(isLiveRun(run) || run.status === "queued"))
+        continue;
+      recorded.push(
+        yield* emit(
+          events,
+          command,
+        )({
+          type: "run.updated",
+          threadId: run.threadId,
+          runId: run.id,
+          ...(run.rootNodeId === null ? {} : { nodeId: run.rootNodeId }),
+          providerInstanceId: run.providerInstanceId,
+          occurredAt: now,
+          payload: { ...run, interactionMode: projection.thread.interactionMode },
+        }),
+      );
+    }
+    return recorded;
   });
 
   const refuseAboveDispatchModeLimit = Effect.fn("orchestrationV2.dispatch.refuseAboveModeLimit")(
@@ -5256,6 +5318,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       | "turnItems"
     >;
     readonly modelSelection: ModelSelection;
+    /** The message's own Build/Plan mode; undefined for a notification or wake. */
+    readonly interactionMode: ProviderInteractionMode | undefined;
     readonly targetRunId: OrchestrationV2Run["id"];
     readonly messageId: OrchestrationV2ConversationMessage["id"];
     readonly text: string;
@@ -5276,6 +5340,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         commandId: input.command.commandId,
         commandType: input.command.type,
         cause: `Target run ${input.targetRunId} was not found.`,
+      });
+    }
+    if (
+      !messageMayJoinRun(targetRun, input.projection.thread.interactionMode, input.interactionMode)
+    ) {
+      return yield* new OrchestratorDispatchError({
+        commandId: input.command.commandId,
+        commandType: input.command.type,
+        cause: `This message is in ${input.interactionMode === "plan" ? "Plan" : "Build"} mode, so it runs as its own turn after the current one.`,
       });
     }
     if (isNativeMaintenanceCommand(input)) {
@@ -6202,6 +6275,43 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       projection = applyToProjection(projection, event);
     }
     let modelSelection = command.modelSelection ?? projection.thread.modelSelection;
+    // A message that names its mode makes it its run's and the thread's, in this one command.
+    // A continuation keeps the mode of the run it continues; other sends use the thread's.
+    // A notification or wake has no mode of its own: it follows the running turn it is about.
+    const threadInteractionMode = projection.thread.interactionMode;
+    const continuedRunId =
+      command.restartContinuationOfRunId ?? command.usageLimitContinuationOfRunId;
+    const ownInteractionMode =
+      command.interactionMode ??
+      (continuedRunId === undefined
+        ? undefined
+        : projection.runs.find((run) => run.id === continuedRunId)?.interactionMode);
+    const wakeTurn =
+      command.notification !== undefined || command.delegatedCompletion !== undefined
+        ? projection.runs.findLast(isLiveRun)
+        : undefined;
+    const interactionMode =
+      ownInteractionMode ?? wakeTurn?.interactionMode ?? threadInteractionMode;
+    if (command.interactionMode !== undefined && interactionMode !== threadInteractionMode) {
+      yield* refuseAboveDispatchModeLimit(command, command.threadId, {
+        runtimeMode: projection.thread.runtimeMode,
+        interactionMode,
+      });
+      for (const event of yield* recordRunModesBeforeThreadModeChange(command, events, projection))
+        projection = applyToProjection(projection, event);
+      const now = yield* DateTime.now;
+      const event = yield* emit(
+        events,
+        command,
+      )({
+        type: "thread.interaction-mode-updated",
+        threadId: command.threadId,
+        providerInstanceId: projection.thread.providerInstanceId,
+        occurredAt: now,
+        payload: { ...projection.thread, interactionMode, updatedAt: now },
+      });
+      projection = applyToProjection(projection, event);
+    }
     let dispatchMode = resolveMessageDispatchIntent(
       projection,
       command.dispatchMode,
@@ -6255,6 +6365,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       (dispatchMode.type === "steer_active" || dispatchMode.type === "restart_active")
     ) {
       dispatchMode = { type: "queue_after_active" };
+    }
+    // A switch between Build and Plan is a turn boundary: the message waits for its own turn.
+    if (dispatchMode.type === "steer_active" || dispatchMode.type === "restart_active") {
+      const targetRunId = dispatchMode.targetRunId;
+      const target = projection.runs.find((run) => run.id === targetRunId);
+      if (
+        target !== undefined &&
+        !messageMayJoinRun(target, projection.thread.interactionMode, ownInteractionMode)
+      ) {
+        dispatchMode = { type: "queue_after_active" };
+      }
     }
     // Codex and Claude own /goal; elsewhere it is ordinary text that cannot steer.
     const parsedGoalCommand = parseGoalCommand(command);
@@ -6459,6 +6580,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         events,
         effects,
         projection,
+        interactionMode: ownInteractionMode,
         modelSelection:
           delegatedCompletion === undefined && command.notification === undefined
             ? modelSelection
@@ -6655,7 +6777,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         command.createdBy === "agent" &&
         command.creationSource === "provider" &&
         !(yield* stopReachedRun(command, command.threadId, activeRun.id));
-      const run: OrchestrationV2Run = {
+      const run: DispatchedRun = {
         id: runId,
         threadId: command.threadId,
         ordinal,
@@ -6693,6 +6815,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           : { usageLimitContinuationOfRunId: command.usageLimitContinuationOfRunId }),
         ...(continuedTaskId === undefined ? {} : { delegatedTaskId: continuedTaskId }),
         ...(freshContext ? { freshContext: true } : {}),
+        interactionMode,
       };
       const attempt: OrchestrationV2RunAttempt = {
         id: attemptId,
@@ -7050,7 +7173,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 ),
                 mapDispatchError(command),
               );
-      const run: OrchestrationV2Run = {
+      const run: DispatchedRun = {
         id: runId,
         threadId: command.threadId,
         ordinal,
@@ -7080,6 +7203,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(continuedTaskId === undefined ? {} : { delegatedTaskId: continuedTaskId }),
         ...wakeWorkStartedAt(projection.runs, command),
         ...(freshContext ? { freshContext: true } : {}),
+        interactionMode,
       };
       const attempt: OrchestrationV2RunAttempt = {
         id: attemptId,
@@ -7834,7 +7958,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             }),
         ),
       );
-    const run: OrchestrationV2Run = {
+    const run: DispatchedRun = {
       id: runId,
       threadId: command.threadId,
       ordinal,
@@ -7865,6 +7989,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         : { usageLimitContinuationOfRunId: command.usageLimitContinuationOfRunId }),
       ...(continuedTaskId === undefined ? {} : { delegatedTaskId: continuedTaskId }),
       ...wakeWorkStartedAt(projection.runs, command),
+      interactionMode,
     };
     const attempt: OrchestrationV2RunAttempt = {
       id: attemptId,
@@ -10339,6 +10464,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       events,
       effects,
       projection,
+      interactionMode: queuedRun.interactionMode,
       modelSelection: queuedRun.modelSelection,
       targetRunId: command.targetRunId,
       messageId: queuedMessage.id,

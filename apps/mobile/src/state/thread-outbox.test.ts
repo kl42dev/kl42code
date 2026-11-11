@@ -82,6 +82,7 @@ import {
   resolveThreadOutboxDeliveryAction,
   resolveThreadOutboxDispatchStep,
   resolveThreadOutboxFailureAction,
+  resolveComposerInteractionMode,
   resolveQueuedThreadSettings,
   shouldRetryThreadOutboxDelivery,
   type QueuedThreadMessage,
@@ -390,6 +391,26 @@ describe("thread outbox", () => {
       ).interactionMode,
     ).toBe("plan");
   });
+
+  it.each([
+    { pick: "default", queued: ["plan"], thread: "plan", shown: "default" },
+    { pick: undefined, queued: ["plan", undefined], thread: "default", shown: "plan" },
+    { pick: undefined, queued: [], thread: "plan", shown: "plan" },
+  ] as const)(
+    "shows and sends pick $pick, then queued $queued, then thread $thread",
+    ({ pick, queued, thread, shown }) => {
+      expect(
+        resolveComposerInteractionMode({
+          provider: { showInteractionModeToggle: true },
+          draftInteractionMode: pick,
+          queuedMessages: queued.map((interactionMode) =>
+            interactionMode === undefined ? {} : { interactionMode },
+          ),
+          threadInteractionMode: thread,
+        }),
+      ).toBe(shown);
+    },
+  );
 
   it("holds the mutation queue while persisted messages are loading", async () => {
     const registry = AtomRegistry.make();

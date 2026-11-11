@@ -888,6 +888,48 @@ it.effect("does not update a reused thread title when the initial message is rej
   }),
 );
 
+it.effect("runs a reused thread's first message in the mode the launch chose", () =>
+  Effect.gen(function* () {
+    const harness = makeHarness();
+    yield* Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const threadId = ThreadId.make("thread:launch:reused-mode");
+      yield* threads.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("command:launch:reused-mode:create"),
+        threadId,
+        projectId,
+        title: "Empty Build thread",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+
+      yield* launches.launch({
+        ...launchInput({
+          command: "command:launch:reused-mode",
+          thread: threadId,
+          message: "Plan the change first",
+        }),
+        reuseExistingThread: true,
+        interactionMode: "plan",
+      });
+
+      const projection = yield* threads.getThreadProjection(threadId);
+      assert.deepEqual(
+        projection.runs.map((run) => run.interactionMode),
+        ["plan"],
+      );
+      assert.equal(projection.thread.interactionMode, "plan");
+    }).pipe(Effect.provide(harness.layer));
+  }),
+);
+
 // Stands `projectId` in for the Scratch project: a plain folder, not a Git
 // repository, so Git fails there with the error a real one raises.
 function scratchHarness() {

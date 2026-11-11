@@ -1,5 +1,11 @@
-import type { ModelSelection, ProviderInstanceId, RuntimeMode } from "@t3tools/contracts";
+import type {
+  ModelSelection,
+  ProviderInstanceId,
+  ProviderInteractionMode,
+  RuntimeMode,
+} from "@t3tools/contracts";
 import { createModelSelection } from "@t3tools/shared/model";
+import { BotIcon, PencilRulerIcon } from "lucide-react";
 import { type ComponentProps, memo, useId, useRef, useState } from "react";
 
 import { Menu as MenuPrimitive } from "@base-ui/react/menu";
@@ -21,7 +27,41 @@ const supervisedRuntimeModeOption: RuntimeModeOption = {
   mode: "approval-required" as const,
   ...runtimeModeConfig["approval-required"],
 };
+function InteractionModeToggleContent(props: {
+  interactionMode: ProviderInteractionMode;
+  size: "sm" | "xs";
+}) {
+  return (
+    <>
+      {props.interactionMode === "plan" ? (
+        <ComposerControlIcon
+          icon={PencilRulerIcon}
+          size={props.size}
+          className="text-current opacity-100"
+        />
+      ) : (
+        <ComposerControlIcon
+          icon={BotIcon}
+          size={props.size}
+          opticalSize={props.size === "xs" ? "default" : "large"}
+        />
+      )}
+      {/* The compacted row (xs) keeps this icon-only, like the other controls there. */}
+      <span
+        data-composer-control-label
+        className={props.size === "xs" ? "sr-only" : "sr-only sm:not-sr-only"}
+      >
+        {props.interactionMode === "plan" ? "Plan" : "Build"}
+      </span>
+    </>
+  );
+}
+
 export const ComposerFooterModeControls = memo(function ComposerFooterModeControls(props: {
+  showInteractionModeToggle: boolean;
+  interactionMode: ProviderInteractionMode;
+  /** Shown instead of the toggle's action while this connection cannot change the thread. */
+  interactionModeDisabledReason?: string | null;
   runtimeMode: RuntimeMode;
   runtimeModeOptions: ReadonlyArray<RuntimeModeOption>;
   size?: "sm" | "xs";
@@ -30,6 +70,7 @@ export const ComposerFooterModeControls = memo(function ComposerFooterModeContro
   accessDisplay?: "label" | "icon" | "hidden";
   /** Draw the icon in the label color, not muted (the mode differs from the user's default). */
   emphasized?: boolean;
+  onToggleInteractionMode: () => void;
   onRuntimeModeChange: (mode: RuntimeMode) => void;
 }) {
   const size = props.size ?? "sm";
@@ -41,6 +82,50 @@ export const ComposerFooterModeControls = memo(function ComposerFooterModeContro
     props.runtimeModeOptions.find((option) => option.mode === props.runtimeMode) ??
     supervisedRuntimeModeOption;
   const RuntimeModeIcon = runtimeModeOption.icon;
+  const interactionModeDisabledReason = props.interactionModeDisabledReason ?? null;
+  const interactionModeTooltip =
+    interactionModeDisabledReason ??
+    (props.interactionMode === "plan"
+      ? "Plan mode. Click to return to normal build mode"
+      : "Default mode. Click to enter plan mode");
+
+  const interactionModeToggle = props.showInteractionModeToggle ? (
+    <Tooltip>
+      <TooltipTrigger
+        // A disabled button gets no pointer events, so the reason needs a wrapper to show.
+        render={
+          interactionModeDisabledReason === null ? (
+            <ComposerControl
+              size={size}
+              className="shrink-0 whitespace-nowrap"
+              aria-pressed={props.interactionMode === "plan"}
+              type="button"
+              onClick={props.onToggleInteractionMode}
+              aria-label={interactionModeTooltip}
+            />
+          ) : (
+            <span className="inline-flex shrink-0" />
+          )
+        }
+      >
+        {interactionModeDisabledReason === null ? (
+          <InteractionModeToggleContent interactionMode={props.interactionMode} size={size} />
+        ) : (
+          <ComposerControl
+            size={size}
+            className="whitespace-nowrap"
+            aria-pressed={props.interactionMode === "plan"}
+            type="button"
+            disabled
+            aria-label={interactionModeTooltip}
+          >
+            <InteractionModeToggleContent interactionMode={props.interactionMode} size={size} />
+          </ComposerControl>
+        )}
+      </TooltipTrigger>
+      <TooltipPopup side="top">{interactionModeTooltip}</TooltipPopup>
+    </Tooltip>
+  ) : null;
   // The chip opens the same Permissions toggle used in the model picker and the overflow menu.
   const permissionsTooltip = `Permissions: ${runtimeModeOption.label}. ${runtimeModeOption.description}`;
   const permissionsChip = (
@@ -93,7 +178,12 @@ export const ComposerFooterModeControls = memo(function ComposerFooterModeContro
     </Menu>
   );
 
-  return accessDisplay === "hidden" ? null : permissionsChip;
+  return (
+    <>
+      {accessDisplay === "hidden" ? null : permissionsChip}
+      {interactionModeToggle}
+    </>
+  );
 });
 
 /**

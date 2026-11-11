@@ -4500,9 +4500,17 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           text: "Original work",
           attachments: [],
           modelSelection,
+          interactionMode: "plan",
           dispatchMode: { type: "start_immediately" },
         });
         const original = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+        // The thread moved on to Build; the continuation still finishes the Plan turn.
+        yield* orchestrator.dispatch({
+          type: "thread.interaction-mode.set",
+          commandId: CommandId.make("restart-build-mode"),
+          threadId,
+          interactionMode: "default",
+        });
         const now = yield* DateTime.now;
         yield* eventSink.commitCommand({
           commandId: CommandId.make("restart-cancel"),
@@ -4560,6 +4568,8 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         const admitted = yield* orchestrator.getThreadProjection(threadId);
         assert.lengthOf(admitted.runs, 3);
         assert.equal(admitted.runs[2]?.restartContinuationOfRunId, original.id);
+        assert.equal(admitted.runs[2]?.interactionMode, "plan");
+        assert.equal(admitted.thread.interactionMode, "default");
         const continuationItems = admitted.turnItems.filter(
           (item) => item.runId === admitted.runs[2]?.id,
         );

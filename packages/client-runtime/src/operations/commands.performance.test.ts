@@ -168,6 +168,7 @@ const makeSupervisor = Effect.fn("CommandPerformance.makeSupervisor")(function* 
         capabilities: {
           repositoryIdentity: true,
           serverResolvedCommandContext: true,
+          messageInteractionMode: true,
         },
       },
     } as never),
@@ -223,7 +224,11 @@ describe("routine command transport budget", () => {
       if ("projection" in receipt) {
         throw new Error("Expected a dispatch receipt");
       }
-      const { deliveryIntent: _deliveryIntent, ...formerCommand } = command;
+      const {
+        deliveryIntent: _deliveryIntent,
+        interactionMode: _interactionMode,
+        ...formerCommand
+      } = command;
 
       const historicalApplicationBytes =
         encodedBytes(projection) + encodedBytes(formerCommand) + encodedBytes(receipt);

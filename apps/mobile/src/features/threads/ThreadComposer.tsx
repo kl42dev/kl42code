@@ -21,6 +21,7 @@ import {
   type EnvironmentId,
   type MessageId,
   type ModelSelection,
+  type ProviderInteractionMode,
   type ServerConfig as T3ServerConfig,
   type UsageLimitsReport,
 } from "@t3tools/contracts";
@@ -80,7 +81,11 @@ import { VideoPreviewModal, type VideoPreviewSource } from "../../components/ui/
 import { GlassSurface } from "../../components/ui/GlassSurface";
 import { ComposerEditor, type ComposerEditorHandle } from "../../components/ComposerEditor";
 import { fileRoutePathSegments } from "../files/filePath";
-import { ComposerActionButton, ComposerToolbarRow } from "../../components/ComposerToolbar";
+import {
+  ComposerActionButton,
+  ComposerInlineControl,
+  ComposerToolbarRow,
+} from "../../components/ComposerToolbar";
 import { ComposerModelControl } from "../../components/ComposerModelControl";
 import {
   composerStripAttachments,
@@ -252,6 +257,8 @@ export interface ThreadComposerProps {
   ) => Promise<MessageId | null>;
   readonly onShowUsageLimits: (report: UsageLimitsReport | null) => void;
   readonly canSwitchProvider: boolean;
+  /** Absent when the selected provider has no Build/Plan toggle. */
+  readonly onUpdateInteractionMode?: (interactionMode: ProviderInteractionMode) => void;
   readonly onHeightChange?: (height: number) => void;
   readonly onEditorFocusChange?: (focused: boolean) => void;
 }
@@ -563,6 +570,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     hasThread: !props.isDraft,
     hasCompactableConversation: props.hasCompactableConversation,
     onChangeDraftMessage: props.onChangeDraftMessage,
+    onUpdateInteractionMode: props.canOperateThread ? props.onUpdateInteractionMode : undefined,
     offersUsageLimits: usageLimitsOffered,
     onUsageLimits:
       usageLimitsOffered && draftAttachments.length === 0 ? openUsageLimits : undefined,
@@ -811,6 +819,30 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
       />
     </View>
   );
+  const { onUpdateInteractionMode } = props;
+  const planMode = props.selectedThread.interactionMode === "plan";
+  // Collapsed, the row has room only to flag plan mode; Build waits for the expanded editor.
+  const interactionModeControl =
+    onUpdateInteractionMode !== undefined && (compactEditor.isExpanded || planMode) ? (
+      <ComposerInlineControl
+        size={usesLargeControls ? "large" : "regular"}
+        icon="list.number"
+        label={planMode ? "Plan" : "Build"}
+        accessibilityLabel={planMode ? "Plan mode" : "Build mode"}
+        accessibilityHint={
+          !props.canOperateThread
+            ? "This connection cannot change threads."
+            : planMode
+              ? "Switches to build mode"
+              : "Switches to plan mode"
+        }
+        disabled={!props.canOperateThread}
+        selected={planMode}
+        iconOnly={!compactEditor.isExpanded}
+        showChevron={false}
+        onPress={() => onUpdateInteractionMode(planMode ? "default" : "plan")}
+      />
+    ) : null;
 
   return (
     <Animated.View
@@ -1092,6 +1124,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                   compactEditor.isExpanded ? { flex: 1, justifyContent: "flex-end" } : undefined
                 }
               >
+                {interactionModeControl}
                 {modelControl}
                 <ComposerDictationStartAction
                   size={usesLargeControls ? "large" : "regular"}

@@ -540,6 +540,11 @@ interface ComposerDraftStoreState {
     threadRef: ComposerThreadTarget,
     interactionMode: ProviderInteractionMode | null | undefined,
   ) => void;
+  /** Lets the thread's saved mode show again; a newer pick keeps waiting for its own reply. */
+  releaseInteractionMode: (
+    threadRef: ComposerThreadTarget,
+    interactionMode: ProviderInteractionMode,
+  ) => void;
   addImage: (threadRef: ComposerThreadTarget, image: ComposerImageAttachment) => boolean;
   addImages: (
     threadRef: ComposerThreadTarget,
@@ -2115,8 +2120,7 @@ export function partializeComposerDraftStoreState(
       draft.threadContexts.length === 0 &&
       draft.environmentContexts.length === 0 &&
       !hasModelData &&
-      draft.runtimeMode === null &&
-      draft.interactionMode === null
+      draft.runtimeMode === null
     ) {
       continue;
     }
@@ -2182,7 +2186,6 @@ export function partializeComposerDraftStoreState(
           }
         : {}),
       ...(draft.runtimeMode ? { runtimeMode: draft.runtimeMode } : {}),
-      ...(draft.interactionMode ? { interactionMode: draft.interactionMode } : {}),
     };
     persistedDraftsByThreadKey[threadKey] = persistedDraft;
   }
@@ -2451,7 +2454,8 @@ function toHydratedThreadDraft(
     activeProvider,
     ...(persistedDraft.modelSelectionExplicit ? { modelSelectionExplicit: true } : {}),
     runtimeMode: persistedDraft.runtimeMode ?? null,
-    interactionMode: persistedDraft.interactionMode ?? null,
+    // A Build/Plan pick waits in memory for its send; after a reload the thread's saved mode wins.
+    interactionMode: null,
   };
 }
 
@@ -3233,6 +3237,10 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             }
             return { draftsByThreadKey: nextDraftsByThreadKey };
           });
+        },
+        releaseInteractionMode: (threadRef, interactionMode) => {
+          if (get().getComposerDraft(threadRef)?.interactionMode !== interactionMode) return;
+          get().setInteractionMode(threadRef, null);
         },
         addImage: (threadRef, image) => {
           const threadKey = resolveComposerDraftKey(get(), threadRef);

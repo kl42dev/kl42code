@@ -703,6 +703,14 @@ export function migrateLegacyNewTaskDraft(
   ];
 }
 
+// A started thread's Build/Plan pick waits in memory for its send; after a restart the
+// thread's saved mode wins. Only a new task, which has no thread yet, keeps its pick.
+function withoutStartedThreadInteractionMode(key: string, draft: ComposerDraft): ComposerDraft {
+  if (isNewTaskDraftKey(key) || draft.interactionMode === undefined) return draft;
+  const { interactionMode: _interactionMode, ...rest } = draft;
+  return rest;
+}
+
 export function decodePersistedComposerState(value: unknown): {
   readonly drafts: Record<string, ComposerDraft>;
   readonly stickyModelSelection: ModelSelection | null;
@@ -729,6 +737,7 @@ export function decodePersistedComposerState(value: unknown): {
             now,
           ),
         )
+        .map(([key, draft]) => [key, withoutStartedThreadInteractionMode(key, draft)] as const)
         // Retain contentless drafts with import receipts to prevent re-importing native shares after restart.
         .filter(([, draft]) => !isEmptyDraft(draft) || (draft.importedShareIds?.length ?? 0) > 0)
         // Queued-edit sessions are memory-only; persisted drafts would outlive their run association and become unreachable.
@@ -744,7 +753,11 @@ export function decodePersistedComposerState(value: unknown): {
           {
             drafts: Object.fromEntries(
               Object.entries(saved.drafts).map(([key, draft]) =>
-                migrateLegacyNewTaskDraft(key, draft, now),
+                migrateLegacyNewTaskDraft(
+                  key,
+                  withoutStartedThreadInteractionMode(key, draft),
+                  now,
+                ),
               ),
             ),
             queuedMessages: saved.queuedMessages.map(decodeQueuedThreadMessage),
@@ -1552,6 +1565,19 @@ export function releaseComposerDraftModelSelection(
     // A newer pick, even of the same model, is still waiting for its own reply.
     if (existing?.modelSelection !== modelSelection) return current;
     const { modelSelection: _modelSelection, ...draft } = existing;
+    return withComposerDraft(current, draftKey, draft);
+  });
+}
+
+/** Lets the thread's mode show again once the server replied; a newer pick keeps waiting. */
+export function releaseComposerDraftInteractionMode(
+  draftKey: string,
+  interactionMode: ProviderInteractionMode,
+): void {
+  updateComposerDrafts((current) => {
+    const existing = current[draftKey];
+    if (existing?.interactionMode !== interactionMode) return current;
+    const { interactionMode: _interactionMode, ...draft } = existing;
     return withComposerDraft(current, draftKey, draft);
   });
 }
