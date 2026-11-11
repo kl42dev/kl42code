@@ -40,8 +40,9 @@ interface ComposerResumeInput {
     createdAt: string;
     branch?: string;
     runtimeMode: RuntimeMode;
-    interactionMode: ProviderInteractionMode;
   }) => Promise<AtomCommandResult<void, unknown>>;
+  /** The turn carried this Build/Plan pick, so the composer can follow the thread's mode again. */
+  readonly releaseSentInteractionMode: (interactionMode: ProviderInteractionMode) => void;
   readonly clearUsageLimitsFor: ReturnType<typeof useUsageLimitsPanel>["clearFor"];
   readonly scrollToEnd: ReturnType<typeof useTimelineFollow>["scrollToEnd"];
   readonly setThreadError: ReturnType<typeof makeThreadErrorSetter>;
@@ -68,6 +69,7 @@ export function useComposerResume(input: ComposerResumeInput) {
     localCheckoutBranchMismatch,
     composerRef,
     persistThreadSettingsForNextTurn,
+    releaseSentInteractionMode,
     clearUsageLimitsFor,
     scrollToEnd,
     setThreadError,
@@ -117,7 +119,6 @@ export function useComposerResume(input: ComposerResumeInput) {
           ? { branch: localCheckoutBranchMismatch.currentBranch }
           : {}),
         runtimeMode,
-        interactionMode,
       });
       if (settingsResult._tag === "Failure") return settingsResult;
       const turnResult = await startThreadTurn({
@@ -137,6 +138,7 @@ export function useComposerResume(input: ComposerResumeInput) {
           dispatchMode: "start",
         },
       });
+      if (turnResult._tag === "Success") releaseSentInteractionMode(interactionMode);
       if (turnResult._tag === "Failure" || !hasHeldQueuedRuns) return turnResult;
       clearUsageLimitsFor(routeThreadKey);
       return resumeThreadQueue({ environmentId, input: { threadId } });

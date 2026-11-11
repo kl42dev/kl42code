@@ -308,7 +308,9 @@ When the provider supports it, the composer shows a **Build**/**Plan** switch.
 In Plan mode the agent plans instead of editing. Click the switch, press
 **Shift+Tab** on web and desktop, or pick `/plan` or `/default` from the slash menu. On mobile, tap
 the switch beside the model. Your next message saves the mode on the thread, on
-every device, until you switch back.
+every device, until you switch back. Each message runs in the mode it was sent in,
+so a message in a different mode waits for its own turn instead of joining a
+running one.
 
 ## Goals
 

@@ -263,11 +263,12 @@ describe("V2 environment commands", () => {
       const projectionRequests: ThreadId[] = [];
       const supervisor = yield* makeSupervisor({ commands, projects: [], projectionRequests });
 
-      for (const [mode, expectedType] of [
-        ["queue", "queue_after_active"],
-        ["auto", "start_immediately"],
-        ["steer", "start_immediately"],
-        ["restart", "start_immediately"],
+      for (const [mode, expectedType, interactionMode] of [
+        ["queue", "queue_after_active", "plan"],
+        ["auto", "start_immediately", "default"],
+        ["steer", "start_immediately", "plan"],
+        ["restart", "start_immediately", "default"],
+        ["start", "start_immediately", "plan"],
       ] as const) {
         yield* startThreadTurn({
           commandId: CommandId.make(`command-${mode}`),
@@ -279,14 +280,16 @@ describe("V2 environment commands", () => {
             attachments: [],
           },
           runtimeMode: "full-access",
-          interactionMode: "default",
+          interactionMode,
           dispatchMode: mode,
         }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
 
+        // Each message carries its own mode, so a later send cannot change an earlier turn's.
         expect(commands.at(-1)).toMatchObject({
           type: "message.dispatch",
           dispatchMode: { type: expectedType },
-          ...(mode === "queue" ? {} : { deliveryIntent: mode }),
+          interactionMode,
+          ...(mode === "queue" || mode === "start" ? {} : { deliveryIntent: mode }),
         });
       }
       expect(projectionRequests).toEqual([]);

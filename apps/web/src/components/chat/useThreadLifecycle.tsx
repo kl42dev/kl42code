@@ -129,8 +129,9 @@ interface ThreadLifecycleInput {
     createdAt: string;
     branch?: string;
     runtimeMode: RuntimeMode;
-    interactionMode: ProviderInteractionMode;
   }) => Promise<AtomCommandResult<void, unknown>>;
+  /** The turn carried this Build/Plan pick, so the composer can follow the thread's mode again. */
+  readonly releaseSentInteractionMode: (interactionMode: ProviderInteractionMode) => void;
 }
 
 /**
@@ -174,6 +175,7 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
     resetLocalDispatch,
     scrollToEnd,
     persistThreadSettingsForNextTurn,
+    releaseSentInteractionMode,
   } = input;
   const navigate = useNavigate();
   const router = useRouter();
@@ -536,7 +538,6 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
       createdAt,
       ...(localCheckoutBranchMismatch ? { branch: localCheckoutBranchMismatch.currentBranch } : {}),
       runtimeMode,
-      interactionMode: context.interactionMode,
     });
     const result =
       settingsResult._tag === "Failure"
@@ -562,6 +563,7 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
         setThreadError(threadId, error instanceof Error ? error.message : failureMessage);
       }
     } else {
+      releaseSentInteractionMode(context.interactionMode);
       clearUsageLimitsFor(routeThreadKey);
     }
     sendInFlightRef.current = false;

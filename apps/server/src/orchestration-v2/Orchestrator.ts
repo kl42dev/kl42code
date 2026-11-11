@@ -6202,6 +6202,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       projection = applyToProjection(projection, event);
     }
     let modelSelection = command.modelSelection ?? projection.thread.modelSelection;
+    // The message's mode is its run's, and the thread's from now on, in this one command.
+    const interactionMode = command.interactionMode ?? projection.thread.interactionMode;
+    if (interactionMode !== projection.thread.interactionMode) {
+      yield* refuseAboveDispatchModeLimit(command, command.threadId, {
+        runtimeMode: projection.thread.runtimeMode,
+        interactionMode,
+      });
+      const now = yield* DateTime.now;
+      const event = yield* emit(
+        events,
+        command,
+      )({
+        type: "thread.interaction-mode-updated",
+        threadId: command.threadId,
+        providerInstanceId: projection.thread.providerInstanceId,
+        occurredAt: now,
+        payload: { ...projection.thread, interactionMode, updatedAt: now },
+      });
+      projection = applyToProjection(projection, event);
+    }
     let dispatchMode = resolveMessageDispatchIntent(
       projection,
       command.dispatchMode,
@@ -6255,6 +6275,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       (dispatchMode.type === "steer_active" || dispatchMode.type === "restart_active")
     ) {
       dispatchMode = { type: "queue_after_active" };
+    }
+    // A switch between Build and Plan is a turn boundary: the message waits for its own turn.
+    if (dispatchMode.type === "steer_active" || dispatchMode.type === "restart_active") {
+      const targetRunId = dispatchMode.targetRunId;
+      const target = projection.runs.find((run) => run.id === targetRunId);
+      if (target?.interactionMode !== undefined && target.interactionMode !== interactionMode) {
+        dispatchMode = { type: "queue_after_active" };
+      }
     }
     // Codex and Claude own /goal; elsewhere it is ordinary text that cannot steer.
     const parsedGoalCommand = parseGoalCommand(command);
@@ -6693,6 +6721,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           : { usageLimitContinuationOfRunId: command.usageLimitContinuationOfRunId }),
         ...(continuedTaskId === undefined ? {} : { delegatedTaskId: continuedTaskId }),
         ...(freshContext ? { freshContext: true } : {}),
+        interactionMode,
       };
       const attempt: OrchestrationV2RunAttempt = {
         id: attemptId,
@@ -7080,6 +7109,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(continuedTaskId === undefined ? {} : { delegatedTaskId: continuedTaskId }),
         ...wakeWorkStartedAt(projection.runs, command),
         ...(freshContext ? { freshContext: true } : {}),
+        interactionMode,
       };
       const attempt: OrchestrationV2RunAttempt = {
         id: attemptId,

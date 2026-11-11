@@ -753,7 +753,11 @@ export function decodePersistedComposerState(value: unknown): {
           {
             drafts: Object.fromEntries(
               Object.entries(saved.drafts).map(([key, draft]) =>
-                migrateLegacyNewTaskDraft(key, draft, now),
+                migrateLegacyNewTaskDraft(
+                  key,
+                  withoutStartedThreadInteractionMode(key, draft),
+                  now,
+                ),
               ),
             ),
             queuedMessages: saved.queuedMessages.map(decodeQueuedThreadMessage),

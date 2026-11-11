@@ -61,6 +61,7 @@ function ResumeButton(props: {
     localCheckoutBranchMismatch: null,
     composerRef: props.composerRef,
     persistThreadSettingsForNextTurn: props.persistSettings,
+    releaseSentInteractionMode: () => {},
     clearUsageLimitsFor: () => undefined,
     scrollToEnd: () => undefined,
     setThreadError: () => undefined,
