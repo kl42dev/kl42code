@@ -3,6 +3,7 @@ import {
   buildExpiredTerminalContextToastCopy,
   mergeDirectPreviewAnnotation,
   planComposerTurn,
+  resolveComposerInteractionMode,
   snapshotComposerSend,
   withMessageContext,
   deriveAvailableRevertTurnCounts,
@@ -1139,6 +1140,21 @@ describe("planComposerTurn", () => {
       turnDispatchMode: "queue",
       shouldQueueBehindActiveRun: true,
     });
+  });
+});
+
+describe("resolveComposerInteractionMode", () => {
+  it.each([
+    { toggle: true, enabled: true, sent: "plan" },
+    { toggle: undefined, enabled: true, sent: "plan" },
+    { toggle: false, enabled: false, sent: "default" },
+  ] as const)("keeps plan mode when the toggle is $toggle", ({ toggle, enabled, sent }) => {
+    expect(
+      resolveComposerInteractionMode({
+        provider: toggle === undefined ? {} : { showInteractionModeToggle: toggle },
+        interactionMode: "plan",
+      }),
+    ).toEqual({ enabled, interactionMode: sent });
   });
 });
 

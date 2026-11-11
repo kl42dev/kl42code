@@ -284,7 +284,7 @@ session** in the command palette on web and desktop. The conversation continues,
 and your next message starts the agent again with the new setup.
 
 Provider commands must start the message to run. T3 Code commands such as
-`/model` and skill mentions work on any line.
+`/model` and `/plan`, and skill mentions, work on any line.
 
 Send `/compact` in an existing conversation to reduce context usage when the
 provider supports it.
@@ -301,6 +301,14 @@ once the provider reports usage.
 
 Claude instances can also compact idle threads for you. See
 [compact long conversations](./providers-claude.md#compact-long-conversations).
+
+## Plan mode
+
+When the provider supports it, the composer shows a **Build**/**Plan** switch.
+In Plan mode the agent plans instead of editing. Click the switch, press
+**Shift+Tab** on web and desktop, or pick `/plan` or `/default` from the slash menu. On mobile, tap
+the switch beside the model. The mode applies from your next message and stays
+with the thread until you switch back.
 
 ## Goals
 

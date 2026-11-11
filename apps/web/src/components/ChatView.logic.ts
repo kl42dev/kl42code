@@ -30,6 +30,7 @@ import {
   type ModelSelection,
   type OrchestrationMessageContext,
   type PreviewAnnotationPayload,
+  type ProviderInteractionMode,
   ProviderDriverKind,
   type ProviderInstanceId,
   type ServerProvider,
@@ -531,6 +532,15 @@ export function resolveComposerProviderSelection(input: {
     lockedContinuationGroupKey,
     unavailableProviderInstanceId,
   };
+}
+
+// A provider that turns the Build/Plan toggle off always runs in build mode.
+export function resolveComposerInteractionMode(input: {
+  provider: Pick<ServerProvider, "showInteractionModeToggle"> | null | undefined;
+  interactionMode: ProviderInteractionMode;
+}): { enabled: boolean; interactionMode: ProviderInteractionMode } {
+  const enabled = input.provider != null && input.provider.showInteractionModeToggle !== false;
+  return { enabled, interactionMode: enabled ? input.interactionMode : "default" };
 }
 
 export function getAntigravitySendBlockReason(
