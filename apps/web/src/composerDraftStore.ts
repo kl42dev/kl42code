@@ -540,6 +540,11 @@ interface ComposerDraftStoreState {
     threadRef: ComposerThreadTarget,
     interactionMode: ProviderInteractionMode | null | undefined,
   ) => void;
+  /** Lets the thread's saved mode show again; a newer pick keeps waiting for its own reply. */
+  releaseInteractionMode: (
+    threadRef: ComposerThreadTarget,
+    interactionMode: ProviderInteractionMode,
+  ) => void;
   addImage: (threadRef: ComposerThreadTarget, image: ComposerImageAttachment) => boolean;
   addImages: (
     threadRef: ComposerThreadTarget,
@@ -3233,6 +3238,10 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             }
             return { draftsByThreadKey: nextDraftsByThreadKey };
           });
+        },
+        releaseInteractionMode: (threadRef, interactionMode) => {
+          if (get().getComposerDraft(threadRef)?.interactionMode !== interactionMode) return;
+          get().setInteractionMode(threadRef, null);
         },
         addImage: (threadRef, image) => {
           const threadKey = resolveComposerDraftKey(get(), threadRef);

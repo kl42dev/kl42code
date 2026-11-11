@@ -1868,6 +1868,26 @@ describe("composerDraftStore modelSelection", () => {
   });
 });
 
+describe("composerDraftStore interaction mode", () => {
+  const threadRef = scopeThreadRef(TEST_ENVIRONMENT_ID, ThreadId.make("thread-interaction-mode"));
+
+  beforeEach(() => {
+    resetComposerDraftStore();
+  });
+
+  it("releases a saved pick so the thread's mode shows, but keeps a newer pick", () => {
+    const store = useComposerDraftStore.getState();
+    store.setInteractionMode(threadRef, "plan");
+    store.releaseInteractionMode(threadRef, "plan");
+    expect(store.getComposerDraft(threadRef)?.interactionMode ?? null).toBeNull();
+
+    store.setInteractionMode(threadRef, "plan");
+    store.setInteractionMode(threadRef, "default");
+    store.releaseInteractionMode(threadRef, "plan");
+    expect(store.getComposerDraft(threadRef)?.interactionMode).toBe("default");
+  });
+});
+
 describe("composerDraftStore per-model sticky options", () => {
   const threadId = ThreadId.make("thread-per-model-options");
   const threadRef = scopeThreadRef(TEST_ENVIRONMENT_ID, threadId);

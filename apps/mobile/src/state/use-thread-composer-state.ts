@@ -79,11 +79,11 @@ import {
   scheduleUnusedComposerAttachmentCleanup,
   setComposerDraftText,
   setFreshSessionPending,
-  updateComposerDraftSettings,
   useComposerDraft,
   useComposerDraftSettings,
 } from "./use-composer-drafts";
 import { resolveProviderInteractionMode } from "./thread-outbox-model";
+import { selectThreadInteractionMode } from "./thread-interaction-mode";
 import { isClearComposerCommand, parseSideChatCommand } from "@t3tools/shared/composerTrigger";
 import {
   resolveComposerDispatchMode,
@@ -839,8 +839,11 @@ export function useThreadComposerState(input: {
     });
 
   const onUpdateInteractionMode = (value: ProviderInteractionMode) => {
-    if (!selectedThreadKey) return;
-    updateComposerDraftSettings(selectedThreadKey, { interactionMode: value });
+    if (!selectedThreadShell) return;
+    selectThreadInteractionMode(
+      { environmentId: selectedThreadShell.environmentId, threadId: selectedThreadShell.id },
+      value,
+    );
   };
 
   const onRemoveDraftImage = (imageId: string) => {

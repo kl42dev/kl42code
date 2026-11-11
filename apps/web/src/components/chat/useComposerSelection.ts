@@ -89,6 +89,7 @@ export function useComposerSelection(input: ComposerSelectionInput) {
   } = input;
   const navigate = useNavigate();
   const requestRuntimeMode = useOrchestrationCommand(threadEnvironment.setRuntimeMode);
+  const saveThreadInteractionMode = useOrchestrationCommand(threadEnvironment.setInteractionMode);
   const setStickyComposerModelSelection = useComposerDraftStore(
     (store) => store.setStickyModelSelection,
   );
@@ -96,6 +97,9 @@ export function useComposerSelection(input: ComposerSelectionInput) {
   const setComposerDraftRuntimeMode = useComposerDraftStore((store) => store.setRuntimeMode);
   const setComposerDraftInteractionMode = useComposerDraftStore(
     (store) => store.setInteractionMode,
+  );
+  const releaseComposerDraftInteractionMode = useComposerDraftStore(
+    (store) => store.releaseInteractionMode,
   );
   const setDraftThreadContext = useComposerDraftStore((store) => store.setDraftThreadContext);
   const applyThreadModelPick = useApplyThreadModelPick();
@@ -132,9 +136,19 @@ export function useComposerSelection(input: ComposerSelectionInput) {
   const handleInteractionModeChange = (mode: ProviderInteractionMode) => {
     if (mode === "plan" && !interactionModeEnabled) return;
     if (mode === interactionMode) return;
-    setComposerDraftInteractionMode(composerDraftTarget, mode);
     if (isLocalDraftThread) {
       setDraftThreadContext(composerDraftTarget, { interactionMode: mode });
+    } else if (activeThread) {
+      // Saved on the thread now and released on the reply, so another client's change shows.
+      setComposerDraftInteractionMode(composerDraftTarget, mode);
+      void saveThreadInteractionMode({
+        environmentId,
+        input: {
+          threadId: activeThread.id,
+          interactionMode: mode,
+          createdAt: new Date().toISOString(),
+        },
+      }).then(() => releaseComposerDraftInteractionMode(composerDraftTarget, mode));
     }
     scheduleComposerFocus();
   };

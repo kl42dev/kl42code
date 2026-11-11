@@ -1556,6 +1556,19 @@ export function releaseComposerDraftModelSelection(
   });
 }
 
+/** Lets the thread's mode show again once the server replied; a newer pick keeps waiting. */
+export function releaseComposerDraftInteractionMode(
+  draftKey: string,
+  interactionMode: ProviderInteractionMode,
+): void {
+  updateComposerDrafts((current) => {
+    const existing = current[draftKey];
+    if (existing?.interactionMode !== interactionMode) return current;
+    const { interactionMode: _interactionMode, ...draft } = existing;
+    return withComposerDraft(current, draftKey, draft);
+  });
+}
+
 export function setFreshSessionPending(draftKey: string, pending: boolean): void {
   if ((getComposerDraftSnapshot(draftKey).freshContext === true) === pending) return;
   updateComposerDraftSettings(draftKey, { freshContext: pending ? true : undefined });

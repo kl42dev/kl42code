@@ -33,6 +33,15 @@ import type { Dispatch, RefObject, SetStateAction } from "react";
  * prompt history on ArrowUp/ArrowDown, plan-mode toggle, prompt suggestions on Tab, and list continuation.
  * Returns the editor's key handler; it reads the inputs captured by the render that built it.
  */
+/** Shift+Tab switches Build/Plan only in a plain prompt; answers and IME input keep the key. */
+export function shiftTabTogglesInteractionMode(input: {
+  readonly planModeUiEnabled: boolean;
+  readonly answeringPendingInput: boolean;
+  readonly isComposing: boolean;
+}): boolean {
+  return input.planModeUiEnabled && !input.answeringPendingInput && !input.isComposing;
+}
+
 export function composerCommandKeyHandler(input: {
   readonly keybindings: ChatComposerProps["keybindings"];
   readonly sendShortcut: ChatComposerProps["settings"]["sendShortcut"];
@@ -215,7 +224,14 @@ export function composerCommandKeyHandler(input: {
     });
     if (key === "Tab" && event.shiftKey && submissionIntent === null) {
       if (applyListEdit(event, listOutdentForTab)) return true;
-      if (!planModeUiEnabled) return false;
+      if (
+        !shiftTabTogglesInteractionMode({
+          planModeUiEnabled,
+          answeringPendingInput: isLiteralPendingAnswer || pendingUserInputs.length > 0,
+          isComposing: event.isComposing || event.keyCode === 229,
+        })
+      )
+        return false;
       toggleInteractionMode();
       return true;
     }
