@@ -1331,7 +1331,7 @@ it.effect("ignores worktree metadata for directories that no longer exist", () =
   ),
 );
 
-it.effect("reads worktrees from git that rejects worktree list -z", () =>
+it.effect.each([false, true])("reads branch and detached worktrees with legacy Git=%s", (legacy) =>
   Effect.scoped(
     Effect.gen(function* () {
       const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -1341,7 +1341,7 @@ it.effect("reads worktrees from git that rejects worktree list -z", () =>
           if (!ChildProcess.isStandardCommand(command)) {
             return yield* Effect.die("expected a standard Git command");
           }
-          if (command.args.includes("worktree") && command.args.includes("-z")) {
+          if (legacy && command.args.includes("worktree") && command.args.includes("-z")) {
             return ChildProcessSpawner.makeHandle({
               pid: ChildProcessSpawner.ProcessId(1),
               exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(129)),
@@ -1369,7 +1369,48 @@ it.effect("reads worktrees from git that rejects worktree list -z", () =>
         Effect.provideService(GitVcsDriver.GitVcsDriver, driver),
       );
 
-      const refs = yield* driver.listRefs({ cwd, refresh: true });
+      const detachedPath = NodeFS.realpathSync.native(yield* makeTmpDir("detached-worktree-"));
+      yield* git(cwd, ["worktree", "add", "--detach", detachedPath, "HEAD"]).pipe(
+        Effect.provideService(GitVcsDriver.GitVcsDriver, driver),
+      );
+      const head = (yield* driver.execute({
+        operation: "test.head",
+        cwd,
+        args: ["rev-parse", "HEAD"],
+      })).stdout.trim();
+      const collisionRoot = NodeFS.realpathSync.native(yield* makeTmpDir());
+      const twins = [
+        NodePath.join(collisionRoot, "parent-a", "foo"),
+        NodePath.join(collisionRoot, "parent-b", "foo"),
+      ];
+      for (const twin of twins) {
+        yield* git(cwd, ["worktree", "add", "--detach", twin, "HEAD"]).pipe(
+          Effect.provideService(GitVcsDriver.GitVcsDriver, driver),
+        );
+      }
+      const legacyRefs = yield* driver.listRefs({ cwd, refresh: true });
+      assert.isFalse(legacyRefs.refs.some((ref) => ref.detachedHead));
+      const refs = yield* driver.listRefs({ cwd, includeDetached: true });
+      const detached = refs.refs.find((ref) => ref.worktreePath === detachedPath);
+      assert.equal(detached?.detachedHead, head);
+      assert.include(detached?.name ?? "", `detached @ ${head.slice(0, 7)}`);
+      assert.equal(
+        detached?.name,
+        `detached @ ${head.slice(0, 7)} (${NodePath.basename(detachedPath)})`,
+      );
+      for (const twin of twins) {
+        assert.equal(
+          refs.refs.find((ref) => ref.worktreePath === twin)?.name,
+          `detached @ ${head.slice(0, 7)} (${NodePath.basename(NodePath.dirname(twin))}/foo)`,
+        );
+      }
+      const fromDetached = yield* driver.listRefs({ cwd: detachedPath, includeDetached: true });
+      assert.equal(fromDetached.refs.find((ref) => ref.current)?.worktreePath, detachedPath);
+      const status = yield* driver.status({ cwd: detachedPath });
+      assert.isNull(status.refName);
+      assert.equal(status.detachedHead, head);
+      const search = yield* driver.listRefs({ cwd, query: "detached-@", includeDetached: true });
+      assert.isTrue(search.refs.some((ref) => ref.worktreePath === detachedPath));
       const listedPath = refs.refs.find((ref) => ref.name === "feature/old-git")?.worktreePath;
       assert.equal(listedPath && NodeFS.realpathSync.native(listedPath), worktreePath);
 
@@ -1386,6 +1427,45 @@ it.effect("reads worktrees from git that rejects worktree list -z", () =>
       ),
     ),
   ),
+);
+
+it.effect.each(["rebase-merge", "rebase-apply", "bisect", "merge", "cherry-pick"])(
+  "keeps worktree branch occupancy during %s",
+  (operation) =>
+    Effect.gen(function* () {
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const cwd = yield* makeTmpDir();
+      yield* initRepoWithCommit(cwd);
+      const worktreePath = path.join(yield* makeTmpDir(), "topic");
+      yield* git(cwd, ["worktree", "add", "-b", "topic", worktreePath]);
+      const gitDir = yield* git(worktreePath, ["rev-parse", "--absolute-git-dir"]);
+      if (operation.startsWith("rebase") || operation === "bisect")
+        yield* git(worktreePath, ["checkout", "--detach"]);
+      if (operation.startsWith("rebase")) {
+        yield* fs.makeDirectory(path.join(gitDir, operation));
+        yield* fs.writeFileString(path.join(gitDir, operation, "head-name"), "refs/heads/topic\n");
+      } else {
+        yield* fs.writeFileString(
+          path.join(
+            gitDir,
+            operation === "bisect"
+              ? "BISECT_START"
+              : operation === "merge"
+                ? "MERGE_HEAD"
+                : "CHERRY_PICK_HEAD",
+          ),
+          operation === "bisect" ? "topic\n" : "0123456789012345678901234567890123456789\n",
+        );
+      }
+      const refs = yield* driver.listRefs({ cwd, refresh: true, includeDetached: true });
+      assert.isFalse(refs.refs.some((ref) => ref.detachedHead));
+      assert.equal(
+        refs.refs.find((ref) => ref.name === "topic")?.worktreePath,
+        NodeFS.realpathSync.native(worktreePath),
+      );
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
 );
 
 it.effect("does not report a separate git dir as the worktree of its branch", () =>

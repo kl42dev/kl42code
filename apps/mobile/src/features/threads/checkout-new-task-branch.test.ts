@@ -6,6 +6,7 @@ import * as NodeUtil from "node:util";
 import { EnvironmentId, VcsListRefsInput } from "@t3tools/contracts";
 import { settlePromise, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import * as Schema from "effect/Schema";
+import { AsyncResult } from "effect/reactivity";
 import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
 
 import { checkoutNewTaskBranch } from "./checkout-new-task-branch";
@@ -205,6 +206,60 @@ describe("new-task branch checkout", () => {
     expect((await git("branch", "--show-current")).stdout.trim()).toBe("main");
     expect(await NodeFSP.readFile(NodePath.join(worktreePath, "file.txt"), "utf8")).toBe(
       "feature\n",
+    );
+  });
+
+  it("attaches a detached worktree by path after its commit and label change", async () => {
+    const worktreePath = NodePath.join(directory, "detached");
+    await git("worktree", "add", "--detach", worktreePath, "HEAD");
+    const head = (await exec("git", ["-C", worktreePath, "rev-parse", "HEAD"])).stdout.trim();
+    const detached = {
+      ...branch,
+      name: `detached @ ${head.slice(0, 7)} (detached)`,
+      detachedHead: head,
+      worktreePath,
+    };
+    await exec("git", [
+      "-C",
+      worktreePath,
+      "commit",
+      "--allow-empty",
+      "-m",
+      "advance detached HEAD",
+    ]);
+    const newHead = (await exec("git", ["-C", worktreePath, "rev-parse", "HEAD"])).stdout.trim();
+    const fresh = {
+      ...detached,
+      name: `detached @ ${newHead.slice(0, 7)} (detached)`,
+      detachedHead: newHead,
+    };
+    const result = await checkoutNewTaskBranch({
+      branch: detached,
+      project: { environmentId, workspaceRoot: cwd },
+      workspaceMode: "local",
+      readRefs: async ({ input }) => {
+        expect(input.query).toBeUndefined();
+        expect(input.includeDetached).toBe(true);
+        const refs = input.cursor === undefined ? [branch] : [fresh];
+        return AsyncResult.success({
+          refs,
+          isAtRepositoryRoot: true,
+          isRepo: true,
+          hasPrimaryRemote: false,
+          nextCursor: input.cursor === undefined ? 1 : null,
+          totalCount: 2,
+        });
+      },
+      switchRef: refuseSwitch,
+    });
+    expect(result._tag).toBe("Success");
+    if (result._tag !== "Success") throw new Error("Detached selection failed");
+    expect(result.value).toEqual(fresh);
+    expect(
+      (await exec("git", ["-C", worktreePath, "branch", "--show-current"])).stdout.trim(),
+    ).toBe("");
+    expect((await exec("git", ["-C", worktreePath, "rev-parse", "HEAD"])).stdout.trim()).toBe(
+      newHead,
     );
   });
 

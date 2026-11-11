@@ -45,6 +45,7 @@ export function resolveNewTaskLocalWorkspaceSelection(input: {
     readonly name: string;
     readonly current: boolean;
     readonly worktreePath?: string | null;
+    readonly detachedHead?: string;
   }>;
   readonly projectCwd: string;
 }): {
@@ -62,7 +63,7 @@ export function resolveNewTaskLocalWorkspaceSelection(input: {
   }
 
   return {
-    branch: currentBranch.name,
+    branch: currentBranch.detachedHead ? null : currentBranch.name,
     worktreePath: resolveNewTaskBranchWorktreePath({
       workspaceMode: "local",
       projectCwd: input.projectCwd,
@@ -109,7 +110,7 @@ export function filterNewTaskBranches<T extends { readonly name: string }>(
   const query = sanitizeNewRefName(rawQuery).toLowerCase();
   return query.length === 0
     ? branches
-    : branches.filter((branch) => branch.name.toLowerCase().includes(query));
+    : branches.filter((branch) => sanitizeNewRefName(branch.name).toLowerCase().includes(query));
 }
 
 /**
@@ -126,6 +127,7 @@ export function fillNewTaskWorkspaceBranch(input: {
     readonly isDefault: boolean;
     readonly isRemote?: boolean;
     readonly worktreePath?: string | null;
+    readonly detachedHead?: string;
   }>;
   readonly projectCwd: string | null;
   readonly worktreeDefaultSettled: boolean;
@@ -136,7 +138,7 @@ export function fillNewTaskWorkspaceBranch(input: {
     // The default may only exist as origin/<default>, so search remote refs too.
     const base =
       input.branches.find((branch) => branch.isDefault) ??
-      input.branches.find((branch) => !branch.isRemote && branch.current) ??
+      input.branches.find((branch) => !branch.isRemote && !branch.detachedHead && branch.current) ??
       null;
     return input.worktreeDefaultSettled && base
       ? { ...selection, branch: base.name, worktreePath: null }

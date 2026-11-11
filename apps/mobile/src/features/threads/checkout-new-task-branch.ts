@@ -34,7 +34,14 @@ export async function checkoutNewTaskBranch<E>(input: {
       Cause.fail(new Error("The selected project is unavailable. Reconnect and try again.")),
     );
   }
-  if (input.workspaceMode === "worktree" || input.branch.current) {
+  if (input.workspaceMode === "worktree" && input.branch.detachedHead) {
+    return AsyncResult.failure(
+      Cause.fail(
+        new Error("Detached HEAD has no base branch. Choose a branch to create a new worktree."),
+      ),
+    );
+  }
+  if (input.workspaceMode === "worktree" || (input.branch.current && !input.branch.detachedHead)) {
     return AsyncResult.success(
       input.branch.current ? { ...input.branch, worktreePath: null } : input.branch,
     );
@@ -49,13 +56,19 @@ export async function checkoutNewTaskBranch<E>(input: {
       input: {
         cwd: input.project.workspaceRoot,
         // Bound the substring query; compare the full name across every page.
-        query: localName.slice(0, VCS_REF_QUERY_MAX_LENGTH),
+        ...(input.branch.detachedHead
+          ? { includeDetached: true }
+          : { query: localName.slice(0, VCS_REF_QUERY_MAX_LENGTH) }),
         refKind: "local",
         ...(cursor === undefined ? { refresh: true } : { cursor }),
       },
     });
     if (refs._tag === "Failure") return AsyncResult.failure(refs.cause);
-    const local = refs.value.refs.find((ref) => ref.name === localName);
+    const local = refs.value.refs.find((ref) =>
+      input.branch.detachedHead
+        ? ref.worktreePath === input.branch.worktreePath
+        : ref.name === localName,
+    );
     if (
       local &&
       (!input.branch.isRemote || local.upstreamRef === `refs/remotes/${input.branch.name}`) &&
@@ -84,6 +97,14 @@ export async function checkoutNewTaskBranch<E>(input: {
     }
     if (local || refs.value.nextCursor === null) break;
     cursor = refs.value.nextCursor;
+  }
+
+  if (input.branch.detachedHead) {
+    return AsyncResult.failure(
+      Cause.fail(
+        new Error("The detached worktree is no longer available. Refresh and select it again."),
+      ),
+    );
   }
 
   const result = await input.switchRef({

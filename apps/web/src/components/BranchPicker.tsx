@@ -1,3 +1,4 @@
+import { vcsRefKey } from "@t3tools/shared/git";
 import { useLegendListRef } from "~/hooks/useLegendListRef";
 import type { VcsRef } from "@t3tools/contracts";
 import { LegendList, type LegendListRef } from "@legendapp/list/react";
@@ -130,6 +131,7 @@ export function BranchPicker({
               <LegendList<string>
                 ref={branchScrollRef}
                 data={filteredItems}
+                extraData={renderItem}
                 initialScrollOffset={0}
                 keyExtractor={(item) => item}
                 {...(getItemType ? { getItemType } : {})}
@@ -220,9 +222,9 @@ export function BranchPickerRefItem({
     <ComboboxItem
       disabled={disabled}
       hideIndicator
-      key={itemValue}
+      key={vcsRefKey(refName)}
       index={index}
-      value={value ?? itemValue}
+      value={value ?? vcsRefKey(refName)}
       onClick={onClick}
       onContextMenu={onContextMenu}
     >

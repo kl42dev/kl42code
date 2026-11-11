@@ -78,17 +78,22 @@ describe("resolveNewTaskLocalWorkspaceSelection", () => {
     });
   });
 
-  it("carries the worktree path when the current branch lives in another worktree", () => {
+  it.each([false, true])("carries the current worktree path, detached=%s", (detached) => {
     expect(
       resolveNewTaskLocalWorkspaceSelection({
         branches: [
-          { name: "feature/split", current: true, worktreePath: "/repo/.t3/worktrees/split" },
+          {
+            name: detached ? "detached @ abcdef0 (split)" : "feature/split",
+            current: true,
+            worktreePath: "/repo/.t3/worktrees/split",
+            ...(detached ? { detachedHead: "abcdef0123456789" } : {}),
+          },
           { name: "main", current: false, worktreePath: "/repo" },
         ],
         projectCwd: "/repo",
       }),
     ).toEqual({
-      branch: "feature/split",
+      branch: detached ? null : "feature/split",
       worktreePath: "/repo/.t3/worktrees/split",
       awaitsCurrentBranch: false,
     });
