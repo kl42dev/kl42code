@@ -756,7 +756,28 @@ describe("cached VCS refs", () => {
     ),
   );
 
-  it.effect("emits persisted refs before a live refresh", () =>
+  it.effect.each([
+    { label: "legacy query", includeDetached: undefined, cachedRefs: CACHED_REFS },
+    { label: "opt-in with older cache", includeDetached: true, cachedRefs: CACHED_REFS },
+    {
+      label: "opt-in with detached cache",
+      includeDetached: true,
+      cachedRefs: {
+        ...CACHED_REFS,
+        refs: [
+          ...CACHED_REFS.refs,
+          {
+            name: "detached @ abcdef0 (worktree)",
+            detachedHead: "abcdef0123456789",
+            current: false,
+            isDefault: false,
+            worktreePath: "/repo-worktree",
+          },
+        ],
+        totalCount: 2,
+      },
+    },
+  ])("emits persisted refs before a live refresh: $label", ({ includeDetached, cachedRefs }) =>
     Effect.scoped(
       Effect.gen(function* () {
         const client = {
@@ -772,17 +793,26 @@ describe("cached VCS refs", () => {
           retryNow: Effect.void,
         } satisfies EnvironmentSupervisor.EnvironmentSupervisor["Service"]);
 
-        const refs = yield* Stream.unwrap(
-          makeCachedVcsRefsChanges({ cwd: "/repo", limit: 100 }).pipe(
+        const saved = yield* Ref.make<Option.Option<VcsListRefsResult>>(Option.none());
+        const pull = yield* Stream.unwrap(
+          makeCachedVcsRefsChanges({
+            cwd: "/repo",
+            limit: 100,
+            ...(includeDetached === undefined ? {} : { includeDetached }),
+          }).pipe(
             Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
             Effect.provideService(
               Persistence.EnvironmentCacheStore,
-              cacheWithRefs(Option.some(CACHED_REFS)),
+              cacheWithRefs(Option.some(cachedRefs), {
+                saveVcsRefs: (_environmentId, _cwd, refs) => Ref.set(saved, Option.some(refs)),
+              }),
             ),
           ),
-        ).pipe(Stream.take(2), Stream.runCollect);
+        ).pipe(Stream.toPull);
 
-        expect(refs).toEqual([CACHED_REFS, LIVE_REFS]);
+        expect(yield* pull).toEqual([cachedRefs]);
+        expect(yield* pull).toEqual([LIVE_REFS]);
+        expect(yield* Ref.get(saved)).toEqual(Option.some(LIVE_REFS));
       }),
     ),
   );

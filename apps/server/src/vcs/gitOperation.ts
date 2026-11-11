@@ -45,9 +45,6 @@ export const makeReadGitOperation = Effect.gen(function* () {
             : null,
       };
     }
-    const head = yield* read("HEAD");
-    return {
-      branch: head.startsWith("ref: refs/heads/") ? head.slice("ref: refs/heads/".length) : null,
-    };
+    return { branch: null };
   });
 });
