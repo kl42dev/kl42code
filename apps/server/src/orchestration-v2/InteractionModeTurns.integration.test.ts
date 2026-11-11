@@ -3,6 +3,7 @@ import {
   CommandId,
   EventId,
   MessageId,
+  NodeId,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -10,6 +11,7 @@ import {
   ProviderTurnId,
   ThreadId,
   type OrchestrationV2DomainEvent,
+  type OrchestrationV2ProviderCapabilities,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -29,11 +31,11 @@ import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter"
 const driver = ProviderDriverKind.make("codex");
 const instanceId = ProviderInstanceId.make("codex");
 const modelSelection = { instanceId, model: "test-model" };
-const capabilities = CodexProviderCapabilitiesV2;
 
 /** A provider whose turns run until the test ends them, recording what each turn started with. */
 const withModeProvider = <A, E, R>(
   name: string,
+  capabilities: OrchestrationV2ProviderCapabilities,
   body: (provider: {
     readonly cwd: string;
     readonly started: ReadonlyArray<ProviderAdapter.ProviderAdapterV2TurnInput>;
@@ -256,76 +258,95 @@ const send = (
 it.effect.each([{ legacyRun: false }, { legacyRun: true }])(
   "starts each message in its own Build/Plan mode and never steers across modes (run from before per-run modes: $legacyRun)",
   ({ legacyRun }) =>
-    withModeProvider(`interaction-mode-turns-${legacyRun}`, (provider) =>
-      Effect.gen(function* () {
-        const orchestrator = yield* Orchestrator.OrchestratorV2;
-        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
-        const threadId = ThreadId.make("thread:interaction-mode-turns");
-        yield* provider.createThread(threadId);
-        const firstRunning = yield* provider.watch(
-          (event) => event.type === "provider-turn.updated" && event.payload.status === "running",
-        );
-        yield* send(threadId, "build", "default", { type: "start_immediately" });
-        yield* worker.drain();
-        yield* Fiber.join(firstRunning);
-        const first = provider.started[0]!;
-        assert.equal(first.runtimePolicy.interactionMode, "default");
-        if (legacyRun) {
-          // Runs recorded before per-run modes have none; they ran in the thread's mode.
-          const { runs } = yield* orchestrator.getThreadProjection(threadId);
-          const { interactionMode: _interactionMode, ...run } = runs[0]!;
-          yield* (yield* EventSink.EventSinkV2).write({
-            events: [
-              {
-                id: EventId.make("event:legacy-run"),
-                type: "run.updated",
-                threadId,
-                runId: run.id,
-                occurredAt: yield* DateTime.now,
-                payload: run,
-              },
-            ],
+    withModeProvider(
+      `interaction-mode-turns-${legacyRun}`,
+      CodexProviderCapabilitiesV2,
+      (provider) =>
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const threadId = ThreadId.make("thread:interaction-mode-turns");
+          yield* provider.createThread(threadId);
+          const firstRunning = yield* provider.watch(
+            (event) => event.type === "provider-turn.updated" && event.payload.status === "running",
+          );
+          yield* send(threadId, "build", "default", { type: "start_immediately" });
+          yield* worker.drain();
+          yield* Fiber.join(firstRunning);
+          const first = provider.started[0]!;
+          assert.equal(first.runtimePolicy.interactionMode, "default");
+          if (legacyRun) {
+            // Runs recorded before per-run modes have none; they ran in the thread's mode.
+            const { runs } = yield* orchestrator.getThreadProjection(threadId);
+            const { interactionMode: _interactionMode, ...run } = runs[0]!;
+            yield* (yield* EventSink.EventSinkV2).write({
+              events: [
+                {
+                  id: EventId.make("event:legacy-run"),
+                  type: "run.updated",
+                  threadId,
+                  runId: run.id,
+                  occurredAt: yield* DateTime.now,
+                  payload: run,
+                },
+              ],
+            });
+          }
+
+          // A steer that switches to Plan waits for its own turn instead of joining the Build one.
+          yield* send(threadId, "plan-steer", "plan", {
+            type: "steer_active",
+            targetRunId: first.runId,
           });
-        }
+          // The thread is now in Plan, but the running turn is still Build: a second steer waits too.
+          yield* send(threadId, "plan-steer-again", "plan", {
+            type: "steer_active",
+            targetRunId: first.runId,
+          });
+          // A later Build message must not change the queued Plan messages' mode.
+          yield* send(threadId, "build-queued", "default", { type: "queue_after_active" });
+          yield* worker.drain();
+          const queued = yield* orchestrator.getThreadProjection(threadId);
+          assert.deepEqual(
+            queued.runs.map((run) => [run.status, run.interactionMode]),
+            [
+              ["running", "default"],
+              ["queued", "plan"],
+              ["queued", "plan"],
+              ["queued", "default"],
+            ],
+          );
+          assert.equal(queued.thread.interactionMode, "default");
 
-        // A steer that switches to Plan waits for its own turn instead of joining the Build one.
-        yield* send(threadId, "plan-steer", "plan", {
-          type: "steer_active",
-          targetRunId: first.runId,
-        });
-        // A later Build message must not change the queued Plan message's mode.
-        yield* send(threadId, "build-queued", "default", { type: "queue_after_active" });
-        yield* worker.drain();
-        const queued = yield* orchestrator.getThreadProjection(threadId);
-        assert.deepEqual(
-          queued.runs.map((run) => [run.status, run.interactionMode]),
-          [
-            ["running", legacyRun ? undefined : "default"],
-            ["queued", "plan"],
-            ["queued", "default"],
-          ],
-        );
-        assert.equal(queued.thread.interactionMode, "default");
+          yield* provider.completeLatestTurn(threadId);
+          assert.lengthOf(provider.started, 2);
+          assert.equal(
+            provider.started[1]?.message.messageId,
+            MessageId.make("message:plan-steer"),
+          );
+          assert.equal(provider.started[1]?.runtimePolicy.interactionMode, "plan");
 
-        yield* provider.completeLatestTurn(threadId);
-        assert.lengthOf(provider.started, 2);
-        assert.equal(provider.started[1]?.message.messageId, MessageId.make("message:plan-steer"));
-        assert.equal(provider.started[1]?.runtimePolicy.interactionMode, "plan");
+          yield* provider.completeLatestTurn(threadId);
+          assert.equal(
+            provider.started[2]?.message.messageId,
+            MessageId.make("message:plan-steer-again"),
+          );
+          assert.equal(provider.started[2]?.runtimePolicy.interactionMode, "plan");
 
-        yield* provider.completeLatestTurn(threadId);
-        assert.lengthOf(provider.started, 3);
-        assert.equal(
-          provider.started[2]?.message.messageId,
-          MessageId.make("message:build-queued"),
-        );
-        assert.equal(provider.started[2]?.runtimePolicy.interactionMode, "default");
-        assert.equal(provider.steerCalls(), 0);
-      }),
+          yield* provider.completeLatestTurn(threadId);
+          assert.lengthOf(provider.started, 4);
+          assert.equal(
+            provider.started[3]?.message.messageId,
+            MessageId.make("message:build-queued"),
+          );
+          assert.equal(provider.started[3]?.runtimePolicy.interactionMode, "default");
+          assert.equal(provider.steerCalls(), 0);
+        }),
     ),
 );
 
 it.effect("starts a side chat's first message in its own mode when Build is queued behind it", () =>
-  withModeProvider("interaction-mode-side-chat", (provider) =>
+  withModeProvider("interaction-mode-side-chat", CodexProviderCapabilitiesV2, (provider) =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
@@ -370,4 +391,115 @@ it.effect("starts a side chat's first message in its own mode when Build is queu
       );
     }),
   ),
+);
+
+/** Starts a Build turn and queues a Plan message behind it, so the thread reads Plan. */
+const buildRunningWithPlanQueued = (
+  threadId: ThreadId,
+  provider: Parameters<Parameters<typeof withModeProvider>[2]>[0],
+) =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+    yield* provider.createThread(threadId);
+    const running = yield* provider.watch(
+      (event) => event.type === "provider-turn.updated" && event.payload.status === "running",
+    );
+    yield* send(threadId, "build", "default", { type: "start_immediately" });
+    yield* worker.drain();
+    yield* Fiber.join(running);
+    yield* send(threadId, "plan-queued", "plan", { type: "queue_after_active" });
+    yield* worker.drain();
+    const projection = yield* orchestrator.getThreadProjection(threadId);
+    assert.equal(projection.thread.interactionMode, "plan");
+    return {
+      buildRun: projection.runs.find((run) => run.status === "running")!,
+      planRun: projection.runs.find((run) => run.status === "queued")!,
+    };
+  });
+
+it.effect("refuses to promote a queued Plan message into a running Build turn", () =>
+  withModeProvider("interaction-mode-promote", CodexProviderCapabilitiesV2, (provider) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = ThreadId.make("thread:interaction-mode-promote");
+      const { buildRun, planRun } = yield* buildRunningWithPlanQueued(threadId, provider);
+
+      const promoted = yield* orchestrator
+        .dispatch({
+          type: "queued-message.promote-to-steer",
+          commandId: CommandId.make("command:promote"),
+          threadId,
+          queuedRunId: planRun.id,
+          targetRunId: buildRun.id,
+        })
+        .pipe(Effect.flip);
+      assert.include(String(promoted.cause), "Plan mode");
+
+      const projection = yield* orchestrator.getThreadProjection(threadId);
+      assert.deepEqual(
+        projection.runs.map((run) => [run.id, run.status, run.interactionMode]),
+        [
+          [buildRun.id, "running", "default"],
+          [planRun.id, "queued", "plan"],
+        ],
+      );
+      assert.equal(provider.steerCalls(), 0);
+    }),
+  ),
+);
+
+it.effect.each([{ steering: true }, { steering: false }])(
+  "a delegated-task question follows the running Build turn, not the queued Plan (provider steers: $steering)",
+  ({ steering }) =>
+    withModeProvider(
+      `interaction-mode-notification-${steering}`,
+      {
+        ...CodexProviderCapabilitiesV2,
+        turns: { ...CodexProviderCapabilitiesV2.turns, supportsActiveSteering: steering },
+      },
+      (provider) =>
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const threadId = ThreadId.make("thread:interaction-mode-notification");
+          const { buildRun, planRun } = yield* buildRunningWithPlanQueued(threadId, provider);
+          const messageId = MessageId.make("message:delegated-question");
+
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("command:delegated-question"),
+            threadId,
+            messageId,
+            text: "The delegated task has a question",
+            attachments: [],
+            notification: {
+              source: { kind: "delegated_task", taskIds: [NodeId.make("task:question")] },
+              outcome: "updated",
+              summary: "Delegated task has a question",
+            },
+            dispatchMode: { type: "queue_after_active" },
+            createdBy: "agent",
+            creationSource: "server",
+          });
+          yield* worker.drain();
+
+          const projection = yield* orchestrator.getThreadProjection(threadId);
+          const message = projection.messages.find((candidate) => candidate.id === messageId);
+          if (steering) {
+            // It joins the Build turn it is about; the queued Plan message keeps its own turn.
+            assert.equal(message?.runId, buildRun.id);
+            assert.equal(provider.steerCalls(), 1);
+          } else {
+            const run = projection.runs.find((candidate) => candidate.id === message?.runId);
+            assert.equal(run?.status, "queued");
+            assert.equal(run?.interactionMode, "default");
+          }
+          assert.equal(
+            projection.runs.find((run) => run.id === planRun.id)?.interactionMode,
+            "plan",
+          );
+          assert.equal(projection.thread.interactionMode, "plan");
+        }),
+    ),
 );
