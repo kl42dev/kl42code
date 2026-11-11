@@ -468,6 +468,7 @@ it.layer(NodeServices.layer)("prunePinnedRuntimes", (it) => {
         JSON.stringify({
           protocol: SERVICE_LAUNCHER_PROTOCOL,
           activeVersion: "1.4.0",
+          previousVersion: "1.1.0",
           update: { id: "u", fromVersion: "1.4.0", targetVersion: "1.5.0", status: "rolled-back" },
         }),
       );
@@ -486,9 +487,9 @@ it.layer(NodeServices.layer)("prunePinnedRuntimes", (it) => {
       );
 
       // 1.2.0 is the default launcher, 1.2.5 a recorded one, 1.3.0 running, 1.3.5 in the unit,
-      // 1.4.0 active, 1.5.0 the rolled-back target, 2.0.0 the caller's, 0.5.0 just installed.
+      // 1.1.0 previous, 1.4.0 active, 1.5.0 the trial target, 2.0.0 caller-kept, 0.5.0 fresh.
       // Being newer than the caller's version does not keep 2.1.0.
-      assert.deepEqual(removed.toSorted(), ["0.8.0", "1.0.0", "1.1.0", "2.1.0"]);
+      assert.deepEqual(removed.toSorted(), ["0.8.0", "1.0.0", "2.1.0"]);
       // The launcher found on PATH is remembered for a service that cannot see it.
       assert.equal(
         yield* fs.readFileString(path.join(baseDir, "runtime", "launchers")),
@@ -499,6 +500,7 @@ it.layer(NodeServices.layer)("prunePinnedRuntimes", (it) => {
         "0.5.0",
         "0.9.0",
         "1.0.1",
+        "1.1.0",
         "1.2.0",
         "1.2.5",
         "1.3.0",
@@ -509,6 +511,37 @@ it.layer(NodeServices.layer)("prunePinnedRuntimes", (it) => {
         "other",
       ]);
     }),
+  );
+
+  it.effect.each([
+    { activeVersion: "1.2.0", previousVersion: "1.1.0", removed: ["1.0.0"] },
+    { activeVersion: "1.1.0", previousVersion: "1.2.0", removed: ["1.0.0"] },
+    { activeVersion: "1.2.0", previousVersion: undefined, removed: ["1.0.0", "1.1.0"] },
+  ])(
+    "keeps active $activeVersion and previous $previousVersion without an update record",
+    (state) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { baseDir, versionsDir } = yield* setup(["1.0.0", "1.1.0", "1.2.0"]);
+        yield* fs.writeFileString(
+          path.join(baseDir, "runtime", "service-state.json"),
+          JSON.stringify({ protocol: SERVICE_LAUNCHER_PROTOCOL, ...state }),
+        );
+        const removed = yield* prunePinnedRuntimes({ baseDir, keep: [] }).pipe(
+          Effect.provideService(
+            ProcessRunner.ProcessRunner,
+            lsofRunner("p1\nftxt\nn/sbin/launchd\n"),
+          ),
+          Effect.provideService(HostProcess.Platform, "darwin"),
+          Effect.provideService(HostProcess.Environment, { T3CODE_INSTALL_BIN_DIR: baseDir }),
+        );
+        assert.deepEqual(removed.toSorted(), state.removed);
+        assert.deepEqual(
+          (yield* fs.readDirectory(versionsDir)).toSorted(),
+          ["1.0.0", "1.1.0", "1.2.0"].filter((version) => !state.removed.includes(version)),
+        );
+      }),
   );
 
   it.effect.each([

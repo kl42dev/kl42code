@@ -519,6 +519,29 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
     }),
   );
 
+  it.effect("retains only the previous selection across upgrades, reinstalls and rollbacks", () =>
+    Effect.gen(function* () {
+      const { service, fs, statePath, makeService } = yield* makeHarness();
+      yield* service.install();
+      const newer = yield* makeService(undefined, "1.2.4");
+      const newest = yield* makeService(undefined, "1.2.5");
+      for (const [target, options, activeVersion, previousVersion] of [
+        [newer, undefined, "1.2.4", "1.2.3"],
+        [newer, undefined, "1.2.4", "1.2.3"],
+        [newest, { start: false }, "1.2.5", "1.2.4"],
+        [newer, { allowDowngrade: true }, "1.2.4", "1.2.5"],
+        [newest, undefined, "1.2.5", "1.2.4"],
+      ] as const) {
+        yield* target.install(options);
+        expect(parseServiceState(yield* fs.readFileString(statePath))).toEqual({
+          protocol: SERVICE_LAUNCHER_PROTOCOL,
+          activeVersion,
+          previousVersion,
+        });
+      }
+    }),
+  );
+
   it.effect("repairs versions with equal SemVer precedence without an override", () =>
     Effect.gen(function* () {
       const { service, fs, statePath } = yield* makeHarness();
@@ -559,6 +582,7 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
         expect(parseServiceState(yield* fs.readFileString(statePath))).toEqual({
           protocol: SERVICE_LAUNCHER_PROTOCOL,
           activeVersion: "1.2.4",
+          previousVersion: "1.2.3",
         });
         if (platform === "darwin") {
           const launcher = serviceLauncherPaths(path, baseDir);
