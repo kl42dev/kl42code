@@ -1,3 +1,4 @@
+import { checkoutNewTaskBranch } from "../features/threads/checkout-new-task-branch";
 import { useAtomMount } from "@effect/atom-react";
 
 import { EnvironmentProject, EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
@@ -56,6 +57,7 @@ export function useSelectedThreadGitActions() {
   const updateThreadMetadata = useAtomCommand(threadEnvironment.updateMetadata, {
     reportFailure: false,
   });
+  const stopThreadSession = useAtomCommand(threadEnvironment.stopSession, { reportFailure: false });
   const readRefs = useAtomCommand(vcsEnvironment.readRefs, { reportFailure: false });
   const refreshStatus = useAtomCommand(vcsEnvironment.refreshStatus, { reportFailure: false });
   const switchRef = useAtomCommand(vcsEnvironment.switchRef, { reportFailure: false });
@@ -245,7 +247,45 @@ export function useSelectedThreadGitActions() {
       : AsyncResult.success(undefined);
   };
 
-  const onCheckoutSelectedThreadBranch = async (branch: string) => {
+  const onCheckoutSelectedThreadBranch = async (selection: string | VcsRef) => {
+    const branch = typeof selection === "string" ? selection : selection.name;
+    if (typeof selection !== "string" && selection.detachedHead) {
+      return runSelectedThreadGitMutation(
+        "switch_ref",
+        "Attaching worktree",
+        async ({ thread, project }) => {
+          const result = await checkoutNewTaskBranch({
+            branch: selection,
+            project,
+            workspaceMode: "local",
+            readRefs,
+            switchRef,
+          });
+          if (AsyncResult.isFailure(result)) return AsyncResult.failure(result.cause);
+          const worktree = result.value;
+          if (!worktree.worktreePath && !worktree.current)
+            return AsyncResult.failure(
+              Cause.fail(new Error("The worktree is no longer available.")),
+            );
+          if ((worktree.worktreePath ?? project.workspaceRoot) !== selectedThreadCwd) {
+            const stopped = await stopThreadSession({
+              environmentId: thread.environmentId,
+              input: { threadId: thread.id },
+            });
+            if (AsyncResult.isFailure(stopped)) return AsyncResult.failure(stopped.cause);
+          }
+          return syncSelectedThreadBranchState({
+            thread,
+            cwd: worktree.worktreePath ?? project.workspaceRoot,
+            nextThreadState: {
+              branch: worktree.detachedHead ? null : worktree.name,
+              worktreePath: worktree.worktreePath,
+            },
+          });
+        },
+        { changesThreadBranch: true },
+      );
+    }
     return runSelectedThreadGitMutation(
       "switch_ref",
       "Switching branch",

@@ -6,6 +6,7 @@ import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
+import { makeReadGitOperation } from "../vcs/gitOperation.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as VcsStatusBroadcaster from "../vcs/VcsStatusBroadcaster.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -16,11 +17,11 @@ const make = Effect.gen(function* () {
   const git = yield* GitWorkflowService.GitWorkflowService;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const fs = yield* FileSystem.FileSystem;
+  const readOperation = yield* makeReadGitOperation;
   return Effect.fn("WorktreeBranchSync.reconcile")(function* (input: {
     readonly cwd: string;
     readonly refName: string | null;
   }) {
-    if (input.refName === null) return;
     const paths = yield* projections.getThreadWorktreePaths({ includeArchived: true });
     const matchingPaths = new Set<string>();
     for (const worktreePath of new Set(paths.map((thread) => thread.worktreePath))) {
@@ -44,6 +45,7 @@ const make = Effect.gen(function* () {
     if (sharing.length === 0) return;
     // Status events may queue behind a generated rename or another checkout.
     if ((yield* git.currentBranch(input.cwd)) !== input.refName) return;
+    if (input.refName === null && (yield* readOperation(input.cwd)) !== null) return;
     for (const thread of sharing) {
       yield* threads
         .dispatch({

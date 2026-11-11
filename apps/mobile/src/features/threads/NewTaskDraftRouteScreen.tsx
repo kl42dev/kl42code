@@ -172,7 +172,7 @@ export function NewTaskDraftRouteScreen({ route }: StaticScreenProps<NewTaskDraf
   const prepared =
     result?._tag === "Success" && workspaceRoot
       ? {
-          branch: result.value.name,
+          branch: result.value.detachedHead ? null : result.value.name,
           worktreePath: resolveNewTaskBranchWorktreePath({
             workspaceMode: "local",
             projectCwd: workspaceRoot,

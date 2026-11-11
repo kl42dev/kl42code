@@ -55,7 +55,9 @@ export function WorktreeBaseBranchPicker({
     resolvedActiveBranchIsRemote: selectedRef ? selectedRef.isRemote === true : null,
     startFromOrigin,
   });
-  const branchByName = new Map(branches.refs.map((branch) => [branch.name, branch]));
+  const branchByName = new Map(
+    branches.refs.filter((branch) => !branch.detachedHead).map((branch) => [branch.name, branch]),
+  );
   const items = [...branchByName.keys()];
   const hasNextPage = branches.data?.nextCursor != null;
   const statusText =
@@ -66,7 +68,9 @@ export function WorktreeBaseBranchPicker({
         ? "Loading more refs..."
         : hasNextPage
           ? `Showing ${branches.refs.length} of ${branches.data?.totalCount} refs`
-          : null);
+          : branches.refs.some((branch) => branch.detachedHead)
+            ? "Choose a branch as the base; detached worktrees have no branch."
+            : null);
   const handleOpenChange = (next: boolean) => {
     setOpen(next);
     if (!next) setQuery("");

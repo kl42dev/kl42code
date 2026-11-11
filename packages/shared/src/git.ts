@@ -8,6 +8,35 @@ import type {
 } from "@t3tools/contracts";
 import * as Arr from "effect/Array";
 import * as Result from "effect/Result";
+import { fileBasename } from "./path.ts";
+
+export function detachedHeadLabel(
+  commit: string | undefined,
+  worktreePath?: string | null,
+  peers: ReadonlyArray<string> = [],
+): string {
+  const label = commit ? `detached @ ${commit.slice(0, 7)}` : "Detached HEAD";
+  if (!worktreePath) return label;
+  const segments = worktreePath.replace(/[/\\]+$/, "").split(/[/\\]/);
+  let depth = 1;
+  const suffix = (value: string) =>
+    value
+      .replace(/[/\\]+$/, "")
+      .split(/[/\\]/)
+      .slice(-depth)
+      .join("/");
+  while (
+    depth < segments.length &&
+    peers.some((peer) => peer !== worktreePath && suffix(peer) === suffix(worktreePath))
+  )
+    depth++;
+  const folder = depth === 1 ? fileBasename(worktreePath) : suffix(worktreePath);
+  return `${label} (${folder})`;
+}
+
+export function vcsRefKey(ref: Pick<VcsRef, "name" | "detachedHead" | "worktreePath">): string {
+  return ref.detachedHead && ref.worktreePath ? ref.worktreePath : ref.name;
+}
 
 export const WORKTREE_BRANCH_PREFIX = "t3";
 const TEMP_WORKTREE_HEX_TOKEN = "[0-9a-f]{8}";
@@ -343,6 +372,7 @@ function toLocalStatusPart(status: VcsStatusResult): VcsStatusLocalResult {
     hasPrimaryRemote: status.hasPrimaryRemote,
     isDefaultRef: status.isDefaultRef,
     refName: status.refName,
+    ...(status.detachedHead ? { detachedHead: status.detachedHead } : {}),
     hasWorkingTreeChanges: status.hasWorkingTreeChanges,
     workingTree: status.workingTree,
     ...(status.branchChanges ? { branchChanges: status.branchChanges } : {}),
