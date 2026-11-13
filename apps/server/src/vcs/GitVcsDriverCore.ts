@@ -4547,59 +4547,260 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     const hasSubmodules = yield* fileSystem
       .exists(path.join(worktreePath, ".gitmodules"))
       .pipe(Effect.orElseSucceed(() => false));
-    const submoduleMode = !hasSubmodules
-      ? { value: "none" as const, source: "environment" as const }
-      : resolveProjectFileBackedSetting(
-          "worktreeSubmodules",
-          options?.submodules ?? null,
-          options?.submodules != null
-            ? null
-            : yield* fileSystem.readFileString(path.join(worktreePath, T3_PROJECT_FILE_NAME)).pipe(
-                Effect.flatMap((contents) => {
-                  const file = parseT3ProjectFile(contents);
-                  return file === null
-                    ? Effect.logWarning("t3.json is invalid; initializing submodules recursively", {
-                        worktreePath,
-                      }).pipe(Effect.as(null))
-                    : Effect.succeed(file);
-                }),
-                Effect.orElseSucceed(() => null),
-              ),
-        );
+    const submoduleMode = resolveProjectFileBackedSetting(
+      "worktreeSubmodules",
+      options?.submodules ?? null,
+      options?.submodules != null
+        ? null
+        : yield* fileSystem.readFileString(path.join(worktreePath, T3_PROJECT_FILE_NAME)).pipe(
+            Effect.flatMap((contents) => {
+              const file = parseT3ProjectFile(contents);
+              return file === null
+                ? Effect.logWarning("t3.json is invalid; initializing submodules recursively", {
+                    worktreePath,
+                  }).pipe(Effect.as(null))
+                : Effect.succeed(file);
+            }),
+            Effect.orElseSucceed(() => null),
+          ),
+    );
     if (hasSubmodules && submoduleMode.value === "none" && progress?.onSubmodulesDisabled) {
       yield* progress.onSubmodulesDisabled({
         source: submoduleMode.source === "t3.json" ? "t3.json" : "settings",
       });
     }
     if (submoduleMode.value !== "none") {
-      if (progress?.onSubmodulesStarted) {
-        yield* progress.onSubmodulesStarted();
+      const submoduleProgress = hasSubmodules ? progress : undefined;
+      if (submoduleProgress?.onSubmodulesStarted) {
+        yield* submoduleProgress.onSubmodulesStarted();
       }
-      const onSubmoduleLine = progress?.onSubmoduleLine;
-      // Registering submodule URLs writes the shared config; the clones that follow do not.
-      yield* runGit(
-        "GitVcsDriver.createWorktree.initSubmodules",
-        worktreePath,
-        ["submodule", "init"],
-        { writesSharedConfig: true },
-      ).pipe(
-        Effect.andThen(
-          runGit(
-            "GitVcsDriver.createWorktree.updateSubmodules",
-            worktreePath,
-            submoduleMode.value === "recursive"
-              ? ["submodule", "update", "--init", "--recursive"]
-              : ["submodule", "update", "--init"],
-            {
-              // Cloning scales with remote size; let it finish or be cancelled, like worktree add.
-              timeoutMs: null,
-              ...(onSubmoduleLine
-                ? {
-                    env: { LANGUAGE: "C" },
-                    progress: { onStdoutLine: onSubmoduleLine, onStderrLine: onSubmoduleLine },
-                  }
-                : {}),
-            },
+      const onSubmoduleLine = submoduleProgress?.onSubmoduleLine;
+      const skipped: string[] = [];
+      const updateSubmodules = Effect.fn("GitVcsDriver.createWorktree.updateSubmodules")(function* (
+        cwd: string,
+        referenceGitDir?: string | null,
+      ): Effect.fn.Return<void, GitCommandError> {
+        const modulesFile = path.join(cwd, ".gitmodules");
+        const configured = (yield* fileSystem
+          .exists(modulesFile)
+          .pipe(Effect.orElseSucceed(() => false)))
+          ? yield* executeGitWithStableDiagnostics(
+              "GitVcsDriver.createWorktree.readSubmodules",
+              cwd,
+              [
+                "config",
+                "--file",
+                ".gitmodules",
+                "--null",
+                "--get-regexp",
+                "^submodule\\..*\\.path$",
+              ],
+              { allowNonZeroExit: true },
+            )
+          : null;
+        if (configured !== null && configured.exitCode !== 0 && configured.exitCode !== 1) {
+          return yield* new GitCommandError({
+            operation: "GitVcsDriver.createWorktree.readSubmodules",
+            command: "git config --file .gitmodules",
+            cwd,
+            detail: "Could not read configured submodule paths.",
+          });
+        }
+        const configuredPaths = new Map(
+          (configured?.stdout ?? "")
+            .split("\0")
+            .filter(Boolean)
+            .map((entry) => {
+              const newline = entry.indexOf("\n");
+              return [
+                entry.slice(newline + 1),
+                entry.slice("submodule.".length, newline - ".path".length),
+              ] as const;
+            }),
+        );
+        const tree = yield* executeGitWithStableDiagnostics(
+          "GitVcsDriver.createWorktree.listSubmodules",
+          cwd,
+          ["ls-tree", "-r", "-z", "HEAD"],
+          { maxOutputBytes: 256 * 1024 * 1024 },
+        );
+        if (tree.stdoutTruncated || configured?.stdoutTruncated) {
+          return yield* new GitCommandError({
+            operation: "GitVcsDriver.createWorktree.listSubmodules",
+            command: "git ls-tree",
+            cwd,
+            detail: "The submodule listing exceeded the output limit.",
+          });
+        }
+        const activeOverrides = new Map<string, boolean>();
+        let activePaths: Set<string> | null = null;
+        if (configuredPaths.size > 0) {
+          const overrides = yield* executeGitWithStableDiagnostics(
+            "GitVcsDriver.createWorktree.readActiveSubmodules",
+            cwd,
+            ["config", "--null", "--type=bool", "--get-regexp", "^submodule\\..*\\.active$"],
+            { allowNonZeroExit: true },
+          );
+          const patterns = yield* executeGitWithStableDiagnostics(
+            "GitVcsDriver.createWorktree.readActiveSubmodules",
+            cwd,
+            ["config", "--null", "--get-all", "submodule.active"],
+            { allowNonZeroExit: true },
+          );
+          if (
+            overrides.exitCode > 1 ||
+            patterns.exitCode > 1 ||
+            overrides.stdoutTruncated ||
+            patterns.stdoutTruncated
+          ) {
+            return yield* new GitCommandError({
+              operation: "GitVcsDriver.createWorktree.readActiveSubmodules",
+              command: "git config",
+              cwd,
+              detail: "Could not read active submodule configuration.",
+            });
+          }
+          for (const entry of overrides.stdout.split("\0").filter(Boolean)) {
+            const newline = entry.indexOf("\n");
+            activeOverrides.set(
+              entry.slice("submodule.".length, newline - ".active".length),
+              entry.slice(newline + 1) === "true",
+            );
+          }
+          if (patterns.exitCode === 0) {
+            const selected = yield* executeGitWithStableDiagnostics(
+              "GitVcsDriver.createWorktree.selectActiveSubmodules",
+              cwd,
+              ["ls-files", "-z", "--", ...patterns.stdout.split("\0").slice(0, -1)],
+              { maxOutputBytes: 256 * 1024 * 1024 },
+            );
+            if (selected.stdoutTruncated) {
+              return yield* new GitCommandError({
+                operation: "GitVcsDriver.createWorktree.selectActiveSubmodules",
+                command: "git ls-files",
+                cwd,
+                detail: "The active submodule listing exceeded the output limit.",
+              });
+            }
+            activePaths = new Set(splitNullSeparatedGitStdoutPaths(selected));
+          }
+        }
+        const paths: Array<{ path: string; name: string; commit: string }> = [];
+        for (const entry of tree.stdout.split("\0")) {
+          if (!entry.startsWith("160000 ")) continue;
+          const submodulePath = entry.slice(entry.indexOf("\t") + 1);
+          const name = configuredPaths.get(submodulePath);
+          if (name === undefined)
+            skipped.push(path.relative(worktreePath, path.join(cwd, submodulePath)));
+          else if (activeOverrides.get(name) ?? activePaths?.has(submodulePath) ?? true) {
+            paths.push({ path: submodulePath, name, commit: entry.slice(14, entry.indexOf("\t")) });
+          }
+        }
+        if (paths.length === 0) return;
+        const sourceGitDir =
+          referenceGitDir === undefined
+            ? yield* readGitCommonDir(input.cwd).pipe(Effect.orElseSucceed(() => null))
+            : referenceGitDir;
+        // Registering URLs writes shared config; cloning and checkout do not.
+        yield* runGit(
+          "GitVcsDriver.createWorktree.initSubmodules",
+          cwd,
+          ["submodule", "init", "--", ...paths.map((module) => module.path)],
+          { writesSharedConfig: true, env: { GIT_LITERAL_PATHSPECS: "1" } },
+        );
+        for (const module of paths) {
+          const source =
+            sourceGitDir === null ? null : path.join(sourceGitDir, "modules", module.name);
+          let localCloneEnv: NodeJS.ProcessEnv = {};
+          if (
+            source !== null &&
+            sourceGitDir !== null &&
+            path.relative(sourceGitDir, source).startsWith(`modules${path.sep}`) &&
+            (yield* fileSystem
+              .exists(path.join(source, "objects"))
+              .pipe(Effect.orElseSucceed(() => false))) &&
+            !(yield* fileSystem
+              .exists(path.join(source, "objects", "info", "alternates"))
+              .pipe(Effect.orElseSucceed(() => true)))
+          ) {
+            const pin = yield* executeGitWithStableDiagnostics(
+              "GitVcsDriver.createWorktree.checkLocalSubmodule",
+              cwd,
+              ["--git-dir", source, "cat-file", "-e", `${module.commit}^{commit}`],
+              { allowNonZeroExit: true },
+            );
+            const url = yield* readConfigValue(cwd, `submodule.${module.name}.url`);
+            const environment = yield* HostProcess.Environment;
+            if (
+              pin.exitCode === 0 &&
+              url !== null &&
+              (environment.GIT_ALLOW_PROTOCOL === undefined ||
+                environment.GIT_ALLOW_PROTOCOL.split(":").includes("file"))
+            ) {
+              // Local clones hardlink objects without alternates, so source GC cannot break the checkout.
+              const rewrite = gitConfigEnv(
+                environment,
+                `url.${source}.insteadOf`,
+                url,
+                hostPlatform,
+              );
+              localCloneEnv = {
+                ...rewrite,
+                ...gitConfigEnv(
+                  { ...environment, ...rewrite },
+                  "protocol.file.allow",
+                  "always",
+                  hostPlatform,
+                ),
+              };
+            }
+          }
+          const update = (env: NodeJS.ProcessEnv) =>
+            runGit(
+              "GitVcsDriver.createWorktree.updateSubmodules",
+              cwd,
+              ["submodule", "update", "--init", "--", module.path],
+              {
+                // Cloning scales with remote size; let it finish or be cancelled, like worktree add.
+                timeoutMs: null,
+                env: { LANGUAGE: "C", GIT_LITERAL_PATHSPECS: "1", ...env },
+                ...(onSubmoduleLine
+                  ? { progress: { onStdoutLine: onSubmoduleLine, onStderrLine: onSubmoduleLine } }
+                  : {}),
+              },
+            );
+          yield* update(localCloneEnv).pipe(
+            Effect.catch((cause) =>
+              Object.keys(localCloneEnv).length === 0
+                ? Effect.fail(cause)
+                : Effect.logWarning(
+                    "local submodule clone failed; retrying the configured remote",
+                    { source, submodulePath: path.join(cwd, module.path), cause },
+                  ).pipe(Effect.andThen(update({}))),
+            ),
+          );
+          // Git's --recursive also aborts on nested orphan gitlinks, so filter each repository.
+          if (submoduleMode.value === "recursive") {
+            const directory = path.join(cwd, module.path);
+            if (
+              yield* fileSystem
+                .exists(path.join(directory, ".git"))
+                .pipe(Effect.orElseSucceed(() => false))
+            ) {
+              yield* updateSubmodules(directory, source);
+            }
+          }
+        }
+      });
+      yield* updateSubmodules(worktreePath).pipe(
+        Effect.ensuring(
+          Effect.suspend(() =>
+            skipped.length === 0
+              ? Effect.void
+              : Effect.logWarning("skipped orphan submodule gitlinks without .gitmodules entries", {
+                  worktreePath,
+                  paths: skipped,
+                }),
           ),
         ),
         Effect.matchEffect({
@@ -4609,14 +4810,14 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               cause,
             }).pipe(
               Effect.andThen(
-                progress?.onSubmodulesFinished
-                  ? progress.onSubmodulesFinished({ ok: false, detail: cause.message })
+                submoduleProgress?.onSubmodulesFinished
+                  ? submoduleProgress.onSubmodulesFinished({ ok: false, detail: cause.message })
                   : Effect.void,
               ),
             ),
           onSuccess: () =>
-            progress?.onSubmodulesFinished
-              ? progress.onSubmodulesFinished({ ok: true, detail: null })
+            submoduleProgress?.onSubmodulesFinished
+              ? submoduleProgress.onSubmodulesFinished({ ok: true, detail: null })
               : Effect.void,
         }),
       );
