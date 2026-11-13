@@ -13,6 +13,7 @@ import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as PlatformError from "effect/PlatformError";
@@ -1767,6 +1768,10 @@ it.effect("cancels a slow submodule checkout without reporting best-effort succe
           () => Deferred.succeed(updateStopped, undefined),
         );
       }
+      if (ChildProcess.isStandardCommand(command) && command.args.includes("--get-regexp"))
+        return Effect.succeed(makeSuccessfulHandle("submodule.shared.path\nshared\0"));
+      if (ChildProcess.isStandardCommand(command) && command.args[0] === "ls-tree")
+        return Effect.succeed(makeSuccessfulHandle(`160000 commit ${"1".repeat(40)}\tshared\0`));
       if (ChildProcess.isStandardCommand(command) && command.args.includes("--git-path"))
         return Effect.succeed(makeSuccessfulHandle(MARKER_PATH));
       return Effect.succeed(makeSuccessfulHandle(""));
@@ -5352,7 +5357,45 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
       }),
     );
 
-    it.effect("resolves the submodule mode from the option, then t3.json", () =>
+    it.effect.each([false, true])(
+      "skips orphan-only trees (empty .gitmodules: %s)",
+      (modulesFile) =>
+        Effect.gen(function* () {
+          const cwd = yield* makeTmpDir();
+          const { initialBranch } = yield* initRepoWithCommit(cwd);
+          const gitlink = yield* git(cwd, ["rev-parse", "HEAD"]);
+          yield* git(cwd, ["update-index", "--add", "--cacheinfo", `160000,${gitlink},orphan`]);
+          if (modulesFile) {
+            yield* writeTextFile(cwd, ".gitmodules", "");
+            yield* git(cwd, ["add", ".gitmodules"]);
+          }
+          yield* git(cwd, ["commit", "-m", "orphan only"]);
+          const pathService = yield* Path.Path;
+          const worktreePath = pathService.join(yield* makeTmpDir("git-worktrees-"), "orphan-only");
+          const driver = yield* GitVcsDriver.GitVcsDriver;
+          const warnings: unknown[] = [];
+          const logger = Logger.make<unknown, void>(({ message }) => {
+            warnings.push(message);
+          });
+          const result = yield* driver
+            .createWorktree({
+              cwd,
+              path: worktreePath,
+              refName: initialBranch,
+              newRefName: "orphan-only",
+            })
+            .pipe(Effect.provide(Logger.layer([logger], { mergeWithExisting: false })));
+          assert.equal(result.worktree.path, worktreePath);
+          assert.deepEqual(warnings, [
+            [
+              "skipped orphan submodule gitlinks without .gitmodules entries",
+              { worktreePath, paths: ["orphan"] },
+            ],
+          ]);
+        }),
+    );
+
+    it.effect("resolves submodule modes and skips orphan gitlinks at every level", () =>
       Effect.gen(function* () {
         const fileSystem = yield* FileSystem.FileSystem;
         const pathService = yield* Path.Path;
@@ -5361,17 +5404,30 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         yield* initRepoWithCommit(nestedRepo);
         yield* writeTextFile(nestedRepo, "NESTED.md", "# nested\n");
         yield* git(nestedRepo, ["add", "."]);
-        yield* git(nestedRepo, ["commit", "-m", "nested"]);
+        yield* git(nestedRepo, ["commit", "-m", "nested [2]"]);
         const innerRepo = yield* makeTmpDir("git-inner-");
         yield* initRepoWithCommit(innerRepo);
         yield* writeTextFile(innerRepo, "INNER.md", "# inner\n");
-        yield* git(innerRepo, ["submodule", "add", nestedRepo, "nested"]);
+        yield* git(innerRepo, ["submodule", "add", "--name", "nested", nestedRepo, "nested [2]"]);
         yield* git(innerRepo, ["add", "."]);
-        yield* git(innerRepo, ["commit", "-m", "inner"]);
+        const orphanHead = yield* git(nestedRepo, ["rev-parse", "HEAD"]);
+        yield* git(innerRepo, [
+          "update-index",
+          "--add",
+          "--cacheinfo",
+          `160000,${orphanHead},orphan-nested`,
+        ]);
+        yield* git(innerRepo, ["commit", "-m", "inner [1]"]);
 
         const cwd = yield* makeTmpDir();
         const { initialBranch } = yield* initRepoWithCommit(cwd);
-        yield* git(cwd, ["submodule", "add", innerRepo, "inner"]);
+        yield* git(cwd, ["submodule", "add", innerRepo, "inner [1]"]);
+        yield* git(cwd, [
+          "update-index",
+          "--add",
+          "--cacheinfo",
+          `160000,${orphanHead},orphan-root`,
+        ]);
         yield* git(cwd, ["commit", "-m", "add submodule"]);
         const driver = yield* GitVcsDriver.GitVcsDriver;
         const worktreesDir = yield* makeTmpDir("git-worktrees-");
@@ -5386,18 +5442,55 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
           yield* git(cwd, ["commit", "--allow-empty", "-m", `submodules: ${fileMode}`]);
           const worktreePath = pathService.join(worktreesDir, branch);
           const disabled = yield* Ref.make<"settings" | "t3.json" | false>(false);
-          yield* driver.createWorktree(
-            { cwd, path: worktreePath, refName: initialBranch, newRefName: branch },
-            {
-              submodules,
-              progress: { onSubmodulesDisabled: ({ source }) => Ref.set(disabled, source) },
-            },
+          const warnings: unknown[] = [];
+          const logger = Logger.make<unknown, void>(({ message }) => {
+            warnings.push(message);
+          });
+          const finished = yield* Ref.make<ReadonlyArray<{ ok: boolean; detail: string | null }>>(
+            [],
+          );
+          yield* driver
+            .createWorktree(
+              { cwd, path: worktreePath, refName: initialBranch, newRefName: branch },
+              {
+                submodules,
+                progress: {
+                  onSubmodulesDisabled: ({ source }) => Ref.set(disabled, source),
+                  onSubmodulesFinished: (result) =>
+                    Ref.update(finished, (items) => [...items, result]),
+                },
+              },
+            )
+            .pipe(Effect.provide(Logger.layer([logger], { mergeWithExisting: false })));
+          const mode = submodules ?? fileMode;
+          assert.deepEqual(
+            yield* Ref.get(finished),
+            mode === "none" ? [] : [{ ok: true, detail: null }],
+          );
+          assert.deepEqual(
+            warnings,
+            mode === "none"
+              ? []
+              : [
+                  [
+                    "skipped orphan submodule gitlinks without .gitmodules entries",
+                    {
+                      worktreePath,
+                      paths:
+                        mode === "recursive"
+                          ? ["orphan-root", pathService.join("inner [1]", "orphan-nested")]
+                          : ["orphan-root"],
+                    },
+                  ],
+                ],
           );
           return {
             disabled: yield* Ref.get(disabled),
-            inner: yield* fileSystem.exists(pathService.join(worktreePath, "inner", "INNER.md")),
+            inner: yield* fileSystem.exists(
+              pathService.join(worktreePath, "inner [1]", "INNER.md"),
+            ),
             nested: yield* fileSystem.exists(
-              pathService.join(worktreePath, "inner", "nested", "NESTED.md"),
+              pathService.join(worktreePath, "inner [1]", "nested [2]", "NESTED.md"),
             ),
           };
         });

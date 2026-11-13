@@ -4547,59 +4547,135 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     const hasSubmodules = yield* fileSystem
       .exists(path.join(worktreePath, ".gitmodules"))
       .pipe(Effect.orElseSucceed(() => false));
-    const submoduleMode = !hasSubmodules
-      ? { value: "none" as const, source: "environment" as const }
-      : resolveProjectFileBackedSetting(
-          "worktreeSubmodules",
-          options?.submodules ?? null,
-          options?.submodules != null
-            ? null
-            : yield* fileSystem.readFileString(path.join(worktreePath, T3_PROJECT_FILE_NAME)).pipe(
-                Effect.flatMap((contents) => {
-                  const file = parseT3ProjectFile(contents);
-                  return file === null
-                    ? Effect.logWarning("t3.json is invalid; initializing submodules recursively", {
-                        worktreePath,
-                      }).pipe(Effect.as(null))
-                    : Effect.succeed(file);
-                }),
-                Effect.orElseSucceed(() => null),
-              ),
-        );
+    const submoduleMode = resolveProjectFileBackedSetting(
+      "worktreeSubmodules",
+      options?.submodules ?? null,
+      options?.submodules != null
+        ? null
+        : yield* fileSystem.readFileString(path.join(worktreePath, T3_PROJECT_FILE_NAME)).pipe(
+            Effect.flatMap((contents) => {
+              const file = parseT3ProjectFile(contents);
+              return file === null
+                ? Effect.logWarning("t3.json is invalid; initializing submodules recursively", {
+                    worktreePath,
+                  }).pipe(Effect.as(null))
+                : Effect.succeed(file);
+            }),
+            Effect.orElseSucceed(() => null),
+          ),
+    );
     if (hasSubmodules && submoduleMode.value === "none" && progress?.onSubmodulesDisabled) {
       yield* progress.onSubmodulesDisabled({
         source: submoduleMode.source === "t3.json" ? "t3.json" : "settings",
       });
     }
     if (submoduleMode.value !== "none") {
-      if (progress?.onSubmodulesStarted) {
-        yield* progress.onSubmodulesStarted();
+      const submoduleProgress = hasSubmodules ? progress : undefined;
+      if (submoduleProgress?.onSubmodulesStarted) {
+        yield* submoduleProgress.onSubmodulesStarted();
       }
-      const onSubmoduleLine = progress?.onSubmoduleLine;
-      // Registering submodule URLs writes the shared config; the clones that follow do not.
-      yield* runGit(
-        "GitVcsDriver.createWorktree.initSubmodules",
-        worktreePath,
-        ["submodule", "init"],
-        { writesSharedConfig: true },
-      ).pipe(
-        Effect.andThen(
-          runGit(
-            "GitVcsDriver.createWorktree.updateSubmodules",
-            worktreePath,
-            submoduleMode.value === "recursive"
-              ? ["submodule", "update", "--init", "--recursive"]
-              : ["submodule", "update", "--init"],
-            {
-              // Cloning scales with remote size; let it finish or be cancelled, like worktree add.
-              timeoutMs: null,
-              ...(onSubmoduleLine
-                ? {
-                    env: { LANGUAGE: "C" },
-                    progress: { onStdoutLine: onSubmoduleLine, onStderrLine: onSubmoduleLine },
-                  }
-                : {}),
-            },
+      const onSubmoduleLine = submoduleProgress?.onSubmoduleLine;
+      const skipped: string[] = [];
+      const updateSubmodules = Effect.fn("GitVcsDriver.createWorktree.updateSubmodules")(function* (
+        cwd: string,
+      ): Effect.fn.Return<void, GitCommandError> {
+        const modulesFile = path.join(cwd, ".gitmodules");
+        const configured = (yield* fileSystem
+          .exists(modulesFile)
+          .pipe(Effect.orElseSucceed(() => false)))
+          ? yield* executeGitWithStableDiagnostics(
+              "GitVcsDriver.createWorktree.readSubmodules",
+              cwd,
+              [
+                "config",
+                "--file",
+                ".gitmodules",
+                "--null",
+                "--get-regexp",
+                "^submodule\\..*\\.path$",
+              ],
+              { allowNonZeroExit: true },
+            )
+          : null;
+        if (configured !== null && configured.exitCode !== 0 && configured.exitCode !== 1) {
+          return yield* new GitCommandError({
+            operation: "GitVcsDriver.createWorktree.readSubmodules",
+            command: "git config --file .gitmodules",
+            cwd,
+            detail: "Could not read configured submodule paths.",
+          });
+        }
+        const configuredPaths = new Set(
+          (configured?.stdout ?? "")
+            .split("\0")
+            .filter(Boolean)
+            .map((entry) => entry.slice(entry.indexOf("\n") + 1)),
+        );
+        const tree = yield* executeGitWithStableDiagnostics(
+          "GitVcsDriver.createWorktree.listSubmodules",
+          cwd,
+          ["ls-tree", "-r", "-z", "HEAD"],
+          { maxOutputBytes: 256 * 1024 * 1024 },
+        );
+        if (tree.stdoutTruncated || configured?.stdoutTruncated) {
+          return yield* new GitCommandError({
+            operation: "GitVcsDriver.createWorktree.listSubmodules",
+            command: "git ls-tree",
+            cwd,
+            detail: "The submodule listing exceeded the output limit.",
+          });
+        }
+        const paths: string[] = [];
+        for (const entry of tree.stdout.split("\0")) {
+          if (!entry.startsWith("160000 ")) continue;
+          const submodulePath = entry.slice(entry.indexOf("\t") + 1);
+          if (configuredPaths.has(submodulePath)) paths.push(submodulePath);
+          else skipped.push(path.relative(worktreePath, path.join(cwd, submodulePath)));
+        }
+        if (paths.length === 0) return;
+        // Registering URLs writes shared config; cloning and checkout do not.
+        yield* runGit(
+          "GitVcsDriver.createWorktree.initSubmodules",
+          cwd,
+          ["submodule", "init", "--", ...paths],
+          { writesSharedConfig: true, env: { GIT_LITERAL_PATHSPECS: "1" } },
+        );
+        yield* runGit(
+          "GitVcsDriver.createWorktree.updateSubmodules",
+          cwd,
+          ["submodule", "update", "--init", "--", ...paths],
+          {
+            // Cloning scales with remote size; let it finish or be cancelled, like worktree add.
+            timeoutMs: null,
+            env: { LANGUAGE: "C", GIT_LITERAL_PATHSPECS: "1" },
+            ...(onSubmoduleLine
+              ? { progress: { onStdoutLine: onSubmoduleLine, onStderrLine: onSubmoduleLine } }
+              : {}),
+          },
+        );
+        // Git's --recursive also aborts on nested orphan gitlinks, so filter each repository.
+        if (submoduleMode.value === "recursive") {
+          for (const submodulePath of paths) {
+            const directory = path.join(cwd, submodulePath);
+            if (
+              yield* fileSystem
+                .exists(path.join(directory, ".git"))
+                .pipe(Effect.orElseSucceed(() => false))
+            ) {
+              yield* updateSubmodules(directory);
+            }
+          }
+        }
+      });
+      yield* updateSubmodules(worktreePath).pipe(
+        Effect.ensuring(
+          Effect.suspend(() =>
+            skipped.length === 0
+              ? Effect.void
+              : Effect.logWarning("skipped orphan submodule gitlinks without .gitmodules entries", {
+                  worktreePath,
+                  paths: skipped,
+                }),
           ),
         ),
         Effect.matchEffect({
@@ -4609,14 +4685,14 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               cause,
             }).pipe(
               Effect.andThen(
-                progress?.onSubmodulesFinished
-                  ? progress.onSubmodulesFinished({ ok: false, detail: cause.message })
+                submoduleProgress?.onSubmodulesFinished
+                  ? submoduleProgress.onSubmodulesFinished({ ok: false, detail: cause.message })
                   : Effect.void,
               ),
             ),
           onSuccess: () =>
-            progress?.onSubmodulesFinished
-              ? progress.onSubmodulesFinished({ ok: true, detail: null })
+            submoduleProgress?.onSubmodulesFinished
+              ? submoduleProgress.onSubmodulesFinished({ ok: true, detail: null })
               : Effect.void,
         }),
       );
