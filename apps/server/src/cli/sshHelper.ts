@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off
 // @effect-diagnostics globalTimers:off
 // @effect-diagnostics globalDateInEffect:off
+import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
 import * as NodeNet from "node:net";
@@ -105,6 +106,7 @@ const runtimePort = Command.make("runtime-port", {
           pid?: unknown;
           port?: unknown;
           origin?: unknown;
+          startedAt?: unknown;
         };
         const pid = Number(runtime.pid);
         const port = Number(runtime.port);
@@ -130,6 +132,28 @@ const runtimePort = Command.make("runtime-port", {
           return;
         }
         process.kill(pid, 0);
+        const recordedAt = Date.parse(String(runtime.startedAt ?? ""));
+        if (Number.isFinite(recordedAt)) {
+          let startedAt = NaN;
+          try {
+            const output = NodeChildProcess.execFileSync(
+              "ps",
+              ["-p", String(pid), "-o", "lstart="],
+              {
+                encoding: "utf8",
+                env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
+                timeout: 2000,
+              },
+            );
+            startedAt = Date.parse(output.trim() + " UTC");
+          } catch {
+            // Unknown identity stays conservative, matching legacyOwnerIsLive.
+          }
+          if (Number.isFinite(startedAt) && startedAt > recordedAt + 1000) {
+            process.exitCode = 1;
+            return;
+          }
+        }
         process.stdout.write(`${pid} ${port} ${host}`);
       } catch {
         process.exitCode = 1;

@@ -698,6 +698,15 @@ server_running() {
     *Z*) return 1 ;;
   esac
 }
+# Managed PID files have no start timestamp; verify this launcher's serve arguments.
+managed_server_running() {
+  server_running "$1" || return 1
+  SERVER_COMMAND="$(ps -ww -p "$1" -o command= 2>/dev/null)" || return 1
+  case "$SERVER_COMMAND" in
+    *" serve --host 127.0.0.1 --port "*" --base-dir $DEFAULT_SERVER_HOME") return 0 ;;
+    *) return 1 ;;
+  esac
+}
 resolve_default_runtime_port() {
   if [ "$T3_ARCHIVE_MODE" = "1" ]; then
     "$RUNNER_FILE" __ssh-helper runtime-port "$DEFAULT_RUNTIME_FILE"
@@ -705,6 +714,7 @@ resolve_default_runtime_port() {
   fi
   node - "$DEFAULT_RUNTIME_FILE" <<'NODE'
 const fs = require("node:fs");
+const cp = require("node:child_process");
 const runtimePath = process.argv[2] ?? "";
 try {
   const runtime = JSON.parse(fs.readFileSync(runtimePath, "utf8"));
@@ -719,6 +729,19 @@ try {
   if (["0.0.0.0", "::"].includes(host)) host = "127.0.0.1";
   if (!/^[a-zA-Z0-9._:-]+$/.test(host)) process.exit(1);
   process.kill(pid, 0);
+  const recordedAt = Date.parse(String(runtime.startedAt ?? ""));
+  if (Number.isFinite(recordedAt)) {
+    let startedAt = NaN;
+    try {
+      const output = cp.execFileSync("ps", ["-p", String(pid), "-o", "lstart="], {
+        encoding: "utf8", env: { ...process.env, LC_ALL: "C", TZ: "UTC" }, timeout: 2000,
+      });
+      startedAt = Date.parse(output.trim() + " UTC");
+    } catch {
+      // Unknown identity stays conservative, matching legacyOwnerIsLive.
+    }
+    if (Number.isFinite(startedAt) && startedAt > recordedAt + 1000) process.exit(1);
+  }
   process.stdout.write(\`\${pid} \${port} \${host}\`);
 } catch {
   process.exit(1);
@@ -773,7 +796,7 @@ if [ "$REMOTE_MANAGED" = "external" ]; then
     REMOTE_PORT=""
     REMOTE_MANAGED=""
   fi
-elif [ -n "$REMOTE_PID" ] && [ -n "$REMOTE_PORT" ] && server_running "$REMOTE_PID"; then
+elif [ -n "$REMOTE_PID" ] && [ -n "$REMOTE_PORT" ] && managed_server_running "$REMOTE_PID"; then
   if [ "$RUNNER_CHANGED" -eq 1 ]; then
     kill "$REMOTE_PID" 2>/dev/null || true
     wait_for_pid_exit "$REMOTE_PID"
@@ -792,7 +815,7 @@ fi
 if [ -z "$REMOTE_PORT" ]; then
   for SIBLING_DIR in "$DEFAULT_SERVER_HOME"/ssh-launch/*; do
     [ "$SIBLING_DIR" != "$STATE_DIR" ] && [ "$(cat "$SIBLING_DIR/managed" 2>/dev/null || true)" = "managed" ] || continue
-    server_running "$(cat "$SIBLING_DIR/pid" 2>/dev/null || true)" || continue
+    managed_server_running "$(cat "$SIBLING_DIR/pid" 2>/dev/null || true)" || continue
     REMOTE_PORT="$(cat "$SIBLING_DIR/port" 2>/dev/null || true)"
     [ -n "$REMOTE_PORT" ] && wait_ready "@@T3_REUSE_READY_TIMEOUT_MS@@" || owner_not_ready
     REMOTE_MANAGED="external"
@@ -846,7 +869,7 @@ if [ -z "$REMOTE_PORT" ] && [ "$SERVICE_INSTALLED" = "1" ]; then
     sleep 0.1
   done
   if [ -z "$REMOTE_PORT" ]; then
-    printf 'The remote T3 service is installed but not running for %s. Log in on that machine or start the service, then retry. On Linux, the systemd user manager must be available (lingering may be needed after reboot). No SSH server was started.\\n' "$DEFAULT_SERVER_HOME" >&2
+    printf 'The remote T3 service is installed but not running for %s. If nobody is logged in on that machine, log in first. Otherwise, check \`t3 service status\` on that machine and repair or reinstall it with \`t3 service install\`, then retry. On Linux, the systemd user manager must be available (lingering may be needed after reboot). No SSH server was started.\\n' "$DEFAULT_SERVER_HOME" >&2
     exit 1
   fi
 fi

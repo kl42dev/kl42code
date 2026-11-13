@@ -175,6 +175,9 @@ describe("ssh tunnel scripts", () => {
     { platform: "Darwin", service: "unloaded", origin: "127.0.0.1" },
     { platform: "Darwin", service: "no-gui", origin: "127.0.0.1" },
     { platform: "Linux", service: "absent", origin: "127.0.0.1" },
+    { platform: "Linux", service: "stale-runtime-service", origin: "127.0.0.1" },
+    { platform: "Linux", service: "stale-runtime-no-service", origin: "127.0.0.1" },
+    { platform: "Linux", service: "stale-sibling", origin: "127.0.0.1" },
     { platform: "Linux", service: "other-home", origin: "127.0.0.1" },
     { platform: "Linux", service: "running", origin: "100.101.102.103" },
     { platform: "Darwin", service: "running", origin: "[::1]" },
@@ -201,7 +204,36 @@ describe("ssh tunnel scripts", () => {
         origin: `http://${origin}:3773`,
       });
       yield* fs.writeFileString(path.join(home, "runtime"), runtime);
-      if (service !== "absent") {
+      const startsOwnServer = [
+        "absent",
+        "other-home",
+        "stale-runtime-no-service",
+        "stale-sibling",
+      ].includes(service);
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const recycled = service.startsWith("stale-")
+        ? yield* spawner.spawn(ChildProcess.make("sleep", ["60"]))
+        : undefined;
+      if (recycled !== undefined) {
+        if (service === "stale-sibling") {
+          const sibling = path.join(home, ".t3", "ssh-launch", "old-alias");
+          yield* fs.makeDirectory(sibling, { recursive: true });
+          yield* fs.writeFileString(path.join(sibling, "pid"), String(recycled.pid));
+          yield* fs.writeFileString(path.join(sibling, "port"), "3773");
+          yield* fs.writeFileString(path.join(sibling, "managed"), "managed");
+        } else {
+          yield* fs.writeFileString(
+            path.join(userdata, "server-runtime.json"),
+            JSON.stringify({
+              pid: Number(recycled.pid),
+              port: 3773,
+              origin: "http://127.0.0.1:3773",
+              startedAt: "2000-01-01T00:00:00.000Z",
+            }),
+          );
+        }
+      }
+      if (!["absent", "stale-runtime-no-service", "stale-sibling"].includes(service)) {
         const unit =
           platform === "Darwin"
             ? path.join(home, "Library", "LaunchAgents", "com.t3tools.t3code.service.plist")
@@ -239,7 +271,7 @@ case "$*" in
   'kickstart '*) [ "$SERVICE_CASE" != unloaded ] || exit 1 ;;
 esac
 case "$SERVICE_CASE" in
-  startable|unloaded|xdg|manager-path)
+  startable|unloaded|xdg|manager-path|stale-runtime-service)
     cp "$HOME/runtime" "$HOME/.t3/userdata/server-runtime.json"
     touch "$HOME/ready"
     ;;
@@ -283,7 +315,6 @@ if (script.includes('require("node:net")')) {
 }
 `,
       );
-      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const remoteShell = ChildProcessSpawner.make((command) =>
         command._tag !== "StandardCommand"
           ? spawner.spawn(command)
@@ -316,6 +347,7 @@ if (script.includes('require("node:net")')) {
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, remoteShell),
         Effect.result,
       );
+      if (recycled !== undefined) assert.isTrue(yield* recycled.isRunning);
       const blocked =
         service === "unavailable" || service === "no-gui" || service === "unready-owner";
       if (blocked) {
@@ -339,17 +371,11 @@ if (script.includes('require("node:net")')) {
                 : origin.replace(/[[\]]/g, "")
               : "127.0.0.1",
           );
-          assert.equal(
-            result.success.remoteServerKind,
-            service === "absent" || service === "other-home" ? "managed" : "external",
-          );
+          assert.equal(result.success.remoteServerKind, startsOwnServer ? "managed" : "external");
         }
       }
-      assert.equal(
-        yield* fs.exists(path.join(home, "own-server")),
-        service === "absent" || service === "other-home",
-      );
-      if (!blocked && service !== "absent" && service !== "other-home") {
+      assert.equal(yield* fs.exists(path.join(home, "own-server")), startsOwnServer);
+      if (!blocked && !startsOwnServer) {
         const stateKey = yield* remoteStateKey(target);
         const stateDir = path.join(home, ".t3", "ssh-launch", stateKey);
         assert.equal((yield* fs.readFileString(path.join(stateDir, "managed"))).trim(), "external");

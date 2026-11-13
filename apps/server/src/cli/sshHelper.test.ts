@@ -1,3 +1,6 @@
+// @effect-diagnostics nodeBuiltinImport:off - Supplies POSIX process metadata for the archive helper.
+import * as NodeChildProcess from "node:child_process";
+
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -7,6 +10,11 @@ import { vi } from "vite-plus/test";
 
 import { renderBootServicePlist, renderBootServiceUnit } from "../cloud/bootService.ts";
 import { sshHelperCommand } from "./sshHelper.ts";
+
+vi.mock("node:child_process", async (importOriginal) => ({
+  ...(await importOriginal<typeof NodeChildProcess>()),
+  execFileSync: () => "Thu Nov 12 12:00:00 2026\n",
+}));
 
 it.effect.each([
   { origin: "http://127.0.0.1:3773", host: "127.0.0.1" },
@@ -23,7 +31,12 @@ it.effect.each([
     const runtimeFile = `${dir}/server-runtime.json`;
     yield* fs.writeFileString(
       runtimeFile,
-      JSON.stringify({ pid: process.pid, port: 3773, origin }),
+      JSON.stringify({
+        pid: process.pid,
+        port: 3773,
+        origin,
+        startedAt: "2026-11-12T11:59:59.000Z",
+      }),
     );
     let output = "";
     const previousExitCode = process.exitCode;
@@ -40,6 +53,19 @@ it.effect.each([
     yield* Command.runWith(sshHelperCommand, { version: "0.0.0" })(["runtime-port", runtimeFile]);
     assert.equal(output, host === undefined ? "" : `${process.pid} 3773 ${host}`);
     assert.equal(process.exitCode, host === undefined ? 1 : undefined);
+    output = "";
+    yield* fs.writeFileString(
+      runtimeFile,
+      JSON.stringify({
+        pid: process.pid,
+        port: 3773,
+        origin,
+        startedAt: "2000-01-01T00:00:00.000Z",
+      }),
+    );
+    yield* Command.runWith(sshHelperCommand, { version: "0.0.0" })(["runtime-port", runtimeFile]);
+    assert.equal(output, "");
+    assert.equal(process.exitCode, 1);
     yield* fs.writeFileString(runtimeFile, JSON.stringify({ pid: 999999999, port: 3773, origin }));
     yield* Command.runWith(sshHelperCommand, { version: "0.0.0" })(["runtime-port", runtimeFile]);
     assert.equal(process.exitCode, 1);
