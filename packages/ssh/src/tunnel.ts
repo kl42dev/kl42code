@@ -701,10 +701,11 @@ server_running() {
 # Managed PID files have no start timestamp; verify this launcher's serve arguments.
 managed_server_running() {
   server_running "$1" || return 1
-  SERVER_COMMAND="$(ps -ww -p "$1" -o command= 2>/dev/null)" || return 1
+  SERVER_COMMAND="$(ps -ww -p "$1" -o command= 2>/dev/null)" || return 0
   case "$SERVER_COMMAND" in
     *" serve --host 127.0.0.1 --port "*" --base-dir $DEFAULT_SERVER_HOME") return 0 ;;
-    *) return 1 ;;
+    *[![:space:]]*) return 1 ;;
+    *) return 0 ;;
   esac
 }
 resolve_default_runtime_port() {
@@ -714,6 +715,7 @@ resolve_default_runtime_port() {
   fi
   node - "$DEFAULT_RUNTIME_FILE" <<'NODE'
 const fs = require("node:fs");
+const path = require("node:path");
 const cp = require("node:child_process");
 const runtimePath = process.argv[2] ?? "";
 try {
@@ -740,7 +742,24 @@ try {
     } catch {
       // Unknown identity stays conservative, matching legacyOwnerIsLive.
     }
-    if (Number.isFinite(startedAt) && startedAt > recordedAt + 1000) process.exit(1);
+    if (Number.isFinite(startedAt) && startedAt > recordedAt + 1000) {
+      let command = "";
+      try {
+        command = cp.execFileSync("ps", ["-ww", "-p", String(pid), "-o", "command="], {
+          encoding: "utf8", env: { ...process.env, LC_ALL: "C", TZ: "UTC" }, timeout: 2000,
+        }).trim();
+      } catch {
+        // A clock step can change lstart; unknown command metadata cannot disprove ownership.
+      }
+      const baseDir = path.dirname(path.dirname(runtimePath));
+      const homeFlag = ["--base-dir", "--home-dir"].some((flag) =>
+        (" " + command + " ").includes(" " + flag + " " + baseDir + " ") ||
+        (" " + command + " ").includes(" " + flag + "=" + baseDir + " "));
+      const hasHomeFlag = /(?:^|\\s)--(?:base|home)-dir(?:=|\\s)/.test(command);
+      const homeRuntime = command.startsWith(baseDir + "/runtime/") || command.includes(" " + baseDir + "/runtime/");
+      const serverCommand = /(?:^|\\s)(?:serve|__service\\S*)(?:\\s|$)/.test(command);
+      if (command && (!serverCommand || !(hasHomeFlag ? homeFlag : homeRuntime))) process.exit(1);
+    }
   }
   process.stdout.write(\`\${pid} \${port} \${host}\`);
 } catch {

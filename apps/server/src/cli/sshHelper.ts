@@ -150,8 +150,35 @@ const runtimePort = Command.make("runtime-port", {
             // Unknown identity stays conservative, matching legacyOwnerIsLive.
           }
           if (Number.isFinite(startedAt) && startedAt > recordedAt + 1000) {
-            process.exitCode = 1;
-            return;
+            let command = "";
+            try {
+              command = NodeChildProcess.execFileSync(
+                "ps",
+                ["-ww", "-p", String(pid), "-o", "command="],
+                {
+                  encoding: "utf8",
+                  env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
+                  timeout: 2000,
+                },
+              ).trim();
+            } catch {
+              // A clock step can change lstart; unknown command metadata cannot disprove ownership.
+            }
+            const baseDir = NodePath.dirname(NodePath.dirname(runtimeFile));
+            const homeFlag = ["--base-dir", "--home-dir"].some(
+              (flag) =>
+                (" " + command + " ").includes(" " + flag + " " + baseDir + " ") ||
+                (" " + command + " ").includes(" " + flag + "=" + baseDir + " "),
+            );
+            const hasHomeFlag = /(?:^|\s)--(?:base|home)-dir(?:=|\s)/.test(command);
+            const homeRuntime =
+              command.startsWith(baseDir + "/runtime/") ||
+              command.includes(" " + baseDir + "/runtime/");
+            const serverCommand = /(?:^|\s)(?:serve|__service\S*)(?:\s|$)/.test(command);
+            if (command && (!serverCommand || !(hasHomeFlag ? homeFlag : homeRuntime))) {
+              process.exitCode = 1;
+              return;
+            }
           }
         }
         process.stdout.write(`${pid} ${port} ${host}`);

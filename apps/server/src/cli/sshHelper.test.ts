@@ -13,7 +13,7 @@ import { sshHelperCommand } from "./sshHelper.ts";
 
 vi.mock("node:child_process", async (importOriginal) => ({
   ...(await importOriginal<typeof NodeChildProcess>()),
-  execFileSync: () => "Thu Nov 12 12:00:00 2026\n",
+  execFileSync: vi.fn(() => "Thu Nov 12 12:00:00 2026\n"),
 }));
 
 it.effect.each([
@@ -26,6 +26,9 @@ it.effect.each([
   { origin: "https://mesh.example:3773", host: undefined },
 ])("resolves a live archive runtime at $origin", ({ origin, host }) =>
   Effect.gen(function* () {
+    vi.mocked(NodeChildProcess.execFileSync)
+      .mockReset()
+      .mockReturnValue("Thu Nov 12 12:00:00 2026\n");
     const fs = yield* FileSystem.FileSystem;
     const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ssh-helper-" });
     const runtimeFile = `${dir}/server-runtime.json`;
@@ -69,6 +72,68 @@ it.effect.each([
     yield* fs.writeFileString(runtimeFile, JSON.stringify({ pid: 999999999, port: 3773, origin }));
     yield* Command.runWith(sshHelperCommand, { version: "0.0.0" })(["runtime-port", runtimeFile]);
     assert.equal(process.exitCode, 1);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each([
+  { command: "explicit-home", live: true },
+  { command: "service", live: true },
+  { command: "launcher", live: true },
+  { command: "unavailable", live: true },
+  { command: "empty", live: true },
+  { command: "unrelated", live: false },
+  { command: "other-home", live: false },
+])("checks a shifted archive start time with $command command metadata", ({ command, live }) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const home = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ssh-clock-step-" });
+    yield* fs.makeDirectory(`${home}/userdata`);
+    const runtimeFile = `${home}/userdata/server-runtime.json`;
+    vi.mocked(NodeChildProcess.execFileSync)
+      .mockReset()
+      .mockImplementation((_file, args) => {
+        if (args?.includes("lstart=")) return "Tue Jan 01 00:00:00 2030\n";
+        switch (command) {
+          case "explicit-home":
+            return `/usr/local/bin/t3 serve --port 3773 --base-dir ${home}\n`;
+          case "service":
+            return `${home}/runtime/versions/1.2.3/t3 serve\n`;
+          case "launcher":
+            return `${home}/runtime/launcher/t3 __service-launcher\n`;
+          case "unavailable":
+            throw new Error("ps command not supported");
+          case "empty":
+            return "";
+          case "other-home":
+            return `/other/runtime/versions/1.2.3/t3 serve --base-dir ${home}-other\n`;
+          default:
+            return "sleep 60\n";
+        }
+      });
+    yield* fs.writeFileString(
+      runtimeFile,
+      JSON.stringify({
+        pid: process.pid,
+        port: 3773,
+        origin: "http://127.0.0.1:3773",
+        startedAt: "2026-11-12T12:00:00.000Z",
+      }),
+    );
+    const previousExitCode = process.exitCode;
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        process.exitCode = previousExitCode;
+      }),
+    );
+    process.exitCode = undefined;
+    let output = "";
+    using _stdout = vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
+      output += String(chunk);
+      return true;
+    });
+    yield* Command.runWith(sshHelperCommand, { version: "0.0.0" })(["runtime-port", runtimeFile]);
+    assert.equal(output, live ? `${process.pid} 3773 127.0.0.1` : "");
+    assert.equal(process.exitCode, live ? undefined : 1);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 

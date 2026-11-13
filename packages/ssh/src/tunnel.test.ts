@@ -175,6 +175,9 @@ describe("ssh tunnel scripts", () => {
     { platform: "Darwin", service: "unloaded", origin: "127.0.0.1" },
     { platform: "Darwin", service: "no-gui", origin: "127.0.0.1" },
     { platform: "Linux", service: "absent", origin: "127.0.0.1" },
+    { platform: "Linux", service: "ps-unavailable-reconnect", origin: "127.0.0.1" },
+    { platform: "Linux", service: "ps-empty-reconnect", origin: "127.0.0.1" },
+    { platform: "Linux", service: "clock-shift", origin: "127.0.0.1" },
     { platform: "Linux", service: "stale-runtime-service", origin: "127.0.0.1" },
     { platform: "Linux", service: "stale-runtime-no-service", origin: "127.0.0.1" },
     { platform: "Linux", service: "stale-sibling", origin: "127.0.0.1" },
@@ -211,11 +214,31 @@ describe("ssh tunnel scripts", () => {
         "stale-sibling",
       ].includes(service);
       const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const recycled = service.startsWith("stale-")
-        ? yield* spawner.spawn(ChildProcess.make("sleep", ["60"]))
-        : undefined;
+      const reconnect = service === "ps-unavailable-reconnect" || service === "ps-empty-reconnect";
+      const recycled =
+        service.startsWith("stale-") || reconnect
+          ? yield* spawner.spawn(ChildProcess.make("sleep", ["60"]))
+          : undefined;
       if (recycled !== undefined) {
-        if (service === "stale-sibling") {
+        if (reconnect) {
+          const stateKey = yield* remoteStateKey({
+            alias: "fixture",
+            hostname: "fixture",
+            username: null,
+            port: null,
+          });
+          const stateDir = path.join(home, ".t3", "ssh-launch", stateKey);
+          yield* fs.makeDirectory(stateDir, { recursive: true });
+          yield* fs.writeFileString(path.join(stateDir, "pid"), String(recycled.pid));
+          yield* fs.writeFileString(path.join(stateDir, "port"), "3773");
+          yield* fs.writeFileString(path.join(stateDir, "managed"), "managed");
+          yield* fs.writeFileString(
+            path.join(stateDir, "run-t3.sh"),
+            SshTunnel.buildRemoteT3RunnerScript({ nodeScriptPath: path.join(home, "unused.js") }) +
+              "\n",
+          );
+          yield* fs.writeFileString(path.join(home, "ready"), "");
+        } else if (service === "stale-sibling") {
           const sibling = path.join(home, ".t3", "ssh-launch", "old-alias");
           yield* fs.makeDirectory(sibling, { recursive: true });
           yield* fs.writeFileString(path.join(sibling, "pid"), String(recycled.pid));
@@ -233,7 +256,15 @@ describe("ssh tunnel scripts", () => {
           );
         }
       }
-      if (!["absent", "stale-runtime-no-service", "stale-sibling"].includes(service)) {
+      if (
+        ![
+          "absent",
+          "stale-runtime-no-service",
+          "stale-sibling",
+          "ps-unavailable-reconnect",
+          "ps-empty-reconnect",
+        ].includes(service)
+      ) {
         const unit =
           platform === "Darwin"
             ? path.join(home, "Library", "LaunchAgents", "com.t3tools.t3code.service.plist")
@@ -257,6 +288,36 @@ describe("ssh tunnel scripts", () => {
       if (service === "running" || service === "unready-owner") {
         yield* fs.writeFileString(path.join(userdata, "server-runtime.json"), runtime);
         if (service === "running") yield* fs.writeFileString(path.join(home, "ready"), "");
+      }
+      if (reconnect) {
+        yield* executable(
+          "ps",
+          service === "ps-unavailable-reconnect"
+            ? "#!/bin/sh\nexit 127\n"
+            : "#!/bin/sh\nprintf '   \\n'\n",
+        );
+      }
+      if (service === "clock-shift") {
+        yield* fs.writeFileString(
+          path.join(userdata, "server-runtime.json"),
+          JSON.stringify({
+            pid: process.pid,
+            port: 3773,
+            origin: "http://127.0.0.1:3773",
+            startedAt: "2000-01-01T00:00:00.000Z",
+          }),
+        );
+        yield* fs.writeFileString(path.join(home, "ready"), "");
+        yield* executable(
+          "ps",
+          `#!/bin/sh
+case "$*" in
+  *lstart=*) printf 'Tue Jan 01 00:00:00 2030\\n' ;;
+  *command=*) printf '%s\\n' "$HOME/.t3/runtime/versions/1.2.3/t3 serve" ;;
+  *) printf 'S\\n' ;;
+esac
+`,
+        );
       }
       yield* executable("uname", `#!/bin/sh\nprintf '${platform}\\n'\n`);
       const manager = `#!/bin/sh
@@ -371,11 +432,14 @@ if (script.includes('require("node:net")')) {
                 : origin.replace(/[[\]]/g, "")
               : "127.0.0.1",
           );
-          assert.equal(result.success.remoteServerKind, startsOwnServer ? "managed" : "external");
+          assert.equal(
+            result.success.remoteServerKind,
+            startsOwnServer || reconnect ? "managed" : "external",
+          );
         }
       }
       assert.equal(yield* fs.exists(path.join(home, "own-server")), startsOwnServer);
-      if (!blocked && !startsOwnServer) {
+      if (!blocked && !startsOwnServer && !reconnect) {
         const stateKey = yield* remoteStateKey(target);
         const stateDir = path.join(home, ".t3", "ssh-launch", stateKey);
         assert.equal((yield* fs.readFileString(path.join(stateDir, "managed"))).trim(), "external");
