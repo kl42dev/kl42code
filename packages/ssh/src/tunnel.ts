@@ -69,14 +69,15 @@ const REMOTE_PID_EXIT_WAIT_MS = 2_000;
 // The server answers HTTP before it writes server-runtime.json, which is how
 // a launch for another alias finds it.
 const REMOTE_RUNTIME_RECORD_WAIT_SECONDS = 10;
+const REMOTE_SERVICE_START_WAIT_SECONDS = 20;
 // A launch holds the home lock through up to two reuse probes, readiness, two
-// server exit waits, and the runtime record wait; each probe may overrun its
-// deadline by one request.
+// server exit waits, service startup, and the runtime record wait. Each probe
+// may overrun its deadline by one request.
 const REMOTE_LAUNCH_LOCK_WAIT_SECONDS = Math.ceil(
   (REMOTE_READY_TIMEOUT_MS +
     2 * REMOTE_REUSE_READY_TIMEOUT_MS +
     2 * REMOTE_PID_EXIT_WAIT_MS +
-    REMOTE_RUNTIME_RECORD_WAIT_SECONDS * 1000 +
+    (REMOTE_RUNTIME_RECORD_WAIT_SECONDS + REMOTE_SERVICE_START_WAIT_SECONDS) * 1000 +
     4 * SSH_READY_PROBE_TIMEOUT_MS) /
     1000,
 );
@@ -167,6 +168,7 @@ export interface SshEnvironmentManagerShape {
 
 const RemoteLaunchResult = Schema.Struct({
   remotePort: Schema.Number,
+  remoteHost: Schema.optional(Schema.String),
   serverKind: Schema.optional(Schema.Literals(["external", "managed"])),
 });
 
@@ -301,6 +303,7 @@ const REMOTE_WAIT_READY_SCRIPT = `const http = require("node:http");
 const port = Number.parseInt(process.argv[2] ?? "", 10);
 const timeoutMs = Number.parseInt(process.argv[3] ?? "", 10);
 const probeTimeoutMs = Number.parseInt(process.argv[4] ?? "", 10);
+const host = process.argv[5] ?? "127.0.0.1";
 if (!Number.isInteger(port) || !Number.isInteger(timeoutMs) || !Number.isInteger(probeTimeoutMs)) {
   process.exit(1);
 }
@@ -314,7 +317,7 @@ function probe() {
   return new Promise((resolve) => {
     const request = http.get(
       {
-        hostname: "127.0.0.1",
+        hostname: host,
         port,
         path: "/",
         timeout: probeTimeoutMs,
@@ -343,6 +346,25 @@ function probe() {
   }
   process.exit(1);
 })().catch(() => process.exit(1));
+`;
+
+const REMOTE_SERVICE_INSTALLED_SCRIPT = String.raw`const fs = require("node:fs");
+const path = require("node:path");
+try {
+  const contents = fs.readFileSync(process.argv[2], "utf8");
+  const systemd = /^Environment=T3CODE_HOME=(.*)$/m.exec(contents)?.[1]?.trim();
+  const plist = /<key>T3CODE_HOME<\/key>\s*<string>([^<]*)<\/string>/.exec(contents)?.[1];
+  const baseDir = systemd === undefined
+    ? plist?.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&")
+    : (systemd.startsWith('"') && systemd.endsWith('"')
+        ? systemd.slice(1, -1).replaceAll('\\"', '"').replaceAll("\\\\", "\\")
+        : systemd).replaceAll("%%", "%");
+  const canonical = (dir) => fs.existsSync(dir) ? fs.realpathSync(dir) : path.resolve(dir);
+  // Unknown configuration stays conservative: an installed service may own this home.
+  process.stdout.write(baseDir === undefined || canonical(baseDir) === canonical(process.argv[3]) ? "true" : "false");
+} catch {
+  process.stdout.write("true");
+}
 `;
 
 const REMOTE_NODE_ENV_SCRIPT = `prepend_path_if_dir() {
@@ -653,10 +675,10 @@ NODE
 }
 wait_ready() {
   if [ "$T3_ARCHIVE_MODE" = "1" ]; then
-    "$RUNNER_FILE" __ssh-helper wait-ready "$REMOTE_PORT" "$1" "@@T3_READY_PROBE_TIMEOUT_MS@@"
+    "$RUNNER_FILE" __ssh-helper wait-ready "$REMOTE_PORT" "$1" "@@T3_READY_PROBE_TIMEOUT_MS@@" "$REMOTE_HOST"
     return
   fi
-  node - "$REMOTE_PORT" "$1" "@@T3_READY_PROBE_TIMEOUT_MS@@" <<'NODE'
+  node - "$REMOTE_PORT" "$1" "@@T3_READY_PROBE_TIMEOUT_MS@@" "$REMOTE_HOST" <<'NODE'
 @@T3_WAIT_READY_SCRIPT@@
 NODE
 }
@@ -685,80 +707,73 @@ resolve_default_runtime_port() {
 const fs = require("node:fs");
 const runtimePath = process.argv[2] ?? "";
 try {
-	  const runtime = JSON.parse(fs.readFileSync(runtimePath, "utf8"));
-	  const pid = Number(runtime.pid);
-	  const port = Number(runtime.port);
-	  if (!Number.isInteger(pid) || pid <= 0 || !Number.isInteger(port)) {
-	    process.exit(1);
-	  }
-  const origin = new URL(String(runtime.origin ?? ""));
-  if (origin.protocol !== "http:" || !["127.0.0.1", "localhost"].includes(origin.hostname)) {
+  const runtime = JSON.parse(fs.readFileSync(runtimePath, "utf8"));
+  const pid = Number(runtime.pid);
+  const port = Number(runtime.port);
+  if (!Number.isInteger(pid) || pid <= 0 || !Number.isInteger(port) || port < 1 || port > 65535) {
     process.exit(1);
   }
+  const origin = new URL(String(runtime.origin ?? ""));
+  if (origin.protocol !== "http:") process.exit(1);
+  let host = origin.hostname.replace(/^\\[|\\]$/g, "");
+  if (["0.0.0.0", "::"].includes(host)) host = "127.0.0.1";
+  if (!/^[a-zA-Z0-9._:-]+$/.test(host)) process.exit(1);
   process.kill(pid, 0);
-  process.stdout.write(\`\${pid} \${port}\`);
+  process.stdout.write(\`\${pid} \${port} \${host}\`);
 } catch {
   process.exit(1);
 }
 NODE
 }
+service_matches_home() {
+  if [ "$T3_ARCHIVE_MODE" = "1" ]; then
+    "$RUNNER_FILE" __ssh-helper service-installed "$SERVICE_FILE" "$DEFAULT_SERVER_HOME"
+    return
+  fi
+  node - "$SERVICE_FILE" "$DEFAULT_SERVER_HOME" <<'NODE'
+@@T3_SERVICE_INSTALLED_SCRIPT@@
+NODE
+}
+REMOTE_HOST="127.0.0.1"
 REMOTE_PID="$(cat "$PID_FILE" 2>/dev/null || true)"
 REMOTE_PORT="$(cat "$PORT_FILE" 2>/dev/null || true)"
 REMOTE_MANAGED="$(cat "$MANAGED_FILE" 2>/dev/null || true)"
-DEFAULT_RUNTIME_INFO="$(resolve_default_runtime_port 2>/dev/null || true)"
-DEFAULT_RUNTIME_PID=""
-DEFAULT_REMOTE_PORT=""
-ADOPTED_PID=""
-if [ -n "$DEFAULT_RUNTIME_INFO" ]; then
+read_default_runtime() {
+  DEFAULT_RUNTIME_INFO="$(resolve_default_runtime_port 2>/dev/null || true)"
   DEFAULT_RUNTIME_PID="\${DEFAULT_RUNTIME_INFO%% *}"
-  DEFAULT_REMOTE_PORT="\${DEFAULT_RUNTIME_INFO#* }"
-fi
-# The managed server runs on the default home, so it writes the default
-# runtime file too. When that file names the PID this launcher recorded as
-# managed, it describes our own server and its real port, not one to adopt.
-if [ -n "$DEFAULT_REMOTE_PORT" ] && [ "$REMOTE_MANAGED" = "managed" ] && [ "$DEFAULT_RUNTIME_PID" = "$REMOTE_PID" ]; then
-  REMOTE_PORT="$DEFAULT_REMOTE_PORT"
-  printf '%s\\n' "$REMOTE_PORT" >"$PORT_FILE"
-elif [ -n "$DEFAULT_REMOTE_PORT" ]; then
-  REMOTE_PORT="$DEFAULT_REMOTE_PORT"
-  if wait_ready "@@T3_REUSE_READY_TIMEOUT_MS@@"; then
-    ADOPTED_PID="$DEFAULT_RUNTIME_PID"
-    if [ "$REMOTE_MANAGED" = "managed" ]; then
-      if [ -n "$REMOTE_PID" ] && kill -0 "$REMOTE_PID" 2>/dev/null; then
-        kill "$REMOTE_PID" 2>/dev/null || true
-        wait_for_pid_exit "$REMOTE_PID"
-      fi
-      REMOTE_PID=""
-      REMOTE_PORT="$DEFAULT_REMOTE_PORT"
-      REMOTE_MANAGED="external"
-      rm -f "$PID_FILE"
-      printf '%s\\n' "$REMOTE_PORT" >"$PORT_FILE"
-      printf 'external\\n' >"$MANAGED_FILE"
-    else
-      printf '%s\\n' "$REMOTE_PORT" >"$PORT_FILE"
-      printf 'external\\n' >"$MANAGED_FILE"
-      REMOTE_PID=""
-      REMOTE_MANAGED="external"
-    fi
-  else
-    REMOTE_PID="$(cat "$PID_FILE" 2>/dev/null || true)"
-    REMOTE_PORT="$(cat "$PORT_FILE" 2>/dev/null || true)"
-    REMOTE_MANAGED="$(cat "$MANAGED_FILE" 2>/dev/null || true)"
+  if ! server_running "$DEFAULT_RUNTIME_PID"; then
+    DEFAULT_RUNTIME_INFO=""
   fi
-fi
+}
+owner_not_ready() {
+  printf 'Remote T3 server is still running but did not become ready. Retry the connection; the server was left running.\\n' >&2
+  exit 1
+}
+adopt_default_runtime() {
+  [ -n "$DEFAULT_RUNTIME_INFO" ] || return 0
+  DEFAULT_RUNTIME_ADDRESS="\${DEFAULT_RUNTIME_INFO#* }"
+  REMOTE_PORT="\${DEFAULT_RUNTIME_ADDRESS%% *}"
+  REMOTE_HOST="\${DEFAULT_RUNTIME_ADDRESS#* }"
+  # A matching managed PID is our own server; a changed runner may replace it below.
+  if [ "$REMOTE_MANAGED" = "managed" ] && [ "$DEFAULT_RUNTIME_PID" = "$REMOTE_PID" ]; then
+    printf '%s\\n' "$REMOTE_PORT" >"$PORT_FILE"
+    return
+  fi
+  wait_ready "@@T3_REUSE_READY_TIMEOUT_MS@@" || owner_not_ready
+  REMOTE_MANAGED="external"
+  REMOTE_PID=""
+  rm -f "$PID_FILE"
+  printf '%s\\n' "$REMOTE_PORT" >"$PORT_FILE"
+  printf 'external\\n' >"$MANAGED_FILE"
+}
+read_default_runtime
+adopt_default_runtime
 if [ "$REMOTE_MANAGED" = "external" ]; then
-  # A server adopted above has just answered. While it is still alive, probing
-  # it again could catch a momentary stall and launch a second server beside it.
-  if server_running "$ADOPTED_PID"; then
-    :
-  elif [ -z "$REMOTE_PORT" ] || ! wait_ready "@@T3_REUSE_READY_TIMEOUT_MS@@"; then
-    REMOTE_PID=""
+  if [ -z "$DEFAULT_RUNTIME_INFO" ]; then
     REMOTE_PORT=""
     REMOTE_MANAGED=""
   fi
 elif [ -n "$REMOTE_PID" ] && [ -n "$REMOTE_PORT" ] && server_running "$REMOTE_PID"; then
-  # Reconnect owns the local tunnel, not the lifetime of an already running
-  # server. A changed runner is the update path and still replaces it.
   if [ "$RUNNER_CHANGED" -eq 1 ]; then
     kill "$REMOTE_PID" 2>/dev/null || true
     wait_for_pid_exit "$REMOTE_PID"
@@ -766,34 +781,77 @@ elif [ -n "$REMOTE_PID" ] && [ -n "$REMOTE_PORT" ] && server_running "$REMOTE_PI
     REMOTE_PORT=""
     REMOTE_MANAGED=""
   elif ! wait_ready "@@T3_READY_TIMEOUT_MS@@"; then
-    printf 'Remote T3 server is still running but did not become ready. Retry the connection; the server was left running.\\n' >&2
-    exit 1
+    owner_not_ready
   fi
 else
   REMOTE_PID=""
   REMOTE_PORT=""
   REMOTE_MANAGED=""
 fi
-# The server may answer long before it publishes its runtime record, or never
-# publish one; another alias's launch record still names it. Only one server
-# owns the home, so the first live one decides.
-if [ -z "$REMOTE_PORT" ] && [ -z "$DEFAULT_RUNTIME_INFO" ]; then
+# An alias may record its managed server before the runtime record is published.
+if [ -z "$REMOTE_PORT" ]; then
   for SIBLING_DIR in "$DEFAULT_SERVER_HOME"/ssh-launch/*; do
     [ "$SIBLING_DIR" != "$STATE_DIR" ] && [ "$(cat "$SIBLING_DIR/managed" 2>/dev/null || true)" = "managed" ] || continue
     server_running "$(cat "$SIBLING_DIR/pid" 2>/dev/null || true)" || continue
     REMOTE_PORT="$(cat "$SIBLING_DIR/port" 2>/dev/null || true)"
-    if [ -n "$REMOTE_PORT" ] && wait_ready "@@T3_REUSE_READY_TIMEOUT_MS@@"; then
-      REMOTE_MANAGED="external"
-      rm -f "$PID_FILE"
-      printf '%s\\n' "$REMOTE_PORT" >"$PORT_FILE"
-      printf 'external\\n' >"$MANAGED_FILE"
-    else
-      REMOTE_PORT=""
-    fi
+    [ -n "$REMOTE_PORT" ] && wait_ready "@@T3_REUSE_READY_TIMEOUT_MS@@" || owner_not_ready
+    REMOTE_MANAGED="external"
+    rm -f "$PID_FILE"
+    printf '%s\\n' "$REMOTE_PORT" >"$PORT_FILE"
+    printf 'external\\n' >"$MANAGED_FILE"
     break
   done
 fi
+SERVICE_FILE=""
+SERVICE_INSTALLED=0
 if [ -z "$REMOTE_PORT" ]; then
+  case "$(uname -s)" in
+    Darwin) SERVICE_FILE="$HOME/Library/LaunchAgents/com.t3tools.t3code.service.plist" ;;
+    Linux)
+      SERVICE_FILE="$(systemctl --user show --property=FragmentPath --value t3code.service 2>/dev/null || true)"
+      if [ ! -f "$SERVICE_FILE" ]; then
+        case "\${XDG_CONFIG_HOME:-}" in
+          /*) SERVICE_CONFIG_HOME="$XDG_CONFIG_HOME" ;;
+          *) SERVICE_CONFIG_HOME="$HOME/.config" ;;
+        esac
+        SERVICE_FILE="$SERVICE_CONFIG_HOME/systemd/user/t3code.service"
+        [ -f "$SERVICE_FILE" ] || SERVICE_FILE="$HOME/.config/systemd/user/t3code.service"
+      fi
+      ;;
+  esac
+  if [ -f "$SERVICE_FILE" ] && [ "$(service_matches_home 2>/dev/null || true)" != "false" ]; then
+    SERVICE_INSTALLED=1
+  fi
+fi
+if [ -z "$REMOTE_PORT" ] && [ "$SERVICE_INSTALLED" = "1" ]; then
+  case "$(uname -s)" in
+    Darwin)
+      SERVICE_DOMAIN="gui/$(id -u)"
+      # A LaunchAgent belongs to an existing GUI session; SSH must not create one.
+      if launchctl print "$SERVICE_DOMAIN" >/dev/null 2>&1; then
+        launchctl kickstart "$SERVICE_DOMAIN/com.t3tools.t3code.service" >/dev/null 2>&1 ||
+          launchctl bootstrap "$SERVICE_DOMAIN" "$SERVICE_FILE" >/dev/null 2>&1 || true
+      fi
+      ;;
+    Linux) systemctl --user start --no-block t3code.service >/dev/null 2>&1 || true ;;
+  esac
+  SERVICE_DEADLINE=$(($(date +%s) + @@T3_SERVICE_START_WAIT_SECONDS@@))
+  while :; do
+    read_default_runtime
+    if [ -n "$DEFAULT_RUNTIME_INFO" ]; then
+      adopt_default_runtime
+      break
+    fi
+    [ "$(date +%s)" -lt "$SERVICE_DEADLINE" ] || break
+    sleep 0.1
+  done
+  if [ -z "$REMOTE_PORT" ]; then
+    printf 'The remote T3 service is installed but not running for %s. Log in on that machine or start the service, then retry. On Linux, the systemd user manager must be available (lingering may be needed after reboot). No SSH server was started.\\n' "$DEFAULT_SERVER_HOME" >&2
+    exit 1
+  fi
+fi
+if [ -z "$REMOTE_PORT" ]; then
+  REMOTE_HOST="127.0.0.1"
   REMOTE_PORT="$(pick_port)" || true
   if [ -z "$REMOTE_PORT" ]; then
     if [ "$T3_ARCHIVE_MODE" = "1" ]; then
@@ -829,7 +887,7 @@ if [ -z "$REMOTE_PORT" ]; then
     sleep 0.1
   done
 fi
-printf '{"remotePort":%s,"serverKind":"%s"}\\n' "$REMOTE_PORT" "\${REMOTE_MANAGED:-managed}"
+printf '{"remotePort":%s,"remoteHost":"%s","serverKind":"%s"}\\n' "$REMOTE_PORT" "$REMOTE_HOST" "\${REMOTE_MANAGED:-managed}"
 `;
 
 const REMOTE_PAIRING_SCRIPT = `set -eu
@@ -943,6 +1001,7 @@ function buildRemoteLaunchScript(input?: RemoteT3RunnerOptions): string {
     T3_RUNNER_SCRIPT: stripTrailingNewlines(buildRemoteT3RunnerScript(input)),
     T3_PICK_PORT_SCRIPT: stripTrailingNewlines(REMOTE_PICK_PORT_SCRIPT),
     T3_WAIT_READY_SCRIPT: stripTrailingNewlines(REMOTE_WAIT_READY_SCRIPT),
+    T3_SERVICE_INSTALLED_SCRIPT: stripTrailingNewlines(REMOTE_SERVICE_INSTALLED_SCRIPT),
     T3_DEFAULT_REMOTE_PORT: String(DEFAULT_REMOTE_PORT),
     T3_REMOTE_PORT_SCAN_WINDOW: String(REMOTE_PORT_SCAN_WINDOW),
     T3_READY_TIMEOUT_MS: String(REMOTE_READY_TIMEOUT_MS),
@@ -951,6 +1010,7 @@ function buildRemoteLaunchScript(input?: RemoteT3RunnerOptions): string {
     T3_PID_EXIT_WAIT_TICKS: String(REMOTE_PID_EXIT_WAIT_MS / 100),
     T3_LAUNCH_LOCK_WAIT_SECONDS: String(REMOTE_LAUNCH_LOCK_WAIT_SECONDS),
     T3_RUNTIME_RECORD_WAIT_SECONDS: String(REMOTE_RUNTIME_RECORD_WAIT_SECONDS),
+    T3_SERVICE_START_WAIT_SECONDS: String(REMOTE_SERVICE_START_WAIT_SECONDS),
   });
 }
 
@@ -979,7 +1039,11 @@ export const launchOrReuseRemoteServer = Effect.fn("ssh/tunnel.launchOrReuseRemo
     input?: SshAuth.SshAuthOptions,
     runner?: RemoteT3RunnerOptions,
   ): Effect.fn.Return<
-    { readonly remotePort: number; readonly remoteServerKind: "external" | "managed" | null },
+    {
+      readonly remotePort: number;
+      readonly remoteHost: string;
+      readonly remoteServerKind: "external" | "managed" | null;
+    },
     SshCommandError | SshInvalidTargetError | SshLaunchError,
     ChildProcessSpawner.ChildProcessSpawner | Digest.Digest | FileSystem.FileSystem | Path.Path
   > {
@@ -1029,6 +1093,7 @@ export const launchOrReuseRemoteServer = Effect.fn("ssh/tunnel.launchOrReuseRemo
     });
     return {
       remotePort: parsed.remotePort,
+      remoteHost: parsed.remoteHost ?? "127.0.0.1",
       remoteServerKind: parsed.serverKind ?? null,
     };
   },
@@ -1236,6 +1301,7 @@ const waitForTunnelForward = Effect.fn("ssh/tunnel.waitForTunnelForward")(functi
 const startSshTunnel = Effect.fn("ssh/tunnel.startSshTunnel")(function* (input: {
   readonly key: string;
   readonly resolvedTarget: DesktopSshEnvironmentTarget;
+  readonly remoteHost: string;
   readonly remotePort: number;
   readonly localPort: number;
   readonly httpBaseUrl: string;
@@ -1292,7 +1358,7 @@ const startSshTunnel = Effect.fn("ssh/tunnel.startSshTunnel")(function* (input: 
     "-n",
     "-N",
     "-L",
-    `${input.localPort}:127.0.0.1:${input.remotePort}`,
+    `${input.localPort}:${input.remoteHost.includes(":") ? `[${input.remoteHost}]` : input.remoteHost}:${input.remotePort}`,
     "--",
     hostSpec,
   ];
@@ -1681,6 +1747,7 @@ const makeSshEnvironmentManager = Effect.fn("ssh/tunnel.SshEnvironmentManager.ma
         startSshTunnel({
           key: input.key,
           resolvedTarget: input.resolvedTarget,
+          remoteHost: remoteLaunch.remoteHost,
           remotePort,
           localPort,
           httpBaseUrl,

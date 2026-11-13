@@ -251,6 +251,13 @@ check with:
 ssh user@example.com 'sh -lc "command -v claude codex"'
 ```
 
+If a [background service](./background-service.md) is installed for the remote
+T3 home, SSH starts or reuses that service. If it cannot start, the connection
+fails with instructions instead of launching another server. On macOS, log in
+on the remote Mac first; on Linux, the systemd user manager must be available
+and may need lingering enabled for access after reboot. Disconnecting leaves
+the service running.
+
 If SSH reconnecting fails after an app update, retry the launch once. Removing
 the connection stops a server that T3 Code launched; a server that was already
 running is left alone.
