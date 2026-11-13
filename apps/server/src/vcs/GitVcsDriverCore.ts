@@ -4578,6 +4578,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       const skipped: string[] = [];
       const updateSubmodules = Effect.fn("GitVcsDriver.createWorktree.updateSubmodules")(function* (
         cwd: string,
+        referenceGitDir?: string | null,
       ): Effect.fn.Return<void, GitCommandError> {
         const modulesFile = path.join(cwd, ".gitmodules");
         const configured = (yield* fileSystem
@@ -4605,11 +4606,17 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             detail: "Could not read configured submodule paths.",
           });
         }
-        const configuredPaths = new Set(
+        const configuredPaths = new Map(
           (configured?.stdout ?? "")
             .split("\0")
             .filter(Boolean)
-            .map((entry) => entry.slice(entry.indexOf("\n") + 1)),
+            .map((entry) => {
+              const newline = entry.indexOf("\n");
+              return [
+                entry.slice(newline + 1),
+                entry.slice("submodule.".length, newline - ".path".length),
+              ] as const;
+            }),
         );
         const tree = yield* executeGitWithStableDiagnostics(
           "GitVcsDriver.createWorktree.listSubmodules",
@@ -4625,44 +4632,96 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             detail: "The submodule listing exceeded the output limit.",
           });
         }
-        const paths: string[] = [];
+        const paths: Array<{ path: string; name: string; commit: string }> = [];
         for (const entry of tree.stdout.split("\0")) {
           if (!entry.startsWith("160000 ")) continue;
           const submodulePath = entry.slice(entry.indexOf("\t") + 1);
-          if (configuredPaths.has(submodulePath)) paths.push(submodulePath);
+          const name = configuredPaths.get(submodulePath);
+          if (name !== undefined)
+            paths.push({ path: submodulePath, name, commit: entry.slice(14, entry.indexOf("\t")) });
           else skipped.push(path.relative(worktreePath, path.join(cwd, submodulePath)));
         }
         if (paths.length === 0) return;
+        const sourceGitDir =
+          referenceGitDir === undefined
+            ? yield* readGitCommonDir(input.cwd).pipe(Effect.orElseSucceed(() => null))
+            : referenceGitDir;
         // Registering URLs writes shared config; cloning and checkout do not.
         yield* runGit(
           "GitVcsDriver.createWorktree.initSubmodules",
           cwd,
-          ["submodule", "init", "--", ...paths],
+          ["submodule", "init", "--", ...paths.map((module) => module.path)],
           { writesSharedConfig: true, env: { GIT_LITERAL_PATHSPECS: "1" } },
         );
-        yield* runGit(
-          "GitVcsDriver.createWorktree.updateSubmodules",
-          cwd,
-          ["submodule", "update", "--init", "--", ...paths],
-          {
-            // Cloning scales with remote size; let it finish or be cancelled, like worktree add.
-            timeoutMs: null,
-            env: { LANGUAGE: "C", GIT_LITERAL_PATHSPECS: "1" },
-            ...(onSubmoduleLine
-              ? { progress: { onStdoutLine: onSubmoduleLine, onStderrLine: onSubmoduleLine } }
-              : {}),
-          },
-        );
-        // Git's --recursive also aborts on nested orphan gitlinks, so filter each repository.
-        if (submoduleMode.value === "recursive") {
-          for (const submodulePath of paths) {
-            const directory = path.join(cwd, submodulePath);
+        for (const module of paths) {
+          const source =
+            sourceGitDir === null ? null : path.join(sourceGitDir, "modules", module.name);
+          let localCloneEnv: NodeJS.ProcessEnv = {};
+          if (
+            source !== null &&
+            sourceGitDir !== null &&
+            path.relative(sourceGitDir, source).startsWith(`modules${path.sep}`) &&
+            (yield* fileSystem
+              .exists(path.join(source, "objects"))
+              .pipe(Effect.orElseSucceed(() => false))) &&
+            !(yield* fileSystem
+              .exists(path.join(source, "objects", "info", "alternates"))
+              .pipe(Effect.orElseSucceed(() => true)))
+          ) {
+            const pin = yield* executeGitWithStableDiagnostics(
+              "GitVcsDriver.createWorktree.checkLocalSubmodule",
+              cwd,
+              ["--git-dir", source, "cat-file", "-e", `${module.commit}^{commit}`],
+              { allowNonZeroExit: true },
+            );
+            const url = yield* readConfigValue(cwd, `submodule.${module.name}.url`);
+            const environment = yield* HostProcess.Environment;
+            if (
+              pin.exitCode === 0 &&
+              url !== null &&
+              (environment.GIT_ALLOW_PROTOCOL === undefined ||
+                environment.GIT_ALLOW_PROTOCOL.split(":").includes("file"))
+            ) {
+              // Local clones hardlink objects without alternates, so source GC cannot break the checkout.
+              const rewrite = gitConfigEnv(
+                environment,
+                `url.${source}.insteadOf`,
+                url,
+                hostPlatform,
+              );
+              localCloneEnv = {
+                ...rewrite,
+                ...gitConfigEnv(
+                  { ...environment, ...rewrite },
+                  "protocol.file.allow",
+                  "always",
+                  hostPlatform,
+                ),
+              };
+            }
+          }
+          yield* runGit(
+            "GitVcsDriver.createWorktree.updateSubmodules",
+            cwd,
+            ["submodule", "update", "--init", "--", module.path],
+            {
+              // Cloning scales with remote size; let it finish or be cancelled, like worktree add.
+              timeoutMs: null,
+              env: { LANGUAGE: "C", GIT_LITERAL_PATHSPECS: "1", ...localCloneEnv },
+              ...(onSubmoduleLine
+                ? { progress: { onStdoutLine: onSubmoduleLine, onStderrLine: onSubmoduleLine } }
+                : {}),
+            },
+          );
+          // Git's --recursive also aborts on nested orphan gitlinks, so filter each repository.
+          if (submoduleMode.value === "recursive") {
+            const directory = path.join(cwd, module.path);
             if (
               yield* fileSystem
                 .exists(path.join(directory, ".git"))
                 .pipe(Effect.orElseSucceed(() => false))
             ) {
-              yield* updateSubmodules(directory);
+              yield* updateSubmodules(directory, source);
             }
           }
         }

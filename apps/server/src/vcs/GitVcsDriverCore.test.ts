@@ -5357,6 +5357,87 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
       }),
     );
 
+    it.effect.each(["present", "absent", "missing-pin", "alternates"] as const)(
+      "reuses a local submodule object store when possible (%s)",
+      (storeState) =>
+        Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const remote = yield* makeTmpDir("git-submodule-remote-");
+          yield* initRepoWithCommit(remote);
+          const cwd = yield* makeTmpDir();
+          const { initialBranch } = yield* initRepoWithCommit(cwd);
+          yield* git(cwd, ["submodule", "add", "--name", "named/module", remote, "shared [1]"]);
+          const store = path.join(cwd, ".git", "modules", "named", "module");
+          let pin = yield* git(remote, ["rev-parse", "HEAD"]);
+          if (storeState === "present") {
+            yield* git(cwd, [
+              "config",
+              "submodule.named/module.url",
+              "ssh://example.invalid/submodule-remote.git",
+            ]);
+          } else if (storeState === "absent") {
+            yield* fileSystem.remove(store, { recursive: true });
+          } else if (storeState === "alternates") {
+            yield* writeTextFile(
+              store,
+              "objects/info/alternates",
+              `${path.join(remote, ".git", "objects")}\n`,
+            );
+          } else {
+            yield* writeTextFile(remote, "NEW.md", "new pin\n");
+            yield* git(remote, ["add", "."]);
+            yield* git(remote, ["commit", "-m", "new pin absent from local store"]);
+            pin = yield* git(remote, ["rev-parse", "HEAD"]);
+            yield* git(cwd, ["update-index", "--cacheinfo", `160000,${pin},shared [1]`]);
+          }
+          yield* git(cwd, ["commit", "-m", "submodule"]);
+          const driver = yield* GitVcsDriver.GitVcsDriver;
+          const worktreePath = path.join(yield* makeTmpDir("git-worktrees-"), "local-objects");
+          const finished = yield* Ref.make<ReadonlyArray<{ ok: boolean; detail: string | null }>>(
+            [],
+          );
+          const lines: string[] = [];
+          yield* driver.createWorktree(
+            { cwd, path: worktreePath, refName: initialBranch, newRefName: "local-objects" },
+            {
+              progress: {
+                onSubmoduleLine: (line) =>
+                  Effect.sync(() => {
+                    lines.push(line);
+                  }),
+                onSubmodulesFinished: (result) =>
+                  Ref.update(finished, (items) => [...items, result]),
+              },
+            },
+          );
+          assert.deepEqual(
+            yield* Ref.get(finished),
+            [{ ok: true, detail: null }],
+            lines.join("\n"),
+          );
+          const checkout = path.join(worktreePath, "shared [1]");
+          assert.equal(yield* git(checkout, ["rev-parse", "HEAD"]), pin);
+          assert.equal(
+            yield* git(checkout, ["config", "remote.origin.url"]),
+            storeState === "present" ? "ssh://example.invalid/submodule-remote.git" : remote,
+          );
+          const checkoutGitDir = yield* git(checkout, ["rev-parse", "--absolute-git-dir"]);
+          assert.isFalse(
+            yield* fileSystem.exists(path.join(checkoutGitDir, "objects", "info", "alternates")),
+          );
+          if (storeState === "present") {
+            const object = path.join("objects", pin.slice(0, 2), pin.slice(2));
+            assert.equal(
+              NodeFS.statSync(path.join(store, object)).ino,
+              NodeFS.statSync(path.join(checkoutGitDir, object)).ino,
+            );
+            yield* fileSystem.remove(store, { recursive: true });
+            yield* git(checkout, ["fsck", "--full", "--no-dangling"]);
+          }
+        }).pipe(withGitFileProtocol),
+    );
+
     it.effect.each([false, true])(
       "skips orphan-only trees (empty .gitmodules: %s)",
       (modulesFile) =>
