@@ -1769,7 +1769,13 @@ it.effect("cancels a slow submodule checkout without reporting best-effort succe
         );
       }
       if (ChildProcess.isStandardCommand(command) && command.args.includes("--get-regexp"))
-        return Effect.succeed(makeSuccessfulHandle("submodule.shared.path\nshared\0"));
+        return Effect.succeed(
+          command.args.includes("--type=bool")
+            ? makeFailedHandle("")
+            : makeSuccessfulHandle("submodule.shared.path\nshared\0"),
+        );
+      if (ChildProcess.isStandardCommand(command) && command.args.includes("--get-all"))
+        return Effect.succeed(makeFailedHandle(""));
       if (ChildProcess.isStandardCommand(command) && command.args[0] === "ls-tree")
         return Effect.succeed(makeSuccessfulHandle(`160000 commit ${"1".repeat(40)}\tshared\0`));
       if (ChildProcess.isStandardCommand(command) && command.args.includes("--git-path"))
@@ -5357,7 +5363,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
       }),
     );
 
-    it.effect.each(["present", "absent", "missing-pin", "alternates"] as const)(
+    it.effect.each(["present", "absent", "missing-pin", "alternates", "local-failure"] as const)(
       "reuses a local submodule object store when possible (%s)",
       (storeState) =>
         Effect.gen(function* () {
@@ -5384,7 +5390,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
               "objects/info/alternates",
               `${path.join(remote, ".git", "objects")}\n`,
             );
-          } else {
+          } else if (storeState === "missing-pin") {
             yield* writeTextFile(remote, "NEW.md", "new pin\n");
             yield* git(remote, ["add", "."]);
             yield* git(remote, ["commit", "-m", "new pin absent from local store"]);
@@ -5392,30 +5398,65 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
             yield* git(cwd, ["update-index", "--cacheinfo", `160000,${pin},shared [1]`]);
           }
           yield* git(cwd, ["commit", "-m", "submodule"]);
-          const driver = yield* GitVcsDriver.GitVcsDriver;
+          let updates = 0;
+          const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
+          const spawner = ChildProcessSpawner.make((command) => {
+            if (
+              ChildProcess.isStandardCommand(command) &&
+              command.args[0] === "submodule" &&
+              command.args[1] === "update"
+            ) {
+              updates++;
+              if (storeState === "local-failure" && updates === 1)
+                return Effect.succeed(
+                  makeFailedHandle("fatal: local object store became unreadable"),
+                );
+            }
+            return delegate.spawn(command);
+          });
+          const driver = yield* makeGitVcsDriverCore().pipe(
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          );
+          const warnings: unknown[] = [];
+          const logger = Logger.make<unknown, void>(({ message }) => {
+            warnings.push(message);
+          });
           const worktreePath = path.join(yield* makeTmpDir("git-worktrees-"), "local-objects");
           const finished = yield* Ref.make<ReadonlyArray<{ ok: boolean; detail: string | null }>>(
             [],
           );
           const lines: string[] = [];
-          yield* driver.createWorktree(
-            { cwd, path: worktreePath, refName: initialBranch, newRefName: "local-objects" },
-            {
-              progress: {
-                onSubmoduleLine: (line) =>
-                  Effect.sync(() => {
-                    lines.push(line);
-                  }),
-                onSubmodulesFinished: (result) =>
-                  Ref.update(finished, (items) => [...items, result]),
+          yield* driver
+            .createWorktree(
+              { cwd, path: worktreePath, refName: initialBranch, newRefName: "local-objects" },
+              {
+                progress: {
+                  onSubmoduleLine: (line) =>
+                    Effect.sync(() => {
+                      lines.push(line);
+                    }),
+                  onSubmodulesFinished: (result) =>
+                    Ref.update(finished, (items) => [...items, result]),
+                },
               },
-            },
-          );
+            )
+            .pipe(Effect.provide(Logger.layer([logger], { mergeWithExisting: false })));
           assert.deepEqual(
             yield* Ref.get(finished),
             [{ ok: true, detail: null }],
             lines.join("\n"),
           );
+          if (storeState === "local-failure") {
+            assert.equal(updates, 2);
+            assert.lengthOf(warnings, 1);
+            const [message, context] = warnings[0] as [
+              string,
+              { source: string; submodulePath: string },
+            ];
+            assert.equal(message, "local submodule clone failed; retrying the configured remote");
+            assert.equal(context.source, yield* fileSystem.realPath(store));
+            assert.equal(context.submodulePath, path.join(worktreePath, "shared [1]"));
+          }
           const checkout = path.join(worktreePath, "shared [1]");
           assert.equal(yield* git(checkout, ["rev-parse", "HEAD"]), pin);
           assert.equal(
@@ -5503,6 +5544,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         const cwd = yield* makeTmpDir();
         const { initialBranch } = yield* initRepoWithCommit(cwd);
         yield* git(cwd, ["submodule", "add", innerRepo, "inner [1]"]);
+        yield* git(cwd, ["submodule", "add", nestedRepo, "small"]);
         yield* git(cwd, [
           "update-index",
           "--add",
@@ -5517,6 +5559,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
           fileMode: WorktreeSubmodules,
           branch: string,
           submodules: WorktreeSubmodules | null = null,
+          innerActive = true,
         ) {
           yield* writeTextFile(cwd, "t3.json", `{ "worktreeSubmodules": "${fileMode}" }`);
           yield* git(cwd, ["add", "t3.json"]);
@@ -5544,6 +5587,10 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
             )
             .pipe(Effect.provide(Logger.layer([logger], { mergeWithExisting: false })));
           const mode = submodules ?? fileMode;
+          assert.equal(
+            yield* fileSystem.exists(pathService.join(worktreePath, "small", "NESTED.md")),
+            mode !== "none",
+          );
           assert.deepEqual(
             yield* Ref.get(finished),
             mode === "none" ? [] : [{ ok: true, detail: null }],
@@ -5558,7 +5605,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
                     {
                       worktreePath,
                       paths:
-                        mode === "recursive"
+                        mode === "recursive" && innerActive
                           ? ["orphan-root", pathService.join("inner [1]", "orphan-nested")]
                           : ["orphan-root"],
                     },
@@ -5601,6 +5648,33 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
           inner: false,
           nested: false,
         });
+        yield* git(cwd, ["config", "--unset-all", "submodule.inner [1].active"]);
+        yield* git(cwd, ["config", "--unset-all", "submodule.inner [1].url"]);
+        yield* git(cwd, ["config", "--unset-all", "submodule.small.active"]);
+        yield* git(cwd, ["config", "--unset-all", "submodule.small.url"]);
+        yield* git(cwd, ["config", "submodule.active", ":(exclude)inner*"]);
+        assert.deepEqual(yield* createWithMode("recursive", "active-excluded", null, false), {
+          disabled: false,
+          inner: false,
+          nested: false,
+        });
+        assert.equal(yield* driver.readConfigValue(cwd, "submodule.inner [1].active"), null);
+        assert.equal(yield* driver.readConfigValue(cwd, "submodule.inner [1].url"), null);
+        assert.equal(yield* driver.readConfigValue(cwd, "submodule.active"), ":(exclude)inner*");
+        yield* git(cwd, ["config", "submodule.inner [1].active", "true"]);
+        assert.deepEqual(yield* createWithMode("recursive", "active-override"), {
+          disabled: false,
+          inner: true,
+          nested: true,
+        });
+        yield* git(cwd, ["config", "submodule.active", "."]);
+        yield* git(cwd, ["config", "submodule.inner [1].active", "false"]);
+        assert.deepEqual(yield* createWithMode("recursive", "inactive-override", null, false), {
+          disabled: false,
+          inner: false,
+          nested: false,
+        });
+        assert.equal(yield* driver.readConfigValue(cwd, "submodule.inner [1].active"), "false");
       }).pipe(withGitFileProtocol),
     );
 
