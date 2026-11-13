@@ -1,6 +1,23 @@
 # WS changelog
 
-## Unreleased — candidate 0.1.9-nightly.20261110.ws-900005.1
+## 0.1.9-nightly.20261110.ws-900006.1
+
+- Runtime pruning retains the previous version for rollback
+  ([PR #26](https://github.com/klukacin/t3code-ws/pull/26)).
+- Build/Plan can be selected per message, with interaction mode carried through
+  the contracts and orchestrator
+  ([PR #27](https://github.com/klukacin/t3code-ws/pull/27)).
+- Existing detached-HEAD worktrees are selectable
+  ([PR #28](https://github.com/klukacin/t3code-ws/pull/28)).
+- Projects can use `defaultThreadEnvMode: "worktree"` in `t3.json`
+  ([PR #29](https://github.com/klukacin/t3code-ws/pull/29)).
+- SSH launch reuses or starts the installed background service
+  ([PR #30](https://github.com/klukacin/t3code-ws/pull/30)).
+- The upstream baseline and OMP runtime `18.18.6-ws.900005.1` are unchanged.
+  The maintainer selected `900006.1` for this WS-only release, overriding the
+  usual same-series revision increment.
+
+## 0.1.9-nightly.20261110.ws-900005.1
 
 - Manually selected upstream baseline `20c3dd3689782bfcb1a04332086d08017028c718`
   (nightly `v0.1.9-nightly.20261110.4478`, 84 commits after `ff7aa5ace3`), plus
