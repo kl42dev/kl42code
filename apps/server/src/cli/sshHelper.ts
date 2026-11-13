@@ -1,9 +1,11 @@
 // @effect-diagnostics nodeBuiltinImport:off
 // @effect-diagnostics globalTimers:off
 // @effect-diagnostics globalDateInEffect:off
+import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
 import * as NodeNet from "node:net";
+import * as NodePath from "node:path";
 
 import * as Effect from "effect/Effect";
 import { Argument, Command } from "effect/cli";
@@ -55,10 +57,10 @@ const pickPort = Command.make("pick-port", {
   ),
 );
 
-const probe = (port: number, probeTimeoutMs: number) =>
+const probe = (port: number, probeTimeoutMs: number, host: string) =>
   new Promise<boolean>((resolve) => {
     const request = NodeHttp.get(
-      { hostname: "127.0.0.1", port, path: "/", timeout: probeTimeoutMs },
+      { hostname: host, port, path: "/", timeout: probeTimeoutMs },
       (response) => {
         response.resume();
         response.once("end", () => {
@@ -78,12 +80,13 @@ const waitReady = Command.make("wait-ready", {
   port: Argument.Int("port"),
   timeoutMs: Argument.Int("timeout-ms"),
   probeTimeoutMs: Argument.Int("probe-timeout-ms"),
+  host: Argument.String("host").pipe(Argument.withDefault("127.0.0.1")),
 }).pipe(
-  Command.withHandler(({ port, timeoutMs, probeTimeoutMs }) =>
+  Command.withHandler(({ port, timeoutMs, probeTimeoutMs, host }) =>
     Effect.promise(async () => {
       const deadline = Date.now() + timeoutMs;
       while (Date.now() < deadline) {
-        if (await probe(port, probeTimeoutMs)) return;
+        if (await probe(port, probeTimeoutMs, host)) return;
         await new Promise((resolve) => setTimeout(resolve, 100));
       }
       process.exitCode = 1;
@@ -91,7 +94,7 @@ const waitReady = Command.make("wait-ready", {
   ),
 );
 
-/** Prints `<pid> <port>` for a live default-home server, or exits 1. */
+/** Prints `<pid> <port> <host>` for a live default-home server, or exits 1. */
 const runtimePort = Command.make("runtime-port", {
   runtimeFile: Argument.String("runtime-file"),
 }).pipe(
@@ -103,20 +106,82 @@ const runtimePort = Command.make("runtime-port", {
           pid?: unknown;
           port?: unknown;
           origin?: unknown;
+          startedAt?: unknown;
         };
         const pid = Number(runtime.pid);
         const port = Number(runtime.port);
-        if (!Number.isInteger(pid) || pid <= 0 || !Number.isInteger(port)) {
+        if (
+          !Number.isInteger(pid) ||
+          pid <= 0 ||
+          !Number.isInteger(port) ||
+          port < 1 ||
+          port > 65535
+        ) {
           process.exitCode = 1;
           return;
         }
         const origin = new URL(String(runtime.origin ?? ""));
-        if (origin.protocol !== "http:" || !["127.0.0.1", "localhost"].includes(origin.hostname)) {
+        if (origin.protocol !== "http:") {
+          process.exitCode = 1;
+          return;
+        }
+        let host = origin.hostname.replace(/^\[|\]$/g, "");
+        if (["0.0.0.0", "::"].includes(host)) host = "127.0.0.1";
+        if (!/^[a-zA-Z0-9._:-]+$/.test(host)) {
           process.exitCode = 1;
           return;
         }
         process.kill(pid, 0);
-        process.stdout.write(`${pid} ${port}`);
+        const recordedAt = Date.parse(String(runtime.startedAt ?? ""));
+        if (Number.isFinite(recordedAt)) {
+          let startedAt = NaN;
+          try {
+            const output = NodeChildProcess.execFileSync(
+              "ps",
+              ["-p", String(pid), "-o", "lstart="],
+              {
+                encoding: "utf8",
+                env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
+                timeout: 2000,
+              },
+            );
+            startedAt = Date.parse(output.trim() + " UTC");
+          } catch {
+            // Unknown identity stays conservative, matching legacyOwnerIsLive.
+          }
+          if (Number.isFinite(startedAt) && startedAt > recordedAt + 1000) {
+            let command = "";
+            try {
+              command = NodeChildProcess.execFileSync(
+                "ps",
+                ["-ww", "-p", String(pid), "-o", "command="],
+                {
+                  encoding: "utf8",
+                  env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
+                  timeout: 2000,
+                },
+              ).trim();
+            } catch {
+              // A clock step can change lstart; unknown command metadata cannot disprove ownership.
+            }
+            const baseDir = NodePath.dirname(NodePath.dirname(runtimeFile));
+            const homeFlag = ["--base-dir", "--home-dir"].some(
+              (flag) =>
+                (" " + command + " ").includes(" " + flag + " " + baseDir + " ") ||
+                (" " + command + " ").includes(" " + flag + "=" + baseDir + " "),
+            );
+            const hasHomeFlag = /(?:^|\s)--(?:base|home)-dir(?:=|\s)/.test(command);
+            const homeRuntime =
+              command.startsWith(baseDir + "/runtime/") ||
+              command.includes(" " + baseDir + "/runtime/");
+            const serverCommand = /(?:^|\s)(?:serve|__service\S*)(?:\s|$)/.test(command);
+            if (command && (!serverCommand || !(hasHomeFlag ? homeFlag : homeRuntime))) {
+              process.exitCode = 1;
+              return;
+            }
+          }
+        }
+        process.stdout.write(`${pid} ${port} ${host}`);
       } catch {
         process.exitCode = 1;
       }
@@ -124,7 +189,31 @@ const runtimePort = Command.make("runtime-port", {
   ),
 );
 
+const serviceInstalled = Command.make("service-installed", {
+  serviceFile: Argument.String("service-file"),
+  baseDir: Argument.String("base-dir"),
+}).pipe(
+  Command.withHandler(({ serviceFile, baseDir }) =>
+    Effect.promise(async () => {
+      try {
+        const { bootServiceBaseDirOf } = await import("../cloud/bootService.ts");
+        const installedHome = bootServiceBaseDirOf(NodeFS.readFileSync(serviceFile, "utf8"));
+        const canonical = (dir: string) =>
+          NodeFS.existsSync(dir) ? NodeFS.realpathSync(dir) : NodePath.resolve(dir);
+        process.stdout.write(
+          installedHome === undefined || canonical(installedHome) === canonical(baseDir)
+            ? "true"
+            : "false",
+        );
+      } catch {
+        // Unknown configuration stays conservative: an installed service may own this home.
+        process.stdout.write("true");
+      }
+    }),
+  ),
+);
+
 export const sshHelperCommand = Command.make("__ssh-helper").pipe(
   Command.unlisted,
-  Command.withSubcommands([pickPort, waitReady, runtimePort]),
+  Command.withSubcommands([pickPort, waitReady, runtimePort, serviceInstalled]),
 );
