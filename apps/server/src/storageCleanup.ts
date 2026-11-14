@@ -514,6 +514,7 @@ const make = Effect.gen(function* () {
     projects: ReadonlyArray<{ readonly workspaceRoot: string }>,
     entries: StorageCleanupReportEntry[],
     scratchRoot: string | null,
+    isWorktreeDevHome: boolean,
   ) {
     const rows = yield* sql<{ worktreePath: string }>`
       SELECT DISTINCT json_extract(payload_json, '$.worktreePath') AS "worktreePath"
@@ -653,16 +654,19 @@ const make = Effect.gen(function* () {
       }
     }
     // Worktrees T3 created outside those folders, such as in a project's worktreesDirectory.
-    registered ??= (yield* Effect.forEach(new Set(projectRoots), (root) =>
-      git.listWorktreePaths(root).pipe(Effect.orElseSucceed((): string[] => [])),
-    )).flat();
-    for (const worktree of new Set(registered)) {
-      if (roots.some((root) => inside(root, worktree))) continue;
-      const created = yield* Effect.gen(function* () {
-        if (pathKey(yield* fs.realPath(worktree)) !== pathKey(worktree)) return false;
-        return yield* isT3CreatedWorktree(worktree);
-      }).pipe(Effect.orElseSucceed(() => false));
-      if (created) yield* report(worktree);
+    // A dev home's seeded threads and settings can name real worktrees, so it never looks there.
+    if (!isWorktreeDevHome) {
+      registered ??= (yield* Effect.forEach(new Set(projectRoots), (root) =>
+        git.listWorktreePaths(root).pipe(Effect.orElseSucceed((): string[] => [])),
+      )).flat();
+      for (const worktree of new Set(registered)) {
+        if (roots.some((root) => inside(root, worktree))) continue;
+        const created = yield* Effect.gen(function* () {
+          if (pathKey(yield* fs.realPath(worktree)) !== pathKey(worktree)) return false;
+          return yield* isT3CreatedWorktree(worktree);
+        }).pipe(Effect.orElseSucceed(() => false));
+        if (created) yield* report(worktree);
+      }
     }
     if (scratchRoot !== null)
       for (const folder of yield* directories(scratchRoot, null)) yield* report(folder, true);
@@ -1074,7 +1078,7 @@ const make = Effect.gen(function* () {
         return "worktree is a symbolic link";
       if (
         !roots.some((root) => inside(root, realPath)) &&
-        !(yield* isT3CreatedWorktree(worktreePath))
+        (isWorktreeDevHome || !(yield* isT3CreatedWorktree(worktreePath)))
       )
         return "T3 Code did not create this worktree";
       const gitLink = yield* fs
@@ -1596,6 +1600,7 @@ const make = Effect.gen(function* () {
       yield* projectStore.list({ includeDeleted: true }),
       entries,
       scratchRoot,
+      isWorktreeDevHome,
     );
     return { waiting, kept };
   });

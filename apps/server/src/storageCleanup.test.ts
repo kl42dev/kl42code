@@ -2034,11 +2034,28 @@ describe("orphan worktree reports", () => {
   );
 
   it.live.each([
-    { home: "an installed", worktreeHome: false, customFolderOutcome: "removed" },
-    { home: "a git worktree's dev", worktreeHome: true, customFolderOutcome: "kept" },
+    { home: "an installed", worktreeHome: false, owner: "folder", customFolderOutcome: "removed" },
+    {
+      home: "a git worktree's dev",
+      worktreeHome: true,
+      owner: "folder",
+      customFolderOutcome: "kept",
+    },
+    {
+      home: "a git worktree's dev",
+      worktreeHome: true,
+      owner: "marker",
+      customFolderOutcome: "kept",
+    },
+    {
+      home: "a git worktree's dev",
+      worktreeHome: true,
+      owner: "previous folder",
+      customFolderOutcome: "kept",
+    },
   ] as const)(
-    "on $home home, a custom worktrees folder ends $customFolderOutcome",
-    ({ worktreeHome, customFolderOutcome }) =>
+    "on $home home, a worktree owned by its $owner ends $customFolderOutcome",
+    ({ worktreeHome, owner, customFolderOutcome }) =>
       runCleanupTest(
         Effect.gen(function* () {
           const fs = yield* FileSystem.FileSystem;
@@ -2056,9 +2073,20 @@ describe("orphan worktree reports", () => {
           const customFolder = yield* fs.realPath(
             yield* fs.makeTempDirectoryScoped({ prefix: "cleanup-real-worktrees-" }),
           );
-          const realWorktree = `${customFolder}/seeded`;
+          const realWorktree =
+            owner === "previous folder" ? `${customFolder}/repo/seeded` : `${customFolder}/seeded`;
           yield* fixture.command(fixture.repo, ["worktree", "add", "-b", "seeded", realWorktree]);
-          fixture.setSettings({ worktreesDirectory: customFolder });
+          if (owner === "folder") fixture.setSettings({ worktreesDirectory: customFolder });
+          if (owner === "previous folder")
+            fixture.setSettings({ previousWorktreesDirectories: [customFolder] });
+          if (owner === "marker") {
+            const markerPath = yield* fixture.command(realWorktree, [
+              "rev-parse",
+              "--git-path",
+              T3_WORKTREE_MARKER,
+            ]);
+            yield* fs.writeFileString(markerPath.stdout.trim(), "created\n");
+          }
           fixture.setThreads([
             shell({ branch: "feature", worktreePath: fixture.worktree }),
             shell({
