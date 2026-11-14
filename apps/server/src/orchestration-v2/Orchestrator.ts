@@ -183,7 +183,12 @@ import * as ProviderContinuationRequests from "@t3tools/provider-core/server/Pro
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import * as RunExecutionService from "./RunExecutionService.ts";
 import { ProviderSessionManagerV2 } from "./ProviderSessionManager.ts";
-import { messageMayJoinRun } from "./InteractionModeTurns.ts";
+import {
+  messageMayJoinRun,
+  messageMayJoinTarget,
+  resolveMessageInteractionMode,
+  runModeRecords,
+} from "./InteractionModeTurns.ts";
 import { ProviderSwitchServiceV2 } from "./ProviderSwitchService.ts";
 import { isAutomaticCompletionRun, queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
 import { isRuntimePolicyAboveCeilingError, RuntimePolicyV2 } from "./RuntimePolicy.ts";
@@ -5658,38 +5663,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     });
   });
 
-  // A run without a recorded mode runs in the thread's; record it before that mode changes.
   const recordRunModesBeforeThreadModeChange = Effect.fn(
     "orchestrationV2.dispatch.recordRunModesBeforeThreadModeChange",
   )(function* (
     command: OrchestrationV2ServerCommand,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
-    projection: {
-      readonly thread: Pick<OrchestrationV2AppThread, "interactionMode">;
-      readonly runs: ReadonlyArray<OrchestrationV2Run>;
-    },
+    projection: Parameters<typeof runModeRecords>[0],
   ) {
-    const recorded: OrchestrationV2DomainEvent[] = [];
-    const now = yield* DateTime.now;
-    for (const run of projection.runs) {
-      if (run.interactionMode !== undefined || !(isLiveRun(run) || run.status === "queued"))
-        continue;
-      recorded.push(
-        yield* emit(
-          events,
-          command,
-        )({
-          type: "run.updated",
-          threadId: run.threadId,
-          runId: run.id,
-          ...(run.rootNodeId === null ? {} : { nodeId: run.rootNodeId }),
-          providerInstanceId: run.providerInstanceId,
-          occurredAt: now,
-          payload: { ...run, interactionMode: projection.thread.interactionMode },
-        }),
-      );
-    }
-    return recorded;
+    const records = runModeRecords(projection, yield* DateTime.now, isLiveRun);
+    return yield* Effect.forEach(records, (record) => emit(events, command)(record));
   });
 
   const refuseAboveDispatchModeLimit = Effect.fn("orchestrationV2.dispatch.refuseAboveModeLimit")(
@@ -7179,24 +7161,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       projection = applyToProjection(projection, event);
     }
     let modelSelection = command.modelSelection ?? projection.thread.modelSelection;
-    // A message that names its mode makes it its run's and the thread's, in this one command.
-    // A continuation keeps the mode of the run it continues; other sends use the thread's.
-    // A notification or wake has no mode of its own: it follows the running turn it is about.
-    const threadInteractionMode = projection.thread.interactionMode;
-    const continuedRunId =
-      command.restartContinuationOfRunId ?? command.usageLimitContinuationOfRunId;
-    const ownInteractionMode =
-      command.interactionMode ??
-      (continuedRunId === undefined
-        ? undefined
-        : projection.runs.find((run) => run.id === continuedRunId)?.interactionMode);
-    const wakeTurn =
-      command.notification !== undefined || command.delegatedCompletion !== undefined
-        ? projection.runs.findLast(isLiveRun)
-        : undefined;
-    const interactionMode =
-      ownInteractionMode ?? wakeTurn?.interactionMode ?? threadInteractionMode;
-    if (command.interactionMode !== undefined && interactionMode !== threadInteractionMode) {
+    const { own: ownInteractionMode, effective: interactionMode } = resolveMessageInteractionMode(
+      command,
+      projection,
+      isLiveRun,
+    );
+    if (
+      command.interactionMode !== undefined &&
+      interactionMode !== projection.thread.interactionMode
+    ) {
       yield* refuseAboveDispatchModeLimit(command, command.threadId, {
         runtimeMode: projection.thread.runtimeMode,
         interactionMode,
@@ -7271,16 +7244,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       dispatchMode = { type: "queue_after_active" };
     }
     // A switch between Build and Plan is a turn boundary: the message waits for its own turn.
-    if (dispatchMode.type === "steer_active" || dispatchMode.type === "restart_active") {
-      const targetRunId = dispatchMode.targetRunId;
-      const target = projection.runs.find((run) => run.id === targetRunId);
-      if (
-        target !== undefined &&
-        !messageMayJoinRun(target, projection.thread.interactionMode, ownInteractionMode)
-      ) {
-        dispatchMode = { type: "queue_after_active" };
-      }
-    }
+    if (
+      (dispatchMode.type === "steer_active" || dispatchMode.type === "restart_active") &&
+      !messageMayJoinTarget(projection, dispatchMode.targetRunId, ownInteractionMode)
+    )
+      dispatchMode = { type: "queue_after_active" };
     // Native goal commands must not steer an existing turn.
     const parsedGoalCommand = parseGoalCommand(command);
     const goalCommand =
