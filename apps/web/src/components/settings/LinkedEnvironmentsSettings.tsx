@@ -191,7 +191,10 @@ function LinkEnvironmentAction({ environmentId }: { readonly environmentId: Envi
   const targetId = machine?.environmentId ?? null;
   const connected = usePreparedConnection(targetId);
   const target = useEnvironment(targetId);
-  const supportsSharing = target?.serverConfig?.environment.capabilities.peerDeviceSharing === true;
+  // An unknown target (address or pasted code) may support it; the server rejects old ones.
+  const supportsSharing =
+    target?.serverConfig == null ||
+    target.serverConfig.environment.capabilities.peerDeviceSharing === true;
   const sharingRequested = allowDeviceSharing && access === "full-access" && supportsSharing;
   const mayMint = useEnvironmentScope(targetId, AuthAccessWriteScope);
   const canMint =
