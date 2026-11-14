@@ -976,6 +976,17 @@ export const make = Effect.gen(function* () {
     return new Map(unique.map((filePath, index) => [filePath, contents[index]!]));
   });
 
+  // WS: sessions in a worktree T3 Code created are its own threads', not an import.
+  const readT3CreatedWorktrees = Effect.fn("AgentSessionScanner.readT3CreatedWorktrees")(function* (
+    repositories: ReadonlyArray<{ readonly worktreeGitDir: string | null }>,
+  ) {
+    const markers = repositories.flatMap(({ worktreeGitDir }) =>
+      worktreeGitDir === null ? [] : [path.join(worktreeGitDir, T3_WORKTREE_MARKER)],
+    );
+    const texts = yield* readGitFiles(markers);
+    return new Set(markers.filter((marker) => (texts.get(marker) ?? "") !== "").map(path.dirname));
+  });
+
   /** Reads every directory's git identity in three phases of concurrent reads. */
   const readGitIdentities = Effect.fn("AgentSessionScanner.readGitIdentities")(function* (
     directories: ReadonlyArray<string>,
@@ -1037,6 +1048,7 @@ export const make = Effect.gen(function* () {
     const configTexts = yield* readGitFiles(
       repositories.map(({ gitDir }) => path.join(gitDir, "config")),
     );
+    const t3Created = yield* readT3CreatedWorktrees(repositories);
     for (const { directory, gitDir, worktreeGitDir } of repositories) {
       const configText = configTexts.get(path.join(gitDir, "config")) ?? "";
       const originUrl = parseOriginUrlFromGitConfig(configText);
@@ -1045,6 +1057,15 @@ export const make = Effect.gen(function* () {
           originUrl === null ? null : sourceControlDefinitions.repositoryKeyFromRemote(originUrl),
         repository: repositoryPathFromRemoteUrl(originUrl),
       };
+      if (worktreeGitDir !== null && t3Created.has(worktreeGitDir)) {
+        identities.set(directory, {
+          _tag: "Worktree",
+          gitDir: worktreeGitDir,
+          mainCheckout: null,
+          git,
+        });
+        continue;
+      }
       // Bare repositories have no main checkout, so offer their linked worktrees independently.
       if (worktreeGitDir !== null && !isBareGitConfig(configText)) {
         identities.set(directory, {
@@ -1094,12 +1115,9 @@ export const make = Effect.gen(function* () {
           const { mainCheckout } = gitIdentity;
           const mainStats =
             mainCheckout === null ? Option.none() : yield* projectDirectoryStats(mainCheckout);
-          // WS: sessions in a worktree T3 Code created are its own threads', not an import.
-          const markerPath = path.join(gitIdentity.gitDir, T3_WORKTREE_MARKER);
-          const t3Created = ((yield* readGitFiles([markerPath])).get(markerPath) ?? "") !== "";
           projects.set(
             resolved,
-            mainCheckout !== null && !t3Created && Option.isSome(mainStats)
+            mainCheckout !== null && Option.isSome(mainStats)
               ? {
                   key: yield* directoryIdentity(mainCheckout, mainStats.value),
                   path: mainCheckout,

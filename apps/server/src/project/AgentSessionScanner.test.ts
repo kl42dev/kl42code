@@ -1069,11 +1069,18 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
           const dev = path.join(bare, "dev");
           const prod = path.join(bare, "prod");
           const managed = path.join(configBaseDir, "worktrees", "t3code", "sandbox");
-          for (const [index, cwd] of [bare, dev, prod, managed].entries()) {
+          // T3's marker hides a worktree outside the managed folders too.
+          const marked = path.join(bare, "marked");
+          for (const [index, cwd] of [bare, dev, prod, managed, marked].entries()) {
             if (cwd !== bare) {
               const gitDir = path.join(bareGitDir, "worktrees", path.basename(cwd));
               yield* fileSystem.makeDirectory(gitDir, { recursive: true });
               yield* fileSystem.writeFileString(path.join(gitDir, "commondir"), "../..\n");
+              if (cwd === marked)
+                yield* fileSystem.writeFileString(
+                  path.join(gitDir, T3_WORKTREE_MARKER),
+                  "created\n",
+                );
               yield* fileSystem.makeDirectory(cwd, { recursive: true });
               yield* fileSystem.writeFileString(path.join(cwd, ".git"), `gitdir: ${gitDir}\n`);
             }
