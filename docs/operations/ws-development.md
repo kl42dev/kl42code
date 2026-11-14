@@ -25,7 +25,7 @@ The previously distributed `0.1.8-nightly.20261109.900002` is a legacy immutable
 
 ## Manual upstream integration
 
-Fetch upstream into an isolated integration branch, select the upstream commit with the maintainer, review the difference, and merge or cherry-pick the selected changes. Preserve WS functionality and resolve conflicts there. Update the baseline record only when that integration actually lands. Run focused checks and `vp run check:changed` before pushing. Build and install are separate acceptance stages, and a passing PR does not establish deployment.
+Fetch upstream into an isolated integration branch, select the upstream commit with the maintainer, review the difference, and merge or cherry-pick the selected changes. Upstream wins by default: start each conflict from upstream's version, retire a WS patch once upstream does the same (name the replacing upstream commit in the changelog), and re-apply only what upstream lacks. Keep WS logic in WS-owned modules with thin call sites in upstream files, and do not reformat or reorder upstream code, so the next merge conflicts only at those hooks. Never drop a WS feature silently: it is kept, retired, or raised with the maintainer. Update the baseline record only when that integration actually lands. Run focused checks and `vp run check:changed` before pushing. Build and install are separate acceptance stages, and a passing PR does not establish deployment.
 
 WS-only changes branch from private `main` and retain the baseline. Record the WS source commit, upstream commit, complete version, archive digests, and acceptance evidence with each release. Uncommitted build inputs require explicit dirty-source provenance; prefer committed source for future WS releases.
 
