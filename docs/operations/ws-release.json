@@ -18,9 +18,9 @@
     "format": "<base-version>-nightly.<baseline-date>.ws-<series>.<revision>",
     "baseVersion": "0.1.9",
     "baselineDate": "20261110",
-    "series": 900006,
+    "series": 900007,
     "nextRevision": 1,
-    "nextVersion": "0.1.9-nightly.20261110.ws-900006.1"
+    "nextVersion": "0.1.9-nightly.20261110.ws-900007.1"
   },
   "legacyRelease": "0.1.8-nightly.20261109.900002",
   "automaticFeedEnabled": false,

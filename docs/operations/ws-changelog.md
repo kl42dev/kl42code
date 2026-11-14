@@ -1,5 +1,15 @@
 # WS changelog
 
+## 0.1.9-nightly.20261110.ws-900007.1
+
+- Configured submodules initialize even when the repository has orphaned gitlinks
+  ([PR #31](https://github.com/klukacin/t3code-ws/pull/31)).
+- Linked environments can be shared between machines
+  ([PR #33](https://github.com/klukacin/t3code-ws/pull/33)).
+- The upstream baseline and OMP runtime `18.18.6-ws.900005.1` are unchanged.
+  The maintainer selected `900007.1` for this WS-only release, overriding the
+  usual same-series revision increment.
+
 ## 0.1.9-nightly.20261110.ws-900006.1
 
 - Runtime pruning retains the previous version for rollback
