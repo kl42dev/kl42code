@@ -44,6 +44,7 @@ export const AuthFilesystemWriteScope = "filesystem:write" as const;
 const AuthReviewWriteScope = "review:write" as const;
 export const AuthAccessReadScope = "access:read" as const;
 export const AuthAccessWriteScope = "access:write" as const;
+export const AuthPeerDeviceShareScope = "peer:share-devices" as const;
 export const AuthRelayReadScope = "relay:read" as const;
 export const AuthRelayWriteScope = "relay:write" as const;
 export const AuthEnvironmentScope = Schema.Literals([
@@ -62,6 +63,7 @@ export const AuthEnvironmentScope = Schema.Literals([
   AuthSourceControlWriteScope,
   AuthAccessReadScope,
   AuthAccessWriteScope,
+  AuthPeerDeviceShareScope,
   AuthRelayReadScope,
   AuthRelayWriteScope,
 ]);
@@ -112,7 +114,10 @@ const legacyParents: Partial<Record<AuthEnvironmentScope, AuthEnvironmentScope>>
 /** Keep permission denials decodable by clients with the original scope enum. */
 export function authScopeRequiredResponse(requiredPermission: AuthEnvironmentScope) {
   return {
-    requiredScope: legacyParents[requiredPermission] ?? requiredPermission,
+    requiredScope:
+      requiredPermission === AuthPeerDeviceShareScope
+        ? AuthAccessWriteScope
+        : (legacyParents[requiredPermission] ?? requiredPermission),
     requiredPermission,
   };
 }
@@ -560,6 +565,7 @@ export const AuthMcpApprovalDecision = Schema.Union([
   Schema.TaggedStruct("pairing-code", {
     access: AuthMcpClientAccess,
     code: TrimmedNonEmptyString,
+    allowDeviceSharing: Schema.optionalKey(Schema.Boolean),
   }),
   Schema.TaggedStruct("browser-session", {
     access: AuthMcpClientAccess,

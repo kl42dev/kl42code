@@ -1,6 +1,10 @@
 import * as NodePlatformCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { authScopeResponse, AuthStandardClientScopes } from "@t3tools/contracts";
+import {
+  authScopeResponse,
+  AuthStandardClientScopes,
+  AuthPeerDeviceShareScope,
+} from "@t3tools/contracts";
 import { expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -367,6 +371,76 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
 
         expect(token.scope).toBe("orchestration:read");
       }).pipe(Effect.provide(layerEnvironmentAuth())),
+    );
+
+    it.effect(
+      "only an explicitly sharing full-access peer can issue single-use standard-client codes",
+      () =>
+        Effect.gen(function* () {
+          const auth = yield* EnvironmentAuth.EnvironmentAuth;
+          const unapproved = yield* auth.issuePairingCredential();
+          expect(
+            yield* auth
+              .consumeMcpApprovalCode(unapproved.credential, "full-access", true)
+              .pipe(Effect.flip),
+          ).toMatchObject({ reason: "insufficient_scope" });
+          expect(yield* auth.consumeMcpApprovalCode(unapproved.credential, "full-access")).toBe(
+            "full-access",
+          );
+          for (const input of [
+            { access: "full-access", peerLink: true },
+            { access: "auto", peerLink: true, allowDeviceSharing: true },
+            { access: "full-access", peerLink: false, allowDeviceSharing: true },
+          ] as const) {
+            const session = yield* auth.issueMcpClientSession({
+              ...input,
+              label: "Restricted",
+              client: requestMetadata,
+            });
+            expect(
+              yield* auth
+                .issuePeerPairingCredential(makeBearerRequest(session.token))
+                .pipe(Effect.flip),
+            ).toMatchObject({ _tag: "ServerAuthInvalidCredentialError" });
+          }
+          const peer = yield* auth.issueMcpClientSession({
+            access: "full-access",
+            peerLink: true,
+            allowDeviceSharing: true,
+            label: "Studio",
+            client: requestMetadata,
+          });
+          const request = makeBearerRequest(peer.token);
+          const code = yield* auth.issuePeerPairingCredential(request);
+          const now = yield* DateTime.now;
+          expect(code.expiresAt.epochMilliseconds - now.epochMilliseconds).toBe(5 * 60 * 1000);
+          const links = yield* auth.listPairingLinks();
+          expect(links.find((link) => link.id === code.id)?.permissions).toEqual(
+            AuthStandardClientScopes,
+          );
+          const paired = yield* auth.exchangeBootstrapCredentialForAccessToken(
+            code.credential,
+            undefined,
+            requestMetadata,
+          );
+          expect(
+            (yield* auth.authenticateHttpRequest(makeBearerRequest(paired.access_token))).scopes,
+          ).toEqual(AuthStandardClientScopes);
+          expect(paired.scope).not.toContain(AuthPeerDeviceShareScope);
+          expect(
+            yield* auth
+              .exchangeBootstrapCredentialForAccessToken(
+                code.credential,
+                undefined,
+                requestMetadata,
+              )
+              .pipe(Effect.flip),
+          ).toMatchObject({ _tag: "ServerAuthInvalidCredentialError" });
+          yield* auth.revokeSession(peer.sessionId);
+          expect(yield* auth.issuePeerPairingCredential(request).pipe(Effect.flip)).toMatchObject({
+            _tag: "ServerAuthInvalidCredentialError",
+          });
+        }).pipe(Effect.provide(layerEnvironmentAuth())),
     );
 
     it.effect(

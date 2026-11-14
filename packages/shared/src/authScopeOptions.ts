@@ -1,6 +1,7 @@
 import {
   AuthAccessReadScope,
   AuthAccessWriteScope,
+  AuthPeerDeviceShareScope,
   AuthDiagnosticsReadScope,
   AuthEnvironmentMaintainScope,
   AuthFilesystemReadScope,
@@ -92,6 +93,12 @@ export const AUTH_SCOPE_OPTIONS: ReadonlyArray<{
     scope: AuthAccessWriteScope,
     title: "Manage access",
     description: "Issue and revoke credentials for other clients.",
+  },
+  {
+    scope: AuthPeerDeviceShareScope,
+    title: "Allow a linked environment to add my devices",
+    description:
+      "A full-access peer link may issue standard-client codes, including terminal, files, and access management. Revoke its session to stop sharing.",
   },
   {
     scope: AuthRelayReadScope,

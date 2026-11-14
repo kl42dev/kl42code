@@ -40,6 +40,7 @@ import {
 import { Input } from "../ui/input";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import { ITEM_ROW_CLASSNAME, ITEM_ROW_INNER_CLASSNAME } from "./itemRows";
+import { Checkbox } from "../ui/checkbox";
 import { LinkAccessPicker } from "./LinkAccessPicker";
 import { ANOTHER_ADDRESS, LinkMachineSelect } from "./LinkMachineSelect";
 import { SettingsRow, SettingsSection } from "./settingsLayout";
@@ -174,6 +175,7 @@ function LinkEnvironmentAction({ environmentId }: { readonly environmentId: Envi
   const [address, setAddress] = useState("");
   const [pairingCode, setPairingCode] = useState("");
   const [access, setAccess] = useState<AuthMcpClientAccess>("approval-required");
+  const [allowDeviceSharing, setAllowDeviceSharing] = useState(false);
   const [busy, setBusy] = useState(false);
   // Machines whose minting already failed, so the dialog asks for a code instead.
   const [mintFailed, setMintFailed] = useState<ReadonlySet<EnvironmentId>>(new Set());
@@ -202,13 +204,18 @@ function LinkEnvironmentAction({ environmentId }: { readonly environmentId: Envi
       setAddress("");
       setPairingCode("");
       setAccess("approval-required");
+      setAllowDeviceSharing(false);
       setMintFailed(new Set());
     }
   };
   // Settles to the code to link with, or null after reporting why there is none.
   const resolvePairingCode = async () => {
     if (!canMint || targetId === null) return pairingCode.trim();
-    const minted = await mintPairingCodeOn(targetId, access);
+    const minted = await mintPairingCodeOn(
+      targetId,
+      access,
+      allowDeviceSharing && access === "full-access",
+    );
     if (Result.isSuccess(minted)) return minted.success;
     setMintFailed((failed) => new Set(failed).add(targetId));
     failureToast("Could not link the environment", linkRequestFailureMessage(minted.failure));
@@ -234,6 +241,7 @@ function LinkEnvironmentAction({ environmentId }: { readonly environmentId: Envi
                 : { expectedEnvironmentId: machine.environmentId, expectedLabel: machine.label }),
               pairingCode: code,
               access,
+              allowDeviceSharing: allowDeviceSharing && access === "full-access",
             },
           });
     inFlight.current = false;
@@ -341,7 +349,28 @@ function LinkEnvironmentAction({ environmentId }: { readonly environmentId: Envi
                 ) : null}
               </label>
             )}
-            <LinkAccessPicker value={access} onChange={setAccess} disabled={busy} />
+            <LinkAccessPicker
+              value={access}
+              onChange={(next) => {
+                setAccess(next);
+                setAllowDeviceSharing(false);
+              }}
+              disabled={busy}
+            />
+            {access === "full-access" ? (
+              <label className="flex items-start gap-3 text-xs">
+                <Checkbox
+                  checked={allowDeviceSharing}
+                  disabled={busy}
+                  onCheckedChange={setAllowDeviceSharing}
+                />
+                <span>
+                  Allow this link to add my devices. The target must approve sharing in its pairing
+                  code. This grants those devices standard-client access, including terminals, files
+                  and access management.
+                </span>
+              </label>
+            ) : null}
           </form>
         </DialogPanel>
         <DialogFooter variant="bare">

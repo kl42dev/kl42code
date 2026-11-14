@@ -9,6 +9,7 @@ import {
   type AuthMcpClientAccess,
   type AuthPairingCredentialResult,
   mcpClientScopes,
+  AuthPeerDeviceShareScope,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import * as Effect from "effect/Effect";
@@ -99,10 +100,22 @@ export function createPeerPairingCodeCommand<R, E>(
 ) {
   return createEnvironmentCommand(runtime, {
     label: "environment-data:peer-pairing-code:mint",
-    execute: (access: AuthMcpClientAccess) =>
-      mintOnEnvironment({ label: PEER_PAIRING_CODE_LABEL, scopes: mcpClientScopes(access) }).pipe(
-        Effect.map((minted) => minted.credential),
-      ),
+    execute: (
+      input:
+        | AuthMcpClientAccess
+        | { readonly access: AuthMcpClientAccess; readonly allowDeviceSharing: true },
+    ) => {
+      const access = typeof input === "string" ? input : input.access;
+      return mintOnEnvironment({
+        label: PEER_PAIRING_CODE_LABEL,
+        scopes: [
+          ...mcpClientScopes(access),
+          ...(typeof input !== "string" && access === "full-access"
+            ? [AuthPeerDeviceShareScope]
+            : []),
+        ],
+      }).pipe(Effect.map((minted) => minted.credential));
+    },
   });
 }
 

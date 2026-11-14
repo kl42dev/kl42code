@@ -4,6 +4,7 @@ import {
   environmentTransferRouteLabel,
   environmentTransferUnavailableReason,
   previewEnvironmentTransfer,
+  prepareLinkedEnvironmentTransfer,
 } from "./transfer.ts";
 import { EnvironmentId } from "@t3tools/contracts";
 import * as Option from "effect/Option";
@@ -131,4 +132,58 @@ it("explains why an environment has no address to transfer", () => {
     "T3 Connect only, no address to transfer",
     "Local or T3 Connect only, no address to transfer",
   ]);
+});
+
+it("merges linked routes with the first credential and drops saved or repeated environments", () => {
+  const entry = decodeEnvironmentTransfer(
+    JSON.stringify({
+      version: 1,
+      environments: [
+        {
+          environmentId: "one",
+          label: "One",
+          routes: [{ kind: "other", url: "http://100.80.1.1:3773" }],
+          pairingCode: "first",
+          expiresAt: "2099-01-01T00:00:00Z",
+        },
+      ],
+    }),
+  ).environments[0]!;
+  const unavailable = {
+    environmentId: EnvironmentId.make("offline"),
+    label: "Offline",
+    reason: "Unreachable",
+  };
+  const result = prepareLinkedEnvironmentTransfer(
+    {
+      transfer: {
+        version: 1,
+        environments: [
+          entry,
+          {
+            ...entry,
+            pairingCode: "unused",
+            routes: [...entry.routes, { kind: "other", url: "https://box.example.com" }],
+          },
+          { ...entry, environmentId: EnvironmentId.make("saved") },
+        ],
+      },
+      unavailable: [
+        unavailable,
+        unavailable,
+        { ...unavailable, environmentId: EnvironmentId.make("saved") },
+      ],
+    },
+    new Set([EnvironmentId.make("saved")]),
+  );
+  expect(result.transfer?.environments).toEqual([
+    { ...entry, routes: [...entry.routes, { kind: "other", url: "https://box.example.com" }] },
+  ]);
+  expect(result.unavailable).toEqual([unavailable]);
+  expect(
+    prepareLinkedEnvironmentTransfer(
+      result,
+      new Set([entry.environmentId, unavailable.environmentId]),
+    ),
+  ).toEqual({ transfer: null, unavailable: [] });
 });

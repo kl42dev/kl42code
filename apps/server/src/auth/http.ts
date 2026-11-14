@@ -1,6 +1,7 @@
 import {
   authScopeRequiredResponse,
   AuthAccessWriteScope,
+  AuthPeerDeviceShareScope,
   AuthStandardClientScopes,
   AuthGrantScope,
   EnvironmentAuthInvalidError,
@@ -442,6 +443,31 @@ export const layer = HttpApiBuilder.group(
         ),
       )
       .handle(
+        "peerPairingCredential",
+        Effect.fn("environment.auth.peerPairingCredential")(
+          function* () {
+            yield* appendCredentialResponseHeaders;
+            return yield* serverAuth.issuePeerPairingCredential(
+              yield* HttpServerRequest.HttpServerRequest,
+            );
+          },
+          Effect.catchIf(EnvironmentAuth.isServerAuthCredentialError, () =>
+            Effect.fail(
+              new EnvironmentHttpForbiddenError({
+                message: "Re-link with sharing allowed on the target environment.",
+              }),
+            ),
+          ),
+          Effect.catchIf(EnvironmentAuth.isServerAuthInternalError, (error) =>
+            failEnvironmentInternal("pairing_credential_issuance_failed", error),
+          ),
+          Effect.catchTags({
+            ManagedPolicyRefusedError: (error) =>
+              Effect.fail(new EnvironmentHttpForbiddenError({ message: error.message })),
+          }),
+        ),
+      )
+      .handle(
         "pairingCredential",
         Effect.fn("environment.auth.pairingCredential")(
           function* (args) {
@@ -457,7 +483,11 @@ export const layer = HttpApiBuilder.group(
               return yield* failEnvironmentInvalidRequest("invalid_scope");
             }
             for (const delegatedScope of delegatedScopes) {
-              if (!session.scopes.has(delegatedScope)) {
+              if (delegatedScope === AuthPeerDeviceShareScope) {
+                for (const scope of AuthStandardClientScopes) {
+                  if (!session.scopes.has(scope)) return yield* failEnvironmentScopeRequired(scope);
+                }
+              } else if (!session.scopes.has(delegatedScope)) {
                 return yield* failEnvironmentScopeRequired(delegatedScope);
               }
             }

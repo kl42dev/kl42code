@@ -53,3 +53,20 @@ export function decodeEnvironmentTransfer(json: string): EnvironmentTransfer {
   if (json.length > 1_000_000) throw new Error("Environment transfer is too large.");
   return decodeTransfer(JSON.parse(json));
 }
+
+export const LinkedEnvironmentTransferInput = Schema.Struct({
+  excludeEnvironmentIds: Schema.Array(EnvironmentId).check(Schema.isMaxLength(1000)),
+});
+export type LinkedEnvironmentTransferInput = typeof LinkedEnvironmentTransferInput.Type;
+
+export const LinkedEnvironmentTransferResult = Schema.Struct({
+  transfer: Schema.NullOr(EnvironmentTransfer),
+  unavailable: Schema.Array(
+    Schema.Struct({
+      environmentId: EnvironmentId,
+      label: Schema.String,
+      reason: Schema.String,
+    }),
+  ),
+});
+export type LinkedEnvironmentTransferResult = typeof LinkedEnvironmentTransferResult.Type;

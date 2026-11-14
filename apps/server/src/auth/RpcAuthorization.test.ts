@@ -1,5 +1,6 @@
 import {
   AuthEnvironmentMaintainScope,
+  AuthAccessWriteScope,
   AuthDiagnosticsReadScope,
   AuthFilesystemReadScope,
   AuthProvidersManageScope,
@@ -466,5 +467,45 @@ it.effect("denies manual cleanup before the handler without settings permission"
       requiredPermission: AuthSettingsWriteScope,
     });
     expect(handled).toBe(false);
+  }).pipe(Effect.scoped),
+);
+
+it.effect("requires access management before collecting linked pairing codes", () =>
+  Effect.gen(function* () {
+    const group = WsRpcGroup.omit(
+      ...[...WsRpcGroup.requests.keys()].filter(
+        (
+          tag,
+        ): tag is Exclude<
+          keyof typeof RPC_REQUIRED_SCOPES,
+          typeof WS_METHODS.peerLinksExportTransfer
+        > => tag !== WS_METHODS.peerLinksExportTransfer,
+      ),
+    );
+    let calls = 0;
+    const handlers = group.toLayerHandler(WS_METHODS.peerLinksExportTransfer, () =>
+      Effect.sync(() => {
+        calls++;
+        return { transfer: null, unavailable: [] };
+      }),
+    );
+    const denied = yield* RpcTest.makeClient(group).pipe(
+      Effect.provide(
+        Layer.merge(handlers, RpcAuthorization.layer([AuthOrchestrationOperateScope])),
+      ),
+    );
+    expect(
+      yield* denied[WS_METHODS.peerLinksExportTransfer]({ excludeEnvironmentIds: [] }).pipe(
+        Effect.flip,
+      ),
+    ).toMatchObject({ requiredPermission: AuthAccessWriteScope });
+    expect(calls).toBe(0);
+    const allowed = yield* RpcTest.makeClient(group).pipe(
+      Effect.provide(Layer.merge(handlers, RpcAuthorization.layer([AuthAccessWriteScope]))),
+    );
+    expect(
+      yield* allowed[WS_METHODS.peerLinksExportTransfer]({ excludeEnvironmentIds: [] }),
+    ).toEqual({ transfer: null, unavailable: [] });
+    expect(calls).toBe(1);
   }).pipe(Effect.scoped),
 );

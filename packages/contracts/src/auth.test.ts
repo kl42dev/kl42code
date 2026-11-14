@@ -7,6 +7,7 @@ import {
   authScopeRequiredResponse,
   AuthGrantScopes,
   AuthStandardClientScopes,
+  AuthPeerDeviceShareScope,
   authScopeResponse,
   AuthSessionState,
   sessionGrantsScope,
@@ -21,6 +22,13 @@ describe("authorization grants", () => {
 
     expect(() => decodeAuthGrantScopes(["review:write"])).toThrow();
     expect(AuthStandardClientScopes).not.toContain("review:write");
+    expect(AuthStandardClientScopes).not.toContain(AuthPeerDeviceShareScope);
+    expect(
+      sessionGrantsScope(
+        { authenticated: true, scopes: AuthStandardClientScopes },
+        AuthPeerDeviceShareScope,
+      ),
+    ).toBe(false);
   });
 
   // Keep the pre-granular vocabulary frozen to expose compatibility regressions.

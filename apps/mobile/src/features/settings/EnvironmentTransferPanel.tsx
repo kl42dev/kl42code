@@ -8,6 +8,7 @@ import {
   decodeEnvironmentTransfer,
   type EnvironmentId,
   type EnvironmentTransfer,
+  type LinkedEnvironmentTransferResult,
 } from "@t3tools/contracts";
 import {
   type EnvironmentTransferStatus,
@@ -16,10 +17,13 @@ import {
   environmentTransferStatusLabel,
   environmentTransferUnavailableReason,
   previewEnvironmentTransfer,
+  prepareLinkedEnvironmentTransfer,
 } from "@t3tools/client-runtime/connection";
 import * as DateTime from "effect/DateTime";
 import { View, Share } from "react-native";
+import { useEnvironments } from "../../state/environments";
 import { environmentCatalog } from "../../connection/catalog";
+import { peerLinkEnvironment } from "../../state/peerLinks";
 import { transferAuth, importTransfer } from "../../state/environmentTransfer";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useEnvironmentsWithScope } from "../../state/session";
@@ -67,6 +71,7 @@ export function EnvironmentTransferPanel({
   readonly onAddRoute: (environmentId: EnvironmentId) => void;
 }) {
   const catalog = useAtomValue(environmentCatalog.catalogValueAtom);
+  const { environments } = useEnvironments();
   const candidates = [...catalog.entries.values()].map((entry) => ({
     environmentId: entry.target.environmentId,
     label: entry.target.label,
@@ -81,8 +86,12 @@ export function EnvironmentTransferPanel({
   const [preview, setPreview] = useState<EnvironmentTransfer | null>(null);
   const [previewTime, setPreviewTime] = useState(0);
   const [importError, setImportError] = useState("");
+  const [unavailable, setUnavailable] = useState<LinkedEnvironmentTransferResult["unavailable"]>(
+    [],
+  );
+  const pull = useAtomCommand(peerLinkEnvironment.exportTransfer, { reportFailure: false });
   const [imported, setImported] = useState<ReadonlyArray<ImportRow> | null>(null);
-  const [busy, setBusy] = useState<false | "export" | "import">(false);
+  const [busy, setBusy] = useState<false | "export" | "import" | "pull">(false);
   const working = busy !== false;
   const running = useRef(false);
   const mint = useAtomCommand(transferAuth.createPairingCredential, { reportFailure: false });
@@ -111,6 +120,7 @@ export function EnvironmentTransferPanel({
     });
   }
   function changeJson(value: string) {
+    setUnavailable([]);
     setJson(value);
     setPreview(null);
     setImportError("");
@@ -127,6 +137,39 @@ export function EnvironmentTransferPanel({
         "Invalid environment JSON. Check the version, addresses and expiration dates.",
       );
     }
+  }
+  async function pullLinked(environmentId: EnvironmentId) {
+    if (running.current) return;
+    running.current = true;
+    setBusy("pull");
+    setPreview(null);
+    setJson("");
+    setImported(null);
+    setUnavailable([]);
+    setImportError("");
+    await settleTransfer(async () => {
+      const result = await pull({
+        environmentId,
+        input: { excludeEnvironmentIds: [...catalog.entries.keys()] },
+      });
+      if (result._tag === "Failure") {
+        setImportError(
+          "Could not load linked environments. Check access management permission, enable Linked environments on the server, and update it if needed.",
+        );
+        return;
+      }
+      const prepared = prepareLinkedEnvironmentTransfer(
+        result.value,
+        new Set(catalog.entries.keys()),
+      );
+      setPreviewTime(Date.now());
+      setPreview(prepared.transfer);
+      setUnavailable(prepared.unavailable);
+      if (!prepared.transfer && !prepared.unavailable.length)
+        setImportError("No new linked environments to add.");
+    }, setImportError);
+    running.current = false;
+    setBusy(false);
   }
   async function exportSelected() {
     if (running.current) return;
@@ -237,6 +280,137 @@ export function EnvironmentTransferPanel({
   return (
     <View className="mt-5 gap-5">
       <SettingsSection
+        title="Add linked environments"
+        footer="Review linked machines, then connect directly from this device. Connect NetBird or Tailscale here when needed."
+      >
+        {environments
+          .filter((environment) => environment.connection.phase === "connected")
+          .map((environment) => (
+            <PullLinkedAction
+              key={environment.environmentId}
+              environmentId={environment.environmentId}
+              label={environment.label}
+              disabled={working}
+              onPull={pullLinked}
+            />
+          ))}
+      </SettingsSection>
+      <SettingsSection
+        title="Import environments"
+        footer="Open the file exported on another device or paste its contents. You can review each environment before anything is saved."
+      >
+        <ListActionRow
+          icon="doc.text"
+          label="Open JSON file"
+          disabled={working}
+          onPress={() => void openFile()}
+        />
+        <View className="bg-grouped-card px-4 py-3">
+          <AppTextInput
+            accessibilityLabel="Environment transfer JSON"
+            placeholder="Or paste the exported JSON here"
+            multiline
+            value={json}
+            editable={!working}
+            onChangeText={changeJson}
+            autoCapitalize="none"
+            autoCorrect={false}
+            className="max-h-48 min-h-24"
+          />
+        </View>
+        {preview === null ? (
+          <ListActionRow label="Preview import" disabled={working || !json} onPress={inspect} />
+        ) : null}
+      </SettingsSection>
+      {unavailable.map((entry) => (
+        <Notice
+          key={entry.environmentId}
+          tone="danger"
+          message={`${entry.label}: ${entry.reason}`}
+        />
+      ))}
+      {importError ? <Notice tone="danger" message={importError} /> : null}
+      {preview ? (
+        <SettingsSection title="Preview">
+          {rows.map(({ entry, status, key }, index) => (
+            <View key={key}>
+              <ListRowLayout
+                icon="server.rack"
+                label={entry.label}
+                description={
+                  status === "ready"
+                    ? `Code expires at ${formatExpiry(entry.expiresAt)}`
+                    : status === "duplicate"
+                      ? "Already on this device, will be skipped"
+                      : "Ask for a fresh export"
+                }
+                detail={environmentTransferStatusLabel[status]}
+                disabled={status !== "ready"}
+              />
+              {status === "ready" && entry.routes.length > 1 ? (
+                entry.routes.map((route, routeIndex) => (
+                  <SelectionRow
+                    key={route.url}
+                    leading={<View />}
+                    title={environmentTransferRouteLabel(route)}
+                    subtitle={route.url}
+                    selected={routeIndex === 0}
+                    disabled={working}
+                    onPress={() => chooseRoute(index, routeIndex)}
+                  />
+                ))
+              ) : (
+                <ListRowLayout
+                  leading={<View />}
+                  label={environmentTransferRouteLabel(entry.routes[0]!)}
+                  description={entry.routes[0]!.url}
+                  disabled={status !== "ready"}
+                />
+              )}
+            </View>
+          ))}
+          <ListActionRow
+            icon="tray.and.arrow.down"
+            label={
+              readyCount > 0 ? `Import ${plural(readyCount, "environment")}` : "Nothing to import"
+            }
+            disabled={working || readyCount === 0}
+            loading={busy === "import"}
+            onPress={() => void importSelected()}
+          />
+          <ListActionRow
+            label="Cancel"
+            disabled={working}
+            onPress={() => {
+              // The pasted JSON holds pairing codes; do not keep it after cancelling.
+              setPreview(null);
+              setJson("");
+              setImportError("");
+              setUnavailable([]);
+            }}
+          />
+        </SettingsSection>
+      ) : null}
+      {imported ? (
+        <SettingsSection
+          title="Import finished"
+          {...(importFailed
+            ? {
+                footer:
+                  "Successful imports are saved. For failures, check that the address is reachable from this device and ask for a fresh code if it expired or was already used.",
+              }
+            : {})}
+        >
+          {imported.map((row) => (
+            <ListRowLayout
+              key={row.key}
+              label={row.label}
+              detail={environmentTransferStatusLabel[row.status]}
+            />
+          ))}
+        </SettingsSection>
+      ) : null}
+      <SettingsSection
         title="Export environments"
         footer="Choose addresses the receiving device can reach; VPN addresses need NetBird or Tailscale there too. Each environment gets a one-time code valid for five minutes. Sign-ins and SSH settings stay here."
       >
@@ -336,114 +510,29 @@ export function EnvironmentTransferPanel({
         />
       ) : null}
       {exportError ? <Notice tone="danger" message={exportError} /> : null}
-
-      <SettingsSection
-        title="Import environments"
-        footer="Open the file exported on another device or paste its contents. You can review each environment before anything is saved."
-      >
-        <ListActionRow
-          icon="doc.text"
-          label="Open JSON file"
-          disabled={working}
-          onPress={() => void openFile()}
-        />
-        <View className="bg-grouped-card px-4 py-3">
-          <AppTextInput
-            accessibilityLabel="Environment transfer JSON"
-            placeholder="Or paste the exported JSON here"
-            multiline
-            value={json}
-            editable={!working}
-            onChangeText={changeJson}
-            autoCapitalize="none"
-            autoCorrect={false}
-            className="max-h-48 min-h-24"
-          />
-        </View>
-        {preview === null ? (
-          <ListActionRow label="Preview import" disabled={working || !json} onPress={inspect} />
-        ) : null}
-      </SettingsSection>
-      {importError ? <Notice tone="danger" message={importError} /> : null}
-      {preview ? (
-        <SettingsSection title="Preview">
-          {rows.map(({ entry, status, key }, index) => (
-            <View key={key}>
-              <ListRowLayout
-                icon="server.rack"
-                label={entry.label}
-                description={
-                  status === "ready"
-                    ? `Code expires at ${formatExpiry(entry.expiresAt)}`
-                    : status === "duplicate"
-                      ? "Already on this device, will be skipped"
-                      : "Ask for a fresh export"
-                }
-                detail={environmentTransferStatusLabel[status]}
-                disabled={status !== "ready"}
-              />
-              {status === "ready" && entry.routes.length > 1 ? (
-                entry.routes.map((route, routeIndex) => (
-                  <SelectionRow
-                    key={route.url}
-                    leading={<View />}
-                    title={environmentTransferRouteLabel(route)}
-                    subtitle={route.url}
-                    selected={routeIndex === 0}
-                    disabled={working}
-                    onPress={() => chooseRoute(index, routeIndex)}
-                  />
-                ))
-              ) : (
-                <ListRowLayout
-                  leading={<View />}
-                  label={environmentTransferRouteLabel(entry.routes[0]!)}
-                  description={entry.routes[0]!.url}
-                  disabled={status !== "ready"}
-                />
-              )}
-            </View>
-          ))}
-          <ListActionRow
-            icon="tray.and.arrow.down"
-            label={
-              readyCount > 0 ? `Import ${plural(readyCount, "environment")}` : "Nothing to import"
-            }
-            disabled={working || readyCount === 0}
-            loading={busy === "import"}
-            onPress={() => void importSelected()}
-          />
-          <ListActionRow
-            label="Cancel"
-            disabled={working}
-            onPress={() => {
-              // The pasted JSON holds pairing codes; do not keep it after cancelling.
-              setPreview(null);
-              setJson("");
-              setImportError("");
-            }}
-          />
-        </SettingsSection>
-      ) : null}
-      {imported ? (
-        <SettingsSection
-          title="Import finished"
-          {...(importFailed
-            ? {
-                footer:
-                  "Successful imports are saved. For failures, check that the address is reachable from this device and ask for a fresh code if it expired or was already used.",
-              }
-            : {})}
-        >
-          {imported.map((row) => (
-            <ListRowLayout
-              key={row.key}
-              label={row.label}
-              detail={environmentTransferStatusLabel[row.status]}
-            />
-          ))}
-        </SettingsSection>
-      ) : null}
     </View>
+  );
+}
+
+function PullLinkedAction({
+  environmentId,
+  label,
+  disabled,
+  onPull,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly label: string;
+  readonly disabled: boolean;
+  readonly onPull: (environmentId: EnvironmentId) => Promise<void>;
+}) {
+  const allowed = useAtomValue(peerLinkEnvironment.exportTransfer.permissionAtom(environmentId));
+  return (
+    <ListActionRow
+      icon="tray.and.arrow.down"
+      label={`Add environments linked to ${label}`}
+      description={allowed ? undefined : "Requires access management permission"}
+      disabled={disabled || !allowed}
+      onPress={() => void onPull(environmentId)}
+    />
   );
 }

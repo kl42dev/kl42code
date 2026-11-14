@@ -1,4 +1,8 @@
 import {
+  LinkedEnvironmentTransferInput,
+  LinkedEnvironmentTransferResult,
+} from "./environmentTransfer.ts";
+import {
   ProjectSetupInspectInput,
   ProjectSetupInventory,
   ProjectSetupPreviewInput,
@@ -544,6 +548,7 @@ export const WS_METHODS = {
   serverGetDatabaseStorage: "server.getDatabaseStorage",
   serverReclaimDatabaseSpace: "server.reclaimDatabaseSpace",
   peerLinksList: "peerLinks.list",
+  peerLinksExportTransfer: "peerLinks.exportTransfer",
   peerLinksLink: "peerLinks.link",
   peerLinksUnlink: "peerLinks.unlink",
   peerLinksAnswerRequest: "peerLinks.answerRequest",
@@ -860,6 +865,12 @@ const WsServerReclaimDatabaseSpaceRpc = Rpc.make(WS_METHODS.serverReclaimDatabas
 const WsPeerLinksListRpc = Rpc.make(WS_METHODS.peerLinksList, {
   payload: Schema.Struct({}),
   success: Schema.Struct({ links: Schema.Array(PeerLinkSummary) }),
+  error: Schema.Union([PeerLinkError, EnvironmentAuthorizationError]),
+});
+
+const WsPeerLinksExportTransferRpc = Rpc.make(WS_METHODS.peerLinksExportTransfer, {
+  payload: LinkedEnvironmentTransferInput,
+  success: LinkedEnvironmentTransferResult,
   error: Schema.Union([PeerLinkError, EnvironmentAuthorizationError]),
 });
 
@@ -2186,6 +2197,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsServerReclaimDatabaseSpaceRpc,
   WsServerUpdateSettingsRpc,
   WsPeerLinksListRpc,
+  WsPeerLinksExportTransferRpc,
   WsPeerLinksLinkRpc,
   WsPeerLinksUnlinkRpc,
   WsPeerLinksAnswerRequestRpc,

@@ -7,6 +7,7 @@ import {
   decodeEnvironmentTransfer,
   type EnvironmentId,
   type EnvironmentTransfer,
+  type LinkedEnvironmentTransferResult,
   resolveEnvironmentMachineKind,
 } from "@t3tools/contracts";
 import {
@@ -16,12 +17,14 @@ import {
   environmentTransferStatusLabel,
   environmentTransferUnavailableReason,
   previewEnvironmentTransfer,
+  prepareLinkedEnvironmentTransfer,
 } from "@t3tools/client-runtime/connection";
 import * as DateTime from "effect/DateTime";
 import { environmentCatalog } from "../../connection/catalog";
 import { isDesktopLocalConnectionTarget } from "../../connection/desktopLocal";
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import type { EnvironmentPresentation } from "../../state/environments";
+import { peerLinkEnvironment } from "../../state/peerLinks";
 import { transferAuth, importTransfer } from "../../state/environmentTransfer";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useEnvironmentsWithScope } from "../../state/session";
@@ -105,8 +108,12 @@ export function EnvironmentTransferPanel({
   const [preview, setPreview] = useState<EnvironmentTransfer | null>(null);
   const [previewTime, setPreviewTime] = useState(0);
   const [importError, setImportError] = useState("");
+  const [unavailable, setUnavailable] = useState<LinkedEnvironmentTransferResult["unavailable"]>(
+    [],
+  );
+  const pull = useAtomCommand(peerLinkEnvironment.exportTransfer, { reportFailure: false });
   const [imported, setImported] = useState<ImportResult | null>(null);
-  const [busy, setBusy] = useState<false | "export" | "import">(false);
+  const [busy, setBusy] = useState<false | "export" | "import" | "pull">(false);
   const working = busy !== false;
   const running = useRef(false);
   const fileInput = useRef<HTMLInputElement>(null);
@@ -148,6 +155,7 @@ export function EnvironmentTransferPanel({
     });
   }
   function changeJson(value: string) {
+    setUnavailable([]);
     setJson(value);
     setPreview(null);
     setImportError("");
@@ -164,6 +172,39 @@ export function EnvironmentTransferPanel({
         "Invalid environment JSON. Check the version, addresses and expiration dates.",
       );
     }
+  }
+  async function pullLinked(environmentId: EnvironmentId) {
+    if (running.current) return;
+    running.current = true;
+    setBusy("pull");
+    setPreview(null);
+    setJson("");
+    setImported(null);
+    setUnavailable([]);
+    setImportError("");
+    await settleTransfer(async () => {
+      const result = await pull({
+        environmentId,
+        input: { excludeEnvironmentIds: [...catalog.entries.keys()] },
+      });
+      if (result._tag === "Failure") {
+        setImportError(
+          "Could not load linked environments. Check access management permission, enable Linked environments on the server, and update it if needed.",
+        );
+        return;
+      }
+      const prepared = prepareLinkedEnvironmentTransfer(
+        result.value,
+        new Set(catalog.entries.keys()),
+      );
+      setPreviewTime(Date.now());
+      setPreview(prepared.transfer);
+      setUnavailable(prepared.unavailable);
+      if (!prepared.transfer && !prepared.unavailable.length)
+        setImportError("No new linked environments to add.");
+    }, setImportError);
+    running.current = false;
+    setBusy(false);
   }
   async function exportSelected() {
     if (running.current) return;
@@ -257,6 +298,197 @@ export function EnvironmentTransferPanel({
 
   return (
     <>
+      <SettingsSection title="Add linked environments">
+        <SettingsRow
+          title="Use a connected environment’s links"
+          description="Review its linked machines, then connect directly from this device. VPN addresses require NetBird or Tailscale on this device."
+        />
+        {environments
+          .filter((environment) => environment.connection.phase === "connected")
+          .map((environment) => (
+            <PullLinkedAction
+              key={environment.environmentId}
+              environmentId={environment.environmentId}
+              label={environment.label}
+              disabled={working}
+              onPull={pullLinked}
+            />
+          ))}
+      </SettingsSection>
+      <SettingsSection title="Import environments">
+        <SettingsRow
+          title="Environment JSON"
+          description="Open the file exported on another device or paste its contents. You can review each environment before anything is saved."
+          control={
+            <>
+              <input
+                ref={fileInput}
+                type="file"
+                accept="application/json,.json"
+                className="sr-only"
+                tabIndex={-1}
+                aria-hidden
+                disabled={working}
+                onChange={(event) => {
+                  const file = event.target.files?.[0];
+                  event.target.value = "";
+                  if (!file) return;
+                  if (file.size > 1_000_000) {
+                    setImportError("File is too large.");
+                    return;
+                  }
+                  void file
+                    .text()
+                    .then(changeJson)
+                    .catch(() => setImportError("Could not read file."));
+                }}
+              />
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={working}
+                onClick={() => fileInput.current?.click()}
+              >
+                <FileJsonIcon />
+                Open file
+              </Button>
+            </>
+          }
+        >
+          <div className="space-y-2 pt-1 pb-2">
+            <Textarea
+              aria-label="Environment transfer JSON"
+              placeholder="Or paste the exported JSON here"
+              value={json}
+              disabled={working}
+              onChange={(event) => changeJson(event.target.value)}
+              rows={4}
+            />
+            {importError ? (
+              <p role="alert" className="text-xs text-destructive-foreground">
+                {importError}
+              </p>
+            ) : null}
+            {preview === null ? (
+              <div className="flex justify-end">
+                <Button variant="secondary" size="sm" disabled={working || !json} onClick={inspect}>
+                  Preview import
+                </Button>
+              </div>
+            ) : null}
+          </div>
+        </SettingsRow>
+        {unavailable.map((entry) => (
+          <SettingsRow
+            key={entry.environmentId}
+            title={`${entry.label}: unavailable`}
+            description={entry.reason}
+          />
+        ))}
+        {rows.map(({ entry, status, key }, index) => (
+          <EnvironmentRow
+            key={key}
+            kind="server"
+            label={entry.label}
+            dimmed={status !== "ready"}
+            subtitle={
+              status === "ready"
+                ? `Code expires at ${formatExpiry(entry.expiresAt)}`
+                : status === "duplicate"
+                  ? "Already on this device, will be skipped"
+                  : "Ask for a fresh export"
+            }
+            detail={
+              status === "ready" && entry.routes.length > 1 ? (
+                <div className="max-w-md pt-1.5">
+                  <Select
+                    value={entry.routes[0]!.url}
+                    disabled={working}
+                    onValueChange={(url) => {
+                      if (url !== null) chooseRoute(index, url as string);
+                    }}
+                  >
+                    <SelectTrigger size="sm" aria-label={`Route for ${entry.label}`}>
+                      <SelectValue>
+                        {(url: string) => {
+                          const route = entry.routes.find((candidate) => candidate.url === url);
+                          return route
+                            ? `${environmentTransferRouteLabel(route)} · ${route.url}`
+                            : url;
+                        }}
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectPopup>
+                      {entry.routes.map((route) => (
+                        <SelectItem key={route.url} value={route.url}>
+                          {environmentTransferRouteLabel(route)} · {route.url}
+                        </SelectItem>
+                      ))}
+                    </SelectPopup>
+                  </Select>
+                </div>
+              ) : (
+                <p className="truncate text-xs text-muted-foreground">
+                  {environmentTransferRouteLabel(entry.routes[0]!)} · {entry.routes[0]!.url}
+                </p>
+              )
+            }
+          >
+            <Badge variant={STATUS_BADGE[status]}>{environmentTransferStatusLabel[status]}</Badge>
+          </EnvironmentRow>
+        ))}
+        {preview ? (
+          <div className="flex items-center justify-end gap-2 px-3 py-3 sm:px-4">
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={working}
+              onClick={() => {
+                // The pasted JSON holds pairing codes; do not keep it after cancelling.
+                setPreview(null);
+                setJson("");
+                setImportError("");
+                setUnavailable([]);
+              }}
+            >
+              Cancel
+            </Button>
+            <Button
+              size="sm"
+              disabled={working || readyCount === 0}
+              onClick={() => void importSelected()}
+            >
+              {busy === "import"
+                ? "Importing…"
+                : readyCount > 0
+                  ? `Import ${plural(readyCount, "environment")}`
+                  : "Nothing to import"}
+            </Button>
+          </div>
+        ) : null}
+        {imported ? (
+          <SettingsRow
+            role="status"
+            title="Import finished"
+            description={
+              importFailed
+                ? "Successful imports are saved. For failures, check that the address is reachable from this device and ask for a fresh code if it expired or was already used."
+                : undefined
+            }
+          >
+            <ul className="pb-2">
+              {imported.rows.map((row) => (
+                <li key={row.key} className="flex items-center justify-between gap-3 py-1 text-xs">
+                  <span className="min-w-0 truncate text-foreground">{row.label}</span>
+                  <Badge variant={STATUS_BADGE[row.status]}>
+                    {environmentTransferStatusLabel[row.status]}
+                  </Badge>
+                </li>
+              ))}
+            </ul>
+          </SettingsRow>
+        ) : null}
+      </SettingsSection>
       <SettingsSection title="Export environments">
         <SettingsRow
           title="Share with another device"
@@ -391,172 +623,31 @@ export function EnvironmentTransferPanel({
           />
         ) : null}
       </SettingsSection>
-      <SettingsSection title="Import environments">
-        <SettingsRow
-          title="Environment JSON"
-          description="Open the file exported on another device or paste its contents. You can review each environment before anything is saved."
-          control={
-            <>
-              <input
-                ref={fileInput}
-                type="file"
-                accept="application/json,.json"
-                className="sr-only"
-                tabIndex={-1}
-                aria-hidden
-                disabled={working}
-                onChange={(event) => {
-                  const file = event.target.files?.[0];
-                  event.target.value = "";
-                  if (!file) return;
-                  if (file.size > 1_000_000) {
-                    setImportError("File is too large.");
-                    return;
-                  }
-                  void file
-                    .text()
-                    .then(changeJson)
-                    .catch(() => setImportError("Could not read file."));
-                }}
-              />
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={working}
-                onClick={() => fileInput.current?.click()}
-              >
-                <FileJsonIcon />
-                Open file
-              </Button>
-            </>
-          }
-        >
-          <div className="space-y-2 pt-1 pb-2">
-            <Textarea
-              aria-label="Environment transfer JSON"
-              placeholder="Or paste the exported JSON here"
-              value={json}
-              disabled={working}
-              onChange={(event) => changeJson(event.target.value)}
-              rows={4}
-            />
-            {importError ? (
-              <p role="alert" className="text-xs text-destructive-foreground">
-                {importError}
-              </p>
-            ) : null}
-            {preview === null ? (
-              <div className="flex justify-end">
-                <Button variant="secondary" size="sm" disabled={working || !json} onClick={inspect}>
-                  Preview import
-                </Button>
-              </div>
-            ) : null}
-          </div>
-        </SettingsRow>
-        {rows.map(({ entry, status, key }, index) => (
-          <EnvironmentRow
-            key={key}
-            kind="server"
-            label={entry.label}
-            dimmed={status !== "ready"}
-            subtitle={
-              status === "ready"
-                ? `Code expires at ${formatExpiry(entry.expiresAt)}`
-                : status === "duplicate"
-                  ? "Already on this device, will be skipped"
-                  : "Ask for a fresh export"
-            }
-            detail={
-              status === "ready" && entry.routes.length > 1 ? (
-                <div className="max-w-md pt-1.5">
-                  <Select
-                    value={entry.routes[0]!.url}
-                    disabled={working}
-                    onValueChange={(url) => {
-                      if (url !== null) chooseRoute(index, url as string);
-                    }}
-                  >
-                    <SelectTrigger size="sm" aria-label={`Route for ${entry.label}`}>
-                      <SelectValue>
-                        {(url: string) => {
-                          const route = entry.routes.find((candidate) => candidate.url === url);
-                          return route
-                            ? `${environmentTransferRouteLabel(route)} · ${route.url}`
-                            : url;
-                        }}
-                      </SelectValue>
-                    </SelectTrigger>
-                    <SelectPopup>
-                      {entry.routes.map((route) => (
-                        <SelectItem key={route.url} value={route.url}>
-                          {environmentTransferRouteLabel(route)} · {route.url}
-                        </SelectItem>
-                      ))}
-                    </SelectPopup>
-                  </Select>
-                </div>
-              ) : (
-                <p className="truncate text-xs text-muted-foreground">
-                  {environmentTransferRouteLabel(entry.routes[0]!)} · {entry.routes[0]!.url}
-                </p>
-              )
-            }
-          >
-            <Badge variant={STATUS_BADGE[status]}>{environmentTransferStatusLabel[status]}</Badge>
-          </EnvironmentRow>
-        ))}
-        {preview ? (
-          <div className="flex items-center justify-end gap-2 px-3 py-3 sm:px-4">
-            <Button
-              variant="ghost"
-              size="sm"
-              disabled={working}
-              onClick={() => {
-                // The pasted JSON holds pairing codes; do not keep it after cancelling.
-                setPreview(null);
-                setJson("");
-                setImportError("");
-              }}
-            >
-              Cancel
-            </Button>
-            <Button
-              size="sm"
-              disabled={working || readyCount === 0}
-              onClick={() => void importSelected()}
-            >
-              {busy === "import"
-                ? "Importing…"
-                : readyCount > 0
-                  ? `Import ${plural(readyCount, "environment")}`
-                  : "Nothing to import"}
-            </Button>
-          </div>
-        ) : null}
-        {imported ? (
-          <SettingsRow
-            role="status"
-            title="Import finished"
-            description={
-              importFailed
-                ? "Successful imports are saved. For failures, check that the address is reachable from this device and ask for a fresh code if it expired or was already used."
-                : undefined
-            }
-          >
-            <ul className="pb-2">
-              {imported.rows.map((row) => (
-                <li key={row.key} className="flex items-center justify-between gap-3 py-1 text-xs">
-                  <span className="min-w-0 truncate text-foreground">{row.label}</span>
-                  <Badge variant={STATUS_BADGE[row.status]}>
-                    {environmentTransferStatusLabel[row.status]}
-                  </Badge>
-                </li>
-              ))}
-            </ul>
-          </SettingsRow>
-        ) : null}
-      </SettingsSection>
     </>
+  );
+}
+
+function PullLinkedAction({
+  environmentId,
+  label,
+  disabled,
+  onPull,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly label: string;
+  readonly disabled: boolean;
+  readonly onPull: (environmentId: EnvironmentId) => Promise<void>;
+}) {
+  const allowed = useAtomValue(peerLinkEnvironment.exportTransfer.permissionAtom(environmentId));
+  return (
+    <SettingsRow
+      title={`Add environments linked to ${label}`}
+      description={allowed ? undefined : "Requires access management permission"}
+      control={
+        <Button disabled={disabled || !allowed} onClick={() => void onPull(environmentId)}>
+          Review linked environments
+        </Button>
+      }
+    />
   );
 }
