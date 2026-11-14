@@ -1,8 +1,6 @@
 import {
   AuthMcpClientAccess,
-  AuthPairingCredentialResult,
   AuthPeerDeviceShareScope,
-  type EnvironmentTransfer,
   type LinkedEnvironmentTransferInput,
   type LinkedEnvironmentTransferResult,
   AuthMcpRegistrationError,
@@ -35,21 +33,17 @@ import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
-import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientError from "effect/http/HttpClientError";
 import * as HttpApi from "effect/http-api/HttpApi";
 import * as HttpApiClient from "effect/http-api/HttpApiClient";
-import {
-  isLocalLoopbackHost,
-  isTailnetHost,
-  normalizeHostname,
-} from "@t3tools/shared/hostClassification";
+import { isLocalLoopbackHost, isTailnetHost } from "@t3tools/shared/hostClassification";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { isTrustedOverlayHost } from "./wsOverlayHosts.ts";
+import { makeExportTransfer } from "./wsLinkedEnvironmentTransfer.ts";
 
 const PeerHttpApi = HttpApi.make(EnvironmentHttpApi.identifier)
   .add(EnvironmentHttpApi.groups.metadata)
@@ -145,9 +139,6 @@ interface PeerLinkRow {
 const decodeUrls = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Array(Schema.String)));
 const encodeUrls = Schema.encodeEffect(Schema.fromJsonString(Schema.Array(Schema.String)));
 const decodeAccess = Schema.decodeUnknownEffect(AuthMcpClientAccess);
-const decodePairingCredential = Schema.decodeUnknownEffect(
-  Schema.toCodecJson(AuthPairingCredentialResult),
-);
 
 /** Fails with a fixed storage error that keeps its cause; the log gets the details. */
 const failStorage = (cause: unknown) =>
@@ -749,113 +740,11 @@ const make = Effect.gen(function* () {
     },
   );
 
-  const exportTransfer: PeerLinks["Service"]["exportTransfer"] = Effect.fn(
-    "PeerLinks.exportTransfer",
-  )(function* (input) {
-    if (!(yield* enabled))
-      return yield* new PeerLinkError({ reason: "disabled", message: LINKED_ENVIRONMENTS_OFF });
-    const excluded = new Set(input.excludeEnvironmentIds);
-    const links = (yield* Effect.forEach(yield* readRows, toLink)).filter(
-      (link) => !excluded.has(link.environmentId),
-    );
-    const results = yield* Effect.forEach(
-      links,
-      (link, index) =>
-        Effect.gen(function* () {
-          const unavailable = (reason: string) => ({
-            environmentId: link.environmentId,
-            label: link.label,
-            reason,
-          });
-          if (index >= 100)
-            return { unavailable: unavailable("Pull up to 100 environments at a time.") };
-          const routes = [...new Set(link.urls)]
-            .flatMap((value) => {
-              const url = URL.parse(value);
-              if (
-                !url ||
-                !["http:", "https:"].includes(url.protocol) ||
-                url.username ||
-                url.password ||
-                url.search ||
-                url.hash ||
-                url.pathname !== "/"
-              )
-                return [];
-              const host = normalizeHostname(url.hostname);
-              if (
-                isLocalLoopbackHost(host) ||
-                host.endsWith(".localhost") ||
-                host === "0.0.0.0" ||
-                host === "::" ||
-                host.startsWith("::ffff:7f") ||
-                host.startsWith("::ffff:127.")
-              )
-                return [];
-              return [{ kind: "other" as const, url: url.origin }];
-            })
-            .slice(0, 16);
-          if (!routes.length)
-            return {
-              unavailable: unavailable(
-                "No direct address reachable from another device. Add a VPN or LAN route to this link.",
-              ),
-            };
-          if (link.access !== "full-access")
-            return {
-              unavailable: unavailable(
-                "Re-link with full access and sharing allowed on the target.",
-              ),
-            };
-          const attempt = Effect.gen(function* () {
-            const resolved = yield* resolve(link.environmentId);
-            return yield* Effect.gen(function* () {
-              const response = yield* peerHttpClient.execute(
-                HttpClientRequest.post(`${resolved.url}/api/auth/peer-pairing-token`).pipe(
-                  HttpClientRequest.bearerToken(resolved.token),
-                ),
-              );
-              if (response.status !== 200)
-                return {
-                  unavailable: unavailable(
-                    response.status === 401 || response.status === 403
-                      ? "Re-link with sharing allowed on the target environment."
-                      : response.status === 404
-                        ? "Update the linked environment to support device sharing."
-                        : "The linked environment could not create a pairing code.",
-                  ),
-                };
-              const code = yield* decodePairingCredential(yield* response.json);
-              return {
-                entry: {
-                  environmentId: link.environmentId,
-                  label: resolved.link.label,
-                  routes,
-                  pairingCode: code.credential,
-                  expiresAt: DateTime.formatIso(code.expiresAt),
-                } satisfies EnvironmentTransfer["environments"][number],
-              };
-            }).pipe(Effect.timeout(Duration.seconds(10)));
-          });
-          return yield* attempt.pipe(
-            Effect.orElseSucceed(() => ({
-              unavailable: unavailable(
-                "The linked environment is unreachable, expired, or incompatible. Check its connection and re-link if needed.",
-              ),
-            })),
-          );
-        }),
-      { concurrency: 8 },
-    );
-    const environments = results.flatMap((result) =>
-      "entry" in result && result.entry ? [result.entry] : [],
-    );
-    return {
-      transfer: environments.length ? { version: 1, environments } : null,
-      unavailable: results.flatMap((result) =>
-        "unavailable" in result && result.unavailable ? [result.unavailable] : [],
-      ),
-    };
+  const exportTransfer = makeExportTransfer({
+    enabled,
+    links: Effect.flatMap(readRows, (rows) => Effect.forEach(rows, toLink)),
+    resolve,
+    httpClient: peerHttpClient,
   });
 
   const recordOutcome: PeerLinks["Service"]["recordOutcome"] = (environmentId, outcome) =>
