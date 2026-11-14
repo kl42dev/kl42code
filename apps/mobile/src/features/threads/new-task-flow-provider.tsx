@@ -68,6 +68,7 @@ import {
 } from "../../state/use-model-option-memory";
 import { useBranches, usePaginatedBranches } from "../../state/queries";
 import { vcsEnvironment } from "../../state/vcs";
+import { useSelectedCheckoutStatus } from "./useSelectedCheckoutStatus";
 import { type QueuedThreadMessage } from "../../state/thread-outbox";
 import {
   setPendingConnectionError,
@@ -415,18 +416,6 @@ export function NewTaskFlowProvider(
   const workspaceMode = workspaceSelection.mode;
   const selectedBranchName = workspaceSelection.branch;
   const selectedWorktreePath = workspaceSelection.worktreePath;
-  const selectedCheckoutStatus = useEnvironmentQuery(
-    props.active !== false &&
-      selectedProject !== null &&
-      workspaceMode === "local" &&
-      selectedWorktreePath !== null
-      ? vcsEnvironment.status({
-          environmentId: selectedProject.environmentId,
-          input: { cwd: selectedWorktreePath },
-        })
-      : null,
-  );
-  const checkoutStatus = selectedWorktreePath ? selectedCheckoutStatus.data : projectGitStatus.data;
   // A new worktree does not exist yet, so the project root stands in for it.
   const workspaceCwd =
     (workspaceMode === "worktree"
@@ -621,6 +610,13 @@ export function NewTaskFlowProvider(
     });
   };
 
+  const selectedCheckoutStatus = useSelectedCheckoutStatus(
+    props.active !== false && selectedProject !== null && workspaceMode === "local"
+      ? selectedProject.environmentId
+      : null,
+    selectedWorktreePath,
+  );
+  const checkoutStatus = selectedWorktreePath ? selectedCheckoutStatus.data : projectGitStatus.data;
   const openScratch = useAtomCommand(projectEnvironment.openScratch, { reportFailure: false });
   const prepareTriage = usePrepareTriage();
   const [switchingToEnvironmentId, setSwitchingToEnvironmentId] = useState<EnvironmentId | null>(
