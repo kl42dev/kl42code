@@ -1,6 +1,7 @@
 import {
   type AuthEnvironmentScope,
   AuthStandardClientScopes,
+  AuthPeerDeviceShareScope,
   ExecutionEnvironmentDescriptor,
   ORCHESTRATION_PROTOCOL_VERSION,
   PortSchema,
@@ -486,6 +487,12 @@ const tailscaleServePortFlag = Flag.Int("tailscale-serve-port").pipe(
 export const pairCommand = Command.make("pair", {
   baseDir: baseDirFlag,
   scopes: authScopesFlag(AuthStandardClientScopes),
+  allowDeviceSharing: Flag.Boolean("allow-device-sharing").pipe(
+    Flag.withDescription(
+      "Allow a full-access peer link to pair other devices with standard-client access. Revoke the link session to stop sharing.",
+    ),
+    Flag.withDefault(false),
+  ),
   ttl: ttlFlag,
   label: labelFlag,
   tailscale: tailscaleFlag,
@@ -549,7 +556,7 @@ export const pairCommand = Command.make("pair", {
       const config = yield* makePairServerConfig({ target, logLevel });
       const issued = yield* mintPairingLink({
         config,
-        scopes: flags.scopes,
+        scopes: [...flags.scopes, ...(flags.allowDeviceSharing ? [AuthPeerDeviceShareScope] : [])],
         ttl: flags.ttl,
         label: flags.label,
       });

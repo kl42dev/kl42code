@@ -4,6 +4,7 @@ import {
   environmentTransferRouteLabel,
   environmentTransferUnavailableReason,
   previewEnvironmentTransfer,
+  prepareLinkedEnvironmentTransfer,
 } from "./transfer.ts";
 import { EnvironmentId } from "@t3tools/contracts";
 import * as Option from "effect/Option";
@@ -131,4 +132,44 @@ it("explains why an environment has no address to transfer", () => {
     "T3 Connect only, no address to transfer",
     "Local or T3 Connect only, no address to transfer",
   ]);
+});
+
+it("filters saved environments from linked transfer results", () => {
+  const entry = decodeEnvironmentTransfer(
+    JSON.stringify({
+      version: 1,
+      environments: [
+        {
+          environmentId: "one",
+          label: "One",
+          routes: [{ kind: "other", url: "http://100.80.1.1:3773" }],
+          pairingCode: "first",
+          expiresAt: "2099-01-01T00:00:00Z",
+        },
+      ],
+    }),
+  ).environments[0]!;
+  const unavailable = {
+    environmentId: EnvironmentId.make("offline"),
+    label: "Offline",
+    reason: "Unreachable",
+  };
+  const result = prepareLinkedEnvironmentTransfer(
+    {
+      transfer: {
+        version: 1,
+        environments: [entry, { ...entry, environmentId: EnvironmentId.make("saved") }],
+      },
+      unavailable: [unavailable, { ...unavailable, environmentId: EnvironmentId.make("saved") }],
+    },
+    new Set([EnvironmentId.make("saved")]),
+  );
+  expect(result.transfer?.environments).toEqual([entry]);
+  expect(result.unavailable).toEqual([unavailable]);
+  expect(
+    prepareLinkedEnvironmentTransfer(
+      result,
+      new Set([entry.environmentId, unavailable.environmentId]),
+    ),
+  ).toEqual({ transfer: null, unavailable: [] });
 });

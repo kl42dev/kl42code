@@ -1,9 +1,16 @@
 import { type PeerLinkSummary, WS_METHODS } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
+import * as Schema from "effect/Schema";
 import * as Effect from "effect/Effect";
 import { Atom } from "effect/reactivity";
 
+import {
+  getInitialServerConfig,
+  requestGuarded,
+  EnvironmentRpcUnavailableError,
+} from "../rpc/client.ts";
+import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import type { EnvironmentRegistry } from "../connection/registry.ts";
 import { createEnvironmentRpcCommand, createEnvironmentRpcQueryAtomFamily } from "./runtime.ts";
 
@@ -18,6 +25,29 @@ export function createPeerLinkEnvironmentAtoms<R, E>(
   });
   return {
     list,
+    exportTransfer: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:peer-links:export-transfer",
+      tag: WS_METHODS.peerLinksExportTransfer,
+      execute: Effect.fn("peerLinks.exportTransfer")(function* (input) {
+        const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
+        const config = yield* getInitialServerConfig().pipe(
+          Effect.mapError(
+            () =>
+              new EnvironmentRpcUnavailableError({
+                environmentId: supervisor.target.environmentId,
+                message: "Could not read this server’s device-sharing capability.",
+              }),
+          ),
+        );
+        if (config.environment.capabilities.peerDeviceSharing !== true) {
+          return yield* new EnvironmentRpcUnavailableError({
+            environmentId: supervisor.target.environmentId,
+            message: "Update this server to add its linked environments.",
+          });
+        }
+        return yield* requestGuarded(WS_METHODS.peerLinksExportTransfer, input);
+      }),
+    }),
     link: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:peer-links:link",
       tag: WS_METHODS.peerLinksLink,
@@ -66,4 +96,12 @@ export function peerLinkHealth(link: PeerLinkSummary, now: DateTime.Utc): PeerLi
   if (link.lastError !== null) return { kind: "failing", detail: link.lastError };
   const days = Math.ceil(Duration.toDays(DateTime.distance(now, link.expiresAt)));
   return { kind: "reachable", expiresInDays: days <= EXPIRY_WARNING_DAYS ? days : null };
+}
+
+const isRpcUnavailableError = Schema.is(EnvironmentRpcUnavailableError);
+
+export function linkedEnvironmentTransferFailureMessage(error: unknown): string {
+  return isRpcUnavailableError(error)
+    ? error.message
+    : "Could not load linked environments. Check that this connection has all standard-client permissions and Linked environments is enabled.";
 }

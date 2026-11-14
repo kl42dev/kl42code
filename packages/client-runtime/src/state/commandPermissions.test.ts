@@ -11,6 +11,7 @@ import {
   AuthFilesystemWriteScope,
   AuthAccessReadScope,
   AuthAccessWriteScope,
+  AuthStandardClientScopes,
   AuthEnvironmentMaintainScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
@@ -36,7 +37,10 @@ import { EnvironmentRegistry } from "../connection/registry.ts";
 import { createCommandPermissions } from "./commandPermissions.ts";
 import { createEnvironmentRpcCommand } from "./runtime.ts";
 import { AVAILABLE_CONNECTION_STATE, BearerConnectionTarget } from "../connection/model.ts";
-import { createPeerLinkEnvironmentAtoms } from "./peerLinks.ts";
+import {
+  linkedEnvironmentTransferFailureMessage,
+  createPeerLinkEnvironmentAtoms,
+} from "./peerLinks.ts";
 
 vi.mock("./session.ts", () => ({
   createEnvironmentSessionAtoms: () => ({ sessionStateAtom: sessions }),
@@ -447,6 +451,9 @@ it.effect(
         let links: ReadonlyArray<PeerLinkSummary> = [];
         const client = {
           [WS_METHODS.peerLinksList]: () => Effect.sync(() => ({ links })),
+          [WS_METHODS.peerLinksExportTransfer]: vi.fn(() =>
+            Effect.succeed({ transfer: null, unavailable: [] }),
+          ),
           [WS_METHODS.peerLinksLink]: vi.fn(() =>
             Effect.sync(() => {
               links = [peer];
@@ -460,13 +467,21 @@ it.effect(
             }),
           ),
         };
+        let supportsSharing = true;
         const supervisor = {
           target: new BearerConnectionTarget({
             environmentId: env,
             label: "Test",
             connectionId: "test",
           }),
-          session: yield* SubscriptionRef.make(Option.some({ client } as unknown as RpcSession)),
+          session: yield* SubscriptionRef.make(
+            Option.some({
+              client,
+              initialConfig: Effect.sync(() => ({
+                environment: { capabilities: { peerDeviceSharing: supportsSharing } },
+              })),
+            } as unknown as RpcSession),
+          ),
           state: yield* SubscriptionRef.make({
             ...AVAILABLE_CONNECTION_STATE,
             phase: "connected" as const,
@@ -493,8 +508,8 @@ it.effect(
             sessions(env),
             AsyncResult.success({
               ...grant(false),
-              scopes: [AuthAccessReadScope, ...(writable ? [AuthAccessWriteScope] : [])],
-              permissions: [AuthAccessReadScope, ...(writable ? [AuthAccessWriteScope] : [])],
+              scopes: writable ? AuthStandardClientScopes : [AuthAccessReadScope],
+              permissions: writable ? AuthStandardClientScopes : [AuthAccessReadScope],
             }),
           );
         registry.mount(sessions(other));
@@ -506,6 +521,24 @@ it.effect(
             permissions: [AuthAccessWriteScope],
           }),
         );
+        setAccess(false);
+        registry.set(
+          sessions(env),
+          AsyncResult.success({
+            ...grant(false),
+            scopes: [AuthOrchestrationReadScope, AuthAccessWriteScope],
+            permissions: [AuthOrchestrationReadScope, AuthAccessWriteScope],
+          }),
+        );
+        const pull = Effect.promise(() =>
+          peerLinks.exportTransfer.run(registry, {
+            environmentId: env,
+            input: { excludeEnvironmentIds: [] },
+          }),
+        );
+        expect(registry.get(peerLinks.exportTransfer.permissionAtom(env))).toBe(false);
+        expect((yield* pull)._tag).toBe("Failure");
+        expect(client[WS_METHODS.peerLinksExportTransfer]).not.toHaveBeenCalled();
         setAccess(false);
         expect(yield* readLinks).toEqual({ links: [] });
         const linkInput = { url: peer.urls[0]!, pairingCode: "test-code", access: peer.access };
@@ -529,6 +562,21 @@ it.effect(
         }
         expect(client[WS_METHODS.peerLinksLink]).not.toHaveBeenCalled();
         setAccess(true);
+        expect(registry.get(peerLinks.exportTransfer.permissionAtom(env))).toBe(true);
+        expect(registry.get(peerLinks.exportTransfer.permissionAtom(other))).toBe(false);
+        expect((yield* pull)._tag).toBe("Success");
+        supportsSharing = false;
+        const unsupported = yield* pull;
+        expect(unsupported._tag).toBe("Failure");
+        if (unsupported._tag === "Failure") {
+          const error = Cause.squash(unsupported.cause);
+          expect(error).toMatchObject({ _tag: "EnvironmentRpcUnavailableError" });
+          expect(linkedEnvironmentTransferFailureMessage(error)).toBe(
+            "Update this server to add its linked environments.",
+          );
+        }
+        expect(client[WS_METHODS.peerLinksExportTransfer]).toHaveBeenCalledTimes(1);
+        supportsSharing = true;
         expect(registry.get(peerLinks.link.permissionAtom(env))).toBe(true);
         expect((yield* link)._tag).toBe("Success");
         expect(client[WS_METHODS.peerLinksLink]).toHaveBeenCalledExactlyOnceWith(linkInput);

@@ -1,5 +1,9 @@
 import * as Schema from "effect/Schema";
-import type { EnvironmentId, EnvironmentTransfer } from "@t3tools/contracts";
+import type {
+  EnvironmentId,
+  EnvironmentTransfer,
+  LinkedEnvironmentTransferResult,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Clock from "effect/Clock";
 import { ConnectionBlockedError, ConnectionTransientError } from "./model.ts";
@@ -141,4 +145,16 @@ export function previewEnvironmentTransfer(
     seen.add(entry.environmentId);
     return { entry, status, key: `${entry.environmentId}:${index}` } as const;
   });
+}
+
+export function prepareLinkedEnvironmentTransfer(
+  result: LinkedEnvironmentTransferResult,
+  known: ReadonlySet<EnvironmentId>,
+): LinkedEnvironmentTransferResult {
+  const environments =
+    result.transfer?.environments.filter((entry) => !known.has(entry.environmentId)) ?? [];
+  return {
+    transfer: environments.length ? { version: 1, environments } : null,
+    unavailable: result.unavailable.filter((entry) => !known.has(entry.environmentId)),
+  };
 }

@@ -1,8 +1,9 @@
-import { AUTH_SCOPE_OPTIONS as PAIRING_SCOPE_OPTIONS } from "@t3tools/shared/authScopeOptions";
+import { PAIRING_SCOPE_OPTIONS } from "@t3tools/shared/authScopeOptions";
 import { PlugIcon, PlusIcon, QrCodeIcon } from "lucide-react";
 import { type ReactNode, memo, useId, useState } from "react";
 import {
   AuthAccessWriteScope,
+  AuthPeerDeviceShareScope,
   AuthDiagnosticsReadScope,
   AuthOrchestrationReadScope,
   AuthFilesystemReadScope,
@@ -588,8 +589,11 @@ export const AuthorizedClientsHeaderAction = memo(function AuthorizedClientsHead
   clientSessions,
   isRevokingOtherClients,
   onRevokeOtherClients,
-  delegatableScopes,
+  delegatableScopes: sessionScopes,
 }: AuthorizedClientsHeaderActionProps) {
+  const delegatableScopes = AuthStandardClientScopes.every((scope) => sessionScopes.includes(scope))
+    ? [...sessionScopes, AuthPeerDeviceShareScope]
+    : sessionScopes;
   const pairingDenial = managedCapabilityDenial(useManagedPolicy(environmentId), "remoteClients");
   const createPairingCredential = useAtomCommand(authEnvironment.createPairingCredential, {
     reportFailure: false,
@@ -606,7 +610,9 @@ export const AuthorizedClientsHeaderAction = memo(function AuthorizedClientsHead
     if (
       selectedScopes.length === 0 ||
       !readEnvironmentScope(environmentId, AuthAccessWriteScope) ||
-      !selectedScopes.every((scope) => readEnvironmentScope(environmentId, scope))
+      !selectedScopes.every(
+        (scope) => scope === AuthPeerDeviceShareScope || readEnvironmentScope(environmentId, scope),
+      )
     )
       return;
     setIsCreatingPairingLink(true);

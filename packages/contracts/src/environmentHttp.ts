@@ -596,6 +596,13 @@ class EnvironmentAuthHttpApi extends HttpApiGroup.make("auth")
     }).middleware(EnvironmentAuthenticatedAuth),
   )
   .add(
+    HttpApiEndpoint.post("peerPairingCredential", "/api/auth/peer-pairing-token", {
+      headers: OptionalBearerHeaders,
+      success: AuthPairingCredentialResult,
+      error: [EnvironmentHttpForbiddenError, EnvironmentInternalError],
+    }),
+  )
+  .add(
     HttpApiEndpoint.post("pairingCredential", "/api/auth/pairing-token", {
       headers: OptionalBearerHeaders,
       payload: AuthCreatePairingCredentialInput,

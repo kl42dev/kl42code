@@ -24,8 +24,12 @@ const mintMcpApprovalCode = createMcpApprovalCodeCommand(connectionAtomRuntime);
 export async function mintPairingCodeOn(
   environmentId: EnvironmentId,
   access: AuthMcpClientAccess,
+  allowDeviceSharing = false,
 ): Promise<Result.Result<string, unknown>> {
-  const result = await mintPairingCode.run(appAtomRegistry, { environmentId, input: access });
+  const result = await mintPairingCode.run(appAtomRegistry, {
+    environmentId,
+    input: allowDeviceSharing ? { access, allowDeviceSharing: true } : access,
+  });
   return result._tag === "Success"
     ? Result.succeed(result.value)
     : Result.fail(squashAtomCommandFailure(result));

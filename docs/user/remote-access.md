@@ -121,6 +121,28 @@ Successful imports remain saved if another fails. An unavailable route can be
 retried after restoring connectivity; a rejected code may be expired or already
 used and requires a fresh export. Previewing does not redeem codes.
 
+To add machines linked to a server you already use, select **Add environments
+linked to <name>** in **Settings → Environments** on mobile, web, or desktop.
+Review the import preview and choose addresses this device can reach. Saved
+machines are skipped, and an unavailable machine does not prevent the others
+from importing. Connections go directly to each machine; the first server does
+not proxy them. NetBird or Tailscale must be connected on the receiving device
+when those addresses are used. Loading the list requires every standard-client
+permission on the first server, including access management, terminals, and files.
+
+Sharing is off for existing links. Re-link with full access and explicitly allow
+sharing on the target: in its **Settings → Connections → Create link**, select
+**Allow a linked environment to add my devices**, or run `t3 pair
+--allow-device-sharing` there. On the linking server, request it with `t3
+environment link <url> --pairing-code <code> --access full-access
+--allow-device-sharing`, or select the sharing option when linking in Settings.
+Full access alone does not allow sharing. A sharing-enabled link can give other
+devices standard-client access, including terminals, files, and access
+management, using single-use codes that expire after five minutes. Revoke the
+link's authorized session on the target to stop further sharing; devices already
+paired remain authorized until separately revoked. Both servers need a version
+that supports device sharing.
+
 On a computer with the desktop app, you can open the printed `t3code://pair`
 app link instead. The desktop app asks you to confirm the server address, then
 adds it.

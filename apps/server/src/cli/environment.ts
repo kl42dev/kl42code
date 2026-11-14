@@ -96,6 +96,12 @@ const environmentLinkCommand = Command.make("link", {
   pairingCode: Flag.String("pairing-code").pipe(
     Flag.withDescription("A pairing code from the other environment (`t3 pair` there)."),
   ),
+  allowDeviceSharing: Flag.Boolean("allow-device-sharing").pipe(
+    Flag.withDescription(
+      "Request device sharing. Requires --access full-access and a code explicitly granting sharing on the target.",
+    ),
+    Flag.withDefault(false),
+  ),
   access: Flag.Literals("access", AuthMcpClientAccess.literals).pipe(
     Flag.withDescription(
       "What this environment's agents may do there: read-only, or the broadest runtime mode.",
@@ -114,6 +120,7 @@ const environmentLinkCommand = Command.make("link", {
           alternateUrls: flags.alternateUrl,
           pairingCode: flags.pairingCode,
           access: flags.access,
+          allowDeviceSharing: flags.allowDeviceSharing,
         });
         yield* Console.log(
           `Linked ${linked.label} (${linked.environmentId}) with ${linked.access} access, until ${DateTime.formatIso(linked.expiresAt)}.\n`,

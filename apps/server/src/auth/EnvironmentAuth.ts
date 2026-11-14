@@ -2,6 +2,7 @@ import {
   AuthAccessTokenType,
   AuthAccessWriteScope,
   AuthMcpClientAccess,
+  AuthPeerDeviceShareScope,
   AuthOrchestrationOperateScope,
   AuthStandardClientScopes,
   type AuthAccessTokenResult,
@@ -74,7 +75,7 @@ export interface IssuedBearerSession {
   readonly expiresAt: DateTime.Utc;
 }
 
-// MCP client tokens are restricted to /mcp; HTTP API and WebSocket RPC would bypass their access cap.
+// MCP tokens cannot use general HTTP or WebSocket RPC; device sharing has a separate peer-only guard.
 const MCP_CLIENT_SUBJECT = "mcp-client";
 const MCP_CLIENT_SESSION_TTL = Duration.days(30);
 
@@ -84,6 +85,7 @@ export interface McpClientSession {
   readonly access: AuthMcpClientAccess;
   /** Another T3 Code environment's link, whose work here stays within it. */
   readonly peerLink: boolean;
+  readonly mayShareDevices: boolean;
 }
 
 export interface AuthenticatedSession {
@@ -500,6 +502,12 @@ export class EnvironmentAuth extends Context.Service<
       AuthPairingCredentialResult,
       ServerAuthInternalError | ManagedLimits.ManagedPolicyRefusedError
     >;
+    readonly issuePeerPairingCredential: (
+      request: HttpServerRequest.HttpServerRequest,
+    ) => Effect.Effect<
+      AuthPairingCredentialResult,
+      ServerAuthCredentialError | ServerAuthInternalError | ManagedLimits.ManagedPolicyRefusedError
+    >;
     readonly issueStartupPairingCredential: () => Effect.Effect<
       AuthPairingCredentialResult,
       ServerAuthInternalError
@@ -552,6 +560,7 @@ export class EnvironmentAuth extends Context.Service<
       readonly label: string;
       readonly access: AuthMcpClientAccess;
       readonly peerLink: boolean;
+      readonly allowDeviceSharing?: boolean;
       readonly client: AuthClientMetadata;
     }) => Effect.Effect<
       {
@@ -568,6 +577,7 @@ export class EnvironmentAuth extends Context.Service<
     readonly consumeMcpApprovalCode: (
       code: string,
       access: AuthMcpClientAccess,
+      allowDeviceSharing?: boolean,
     ) => Effect.Effect<
       AuthMcpClientAccess,
       ServerAuthMcpApprovalCodeError | ServerAuthInternalError
@@ -1327,6 +1337,7 @@ export const make = Effect.gen(function* () {
                 ? (session.runtimeModeCeiling ?? "approval-required")
                 : "read-only",
               peerLink: session.peerLink === true,
+              mayShareDevices: session.scopes.includes(AuthPeerDeviceShareScope),
             } satisfies McpClientSession)
           : Effect.fail(
               new ServerAuthInvalidCredentialError({
@@ -1338,12 +1349,31 @@ export const make = Effect.gen(function* () {
     );
   };
 
+  const issuePeerPairingCredential: EnvironmentAuth["Service"]["issuePeerPairingCredential"] =
+    Effect.fn("EnvironmentAuth.issuePeerPairingCredential")(function* (request) {
+      const session = yield* authenticateMcpClient(request);
+      if (!session.peerLink || session.access !== "full-access" || !session.mayShareDevices) {
+        return yield* new ServerAuthInvalidCredentialError({
+          diagnostic: "Re-link with sharing allowed.",
+        });
+      }
+      return yield* issuePairingCredential({
+        label: `Linked environment transfer · ${session.label}`,
+        scopes: AuthStandardClientScopes,
+      });
+    });
+
   const issueMcpClientSession: EnvironmentAuth["Service"]["issueMcpClientSession"] = (input) =>
     sessions
       .issue({
         subject: MCP_CLIENT_SUBJECT,
         method: "bearer-access-token",
-        scopes: mcpClientScopes(input.access),
+        scopes: [
+          ...mcpClientScopes(input.access),
+          ...(input.peerLink && input.access === "full-access" && input.allowDeviceSharing
+            ? [AuthPeerDeviceShareScope]
+            : []),
+        ],
         ttl: MCP_CLIENT_SESSION_TTL,
         ...(input.access === "read-only" ? {} : { runtimeModeCeiling: input.access }),
         peerLink: input.peerLink,
@@ -1362,9 +1392,13 @@ export const make = Effect.gen(function* () {
   const consumeMcpApprovalCode: EnvironmentAuth["Service"]["consumeMcpApprovalCode"] = (
     code,
     access,
+    allowDeviceSharing = false,
   ) =>
     resolveBootstrapGrant(code.trim(), {
-      requiredScopes: mcpClientScopes(access),
+      requiredScopes: [
+        ...mcpClientScopes(access),
+        ...(allowDeviceSharing ? [AuthPeerDeviceShareScope] : []),
+      ],
       mcpApproval: access,
     }).pipe(
       Effect.catchTags({
@@ -1395,6 +1429,7 @@ export const make = Effect.gen(function* () {
     exchangeBootstrapCredentialForAccessToken,
     createPairingLink,
     issuePairingCredential,
+    issuePeerPairingCredential,
     issueStartupPairingCredential,
     listPairingLinks,
     revokePairingLink,

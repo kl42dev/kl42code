@@ -2,6 +2,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   AuthMcpClientAccess,
+  AuthPeerDeviceShareScope,
   AuthStandardClientScopes,
   type AuthCreatePairingCredentialInput,
   type EnvironmentCloudLinkStateResult,
@@ -805,3 +806,143 @@ it("matches loopback redirects on everything but the port, and https redirects e
   expect(matches("https://bot.example/cb", "https://bot.example/cb?x=1")).toBe(false);
   expect(matches("https://bot.example/cb", "https://evil.example/cb")).toBe(false);
 });
+
+it.live(
+  "requires explicit target permission and full-access peer approval before sharing devices",
+  () =>
+    withRoutes((handler, auth) =>
+      Effect.gen(function* () {
+        const registered = yield* handler(
+          postJson("/oauth/mcp/register", {
+            client_name: "Studio",
+            redirect_uris: [REDIRECT],
+            software_id: MCP_PEER_LINK_SOFTWARE_ID,
+          }),
+        ).pipe(Effect.flatMap(json<{ client_id: string }>));
+        const standard = yield* auth.issueSession({
+          scopes: [...AuthStandardClientScopes, AuthPeerDeviceShareScope],
+        });
+        expect(
+          (yield* handler(
+            at("/api/auth/peer-pairing-token", {
+              method: "POST",
+              headers: { authorization: `Bearer ${standard.token}` },
+            }),
+          )).status,
+        ).toBe(403);
+        const authorization = authorizeParams(registered.client_id, REDIRECT);
+        const old = yield* auth.issuePairingCredential();
+        const refused = yield* handler(
+          postJson("/oauth/mcp/decision", {
+            authorization,
+            decision: {
+              _tag: "pairing-code",
+              access: "full-access",
+              code: old.credential,
+              allowDeviceSharing: true,
+            },
+          }),
+        );
+        expect(refused.status).toBe(400);
+        const scopes = [...mcpClientScopes("full-access"), AuthPeerDeviceShareScope];
+        const restricted = yield* auth.issueSession({
+          scopes: ["access:write", ...mcpClientScopes("full-access")],
+        });
+        const refusedGrant = yield* handler(
+          postJson("/api/auth/pairing-token", { scopes }, `Bearer ${restricted.token}`),
+        );
+        expect(refusedGrant.status).toBe(403);
+        const owner = yield* auth.issueSession({ scopes: AuthStandardClientScopes });
+        const approvedGrant = yield* handler(
+          postJson("/api/auth/pairing-token", { scopes }, `Bearer ${owner.token}`),
+        );
+        expect(approvedGrant.status).toBe(200);
+        const consent = yield* json<{ credential: string }>(approvedGrant);
+        const unrequested = yield* auth.issuePairingCredential({ scopes });
+        const invalidMode = yield* handler(
+          postJson("/oauth/mcp/decision", {
+            authorization,
+            decision: {
+              _tag: "pairing-code",
+              access: "auto",
+              code: consent.credential,
+              allowDeviceSharing: true,
+            },
+          }),
+        );
+        expect(invalidMode.status).toBe(400);
+        const externalId = yield* registeredClientId(handler);
+        expect(
+          (yield* handler(
+            postJson("/oauth/mcp/decision", {
+              authorization: authorizeParams(externalId),
+              decision: {
+                _tag: "pairing-code",
+                access: "full-access",
+                code: consent.credential,
+                allowDeviceSharing: true,
+              },
+            }),
+          )).status,
+        ).toBe(400);
+        for (const [pairing, allowDeviceSharing] of [
+          [old, false],
+          [unrequested, false],
+          [consent, true],
+        ] as const) {
+          const approved = yield* handler(
+            postJson("/oauth/mcp/decision", {
+              authorization,
+              decision: {
+                _tag: "pairing-code",
+                access: "full-access",
+                code: pairing.credential,
+                allowDeviceSharing,
+              },
+            }),
+          ).pipe(Effect.flatMap(json<{ redirectTo: string }>));
+          const response = yield* handler(
+            at(
+              "/oauth/mcp/token",
+              form({
+                grant_type: "authorization_code",
+                code: new URL(approved.redirectTo).searchParams.get("code")!,
+                redirect_uri: REDIRECT,
+                client_id: registered.client_id,
+                code_verifier: verifier,
+                resource: `${ORIGIN}/mcp`,
+              }),
+            ),
+          );
+          expect(response.status).toBe(200);
+          const token = yield* json<{ access_token: string; scope: string }>(response);
+          expect(token.scope.split(" ").includes(AuthPeerDeviceShareScope)).toBe(
+            allowDeviceSharing,
+          );
+          const request = at("/api/auth/peer-pairing-token", {
+            method: "POST",
+            headers: { authorization: `Bearer ${token.access_token}` },
+          });
+          const minted = yield* handler(request);
+          expect(minted.status).toBe(allowDeviceSharing ? 200 : 403);
+          if (allowDeviceSharing) {
+            expect(minted.headers.get("cache-control")).toBe("no-store");
+            const session = yield* auth.authenticateMcpClient(
+              HttpServerRequest.fromWeb(
+                at("/mcp", { headers: { authorization: `Bearer ${token.access_token}` } }),
+              ),
+            );
+            yield* auth.revokeSession(session.sessionId);
+            expect(
+              (yield* handler(
+                at("/api/auth/peer-pairing-token", {
+                  method: "POST",
+                  headers: { authorization: `Bearer ${token.access_token}` },
+                }),
+              )).status,
+            ).toBe(403);
+          }
+        }
+      }),
+    ),
+);

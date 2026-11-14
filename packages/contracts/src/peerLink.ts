@@ -40,6 +40,7 @@ export const PeerLinkCreateInput = Schema.Struct({
   /** A pairing code from the peer (`t3 pair` there, or its Connections settings). */
   pairingCode: TrimmedNonEmptyString,
   access: AuthMcpClientAccess,
+  allowDeviceSharing: Schema.optionalKey(Schema.Boolean),
   /**
    * The environment the user means. Addresses that answer as another one are
    * skipped, and only those that answer as this one are kept.
