@@ -1,3 +1,5 @@
+import { linkedEnvironmentTransferFailureMessage } from "@t3tools/client-runtime/state/peerLinks";
+import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import { useRef, useState } from "react";
 import { useAtomValue } from "@effect/atom-react";
 import { CheckIcon, CopyIcon, DownloadIcon, FileJsonIcon, PlusIcon } from "lucide-react";
@@ -188,9 +190,7 @@ export function EnvironmentTransferPanel({
         input: { excludeEnvironmentIds: [...catalog.entries.keys()] },
       });
       if (result._tag === "Failure") {
-        setImportError(
-          "Could not load linked environments. Check access management permission, enable Linked environments on the server, and update it if needed.",
-        );
+        setImportError(linkedEnvironmentTransferFailureMessage(squashAtomCommandFailure(result)));
         return;
       }
       const prepared = prepareLinkedEnvironmentTransfer(
@@ -304,7 +304,11 @@ export function EnvironmentTransferPanel({
           description="Review its linked machines, then connect directly from this device. VPN addresses require NetBird or Tailscale on this device."
         />
         {environments
-          .filter((environment) => environment.connection.phase === "connected")
+          .filter(
+            (environment) =>
+              environment.connection.phase === "connected" &&
+              environment.serverConfig?.environment.capabilities.peerDeviceSharing === true,
+          )
           .map((environment) => (
             <PullLinkedAction
               key={environment.environmentId}
@@ -642,7 +646,7 @@ function PullLinkedAction({
   return (
     <SettingsRow
       title={`Add environments linked to ${label}`}
-      description={allowed ? undefined : "Requires access management permission"}
+      description={allowed ? undefined : "Requires all standard-client permissions"}
       control={
         <Button disabled={disabled || !allowed} onClick={() => void onPull(environmentId)}>
           Review linked environments

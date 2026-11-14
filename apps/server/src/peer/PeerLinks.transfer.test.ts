@@ -1,5 +1,9 @@
 import { expect, it } from "@effect/vitest";
 import { EnvironmentId, ExecutionEnvironmentDescriptor } from "@t3tools/contracts";
+import * as Deferred from "effect/Deferred";
+import * as Fiber from "effect/Fiber";
+import * as Duration from "effect/Duration";
+import * as TestClock from "effect/testing/TestClock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -17,13 +21,18 @@ it.effect(
   "pulls direct routes with peer tokens while retaining partial failures and skipping saved links",
   () =>
     Effect.gen(function* () {
+      const stalledProbe = yield* Deferred.make<void>();
       const minted: string[] = [];
       const contacted: string[] = [];
       const http = HttpClient.make((request) =>
-        Effect.sync(() => {
+        Effect.gen(function* () {
           const url = new URL(request.url);
           const id = url.hostname.split(".").at(-1)!;
           contacted.push(id);
+          if (url.hostname === "100.80.1.8") {
+            yield* Deferred.succeed(stalledProbe, undefined);
+            return yield* Effect.never;
+          }
           if (url.pathname === "/.well-known/t3/environment") {
             return HttpClientResponse.fromWeb(
               request,
@@ -69,20 +78,32 @@ it.effect(
                 "http://localhost.:3773",
                 "http://0.0.0.0:3773",
               ]
-            : [`http://100.80.0.${id}:3773`, "http://127.0.0.1:3773"];
+            : [
+                ...(id === "8" ? ["http://100.80.1.8:3773"] : []),
+                `http://100.80.0.${id}:3773`,
+                "http://127.0.0.1:3773",
+              ];
         yield* sql`INSERT INTO peer_environment_links (environment_id, secret_name, label, urls_json, access, linked_at, expires_at, fenced)
       VALUES (${id}, ${`secret-${id}`}, ${`Machine ${id}`}, ${JSON.stringify(urls)}, ${id === "7" ? "auto" : "full-access"}, '2026-01-01T00:00:00Z', '2099-01-01T00:00:00Z', 1)`;
       }
-      const result = yield* links.exportTransfer({
-        excludeEnvironmentIds: [EnvironmentId.make("5")],
-      });
+      const exporting = yield* links
+        .exportTransfer({
+          excludeEnvironmentIds: [EnvironmentId.make("5")],
+        })
+        .pipe(Effect.forkScoped);
+      yield* Deferred.await(stalledProbe);
+      yield* TestClock.adjust(Duration.seconds(10));
+      const result = yield* Fiber.join(exporting);
       expect(minted.sort()).toEqual(["1", "2", "3", "8"]);
       expect(contacted).not.toContain("5");
       expect(result.transfer?.environments).toEqual(
         ["1", "8"].map((id) => ({
           environmentId: id,
           label: `Machine ${id}`,
-          routes: [{ kind: "other", url: `http://100.80.0.${id}:3773` }],
+          routes: [
+            ...(id === "8" ? [{ kind: "other", url: "http://100.80.1.8:3773" }] : []),
+            { kind: "other", url: `http://100.80.0.${id}:3773` },
+          ],
           pairingCode: "one-time-fixture",
           expiresAt: "2099-01-01T00:05:00.000Z",
         })),

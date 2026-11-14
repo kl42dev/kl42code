@@ -134,7 +134,7 @@ it("explains why an environment has no address to transfer", () => {
   ]);
 });
 
-it("merges linked routes with the first credential and drops saved or repeated environments", () => {
+it("filters saved environments from linked transfer results", () => {
   const entry = decodeEnvironmentTransfer(
     JSON.stringify({
       version: 1,
@@ -158,27 +158,13 @@ it("merges linked routes with the first credential and drops saved or repeated e
     {
       transfer: {
         version: 1,
-        environments: [
-          entry,
-          {
-            ...entry,
-            pairingCode: "unused",
-            routes: [...entry.routes, { kind: "other", url: "https://box.example.com" }],
-          },
-          { ...entry, environmentId: EnvironmentId.make("saved") },
-        ],
+        environments: [entry, { ...entry, environmentId: EnvironmentId.make("saved") }],
       },
-      unavailable: [
-        unavailable,
-        unavailable,
-        { ...unavailable, environmentId: EnvironmentId.make("saved") },
-      ],
+      unavailable: [unavailable, { ...unavailable, environmentId: EnvironmentId.make("saved") }],
     },
     new Set([EnvironmentId.make("saved")]),
   );
-  expect(result.transfer?.environments).toEqual([
-    { ...entry, routes: [...entry.routes, { kind: "other", url: "https://box.example.com" }] },
-  ]);
+  expect(result.transfer?.environments).toEqual([entry]);
   expect(result.unavailable).toEqual([unavailable]);
   expect(
     prepareLinkedEnvironmentTransfer(

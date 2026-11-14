@@ -1358,7 +1358,7 @@ export const make = Effect.gen(function* () {
         });
       }
       return yield* issuePairingCredential({
-        label: "Linked environment transfer",
+        label: `Linked environment transfer · ${session.label}`,
         scopes: AuthStandardClientScopes,
       });
     });

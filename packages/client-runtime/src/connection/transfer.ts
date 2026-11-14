@@ -151,22 +151,10 @@ export function prepareLinkedEnvironmentTransfer(
   result: LinkedEnvironmentTransferResult,
   known: ReadonlySet<EnvironmentId>,
 ): LinkedEnvironmentTransferResult {
-  const entries = new Map<EnvironmentId, EnvironmentTransfer["environments"][number]>();
-  for (const entry of result.transfer?.environments ?? []) {
-    if (known.has(entry.environmentId)) continue;
-    const previous = entries.get(entry.environmentId);
-    const routes = [...(previous?.routes ?? []), ...entry.routes]
-      .filter((route, index, all) => all.findIndex((other) => other.url === route.url) === index)
-      .slice(0, 16);
-    entries.set(entry.environmentId, { ...(previous ?? entry), routes });
-  }
-  const seen = new Set([...known, ...entries.keys()]);
+  const environments =
+    result.transfer?.environments.filter((entry) => !known.has(entry.environmentId)) ?? [];
   return {
-    transfer: entries.size ? { version: 1, environments: [...entries.values()] } : null,
-    unavailable: result.unavailable.filter((entry) => {
-      if (seen.has(entry.environmentId)) return false;
-      seen.add(entry.environmentId);
-      return true;
-    }),
+    transfer: environments.length ? { version: 1, environments } : null,
+    unavailable: result.unavailable.filter((entry) => !known.has(entry.environmentId)),
   };
 }

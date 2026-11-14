@@ -1,6 +1,7 @@
 import {
   AuthEnvironmentMaintainScope,
   AuthAccessWriteScope,
+  AuthStandardClientScopes,
   AuthDiagnosticsReadScope,
   AuthFilesystemReadScope,
   AuthProvidersManageScope,
@@ -470,7 +471,7 @@ it.effect("denies manual cleanup before the handler without settings permission"
   }).pipe(Effect.scoped),
 );
 
-it.effect("requires access management before collecting linked pairing codes", () =>
+it.effect("requires every standard-client permission before collecting linked pairing codes", () =>
   Effect.gen(function* () {
     const group = WsRpcGroup.omit(
       ...[...WsRpcGroup.requests.keys()].filter(
@@ -489,19 +490,26 @@ it.effect("requires access management before collecting linked pairing codes", (
         return { transfer: null, unavailable: [] };
       }),
     );
-    const denied = yield* RpcTest.makeClient(group).pipe(
-      Effect.provide(
-        Layer.merge(handlers, RpcAuthorization.layer([AuthOrchestrationOperateScope])),
-      ),
-    );
-    expect(
-      yield* denied[WS_METHODS.peerLinksExportTransfer]({ excludeEnvironmentIds: [] }).pipe(
-        Effect.flip,
-      ),
-    ).toMatchObject({ requiredPermission: AuthAccessWriteScope });
-    expect(calls).toBe(0);
+    for (const scopes of [
+      [AuthOrchestrationReadScope, AuthAccessWriteScope],
+      [AuthOrchestrationOperateScope],
+    ]) {
+      const denied = yield* RpcTest.makeClient(group).pipe(
+        Effect.provide(Layer.merge(handlers, RpcAuthorization.layer(scopes))),
+      );
+      expect(
+        yield* denied[WS_METHODS.peerLinksExportTransfer]({ excludeEnvironmentIds: [] }).pipe(
+          Effect.flip,
+        ),
+      ).toMatchObject({
+        requiredPermission: AuthStandardClientScopes.find(
+          (scope) => !scopes.some((granted) => granted === scope),
+        ),
+      });
+      expect(calls).toBe(0);
+    }
     const allowed = yield* RpcTest.makeClient(group).pipe(
-      Effect.provide(Layer.merge(handlers, RpcAuthorization.layer([AuthAccessWriteScope]))),
+      Effect.provide(Layer.merge(handlers, RpcAuthorization.layer(AuthStandardClientScopes))),
     );
     expect(
       yield* allowed[WS_METHODS.peerLinksExportTransfer]({ excludeEnvironmentIds: [] }),

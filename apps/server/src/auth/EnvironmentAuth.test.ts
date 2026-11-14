@@ -412,6 +412,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
           });
           const request = makeBearerRequest(peer.token);
           const code = yield* auth.issuePeerPairingCredential(request);
+          expect(code.label).toBe("Linked environment transfer · Studio");
           const now = yield* DateTime.now;
           expect(code.expiresAt.epochMilliseconds - now.epochMilliseconds).toBe(5 * 60 * 1000);
           const links = yield* auth.listPairingLinks();
@@ -423,9 +424,15 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
             undefined,
             requestMetadata,
           );
+          const pairedSession = yield* auth.authenticateHttpRequest(
+            makeBearerRequest(paired.access_token),
+          );
+          expect(pairedSession.scopes).toEqual(AuthStandardClientScopes);
           expect(
-            (yield* auth.authenticateHttpRequest(makeBearerRequest(paired.access_token))).scopes,
-          ).toEqual(AuthStandardClientScopes);
+            (yield* auth.listSessions()).find(
+              (session) => session.sessionId === pairedSession.sessionId,
+            )?.client.label,
+          ).toBe("Linked environment transfer · Studio");
           expect(paired.scope).not.toContain(AuthPeerDeviceShareScope);
           expect(
             yield* auth

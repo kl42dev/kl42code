@@ -127,8 +127,8 @@ Review the import preview and choose addresses this device can reach. Saved
 machines are skipped, and an unavailable machine does not prevent the others
 from importing. Connections go directly to each machine; the first server does
 not proxy them. NetBird or Tailscale must be connected on the receiving device
-when those addresses are used. Loading the list requires access-management
-permission on the first server.
+when those addresses are used. Loading the list requires every standard-client
+permission on the first server, including access management, terminals, and files.
 
 Sharing is off for existing links. Re-link with full access and explicitly allow
 sharing on the target: in its **Settings → Connections → Create link**, select

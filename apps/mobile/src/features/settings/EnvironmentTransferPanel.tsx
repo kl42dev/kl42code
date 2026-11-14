@@ -1,3 +1,5 @@
+import { linkedEnvironmentTransferFailureMessage } from "@t3tools/client-runtime/state/peerLinks";
+import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import * as DocumentPicker from "expo-document-picker";
 import { File } from "expo-file-system";
 import { useRef, useState } from "react";
@@ -153,9 +155,7 @@ export function EnvironmentTransferPanel({
         input: { excludeEnvironmentIds: [...catalog.entries.keys()] },
       });
       if (result._tag === "Failure") {
-        setImportError(
-          "Could not load linked environments. Check access management permission, enable Linked environments on the server, and update it if needed.",
-        );
+        setImportError(linkedEnvironmentTransferFailureMessage(squashAtomCommandFailure(result)));
         return;
       }
       const prepared = prepareLinkedEnvironmentTransfer(
@@ -284,7 +284,11 @@ export function EnvironmentTransferPanel({
         footer="Review linked machines, then connect directly from this device. Connect NetBird or Tailscale here when needed."
       >
         {environments
-          .filter((environment) => environment.connection.phase === "connected")
+          .filter(
+            (environment) =>
+              environment.connection.phase === "connected" &&
+              environment.serverConfig?.environment.capabilities.peerDeviceSharing === true,
+          )
           .map((environment) => (
             <PullLinkedAction
               key={environment.environmentId}
@@ -530,7 +534,7 @@ function PullLinkedAction({
     <ListActionRow
       icon="tray.and.arrow.down"
       label={`Add environments linked to ${label}`}
-      description={allowed ? undefined : "Requires access management permission"}
+      description={allowed ? undefined : "Requires all standard-client permissions"}
       disabled={disabled || !allowed}
       onPress={() => void onPull(environmentId)}
     />

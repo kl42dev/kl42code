@@ -20,6 +20,7 @@ import { useId, useRef, useState } from "react";
 import { requestConfirmDialog } from "~/confirmDialog";
 import { mintPairingCodeOn } from "~/state/peerPairingCode";
 import { peerLinkEnvironment, useLinkableMachines } from "~/state/peerLinks";
+import { useEnvironment } from "~/state/environments";
 import { useEnvironmentQuery } from "~/state/query";
 import { useEnvironmentScope, usePreparedConnection } from "~/state/session";
 import { useAtomCommand } from "~/state/use-atom-command";
@@ -189,6 +190,9 @@ function LinkEnvironmentAction({ environmentId }: { readonly environmentId: Envi
   // environment with a session that may create pairing links.
   const targetId = machine?.environmentId ?? null;
   const connected = usePreparedConnection(targetId);
+  const target = useEnvironment(targetId);
+  const supportsSharing = target?.serverConfig?.environment.capabilities.peerDeviceSharing === true;
+  const sharingRequested = allowDeviceSharing && access === "full-access" && supportsSharing;
   const mayMint = useEnvironmentScope(targetId, AuthAccessWriteScope);
   const canMint =
     targetId !== null && Option.isSome(connected) && mayMint && !mintFailed.has(targetId);
@@ -211,11 +215,7 @@ function LinkEnvironmentAction({ environmentId }: { readonly environmentId: Envi
   // Settles to the code to link with, or null after reporting why there is none.
   const resolvePairingCode = async () => {
     if (!canMint || targetId === null) return pairingCode.trim();
-    const minted = await mintPairingCodeOn(
-      targetId,
-      access,
-      allowDeviceSharing && access === "full-access",
-    );
+    const minted = await mintPairingCodeOn(targetId, access, sharingRequested);
     if (Result.isSuccess(minted)) return minted.success;
     setMintFailed((failed) => new Set(failed).add(targetId));
     failureToast("Could not link the environment", linkRequestFailureMessage(minted.failure));
@@ -241,7 +241,7 @@ function LinkEnvironmentAction({ environmentId }: { readonly environmentId: Envi
                 : { expectedEnvironmentId: machine.environmentId, expectedLabel: machine.label }),
               pairingCode: code,
               access,
-              allowDeviceSharing: allowDeviceSharing && access === "full-access",
+              allowDeviceSharing: sharingRequested,
             },
           });
     inFlight.current = false;
@@ -357,7 +357,7 @@ function LinkEnvironmentAction({ environmentId }: { readonly environmentId: Envi
               }}
               disabled={busy}
             />
-            {access === "full-access" ? (
+            {access === "full-access" && supportsSharing ? (
               <label className="flex items-start gap-3 text-xs">
                 <Checkbox
                   checked={allowDeviceSharing}

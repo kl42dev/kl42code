@@ -787,34 +787,35 @@ const make = Effect.gen(function* () {
             };
           const attempt = Effect.gen(function* () {
             const resolved = yield* resolve(link.environmentId);
-            const response = yield* peerHttpClient.execute(
-              HttpClientRequest.post(`${resolved.url}/api/auth/peer-pairing-token`).pipe(
-                HttpClientRequest.bearerToken(resolved.token),
-              ),
-            );
-            if (response.status !== 200)
-              return {
-                unavailable: unavailable(
-                  response.status === 401 || response.status === 403
-                    ? "Re-link with sharing allowed on the target environment."
-                    : response.status === 404
-                      ? "Update the linked environment to support device sharing."
-                      : "The linked environment could not create a pairing code.",
+            return yield* Effect.gen(function* () {
+              const response = yield* peerHttpClient.execute(
+                HttpClientRequest.post(`${resolved.url}/api/auth/peer-pairing-token`).pipe(
+                  HttpClientRequest.bearerToken(resolved.token),
                 ),
+              );
+              if (response.status !== 200)
+                return {
+                  unavailable: unavailable(
+                    response.status === 401 || response.status === 403
+                      ? "Re-link with sharing allowed on the target environment."
+                      : response.status === 404
+                        ? "Update the linked environment to support device sharing."
+                        : "The linked environment could not create a pairing code.",
+                  ),
+                };
+              const code = yield* decodePairingCredential(yield* response.json);
+              return {
+                entry: {
+                  environmentId: link.environmentId,
+                  label: resolved.link.label,
+                  routes,
+                  pairingCode: code.credential,
+                  expiresAt: DateTime.formatIso(code.expiresAt),
+                } satisfies EnvironmentTransfer["environments"][number],
               };
-            const code = yield* decodePairingCredential(yield* response.json);
-            return {
-              entry: {
-                environmentId: link.environmentId,
-                label: resolved.link.label,
-                routes,
-                pairingCode: code.credential,
-                expiresAt: DateTime.formatIso(code.expiresAt),
-              } satisfies EnvironmentTransfer["environments"][number],
-            };
+            }).pipe(Effect.timeout(Duration.seconds(10)));
           });
           return yield* attempt.pipe(
-            Effect.timeout(Duration.seconds(10)),
             Effect.orElseSucceed(() => ({
               unavailable: unavailable(
                 "The linked environment is unreachable, expired, or incompatible. Check its connection and re-link if needed.",

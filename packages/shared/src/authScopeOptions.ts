@@ -95,12 +95,6 @@ export const AUTH_SCOPE_OPTIONS: ReadonlyArray<{
     description: "Issue and revoke credentials for other clients.",
   },
   {
-    scope: AuthPeerDeviceShareScope,
-    title: "Allow a linked environment to add my devices",
-    description:
-      "A full-access peer link may issue standard-client codes, including terminal, files, and access management. Revoke its session to stop sharing.",
-  },
-  {
     scope: AuthRelayReadScope,
     title: "View relay",
     description: "Inspect managed relay connectivity.",
@@ -109,6 +103,16 @@ export const AUTH_SCOPE_OPTIONS: ReadonlyArray<{
     scope: AuthRelayWriteScope,
     title: "Manage relay",
     description: "Change managed tunnel connectivity.",
+  },
+];
+
+export const PAIRING_SCOPE_OPTIONS = [
+  ...AUTH_SCOPE_OPTIONS,
+  {
+    scope: AuthPeerDeviceShareScope,
+    title: "Allow a linked environment to add my devices",
+    description:
+      "A full-access peer link may issue standard-client codes, including terminal, files, and access management. Revoke its session to stop sharing.",
   },
 ];
 

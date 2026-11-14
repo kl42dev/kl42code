@@ -819,6 +819,17 @@ it.live(
             software_id: MCP_PEER_LINK_SOFTWARE_ID,
           }),
         ).pipe(Effect.flatMap(json<{ client_id: string }>));
+        const standard = yield* auth.issueSession({
+          scopes: [...AuthStandardClientScopes, AuthPeerDeviceShareScope],
+        });
+        expect(
+          (yield* handler(
+            at("/api/auth/peer-pairing-token", {
+              method: "POST",
+              headers: { authorization: `Bearer ${standard.token}` },
+            }),
+          )).status,
+        ).toBe(403);
         const authorization = authorizeParams(registered.client_id, REDIRECT);
         const old = yield* auth.issuePairingCredential();
         const refused = yield* handler(
