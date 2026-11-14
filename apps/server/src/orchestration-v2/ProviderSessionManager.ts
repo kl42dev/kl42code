@@ -65,6 +65,7 @@ import {
 } from "@t3tools/provider-core/server/subagentProjection";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import { makePersistIdleNativeIdentity } from "./wsIdleNativeIdentity.ts";
 
 const DEFAULT_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
 const DEFAULT_MAX_IDLE_PIN_MS = 4 * 60 * 60 * 1000;
@@ -2569,96 +2570,15 @@ export const layerWithOptions = (
           ),
       );
 
-      const persistIdleNativeIdentity = Effect.fn(
-        "ProviderSessionManager.persistIdleNativeIdentity",
-      )(
-        function* (
-          entry: LiveSessionEntry,
-          event: Extract<
-            ProviderAdapter.ProviderAdapterV2Event,
-            { readonly type: "provider_thread.updated" }
-          >,
-        ) {
-          const incoming = event.providerThread;
-          const threadId = incoming.appThreadId;
-          if (
-            threadId === null ||
-            incoming.nativeThreadRef === null ||
-            incoming.nativeThreadRef.driver !== entry.runtime.driver ||
-            event.driver !== entry.runtime.driver ||
-            incoming.driver !== entry.runtime.driver ||
-            incoming.providerSessionId !== entry.runtime.providerSessionId ||
-            incoming.providerInstanceId !== entry.runtime.instanceId
-          )
-            return false;
-          for (let attempt = 0; attempt < 3; attempt++) {
-            const current = (yield* Ref.get(sessions)).get(
-              sessionKey(entry.runtime.providerSessionId),
-            );
-            if (
-              current?.runtime !== entry.runtime ||
-              !current.attachedThreadIds.has(threadId) ||
-              hasBusyTurn(current, incoming.id)
-            )
-              return false;
-            const stored: OrchestrationV2ProviderThread | undefined = yield* projectionStore
-              .getThreadRecords(threadId, ["providerThreads"])
-              .pipe(
-                Effect.map((projection) =>
-                  projection.providerThreads.find((thread) => thread.id === incoming.id),
-                ),
-              );
-            if (
-              stored === undefined ||
-              stored.driver !== incoming.driver ||
-              stored.providerSessionId !== incoming.providerSessionId ||
-              stored.providerInstanceId !== incoming.providerInstanceId ||
-              stored.appThreadId !== threadId ||
-              providerThreadRuntimeKey(stored) === providerThreadRuntimeKey(incoming)
-            )
-              return false;
-            const { committed } = yield* eventSink.writeIfProviderThreadUnchanged({
-              expected: stored,
-              events: [
-                {
-                  id: yield* idAllocator.allocate.event({
-                    threadId,
-                    providerSessionId: entry.runtime.providerSessionId,
-                  }),
-                  type: "provider-thread.updated",
-                  threadId,
-                  driver: incoming.driver,
-                  providerInstanceId: incoming.providerInstanceId,
-                  occurredAt: yield* DateTime.now,
-                  payload: {
-                    ...stored,
-                    nativeThreadRef: incoming.nativeThreadRef,
-                    nativeConversationHeadRef: incoming.nativeConversationHeadRef,
-                    nativeMetadata: incoming.nativeMetadata,
-                    updatedAt: incoming.updatedAt,
-                  },
-                },
-              ],
-            });
-            if (committed) return true;
-          }
-          yield* Effect.logWarning("orchestration-v2.driver-session.identity-change-raced", {
-            providerSessionId: entry.runtime.providerSessionId,
-          });
-          return true;
-        },
-        (effect, entry) =>
-          effect.pipe(
-            Effect.mapError(
-              (cause) =>
-                new ProviderAdapter.ProviderAdapterEventStreamError({
-                  driver: entry.runtime.driver,
-                  providerSessionId: entry.runtime.providerSessionId,
-                  cause,
-                }),
-            ),
-          ),
-      );
+      const persistIdleNativeIdentity = makePersistIdleNativeIdentity({
+        current: (providerSessionId: ProviderSessionId) =>
+          Ref.get(sessions).pipe(Effect.map((all) => all.get(sessionKey(providerSessionId)))),
+        hasBusyTurn,
+        runtimeKey: providerThreadRuntimeKey,
+        projectionStore,
+        eventSink,
+        idAllocator,
+      });
 
       const makeRetryStallWatch = (entry: LiveSessionEntry) => {
         const runningRetries = new Map<ProviderTurnId, ProviderRetryItem>();
