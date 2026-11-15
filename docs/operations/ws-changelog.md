@@ -1,5 +1,47 @@
 # WS changelog
 
+## 0.1.10-nightly.20261114.ws-900008.1
+
+- Manually selected upstream baseline `1f45f14ae865f6e199a36328bb088d36960cf77c`
+  (19 commits after nightly `v0.1.10-nightly.20261114.4695`, 1470 commits after
+  `20c3dd3689`). The new upstream baseline advances the WS series to `900008`,
+  starting at revision 1. The three upstream fixes previously carried on top of
+  the baseline are now part of it.
+- Retired WS patches, now provided upstream:
+  - SSH launch waits for a background service's server instead of starting a
+    second one, and fails without a second server when the owner never answers
+    (`0c306f4520`, [upstream #36672](https://github.com/pingdotgg/t3code/pull/36672));
+    a stale remote pid file is ignored (`d5dc111599`,
+    [upstream #26963](https://github.com/pingdotgg/t3code/pull/26963)).
+  - **Import existing sessions** finds linked-worktree sessions (`2d5e0ae2bd`,
+    [upstream #36242](https://github.com/pingdotgg/t3code/pull/36242);
+    `13f89ae0a7`, [upstream #36608](https://github.com/pingdotgg/t3code/pull/36608)).
+  - Storage cleanup keeps worktrees that contain nested repositories
+    (`8753c74899`, [upstream #25241](https://github.com/pingdotgg/t3code/pull/25241)).
+    Worktree removal keeps the WS nested-worktree guard.
+  - Development database seeding keeps pull-request links as arrays
+    (`0951791089`, [upstream #33908](https://github.com/pingdotgg/t3code/pull/33908)).
+- Session import keeps WS's main-checkout resolution as a hook on top of
+  upstream's linked-worktree import (`2d5e0ae2bd`,
+  `project/wsSessionMainCheckout.ts`): worktrees of a separate git dir or a
+  submodule count toward their main checkout, a separate git dir named `.git`
+  goes to the checkout that uses it rather than its parent folder, and
+  unmarked worktrees in the configured or previous worktree folders are not
+  imported.
+- Reduced: the OMP updater uses upstream's Bun path detection first and WS
+  discovery only for custom Bun locations.
+- Kept WS features now live mostly in WS-owned modules called from small hooks
+  in upstream files: worktree ownership (`worktreeOwnership.ts`, also guarding
+  upstream's shared `restoreMissingWorktree`), t3.json `worktreesDirectory`,
+  worktree submodules (`vcs/worktreeSubmodules.ts`), SSH service start,
+  recycled-PID check and non-loopback forwarding (`packages/ssh/src/wsLaunch.ts`,
+  `cli/wsSshHelper.ts`), the macOS stable launcher (`cloud/wsServiceLauncher.ts`),
+  overlay-network peer hosts (`peer/wsOverlayHosts.ts`), and Build/Plan per
+  message (`orchestration-v2/InteractionModeTurns.ts`, mobile
+  `RuntimeModeChange.tsx`). A waiting permission-mode change now applies after
+  background work settles without also starting the next queued run directly;
+  the mode change starts it when it completes.
+
 ## 0.1.9-nightly.20261110.ws-900007.1
 
 - Configured submodules initialize even when the repository has orphaned gitlinks

@@ -1,9 +1,6 @@
-import * as NodeNet from "node:net";
 import {
   AuthMcpClientAccess,
-  AuthPairingCredentialResult,
   AuthPeerDeviceShareScope,
-  type EnvironmentTransfer,
   type LinkedEnvironmentTransferInput,
   type LinkedEnvironmentTransferResult,
   AuthMcpRegistrationError,
@@ -11,7 +8,6 @@ import {
   EnvironmentHttpApi,
   EnvironmentId,
   type ExecutionEnvironmentCapabilities,
-  type ExecutionEnvironmentDescriptor,
   MCP_PEER_LINK_SOFTWARE_ID,
   type PeerLink,
   type PeerLinkCreateInput,
@@ -19,6 +15,7 @@ import {
   type PeerLinkSummary,
 } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -32,23 +29,21 @@ import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
-import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientError from "effect/http/HttpClientError";
 import * as HttpApi from "effect/http-api/HttpApi";
 import * as HttpApiClient from "effect/http-api/HttpApiClient";
-import {
-  isLocalLoopbackHost,
-  isTailnetHost,
-  isSharedAddressSpaceHost,
-  normalizeHostname,
-} from "@t3tools/shared/hostClassification";
+import { isLocalLoopbackHost, isTailnetHost } from "@t3tools/shared/hostClassification";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { isTrustedOverlayHost } from "./wsOverlayHosts.ts";
+import { makeExportTransfer } from "./wsLinkedEnvironmentTransfer.ts";
 
 const PeerHttpApi = HttpApi.make(EnvironmentHttpApi.identifier)
   .add(EnvironmentHttpApi.groups.metadata)
@@ -58,11 +53,13 @@ const PeerHttpApi = HttpApi.make(EnvironmentHttpApi.identifier)
 /** The redirect registered for a link. Nothing ever listens there: the code comes back in the response. */
 const LINK_REDIRECT_URI = "http://127.0.0.1/t3code-peer-link";
 /**
- * How long a peer's descriptor may take before a route counts as unreachable.
- * A tailnet or relayed route to a machine that is waking up takes longer.
+ * How long a peer's descriptor or MCP handshake may take before a route counts
+ * as unreachable. A tailnet or relayed route to a machine that is waking up takes longer.
  */
-const probeTimeout = (origin: string) =>
+export const probeTimeout = (origin: string) =>
   isLocalLoopbackHost(new URL(origin).hostname) ? Duration.seconds(3) : Duration.seconds(10);
+/** How long a listing waits on a link's addresses; a real call still gives a waking peer `probeTimeout`. */
+const LIST_PROBE_TIMEOUT = Duration.seconds(3);
 
 /** Node's TLS verification code in a failed request's cause chain, if any. */
 export const certificateErrorCode = (error: unknown) => {
@@ -104,15 +101,6 @@ export class PeerLinks extends Context.Service<
     /** Whether the Linked environments beta (Settings → Labs) is on here. */
     readonly enabled: Effect.Effect<boolean>;
     readonly link: (input: PeerLinkCreateInput) => Effect.Effect<PeerLink, PeerLinkError>;
-    /**
-     * The environment answering at `url`, or nothing when it is not a usable
-     * address or does not answer as T3 Code. Sends no credential.
-     */
-    readonly describe: (
-      url: string,
-    ) => Effect.Effect<
-      Option.Option<{ readonly environmentId: EnvironmentId; readonly label: string }>
-    >;
     readonly list: Effect.Effect<ReadonlyArray<PeerLinkSummary>, PeerLinkError>;
     readonly exportTransfer: (
       input: LinkedEnvironmentTransferInput,
@@ -151,9 +139,6 @@ interface PeerLinkRow {
 const decodeUrls = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Array(Schema.String)));
 const encodeUrls = Schema.encodeEffect(Schema.fromJsonString(Schema.Array(Schema.String)));
 const decodeAccess = Schema.decodeUnknownEffect(AuthMcpClientAccess);
-const decodePairingCredential = Schema.decodeUnknownEffect(
-  Schema.toCodecJson(AuthPairingCredentialResult),
-);
 
 /** Fails with a fixed storage error that keeps its cause; the log gets the details. */
 const failStorage = (cause: unknown) =>
@@ -192,20 +177,7 @@ export const peerOrigin = (
     parsed.protocol === "http:" &&
     !isLocalLoopbackHost(parsed.hostname) &&
     !isTailnetHost(parsed.hostname) &&
-    // CGNAT space is trusted as an overlay by convention, not proven encrypted.
-    !isSharedAddressSpaceHost(parsed.hostname) &&
-    !(
-      NodeNet.isIP(normalizeHostname(parsed.hostname)) === 0 &&
-      trustedOverlayDomainSuffixes.some((suffix) => {
-        const domain = normalizeHostname(suffix.trim()).replace(/^\.+/u, "");
-        const host = normalizeHostname(parsed.hostname);
-        return (
-          domain.split(".").length >= 2 &&
-          domain.split(".").every((label) => /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/u.test(label)) &&
-          (host === domain || host.endsWith(`.${domain}`))
-        );
-      })
-    )
+    !isTrustedOverlayHost(parsed.hostname, trustedOverlayDomainSuffixes)
   ) {
     return Effect.fail(
       new PeerLinkError({
@@ -216,6 +188,44 @@ export const peerOrigin = (
   }
   return Effect.succeed(parsed.origin);
 };
+
+/** The system error under a failed connection, such as ECONNREFUSED or ENOTFOUND. */
+const connectionCode = (cause: unknown) =>
+  [cause, Predicate.hasProperty(cause, "cause") ? cause.cause : undefined]
+    .map((error) => (Predicate.hasProperty(error, "code") ? error.code : undefined))
+    .find(Predicate.isString);
+
+/** Why `origin` did not answer as T3 Code, short enough for a toast. Never echoes a body. */
+const probeFailure = (
+  origin: string,
+  error: HttpClientError.HttpClientError | Schema.SchemaError | Cause.TimeoutError,
+  timeout: Duration.Duration,
+) => {
+  const unreachable = (message: string) => new PeerLinkError({ reason: "unreachable", message });
+  const certificate = certificateErrorCode(error);
+  if (certificate !== undefined) {
+    return unreachable(`${origin} presented a certificate this machine rejected (${certificate}).`);
+  }
+  if (Cause.isTimeoutError(error)) {
+    return unreachable(`${origin} did not answer within ${Duration.toSeconds(timeout)} seconds.`);
+  }
+  if (HttpClientError.isHttpClientError(error) && error.reason._tag === "TransportError") {
+    const code = connectionCode(error.reason.cause);
+    return unreachable(
+      code === undefined ? `${origin} did not answer.` : `${origin} did not answer (${code}).`,
+    );
+  }
+  return new PeerLinkError({
+    reason: "not_a_t3_environment",
+    message: `${origin} answered, but not as a T3 Code environment this version understands.`,
+  });
+};
+
+/** Whether a host is this machine's own loopback. Tests serve their peers there, so they narrow it. */
+export const LoopbackHost = Context.Reference<(host: string) => boolean>(
+  "t3/peer/PeerLinks/LoopbackHost",
+  { defaultValue: () => isLocalLoopbackHost },
+);
 
 /** Whether a peer holds a linked agent to its limits and keeps its work within its link. */
 const linkLimitsHold = (peer: { readonly capabilities: ExecutionEnvironmentCapabilities }) =>
@@ -235,6 +245,7 @@ const make = Effect.gen(function* () {
       Effect.orElseSucceed(() => []),
       Effect.flatMap((suffixes) => peerOrigin(url, suffixes)),
     );
+  const isOwnLoopback = yield* LoopbackHost;
   const enabled = serverSettings.getSettings.pipe(
     Effect.map((settings) => settings.linkedEnvironmentsEnabled),
     Effect.orElseSucceed(() => false),
@@ -257,35 +268,29 @@ const make = Effect.gen(function* () {
       Effect.provideService(HttpClient.HttpClient, peerHttpClient),
     );
 
-  /**
-   * The environment answering at `origin`, or nothing when it does not answer
-   * as T3 Code. A certificate this machine rejects fails instead, since
-   * the peer may well be there.
-   */
-  const describe = (origin: string) =>
-    clientFor(origin).pipe(
+  /** The environment answering at `origin`, or why nothing there answers as T3 Code. */
+  const probe = (origin: string) => {
+    const timeout = probeTimeout(origin);
+    return clientFor(origin).pipe(
       Effect.flatMap((client) => client.metadata.descriptor()),
-      Effect.timeout(probeTimeout(origin)),
-      Effect.asSome,
-      Effect.catch((error) => {
-        const code = certificateErrorCode(error);
-        return code === undefined
-          ? Effect.succeed(Option.none<ExecutionEnvironmentDescriptor>())
-          : Effect.fail(
-              new PeerLinkError({
-                reason: "unreachable",
-                message: `${origin} presented a certificate this machine rejected (${code}).`,
-              }),
-            );
+      // A brief network drop must not list a live peer as down; the timeout still bounds both tries.
+      Effect.retry({
+        times: 1,
+        schedule: Schedule.spaced("1 second"),
+        while: (error) => certificateErrorCode(error) === undefined,
       }),
+      Effect.timeout(timeout),
+      // No cause: a decode error can carry the response body to the client.
+      Effect.mapError((error) => probeFailure(origin, error, timeout)),
     );
+  };
 
-  /** Whether `url` answers as `environmentId`, counting an untrusted certificate as no. */
+  /** Whether `url` answers as `environmentId`, counting any failure as no. */
   const answersAs = Effect.fn("PeerLinks.answersAs")(function* (
     url: string,
     environmentId: EnvironmentId,
   ) {
-    const found = yield* describe(url).pipe(Effect.orElseSucceed(() => Option.none()));
+    const found = yield* probe(url).pipe(Effect.option);
     return Option.filter(found, (peer) => peer.environmentId === environmentId);
   });
 
@@ -443,7 +448,8 @@ const make = Effect.gen(function* () {
   /**
    * The addresses that answer as `environmentId`, in the order given, with
    * what the first one answered. Addresses this environment would not send
-   * credentials to are skipped; when every one is, the failure says why.
+   * credentials to are skipped; when none answers as it, the failure says why
+   * for each.
    */
   const answeringAs = Effect.fn("PeerLinks.answeringAs")(function* (
     urls: ReadonlyArray<string>,
@@ -455,28 +461,35 @@ const make = Effect.gen(function* () {
       (url) =>
         Effect.gen(function* () {
           const origin = yield* checkedPeerOrigin(url);
-          return { origin, descriptor: yield* describe(origin) };
+          // Loopback is this machine, where anything may answer as the one picked.
+          if (isOwnLoopback(new URL(origin).hostname)) {
+            return yield* new PeerLinkError({
+              reason: "unreachable",
+              message: `${origin} is this machine, not ${name}.`,
+            });
+          }
+          const descriptor = yield* probe(origin);
+          if (descriptor.environmentId !== environmentId) {
+            return yield* new PeerLinkError({
+              reason: "unreachable",
+              message: `${origin} answered as another environment, ${descriptor.label}.`,
+            });
+          }
+          return { origin, descriptor };
         }).pipe(Effect.result),
       { concurrency: "unbounded" },
     );
     const matching = checked.flatMap((result) =>
-      Result.isSuccess(result) &&
-      Option.isSome(result.success.descriptor) &&
-      result.success.descriptor.value.environmentId === environmentId
-        ? [{ origin: result.success.origin, descriptor: result.success.descriptor.value }]
-        : [],
+      Result.isSuccess(result) ? [result.success] : [],
     );
     const first = matching[0];
     if (first === undefined) {
-      const refusals = checked.flatMap((result) =>
+      const reasons = checked.flatMap((result) =>
         Result.isFailure(result) ? [result.failure.message] : [],
       );
       return yield* new PeerLinkError({
         reason: "unreachable",
-        message:
-          refusals.length === checked.length
-            ? `This environment could not reach ${name}: ${refusals.join(" ")}`
-            : `This environment could not reach ${name} at ${urls.join(", ")}.`,
+        message: `This environment could not reach ${name}: ${reasons.join(" ")}`,
       });
     }
     // Each address is kept once, even when two spellings share an origin.
@@ -488,14 +501,7 @@ const make = Effect.gen(function* () {
   const answeringAt = Effect.fn("PeerLinks.answeringAt")(function* (urls: ReadonlyArray<string>) {
     const origins = yield* Effect.forEach(urls, checkedPeerOrigin);
     const primary = origins[0]!;
-    const descriptor = yield* describe(primary);
-    if (Option.isNone(descriptor)) {
-      return yield* new PeerLinkError({
-        reason: "not_a_t3_environment",
-        message: `Nothing at ${primary} answered as a T3 Code environment.`,
-      });
-    }
-    return { primary, peer: descriptor.value, origins };
+    return { primary, peer: yield* probe(primary), origins };
   });
 
   const link: PeerLinks["Service"]["link"] = Effect.fn("PeerLinks.link")(function* (input) {
@@ -510,8 +516,8 @@ const make = Effect.gen(function* () {
       return yield* new PeerLinkError({ reason: "disabled", message: LINKED_ENVIRONMENTS_OFF });
     }
     const urls = [input.url, ...(input.alternateUrls ?? [])];
-    // The user picked a machine: link through the addresses that prove to
-    // be it, so a reused LAN address never receives the pairing code.
+    // The user picked a machine: link through the addresses that answer as
+    // it, so one that now answers as another never receives the pairing code.
     const { primary, peer, origins } =
       input.expectedEnvironmentId === undefined
         ? yield* answeringAt(urls)
@@ -520,6 +526,22 @@ const make = Effect.gen(function* () {
             input.expectedEnvironmentId,
             input.expectedLabel ?? input.expectedEnvironmentId,
           );
+    // Anything can answer as a linked machine, so an address alone renews its
+    // link only where the link already reaches it, and never moves it.
+    if (input.expectedEnvironmentId === undefined) {
+      const row = yield* readRow(peer.environmentId);
+      const existing = Option.isSome(row) ? yield* toLink(row.value) : undefined;
+      if (
+        existing !== undefined &&
+        DateTime.isGreaterThan(existing.expiresAt, yield* DateTime.now) &&
+        !existing.urls.includes(primary)
+      ) {
+        return yield* new PeerLinkError({
+          reason: "pairing_rejected",
+          message: `${primary} answers as ${existing.label}, which is already linked at another address. If ${existing.label} moved, forget that link first.`,
+        });
+      }
+    }
     const self = yield* environment.getDescriptor;
     if (peer.environmentId === self.environmentId) {
       return yield* new PeerLinkError({
@@ -598,13 +620,6 @@ const make = Effect.gen(function* () {
     return linked;
   });
 
-  const describeUrl: PeerLinks["Service"]["describe"] = (url) =>
-    checkedPeerOrigin(url).pipe(
-      Effect.flatMap(describe),
-      Effect.map(Option.map((peer) => ({ environmentId: peer.environmentId, label: peer.label }))),
-      Effect.orElseSucceed(() => Option.none()),
-    );
-
   /** A peer's label follows its machine name, so the link takes the one its own address answers with. */
   const withLabel = (link: PeerLink, label: string) =>
     label === link.label
@@ -622,18 +637,15 @@ const make = Effect.gen(function* () {
     const checked = yield* Effect.forEach(link.urls, checkedPeerOrigin).pipe(Effect.result);
     if (Result.isFailure(checked))
       return { ...link, status: "unreachable", lastError: checked.failure.message };
-    let label = link.label;
-    const answered = yield* Effect.findFirst(link.urls, (url) =>
-      answersAs(url, link.environmentId).pipe(
-        Effect.map((found) => {
-          if (Option.isNone(found)) return false;
-          label = found.value.label;
-          return true;
-        }),
+    // A race over no addresses never settles.
+    if (link.urls.length === 0) return { ...link, status: "unreachable" };
+    const answered = yield* Effect.raceAll(
+      link.urls.map((url) =>
+        answersAs(url, link.environmentId).pipe(Effect.flatMap(Effect.fromOption)),
       ),
-    );
+    ).pipe(Effect.timeoutOption(LIST_PROBE_TIMEOUT), Effect.orElseSucceed(Option.none));
     if (Option.isNone(answered)) return { ...link, status: "unreachable" };
-    return { ...(yield* withLabel(link, label)), status: "reachable" };
+    return { ...(yield* withLabel(link, answered.value.label)), status: "reachable" };
   });
 
   const list: PeerLinks["Service"]["list"] = Effect.gen(function* () {
@@ -669,13 +681,12 @@ const make = Effect.gen(function* () {
 
   const resolve: PeerLinks["Service"]["resolve"] = Effect.fn("PeerLinks.resolve")(
     function* (environmentId) {
+      const notLinked = new PeerLinkError({
+        reason: "unknown_link",
+        message: `This environment is not linked to ${environmentId}. t3_environment_links lists the linked ones.`,
+      });
       const row = yield* readRow(environmentId);
-      if (Option.isNone(row)) {
-        return yield* new PeerLinkError({
-          reason: "unknown_link",
-          message: `This environment is not linked to ${environmentId}. t3_environment_links lists the linked ones.`,
-        });
-      }
+      if (Option.isNone(row)) return yield* notLinked;
       const link = yield* toLink(row.value);
       if (DateTime.isLessThanOrEqualTo(link.expiresAt, yield* DateTime.now)) {
         return yield* new PeerLinkError({
@@ -686,13 +697,15 @@ const make = Effect.gen(function* () {
       yield* Effect.forEach(link.urls, checkedPeerOrigin);
       const stored = yield* secrets.get(row.value.secret_name).pipe(Effect.catch(failStorage));
       if (Option.isNone(stored)) {
+        // An unlink between the two reads removes the row before its secret.
+        if (Option.isNone(yield* readRow(environmentId))) return yield* notLinked;
         return yield* new PeerLinkError({
           reason: "unknown_link",
           message: `The link to ${link.label} lost its credential. Link it again.`,
         });
       }
-      // The token goes only to an address that proves it is this peer, so a
-      // reused LAN address or a moved hostname never receives it.
+      // The token goes only to an address that still answers as this peer,
+      // so one that now answers as another machine never receives it.
       let fenced = true;
       let label = link.label;
       const url = yield* Effect.findFirst(link.urls, (candidate) =>
@@ -727,113 +740,11 @@ const make = Effect.gen(function* () {
     },
   );
 
-  const exportTransfer: PeerLinks["Service"]["exportTransfer"] = Effect.fn(
-    "PeerLinks.exportTransfer",
-  )(function* (input) {
-    if (!(yield* enabled))
-      return yield* new PeerLinkError({ reason: "disabled", message: LINKED_ENVIRONMENTS_OFF });
-    const excluded = new Set(input.excludeEnvironmentIds);
-    const links = (yield* Effect.forEach(yield* readRows, toLink)).filter(
-      (link) => !excluded.has(link.environmentId),
-    );
-    const results = yield* Effect.forEach(
-      links,
-      (link, index) =>
-        Effect.gen(function* () {
-          const unavailable = (reason: string) => ({
-            environmentId: link.environmentId,
-            label: link.label,
-            reason,
-          });
-          if (index >= 100)
-            return { unavailable: unavailable("Pull up to 100 environments at a time.") };
-          const routes = [...new Set(link.urls)]
-            .flatMap((value) => {
-              const url = URL.parse(value);
-              if (
-                !url ||
-                !["http:", "https:"].includes(url.protocol) ||
-                url.username ||
-                url.password ||
-                url.search ||
-                url.hash ||
-                url.pathname !== "/"
-              )
-                return [];
-              const host = normalizeHostname(url.hostname);
-              if (
-                isLocalLoopbackHost(host) ||
-                host.endsWith(".localhost") ||
-                host === "0.0.0.0" ||
-                host === "::" ||
-                host.startsWith("::ffff:7f") ||
-                host.startsWith("::ffff:127.")
-              )
-                return [];
-              return [{ kind: "other" as const, url: url.origin }];
-            })
-            .slice(0, 16);
-          if (!routes.length)
-            return {
-              unavailable: unavailable(
-                "No direct address reachable from another device. Add a VPN or LAN route to this link.",
-              ),
-            };
-          if (link.access !== "full-access")
-            return {
-              unavailable: unavailable(
-                "Re-link with full access and sharing allowed on the target.",
-              ),
-            };
-          const attempt = Effect.gen(function* () {
-            const resolved = yield* resolve(link.environmentId);
-            return yield* Effect.gen(function* () {
-              const response = yield* peerHttpClient.execute(
-                HttpClientRequest.post(`${resolved.url}/api/auth/peer-pairing-token`).pipe(
-                  HttpClientRequest.bearerToken(resolved.token),
-                ),
-              );
-              if (response.status !== 200)
-                return {
-                  unavailable: unavailable(
-                    response.status === 401 || response.status === 403
-                      ? "Re-link with sharing allowed on the target environment."
-                      : response.status === 404
-                        ? "Update the linked environment to support device sharing."
-                        : "The linked environment could not create a pairing code.",
-                  ),
-                };
-              const code = yield* decodePairingCredential(yield* response.json);
-              return {
-                entry: {
-                  environmentId: link.environmentId,
-                  label: resolved.link.label,
-                  routes,
-                  pairingCode: code.credential,
-                  expiresAt: DateTime.formatIso(code.expiresAt),
-                } satisfies EnvironmentTransfer["environments"][number],
-              };
-            }).pipe(Effect.timeout(Duration.seconds(10)));
-          });
-          return yield* attempt.pipe(
-            Effect.orElseSucceed(() => ({
-              unavailable: unavailable(
-                "The linked environment is unreachable, expired, or incompatible. Check its connection and re-link if needed.",
-              ),
-            })),
-          );
-        }),
-      { concurrency: 8 },
-    );
-    const environments = results.flatMap((result) =>
-      "entry" in result && result.entry ? [result.entry] : [],
-    );
-    return {
-      transfer: environments.length ? { version: 1, environments } : null,
-      unavailable: results.flatMap((result) =>
-        "unavailable" in result && result.unavailable ? [result.unavailable] : [],
-      ),
-    };
+  const exportTransfer = makeExportTransfer({
+    enabled,
+    links: Effect.flatMap(readRows, (rows) => Effect.forEach(rows, toLink)),
+    resolve,
+    httpClient: peerHttpClient,
   });
 
   const recordOutcome: PeerLinks["Service"]["recordOutcome"] = (environmentId, outcome) =>
@@ -858,7 +769,6 @@ const make = Effect.gen(function* () {
     enabled,
     exportTransfer,
     link,
-    describe: describeUrl,
     list,
     get,
     unlink,

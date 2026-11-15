@@ -14,7 +14,7 @@ import * as GitManager from "./GitManager.ts";
 import * as GitWorkflowService from "./GitWorkflowService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
-import { makeIsT3CreatedWorktree } from "../worktreesDirectory.ts";
+import { makeIsT3CreatedWorktree } from "../worktreeOwnership.ts";
 
 const workflowLayer = GitWorkflowService.layer.pipe(
   Layer.provide(

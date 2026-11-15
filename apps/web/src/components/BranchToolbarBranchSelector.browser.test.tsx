@@ -31,11 +31,14 @@ vi.mock(import("../state/entities"), () => ({
     pullRequests: [],
   })) as never,
   useProject: (() => ({ id: "project", workspaceRoot: "/repo" })) as never,
+  readThreadShell: (() => null) as never,
 }));
+vi.mock(import("../state/projectClones"), () => ({ useProjectClone: () => null }));
 vi.mock(import("../composerDraftStore"), async () => {
   const Schema = await import("effect/Schema");
   return {
     DraftId: Schema.String.pipe(Schema.brand("DraftId")),
+    clearComposerDraftsEnvironment: () => undefined,
     useComposerDraftStore: ((select: (value: unknown) => unknown) =>
       select({ getDraftThreadByRef: () => null, setDraftThreadContext: () => undefined })) as never,
   };
@@ -91,8 +94,16 @@ vi.mock(import("./chat/composerEventScope"), () => ({
     finalFocus: undefined,
   }),
 }));
-vi.mock(import("./chat/ThreadDetailsPrRows"), () => ({ ThreadDetailsPrRows: () => <></> }));
+vi.mock(import("./chat/ThreadDetailsPrRows"), () => ({ ThreadDetailsThreadPrRows: () => <></> }));
 vi.mock(import("./ThreadStatusIndicators"), () => ({
+  useThreadDisplayedPullRequest: (() => ({
+    currentLink: null,
+    badge: null,
+    pr: null,
+    status: null,
+    number: undefined,
+  })) as never,
+  resolveDisplayedThreadPr: (() => null) as never,
   ThreadPullRequestBadgeControl: () => null,
   prStatusIndicator: () => null,
   resolveThreadPullRequestBadge: () => null,

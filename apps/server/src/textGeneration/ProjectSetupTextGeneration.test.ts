@@ -16,6 +16,7 @@ import * as Layer from "effect/Layer";
 import * as TextGeneration from "./TextGeneration.ts";
 import * as TextGenerators from "./TextGenerators.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
 
@@ -93,6 +94,7 @@ it.effect.each(["ready", "failure", "unavailable", "unsupported", "project-disab
               resolveLink: () => Effect.die("unused"),
             }),
             Layer.mock(TextGenerators.TextGenerators)({ runner: () => Effect.undefined }),
+            ProviderInstallationGate.layer,
             ServerSettings.layerTest({
               projectSettingsOverrides:
                 state === "project-disabled"
