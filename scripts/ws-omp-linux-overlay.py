@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import subprocess
 
-PIN = '10245022b26965d0579bf00531f4abc928cf92d1'
+PIN = '908e7bf5b46e26e3c1bf75823eaddc4f9f7cea0e'
 
 
 def main():

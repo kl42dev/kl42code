@@ -3,7 +3,7 @@
 ## Unreleased — OMP runtime 18.20.2-ws.900008.1
 
 - The OMP runtime is upstream `v18.20.2` (`7c49c11aa5`, 1756 commits after
-  `v18.18.6`), pinned to `10245022b2` on `t3/rpc-18.20.2` of the OMP fork. WS
+  `v18.18.6`), pinned to `908e7bf5b4` on `t3/rpc-18.20.2` of the OMP fork. WS
   runtime archives will use `18.20.2-ws.900008.1` and keep upstream self-update
   disabled. Binaries and the `ws-omp-channel.json` channel are published in a
   separate release step. The self-update build overlay still applies, and the
@@ -12,6 +12,8 @@
   RPC and scoped child dialogs, settings and model roles for RPC hosts
   (including flushed writes and map-setting validation), and plan retention
   and restore across session reload and nested session transitions.
+- A native plan review answered after `/fresh` is accepted again, and child
+  dialogs opened after `/fresh` are no longer auto-cancelled (`908e7bf5b4`).
 - Reduced: plan approval in the shared plan controller takes upstream's
   `PI_NO_TITLE` guard on the seeded session name, so the TUI and RPC paths stay
   identical. No OMP RPC patch is retired by this upgrade.
