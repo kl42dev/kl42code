@@ -1,10 +1,10 @@
 # WS changelog
 
-## 0.1.10-nightly.20261114.ws-900007.1
+## 0.1.10-nightly.20261114.ws-900008.1
 
 - Manually selected upstream baseline `1f45f14ae865f6e199a36328bb088d36960cf77c`
   (19 commits after nightly `v0.1.10-nightly.20261114.4695`, 1470 commits after
-  `20c3dd3689`). The new upstream baseline advances the WS series to `900007`,
+  `20c3dd3689`). The new upstream baseline advances the WS series to `900008`,
   starting at revision 1. The three upstream fixes previously carried on top of
   the baseline are now part of it.
 - Retired WS patches, now provided upstream:
@@ -41,6 +41,16 @@
   `RuntimeModeChange.tsx`). A waiting permission-mode change now applies after
   background work settles without also starting the next queued run directly;
   the mode change starts it when it completes.
+
+## 0.1.9-nightly.20261110.ws-900007.1
+
+- Configured submodules initialize even when the repository has orphaned gitlinks
+  ([PR #31](https://github.com/klukacin/t3code-ws/pull/31)).
+- Linked environments can be shared between machines
+  ([PR #33](https://github.com/klukacin/t3code-ws/pull/33)).
+- The upstream baseline and OMP runtime `18.18.6-ws.900005.1` are unchanged.
+  The maintainer selected `900007.1` for this WS-only release, overriding the
+  usual same-series revision increment.
 
 ## 0.1.9-nightly.20261110.ws-900006.1
 
