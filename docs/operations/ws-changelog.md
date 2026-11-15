@@ -1,5 +1,13 @@
 # WS changelog
 
+## 0.1.10-nightly.20261114.ws-900008.2
+
+- **Add environments from <environment>** (renamed from "Add environments
+  linked to …") shows its progress on the tapped row and its result right
+  under it, on mobile and web
+  ([PR #37](https://github.com/klukacin/t3code-ws/pull/37)).
+- The upstream baseline and OMP runtime `18.18.6-ws.900005.1` are unchanged.
+
 ## 0.1.10-nightly.20261114.ws-900008.1
 
 - Manually selected upstream baseline `1f45f14ae865f6e199a36328bb088d36960cf77c`
