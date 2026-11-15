@@ -21,10 +21,14 @@
     Worktree removal keeps the WS nested-worktree guard.
   - Development database seeding keeps pull-request links as arrays
     (`0951791089`, [upstream #33908](https://github.com/pingdotgg/t3code/pull/33908)).
-- Reduced: session import attributes linked worktrees only through upstream's
-  `.git` common-directory rule; WS's extra main-checkout resolution (separate
-  git dir, submodule worktrees, extra worktree folders) is no longer applied
-  there. The OMP updater uses upstream's Bun path detection first and WS
+- Session import keeps WS's main-checkout resolution as a hook on top of
+  upstream's linked-worktree import (`2d5e0ae2bd`,
+  `project/wsSessionMainCheckout.ts`): worktrees of a separate git dir or a
+  submodule count toward their main checkout, a separate git dir named `.git`
+  goes to the checkout that uses it rather than its parent folder, and
+  unmarked worktrees in the configured or previous worktree folders are not
+  imported.
+- Reduced: the OMP updater uses upstream's Bun path detection first and WS
   discovery only for custom Bun locations.
 - Kept WS features now live mostly in WS-owned modules called from small hooks
   in upstream files: worktree ownership (`worktreeOwnership.ts`, also guarding
