@@ -1,5 +1,9 @@
 import type { OrchestrationV2UserInputQuestion } from "@t3tools/contracts";
-import { ompRecordField as field, ompRecordString as string } from "./rpc.ts";
+import {
+  ompRecordField as field,
+  ompRecordNumber as number,
+  ompRecordString as string,
+} from "./rpc.ts";
 
 export function ompAskQuestions(event: unknown): ReadonlyArray<OrchestrationV2UserInputQuestion> {
   const questions = field(event, "questions");
@@ -48,4 +52,52 @@ export function ompAskResponse(
       return { id: question.id, selectedOptions, ...(customInput ? { customInput } : {}) };
     }),
   };
+}
+
+/** One `select`, `input` or `editor` extension dialog as a single question. */
+export function ompDialogQuestion(
+  questionId: string,
+  method: "select" | "input" | "editor",
+  title: string,
+  event: unknown,
+): OrchestrationV2UserInputQuestion {
+  const rawOptions = field(event, "options");
+  const options =
+    method === "select" && Array.isArray(rawOptions)
+      ? selectOptions(rawOptions, event)
+      : method === "editor"
+        ? []
+        : [
+            {
+              label: "Submit empty value",
+              description: "Send an empty string to the extension.",
+              value: "",
+            },
+          ];
+  // Omp's select and editor dialogs carry only a title, so show it once, as the question.
+  // Extensions may send a blank placeholder, which is not a valid question.
+  const detail = [string(event, "message"), string(event, "placeholder")].find(
+    (text) => text !== undefined && text.trim().length > 0,
+  );
+  return {
+    id: questionId,
+    header: detail === undefined ? "Question" : title,
+    question: detail ?? title,
+    ...(method === "editor" ? { initialAnswer: string(event, "prefill") ?? "" } : {}),
+    options,
+  };
+}
+
+// An `ask` checkbox group re-sends its select after every toggle; the marker shows what is checked.
+function selectOptions(rawOptions: ReadonlyArray<unknown>, event: unknown) {
+  const checkbox = string(event, "selectionMarker") === "checkbox";
+  const markable = number(event, "markableCount") ?? rawOptions.length;
+  const checkedField = field(event, "checkedIndices");
+  const checked = new Set(Array.isArray(checkedField) ? checkedField : []);
+  return rawOptions.flatMap((option, index) => {
+    if (typeof option !== "string") return [];
+    const text = option || "Empty value";
+    const marker = checkbox && index < markable ? (checked.has(index) ? "☑ " : "☐ ") : "";
+    return [{ label: `${marker}${text}`, description: text, value: option }];
+  });
 }

@@ -1,7 +1,7 @@
 import { mergeOmpSubagentTranscript, type OmpSubagentTranscript } from "./subagentWork.ts";
 import { ompTodoSteps } from "./todo.ts";
 import { ompSessionLease, ompSessionIdentityMatches, ompSessionHeaderId } from "./takeover.ts";
-import { ompAskQuestions, ompAskResponse } from "./questions.ts";
+import { ompAskQuestions, ompAskResponse, ompDialogQuestion } from "./questions.ts";
 import { isOmpSessionSettled, ompPromptFailure, ompForkMessageParent } from "./lifecycle.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeUtil from "node:util";
@@ -1816,7 +1816,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
                   reviewQuestions ??
                   (method === "ask"
                     ? ompAskQuestions(event)
-                    : [ompQuestion(nativeRequestId, method, title, event)]),
+                    : [ompDialogQuestion(nativeRequestId, method, title, event)]),
               };
         const pending: PendingOmpPrompt = {
           nativeRequestId,
@@ -4632,44 +4632,6 @@ function ompThreadSnapshot(
   providerThread: OrchestrationV2ProviderThread,
 ): ProviderAdapter.ProviderAdapterV2ThreadSnapshot {
   return { providerThread, providerTurns: [], messages: [], runtimeRequests: [] };
-}
-
-function ompQuestion(
-  questionId: string,
-  method: "select" | "input" | "editor",
-  title: string,
-  event: OmpRpcRecord,
-): OrchestrationV2UserInputQuestion {
-  const options =
-    method === "select" && Array.isArray(event["options"])
-      ? event["options"]
-          .filter((option): option is string => typeof option === "string")
-          .map((option) => ({
-            label: option || "Empty value",
-            description: option || "Empty value",
-            value: option,
-          }))
-      : method === "editor"
-        ? []
-        : [
-            {
-              label: "Submit empty value",
-              description: "Send an empty string to the extension.",
-              value: "",
-            },
-          ];
-  // Omp's select and editor dialogs carry only a title, so show it once, as the question.
-  // Extensions may send a blank placeholder, which is not a valid question.
-  const detail = [recordString(event, "message"), recordString(event, "placeholder")].find(
-    (text) => text !== undefined && text.trim().length > 0,
-  );
-  return {
-    id: questionId,
-    header: detail === undefined ? "Question" : title,
-    question: detail ?? title,
-    ...(method === "editor" ? { initialAnswer: recordString(event, "prefill") ?? "" } : {}),
-    options,
-  };
 }
 
 function ompUiResponse(
