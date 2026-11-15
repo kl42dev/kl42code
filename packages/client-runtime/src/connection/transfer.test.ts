@@ -142,7 +142,7 @@ it("filters saved environments from linked transfer results", () => {
         {
           environmentId: "one",
           label: "One",
-          routes: [{ kind: "other", url: "http://100.80.1.1:3773" }],
+          routes: [{ kind: "other", url: "http://m5air.nb.dev.lukacin.com:3773" }],
           pairingCode: "first",
           expiresAt: "2099-01-01T00:00:00Z",
         },
@@ -154,22 +154,32 @@ it("filters saved environments from linked transfer results", () => {
     label: "Offline",
     reason: "Unreachable",
   };
+  const ipEntry = {
+    ...entry,
+    environmentId: EnvironmentId.make("two"),
+    routes: [{ kind: "netbird" as const, url: "http://100.101.9.107:3773" }],
+  };
   const result = prepareLinkedEnvironmentTransfer(
     {
       transfer: {
         version: 1,
-        environments: [entry, { ...entry, environmentId: EnvironmentId.make("saved") }],
+        environments: [entry, ipEntry, { ...entry, environmentId: EnvironmentId.make("saved") }],
       },
       unavailable: [unavailable, { ...unavailable, environmentId: EnvironmentId.make("saved") }],
     },
     new Set([EnvironmentId.make("saved")]),
   );
-  expect(result.transfer?.environments).toEqual([entry]);
+  expect(result.transfer?.environments).toEqual([entry, ipEntry]);
+  expect(
+    previewEnvironmentTransfer(result.transfer!, new Set(), Date.parse("2026-11-15T12:00:00Z")).map(
+      (row) => row.status,
+    ),
+  ).toEqual(["ready", "ready"]);
   expect(result.unavailable).toEqual([unavailable]);
   expect(
     prepareLinkedEnvironmentTransfer(
       result,
-      new Set([entry.environmentId, unavailable.environmentId]),
+      new Set([entry.environmentId, ipEntry.environmentId, unavailable.environmentId]),
     ),
   ).toEqual({ transfer: null, unavailable: [] });
 });
