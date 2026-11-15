@@ -45,7 +45,7 @@ import { OmpSettings } from "@t3tools/provider-omp/settings";
 import { resolveOmpSessionsDir } from "@t3tools/provider-omp/server/usage";
 import { piHome, resolvePiSessionsDir } from "@t3tools/provider-pi/server/usage";
 import * as ServerSettings from "../serverSettings.ts";
-import { T3_WORKTREE_MARKER } from "../worktreeOwnership.ts";
+import { makeResolveWsWorktreeOwners } from "./wsSessionMainCheckout.ts";
 import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
 import {
   createTranscriptJsonReader,
@@ -837,6 +837,7 @@ export const make = Effect.gen(function* () {
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const projectStore = yield* ProjectStore.ProjectStoreV2;
   const runtimes = yield* ProviderSessionRuntime.ProviderSessionRuntimeRepository;
+  const resolveWsWorktreeOwners = yield* makeResolveWsWorktreeOwners;
   const baseDir = path.resolve(serverConfig.baseDir);
   const worktreesDir = path.resolve(serverConfig.worktreesDir);
   const platform = yield* HostProcess.Platform;
@@ -976,17 +977,6 @@ export const make = Effect.gen(function* () {
     return new Map(unique.map((filePath, index) => [filePath, contents[index]!]));
   });
 
-  // WS: sessions in a worktree T3 Code created are its own threads', not an import.
-  const readT3CreatedWorktrees = Effect.fn("AgentSessionScanner.readT3CreatedWorktrees")(function* (
-    repositories: ReadonlyArray<{ readonly worktreeGitDir: string | null }>,
-  ) {
-    const markers = repositories.flatMap(({ worktreeGitDir }) =>
-      worktreeGitDir === null ? [] : [path.join(worktreeGitDir, T3_WORKTREE_MARKER)],
-    );
-    const texts = yield* readGitFiles(markers);
-    return new Set(markers.filter((marker) => (texts.get(marker) ?? "") !== "").map(path.dirname));
-  });
-
   /** Reads every directory's git identity in three phases of concurrent reads. */
   const readGitIdentities = Effect.fn("AgentSessionScanner.readGitIdentities")(function* (
     directories: ReadonlyArray<string>,
@@ -1048,7 +1038,8 @@ export const make = Effect.gen(function* () {
     const configTexts = yield* readGitFiles(
       repositories.map(({ gitDir }) => path.join(gitDir, "config")),
     );
-    const t3Created = yield* readT3CreatedWorktrees(repositories);
+    // WS: T3-created worktrees and proven main checkouts; see wsSessionMainCheckout.ts.
+    const wsOwners = yield* resolveWsWorktreeOwners({ repositories, configTexts, readGitFiles });
     for (const { directory, gitDir, worktreeGitDir } of repositories) {
       const configText = configTexts.get(path.join(gitDir, "config")) ?? "";
       const originUrl = parseOriginUrlFromGitConfig(configText);
@@ -1057,7 +1048,7 @@ export const make = Effect.gen(function* () {
           originUrl === null ? null : sourceControlDefinitions.repositoryKeyFromRemote(originUrl),
         repository: repositoryPathFromRemoteUrl(originUrl),
       };
-      if (worktreeGitDir !== null && t3Created.has(worktreeGitDir)) {
+      if (worktreeGitDir !== null && wsOwners.t3Owned.has(worktreeGitDir)) {
         identities.set(directory, {
           _tag: "Worktree",
           gitDir: worktreeGitDir,
@@ -1071,10 +1062,7 @@ export const make = Effect.gen(function* () {
         identities.set(directory, {
           _tag: "Worktree",
           gitDir: worktreeGitDir,
-          // Only a common dir named .git sits inside its main checkout, and an
-          // unreadable config can't rule out a bare repository.
-          mainCheckout:
-            configText.length > 0 && path.basename(gitDir) === ".git" ? path.dirname(gitDir) : null,
+          mainCheckout: wsOwners.mainCheckouts.get(directory) ?? null,
           git,
         });
         continue;
@@ -1968,7 +1956,8 @@ export const make = Effect.gen(function* () {
       const expanded = expandHomePath(candidate.cwd.trim(), homeDir);
       return path.isAbsolute(expanded) ? [path.resolve(expanded)] : [];
     });
-    const directoryProjects = yield* resolveDirectoryProjects(candidateDirectories);
+    // WS: the root comes along so a worktree of its separate git dir finds it.
+    const directoryProjects = yield* resolveDirectoryProjects([root, ...candidateDirectories]);
     const belongsToRoot = Effect.fn("AgentSessionScanner.belongsToRoot")(function* (
       resolved: string,
     ) {

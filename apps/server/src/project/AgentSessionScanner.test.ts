@@ -63,6 +63,8 @@ interface ScannerTestInput {
   readonly importedWorkspaceRoots?: ReadonlyArray<string>;
   readonly configBaseDir?: string;
   readonly providerInstances?: ContractServerSettings["providerInstances"];
+  readonly worktreesDirectory?: string;
+  readonly previousWorktreesDirectories?: ReadonlyArray<string>;
   readonly importedTranscripts?: {
     readonly cwd: string;
     readonly sources: ReadonlyArray<AgentSessionImportSource>;
@@ -100,6 +102,12 @@ const layerScannerTest = (input: ScannerTestInput) =>
     Layer.provide(
       Layer.mergeAll(
         ServerSettings.layerTest({
+          ...(input.worktreesDirectory === undefined
+            ? {}
+            : { worktreesDirectory: input.worktreesDirectory }),
+          ...(input.previousWorktreesDirectories === undefined
+            ? {}
+            : { previousWorktreesDirectories: [...input.previousWorktreesDirectories] }),
           providerInstances: {
             [ProviderInstanceId.make("claudeAgent")]: {
               driver: ProviderDriverKind.make("claudeAgent"),
@@ -1148,10 +1156,24 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
           path.join(worktree, ".git"),
           `gitdir: ${worktreeGitDir}\n`,
         );
+        // Older T3 worktrees, made before the marker, in the configured and a previous folder.
+        const worktreesDirectory = yield* makeTempDir("t3code-custom-worktrees-");
+        const previousWorktreesDirectory = yield* makeTempDir("t3code-previous-worktrees-");
+        const unmarked: Array<[string, string]> = [];
+        for (const [index, folder] of [worktreesDirectory, previousWorktreesDirectory].entries()) {
+          const gitDir = path.join(repo, ".git", "worktrees", `t3-${index}`);
+          yield* fileSystem.makeDirectory(gitDir, { recursive: true });
+          yield* fileSystem.writeFileString(path.join(gitDir, "commondir"), "../..\n");
+          const checkout = path.join(folder, "repo", `t3-${index}`);
+          yield* fileSystem.makeDirectory(checkout, { recursive: true });
+          yield* fileSystem.writeFileString(path.join(checkout, ".git"), `gitdir: ${gitDir}\n`);
+          unmarked.push([checkout, `in-t3-worktree-${index}`]);
+        }
 
         for (const [index, [cwd, sessionId]] of [
           [repo, "at-root"],
           [worktree, "in-worktree"],
+          ...unmarked,
         ].entries()) {
           yield* writeTranscript({
             filePath: path.join(claudeHomePath, "projects", `-slug-${index}`, `${sessionId}.jsonl`),
@@ -1169,7 +1191,12 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
           });
         }
 
-        const input = { claudeHomePath, codexHomePath };
+        const input = {
+          claudeHomePath,
+          codexHomePath,
+          worktreesDirectory,
+          previousWorktreesDirectories: [previousWorktreesDirectory],
+        };
         const { candidates } = yield* runScan(input);
         expect(candidates.map(({ path, threadCount }) => ({ path, threadCount }))).toEqual([
           { path: repo, threadCount: 2 },
@@ -1186,6 +1213,108 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
           { sessionId: "in-worktree", worktree: { path: worktree, branch: "feature" } },
         ]);
       }),
+    );
+
+    // Git records no link from a separate git dir to its checkout, so discovery finds it only
+    // from a worktree inside it or a session in it; importing into the project finds it either way.
+    it.effect.each([
+      { layout: "separate git dir", inside: true, repoSession: false, discovered: true },
+      { layout: "separate git dir", inside: false, repoSession: false, discovered: false },
+      { layout: "separate git dir named .git", inside: false, repoSession: true, discovered: true },
+      { layout: "submodule", inside: false, repoSession: false, discovered: true },
+    ] as const)(
+      "imports a linked worktree of a repository with a $layout (inside: $inside) into its main checkout",
+      ({ layout, inside, repoSession, discovered }) =>
+        Effect.gen(function* () {
+          const path = yield* Path.Path;
+          const fileSystem = yield* FileSystem.FileSystem;
+          const nowMs = Date.parse("2026-08-24T12:00:00.000Z");
+          yield* TestClock.setTime(nowMs);
+          const base = yield* makeTempDir("t3code-separate-git-");
+          const git = (args: ReadonlyArray<string>) =>
+            NodeChildProcess.execFileSync("git", [...args], { stdio: "ignore" });
+          const commit = ["-c", "user.name=QA", "-c", "user.email=qa@example.com", "commit", "-q"];
+          let repo = path.join(base, "repo");
+          if (layout === "submodule") {
+            const library = path.join(base, "library");
+            git(["init", "-q", library]);
+            git(["-C", library, ...commit, "--allow-empty", "-m", "initial"]);
+            git(["init", "-q", repo]);
+            git([
+              "-C",
+              repo,
+              "-c",
+              "protocol.file.allow=always",
+              "submodule",
+              "add",
+              "-q",
+              library,
+              "vendor",
+            ]);
+            repo = path.join(repo, "vendor");
+          } else {
+            const metadata =
+              layout === "separate git dir"
+                ? path.join(base, "metadata")
+                : path.join(base, "elsewhere", ".git");
+            yield* fileSystem.makeDirectory(path.dirname(metadata), { recursive: true });
+            git(["init", "-q", "--separate-git-dir", metadata, repo]);
+          }
+          git(["-C", repo, ...commit, "--allow-empty", "-m", "work"]);
+          const worktree = inside ? path.join(repo, ".wt", "feature") : path.join(base, "feature");
+          git(["-C", repo, "worktree", "add", "-q", "-b", "feature", worktree]);
+          const claudeHomePath = yield* makeTempDir("t3code-claude-home-");
+          const codexHomePath = yield* makeTempDir("t3code-codex-home-");
+          for (const [index, cwd] of (repoSession ? [worktree, repo] : [worktree]).entries()) {
+            yield* writeTranscript({
+              filePath: path.join(
+                codexHomePath,
+                "sessions",
+                "2026",
+                "08",
+                "24",
+                `rollout-${index}.jsonl`,
+              ),
+              contents: [
+                encodeTranscriptRecord({
+                  type: "session_meta",
+                  payload: { id: `session-${index}`, cwd },
+                }),
+                encodeTranscriptRecord({
+                  type: "event_msg",
+                  payload: { type: "user_message", message: "Work here" },
+                }),
+              ].join("\n"),
+              mtimeMs: nowMs - (index + 1) * 1000,
+            });
+          }
+          const discovery = yield* runScan({ claudeHomePath, codexHomePath });
+          const discoveredProjects = yield* Effect.forEach(discovery.candidates, (candidate) =>
+            fileSystem
+              .realPath(candidate.path)
+              .pipe(Effect.map((realPath) => ({ realPath, threadCount: candidate.threadCount }))),
+          );
+          expect(discoveredProjects).toEqual(
+            discovered
+              ? [{ realPath: yield* fileSystem.realPath(repo), threadCount: repoSession ? 2 : 1 }]
+              : [],
+          );
+          const outcomes = yield* runRecentThreadOutcomes({
+            claudeHomePath,
+            codexHomePath,
+            workspaceRoot: repo,
+          });
+          expect(
+            outcomes.flatMap((outcome) =>
+              outcome._tag === "Importable"
+                ? [{ sessionId: outcome.thread.providerSessionId, worktree: outcome.worktree }]
+                : [],
+            ),
+          ).toEqual([
+            { sessionId: "session-0", worktree: { path: worktree, branch: "feature" } },
+            ...(repoSession ? [{ sessionId: "session-1", worktree: null }] : []),
+          ]);
+        }),
     );
 
     it.effect("excludes sandboxes under the configured worktrees dir without .t3 in the path", () =>
