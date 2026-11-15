@@ -303,9 +303,11 @@ export function EnvironmentTransferPanel({
   const importResult = (
     <>
       {importError ? (
-        <p role="alert" className="text-xs text-destructive-foreground">
-          {importError}
-        </p>
+        <div className="px-3 py-2 sm:px-4">
+          <p role="alert" className="text-xs text-destructive-foreground">
+            {importError}
+          </p>
+        </div>
       ) : null}
       {unavailable.map((entry) => (
         <SettingsRow

@@ -157,7 +157,7 @@ it("filters saved environments from linked transfer results", () => {
   const ipEntry = {
     ...entry,
     environmentId: EnvironmentId.make("two"),
-    routes: [{ kind: "netbird" as const, url: "http://100.101.9.107:3773" }],
+    routes: [{ kind: "other" as const, url: "http://100.101.9.107:3773" }],
   };
   const result = prepareLinkedEnvironmentTransfer(
     {
