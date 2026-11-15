@@ -13,7 +13,13 @@ import * as Stream from "effect/Stream";
 import { Command, Flag } from "effect/cli";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
-import { BRAND_ASSET_PATHS, DEVELOPMENT_PUBLIC_ICON_OVERRIDES } from "./lib/brand-assets.ts";
+import sharp from "sharp";
+
+import {
+  BRAND_ASSET_PATHS,
+  DEVELOPMENT_PUBLIC_ICON_OVERRIDES,
+  WS_ALTERNATE_APP_ICONS,
+} from "./lib/brand-assets.ts";
 import { encodePngIco, readPngDimensions, WINDOWS_ICON_SIZES } from "./lib/icon-export.ts";
 
 const DESIGN_GENERATION = 26;
@@ -59,6 +65,8 @@ interface VariantOutputs {
 interface IconVariant {
   readonly label: string;
   readonly source: string;
+  // Optical-size designs, smallest first; a rendition uses the first whose maxSize fits it.
+  readonly sizeSources?: ReadonlyArray<{ readonly maxSize: number; readonly source: string }>;
   readonly outputs: VariantOutputs;
 }
 
@@ -251,6 +259,26 @@ const ICON_VARIANTS = [
       favicon32: BRAND_ASSET_PATHS.productionWebFavicon32Png,
       faviconIco: BRAND_ASSET_PATHS.productionWebFaviconIco,
       windowsIco: BRAND_ASSET_PATHS.productionWindowsIconIco,
+    },
+  },
+  {
+    label: "ws",
+    source: BRAND_ASSET_PATHS.wsIconComposerProject,
+    sizeSources: [
+      { maxSize: 16, source: BRAND_ASSET_PATHS.wsTinyIconComposerProject },
+      { maxSize: 48, source: BRAND_ASSET_PATHS.wsSmallIconComposerProject },
+    ],
+    outputs: {
+      ios: BRAND_ASSET_PATHS.wsIosIconPng,
+      macos: BRAND_ASSET_PATHS.wsMacIconPng,
+      universal: BRAND_ASSET_PATHS.wsLinuxIconPng,
+      appleTouch: BRAND_ASSET_PATHS.wsWebAppleTouchIconPng,
+      webIcon192: BRAND_ASSET_PATHS.wsWebIcon192Png,
+      webIcon512: BRAND_ASSET_PATHS.wsWebIcon512Png,
+      favicon16: BRAND_ASSET_PATHS.wsWebFavicon16Png,
+      favicon32: BRAND_ASSET_PATHS.wsWebFavicon32Png,
+      faviconIco: BRAND_ASSET_PATHS.wsWebFaviconIco,
+      windowsIco: BRAND_ASSET_PATHS.wsWindowsIconIco,
     },
   },
 ] as const satisfies ReadonlyArray<IconVariant>;
@@ -580,7 +608,9 @@ const renderVariant = Effect.fn("iconExport.renderVariant")(function* (
     if (cached) return cached;
 
     const outputPath = path.join(temporaryDirectory, `${variant.label}-${platform}-${size}.png`);
-    const contents = yield* renderIcon(toolPath, sourcePath, outputPath, platform, size);
+    const sized = variant.sizeSources?.find((candidate) => size <= candidate.maxSize);
+    const source = sized ? path.join(repositoryRoot, sized.source) : sourcePath;
+    const contents = yield* renderIcon(toolPath, source, outputPath, platform, size);
     renditionCache.set(cacheKey, contents);
     return contents;
   });
@@ -701,6 +731,7 @@ const isCurrent = Effect.fn("iconExport.isCurrent")(function* (
 
 export const exportBrandIcons = Effect.fn("exportBrandIcons")(function* (checkOnly: boolean) {
   const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
   const repositoryRoot = yield* RepositoryRoot;
   const tool = yield* resolveIconComposerTool();
   const temporaryDirectory = yield* fs
@@ -733,6 +764,25 @@ export const exportBrandIcons = Effect.fn("exportBrandIcons")(function* (checkOn
     for (const [relativePath, contents] of variantAssets) {
       generated.set(relativePath, contents);
     }
+  }
+
+  for (const alternate of WS_ALTERNATE_APP_ICONS) {
+    yield* Console.log(`Rendering ws alternate ${alternate.name}...`);
+    const outputPath = path.join(temporaryDirectory, `ws-alternate-${alternate.name}.png`);
+    const universal = yield* renderIcon(
+      tool.path,
+      path.join(repositoryRoot, alternate.iconComposerProject),
+      outputPath,
+      "iOS",
+      1024,
+    );
+    const opaque = yield* Effect.tryPromise({
+      try: () =>
+        sharp(universal).flatten({ background: alternate.opaqueBackground }).png().toBuffer(),
+      catch: (cause) => new IconExportEncodingError({ variant: `ws-${alternate.name}`, cause }),
+    });
+    generated.set(alternate.desktopIconPng, universal);
+    generated.set(alternate.iosIconPng, opaque);
   }
 
   for (const override of DEVELOPMENT_PUBLIC_ICON_OVERRIDES) {

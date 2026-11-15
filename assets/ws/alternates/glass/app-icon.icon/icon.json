@@ -1,0 +1,56 @@
+{
+  "fill": {
+    "linear-gradient": [
+      "display-p3:0.15000,0.20000,0.23000,1.00000",
+      "display-p3:0.86000,0.52000,0.18000,1.00000"
+    ],
+    "orientation": {
+      "start": {
+        "x": 0.25,
+        "y": 0.1
+      },
+      "stop": {
+        "x": 0.85,
+        "y": 1
+      }
+    }
+  },
+  "groups": [
+    {
+      "layers": [
+        {
+          "glass": true,
+          "image-name": "ws-mark-lower-right.svg",
+          "name": "WS mark",
+          "position": {
+            "scale": 8.5,
+            "translation-in-points": [0, 0]
+          }
+        },
+        {
+          "glass": true,
+          "image-name": "text.svg",
+          "name": "Text",
+          "position": {
+            "scale": 8.5,
+            "translation-in-points": [0, 0]
+          }
+        }
+      ],
+      "lighting": "individual",
+      "specular": true,
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.6
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.5
+      }
+    }
+  ],
+  "supported-platforms": {
+    "circles": ["watchOS"],
+    "squares": "shared"
+  }
+}

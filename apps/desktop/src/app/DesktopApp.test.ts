@@ -26,6 +26,7 @@ vi.mock("./DesktopStartupRecovery.ts", () => ({ listen: Effect.void }));
 
 import * as DesktopApp from "./DesktopApp.ts";
 import * as DesktopAppActivation from "./DesktopAppActivation.ts";
+import * as DesktopAppIcon from "./DesktopAppIcon.ts";
 import * as DesktopAppIdentity from "./DesktopAppIdentity.ts";
 import * as DesktopClerk from "./DesktopClerk.ts";
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
@@ -99,6 +100,9 @@ it.effect.each([false, true])(
             resolveUserDataPath: Effect.succeed("/isolated/userdata"),
             configure: record("identity"),
           } as DesktopAppIdentity.DesktopAppIdentity["Service"]),
+          Effect.provideService(DesktopAppIcon.DesktopAppIcon, {
+            configure: Effect.void,
+          } as unknown as DesktopAppIcon.DesktopAppIcon["Service"]),
           Effect.provideService(ElectronApp.ElectronApp, {
             setPath: () => Effect.void,
             whenReady: record("ready"),

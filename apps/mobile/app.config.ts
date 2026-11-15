@@ -1,6 +1,6 @@
 import type { ExpoConfig } from "expo/config";
 
-import { BRAND_ASSET_PATHS } from "../../scripts/lib/brand-assets.ts";
+import { BRAND_ASSET_PATHS, WS_ALTERNATE_APP_ICONS } from "../../scripts/lib/brand-assets.ts";
 import { loadRepoEnv } from "../../scripts/lib/public-config.ts";
 
 type AppVariant = "development" | "preview" | "production" | "wsagency";
@@ -77,6 +77,19 @@ const RELEASE_ASSETS = {
   androidNotificationColor: "#FFFFFF",
 } as const;
 
+const WS_ASSETS = {
+  appIcon: fromRepoRoot(BRAND_ASSET_PATHS.wsIosIconPng),
+  iosIcon: fromRepoRoot(BRAND_ASSET_PATHS.wsIconComposerProject),
+  splashIcon: fromRepoRoot(BRAND_ASSET_PATHS.wsIosIconPng),
+  androidAdaptiveForeground: "./assets/android-icon-foreground-ws.png",
+  androidAdaptiveBackgroundColor: "#ECEEF1",
+  androidAdaptiveBackgroundImage: "./assets/android-icon-background-ws.png",
+  androidSplashIcon: "./assets/android-splash-icon-ws.png",
+  androidMonochromeIcon: "./assets/android-icon-mark.png",
+  androidNotificationIcon: "./assets/android-notification-icon.png",
+  androidNotificationColor: "#EA9423",
+} as const;
+
 const VARIANT_CONFIG = {
   development: {
     appName: "T3 Code Dev",
@@ -100,7 +113,7 @@ const VARIANT_CONFIG = {
     iosBundleIdentifier: "io.wsagency.t3code",
     androidPackage: "io.wsagency.t3code",
     relyingParty: "clerk.t3.codes",
-    assets: PREVIEW_ASSETS,
+    assets: WS_ASSETS,
   },
   production: {
     appName: "T3 Code",
@@ -267,6 +280,19 @@ const sharingPlugin: NonNullable<ExpoConfig["plugins"]>[number] = [
     },
   },
 ];
+
+// Native icon names are PascalCase: iOS asset sets and Android `.MainActivity<Name>` aliases.
+const alternateAppIcons =
+  APP_VARIANT === "wsagency"
+    ? WS_ALTERNATE_APP_ICONS.map((icon) => ({
+        name: `${icon.name[0]!.toUpperCase()}${icon.name.slice(1)}`,
+        ios: fromRepoRoot(icon.iosIconPng),
+        android: {
+          foregroundImage: fromRepoRoot(icon.androidIconPng),
+          backgroundColor: icon.opaqueBackground,
+        },
+      }))
+    : [];
 
 // Match iOS PostScript names on Android so RN and the native composer share fonts before runtime loading.
 
@@ -505,10 +531,16 @@ const config: ExpoConfig = {
     // MainActivity mods run in reverse order; extend the tablet-orientation override.
     "./plugins/withAndroidWindowDisplayMetrics.cjs",
     "./plugins/withAndroidTabletOrientation.cjs",
+    // Must precede expo-alternate-app-icons so it strips the App Links that plugin copies.
+    ...(alternateAppIcons.length > 0 ? ["./plugins/withAndroidLauncherAliasFilters.cjs"] : []),
+    ...(alternateAppIcons.length > 0
+      ? [["expo-alternate-app-icons", alternateAppIcons] satisfies [string, unknown]]
+      : []),
     ...(isIosPersonalTeamBuild ? ["./plugins/withoutIosPersonalTeamCapabilities.cjs"] : []),
   ],
   extra: {
     appVariant: APP_VARIANT,
+    alternateAppIcons: alternateAppIcons.map((icon) => icon.name),
     wsVersion: isWsLocalBuild ? "local build" : (wsRelease?.version ?? null),
     secretsFeatureEnabled: ["1", "true"].includes(
       process.env.T3CODE_FEATURE_SECRETS?.trim().toLowerCase() ?? "",
