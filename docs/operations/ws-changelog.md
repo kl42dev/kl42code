@@ -1,6 +1,16 @@
 # WS changelog
 
-## Unreleased — OMP runtime 18.20.2-ws.900008.1
+## 0.1.10-nightly.20261114.ws-900008.3
+
+- WS app icons (default, metal and glass) with an icon picker in Settings →
+  Appearance on mobile and desktop
+  ([PR #39](https://github.com/klukacin/t3code-ws/pull/39)).
+- OMP runtime `18.20.2-ws.900008.1`
+  ([PR #36](https://github.com/klukacin/t3code-ws/pull/36)), details below.
+- The upstream T3 baseline is unchanged. Mobile builds already used
+  `900008.2` from `aa7d86efad`, so this source takes revision 3.
+
+### OMP runtime 18.20.2-ws.900008.1
 
 - The OMP runtime is upstream `v18.20.2` (`7c49c11aa5`, 1756 commits after
   `v18.18.6`), pinned to `908e7bf5b4` on `t3/rpc-18.20.2` of the OMP fork. WS
