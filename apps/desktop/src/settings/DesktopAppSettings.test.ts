@@ -13,6 +13,7 @@ import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import * as DesktopAppSettings from "./DesktopAppSettings.ts";
 
 const DesktopSettingsPatch = Schema.Struct({
+  appIcon: Schema.optionalKey(Schema.Literals(["default", "metal", "glass"])),
   linuxPasswordStore: Schema.optionalKey(
     Schema.Literals(["auto", "gnome-libsecret", "kwallet", "kwallet5", "kwallet6"]),
   ),
@@ -215,6 +216,7 @@ describe("DesktopSettings", () => {
           environment.desktopSettingsPath,
           `{
             // JSONC-style comments and trailing commas match server settings parsing.
+            "appIcon": "glass",
             "serverExposureMode": "network-accessible",
             "tailscaleServeEnabled": true,
             "tailscaleServePort": 8443,
@@ -223,6 +225,7 @@ describe("DesktopSettings", () => {
         );
 
         assert.deepEqual(yield* settings.load, {
+          appIcon: "glass",
           linuxPasswordStore: "auto",
           localEnvironmentEnabled: true,
           mainWindowBounds: { x: 120, y: 80, width: 1280, height: 900 },
@@ -249,10 +252,12 @@ describe("DesktopSettings", () => {
         yield* fileSystem.makeDirectory(environment.stateDir, { recursive: true });
         yield* fileSystem.writeFileString(
           environment.desktopSettingsPath,
-          `{ "localEnvironmentEnabled": false, "serverExposureMode": "tailnet" }\n`,
+          `{ "localEnvironmentEnabled": false, "serverExposureMode": "tailnet", "appIcon": "neon" }\n`,
         );
 
-        assert.isFalse((yield* settings.load).localEnvironmentEnabled);
+        const loaded = yield* settings.load;
+        assert.isFalse(loaded.localEnvironmentEnabled);
+        assert.equal(loaded.appIcon, "default");
         yield* settings.setMainWindowBounds({ x: 10, y: 20, width: 800, height: 600 }, false);
         assert.include(
           yield* fileSystem.readFileString(environment.desktopSettingsPath),
@@ -295,11 +300,13 @@ describe("DesktopSettings", () => {
 
         yield* settings.setMainWindowBounds({ x: -1200, y: 40, width: 400, height: 360 }, true);
         yield* settings.setServerExposureMode("network-accessible");
+        yield* settings.setAppIcon("metal");
 
         const persisted = yield* decodeDesktopSettingsPatch(
           yield* fileSystem.readFileString(environment.desktopSettingsPath),
         );
         assert.deepEqual(persisted, {
+          appIcon: "metal",
           mainWindowBounds: { x: -1200, y: 40, width: 400, height: 360 },
           mainWindowMaximized: true,
           serverExposureMode: "network-accessible",
@@ -311,6 +318,12 @@ describe("DesktopSettings", () => {
         }).pipe(Effect.provide(DesktopAppSettings.layer));
         assert.deepEqual(restored.mainWindowBounds, persisted.mainWindowBounds);
         assert.isTrue(restored.mainWindowMaximized);
+        assert.equal(restored.appIcon, "metal");
+        yield* settings.setAppIcon("default");
+        const reset = yield* decodeDesktopSettingsPatch(
+          yield* fileSystem.readFileString(environment.desktopSettingsPath),
+        );
+        assert.isUndefined(reset.appIcon);
       }),
     ),
   );
@@ -376,6 +389,7 @@ describe("DesktopSettings", () => {
         });
 
         assert.deepEqual(yield* settings.load, {
+          appIcon: "default",
           linuxPasswordStore: "auto",
           localEnvironmentEnabled: true,
           mainWindowBounds: null,
@@ -405,6 +419,7 @@ describe("DesktopSettings", () => {
         });
 
         assert.deepEqual(yield* settings.load, {
+          appIcon: "default",
           linuxPasswordStore: "auto",
           localEnvironmentEnabled: true,
           mainWindowBounds: null,

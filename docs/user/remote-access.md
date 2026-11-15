@@ -146,7 +146,7 @@ retried after restoring connectivity; a rejected code may be expired or already
 used and requires a fresh export. Previewing does not redeem codes.
 
 To add machines linked to a server you already use, select **Add environments
-linked to <name>** in **Settings → Environments** on mobile, web, or desktop.
+from <name>** in **Settings → Environments** on mobile, web, or desktop.
 Review the import preview and choose addresses this device can reach. Saved
 machines are skipped, and an unavailable machine does not prevent the others
 from importing. Connections go directly to each machine; the first server does

@@ -87,6 +87,7 @@ export function EnvironmentTransferPanel({
   const [json, setJson] = useState("");
   const [preview, setPreview] = useState<EnvironmentTransfer | null>(null);
   const [previewTime, setPreviewTime] = useState(0);
+  const [importSource, setImportSource] = useState<EnvironmentId | null>(null);
   const [importError, setImportError] = useState("");
   const [unavailable, setUnavailable] = useState<LinkedEnvironmentTransferResult["unavailable"]>(
     [],
@@ -122,6 +123,8 @@ export function EnvironmentTransferPanel({
     });
   }
   function changeJson(value: string) {
+    setImportSource(null);
+    setImported(null);
     setUnavailable([]);
     setJson(value);
     setPreview(null);
@@ -144,6 +147,7 @@ export function EnvironmentTransferPanel({
     if (running.current) return;
     running.current = true;
     setBusy("pull");
+    setImportSource(environmentId);
     setPreview(null);
     setJson("");
     setImported(null);
@@ -257,6 +261,7 @@ export function EnvironmentTransferPanel({
       if (result.canceled) return;
       const asset = result.assets[0];
       if (!asset) return;
+      changeJson("");
       const file = new File(asset.uri);
       try {
         if (file.size > 1_000_000) {
@@ -270,6 +275,7 @@ export function EnvironmentTransferPanel({
       }
       file.delete();
     } catch {
+      changeJson("");
       setImportError("Could not read file.");
     }
   }
@@ -277,55 +283,8 @@ export function EnvironmentTransferPanel({
     (row) => row.status !== "imported" && row.status !== "duplicate",
   );
 
-  return (
-    <View className="mt-5 gap-5">
-      <SettingsSection
-        title="Add linked environments"
-        footer="Review linked machines, then connect directly from this device. Connect NetBird or Tailscale here when needed."
-      >
-        {environments
-          .filter(
-            (environment) =>
-              environment.connection.phase === "connected" &&
-              environment.serverConfig?.environment.capabilities.peerDeviceSharing === true,
-          )
-          .map((environment) => (
-            <PullLinkedAction
-              key={environment.environmentId}
-              environmentId={environment.environmentId}
-              label={environment.label}
-              disabled={working}
-              onPull={pullLinked}
-            />
-          ))}
-      </SettingsSection>
-      <SettingsSection
-        title="Import environments"
-        footer="Open the file exported on another device or paste its contents. You can review each environment before anything is saved."
-      >
-        <ListActionRow
-          icon="doc.text"
-          label="Open JSON file"
-          disabled={working}
-          onPress={() => void openFile()}
-        />
-        <View className="bg-grouped-card px-4 py-3">
-          <AppTextInput
-            accessibilityLabel="Environment transfer JSON"
-            placeholder="Or paste the exported JSON here"
-            multiline
-            value={json}
-            editable={!working}
-            onChangeText={changeJson}
-            autoCapitalize="none"
-            autoCorrect={false}
-            className="max-h-48 min-h-24"
-          />
-        </View>
-        {preview === null ? (
-          <ListActionRow label="Preview import" disabled={working || !json} onPress={inspect} />
-        ) : null}
-      </SettingsSection>
+  const importResult = (
+    <>
       {unavailable.map((entry) => (
         <Notice
           key={entry.environmentId}
@@ -414,6 +373,61 @@ export function EnvironmentTransferPanel({
           ))}
         </SettingsSection>
       ) : null}
+    </>
+  );
+
+  return (
+    <View className="mt-5 gap-5">
+      <SettingsSection
+        title="Add linked environments"
+        footer="Review linked machines, then connect directly from this device. Connect NetBird or Tailscale here when needed."
+      >
+        {environments
+          .filter(
+            (environment) =>
+              environment.connection.phase === "connected" &&
+              environment.serverConfig?.environment.capabilities.peerDeviceSharing === true,
+          )
+          .map((environment) => (
+            <PullLinkedAction
+              key={environment.environmentId}
+              environmentId={environment.environmentId}
+              label={environment.label}
+              disabled={working}
+              loading={busy === "pull" && importSource === environment.environmentId}
+              onPull={pullLinked}
+            />
+          ))}
+      </SettingsSection>
+      {importSource !== null ? importResult : null}
+      <SettingsSection
+        title="Import environments"
+        footer="Open the file exported on another device or paste its contents. You can review each environment before anything is saved."
+      >
+        <ListActionRow
+          icon="doc.text"
+          label="Open JSON file"
+          disabled={working}
+          onPress={() => void openFile()}
+        />
+        <View className="bg-grouped-card px-4 py-3">
+          <AppTextInput
+            accessibilityLabel="Environment transfer JSON"
+            placeholder="Or paste the exported JSON here"
+            multiline
+            value={json}
+            editable={!working}
+            onChangeText={changeJson}
+            autoCapitalize="none"
+            autoCorrect={false}
+            className="max-h-48 min-h-24"
+          />
+        </View>
+        {preview === null ? (
+          <ListActionRow label="Preview import" disabled={working || !json} onPress={inspect} />
+        ) : null}
+      </SettingsSection>
+      {importSource === null ? importResult : null}
       <SettingsSection
         title="Export environments"
         footer="Choose addresses the receiving device can reach; VPN addresses need NetBird or Tailscale there too. Each environment gets a one-time code valid for five minutes. Sign-ins and SSH settings stay here."
@@ -522,20 +536,23 @@ function PullLinkedAction({
   environmentId,
   label,
   disabled,
+  loading,
   onPull,
 }: {
   readonly environmentId: EnvironmentId;
   readonly label: string;
   readonly disabled: boolean;
+  readonly loading: boolean;
   readonly onPull: (environmentId: EnvironmentId) => Promise<void>;
 }) {
   const allowed = useAtomValue(peerLinkEnvironment.exportTransfer.permissionAtom(environmentId));
   return (
     <ListActionRow
       icon="tray.and.arrow.down"
-      label={`Add environments linked to ${label}`}
+      label={`Add environments from ${label}`}
       description={allowed ? undefined : "Requires all standard-client permissions"}
       disabled={disabled || !allowed}
+      loading={loading}
       onPress={() => void onPull(environmentId)}
     />
   );

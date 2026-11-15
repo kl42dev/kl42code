@@ -11,12 +11,17 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import sharp from "sharp";
 
-type IconVariant = "dev" | "nightly" | "prod";
+import { BRAND_ASSET_PATHS, WS_ALTERNATE_APP_ICONS } from "./lib/brand-assets.ts";
+
+type IconVariant = "dev" | "nightly" | "prod" | "ws";
 
 const ADAPTIVE_CANVAS = 432;
 const SPLASH_CANVAS = 1152;
 const TEXT = { x: 15.53, y: 37, width: 94.5, height: 57 };
 const WORDMARK_FRACTION = 0.48;
+// T3 plus the lower-right WS mark, in assets/ws layer coordinates; the box's diagonal fits the safe circle.
+const WS_CONTENT = { x: 23.4, y: 33.5, width: 87.8, height: 80.3 };
+const WS_CONTENT_FRACTION = 0.43;
 const COMPOSER_CANVAS_PT = 1024;
 const SVG_DENSITY = 300;
 const OUTPUT_DIRECTORY = "apps/mobile/assets";
@@ -27,10 +32,10 @@ export class AndroidIconRenderError extends Schema.TaggedError<AndroidIconRender
   { layer: Schema.String, cause: Schema.Defect() },
 ) {}
 
-const wordmarkTransform = (size: number) => {
-  const scale = (size * WORDMARK_FRACTION) / TEXT.width;
-  const tx = (size - TEXT.width * scale) / 2 - TEXT.x * scale;
-  const ty = (size - TEXT.height * scale) / 2 - TEXT.y * scale;
+const wordmarkTransform = (size: number, box = TEXT, fraction = WORDMARK_FRACTION) => {
+  const scale = (size * fraction) / box.width;
+  const tx = (size - box.width * scale) / 2 - box.x * scale;
+  const ty = (size - box.height * scale) / 2 - box.y * scale;
   return `translate(${tx.toFixed(3)} ${ty.toFixed(3)}) scale(${scale.toFixed(4)})`;
 };
 
@@ -94,6 +99,68 @@ const renderForeground = Effect.fn("androidIcons.renderForeground")(function* (
     canvasSvg(size, `<g transform="${wordmarkTransform(size)}">${paths.join("")}</g>`),
     size,
   );
+});
+
+const svgBody = (svg: string) => svg.replace(/^[\s\S]*?<svg[^>]*>/, "").replace(/<\/svg>\s*$/, "");
+
+const renderWsForeground = Effect.fn("androidIcons.renderWsForeground")(function* (
+  repositoryRoot: string,
+  project: string,
+  size: number,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const read = (file: string) =>
+    fs.readFileString(path.join(repositoryRoot, project, "Assets", file));
+  const text = yield* read("text.svg");
+  const mark = yield* read("ws-mark-lower-right.svg");
+  return yield* rasterize(
+    "ws-foreground",
+    canvasSvg(
+      size,
+      `<g transform="${wordmarkTransform(size, WS_CONTENT, WS_CONTENT_FRACTION)}">${svgBody(text)}${svgBody(mark)}</g>`,
+    ),
+    size,
+  );
+});
+
+type WsStyle = "default" | (typeof WS_ALTERNATE_APP_ICONS)[number]["name"];
+
+// Match the fill gradient (colors and orientation) in each style's icon.json.
+const WS_BACKGROUNDS: Record<
+  WsStyle,
+  { readonly from: string; readonly to: string; readonly line: readonly number[] }
+> = {
+  default: { from: "#FFFFFF", to: "#D9DEE3", line: [0.3, 0, 0.6, 0.85] },
+  metal: { from: "#2B2E33", to: "#030303", line: [0.3, 0, 0.6, 0.85] },
+  glass: { from: "#263339", to: "#DB852E", line: [0.25, 0.1, 0.85, 1] },
+};
+
+const renderWsBackground = (style: WsStyle, size: number) => {
+  const { from, to, line } = WS_BACKGROUNDS[style];
+  const [x1, y1, x2, y2] = line.map((fraction) => fraction * size);
+  return rasterize(
+    `ws-${style}-background`,
+    canvasSvg(
+      size,
+      `<defs><linearGradient id="g" x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="${from}"/><stop offset="1" stop-color="${to}"/></linearGradient></defs><rect width="${size}" height="${size}" fill="url(#g)"/>`,
+    ),
+    size,
+  );
+};
+
+// The alternate-icon plugin only takes a background color, so alternates ship one opaque layer.
+const renderWsAlternate = Effect.fn("androidIcons.renderWsAlternate")(function* (
+  repositoryRoot: string,
+  alternate: (typeof WS_ALTERNATE_APP_ICONS)[number],
+) {
+  const background = yield* renderWsBackground(alternate.name, ADAPTIVE_CANVAS);
+  const foreground = yield* renderWsForeground(
+    repositoryRoot,
+    alternate.iconComposerProject,
+    ADAPTIVE_CANVAS,
+  );
+  return yield* composite(`ws-${alternate.name}`, background, [{ input: foreground }]);
 });
 
 const renderDevelopmentBackground = Effect.fn("androidIcons.renderDevelopmentBackground")(
@@ -169,6 +236,8 @@ const renderBackground = Effect.fn("androidIcons.renderBackground")(function* (
       return yield* renderDevelopmentBackground(repositoryRoot, size);
     case "nightly":
       return yield* renderNightlyBackground(repositoryRoot, size);
+    case "ws":
+      return yield* renderWsBackground("default", size);
     case "prod":
       return yield* solidCanvas("prod-background", size, PRODUCTION_BACKGROUND_COLOR);
   }
@@ -179,7 +248,14 @@ const renderSplashIcon = Effect.fn("androidIcons.renderSplashIcon")(function* (
   variant: IconVariant,
 ) {
   const background = yield* renderBackground(repositoryRoot, variant, SPLASH_CANVAS);
-  const foreground = yield* renderForeground(repositoryRoot, SPLASH_CANVAS);
+  const foreground =
+    variant === "ws"
+      ? yield* renderWsForeground(
+          repositoryRoot,
+          BRAND_ASSET_PATHS.wsIconComposerProject,
+          SPLASH_CANVAS,
+        )
+      : yield* renderForeground(repositoryRoot, SPLASH_CANVAS);
   return yield* composite(`${variant}-splash`, background, [{ input: foreground }]);
 });
 
@@ -200,10 +276,25 @@ const exportAndroidIcons = Effect.gen(function* () {
     ["android-splash-icon-dev.png", yield* renderSplashIcon(repositoryRoot, "dev")],
     ["android-splash-icon-nightly.png", yield* renderSplashIcon(repositoryRoot, "nightly")],
     ["android-splash-icon-prod.png", yield* renderSplashIcon(repositoryRoot, "prod")],
+    [
+      "android-icon-foreground-ws.png",
+      yield* renderWsForeground(
+        repositoryRoot,
+        BRAND_ASSET_PATHS.wsIconComposerProject,
+        ADAPTIVE_CANVAS,
+      ),
+    ],
+    ["android-icon-background-ws.png", yield* renderWsBackground("default", ADAPTIVE_CANVAS)],
+    ["android-splash-icon-ws.png", yield* renderSplashIcon(repositoryRoot, "ws")],
   ] as const;
   for (const [name, contents] of outputs) {
     yield* fs.writeFile(path.join(repositoryRoot, OUTPUT_DIRECTORY, name), contents);
     yield* Console.log(`wrote ${OUTPUT_DIRECTORY}/${name}`);
+  }
+  for (const alternate of WS_ALTERNATE_APP_ICONS) {
+    const contents = yield* renderWsAlternate(repositoryRoot, alternate);
+    yield* fs.writeFile(path.join(repositoryRoot, alternate.androidIconPng), contents);
+    yield* Console.log(`wrote ${alternate.androidIconPng}`);
   }
 });
 

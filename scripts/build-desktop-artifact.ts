@@ -38,6 +38,7 @@ import { applyWebBrandAssets } from "./apply-web-brand-assets.ts";
 import {
   BRAND_ASSET_PATHS,
   resolveWebAssetBrandForChannel,
+  WS_ALTERNATE_APP_ICONS,
   type WebAssetBrand,
 } from "./lib/brand-assets.ts";
 import { getDefaultBuildArch } from "./lib/build-target-arch.ts";
@@ -131,8 +132,15 @@ export const readWorkspaceConfig = Effect.fn("readWorkspaceConfig")(function* ()
   return yield* decodeWorkspaceConfig(workspaceYaml);
 });
 
+interface MacSizedIconPng {
+  readonly maxPixels: number;
+  readonly png: string;
+}
+
 interface DesktopBuildIconAssets {
   readonly macIconPng: string;
+  // Optical-size artwork, smallest first; an iconset entry uses the first whose maxPixels fits it.
+  readonly macSizedIconPngs?: ReadonlyArray<MacSizedIconPng>;
   readonly linuxIconPng: string;
   readonly windowsIconIco: string;
 }
@@ -2486,6 +2494,7 @@ export const stageBrowserSecret = Effect.fn("stageBrowserSecret")(function* (inp
 
 const generateMacIconSet = Effect.fn("build-desktop-artifact.generateMacIconSet")(function* (
   sourcePng: string,
+  sizedSourcePngs: ReadonlyArray<MacSizedIconPng>,
   targetIcns: string,
   tmpRoot: string,
   path: Path.Path,
@@ -2495,12 +2504,14 @@ const generateMacIconSet = Effect.fn("build-desktop-artifact.generateMacIconSet"
   const iconsetDir = path.join(tmpRoot, "icon.iconset");
   yield* fs.makeDirectory(iconsetDir, { recursive: true });
 
+  const sourceFor = (pixels: number) =>
+    sizedSourcePngs.find((candidate) => pixels <= candidate.maxPixels)?.png ?? sourcePng;
   const iconSizes = [16, 32, 128, 256, 512] as const;
   for (const size of iconSizes) {
     yield* runCommand(
       ChildProcess.make(
         {},
-      )`sips -z ${size} ${size} ${sourcePng} --out ${path.join(iconsetDir, `icon_${size}x${size}.png`)}`,
+      )`sips -z ${size} ${size} ${sourceFor(size)} --out ${path.join(iconsetDir, `icon_${size}x${size}.png`)}`,
       { label: `sips icon ${size}x${size}`, verbose },
     );
 
@@ -2508,7 +2519,7 @@ const generateMacIconSet = Effect.fn("build-desktop-artifact.generateMacIconSet"
     yield* runCommand(
       ChildProcess.make(
         {},
-      )`sips -z ${retinaSize} ${retinaSize} ${sourcePng} --out ${path.join(iconsetDir, `icon_${size}x${size}@2x.png`)}`,
+      )`sips -z ${retinaSize} ${retinaSize} ${sourceFor(retinaSize)} --out ${path.join(iconsetDir, `icon_${size}x${size}@2x.png`)}`,
       { label: `sips icon ${size}x${size}@2x`, verbose },
     );
   }
@@ -2522,6 +2533,7 @@ const generateMacIconSet = Effect.fn("build-desktop-artifact.generateMacIconSet"
 const stageMacIcons = Effect.fn("build-desktop-artifact.stageMacIcons")(function* (
   stageResourcesDir: string,
   sourcePng: string,
+  sizedSourcePngs: ReadonlyArray<MacSizedIconPng>,
   verbose: boolean,
 ) {
   const fs = yield* FileSystem.FileSystem;
@@ -2545,7 +2557,7 @@ const stageMacIcons = Effect.fn("build-desktop-artifact.stageMacIcons")(function
     verbose,
   });
 
-  yield* generateMacIconSet(sourcePng, iconIcnsPath, tmpRoot, path, verbose);
+  yield* generateMacIconSet(sourcePng, sizedSourcePngs, iconIcnsPath, tmpRoot, path, verbose);
 });
 
 export const stageDesktopDmgBackground = Effect.fn("stageDesktopDmgBackground")(function* (
@@ -2661,6 +2673,26 @@ const stageWindowsIcons = Effect.fn("build-desktop-artifact.stageWindowsIcons")(
   yield* fs.copyFile(sourceIco, iconPath);
 });
 
+// apps/desktop/src/app/DesktopAppIcon.ts applies these at runtime; the bundle icon stays the default.
+const stageAlternateAppIcons = Effect.fn("build-desktop-artifact.stageAlternateAppIcons")(
+  function* (repoRoot: string, stageResourcesDir: string, platform: typeof BuildPlatform.Type) {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const iconsDir = path.join(stageResourcesDir, "app-icons");
+    yield* fs.makeDirectory(iconsDir, { recursive: true });
+    for (const icon of WS_ALTERNATE_APP_ICONS) {
+      const sourcePath = path.join(
+        repoRoot,
+        platform === "mac" ? icon.macIconPng : icon.desktopIconPng,
+      );
+      if (!(yield* fs.exists(sourcePath))) {
+        return yield* new DesktopIconSourceMissingError({ platform, sourcePath });
+      }
+      yield* fs.copyFile(sourcePath, path.join(iconsDir, `${icon.name}.png`));
+    }
+  },
+);
+
 const validateBundledClientAssets = Effect.fn("build-desktop-artifact.validateBundledClientAssets")(
   function* (clientDir: string) {
     const fs = yield* FileSystem.FileSystem;
@@ -2747,10 +2779,22 @@ export function isDesktopPreviewVersion(version: string): boolean {
 }
 
 export function resolveDesktopWebAssetBrand(version: string): WebAssetBrand {
+  if (isWsReleaseVersion(version)) return "ws";
   return resolveWebAssetBrandForChannel(resolveDesktopUpdateChannel(version));
 }
 
 export function resolveDesktopBuildIconAssets(version: string): DesktopBuildIconAssets {
+  if (isWsReleaseVersion(version)) {
+    return {
+      macIconPng: BRAND_ASSET_PATHS.wsMacIconPng,
+      macSizedIconPngs: [
+        { maxPixels: 16, png: BRAND_ASSET_PATHS.wsMacTinyIconPng },
+        { maxPixels: 48, png: BRAND_ASSET_PATHS.wsMacSmallIconPng },
+      ],
+      linuxIconPng: BRAND_ASSET_PATHS.wsLinuxIconPng,
+      windowsIconIco: BRAND_ASSET_PATHS.wsWindowsIconIco,
+    };
+  }
   if (resolveDesktopUpdateChannel(version) === "nightly") {
     return {
       macIconPng: BRAND_ASSET_PATHS.nightlyMacIconPng,
@@ -3019,7 +3063,12 @@ const assertPlatformBuildResources = Effect.fn("assertPlatformBuildResources")(f
   verbose: boolean,
 ) {
   if (platform === "mac") {
-    yield* stageMacIcons(stageResourcesDir, iconAssets.macIconPng, verbose);
+    yield* stageMacIcons(
+      stageResourcesDir,
+      iconAssets.macIconPng,
+      iconAssets.macSizedIconPngs ?? [],
+      verbose,
+    );
     return;
   }
 
@@ -3863,11 +3912,22 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
     stageResourcesDir,
     {
       macIconPng: path.join(repoRoot, iconAssets.macIconPng),
+      ...(iconAssets.macSizedIconPngs
+        ? {
+            macSizedIconPngs: iconAssets.macSizedIconPngs.map((sized) => ({
+              maxPixels: sized.maxPixels,
+              png: path.join(repoRoot, sized.png),
+            })),
+          }
+        : {}),
       linuxIconPng: path.join(repoRoot, iconAssets.linuxIconPng),
       windowsIconIco: path.join(repoRoot, iconAssets.windowsIconIco),
     },
     options.verbose,
   );
+  if (isWsReleaseVersion(appVersion)) {
+    yield* stageAlternateAppIcons(repoRoot, stageResourcesDir, options.platform);
+  }
 
   // electron-builder is filtering out stageResourcesDir directory in the AppImage for production
   const stageProdResourcesDir = path.join(stageAppDir, "apps/desktop/prod-resources");
