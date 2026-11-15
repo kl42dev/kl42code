@@ -121,16 +121,23 @@ describe("searchSettings", () => {
   });
 
   it("hides settings whose controls are unavailable", () => {
-    const available = filterAvailableSettingsSearchItems({
+    const availability = {
       hasCloudPublicConfig: false,
       hasEnvironment: false,
       hasProviderSettingsEnvironment: false,
       canManageLocalBackend: false,
       isWslSettingsRowVisible: false,
       hasThreadAutoSettlement: false,
-    });
+    };
+    const available = filterAvailableSettingsSearchItems(availability);
+    expect(
+      filterAvailableSettingsSearchItems({ ...availability, hasAlternateAppIcons: true }).some(
+        (item) => item.id === "app-icon",
+      ),
+    ).toBe(true);
 
     const gatedIds = new Set<string>([
+      "app-icon",
       "follow-change-request-templates",
       "git-fetch-interval",
       "network-access",

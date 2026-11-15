@@ -27,6 +27,22 @@ export const BRAND_ASSET_PATHS = {
   nightlyWebIcon192Png: "assets/nightly/nightly-web-icon-192x192.png",
   nightlyWebIcon512Png: "assets/nightly/nightly-web-icon-512x512.png",
 
+  wsIconComposerProject: "assets/ws/app-icon.icon",
+  wsSmallIconComposerProject: "assets/ws/app-icon-small.icon",
+  wsTinyIconComposerProject: "assets/ws/app-icon-tiny.icon",
+  wsIosIconPng: "assets/ws/ws-ios-1024.png",
+  wsMacIconPng: "assets/ws/ws-macos-1024.png",
+  wsMacSmallIconPng: "assets/ws/ws-macos-small-1024.png",
+  wsMacTinyIconPng: "assets/ws/ws-macos-tiny-1024.png",
+  wsLinuxIconPng: "assets/ws/ws-universal-1024.png",
+  wsWindowsIconIco: "assets/ws/ws-windows.ico",
+  wsWebFaviconIco: "assets/ws/ws-web-favicon.ico",
+  wsWebFavicon16Png: "assets/ws/ws-web-favicon-16x16.png",
+  wsWebFavicon32Png: "assets/ws/ws-web-favicon-32x32.png",
+  wsWebAppleTouchIconPng: "assets/ws/ws-web-apple-touch-180.png",
+  wsWebIcon192Png: "assets/ws/ws-web-icon-192x192.png",
+  wsWebIcon512Png: "assets/ws/ws-web-icon-512x512.png",
+
   developmentDesktopIconPng: "assets/dev/blueprint-macos-1024.png",
   developmentWindowsIconIco: "assets/dev/blueprint-windows.ico",
   developmentWebFaviconIco: "assets/dev/blueprint-web-favicon.ico",
@@ -37,7 +53,30 @@ export const BRAND_ASSET_PATHS = {
   developmentWebIcon512Png: "assets/dev/blueprint-web-icon-512x512.png",
 } as const;
 
-export type WebAssetBrand = "development" | "nightly" | "production";
+// Icons a WS build user can switch to at runtime; the inverse icon above stays the bundle default.
+export const WS_ALTERNATE_APP_ICONS = [
+  {
+    name: "metal",
+    iconComposerProject: "assets/ws/alternates/metal/app-icon.icon",
+    // iOS alternate icons must be opaque; the corners are masked by the system anyway.
+    opaqueBackground: "#16181B",
+    iosIconPng: "assets/ws/alternates/metal/ios-1024.png",
+    desktopIconPng: "assets/ws/alternates/metal/universal-1024.png",
+    macIconPng: "assets/ws/alternates/metal/macos-1024.png",
+    androidIconPng: "apps/mobile/assets/android-icon-ws-metal.png",
+  },
+  {
+    name: "glass",
+    iconComposerProject: "assets/ws/alternates/glass/app-icon.icon",
+    opaqueBackground: "#7A5530",
+    iosIconPng: "assets/ws/alternates/glass/ios-1024.png",
+    desktopIconPng: "assets/ws/alternates/glass/universal-1024.png",
+    macIconPng: "assets/ws/alternates/glass/macos-1024.png",
+    androidIconPng: "apps/mobile/assets/android-icon-ws-glass.png",
+  },
+] as const;
+
+export type WebAssetBrand = "development" | "nightly" | "production" | "ws";
 
 export const WEB_ASSET_CHANNELS = ["latest", "nightly"] as const;
 
@@ -85,6 +124,14 @@ const WEB_ICON_SOURCE_PATHS_BY_BRAND = {
     appleTouchIconPng: BRAND_ASSET_PATHS.productionWebAppleTouchIconPng,
     icon192Png: BRAND_ASSET_PATHS.productionWebIcon192Png,
     icon512Png: BRAND_ASSET_PATHS.productionWebIcon512Png,
+  },
+  ws: {
+    faviconIco: BRAND_ASSET_PATHS.wsWebFaviconIco,
+    favicon16Png: BRAND_ASSET_PATHS.wsWebFavicon16Png,
+    favicon32Png: BRAND_ASSET_PATHS.wsWebFavicon32Png,
+    appleTouchIconPng: BRAND_ASSET_PATHS.wsWebAppleTouchIconPng,
+    icon192Png: BRAND_ASSET_PATHS.wsWebIcon192Png,
+    icon512Png: BRAND_ASSET_PATHS.wsWebIcon512Png,
   },
 } as const satisfies Record<WebAssetBrand, Record<keyof typeof WEB_ICON_TARGET_FILENAMES, string>>;
 

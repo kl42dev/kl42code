@@ -32,6 +32,7 @@ const SETTINGS_SEARCH_TERMS = {
     "work log",
     "zen",
     "final answers only",
+    "app icon",
   ],
   SettingsLanguage: ["language", "locale", "translation", "english"],
   SettingsNavigation: ["tabs", "tab order", "reorder", "hide tabs"],

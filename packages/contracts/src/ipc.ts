@@ -576,6 +576,22 @@ export const DesktopWslStateSchema = Schema.Struct({
   preflightError: Schema.NullOr(Schema.String),
 });
 
+export const DESKTOP_ALTERNATE_APP_ICONS = ["metal", "glass"] as const;
+export const DesktopAlternateAppIconSchema = Schema.Literals(DESKTOP_ALTERNATE_APP_ICONS);
+export type DesktopAlternateAppIcon = typeof DesktopAlternateAppIconSchema.Type;
+export const DesktopAppIconSchema = Schema.Union([
+  Schema.Literal("default"),
+  DesktopAlternateAppIconSchema,
+]);
+export type DesktopAppIcon = typeof DesktopAppIconSchema.Type;
+
+export const DesktopAppIconStateSchema = Schema.Struct({
+  selected: DesktopAppIconSchema,
+  // Empty in builds that ship no alternate icons; clients then hide the choice.
+  available: Schema.Array(DesktopAlternateAppIconSchema),
+});
+export type DesktopAppIconState = typeof DesktopAppIconStateSchema.Type;
+
 export type DesktopPreviewNavStatus =
   | { kind: "Idle" }
   | { kind: "Loading"; url: string; title: string }
@@ -1131,6 +1147,8 @@ export interface DesktopBridge {
   setWslBackendEnabled: (enabled: boolean) => Promise<DesktopWslState>;
   setWslDistro: (distro: string | null) => Promise<DesktopWslState>;
   setWslOnly: (enabled: boolean) => Promise<DesktopWslState>;
+  getAppIconState: () => Promise<DesktopAppIconState>;
+  setAppIcon: (icon: DesktopAppIcon) => Promise<DesktopAppIconState>;
   pickFolder: (options?: PickFolderOptions) => Promise<string | null>;
   /** Maps a Windows path to the one a local backend (`primary` or `wsl:…`) sees; null when it cannot. */
   toLocalBackendPath: (backendId: string, windowsPath: string) => Promise<string | null>;

@@ -1,10 +1,13 @@
 # Brand icons
 
-The three Icon Composer projects are the source of truth for full application icons:
+The Icon Composer projects are the source of truth for full application icons:
 
 - `dev/app-icon.icon`
 - `nightly/app-icon.icon`
 - `prod/app-icon.icon`
+- `ws/app-icon.icon`: the WS fork build (mobile `APP_VARIANT=wsagency`, desktop `.ws-` versions): black chrome T3 on white with the WS agency mark in the lower right. Finishes live in the layer SVGs as gradients, so those layers have glass off.
+- `ws/app-icon-small.icon` and `ws/app-icon-tiny.icon`: optical sizes of the same design. Renditions up to 48px use the small one (larger mark), renditions up to 16px use the tiny one (T3 only), including the matching macOS iconset entries.
+- `ws/alternates/<name>/app-icon.icon`: icons a WS user can switch to at runtime (`metal`, `glass`), listed in `WS_ALTERNATE_APP_ICONS` in `scripts/lib/brand-assets.ts`.
 
 Each project uses `text.svg` for the T3 mark and `background.svg` when the background is a vector layer. Additional layers use semantic names that describe their role and placement.
 
@@ -23,24 +26,33 @@ After changing an Icon Composer project, open it in Icon Composer and export the
 - Size: `1024pt`
 - Scale: `1×`
 
-Save the three exports to:
+Save the exports to:
 
 - `dev/app-icon.icon` -> `dev/blueprint-macos-1024.png`
 - `nightly/app-icon.icon` -> `nightly/nightly-macos-1024.png`
 - `prod/app-icon.icon` -> `prod/black-macos-1024.png`
+- `ws/app-icon.icon` -> `ws/ws-macos-1024.png`
+- `ws/app-icon-small.icon` -> `ws/ws-macos-small-1024.png`
+- `ws/app-icon-tiny.icon` -> `ws/ws-macos-tiny-1024.png`
+- `ws/alternates/<name>/app-icon.icon` -> `ws/alternates/<name>/macos-1024.png`
 
 The result must be a 1024×1024 PNG with the classic macOS safe area: the opaque icon body is 824×824, inset 100 pixels on every side, with only the native Icon Composer shadow extending into the surrounding transparent canvas.
 
 To have Codex perform the native exports, paste this prompt into a task opened at the repository root:
 
 ```text
-Use [@Computer](plugin://computer-use@openai-bundled) and the Icon Composer app to export the three macOS app icons in this repository.
+Use [@Computer](plugin://computer-use@openai-bundled) and the Icon Composer app to export the macOS app icons in this repository.
 
 For each project below, use Platform: macOS pre-Tahoe, Appearance: Default, Size: 1024pt, and Scale: 1×, then save the PNG to the exact destination:
 
 - assets/dev/app-icon.icon -> assets/dev/blueprint-macos-1024.png
 - assets/nightly/app-icon.icon -> assets/nightly/nightly-macos-1024.png
 - assets/prod/app-icon.icon -> assets/prod/black-macos-1024.png
+- assets/ws/app-icon.icon -> assets/ws/ws-macos-1024.png
+- assets/ws/app-icon-small.icon -> assets/ws/ws-macos-small-1024.png
+- assets/ws/app-icon-tiny.icon -> assets/ws/ws-macos-tiny-1024.png
+- assets/ws/alternates/metal/app-icon.icon -> assets/ws/alternates/metal/macos-1024.png
+- assets/ws/alternates/glass/app-icon.icon -> assets/ws/alternates/glass/macos-1024.png
 
 Do not resize, composite, or otherwise post-process the exported PNGs.
 
@@ -62,6 +74,11 @@ is instead rendered from the same Icon Composer SVG sources by `vp run icons:exp
   artwork (blueprint grid and annotations; night sky and clouds). Production uses a solid color.
 - `apps/mobile/assets/android-splash-icon-*.png`: the two layers composed into one 288dp image, so
   the splash mask reproduces the launcher icon's framing.
+- `apps/mobile/assets/android-icon-foreground-ws.png`, `android-icon-background-ws.png`, and
+  `android-splash-icon-ws.png`: the WS wordmark plus mark, scaled down so the mark stays inside the
+  circular safe zone, over the same gradient as the Icon Composer fill. Each alternate gets one
+  opaque `android-icon-ws-<name>.png`, because the alternate-icon plugin only accepts a background
+  color.
 
 Rerun the export after changing a layer SVG. `android-icon-mark.png` remains a flat silhouette for
 Android's monochrome themed icon.
