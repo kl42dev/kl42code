@@ -532,6 +532,14 @@ function resolveThreadListV2ItemTimeLabel(
   );
 }
 
+/** Index of a thread's row among `buildThreadListV2ListItems`, by `scopedThreadKey`; -1 if unlisted. */
+export function threadListV2RowIndex(
+  items: ReadonlyArray<{ readonly key: string }>,
+  threadKey: string,
+): number {
+  return items.findIndex((item) => item.key === `v2-thread:${threadKey}`);
+}
+
 export function buildThreadListV2ListItems(input: {
   readonly items: ReadonlyArray<ThreadListV2Item>;
   readonly pendingTasks: ReadonlyArray<PendingNewTask>;
@@ -663,6 +671,24 @@ function sortSettledThreadsReusingLast(
   return lastSettledOutput;
 }
 
+/** The slim shelf a thread lists in, or null for a card in the pinned, working or active rows. */
+export function resolveThreadListV2SlimShelf(
+  thread: EnvironmentThreadShell,
+  input: {
+    readonly now: string;
+    readonly supportsSettlement: boolean;
+    readonly supportsSnooze: boolean;
+    readonly hasQueuedMessages: boolean;
+  },
+): "snoozed" | "settled" | null {
+  if (input.supportsSnooze && effectiveSnoozed(thread, { now: input.now })) return "snoozed";
+  return input.supportsSettlement &&
+    thread.settledOverride === "settled" &&
+    !input.hasQueuedMessages
+    ? "settled"
+    : null;
+}
+
 export function buildThreadListV2Items(input: {
   readonly pendingOrder?: PendingThreadOrder | null;
   readonly threads: ReadonlyArray<EnvironmentThreadShell>;
@@ -747,9 +773,15 @@ export function buildThreadListV2Items(input: {
       if (input.matchedThreadKeys?.has(key) !== true) continue;
       contentOnlyThreadKeys.add(key);
     }
-    const supportsSettlement = input.settlementEnvironmentIds?.has(thread.environmentId) ?? true;
-    const supportsSnooze = input.snoozeEnvironmentIds?.has(thread.environmentId) ?? true;
-    if (supportsSnooze && effectiveSnoozed(thread, { now })) {
+    const hasQueuedMessages =
+      queuedThreadKeys?.has(`${thread.environmentId}:${thread.id}`) === true;
+    const shelf = resolveThreadListV2SlimShelf(thread, {
+      now,
+      supportsSettlement: input.settlementEnvironmentIds?.has(thread.environmentId) ?? true,
+      supportsSnooze: input.snoozeEnvironmentIds?.has(thread.environmentId) ?? true,
+      hasQueuedMessages,
+    });
+    if (shelf === "snoozed") {
       snoozed.push(thread);
       if (
         thread.snoozedUntil != null &&
@@ -760,9 +792,7 @@ export function buildThreadListV2Items(input: {
       }
       continue;
     }
-    const hasQueuedMessages =
-      queuedThreadKeys?.has(`${thread.environmentId}:${thread.id}`) === true;
-    if (supportsSettlement && thread.settledOverride === "settled" && !hasQueuedMessages) {
+    if (shelf === "settled") {
       settled.push(thread);
     } else if (thread.pinnedAt != null) {
       pinned.push(thread);

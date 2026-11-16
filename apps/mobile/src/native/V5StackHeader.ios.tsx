@@ -257,12 +257,10 @@ export function V5StackHeader(props: {
   // The vertical bar has no keyboard accessory row, so it carries its own dismiss. A regular-width
   // primary column draws a horizontal bar beside the detail column's vertical one. The first
   // trailing item sits at the bar's far end; the flexible space keeps it next to the keyboard.
-  if (
-    keyboardVisible &&
-    nativeMetrics &&
-    nativeMetrics.verticalBarEdge !== "none" &&
-    (props.column !== "primary" || nativeMetrics.horizontalSizeClass === "compact")
-  ) {
+  const trailingInVerticalBar =
+    (nativeMetrics?.verticalBarEdge ?? "none") !== "none" &&
+    (props.column !== "primary" || nativeMetrics?.horizontalSizeClass === "compact");
+  if (keyboardVisible && trailingInVerticalBar) {
     trailing.unshift(
       {
         type: "item",
@@ -302,17 +300,11 @@ export function V5StackHeader(props: {
     BAR_MARGINS +
     (props.canGoBack && options.headerBackVisible !== false ? BAR_BUTTON_WIDTH : 0) +
     (searchButton ? BAR_BUTTON_WIDTH : 0) +
-    [...leading, ...trailing].reduce(
+    // Trailing items in the vertical bar don't sit beside the title.
+    [...leading, ...(trailingInVerticalBar ? [] : trailing)].reduce(
       (width, item) =>
         width +
-        (item.type === "spacer"
-          ? item.sizing === "fixed"
-            ? item.width
-            : 0
-          : // The keyboard dismiss rides the vertical bar, not beside the title.
-            item.id === "dismiss-keyboard"
-            ? 0
-            : BAR_BUTTON_WIDTH),
+        (item.type === "spacer" ? (item.sizing === "fixed" ? item.width : 0) : BAR_BUTTON_WIDTH),
       0,
     );
   const titleStyle = StyleSheet.flatten(options.headerTitleStyle);
