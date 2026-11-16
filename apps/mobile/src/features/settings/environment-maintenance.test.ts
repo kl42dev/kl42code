@@ -137,5 +137,12 @@ describe("environment release checks", () => {
     );
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json({ error: "invalid" })));
     await expect(findEnvironmentUpdate("1.0.0", signal)).rejects.toThrow();
+    // A WS server never takes a public release; the check fails without asking upstream.
+    const publicFetch = vi.fn();
+    vi.stubGlobal("fetch", publicFetch);
+    await expect(
+      findEnvironmentUpdate("0.1.10-nightly.20261114.ws-900008.1", signal),
+    ).rejects.toThrow("klukacin/t3code-ws-releases");
+    expect(publicFetch).not.toHaveBeenCalled();
   });
 });
