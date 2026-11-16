@@ -44,6 +44,8 @@ export type ComposerCommandItem =
       path: string;
       pathKind: ProjectEntry["kind"];
       searchTarget: ComposerPathSearchTarget;
+      /** WS: a host path browse result; a directory with `openQuery` navigates into it. */
+      local?: { readonly openQuery: string | null };
       label: string;
       description: string;
     }
@@ -112,6 +114,7 @@ export const ComposerCommandMenu = memo(function ComposerCommandMenu(props: {
   isLoading: boolean;
   triggerKind: ComposerTriggerKind | null;
   emptyStateText?: string;
+  footerText?: string | null;
   activeItemId: string | null;
   onHighlightedItemChange: (itemId: string | null) => void;
   onSelect: (item: ComposerCommandItem) => void;
@@ -181,6 +184,9 @@ export const ComposerCommandMenu = memo(function ComposerCommandMenu(props: {
             </p>
           </div>
         )}
+        {props.items.length > 0 && props.footerText ? (
+          <p className="px-5 pt-1.5 text-secondary-label text-xs">{props.footerText}</p>
+        ) : null}
       </ComposerBanner.Surface>
     </Command>
   );

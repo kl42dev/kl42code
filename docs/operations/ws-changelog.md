@@ -6,7 +6,11 @@
   environment ID matches its own T3 home's `environment-id` (the same machine's
   service, reached at any address) as this computer: folders drop or paste into
   the composer, and `@/…` or `@~/…` suggests files and folders on this computer
-  through `filesystem.browse`, which gains an optional `includeFiles` flag.
+  through `filesystem.browse`, which gains optional `includeFiles` (request) and
+  `truncated` (result) fields. Picking a folder opens it in the query; "Use this
+  folder" or a file inserts the link. Spaces are typed and written back
+  shell-escaped (`Application\ Support`); dot entries show once the name starts
+  with `.`. A same-ID relay or SSH connection counts as this computer too.
   WS-owned in `chat/wsLocalPaths.ts` and `chat/useWsComposerLocalPaths.ts`.
 
 ## 0.1.10-nightly.20261114.ws-900008.3

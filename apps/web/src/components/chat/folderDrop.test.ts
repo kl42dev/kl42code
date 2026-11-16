@@ -116,6 +116,18 @@ describe("folderDropTarget", () => {
       },
       "remote",
     ],
+    [
+      "this computer's service through a relay",
+      {
+        ...thinClient,
+        hostEnvironmentId: environmentId,
+        connection: {
+          target: new RelayConnectionTarget(base),
+          httpBaseUrl: "https://relay.t3.codes",
+        },
+      },
+      "local",
+    ],
     ["an unprepared connection", { ...thinClient, connection: null }, "remote"],
   ] as const)("targets %s", (_name, input, expected) => {
     expect(folderDropTarget(input)).toEqual(expected);

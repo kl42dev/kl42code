@@ -233,9 +233,10 @@ export const make = Effect.gen(function* () {
         ),
       );
 
-      const showHidden = endsWithSeparator || prefix.startsWith(".");
-      const lowerPrefix = prefix.normalize("NFC").toLowerCase();
       const includeFiles = input.includeFiles === true;
+      // File listings hide dot entries until the typed name starts with one, as Add Project shows them.
+      const showHidden = prefix.startsWith(".") || (endsWithSeparator && !includeFiles);
+      const lowerPrefix = prefix.normalize("NFC").toLowerCase();
       const entries: Array<FilesystemBrowseEntry> = [];
       for (const dirent of dirents) {
         const kind = dirent.isDirectory()
@@ -257,9 +258,11 @@ export const make = Effect.gen(function* () {
       }
 
       const sorted = entries.toSorted((left, right) => left.name.localeCompare(right.name));
+      if (!includeFiles) return { parentPath, entries: sorted };
       return {
         parentPath,
-        entries: includeFiles ? sorted.slice(0, FILESYSTEM_BROWSE_WITH_FILES_LIMIT) : sorted,
+        entries: sorted.slice(0, FILESYSTEM_BROWSE_WITH_FILES_LIMIT),
+        truncated: sorted.length > FILESYSTEM_BROWSE_WITH_FILES_LIMIT,
       };
     },
   );

@@ -55,7 +55,7 @@ import { isPasteAsTextShortcut } from "@t3tools/client-runtime/text-paste";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { serializeComposerFileLink } from "@t3tools/shared/composerTrigger";
 import { type FolderDropTarget, folderDropTarget, resolveDroppedFolderPath } from "./folderDrop";
-import { composerLocalPathQuery } from "./wsLocalPaths";
+import { composerLocalPathQuery, composerPathSearchMode } from "./wsLocalPaths";
 import { splitTransferredFiles } from "./workspaceFileDrop";
 import { createModelSelection, normalizeModelSlug } from "@t3tools/shared/model";
 import { USAGE_LIMITS_COMMAND } from "@t3tools/shared/usageLimits";
@@ -271,7 +271,10 @@ import { useStableCallback } from "../../hooks/useStableCallback";
 import { usePanelAnimationSettings } from "../../panelAnimations";
 import { readEnvironmentScope, readPreparedConnection } from "../../state/session";
 import { useAtomValue } from "@effect/atom-react";
-import { hostEnvironmentIdAtom } from "../../state/primaryEnvironment";
+import {
+  hostEnvironmentIdAtom,
+  hostEnvironmentIdSettledAtom,
+} from "../../state/primaryEnvironment";
 import type { ReviewCommentContext } from "../../reviewCommentContext";
 import { useComposerRestingTransition } from "./useComposerRestingTransition";
 import { ComposerCommandMenuLayer } from "./ComposerCommandMenuLayer";
@@ -1149,23 +1152,31 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       isDesktopRenderer: window.desktopBridge !== undefined,
       primaryRunsInWsl,
     });
-  const composerLocalPath =
-    composerTrigger?.kind === "path"
-      ? composerLocalPathQuery(composerTrigger.query, window.desktopBridge !== undefined)
-      : null;
+  const hostEnvironmentIdSettled = useAtomValue(hostEnvironmentIdSettledAtom);
   // WS: `@` absolute paths browse the server only when it shares this computer's filesystem.
-  const localPathQuery =
-    composerLocalPath !== null && readFolderTarget(false) !== "remote" ? composerLocalPath : null;
+  const readPathSearchMode = (trigger: ComposerTrigger | null) => {
+    const localPathQuery =
+      trigger?.kind === "path"
+        ? composerLocalPathQuery(trigger.query, window.desktopBridge !== undefined)
+        : null;
+    return composerPathSearchMode({
+      localPathQuery,
+      isLocalTarget: localPathQuery !== null && readFolderTarget(false) !== "remote",
+      hostEnvironmentIdSettled,
+    });
+  };
+  const pathSearchMode = readPathSearchMode(composerTrigger);
   const {
     items: composerMenuItems,
     isLoading: isComposerMenuLoading,
     emptyState: composerMenuEmptyState,
+    footer: composerMenuFooter,
   } = useComposerMenuItems({
     composerTrigger,
     environmentId,
     linkedEnvironments,
     gitCwd,
-    localPathQuery,
+    pathSearchMode,
     activeThreadId,
     pullRequestProjectId,
     pullRequestRepository,
@@ -1936,8 +1947,15 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     const { snapshot, trigger } = resolveActiveComposerTrigger();
     if (!trigger) return;
     if (item.type === "path") {
-      if (!isPathSuggestionCurrent(item.searchTarget, trigger, environmentId, gitCwd)) return;
-      const replacement = `${serializeComposerFileLink(item.path)} `;
+      if (
+        !isPathSuggestionCurrent(item, trigger, environmentId, gitCwd, readPathSearchMode(trigger))
+      ) {
+        return;
+      }
+      // WS: a browsed host directory opens in place, keeping the path query going.
+      const openQuery = item.local?.openQuery ?? null;
+      const replacement =
+        openQuery === null ? `${serializeComposerFileLink(item.path)} ` : `@${openQuery}`;
       const replacementRangeEnd = extendReplacementRangeForTrailingSpace(
         snapshot.value,
         trigger.rangeEnd,
@@ -3603,6 +3621,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     isLoading={isComposerMenuLoading}
                     triggerKind={composerTriggerKind}
                     emptyStateText={composerMenuEmptyState}
+                    footerText={composerMenuFooter}
                     activeItemId={activeComposerMenuItem?.id ?? null}
                     onHighlightedItemChange={onComposerMenuItemHighlightedStable}
                     onSelect={onSelectComposerItemStable}
