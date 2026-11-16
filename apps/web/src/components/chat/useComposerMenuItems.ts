@@ -55,6 +55,7 @@ import {
   searchSlashCommandItems,
   slashCommandItemsForPromptPosition,
 } from "./composerSlashCommandSearch";
+import { useWsComposerLocalPaths } from "./useWsComposerLocalPaths";
 
 const COMPOSER_PULL_REQUEST_LIST_LIMIT = 99;
 const COMPOSER_PULL_REQUEST_RESULT_LIMIT = 12;
@@ -67,6 +68,7 @@ export function useComposerMenuItems({
   environmentId,
   linkedEnvironments,
   gitCwd,
+  localPathQuery,
   activeThreadId,
   pullRequestProjectId,
   pullRequestRepository,
@@ -88,6 +90,8 @@ export function useComposerMenuItems({
   readonly environmentId: EnvironmentId;
   readonly linkedEnvironments: ReadonlyMap<EnvironmentId, string>;
   readonly gitCwd: string | null;
+  /** WS: an absolute or `~/` `@` query on this computer's server, browsed instead of the workspace. */
+  readonly localPathQuery: string | null;
   readonly activeThreadId: ThreadId | null;
   readonly pullRequestProjectId: ProjectId | null;
   readonly pullRequestRepository: string | null;
@@ -135,10 +139,16 @@ export function useComposerMenuItems({
     ...identity,
     machine: environmentMachines.get(identity.environmentId) ?? ("server" as const),
   }));
+  const browsesLocalPath = isPathTrigger && localPathQuery !== null;
+  const localPathEntries = useWsComposerLocalPaths({
+    environmentId,
+    cwd: gitCwd,
+    partialPath: browsesLocalPath ? localPathQuery : null,
+  });
   const workspaceEntries = useComposerPathSearch({
     environmentId,
-    cwd: isPathTrigger ? gitCwd : null,
-    query: isPathTrigger ? pathTriggerQuery : null,
+    cwd: isPathTrigger && !browsesLocalPath ? gitCwd : null,
+    query: isPathTrigger && !browsesLocalPath ? pathTriggerQuery : null,
   });
 
   const pullRequestListTargets =
@@ -224,6 +234,7 @@ export function useComposerMenuItems({
           modelOptionsByInstance: modelMentions.modelOptionsByInstance,
           query: composerTrigger.query,
         }),
+        ...localPathEntries.items,
         ...workspaceEntries.entries.map((entry) => ({
           id: `path:${entry.kind}:${entry.path}`,
           type: "path" as const,
@@ -416,7 +427,8 @@ export function useComposerMenuItems({
     return [];
   })();
   const isLoading =
-    (composerTriggerKind === "path" && workspaceEntries.isPending) ||
+    (composerTriggerKind === "path" &&
+      (workspaceEntries.isPending || localPathEntries.isPending)) ||
     ((composerTriggerKind === "skill" || composerTriggerKind === "slash-command") &&
       workspaceSkillsScanning) ||
     (composerTriggerKind === "pull-request" &&

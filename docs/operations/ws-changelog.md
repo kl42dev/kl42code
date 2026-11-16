@@ -1,5 +1,14 @@
 # WS changelog
 
+## Unreleased
+
+- With the bundled local environment off, the desktop app treats a server whose
+  environment ID matches its own T3 home's `environment-id` (the same machine's
+  service, reached at any address) as this computer: folders drop or paste into
+  the composer, and `@/…` or `@~/…` suggests files and folders on this computer
+  through `filesystem.browse`, which gains an optional `includeFiles` flag.
+  WS-owned in `chat/wsLocalPaths.ts` and `chat/useWsComposerLocalPaths.ts`.
+
 ## 0.1.10-nightly.20261114.ws-900008.3
 
 - WS app icons (default, metal and glass) with an icon picker in Settings →

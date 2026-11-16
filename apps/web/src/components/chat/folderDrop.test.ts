@@ -18,6 +18,7 @@ const thinClient = {
   localEnvironmentDisabled: true,
   environmentId,
   primaryEnvironmentId: null,
+  hostEnvironmentId: null,
   isDesktopRenderer: true,
   primaryRunsInWsl: false,
 };
@@ -53,6 +54,34 @@ describe("folderDropTarget", () => {
     [
       "a saved LAN server",
       { ...thinClient, connection: savedServer("http://192.168.1.20:3773") },
+      "remote",
+    ],
+    [
+      "this computer's service at a LAN address",
+      {
+        ...thinClient,
+        hostEnvironmentId: environmentId,
+        connection: savedServer("http://192.168.0.111:3773"),
+      },
+      "local",
+    ],
+    [
+      "another computer's server at a LAN address",
+      {
+        ...thinClient,
+        hostEnvironmentId: "this-computer",
+        connection: savedServer("http://192.168.1.20:3773"),
+      },
+      "remote",
+    ],
+    [
+      "this computer's service from a browser",
+      {
+        ...thinClient,
+        hostEnvironmentId: environmentId,
+        isDesktopRenderer: false,
+        connection: savedServer("http://192.168.0.111:3773"),
+      },
       "remote",
     ],
     [

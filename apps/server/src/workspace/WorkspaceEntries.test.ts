@@ -1024,6 +1024,7 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceEntries", (it) => {
         const cwd = yield* makeTempDir({ prefix: "t3code-workspace-browse-hidden-" });
         yield* writeTextFile(cwd, ".config/settings.json", "{}");
         yield* writeTextFile(cwd, "config/settings.json", "{}");
+        yield* writeTextFile(cwd, "config.md", "");
         const cwdWithSeparator = yield* appendSeparator(cwd);
 
         const directoryResult = yield* workspaceEntries.browse({
@@ -1032,12 +1033,20 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceEntries", (it) => {
         const hiddenPrefixResult = yield* workspaceEntries.browse({
           partialPath: `${cwdWithSeparator}.c`,
         });
+        const withFilesResult = yield* workspaceEntries.browse({
+          partialPath: `${cwdWithSeparator}conf`,
+          includeFiles: true,
+        });
 
         expect(directoryResult.entries.map((entry) => entry.name)).toEqual([".config", "config"]);
         expect(hiddenPrefixResult).toEqual({
           parentPath: cwd,
           entries: [{ name: ".config", fullPath: path.join(cwd, ".config") }],
         });
+        expect(withFilesResult.entries).toEqual([
+          { name: "config", fullPath: path.join(cwd, "config"), kind: "directory" },
+          { name: "config.md", fullPath: path.join(cwd, "config.md"), kind: "file" },
+        ]);
       }),
     );
 
