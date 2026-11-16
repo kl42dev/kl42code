@@ -165,8 +165,9 @@ Drag one or more folders from Finder, Explorer, or your file manager onto the
 sidebar. Each one opens as a project on this computer, the same as `t3 app`.
 With **Local environment** off, they open on the
 [background service](./background-service.md) on this computer while the app is
-connected to it. Files dropped on a thread still attach to that thread. Browsers
-do not share folder paths, so in the web app use **Add project** instead.
+connected to it, if it uses the same T3 home as the app. Files dropped on a thread
+still attach to that thread. Browsers do not share folder paths, so in the web app
+use **Add project** instead.
 
 ## Mobile app
 

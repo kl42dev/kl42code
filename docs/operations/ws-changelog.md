@@ -14,8 +14,9 @@
   WS-owned in `chat/wsLocalPaths.ts` and `chat/useWsComposerLocalPaths.ts`.
 - The same rule picks where local folders open as projects: with the bundled
   environment off, folders dropped on the sidebar open on this computer's paired
-  service, never a remote machine, and the command palette's Add project defaults
-  to it and offers the native folder picker. The renderer's `t3 app` activation
+  service, never a remote machine, and the command palette's path browsing defaults
+  to it and offers the native folder picker. Add project still asks which environment
+  to use when several are connected. The renderer's `t3 app` activation
   handler shares the target, but the desktop app still starts no control socket
   with the bundled environment off. WS-owned in `state/wsLocalWorkspace.ts`.
 

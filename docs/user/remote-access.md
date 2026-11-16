@@ -558,8 +558,8 @@ backends stay off, and other devices can no longer connect to this computer. You
 history, and saved connections are kept, and you keep working through pairing, T3 Connect, or SSH.
 If a [background service](./background-service.md) on this computer uses the same T3 home, the
 app still treats it as this computer: **Open in** and file reveal for its projects run here,
-folders dropped on the sidebar open as projects on it, and **Add project** starts there,
-whichever connection you reach it through.
+folders dropped on the sidebar open as projects on it, and **Add project** can use the
+native folder picker for its folders, whichever connection you reach it through.
 
 Switch **Local environment** back on in the same place to restart with your previous local
 settings.
