@@ -26,6 +26,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import * as ProcessRunner from "../processRunner.ts";
 import { isExactServiceVersion, parseServiceState, SERVICE_STATE_FILE } from "./serviceProtocol.ts";
+import { downloadWsReleaseAsset, usesWsReleaseSource } from "./wsReleaseSource.ts";
 
 const PINNED_RUNTIME_DIR = "runtime";
 const PINNED_RUNTIME_INSTALL_TIMEOUT = Duration.minutes(10);
@@ -74,10 +75,13 @@ export class PinnedRuntimeInstallError extends Schema.TaggedError<PinnedRuntimeI
     stderrLength: Schema.optional(Schema.Number),
     httpStatus: Schema.optional(Schema.Number),
     downloadHost: Schema.optional(Schema.String),
+    /** Setup the host needs before a retry can succeed, shown in place of the step. */
+    instructions: Schema.optional(Schema.String),
     cause: Schema.optional(Schema.Defect()),
   },
 ) {
   override get message(): string {
+    if (this.instructions !== undefined) return this.instructions;
     return this.exitCode === undefined
       ? `Pinned runtime install failed while ${this.step}.`
       : `Pinned runtime install failed while ${this.step} (exit code ${this.exitCode}).`;
@@ -194,6 +198,35 @@ const fetchReleaseAsset = Effect.fn("cloud.pinned_runtime.fetch_release_asset")(
   );
 });
 
+/** WS releases come only from the private WS repository; see wsReleaseSource.ts. */
+const fetchReleaseFile = (
+  input: PinnedRuntimeInstallInput,
+  fileName: string,
+  step: string,
+  onProgress?: (progress: PinnedRuntimeProgress) => void,
+) =>
+  usesWsReleaseSource(input.version)
+    ? downloadWsReleaseAsset({ ...input, fileName }).pipe(
+        Effect.tap((bytes) =>
+          Effect.sync(() =>
+            onProgress?.({
+              stage: "download",
+              received: bytes.byteLength,
+              total: bytes.byteLength,
+            }),
+          ),
+        ),
+        Effect.mapError(
+          (cause) => new PinnedRuntimeInstallError({ step, instructions: cause.reason, cause }),
+        ),
+      )
+    : fetchReleaseAsset(
+        input.httpClient,
+        cliReleaseAssetUrl(input.version, fileName, input.releaseBaseUrl),
+        step,
+        onProgress,
+      );
+
 const installFromArchive = Effect.fn("cloud.pinned_runtime.install_archive")(function* (
   input: PinnedRuntimeInstallInput,
   stagingDir: string,
@@ -205,12 +238,11 @@ const installFromArchive = Effect.fn("cloud.pinned_runtime.install_archive")(fun
       step: `selecting a t3 release archive for ${input.platform}-${input.arch}`,
     });
   }
-  const httpClient = input.httpClient;
   input.onProgress?.({ stage: "download", received: 0, total: undefined });
   const { fileName, expected } = yield* publishedArchive(input, platformKey);
-  const archive = yield* fetchReleaseAsset(
-    httpClient,
-    cliReleaseAssetUrl(input.version, fileName, input.releaseBaseUrl),
+  const archive = yield* fetchReleaseFile(
+    input,
+    fileName,
     "downloading the t3 release archive",
     input.onProgress,
   );
@@ -267,9 +299,9 @@ const publishedArchive = Effect.fn("cloud.pinned_runtime.published_archive")(fun
   const fileName = cliArchiveFileName(input.version, platformKey);
   const checksums = parseChecksums(
     new TextDecoder().decode(
-      yield* fetchReleaseAsset(
-        input.httpClient,
-        cliReleaseAssetUrl(input.version, CLI_RELEASE_CHECKSUMS_FILE, input.releaseBaseUrl),
+      yield* fetchReleaseFile(
+        input,
+        CLI_RELEASE_CHECKSUMS_FILE,
         "downloading the t3 release checksums",
       ),
     ),

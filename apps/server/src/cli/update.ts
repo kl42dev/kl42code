@@ -36,6 +36,7 @@ import {
   windowsShimTarget,
 } from "../cloud/pinnedRuntime.ts";
 import { compareExactServiceVersions, isExactServiceVersion } from "../cloud/serviceProtocol.ts";
+import { newestWsReleaseVersion, usesWsReleaseSource } from "../cloud/wsReleaseSource.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import { managedUpdateMirror, managedUpdateRefusal } from "../policy/managedUpdates.ts";
 import * as ProcessRunner from "../processRunner.ts";
@@ -364,9 +365,19 @@ export const runUpdate = Effect.fn("cli.update.run")(function* (input: {
   const targetVersion = yield* (
     input.requestedVersion !== undefined
       ? Effect.succeed(input.requestedVersion)
-      : mirror === undefined
-        ? resolveNewestVersion(channel)
-        : resolveMirrorVersion(mirror, channel)
+      : usesWsReleaseSource(currentVersion)
+        ? channel === "nightly"
+          ? newestWsReleaseVersion(runner).pipe(
+              Effect.mapError((error) => new CliUpdateError({ reason: error.reason })),
+            )
+          : Effect.fail(
+              new CliUpdateError({
+                reason: `WS builds update only from WS releases, which have no ${channel} channel.`,
+              }),
+            )
+        : mirror === undefined
+          ? resolveNewestVersion(channel)
+          : resolveMirrorVersion(mirror, channel)
   ).pipe(Effect.ensuring(Effect.sync(progress.finish)));
   const targetChannel = cliReleaseChannelOf(targetVersion);
 

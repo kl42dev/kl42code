@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Update server**, `t3 update` and `t3 service install` on a WS build download
+  WS server releases only from the private `klukacin/t3code-ws-releases`
+  repository through the host's authenticated GitHub CLI, like the WS SSH
+  launcher, and still verify archives against the release's `SHA256SUMS`.
+  Previously they requested the public upstream release and failed with an
+  HTTP 404. A missing or unauthenticated GitHub CLI, or an unpublished release,
+  now fails with setup instructions; there is no public fallback. `t3 update` without
+  a version picks the newest WS release there, and mobile's public release check
+  no longer offers upstream releases to WS servers. WS logic lives in
+  `cloud/wsReleaseSource.ts`, called from `pinnedRuntime.ts` and `cli/update.ts`.
+- WS desktop builds hide **Update track** (Stable/Nightly), and a WS server
+  refuses npm release lookups: WS has its own release line, not upstream tracks.
 - With the bundled local environment off, the desktop app treats a server whose
   environment ID matches its own T3 home's `environment-id` (the same machine's
   service, reached at any address) as this computer: folders drop or paste into

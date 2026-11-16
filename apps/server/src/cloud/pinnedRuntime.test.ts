@@ -107,6 +107,88 @@ it.layer(NodeServices.layer)("ensurePinnedRuntimeInstalled", (it) => {
     }),
   );
 
+  it.effect("installs a WS release only from the private repository through gh", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-pinned-ws-" });
+      const wsVersion = "0.1.10-nightly.20261114.ws-900008.3";
+      const wsArchive = `t3-${wsVersion}-linux-x64.tar.gz`;
+      const checksums = `${yield* archiveHex(archiveBytes)}  ${wsArchive}\n`;
+      const requests: string[] = [];
+      const ghCalls: Array<ReadonlyArray<string>> = [];
+      const tar = extractingRunner(fs, path);
+      const install = (ghInstalled: boolean) =>
+        ensurePinnedRuntimeInstalled({
+          baseDir,
+          version: wsVersion,
+          fs,
+          path,
+          platform: "linux",
+          arch: "x64",
+          httpClient: releaseHttpClient(checksums, requests),
+          releaseBaseUrl: "https://releases.example/download",
+          runner: ProcessRunner.ProcessRunner.of({
+            run: (input) => {
+              if (input.command !== "gh") return tar.run(input);
+              if (!ghInstalled) {
+                return Effect.fail(
+                  new ProcessRunner.ProcessSpawnError({
+                    command: "gh",
+                    argumentCount: input.args.length,
+                    cause: "ENOENT",
+                  }),
+                );
+              }
+              ghCalls.push(input.args);
+              const name = input.args[input.args.indexOf("--pattern") + 1] ?? "";
+              const dir = input.args[input.args.indexOf("--dir") + 1] ?? "";
+              return fs
+                .writeFile(
+                  path.join(dir, name),
+                  name === "SHA256SUMS" ? new TextEncoder().encode(checksums) : archiveBytes,
+                )
+                .pipe(
+                  Effect.orDie,
+                  Effect.as({
+                    stdout: "",
+                    stderr: "",
+                    code: ChildProcessSpawner.ExitCode(0),
+                    timedOut: false,
+                    stdoutTruncated: false,
+                    stderrTruncated: false,
+                    stdoutInvalidUtf8: false,
+                    stderrInvalidUtf8: false,
+                  }),
+                );
+            },
+          }),
+          validate: () => Effect.void,
+        });
+
+      const missingGh = yield* install(false).pipe(Effect.flip);
+      assert.instanceOf(missingGh, PinnedRuntimeInstallError);
+      assert.include(missingGh.message, "gh auth login");
+      assert.include(missingGh.message, "klukacin/t3code-ws-releases");
+
+      const paths = yield* install(true);
+      assert.equal(yield* fs.readFileString(paths.sentinelPath), `${wsVersion}\n`);
+      assert.deepEqual(
+        ghCalls.map((args) => args.slice(0, 7)),
+        ["SHA256SUMS", wsArchive].map((name) => [
+          "release",
+          "download",
+          wsVersion,
+          "--repo",
+          "klukacin/t3code-ws-releases",
+          "--pattern",
+          name,
+        ]),
+      );
+      assert.deepEqual(requests, []);
+    }),
+  );
+
   it.effect("cleans up an interrupted download without reporting verification or extraction", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

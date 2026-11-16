@@ -1291,7 +1291,10 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       Effect.mapError((error) =>
         error._tag === "PinnedRuntimeInstallError"
           ? new BootServiceCommandError({
-              step: error.step,
+              step:
+                error.instructions === undefined
+                  ? error.step
+                  : `${error.step}: ${error.instructions.replace(/\.$/, "")}`,
               exitCode: error.exitCode,
               stdoutLength: error.stdoutLength,
               stderrLength: error.stderrLength,
