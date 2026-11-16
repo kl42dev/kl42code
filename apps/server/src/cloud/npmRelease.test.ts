@@ -1,6 +1,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import { ServerNpmReleaseError } from "@t3tools/contracts";
+import { WS_PUBLIC_RELEASE_CHECK_MESSAGE } from "@t3tools/shared/cliRelease";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -36,6 +37,7 @@ const makeService = Effect.fnUntraced(function* (
   run: ProcessRunner.ProcessRunner["Service"]["run"],
   publicRegistry: HttpClient.HttpClient = noPublicRegistry,
   npmInstalled = true,
+  serverVersion?: string,
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -43,7 +45,7 @@ const makeService = Effect.fnUntraced(function* (
   for (const name of ["npm", "npm.cmd"]) {
     yield* fs.writeFileString(path.join(npmBin, name), "", { mode: 0o755 });
   }
-  return yield* NpmRelease.make().pipe(
+  return yield* NpmRelease.make(serverVersion).pipe(
     Effect.provideService(ProcessRunner.ProcessRunner, { run }),
     Effect.provideService(HttpClient.HttpClient, publicRegistry),
     Effect.provideService(HostProcess.Environment, {
@@ -195,4 +197,19 @@ it.effect.each(["--registry=https://example.com", "../other", "other-package@lat
       const service = yield* makeService(() => Effect.die("invalid specs must not spawn npm"));
       expect(Result.isFailure(yield* service.get({ spec }).pipe(Effect.result))).toBe(true);
     }),
+);
+
+it.effect("refuses public release lookups on a WS server", () =>
+  Effect.gen(function* () {
+    const service = yield* makeService(
+      () => Effect.die("a WS server must not ask npm for upstream releases"),
+      noPublicRegistry,
+      true,
+      "0.1.10-nightly.20261114.ws-900008.3",
+    );
+    const result = yield* Effect.result(service.get({ spec: "latest" }));
+    expect(Result.isFailure(result) && result.failure).toEqual(
+      new ServerNpmReleaseError({ reason: WS_PUBLIC_RELEASE_CHECK_MESSAGE }),
+    );
+  }),
 );
