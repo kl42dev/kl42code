@@ -163,8 +163,10 @@ command cannot reach the app, start or update the desktop app and try again.
 
 Drag one or more folders from Finder, Explorer, or your file manager onto the
 sidebar. Each one opens as a project on this computer, the same as `t3 app`.
-Files dropped on a thread still attach to that thread. Browsers do not share
-folder paths, so in the web app use **Add project** instead.
+With **Local environment** off, they open on the
+[background service](./background-service.md) on this computer while the app is
+connected to it. Files dropped on a thread still attach to that thread. Browsers
+do not share folder paths, so in the web app use **Add project** instead.
 
 ## Mobile app
 

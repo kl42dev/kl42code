@@ -12,6 +12,12 @@
   shell-escaped (`Application\ Support`); dot entries show once the name starts
   with `.`. A same-ID relay or SSH connection counts as this computer too.
   WS-owned in `chat/wsLocalPaths.ts` and `chat/useWsComposerLocalPaths.ts`.
+- The same rule picks where local folders open as projects: with the bundled
+  environment off, folders dropped on the sidebar open on this computer's paired
+  service, never a remote machine, and the command palette's Add project defaults
+  to it and offers the native folder picker. The renderer's `t3 app` activation
+  handler shares the target, but the desktop app still starts no control socket
+  with the bundled environment off. WS-owned in `state/wsLocalWorkspace.ts`.
 
 ## 0.1.10-nightly.20261114.ws-900008.3
 

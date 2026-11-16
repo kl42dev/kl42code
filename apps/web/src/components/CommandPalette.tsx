@@ -96,6 +96,7 @@ import {
 } from "react";
 import type { LegendListRef } from "@legendapp/list/react";
 import { useAtomValue } from "@effect/atom-react";
+import { localWorkspaceEnvironmentIdAtom } from "../state/wsLocalWorkspace";
 
 import { isDesktopLocalConnectionTarget } from "../connection/desktopLocal";
 import { useDesktopLocalBootstraps } from "../connection/useDesktopLocalBootstraps";
@@ -481,6 +482,7 @@ function OpenCommandPaletteDialog(props: {
   const { environments } = useEnvironments();
   const desktopLocalBootstraps = useDesktopLocalBootstraps();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const localWorkspaceEnvironmentId = useAtomValue(localWorkspaceEnvironmentIdAtom);
   const availableSettingsSearchItems = useAvailableSettingsSearchItems();
   const { activeDraftThread, activeThread, defaultProjectRef, handleNewThread } =
     useHandleNewThread();
@@ -611,8 +613,13 @@ function OpenCommandPaletteDialog(props: {
 
     return options;
   })();
+  // WS: with the bundled environment off, this computer's paired service comes first.
   const defaultAddProjectEnvironmentId =
-    addProjectEnvironmentOptions.find((option) => option.isConnected)?.environmentId ?? null;
+    addProjectEnvironmentOptions.find(
+      (option) => option.isConnected && option.environmentId === localWorkspaceEnvironmentId,
+    )?.environmentId ??
+    addProjectEnvironmentOptions.find((option) => option.isConnected)?.environmentId ??
+    null;
   const wslAddProjectEnvironmentOption =
     addProjectEnvironmentOptions.find((option) => {
       if (!option.isConnected) {
@@ -2528,6 +2535,7 @@ function OpenCommandPaletteDialog(props: {
     isBrowsing &&
     browseEnvironmentId !== null &&
     (browseEnvironmentId === primaryEnvironmentId ||
+      browseEnvironmentId === localWorkspaceEnvironmentId ||
       (browseEnvironmentIsDesktopLocal && browseDesktopInstanceId !== null)) &&
     typeof window !== "undefined" &&
     window.desktopBridge !== undefined;
