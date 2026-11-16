@@ -70,6 +70,7 @@ import {
   projectWorkspaceStack,
   partitionStackPresentations,
   reconcileStackScreens,
+  slotScreenOwner,
   type CollapsedSplitColumn,
   isPresentedRoute,
 } from "../../native/workspace-stack-projection";
@@ -96,7 +97,7 @@ const isNewTaskRoute = (route: Route) =>
   route.name.startsWith("AddProject") ||
   (route.params !== undefined && "draft" in route.params && Boolean(route.params.draft));
 
-/** Beside the list, the first Settings page shows on one native screen that swaps its content. */
+/** The first Settings page shows on one native screen that swaps its content beside the list. */
 const SETTINGS_DETAIL_SCREEN = "settings-detail";
 
 function ColumnScreen(props: {
@@ -216,8 +217,8 @@ function WorkspaceColumns(
   const deviceType = useDeviceType();
   const inspectorWidth = nativeInspectorWidth;
   const resizeStartWidth = useRef(inspectorWidth);
-  const settingsDetailIn = (detail: readonly Route[]) =>
-    layout.usesSplitView && detail[0] && isSettingsRoute(detail[0].name) ? detail[0] : undefined;
+  const settingsPageIn = (detail: readonly Route[]) =>
+    detail[0] && isSettingsRoute(detail[0].name) ? detail[0] : undefined;
   // Split screens must remain mounted while UIKit animates a detached route away.
   const [screens, setScreens] = useState({
     routes: props.detail,
@@ -225,13 +226,14 @@ function WorkspaceColumns(
     observedRoutes: props.detail,
     observedDescriptors: props.descriptors,
     completed: new Set<string>(),
+    settingsSlot: slotScreenOwner(null, [], props.detail, settingsPageIn(props.detail)),
   });
   if (
     screens.observedRoutes !== props.detail ||
     screens.observedDescriptors !== props.descriptors
   ) {
     const active = new Set(props.detail.map((route) => route.key));
-    const settingsSlot = settingsDetailIn(props.detail);
+    const settingsSlot = layout.usesSplitView ? settingsPageIn(props.detail) : undefined;
     const routes = reconcileStackScreens(screens.routes, props.detail, screens.completed).filter(
       // The slot's native screen stays; the pages it showed, and any above them, just go.
       (route) => !settingsSlot || active.has(route.key) || !isSettingsRoute(route.name),
@@ -247,6 +249,12 @@ function WorkspaceColumns(
       observedRoutes: props.detail,
       observedDescriptors: props.descriptors,
       completed: new Set([...screens.completed].filter((key) => active.has(key))),
+      settingsSlot: slotScreenOwner(
+        screens.settingsSlot,
+        screens.routes,
+        routes,
+        settingsPageIn(props.detail),
+      ),
     });
   }
 
@@ -442,8 +450,8 @@ function WorkspaceColumns(
           </Split.Screen>
           {screens.routes.map((route) => {
             const descriptor = props.descriptors[route.key] ?? screens.descriptors[route.key];
-            const inSettingsSlot = settingsDetailIn(props.detail)?.key === route.key;
-            const screenKey = inSettingsSlot ? SETTINGS_DETAIL_SCREEN : route.key;
+            const screenKey =
+              route.key === screens.settingsSlot ? SETTINGS_DETAIL_SCREEN : route.key;
             return descriptor ? (
               <ColumnScreen
                 key={screenKey}
