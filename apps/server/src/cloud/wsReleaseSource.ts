@@ -69,8 +69,7 @@ export function wsReleaseFailureReason(
   if (/no assets match/i.test(stderr) && subject.asset !== undefined) {
     return `${what} in ${WS_RELEASES_REPOSITORY} has no ${subject.asset}. Publish it with the release, then retry.`;
   }
-  const detail = stderr.trim().split(/\r?\n/, 1)[0]?.slice(0, 200);
-  return `GitHub CLI could not read ${what} from ${WS_RELEASES_REPOSITORY} (exit code ${outcome.code})${detail ? `: ${detail}` : "."}`;
+  return `GitHub CLI could not read ${what} from ${WS_RELEASES_REPOSITORY} (exit code ${outcome.code}). ${SETUP}`;
 }
 
 const runGh = Effect.fn("cloud.ws_release.gh")(function* (

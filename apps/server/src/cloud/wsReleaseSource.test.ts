@@ -30,12 +30,14 @@ describe("wsReleaseFailureReason", () => {
     [exited(1, "release not found"), `WS release ${wsVersion} was not found`],
     [exited(1, "no assets match the file pattern"), "has no SHA256SUMS"],
     [{ kind: "timed-out" as const }, "timed out"],
-    [exited(2, "unexpected failure\nmore"), "(exit code 2): unexpected failure"],
+    [exited(2, "unexpected failure\nmore"), "(exit code 2)"],
+    [exited(1, "Get https://example.test/?token=fixture-secret: network error"), "(exit code 1)"],
   ])("explains %j", (outcome, expected) => {
     const reason = wsReleaseFailureReason(outcome, subject);
     assert.include(reason, expected);
     assert.include(reason, "klukacin/t3code-ws-releases");
     assert.notInclude(reason, "pingdotgg");
+    if (outcome.kind === "exited") assert.notInclude(reason, outcome.stderr);
   });
 });
 
@@ -57,7 +59,7 @@ const listingRunner = (stdout: string) =>
   });
 
 describe("newestWsReleaseVersion", () => {
-  it.effect("picks the newest WS tag and skips drafts, channels, and legacy tags", () =>
+  it.effect("picks the newest WS tag and skips drafts and channel tags", () =>
     Effect.gen(function* () {
       const newest = yield* newestWsReleaseVersion(
         listingRunner(
