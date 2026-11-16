@@ -1,8 +1,25 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { cliArchiveTarCommand, newestCliReleaseVersion, parseChecksums } from "./cliRelease.ts";
+import {
+  cliArchiveTarCommand,
+  isWsReleaseVersion,
+  newestCliReleaseVersion,
+  parseChecksums,
+} from "./cliRelease.ts";
 
 describe("cliRelease", () => {
+  it.each([
+    ["0.1.8-nightly.20261109.900002", true],
+    ["0.1.10-nightly.20261114.ws-900008.3", true],
+    ["0.1.8-nightly.20261109.900003", false],
+    ["0.1.10-nightly.20261114.4695", false],
+    ["0.1.10", false],
+    ["0.1.10-nightly.20261114.ws-900008.0", false],
+    ["0.1.8-nightly.20261109.900002;echo injected", false],
+  ])("recognizes WS release %s as %s", (version, expected) => {
+    expect(isWsReleaseVersion(version)).toBe(expected);
+  });
+
   it("parses sha256sum output including binary-mode markers", () => {
     const checksums = parseChecksums(
       [

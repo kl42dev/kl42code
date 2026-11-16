@@ -1,5 +1,18 @@
 # WS changelog
 
+## Unreleased
+
+- **Update server**, `t3 update` and `t3 service install` on a WS build download
+  WS server releases only from the private `klukacin/t3code-ws-releases`
+  repository through the host's authenticated GitHub CLI, like the WS SSH
+  launcher, and still verify archives against the release's `SHA256SUMS`.
+  Previously they requested the public upstream release and failed with an
+  HTTP 404. A missing or unauthenticated GitHub CLI, or an unpublished release,
+  now fails with setup instructions; there is no public fallback. `t3 update` without
+  a version picks the newest WS release there, and mobile's public release check
+  no longer offers upstream releases to WS servers. WS logic lives in
+  `cloud/wsReleaseSource.ts`, called from `pinnedRuntime.ts` and `cli/update.ts`.
+
 ## 0.1.10-nightly.20261114.ws-900008.3
 
 - WS app icons (default, metal and glass) with an icon picker in Settings →

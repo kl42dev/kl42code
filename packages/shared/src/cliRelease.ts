@@ -86,9 +86,15 @@ export const CLI_RELEASE_CHANNELS: ReadonlyArray<CliReleaseChannel> = [
 ];
 
 export const WS_APP_NAME = "t3code-ws";
+/** WS builds are published only here, tagged with the full version and no `v` prefix. */
+export const WS_RELEASES_REPOSITORY = "klukacin/t3code-ws-releases";
+export const WS_PUBLIC_RELEASE_CHECK_MESSAGE = `WS builds are published only to the private ${WS_RELEASES_REPOSITORY} repository, which public release checks cannot read. Install an exact WS version instead.`;
 
 export function isWsReleaseVersion(version: string): boolean {
-  return /^\d+\.\d+\.\d+-nightly\.\d{8}\.ws-\d{6}\.[1-9]\d*$/.test(version);
+  return (
+    version === "0.1.8-nightly.20261109.900002" ||
+    /^\d+\.\d+\.\d+-nightly\.\d{8}\.ws-\d{6}\.[1-9]\d*$/.test(version)
+  );
 }
 
 export function cliReleaseChannelOf(version: string): CliReleaseChannel {

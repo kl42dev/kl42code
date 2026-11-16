@@ -1,11 +1,9 @@
 // WS additions to the remote SSH launch and runner scripts in tunnel.ts. tunnel.ts keeps
 // only placeholders and calls; the shell functions here override or extend its own.
-import { isWsReleaseVersion } from "@t3tools/shared/cliRelease";
+import { isWsReleaseVersion, WS_RELEASES_REPOSITORY } from "@t3tools/shared/cliRelease";
 
 /** How long a launch waits for an installed background service it started. */
 export const WS_SERVICE_START_WAIT_MS = 20_000;
-
-const WS_RELEASES_REPOSITORY = "klukacin/t3code-ws-releases";
 
 // Prints `<pid> <port> <host>`; rejects a runtime record whose PID now names another process.
 const WS_RUNTIME_INFO_SCRIPT = String.raw`const fs = require("node:fs");
