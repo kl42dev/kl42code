@@ -98,7 +98,16 @@ function collectModelTokens(text: string, inlineTokens: ReadonlyArray<ComposerIn
 }
 
 export function collectComposerPromptInlineTokens(text: string) {
-  const inlineTokens = collectComposerInlineTokens(text);
+  // WS: escaped spaces keep a host path query editable until a file or folder is confirmed.
+  const inlineTokens = collectComposerInlineTokens(text).filter(
+    (token) =>
+      !(
+        token.type === "mention" &&
+        /^@~?\//.test(token.source) &&
+        token.source.endsWith("\\") &&
+        text[token.end] === " "
+      ),
+  );
   const models = collectModelTokens(text, inlineTokens);
   const tokens =
     models.length === 0

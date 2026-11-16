@@ -41,6 +41,18 @@ describe("splitPromptIntoComposerSegments", () => {
       { type: "mention", path: "AGENTS.md", source: "@AGENTS.md" },
       { type: "text", text: " please" },
     ]);
+    for (const text of [
+      "Inspect @~/Application\\ Support/",
+      "Inspect @/tmp/a\\\\ b/",
+      "Inspect @~/trailing\\ ",
+    ]) {
+      expect(splitPromptIntoComposerSegments(text)).toEqual([{ type: "text", text }]);
+    }
+    expect(splitPromptIntoComposerSegments("Inspect @src/my\\ file")).toEqual([
+      { type: "text", text: "Inspect " },
+      { type: "mention", path: "src/my\\", source: "@src/my\\" },
+      { type: "text", text: " file" },
+    ]);
   });
 
   it("splits quoted mention tokens containing whitespace", () => {
