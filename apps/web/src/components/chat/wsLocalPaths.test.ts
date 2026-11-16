@@ -15,7 +15,8 @@ describe("composerLocalPathQuery", () => {
     ["~other/file", null],
     ["", null],
   ] as const)("reads %j as %j", (query, expected) => {
-    expect(composerLocalPathQuery(query)).toBe(expected);
+    expect(composerLocalPathQuery(query, true)).toBe(expected);
+    expect(composerLocalPathQuery(query, false)).toBeNull();
   });
 });
 

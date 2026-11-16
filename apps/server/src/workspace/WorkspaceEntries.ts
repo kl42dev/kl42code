@@ -234,7 +234,7 @@ export const make = Effect.gen(function* () {
       );
 
       const showHidden = endsWithSeparator || prefix.startsWith(".");
-      const lowerPrefix = prefix.toLowerCase();
+      const lowerPrefix = prefix.normalize("NFC").toLowerCase();
       const includeFiles = input.includeFiles === true;
       const entries: Array<FilesystemBrowseEntry> = [];
       for (const dirent of dirents) {
@@ -245,7 +245,7 @@ export const make = Effect.gen(function* () {
             : null;
         if (
           kind !== null &&
-          dirent.name.toLowerCase().startsWith(lowerPrefix) &&
+          dirent.name.normalize("NFC").toLowerCase().startsWith(lowerPrefix) &&
           (showHidden || !dirent.name.startsWith("."))
         ) {
           entries.push({

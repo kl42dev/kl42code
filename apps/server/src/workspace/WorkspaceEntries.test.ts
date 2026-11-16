@@ -1047,6 +1047,16 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceEntries", (it) => {
           { name: "config", fullPath: path.join(cwd, "config"), kind: "directory" },
           { name: "config.md", fullPath: path.join(cwd, "config.md"), kind: "file" },
         ]);
+
+        const decomposedName = "caf\u0065\u0301.md";
+        yield* writeTextFile(cwd, decomposedName, "");
+        const unicodeResult = yield* workspaceEntries.browse({
+          partialPath: `${cwdWithSeparator}caf\u00e9`,
+          includeFiles: true,
+        });
+        expect(unicodeResult.entries).toEqual([
+          { name: decomposedName, fullPath: path.join(cwd, decomposedName), kind: "file" },
+        ]);
       }),
     );
 

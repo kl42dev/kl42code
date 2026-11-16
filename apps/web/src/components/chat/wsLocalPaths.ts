@@ -17,7 +17,8 @@ export function isThisComputersServer(input: {
 }
 
 /** The host path an `@` query names when it is absolute or under the home directory. */
-export function composerLocalPathQuery(query: string): string | null {
+export function composerLocalPathQuery(query: string, isDesktopRenderer: boolean): string | null {
+  if (!isDesktopRenderer) return null;
   const trimmed = query.trim();
   return trimmed.startsWith("/") || trimmed === "~" || trimmed.startsWith("~/") ? trimmed : null;
 }

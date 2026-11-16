@@ -270,7 +270,7 @@ import { useSoftwareKeyboardOpen } from "../../hooks/useSoftwareKeyboardOpen";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { usePanelAnimationSettings } from "../../panelAnimations";
 import { readEnvironmentScope, readPreparedConnection } from "../../state/session";
-import { appAtomRegistry } from "../../rpc/atomRegistry";
+import { useAtomValue } from "@effect/atom-react";
 import { hostEnvironmentIdAtom } from "../../state/primaryEnvironment";
 import type { ReviewCommentContext } from "../../reviewCommentContext";
 import { useComposerRestingTransition } from "./useComposerRestingTransition";
@@ -1138,18 +1138,21 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     composerPreviewAnnotations.length === 0 &&
     composerReviewComments.length === 0;
   const linkedEnvironments = useLinkedEnvironments(environmentId);
+  const hostEnvironmentId = useAtomValue(hostEnvironmentIdAtom);
   const readFolderTarget = (primaryRunsInWsl: boolean) =>
     folderDropTarget({
       localEnvironmentDisabled: isLocalEnvironmentDisabled(),
       environmentId,
       primaryEnvironmentId,
-      hostEnvironmentId: appAtomRegistry.get(hostEnvironmentIdAtom),
+      hostEnvironmentId,
       connection: readPreparedConnection(environmentId),
       isDesktopRenderer: window.desktopBridge !== undefined,
       primaryRunsInWsl,
     });
   const composerLocalPath =
-    composerTrigger?.kind === "path" ? composerLocalPathQuery(composerTrigger.query) : null;
+    composerTrigger?.kind === "path"
+      ? composerLocalPathQuery(composerTrigger.query, window.desktopBridge !== undefined)
+      : null;
   // WS: `@` absolute paths browse the server only when it shares this computer's filesystem.
   const localPathQuery =
     composerLocalPath !== null && readFolderTarget(false) !== "remote" ? composerLocalPath : null;
