@@ -12,6 +12,25 @@
   a version picks the newest WS release there, and mobile's public release check
   no longer offers upstream releases to WS servers. WS logic lives in
   `cloud/wsReleaseSource.ts`, called from `pinnedRuntime.ts` and `cli/update.ts`.
+- WS desktop builds hide **Update track** (Stable/Nightly), and a WS server
+  refuses npm release lookups: WS has its own release line, not upstream tracks.
+- With the bundled local environment off, the desktop app treats a server whose
+  environment ID matches its own T3 home's `environment-id` (the same machine's
+  service, reached at any address) as this computer: folders drop or paste into
+  the composer, and `@/…` or `@~/…` suggests files and folders on this computer
+  through `filesystem.browse`, which gains optional `includeFiles` (request) and
+  `truncated` (result) fields. Picking a folder opens it in the query; "Use this
+  folder" or a file inserts the link. Spaces are typed and written back
+  shell-escaped (`Application\ Support`); dot entries show once the name starts
+  with `.`. A same-ID relay or SSH connection counts as this computer too.
+  WS-owned in `chat/wsLocalPaths.ts` and `chat/useWsComposerLocalPaths.ts`.
+- The same rule picks where local folders open as projects: with the bundled
+  environment off, folders dropped on the sidebar open on this computer's paired
+  service, never a remote machine, and the command palette's path browsing defaults
+  to it and offers the native folder picker. Add project still asks which environment
+  to use when several are connected. The renderer's `t3 app` activation
+  handler shares the target, but the desktop app still starts no control socket
+  with the bundled environment off. WS-owned in `state/wsLocalWorkspace.ts`.
 
 ## 0.1.10-nightly.20261114.ws-900008.3
 

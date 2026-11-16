@@ -18,6 +18,7 @@ const thinClient = {
   localEnvironmentDisabled: true,
   environmentId,
   primaryEnvironmentId: null,
+  hostEnvironmentId: null,
   isDesktopRenderer: true,
   primaryRunsInWsl: false,
 };
@@ -56,6 +57,34 @@ describe("folderDropTarget", () => {
       "remote",
     ],
     [
+      "this computer's service at a LAN address",
+      {
+        ...thinClient,
+        hostEnvironmentId: environmentId,
+        connection: savedServer("http://192.168.0.111:3773"),
+      },
+      "local",
+    ],
+    [
+      "another computer's server at a LAN address",
+      {
+        ...thinClient,
+        hostEnvironmentId: "this-computer",
+        connection: savedServer("http://192.168.1.20:3773"),
+      },
+      "remote",
+    ],
+    [
+      "this computer's service from a browser",
+      {
+        ...thinClient,
+        hostEnvironmentId: environmentId,
+        isDesktopRenderer: false,
+        connection: savedServer("http://192.168.0.111:3773"),
+      },
+      "remote",
+    ],
+    [
       "a saved loopback server in a browser",
       { ...thinClient, isDesktopRenderer: false, connection: savedServer("http://localhost:3773") },
       "remote",
@@ -86,6 +115,18 @@ describe("folderDropTarget", () => {
         },
       },
       "remote",
+    ],
+    [
+      "this computer's service through a relay",
+      {
+        ...thinClient,
+        hostEnvironmentId: environmentId,
+        connection: {
+          target: new RelayConnectionTarget(base),
+          httpBaseUrl: "https://relay.t3.codes",
+        },
+      },
+      "local",
     ],
     ["an unprepared connection", { ...thinClient, connection: null }, "remote"],
   ] as const)("targets %s", (_name, input, expected) => {

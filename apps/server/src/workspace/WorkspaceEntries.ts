@@ -8,18 +8,20 @@ import * as Path from "effect/Path";
 import * as RcMap from "effect/RcMap";
 import * as Schema from "effect/Schema";
 
-import type {
-  FilesystemBrowseInput,
-  FilesystemBrowseResult,
-  ProjectEntry,
-  ProjectListEntriesInput,
-  ProjectListEntriesResult,
-  ProjectListIgnoredFilesInput,
-  ProjectListIgnoredFilesResult,
-  ProjectSearchContentsInput,
-  ProjectSearchContentsResult,
-  ProjectSearchEntriesInput,
-  ProjectSearchEntriesResult,
+import {
+  FILESYSTEM_BROWSE_WITH_FILES_LIMIT,
+  type FilesystemBrowseEntry,
+  type FilesystemBrowseInput,
+  type FilesystemBrowseResult,
+  type ProjectEntry,
+  type ProjectListEntriesInput,
+  type ProjectListEntriesResult,
+  type ProjectListIgnoredFilesInput,
+  type ProjectListIgnoredFilesResult,
+  type ProjectSearchContentsInput,
+  type ProjectSearchContentsResult,
+  type ProjectSearchEntriesInput,
+  type ProjectSearchEntriesResult,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { isExplicitRelativePath, isWindowsAbsolutePath } from "@t3tools/shared/path";
@@ -231,25 +233,36 @@ export const make = Effect.gen(function* () {
         ),
       );
 
-      const showHidden = endsWithSeparator || prefix.startsWith(".");
-      const lowerPrefix = prefix.toLowerCase();
-      const entries: Array<{ readonly name: string; readonly fullPath: string }> = [];
+      const includeFiles = input.includeFiles === true;
+      // File listings hide dot entries until the typed name starts with one, as Add Project shows them.
+      const showHidden = prefix.startsWith(".") || (endsWithSeparator && !includeFiles);
+      const lowerPrefix = prefix.normalize("NFC").toLowerCase();
+      const entries: Array<FilesystemBrowseEntry> = [];
       for (const dirent of dirents) {
+        const kind = dirent.isDirectory()
+          ? "directory"
+          : includeFiles && dirent.isFile()
+            ? "file"
+            : null;
         if (
-          dirent.isDirectory() &&
-          dirent.name.toLowerCase().startsWith(lowerPrefix) &&
+          kind !== null &&
+          dirent.name.normalize("NFC").toLowerCase().startsWith(lowerPrefix) &&
           (showHidden || !dirent.name.startsWith("."))
         ) {
           entries.push({
             name: dirent.name,
             fullPath: path.join(parentPath, dirent.name),
+            ...(includeFiles ? { kind } : {}),
           });
         }
       }
 
+      const sorted = entries.toSorted((left, right) => left.name.localeCompare(right.name));
+      if (!includeFiles) return { parentPath, entries: sorted };
       return {
         parentPath,
-        entries: entries.toSorted((left, right) => left.name.localeCompare(right.name)),
+        entries: sorted.slice(0, FILESYSTEM_BROWSE_WITH_FILES_LIMIT),
+        truncated: sorted.length > FILESYSTEM_BROWSE_WITH_FILES_LIMIT,
       };
     },
   );

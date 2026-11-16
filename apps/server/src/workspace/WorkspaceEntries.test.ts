@@ -11,6 +11,7 @@ import * as PlatformError from "effect/PlatformError";
 import { vi } from "vite-plus/test";
 
 import * as ServerConfig from "../config.ts";
+import { FILESYSTEM_BROWSE_WITH_FILES_LIMIT } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as WorkspaceEntries from "./WorkspaceEntries.ts";
@@ -1024,6 +1025,7 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceEntries", (it) => {
         const cwd = yield* makeTempDir({ prefix: "t3code-workspace-browse-hidden-" });
         yield* writeTextFile(cwd, ".config/settings.json", "{}");
         yield* writeTextFile(cwd, "config/settings.json", "{}");
+        yield* writeTextFile(cwd, "config.md", "");
         const cwdWithSeparator = yield* appendSeparator(cwd);
 
         const directoryResult = yield* workspaceEntries.browse({
@@ -1032,12 +1034,59 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceEntries", (it) => {
         const hiddenPrefixResult = yield* workspaceEntries.browse({
           partialPath: `${cwdWithSeparator}.c`,
         });
+        const withFilesResult = yield* workspaceEntries.browse({
+          partialPath: `${cwdWithSeparator}conf`,
+          includeFiles: true,
+        });
 
         expect(directoryResult.entries.map((entry) => entry.name)).toEqual([".config", "config"]);
         expect(hiddenPrefixResult).toEqual({
           parentPath: cwd,
           entries: [{ name: ".config", fullPath: path.join(cwd, ".config") }],
         });
+        expect(withFilesResult).toEqual({
+          parentPath: cwd,
+          entries: [
+            { name: "config", fullPath: path.join(cwd, "config"), kind: "directory" },
+            { name: "config.md", fullPath: path.join(cwd, "config.md"), kind: "file" },
+          ],
+          truncated: false,
+        });
+        const withFilesDirectoryResult = yield* workspaceEntries.browse({
+          partialPath: cwdWithSeparator,
+          includeFiles: true,
+        });
+        expect(withFilesDirectoryResult.entries.map((entry) => entry.name)).toEqual([
+          "config",
+          "config.md",
+        ]);
+
+        yield* Effect.forEach(
+          Array.from({ length: FILESYSTEM_BROWSE_WITH_FILES_LIMIT + 1 }, (_, index) => index),
+          (index) => writeTextFile(cwd, `many/${String(index).padStart(3, "0")}.md`, ""),
+        );
+        const cappedResult = yield* workspaceEntries.browse({
+          partialPath: `${cwdWithSeparator}many/`,
+          includeFiles: true,
+        });
+        expect(cappedResult.entries).toHaveLength(FILESYSTEM_BROWSE_WITH_FILES_LIMIT);
+        expect(cappedResult.truncated).toBe(true);
+        const narrowedResult = yield* workspaceEntries.browse({
+          partialPath: `${cwdWithSeparator}many/200`,
+          includeFiles: true,
+        });
+        expect(narrowedResult.entries.map((entry) => entry.name)).toEqual(["200.md"]);
+        expect(narrowedResult.truncated).toBe(false);
+
+        const decomposedName = "caf\u0065\u0301.md";
+        yield* writeTextFile(cwd, decomposedName, "");
+        const unicodeResult = yield* workspaceEntries.browse({
+          partialPath: `${cwdWithSeparator}caf\u00e9`,
+          includeFiles: true,
+        });
+        expect(unicodeResult.entries).toEqual([
+          { name: decomposedName, fullPath: path.join(cwd, decomposedName), kind: "file" },
+        ]);
       }),
     );
 

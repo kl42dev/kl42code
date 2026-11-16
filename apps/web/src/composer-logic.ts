@@ -29,16 +29,21 @@ export interface ComposerTrigger {
 }
 
 export function isPathSuggestionCurrent(
-  searchTarget: ComposerPathSearchTarget,
+  item: { readonly searchTarget: ComposerPathSearchTarget; readonly local?: unknown },
   trigger: ComposerTrigger | null,
   environmentId: EnvironmentId | null,
   cwd: string | null,
+  // WS: host path browse results answer only local-mode queries, workspace results the rest.
+  searchMode: "workspace" | "local" | "pending",
 ) {
+  const isLocal = item.local !== undefined;
   return (
     trigger?.kind === "path" &&
-    searchTarget.environmentId === environmentId &&
-    searchTarget.cwd === cwd &&
-    searchTarget.query === trigger.query.trim()
+    searchMode === (isLocal ? "local" : "workspace") &&
+    item.searchTarget.environmentId === environmentId &&
+    item.searchTarget.cwd === cwd &&
+    // Local queries keep a trailing escaped space, which trimming would drop.
+    item.searchTarget.query === (isLocal ? trigger.query : trigger.query.trim())
   );
 }
 
@@ -107,6 +112,17 @@ function tokenStartForCursor(text: string, cursor: number): number {
     index -= 1;
   }
   return index + 1;
+}
+
+// WS: an `@/…` or `@~/…` token keeps shell-escaped spaces (`Application\ Support`).
+function escapedLocalPathTokenStart(text: string, cursor: number): number {
+  let index = cursor - 1;
+  while (index >= 0) {
+    const char = text[index] ?? "";
+    if (isWhitespace(char) && !(char === " " && text[index - 1] === "\\")) break;
+    index -= 1;
+  }
+  return /^@~?\//.test(text.slice(index + 1, cursor)) ? index + 1 : cursor;
 }
 
 export function expandCollapsedComposerCursor(
@@ -251,6 +267,15 @@ export function collapseExpandedComposerCursor(
 export function detectComposerTrigger(text: string, cursorInput: number): ComposerTrigger | null {
   const cursor = clampCursor(text, cursorInput);
   const tokenStart = tokenStartForCursor(text, cursor);
+  const escapedPathStart = escapedLocalPathTokenStart(text, cursor);
+  if (escapedPathStart < tokenStart) {
+    return {
+      kind: "path",
+      query: text.slice(escapedPathStart + 1, cursor),
+      rangeStart: escapedPathStart,
+      rangeEnd: cursor,
+    };
+  }
   const token = text.slice(tokenStart, cursor);
   if (token.startsWith("/")) {
     if (isPathWord(text, tokenStart, cursor, isWhitespace)) return null;

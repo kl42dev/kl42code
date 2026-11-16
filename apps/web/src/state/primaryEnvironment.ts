@@ -41,9 +41,20 @@ export const themeEnvironmentIdAtom = createThemeEnvironmentIdAtom({
   catalogValueAtom: environmentCatalog.catalogValueAtom,
 });
 
+// Tells "no host ID" apart from a lookup still in flight; both read as null above.
+export const hostEnvironmentIdSettledAtom = Atom.make(false).pipe(
+  Atom.keepAlive,
+  Atom.withLabel("web-host-environment-id-settled"),
+);
+
 export function startHostEnvironmentLookup(): void {
-  void window.desktopBridge
-    ?.getHostEnvironmentId?.()
+  const lookup = window.desktopBridge?.getHostEnvironmentId?.();
+  if (lookup === undefined) {
+    appAtomRegistry.set(hostEnvironmentIdSettledAtom, true);
+    return;
+  }
+  void lookup
     .then((environmentId) => appAtomRegistry.set(hostEnvironmentIdAtom, environmentId))
-    .catch(() => {});
+    .catch(() => {})
+    .finally(() => appAtomRegistry.set(hostEnvironmentIdSettledAtom, true));
 }

@@ -55,6 +55,7 @@ import { isPasteAsTextShortcut } from "@t3tools/client-runtime/text-paste";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { serializeComposerFileLink } from "@t3tools/shared/composerTrigger";
 import { type FolderDropTarget, folderDropTarget, resolveDroppedFolderPath } from "./folderDrop";
+import { composerLocalPathQuery, composerPathSearchMode } from "./wsLocalPaths";
 import { splitTransferredFiles } from "./workspaceFileDrop";
 import { createModelSelection, normalizeModelSlug } from "@t3tools/shared/model";
 import { USAGE_LIMITS_COMMAND } from "@t3tools/shared/usageLimits";
@@ -269,6 +270,11 @@ import { useSoftwareKeyboardOpen } from "../../hooks/useSoftwareKeyboardOpen";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { usePanelAnimationSettings } from "../../panelAnimations";
 import { readEnvironmentScope, readPreparedConnection } from "../../state/session";
+import { useAtomValue } from "@effect/atom-react";
+import {
+  hostEnvironmentIdAtom,
+  hostEnvironmentIdSettledAtom,
+} from "../../state/primaryEnvironment";
 import type { ReviewCommentContext } from "../../reviewCommentContext";
 import { useComposerRestingTransition } from "./useComposerRestingTransition";
 import { ComposerCommandMenuLayer } from "./ComposerCommandMenuLayer";
@@ -1135,15 +1141,42 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     composerPreviewAnnotations.length === 0 &&
     composerReviewComments.length === 0;
   const linkedEnvironments = useLinkedEnvironments(environmentId);
+  const hostEnvironmentId = useAtomValue(hostEnvironmentIdAtom);
+  const readFolderTarget = (primaryRunsInWsl: boolean) =>
+    folderDropTarget({
+      localEnvironmentDisabled: isLocalEnvironmentDisabled(),
+      environmentId,
+      primaryEnvironmentId,
+      hostEnvironmentId,
+      connection: readPreparedConnection(environmentId),
+      isDesktopRenderer: window.desktopBridge !== undefined,
+      primaryRunsInWsl,
+    });
+  const hostEnvironmentIdSettled = useAtomValue(hostEnvironmentIdSettledAtom);
+  // WS: `@` absolute paths browse the server only when it shares this computer's filesystem.
+  const readPathSearchMode = (trigger: ComposerTrigger | null) => {
+    const localPathQuery =
+      trigger?.kind === "path"
+        ? composerLocalPathQuery(trigger.query, window.desktopBridge !== undefined)
+        : null;
+    return composerPathSearchMode({
+      localPathQuery,
+      isLocalTarget: localPathQuery !== null && readFolderTarget(false) !== "remote",
+      hostEnvironmentIdSettled,
+    });
+  };
+  const pathSearchMode = readPathSearchMode(composerTrigger);
   const {
     items: composerMenuItems,
     isLoading: isComposerMenuLoading,
     emptyState: composerMenuEmptyState,
+    footer: composerMenuFooter,
   } = useComposerMenuItems({
     composerTrigger,
     environmentId,
     linkedEnvironments,
     gitCwd,
+    pathSearchMode,
     activeThreadId,
     pullRequestProjectId,
     pullRequestRepository,
@@ -1914,8 +1947,15 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     const { snapshot, trigger } = resolveActiveComposerTrigger();
     if (!trigger) return;
     if (item.type === "path") {
-      if (!isPathSuggestionCurrent(item.searchTarget, trigger, environmentId, gitCwd)) return;
-      const replacement = `${serializeComposerFileLink(item.path)} `;
+      if (
+        !isPathSuggestionCurrent(item, trigger, environmentId, gitCwd, readPathSearchMode(trigger))
+      ) {
+        return;
+      }
+      // WS: a browsed host directory opens in place, keeping the path query going.
+      const openQuery = item.local?.openQuery ?? null;
+      const replacement =
+        openQuery === null ? `${serializeComposerFileLink(item.path)} ` : `@${openQuery}`;
       const replacementRangeEnd = extendReplacementRangeForTrailingSpace(
         snapshot.value,
         trigger.rangeEnd,
@@ -2732,21 +2772,15 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   };
 
   const addComposerFolders = (folders: File[]) => {
-    const target = folderDropTarget({
-      localEnvironmentDisabled: isLocalEnvironmentDisabled(),
-      environmentId,
-      primaryEnvironmentId,
-      connection: readPreparedConnection(environmentId),
-      isDesktopRenderer: window.desktopBridge !== undefined,
-      primaryRunsInWsl:
-        window.desktopBridge
-          ?.getLocalEnvironmentBootstraps()
-          .some(
-            (bootstrap) =>
-              bootstrap.id === PRIMARY_LOCAL_ENVIRONMENT_ID &&
-              typeof bootstrap.runningDistro === "string",
-          ) === true,
-    });
+    const target = readFolderTarget(
+      window.desktopBridge
+        ?.getLocalEnvironmentBootstraps()
+        .some(
+          (bootstrap) =>
+            bootstrap.id === PRIMARY_LOCAL_ENVIRONMENT_ID &&
+            typeof bootstrap.runningDistro === "string",
+        ) === true,
+    );
     if (target === "remote") {
       toastManager.add({
         type: "error",
@@ -3587,6 +3621,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     isLoading={isComposerMenuLoading}
                     triggerKind={composerTriggerKind}
                     emptyStateText={composerMenuEmptyState}
+                    footerText={composerMenuFooter}
                     activeItemId={activeComposerMenuItem?.id ?? null}
                     onHighlightedItemChange={onComposerMenuItemHighlightedStable}
                     onSelect={onSelectComposerItemStable}

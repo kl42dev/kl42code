@@ -24,6 +24,8 @@ import * as DesktopBackendConfiguration from "../../backend/DesktopBackendConfig
 import * as DesktopBackendManager from "../../backend/DesktopBackendManager.ts";
 import * as DesktopBackendPool from "../../backend/DesktopBackendPool.ts";
 import * as DesktopAppSettings from "../../settings/DesktopAppSettings.ts";
+import * as DesktopConfig from "../../app/DesktopConfig.ts";
+import * as DesktopEnvironment from "../../app/DesktopEnvironment.ts";
 import * as DesktopManagedPolicy from "../../app/DesktopManagedPolicy.ts";
 import * as DesktopWslEnvironment from "../../wsl/DesktopWslEnvironment.ts";
 import * as ElectronDialog from "../../electron/ElectronDialog.ts";
@@ -33,6 +35,7 @@ import * as DesktopIpc from "../DesktopIpc.ts";
 import {
   getLocalEnvironmentBootstraps,
   installRelayTelemetryEnabled,
+  pickFolder,
   pickProjectFavicon,
   probeRemoteEditors,
   readMedia,
@@ -185,6 +188,46 @@ describe("getLocalEnvironmentBootstraps", () => {
       assert.deepEqual(result, []);
     }).pipe(Effect.provide(bootstrapsLayer([stoppedInstance])));
   });
+});
+
+describe("pickFolder", () => {
+  it.effect("opens the native picker even with the bundled environment off", () =>
+    Effect.gen(function* () {
+      for (const localEnvironmentEnabled of [true, false]) {
+        const result = yield* pickFolder.handler({ initialPath: "/projects" }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              Layer.mock(ElectronDialog.ElectronDialog)({
+                pickFolder: () => Effect.succeedSome("/projects/repo"),
+              }),
+              Layer.mock(ElectronWindow.ElectronWindow)({
+                focusedMainOrFirst: Effect.succeedNone,
+              }),
+              DesktopEnvironment.layer({
+                dirname: "/app/desktop/dist-electron",
+                homeDirectory: "/Users/test",
+                platform: "darwin",
+                processArch: "arm64",
+                appVersion: "0.0.0",
+                appPath: "/app",
+                isPackaged: false,
+                resourcesPath: "/app/resources",
+                runningUnderArm64Translation: false,
+              }).pipe(
+                Layer.provide(Layer.mergeAll(NodeServices.layer, DesktopConfig.layerTest({}))),
+              ),
+              DesktopWslEnvironment.layerTest(),
+              DesktopAppSettings.layerTest({
+                ...DesktopAppSettings.DEFAULT_DESKTOP_SETTINGS,
+                localEnvironmentEnabled,
+              }),
+            ),
+          ),
+        );
+        assert.strictEqual(result, "/projects/repo");
+      }
+    }),
+  );
 });
 
 describe("toLocalBackendPath", () => {

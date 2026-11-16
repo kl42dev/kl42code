@@ -1,4 +1,5 @@
 import {
+  AuthOrchestrationOperateScope,
   DESKTOP_APP_ACTIVATION_PROTOCOL_VERSION,
   DesktopAppActivationPlatform,
 } from "@t3tools/contracts";
@@ -8,6 +9,7 @@ import { useState, type DragEvent, type ReactNode } from "react";
 
 import { useOpenLocalWorkspace } from "../../hooks/useOpenLocalWorkspace";
 import { randomUUID } from "../../lib/utils";
+import { readEnvironmentScope } from "../../state/session";
 import { resolveDroppedFolderPath } from "../chat/folderDrop";
 import { splitTransferredFiles } from "../chat/workspaceFileDrop";
 import { setFileDragActive } from "../Sidebar.logic";
@@ -50,6 +52,19 @@ export function SidebarFolderDrop(props: { children: ReactNode }) {
           type: "error",
           title: "This computer's server is not connected yet",
           description: "Try again when it connects.",
+        }),
+      );
+      return;
+    }
+    if (
+      openLocalWorkspace.environmentId === null ||
+      !readEnvironmentScope(openLocalWorkspace.environmentId, AuthOrchestrationOperateScope)
+    ) {
+      toastManager.add(
+        stackedThreadToast({
+          type: "error",
+          title: "Cannot add project",
+          description: "This connection cannot add projects.",
         }),
       );
       return;

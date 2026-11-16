@@ -1,3 +1,4 @@
+import { useAtomValue } from "@effect/atom-react";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import {
   findProjectByPath,
@@ -8,22 +9,22 @@ import type { DesktopAppActivationRequest } from "@t3tools/contracts";
 import { handleDesktopAppActivationRequest } from "../desktopAppActivation";
 import { newProjectId } from "../lib/utils";
 import { readProjects, waitForProject } from "../state/entities";
-import { usePrimaryEnvironment } from "../state/environments";
+import { useEnvironment } from "../state/environments";
 import { projectEnvironment } from "../state/projects";
 import { useEnvironmentShellHasSnapshot } from "../state/shell";
 import { useAtomCommand } from "../state/use-atom-command";
 import { useOrchestrationCommand } from "../state/use-orchestration-command";
+import { localWorkspaceEnvironmentIdAtom } from "../state/wsLocalWorkspace";
 import { reportProjectFailure } from "./useProjectGroupUpdate";
 import { useNewThreadHandler } from "./useHandleNewThread";
 
 /**
- * Opens a folder on this computer as a project in the primary environment: an
- * existing project opens (and unarchives), a new one is added. Used by `t3 <dir>`
- * activations and folders dropped on the sidebar. `ready` is false until the
- * primary environment's projects have loaded, so a known folder is not added twice.
+ * Opens a folder on this computer as a project (WS: in `localWorkspaceEnvironmentIdAtom`'s
+ * environment). `ready` is false until its projects have loaded, so a known folder is
+ * not added twice.
  */
 export function useOpenLocalWorkspace() {
-  const primaryEnvironment = usePrimaryEnvironment();
+  const primaryEnvironment = useEnvironment(useAtomValue(localWorkspaceEnvironmentIdAtom));
   const createProject = useAtomCommand(projectEnvironment.create, { reportFailure: false });
   const updateProject = useOrchestrationCommand(projectEnvironment.update, {
     label: "project unarchive",
@@ -94,5 +95,5 @@ export function useOpenLocalWorkspace() {
       },
     });
 
-  return { ready, open };
+  return { ready, environmentId: primaryEnvironment?.environmentId ?? null, open };
 }

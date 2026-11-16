@@ -3,6 +3,7 @@ import { PRIMARY_LOCAL_ENVIRONMENT_ID, type EnvironmentId } from "@t3tools/contr
 
 import { desktopLocalBackendId, isDesktopLocalConnectionTarget } from "~/connection/desktopLocal";
 import { isLoopbackHostname } from "~/environments/primary/target";
+import { isThisComputersServer } from "./wsLocalPaths";
 
 export type FolderDropTarget = "local" | "remote" | { readonly wslBackendId: string };
 
@@ -10,6 +11,7 @@ export function folderDropTarget(input: {
   localEnvironmentDisabled: boolean;
   environmentId: EnvironmentId;
   primaryEnvironmentId: EnvironmentId | null;
+  hostEnvironmentId: string | null;
   connection: Pick<PreparedConnection, "target" | "httpBaseUrl"> | null;
   isDesktopRenderer: boolean;
   primaryRunsInWsl: boolean;
@@ -24,6 +26,7 @@ export function folderDropTarget(input: {
   if (!input.isDesktopRenderer || input.connection === null) return "remote";
   const backendId = desktopLocalBackendId(input.connection.target);
   if (backendId?.startsWith("wsl:")) return { wslBackendId: backendId };
+  if (isThisComputersServer(input)) return "local";
   return isSavedLoopbackConnection(input.connection) ? "local" : "remote";
 }
 

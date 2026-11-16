@@ -59,10 +59,11 @@ describe("isPathSuggestionCurrent", () => {
   it("allows a file suggestion matching the live search", () => {
     expect(
       isPathSuggestionCurrent(
-        searchedTarget,
+        { searchTarget: searchedTarget },
         detectComposerTrigger("@alpha", 6),
         searchedTarget.environmentId,
         searchedTarget.cwd,
+        "workspace",
       ),
     ).toBe(true);
   });
@@ -75,12 +76,33 @@ describe("isPathSuggestionCurrent", () => {
     const prompt = `@${current.query}`;
     expect(
       isPathSuggestionCurrent(
-        searchedTarget,
+        { searchTarget: searchedTarget },
         detectComposerTrigger(prompt, prompt.length),
         current.environmentId,
         current.cwd,
+        "workspace",
       ),
     ).toBe(false);
+  });
+
+  it.each([
+    ["a workspace result", "@/Users", undefined, "local", false],
+    ["a workspace result", "@/Users", undefined, "pending", false],
+    ["a host path result", "@/Users", { openQuery: null }, "workspace", false],
+    ["a host path result", "@/Users", { openQuery: null }, "pending", false],
+    ["a host path result", "@/Users", { openQuery: null }, "local", true],
+    ["a host path result", "@~/Application\\ ", { openQuery: null }, "local", true],
+  ] as const)("selects %s for %j only in its own %s search", (_n, prompt, local, mode, current) => {
+    const query = prompt.slice(1);
+    expect(
+      isPathSuggestionCurrent(
+        { searchTarget: { ...searchedTarget, query }, local },
+        detectComposerTrigger(prompt, prompt.length),
+        searchedTarget.environmentId,
+        searchedTarget.cwd,
+        mode,
+      ),
+    ).toBe(current);
   });
 });
 
@@ -255,6 +277,24 @@ describe("composerSubmissionIntentForKey", () => {
 });
 
 describe("detectComposerTrigger", () => {
+  it.each([
+    ["see @~/Library/Application\\ Support/Co", "~/Library/Application\\ Support/Co", 4],
+    ["@/Volumes/My\\ Disk/", "/Volumes/My\\ Disk/", 0],
+    ["@~/Application\\ ", "~/Application\\ ", 0],
+  ])("keeps escaped spaces in the host path query %j", (text, query, rangeStart) => {
+    expect(detectComposerTrigger(text, text.length)).toEqual({
+      kind: "path",
+      query,
+      rangeStart,
+      rangeEnd: text.length,
+    });
+  });
+
+  it.each(["@src/my\\ file", "@~/Application Support", "@/tmp/a\\b c"])(
+    "leaves %j to the whitespace-delimited trigger",
+    (text) => expect(detectComposerTrigger(text, text.length)).toBeNull(),
+  );
+
   it.each([
     ["Run /tmp/build.sh", "Run /tmp/build.sh".length],
     ["/etc/hosts", "/etc/hosts".length],
