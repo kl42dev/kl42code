@@ -1,6 +1,12 @@
 # WS changelog
 
-## Unreleased
+## 0.1.10-nightly.20261114.ws-900008.4
+
+From [PR #41](https://github.com/klukacin/t3code-ws/pull/41),
+[PR #42](https://github.com/klukacin/t3code-ws/pull/42) and
+[PR #43](https://github.com/klukacin/t3code-ws/pull/43). The upstream baseline and
+OMP runtime `18.20.2-ws.900008.1` are unchanged. This is the first WS release
+published to `klukacin/t3code-ws-releases` for in-app server updates.
 
 - **Update server**, `t3 update` and `t3 service install` on a WS build download
   WS server releases only from the private `klukacin/t3code-ws-releases`
