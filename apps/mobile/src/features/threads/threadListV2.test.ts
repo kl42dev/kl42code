@@ -44,6 +44,7 @@ import {
   resolveThreadListV2Status,
   resolveThreadListV2WokeAt,
   threadListV2ListItemsAreEqual,
+  threadListV2RowIndex,
   threadHasUnseenCompletion,
   type ThreadListV2ListItem,
 } from "./threadListV2";
@@ -888,6 +889,42 @@ describe("buildThreadListV2ListItems", () => {
     expect(threadJumpTarget(items, "thread.jump.1")?.id).toBe("active");
     expect(threadJumpTarget(items, "thread.jump.2")?.id).toBe("settled");
     expect(threadJumpTarget(items, "thread.jump.3")).toBeNull();
+  });
+
+  it("finds the open thread's row to reveal, even inside a collapsed shelf", () => {
+    const snoozedKey = `${environmentId}:snoozed`;
+    const revealLayout = buildThreadListV2Items({
+      threads: [
+        makeThread({ id: ThreadId.make("active"), title: "active" }),
+        makeThread({
+          id: ThreadId.make("snoozed"),
+          title: "snoozed",
+          snoozedUntil: "2026-06-03T09:00:00.000Z",
+          snoozedAt: "2026-06-01T12:00:00.000Z",
+        }),
+      ],
+      environmentId: null,
+      searchQuery: "",
+      now: NOW,
+      snoozedShelfExpanded: false,
+      selectedThreadKey: snoozedKey,
+    });
+    const items = buildThreadListV2ListItems({
+      items: revealLayout.items,
+      pendingTasks: [makePendingTask("queued")],
+      snoozedCount: revealLayout.snoozedCount,
+      snoozedShelfExpanded: false,
+      snoozedShelfHeaderIndex: revealLayout.snoozedShelfHeaderIndex,
+    });
+
+    expect(items.map((item) => item.type)).toEqual([
+      "v2-pending",
+      "v2-thread",
+      "v2-snoozed-shelf",
+      "v2-thread",
+    ]);
+    expect(threadListV2RowIndex(items, snoozedKey)).toBe(3);
+    expect(threadListV2RowIndex(items, `${environmentId}:missing`)).toBe(-1);
   });
 });
 

@@ -118,7 +118,11 @@ export function AppBar(props: AppBarProps) {
   return (
     <>
       <NativeStackScreenOptions
-        optionsVersion={[props.optionsVersion, compactSearch ? menu : undefined]}
+        optionsVersion={[
+          props.optionsVersion,
+          compactSearch ? menu : undefined,
+          props.titleContent,
+        ]}
         options={{
           headerShown: true,
           headerBackVisible:
@@ -128,7 +132,9 @@ export function AppBar(props: AppBarProps) {
             !(props.guardBack && props.onBack),
           ...(props.guardBack ? { gestureEnabled: false } : undefined),
           title: props.title,
-          unstable_headerSubtitle: props.subtitle || undefined,
+          // UIKit draws the subtitle beside a custom title view; the content carries its own.
+          unstable_headerSubtitle: props.titleContent ? undefined : props.subtitle || undefined,
+          headerTitle: props.titleContent ? () => props.titleContent : undefined,
           ...(props.matchSearchSurface
             ? { contentStyle: { backgroundColor: themeVariables["--color-sheet-solid"] } }
             : undefined),

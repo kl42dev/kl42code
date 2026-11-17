@@ -1,0 +1,258 @@
+import { useAtomValue } from "@effect/atom-react";
+import type { MenuAction } from "@react-native-menu/menu";
+import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+import { canSnooze } from "@t3tools/client-runtime/state/thread-settled";
+import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
+import { use, useLayoutEffect, useRef, useState } from "react";
+import { Platform, Pressable, Text, useWindowDimensions, View } from "react-native";
+
+import { Menu } from "../../components/ui/Menu";
+import { scopedThreadKey } from "../../lib/scopedEntities";
+import { uuidv4 } from "../../lib/uuid";
+import { HeaderItemsWidthContext } from "../../native/header-items-width";
+import { useNativeColumnLayoutMetrics } from "../../native/native-layout-metrics";
+import { threadListEnvironmentsAtom } from "../../state/presentation";
+import { useEnvironmentScope } from "../../state/session";
+import { requestThreadListReveal } from "../../state/thread-list-reveal";
+import { useQueuedThreadKeys } from "../../state/use-thread-outbox";
+import { useThreadListActions } from "../home/useThreadListActions";
+import { useAdaptiveWorkspaceLayout } from "../layout/adaptive-workspace-context";
+import { useSelectWorkspaceDetail } from "../layout/workspace/useSelectWorkspaceDetail";
+import { useScaledTextRole } from "../settings/appearance/useScaledTextRole";
+import { CustomSnoozeSheet } from "./CustomSnoozeSheet";
+import { buildThreadRowMenuActions, buildThreadRowSnoozePresetActions } from "./thread-row-menu";
+import { runThreadRowMenuAction } from "./thread-row-menu-action";
+import {
+  resolveThreadListV2SlimShelf,
+  resolveThreadListV2SnoozePresets,
+  resolveThreadListV2SwipeActions,
+} from "./threadListV2";
+import { canTurnThreadIntoProject } from "./turnThreadIntoProject";
+import { useThreadListNow } from "./use-thread-list-now";
+
+const DOUBLE_TAP_MS = 350;
+// The bar's item estimate counts bare buttons; glass capsules pad each one and keep a gap to the title.
+const GLASS_ITEMS_ALLOWANCE = 56;
+
+/**
+ * The open thread's title and subtitle in its bar: long press opens the thread's row menu, a
+ * double tap reveals the thread in the list beside it. The bar has no single-tap action to keep.
+ */
+export function ThreadHeaderTitle(props: {
+  readonly title: string;
+  readonly subtitle: string;
+  readonly menuActions: ReadonlyArray<MenuAction> | null;
+  readonly onMenuAction: (event: string) => void;
+  readonly onReveal: (() => void) | null;
+}) {
+  const lastTapAt = useRef(0);
+  const { width: windowWidth } = useWindowDimensions();
+  const columnWidth = useNativeColumnLayoutMetrics()?.width ?? windowWidth;
+  const itemsWidth = use(HeaderItemsWidthContext);
+  const titleRole = useScaledTextRole("title");
+  const subtitleRole = useScaledTextRole("label");
+  const { onReveal } = props;
+  const handlePress = () => {
+    if (!onReveal) return;
+    const now = Date.now();
+    if (now - lastTapAt.current < DOUBLE_TAP_MS) {
+      lastTapAt.current = 0;
+      onReveal();
+    } else {
+      lastTapAt.current = now;
+    }
+  };
+  const ios = Platform.OS === "ios";
+  const title = (
+    <Pressable
+      accessibilityRole="header"
+      accessibilityLabel={props.subtitle ? `${props.title}, ${props.subtitle}` : props.title}
+      accessibilityActions={onReveal ? [{ name: "reveal", label: "Show in thread list" }] : []}
+      onAccessibilityAction={(event) => {
+        if (event.nativeEvent.actionName === "reveal") onReveal?.();
+      }}
+      onPress={handlePress}
+      // The menu owns long press; this keeps its release from counting as a tap.
+      onLongPress={() => undefined}
+      style={{
+        justifyContent: "center",
+        minHeight: 36,
+        maxWidth: ios
+          ? Math.max(0, columnWidth - (itemsWidth ?? 160) - GLASS_ITEMS_ALLOWANCE)
+          : undefined,
+      }}
+    >
+      <Text
+        allowFontScaling={false}
+        className="text-header-foreground"
+        numberOfLines={1}
+        style={ios ? { fontSize: 18, fontWeight: "800" } : titleRole}
+      >
+        {props.title}
+      </Text>
+      {props.subtitle ? (
+        <Text
+          allowFontScaling={false}
+          className="text-foreground-muted"
+          numberOfLines={1}
+          style={ios ? { fontSize: 13 } : subtitleRole}
+        >
+          {props.subtitle}
+        </Text>
+      ) : null}
+    </Pressable>
+  );
+  if (!props.menuActions) return <View collapsable={false}>{title}</View>;
+  return (
+    <Menu
+      actions={[...props.menuActions]}
+      onPressAction={({ nativeEvent }) => props.onMenuAction(nativeEvent.event)}
+      shouldOpenOnLongPress
+    >
+      {title}
+    </Menu>
+  );
+}
+
+/**
+ * The open thread's title for its bar: the row's menu without list-position items, and reveal in
+ * the list where the list shows beside the thread. Compact windows have no list to reveal in.
+ */
+export function useThreadHeaderTitle(input: {
+  readonly thread?: EnvironmentThreadShell;
+  readonly title: string;
+  readonly subtitle: string;
+}) {
+  const { thread } = input;
+  const { layout, revealPrimarySidebar } = useAdaptiveWorkspaceLayout();
+  const selectDetail = useSelectWorkspaceDetail();
+  const actions = useThreadListActions();
+  const environments = useAtomValue(threadListEnvironmentsAtom);
+  const queuedThreadKeys = useQueuedThreadKeys();
+  const now = useThreadListNow(thread ? [thread] : []);
+  const canOperate = useEnvironmentScope(
+    thread?.environmentId ?? null,
+    AuthOrchestrationOperateScope,
+  );
+  const [customSnoozeOpen, setCustomSnoozeOpen] = useState(false);
+
+  const environmentId = thread?.environmentId;
+  const has = (ids: ReadonlySet<EnvironmentThreadShell["environmentId"]>) =>
+    environmentId !== undefined && ids.has(environmentId);
+  const settlementSupported = has(environments.settlementEnvironmentIds);
+  const snoozeSupported = has(environments.snoozeEnvironmentIds);
+  const snoozePresetSettings =
+    environmentId === undefined
+      ? undefined
+      : environments.snoozePresetsByEnvironmentId.get(environmentId);
+  const shelf = thread
+    ? resolveThreadListV2SlimShelf(thread, {
+        now,
+        supportsSettlement: settlementSupported,
+        supportsSnooze: snoozeSupported,
+        hasQueuedMessages: queuedThreadKeys.has(scopedThreadKey(thread.environmentId, thread.id)),
+      })
+    : null;
+  const variant = shelf === null ? "card" : "slim";
+  const snoozed = shelf === "snoozed";
+  const swipeActions = resolveThreadListV2SwipeActions({
+    variant,
+    settlementSupported,
+    snoozeSupported,
+    snoozable: thread ? canSnooze(thread, { now }) : false,
+    snoozed,
+  });
+  const snoozePresets = resolveThreadListV2SnoozePresets({
+    secondary: swipeActions.secondary,
+    now,
+    presets: snoozePresetSettings,
+  });
+  const menuActions =
+    thread && canOperate
+      ? buildThreadRowMenuActions({
+          nested: Platform.OS === "ios",
+          thread,
+          variant,
+          snoozed,
+          settlementSupported,
+          snoozePresetActions:
+            swipeActions.secondary === "snooze"
+              ? buildThreadRowSnoozePresetActions(snoozePresets)
+              : null,
+          pinningSupported: has(environments.pinningEnvironmentIds),
+          autoSettleOptOutSupported: has(environments.autoSettleOptOutEnvironmentIds),
+          titleRegenerationSupported: has(environments.titleRegenerationEnvironmentIds),
+          canTurnIntoProject: canTurnThreadIntoProject(thread),
+          reorder: null,
+        })
+      : null;
+  const runMenuAction = (event: string) => {
+    if (!thread) return;
+    runThreadRowMenuAction({
+      event,
+      thread,
+      displayedSnoozePresets: snoozePresets,
+      snoozePresets: snoozePresetSettings,
+      handlers: {
+        newThreadOnBranch: () =>
+          selectDetail({
+            name: "Thread",
+            params: {
+              draft: {
+                requestId: uuidv4(),
+                environmentId: String(thread.environmentId),
+                projectId: String(thread.projectId),
+                branch: thread.branch,
+                worktreePath: thread.worktreePath,
+              },
+            },
+          }),
+        settle: () => void actions.settleThread(thread),
+        unsettle: () => void actions.unsettleThread(thread),
+        snooze: (snoozedUntil) => void actions.snoozeThread(thread, snoozedUntil),
+        customSnooze: () => setCustomSnoozeOpen(true),
+        unsnooze: () => void actions.unsnoozeThread(thread),
+        pin: () => void actions.pinThread(thread),
+        unpin: () => void actions.unpinThread(thread),
+        setAutoSettle: (enabled) => void actions.setThreadAutoSettle(thread, enabled),
+        archive: () => void actions.archiveThread(thread),
+        rename: () => actions.renameThread(thread),
+        regenerateTitle: () => void actions.regenerateThreadTitle(thread),
+        delete: () => actions.confirmDeleteThread(thread),
+      },
+    });
+  };
+  const reveal =
+    thread && layout.usesSplitView
+      ? () => {
+          revealPrimarySidebar();
+          requestThreadListReveal(scopedThreadKey(thread.environmentId, thread.id));
+        }
+      : null;
+  // The bar keeps the title element until its rendered props change, so its callbacks read the
+  // latest handlers through a ref instead of the closures of the render that drew it.
+  const latest = useRef({ runMenuAction, reveal });
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- publishes committed handlers to the out-of-tree header title
+  useLayoutEffect(() => {
+    latest.current = { runMenuAction, reveal };
+  });
+  const hasReveal = reveal !== null;
+  return {
+    titleContent: thread ? (
+      <ThreadHeaderTitle
+        title={input.title}
+        subtitle={input.subtitle}
+        menuActions={menuActions}
+        onMenuAction={(event) => latest.current.runMenuAction(event)}
+        onReveal={hasReveal ? () => latest.current.reveal?.() : null}
+      />
+    ) : undefined,
+    customSnoozeSheet:
+      thread && customSnoozeOpen ? (
+        <CustomSnoozeSheet
+          onClose={() => setCustomSnoozeOpen(false)}
+          onSnooze={(snoozedUntil) => void actions.snoozeThread(thread, snoozedUntil)}
+        />
+      ) : null,
+  };
+}
