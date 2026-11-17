@@ -560,6 +560,12 @@ export interface ProviderAdapterV2TurnInput {
   readonly modelSelection: ModelSelection;
   readonly runtimePolicy: ProviderAdapterV2RuntimePolicy;
   readonly appContext?: ReadonlyArray<{ readonly key: string; readonly text: string }>;
+  /**
+   * Labs Active prompts as one `<t3_active_prompts>` block; absent only for a never-pinned thread,
+   * a short revocation when Labs is off. It replaces the previous turn's block. OMP and Pi ignore
+   * it: their extensions pull it when a user or T3 starts a turn, not on wakes the agent starts.
+   */
+  readonly activePrompts?: string;
 }
 
 export type ProviderAdapterV2ResumeTurnInput = Omit<

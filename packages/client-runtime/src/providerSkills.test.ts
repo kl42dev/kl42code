@@ -9,6 +9,7 @@ import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import {
+  activePromptChoices,
   createProviderWorkspaceSnapshotRefreshAtomFamily,
   getProviderSkillsForSlashMenu,
   hasCompleteProviderWorkspaceSnapshot,
@@ -82,6 +83,35 @@ describe("getProviderSkillsForSlashMenu", () => {
     ];
 
     expect(getProviderSkillsForSlashMenu(skills, true)).toEqual([enabledSkill]);
+  });
+});
+
+describe("activePromptChoices", () => {
+  it("lists pins first, keeps a pin the provider dropped, and hides disabled skills", () => {
+    const choices = activePromptChoices(
+      ["Style", "gone"],
+      [
+        { name: "review", path: "/r/SKILL.md", enabled: true, description: "Review code" },
+        { name: "style", path: "/s/SKILL.md", enabled: true },
+        { name: "off", path: "/o/SKILL.md", enabled: false },
+        // A disabled duplicate listed first does not hide the enabled one (same rule as the server).
+        { name: "shared", path: "/off/SKILL.md", enabled: false },
+        { name: "Shared", path: "/shared/SKILL.md", enabled: true, description: "Shared rule" },
+      ],
+    );
+    expect(
+      choices.map(({ name, pinned, available, description }) => [
+        name,
+        pinned,
+        available,
+        description,
+      ]),
+    ).toEqual([
+      ["Style", true, true, undefined],
+      ["gone", true, false, undefined],
+      ["review", false, true, "Review code"],
+      ["Shared", false, true, "Shared rule"],
+    ]);
   });
 });
 

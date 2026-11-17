@@ -45,6 +45,7 @@ import {
   respondToThreadUserInput,
   dismissThreadUserInput,
   revertThreadCheckpoint,
+  setThreadActivePrompts,
   setThreadInteractionMode,
   setThreadRuntimeMode,
   pinThread,
@@ -316,6 +317,12 @@ export function createThreadEnvironmentAtoms<R, E>(
     setInteractionMode: createEnvironmentCommand(runtime, {
       label: "environment-data:commands:thread:set-interaction-mode",
       execute: setThreadInteractionMode,
+      scheduler,
+      concurrency,
+    }),
+    setActivePrompts: createEnvironmentCommand(runtime, {
+      label: "environment-data:commands:thread:set-active-prompts",
+      execute: setThreadActivePrompts,
       scheduler,
       concurrency,
     }),

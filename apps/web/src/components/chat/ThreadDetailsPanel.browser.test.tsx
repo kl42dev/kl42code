@@ -51,6 +51,7 @@ vi.mock(import("~/state/entities"), async (importOriginal) => ({
               {
                 scratchWorkspaceRoot: SCRATCH_ROOT,
                 environment: { capabilities: { pullRequests: true } },
+                settings: { activePromptsEnabled: false },
               },
             ],
           ]

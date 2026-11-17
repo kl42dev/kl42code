@@ -921,11 +921,16 @@ it.effect("a read-only client reads threads and is refused every write before it
     expect(declaredFailure(pinned)).toMatchObject({ code: "capability_denied" });
     expect(dispatched).toEqual([]);
 
-    const configure = yield* call("t3_thread_configure", {
-      threadId: "other-project-thread",
-      modelSelection: { instanceId: "codex", model: "gpt-5" },
-    });
-    expect(declaredFailure(configure)).toMatchObject({ code: "capability_denied" });
+    for (const write of [
+      { modelSelection: { instanceId: "codex", model: "gpt-5" } },
+      { activePromptSkills: [] },
+    ]) {
+      const configure = yield* call("t3_thread_configure", {
+        threadId: "other-project-thread",
+        ...write,
+      });
+      expect(declaredFailure(configure)).toMatchObject({ code: "capability_denied" });
+    }
     expect(dispatched).toEqual([]);
   }).pipe(
     Effect.provide(

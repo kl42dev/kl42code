@@ -158,6 +158,11 @@ export interface SetThreadInteractionModeInput extends ThreadCommandInput {
   readonly interactionMode: ProviderInteractionMode;
 }
 
+export interface SetThreadActivePromptsInput extends ThreadCommandInput {
+  /** The full pinned list; empty unpins every skill. */
+  readonly skillNames: ReadonlyArray<string>;
+}
+
 interface StartThreadBootstrap {
   readonly createThread?: {
     readonly projectId: ProjectId;
@@ -740,6 +745,17 @@ export const setThreadInteractionMode = Effect.fn("EnvironmentCommands.setThread
       commandId: yield* allocateCommandId(input),
       threadId: input.threadId,
       interactionMode: input.interactionMode,
+    });
+  },
+);
+
+export const setThreadActivePrompts = Effect.fn("EnvironmentCommands.setThreadActivePrompts")(
+  function* (input: SetThreadActivePromptsInput) {
+    return yield* dispatch({
+      type: "thread.active-prompts.set",
+      commandId: yield* allocateCommandId(input),
+      threadId: input.threadId,
+      skillNames: input.skillNames,
     });
   },
 );

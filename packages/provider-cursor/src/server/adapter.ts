@@ -1059,6 +1059,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
           readonly agent: string;
           readonly orchestration: boolean;
           readonly device: boolean;
+          readonly activePrompts?: string;
         } | null>(null);
         // Cursor drops a run cancelled before its first checkpoint, so the next message carries its prompt.
         const interruptedPrompt = yield* Ref.make<{
@@ -2618,12 +2619,16 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
           turnInput: ProviderAdapter.ProviderAdapterV2TurnInput,
           mcpServers: Record<string, McpServerConfig> | undefined,
           hasDeviceTools: boolean,
-          delivered: { readonly orchestration: boolean; readonly device: boolean },
+          delivered: {
+            readonly orchestration: boolean;
+            readonly device: boolean;
+            readonly activePrompts?: string;
+          },
           interrupted: string | undefined,
         ) {
           const rawText = turnInput.message.text;
           if (rawText.trim() === "/compress" && turnInput.message.attachments.length === 0) {
-            return { message: "/compress", prompt: undefined };
+            return { message: "/compress", prompt: undefined, activePrompts: undefined };
           }
           const newText = t3OrchestrationPrompt({
             prompt: yield* providerMessageTextWithAttachmentPaths({
@@ -2642,10 +2647,19 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             orchestrationDelivered: delivered.orchestration,
             deviceInstructionsDelivered: delivered.device,
           });
+          // The conversation keeps what it was told, so the block goes only when it changes.
+          // A leading slash command must stay first, so the block waits for the next message.
+          const sendsActivePrompts =
+            turnInput.activePrompts !== undefined &&
+            turnInput.activePrompts !== delivered.activePrompts &&
+            !newText.trimStart().startsWith("/");
+          const withActivePrompts = sendsActivePrompts
+            ? `${turnInput.activePrompts}\n\n${newText}`
+            : newText;
           const userText =
             interrupted === undefined
-              ? newText
-              : `Your previous turn was interrupted and is missing from your history. Some of its work may already be done. Its request was:\n\n${interrupted}\n\nThe new message, which may continue or change that request:\n\n${newText}`;
+              ? withActivePrompts
+              : `Your previous turn was interrupted and is missing from your history. Some of its work may already be done. Its request was:\n\n${interrupted}\n\nThe new message, which may continue or change that request:\n\n${withActivePrompts}`;
           const images = yield* Effect.forEach(
             turnInput.message.attachments.filter(isProviderNativeImageAttachment),
             (attachment: ChatAttachment) =>
@@ -2685,6 +2699,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
           return {
             message: images.length === 0 ? text : ({ text, images } satisfies SDKUserMessage),
             prompt: userText,
+            activePrompts: sendsActivePrompts ? turnInput.activePrompts : delivered.activePrompts,
           };
         });
 
@@ -2743,18 +2758,21 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                 providerThreadId: turnInput.providerThread.id,
               });
             }
-            const { message, prompt } =
-              resume === "native"
-                ? { message: "", prompt: undefined }
-                : resume === "replay"
-                  ? { message: dropped!.message, prompt: dropped!.text }
-                  : yield* resolveUserMessage(
-                      turnInput,
-                      mcpServers,
-                      hasDeviceTools,
-                      delivered,
-                      dropped?.text,
-                    );
+            const {
+              message,
+              prompt,
+              activePrompts: activePromptsTold,
+            } = resume === "native"
+              ? { message: "", prompt: undefined, activePrompts: undefined }
+              : resume === "replay"
+                ? { message: dropped!.message, prompt: dropped!.text, activePrompts: undefined }
+                : yield* resolveUserMessage(
+                    turnInput,
+                    mcpServers,
+                    hasDeviceTools,
+                    delivered,
+                    dropped?.text,
+                  );
             const compacted = resume === undefined && prompt === undefined;
             const pendingUpdates: Array<InteractionUpdate> = [];
             let context: ActiveCursorTurn | null = null;
@@ -2795,6 +2813,9 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                 agent: agent.nativeThreadId,
                 orchestration: !compacted && (delivered.orchestration || mcpServers !== undefined),
                 device: !compacted && hasDeviceTools,
+                ...(compacted || activePromptsTold === undefined
+                  ? {}
+                  : { activePrompts: activePromptsTold }),
               });
             }
             if (!compacted && resume !== "native") {

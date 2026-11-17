@@ -3743,8 +3743,30 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           step,
         );
       }
+      for (const [step, skillNames, expected] of [
+        ["pin", ["review", "review", "tests"], ["review", "tests"]],
+        ["reorder", ["tests", "review"], ["tests", "review"]],
+        ["unpin-all", [], []],
+      ] as const) {
+        yield* orchestrator.dispatch({
+          type: "thread.active-prompts.set",
+          commandId: CommandId.make(`runtime-layer-lifecycle-active-prompts-${step}`),
+          threadId,
+          skillNames,
+        });
+        assert.deepEqual(
+          (yield* orchestrator.getThreadProjection(threadId)).thread.activePromptSkills,
+          expected,
+          step,
+        );
+        assert.deepEqual(
+          shellOf(yield* orchestrator.getShellSnapshot()).activePromptSkills ?? [],
+          expected,
+          step,
+        );
+      }
       const taggedShell = shellOf(yield* orchestrator.getShellSnapshot());
-      // Tags are not activity, so the thread keeps its place in thread lists.
+      // Tags and pins are not activity, so the thread keeps its place in thread lists.
       assert.equal(
         DateTime.toEpochMillis(taggedShell.updatedAt),
         DateTime.toEpochMillis(untaggedShell.updatedAt),
