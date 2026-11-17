@@ -1,5 +1,20 @@
 # WS changelog
 
+## 0.1.10-nightly.20261114.ws-900008.5
+
+From [PR #46](https://github.com/klukacin/t3code-ws/pull/46),
+[PR #47](https://github.com/klukacin/t3code-ws/pull/47) and
+[PR #48](https://github.com/klukacin/t3code-ws/pull/48). Mobile-focused; the upstream
+baseline and OMP runtime `18.20.2-ws.900008.1` are unchanged.
+
+- Mobile: the keyboard no longer covers the pairing code field on small iPhones.
+- Mobile: on an iPhone Duo, folding or unfolding no longer remounts the open
+  Settings page, so a "Pull linked environments" result (and its Import) survives.
+  Every pull now shows a summary ("N new, M already on this device, K unavailable")
+  on mobile and web, and the server records transfer counts on its span.
+- Mobile: long press the thread title in the header for the thread's menu; in split
+  view, double tap it to scroll the thread list to the open thread.
+
 ## 0.1.10-nightly.20261114.ws-900008.4
 
 From [PR #41](https://github.com/klukacin/t3code-ws/pull/41),
