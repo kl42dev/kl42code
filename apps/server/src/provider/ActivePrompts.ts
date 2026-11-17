@@ -89,6 +89,12 @@ interface ActivePromptsTurnInput {
   readonly cwd: string | null;
 }
 
+/** A skill file the agent's own process knows, for a skill its RPC discovery listed without one. */
+export interface ReportedSkillPath {
+  readonly name: string;
+  readonly path: string;
+}
+
 export class ActivePrompts extends Context.Service<
   ActivePrompts,
   {
@@ -100,11 +106,14 @@ export class ActivePrompts extends Context.Service<
     readonly forTurn: (input: ActivePromptsTurnInput) => Effect.Effect<string | undefined>;
     /**
      * The same block for a thread's stored pins and cwd, read when an agent pulls it at its own
-     * start (OMP and Pi extensions); those agents can wake without a T3 turn. Never fails.
+     * start (OMP and Pi extensions); those agents can wake without a T3 turn. `skillPaths` supply
+     * files for discovered skills whose path is not one; pins still select only discovered skills.
+     * Never fails.
      */
     readonly forThread: (input: {
       readonly threadId: ThreadId;
       readonly instanceId: ProviderInstanceId;
+      readonly skillPaths?: ReadonlyArray<ReportedSkillPath>;
     }) => Effect.Effect<string | undefined>;
   }
 >()("t3/provider/ActivePrompts") {}
@@ -157,20 +166,39 @@ export const layer = Layer.effect(
       return { file, body: stripSkillFrontmatter(contents) };
     });
 
-    const forTurn = Effect.fn("ActivePrompts.forTurn")(function* (input: ActivePromptsTurnInput) {
+    // Untraced: it only runs inside the forTurn and forThread spans.
+    const resolve = Effect.fnUntraced(function* (
+      input: ActivePromptsTurnInput,
+      reported: ReadonlyArray<ReportedSkillPath> | undefined,
+    ) {
       const pinned = input.appThread.activePromptSkills;
       if (pinned === undefined) return undefined;
       if (pinned.length === 0 || !(yield* enabled)) return renderActivePromptsBlock([]);
       const skills = activePromptSkillsByName(yield* skillsFor(input.instanceId, input.cwd));
+      const reportedPaths = new Map(
+        (reported ?? [])
+          .filter((skill) => path.isAbsolute(skill.path))
+          .map((skill) => [activePromptSkillKey(skill.name), skill.path] as const),
+      );
       const prompts: Array<ResolvedActivePrompt> = [];
       const unavailable: Array<{ readonly skill: string; readonly reason: string }> = [];
+      // Skills only the agent can locate; its own pull resolves them, so a turn start stays quiet.
+      let leftToAgent = false;
       for (const name of pinned) {
         const skill = skills.get(activePromptSkillKey(name));
         if (skill === undefined) {
           unavailable.push({ skill: name, reason: "missing or disabled" });
           continue;
         }
-        const read = yield* readSkillBody(skill.path).pipe(Effect.result);
+        const skillPath = path.isAbsolute(skill.path)
+          ? skill.path
+          : reportedPaths.get(activePromptSkillKey(skill.name));
+        if (skillPath === undefined) {
+          if (reported === undefined) leftToAgent = true;
+          else unavailable.push({ skill: name, reason: "the agent reported no file for it" });
+          continue;
+        }
+        const read = yield* readSkillBody(skillPath).pipe(Effect.result);
         if (read._tag === "Failure") {
           unavailable.push({ skill: name, reason: String(read.failure) });
           continue;
@@ -178,6 +206,8 @@ export const layer = Layer.effect(
         if (read.success.body === "") continue;
         prompts.push({ name: skill.name, path: read.success.file, body: read.success.body });
       }
+      // The agent's pull reports the full picture, so this partial one leaves the log alone.
+      if (leftToAgent) return renderActivePromptsBlock(prompts);
       const report = unavailable.map(({ skill, reason }) => `${skill}: ${reason}`).join("\n");
       if (unavailable.length === 0) {
         reportedUnavailable.delete(input.appThread.id);
@@ -192,8 +222,16 @@ export const layer = Layer.effect(
       return renderActivePromptsBlock(prompts);
     });
 
+    const forTurn = Effect.fn("ActivePrompts.forTurn")(function* (input: ActivePromptsTurnInput) {
+      return yield* resolve(input, undefined);
+    });
+
     const forThread = Effect.fn("ActivePrompts.forThread")(
-      function* (input: { readonly threadId: ThreadId; readonly instanceId: ProviderInstanceId }) {
+      function* (input: {
+        readonly threadId: ThreadId;
+        readonly instanceId: ProviderInstanceId;
+        readonly skillPaths?: ReadonlyArray<ReportedSkillPath>;
+      }) {
         const appThread = yield* projections.getThread(input.threadId);
         if (appThread.activePromptSkills === undefined) return undefined;
         // The turn's cwd, as RuntimePolicy resolves it.
@@ -201,7 +239,10 @@ export const layer = Layer.effect(
           appThread.worktreePath ??
           Option.getOrUndefined(yield* projects.get(appThread.projectId))?.workspaceRoot ??
           null;
-        return yield* forTurn({ appThread, instanceId: input.instanceId, cwd });
+        return yield* resolve(
+          { appThread, instanceId: input.instanceId, cwd },
+          input.skillPaths ?? [],
+        );
       },
       Effect.catchCause((cause) =>
         Effect.logWarning("Active prompts could not be read for the thread.", { cause }).pipe(

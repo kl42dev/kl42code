@@ -174,12 +174,27 @@ function isMcpToolError(result: unknown): boolean {
   );
 }
 
+// RPC get_commands leaves out skill files, so T3 learns them from here. Only these, never a pin
+// list: T3 still picks pinned skills from its own discovery.
+function skillPaths(pi: ExtensionAPI): Array<{ name: string; path: string }> {
+  return pi.getCommands().flatMap((command) => {
+    const path = command.source === "skill" ? command.sourceInfo?.path : undefined;
+    if (typeof path !== "string" || path.length === 0) return [];
+    return [{ name: command.name.startsWith("skill:") ? command.name.slice(6) : command.name, path }];
+  });
+}
+
 // Asked at every agent start, so a pin or Labs change reaches native wakes too. On failure the
 // start goes on without them.
-async function activePrompts(endpoint: string, token: string): Promise<string> {
+async function activePrompts(pi: ExtensionAPI, endpoint: string, token: string): Promise<string> {
   try {
     const response = await fetch(endpoint + ACTIVE_PROMPTS_PATH, {
-      headers: { authorization: token.startsWith("Bearer ") ? token : \`Bearer \${token}\` },
+      method: "POST",
+      headers: {
+        authorization: token.startsWith("Bearer ") ? token : \`Bearer \${token}\`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ skills: skillPaths(pi) }),
       signal: AbortSignal.timeout(10_000),
     });
     if (!response.ok) throw new Error(\`HTTP \${response.status}\`);
@@ -517,7 +532,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   // Keep guidance in the system prompt so leading slash commands still expand.
   pi.on("before_agent_start", async (event, ctx) => {
     reconcileDiscovery(ctx);
-    const active = await activePrompts(endpoint, token);
+    const active = await activePrompts(pi, endpoint, token);
     const orchestration = process.env[${JSON.stringify(T3_LINKED_ENVIRONMENTS_ENV)}] === "true" ? LINKED_ORCHESTRATION_INSTRUCTIONS : ORCHESTRATION_INSTRUCTIONS;
     const instructions = active === "" ? orchestration : orchestration + "\\n\\n" + active;
     const sections = event.systemPromptOptions?.sections;

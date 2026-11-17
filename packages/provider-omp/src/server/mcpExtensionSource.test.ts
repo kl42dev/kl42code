@@ -18,7 +18,7 @@ it.each([false, true])(
     }> = [];
     const calls: string[] = [];
     let activePrompts: () => string = () => "";
-    const pulls: Array<{ url: string; authorization: string }> = [];
+    const pulls: Array<{ url: string; authorization: string; body: unknown }> = [];
     const source = NodeModule.stripTypeScriptTypes(
       OMP_T3_MCP_EXTENSION_SOURCE.replace(/^import .*;$/gm, "").replace(
         "export default async function",
@@ -40,16 +40,31 @@ it.each([false, true])(
       omp: {
         on: (name: string, hook: Hook) => hooks.set(name, hook),
         registerTool: (tool: (typeof registered)[number]) => registered.push(tool),
+        // RPC get_commands leaves out these paths; the extension reports them with each pull.
+        getCommands: () => [
+          {
+            name: "skill:canary-signoff",
+            source: "skill",
+            sourceInfo: { path: "/repo/.claude/skills/canary-signoff/SKILL.md" },
+          },
+          { name: "plain", source: "skill", path: "/skills/plain/SKILL.md" },
+          { name: "unplaced", source: "skill" },
+          { name: "compact", source: "builtin", sourceInfo: { path: "/builtin" } },
+        ],
       },
       fetch: async (
         url: string,
         options: { body?: string; headers: { authorization: string } },
       ) => {
-        if (options.body === undefined) {
-          pulls.push({ url, authorization: options.headers.authorization });
+        if (url.endsWith("/active-prompts")) {
+          pulls.push({
+            url,
+            authorization: options.headers.authorization,
+            body: JSON.parse(options.body ?? ""),
+          });
           return new Response(activePrompts());
         }
-        const request = JSON.parse(options.body) as { id: number; method: string };
+        const request = JSON.parse(options.body ?? "") as { id: number; method: string };
         calls.push(request.method);
         return new Response(
           JSON.stringify({
@@ -97,6 +112,12 @@ it.each([false, true])(
       Array.from({ length: 3 }, () => ({
         url: "https://fixture.invalid/mcp/active-prompts",
         authorization: "Bearer fixture",
+        body: {
+          skills: [
+            { name: "canary-signoff", path: "/repo/.claude/skills/canary-signoff/SKILL.md" },
+            { name: "plain", path: "/skills/plain/SKILL.md" },
+          ],
+        },
       })),
     );
     const hook = hooks.get("tool_call")!;

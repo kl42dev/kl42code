@@ -374,6 +374,87 @@ it.layer(NodeServices.layer)("ActivePrompts.forThread", (it) => {
       }).pipe(Effect.provide(layer));
     }),
   );
+
+  // OMP and Pi RPC discovery names skills without their files; only the agent's own process knows them.
+  it.effect("reads skills discovered without a file from the paths the agent reports", () => {
+    const warnings: Array<unknown> = [];
+    const logger = Logger.make(({ logLevel, message }) => {
+      if (logLevel === "Warn") warnings.push(message);
+    });
+    return Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-active-prompts-" });
+      const canary = yield* writeSkill(root, "canary-signoff", "Sign off on the canary.");
+      const review = yield* writeSkill(root, "review", "Always check the tests.");
+      const elsewhere = yield* writeSkill(root, "elsewhere", "Never shown.");
+      const skills = [
+        { name: "canary-signoff", path: "omp:skill:canary-signoff", enabled: true },
+        { name: "review", path: review.file, enabled: true },
+        { name: "plain", path: "omp:skill:plain", enabled: true },
+      ];
+      const stored: Pick<
+        OrchestrationV2AppThread,
+        "id" | "projectId" | "worktreePath" | "activePromptSkills"
+      > = {
+        id: threadId,
+        projectId,
+        worktreePath: null,
+        activePromptSkills: ["Canary-Signoff", "review", "plain", "unknown"],
+      };
+      const layer = ActivePrompts.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            ServerSettings.layerTest({ activePromptsEnabled: true }),
+            Layer.mock(ProviderRegistry)({
+              refreshWorkspaceSnapshot: ({ cwd }) =>
+                Effect.succeed([makeProvider({ workspace: { cwd, skills } })]),
+            }),
+            Layer.mock(ProjectionStore.ProjectionStoreV2)({
+              getThread: () => Effect.succeed(stored as OrchestrationV2AppThread),
+            }),
+            Layer.mock(ProjectStore.ProjectStoreV2)({
+              get: () => Effect.succeedSome({ workspaceRoot: "/repo" } as ProjectStore.ProjectRow),
+            }),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* ActivePrompts.ActivePrompts;
+        // The turn start cannot read these skills and the agent's pull will, so it stays quiet.
+        yield* service.forTurn({ appThread: stored, instanceId, cwd: "/repo" });
+        yield* service.forTurn({
+          appThread: { ...stored, activePromptSkills: ["canary-signoff"] },
+          instanceId,
+          cwd: "/repo",
+        });
+        assert.deepEqual(warnings, []);
+
+        const block = yield* service.forThread({
+          threadId,
+          instanceId,
+          skillPaths: [
+            { name: "canary-signoff", path: canary.file },
+            // A discovered file wins over a reported one; a relative or unknown one is never read.
+            { name: "review", path: elsewhere.file },
+            { name: "plain", path: "relative/SKILL.md" },
+            { name: "unknown", path: elsewhere.file },
+          ],
+        });
+        assert.include(
+          block!,
+          `<active_prompt skill="canary-signoff" path="${canary.file}">\nSign off on the canary.\n</active_prompt>`,
+        );
+        assert.include(block!, "Always check the tests.");
+        assert.notInclude(block!, "Never shown.");
+        assert.lengthOf(warnings, 1);
+
+        // A pull without paths, as from an older extension, still answers.
+        const withoutPaths = yield* service.forThread({ threadId, instanceId });
+        assert.include(withoutPaths!, "Always check the tests.");
+        assert.notInclude(withoutPaths!, "Sign off on the canary.");
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(Logger.layer([logger], { mergeWithExisting: false })));
+  });
 });
 
 it("cuts long skills and leaves out skills past the total cap", () => {

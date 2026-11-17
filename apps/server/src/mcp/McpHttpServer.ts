@@ -296,22 +296,40 @@ const layerMcpAuthMiddleware = HttpRouter.middleware<{
   provides: McpInvocationContext.McpInvocationContext;
 }>()(makeMcpAuthMiddleware).layer;
 
-/** Extensions pull at agent start, so a pin or Labs change made between turns reaches a native wake. */
+const ActivePromptsPull = Schema.Struct({
+  skills: Schema.Array(Schema.Struct({ name: Schema.String, path: Schema.String })),
+});
+
+/**
+ * Extensions pull at agent start, so a pin or Labs change made between turns reaches a native wake.
+ * A POST carries the skill files the agent knows, which OMP and Pi RPC discovery leaves out.
+ */
 export const layerActivePromptsRoute = Layer.unwrap(
   Effect.gen(function* () {
     const activePrompts = yield* ActivePrompts.ActivePrompts;
-    return HttpRouter.add(
-      "GET",
-      `/mcp${T3_MCP_ACTIVE_PROMPTS_PATH}`,
-      Effect.gen(function* () {
-        const caller = (yield* McpInvocationContext.McpInvocationContext).thread;
-        if (caller === undefined) return HttpServerResponse.empty({ status: 404 });
-        const text = yield* activePrompts.forThread({
-          threadId: caller.threadId,
-          instanceId: caller.providerInstanceId,
-        });
-        return HttpServerResponse.text(text ?? "", { headers: { "cache-control": "no-store" } });
-      }),
+    const answer = Effect.fn("McpHttpServer.activePrompts")(function* (
+      skillPaths: ReadonlyArray<ActivePrompts.ReportedSkillPath> | undefined,
+    ) {
+      const caller = (yield* McpInvocationContext.McpInvocationContext).thread;
+      if (caller === undefined) return HttpServerResponse.empty({ status: 404 });
+      const text = yield* activePrompts.forThread({
+        threadId: caller.threadId,
+        instanceId: caller.providerInstanceId,
+        ...(skillPaths === undefined ? {} : { skillPaths }),
+      });
+      return HttpServerResponse.text(text ?? "", { headers: { "cache-control": "no-store" } });
+    });
+    return Layer.mergeAll(
+      HttpRouter.add("GET", `/mcp${T3_MCP_ACTIVE_PROMPTS_PATH}`, answer(undefined)),
+      HttpRouter.add(
+        "POST",
+        `/mcp${T3_MCP_ACTIVE_PROMPTS_PATH}`,
+        HttpServerRequest.schemaBodyJson(ActivePromptsPull).pipe(
+          Effect.flatMap((pull) => answer(pull.skills)),
+          // Unreadable or malformed body; answering never fails.
+          Effect.orElseSucceed(() => HttpServerResponse.empty({ status: 400 })),
+        ),
+      ),
     );
   }),
 ).pipe(Layer.provide(layerMcpAuthMiddleware));

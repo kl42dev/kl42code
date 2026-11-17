@@ -65,7 +65,11 @@ export async function loadMcpBridge(
     readonly signal: AbortSignal | undefined;
   }> = [];
   const servers: Array<{ readonly name: string; readonly config: Record<string, unknown> }> = [];
-  const activePromptPulls: Array<{ readonly url: string; readonly authorization: string }> = [];
+  const activePromptPulls: Array<{
+    readonly url: string;
+    readonly authorization: string;
+    readonly body: unknown;
+  }> = [];
   const catalog = [
     {
       name: "orchestrator_capabilities",
@@ -110,8 +114,12 @@ export async function loadMcpBridge(
       transport: { body?: string; headers: Record<string, string>; signal?: AbortSignal },
     ) => {
       transport.signal?.throwIfAborted();
-      if (transport.body === undefined) {
-        activePromptPulls.push({ url, authorization: transport.headers.authorization! });
+      if (url.endsWith("/active-prompts")) {
+        activePromptPulls.push({
+          url,
+          authorization: transport.headers.authorization!,
+          body: JSON.parse(transport.body ?? ""),
+        });
         return new Response(options.activePrompts?.() ?? "");
       }
       transports.push({
@@ -119,7 +127,7 @@ export async function loadMcpBridge(
         authorization: transport.headers.authorization!,
         signal: transport.signal,
       });
-      const request = JSON.parse(transport.body) as {
+      const request = JSON.parse(transport.body ?? "") as {
         id: number;
         method: string;
         params?: unknown;
@@ -138,6 +146,14 @@ export async function loadMcpBridge(
     pi: {
       on: (name: string, handler: AgentStartHook) => handlers.set(name, handler),
       registerCommand: () => {},
+      getCommands: () => [
+        {
+          name: "skill:canary-signoff",
+          source: "skill",
+          sourceInfo: { path: "/repo/.pi/skills/canary-signoff/SKILL.md" },
+        },
+        { name: "review", source: "prompt", sourceInfo: { path: "/repo/.pi/prompts/review.md" } },
+      ],
       registerTool: (tool: RegisteredTool) => {
         if (options.allowsTool && !options.allowsTool(tool.name)) return;
         const index = tools.findIndex((current) => current.name === tool.name);

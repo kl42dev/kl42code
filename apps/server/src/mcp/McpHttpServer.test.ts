@@ -1372,11 +1372,28 @@ it.effect("answers an agent's pull of its own thread's active prompts with its M
       expect(answered.status).toBe(200);
       expect(yield* answered.text).toBe("<t3_active_prompts>Pinned</t3_active_prompts>");
       expect(asked).toEqual([{ threadId, instanceId: ProviderInstanceId.make("omp") }]);
+      // Extensions post the skill files their RPC discovery leaves out.
+      const post = (body: unknown) =>
+        httpClient.execute(
+          HttpClientRequest.post("/mcp/active-prompts", {
+            headers: { authorization: `Bearer ${providerToken}` },
+          }).pipe(HttpClientRequest.bodyJsonUnsafe(body)),
+        );
+      const skillPaths = [{ name: "canary-signoff", path: "/repo/.claude/skills/c/SKILL.md" }];
+      const posted = yield* post({ skills: skillPaths });
+      expect(posted.status).toBe(200);
+      expect(yield* posted.text).toBe("<t3_active_prompts>Pinned</t3_active_prompts>");
+      expect(asked[1]).toEqual({
+        threadId,
+        instanceId: ProviderInstanceId.make("omp"),
+        skillPaths,
+      });
+      expect((yield* post({ skills: [{ name: "x" }] })).status).toBe(400);
       expect((yield* pull(undefined)).status).toBe(401);
       expect((yield* pull("deadProviderToken")).status).toBe(401);
       // An outside client has no thread of its own to read.
       expect((yield* pull(clientToken)).status).toBe(404);
-      expect(asked).toHaveLength(1);
+      expect(asked).toHaveLength(2);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

@@ -116,6 +116,10 @@ describe("Pi active prompts", () => {
     assert.deepEqual(bridge.activePromptPulls.at(-1), {
       url: "http://fixture.invalid/mcp/active-prompts",
       authorization: "Bearer fixture-token",
+      // RPC get_commands leaves out skill files; T3 learns them from each pull.
+      body: {
+        skills: [{ name: "canary-signoff", path: "/repo/.pi/skills/canary-signoff/SKILL.md" }],
+      },
     });
     assert.lengthOf(bridge.activePromptPulls, 4);
   });
