@@ -48,6 +48,7 @@ import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
 import * as McpToolExposure from "./McpToolExposure.ts";
+import type { ActivePromptsPull } from "@t3tools/provider-core/server/activePrompts";
 import {
   MCP_TOOL_EXPOSURE_HEADER,
   T3_MCP_ACTIVE_PROMPTS_PATH,
@@ -296,41 +297,25 @@ const layerMcpAuthMiddleware = HttpRouter.middleware<{
   provides: McpInvocationContext.McpInvocationContext;
 }>()(makeMcpAuthMiddleware).layer;
 
-const ActivePromptsPull = Schema.Struct({
-  skills: Schema.Array(Schema.Struct({ name: Schema.String, path: Schema.String })),
-});
-
 /**
- * Extensions pull at agent start, so a pin or Labs change made between turns reaches a native wake.
- * A POST carries the skill files the agent knows, which OMP and Pi RPC discovery leaves out.
+ * OMP and Pi extensions pull at each turn a user or T3 starts, so a pin or Labs change reaches it.
+ * The answer names skills only; the agent reads them from its own files, so no caller picks a path.
  */
 export const layerActivePromptsRoute = Layer.unwrap(
   Effect.gen(function* () {
     const activePrompts = yield* ActivePrompts.ActivePrompts;
-    const answer = Effect.fn("McpHttpServer.activePrompts")(function* (
-      skillPaths: ReadonlyArray<ActivePrompts.ReportedSkillPath> | undefined,
-    ) {
+    const answer = Effect.fn("McpHttpServer.activePrompts")(function* () {
       const caller = (yield* McpInvocationContext.McpInvocationContext).thread;
       if (caller === undefined) return HttpServerResponse.empty({ status: 404 });
-      const text = yield* activePrompts.forThread({
+      const skills = yield* activePrompts.forThread({
         threadId: caller.threadId,
         instanceId: caller.providerInstanceId,
-        ...(skillPaths === undefined ? {} : { skillPaths }),
       });
-      return HttpServerResponse.text(text ?? "", { headers: { "cache-control": "no-store" } });
+      return HttpServerResponse.jsonUnsafe({ skills: skills ?? null } satisfies ActivePromptsPull, {
+        headers: { "cache-control": "no-store" },
+      });
     });
-    return Layer.mergeAll(
-      HttpRouter.add("GET", `/mcp${T3_MCP_ACTIVE_PROMPTS_PATH}`, answer(undefined)),
-      HttpRouter.add(
-        "POST",
-        `/mcp${T3_MCP_ACTIVE_PROMPTS_PATH}`,
-        HttpServerRequest.schemaBodyJson(ActivePromptsPull).pipe(
-          Effect.flatMap((pull) => answer(pull.skills)),
-          // Unreadable or malformed body; answering never fails.
-          Effect.orElseSucceed(() => HttpServerResponse.empty({ status: 400 })),
-        ),
-      ),
-    );
+    return HttpRouter.add("GET", `/mcp${T3_MCP_ACTIVE_PROMPTS_PATH}`, answer());
   }),
 ).pipe(Layer.provide(layerMcpAuthMiddleware));
 

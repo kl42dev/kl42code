@@ -1,7 +1,5 @@
-import {
-  T3_LINKED_ENVIRONMENTS_ENV,
-  T3_MCP_ACTIVE_PROMPTS_PATH,
-} from "@t3tools/provider-core/server/mcpSession";
+import { ACTIVE_PROMPTS_EXTENSION_SOURCE } from "@t3tools/provider-core/server/activePrompts";
+import { T3_LINKED_ENVIRONMENTS_ENV } from "@t3tools/provider-core/server/mcpSession";
 // No T3 imports inside the string; resolve Pi and typebox from the user's Pi install.
 import { t3OrchestrationInstructions } from "@t3tools/provider-core/server/orchestrationInstructions";
 
@@ -27,7 +25,6 @@ const URL_ENV = ${JSON.stringify(T3_MCP_URL_ENV)};
 const TOKEN_ENV = ${JSON.stringify(T3_MCP_BEARER_ENV)};
 const RUNTIME_MODE_ENV = ${JSON.stringify(T3_PI_RUNTIME_MODE_ENV)};
 const EXTENSION_PATH_ENV = ${JSON.stringify(T3_PI_MCP_EXTENSION_PATH_ENV)};
-const ACTIVE_PROMPTS_PATH = ${JSON.stringify(T3_MCP_ACTIVE_PROMPTS_PATH)};
 const ORCHESTRATION_INSTRUCTIONS = ${JSON.stringify(t3OrchestrationInstructions(false).trim())};
 const LINKED_ORCHESTRATION_INSTRUCTIONS = ${JSON.stringify(t3OrchestrationInstructions(true).trim())};
 const SERVICE_TIER_COMMAND = ${JSON.stringify(PI_T3_SERVICE_TIER_COMMAND)};
@@ -174,35 +171,19 @@ function isMcpToolError(result: unknown): boolean {
   );
 }
 
-// RPC get_commands leaves out skill files, so T3 learns them from here. Only these, never a pin
-// list: T3 still picks pinned skills from its own discovery.
-function skillPaths(pi: ExtensionAPI): Array<{ name: string; path: string }> {
-  return pi.getCommands().flatMap((command) => {
-    const path = command.source === "skill" ? command.sourceInfo?.path : undefined;
-    if (typeof path !== "string" || path.length === 0) return [];
-    return [{ name: command.name.startsWith("skill:") ? command.name.slice(6) : command.name, path }];
-  });
-}
-
-// Asked at every agent start, so a pin or Labs change reaches native wakes too. On failure the
-// start goes on without them.
-async function activePrompts(pi: ExtensionAPI, endpoint: string, token: string): Promise<string> {
-  try {
-    const response = await fetch(endpoint + ACTIVE_PROMPTS_PATH, {
-      method: "POST",
-      headers: {
-        authorization: token.startsWith("Bearer ") ? token : \`Bearer \${token}\`,
-        "content-type": "application/json",
-      },
-      body: JSON.stringify({ skills: skillPaths(pi) }),
-      signal: AbortSignal.timeout(10_000),
-    });
-    if (!response.ok) throw new Error(\`HTTP \${response.status}\`);
-    return (await response.text()).trim();
-  } catch (error) {
-    console.error(\`t3-code active prompts unavailable: \${error instanceof Error ? error.message : String(error)}\`);
-    return "";
-  }
+${ACTIVE_PROMPTS_EXTENSION_SOURCE}
+// RPC get_commands leaves out skill files, so the agent reads pinned skills from its own list.
+// Built on first use, so a thread without pins never lists commands.
+function skillFiles(pi: ExtensionAPI): (name: string) => string | undefined {
+  let files: Map<string, string> | undefined;
+  return (name) => {
+    files ??= new Map(pi.getCommands().flatMap((command) => {
+      const path = command.source === "skill" ? command.sourceInfo?.path : undefined;
+      if (typeof path !== "string" || path.length === 0) return [];
+      return [[command.name.startsWith("skill:") ? command.name.slice(6) : command.name, path] as [string, string]];
+    }));
+    return files.get(name);
+  };
 }
 
 function createMcpClient(endpoint: string, token: string) {
@@ -532,7 +513,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   // Keep guidance in the system prompt so leading slash commands still expand.
   pi.on("before_agent_start", async (event, ctx) => {
     reconcileDiscovery(ctx);
-    const active = await activePrompts(pi, endpoint, token);
+    const active = await t3ActivePrompts(endpoint, token, skillFiles(pi));
     const orchestration = process.env[${JSON.stringify(T3_LINKED_ENVIRONMENTS_ENV)}] === "true" ? LINKED_ORCHESTRATION_INSTRUCTIONS : ORCHESTRATION_INSTRUCTIONS;
     const instructions = active === "" ? orchestration : orchestration + "\\n\\n" + active;
     const sections = event.systemPromptOptions?.sections;

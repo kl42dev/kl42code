@@ -1316,7 +1316,8 @@ it.effect("answers an agent's pull of its own thread's active prompts with its M
               forThread: (input) =>
                 Effect.sync(() => {
                   asked.push(input);
-                  return "<t3_active_prompts>Pinned</t3_active_prompts>";
+                  // The second pull is from a thread that never pinned a skill.
+                  return asked.length === 1 ? ["canary-signoff"] : undefined;
                 }),
             }),
           ),
@@ -1363,32 +1364,30 @@ it.effect("answers an agent's pull of its own thread's active prompts with its M
         { disableListenLog: true, disableLogger: true },
       ).pipe(Layer.build);
       const httpClient = yield* HttpClient.HttpClient;
-      const pull = (token: string | undefined) =>
-        httpClient.get("/mcp/active-prompts", {
+      const pull = (token: string | undefined, query = "") =>
+        httpClient.get(`/mcp/active-prompts${query}`, {
           headers: token === undefined ? {} : { authorization: `Bearer ${token}` },
         });
 
       const answered = yield* pull(providerToken);
       expect(answered.status).toBe(200);
-      expect(yield* answered.text).toBe("<t3_active_prompts>Pinned</t3_active_prompts>");
+      expect(answered.headers["cache-control"]).toBe("no-store");
+      expect(yield* answered.json).toEqual({ skills: ["canary-signoff"] });
       expect(asked).toEqual([{ threadId, instanceId: ProviderInstanceId.make("omp") }]);
-      // Extensions post the skill files their RPC discovery leaves out.
-      const post = (body: unknown) =>
-        httpClient.execute(
-          HttpClientRequest.post("/mcp/active-prompts", {
-            headers: { authorization: `Bearer ${providerToken}` },
-          }).pipe(HttpClientRequest.bodyJsonUnsafe(body)),
-        );
-      const skillPaths = [{ name: "canary-signoff", path: "/repo/.claude/skills/c/SKILL.md" }];
-      const posted = yield* post({ skills: skillPaths });
-      expect(posted.status).toBe(200);
-      expect(yield* posted.text).toBe("<t3_active_prompts>Pinned</t3_active_prompts>");
-      expect(asked[1]).toEqual({
-        threadId,
-        instanceId: ProviderInstanceId.make("omp"),
-        skillPaths,
-      });
-      expect((yield* post({ skills: [{ name: "x" }] })).status).toBe(400);
+      // The caller names no thread and no file: the token picks the thread, the agent reads files.
+      const unpinned = yield* pull(providerToken, "?threadId=other&path=/etc/hosts");
+      expect(yield* unpinned.json).toEqual({ skills: null });
+      expect(asked[1]).toEqual({ threadId, instanceId: ProviderInstanceId.make("omp") });
+      const posted = yield* httpClient.execute(
+        HttpClientRequest.post("/mcp/active-prompts", {
+          headers: { authorization: `Bearer ${providerToken}` },
+        }).pipe(
+          HttpClientRequest.bodyJsonUnsafe({
+            skills: [{ name: "canary-signoff", path: "/etc/hosts" }],
+          }),
+        ),
+      );
+      expect(posted.status).toBeGreaterThanOrEqual(400);
       expect((yield* pull(undefined)).status).toBe(401);
       expect((yield* pull("deadProviderToken")).status).toBe(401);
       // An outside client has no thread of its own to read.

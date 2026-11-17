@@ -1,6 +1,10 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Execute the shipped extension at its native JavaScript boundary.
 import { expect, it, vi } from "@effect/vitest";
+import { renderActivePromptsBlock } from "@t3tools/provider-core/server/activePrompts";
+import * as NodeFSP from "node:fs/promises";
 import * as NodeModule from "node:module";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
 import * as NodeVM from "node:vm";
 import { OMP_T3_MCP_EXTENSION_SOURCE } from "./mcpExtensionSource.ts";
 
@@ -17,8 +21,22 @@ it.each([false, true])(
       execute: (id: string, params: unknown) => Promise<unknown>;
     }> = [];
     const calls: string[] = [];
-    let activePrompts: () => string = () => "";
-    const pulls: Array<{ url: string; authorization: string; body: unknown }> = [];
+    const skillsRoot = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "omp-active-prompts-"));
+    await using _skillsRoot = {
+      [Symbol.asyncDispose]: () => NodeFSP.rm(skillsRoot, { recursive: true }),
+    };
+    const canaryFile = NodePath.join(skillsRoot, "canary-signoff.md");
+    const plainFile = NodePath.join(skillsRoot, "plain.md");
+    await NodeFSP.writeFile(canaryFile, "---\nname: canary-signoff\n---\nSign off on the canary.");
+    await NodeFSP.writeFile(plainFile, "Keep it plain.");
+    let activePrompts: () => unknown = () => ({ skills: null });
+    let commandLists = 0;
+    const pulls: Array<{
+      url: string;
+      authorization: string;
+      method: string | undefined;
+      body: string | undefined;
+    }> = [];
     const source = NodeModule.stripTypeScriptTypes(
       OMP_T3_MCP_EXTENSION_SOURCE.replace(/^import .*;$/gm, "").replace(
         "export default async function",
@@ -36,33 +54,34 @@ it.each([false, true])(
       },
       AbortSignal,
       console,
+      NodeFSP,
       Type: { Unsafe: (schema: unknown) => schema },
       omp: {
         on: (name: string, hook: Hook) => hooks.set(name, hook),
         registerTool: (tool: (typeof registered)[number]) => registered.push(tool),
-        // RPC get_commands leaves out these paths; the extension reports them with each pull.
-        getCommands: () => [
-          {
-            name: "skill:canary-signoff",
-            source: "skill",
-            sourceInfo: { path: "/repo/.claude/skills/canary-signoff/SKILL.md" },
-          },
-          { name: "plain", source: "skill", path: "/skills/plain/SKILL.md" },
-          { name: "unplaced", source: "skill" },
-          { name: "compact", source: "builtin", sourceInfo: { path: "/builtin" } },
-        ],
+        // RPC get_commands leaves out these paths; only the agent's own list has them.
+        getCommands: () => {
+          commandLists++;
+          return [
+            { name: "skill:canary-signoff", source: "skill", sourceInfo: { path: canaryFile } },
+            { name: "plain", source: "skill", path: plainFile },
+            { name: "unplaced", source: "skill" },
+            { name: "compact", source: "builtin", sourceInfo: { path: plainFile } },
+          ];
+        },
       },
       fetch: async (
         url: string,
-        options: { body?: string; headers: { authorization: string } },
+        options: { method?: string; body?: string; headers: { authorization: string } },
       ) => {
         if (url.endsWith("/active-prompts")) {
           pulls.push({
             url,
             authorization: options.headers.authorization,
-            body: JSON.parse(options.body ?? ""),
+            method: options.method,
+            body: options.body,
           });
-          return new Response(activePrompts());
+          return Response.json(activePrompts());
         }
         const request = JSON.parse(options.body ?? "") as { id: number; method: string };
         calls.push(request.method);
@@ -100,12 +119,18 @@ it.each([false, true])(
     }
     expect(instructions).not.toContain("t3_active_prompts");
     expect(await start("base")).toBe(`base\n\n${instructions}`);
-    // Each agent start asks T3, so a change made between starts shows on the next one.
-    activePrompts = () => "<t3_active_prompts>Pinned</t3_active_prompts>\n";
+    // A thread that never pinned a skill costs the pull alone.
+    expect(commandLists).toBe(0);
+    // Each agent start asks T3, so a change made between starts shows on the next one. T3 names
+    // the skills; the agent reads them from its own skill files, and only skill commands count.
+    activePrompts = () => ({ skills: ["canary-signoff", "plain", "compact"] });
     expect(await start(["base", "tools"])).toEqual([
       "base",
       "tools",
-      `${instructions}\n\n<t3_active_prompts>Pinned</t3_active_prompts>`,
+      `${instructions}\n\n${renderActivePromptsBlock([
+        { name: "canary-signoff", path: canaryFile, body: "Sign off on the canary." },
+        { name: "plain", path: plainFile, body: "Keep it plain." },
+      ])}`,
     ]);
     activePrompts = () => {
       throw new Error("T3 unreachable");
@@ -116,12 +141,8 @@ it.each([false, true])(
       Array.from({ length: 4 }, () => ({
         url: "https://fixture.invalid/mcp/active-prompts",
         authorization: "Bearer fixture",
-        body: {
-          skills: [
-            { name: "canary-signoff", path: "/repo/.claude/skills/canary-signoff/SKILL.md" },
-            { name: "plain", path: "/skills/plain/SKILL.md" },
-          ],
-        },
+        method: undefined,
+        body: undefined,
       })),
     );
     const hook = hooks.get("tool_call")!;

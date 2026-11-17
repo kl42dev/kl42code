@@ -16,6 +16,7 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
@@ -300,16 +301,14 @@ const projectId = ProjectId.make("project:active-prompts");
 it.layer(NodeServices.layer)("ActivePrompts.forThread", (it) => {
   it.effect("answers each pull from the current pins, Labs setting and thread cwd", () =>
     Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-active-prompts-" });
-      const review = yield* writeSkill(root, "review", "Always check the tests.");
-      const skills = [{ name: "review", path: review.file, enabled: true }];
+      const skills = [{ name: "review", path: "omp:skill:review", enabled: true }];
       let stored: Pick<
         OrchestrationV2AppThread,
         "id" | "projectId" | "worktreePath" | "activePromptSkills"
       > = { id: threadId, projectId, worktreePath: null, activePromptSkills: ["review"] };
       let labsOn = true;
       const refreshCwds: Array<string> = [];
+      let projectLookups = 0;
       // Held only for the first pull, as a slow provider scan would hold it.
       const scanStarted = yield* Deferred.make<void>();
       const releaseScan = yield* Deferred.make<void>();
@@ -339,7 +338,11 @@ it.layer(NodeServices.layer)("ActivePrompts.forThread", (it) => {
               getThread: () => Effect.sync(() => stored as OrchestrationV2AppThread),
             }),
             Layer.mock(ProjectStore.ProjectStoreV2)({
-              get: () => Effect.succeedSome({ workspaceRoot: "/repo" } as ProjectStore.ProjectRow),
+              get: () =>
+                Effect.sync(() => {
+                  projectLookups++;
+                  return Option.some({ workspaceRoot: "/repo" } as ProjectStore.ProjectRow);
+                }),
             }),
           ),
         ),
@@ -352,45 +355,42 @@ it.layer(NodeServices.layer)("ActivePrompts.forThread", (it) => {
         const stale = yield* Effect.forkChild(pull);
         yield* Deferred.await(scanStarted);
         labsOn = false;
-        const revoked = yield* pull;
-        assert.include(revoked!, "Earlier active prompts no longer apply.");
-        assert.notInclude(revoked!, "Always check the tests.");
+        assert.deepEqual(yield* pull, []);
         yield* Deferred.succeed(releaseScan, undefined);
         // The older answer serves only the start that asked; it is not kept for later starts.
-        assert.include((yield* Fiber.join(stale))!, "Always check the tests.");
-        assert.include((yield* pull)!, "Earlier active prompts no longer apply.");
+        assert.deepEqual(yield* Fiber.join(stale), ["review"]);
+        assert.deepEqual(yield* pull, []);
 
         labsOn = true;
-        assert.include((yield* pull)!, "Always check the tests.");
+        assert.deepEqual(yield* pull, ["review"]);
         stored = { ...stored, activePromptSkills: [] };
-        assert.include((yield* pull)!, "Earlier active prompts no longer apply.");
+        assert.deepEqual(yield* pull, []);
         stored = { ...stored, activePromptSkills: undefined };
         assert.isUndefined(yield* pull);
+        // Revocations and never-pinned threads answer from the thread alone.
+        assert.equal(projectLookups, 2);
 
         // The turn's cwd: the worktree when there is one, else the project root.
         stored = { ...stored, worktreePath: "/repo/.wt/feature", activePromptSkills: ["review"] };
-        assert.include((yield* pull)!, "Always check the tests.");
+        assert.deepEqual(yield* pull, ["review"]);
         assert.deepEqual(refreshCwds, ["/repo", "/repo", "/repo/.wt/feature"]);
+        assert.equal(projectLookups, 2);
       }).pipe(Effect.provide(layer));
     }),
   );
 
-  // OMP and Pi RPC discovery names skills without their files; only the agent's own process knows them.
-  it.effect("reads skills discovered without a file from the paths the agent reports", () => {
+  // OMP and Pi RPC discovery names skills without their files; the agent reads them itself.
+  it.effect("names the pinned skills T3 discovered, without opening any file", () => {
     const warnings: Array<unknown> = [];
     const logger = Logger.make(({ logLevel, message }) => {
       if (logLevel === "Warn") warnings.push(message);
     });
     return Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-active-prompts-" });
-      const canary = yield* writeSkill(root, "canary-signoff", "Sign off on the canary.");
-      const review = yield* writeSkill(root, "review", "Always check the tests.");
-      const elsewhere = yield* writeSkill(root, "elsewhere", "Never shown.");
       const skills = [
         { name: "canary-signoff", path: "omp:skill:canary-signoff", enabled: true },
-        { name: "review", path: review.file, enabled: true },
-        { name: "plain", path: "omp:skill:plain", enabled: true },
+        // Never read: a pull answers names, so even a real path stays closed.
+        { name: "review", path: "/nowhere/review/SKILL.md", enabled: true },
+        { name: "off", path: "omp:skill:off", enabled: false },
       ];
       const stored: Pick<
         OrchestrationV2AppThread,
@@ -399,7 +399,7 @@ it.layer(NodeServices.layer)("ActivePrompts.forThread", (it) => {
         id: threadId,
         projectId,
         worktreePath: null,
-        activePromptSkills: ["Canary-Signoff", "review", "plain", "unknown"],
+        activePromptSkills: ["Canary-Signoff", "review", "off", "unknown"],
       };
       const layer = ActivePrompts.layer.pipe(
         Layer.provide(
@@ -420,8 +420,7 @@ it.layer(NodeServices.layer)("ActivePrompts.forThread", (it) => {
       );
       yield* Effect.gen(function* () {
         const service = yield* ActivePrompts.ActivePrompts;
-        // The turn start cannot read these skills and the agent's pull will, so it stays quiet.
-        yield* service.forTurn({ appThread: stored, instanceId, cwd: "/repo" });
+        // The turn start cannot read the agent-only skill and the agent's pull will, so it stays quiet.
         yield* service.forTurn({
           appThread: { ...stored, activePromptSkills: ["canary-signoff"] },
           instanceId,
@@ -429,47 +428,14 @@ it.layer(NodeServices.layer)("ActivePrompts.forThread", (it) => {
         });
         assert.deepEqual(warnings, []);
 
-        const block = yield* service.forThread({
-          threadId,
-          instanceId,
-          skillPaths: [
-            { name: "canary-signoff", path: canary.file },
-            // A discovered file wins over a reported one; a relative or unknown one is never read.
-            { name: "review", path: elsewhere.file },
-            { name: "plain", path: "relative/SKILL.md" },
-            { name: "unknown", path: elsewhere.file },
-          ],
-        });
-        assert.include(
-          block!,
-          `<active_prompt skill="canary-signoff" path="${canary.file}">\nSign off on the canary.\n</active_prompt>`,
-        );
-        assert.include(block!, "Always check the tests.");
-        assert.notInclude(block!, "Never shown.");
+        // Discovered names, in pin order; a disabled or unknown pin is left out and logged once.
+        assert.deepEqual(yield* service.forThread({ threadId, instanceId }), [
+          "canary-signoff",
+          "review",
+        ]);
+        yield* service.forThread({ threadId, instanceId });
         assert.lengthOf(warnings, 1);
-
-        // A pull without paths, as from an older extension, still answers.
-        const withoutPaths = yield* service.forThread({ threadId, instanceId });
-        assert.include(withoutPaths!, "Always check the tests.");
-        assert.notInclude(withoutPaths!, "Sign off on the canary.");
       }).pipe(Effect.provide(layer));
     }).pipe(Effect.provide(Logger.layer([logger], { mergeWithExisting: false })));
   });
-});
-
-it("cuts long skills and leaves out skills past the total cap", () => {
-  const long = "x".repeat(ActivePrompts.ACTIVE_PROMPT_SKILL_MAX_CHARS + 10);
-  const short = "y".repeat(100);
-  const block = ActivePrompts.renderActivePromptsBlock([
-    { name: "a", path: "/a/SKILL.md", body: long },
-    { name: "b", path: "/b/SKILL.md", body: long },
-    { name: "c", path: "/c/SKILL.md", body: long },
-    { name: "d", path: "/d/SKILL.md", body: short },
-  ]);
-  assert.include(block, "[Truncated. Read /a/SKILL.md for the rest.]");
-  assert.notInclude(block, '<active_prompt skill="b"');
-  assert.include(block, 'Left out for size; read their SKILL.md when relevant: "b", "c".');
-  // A short skill after a left-out one still fits.
-  assert.include(block, '<active_prompt skill="d"');
-  assert.isAtMost(block.length, ActivePrompts.ACTIVE_PROMPTS_TOTAL_MAX_CHARS + 2_000);
 });

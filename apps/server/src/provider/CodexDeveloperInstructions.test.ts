@@ -1,5 +1,6 @@
 import * as NodeAssert from "node:assert/strict";
 
+import { renderActivePromptsBlock } from "@t3tools/provider-core/server/activePrompts";
 import { T3_CODE_DEVICE_TOOL_INSTRUCTIONS } from "@t3tools/provider-core/server/orchestrationInstructions";
 import { describe, it } from "vite-plus/test";
 
@@ -8,7 +9,6 @@ import {
   buildCodexAdditionalContext,
   CODEX_ADDITIONAL_CONTEXT_VALUE_MAX_BYTES,
 } from "./CodexDeveloperInstructions.ts";
-import { renderActivePromptsBlock } from "./ActivePrompts.ts";
 
 describe("buildCodexAdditionalContext", () => {
   describe.each([

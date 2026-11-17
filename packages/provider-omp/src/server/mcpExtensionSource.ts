@@ -1,7 +1,5 @@
-import {
-  T3_LINKED_ENVIRONMENTS_ENV,
-  T3_MCP_ACTIVE_PROMPTS_PATH,
-} from "@t3tools/provider-core/server/mcpSession";
+import { ACTIVE_PROMPTS_EXTENSION_SOURCE } from "@t3tools/provider-core/server/activePrompts";
+import { T3_LINKED_ENVIRONMENTS_ENV } from "@t3tools/provider-core/server/mcpSession";
 // No T3 imports inside the string; resolve Omp and typebox from the user's Omp install.
 import { t3OrchestrationInstructions } from "@t3tools/provider-core/server/orchestrationInstructions";
 
@@ -23,7 +21,6 @@ import { Type } from "@sinclair/typebox";
 const URL_ENV = ${JSON.stringify(T3_MCP_URL_ENV)};
 const TOKEN_ENV = ${JSON.stringify(T3_MCP_BEARER_ENV)};
 const RUNTIME_MODE_ENV = ${JSON.stringify(T3_OMP_RUNTIME_MODE_ENV)};
-const ACTIVE_PROMPTS_PATH = ${JSON.stringify(T3_MCP_ACTIVE_PROMPTS_PATH)};
 const ORCHESTRATION_INSTRUCTIONS = ${JSON.stringify(t3OrchestrationInstructions(false).trim())};
 const LINKED_ORCHESTRATION_INSTRUCTIONS = ${JSON.stringify(t3OrchestrationInstructions(true).trim())};
 const PROTOCOL = "2025-06-18";
@@ -53,35 +50,19 @@ function env(name: string): string | undefined {
   return value && value.length > 0 ? value : undefined;
 }
 
-// RPC get_commands leaves out skill files, so T3 learns them from here. Only these, never a pin
-// list: T3 still picks pinned skills from its own discovery.
-function skillPaths(omp: ExtensionAPI): Array<{ name: string; path: string }> {
-  return omp.getCommands().flatMap((command) => {
-    const path = command.source === "skill" ? (command.sourceInfo?.path ?? command.path) : undefined;
-    if (typeof path !== "string" || path.length === 0) return [];
-    return [{ name: command.name.startsWith("skill:") ? command.name.slice(6) : command.name, path }];
-  });
-}
-
-// Asked at every agent start, so a pin or Labs change reaches native wakes too. On failure the
-// start goes on without them.
-async function activePrompts(omp: ExtensionAPI, endpoint: string, token: string): Promise<string> {
-  try {
-    const response = await fetch(endpoint + ACTIVE_PROMPTS_PATH, {
-      method: "POST",
-      headers: {
-        authorization: token.startsWith("Bearer ") ? token : \`Bearer \${token}\`,
-        "content-type": "application/json",
-      },
-      body: JSON.stringify({ skills: skillPaths(omp) }),
-      signal: AbortSignal.timeout(10_000),
-    });
-    if (!response.ok) throw new Error(\`HTTP \${response.status}\`);
-    return (await response.text()).trim();
-  } catch (error) {
-    console.error(\`t3-code active prompts unavailable: \${error instanceof Error ? error.message : String(error)}\`);
-    return "";
-  }
+${ACTIVE_PROMPTS_EXTENSION_SOURCE}
+// RPC get_commands leaves out skill files, so the agent reads pinned skills from its own list.
+// Built on first use, so a thread without pins never lists commands.
+function skillFiles(omp: ExtensionAPI): (name: string) => string | undefined {
+  let files: Map<string, string> | undefined;
+  return (name) => {
+    files ??= new Map(omp.getCommands().flatMap((command) => {
+      const path = command.source === "skill" ? (command.sourceInfo?.path ?? command.path) : undefined;
+      if (typeof path !== "string" || path.length === 0) return [];
+      return [[command.name.startsWith("skill:") ? command.name.slice(6) : command.name, path] as [string, string]];
+    }));
+    return files.get(name);
+  };
 }
 
 function runtimeMode(): RuntimeMode {
@@ -308,7 +289,7 @@ export default async function t3McpExtension(omp: ExtensionAPI) {
     });
   }
   omp.on("before_agent_start", async (event) => {
-    const active = await activePrompts(omp, endpoint, token);
+    const active = await t3ActivePrompts(endpoint, token, skillFiles(omp));
     const extra = (process.env[${JSON.stringify(T3_LINKED_ENVIRONMENTS_ENV)}] === "true" ? LINKED_ORCHESTRATION_INSTRUCTIONS : ORCHESTRATION_INSTRUCTIONS) + (active === "" ? "" : "\\n\\n" + active);
     // OMP 18.18+ passes the prompt as parts and keeps a returned string as one part; accept both.
     const systemPrompt: string | string[] = event.systemPrompt;

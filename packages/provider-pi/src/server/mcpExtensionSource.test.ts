@@ -5,6 +5,7 @@ import * as NodeOS from "node:os";
 import * as NodeModule from "node:module";
 import * as NodeVM from "node:vm";
 import { assert, describe, it, vi } from "@effect/vitest";
+import { renderActivePromptsBlock } from "@t3tools/provider-core/server/activePrompts";
 
 import { PI_T3_MCP_EXTENSION_SOURCE, PI_T3_SERVICE_TIER_COMMAND } from "./mcpExtensionSource.ts";
 import { loadMcpBridge } from "./mcpBridge.testkit.ts";
@@ -95,33 +96,45 @@ describe("Pi orchestration prompt section", () => {
 });
 
 describe("Pi active prompts", () => {
-  it("asks T3 at each agent start and starts without them when T3 does not answer", async () => {
-    let answer: () => string = () => "";
-    const bridge = await loadMcpBridge({ activePrompts: () => answer() });
-    const hook = bridge.handlers.get("before_agent_start")!;
-    const start = () => hook({ systemPrompt: "base" }, { ui: { notify: assert.fail } });
-    const none = (await start())!.systemPrompt;
-    assert.notInclude(none, "t3_active_prompts");
-    answer = () => "<t3_active_prompts>A</t3_active_prompts>";
-    assert.include((await start())!.systemPrompt, "<t3_active_prompts>A</t3_active_prompts>");
-    answer = () => "<t3_active_prompts>B</t3_active_prompts>";
-    const changed = (await start())!.systemPrompt;
-    assert.include(changed, "<t3_active_prompts>B</t3_active_prompts>");
-    assert.notInclude(changed, "<t3_active_prompts>A");
-    answer = () => {
-      throw new Error("T3 unreachable");
-    };
-    using _quiet = vi.spyOn(console, "error").mockImplementation(() => {});
-    assert.equal((await start())!.systemPrompt, none);
-    assert.deepEqual(bridge.activePromptPulls.at(-1), {
-      url: "http://fixture.invalid/mcp/active-prompts",
-      authorization: "Bearer fixture-token",
-      // RPC get_commands leaves out skill files; T3 learns them from each pull.
-      body: {
-        skills: [{ name: "canary-signoff", path: "/repo/.pi/skills/canary-signoff/SKILL.md" }],
-      },
-    });
-    assert.lengthOf(bridge.activePromptPulls, 4);
+  it("asks T3 at each agent start, reads the named skills itself, and starts without them when T3 does not answer", async () => {
+    const directory = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "pi-active-prompts-"));
+    try {
+      const canary = NodePath.join(directory, "canary-signoff.md");
+      await NodeFSP.writeFile(canary, "---\nname: canary-signoff\n---\nSign off on the canary.");
+      let answer: () => unknown = () => ({ skills: null });
+      const bridge = await loadMcpBridge({
+        activePrompts: () => answer(),
+        skillFiles: { "canary-signoff": canary },
+      });
+      const hook = bridge.handlers.get("before_agent_start")!;
+      const start = () => hook({ systemPrompt: "base" }, { ui: { notify: assert.fail } });
+      const none = (await start())!.systemPrompt;
+      assert.notInclude(none, "t3_active_prompts");
+      // T3 names the pins; a prompt template of the same name is not a skill.
+      answer = () => ({ skills: ["canary-signoff", "review"] });
+      assert.equal(
+        (await start())!.systemPrompt,
+        `${none}\n\n${renderActivePromptsBlock([
+          { name: "canary-signoff", path: canary, body: "Sign off on the canary." },
+        ])}`,
+      );
+      answer = () => ({ skills: [] });
+      assert.equal((await start())!.systemPrompt, `${none}\n\n${renderActivePromptsBlock([])}`);
+      answer = () => {
+        throw new Error("T3 unreachable");
+      };
+      using _quiet = vi.spyOn(console, "error").mockImplementation(() => {});
+      assert.equal((await start())!.systemPrompt, none);
+      assert.lengthOf(bridge.activePromptPulls, 4);
+      assert.deepEqual(bridge.activePromptPulls.at(-1), {
+        url: "http://fixture.invalid/mcp/active-prompts",
+        authorization: "Bearer fixture-token",
+        method: undefined,
+        body: undefined,
+      });
+    } finally {
+      await NodeFSP.rm(directory, { recursive: true });
+    }
   });
 });
 
