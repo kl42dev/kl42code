@@ -13,11 +13,11 @@ import { ControlPill } from "../../components/ui/ControlPill";
 import { useContentTopInset } from "../../components/ui/useBarInset";
 import { useAppForeground } from "../../lib/appState";
 
-import { useThreadServerBrowserTabs } from "../../state/preview";
+import { refreshThreadServerBrowserTabs, useThreadServerBrowserTabs } from "../../state/preview";
 import { usePreparedConnection } from "../../state/session";
 import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
 import { BrowserTabMenu } from "./BrowserTabMenu";
-import { browserTabTitle, browserTabUrl, latestBrowserTab } from "./browserTabs";
+import { browserTabTitle, browserTabUrl, resolveBrowserScreenTab } from "./browserTabs";
 import {
   PreviewStreamWebView,
   type PreviewPictureInPictureState,
@@ -85,8 +85,28 @@ function BrowserPreviewScreen({
   const [streaming, setStreaming] = useState(false);
   const [canControl, setCanControl] = useState(false);
   const streamRef = useRef<PreviewStreamRef>(null);
-  const { tabs, loaded } = useThreadServerBrowserTabs({ environmentId, threadId, enabled: true });
-  const tab = tabs.find((entry) => entry.tabId === selectedTabId) ?? latestBrowserTab(tabs);
+  const { tabs, loaded, lists } = useThreadServerBrowserTabs({
+    environmentId,
+    threadId,
+    enabled: true,
+  });
+  const [pending, setPending] = useState(() =>
+    initialTabId === null || tabs.some((entry) => entry.tabId === initialTabId)
+      ? null
+      : { tabId: initialTabId, lists },
+  );
+  const [refreshOnMount] = useState(pending !== null);
+  const { tab, opening } = resolveBrowserScreenTab({
+    tabs,
+    selectedTabId,
+    pendingTabId: pending?.tabId ?? null,
+    listedSincePending: pending !== null && lists > pending.lists,
+  });
+  if (pending !== null && !opening) setPending(null);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- asks the server for a list newer than the tab this screen was opened for, which settles whether it still exists
+  useEffect(() => {
+    if (refreshOnMount) refreshThreadServerBrowserTabs({ environmentId, threadId });
+  }, [environmentId, threadId, refreshOnMount]);
   const pdfUri =
     tab?.navStatus._tag === "Success" ? previewPdfAssetUrl(tab.navStatus.url, httpBaseUrl) : null;
   const tabId = tab?.tabId ?? null;
@@ -96,8 +116,8 @@ function BrowserPreviewScreen({
   }
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- closes the focused route through the navigator once the thread has no browser tabs left
   useEffect(() => {
-    if (focused && loaded && tabs.length === 0) onClose();
-  }, [focused, loaded, tabs.length, onClose]);
+    if (focused && loaded && !opening && tabs.length === 0) onClose();
+  }, [focused, loaded, opening, tabs.length, onClose]);
   const onPictureInPicture = (state: PreviewPictureInPictureState, detail?: string) => {
     setPictureInPicture({ supported: state.supported, active: state.active });
     if (detail) Dialog.alert("Picture in picture is unavailable", detail);

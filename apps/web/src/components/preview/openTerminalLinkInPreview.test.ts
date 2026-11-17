@@ -32,7 +32,9 @@ const linkTargetMocks = vi.hoisted(() => ({
 
 vi.mock("~/browser/browserLinkTarget", () => ({
   resolveBrowserLinkTargetPreference: async () => linkTargetMocks.preference(),
-  isWebUrl: (url: string) => /^https?:/u.test(url),
+  resolveLinkTarget: (input: { readonly preference: "system" | "app" }) => input.preference,
+  isRemoteEnvironmentThread: () => false,
+  resolvePreviewLink: (_threadRef: unknown, runtime: unknown, url: string) => ({ url, runtime }),
 }));
 
 const hydratedDefaults = {

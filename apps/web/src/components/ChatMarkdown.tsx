@@ -971,6 +971,7 @@ function useChatMarkdownState({
   const componentState = {
     canOperateHost,
     canOperatePreview,
+    isClientHost,
     cwd,
     diffThemeName,
     environmentId,
@@ -1155,6 +1156,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
     const {
       canOperateHost,
       canOperatePreview,
+      isClientHost,
       cwd,
       environmentId,
       imageBaseDir,
@@ -1288,6 +1290,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
                 event,
                 preference: linkTargetPreference,
                 canOpenInApp: canOpenInPreview,
+                environmentIsRemote: !isClientHost,
               }) !== "app"
             ) {
               // Open desktop Alt-clicks before Chromium downloads them so link routers can read the held key.

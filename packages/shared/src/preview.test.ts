@@ -1,12 +1,32 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  isLoopbackWebUrl,
   normalizePreviewUrl,
   PreviewUrlNormalizationError,
   resolveAddressBarInput,
   previewPdfAssetUrl,
   resolveSearchUrlTemplate,
 } from "./preview.ts";
+
+describe("isLoopbackWebUrl", () => {
+  it.each([
+    ["http://localhost:5173/", true],
+    ["https://127.0.0.1:8443/app?x=1", true],
+    ["http://0.0.0.0:3000", true],
+    ["http://[::1]:4000/", true],
+    ["http://127.0.0.2:3000", true],
+    ["HTTP://LOCALHOST:5173", true],
+    ["http://192.168.1.10:5173", false],
+    ["https://example.com/localhost", false],
+    ["http://localhost.example.com:5173", false],
+    ["ws://localhost:5173", false],
+    ["localhost:5173", false],
+    ["not a url", false],
+  ])("%s -> %s", (url, expected) => {
+    expect(isLoopbackWebUrl(url)).toBe(expected);
+  });
+});
 
 describe("previewPdfAssetUrl", () => {
   it.each([

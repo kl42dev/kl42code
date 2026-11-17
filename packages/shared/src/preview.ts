@@ -55,6 +55,19 @@ export function isLoopbackHost(host: string): boolean {
   return false;
 }
 
+/** True for an http(s) URL served on this machine's loopback, such as a dev server. */
+export function isLoopbackWebUrl(rawUrl: string): boolean {
+  try {
+    const url = new URL(rawUrl);
+    return (
+      (url.protocol === "http:" || url.protocol === "https:") &&
+      (isLoopbackHost(url.hostname) || isLocalLoopbackHost(url.hostname))
+    );
+  } catch {
+    return false;
+  }
+}
+
 export class PreviewUrlNormalizationError extends Schema.TaggedError<PreviewUrlNormalizationError>()(
   "PreviewUrlNormalizationError",
   {
