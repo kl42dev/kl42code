@@ -115,6 +115,7 @@ it.effect(
         "6",
         "7",
       ]);
+      expect(result.excludedCount).toBe(1);
       expect(
         result.unavailable.find(({ environmentId }) => environmentId === "2")?.reason,
       ).toContain("Re-link with sharing allowed");

@@ -18,6 +18,7 @@ import {
   environmentTransferRoutes,
   environmentTransferStatusLabel,
   environmentTransferUnavailableReason,
+  linkedEnvironmentTransferSummary,
   previewEnvironmentTransfer,
   prepareLinkedEnvironmentTransfer,
 } from "@t3tools/client-runtime/connection";
@@ -89,9 +90,8 @@ export function EnvironmentTransferPanel({
   const [previewTime, setPreviewTime] = useState(0);
   const [importSource, setImportSource] = useState<EnvironmentId | null>(null);
   const [importError, setImportError] = useState("");
-  const [unavailable, setUnavailable] = useState<LinkedEnvironmentTransferResult["unavailable"]>(
-    [],
-  );
+  const [pulled, setPulled] = useState<LinkedEnvironmentTransferResult | null>(null);
+  const unavailable = pulled?.unavailable ?? [];
   const pull = useAtomCommand(peerLinkEnvironment.exportTransfer, { reportFailure: false });
   const [imported, setImported] = useState<ReadonlyArray<ImportRow> | null>(null);
   const [busy, setBusy] = useState<false | "export" | "import" | "pull">(false);
@@ -125,7 +125,7 @@ export function EnvironmentTransferPanel({
   function changeJson(value: string) {
     setImportSource(null);
     setImported(null);
-    setUnavailable([]);
+    setPulled(null);
     setJson(value);
     setPreview(null);
     setImportError("");
@@ -151,7 +151,7 @@ export function EnvironmentTransferPanel({
     setPreview(null);
     setJson("");
     setImported(null);
-    setUnavailable([]);
+    setPulled(null);
     setImportError("");
     await settleTransfer(async () => {
       const result = await pull({
@@ -168,9 +168,7 @@ export function EnvironmentTransferPanel({
       );
       setPreviewTime(Date.now());
       setPreview(prepared.transfer);
-      setUnavailable(prepared.unavailable);
-      if (!prepared.transfer && !prepared.unavailable.length)
-        setImportError("No new linked environments to add.");
+      setPulled(prepared);
     }, setImportError);
     running.current = false;
     setBusy(false);
@@ -349,7 +347,7 @@ export function EnvironmentTransferPanel({
               setPreview(null);
               setJson("");
               setImportError("");
-              setUnavailable([]);
+              setPulled(null);
             }}
           />
         </SettingsSection>
@@ -398,6 +396,13 @@ export function EnvironmentTransferPanel({
               onPull={pullLinked}
             />
           ))}
+        {pulled ? (
+          <ListRowLayout
+            leading={<View />}
+            label={linkedEnvironmentTransferSummary(pulled)}
+            description={`From ${environments.find((environment) => environment.environmentId === importSource)?.label ?? "linked environment"}`}
+          />
+        ) : null}
       </SettingsSection>
       {importSource !== null ? importResult : null}
       <SettingsSection
@@ -417,7 +422,10 @@ export function EnvironmentTransferPanel({
             multiline
             value={json}
             editable={!working}
-            onChangeText={changeJson}
+            // Only a real edit may discard a pull result.
+            onChangeText={(value) => {
+              if (value !== json) changeJson(value);
+            }}
             autoCapitalize="none"
             autoCorrect={false}
             className="max-h-48 min-h-24"

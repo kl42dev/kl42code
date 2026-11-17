@@ -37,7 +37,8 @@ export const makeExportTransfer = (deps: {
     if (!(yield* deps.enabled))
       return yield* new PeerLinkError({ reason: "disabled", message: LINKED_ENVIRONMENTS_OFF });
     const excluded = new Set(input.excludeEnvironmentIds);
-    const links = (yield* deps.links).filter((link) => !excluded.has(link.environmentId));
+    const allLinks = yield* deps.links;
+    const links = allLinks.filter((link) => !excluded.has(link.environmentId));
     const results = yield* Effect.forEach(
       links,
       (link, index) =>
@@ -130,10 +131,20 @@ export const makeExportTransfer = (deps: {
     const environments = results.flatMap((result) =>
       "entry" in result && result.entry ? [result.entry] : [],
     );
+    const unavailable = results.flatMap((result) =>
+      "unavailable" in result && result.unavailable ? [result.unavailable] : [],
+    );
+    const excludedCount = allLinks.length - links.length;
+    yield* Effect.annotateCurrentSpan({
+      "peer_links.transfer.returned_count": environments.length,
+      "peer_links.transfer.unavailable_count": unavailable.length,
+      "peer_links.transfer.excluded_count": excludedCount,
+      "peer_links.transfer.returned_ids": environments.map((entry) => entry.environmentId),
+      "peer_links.transfer.unavailable_ids": unavailable.map((entry) => entry.environmentId),
+    });
     return {
       transfer: environments.length ? { version: 1, environments } : null,
-      unavailable: results.flatMap((result) =>
-        "unavailable" in result && result.unavailable ? [result.unavailable] : [],
-      ),
+      unavailable,
+      excludedCount,
     };
   });

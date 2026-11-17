@@ -11,6 +11,7 @@ import {
   projectWorkspaceStack,
   partitionStackPresentations,
   reconcileStackScreens,
+  slotScreenOwner,
   type CollapsedSplitColumn,
 } from "./workspace-stack-projection";
 
@@ -386,6 +387,19 @@ describe("v5 stack handoff", () => {
     expect(reconcileStackScreens(popped, [settings], new Set([environments.key]))).toEqual([
       settings,
     ]);
+  });
+  it("never moves the Settings slot onto or off a mounted page", () => {
+    const environments = { ...files, key: "environments", name: "SettingsEnvironments" };
+    // Opened folded, the page takes the slot as it enters; unfolding keeps it there.
+    const owner = slotScreenOwner(null, [], [environments], environments);
+    expect(owner).toBe(environments.key);
+    expect(slotScreenOwner(owner, [environments], [environments], environments)).toBe(owner);
+    // A page that is leaving keeps the slot until its screen is gone.
+    expect(slotScreenOwner(owner, [environments], [environments], undefined)).toBe(owner);
+    // Beside the list, choosing another page swaps the slot's content.
+    expect(slotScreenOwner(owner, [environments], [legal], legal)).toBe(legal.key);
+    // A page mounted under its own key keeps it.
+    expect(slotScreenOwner(owner, [environments, legal], [legal], legal)).toBeNull();
   });
   // regression: #17231 keep native screens ordered during stack pops
   it("retains a multi-page pop in order without changing the active router order", () => {

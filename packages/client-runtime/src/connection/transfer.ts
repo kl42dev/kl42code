@@ -151,10 +151,27 @@ export function prepareLinkedEnvironmentTransfer(
   result: LinkedEnvironmentTransferResult,
   known: ReadonlySet<EnvironmentId>,
 ): LinkedEnvironmentTransferResult {
-  const environments =
-    result.transfer?.environments.filter((entry) => !known.has(entry.environmentId)) ?? [];
+  const returned = result.transfer?.environments ?? [];
+  const environments = returned.filter((entry) => !known.has(entry.environmentId));
+  const unavailable = result.unavailable.filter((entry) => !known.has(entry.environmentId));
+  const savedSinceRequest =
+    returned.length - environments.length + result.unavailable.length - unavailable.length;
   return {
     transfer: environments.length ? { version: 1, environments } : null,
-    unavailable: result.unavailable.filter((entry) => !known.has(entry.environmentId)),
+    unavailable,
+    ...(result.excludedCount === undefined
+      ? {}
+      : { excludedCount: result.excludedCount + savedSinceRequest }),
   };
+}
+
+/** What a pull found, so an empty result is never silent. */
+export function linkedEnvironmentTransferSummary(result: LinkedEnvironmentTransferResult) {
+  return [
+    `${result.transfer?.environments.length ?? 0} new`,
+    ...(result.excludedCount === undefined
+      ? []
+      : [`${result.excludedCount} already on this device`]),
+    `${result.unavailable.length} unavailable`,
+  ].join(", ");
 }

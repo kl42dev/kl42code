@@ -1,5 +1,5 @@
 import * as Schema from "effect/Schema";
-import { EnvironmentId, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { EnvironmentId, NonNegativeInt, TrimmedNonEmptyString } from "./baseSchemas.ts";
 
 const TransferRouteUrl = Schema.String.check(
   Schema.isMaxLength(2048),
@@ -68,5 +68,7 @@ export const LinkedEnvironmentTransferResult = Schema.Struct({
       reason: Schema.String,
     }),
   ),
+  /** Links skipped because the requesting device already has them. Older servers omit it. */
+  excludedCount: Schema.optionalKey(NonNegativeInt),
 });
 export type LinkedEnvironmentTransferResult = typeof LinkedEnvironmentTransferResult.Type;

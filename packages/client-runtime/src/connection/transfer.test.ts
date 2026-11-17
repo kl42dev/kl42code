@@ -3,6 +3,7 @@ import { decodeEnvironmentTransfer } from "@t3tools/contracts";
 import {
   environmentTransferRouteLabel,
   environmentTransferUnavailableReason,
+  linkedEnvironmentTransferSummary,
   previewEnvironmentTransfer,
   prepareLinkedEnvironmentTransfer,
 } from "./transfer.ts";
@@ -166,10 +167,14 @@ it("filters saved environments from linked transfer results", () => {
         environments: [entry, ipEntry, { ...entry, environmentId: EnvironmentId.make("saved") }],
       },
       unavailable: [unavailable, { ...unavailable, environmentId: EnvironmentId.make("saved") }],
+      excludedCount: 4,
     },
     new Set([EnvironmentId.make("saved")]),
   );
   expect(result.transfer?.environments).toEqual([entry, ipEntry]);
+  expect(linkedEnvironmentTransferSummary(result)).toBe(
+    "2 new, 6 already on this device, 1 unavailable",
+  );
   expect(
     previewEnvironmentTransfer(result.transfer!, new Set(), Date.parse("2026-11-15T12:00:00Z")).map(
       (row) => row.status,
@@ -181,5 +186,11 @@ it("filters saved environments from linked transfer results", () => {
       result,
       new Set([entry.environmentId, ipEntry.environmentId, unavailable.environmentId]),
     ),
-  ).toEqual({ transfer: null, unavailable: [] });
+  ).toEqual({ transfer: null, unavailable: [], excludedCount: 9 });
+  // Older servers do not report what they skipped.
+  expect(
+    linkedEnvironmentTransferSummary(
+      prepareLinkedEnvironmentTransfer({ transfer: null, unavailable: [] }, new Set()),
+    ),
+  ).toBe("0 new, 0 unavailable");
 });

@@ -162,6 +162,21 @@ export function reconcileStackScreens<T extends { readonly key: string }>(
   return screens;
 }
 
+/**
+ * The retained screen that holds a slot successive pages share. Re-keying a mounted screen
+ * remounts it and drops its state, as when a Duo folds, so only an entering page takes the slot.
+ */
+export function slotScreenOwner(
+  owner: string | null,
+  previous: readonly { readonly key: string }[],
+  screens: readonly { readonly key: string }[],
+  candidate: { readonly key: string } | undefined,
+): string | null {
+  if (owner !== null && screens.some((route) => route.key === owner)) return owner;
+  if (!candidate || previous.some((route) => route.key === candidate.key)) return null;
+  return screens.some((route) => route.key === candidate.key) ? candidate.key : null;
+}
+
 /** Whether a route is presented over the stack (a sheet or modal) rather than pushed. */
 export function isPresentedRoute(options: { readonly presentation?: string } | undefined) {
   const presentation = options?.presentation;
