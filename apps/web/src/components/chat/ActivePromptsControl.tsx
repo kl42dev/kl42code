@@ -22,7 +22,6 @@ import {
   MenuGroup,
   MenuGroupLabel,
   MenuItem,
-  MenuItemDetail,
   MenuItemLabel,
   MenuPopup,
   MenuSeparator,
@@ -110,11 +109,12 @@ export function ActivePromptsControl(props: {
                 <span className="flex min-w-0 flex-col">
                   <span className="truncate">{choice.name}</span>
                   {!choice.available || choice.description ? (
-                    <MenuItemDetail>
+                    // One line each: providers can list many skills with long descriptions.
+                    <span className="truncate text-secondary-label text-xs">
                       {choice.available
                         ? choice.description
                         : "Not found; skipped until it is back"}
-                    </MenuItemDetail>
+                    </span>
                   ) : null}
                 </span>
               </MenuCheckboxItem>

@@ -6,6 +6,7 @@ import {
   toggleActivePrompt,
 } from "@t3tools/client-runtime/providerSkills";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+import { truncate } from "@t3tools/shared/String";
 import { Atom } from "effect/reactivity";
 
 import type { AppBarMenu } from "../../components/ui/AppBar.types";
@@ -79,7 +80,7 @@ export function useThreadActivePromptsMenu(input: {
             title: choice.name,
             ...(choice.available
               ? choice.description
-                ? { subtitle: choice.description }
+                ? { subtitle: truncate(choice.description.replace(/\s+/g, " "), 60) }
                 : {}
               : { subtitle: "Not found; skipped until it is back" }),
             selected: choice.pinned,
