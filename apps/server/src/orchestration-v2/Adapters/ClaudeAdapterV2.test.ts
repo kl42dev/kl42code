@@ -896,6 +896,53 @@ describe("ClaudeAdapterV2 device instructions", () => {
   });
 });
 
+describe("ClaudeAdapterV2 active prompts", () => {
+  it("adds active prompts at a prompt only when they changed since this process last added them", async () => {
+    const state: ClaudeAdapterV2.ClaudeActivePromptsState = {
+      pending: undefined,
+      injected: undefined,
+    };
+    const hook = ClaudeAdapterV2.makeClaudeActivePromptsHook(state);
+    const submit = () =>
+      hook(
+        {
+          hook_event_name: "UserPromptSubmit",
+          prompt: "Go.",
+          session_id: "native-thread-claude-active-prompts",
+          transcript_path: "/transcript.jsonl",
+          cwd: "/workspace",
+        },
+        undefined,
+        { signal: new AbortController().signal },
+      );
+    const added = (text: string) => ({
+      hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: text },
+    });
+    assert.deepEqual(await submit(), {});
+    state.pending = "<t3_active_prompts>A</t3_active_prompts>";
+    assert.deepEqual(await submit(), added("<t3_active_prompts>A</t3_active_prompts>"));
+    assert.deepEqual(await submit(), {});
+    state.pending = "<t3_active_prompts>B</t3_active_prompts>";
+    assert.deepEqual(await submit(), added("<t3_active_prompts>B</t3_active_prompts>"));
+    // Compaction clears what was added, so the next prompt restores it.
+    state.injected = undefined;
+    assert.deepEqual(await submit(), added("<t3_active_prompts>B</t3_active_prompts>"));
+
+    const registered = ClaudeAdapterV2.makeClaudeQueryOptions({
+      modelSelection: {
+        instanceId: ProviderInstanceId.make("claudeAgent"),
+        model: "claude-opus-5-5",
+      },
+      nativeThreadId: "native-thread-claude-active-prompts",
+      resume: false,
+      cwd: "/workspace",
+      environment: {},
+      activePromptsHook: hook,
+    }).hooks?.UserPromptSubmit;
+    assert.deepEqual(registered, [{ hooks: [hook] }]);
+  });
+});
+
 describe("ClaudeAdapterV2 context usage", () => {
   it("dates cache expiry from the request start, not the response end", () => {
     const usage = ClaudeAdapterV2.claudeProviderTurnTokenUsage(

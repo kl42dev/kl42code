@@ -4,6 +4,7 @@ import { T3_CODE_DEVICE_TOOL_INSTRUCTIONS } from "@t3tools/provider-core/server/
 import { describe, it } from "vite-plus/test";
 
 import {
+  buildCodexActivePromptsContext,
   buildCodexAdditionalContext,
   CODEX_ADDITIONAL_CONTEXT_VALUE_MAX_BYTES,
 } from "./CodexDeveloperInstructions.ts";
@@ -28,6 +29,26 @@ describe("buildCodexAdditionalContext", () => {
         }
       },
     );
+  });
+});
+
+describe("Codex active prompts context", () => {
+  it("splits a long block into ordered entries within the per-entry cap, on line ends", () => {
+    const line = "Prefer plain words and short sentences 🦊.\n";
+    const block = `<t3_active_prompts>\n${line.repeat(400)}</t3_active_prompts>`;
+    const context = buildCodexActivePromptsContext(block);
+    const keys = Object.keys(context);
+    NodeAssert.ok(keys.length > 1);
+    NodeAssert.deepEqual(keys, [...keys].toSorted());
+    for (const entry of Object.values(context)) {
+      NodeAssert.equal(entry.kind, "application");
+      NodeAssert.ok(
+        Buffer.byteLength(entry.value, "utf8") <= CODEX_ADDITIONAL_CONTEXT_VALUE_MAX_BYTES,
+      );
+    }
+    const values = Object.values(context).map((entry) => entry.value);
+    NodeAssert.equal(values.join(""), block);
+    for (const value of values.slice(0, -1)) NodeAssert.ok(value.endsWith("\n"));
   });
 });
 

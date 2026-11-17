@@ -1,3 +1,4 @@
+import { T3_ACTIVE_PROMPTS_PATH_ENV } from "@t3tools/provider-core/server/activePromptsFile";
 import { T3_LINKED_ENVIRONMENTS_ENV } from "@t3tools/provider-core/server/mcpSession";
 // No T3 imports inside the string; resolve Omp and typebox from the user's Omp install.
 import { t3OrchestrationInstructions } from "@t3tools/provider-core/server/orchestrationInstructions";
@@ -20,6 +21,7 @@ import { Type } from "@sinclair/typebox";
 const URL_ENV = ${JSON.stringify(T3_MCP_URL_ENV)};
 const TOKEN_ENV = ${JSON.stringify(T3_MCP_BEARER_ENV)};
 const RUNTIME_MODE_ENV = ${JSON.stringify(T3_OMP_RUNTIME_MODE_ENV)};
+const ACTIVE_PROMPTS_PATH_ENV = ${JSON.stringify(T3_ACTIVE_PROMPTS_PATH_ENV)};
 const ORCHESTRATION_INSTRUCTIONS = ${JSON.stringify(t3OrchestrationInstructions(false).trim())};
 const LINKED_ORCHESTRATION_INSTRUCTIONS = ${JSON.stringify(t3OrchestrationInstructions(true).trim())};
 const PROTOCOL = "2025-06-18";
@@ -47,6 +49,13 @@ type McpTool = {
 function env(name: string): string | undefined {
   const value = process.env[name];
   return value && value.length > 0 ? value : undefined;
+}
+
+// T3 rewrites this file before each prompt, so pinned skills follow the thread without a restart.
+async function activePrompts(): Promise<string> {
+  const path = env(ACTIVE_PROMPTS_PATH_ENV);
+  if (path === undefined) return "";
+  return (await NodeFSP.readFile(path, "utf8").catch(() => "")).trim();
 }
 
 function runtimeMode(): RuntimeMode {
@@ -251,7 +260,13 @@ export default async function t3McpExtension(omp: ExtensionAPI) {
   });
   const endpoint = env(URL_ENV);
   const token = env(TOKEN_ENV);
-  if (endpoint === undefined || token === undefined) return;
+  if (endpoint === undefined || token === undefined) {
+    omp.on("before_agent_start", async (event) => {
+      const active = await activePrompts();
+      return active === "" ? undefined : { systemPrompt: event.systemPrompt + "\\n\\n" + active };
+    });
+    return;
+  }
   const client = createMcpClient(endpoint, token);
   await client.connect(AbortSignal.timeout(10_000));
   const catalog = await client.listTools(AbortSignal.timeout(10_000));
@@ -272,8 +287,11 @@ export default async function t3McpExtension(omp: ExtensionAPI) {
       },
     });
   }
-  omp.on("before_agent_start", (event) => ({
-    systemPrompt: event.systemPrompt + "\\n\\n" + (process.env[${JSON.stringify(T3_LINKED_ENVIRONMENTS_ENV)}] === "true" ? LINKED_ORCHESTRATION_INSTRUCTIONS : ORCHESTRATION_INSTRUCTIONS),
-  }));
+  omp.on("before_agent_start", async (event) => {
+    const active = await activePrompts();
+    return {
+      systemPrompt: event.systemPrompt + "\\n\\n" + (process.env[${JSON.stringify(T3_LINKED_ENVIRONMENTS_ENV)}] === "true" ? LINKED_ORCHESTRATION_INSTRUCTIONS : ORCHESTRATION_INSTRUCTIONS) + (active === "" ? "" : "\\n\\n" + active),
+    };
+  });
 }
 `;

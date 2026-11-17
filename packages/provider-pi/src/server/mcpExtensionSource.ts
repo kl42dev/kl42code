@@ -1,3 +1,4 @@
+import { T3_ACTIVE_PROMPTS_PATH_ENV } from "@t3tools/provider-core/server/activePromptsFile";
 import { T3_LINKED_ENVIRONMENTS_ENV } from "@t3tools/provider-core/server/mcpSession";
 // No T3 imports inside the string; resolve Pi and typebox from the user's Pi install.
 import { t3OrchestrationInstructions } from "@t3tools/provider-core/server/orchestrationInstructions";
@@ -24,6 +25,7 @@ const URL_ENV = ${JSON.stringify(T3_MCP_URL_ENV)};
 const TOKEN_ENV = ${JSON.stringify(T3_MCP_BEARER_ENV)};
 const RUNTIME_MODE_ENV = ${JSON.stringify(T3_PI_RUNTIME_MODE_ENV)};
 const EXTENSION_PATH_ENV = ${JSON.stringify(T3_PI_MCP_EXTENSION_PATH_ENV)};
+const ACTIVE_PROMPTS_PATH_ENV = ${JSON.stringify(T3_ACTIVE_PROMPTS_PATH_ENV)};
 const ORCHESTRATION_INSTRUCTIONS = ${JSON.stringify(t3OrchestrationInstructions(false).trim())};
 const LINKED_ORCHESTRATION_INSTRUCTIONS = ${JSON.stringify(t3OrchestrationInstructions(true).trim())};
 const SERVICE_TIER_COMMAND = ${JSON.stringify(PI_T3_SERVICE_TIER_COMMAND)};
@@ -495,9 +497,13 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   });
 
   // Keep guidance in the system prompt so leading slash commands still expand.
-  pi.on("before_agent_start", (event, ctx) => {
+  pi.on("before_agent_start", async (event, ctx) => {
     reconcileDiscovery(ctx);
-    const instructions = process.env[${JSON.stringify(T3_LINKED_ENVIRONMENTS_ENV)}] === "true" ? LINKED_ORCHESTRATION_INSTRUCTIONS : ORCHESTRATION_INSTRUCTIONS;
+    // T3 rewrites this file before each prompt, so pinned skills follow the thread without a restart.
+    const activePromptsPath = process.env[ACTIVE_PROMPTS_PATH_ENV];
+    const active = activePromptsPath ? (await NodeFSP.readFile(activePromptsPath, "utf8").catch(() => "")).trim() : "";
+    const orchestration = process.env[${JSON.stringify(T3_LINKED_ENVIRONMENTS_ENV)}] === "true" ? LINKED_ORCHESTRATION_INSTRUCTIONS : ORCHESTRATION_INSTRUCTIONS;
+    const instructions = active === "" ? orchestration : orchestration + "\\n\\n" + active;
     const sections = event.systemPromptOptions?.sections;
     if (sections && typeof sections === "object" && event.systemPromptOptions?.forceSystemPrompt === undefined) {
       // A full prompt override bypasses Pi's later section rendering.

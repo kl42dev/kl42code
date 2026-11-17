@@ -81,6 +81,16 @@ describe("T3 device instructions", () => {
       "Again.",
     );
     assert.notInclude(t3AcpPromptWithInstructions({ prompt: "Hi.", state }), "## T3 Code devices");
+
+    const pinned = { ...state, activePrompts: "<t3_active_prompts>Pinned</t3_active_prompts>" };
+    assert.include(
+      t3AcpPromptWithInstructions({ prompt: "Go.", state: pinned, previousState: state }),
+      "<t3_active_prompts>Pinned</t3_active_prompts>",
+    );
+    assert.equal(
+      t3AcpPromptWithInstructions({ prompt: "Go.", state: pinned, previousState: pinned }),
+      "Go.",
+    );
   });
 });
 

@@ -61,3 +61,42 @@ export function buildCodexAdditionalContext(
     ...(tools ? { t3_code_tools: { kind: "application", value: tools } } : {}),
   };
 }
+
+/** Splits on line ends where it can, so each chunk stays under Codex's per-entry cap. */
+function splitCodexContextValue(
+  text: string,
+  maxBytes = CODEX_ADDITIONAL_CONTEXT_VALUE_MAX_BYTES,
+): ReadonlyArray<string> {
+  const encoder = new TextEncoder();
+  const chunks: Array<string> = [];
+  let current = "";
+  let currentBytes = 0;
+  // Code points, so a split never cuts a surrogate pair.
+  for (const char of text) {
+    const bytes = encoder.encode(char).length;
+    while (current !== "" && currentBytes + bytes > maxBytes) {
+      const lineEnd = current.lastIndexOf("\n");
+      // A carried-over tail that still has no room goes out whole.
+      const cut = lineEnd > 0 && lineEnd + 1 < current.length ? lineEnd + 1 : current.length;
+      chunks.push(current.slice(0, cut));
+      current = current.slice(cut);
+      currentBytes = encoder.encode(current).length;
+    }
+    current += char;
+    currentBytes += bytes;
+  }
+  if (current !== "") chunks.push(current);
+  return chunks;
+}
+
+/** Labs Active prompts as application context; Codex resends a key only when its value changes. */
+export function buildCodexActivePromptsContext(
+  activePrompts: string,
+): Record<string, V2TurnStartParams__AdditionalContextEntry> {
+  return Object.fromEntries(
+    splitCodexContextValue(activePrompts).map((value, index) => [
+      `t3_active_prompts_${String(index + 1).padStart(2, "0")}`,
+      { kind: "application" as const, value },
+    ]),
+  );
+}

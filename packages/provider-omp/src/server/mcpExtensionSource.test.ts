@@ -17,6 +17,7 @@ it.each([false, true])(
       execute: (id: string, params: unknown) => Promise<unknown>;
     }> = [];
     const calls: string[] = [];
+    let activePrompts = "";
     const source = NodeModule.stripTypeScriptTypes(
       OMP_T3_MCP_EXTENSION_SOURCE.replace(/^import .*;$/gm, "").replace(
         "export default async function",
@@ -30,8 +31,10 @@ it.each([false, true])(
           T3_MCP_BEARER_TOKEN: "fixture",
           T3_OMP_RUNTIME_MODE: "approval-required",
           T3_LINKED_ENVIRONMENTS: String(linkedEnvironmentsEnabled),
+          T3_ACTIVE_PROMPTS_PATH: "/fixture/active-prompts.md",
         },
       },
+      NodeFSP: { readFile: async () => activePrompts },
       AbortSignal,
       Type: { Unsafe: (schema: unknown) => schema },
       omp: {
@@ -65,6 +68,16 @@ it.each([false, true])(
     for (const tool of ["t3_environment_links", "t3_environment_link"]) {
       expect(prompt.systemPrompt.includes(tool)).toBe(linkedEnvironmentsEnabled);
     }
+    expect(prompt.systemPrompt).not.toContain("t3_active_prompts");
+    // T3 rewrites the file before each prompt; the hook reads it at every agent start.
+    activePrompts = "<t3_active_prompts>Pinned</t3_active_prompts>\n";
+    const pinned = (await hooks.get("before_agent_start")!(
+      { toolName: "", input: {}, systemPrompt: "base" },
+      { ui: { confirm: async () => true } },
+    )) as { systemPrompt: string };
+    expect(pinned.systemPrompt.endsWith("\n\n<t3_active_prompts>Pinned</t3_active_prompts>")).toBe(
+      true,
+    );
     const hook = hooks.get("tool_call")!;
     expect(
       await hook(

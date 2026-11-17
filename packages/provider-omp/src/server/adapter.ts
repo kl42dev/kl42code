@@ -1,3 +1,4 @@
+import { makeActivePromptsFile } from "@t3tools/provider-core/server/activePromptsFile";
 import { mergeOmpSubagentTranscript, type OmpSubagentTranscript } from "./subagentWork.ts";
 import { ompTodoSteps } from "./todo.ts";
 import { ompSessionLease, ompSessionIdentityMatches, ompSessionHeaderId } from "./takeover.ts";
@@ -497,6 +498,17 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
       const extensionPath = yield* provideCacheFs(
         materializeOmpT3McpExtension(host.paths.providerStatusCacheDir),
       );
+      const activePromptsFile = yield* makeActivePromptsFile().pipe(
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.mapError(
+          (cause) =>
+            new ProviderAdapter.ProviderAdapterOpenSessionError({
+              driver: OMP_PROVIDER,
+              providerSessionId: input.providerSessionId,
+              cause,
+            }),
+        ),
+      );
       const resolvedLaunchArgs = resolveOmpLaunchArgs(options.settings.launchArgs);
       if (!resolvedLaunchArgs.ok) {
         return yield* protocolError(resolvedLaunchArgs.message);
@@ -507,6 +519,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         mcpSession,
         extensionPath,
         runtimeMode: input.runtimePolicy.runtimeMode,
+        activePromptsPath: activePromptsFile.path,
       });
       const scopedLaunch = yield* agentScope.wrap({
         command: options.settings.binaryPath || "omp",
@@ -3734,6 +3747,15 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
               !continuation && compactCommand === null && !openPlanReview
                 ? yield* resolvePromptPayload(turnInput.message.text, turnInput.message.attachments)
                 : null;
+            if (payload !== null) {
+              yield* activePromptsFile
+                .write(turnInput.activePrompts)
+                .pipe(
+                  Effect.catch((cause) =>
+                    Effect.logWarning("Failed to write OMP active prompts.", { cause }),
+                  ),
+                );
+            }
             const todoState = yield* request({ type: "get_state" });
             setActiveModel(
               recordField(todoState, "model"),

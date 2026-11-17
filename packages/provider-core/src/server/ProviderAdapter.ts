@@ -554,6 +554,12 @@ export interface ProviderAdapterV2TurnInput {
   readonly modelSelection: ModelSelection;
   readonly runtimePolicy: ProviderAdapterV2RuntimePolicy;
   readonly appContext?: ReadonlyArray<{ readonly key: string; readonly text: string }>;
+  /**
+   * Labs Active prompts: the thread's pinned skills as one `<t3_active_prompts>` block, rendered
+   * for this turn. Absent when the setting is off or the thread never pinned a skill. Adapters
+   * deliver it as instructions that replace the previous turn's block.
+   */
+  readonly activePrompts?: string;
 }
 
 export type ProviderAdapterV2ResumeTurnInput = Omit<

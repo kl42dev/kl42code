@@ -1,3 +1,4 @@
+import { T3_ACTIVE_PROMPTS_PATH_ENV } from "@t3tools/provider-core/server/activePromptsFile";
 import { tokenizeCliArgs } from "@t3tools/shared/cliArgs";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -265,6 +266,8 @@ export function buildOmpRpcLaunch(input: {
   readonly disableExtensions?: boolean;
   readonly disableTools?: boolean;
   readonly runtimeMode?: "approval-required" | "auto-accept-edits" | "auto" | "full-access";
+  /** Labs Active prompts file the extension reads at each agent start. */
+  readonly activePromptsPath?: string;
 }): {
   readonly args: ReadonlyArray<string>;
   readonly env: NodeJS.ProcessEnv;
@@ -305,6 +308,7 @@ export function buildOmpRpcLaunch(input: {
   delete environment[T3_MCP_URL_ENV];
   delete environment[T3_MCP_BEARER_ENV];
   delete environment[T3_OMP_MCP_EXTENSION_PATH_ENV];
+  delete environment[T3_ACTIVE_PROMPTS_PATH_ENV];
 
   return {
     args,
@@ -312,6 +316,9 @@ export function buildOmpRpcLaunch(input: {
       ...environment,
       ...(hasT3Extension && input.extensionPath !== undefined
         ? { [T3_OMP_MCP_EXTENSION_PATH_ENV]: input.extensionPath }
+        : {}),
+      ...(hasT3Extension && input.activePromptsPath !== undefined
+        ? { [T3_ACTIVE_PROMPTS_PATH_ENV]: input.activePromptsPath }
         : {}),
       ...(hasT3Extension && input.runtimeMode !== undefined
         ? {

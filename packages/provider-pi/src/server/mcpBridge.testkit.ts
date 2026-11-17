@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Executes the shipped Pi extension at its native JavaScript boundary.
 import * as NodeCrypto from "node:crypto";
+import * as NodeFSP from "node:fs/promises";
 import * as NodeModule from "node:module";
 import * as NodePath from "node:path";
 import * as NodeVM from "node:vm";
@@ -50,6 +51,7 @@ export async function loadMcpBridge(
     readonly runtimeMode?: string;
     readonly linkedEnvironmentsEnabled?: boolean;
     readonly inputSchema?: Record<string, unknown>;
+    readonly activePromptsPath?: string;
   } = {},
 ) {
   const handlers = new Map<string, AgentStartHook>();
@@ -95,9 +97,13 @@ export async function loadMcpBridge(
         T3_PI_MCP_EXTENSION_PATH: "/fixture/pi-t3-extension.ts",
         T3_PI_RUNTIME_MODE: options.runtimeMode,
         T3_LINKED_ENVIRONMENTS: String(options.linkedEnvironmentsEnabled === true),
+        ...(options.activePromptsPath === undefined
+          ? {}
+          : { T3_ACTIVE_PROMPTS_PATH: options.activePromptsPath }),
       },
     },
     AbortSignal,
+    NodeFSP,
     NodeCrypto,
     NodePath,
     Type: { Unsafe: (schema: unknown) => schema },

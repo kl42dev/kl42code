@@ -94,6 +94,28 @@ describe("Pi orchestration prompt section", () => {
   });
 });
 
+describe("Pi active prompts", () => {
+  it("adds the file's current text at each agent start", async () => {
+    const directory = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-pi-active-"));
+    const activePromptsPath = NodePath.join(directory, "active-prompts.md");
+    try {
+      await NodeFSP.writeFile(activePromptsPath, "");
+      const bridge = await loadMcpBridge({ activePromptsPath });
+      const hook = bridge.handlers.get("before_agent_start")!;
+      const start = () => hook({ systemPrompt: "base" }, { ui: { notify: assert.fail } });
+      assert.notInclude((await start())!.systemPrompt, "t3_active_prompts");
+      await NodeFSP.writeFile(activePromptsPath, "<t3_active_prompts>A</t3_active_prompts>");
+      assert.include((await start())!.systemPrompt, "<t3_active_prompts>A</t3_active_prompts>");
+      await NodeFSP.writeFile(activePromptsPath, "<t3_active_prompts>B</t3_active_prompts>");
+      const changed = (await start())!.systemPrompt;
+      assert.include(changed, "<t3_active_prompts>B</t3_active_prompts>");
+      assert.notInclude(changed, "<t3_active_prompts>A");
+    } finally {
+      await NodeFSP.rm(directory, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("Pi project trust", () => {
   it.each([
     { name: "a trusted folder", trusted: true, argv: [], notices: 0 },
