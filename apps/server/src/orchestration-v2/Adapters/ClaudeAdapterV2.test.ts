@@ -916,7 +916,7 @@ describe("ClaudeAdapterV2 active prompts", () => {
         { signal: new AbortController().signal },
       );
     const added = (text: string) => ({
-      hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: text },
+      hookSpecificOutput: { hookEventName: "UserPromptSubmit" as const, additionalContext: text },
     });
     assert.deepEqual(await submit(), {});
     state.pending = "<t3_active_prompts>A</t3_active_prompts>";
