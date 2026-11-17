@@ -5,9 +5,13 @@
   "contributionRepository": "https://github.com/klukacin/t3code",
   "upstream": {
     "repository": "https://github.com/pingdotgg/t3code",
-    "commit": "1f45f14ae865f6e199a36328bb088d36960cf77c",
-    "tag": "v0.1.10-nightly.20261114.4695",
-    "additionalCommits": [],
+    "commit": "ea6d3fc30fb066635f31326f49b85cdee8fbf8d7",
+    "tag": "v0.1.11-nightly.20261117.4838",
+    "additionalCommits": [
+      "47888ec2269408b6e749d7d0bfa30e95a572ae52",
+      "8009cd8c3bc173a6baee11f2014357d7d120ad66",
+      "d085ee5d155064d98a27e4e936f0316b1d92e70e"
+    ],
     "integrationMode": "manual"
   },
   "versionPolicy": {

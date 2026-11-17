@@ -422,12 +422,25 @@ describe("resolveConfirmedSelectedRef", () => {
       "the claimed worktree still has it checked out",
       [{ ...listed, current: true }],
       "/worktree-b",
+      listed,
     ],
-    ["the claimed worktree has moved to another branch", [], null],
-    ["the claimed worktree lists it but not as current", [listed], null],
-    ["the read failed", null, null],
-  ] as const)("%s", (_label, refs, expected) => {
-    expect(resolveConfirmedSelectedRef(listed, refs === null ? null : { refs }).worktreePath).toBe(
+    ["the claimed worktree has moved to another branch", [], null, listed],
+    ["the claimed worktree lists it but not as current", [listed], null, listed],
+    ["the read failed", null, null, listed],
+    [
+      "a detached worktree has a new label at the same path",
+      [{ ...listed, name: "detached @ new", detachedHead: "new", current: true }],
+      "/worktree-b",
+      { ...listed, detachedHead: "old" },
+    ],
+    [
+      "a previously detached worktree now has a branch",
+      [{ ...listed, current: true }],
+      null,
+      { ...listed, detachedHead: "old" },
+    ],
+  ] as const)("%s", (_label, refs, expected, picked) => {
+    expect(resolveConfirmedSelectedRef(picked, refs === null ? null : { refs }).worktreePath).toBe(
       expected,
     );
   });

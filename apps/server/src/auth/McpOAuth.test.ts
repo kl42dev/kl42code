@@ -937,12 +937,20 @@ it.live(
           scopes: ["access:write", ...mcpClientScopes("full-access")],
         });
         const refusedGrant = yield* handler(
-          postJson("/api/auth/pairing-token", { scopes }, `Bearer ${restricted.token}`),
+          postJson(
+            "/api/auth/pairing-token",
+            { scopes, access: "full-access", purpose: "peer-link" },
+            `Bearer ${restricted.token}`,
+          ),
         );
         expect(refusedGrant.status).toBe(403);
         const owner = yield* auth.issueSession({ scopes: AuthStandardClientScopes });
         const approvedGrant = yield* handler(
-          postJson("/api/auth/pairing-token", { scopes }, `Bearer ${owner.token}`),
+          postJson(
+            "/api/auth/pairing-token",
+            { scopes, access: "full-access", purpose: "peer-link" },
+            `Bearer ${owner.token}`,
+          ),
         );
         expect(approvedGrant.status).toBe(200);
         const consent = yield* json<{ credential: string }>(approvedGrant);

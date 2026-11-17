@@ -296,10 +296,16 @@ export function resolveConfirmedSelectedRef(
   listedRef: VcsRef,
   freshRead: { readonly refs: ReadonlyArray<VcsRef> } | null,
 ): VcsRef {
-  const checkedOut =
-    freshRead?.refs.some((ref) => ref.name === listedRef.name && !ref.isRemote && ref.current) ??
-    false;
-  return checkedOut ? listedRef : { ...listedRef, worktreePath: null };
+  const checkedOut = freshRead?.refs.find((ref) =>
+    listedRef.detachedHead
+      ? ref.detachedHead && ref.worktreePath === listedRef.worktreePath && ref.current
+      : ref.name === listedRef.name && !ref.detachedHead && !ref.isRemote && ref.current,
+  );
+  return checkedOut
+    ? listedRef.detachedHead
+      ? checkedOut
+      : listedRef
+    : { ...listedRef, worktreePath: null };
 }
 
 export function resolveBranchSelectionTarget(input: {

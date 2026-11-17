@@ -339,7 +339,7 @@ afterEach(() => {
 
 describe("queued task operation access", () => {
   it("parks a connected read-only target, then delivers its unchanged queue after a grant", async () => {
-    const queued = message();
+    const queued = message({ interactionMode: "plan" });
     await state.manager.enqueue(queued);
     startDelivery();
     expect(state.start).not.toHaveBeenCalled();
@@ -348,6 +348,8 @@ describe("queued task operation access", () => {
     setOperateGrant("secondary", true);
     await runDrain();
     expect(state.start).toHaveBeenCalledOnce();
+    expect(state.start.mock.calls[0]?.[0].input.interactionMode).toBe("plan");
+    expect(state.interaction).not.toHaveBeenCalled();
     expect(remaining()).toEqual([]);
   });
 

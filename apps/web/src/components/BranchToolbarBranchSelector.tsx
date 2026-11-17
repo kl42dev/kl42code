@@ -442,11 +442,27 @@ export function BranchToolbarBranchSelector({
   // falls back to a real checkout, which Git refuses if the branch is checked out elsewhere.
   const latestSelectionIdRef = useRef(0);
   const readSelectedRef = async (worktreePath: string, listedRef: VcsRef): Promise<VcsRef> => {
-    const result = await readRefs({
-      environmentId,
-      input: { cwd: worktreePath, query: listedRef.name, refKind: "local", limit: 1 },
-    });
-    return resolveConfirmedSelectedRef(listedRef, result._tag === "Success" ? result.value : null);
+    let cursor: number | undefined;
+    for (;;) {
+      const result = await readRefs({
+        environmentId,
+        input: {
+          cwd: worktreePath,
+          refKind: "local",
+          ...(listedRef.detachedHead
+            ? { includeDetached: true }
+            : { query: listedRef.name, limit: 1 }),
+          ...(cursor === undefined ? { refresh: true } : { cursor }),
+        },
+      });
+      const confirmed = resolveConfirmedSelectedRef(
+        listedRef,
+        result._tag === "Success" ? result.value : null,
+      );
+      if (confirmed.worktreePath || result._tag !== "Success" || result.value.nextCursor === null)
+        return confirmed;
+      cursor = result.value.nextCursor;
+    }
   };
 
   const selectBranch = async (listedRef: VcsRef) => {
@@ -455,7 +471,7 @@ export function BranchToolbarBranchSelector({
 
     let latest = readLatestThreadState();
     if (isSelectingWorktreeBase) {
-      if (refName.detachedHead) return;
+      if (listedRef.detachedHead) return;
       if (latest.worktreePath) return;
       setThreadBranch(listedRef.name, null);
       setIsBranchMenuOpen(false);
@@ -471,6 +487,16 @@ export function BranchToolbarBranchSelector({
       : listedRef;
     // A later pick made while this one was confirming its worktree wins.
     if (selectionId !== latestSelectionIdRef.current) return;
+    if (listedRef.detachedHead && !refName.worktreePath) {
+      toastManager.add(
+        stackedThreadToast({
+          type: "error",
+          title: "Worktree unavailable",
+          description: "The detached worktree changed. Refresh and select it again.",
+        }),
+      );
+      return;
+    }
     latest = readLatestThreadState();
     const selectionTarget = resolveBranchSelectionTarget({
       activeProjectCwd,
@@ -628,7 +654,8 @@ export function BranchToolbarBranchSelector({
   const statusBranch = branchStatusQuery.data?.refName ?? null;
   const refreshRefsMissingStatusBranch = useEffectEvent((branch: string | null) => {
     if (isInitialBranchesLoadPending || branch === null) return;
-    if (branchByName.get(branch)?.current !== true) refreshStaleRefs();
+    if (!refs.some((ref) => !ref.detachedHead && ref.name === branch && ref.current))
+      refreshStaleRefs();
   });
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reloads refs from the server once per branch live status reports that they do not list as checked out
   useEffect(() => {
