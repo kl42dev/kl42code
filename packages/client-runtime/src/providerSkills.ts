@@ -377,3 +377,47 @@ export function createProviderWorkspaceSnapshotRefreshAtomFamily(input: {
   ): Atom.Atom<ProviderWorkspaceSnapshotRefreshState> =>
     family({ environmentId: target.environmentId, instanceId: target.instanceId, cwd: target.cwd });
 }
+
+export interface ActivePromptChoice {
+  readonly name: string;
+  readonly description: string | undefined;
+  readonly pinned: boolean;
+  /** False for a pinned name the provider no longer lists here; the server skips it. */
+  readonly available: boolean;
+}
+
+/** Pinned skills first, in pin order and including ones the provider dropped, then the rest. */
+export function activePromptChoices(
+  pinned: ReadonlyArray<string>,
+  skills: ReadonlyArray<ServerProviderSkill>,
+): ReadonlyArray<ActivePromptChoice> {
+  const enabled = dedupeProviderSkillsByName(skills.filter((skill) => skill.enabled));
+  const byName = new Map(enabled.map((skill) => [skill.name.trim().toLowerCase(), skill]));
+  const pinnedKeys = new Set(pinned.map((name) => name.trim().toLowerCase()));
+  const describe = (skill: ServerProviderSkill | undefined) =>
+    skill?.shortDescription ?? skill?.description;
+  return [
+    ...pinned.map((name) => {
+      const skill = byName.get(name.trim().toLowerCase());
+      return { name, description: describe(skill), pinned: true, available: skill !== undefined };
+    }),
+    ...enabled
+      .filter((skill) => !pinnedKeys.has(skill.name.trim().toLowerCase()))
+      .map((skill) => ({
+        name: skill.name,
+        description: describe(skill),
+        pinned: false,
+        available: true,
+      })),
+  ];
+}
+
+export function toggleActivePrompt(
+  pinned: ReadonlyArray<string>,
+  name: string,
+): ReadonlyArray<string> {
+  const key = name.trim().toLowerCase();
+  return pinned.some((candidate) => candidate.trim().toLowerCase() === key)
+    ? pinned.filter((candidate) => candidate.trim().toLowerCase() !== key)
+    : [...pinned, name];
+}

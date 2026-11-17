@@ -306,6 +306,16 @@ once the provider reports usage.
 Claude instances can also compact idle threads for you. See
 [compact long conversations](./providers-claude.md#compact-long-conversations).
 
+## Active prompts
+
+Turn on **Active prompts** in Settings > Labs to keep a skill's instructions in force for a whole
+thread instead of adding it to one message. On web and desktop, open **Active prompts** in the
+thread details panel; on mobile, use the pin menu in the thread's top bar. Check a skill to pin it
+and uncheck it, or choose **Unpin all**, to stop. A change applies from the thread's next message.
+Pins belong to the thread, so switching provider keeps them, but a skill the new provider doesn't
+list is skipped until it is available again. Turning the setting off keeps each thread's pins but
+stops sending them. Agents can also read and set pins with `t3_thread_configure`.
+
 ## Plan mode
 
 When the provider supports it, the composer shows a **Build**/**Plan** switch.

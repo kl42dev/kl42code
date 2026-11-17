@@ -23,6 +23,7 @@ export function LabsSettingsPanel() {
         {hasCloudPublicConfig() ? <GuestLinksRowWithSignIn /> : <GuestLinksRow />}
         <LinkedEnvironmentsRow />
         <PromptSuggestionsRow />
+        <ActivePromptsRow />
         <SimlockHostsRow />
         <FastWorktreeCheckoutRow />
       </SettingsSection>
@@ -184,6 +185,27 @@ function PromptSuggestionsRow() {
             updateSettings({ promptSuggestionsEnabled: Boolean(checked) })
           }
           aria-label="Suggest next prompt"
+        />
+      }
+    />
+  );
+}
+
+function ActivePromptsRow() {
+  const settings = useScopedSettings();
+  const updateSettings = useUpdateScopedSettings();
+  return (
+    <SettingsRow
+      serverScoped
+      {...searchableSetting("active-prompts-beta")}
+      settingKeys={["activePromptsEnabled"]}
+      description="Pin skills to a thread from its details panel so their instructions apply to every turn until you unpin them. Off keeps pins but sends nothing."
+      control={
+        <ScopedSwitch
+          settingKeys={["activePromptsEnabled"]}
+          checked={settings.activePromptsEnabled}
+          onCheckedChange={(checked) => updateSettings({ activePromptsEnabled: Boolean(checked) })}
+          aria-label="Active prompts"
         />
       }
     />

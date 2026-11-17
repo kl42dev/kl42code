@@ -542,6 +542,13 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: ["beta tab autocomplete predict next message claude codex ghost text"],
   },
   {
+    id: "active-prompts-beta",
+    title: "Active prompts",
+    to: "/settings/labs",
+    scope: "environment",
+    searchTerms: ["beta pin skill standing instructions every turn thread prompt"],
+  },
+  {
     id: "simlock-hosts",
     title: "Simlock device hosts (alpha)",
     to: "/settings/labs",

@@ -51,6 +51,13 @@ export function SettingsLabsRouteScreen() {
           description="Let agents on a machine work on your other machines, and theirs on it. Turn it on for each machine. While off, nothing new starts over a link; running tasks finish."
         />
         <MachineBetaSection
+          title="Active prompts"
+          icon="pin"
+          capability="activePrompts"
+          setting="activePromptsEnabled"
+          description="Pin skills to a thread from its menu so their instructions apply to every turn until you unpin them. Off keeps pins but sends nothing."
+        />
+        <MachineBetaSection
           title="Fast worktree checkout"
           icon="bolt.circle"
           capability="fastWorktreeCheckout"
@@ -238,7 +245,10 @@ export function NewThreadSettingsSection() {
   );
 }
 
-type MachineBetaSetting = "linkedEnvironmentsEnabled" | "fastWorktreeCheckout";
+type MachineBetaSetting =
+  | "linkedEnvironmentsEnabled"
+  | "fastWorktreeCheckout"
+  | "activePromptsEnabled";
 
 /** One switch per connected machine that offers the beta, since each machine's own setting decides. */
 function MachineBetaSection({
@@ -250,7 +260,7 @@ function MachineBetaSection({
 }: {
   readonly title: string;
   readonly icon: ComponentProps<typeof SettingsSwitchRow>["icon"];
-  readonly capability: "peerLinks" | "fastWorktreeCheckout";
+  readonly capability: "peerLinks" | "fastWorktreeCheckout" | "activePrompts";
   readonly setting: MachineBetaSetting;
   readonly description: string;
 }) {
@@ -284,10 +294,7 @@ function MachineBetaSection({
                 void updateSettings({
                   environmentId: environment.environmentId,
                   input: {
-                    patch:
-                      setting === "linkedEnvironmentsEnabled"
-                        ? { linkedEnvironmentsEnabled: value }
-                        : { fastWorktreeCheckout: value },
+                    patch: { [setting]: value },
                   },
                 })
               }

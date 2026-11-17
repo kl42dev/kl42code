@@ -9,6 +9,7 @@ import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import {
+  activePromptChoices,
   createProviderWorkspaceSnapshotRefreshAtomFamily,
   getProviderSkillsForSlashMenu,
   hasCompleteProviderWorkspaceSnapshot,
@@ -82,6 +83,24 @@ describe("getProviderSkillsForSlashMenu", () => {
     ];
 
     expect(getProviderSkillsForSlashMenu(skills, true)).toEqual([enabledSkill]);
+  });
+});
+
+describe("activePromptChoices", () => {
+  it("lists pins first, keeps a pin the provider dropped, and hides disabled skills", () => {
+    const choices = activePromptChoices(
+      ["Style", "gone"],
+      [
+        { name: "review", path: "/r/SKILL.md", enabled: true, description: "Review code" },
+        { name: "style", path: "/s/SKILL.md", enabled: true },
+        { name: "off", path: "/o/SKILL.md", enabled: false },
+      ],
+    );
+    expect(choices.map(({ name, pinned, available }) => [name, pinned, available])).toEqual([
+      ["Style", true, true],
+      ["gone", true, false],
+      ["review", false, true],
+    ]);
   });
 });
 
