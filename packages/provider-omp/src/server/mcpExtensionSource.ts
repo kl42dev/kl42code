@@ -309,8 +309,11 @@ export default async function t3McpExtension(omp: ExtensionAPI) {
   }
   omp.on("before_agent_start", async (event) => {
     const active = await activePrompts(omp, endpoint, token);
+    const extra = (process.env[${JSON.stringify(T3_LINKED_ENVIRONMENTS_ENV)}] === "true" ? LINKED_ORCHESTRATION_INSTRUCTIONS : ORCHESTRATION_INSTRUCTIONS) + (active === "" ? "" : "\\n\\n" + active);
+    // OMP 18.18+ passes the prompt as parts and keeps a returned string as one part; accept both.
+    const systemPrompt: string | string[] = event.systemPrompt;
     return {
-      systemPrompt: event.systemPrompt + "\\n\\n" + (process.env[${JSON.stringify(T3_LINKED_ENVIRONMENTS_ENV)}] === "true" ? LINKED_ORCHESTRATION_INSTRUCTIONS : ORCHESTRATION_INSTRUCTIONS) + (active === "" ? "" : "\\n\\n" + active),
+      systemPrompt: Array.isArray(systemPrompt) ? [...systemPrompt, extra] : systemPrompt + "\\n\\n" + extra,
     };
   });
 }

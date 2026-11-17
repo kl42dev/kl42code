@@ -8,7 +8,7 @@ it.each([false, true])(
   "registers MCP tools and gates linking guidance when enabled=%s",
   async (linkedEnvironmentsEnabled) => {
     type Hook = (
-      event: { toolName: string; input: unknown; systemPrompt?: string },
+      event: { toolName: string; input: unknown; systemPrompt?: string | string[] },
       ctx: { ui: { confirm: () => Promise<boolean> } },
     ) => Promise<unknown>;
     const hooks = new Map<string, Hook>();
@@ -83,33 +83,37 @@ it.each([false, true])(
       },
     });
     expect(registered.map((tool) => tool.name)).toEqual(["mcp__t3-code__write_note"]);
-    const prompt = (await hooks.get("before_agent_start")!(
-      { toolName: "", input: {}, systemPrompt: "base" },
-      { ui: { confirm: async () => true } },
-    )) as { systemPrompt: string };
-    for (const tool of ["t3_environment_links", "t3_environment_link"]) {
-      expect(prompt.systemPrompt.includes(tool)).toBe(linkedEnvironmentsEnabled);
-    }
-    expect(prompt.systemPrompt).not.toContain("t3_active_prompts");
-    // Each agent start asks T3, so a change made between starts shows on the next one.
-    const start = async () =>
+    const start = async (systemPrompt: string | string[]) =>
       (
         (await hooks.get("before_agent_start")!(
-          { toolName: "", input: {}, systemPrompt: "base" },
+          { toolName: "", input: {}, systemPrompt },
           { ui: { confirm: async () => true } },
-        )) as { systemPrompt: string }
+        )) as { systemPrompt: unknown }
       ).systemPrompt;
+    // OMP passes its system prompt as parts; a plain string is still accepted.
+    const plain = (await start(["base", "tools"])) as string[];
+    expect(plain.slice(0, 2)).toEqual(["base", "tools"]);
+    expect(plain).toHaveLength(3);
+    const instructions = plain[2]!;
+    for (const tool of ["t3_environment_links", "t3_environment_link"]) {
+      expect(instructions.includes(tool)).toBe(linkedEnvironmentsEnabled);
+    }
+    expect(instructions).not.toContain("t3_active_prompts");
+    expect(await start("base")).toBe(`base\n\n${instructions}`);
+    // Each agent start asks T3, so a change made between starts shows on the next one.
     activePrompts = () => "<t3_active_prompts>Pinned</t3_active_prompts>\n";
-    expect((await start()).endsWith("\n\n<t3_active_prompts>Pinned</t3_active_prompts>")).toBe(
-      true,
-    );
+    expect(await start(["base", "tools"])).toEqual([
+      "base",
+      "tools",
+      `${instructions}\n\n<t3_active_prompts>Pinned</t3_active_prompts>`,
+    ]);
     activePrompts = () => {
       throw new Error("T3 unreachable");
     };
     using _quiet = vi.spyOn(console, "error").mockImplementation(() => {});
-    expect(await start()).toBe(prompt.systemPrompt);
+    expect(await start(["base", "tools"])).toEqual(plain);
     expect(pulls).toEqual(
-      Array.from({ length: 3 }, () => ({
+      Array.from({ length: 4 }, () => ({
         url: "https://fixture.invalid/mcp/active-prompts",
         authorization: "Bearer fixture",
         body: {
