@@ -36,6 +36,7 @@ import {
   type PendingUserInputDraftAnswer,
 } from "@t3tools/client-runtime/state/pending-user-input";
 import type { PendingUserInput } from "../../lib/threadActivity";
+import { useOpenLoopbackLink } from "../browser/useOpenLoopbackLink";
 
 export interface PendingUserInputCardProps {
   readonly environmentId: EnvironmentId;
@@ -87,9 +88,12 @@ function QuestionText(props: {
   const markdown = useLiveThreadLinkLabels(props.markdown, props.environmentId);
   const navigation = useNavigation();
   const openPullRequest = useOpenPullRequest();
+  const openLoopbackLink = useOpenLoopbackLink();
   const openLink = (href: string) => {
     const link = resolveMarkdownLinkPresentation(href);
     if (link.kind !== "file") {
+      if (openLoopbackLink(href, { environmentId: props.environmentId, threadId: props.threadId }))
+        return;
       void openPullRequest(href);
       return;
     }

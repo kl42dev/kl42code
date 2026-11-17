@@ -139,6 +139,32 @@ export function useThreadServerBrowserTabs(input: {
   return { tabs: sessions, loaded: tabs.listed };
 }
 
+/** Resolves once the thread's tab list holds `tabId`, so the Browser screen opens on that tab. */
+export function awaitThreadBrowserTab(input: {
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  readonly tabId: string;
+}): Promise<void> {
+  const atom = threadPreviewTabsAtom(
+    scopedThreadKey({ environmentId: input.environmentId, threadId: input.threadId }),
+  );
+  return new Promise((resolve) => {
+    let found = false;
+    let unsubscribe: (() => void) | null = null;
+    unsubscribe = appAtomRegistry.subscribe(
+      atom,
+      (tabs) => {
+        if (found || !tabs.sessions.some((session) => session.tabId === input.tabId)) return;
+        found = true;
+        unsubscribe?.();
+        resolve();
+      },
+      { immediate: true },
+    );
+    if (found) unsubscribe();
+  });
+}
+
 // The earliest time the next access request may go out.
 const previewStreamNotBeforeAtom = Atom.family((environmentId: EnvironmentId) =>
   Atom.make(0).pipe(Atom.withLabel(`mobile-preview-stream-retry:${environmentId}`)),

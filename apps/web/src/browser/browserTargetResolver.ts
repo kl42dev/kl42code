@@ -1,9 +1,10 @@
 import type {
   BrowserNavigationTarget,
   EnvironmentId,
+  PreviewRuntime,
   PreviewUrlResolution,
 } from "@t3tools/contracts";
-import { isLoopbackHost, normalizePreviewUrl } from "@t3tools/shared/preview";
+import { isLoopbackHost, isLoopbackWebUrl, normalizePreviewUrl } from "@t3tools/shared/preview";
 import { isLocalLoopbackHost, isPrivateNetworkHost } from "@t3tools/shared/hostClassification";
 
 import type { ConnectionTarget } from "@t3tools/client-runtime/connection";
@@ -85,4 +86,15 @@ export function resolveDiscoveredServerUrl(environmentId: EnvironmentId, rawUrl:
   } catch {
     return rawUrl;
   }
+}
+
+/** Desktop-rendered tabs reach a remote environment's loopback servers through its network address. */
+export function resolvePreviewLinkUrl(
+  environmentId: EnvironmentId,
+  runtime: PreviewRuntime | undefined,
+  url: string,
+): string {
+  return runtime === "server" || !isLoopbackWebUrl(url)
+    ? url
+    : resolveDiscoveredServerUrl(environmentId, url);
 }

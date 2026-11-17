@@ -1,6 +1,7 @@
 import { Button } from "../../components/ui/Button";
 import * as Dialog from "../../components/ui/Dialog";
 import { useOpenPullRequest } from "../../native/useOpenPullRequest";
+import { useOpenLoopbackLink } from "../browser/useOpenLoopbackLink";
 import { useWorkspaceSettledContentWidth } from "../layout/workspace-content-width";
 import { ThreadMarkdownVideo, ThreadMediaVisibleContext } from "./ThreadMarkdownVideo";
 import { useMarkdownImageSource } from "../../native/useMarkdownImageSource";
@@ -2741,6 +2742,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
   const deviceType = useDeviceType();
   const duoColumns = useNativeWorkspaceColumnsSupported() && isDuoDevice(deviceType);
   const openPullRequest = useOpenPullRequest();
+  const openLoopbackLink = useOpenLoopbackLink();
   const navigation = useNavigation();
   const openLinkedThread = useOpenLinkedThread();
   const onOpenTurnDiff = useCallback(
@@ -3081,6 +3083,13 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     }
 
     if (presentation.href) {
+      if (
+        openLoopbackLink(presentation.href, {
+          environmentId: props.environmentId,
+          threadId: props.threadId,
+        })
+      )
+        return;
       if (/^https?:\/\//i.test(presentation.href) && isPdfFile({ name: presentation.href })) {
         openPreview(markdownLinkScope, {
           file: { kind: "pdf", uri: presentation.href, name: "Document.pdf" },

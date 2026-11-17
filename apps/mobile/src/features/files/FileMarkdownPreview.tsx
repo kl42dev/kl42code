@@ -33,6 +33,7 @@ import {
   type MarkdownImageRenderer,
   type NativeMarkdownTextStyle,
 } from "../../native/SelectableMarkdownText";
+import { useOpenLoopbackLink } from "../browser/useOpenLoopbackLink";
 import { fileRoutePathSegments, resolveWorkspaceFilePath } from "./filePath";
 
 interface MarkdownPreviewStyles {
@@ -86,6 +87,7 @@ export function FileMarkdownPreview(props: {
   readonly onRefresh?: () => Promise<void> | void;
 }) {
   const navigation = useNavigation();
+  const openLoopbackLink = useOpenLoopbackLink();
   const [isPullRefreshing, setIsPullRefreshing] = useState(false);
   const [expandedFile, setExpandedFile] = useState<FilePreviewSource | null>(null);
   const [expandedVideo, setExpandedVideo] = useState<VideoPreviewSource | null>(null);
@@ -218,7 +220,10 @@ export function FileMarkdownPreview(props: {
     openMedia(href, true);
   };
   const onLinkPress = (href: string) => {
-    if (!openMedia(href)) void tryOpenExternalUrl(href, "markdown-link");
+    if (openMedia(href)) return;
+    if (openLoopbackLink(href, { environmentId: props.environmentId, threadId: props.threadId }))
+      return;
+    void tryOpenExternalUrl(href, "markdown-link");
   };
 
   return (

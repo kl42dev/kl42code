@@ -10,6 +10,7 @@ import { useAtomCommand } from "~/state/use-atom-command";
 
 import {
   canOpenLinksInApp,
+  isRemoteEnvironmentThread,
   resolveBrowserLinkTargetPreference,
   resolveLinkTarget,
 } from "./browserLinkTarget";
@@ -37,6 +38,7 @@ export function useOpenLink(threadRef: ScopedThreadRef | null | undefined): (
       event: options.event ?? NO_MODIFIER,
       preference: await resolveBrowserLinkTargetPreference(),
       canOpenInApp: canOpenLinksInApp(targetThreadRef),
+      environmentIsRemote: isRemoteEnvironmentThread(targetThreadRef),
     });
     if (target === "app" && targetThreadRef) {
       const result = await openUrlInPreview({ threadRef: targetThreadRef, url, openPreview });

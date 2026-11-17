@@ -31,6 +31,7 @@ import {
 } from "~/rightPanelStore";
 
 import { resolveBrowserDefaults } from "./browserDefaults";
+import { resolvePreviewLinkUrl } from "./browserTargetResolver";
 
 export const isBrowserPreviewFile = (path: string): boolean =>
   /\.(?:html?|pdf)$/i.test(path.split(/[?#]/, 1)[0] ?? "");
@@ -82,7 +83,7 @@ export async function openUrlInPreview<E>(input: {
     environmentId: threadRef.environmentId,
     input: {
       threadId: threadRef.threadId,
-      url: input.url,
+      url: resolvePreviewLinkUrl(threadRef.environmentId, runtime, input.url),
       viewport: defaults.viewport,
       profileId: input.profileId ?? defaults.profileId,
       ...(runtime === undefined
