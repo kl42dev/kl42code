@@ -71,10 +71,6 @@
       "types": "./src/server/McpProviderSessions.ts",
       "import": "./src/server/McpProviderSessions.ts"
     },
-    "./server/activePromptsFile": {
-      "types": "./src/server/activePromptsFile.ts",
-      "import": "./src/server/activePromptsFile.ts"
-    },
     "./server/mcpSession": {
       "types": "./src/server/mcpSession.ts",
       "import": "./src/server/mcpSession.ts"

@@ -12962,10 +12962,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   return [false, current];
                 }
                 querySession.lastTurn = context;
-                // Continuations resume output without a prompt, so the hook would not run.
-                if (!isClaudeProviderContinuationTurn(turnInput)) {
-                  querySession.activePrompts.pending = turnInput.activePrompts;
-                }
+                // Continuations submit no prompt, but a compaction restore must use their block.
+                querySession.activePrompts.pending = turnInput.activePrompts;
                 return [true, current];
               });
               if (!attached) {

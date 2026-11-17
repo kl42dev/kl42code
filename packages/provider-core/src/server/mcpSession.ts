@@ -9,6 +9,12 @@ export const MCP_TOOL_EXPOSURE_HEADER = "t3-tool-exposure";
 
 export const T3_LINKED_ENVIRONMENTS_ENV = "T3_LINKED_ENVIRONMENTS";
 
+/**
+ * Below the T3 MCP endpoint, with the same bearer token: the caller thread's Labs Active prompts
+ * as plain text. OMP and Pi extensions read it at each agent start, native wakes included.
+ */
+export const T3_MCP_ACTIVE_PROMPTS_PATH = "/active-prompts";
+
 export interface McpProviderSessionConfig {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;

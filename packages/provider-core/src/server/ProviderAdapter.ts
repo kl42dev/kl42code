@@ -38,7 +38,6 @@ import {
 import * as Context from "effect/Context";
 import * as Schema from "effect/Schema";
 import type * as Effect from "effect/Effect";
-import type * as PlatformError from "effect/PlatformError";
 import type * as Scope from "effect/Scope";
 import type * as Stream from "effect/Stream";
 
@@ -556,10 +555,9 @@ export interface ProviderAdapterV2TurnInput {
   readonly runtimePolicy: ProviderAdapterV2RuntimePolicy;
   readonly appContext?: ReadonlyArray<{ readonly key: string; readonly text: string }>;
   /**
-   * Labs Active prompts: the thread's pinned skills as one `<t3_active_prompts>` block, rendered
-   * for this turn. Absent only when the thread never pinned a skill; with the setting off it is a
-   * short block revoking earlier ones. Adapters deliver it as instructions that replace the
-   * previous turn's block.
+   * Labs Active prompts as one `<t3_active_prompts>` block; absent only for a never-pinned thread,
+   * a short revocation when Labs is off. It replaces the previous turn's block. OMP and Pi ignore
+   * it: their extensions pull it at each agent start, native wakes included.
    */
   readonly activePrompts?: string;
 }
@@ -763,13 +761,6 @@ export interface ProviderAdapterV2SessionRuntime {
     readonly providerThread: OrchestrationV2ProviderThread;
     readonly taskId: string;
   }) => Effect.Effect<void, ProviderAdapterV2Error>;
-  /**
-   * Replaces Labs Active prompts between turns, for agents that can start without a T3 turn
-   * (native wakes). Fails once the session is closed.
-   */
-  readonly syncActivePrompts?: (
-    activePrompts: string | undefined,
-  ) => Effect.Effect<void, PlatformError.PlatformError>;
   /**
    * Marks or unmarks background tasks the agent will resume from, using the ids the agent saw.
    * Ids not running on this provider thread come back unmatched and change nothing.

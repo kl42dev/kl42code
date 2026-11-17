@@ -1,5 +1,7 @@
-import { T3_ACTIVE_PROMPTS_PATH_ENV } from "@t3tools/provider-core/server/activePromptsFile";
-import { T3_LINKED_ENVIRONMENTS_ENV } from "@t3tools/provider-core/server/mcpSession";
+import {
+  T3_LINKED_ENVIRONMENTS_ENV,
+  T3_MCP_ACTIVE_PROMPTS_PATH,
+} from "@t3tools/provider-core/server/mcpSession";
 // No T3 imports inside the string; resolve Pi and typebox from the user's Pi install.
 import { t3OrchestrationInstructions } from "@t3tools/provider-core/server/orchestrationInstructions";
 
@@ -25,7 +27,7 @@ const URL_ENV = ${JSON.stringify(T3_MCP_URL_ENV)};
 const TOKEN_ENV = ${JSON.stringify(T3_MCP_BEARER_ENV)};
 const RUNTIME_MODE_ENV = ${JSON.stringify(T3_PI_RUNTIME_MODE_ENV)};
 const EXTENSION_PATH_ENV = ${JSON.stringify(T3_PI_MCP_EXTENSION_PATH_ENV)};
-const ACTIVE_PROMPTS_PATH_ENV = ${JSON.stringify(T3_ACTIVE_PROMPTS_PATH_ENV)};
+const ACTIVE_PROMPTS_PATH = ${JSON.stringify(T3_MCP_ACTIVE_PROMPTS_PATH)};
 const ORCHESTRATION_INSTRUCTIONS = ${JSON.stringify(t3OrchestrationInstructions(false).trim())};
 const LINKED_ORCHESTRATION_INSTRUCTIONS = ${JSON.stringify(t3OrchestrationInstructions(true).trim())};
 const SERVICE_TIER_COMMAND = ${JSON.stringify(PI_T3_SERVICE_TIER_COMMAND)};
@@ -170,6 +172,22 @@ function isMcpToolError(result: unknown): boolean {
     "isError" in result &&
     result.isError === true
   );
+}
+
+// Asked at every agent start, so a pin or Labs change reaches native wakes too. On failure the
+// start goes on without them.
+async function activePrompts(endpoint: string, token: string): Promise<string> {
+  try {
+    const response = await fetch(endpoint + ACTIVE_PROMPTS_PATH, {
+      headers: { authorization: token.startsWith("Bearer ") ? token : \`Bearer \${token}\` },
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!response.ok) throw new Error(\`HTTP \${response.status}\`);
+    return (await response.text()).trim();
+  } catch (error) {
+    console.error(\`t3-code active prompts unavailable: \${error instanceof Error ? error.message : String(error)}\`);
+    return "";
+  }
 }
 
 function createMcpClient(endpoint: string, token: string) {
@@ -499,9 +517,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   // Keep guidance in the system prompt so leading slash commands still expand.
   pi.on("before_agent_start", async (event, ctx) => {
     reconcileDiscovery(ctx);
-    // T3 rewrites this file before each prompt, so pinned skills follow the thread without a restart.
-    const activePromptsPath = process.env[ACTIVE_PROMPTS_PATH_ENV];
-    const active = activePromptsPath ? (await NodeFSP.readFile(activePromptsPath, "utf8").catch(() => "")).trim() : "";
+    const active = await activePrompts(endpoint, token);
     const orchestration = process.env[${JSON.stringify(T3_LINKED_ENVIRONMENTS_ENV)}] === "true" ? LINKED_ORCHESTRATION_INSTRUCTIONS : ORCHESTRATION_INSTRUCTIONS;
     const instructions = active === "" ? orchestration : orchestration + "\\n\\n" + active;
     const sections = event.systemPromptOptions?.sections;

@@ -1934,9 +1934,6 @@ export const layer: Layer.Layer<
           appThread: input.appThread,
           instanceId: input.modelSelection.instanceId,
           cwd: input.runtimePolicy.cwd ?? null,
-          ...(input.session.syncActivePrompts === undefined
-            ? {}
-            : { syncLive: input.session.syncActivePrompts }),
         });
         const turnInput = {
           appThread: input.appThread,

@@ -34,6 +34,7 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as AssetSigner from "../assets/AssetSigner.ts";
+import * as ActivePrompts from "../provider/ActivePrompts.ts";
 import * as DocumentText from "../provider/DocumentText.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
@@ -1298,6 +1299,84 @@ it.effect("admits provider and OAuth client credentials and points only clients 
           (span) => span.name.startsWith("mcp.tool.") || span.name.startsWith("McpServer."),
         ),
       ).toEqual([]);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("answers an agent's pull of its own thread's active prompts with its MCP token", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const providerToken = "providerTokenWithoutDots";
+      const clientToken = "client-payload.client-signature";
+      const asked: Array<unknown> = [];
+      yield* HttpRouter.serve(
+        McpHttpServer.layerActivePromptsRoute.pipe(
+          Layer.provide(
+            Layer.mock(ActivePrompts.ActivePrompts)({
+              forThread: (input) =>
+                Effect.sync(() => {
+                  asked.push(input);
+                  return "<t3_active_prompts>Pinned</t3_active_prompts>";
+                }),
+            }),
+          ),
+          Layer.provide(ServerSettings.layerTest()),
+          Layer.provide(
+            Layer.mock(McpSessionRegistry.McpSessionRegistry)({
+              resolve: (token) =>
+                Effect.succeed(
+                  token === providerToken
+                    ? {
+                        environmentId,
+                        requestNamespace: "provider-session",
+                        thread: {
+                          threadId,
+                          providerSessionId: "provider-session",
+                          providerInstanceId: ProviderInstanceId.make("omp"),
+                        },
+                        client: undefined,
+                        capabilities: new Set<McpInvocationContext.McpCapability>(),
+                        issuedAt: 1,
+                      }
+                    : undefined,
+                ),
+            }),
+          ),
+          Layer.provide(
+            Layer.succeed(McpHttpServer.McpClientAuthenticator, {
+              authenticate: (request) =>
+                Effect.succeed(
+                  request.headers.authorization === `Bearer ${clientToken}`
+                    ? {
+                        environmentId,
+                        requestNamespace: "client:session-1",
+                        thread: undefined,
+                        client: { sessionId: "session-1", label: "Claude Code", access: "auto" },
+                        capabilities: new Set<McpInvocationContext.McpCapability>(),
+                        issuedAt: 1,
+                      }
+                    : undefined,
+                ),
+            }),
+          ),
+        ),
+        { disableListenLog: true, disableLogger: true },
+      ).pipe(Layer.build);
+      const httpClient = yield* HttpClient.HttpClient;
+      const pull = (token: string | undefined) =>
+        httpClient.get("/mcp/active-prompts", {
+          headers: token === undefined ? {} : { authorization: `Bearer ${token}` },
+        });
+
+      const answered = yield* pull(providerToken);
+      expect(answered.status).toBe(200);
+      expect(yield* answered.text).toBe("<t3_active_prompts>Pinned</t3_active_prompts>");
+      expect(asked).toEqual([{ threadId, instanceId: ProviderInstanceId.make("omp") }]);
+      expect((yield* pull(undefined)).status).toBe(401);
+      expect((yield* pull("deadProviderToken")).status).toBe(401);
+      // An outside client has no thread of its own to read.
+      expect((yield* pull(clientToken)).status).toBe(404);
+      expect(asked).toHaveLength(1);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

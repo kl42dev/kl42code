@@ -1,5 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Execute the shipped extension at its native JavaScript boundary.
-import { expect, it } from "@effect/vitest";
+import { expect, it, vi } from "@effect/vitest";
 import * as NodeModule from "node:module";
 import * as NodeVM from "node:vm";
 import { OMP_T3_MCP_EXTENSION_SOURCE } from "./mcpExtensionSource.ts";
@@ -17,7 +17,8 @@ it.each([false, true])(
       execute: (id: string, params: unknown) => Promise<unknown>;
     }> = [];
     const calls: string[] = [];
-    let activePrompts = "";
+    let activePrompts: () => string = () => "";
+    const pulls: Array<{ url: string; authorization: string }> = [];
     const source = NodeModule.stripTypeScriptTypes(
       OMP_T3_MCP_EXTENSION_SOURCE.replace(/^import .*;$/gm, "").replace(
         "export default async function",
@@ -31,17 +32,23 @@ it.each([false, true])(
           T3_MCP_BEARER_TOKEN: "fixture",
           T3_OMP_RUNTIME_MODE: "approval-required",
           T3_LINKED_ENVIRONMENTS: String(linkedEnvironmentsEnabled),
-          T3_ACTIVE_PROMPTS_PATH: "/fixture/active-prompts.md",
         },
       },
-      NodeFSP: { readFile: async () => activePrompts },
       AbortSignal,
+      console,
       Type: { Unsafe: (schema: unknown) => schema },
       omp: {
         on: (name: string, hook: Hook) => hooks.set(name, hook),
         registerTool: (tool: (typeof registered)[number]) => registered.push(tool),
       },
-      fetch: async (_url: string, options: { body: string }) => {
+      fetch: async (
+        url: string,
+        options: { body?: string; headers: { authorization: string } },
+      ) => {
+        if (options.body === undefined) {
+          pulls.push({ url, authorization: options.headers.authorization });
+          return new Response(activePrompts());
+        }
         const request = JSON.parse(options.body) as { id: number; method: string };
         calls.push(request.method);
         return new Response(
@@ -69,14 +76,28 @@ it.each([false, true])(
       expect(prompt.systemPrompt.includes(tool)).toBe(linkedEnvironmentsEnabled);
     }
     expect(prompt.systemPrompt).not.toContain("t3_active_prompts");
-    // T3 rewrites the file before each prompt; the hook reads it at every agent start.
-    activePrompts = "<t3_active_prompts>Pinned</t3_active_prompts>\n";
-    const pinned = (await hooks.get("before_agent_start")!(
-      { toolName: "", input: {}, systemPrompt: "base" },
-      { ui: { confirm: async () => true } },
-    )) as { systemPrompt: string };
-    expect(pinned.systemPrompt.endsWith("\n\n<t3_active_prompts>Pinned</t3_active_prompts>")).toBe(
+    // Each agent start asks T3, so a change made between starts shows on the next one.
+    const start = async () =>
+      (
+        (await hooks.get("before_agent_start")!(
+          { toolName: "", input: {}, systemPrompt: "base" },
+          { ui: { confirm: async () => true } },
+        )) as { systemPrompt: string }
+      ).systemPrompt;
+    activePrompts = () => "<t3_active_prompts>Pinned</t3_active_prompts>\n";
+    expect((await start()).endsWith("\n\n<t3_active_prompts>Pinned</t3_active_prompts>")).toBe(
       true,
+    );
+    activePrompts = () => {
+      throw new Error("T3 unreachable");
+    };
+    using _quiet = vi.spyOn(console, "error").mockImplementation(() => {});
+    expect(await start()).toBe(prompt.systemPrompt);
+    expect(pulls).toEqual(
+      Array.from({ length: 3 }, () => ({
+        url: "https://fixture.invalid/mcp/active-prompts",
+        authorization: "Bearer fixture",
+      })),
     );
     const hook = hooks.get("tool_call")!;
     expect(

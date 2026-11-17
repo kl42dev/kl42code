@@ -2,21 +2,24 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
   DEFAULT_SERVER_SETTINGS,
+  type OrchestrationV2AppThread,
+  ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
   type ServerProvider,
   type ServerProviderSkill,
-  type ServerSettings as ServerSettingsValue,
   ThreadId,
 } from "@t3tools/contracts";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Path from "effect/Path";
-import * as PubSub from "effect/PubSub";
-import * as Queue from "effect/Queue";
-import * as Stream from "effect/Stream";
 
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ActivePrompts from "./ActivePrompts.ts";
 import { ProviderRegistry } from "./ProviderRegistry.ts";
@@ -66,6 +69,12 @@ const writeSkill = Effect.fn(function* (root: string, name: string, contents: st
   return { directory, file };
 });
 
+// Turn resolution receives its thread and cwd; only pulls read the stores.
+const layerUnusedStores = Layer.mergeAll(
+  Layer.mock(ProjectionStore.ProjectionStoreV2)({}),
+  Layer.mock(ProjectStore.ProjectStoreV2)({}),
+);
+
 const forTurn = (input: {
   readonly enabled: boolean;
   readonly providers: ReadonlyArray<ServerProvider>;
@@ -98,6 +107,7 @@ const forTurn = (input: {
                   return input.refreshed ?? input.providers;
                 }),
             }),
+            layerUnusedStores,
           ),
         ),
       ),
@@ -245,70 +255,122 @@ it.layer(NodeServices.layer)("ActivePrompts.forTurn", (it) => {
     }),
   );
 
-  it.effect("keeps a live session's active prompts current when pins or Labs change", () =>
+  it.effect("logs unavailable pins once per change, not every turn", () => {
+    const warnings: Array<unknown> = [];
+    const logger = Logger.make(({ logLevel, message }) => {
+      if (logLevel === "Warn") warnings.push(message);
+    });
+    return Effect.gen(function* () {
+      const service = yield* ActivePrompts.ActivePrompts;
+      const turn = (pins: ReadonlyArray<string>) =>
+        service.forTurn({
+          appThread: { id: threadId, activePromptSkills: pins },
+          instanceId,
+          cwd: null,
+        });
+      yield* turn(["missing"]);
+      yield* turn(["missing"]);
+      assert.lengthOf(warnings, 1);
+      yield* turn(["missing", "gone"]);
+      assert.lengthOf(warnings, 2);
+      yield* turn(["missing"]);
+      assert.lengthOf(warnings, 3);
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          ActivePrompts.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                ServerSettings.layerTest({ activePromptsEnabled: true }),
+                Layer.mock(ProviderRegistry)({ getProviders: Effect.succeed([makeProvider({})]) }),
+                layerUnusedStores,
+              ),
+            ),
+          ),
+          Logger.layer([logger], { mergeWithExisting: false }),
+        ),
+      ),
+    );
+  });
+});
+
+const projectId = ProjectId.make("project:active-prompts");
+
+// What an OMP or Pi agent start pulls: the stored thread at that moment, nothing kept between pulls.
+it.layer(NodeServices.layer)("ActivePrompts.forThread", (it) => {
+  it.effect("answers each pull from the current pins, Labs setting and thread cwd", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-active-prompts-" });
       const review = yield* writeSkill(root, "review", "Always check the tests.");
-      const providers = [
-        makeProvider({ skills: [{ name: "review", path: review.file, enabled: true }] }),
-      ];
-      let enabled = true;
-      const changes = yield* PubSub.unbounded<ServerSettingsValue>();
-      const synced = yield* Queue.unbounded<string | undefined>();
+      const skills = [{ name: "review", path: review.file, enabled: true }];
+      let stored: Pick<
+        OrchestrationV2AppThread,
+        "id" | "projectId" | "worktreePath" | "activePromptSkills"
+      > = { id: threadId, projectId, worktreePath: null, activePromptSkills: ["review"] };
+      let labsOn = true;
+      const refreshCwds: Array<string> = [];
+      // Held only for the first pull, as a slow provider scan would hold it.
+      const scanStarted = yield* Deferred.make<void>();
+      const releaseScan = yield* Deferred.make<void>();
+      let held = true;
       const layer = ActivePrompts.layer.pipe(
         Layer.provide(
           Layer.mergeAll(
             Layer.mock(ServerSettings.ServerSettingsService)({
               getSettings: Effect.sync(() => ({
                 ...DEFAULT_SERVER_SETTINGS,
-                activePromptsEnabled: enabled,
+                activePromptsEnabled: labsOn,
               })),
-              subscribeChanges: PubSub.subscribe(changes).pipe(
-                Effect.map((subscription) => Stream.fromSubscription(subscription)),
-              ),
             }),
             Layer.mock(ProviderRegistry)({
-              getProviders: Effect.succeed(providers),
-              refreshWorkspaceSnapshot: () => Effect.succeed(providers),
+              refreshWorkspaceSnapshot: ({ cwd }) =>
+                Effect.gen(function* () {
+                  refreshCwds.push(cwd);
+                  if (held) {
+                    held = false;
+                    yield* Deferred.succeed(scanStarted, undefined);
+                    yield* Deferred.await(releaseScan);
+                  }
+                  return [makeProvider({ workspace: { cwd, skills } })];
+                }),
+            }),
+            Layer.mock(ProjectionStore.ProjectionStoreV2)({
+              getThread: () => Effect.sync(() => stored as OrchestrationV2AppThread),
+            }),
+            Layer.mock(ProjectStore.ProjectStoreV2)({
+              get: () => Effect.succeedSome({ workspaceRoot: "/repo" } as ProjectStore.ProjectRow),
             }),
           ),
         ),
       );
       yield* Effect.gen(function* () {
         const service = yield* ActivePrompts.ActivePrompts;
-        const first = yield* service.forTurn({
-          appThread: { id: threadId, activePromptSkills: ["review"] },
-          instanceId,
-          cwd: null,
-          syncLive: (text) => Queue.offer(synced, text),
-        });
-        assert.include(first!, "Always check the tests.");
+        const pull = service.forThread({ threadId, instanceId });
 
-        // A pin change between turns reaches the session before its next native start.
-        yield* service.syncThread({ id: threadId, activePromptSkills: [] });
-        assert.include((yield* Queue.take(synced))!, "Earlier active prompts no longer apply.");
-        yield* service.syncThread({ id: threadId, activePromptSkills: ["review"] });
-        assert.include((yield* Queue.take(synced))!, "Always check the tests.");
-
-        // Labs off revokes the pins without sending bodies; on again restores them.
-        enabled = false;
-        yield* PubSub.publish(changes, { ...DEFAULT_SERVER_SETTINGS, activePromptsEnabled: false });
-        const revoked = yield* Queue.take(synced);
+        // A pull started before a change, still waiting on its scan.
+        const stale = yield* Effect.forkChild(pull);
+        yield* Deferred.await(scanStarted);
+        labsOn = false;
+        const revoked = yield* pull;
         assert.include(revoked!, "Earlier active prompts no longer apply.");
         assert.notInclude(revoked!, "Always check the tests.");
-        enabled = true;
-        yield* PubSub.publish(changes, { ...DEFAULT_SERVER_SETTINGS, activePromptsEnabled: true });
-        assert.include((yield* Queue.take(synced))!, "Always check the tests.");
+        yield* Deferred.succeed(releaseScan, undefined);
+        // The older answer serves only the start that asked; it is not kept for later starts.
+        assert.include((yield* Fiber.join(stale))!, "Always check the tests.");
+        assert.include((yield* pull)!, "Earlier active prompts no longer apply.");
 
-        // A thread whose next turn runs on a session without live sync is no longer tracked.
-        yield* service.forTurn({
-          appThread: { id: threadId, activePromptSkills: ["review"] },
-          instanceId,
-          cwd: null,
-        });
-        yield* service.syncThread({ id: threadId, activePromptSkills: [] });
-        assert.equal(yield* Queue.size(synced), 0);
+        labsOn = true;
+        assert.include((yield* pull)!, "Always check the tests.");
+        stored = { ...stored, activePromptSkills: [] };
+        assert.include((yield* pull)!, "Earlier active prompts no longer apply.");
+        stored = { ...stored, activePromptSkills: undefined };
+        assert.isUndefined(yield* pull);
+
+        // The turn's cwd: the worktree when there is one, else the project root.
+        stored = { ...stored, worktreePath: "/repo/.wt/feature", activePromptSkills: ["review"] };
+        assert.include((yield* pull)!, "Always check the tests.");
+        assert.deepEqual(refreshCwds, ["/repo", "/repo", "/repo/.wt/feature"]);
       }).pipe(Effect.provide(layer));
     }),
   );

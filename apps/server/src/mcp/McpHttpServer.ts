@@ -34,6 +34,7 @@ import * as HtmlRender from "../htmlRender/HtmlRender.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as PullRequestWatchService from "../pullRequest/PullRequestWatchService.ts";
+import * as ActivePrompts from "../provider/ActivePrompts.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as AnalyticsService from "../telemetry/AnalyticsService.ts";
 import {
@@ -47,7 +48,10 @@ import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
 import * as McpToolExposure from "./McpToolExposure.ts";
-import { MCP_TOOL_EXPOSURE_HEADER } from "@t3tools/provider-core/server/mcpSession";
+import {
+  MCP_TOOL_EXPOSURE_HEADER,
+  T3_MCP_ACTIVE_PROMPTS_PATH,
+} from "@t3tools/provider-core/server/mcpSession";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
 import { PreviewControlsToolkit } from "./toolkits/previewControls/tools.ts";
 import * as PreviewControlsHandlers from "./toolkits/previewControls/handlers.ts";
@@ -291,6 +295,26 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
 const layerMcpAuthMiddleware = HttpRouter.middleware<{
   provides: McpInvocationContext.McpInvocationContext;
 }>()(makeMcpAuthMiddleware).layer;
+
+/** Extensions pull at agent start, so a pin or Labs change made between turns reaches a native wake. */
+export const layerActivePromptsRoute = Layer.unwrap(
+  Effect.gen(function* () {
+    const activePrompts = yield* ActivePrompts.ActivePrompts;
+    return HttpRouter.add(
+      "GET",
+      `/mcp${T3_MCP_ACTIVE_PROMPTS_PATH}`,
+      Effect.gen(function* () {
+        const caller = (yield* McpInvocationContext.McpInvocationContext).thread;
+        if (caller === undefined) return HttpServerResponse.empty({ status: 404 });
+        const text = yield* activePrompts.forThread({
+          threadId: caller.threadId,
+          instanceId: caller.providerInstanceId,
+        });
+        return HttpServerResponse.text(text ?? "", { headers: { "cache-control": "no-store" } });
+      }),
+    );
+  }),
+).pipe(Layer.provide(layerMcpAuthMiddleware));
 
 /** Claude Code spills oversized results to files, losing locators; bound both text and its preferred structuredContent. */
 export const MAX_SNAPSHOT_TEXT_BYTES = 20_000;

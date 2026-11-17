@@ -114,6 +114,8 @@ import {
 } from "../../provider/ClaudeCodeModelRoutes.ts";
 import { resolveProviderCatalog } from "../../provider/ModelManifest.ts";
 import * as ActivePrompts from "../../provider/ActivePrompts.ts";
+import * as ProjectionStore from "../ProjectionStore.ts";
+import * as ProjectStore from "../ProjectStore.ts";
 import { ProviderRegistry } from "../../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
@@ -9441,9 +9443,10 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                       ...DEFAULT_SERVER_SETTINGS,
                       activePromptsEnabled: labsOn,
                     })),
-                    subscribeChanges: Effect.succeed(Stream.empty),
                   }),
                   Layer.mock(ProviderRegistry)({ getProviders: Effect.succeed([provider]) }),
+                  Layer.mock(ProjectionStore.ProjectionStoreV2)({}),
+                  Layer.mock(ProjectStore.ProjectStoreV2)({}),
                 ),
               ),
             ),
@@ -9484,7 +9487,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
               { signal: new AbortController().signal },
             ),
           ).pipe(Effect.map(hookContext));
-        const runTurn = Effect.fnUntraced(function* (ordinal: number) {
+        const runTurn = Effect.fnUntraced(function* (ordinal: number, continuation = false) {
           const text = yield* activePrompts.forTurn(base);
           yield* harness.runtime.startTurn({
             ...makeClaudeTestTurnInput({
@@ -9496,10 +9499,14 @@ describe("ClaudeAdapterV2 background wake turns", () => {
               attachments: [],
               providerTurnOrdinal: ordinal,
               nativeThreadHasTurns: ordinal > 1,
+              ...(continuation
+                ? { messageCreatedBy: "agent" as const, messageCreationSource: "provider" as const }
+                : {}),
             }),
             ...(text === undefined ? {} : { activePrompts: text }),
           });
-          return yield* submit();
+          // A provider continuation offers no prompt, so the submit hook does not run.
+          return continuation ? undefined : yield* submit();
         });
         const finishTurn = (uuid: string) =>
           harness
@@ -9533,6 +9540,15 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         labsOn = true;
         assert.equal(yield* runTurn(3), first);
         yield* finishTurn("00000000-0000-4000-8000-000000000904");
+
+        // Labs off, then the agent continues on its own and compacts: the restore must not bring
+        // back the body the continuation's turn no longer carries.
+        labsOn = false;
+        yield* runTurn(4, true);
+        const restored = yield* sessionStart("compact");
+        assert.include(restored, "Earlier active prompts no longer apply.");
+        assert.notInclude(restored, "Always check the tests.");
+        yield* finishTurn("00000000-0000-4000-8000-000000000905");
       }).pipe(
         Effect.provide(
           Layer.mergeAll(

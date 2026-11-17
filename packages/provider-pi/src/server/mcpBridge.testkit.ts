@@ -1,6 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Executes the shipped Pi extension at its native JavaScript boundary.
 import * as NodeCrypto from "node:crypto";
-import * as NodeFSP from "node:fs/promises";
 import * as NodeModule from "node:module";
 import * as NodePath from "node:path";
 import * as NodeVM from "node:vm";
@@ -51,7 +50,8 @@ export async function loadMcpBridge(
     readonly runtimeMode?: string;
     readonly linkedEnvironmentsEnabled?: boolean;
     readonly inputSchema?: Record<string, unknown>;
-    readonly activePromptsPath?: string;
+    /** What the server answers to each active-prompts pull; a thrown error is a failed pull. */
+    readonly activePrompts?: () => string;
   } = {},
 ) {
   const handlers = new Map<string, AgentStartHook>();
@@ -65,6 +65,7 @@ export async function loadMcpBridge(
     readonly signal: AbortSignal | undefined;
   }> = [];
   const servers: Array<{ readonly name: string; readonly config: Record<string, unknown> }> = [];
+  const activePromptPulls: Array<{ readonly url: string; readonly authorization: string }> = [];
   const catalog = [
     {
       name: "orchestrator_capabilities",
@@ -97,21 +98,22 @@ export async function loadMcpBridge(
         T3_PI_MCP_EXTENSION_PATH: "/fixture/pi-t3-extension.ts",
         T3_PI_RUNTIME_MODE: options.runtimeMode,
         T3_LINKED_ENVIRONMENTS: String(options.linkedEnvironmentsEnabled === true),
-        ...(options.activePromptsPath === undefined
-          ? {}
-          : { T3_ACTIVE_PROMPTS_PATH: options.activePromptsPath }),
       },
     },
     AbortSignal,
-    NodeFSP,
+    console,
     NodeCrypto,
     NodePath,
     Type: { Unsafe: (schema: unknown) => schema },
     fetch: async (
       url: string,
-      transport: { body: string; headers: Record<string, string>; signal?: AbortSignal },
+      transport: { body?: string; headers: Record<string, string>; signal?: AbortSignal },
     ) => {
       transport.signal?.throwIfAborted();
+      if (transport.body === undefined) {
+        activePromptPulls.push({ url, authorization: transport.headers.authorization! });
+        return new Response(options.activePrompts?.() ?? "");
+      }
       transports.push({
         url,
         authorization: transport.headers.authorization!,
@@ -172,6 +174,7 @@ export async function loadMcpBridge(
     requests,
     servers,
     transports,
+    activePromptPulls,
     getActiveTools: () => activeTools,
     restoreActiveTools: (names: string[]) => {
       activeTools = names;

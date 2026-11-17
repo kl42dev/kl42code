@@ -4,7 +4,7 @@ import * as NodePath from "node:path";
 import * as NodeOS from "node:os";
 import * as NodeModule from "node:module";
 import * as NodeVM from "node:vm";
-import { assert, describe, it } from "@effect/vitest";
+import { assert, describe, it, vi } from "@effect/vitest";
 
 import { PI_T3_MCP_EXTENSION_SOURCE, PI_T3_SERVICE_TIER_COMMAND } from "./mcpExtensionSource.ts";
 import { loadMcpBridge } from "./mcpBridge.testkit.ts";
@@ -95,24 +95,29 @@ describe("Pi orchestration prompt section", () => {
 });
 
 describe("Pi active prompts", () => {
-  it("adds the file's current text at each agent start", async () => {
-    const directory = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-pi-active-"));
-    const activePromptsPath = NodePath.join(directory, "active-prompts.md");
-    try {
-      await NodeFSP.writeFile(activePromptsPath, "");
-      const bridge = await loadMcpBridge({ activePromptsPath });
-      const hook = bridge.handlers.get("before_agent_start")!;
-      const start = () => hook({ systemPrompt: "base" }, { ui: { notify: assert.fail } });
-      assert.notInclude((await start())!.systemPrompt, "t3_active_prompts");
-      await NodeFSP.writeFile(activePromptsPath, "<t3_active_prompts>A</t3_active_prompts>");
-      assert.include((await start())!.systemPrompt, "<t3_active_prompts>A</t3_active_prompts>");
-      await NodeFSP.writeFile(activePromptsPath, "<t3_active_prompts>B</t3_active_prompts>");
-      const changed = (await start())!.systemPrompt;
-      assert.include(changed, "<t3_active_prompts>B</t3_active_prompts>");
-      assert.notInclude(changed, "<t3_active_prompts>A");
-    } finally {
-      await NodeFSP.rm(directory, { recursive: true, force: true });
-    }
+  it("asks T3 at each agent start and starts without them when T3 does not answer", async () => {
+    let answer: () => string = () => "";
+    const bridge = await loadMcpBridge({ activePrompts: () => answer() });
+    const hook = bridge.handlers.get("before_agent_start")!;
+    const start = () => hook({ systemPrompt: "base" }, { ui: { notify: assert.fail } });
+    const none = (await start())!.systemPrompt;
+    assert.notInclude(none, "t3_active_prompts");
+    answer = () => "<t3_active_prompts>A</t3_active_prompts>";
+    assert.include((await start())!.systemPrompt, "<t3_active_prompts>A</t3_active_prompts>");
+    answer = () => "<t3_active_prompts>B</t3_active_prompts>";
+    const changed = (await start())!.systemPrompt;
+    assert.include(changed, "<t3_active_prompts>B</t3_active_prompts>");
+    assert.notInclude(changed, "<t3_active_prompts>A");
+    answer = () => {
+      throw new Error("T3 unreachable");
+    };
+    using _quiet = vi.spyOn(console, "error").mockImplementation(() => {});
+    assert.equal((await start())!.systemPrompt, none);
+    assert.deepEqual(bridge.activePromptPulls.at(-1), {
+      url: "http://fixture.invalid/mcp/active-prompts",
+      authorization: "Bearer fixture-token",
+    });
+    assert.lengthOf(bridge.activePromptPulls, 4);
   });
 });
 

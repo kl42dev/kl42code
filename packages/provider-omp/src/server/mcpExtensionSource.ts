@@ -1,5 +1,7 @@
-import { T3_ACTIVE_PROMPTS_PATH_ENV } from "@t3tools/provider-core/server/activePromptsFile";
-import { T3_LINKED_ENVIRONMENTS_ENV } from "@t3tools/provider-core/server/mcpSession";
+import {
+  T3_LINKED_ENVIRONMENTS_ENV,
+  T3_MCP_ACTIVE_PROMPTS_PATH,
+} from "@t3tools/provider-core/server/mcpSession";
 // No T3 imports inside the string; resolve Omp and typebox from the user's Omp install.
 import { t3OrchestrationInstructions } from "@t3tools/provider-core/server/orchestrationInstructions";
 
@@ -21,7 +23,7 @@ import { Type } from "@sinclair/typebox";
 const URL_ENV = ${JSON.stringify(T3_MCP_URL_ENV)};
 const TOKEN_ENV = ${JSON.stringify(T3_MCP_BEARER_ENV)};
 const RUNTIME_MODE_ENV = ${JSON.stringify(T3_OMP_RUNTIME_MODE_ENV)};
-const ACTIVE_PROMPTS_PATH_ENV = ${JSON.stringify(T3_ACTIVE_PROMPTS_PATH_ENV)};
+const ACTIVE_PROMPTS_PATH = ${JSON.stringify(T3_MCP_ACTIVE_PROMPTS_PATH)};
 const ORCHESTRATION_INSTRUCTIONS = ${JSON.stringify(t3OrchestrationInstructions(false).trim())};
 const LINKED_ORCHESTRATION_INSTRUCTIONS = ${JSON.stringify(t3OrchestrationInstructions(true).trim())};
 const PROTOCOL = "2025-06-18";
@@ -51,11 +53,20 @@ function env(name: string): string | undefined {
   return value && value.length > 0 ? value : undefined;
 }
 
-// T3 rewrites this file before each prompt, so pinned skills follow the thread without a restart.
-async function activePrompts(): Promise<string> {
-  const path = env(ACTIVE_PROMPTS_PATH_ENV);
-  if (path === undefined) return "";
-  return (await NodeFSP.readFile(path, "utf8").catch(() => "")).trim();
+// Asked at every agent start, so a pin or Labs change reaches native wakes too. On failure the
+// start goes on without them.
+async function activePrompts(endpoint: string, token: string): Promise<string> {
+  try {
+    const response = await fetch(endpoint + ACTIVE_PROMPTS_PATH, {
+      headers: { authorization: token.startsWith("Bearer ") ? token : \`Bearer \${token}\` },
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!response.ok) throw new Error(\`HTTP \${response.status}\`);
+    return (await response.text()).trim();
+  } catch (error) {
+    console.error(\`t3-code active prompts unavailable: \${error instanceof Error ? error.message : String(error)}\`);
+    return "";
+  }
 }
 
 function runtimeMode(): RuntimeMode {
@@ -260,13 +271,7 @@ export default async function t3McpExtension(omp: ExtensionAPI) {
   });
   const endpoint = env(URL_ENV);
   const token = env(TOKEN_ENV);
-  if (endpoint === undefined || token === undefined) {
-    omp.on("before_agent_start", async (event) => {
-      const active = await activePrompts();
-      return active === "" ? undefined : { systemPrompt: event.systemPrompt + "\\n\\n" + active };
-    });
-    return;
-  }
+  if (endpoint === undefined || token === undefined) return;
   const client = createMcpClient(endpoint, token);
   await client.connect(AbortSignal.timeout(10_000));
   const catalog = await client.listTools(AbortSignal.timeout(10_000));
@@ -288,7 +293,7 @@ export default async function t3McpExtension(omp: ExtensionAPI) {
     });
   }
   omp.on("before_agent_start", async (event) => {
-    const active = await activePrompts();
+    const active = await activePrompts(endpoint, token);
     return {
       systemPrompt: event.systemPrompt + "\\n\\n" + (process.env[${JSON.stringify(T3_LINKED_ENVIRONMENTS_ENV)}] === "true" ? LINKED_ORCHESTRATION_INSTRUCTIONS : ORCHESTRATION_INSTRUCTIONS) + (active === "" ? "" : "\\n\\n" + active),
     };

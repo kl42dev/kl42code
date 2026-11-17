@@ -3,6 +3,7 @@ import {
   activePromptSkillsByName,
   type OrchestrationV2AppThread,
   type ProviderInstanceId,
+  type ThreadId,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -10,9 +11,10 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
-import type * as PlatformError from "effect/PlatformError";
 import * as Stream from "effect/Stream";
 
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { ProviderRegistry } from "./ProviderRegistry.ts";
 
@@ -85,20 +87,6 @@ interface ActivePromptsTurnInput {
   readonly appThread: Pick<OrchestrationV2AppThread, "id" | "activePromptSkills">;
   readonly instanceId: ProviderInstanceId;
   readonly cwd: string | null;
-  /**
-   * Set by sessions whose agent can start on its own (OMP and Pi wakes): the service keeps the
-   * session current when pins or the Labs setting change between turns.
-   */
-  readonly syncLive?: (
-    activePrompts: string | undefined,
-  ) => Effect.Effect<void, PlatformError.PlatformError>;
-}
-
-interface LiveSession {
-  readonly appThread: ActivePromptsTurnInput["appThread"];
-  readonly instanceId: ProviderInstanceId;
-  readonly cwd: string | null;
-  readonly sync: NonNullable<ActivePromptsTurnInput["syncLive"]>;
 }
 
 export class ActivePrompts extends Context.Service<
@@ -110,8 +98,14 @@ export class ActivePrompts extends Context.Service<
      * short revocation block, so a session that saw earlier pins drops them. Never fails.
      */
     readonly forTurn: (input: ActivePromptsTurnInput) => Effect.Effect<string | undefined>;
-    /** Rewrites a live session's active prompts after the thread's pins changed. */
-    readonly syncThread: (appThread: ActivePromptsTurnInput["appThread"]) => Effect.Effect<void>;
+    /**
+     * The same block for a thread's stored pins and cwd, read when an agent pulls it at its own
+     * start (OMP and Pi extensions); those agents can wake without a T3 turn. Never fails.
+     */
+    readonly forThread: (input: {
+      readonly threadId: ThreadId;
+      readonly instanceId: ProviderInstanceId;
+    }) => Effect.Effect<string | undefined>;
   }
 >()("t3/provider/ActivePrompts") {}
 
@@ -121,9 +115,10 @@ export const layer = Layer.effect(
     const settings = yield* ServerSettings.ServerSettingsService;
     // Optional so orchestration test runtimes without providers still build; none means no prompts.
     const providerRegistry = yield* Effect.serviceOption(ProviderRegistry);
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const projects = yield* ProjectStore.ProjectStoreV2;
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const liveSessions = new Map<OrchestrationV2AppThread["id"], LiveSession>();
     // Unavailable pins per thread, so a missing skill is logged once per change, not every turn.
     const reportedUnavailable = new Map<OrchestrationV2AppThread["id"], string>();
 
@@ -162,9 +157,7 @@ export const layer = Layer.effect(
       return { file, body: stripSkillFrontmatter(contents) };
     });
 
-    const resolve = Effect.fn("ActivePrompts.resolve")(function* (
-      input: Omit<ActivePromptsTurnInput, "syncLive">,
-    ) {
+    const forTurn = Effect.fn("ActivePrompts.forTurn")(function* (input: ActivePromptsTurnInput) {
       const pinned = input.appThread.activePromptSkills;
       if (pinned === undefined) return undefined;
       if (pinned.length === 0 || !(yield* enabled)) return renderActivePromptsBlock([]);
@@ -199,53 +192,25 @@ export const layer = Layer.effect(
       return renderActivePromptsBlock(prompts);
     });
 
-    const syncLive = Effect.fn("ActivePrompts.syncLive")(function* (live: LiveSession) {
-      const text = yield* resolve(live);
-      yield* live.sync(text).pipe(
-        Effect.catchCause((cause) =>
-          // A closed session cannot take the update; its next turn registers the new one.
-          Effect.logDebug("Active prompts could not reach a live session.", { cause }).pipe(
-            Effect.andThen(
-              Effect.sync(() => {
-                if (liveSessions.get(live.appThread.id) === live) {
-                  liveSessions.delete(live.appThread.id);
-                }
-              }),
-            ),
-          ),
+    const forThread = Effect.fn("ActivePrompts.forThread")(
+      function* (input: { readonly threadId: ThreadId; readonly instanceId: ProviderInstanceId }) {
+        const appThread = yield* projections.getThread(input.threadId);
+        if (appThread.activePromptSkills === undefined) return undefined;
+        // The turn's cwd, as RuntimePolicy resolves it.
+        const cwd =
+          appThread.worktreePath ??
+          Option.getOrUndefined(yield* projects.get(appThread.projectId))?.workspaceRoot ??
+          null;
+        return yield* forTurn({ appThread, instanceId: input.instanceId, cwd });
+      },
+      Effect.catchCause((cause) =>
+        Effect.logWarning("Active prompts could not be read for the thread.", { cause }).pipe(
+          Effect.as(undefined),
         ),
-      );
-    });
-
-    const forTurn = Effect.fn("ActivePrompts.forTurn")(function* (input: ActivePromptsTurnInput) {
-      if (input.syncLive === undefined) liveSessions.delete(input.appThread.id);
-      else liveSessions.set(input.appThread.id, { ...input, sync: input.syncLive });
-      return yield* resolve(input);
-    });
-
-    const syncThread = Effect.fn("ActivePrompts.syncThread")(function* (
-      appThread: ActivePromptsTurnInput["appThread"],
-    ) {
-      const live = liveSessions.get(appThread.id);
-      if (live === undefined) return;
-      const updated = { ...live, appThread };
-      liveSessions.set(appThread.id, updated);
-      yield* syncLive(updated);
-    });
-
-    const settingsChanges = yield* settings.subscribeChanges;
-    // Changes carry no current value; lead with it so only a real flip reaches live sessions.
-    yield* Stream.fromEffect(enabled).pipe(
-      Stream.concat(settingsChanges.pipe(Stream.map((current) => current.activePromptsEnabled))),
-      Stream.changes,
-      Stream.drop(1),
-      Stream.runForEach(() =>
-        Effect.forEach([...liveSessions.values()], syncLive, { discard: true }),
       ),
-      Effect.forkScoped,
     );
 
-    return ActivePrompts.of({ forTurn, syncThread });
+    return ActivePrompts.of({ forTurn, forThread });
   }),
 );
 
@@ -255,8 +220,8 @@ export const layerEmpty = Layer.succeed(
     forTurn: Effect.fn("ActivePrompts.forTurn")(function () {
       return Effect.undefined;
     }),
-    syncThread: Effect.fn("ActivePrompts.syncThread")(function () {
-      return Effect.void;
+    forThread: Effect.fn("ActivePrompts.forThread")(function () {
+      return Effect.undefined;
     }),
   }),
 );
