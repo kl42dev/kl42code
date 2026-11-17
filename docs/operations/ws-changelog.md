@@ -1,5 +1,17 @@
 # WS changelog
 
+## 0.1.10-nightly.20261114.ws-900008.7
+
+From [PR #52](https://github.com/klukacin/t3code-ws/pull/52). Web and mobile; the upstream
+baseline and OMP runtime `18.20.2-ws.900008.1` are unchanged.
+
+- Mobile: a `localhost` or `127.0.0.1` link in a thread opens in the environment's
+  Browser as a new server tab, so it shows the page on the machine running the agent.
+  Other links still open in Safari.
+- Web and desktop connected to another machine: such a link opens in the in-app Browser
+  on that environment, even with links set to open in the system browser. Modifier and
+  middle clicks still open the system browser. Local connections are unchanged.
+
 ## 0.1.10-nightly.20261114.ws-900008.6
 
 From [PR #50](https://github.com/klukacin/t3code-ws/pull/50). Mobile only; the upstream
