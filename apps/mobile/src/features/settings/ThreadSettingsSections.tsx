@@ -55,7 +55,7 @@ export function SettingsLabsRouteScreen() {
           icon="pin"
           capability="activePrompts"
           setting="activePromptsEnabled"
-          description="Pin skills to a thread from its menu so their instructions apply to every turn until you unpin them. Off keeps pins but sends nothing."
+          description="Pin skills to a thread from its menu so their instructions apply to every turn until you unpin them. Off keeps pins and tells agents they no longer apply."
         />
         <MachineBetaSection
           title="Fast worktree checkout"

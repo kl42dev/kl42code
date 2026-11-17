@@ -172,7 +172,9 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
           scripts: visible.scripts && props.activeProjectScripts !== undefined,
           // Labs; pins live on the server thread, so a draft has none yet.
           activePrompts:
-            props.isServerThread && serverConfig?.settings.activePromptsEnabled === true,
+            props.isServerThread &&
+            serverConfig?.environment.capabilities.activePrompts === true &&
+            serverConfig.settings.activePromptsEnabled === true,
           branch: offersGit && props.isGitRepo && visible.branch,
           // Without a branch selector, linked pull requests still need somewhere to show.
           pullRequests: !(offersGit && props.isGitRepo) && visible.branch,
