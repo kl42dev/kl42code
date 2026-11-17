@@ -191,6 +191,7 @@ function PairingForm({
       ]}
     >
       <ScrollView
+        automaticallyAdjustKeyboardInsets
         nestedScrollEnabled
         contentInsetAdjustmentBehavior="automatic"
         keyboardShouldPersistTaps="handled"
@@ -232,6 +233,7 @@ function PairingForm({
                 label="Code"
                 placeholder="Pairing code"
                 returnKeyType="go"
+                submitBehavior="blurAndSubmit"
                 value={codeInput}
                 onChangeText={handleCodeChange}
                 onSubmitEditing={() => {
