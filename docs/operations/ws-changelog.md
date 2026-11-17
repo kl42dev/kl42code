@@ -1,5 +1,14 @@
 # WS changelog
 
+## 0.1.10-nightly.20261114.ws-900008.6
+
+From [PR #50](https://github.com/klukacin/t3code-ws/pull/50). Mobile only; the upstream
+baseline and OMP runtime `18.20.2-ws.900008.1` are unchanged.
+
+- Mobile: brings four upstream iPhone Duo fixes (#37081, #37091, #37265, #37571). The
+  scroll-edge bleed view no longer keeps KVO observations on scroll indicator insets,
+  which crashed the app on a Duo when it was moved into split view.
+
 ## 0.1.10-nightly.20261114.ws-900008.5
 
 From [PR #46](https://github.com/klukacin/t3code-ws/pull/46),
