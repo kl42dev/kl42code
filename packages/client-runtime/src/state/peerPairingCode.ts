@@ -88,6 +88,15 @@ const mintOnEnvironment = Effect.fnUntraced(function* (payload: AuthCreatePairin
       cause: "The environment is not connected.",
     });
   }
+  if (
+    payload.purpose === "peer-link" &&
+    prepared.value.descriptor?.capabilities.peerLinkPairingCodes !== true
+  ) {
+    return yield* new PeerPairingCodeError({
+      reason: "unavailable",
+      cause: "The environment does not support peer-link pairing codes.",
+    });
+  }
   return yield* mintPairingCredential(prepared.value, payload);
 });
 
@@ -108,13 +117,25 @@ export function createPeerPairingCodeCommand<R, E>(
       const access = typeof input === "string" ? input : input.access;
       return mintOnEnvironment({
         label: PEER_PAIRING_CODE_LABEL,
+        access,
+        purpose: "peer-link",
         scopes: [
           ...mcpClientScopes(access),
           ...(typeof input !== "string" && access === "full-access"
             ? [AuthPeerDeviceShareScope]
             : []),
         ],
-      }).pipe(Effect.map((minted) => minted.credential));
+      }).pipe(
+        Effect.filterOrFail(
+          (minted) => minted.purpose === "peer-link" && minted.access === access,
+          () =>
+            new PeerPairingCodeError({
+              reason: "unavailable",
+              cause: "The environment did not issue a peer-link code.",
+            }),
+        ),
+        Effect.map((minted) => minted.credential),
+      );
     },
   });
 }

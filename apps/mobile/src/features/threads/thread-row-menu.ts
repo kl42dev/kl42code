@@ -124,6 +124,7 @@ export function buildThreadRowMenuActions(input: {
       : []),
     { id: "copy-thread", title: "Copy thread", image: "text.bubble" },
     { id: "copy-thread-id", title: "Copy thread ID", image: "doc.on.doc" },
+    { id: "mark-unread", title: "Mark unread", image: "envelope.badge" },
   ];
   const nested = input.nested;
   if (input.snoozed) {

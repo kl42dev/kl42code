@@ -24,6 +24,7 @@ export interface ThreadRowMenuHandlers {
   readonly moveUp?: () => void;
   readonly moveDown?: () => void;
   readonly archive: () => void;
+  readonly markUnread: () => void;
   readonly rename: () => void;
   readonly regenerateTitle: () => void;
   readonly delete: () => void;
@@ -63,6 +64,8 @@ export function runThreadRowMenuAction(input: {
       return handlers.moveDown?.();
     case "archive":
       return handlers.archive();
+    case "mark-unread":
+      return handlers.markUnread();
     case "rename":
       return handlers.rename();
     case "regenerate-title":

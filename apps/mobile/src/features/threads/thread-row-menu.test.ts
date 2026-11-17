@@ -37,6 +37,7 @@ describe("buildThreadRowMenuActions", () => {
       "new-thread-on-branch",
       "copy-thread",
       "copy-thread-id",
+      "mark-unread",
       "settle",
       "snooze:tomorrow",
       "arrange",
