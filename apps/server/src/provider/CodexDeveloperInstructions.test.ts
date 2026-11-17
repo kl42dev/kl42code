@@ -1,9 +1,11 @@
 import * as NodeAssert from "node:assert/strict";
 
+import { renderActivePromptsBlock } from "@t3tools/provider-core/server/activePrompts";
 import { T3_CODE_DEVICE_TOOL_INSTRUCTIONS } from "@t3tools/provider-core/server/orchestrationInstructions";
 import { describe, it } from "vite-plus/test";
 
 import {
+  buildCodexActivePromptsContext,
   buildCodexAdditionalContext,
   CODEX_ADDITIONAL_CONTEXT_VALUE_MAX_BYTES,
 } from "./CodexDeveloperInstructions.ts";
@@ -28,6 +30,75 @@ describe("buildCodexAdditionalContext", () => {
         }
       },
     );
+  });
+});
+
+describe("Codex active prompts context", () => {
+  const block = (skills: ReadonlyArray<{ readonly name: string; readonly body: string }>) =>
+    renderActivePromptsBlock(
+      skills.map((skill) => ({ ...skill, path: `/skills/${skill.name}/SKILL.md` })),
+    );
+  // Codex resends an additionalContext key only when its value changed since the last turn.
+  const delivered = (
+    before: ReturnType<typeof buildCodexActivePromptsContext>,
+    after: ReturnType<typeof buildCodexActivePromptsContext>,
+  ) => Object.entries(after).filter(([key, entry]) => before[key]?.value !== entry.value);
+  const revisionOf = (value: string) => /^\[Active prompts revision (\w+)/.exec(value)?.[1];
+  const withoutHeader = (value: string) => value.replace(/^\[[^\]]*\]\n/, "");
+  const longA = { name: "a", body: "Keep A 🦊.\n".repeat(900) };
+
+  it("splits within the per-entry cap on line ends and keeps parts in order", () => {
+    const text = block([longA]);
+    const context = buildCodexActivePromptsContext(text);
+    const keys = Object.keys(context);
+    NodeAssert.ok(keys.length > 1);
+    NodeAssert.deepEqual(keys, [...keys].toSorted());
+    for (const entry of Object.values(context)) {
+      NodeAssert.equal(entry.kind, "application");
+      NodeAssert.ok(
+        Buffer.byteLength(entry.value, "utf8") <= CODEX_ADDITIONAL_CONTEXT_VALUE_MAX_BYTES,
+      );
+    }
+    const parts = Object.values(context).map((entry) => withoutHeader(entry.value));
+    NodeAssert.equal(parts.join(""), text);
+    for (const part of parts.slice(0, -1)) NodeAssert.ok(part.endsWith("\n"));
+  });
+
+  it.each([
+    {
+      case: "a later skill edited",
+      before: [longA, { name: "b", body: "Keep B." }],
+      after: [longA, { name: "b", body: "Keep B, edited." }],
+    },
+    {
+      case: "a later skill unpinned",
+      before: [longA, { name: "b", body: "Keep B.\n".repeat(900) }],
+      after: [longA],
+    },
+  ])("delivers the whole current revision when $case", ({ before, after }) => {
+    const previous = buildCodexActivePromptsContext(block(before));
+    const next = buildCodexActivePromptsContext(block(after), previous);
+    const sent = delivered(previous, next);
+    const isRemovedNote = (value: string) =>
+      value.endsWith("this earlier part no longer applies.]");
+    const current = Object.keys(next).filter((key) => !isRemovedNote(next[key]!.value));
+    // Every current part goes out with the same new revision, the first with the replacement rule.
+    NodeAssert.deepEqual(
+      sent.map(([key]) => key).filter((key) => current.includes(key)),
+      current,
+    );
+    const revisions = new Set(sent.map(([, entry]) => revisionOf(entry.value)));
+    NodeAssert.equal(revisions.size, 1);
+    NodeAssert.notEqual([...revisions][0], revisionOf(Object.values(previous)[0]!.value));
+    NodeAssert.ok(sent[0]![1].value.includes("This list replaces any earlier active prompts."));
+    NodeAssert.equal(current.map((key) => withoutHeader(next[key]!.value)).join(""), block(after));
+    // A part that no longer exists is overwritten once, then left out.
+    const removed = Object.keys(previous).filter((key) => !current.includes(key));
+    NodeAssert.equal(removed.length > 0, after.length < before.length);
+    for (const key of removed) {
+      NodeAssert.ok(isRemovedNote(next[key]!.value));
+    }
+    NodeAssert.deepEqual(Object.keys(buildCodexActivePromptsContext(block(after), next)), current);
   });
 });
 

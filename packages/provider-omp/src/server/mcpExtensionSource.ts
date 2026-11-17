@@ -1,3 +1,4 @@
+import { ACTIVE_PROMPTS_EXTENSION_SOURCE } from "@t3tools/provider-core/server/activePrompts";
 import { T3_LINKED_ENVIRONMENTS_ENV } from "@t3tools/provider-core/server/mcpSession";
 // No T3 imports inside the string; resolve Omp and typebox from the user's Omp install.
 import { t3OrchestrationInstructions } from "@t3tools/provider-core/server/orchestrationInstructions";
@@ -47,6 +48,21 @@ type McpTool = {
 function env(name: string): string | undefined {
   const value = process.env[name];
   return value && value.length > 0 ? value : undefined;
+}
+
+${ACTIVE_PROMPTS_EXTENSION_SOURCE}
+// RPC get_commands leaves out skill files, so the agent reads pinned skills from its own list.
+// Built on first use, so a thread without pins never lists commands.
+function skillFiles(omp: ExtensionAPI): (name: string) => string | undefined {
+  let files: Map<string, string> | undefined;
+  return (name) => {
+    files ??= new Map(omp.getCommands().flatMap((command) => {
+      const path = command.source === "skill" ? (command.sourceInfo?.path ?? command.path) : undefined;
+      if (typeof path !== "string" || path.length === 0) return [];
+      return [[command.name.startsWith("skill:") ? command.name.slice(6) : command.name, path] as [string, string]];
+    }));
+    return files.get(name);
+  };
 }
 
 function runtimeMode(): RuntimeMode {
@@ -272,8 +288,14 @@ export default async function t3McpExtension(omp: ExtensionAPI) {
       },
     });
   }
-  omp.on("before_agent_start", (event) => ({
-    systemPrompt: event.systemPrompt + "\\n\\n" + (process.env[${JSON.stringify(T3_LINKED_ENVIRONMENTS_ENV)}] === "true" ? LINKED_ORCHESTRATION_INSTRUCTIONS : ORCHESTRATION_INSTRUCTIONS),
-  }));
+  omp.on("before_agent_start", async (event) => {
+    const active = await t3ActivePrompts(endpoint, token, skillFiles(omp));
+    const extra = (process.env[${JSON.stringify(T3_LINKED_ENVIRONMENTS_ENV)}] === "true" ? LINKED_ORCHESTRATION_INSTRUCTIONS : ORCHESTRATION_INSTRUCTIONS) + (active === "" ? "" : "\\n\\n" + active);
+    // OMP 18.18+ passes the prompt as parts and keeps a returned string as one part; accept both.
+    const systemPrompt: string | string[] = event.systemPrompt;
+    return {
+      systemPrompt: Array.isArray(systemPrompt) ? [...systemPrompt, extra] : systemPrompt + "\\n\\n" + extra,
+    };
+  });
 }
 `;

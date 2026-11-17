@@ -34,6 +34,7 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as AssetSigner from "../assets/AssetSigner.ts";
+import * as ActivePrompts from "../provider/ActivePrompts.ts";
 import * as DocumentText from "../provider/DocumentText.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
@@ -1298,6 +1299,100 @@ it.effect("admits provider and OAuth client credentials and points only clients 
           (span) => span.name.startsWith("mcp.tool.") || span.name.startsWith("McpServer."),
         ),
       ).toEqual([]);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("answers an agent's pull of its own thread's active prompts with its MCP token", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const providerToken = "providerTokenWithoutDots";
+      const clientToken = "client-payload.client-signature";
+      const asked: Array<unknown> = [];
+      yield* HttpRouter.serve(
+        McpHttpServer.layerActivePromptsRoute.pipe(
+          Layer.provide(
+            Layer.mock(ActivePrompts.ActivePrompts)({
+              forThread: (input) =>
+                Effect.sync(() => {
+                  asked.push(input);
+                  // The second pull is from a thread that never pinned a skill.
+                  return asked.length === 1 ? ["canary-signoff"] : undefined;
+                }),
+            }),
+          ),
+          Layer.provide(ServerSettings.layerTest()),
+          Layer.provide(
+            Layer.mock(McpSessionRegistry.McpSessionRegistry)({
+              resolve: (token) =>
+                Effect.succeed(
+                  token === providerToken
+                    ? {
+                        environmentId,
+                        requestNamespace: "provider-session",
+                        thread: {
+                          threadId,
+                          providerSessionId: "provider-session",
+                          providerInstanceId: ProviderInstanceId.make("omp"),
+                        },
+                        client: undefined,
+                        capabilities: new Set<McpInvocationContext.McpCapability>(),
+                        issuedAt: 1,
+                      }
+                    : undefined,
+                ),
+            }),
+          ),
+          Layer.provide(
+            Layer.succeed(McpHttpServer.McpClientAuthenticator, {
+              authenticate: (request) =>
+                Effect.succeed(
+                  request.headers.authorization === `Bearer ${clientToken}`
+                    ? {
+                        environmentId,
+                        requestNamespace: "client:session-1",
+                        thread: undefined,
+                        client: { sessionId: "session-1", label: "Claude Code", access: "auto" },
+                        capabilities: new Set<McpInvocationContext.McpCapability>(),
+                        issuedAt: 1,
+                      }
+                    : undefined,
+                ),
+            }),
+          ),
+        ),
+        { disableListenLog: true, disableLogger: true },
+      ).pipe(Layer.build);
+      const httpClient = yield* HttpClient.HttpClient;
+      const pull = (token: string | undefined, query = "") =>
+        httpClient.get(`/mcp/active-prompts${query}`, {
+          headers: token === undefined ? {} : { authorization: `Bearer ${token}` },
+        });
+
+      const answered = yield* pull(providerToken);
+      expect(answered.status).toBe(200);
+      expect(answered.headers["cache-control"]).toBe("no-store");
+      expect(yield* answered.json).toEqual({ skills: ["canary-signoff"] });
+      expect(asked).toEqual([{ threadId, instanceId: ProviderInstanceId.make("omp") }]);
+      // The caller names no thread and no file: the token picks the thread, the agent reads files.
+      const unpinned = yield* pull(providerToken, "?threadId=other&path=/etc/hosts");
+      expect(yield* unpinned.json).toEqual({ skills: null });
+      expect(asked[1]).toEqual({ threadId, instanceId: ProviderInstanceId.make("omp") });
+      const posted = yield* httpClient.execute(
+        HttpClientRequest.post("/mcp/active-prompts", {
+          headers: { authorization: `Bearer ${providerToken}` },
+        }).pipe(
+          HttpClientRequest.bodyJsonUnsafe({
+            skills: [{ name: "canary-signoff", path: "/etc/hosts" }],
+          }),
+        ),
+      );
+      expect(posted.status).toBeGreaterThanOrEqual(400);
+      expect((yield* pull(undefined)).status).toBe(401);
+      expect((yield* pull("deadProviderToken")).status).toBe(401);
+      // An outside client has no thread of its own to read.
+      expect((yield* pull(clientToken)).status).toBe(404);
+      expect(asked).toHaveLength(2);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Executes the shipped Pi extension at its native JavaScript boundary.
 import * as NodeCrypto from "node:crypto";
+import * as NodeFSP from "node:fs/promises";
 import * as NodeModule from "node:module";
 import * as NodePath from "node:path";
 import * as NodeVM from "node:vm";
@@ -50,6 +51,9 @@ export async function loadMcpBridge(
     readonly runtimeMode?: string;
     readonly linkedEnvironmentsEnabled?: boolean;
     readonly inputSchema?: Record<string, unknown>;
+    /** The JSON T3 answers to each active-prompts pull; a thrown error is a failed pull. */
+    readonly activePrompts?: () => unknown;
+    readonly skillFiles?: Readonly<Record<string, string>>;
   } = {},
 ) {
   const handlers = new Map<string, AgentStartHook>();
@@ -63,6 +67,12 @@ export async function loadMcpBridge(
     readonly signal: AbortSignal | undefined;
   }> = [];
   const servers: Array<{ readonly name: string; readonly config: Record<string, unknown> }> = [];
+  const activePromptPulls: Array<{
+    readonly url: string;
+    readonly authorization: string;
+    readonly method: string | undefined;
+    readonly body: string | undefined;
+  }> = [];
   const catalog = [
     {
       name: "orchestrator_capabilities",
@@ -98,20 +108,36 @@ export async function loadMcpBridge(
       },
     },
     AbortSignal,
+    console,
     NodeCrypto,
+    NodeFSP,
     NodePath,
     Type: { Unsafe: (schema: unknown) => schema },
     fetch: async (
       url: string,
-      transport: { body: string; headers: Record<string, string>; signal?: AbortSignal },
+      transport: {
+        method?: string;
+        body?: string;
+        headers: Record<string, string>;
+        signal?: AbortSignal;
+      },
     ) => {
       transport.signal?.throwIfAborted();
+      if (url.endsWith("/active-prompts")) {
+        activePromptPulls.push({
+          url,
+          authorization: transport.headers.authorization!,
+          method: transport.method,
+          body: transport.body,
+        });
+        return Response.json(options.activePrompts?.() ?? { skills: null });
+      }
       transports.push({
         url,
         authorization: transport.headers.authorization!,
         signal: transport.signal,
       });
-      const request = JSON.parse(transport.body) as {
+      const request = JSON.parse(transport.body ?? "") as {
         id: number;
         method: string;
         params?: unknown;
@@ -130,6 +156,14 @@ export async function loadMcpBridge(
     pi: {
       on: (name: string, handler: AgentStartHook) => handlers.set(name, handler),
       registerCommand: () => {},
+      getCommands: () => [
+        ...Object.entries(options.skillFiles ?? {}).map(([name, path]) => ({
+          name: `skill:${name}`,
+          source: "skill",
+          sourceInfo: { path },
+        })),
+        { name: "review", source: "prompt", sourceInfo: { path: "/repo/.pi/prompts/review.md" } },
+      ],
       registerTool: (tool: RegisteredTool) => {
         if (options.allowsTool && !options.allowsTool(tool.name)) return;
         const index = tools.findIndex((current) => current.name === tool.name);
@@ -166,6 +200,7 @@ export async function loadMcpBridge(
     requests,
     servers,
     transports,
+    activePromptPulls,
     getActiveTools: () => activeTools,
     restoreActiveTools: (names: string[]) => {
       activeTools = names;

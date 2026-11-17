@@ -14,6 +14,7 @@ import {
   type ThreadGitControlsProps,
 } from "./ThreadGitControls";
 import { useThreadHeaderTitle } from "./ThreadHeaderTitle";
+import { useThreadActivePromptsMenu } from "./useThreadActivePromptsMenu";
 
 export function ThreadHeader(props: {
   readonly title: string;
@@ -24,6 +25,8 @@ export function ThreadHeader(props: {
   readonly onReturnToThread?: () => void;
   readonly draft?: boolean;
   readonly hasThreadCwd: boolean;
+  /** A saved thread's folder; drafts have no pins. */
+  readonly threadCwd?: string | null;
   readonly inspectorMode: ThreadInspectorMode | null;
   readonly onOpenFilesInspector: () => void;
 }) {
@@ -32,6 +35,10 @@ export function ThreadHeader(props: {
   const { panes } = useWorkspacePaneState();
   const gitMenu = useThreadGitMenuDefinition(props.gitControls);
   const terminalMenu = threadTerminalMenu(props.gitControls);
+  const activePromptsMenu = useThreadActivePromptsMenu({
+    thread: props.thread,
+    cwd: props.threadCwd ?? null,
+  });
   const filesVisible = props.inspectorMode === "files" && panes.auxiliaryPaneVisible;
   const actions: AppBarAction[] = props.hasThreadCwd
     ? [
@@ -45,7 +52,9 @@ export function ThreadHeader(props: {
         },
       ]
     : [];
-  const menus = [gitMenu, terminalMenu].filter((menu): menu is AppBarMenu => menu !== null);
+  const menus = [gitMenu, terminalMenu, activePromptsMenu].filter(
+    (menu): menu is AppBarMenu => menu !== null,
+  );
   const { titleContent, customSnoozeSheet } = useThreadHeaderTitle(props);
 
   return (

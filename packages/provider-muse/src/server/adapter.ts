@@ -324,6 +324,8 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
       const cwd = yield* museCanonicalPath(requestedCwd);
       const workspaceRoot = yield* museWorkspaceRoot(cwd);
       const now = yield* DateTime.now;
+      // The session keeps what it was told, so Labs Active prompts go only when they change.
+      let activePromptsSent: string | undefined;
       let session: OrchestrationV2ProviderSession = {
         id: input.providerSessionId,
         driver: MUSE_PROVIDER,
@@ -2165,6 +2167,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         yield* Effect.gen(function* () {
           if (compact) {
             // The turn's terminal reports a declined compaction; only a broken host fails the command.
+            activePromptsSent = undefined;
             const declined = yield* request("session/compact", {}, true, nativeId).pipe(
               Effect.flatMap((value) => decode(MuseCompactResult, value)),
               Effect.map((result) =>
@@ -2179,6 +2182,8 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             if (declined !== undefined)
               yield* eventPermit.withPermits(1)(finish(turn, "failed", declined));
           } else {
+            const sendActivePrompts =
+              turnInput.activePrompts === activePromptsSent ? undefined : turnInput.activePrompts;
             const result = yield* request(
               "turn/start",
               {
@@ -2191,6 +2196,9 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
                       reasoningEffort: effort,
                     }),
                   },
+                  ...(sendActivePrompts === undefined
+                    ? []
+                    : [{ type: "text" as const, text: sendActivePrompts }]),
                   ...parts,
                 ],
                 displayText: turnInput.message.text || "Image attachment",
@@ -2208,6 +2216,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
               );
               return yield* protocolError("Muse admitted the turn under an unexpected identity");
             }
+            if (sendActivePrompts !== undefined) activePromptsSent = sendActivePrompts;
           }
         }).pipe(
           Effect.onError((cause) => {

@@ -135,6 +135,12 @@ describe("searchSettings", () => {
         (item) => item.id === "app-icon",
       ),
     ).toBe(true);
+    expect(
+      filterAvailableSettingsSearchItems({
+        ...availability,
+        hasActivePromptsEnvironment: true,
+      }).some((item) => item.id === "active-prompts-beta"),
+    ).toBe(true);
 
     const gatedIds = new Set<string>([
       "app-icon",
@@ -155,6 +161,7 @@ describe("searchSettings", () => {
       "auto-settle-merged-threads",
       "days-before-auto-settle",
       "linked-environments",
+      "active-prompts-beta",
     ]);
     expect(available.map((item) => item.id).filter((id) => gatedIds.has(id))).toEqual([]);
   });

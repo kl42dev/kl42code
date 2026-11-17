@@ -1,4 +1,6 @@
 import {
+  activePromptSkillKey,
+  activePromptSkillsByName,
   type EnvironmentId,
   isProviderWorkspaceSnapshotCurrent,
   isProviderWorkspaceSnapshotPending,
@@ -376,4 +378,48 @@ export function createProviderWorkspaceSnapshotRefreshAtomFamily(input: {
     target: ProviderWorkspaceSnapshotRefreshTarget,
   ): Atom.Atom<ProviderWorkspaceSnapshotRefreshState> =>
     family({ environmentId: target.environmentId, instanceId: target.instanceId, cwd: target.cwd });
+}
+
+export interface ActivePromptChoice {
+  readonly name: string;
+  readonly description: string | undefined;
+  readonly pinned: boolean;
+  /** False for a pinned name the provider no longer lists here; the server skips it. */
+  readonly available: boolean;
+}
+
+/** Pinned skills first, in pin order and including ones the provider dropped, then the rest. */
+export function activePromptChoices(
+  pinned: ReadonlyArray<string>,
+  skills: ReadonlyArray<ServerProviderSkill>,
+): ReadonlyArray<ActivePromptChoice> {
+  const byName = activePromptSkillsByName(skills);
+  const enabled = [...byName.values()];
+  const pinnedKeys = new Set(pinned.map(activePromptSkillKey));
+  const describe = (skill: ServerProviderSkill | undefined) =>
+    skill?.shortDescription ?? skill?.description;
+  return [
+    ...pinned.map((name) => {
+      const skill = byName.get(activePromptSkillKey(name));
+      return { name, description: describe(skill), pinned: true, available: skill !== undefined };
+    }),
+    ...enabled
+      .filter((skill) => !pinnedKeys.has(activePromptSkillKey(skill.name)))
+      .map((skill) => ({
+        name: skill.name,
+        description: describe(skill),
+        pinned: false,
+        available: true,
+      })),
+  ];
+}
+
+export function toggleActivePrompt(
+  pinned: ReadonlyArray<string>,
+  name: string,
+): ReadonlyArray<string> {
+  const key = activePromptSkillKey(name);
+  return pinned.some((candidate) => activePromptSkillKey(candidate) === key)
+    ? pinned.filter((candidate) => activePromptSkillKey(candidate) !== key)
+    : [...pinned, name];
 }

@@ -2078,6 +2078,37 @@ const subagentDeviceInstructions: HookCallback = () =>
     },
   });
 
+/** Labs Active prompts for one Claude process; the hook reads it at each prompt. */
+interface ClaudeActivePromptsState {
+  /** The block for the turn being sent; undefined sends nothing. */
+  pending: string | undefined;
+  /** What this process last added to the conversation. */
+  injected: string | undefined;
+}
+
+/**
+ * Adds the block as context only when it changed: the CLI keeps earlier context in the
+ * conversation, so resending an unchanged block every turn would only grow it. Compaction may
+ * summarize it away, so `SessionStart` with source `compact` restores it before the turn goes on.
+ */
+function makeClaudeActivePromptsHook(state: ClaudeActivePromptsState): HookCallback {
+  return (input) => {
+    const event = input.hook_event_name;
+    if (event === "SessionStart") {
+      if (input.source !== "compact") return Promise.resolve({});
+      state.injected = undefined;
+    } else if (event !== "UserPromptSubmit") {
+      return Promise.resolve({});
+    }
+    const pending = state.pending;
+    if (pending === undefined || pending === state.injected) return Promise.resolve({});
+    state.injected = pending;
+    return Promise.resolve({
+      hookSpecificOutput: { hookEventName: event, additionalContext: pending },
+    });
+  };
+}
+
 export function makeClaudeQueryOptions(input: {
   readonly modelSelection: ModelSelection;
   readonly modelCatalog?: ClaudeModelCatalog;
@@ -2095,6 +2126,7 @@ export function makeClaudeQueryOptions(input: {
   /** The thread's T3 MCP session holds the `device` capability. */
   readonly deviceToolsAvailable?: boolean;
   readonly linkedEnvironmentsEnabled?: boolean;
+  readonly activePromptsHook?: HookCallback;
   readonly tools?: ClaudeAgentSdkQueryTools;
   readonly allowedTools?: ReadonlyArray<string>;
   readonly disallowedTools?: ReadonlyArray<string>;
@@ -2254,8 +2286,20 @@ export function makeClaudeQueryOptions(input: {
         ...launchAppendSystemPrompt,
       ].join("\n\n"),
     },
-    ...(deviceInstructions
-      ? { hooks: { SubagentStart: [{ hooks: [subagentDeviceInstructions] }] } }
+    ...(deviceInstructions || input.activePromptsHook !== undefined
+      ? {
+          hooks: {
+            ...(deviceInstructions
+              ? { SubagentStart: [{ hooks: [subagentDeviceInstructions] }] }
+              : {}),
+            ...(input.activePromptsHook === undefined
+              ? {}
+              : {
+                  UserPromptSubmit: [{ hooks: [input.activePromptsHook] }],
+                  SessionStart: [{ hooks: [input.activePromptsHook] }],
+                }),
+          },
+        }
       : {}),
     ...(Object.keys(extraArgs).length === 0 ? {} : { extraArgs }),
   };
@@ -4979,6 +5023,7 @@ interface ClaudeLiveQueryContext {
   // Per process, not per session: a relative temp dir follows the cwd this CLI
   // was launched in, and a later turn's cwd can differ.
   readonly taskOutputRoot: string | undefined;
+  readonly activePrompts: ClaudeActivePromptsState;
 }
 
 interface ActiveClaudeToolCall {
@@ -12508,7 +12553,12 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             turnInput.nativeThreadHasTurns ?? turnInput.providerTurnOrdinal > 1;
           const shouldResume =
             resumeSessionAt !== undefined || openedWithResume || hasPersistedProviderTurn;
+          const activePrompts: ClaudeActivePromptsState = {
+            pending: undefined,
+            injected: undefined,
+          };
           const queryOptions = makeClaudeQueryOptions({
+            activePromptsHook: makeClaudeActivePromptsHook(activePrompts),
             modelSelection: turnInput.modelSelection,
             modelCatalog: catalog,
             nativeThreadId,
@@ -12623,6 +12673,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               resolvedTurnCwd,
               hostPlatform,
             ),
+            activePrompts,
           };
           // One step, so the replaced process cannot exit between the install and the handoff.
           yield* Ref.update(queryContext, (replaced) => {
@@ -12911,6 +12962,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   return [false, current];
                 }
                 querySession.lastTurn = context;
+                // Continuations submit no prompt, but a compaction restore must use their block.
+                querySession.activePrompts.pending = turnInput.activePrompts;
                 return [true, current];
               });
               if (!attached) {

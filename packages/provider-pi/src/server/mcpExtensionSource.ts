@@ -1,3 +1,4 @@
+import { ACTIVE_PROMPTS_EXTENSION_SOURCE } from "@t3tools/provider-core/server/activePrompts";
 import { T3_LINKED_ENVIRONMENTS_ENV } from "@t3tools/provider-core/server/mcpSession";
 // No T3 imports inside the string; resolve Pi and typebox from the user's Pi install.
 import { t3OrchestrationInstructions } from "@t3tools/provider-core/server/orchestrationInstructions";
@@ -168,6 +169,21 @@ function isMcpToolError(result: unknown): boolean {
     "isError" in result &&
     result.isError === true
   );
+}
+
+${ACTIVE_PROMPTS_EXTENSION_SOURCE}
+// RPC get_commands leaves out skill files, so the agent reads pinned skills from its own list.
+// Built on first use, so a thread without pins never lists commands.
+function skillFiles(pi: ExtensionAPI): (name: string) => string | undefined {
+  let files: Map<string, string> | undefined;
+  return (name) => {
+    files ??= new Map(pi.getCommands().flatMap((command) => {
+      const path = command.source === "skill" ? command.sourceInfo?.path : undefined;
+      if (typeof path !== "string" || path.length === 0) return [];
+      return [[command.name.startsWith("skill:") ? command.name.slice(6) : command.name, path] as [string, string]];
+    }));
+    return files.get(name);
+  };
 }
 
 function createMcpClient(endpoint: string, token: string) {
@@ -495,9 +511,11 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   });
 
   // Keep guidance in the system prompt so leading slash commands still expand.
-  pi.on("before_agent_start", (event, ctx) => {
+  pi.on("before_agent_start", async (event, ctx) => {
     reconcileDiscovery(ctx);
-    const instructions = process.env[${JSON.stringify(T3_LINKED_ENVIRONMENTS_ENV)}] === "true" ? LINKED_ORCHESTRATION_INSTRUCTIONS : ORCHESTRATION_INSTRUCTIONS;
+    const active = await t3ActivePrompts(endpoint, token, skillFiles(pi));
+    const orchestration = process.env[${JSON.stringify(T3_LINKED_ENVIRONMENTS_ENV)}] === "true" ? LINKED_ORCHESTRATION_INSTRUCTIONS : ORCHESTRATION_INSTRUCTIONS;
+    const instructions = active === "" ? orchestration : orchestration + "\\n\\n" + active;
     const sections = event.systemPromptOptions?.sections;
     if (sections && typeof sections === "object" && event.systemPromptOptions?.forceSystemPrompt === undefined) {
       // A full prompt override bypasses Pi's later section rendering.
