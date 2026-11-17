@@ -1,8 +1,8 @@
-import type {
-  OrchestrationV2AppThread,
-  ProviderInstanceId,
-  ServerProvider,
-  ServerProviderSkill,
+import {
+  activePromptSkillKey,
+  activePromptSkillsByName,
+  type OrchestrationV2AppThread,
+  type ProviderInstanceId,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -10,6 +10,8 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import type * as PlatformError from "effect/PlatformError";
+import * as Stream from "effect/Stream";
 
 import * as ServerSettings from "../serverSettings.ts";
 import { ProviderRegistry } from "./ProviderRegistry.ts";
@@ -76,36 +78,40 @@ export function renderActivePromptsBlock(prompts: ReadonlyArray<ResolvedActivePr
   ].join("\n\n");
 }
 
-/** Mirrors the composer: the cwd's workspace snapshot when there is one, else the machine list. */
-function providerSkillsForCwd(
-  provider: ServerProvider,
-  cwd: string | null,
-): ReadonlyArray<ServerProviderSkill> | undefined {
-  if (cwd === null) return provider.skills;
-  return provider.workspaceSnapshots?.find((snapshot) => snapshot.cwd === cwd)?.skills;
+/** Reading stops here; past the character cap the body is cut anyway, so more bytes are waste. */
+const ACTIVE_PROMPT_SKILL_MAX_READ_BYTES = 128 * 1024;
+
+interface ActivePromptsTurnInput {
+  readonly appThread: Pick<OrchestrationV2AppThread, "id" | "activePromptSkills">;
+  readonly instanceId: ProviderInstanceId;
+  readonly cwd: string | null;
+  /**
+   * Set by sessions whose agent can start on its own (OMP and Pi wakes): the service keeps the
+   * session current when pins or the Labs setting change between turns.
+   */
+  readonly syncLive?: (
+    activePrompts: string | undefined,
+  ) => Effect.Effect<void, PlatformError.PlatformError>;
 }
 
-function findPinnedSkill(
-  skills: ReadonlyArray<ServerProviderSkill>,
-  name: string,
-): ServerProviderSkill | undefined {
-  const wanted = name.trim().toLowerCase();
-  return skills.find((skill) => skill.name.trim().toLowerCase() === wanted);
+interface LiveSession {
+  readonly appThread: ActivePromptsTurnInput["appThread"];
+  readonly instanceId: ProviderInstanceId;
+  readonly cwd: string | null;
+  readonly sync: NonNullable<ActivePromptsTurnInput["syncLive"]>;
 }
 
 export class ActivePrompts extends Context.Service<
   ActivePrompts,
   {
     /**
-     * The standing-instruction block for the thread's next turn, or undefined when the Labs
-     * setting is off or the thread never pinned a skill. Never fails: unreadable skills are
-     * skipped and logged.
+     * The standing-instruction block for the thread's next model execution. Undefined only for a
+     * thread that never pinned a skill; with the Labs setting off or nothing resolving, it is the
+     * short revocation block, so a session that saw earlier pins drops them. Never fails.
      */
-    readonly forTurn: (input: {
-      readonly appThread: Pick<OrchestrationV2AppThread, "id" | "activePromptSkills">;
-      readonly instanceId: ProviderInstanceId;
-      readonly cwd: string | null;
-    }) => Effect.Effect<string | undefined>;
+    readonly forTurn: (input: ActivePromptsTurnInput) => Effect.Effect<string | undefined>;
+    /** Rewrites a live session's active prompts after the thread's pins changed. */
+    readonly syncThread: (appThread: ActivePromptsTurnInput["appThread"]) => Effect.Effect<void>;
   }
 >()("t3/provider/ActivePrompts") {}
 
@@ -117,6 +123,9 @@ export const layer = Layer.effect(
     const providerRegistry = yield* Effect.serviceOption(ProviderRegistry);
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
+    const liveSessions = new Map<OrchestrationV2AppThread["id"], LiveSession>();
+    // Unavailable pins per thread, so a missing skill is logged once per change, not every turn.
+    const reportedUnavailable = new Map<OrchestrationV2AppThread["id"], string>();
 
     const enabled = settings.getSettings.pipe(
       Effect.map((current) => current.activePromptsEnabled),
@@ -129,63 +138,114 @@ export const layer = Layer.effect(
     ) {
       if (Option.isNone(providerRegistry)) return [];
       const registry = providerRegistry.value;
-      const find = (providers: ReadonlyArray<ServerProvider>) =>
-        providers.find((provider) => provider.instanceId === instanceId);
-      const cached = find(yield* registry.getProviders);
-      if (cached === undefined) return [];
-      const fromSnapshot = providerSkillsForCwd(cached, cwd);
-      if (fromSnapshot !== undefined || cwd === null) return fromSnapshot ?? [];
-      // A cwd no client has opened yet has no snapshot; scan it once, as the composer would.
-      const refreshed = find(yield* registry.refreshWorkspaceSnapshot({ instanceId, cwd }));
-      return refreshed === undefined
-        ? []
-        : (providerSkillsForCwd(refreshed, cwd) ?? refreshed.skills);
+      // The registry rescans only an expired, pending or missing snapshot, so this is cheap.
+      const providers =
+        cwd === null
+          ? yield* registry.getProviders
+          : yield* registry.refreshWorkspaceSnapshot({ instanceId, cwd });
+      const provider = providers.find((candidate) => candidate.instanceId === instanceId);
+      if (provider === undefined) return [];
+      return (
+        (cwd === null
+          ? undefined
+          : provider.workspaceSnapshots?.find((snapshot) => snapshot.cwd === cwd)?.skills) ??
+        provider.skills
+      );
     });
 
     const readSkillBody = Effect.fn("ActivePrompts.readSkillBody")(function* (skillPath: string) {
       const info = yield* fileSystem.stat(skillPath);
       const file = info.type === "Directory" ? path.join(skillPath, "SKILL.md") : skillPath;
-      return { file, body: stripSkillFrontmatter(yield* fileSystem.readFileString(file)) };
+      const contents = yield* fileSystem
+        .stream(file, { bytesToRead: ACTIVE_PROMPT_SKILL_MAX_READ_BYTES })
+        .pipe(Stream.decodeText, Stream.mkString);
+      return { file, body: stripSkillFrontmatter(contents) };
     });
 
-    const forTurn = Effect.fn("ActivePrompts.forTurn")(function* (input: {
-      readonly appThread: Pick<OrchestrationV2AppThread, "id" | "activePromptSkills">;
-      readonly instanceId: ProviderInstanceId;
-      readonly cwd: string | null;
-    }) {
+    const resolve = Effect.fn("ActivePrompts.resolve")(function* (
+      input: Omit<ActivePromptsTurnInput, "syncLive">,
+    ) {
       const pinned = input.appThread.activePromptSkills;
-      if (pinned === undefined || !(yield* enabled)) return undefined;
-      if (pinned.length === 0) return renderActivePromptsBlock([]);
-      const skills = yield* skillsFor(input.instanceId, input.cwd);
+      if (pinned === undefined) return undefined;
+      if (pinned.length === 0 || !(yield* enabled)) return renderActivePromptsBlock([]);
+      const skills = activePromptSkillsByName(yield* skillsFor(input.instanceId, input.cwd));
       const prompts: Array<ResolvedActivePrompt> = [];
+      const unavailable: Array<{ readonly skill: string; readonly reason: string }> = [];
       for (const name of pinned) {
-        const skill = findPinnedSkill(skills, name);
-        if (skill === undefined || !skill.enabled) {
-          yield* Effect.logWarning("Active prompt skill is not available; skipping it.", {
-            threadId: input.appThread.id,
-            instanceId: input.instanceId,
-            skill: name,
-            reason: skill === undefined ? "missing" : "disabled",
-          });
+        const skill = skills.get(activePromptSkillKey(name));
+        if (skill === undefined) {
+          unavailable.push({ skill: name, reason: "missing or disabled" });
           continue;
         }
-        const read = yield* readSkillBody(skill.path).pipe(
-          Effect.tapError((cause) =>
-            Effect.logWarning("Active prompt skill could not be read; skipping it.", {
-              threadId: input.appThread.id,
-              skill: name,
-              cause,
-            }),
-          ),
-          Effect.option,
-        );
-        if (read._tag === "None" || read.value.body === "") continue;
-        prompts.push({ name: skill.name, path: read.value.file, body: read.value.body });
+        const read = yield* readSkillBody(skill.path).pipe(Effect.result);
+        if (read._tag === "Failure") {
+          unavailable.push({ skill: name, reason: String(read.failure) });
+          continue;
+        }
+        if (read.success.body === "") continue;
+        prompts.push({ name: skill.name, path: read.success.file, body: read.success.body });
+      }
+      const report = unavailable.map(({ skill, reason }) => `${skill}: ${reason}`).join("\n");
+      if (unavailable.length === 0) {
+        reportedUnavailable.delete(input.appThread.id);
+      } else if (reportedUnavailable.get(input.appThread.id) !== report) {
+        reportedUnavailable.set(input.appThread.id, report);
+        yield* Effect.logWarning("Active prompt skills are not available; skipping them.", {
+          threadId: input.appThread.id,
+          instanceId: input.instanceId,
+          unavailable,
+        });
       }
       return renderActivePromptsBlock(prompts);
     });
 
-    return ActivePrompts.of({ forTurn });
+    const syncLive = Effect.fn("ActivePrompts.syncLive")(function* (live: LiveSession) {
+      const text = yield* resolve(live);
+      yield* live.sync(text).pipe(
+        Effect.catchCause((cause) =>
+          // A closed session cannot take the update; its next turn registers the new one.
+          Effect.logDebug("Active prompts could not reach a live session.", { cause }).pipe(
+            Effect.andThen(
+              Effect.sync(() => {
+                if (liveSessions.get(live.appThread.id) === live) {
+                  liveSessions.delete(live.appThread.id);
+                }
+              }),
+            ),
+          ),
+        ),
+      );
+    });
+
+    const forTurn = Effect.fn("ActivePrompts.forTurn")(function* (input: ActivePromptsTurnInput) {
+      if (input.syncLive === undefined) liveSessions.delete(input.appThread.id);
+      else liveSessions.set(input.appThread.id, { ...input, sync: input.syncLive });
+      return yield* resolve(input);
+    });
+
+    const syncThread = Effect.fn("ActivePrompts.syncThread")(function* (
+      appThread: ActivePromptsTurnInput["appThread"],
+    ) {
+      const live = liveSessions.get(appThread.id);
+      if (live === undefined) return;
+      const updated = { ...live, appThread };
+      liveSessions.set(appThread.id, updated);
+      yield* syncLive(updated);
+    });
+
+    const settingsChanges = yield* settings.subscribeChanges;
+    // Changes carry no current value; lead with it so only a real flip reaches live sessions.
+    yield* Stream.fromEffect(enabled).pipe(
+      Stream.concat(settingsChanges.pipe(Stream.map((current) => current.activePromptsEnabled))),
+      Stream.changes,
+      Stream.drop(1),
+      Stream.runForEach(() =>
+        Effect.forEach([...liveSessions.values()], syncLive, { discard: true }),
+      ),
+      Effect.forkScoped,
+    );
+
+    return ActivePrompts.of({ forTurn, syncThread });
   }),
 );
 
@@ -194,6 +254,9 @@ export const layerEmpty = Layer.succeed(
   ActivePrompts.of({
     forTurn: Effect.fn("ActivePrompts.forTurn")(function () {
       return Effect.undefined;
+    }),
+    syncThread: Effect.fn("ActivePrompts.syncThread")(function () {
+      return Effect.void;
     }),
   }),
 );

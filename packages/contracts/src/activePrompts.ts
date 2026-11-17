@@ -18,3 +18,20 @@ export const MAX_ACTIVE_PROMPT_SKILLS = 16;
 export const StoredActivePromptSkills = Schema.Array(Schema.String).pipe(
   Schema.catchDecoding(() => Effect.succeedSome([])),
 );
+
+export const activePromptSkillKey = (name: string) => name.trim().toLowerCase();
+
+/**
+ * The skills a pin can resolve to, keyed by normalized name: disabled skills drop out first, then
+ * the first listed skill of a name wins. Server and clients both resolve pins through this.
+ */
+export function activePromptSkillsByName<
+  Skill extends { readonly name: string; readonly enabled: boolean },
+>(skills: ReadonlyArray<Skill>): ReadonlyMap<string, Skill> {
+  const byName = new Map<string, Skill>();
+  for (const skill of skills) {
+    const key = activePromptSkillKey(skill.name);
+    if (skill.enabled && !byName.has(key)) byName.set(key, skill);
+  }
+  return byName;
+}

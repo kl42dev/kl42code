@@ -1,4 +1,6 @@
 import {
+  activePromptSkillKey,
+  activePromptSkillsByName,
   type EnvironmentId,
   isProviderWorkspaceSnapshotCurrent,
   isProviderWorkspaceSnapshotPending,
@@ -391,18 +393,18 @@ export function activePromptChoices(
   pinned: ReadonlyArray<string>,
   skills: ReadonlyArray<ServerProviderSkill>,
 ): ReadonlyArray<ActivePromptChoice> {
-  const enabled = dedupeProviderSkillsByName(skills.filter((skill) => skill.enabled));
-  const byName = new Map(enabled.map((skill) => [skill.name.trim().toLowerCase(), skill]));
-  const pinnedKeys = new Set(pinned.map((name) => name.trim().toLowerCase()));
+  const byName = activePromptSkillsByName(skills);
+  const enabled = [...byName.values()];
+  const pinnedKeys = new Set(pinned.map(activePromptSkillKey));
   const describe = (skill: ServerProviderSkill | undefined) =>
     skill?.shortDescription ?? skill?.description;
   return [
     ...pinned.map((name) => {
-      const skill = byName.get(name.trim().toLowerCase());
+      const skill = byName.get(activePromptSkillKey(name));
       return { name, description: describe(skill), pinned: true, available: skill !== undefined };
     }),
     ...enabled
-      .filter((skill) => !pinnedKeys.has(skill.name.trim().toLowerCase()))
+      .filter((skill) => !pinnedKeys.has(activePromptSkillKey(skill.name)))
       .map((skill) => ({
         name: skill.name,
         description: describe(skill),
@@ -416,8 +418,8 @@ export function toggleActivePrompt(
   pinned: ReadonlyArray<string>,
   name: string,
 ): ReadonlyArray<string> {
-  const key = name.trim().toLowerCase();
-  return pinned.some((candidate) => candidate.trim().toLowerCase() === key)
-    ? pinned.filter((candidate) => candidate.trim().toLowerCase() !== key)
+  const key = activePromptSkillKey(name);
+  return pinned.some((candidate) => activePromptSkillKey(candidate) === key)
+    ? pinned.filter((candidate) => activePromptSkillKey(candidate) !== key)
     : [...pinned, name];
 }

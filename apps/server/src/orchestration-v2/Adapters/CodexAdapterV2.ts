@@ -794,6 +794,10 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
     readonly omitServiceTier?: boolean;
     readonly appContext?: ProviderAdapter.ProviderAdapterV2TurnInput["appContext"];
     readonly activePrompts?: string;
+    /** What the previous turn on this thread sent, so active prompt parts it had can be retired. */
+    readonly previousAdditionalContext?:
+      | Readonly<Record<string, CodexSchema.V2TurnStartParams__AdditionalContextEntry>>
+      | undefined;
     /** Set only for a model that offers Cyber Access; custom models never do. */
     readonly cyberAccess?: { readonly defaultProgram: string | undefined } | undefined;
     /** The user's `model_reasoning_summary` from the Codex config, when set. */
@@ -846,7 +850,7 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
     const activePromptsContext =
       input.activePrompts === undefined
         ? undefined
-        : buildCodexActivePromptsContext(input.activePrompts);
+        : buildCodexActivePromptsContext(input.activePrompts, input.previousAdditionalContext);
     const additionalContext =
       t3Context === undefined &&
       activePromptsContext === undefined &&
@@ -7430,7 +7434,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               ...(turnInput.appContext === undefined ? {} : { appContext: turnInput.appContext }),
               ...(turnInput.activePrompts === undefined
                 ? {}
-                : { activePrompts: turnInput.activePrompts }),
+                : {
+                    activePrompts: turnInput.activePrompts,
+                    previousAdditionalContext: (yield* Ref.get(additionalContextByThread)).get(
+                      threadId,
+                    ),
+                  }),
               ...(configuredReasoningSummary === undefined ? {} : { configuredReasoningSummary }),
             });
             yield* Ref.update(pendingRootTurns, (current) => {

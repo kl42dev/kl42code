@@ -2079,24 +2079,32 @@ const subagentDeviceInstructions: HookCallback = () =>
   });
 
 /** Labs Active prompts for one Claude process; the hook reads it at each prompt. */
-export interface ClaudeActivePromptsState {
+interface ClaudeActivePromptsState {
   /** The block for the turn being sent; undefined sends nothing. */
   pending: string | undefined;
-  /** What this process last added; cleared by compaction, which may summarize it away. */
+  /** What this process last added to the conversation. */
   injected: string | undefined;
 }
 
 /**
- * Adds the block as prompt context only when it changed: the CLI keeps earlier context in the
- * conversation, so resending an unchanged block every turn would only grow it.
+ * Adds the block as context only when it changed: the CLI keeps earlier context in the
+ * conversation, so resending an unchanged block every turn would only grow it. Compaction may
+ * summarize it away, so `SessionStart` with source `compact` restores it before the turn goes on.
  */
-export function makeClaudeActivePromptsHook(state: ClaudeActivePromptsState): HookCallback {
-  return () => {
+function makeClaudeActivePromptsHook(state: ClaudeActivePromptsState): HookCallback {
+  return (input) => {
+    const event = input.hook_event_name;
+    if (event === "SessionStart") {
+      if (input.source !== "compact") return Promise.resolve({});
+      state.injected = undefined;
+    } else if (event !== "UserPromptSubmit") {
+      return Promise.resolve({});
+    }
     const pending = state.pending;
     if (pending === undefined || pending === state.injected) return Promise.resolve({});
     state.injected = pending;
     return Promise.resolve({
-      hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: pending },
+      hookSpecificOutput: { hookEventName: event, additionalContext: pending },
     });
   };
 }
@@ -2286,7 +2294,10 @@ export function makeClaudeQueryOptions(input: {
               : {}),
             ...(input.activePromptsHook === undefined
               ? {}
-              : { UserPromptSubmit: [{ hooks: [input.activePromptsHook] }] }),
+              : {
+                  UserPromptSubmit: [{ hooks: [input.activePromptsHook] }],
+                  SessionStart: [{ hooks: [input.activePromptsHook] }],
+                }),
           },
         }
       : {}),
@@ -10209,9 +10220,6 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           }
 
           const message = input.message;
-          if (message.type === "system" && message.subtype === "compact_boundary") {
-            liveQuery.activePrompts.injected = undefined;
-          }
           if (message.type === "prompt_suggestion") {
             // Arrives after `result`; offer it only while the completed turn is still the latest.
             // A continuation can settle from buffered frames first, so its suggestion may be a user turn's.

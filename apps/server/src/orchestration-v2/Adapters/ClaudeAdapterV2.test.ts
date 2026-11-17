@@ -35,6 +35,7 @@ import {
   ChatImageAttachment,
   CheckpointId,
   ClaudeSettings,
+  DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
   MessageId,
   type ModelSelection,
@@ -52,6 +53,7 @@ import {
   ProviderTurnId,
   RunAttemptId,
   RunId,
+  type ServerProvider,
   ThreadId,
 } from "@t3tools/contracts";
 import { mcpAppFromToolItem } from "@t3tools/shared/toolOutput";
@@ -111,6 +113,9 @@ import {
   resolveClaudeModelSettingsKey,
 } from "../../provider/ClaudeCodeModelRoutes.ts";
 import { resolveProviderCatalog } from "../../provider/ModelManifest.ts";
+import * as ActivePrompts from "../../provider/ActivePrompts.ts";
+import { ProviderRegistry } from "../../provider/ProviderRegistry.ts";
+import * as ServerSettings from "../../serverSettings.ts";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
@@ -893,53 +898,6 @@ describe("ClaudeAdapterV2 device instructions", () => {
     ]);
     assert.deepEqual(await subagentContext({ mcp: true, deviceToolsAvailable: false }), []);
     assert.deepEqual(await subagentContext({ mcp: false, deviceToolsAvailable: true }), []);
-  });
-});
-
-describe("ClaudeAdapterV2 active prompts", () => {
-  it("adds active prompts at a prompt only when they changed since this process last added them", async () => {
-    const state: ClaudeAdapterV2.ClaudeActivePromptsState = {
-      pending: undefined,
-      injected: undefined,
-    };
-    const hook = ClaudeAdapterV2.makeClaudeActivePromptsHook(state);
-    const submit = () =>
-      hook(
-        {
-          hook_event_name: "UserPromptSubmit",
-          prompt: "Go.",
-          session_id: "native-thread-claude-active-prompts",
-          transcript_path: "/transcript.jsonl",
-          cwd: "/workspace",
-        },
-        undefined,
-        { signal: new AbortController().signal },
-      );
-    const added = (text: string) => ({
-      hookSpecificOutput: { hookEventName: "UserPromptSubmit" as const, additionalContext: text },
-    });
-    assert.deepEqual(await submit(), {});
-    state.pending = "<t3_active_prompts>A</t3_active_prompts>";
-    assert.deepEqual(await submit(), added("<t3_active_prompts>A</t3_active_prompts>"));
-    assert.deepEqual(await submit(), {});
-    state.pending = "<t3_active_prompts>B</t3_active_prompts>";
-    assert.deepEqual(await submit(), added("<t3_active_prompts>B</t3_active_prompts>"));
-    // Compaction clears what was added, so the next prompt restores it.
-    state.injected = undefined;
-    assert.deepEqual(await submit(), added("<t3_active_prompts>B</t3_active_prompts>"));
-
-    const registered = ClaudeAdapterV2.makeClaudeQueryOptions({
-      modelSelection: {
-        instanceId: ProviderInstanceId.make("claudeAgent"),
-        model: "claude-opus-5-5",
-      },
-      nativeThreadId: "native-thread-claude-active-prompts",
-      resume: false,
-      cwd: "/workspace",
-      environment: {},
-      activePromptsHook: hook,
-    }).hooks?.UserPromptSubmit;
-    assert.deepEqual(registered, [{ hooks: [hook] }]);
   });
 });
 
@@ -9439,6 +9397,142 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             },
           ],
         );
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
+  it.effect(
+    "delivers active prompts once, restores them after auto-compaction, and revokes them when Labs is off",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-claude-pins-" });
+        const skillFile = `${root}/SKILL.md`;
+        yield* fileSystem.writeFileString(skillFile, "Always check the tests.");
+        let labsOn = true;
+        const provider: ServerProvider = {
+          instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
+          driver: ProviderDriverKind.make("claudeAgent"),
+          enabled: true,
+          installed: true,
+          version: "1.0.0",
+          status: "ready",
+          auth: { status: "authenticated" },
+          checkedAt: "2026-11-17T00:00:00.000Z",
+          models: [],
+          slashCommands: [],
+          skills: [{ name: "review", path: skillFile, enabled: true }],
+        };
+        const activePrompts = yield* ActivePrompts.ActivePrompts.pipe(
+          Effect.provide(
+            ActivePrompts.layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  Layer.mock(ServerSettings.ServerSettingsService)({
+                    getSettings: Effect.sync(() => ({
+                      ...DEFAULT_SERVER_SETTINGS,
+                      activePromptsEnabled: labsOn,
+                    })),
+                    subscribeChanges: Effect.succeed(Stream.empty),
+                  }),
+                  Layer.mock(ProviderRegistry)({ getProviders: Effect.succeed([provider]) }),
+                ),
+              ),
+            ),
+          ),
+        );
+        const harness = yield* makeWakeHarness;
+        const base = {
+          appThread: { id: harness.threadId, activePromptSkills: ["review"] },
+          instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
+          cwd: null,
+        };
+        const hooks = (event: "UserPromptSubmit" | "SessionStart") => {
+          const hook = harness.getOpenedOptions()?.hooks?.[event]?.[0]?.hooks[0];
+          if (hook === undefined) throw new Error(`No ${event} hook registered.`);
+          return hook;
+        };
+        const hookContext = (output: unknown) =>
+          (output as { hookSpecificOutput?: { additionalContext?: string } }).hookSpecificOutput
+            ?.additionalContext;
+        const hookBase = {
+          session_id: WAKE_NATIVE_SESSION,
+          transcript_path: "/transcript.jsonl",
+          cwd: "/workspace",
+        };
+        const submit = () =>
+          Effect.promise(() =>
+            hooks("UserPromptSubmit")(
+              { ...hookBase, hook_event_name: "UserPromptSubmit", prompt: "Go." },
+              undefined,
+              { signal: new AbortController().signal },
+            ),
+          ).pipe(Effect.map(hookContext));
+        const sessionStart = (source: "compact" | "startup") =>
+          Effect.promise(() =>
+            hooks("SessionStart")(
+              { ...hookBase, hook_event_name: "SessionStart", source },
+              undefined,
+              { signal: new AbortController().signal },
+            ),
+          ).pipe(Effect.map(hookContext));
+        const runTurn = Effect.fnUntraced(function* (ordinal: number) {
+          const text = yield* activePrompts.forTurn(base);
+          yield* harness.runtime.startTurn({
+            ...makeClaudeTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: harness.providerThread,
+              now: yield* DateTime.now,
+              attemptId: RunAttemptId.make(`attempt-active-prompts-${ordinal}`),
+              text: "Go.",
+              attachments: [],
+              providerTurnOrdinal: ordinal,
+              nativeThreadHasTurns: ordinal > 1,
+            }),
+            ...(text === undefined ? {} : { activePrompts: text }),
+          });
+          return yield* submit();
+        });
+        const finishTurn = (uuid: string) =>
+          harness
+            .offerAndWait(makeResultFrame({ uuid, result: "Done." }))
+            .pipe(Effect.andThen(Queue.take(harness.terminalReceipts)));
+
+        const first = yield* runTurn(1);
+        assert.include(first, "Always check the tests.");
+        // Auto-compaction mid-turn: the continuation gets the block back without another prompt.
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            type: "system",
+            subtype: "compact_boundary",
+            compact_metadata: { trigger: "auto", pre_tokens: 1_075, post_tokens: 400 },
+            uuid: "00000000-0000-4000-8000-000000000901",
+            session_id: WAKE_NATIVE_SESSION,
+          }),
+        );
+        assert.equal(yield* sessionStart("compact"), first);
+        assert.isUndefined(yield* sessionStart("startup"));
+        // Restored once: the next prompt in the same process adds nothing.
+        assert.isUndefined(yield* submit());
+        yield* finishTurn("00000000-0000-4000-8000-000000000902");
+
+        labsOn = false;
+        const revoked = yield* runTurn(2);
+        assert.include(revoked, "Earlier active prompts no longer apply.");
+        assert.notInclude(revoked, "Always check the tests.");
+        yield* finishTurn("00000000-0000-4000-8000-000000000903");
+
+        labsOn = true;
+        assert.equal(yield* runTurn(3), first);
+        yield* finishTurn("00000000-0000-4000-8000-000000000904");
       }).pipe(
         Effect.provide(
           Layer.mergeAll(

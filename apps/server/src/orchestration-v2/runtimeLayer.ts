@@ -3,7 +3,9 @@ import * as WorktreeBranchSync from "./WorktreeBranchSync.ts";
 import * as GuestShareService from "../guest/GuestShareService.ts";
 import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
+import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Stream from "effect/Stream";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as OrchestrationCommandReceipts from "../persistence/OrchestrationCommandReceipts.ts";
 import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
@@ -245,6 +247,25 @@ const layerOrchestratorProvided = Orchestrator.layer.pipe(
   ),
 );
 
+// Pin changes reach sessions that can start on their own (OMP and Pi wakes) before that start.
+const layerActivePromptsLiveSyncProvided = Layer.effectDiscard(
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const activePrompts = yield* ActivePrompts.ActivePrompts;
+    yield* orchestrator.streamDomainEvents.pipe(
+      Stream.runForEach((event) =>
+        event.type === "thread.active-prompts-updated"
+          ? activePrompts.syncThread(event.payload)
+          : Effect.void,
+      ),
+      Effect.catchCause((cause) =>
+        Effect.logWarning("Active prompts live sync stopped.", { cause }),
+      ),
+      Effect.forkScoped,
+    );
+  }),
+).pipe(Layer.provide(Layer.merge(layerOrchestratorProvided, ActivePrompts.layer)));
+
 // One scanner serves the wizard's scan and imports, so imports can reuse its candidates.
 const layerAgentSessionScannerProvided = AgentSessionScanner.layer.pipe(
   Layer.provide(ProviderSessionRuntime.layer),
@@ -416,6 +437,7 @@ export const layerProduction = Layer.mergeAll(
     ),
   ),
   layerProviderContinuationWorkerProvided,
+  layerActivePromptsLiveSyncProvided,
   layerAgentSessionScannerProvided,
   layerAgentSessionImporterProvided,
   EffectOutbox.layerPruneWorker.pipe(Layer.provide(EffectOutbox.layer)),

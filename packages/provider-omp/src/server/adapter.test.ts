@@ -31,6 +31,7 @@ import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import { T3_ACTIVE_PROMPTS_PATH_ENV } from "@t3tools/provider-core/server/activePromptsFile";
 import { makeOmpAdapterV2 } from "./adapter.ts";
 import { makeOmpRpcConnection, type OmpRpcRecord } from "./rpc.ts";
 
@@ -83,8 +84,11 @@ const makeFakeOmp = Effect.gen(function* () {
   let sessionClaimed = false;
   let model: unknown;
   let modelAfterSwitch: unknown;
-  const spawner = ChildProcessSpawner.make(() =>
+  let launchEnv: Readonly<Record<string, string | undefined>> | undefined;
+  const spawner = ChildProcessSpawner.make((command) =>
     Effect.gen(function* () {
+      launchEnv = (command as unknown as { readonly options?: { readonly env?: typeof launchEnv } })
+        .options?.env;
       if (!slowStartup) {
         yield* emit({ type: "ready", protocolVersion: 1 });
         yield* Deferred.succeed(startup, undefined);
@@ -181,6 +185,7 @@ const makeFakeOmp = Effect.gen(function* () {
     });
   return {
     spawner,
+    launchEnv: () => launchEnv,
     delaySessionStart: () => {
       slowSessionStart = true;
     },
@@ -309,6 +314,7 @@ const startTurn = Effect.fnUntraced(function* (
   threadId = THREAD_ID,
   continuation = false,
   interactionMode: ProviderAdapter.ProviderAdapterV2RuntimePolicy["interactionMode"] = "default",
+  activePrompts?: string,
 ) {
   const appThread = yield* makeAppThread(model, threadId);
   const runId = RunId.make(`run:${threadId}:${runOrdinal}`);
@@ -333,6 +339,7 @@ const startTurn = Effect.fnUntraced(function* (
       ...runtimePolicy,
       interactionMode,
     }),
+    ...(activePrompts === undefined ? {} : { activePrompts }),
   });
 });
 
@@ -576,6 +583,62 @@ describe("OmpAdapterV2", () => {
         assert.equal(setThinking["level"], "high");
         yield* fake.takeRequest("prompt");
       }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+  it.effect("keeps the active prompts file current for native wakes and continuations", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const fake = yield* makeFakeOmp;
+      const { runtime, takeEvent } = yield* openRuntime(fake);
+      const file = fake.launchEnv()?.[T3_ACTIVE_PROMPTS_PATH_ENV];
+      assert.isString(file);
+      const current = () => fileSystem.readFileString(file!);
+      const providerThread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      yield* startTurn(
+        runtime,
+        providerThread,
+        "default",
+        [],
+        "Hello omp",
+        undefined,
+        1,
+        THREAD_ID,
+        false,
+        "default",
+        "<t3_active_prompts>A",
+      );
+      yield* fake.takeRequest("prompt");
+      assert.equal(yield* current(), "<t3_active_prompts>A");
+      yield* fake.emit({ type: "prompt_result", status: "completed", sessionSettled: false });
+      yield* fake.emit({ type: "session_settled" });
+      yield* takeEvent(
+        (event) =>
+          event.type === "provider_turn.updated" && event.providerTurn.status === "completed",
+      );
+
+      // Pins or Labs change while idle: the next native wake reads the server's current block.
+      yield* runtime.syncActivePrompts!("<t3_active_prompts>revoked");
+      assert.equal(yield* current(), "<t3_active_prompts>revoked");
+
+      // A provider continuation has no prompt payload but still carries the resolved block.
+      yield* startTurn(
+        runtime,
+        providerThread,
+        "default",
+        [],
+        "",
+        undefined,
+        2,
+        THREAD_ID,
+        true,
+        "default",
+        "<t3_active_prompts>B",
+      );
+      assert.equal(yield* current(), "<t3_active_prompts>B");
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
   it.effect("reports the model and usage of a turn OMP moved to a fallback model", () =>
     Effect.gen(function* () {

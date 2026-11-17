@@ -94,12 +94,23 @@ describe("activePromptChoices", () => {
         { name: "review", path: "/r/SKILL.md", enabled: true, description: "Review code" },
         { name: "style", path: "/s/SKILL.md", enabled: true },
         { name: "off", path: "/o/SKILL.md", enabled: false },
+        // A disabled duplicate listed first does not hide the enabled one (same rule as the server).
+        { name: "shared", path: "/off/SKILL.md", enabled: false },
+        { name: "Shared", path: "/shared/SKILL.md", enabled: true, description: "Shared rule" },
       ],
     );
-    expect(choices.map(({ name, pinned, available }) => [name, pinned, available])).toEqual([
-      ["Style", true, true],
-      ["gone", true, false],
-      ["review", false, true],
+    expect(
+      choices.map(({ name, pinned, available, description }) => [
+        name,
+        pinned,
+        available,
+        description,
+      ]),
+    ).toEqual([
+      ["Style", true, true, undefined],
+      ["gone", true, false, undefined],
+      ["review", false, true, "Review code"],
+      ["Shared", false, true, "Shared rule"],
     ]);
   });
 });

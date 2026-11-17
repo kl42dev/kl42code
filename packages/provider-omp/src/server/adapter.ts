@@ -3747,15 +3747,14 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
               !continuation && compactCommand === null && !openPlanReview
                 ? yield* resolvePromptPayload(turnInput.message.text, turnInput.message.attachments)
                 : null;
-            if (payload !== null) {
-              yield* activePromptsFile
-                .write(turnInput.activePrompts)
-                .pipe(
-                  Effect.catch((cause) =>
-                    Effect.logWarning("Failed to write OMP active prompts.", { cause }),
-                  ),
-                );
-            }
+            // Every model start reads this file, continuations included.
+            yield* activePromptsFile
+              .write(turnInput.activePrompts)
+              .pipe(
+                Effect.catch((cause) =>
+                  Effect.logWarning("Failed to write OMP active prompts.", { cause }),
+                ),
+              );
             const todoState = yield* request({ type: "get_state" });
             setActiveModel(
               recordField(todoState, "model"),
@@ -3912,6 +3911,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
               ),
             ),
         ),
+        syncActivePrompts: (activePrompts) => activePromptsFile.write(activePrompts),
         steerTurn: Effect.fn("OmpAdapter.steerTurn")(
           function* (steerInput: ProviderAdapter.ProviderAdapterV2SteerInput) {
             const turn = threadState?.activeTurn ?? null;

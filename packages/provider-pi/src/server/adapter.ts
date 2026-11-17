@@ -3129,15 +3129,14 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               !continuation && compactCommand === null
                 ? yield* resolvePromptPayload(turnInput.message.text, turnInput.message.attachments)
                 : null;
-            if (payload !== null) {
-              yield* activePromptsFile
-                .write(turnInput.activePrompts)
-                .pipe(
-                  Effect.catch((cause) =>
-                    Effect.logWarning("Failed to write Pi active prompts.", { cause }),
-                  ),
-                );
-            }
+            // Every model start reads this file, continuations included.
+            yield* activePromptsFile
+              .write(turnInput.activePrompts)
+              .pipe(
+                Effect.catch((cause) =>
+                  Effect.logWarning("Failed to write Pi active prompts.", { cause }),
+                ),
+              );
             const startedAt = yield* DateTime.now;
             const syntheticNativeTurnId = `${state.providerThread.id}:attempt:${turnInput.attemptId}`;
             const providerTurn: OrchestrationV2ProviderTurn = {
@@ -3282,6 +3281,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               ),
             ),
         ),
+        syncActivePrompts: (activePrompts) => activePromptsFile.write(activePrompts),
         steerTurn: Effect.fn("PiAdapter.steerTurn")(
           function* (steerInput: ProviderAdapter.ProviderAdapterV2SteerInput) {
             const turn = threadState?.activeTurn ?? null;
