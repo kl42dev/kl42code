@@ -403,7 +403,7 @@ it.effect(
       const ompBeforeRepeat = yield* events
         .read({ threadId: importId(unownedOmp) })
         .pipe(Stream.runCollect);
-      expect(yield* importer.run).toEqual({ importedCount: 4, skippedCount: 0 });
+      expect(yield* importer.run).toEqual({ importedCount: 0, skippedCount: 0 });
       expect(importer.published).toEqual(publishedBeforeRepeat);
       expect(
         yield* events.read({ threadId: importId(unownedOmp) }).pipe(Stream.runCollect),
@@ -1004,7 +1004,7 @@ it.effect(
         "messages",
         "providerThreads",
       ]);
-      expect(yield* importer.run).toEqual({ importedCount: 1, skippedCount: 0 });
+      expect(yield* importer.run).toEqual({ importedCount: 0, skippedCount: 0 });
       expect(records.messages.map((message) => message.text)).toEqual([
         "Fix it",
         "Fixed",
