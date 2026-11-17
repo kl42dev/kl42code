@@ -1,5 +1,51 @@
 # WS changelog
 
+## 0.1.11-nightly.20261117.ws-900009.1
+
+From [PR #54](https://github.com/klukacin/t3code-ws/pull/54) and
+[PR #55](https://github.com/klukacin/t3code-ws/pull/55). The new upstream baseline and
+OMP runtime advance the WS series to `900009`, starting at revision 1.
+
+- **Active prompts** (Labs, off by default): pin provider skills to a thread so their
+  instructions apply to every later turn until you unpin them. Turn it on in Settings →
+  Labs, then pin from **Active prompts** in the thread details panel on web and desktop,
+  or from the pin menu in the thread header on mobile. A change applies from the next
+  turn, forks keep their pins, and turning the setting off keeps pins but tells the agent
+  they no longer apply. Agents read and set pins with `t3_thread_configure`. The setting
+  shows only when every connected server supports it. See
+  [Active prompts](../user/composer.md#active-prompts).
+- Upstream baseline: nightly `v0.1.11-nightly.20261117.4838` (`ea6d3fc30f`, 732 commits
+  after `1f45f14ae8`), plus three upstream fixes picked with `-x`: storage cleanup's
+  merge-check fetch no longer times out at 30 s or starts `git gc` (`47888ec226`,
+  [upstream #38174](https://github.com/pingdotgg/t3code/pull/38174)), a Codex speed pick
+  made during a running turn reaches Codex (`8009cd8c3b`,
+  [upstream #38169](https://github.com/pingdotgg/t3code/pull/38169)), and HEIC previews
+  decode under the desktop CSP (`d085ee5d15`,
+  [upstream #38188](https://github.com/pingdotgg/t3code/pull/38188)). It brings, among
+  others, issue trackers with an Issues tab on mobile, sparse-checkout patterns for new
+  worktrees in `t3.json`, a wider Duo portrait sidebar, and Cursor resuming stopped turns
+  natively.
+- Kept WS features: private update routing, device-sharing consent alongside upstream
+  peer-link purposes, worktree ownership markers and submodules, detached-worktree branch
+  confirmation, per-message Plan/Build mode on mobile, and OMP in the usage view. Worktree
+  submodules now read `.gitmodules` from `HEAD`, so sparse worktrees get them, and one
+  failing submodule no longer stops the others. Upstream's mobile Mark unread is in the WS
+  thread menu, including the thread header.
+- Rescanning sessions no longer counts already imported OMP sessions as newly imported.
+
+### OMP runtime 18.22.0
+
+- The OMP runtime is upstream `v18.22.0` (`3e8cff3b7c`), pinned to `da78c119a6` on
+  `t3/rpc-support-18.22.0` of the OMP fork, with the WS RPC patches replayed onto it. WS
+  runtime archives will use `18.22.0-ws.900009.1`; binaries and `ws-omp-channel.json` are
+  published in a separate release step. The Linux cross-build overlay is re-pinned and
+  its patch applies unchanged.
+- A plan model switch deferred while a run streams now also applies when the run pauses,
+  not only when it ends.
+- Upstream behaviour change: an OMP run stays open while live child agents or queued
+  peer messages can wake it, and an abort (Stop) also ends a run paused on background
+  work.
+
 ## 0.1.10-nightly.20261114.ws-900008.7
 
 From [PR #52](https://github.com/klukacin/t3code-ws/pull/52). Web and mobile; the upstream
