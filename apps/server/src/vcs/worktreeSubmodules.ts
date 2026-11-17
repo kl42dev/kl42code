@@ -66,25 +66,26 @@ export const makeUpdateWorktreeSubmodules = Effect.fn("makeUpdateWorktreeSubmodu
       cwd: string,
       referenceGitDir?: string | null,
     ): Effect.fn.Return<void, GitCommandError> {
-      const modulesFile = path.join(cwd, ".gitmodules");
-      const configured = (yield* fileSystem
-        .exists(modulesFile)
-        .pipe(Effect.orElseSucceed(() => false)))
-        ? yield* git.execute(
-            "GitVcsDriver.createWorktree.readSubmodules",
-            cwd,
-            [
-              "config",
-              "--file",
-              ".gitmodules",
-              "--null",
-              "--get-regexp",
-              "^submodule\\..*\\.path$",
-            ],
-            { allowNonZeroExit: true },
-          )
-        : null;
-      if (configured !== null && configured.exitCode !== 0 && configured.exitCode !== 1) {
+      // Sparse worktrees can omit .gitmodules, but its HEAD entries still own the gitlinks.
+      const configured = yield* git.execute(
+        "GitVcsDriver.createWorktree.readSubmodules",
+        cwd,
+        [
+          "config",
+          "--blob",
+          "HEAD:.gitmodules",
+          "--null",
+          "--get-regexp",
+          "^submodule\\..*\\.path$",
+        ],
+        { allowNonZeroExit: true },
+      );
+      if (
+        configured !== null &&
+        configured.exitCode !== 0 &&
+        configured.exitCode !== 1 &&
+        configured.exitCode !== 128
+      ) {
         return yield* new GitCommandError({
           operation: "GitVcsDriver.createWorktree.readSubmodules",
           command: "git config --file .gitmodules",
@@ -194,98 +195,116 @@ export const makeUpdateWorktreeSubmodules = Effect.fn("makeUpdateWorktreeSubmodu
         ["submodule", "init", "--", ...paths.map((module) => module.path)],
         { writesSharedConfig: true, env: { GIT_LITERAL_PATHSPECS: "1" } },
       );
+      let firstFailure: GitCommandError | undefined;
       for (const module of paths) {
-        const source =
-          sourceGitDir === null ? null : path.join(sourceGitDir, "modules", module.name);
-        let localCloneEnv: NodeJS.ProcessEnv = {};
-        if (
-          source !== null &&
-          sourceGitDir !== null &&
-          path.relative(sourceGitDir, source).startsWith(`modules${path.sep}`) &&
-          (yield* fileSystem
-            .exists(path.join(source, "objects"))
-            .pipe(Effect.orElseSucceed(() => false))) &&
-          !(yield* fileSystem
-            .exists(path.join(source, "objects", "info", "alternates"))
-            .pipe(Effect.orElseSucceed(() => true)))
-        ) {
-          const pin = yield* git.execute(
-            "GitVcsDriver.createWorktree.checkLocalSubmodule",
-            cwd,
-            ["--git-dir", source, "cat-file", "-e", `${module.commit}^{commit}`],
-            { allowNonZeroExit: true },
-          );
-          const url = yield* git.readConfigValue(cwd, `submodule.${module.name}.url`);
-          const environment = yield* HostProcess.Environment;
+        yield* Effect.gen(function* () {
+          const source =
+            sourceGitDir === null ? null : path.join(sourceGitDir, "modules", module.name);
+          let localCloneEnv: NodeJS.ProcessEnv = {};
           if (
-            pin.exitCode === 0 &&
-            url !== null &&
-            (environment.GIT_ALLOW_PROTOCOL === undefined ||
-              environment.GIT_ALLOW_PROTOCOL.split(":").includes("file"))
+            source !== null &&
+            sourceGitDir !== null &&
+            path.relative(sourceGitDir, source).startsWith(`modules${path.sep}`) &&
+            (yield* fileSystem
+              .exists(path.join(source, "objects"))
+              .pipe(Effect.orElseSucceed(() => false))) &&
+            !(yield* fileSystem
+              .exists(path.join(source, "objects", "info", "alternates"))
+              .pipe(Effect.orElseSucceed(() => true)))
           ) {
-            // Local clones hardlink objects without alternates, so source GC cannot break the checkout.
-            const rewrite = gitConfigEnv(environment, `url.${source}.insteadOf`, url, hostPlatform);
-            localCloneEnv = {
-              ...rewrite,
-              ...gitConfigEnv(
-                { ...environment, ...rewrite },
-                "protocol.file.allow",
-                "always",
+            const pin = yield* git.execute(
+              "GitVcsDriver.createWorktree.checkLocalSubmodule",
+              cwd,
+              ["--git-dir", source, "cat-file", "-e", `${module.commit}^{commit}`],
+              { allowNonZeroExit: true },
+            );
+            const url = yield* git.readConfigValue(cwd, `submodule.${module.name}.url`);
+            const environment = yield* HostProcess.Environment;
+            if (
+              pin.exitCode === 0 &&
+              url !== null &&
+              (environment.GIT_ALLOW_PROTOCOL === undefined ||
+                environment.GIT_ALLOW_PROTOCOL.split(":").includes("file"))
+            ) {
+              // Local clones hardlink objects without alternates, so source GC cannot break the checkout.
+              const rewrite = gitConfigEnv(
+                environment,
+                `url.${source}.insteadOf`,
+                url,
                 hostPlatform,
-              ),
-            };
+              );
+              localCloneEnv = {
+                ...rewrite,
+                ...gitConfigEnv(
+                  { ...environment, ...rewrite },
+                  "protocol.file.allow",
+                  "always",
+                  hostPlatform,
+                ),
+              };
+            }
           }
-        }
-        const update = (env: NodeJS.ProcessEnv) =>
-          git.run(
-            "GitVcsDriver.createWorktree.updateSubmodules",
-            cwd,
-            [
-              "submodule",
-              "update",
-              "--init",
-              // Git reports transfer progress to a pipe only when forced.
-              ...(onSubmoduleLine ? ["--progress"] : []),
-              "--",
-              module.path,
-            ],
-            {
-              // Cloning scales with remote size; let it finish or be cancelled, like worktree add.
-              timeoutMs: null,
-              env: { LANGUAGE: "C", GIT_LITERAL_PATHSPECS: "1", ...env },
-              ...(onSubmoduleLine
-                ? {
-                    progress: { onStdoutLine: onSubmoduleLine, onStderrLine: onSubmoduleLine },
-                    // Progress for large submodules can pass the output cap; truncate instead of failing.
-                    appendTruncationMarker: true,
-                    keepLineCallbacksAfterTruncation: true,
-                  }
-                : {}),
-            },
+          const update = (env: NodeJS.ProcessEnv) =>
+            git.run(
+              "GitVcsDriver.createWorktree.updateSubmodules",
+              cwd,
+              [
+                "submodule",
+                "update",
+                "--init",
+                // Git reports transfer progress to a pipe only when forced.
+                ...(onSubmoduleLine ? ["--progress"] : []),
+                "--",
+                module.path,
+              ],
+              {
+                // Cloning scales with remote size; let it finish or be cancelled, like worktree add.
+                timeoutMs: null,
+                env: { LANGUAGE: "C", GIT_LITERAL_PATHSPECS: "1", ...env },
+                ...(onSubmoduleLine
+                  ? {
+                      progress: { onStdoutLine: onSubmoduleLine, onStderrLine: onSubmoduleLine },
+                      // Progress for large submodules can pass the output cap; truncate instead of failing.
+                      appendTruncationMarker: true,
+                      keepLineCallbacksAfterTruncation: true,
+                    }
+                  : {}),
+              },
+            );
+          yield* update(localCloneEnv).pipe(
+            Effect.catch((cause) =>
+              Object.keys(localCloneEnv).length === 0
+                ? Effect.fail(cause)
+                : Effect.logWarning(
+                    "local submodule clone failed; retrying the configured remote",
+                    {
+                      source,
+                      submodulePath: path.join(cwd, module.path),
+                      cause,
+                    },
+                  ).pipe(Effect.andThen(update({}))),
+            ),
           );
-        yield* update(localCloneEnv).pipe(
+          // Git's --recursive also aborts on nested orphan gitlinks, so filter each repository.
+          if (input.recursive) {
+            const directory = path.join(cwd, module.path);
+            if (
+              yield* fileSystem
+                .exists(path.join(directory, ".git"))
+                .pipe(Effect.orElseSucceed(() => false))
+            ) {
+              yield* updateSubmodules(directory, source);
+            }
+          }
+        }).pipe(
           Effect.catch((cause) =>
-            Object.keys(localCloneEnv).length === 0
-              ? Effect.fail(cause)
-              : Effect.logWarning("local submodule clone failed; retrying the configured remote", {
-                  source,
-                  submodulePath: path.join(cwd, module.path),
-                  cause,
-                }).pipe(Effect.andThen(update({}))),
+            Effect.sync(() => {
+              firstFailure ??= cause;
+            }),
           ),
         );
-        // Git's --recursive also aborts on nested orphan gitlinks, so filter each repository.
-        if (input.recursive) {
-          const directory = path.join(cwd, module.path);
-          if (
-            yield* fileSystem
-              .exists(path.join(directory, ".git"))
-              .pipe(Effect.orElseSucceed(() => false))
-          ) {
-            yield* updateSubmodules(directory, source);
-          }
-        }
       }
+      if (firstFailure !== undefined) return yield* firstFailure;
     });
     yield* updateSubmodules(worktreePath).pipe(
       Effect.ensuring(

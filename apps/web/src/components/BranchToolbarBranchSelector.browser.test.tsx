@@ -54,6 +54,8 @@ vi.mock(import("../state/vcs"), () => ({
   vcsEnvironment: {
     status: () => "status",
     listRefs: () => "refs",
+    readRefs: "read-refs",
+    refreshLocalStatusForPicker: "refresh-local",
     switchRef: "checkout",
     createRef: "create",
     refreshStatus: "refresh",
@@ -62,7 +64,13 @@ vi.mock(import("../state/vcs"), () => ({
 vi.mock(import("../state/use-atom-command"), () => ({
   useAtomCommand: ((command: string) => async (input: unknown) => {
     state.calls.push({ command, input });
-    return { _tag: "Success", value: undefined };
+    return {
+      _tag: "Success",
+      value:
+        command === "read-refs"
+          ? { refs: state.refs.map((ref) => ({ ...ref, current: true })), nextCursor: null }
+          : undefined,
+    };
   }) as never,
 }));
 vi.mock(import("../state/query"), () => ({

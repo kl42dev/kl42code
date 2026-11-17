@@ -278,7 +278,6 @@ const make = Effect.gen(function* () {
         const threadId = agentSessionImportThreadId(source);
         if (outcome._tag === "AlreadyImported") {
           importedThreadIds.add(threadId);
-          importedCount += 1;
           return;
         }
         if (outcome._tag === "Duplicate") {
@@ -337,7 +336,7 @@ const make = Effect.gen(function* () {
               return yield* new AgentSessionThreadModifiedError({ threadId });
             }
             if (thread.source === "omp") {
-              yield* eventSink.withProviderBatch(
+              const appended = yield* eventSink.withProviderBatch(
                 Effect.gen(function* () {
                   const current = yield* orchestrator.getThreadRecords(threadId, [
                     "messages",
@@ -371,7 +370,7 @@ const make = Effect.gen(function* () {
                     revision.mtimeMs === source.mtimeMs &&
                     revision.sessionId === thread.providerSessionId
                   )
-                    return;
+                    return false;
                   yield* eventSink.write({
                     events: [
                       ...thread.messages.slice(current.messages.length).flatMap((message, index) =>
@@ -404,11 +403,14 @@ const make = Effect.gen(function* () {
                       },
                     ],
                   });
+                  return true;
                 }),
               );
               yield* persistRuntime;
               yield* runtimes.recordImportedTranscript({ threadId, source });
-              return true;
+              if (appended) return true;
+              importedThreadIds.add(threadId);
+              return null;
             }
             // A transcript can change after the import, so record it only when the
             // thread already holds exactly its messages.
@@ -425,7 +427,8 @@ const make = Effect.gen(function* () {
             }
             yield* persistRuntime;
             yield* runtimes.recordImportedTranscript({ threadId, source });
-            return true;
+            importedThreadIds.add(threadId);
+            return null;
           }
 
           const model = thread.model ?? DEFAULT_MODEL_BY_PROVIDER[driver] ?? DEFAULT_MODEL;

@@ -288,6 +288,26 @@ export function resolveLocalCheckoutBranchMismatch(input: {
   return { threadBranch: activeThreadBranch, currentBranch: currentGitBranch };
 }
 
+/**
+ * Keeps a picked ref's worktree claim only when a read in that worktree finds it checked out.
+ * `freshRead` is `null` when the read failed.
+ */
+export function resolveConfirmedSelectedRef(
+  listedRef: VcsRef,
+  freshRead: { readonly refs: ReadonlyArray<VcsRef> } | null,
+): VcsRef {
+  const checkedOut = freshRead?.refs.find((ref) =>
+    listedRef.detachedHead
+      ? ref.detachedHead && ref.worktreePath === listedRef.worktreePath && ref.current
+      : ref.name === listedRef.name && !ref.detachedHead && !ref.isRemote && ref.current,
+  );
+  return checkedOut
+    ? listedRef.detachedHead
+      ? checkedOut
+      : listedRef
+    : { ...listedRef, worktreePath: null };
+}
+
 export function resolveBranchSelectionTarget(input: {
   activeProjectCwd: string;
   activeProjectCheckoutRoot?: string | undefined;

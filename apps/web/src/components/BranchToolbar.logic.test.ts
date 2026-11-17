@@ -8,6 +8,7 @@ import {
   resolveDraftEnvModeAfterBranchChange,
   resolveEffectiveEnvMode,
   resolveBranchToolbarPrBranch,
+  resolveConfirmedSelectedRef,
   resolveDefaultWorktreeBaseBranch,
   resolveLocalCheckoutBranchMismatch,
   resolveLockedWorkspaceLabel,
@@ -404,5 +405,43 @@ describe("sanitizeNewRefName", () => {
   it("does not collapse dashes the user typed", () => {
     expect(sanitizeNewRefName("new - branch")).toBe("new---branch");
     expect(sanitizeNewRefName("foo--bar")).toBe("foo--bar");
+  });
+});
+
+describe("resolveConfirmedSelectedRef", () => {
+  const listed: VcsRef = {
+    name: "previous",
+    isRemote: false,
+    current: false,
+    isDefault: false,
+    worktreePath: "/worktree-b",
+  };
+
+  it.each([
+    [
+      "the claimed worktree still has it checked out",
+      [{ ...listed, current: true }],
+      "/worktree-b",
+      listed,
+    ],
+    ["the claimed worktree has moved to another branch", [], null, listed],
+    ["the claimed worktree lists it but not as current", [listed], null, listed],
+    ["the read failed", null, null, listed],
+    [
+      "a detached worktree has a new label at the same path",
+      [{ ...listed, name: "detached @ new", detachedHead: "new", current: true }],
+      "/worktree-b",
+      { ...listed, detachedHead: "old" },
+    ],
+    [
+      "a previously detached worktree now has a branch",
+      [{ ...listed, current: true }],
+      null,
+      { ...listed, detachedHead: "old" },
+    ],
+  ] as const)("%s", (_label, refs, expected, picked) => {
+    expect(resolveConfirmedSelectedRef(picked, refs === null ? null : { refs }).worktreePath).toBe(
+      expected,
+    );
   });
 });

@@ -1,6 +1,7 @@
 import * as NodePlatformCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  mcpClientScopes,
   authScopeResponse,
   AuthStandardClientScopes,
   AuthPeerDeviceShareScope,
@@ -589,6 +590,50 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
             { failure: { _tag: "ServerAuthMcpApprovalCodeError", reason: "unknown_or_used" } },
           ]);
         }).pipe(Effect.provide(layerEnvironmentAuth())),
+    );
+
+    it.effect("spends peer-link pairing codes only for the chosen link access", () =>
+      Effect.gen(function* () {
+        const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+        const pairing = yield* serverAuth.issuePairingCredential({
+          access: "approval-required",
+          purpose: "peer-link",
+        });
+        expect(pairing.purpose).toBe("peer-link");
+
+        const ordinarySession = yield* serverAuth
+          .exchangeBootstrapCredentialForAccessToken(pairing.credential, undefined, requestMetadata)
+          .pipe(Effect.flip);
+        expect(ordinarySession._tag).toBe("ServerAuthInvalidCredentialError");
+
+        for (const input of [
+          { access: "approval-required", peerLink: false },
+          { access: "auto", peerLink: true },
+        ] as const) {
+          const rejected = yield* serverAuth
+            .consumeMcpApprovalCode(pairing.credential, input.access, false, input.peerLink)
+            .pipe(Effect.flip);
+          expect(rejected._tag).toBe("ServerAuthMcpApprovalCodeError");
+        }
+
+        expect(
+          yield* serverAuth.consumeMcpApprovalCode(
+            pairing.credential,
+            "approval-required",
+            false,
+            true,
+          ),
+        ).toBe("approval-required");
+
+        const sharing = yield* serverAuth.issuePairingCredential({
+          access: "full-access",
+          purpose: "peer-link",
+          scopes: [...mcpClientScopes("full-access"), AuthPeerDeviceShareScope],
+        });
+        expect(
+          yield* serverAuth.consumeMcpApprovalCode(sharing.credential, "full-access", true, true),
+        ).toBe("full-access");
+      }).pipe(Effect.provide(layerEnvironmentAuth())),
     );
 
     it.effect("narrows seeded desktop grants to the requested scopes", () =>

@@ -1,3 +1,5 @@
+import { useAtomCommand } from "../../state/use-atom-command";
+import { threadEnvironment } from "../../state/threads";
 import { useAtomValue } from "@effect/atom-react";
 import type { MenuAction } from "@react-native-menu/menu";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
@@ -186,6 +188,7 @@ export function useThreadHeaderTitle(input: {
           reorder: null,
         })
       : null;
+  const markUnread = useAtomCommand(threadEnvironment.markUnread, { reportFailure: false });
   const runMenuAction = (event: string) => {
     if (!thread) return;
     runThreadRowMenuAction({
@@ -216,6 +219,8 @@ export function useThreadHeaderTitle(input: {
         unpin: () => void actions.unpinThread(thread),
         setAutoSettle: (enabled) => void actions.setThreadAutoSettle(thread, enabled),
         archive: () => void actions.archiveThread(thread),
+        markUnread: () =>
+          void markUnread({ environmentId: thread.environmentId, input: { threadId: thread.id } }),
         rename: () => actions.renameThread(thread),
         regenerateTitle: () => void actions.regenerateThreadTitle(thread),
         delete: () => actions.confirmDeleteThread(thread),
