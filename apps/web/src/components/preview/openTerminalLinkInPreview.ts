@@ -7,8 +7,8 @@ import {
   isRemoteEnvironmentThread,
   resolveBrowserLinkTargetPreference,
   resolveLinkTarget,
+  resolvePreviewLink,
 } from "~/browser/browserLinkTarget";
-import { resolvePreviewLinkUrl } from "~/browser/browserTargetResolver";
 import type { OpenPreviewMutation } from "~/browser/openFileInPreview";
 import { isPreviewAvailableFor, previewRuntimeFor } from "~/browser/previewRuntime";
 import { recordVisitForThread } from "~/browserHistoryStore";
@@ -65,12 +65,16 @@ export async function openTerminalLinkInPreview<E>(
   };
 
   const defaults = await resolveBrowserDefaults();
-  const runtime = previewRuntimeFor(input.threadRef.environmentId);
+  const { url, runtime } = resolvePreviewLink(
+    input.threadRef,
+    previewRuntimeFor(input.threadRef.environmentId),
+    input.url,
+  );
   const result = await input.openPreview({
     environmentId: input.threadRef.environmentId,
     input: {
       threadId: input.threadRef.threadId,
-      url: resolvePreviewLinkUrl(input.threadRef.environmentId, runtime, input.url),
+      url,
       viewport: defaults.viewport,
       profileId: defaults.profileId,
       ...(runtime === undefined

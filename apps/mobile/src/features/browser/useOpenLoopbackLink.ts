@@ -1,14 +1,15 @@
-import { useNavigation } from "@react-navigation/native";
+import { useFocusEffect, useNavigation } from "@react-navigation/native";
 import { isAtomCommandInterrupted } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { isLoopbackWebUrl } from "@t3tools/shared/preview";
 import * as Clipboard from "expo-clipboard";
+import { useCallback, useRef } from "react";
 import { Platform } from "react-native";
 
 import * as Dialog from "../../components/ui/Dialog";
 import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
 import { appAtomRegistry } from "../../state/atom-registry";
-import { awaitThreadBrowserTab, previewEnvironment } from "../../state/preview";
+import { previewEnvironment } from "../../state/preview";
 import { environmentServerConfigsAtom } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 
@@ -38,42 +39,64 @@ function alertLoopbackLink(url: string): void {
   );
 }
 
-/** Opens loopback links in the environment's server Browser; returns false for other links. */
-export function useOpenLoopbackLink() {
+/**
+ * Opens loopback links in the environment's server Browser; returns false for other links.
+ * Leaving the screen or the thread drops a pending open, and a repeat tap does not open twice.
+ */
+export function useOpenLoopbackLink(scope: {
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId | null;
+}) {
+  const { environmentId, threadId } = scope;
   const navigation = useNavigation();
   const openPreview = useAtomCommand(previewEnvironment.open, { reportFailure: false });
-  const openInServerBrowser = async (
-    url: string,
-    environmentId: EnvironmentId,
-    threadId: ThreadId,
-  ): Promise<boolean> => {
-    if (!canOpenServerBrowser(environmentId)) return false;
+  const pending = useRef<{
+    readonly url: string;
+    readonly environmentId: EnvironmentId;
+    readonly threadId: ThreadId;
+  } | null>(null);
+  useFocusEffect(
+    useCallback(
+      () => () => {
+        const request = pending.current;
+        if (request?.environmentId === environmentId && request.threadId === threadId) {
+          pending.current = null;
+        }
+      },
+      [environmentId, threadId],
+    ),
+  );
+  const openInServerBrowser = async (url: string, threadId: ThreadId) => {
+    if (!canOpenServerBrowser(environmentId)) return "unavailable" as const;
     const result = await openPreview({
       environmentId,
       input: { threadId, url, runtime: "server" },
     });
-    if (isAtomCommandInterrupted(result)) return true;
-    if (result._tag === "Failure") return false;
-    const tabId = result.value.tabId;
-    await awaitThreadBrowserTab({ environmentId, threadId, tabId });
-    navigation.navigate("ThreadBrowserPreview", {
-      environmentId: String(environmentId),
-      threadId: String(threadId),
-      tabId,
-    });
-    return true;
+    if (isAtomCommandInterrupted(result)) return "interrupted" as const;
+    return result._tag === "Failure" ? ("unavailable" as const) : result.value.tabId;
   };
-  return (
-    url: string,
-    scope: { readonly environmentId: EnvironmentId; readonly threadId: ThreadId | null },
-  ): boolean => {
+  return (url: string): boolean => {
     if (!isLoopbackWebUrl(url)) return false;
-    const opened =
-      scope.threadId === null
-        ? Promise.resolve(false)
-        : openInServerBrowser(url, scope.environmentId, scope.threadId);
-    void opened.then((ok) => {
-      if (!ok) alertLoopbackLink(url);
+    if (pending.current?.url === url) return true;
+    if (threadId === null) {
+      alertLoopbackLink(url);
+      return true;
+    }
+    const request = { url, environmentId, threadId };
+    pending.current = request;
+    void openInServerBrowser(url, threadId).then((outcome) => {
+      if (pending.current !== request) return;
+      pending.current = null;
+      if (outcome === "interrupted") return;
+      if (outcome === "unavailable") {
+        alertLoopbackLink(url);
+        return;
+      }
+      navigation.navigate("ThreadBrowserPreview", {
+        environmentId: String(environmentId),
+        threadId: String(threadId),
+        tabId: outcome,
+      });
     });
     return true;
   };

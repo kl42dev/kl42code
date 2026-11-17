@@ -36,6 +36,46 @@ describe("browser target resolver", () => {
     expect(
       resolveDiscoveredServerUrl(EnvironmentId.make("environment-1"), "localhost:3000/app"),
     ).toBe("http://192.168.1.25:3000/app");
+    expect(
+      resolveDiscoveredServerUrl(EnvironmentId.make("environment-1"), "http://127.0.0.2:3000/"),
+    ).toBe("http://192.168.1.25:3000/");
+  });
+
+  it("renders a remote environment's loopback links in its server browser when it can", async () => {
+    const { resolvePreviewLinkOpen } = await import("./browserTargetResolver");
+    const rewriteLoopbackUrl = (url: string) => url.replace("localhost", "192.168.1.25");
+    const open = (input: {
+      url?: string;
+      runtime?: "server" | "desktop";
+      environmentIsRemote: boolean;
+      serverBrowser: boolean;
+    }) =>
+      resolvePreviewLinkOpen({
+        url: input.url ?? "http://localhost:3000/",
+        runtime: input.runtime,
+        environmentIsRemote: input.environmentIsRemote,
+        serverBrowser: input.serverBrowser,
+        rewriteLoopbackUrl,
+      });
+    expect(open({ environmentIsRemote: true, serverBrowser: true })).toEqual({
+      url: "http://localhost:3000/",
+      runtime: "server",
+    });
+    expect(open({ environmentIsRemote: true, serverBrowser: false })).toEqual({
+      url: "http://192.168.1.25:3000/",
+      runtime: undefined,
+    });
+    expect(open({ environmentIsRemote: false, serverBrowser: true })).toEqual({
+      url: "http://192.168.1.25:3000/",
+      runtime: undefined,
+    });
+    expect(open({ runtime: "server", environmentIsRemote: false, serverBrowser: true })).toEqual({
+      url: "http://localhost:3000/",
+      runtime: "server",
+    });
+    expect(
+      open({ url: "https://example.com/", environmentIsRemote: true, serverBrowser: true }),
+    ).toEqual({ url: "https://example.com/", runtime: undefined });
   });
 
   it("keeps localhost for servers on the desktop's own WSL or primary backend", async () => {

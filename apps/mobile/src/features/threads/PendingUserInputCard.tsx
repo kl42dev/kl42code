@@ -88,12 +88,14 @@ function QuestionText(props: {
   const markdown = useLiveThreadLinkLabels(props.markdown, props.environmentId);
   const navigation = useNavigation();
   const openPullRequest = useOpenPullRequest();
-  const openLoopbackLink = useOpenLoopbackLink();
+  const openLoopbackLink = useOpenLoopbackLink({
+    environmentId: props.environmentId,
+    threadId: props.threadId,
+  });
   const openLink = (href: string) => {
     const link = resolveMarkdownLinkPresentation(href);
     if (link.kind !== "file") {
-      if (openLoopbackLink(href, { environmentId: props.environmentId, threadId: props.threadId }))
-        return;
+      if (openLoopbackLink(href)) return;
       void openPullRequest(href);
       return;
     }

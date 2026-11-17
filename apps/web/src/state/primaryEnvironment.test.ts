@@ -1,10 +1,14 @@
-import { isClientHostEnvironment } from "./clientHostEnvironment";
+import { activeConnectionRoute, isClientHostEnvironment } from "./clientHostEnvironment";
 import {
+  BearerConnectionProfile,
+  BearerConnectionTarget,
+  type ConnectionTarget,
   PrimaryConnectionTarget,
   SshConnectionTarget,
   RelayConnectionTarget,
 } from "@t3tools/client-runtime/connection";
 import { EnvironmentId } from "@t3tools/contracts";
+import * as Option from "effect/Option";
 import { Atom, AtomRegistry } from "effect/reactivity";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -46,26 +50,94 @@ describe("themeEnvironmentIdAtom", () => {
   });
 });
 
-it("recognizes the desktop host service and direct browser loopback, excluding remote primaries", () => {
-  const target = (httpBaseUrl: string) =>
-    new PrimaryConnectionTarget({
-      environmentId: PRIMARY,
-      label: "Local",
+it("recognizes environments that share this client's loopback, excluding remote and forwarded ones", () => {
+  const route = (target: ConnectionTarget, httpBaseUrl?: string) => ({
+    target,
+    profile:
+      httpBaseUrl === undefined || target._tag !== "BearerConnectionTarget"
+        ? Option.none()
+        : Option.some(
+            new BearerConnectionProfile({
+              connectionId: target.connectionId,
+              environmentId: target.environmentId,
+              label: target.label,
+              httpBaseUrl,
+              wsBaseUrl: httpBaseUrl.replace(/^http/, "ws"),
+            }),
+          ),
+  });
+  const primary = (httpBaseUrl: string) =>
+    route(
+      new PrimaryConnectionTarget({
+        environmentId: PRIMARY,
+        label: "Local",
+        httpBaseUrl,
+        wsBaseUrl: "ws://localhost/ws",
+      }),
+    );
+  const bearer = (connectionId: string, httpBaseUrl: string) =>
+    route(
+      new BearerConnectionTarget({ environmentId: REMOTE, label: "Saved", connectionId }),
       httpBaseUrl,
-      wsBaseUrl: "ws://localhost/ws",
-    });
-  expect(isClientHostEnvironment(SERVICE, "service", null, true)).toBe(true);
-  expect(isClientHostEnvironment(REMOTE, "service", target("https://remote.example"), false)).toBe(
-    false,
-  );
-  expect(isClientHostEnvironment(PRIMARY, null, target("http://localhost:3000"), false)).toBe(true);
-  expect(isClientHostEnvironment(PRIMARY, null, target("http://127.0.0.1:3000"), false)).toBe(true);
-  expect(isClientHostEnvironment(PRIMARY, null, target("https://remote.example"), true)).toBe(true);
-  expect(isClientHostEnvironment(REMOTE, null, null, true)).toBe(false);
-  for (const target of [
+    );
+  const ssh = route(
     new SshConnectionTarget({ environmentId: REMOTE, label: "SSH", connectionId: "ssh-1" }),
-    new RelayConnectionTarget({ environmentId: REMOTE, label: "Relay" }),
-  ]) {
-    expect(isClientHostEnvironment(REMOTE, "service", target, true)).toBe(false);
+  );
+  const relay = route(new RelayConnectionTarget({ environmentId: REMOTE, label: "Relay" }));
+  const cases = [
+    ["desktop host service", SERVICE, "service", null, true, true],
+    ["remote web primary", REMOTE, "service", primary("https://remote.example"), false, false],
+    ["web primary on localhost", PRIMARY, null, primary("http://localhost:3000"), false, true],
+    ["web primary on 127.0.0.1", PRIMARY, null, primary("http://127.0.0.1:3000"), false, true],
+    ["desktop primary", PRIMARY, null, primary("https://remote.example"), true, true],
+    ["unknown route", REMOTE, null, null, true, false],
+    [
+      "desktop WSL backend",
+      REMOTE,
+      null,
+      bearer("local:wsl:Ubuntu", "http://172.24.66.27:3773"),
+      true,
+      true,
+    ],
+    [
+      "WSL id outside desktop",
+      REMOTE,
+      null,
+      bearer("local:wsl:Ubuntu", "http://172.24.66.27:3773"),
+      false,
+      false,
+    ],
+    [
+      "web bearer on localhost",
+      REMOTE,
+      null,
+      bearer("saved", "http://localhost:3773"),
+      false,
+      true,
+    ],
+    [
+      "desktop bearer on localhost",
+      REMOTE,
+      null,
+      bearer("saved", "http://127.0.0.1:3773"),
+      true,
+      true,
+    ],
+    ["LAN bearer", REMOTE, null, bearer("saved", "http://192.168.1.25:3773"), true, false],
+    ["SSH forward", REMOTE, "service", ssh, true, false],
+    ["relay", REMOTE, "service", relay, true, false],
+  ] as const;
+  for (const [name, environmentId, host, candidate, desktop, expected] of cases) {
+    expect([name, isClientHostEnvironment(environmentId, host, candidate, desktop)]).toEqual([
+      name,
+      expected,
+    ]);
   }
+
+  const lan = bearer("lan", "http://192.168.1.25:3773");
+  const loopback = bearer("loopback", "http://localhost:3773");
+  const entry = { ...lan, alternateRoutes: [loopback, ssh], enabled: true };
+  expect(activeConnectionRoute(entry, loopback.target)).toBe(loopback);
+  expect(activeConnectionRoute(entry, ssh.target)).toBe(ssh);
+  expect(activeConnectionRoute(entry, null).target).toBe(lan.target);
 });

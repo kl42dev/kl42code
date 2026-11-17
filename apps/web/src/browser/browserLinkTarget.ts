@@ -1,6 +1,7 @@
 import {
   AuthPreviewOperateScope,
   type BrowserLinkTarget,
+  type PreviewRuntime,
   type ScopedThreadRef,
 } from "@t3tools/contracts";
 import { isLoopbackWebUrl } from "@t3tools/shared/preview";
@@ -8,7 +9,9 @@ import { isLoopbackWebUrl } from "@t3tools/shared/preview";
 import { ensureClientSettingsHydrated, getClientSettings } from "~/hooks/useSettings";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { clientHostEnvironmentAtom } from "~/state/clientHostEnvironment";
+import { readEnvironmentSupportsServerBrowser } from "~/state/entities";
 import { readEnvironmentScope } from "~/state/session";
+import { resolveDiscoveredServerUrl, resolvePreviewLinkOpen } from "./browserTargetResolver";
 import { isPreviewAvailableFor } from "./previewRuntime";
 import { isWebUrl } from "./webUrl";
 
@@ -51,4 +54,19 @@ export function isRemoteEnvironmentThread(threadRef: ScopedThreadRef | null | un
   return (
     threadRef != null && !appAtomRegistry.get(clientHostEnvironmentAtom(threadRef.environmentId))
   );
+}
+
+export function resolvePreviewLink(
+  threadRef: ScopedThreadRef,
+  runtime: PreviewRuntime | undefined,
+  url: string,
+) {
+  return resolvePreviewLinkOpen({
+    url,
+    runtime,
+    environmentIsRemote: isRemoteEnvironmentThread(threadRef),
+    serverBrowser: readEnvironmentSupportsServerBrowser(threadRef.environmentId),
+    rewriteLoopbackUrl: (loopbackUrl) =>
+      resolveDiscoveredServerUrl(threadRef.environmentId, loopbackUrl),
+  });
 }

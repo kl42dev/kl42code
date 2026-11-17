@@ -87,7 +87,10 @@ export function FileMarkdownPreview(props: {
   readonly onRefresh?: () => Promise<void> | void;
 }) {
   const navigation = useNavigation();
-  const openLoopbackLink = useOpenLoopbackLink();
+  const openLoopbackLink = useOpenLoopbackLink({
+    environmentId: props.environmentId,
+    threadId: props.threadId,
+  });
   const [isPullRefreshing, setIsPullRefreshing] = useState(false);
   const [expandedFile, setExpandedFile] = useState<FilePreviewSource | null>(null);
   const [expandedVideo, setExpandedVideo] = useState<VideoPreviewSource | null>(null);
@@ -220,9 +223,7 @@ export function FileMarkdownPreview(props: {
     openMedia(href, true);
   };
   const onLinkPress = (href: string) => {
-    if (openMedia(href)) return;
-    if (openLoopbackLink(href, { environmentId: props.environmentId, threadId: props.threadId }))
-      return;
+    if (openLoopbackLink(href) || openMedia(href)) return;
     void tryOpenExternalUrl(href, "markdown-link");
   };
 

@@ -26,6 +26,8 @@ interface ThreadPreviewTabs {
   readonly revision: number;
   readonly sessions: ReadonlyArray<PreviewSessionSnapshot>;
   readonly listed: boolean;
+  /** Settled list answers applied, so a reader can tell a list fetched after some moment. */
+  readonly lists: number;
 }
 
 const EMPTY_TABS: ThreadPreviewTabs = {
@@ -33,6 +35,7 @@ const EMPTY_TABS: ThreadPreviewTabs = {
   revision: 0,
   sessions: [],
   listed: false,
+  lists: 0,
 };
 const emptyTabsAtom = Atom.make(EMPTY_TABS).pipe(Atom.withLabel("mobile-preview-tabs:empty"));
 
@@ -84,20 +87,21 @@ const threadPreviewTabsAtom = Atom.family((threadKey: string) => {
       state = next;
       get.setSelf(next);
     };
-    const applyList = (result: PreviewListResult) => {
+    const applyList = (result: PreviewListResult, settled: boolean) => {
       if (list?.serverEpoch === result.serverEpoch && result.revision < list.revision) return;
       list = result;
       events = events.filter(
         (event) => event.serverEpoch === result.serverEpoch && event.revision > result.revision,
       );
-      return events.reduce<ThreadPreviewTabs>(applyEvent, { ...result, listed: true });
+      const lists = state.lists + (settled ? 1 : 0);
+      return events.reduce<ThreadPreviewTabs>(applyEvent, { ...result, listed: true, lists });
     };
     get.addFinalizer(() => {
       disposed = true;
     });
     get.subscribe(listAtom, (result) => {
       if (!AsyncResult.isSuccess(result)) return;
-      const next = applyList(result.value);
+      const next = applyList(result.value, !result.waiting);
       if (next) publish(next);
     });
     get.subscribe(eventsAtom, (result) => {
@@ -115,7 +119,7 @@ const threadPreviewTabsAtom = Atom.family((threadKey: string) => {
     get.mount(listAtom);
     get.mount(eventsAtom);
     const cached = get.once(listAtom);
-    if (AsyncResult.isSuccess(cached)) state = applyList(cached.value) ?? state;
+    if (AsyncResult.isSuccess(cached)) state = applyList(cached.value, false) ?? state;
     queueMicrotask(() => {
       if (!disposed) get.refresh(listAtom);
     });
@@ -136,33 +140,19 @@ export function useThreadServerBrowserTabs(input: {
       : emptyTabsAtom,
   );
   const sessions = tabs.sessions.filter((session) => session.runtime === "server");
-  return { tabs: sessions, loaded: tabs.listed };
+  return { tabs: sessions, loaded: tabs.listed, lists: tabs.lists };
 }
 
-/** Resolves once the thread's tab list holds `tabId`, so the Browser screen opens on that tab. */
-export function awaitThreadBrowserTab(input: {
+export function refreshThreadServerBrowserTabs(input: {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
-  readonly tabId: string;
-}): Promise<void> {
-  const atom = threadPreviewTabsAtom(
-    scopedThreadKey({ environmentId: input.environmentId, threadId: input.threadId }),
+}): void {
+  appAtomRegistry.refresh(
+    previewEnvironment.list({
+      environmentId: input.environmentId,
+      input: { threadId: input.threadId },
+    }),
   );
-  return new Promise((resolve) => {
-    let found = false;
-    let unsubscribe: (() => void) | null = null;
-    unsubscribe = appAtomRegistry.subscribe(
-      atom,
-      (tabs) => {
-        if (found || !tabs.sessions.some((session) => session.tabId === input.tabId)) return;
-        found = true;
-        unsubscribe?.();
-        resolve();
-      },
-      { immediate: true },
-    );
-    if (found) unsubscribe();
-  });
 }
 
 // The earliest time the next access request may go out.

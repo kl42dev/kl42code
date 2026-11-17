@@ -2742,7 +2742,10 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
   const deviceType = useDeviceType();
   const duoColumns = useNativeWorkspaceColumnsSupported() && isDuoDevice(deviceType);
   const openPullRequest = useOpenPullRequest();
-  const openLoopbackLink = useOpenLoopbackLink();
+  const openLoopbackLink = useOpenLoopbackLink({
+    environmentId: props.environmentId,
+    threadId: props.threadId,
+  });
   const navigation = useNavigation();
   const openLinkedThread = useOpenLinkedThread();
   const onOpenTurnDiff = useCallback(
@@ -3003,6 +3006,8 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     return lookup().catch(() => relativePath);
   };
   const onMarkdownLinkPress = (href: string, imageEmbed = false, reply?: MarkdownLinkReply) => {
+    // Before media: a localhost PDF or image link is served by the environment, not this device.
+    if (!imageEmbed && openLoopbackLink(href)) return;
     markdownLinkRequest.current?.abort();
     const request = new AbortController();
     markdownLinkRequest.current = request;
@@ -3083,13 +3088,6 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
     }
 
     if (presentation.href) {
-      if (
-        openLoopbackLink(presentation.href, {
-          environmentId: props.environmentId,
-          threadId: props.threadId,
-        })
-      )
-        return;
       if (/^https?:\/\//i.test(presentation.href) && isPdfFile({ name: presentation.href })) {
         openPreview(markdownLinkScope, {
           file: { kind: "pdf", uri: presentation.href, name: "Document.pdf" },

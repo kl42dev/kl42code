@@ -43,6 +43,7 @@ import { orchestrationEnvironment } from "../../state/orchestration";
 import { useEnvironmentQuery } from "../../state/query";
 import { enqueueThreadOutboxMessage } from "../../state/thread-outbox";
 import { useAtomCommand } from "../../state/use-atom-command";
+import { useOpenLoopbackLink } from "../browser/useOpenLoopbackLink";
 import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
 import { MCP_APP_INLINE_MAX_HEIGHT, mcpAppInlineHeight } from "./mcpAppSizing";
 
@@ -215,7 +216,12 @@ export function ThreadMcpApp(props: {
   );
   const awaitingUser =
     conversation?.hasPendingApprovals === true || conversation?.hasPendingUserInput === true;
+  const openLoopbackLink = useOpenLoopbackLink({
+    environmentId: props.environmentId,
+    threadId: props.conversationThreadId,
+  });
   const live = {
+    openLoopbackLink,
     awaitingUser,
     theme,
     props,
@@ -355,6 +361,7 @@ export function ThreadMcpApp(props: {
         if (!(await confirm(`Open a link from ${app.server}?`, url, "Open"))) {
           throw new McpAppHostRefusal({ message: "Declined by the user." });
         }
+        if (latest.current.openLoopbackLink(url)) return;
         if (!(await tryOpenExternalUrl(url, "mcp-app"))) {
           throw new McpAppHostRefusal({ message: "The link could not be opened." });
         }
