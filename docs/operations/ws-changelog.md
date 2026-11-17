@@ -6,13 +6,15 @@ From [PR #54](https://github.com/klukacin/t3code-ws/pull/54) and
 [PR #55](https://github.com/klukacin/t3code-ws/pull/55). The new upstream baseline and
 OMP runtime advance the WS series to `900009`, starting at revision 1.
 
-- **Active prompts** (Labs, off by default): pin provider skills to a thread so their
-  instructions apply to every later turn until you unpin them. Turn it on in Settings →
-  Labs, then pin from **Active prompts** in the thread details panel on web and desktop,
-  or from the pin menu in the thread header on mobile. A change applies from the next
-  turn, forks keep their pins, and turning the setting off keeps pins but tells the agent
-  they no longer apply. Agents read and set pins with `t3_thread_configure`. The setting
-  shows only when every connected server supports it. See
+- **Active prompts** (Labs, off by default): pin provider skills as standing instructions
+  for a thread. Enable it in Settings → Labs, then pin from **Active prompts** in the
+  thread details panel on web and desktop, or the header pin menu on mobile. Changes
+  take effect on the next user-started turn, not a steer of a running turn. Autonomous
+  continuations can keep earlier instructions; OMP and Pi may continue without them.
+  Forks keep pins. Turning Labs off preserves pins and sends a revocation block on the
+  next applicable start. Agents read and set pins with `t3_thread_configure`.
+  On web and desktop, the setting appears only when every connected server in the
+  current settings scope supports it; mobile offers it per supported connected server. See
   [Active prompts](../user/composer.md#active-prompts).
 - Upstream baseline: nightly `v0.1.11-nightly.20261117.4838` (`ea6d3fc30f`, 732 commits
   after `1f45f14ae8`), plus three upstream fixes picked with `-x`: storage cleanup's
@@ -31,7 +33,7 @@ OMP runtime advance the WS series to `900009`, starting at revision 1.
   submodules now read `.gitmodules` from `HEAD`, so sparse worktrees get them, and one
   failing submodule no longer stops the others. Upstream's mobile Mark unread is in the WS
   thread menu, including the thread header.
-- Rescanning sessions no longer counts already imported OMP sessions as newly imported.
+- Rescanning unchanged OMP sessions no longer reports them as newly imported.
 
 ### OMP runtime 18.22.0
 
@@ -40,8 +42,8 @@ OMP runtime advance the WS series to `900009`, starting at revision 1.
   runtime archives will use `18.22.0-ws.900009.1`; binaries and `ws-omp-channel.json` are
   published in a separate release step. The Linux cross-build overlay is re-pinned and
   its patch applies unchanged.
-- A plan model switch deferred while a run streams now also applies when the run pauses,
-  not only when it ends.
+- Deferred plan model switches are now also flushed when a run pauses. Automatic
+  continuations can still overtake a switch that is waiting for model metadata.
 - Upstream behaviour change: an OMP run stays open while live child agents or queued
   peer messages can wake it, and an abort (Stop) also ends a run paused on background
   work.
