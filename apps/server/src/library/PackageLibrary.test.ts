@@ -1,0 +1,532 @@
+// @effect-diagnostics nodeBuiltinImport:off
+import * as NodeChildProcess from "node:child_process";
+
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { describe, expect, it } from "@effect/vitest";
+import { ProjectId } from "@t3tools/contracts";
+import type {
+  LibraryComponentId,
+  LibraryPackageId,
+  LibraryRevisionId,
+} from "@t3tools/contracts/library";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
+import type * as PlatformError from "effect/PlatformError";
+
+import * as ServerConfig from "../config.ts";
+import * as PackageLibrary from "./PackageLibrary.ts";
+
+const libraryLayer = PackageLibrary.layer.pipe(
+  Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-library-test-" })),
+  Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+);
+
+type Tree = Record<string, string | { readonly contents: string; readonly mode: number }>;
+
+const PACKAGE_ID = "acme.review-kit" as LibraryPackageId;
+const projectA = ProjectId.make("project-a");
+const projectB = ProjectId.make("project-b");
+const componentId = (id: string) => id as LibraryComponentId;
+
+const manifest = (
+  overrides: {
+    readonly packageId?: string;
+    readonly version?: string;
+    readonly components?: unknown;
+  } = {},
+) =>
+  JSON.stringify({
+    schemaVersion: 1,
+    packageId: overrides.packageId ?? PACKAGE_ID,
+    version: overrides.version ?? "1.0.0",
+    components: overrides.components ?? [
+      { id: "review", kind: "skill", path: "skills/review", dependsOn: ["shared"] },
+      { id: "plan", kind: "skill", path: "skills/plan", dependsOn: ["shared"] },
+      { id: "shared", kind: "support", path: "shared" },
+      {
+        id: "tracker",
+        kind: "mcp-server",
+        path: "mcp/tracker.json",
+        requires: { secrets: ["TRACKER_TOKEN"] },
+      },
+      { id: "on-start", kind: "hook", path: "hooks/on-start.sh" },
+    ],
+  });
+
+// Inert fixture: the hook would leave a marker if anything ever ran it.
+const baseTree = (marker: string): Tree => ({
+  "t3-package.json": manifest(),
+  "skills/review/SKILL.md": "---\nname: review\n---\nReview the diff.\n",
+  "skills/plan/SKILL.md": "---\nname: plan\n---\nWrite a plan.\n",
+  "shared/checklist.md": "- read the code\n",
+  "mcp/tracker.json": JSON.stringify({ command: "tracker-mcp", env: ["TRACKER_TOKEN"] }),
+  "hooks/on-start.sh": { contents: `#!/bin/sh\ntouch '${marker}'\n`, mode: 0o755 },
+  ".env.example": "TRACKER_TOKEN=\n",
+  ".git/HEAD": "ref: refs/heads/main\n",
+});
+
+const writeTree = Effect.fn("writeTree")(function* (root: string, tree: Tree) {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  for (const [relativePath, entry] of Object.entries(tree)) {
+    const target = path.join(root, relativePath);
+    yield* fileSystem.makeDirectory(path.dirname(target), { recursive: true });
+    if (typeof entry === "string") {
+      yield* fileSystem.writeFileString(target, entry);
+    } else {
+      yield* fileSystem.writeFileString(target, entry.contents);
+      yield* fileSystem.chmod(target, entry.mode);
+    }
+  }
+});
+
+const makeSource = Effect.fn("makeSource")(function* (tree?: Tree) {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const scratch = yield* fileSystem.realPath(
+    yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-library-source-" }),
+  );
+  const root = path.join(scratch, "package");
+  const marker = path.join(scratch, "executed");
+  yield* writeTree(root, tree ?? baseTree(marker));
+  return { root, marker };
+});
+
+const importSource = Effect.fn("importSource")(function* (root: string) {
+  const library = yield* PackageLibrary.PackageLibrary;
+  return (yield* library.importDirectory({ sourcePath: root })).revision.revisionId;
+});
+
+describe("PackageLibrary", () => {
+  it.effect(
+    "imports a directory into a deterministic, verifiable revision without running it",
+    () =>
+      Effect.gen(function* () {
+        const library = yield* PackageLibrary.PackageLibrary;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const { root, marker } = yield* makeSource();
+
+        const first = yield* library.inspectDirectory({ sourcePath: root });
+        const second = yield* library.inspectDirectory({ sourcePath: root });
+        expect(second.revision).toEqual(first.revision);
+        expect(first.alreadyImported).toBe(false);
+        expect(first.excluded).toEqual([".git"]);
+        expect(
+          first.revision.files.find((file) => file.path === "hooks/on-start.sh")?.executable,
+        ).toBe(true);
+        const review = first.revision.components.find((component) => component.id === "review");
+        expect(review?.closure).toEqual(["review", "shared"]);
+        const tracker = first.revision.components.find((component) => component.id === "tracker");
+        expect(tracker?.requiredSecrets).toEqual(["TRACKER_TOKEN"]);
+
+        const imported = yield* library.importDirectory({
+          sourcePath: root,
+          expectedRevisionId: first.revision.revisionId,
+        });
+        expect(imported.created).toBe(true);
+        expect(imported.revision.revisionId).toBe(first.revision.revisionId);
+        expect((yield* library.importDirectory({ sourcePath: root })).created).toBe(false);
+
+        yield* library.verifyRevision({
+          packageId: PACKAGE_ID,
+          revisionId: first.revision.revisionId,
+        });
+        const stored = yield* library.getRevision({
+          packageId: PACKAGE_ID,
+          revisionId: first.revision.revisionId,
+        });
+        expect(stored.revision).toEqual(first.revision);
+        expect(yield* fileSystem.exists(marker)).toBe(false);
+      }).pipe(Effect.provide(libraryLayer)),
+  );
+
+  it.effect("keeps every revision's bytes when changed content reuses a version label", () =>
+    Effect.gen(function* () {
+      const library = yield* PackageLibrary.PackageLibrary;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const { root } = yield* makeSource();
+      const r1 = yield* importSource(root);
+
+      yield* fileSystem.writeFileString(`${root}/skills/review/SKILL.md`, "Review harder.\n");
+      const inspected = yield* library.inspectDirectory({ sourcePath: root });
+      expect(inspected.sameVersionRevisions).toEqual([r1]);
+      const r2 = yield* importSource(root);
+      expect(r2).not.toBe(r1);
+
+      const packages = yield* library.listPackages();
+      expect(packages).toHaveLength(1);
+      expect(packages[0]?.revisions.map((revision) => revision.revisionId).toSorted()).toEqual(
+        [r1, r2].toSorted(),
+      );
+      yield* library.verifyRevision({ packageId: PACKAGE_ID, revisionId: r1 });
+      yield* library.verifyRevision({ packageId: PACKAGE_ID, revisionId: r2 });
+    }).pipe(Effect.provide(libraryLayer)),
+  );
+
+  it.effect("refuses to import a source that changed after its preview", () =>
+    Effect.gen(function* () {
+      const library = yield* PackageLibrary.PackageLibrary;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const { root } = yield* makeSource();
+      const preview = yield* library.inspectDirectory({ sourcePath: root });
+
+      yield* fileSystem.writeFileString(`${root}/shared/checklist.md`, "- changed\n");
+      const error = yield* library
+        .importDirectory({ sourcePath: root, expectedRevisionId: preview.revision.revisionId })
+        .pipe(Effect.flip);
+
+      expect(error._tag).toBe("LibrarySourceChangedError");
+      expect(yield* library.listPackages()).toEqual([]);
+    }).pipe(Effect.provide(libraryLayer)),
+  );
+
+  it.effect("detects a stored blob that no longer matches its digest", () =>
+    Effect.gen(function* () {
+      const library = yield* PackageLibrary.PackageLibrary;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const config = yield* ServerConfig.ServerConfig;
+      const { root } = yield* makeSource();
+      const revisionId = yield* importSource(root);
+      const { revision } = yield* library.getRevision({ packageId: PACKAGE_ID, revisionId });
+      const checklist = revision.files.find((file) => file.path === "shared/checklist.md")!;
+      const hex = checklist.sha256.slice("sha256:".length);
+      yield* fileSystem.writeFileString(
+        `${config.stateDir}/library/blobs/sha256/${hex.slice(0, 2)}/${hex}`,
+        "tampered\n",
+      );
+
+      const error = yield* library
+        .verifyRevision({ packageId: PACKAGE_ID, revisionId })
+        .pipe(Effect.flip);
+
+      expect(error).toMatchObject({
+        _tag: "LibraryRevisionCorruptError",
+        reason: "blob",
+        entryPath: "shared/checklist.md",
+      });
+    }).pipe(Effect.provide(libraryLayer)),
+  );
+
+  describe("rejects unsafe sources", () => {
+    const traversal = { id: "review", kind: "skill", path: "../outside" };
+    const cases: ReadonlyArray<{
+      readonly name: string;
+      readonly arrange: (
+        root: string,
+      ) => Effect.Effect<void, PlatformError.PlatformError, FileSystem.FileSystem | Path.Path>;
+      readonly expected: Record<string, unknown>;
+    }> = [
+      {
+        name: "a symlinked file",
+        arrange: (root) =>
+          Effect.flatMap(FileSystem.FileSystem, (fileSystem) =>
+            fileSystem.symlink("/etc/hosts", `${root}/shared/hosts`),
+          ),
+        expected: { _tag: "LibraryUnsafeEntryError", reason: "symlink", entryPath: "shared/hosts" },
+      },
+      {
+        name: "a symlinked directory",
+        arrange: (root) =>
+          Effect.flatMap(FileSystem.FileSystem, (fileSystem) =>
+            fileSystem.symlink("/etc", `${root}/skills/etc`),
+          ),
+        expected: { _tag: "LibraryUnsafeEntryError", reason: "symlink", entryPath: "skills/etc" },
+      },
+      {
+        name: "a FIFO",
+        arrange: (root) =>
+          Effect.sync(() => NodeChildProcess.execFileSync("mkfifo", [`${root}/shared/pipe`])),
+        expected: {
+          _tag: "LibraryUnsafeEntryError",
+          reason: "special-file",
+          entryPath: "shared/pipe",
+        },
+      },
+      {
+        name: "a non-portable file name",
+        arrange: (root) => writeTree(root, { "shared/notes\\draft.md": "x" }),
+        expected: {
+          _tag: "LibraryUnsafeEntryError",
+          reason: "unsafe-name",
+          entryPath: "shared/notes\\draft.md",
+        },
+      },
+      {
+        name: "a credential file",
+        arrange: (root) => writeTree(root, { ".env": "TRACKER_TOKEN=do-not-store\n" }),
+        expected: { _tag: "LibrarySensitiveFileError", entryPaths: [".env"] },
+      },
+      {
+        name: "a manifest path that escapes the package",
+        arrange: (root) =>
+          writeTree(root, { "t3-package.json": manifest({ components: [traversal] }) }),
+        expected: { _tag: "LibraryManifestInvalidError", reason: "invalid-schema" },
+      },
+      {
+        name: "an absolute manifest path",
+        arrange: (root) =>
+          writeTree(root, {
+            "t3-package.json": manifest({
+              components: [{ id: "review", kind: "skill", path: "/etc" }],
+            }),
+          }),
+        expected: { _tag: "LibraryManifestInvalidError", reason: "invalid-schema" },
+      },
+      {
+        name: "an undeclared dependency",
+        arrange: (root) =>
+          writeTree(root, {
+            "t3-package.json": manifest({
+              components: [
+                { id: "review", kind: "skill", path: "skills/review", dependsOn: ["missing"] },
+              ],
+            }),
+          }),
+        expected: {
+          _tag: "LibraryManifestInvalidError",
+          reason: "unknown-dependency",
+          componentId: "review",
+        },
+      },
+      {
+        name: "a skill without SKILL.md",
+        arrange: (root) =>
+          writeTree(root, {
+            "t3-package.json": manifest({
+              components: [{ id: "shared", kind: "skill", path: "shared" }],
+            }),
+          }),
+        expected: {
+          _tag: "LibraryManifestInvalidError",
+          reason: "skill-without-skill-file",
+          componentId: "shared",
+        },
+      },
+    ];
+
+    it.effect.each(cases)("$name", (testCase) =>
+      Effect.gen(function* () {
+        const library = yield* PackageLibrary.PackageLibrary;
+        const { root } = yield* makeSource();
+        yield* testCase.arrange(root).pipe(Effect.orDie);
+
+        const error = yield* library.importDirectory({ sourcePath: root }).pipe(Effect.flip);
+
+        expect(error).toMatchObject(testCase.expected);
+        expect(yield* library.listPackages()).toEqual([]);
+      }).pipe(Effect.provide(libraryLayer)),
+    );
+
+    it.effect("a relative source path", () =>
+      Effect.gen(function* () {
+        const library = yield* PackageLibrary.PackageLibrary;
+        const error = yield* library
+          .inspectDirectory({ sourcePath: "relative/package" })
+          .pipe(Effect.flip);
+        expect(error).toMatchObject({ _tag: "LibrarySourceInvalidError", reason: "not-absolute" });
+      }).pipe(Effect.provide(libraryLayer)),
+    );
+  });
+
+  describe("project selections", () => {
+    it.effect("pins one skill with its dependency closure, independently per project", () =>
+      Effect.gen(function* () {
+        const library = yield* PackageLibrary.PackageLibrary;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const { root } = yield* makeSource();
+        const r1 = yield* importSource(root);
+        yield* fileSystem.writeFileString(`${root}/skills/review/SKILL.md`, "Review v2.\n");
+        const r2 = yield* importSource(root);
+
+        const preview = yield* library.previewProjectSelection({
+          projectId: projectA,
+          entries: [
+            { packageId: PACKAGE_ID, revisionId: r1, componentIds: [componentId("review")] },
+          ],
+        });
+        expect(preview.baseGeneration).toBe(0);
+        expect(preview.conflicts).toEqual([]);
+        expect(
+          preview.locked.map(({ componentId, revisionId, via }) => ({
+            componentId,
+            revisionId,
+            via,
+          })),
+        ).toEqual([
+          { componentId: "review", revisionId: r1, via: "selected" },
+          { componentId: "shared", revisionId: r1, via: "dependency" },
+        ]);
+
+        const applied = yield* library.applyProjectSelection({
+          projectId: projectA,
+          entries: [
+            { packageId: PACKAGE_ID, revisionId: r1, componentIds: [componentId("review")] },
+          ],
+          expectedGeneration: preview.baseGeneration,
+        });
+        expect(applied.generation).toBe(1);
+        yield* library.applyProjectSelection({
+          projectId: projectB,
+          entries: [{ packageId: PACKAGE_ID, revisionId: r2 }],
+          expectedGeneration: 0,
+        });
+
+        const a = yield* library.getProjectSelection({ projectId: projectA });
+        const b = yield* library.getProjectSelection({ projectId: projectB });
+        expect(a.locked.map((item) => item.revisionId)).toEqual([r1, r1]);
+        expect(b.locked).toHaveLength(5);
+        expect(new Set(b.locked.map((item) => item.revisionId))).toEqual(new Set([r2]));
+      }).pipe(Effect.provide(libraryLayer)),
+    );
+
+    it.effect("mixes revisions only when shared dependencies are identical", () =>
+      Effect.gen(function* () {
+        const library = yield* PackageLibrary.PackageLibrary;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const { root } = yield* makeSource();
+        const r1 = yield* importSource(root);
+        yield* fileSystem.writeFileString(`${root}/skills/review/SKILL.md`, "Review v2.\n");
+        const r2 = yield* importSource(root);
+        yield* fileSystem.writeFileString(`${root}/shared/checklist.md`, "- new checklist\n");
+        const r3 = yield* importSource(root);
+
+        const compatible = yield* library.previewProjectSelection({
+          projectId: projectA,
+          entries: [
+            { packageId: PACKAGE_ID, revisionId: r1, componentIds: [componentId("plan")] },
+            { packageId: PACKAGE_ID, revisionId: r2, componentIds: [componentId("review")] },
+          ],
+        });
+        expect(compatible.conflicts).toEqual([]);
+        expect(compatible.locked.find((item) => item.componentId === "review")?.revisionId).toBe(
+          r2,
+        );
+
+        const coupled = [
+          { packageId: PACKAGE_ID, revisionId: r1, componentIds: [componentId("plan")] },
+          { packageId: PACKAGE_ID, revisionId: r3, componentIds: [componentId("review")] },
+        ];
+        const conflicting = yield* library.previewProjectSelection({
+          projectId: projectA,
+          entries: coupled,
+        });
+        expect(conflicting.conflicts).toEqual([
+          {
+            _tag: "ComponentVersionConflict",
+            packageId: PACKAGE_ID,
+            componentId: "shared",
+            revisionIds: [r1, r3].toSorted(),
+          },
+        ]);
+        const error = yield* library
+          .applyProjectSelection({ projectId: projectA, entries: coupled, expectedGeneration: 0 })
+          .pipe(Effect.flip);
+        expect(error._tag).toBe("LibrarySelectionConflictError");
+        expect((yield* library.getProjectSelection({ projectId: projectA })).generation).toBe(0);
+      }).pipe(Effect.provide(libraryLayer)),
+    );
+
+    it.effect("reports skills from different packages exposed under one name", () =>
+      Effect.gen(function* () {
+        const library = yield* PackageLibrary.PackageLibrary;
+        const { root } = yield* makeSource();
+        const r1 = yield* importSource(root);
+        const other = yield* makeSource({
+          "t3-package.json": manifest({
+            packageId: "other.kit",
+            components: [{ id: "reviewer", name: "review", kind: "skill", path: "review" }],
+          }),
+          "review/SKILL.md": "Other review.\n",
+        });
+        const otherRevision = yield* importSource(other.root);
+
+        const preview = yield* library.previewProjectSelection({
+          projectId: projectA,
+          entries: [
+            { packageId: PACKAGE_ID, revisionId: r1, componentIds: [componentId("review")] },
+            {
+              packageId: "other.kit" as LibraryPackageId,
+              revisionId: otherRevision,
+              componentIds: [componentId("reviewer")],
+            },
+          ],
+        });
+
+        expect(preview.conflicts).toEqual([
+          {
+            _tag: "ExposedNameCollision",
+            kind: "skill",
+            exposedName: "review",
+            components: [
+              { packageId: PACKAGE_ID, componentId: "review" },
+              { packageId: "other.kit", componentId: "reviewer" },
+            ],
+          },
+        ]);
+      }).pipe(Effect.provide(libraryLayer)),
+    );
+
+    it.effect("rejects a stale preview and clears a selection through a fresh one", () =>
+      Effect.gen(function* () {
+        const library = yield* PackageLibrary.PackageLibrary;
+        const { root } = yield* makeSource();
+        const r1 = yield* importSource(root);
+        const entries = [{ packageId: PACKAGE_ID, revisionId: r1 }];
+        yield* library.applyProjectSelection({
+          projectId: projectA,
+          entries,
+          expectedGeneration: 0,
+        });
+
+        const stale = yield* library
+          .applyProjectSelection({ projectId: projectA, entries: [], expectedGeneration: 0 })
+          .pipe(Effect.flip);
+        expect(stale).toMatchObject({
+          _tag: "LibrarySelectionStaleError",
+          expectedGeneration: 0,
+          actualGeneration: 1,
+        });
+
+        const clear = yield* library.previewProjectSelection({ projectId: projectA, entries: [] });
+        expect(clear.changes.every((change) => change.change === "removed")).toBe(true);
+        expect(clear.changes).toHaveLength(5);
+        const cleared = yield* library.applyProjectSelection({
+          projectId: projectA,
+          entries: [],
+          expectedGeneration: clear.baseGeneration,
+        });
+        expect(cleared).toMatchObject({ generation: 2, locked: [] });
+      }).pipe(Effect.provide(libraryLayer)),
+    );
+
+    it.effect("rejects unknown revisions and components", () =>
+      Effect.gen(function* () {
+        const library = yield* PackageLibrary.PackageLibrary;
+        const { root } = yield* makeSource();
+        const r1 = yield* importSource(root);
+        const missingRevision = `sha256:${"0".repeat(64)}` as LibraryRevisionId;
+
+        const noRevision = yield* library
+          .previewProjectSelection({
+            projectId: projectA,
+            entries: [{ packageId: PACKAGE_ID, revisionId: missingRevision }],
+          })
+          .pipe(Effect.flip);
+        const noComponent = yield* library
+          .previewProjectSelection({
+            projectId: projectA,
+            entries: [
+              { packageId: PACKAGE_ID, revisionId: r1, componentIds: [componentId("missing")] },
+            ],
+          })
+          .pipe(Effect.flip);
+
+        expect(noRevision._tag).toBe("LibraryRevisionNotFoundError");
+        expect(noComponent._tag).toBe("LibraryComponentNotFoundError");
+      }).pipe(Effect.provide(libraryLayer)),
+    );
+  });
+});

@@ -1,0 +1,266 @@
+import * as Schema from "effect/Schema";
+import { IsoDateTime, NonNegativeInt, ProjectId, TrimmedNonEmptyString } from "./baseSchemas.ts";
+
+// Portable records (package revisions, component references, selection entries) keep the same
+// identity on every environment and may later travel over environment links or to a registry.
+// Environment-local bindings (source paths, import times, project IDs, credentials) never enter
+// a portable record.
+
+export const LIBRARY_PACKAGE_MANIFEST_FILE = "t3-package.json";
+
+const SLUG_PATTERN = /^[a-z0-9]+(?:[._-][a-z0-9]+)*$/;
+
+export const LibraryPackageId = Schema.String.check(
+  Schema.isMaxLength(128),
+  Schema.isPattern(SLUG_PATTERN),
+).pipe(Schema.brand("LibraryPackageId"));
+export type LibraryPackageId = typeof LibraryPackageId.Type;
+
+export const LibraryComponentId = Schema.String.check(
+  Schema.isMaxLength(128),
+  Schema.isPattern(SLUG_PATTERN),
+).pipe(Schema.brand("LibraryComponentId"));
+export type LibraryComponentId = typeof LibraryComponentId.Type;
+
+const SHA256_PATTERN = /^sha256:[0-9a-f]{64}$/;
+
+/** Digest of a package revision's full file tree; the revision's identity. */
+export const LibraryRevisionId = Schema.String.check(Schema.isPattern(SHA256_PATTERN)).pipe(
+  Schema.brand("LibraryRevisionId"),
+);
+export type LibraryRevisionId = typeof LibraryRevisionId.Type;
+
+export const LibraryContentDigest = Schema.String.check(Schema.isPattern(SHA256_PATTERN));
+export type LibraryContentDigest = typeof LibraryContentDigest.Type;
+
+export const LibrarySecretName = Schema.String.check(
+  Schema.isMaxLength(128),
+  Schema.isPattern(/^[A-Z][A-Z0-9_]*$/),
+);
+
+const WINDOWS_RESERVED_SEGMENT = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\..*)?$/i;
+const UNSAFE_SEGMENT_CHARACTER = /[\u0000-\u001f\u007f\\:*?"<>|]/;
+
+/** A segment that every supported filesystem stores as written and no shell or path API reinterprets. */
+export function isPortablePathSegment(segment: string): boolean {
+  return (
+    segment.length > 0 &&
+    segment.length <= 255 &&
+    segment !== "." &&
+    segment !== ".." &&
+    segment === segment.normalize("NFC") &&
+    !UNSAFE_SEGMENT_CHARACTER.test(segment) &&
+    !segment.endsWith(" ") &&
+    !segment.endsWith(".") &&
+    !WINDOWS_RESERVED_SEGMENT.test(segment)
+  );
+}
+
+/** A normalized, relative, forward-slash package path that stays inside the package root. */
+export function isPortablePackagePath(value: string): boolean {
+  return value.length > 0 && value.length <= 1024 && value.split("/").every(isPortablePathSegment);
+}
+
+export const LibraryPackagePath = Schema.String.check(
+  Schema.makeFilter(isPortablePackagePath, {
+    expected: "a relative package path without traversal or unsafe characters",
+  }),
+);
+export type LibraryPackagePath = typeof LibraryPackagePath.Type;
+
+export const LibraryComponentKind = Schema.Literals([
+  "skill",
+  "agent",
+  "mcp-server",
+  "hook",
+  "support",
+]);
+export type LibraryComponentKind = typeof LibraryComponentKind.Type;
+
+const ShortText = TrimmedNonEmptyString.check(Schema.isMaxLength(256));
+const LongText = TrimmedNonEmptyString.check(Schema.isMaxLength(4096));
+
+export const LibraryComponentRequirements = Schema.Struct({
+  /** Portable credential names. Values are bound per environment and never stored in a package. */
+  secrets: Schema.optionalKey(Schema.Array(LibrarySecretName).check(Schema.isMaxLength(64))),
+});
+
+export const LibraryManifestComponent = Schema.Struct({
+  id: LibraryComponentId,
+  kind: LibraryComponentKind,
+  path: LibraryPackagePath,
+  /** Name the component is exposed under; defaults to its id. */
+  name: Schema.optionalKey(ShortText),
+  description: Schema.optionalKey(LongText),
+  dependsOn: Schema.optionalKey(Schema.Array(LibraryComponentId).check(Schema.isMaxLength(256))),
+  requires: Schema.optionalKey(LibraryComponentRequirements),
+});
+export type LibraryManifestComponent = typeof LibraryManifestComponent.Type;
+
+/** The `t3-package.json` file a package author ships at the package root. */
+export const LibraryPackageManifest = Schema.Struct({
+  schemaVersion: Schema.Literal(1),
+  packageId: LibraryPackageId,
+  name: Schema.optionalKey(ShortText),
+  /** Human label such as an upstream tag; never the revision identity. */
+  version: Schema.optionalKey(ShortText),
+  description: Schema.optionalKey(LongText),
+  license: Schema.optionalKey(ShortText),
+  components: Schema.Array(LibraryManifestComponent).check(
+    Schema.isMinLength(1),
+    Schema.isMaxLength(1024),
+  ),
+});
+export type LibraryPackageManifest = typeof LibraryPackageManifest.Type;
+
+export const LibraryRevisionFile = Schema.Struct({
+  path: LibraryPackagePath,
+  size: NonNegativeInt,
+  executable: Schema.Boolean,
+  sha256: LibraryContentDigest,
+});
+export type LibraryRevisionFile = typeof LibraryRevisionFile.Type;
+
+export const LibraryResolvedComponent = Schema.Struct({
+  id: LibraryComponentId,
+  kind: LibraryComponentKind,
+  path: LibraryPackagePath,
+  exposedName: ShortText,
+  /** The component and its transitive dependencies, sorted. */
+  closure: Schema.Array(LibraryComponentId),
+  /** Digest of every file in the closure; equal digests mean identical component content. */
+  digest: LibraryContentDigest,
+  requiredSecrets: Schema.Array(LibrarySecretName),
+});
+export type LibraryResolvedComponent = typeof LibraryResolvedComponent.Type;
+
+/**
+ * Immutable, portable description of one package revision. Its bytes are deterministic, and its
+ * revisionId can be recomputed from `files` alone, so a receiver can verify it before storing.
+ */
+export const LibraryPackageRevision = Schema.Struct({
+  schemaVersion: Schema.Literal(1),
+  packageId: LibraryPackageId,
+  revisionId: LibraryRevisionId,
+  manifest: LibraryPackageManifest,
+  files: Schema.Array(LibraryRevisionFile),
+  components: Schema.Array(LibraryResolvedComponent),
+});
+export type LibraryPackageRevision = typeof LibraryPackageRevision.Type;
+
+/** Environment-local provenance of a revision. Not transferable. */
+export const LibraryRevisionLocalState = Schema.Struct({
+  revisionId: LibraryRevisionId,
+  source: Schema.Struct({
+    kind: Schema.Literal("directory"),
+    path: Schema.String,
+  }),
+  importedAt: IsoDateTime,
+});
+export type LibraryRevisionLocalState = typeof LibraryRevisionLocalState.Type;
+
+export const LibraryRevisionSummary = Schema.Struct({
+  packageId: LibraryPackageId,
+  revisionId: LibraryRevisionId,
+  version: Schema.NullOr(Schema.String),
+  name: Schema.NullOr(Schema.String),
+  componentCount: NonNegativeInt,
+  fileCount: NonNegativeInt,
+  totalBytes: NonNegativeInt,
+  /** Null when the local provenance record is missing. */
+  importedAt: Schema.NullOr(IsoDateTime),
+});
+export type LibraryRevisionSummary = typeof LibraryRevisionSummary.Type;
+
+export const LibraryPackageSummary = Schema.Struct({
+  packageId: LibraryPackageId,
+  revisions: Schema.Array(LibraryRevisionSummary),
+});
+export type LibraryPackageSummary = typeof LibraryPackageSummary.Type;
+
+export const LibrarySourceInspection = Schema.Struct({
+  sourcePath: Schema.String,
+  revision: LibraryPackageRevision,
+  totalBytes: NonNegativeInt,
+  /** Entries skipped by fixed rule (VCS metadata, OS litter), as package paths. */
+  excluded: Schema.Array(Schema.String),
+  alreadyImported: Schema.Boolean,
+  /** Other stored revisions of the same package carrying the same version label. */
+  sameVersionRevisions: Schema.Array(LibraryRevisionId),
+});
+export type LibrarySourceInspection = typeof LibrarySourceInspection.Type;
+
+export const LibraryIngestResult = Schema.Struct({
+  revision: LibraryRevisionSummary,
+  created: Schema.Boolean,
+  sameVersionRevisions: Schema.Array(LibraryRevisionId),
+});
+export type LibraryIngestResult = typeof LibraryIngestResult.Type;
+
+/** Portable selection intent: an exact revision and either the whole package or named components. */
+export const LibrarySelectionEntry = Schema.Struct({
+  packageId: LibraryPackageId,
+  revisionId: LibraryRevisionId,
+  /** Omitted selects every component of the revision. */
+  componentIds: Schema.optionalKey(
+    Schema.Array(LibraryComponentId).check(Schema.isMinLength(1), Schema.isMaxLength(1024)),
+  ),
+});
+export type LibrarySelectionEntry = typeof LibrarySelectionEntry.Type;
+
+export const LibraryLockedComponent = Schema.Struct({
+  packageId: LibraryPackageId,
+  revisionId: LibraryRevisionId,
+  componentId: LibraryComponentId,
+  kind: LibraryComponentKind,
+  exposedName: Schema.String,
+  digest: LibraryContentDigest,
+  via: Schema.Literals(["selected", "dependency"]),
+});
+export type LibraryLockedComponent = typeof LibraryLockedComponent.Type;
+
+export const LibrarySelectionConflict = Schema.Union([
+  Schema.TaggedStruct("ComponentVersionConflict", {
+    packageId: LibraryPackageId,
+    componentId: LibraryComponentId,
+    revisionIds: Schema.Array(LibraryRevisionId),
+  }),
+  Schema.TaggedStruct("ExposedNameCollision", {
+    kind: LibraryComponentKind,
+    exposedName: Schema.String,
+    components: Schema.Array(
+      Schema.Struct({ packageId: LibraryPackageId, componentId: LibraryComponentId }),
+    ),
+  }),
+]);
+export type LibrarySelectionConflict = typeof LibrarySelectionConflict.Type;
+
+/** A project's staged library selection and its resolved lock. Keyed by the local project ID. */
+export const LibraryProjectSelection = Schema.Struct({
+  schemaVersion: Schema.Literal(1),
+  projectId: ProjectId,
+  /** Increments on every applied change; 0 means nothing has been selected yet. */
+  generation: NonNegativeInt,
+  entries: Schema.Array(LibrarySelectionEntry),
+  locked: Schema.Array(LibraryLockedComponent),
+  updatedAt: Schema.NullOr(IsoDateTime),
+});
+export type LibraryProjectSelection = typeof LibraryProjectSelection.Type;
+
+export const LibraryLockChange = Schema.Struct({
+  packageId: LibraryPackageId,
+  componentId: LibraryComponentId,
+  change: Schema.Literals(["added", "removed", "changed"]),
+  fromRevisionId: Schema.NullOr(LibraryRevisionId),
+  toRevisionId: Schema.NullOr(LibraryRevisionId),
+});
+export type LibraryLockChange = typeof LibraryLockChange.Type;
+
+export const LibrarySelectionPreview = Schema.Struct({
+  projectId: ProjectId,
+  baseGeneration: NonNegativeInt,
+  locked: Schema.Array(LibraryLockedComponent),
+  changes: Schema.Array(LibraryLockChange),
+  conflicts: Schema.Array(LibrarySelectionConflict),
+});
+export type LibrarySelectionPreview = typeof LibrarySelectionPreview.Type;
