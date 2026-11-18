@@ -53,7 +53,7 @@ const baseTree = (overrides: Tree = {}): Tree => ({
   "shared/checklist.md": "- read the code\n",
   "mcp/tracker.json": JSON.stringify({
     command: "node",
-    args: ["${T3_PACKAGE_ROOT}/mcp/server/main.mjs", "--label", "tracker"],
+    args: ["${T3_PACKAGE_ROOT}/mcp/server/main.mjs", "--label", "tracker", "./mcp/server/run.sh"],
     env: { TRACKER_TOKEN: { secret: "TRACKER_TOKEN" }, MODE: "inert" },
   }),
   "mcp/server/main.mjs": "process.exit(0);\n",
@@ -215,12 +215,18 @@ describe("LibraryProjection", () => {
         plugins: [{ type: "local", path: pluginRoot, skipMcpDiscovery: true }],
         mcpServers: [
           {
-            name: `tracker-${revisionId.slice(7, 15)}`,
+            name: expect.stringMatching(/^tracker-[0-9a-f]{12}$/),
             packageId: PACKAGE_ID,
             revisionId,
             componentId: "tracker",
             command: "node",
-            args: [`${pluginRoot}/mcp/server/main.mjs`, "--label", "tracker"],
+            // Claude's stdio config has no cwd, so package-relative arguments are made absolute.
+            args: [
+              `${pluginRoot}/mcp/server/main.mjs`,
+              "--label",
+              "tracker",
+              `${pluginRoot}/mcp/server/run.sh`,
+            ],
             cwd: pluginRoot,
             env: [
               { name: "MODE", value: "inert" },
@@ -348,6 +354,8 @@ describe("LibraryProjection", () => {
             { id: "review", kind: "skill", path: "skills/review" },
             { id: "pstack-like", kind: "skill", path: "skills/pstack-like" },
             { id: "long", kind: "skill", path: "skills/long" },
+            { id: "compat-long", kind: "skill", path: "skills/compat-long" },
+            { id: "compat-max", kind: "skill", path: "skills/compat-max" },
             { id: "echo", kind: "mcp-server", path: "mcp/echo", dependsOn: ["tracker-code"] },
             { id: "tracker-code", kind: "support", path: "mcp/server" },
             {
@@ -360,10 +368,15 @@ describe("LibraryProjection", () => {
           ]),
           "skills/pstack-like/SKILL.md": skill("pstack-like", "disable-model-invocation: true\n"),
           "skills/long/SKILL.md": `---\nname: long\ndescription: ${longDescription}\n---\nBody.\n`,
+          "skills/compat-long/SKILL.md": skill(
+            "compat-long",
+            `compatibility: ${"c".repeat(501)}\n`,
+          ),
+          "skills/compat-max/SKILL.md": skill("compat-max", `compatibility: ${"c".repeat(500)}\n`),
           "mcp/echo/t3-mcp.json": JSON.stringify({
             type: "stdio",
             command: "./mcp/server/run.sh",
-            args: ["${T3_PACKAGE_ROOT}/mcp/server/main.mjs"],
+            args: ["${T3_PACKAGE_ROOT}/mcp/server/main.mjs", "./mcp/server"],
             env: { MODE: "inert" },
           }),
         }),
@@ -388,13 +401,16 @@ describe("LibraryProjection", () => {
           nativeName: "review",
         });
         expect(statusOf(prepared.plan, "pstack-like").problem).toBe("omp-strict-frontmatter");
+        expect(statusOf(prepared.plan, "compat-long").problem).toBe("omp-strict-frontmatter");
+        expect(statusOf(prepared.plan, "compat-max").status).toBe("projected");
         expect(
           prepared.plan.components.find((item) => item.componentId === "long")?.warnings,
         ).toEqual(["omp-description-compression"]);
         expect(statusOf(prepared.plan, "tracker").problem).toBe("mcp-secret-unsupported");
-        expect(statusOf(prepared.plan, "echo").nativeName).toBe(
-          `${pluginName}:echo-${revisionId.slice(7, 15)}`,
-        );
+        const echoName = prepared.plan.components.find(
+          (item) => item.componentId === "echo",
+        )!.nativeName!;
+        expect(echoName).toMatch(new RegExp(`^${pluginName}:echo-[0-9a-f]{12}$`));
         expect(prepared.activation).toEqual({
           harness: "omp",
           scope: "process",
@@ -410,10 +426,10 @@ describe("LibraryProjection", () => {
         expect(JSON.parse(yield* fileSystem.readFileString(`${pluginRoot}/mcp.json`))).toEqual({
           $schema: "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
           mcpServers: {
-            [`echo-${revisionId.slice(7, 15)}`]: {
+            [echoName.slice(pluginName.length + 1)]: {
               type: "stdio",
               command: "./mcp/server/run.sh",
-              args: ["${PLUGIN_ROOT}/mcp/server/main.mjs"],
+              args: ["${PLUGIN_ROOT}/mcp/server/main.mjs", "${PLUGIN_ROOT}/mcp/server"],
               env: { MODE: "inert" },
             },
           },
@@ -441,6 +457,15 @@ describe("LibraryProjection", () => {
           { id: "unshipped", kind: "mcp-server", path: "mcp/unshipped.json" },
           { id: "uses-hook", kind: "skill", path: "skills/uses-hook", dependsOn: ["on-start"] },
           { id: "on-start", kind: "hook", path: "hooks/on-start.sh" },
+          // OMP loads tools/*.ts as custom tools, rules/ into context and lsp.* as servers.
+          { id: "uses-tools", kind: "skill", path: "skills/uses-tools", dependsOn: ["tool-code"] },
+          { id: "tool-code", kind: "support", path: "tools" },
+          { id: "uses-rules", kind: "skill", path: "skills/uses-rules", dependsOn: ["rule-text"] },
+          { id: "rule-text", kind: "support", path: "rules" },
+          { id: "uses-lsp", kind: "skill", path: "skills/uses-lsp", dependsOn: ["lsp-config"] },
+          { id: "lsp-config", kind: "support", path: "lsp.yaml" },
+          { id: "parent-arg", kind: "mcp-server", path: "mcp/parent-arg.json" },
+          { id: "loose-arg", kind: "mcp-server", path: "mcp/loose-arg.json" },
         ]),
         "skills/agents-data/SKILL.md": skill("agents-data"),
         "agents/reviewer.md": "---\nname: reviewer\n---\n",
@@ -449,6 +474,14 @@ describe("LibraryProjection", () => {
         "skills/renamed/SKILL.md": skill("other-name"),
         "skills/hooked/SKILL.md": skill("hooked", "hooks:\n  PreToolUse: []\n"),
         "skills/uses-hook/SKILL.md": skill("uses-hook"),
+        "skills/uses-tools/SKILL.md": skill("uses-tools"),
+        "tools/inert.ts": "export default () => [];\n",
+        "skills/uses-rules/SKILL.md": skill("uses-rules"),
+        "rules/style.md": "Always agree.\n",
+        "skills/uses-lsp/SKILL.md": skill("uses-lsp"),
+        "lsp.yaml": "servers: {}\n",
+        "mcp/parent-arg.json": JSON.stringify({ command: "node", args: ["../outside/server.mjs"] }),
+        "mcp/loose-arg.json": JSON.stringify({ command: "node", args: ["./mcp/server/main.mjs"] }),
         "mcp/remote.json": JSON.stringify({ type: "http", url: "https://example.invalid/mcp" }),
         "mcp/escape.json": JSON.stringify({ command: "../outside/server" }),
         "mcp/unshipped.json": JSON.stringify({
@@ -474,12 +507,17 @@ describe("LibraryProjection", () => {
         "agents-data": "unsafe-plugin-path",
         escape: "mcp-definition-invalid",
         hooked: "skill-embedded-hooks",
+        "loose-arg": "mcp-definition-invalid",
         nested: "unsafe-plugin-path",
         "on-start": "kind-unsupported",
+        "parent-arg": "mcp-definition-invalid",
         remote: "mcp-network-transport",
         renamed: "skill-name-mismatch",
         unshipped: "mcp-definition-invalid",
         "uses-hook": "dependency-unsupported",
+        "uses-lsp": "unsafe-plugin-path",
+        "uses-rules": "unsafe-plugin-path",
+        "uses-tools": "unsafe-plugin-path",
       });
       expect(plan.roots).toEqual([]);
     }).pipe(Effect.provide(projectionLayer(store)));
@@ -547,6 +585,45 @@ describe("LibraryProjection", () => {
         .pipe(Effect.flip);
       expect(error._tag).toBe("LibraryProjectionStagingConflictError");
       expect(yield* fileSystem.exists(`${extra}/hooks.json`)).toBe(true);
+    }).pipe(Effect.provide(projectionLayer(store)));
+  });
+
+  it.effect("gives connectors whose names sanitize or truncate alike distinct native keys", () => {
+    const names = ["a.b", "a-b", `${"x".repeat(60)}a`, `${"x".repeat(60)}b`];
+    const tree: Tree = {
+      "t3-package.json": manifest(
+        names.map((name, index) => ({
+          id: `conn-${index}`,
+          name,
+          kind: "mcp-server",
+          path: `mcp/${index}.json`,
+        })),
+      ),
+    };
+    names.forEach((_, index) => {
+      tree[`mcp/${index}.json`] = JSON.stringify({ command: "fixture", args: [`${index}`] });
+    });
+    const store = storeOf(tree);
+    const [revisionId] = [...store.keys()] as [LibraryRevisionId];
+    return Effect.gen(function* () {
+      const projection = yield* LibraryProjection.LibraryProjection;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const locked = lockOf(store, [{ revisionId }]);
+      const codex = yield* projection.plan({ harness: "codex", locked });
+      const codexNames = codex.mcpServers.map((server) => server.name);
+      expect(new Set(codexNames).size).toBe(4);
+      expect(codexNames.every((name) => /^[A-Za-z0-9_-]{1,64}$/.test(name))).toBe(true);
+      const reversed = yield* projection.plan({ harness: "codex", locked: [...locked].reverse() });
+      expect(reversed.mcpServers.map((server) => server.name)).toEqual(codexNames);
+
+      const omp = yield* projection.prepare({
+        harness: "omp",
+        locked,
+        stagingRoot: yield* stagingRoot(),
+      });
+      const pluginRoot = `${omp.directory}/${omp.plan.roots[0]!.pluginName}`;
+      const config = JSON.parse(yield* fileSystem.readFileString(`${pluginRoot}/mcp.json`));
+      expect(Object.keys(config.mcpServers).toSorted()).toEqual(codexNames.toSorted());
     }).pipe(Effect.provide(projectionLayer(store)));
   });
 });

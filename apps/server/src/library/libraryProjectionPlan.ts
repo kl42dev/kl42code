@@ -132,8 +132,9 @@ const OMP_SKILL_FIELDS = new Set([
 ]);
 const OMP_DESCRIPTION_COMPRESSION_THRESHOLD = 100;
 
-// Top-level entries that Claude, Codex or OMP load from a plugin root by convention (agents,
-// hooks, commands, manifests, MCP, executables on PATH). Package files never occupy them.
+// Top-level entries that Claude, Codex or OMP load from a plugin root by convention: agents,
+// hooks, commands, rules, prompts, custom tools, manifests, MCP/LSP/DAP server configs and
+// executables on PATH. Package files never occupy them, so support data cannot become one.
 const RESERVED_ROOT_ENTRIES = new Set([
   ".agents",
   ".app.json",
@@ -142,19 +143,30 @@ const RESERVED_ROOT_ENTRIES = new Set([
   ".codex",
   ".codex-plugin",
   ".cursor-plugin",
-  ".lsp.json",
   ".mcp.json",
   ".omp",
+  ".omp-plugin",
   "agents",
   "bin",
   "commands",
   "extensions",
   "hooks",
+  "marketplace.json",
   "mcp.json",
   "monitors",
   "output-styles",
   "plugin.json",
+  "prompts",
+  "rules",
   "settings.json",
+  "tools",
+  // OMP reads `<base>.json|yaml|yml` and dotted variants from plugin roots and starts the servers.
+  ...["lsp", "dap"].flatMap((base) =>
+    ["json", "yaml", "yml"].flatMap((extension) => [
+      `${base}.${extension}`,
+      `.${base}.${extension}`,
+    ]),
+  ),
 ]);
 
 const compareCodeUnits = (left: string, right: string) =>
@@ -173,8 +185,12 @@ function projectionPluginName(packageId: string, revisionId: string): string {
   return `${base || "package"}-${suffix}`;
 }
 
-function mcpServerName(exposedName: string, revisionId: string): string {
-  const suffix = revisionHex(revisionId).slice(0, 8);
+/** Sanitizing and truncating can merge names, so the suffix identifies the exact component. */
+function mcpServerName(exposedName: string, revisionId: string, componentId: string): string {
+  const suffix = sha256Digest(JSON.stringify([revisionId, componentId])).slice(
+    "sha256:".length,
+    "sha256:".length + 12,
+  );
   const base = exposedName
     .replace(/[^a-zA-Z0-9_-]+/g, "-")
     .replace(/-{2,}/g, "-")
@@ -204,7 +220,7 @@ function parseFrontmatter(text: string): Frontmatter {
 }
 
 // Mirrors validateAgentSkillFrontmatter in OMP's agent-plugin-format.ts: closed field set,
-// lowercase hyphenated name, required description up to 1024 characters.
+// lowercase hyphenated name, required description up to 1024 and compatibility up to 500.
 function ompStrictFrontmatterProblem(fields: Readonly<Record<string, unknown>>): boolean {
   if (Object.keys(fields).some((key) => !OMP_SKILL_FIELDS.has(key))) return true;
   const name = typeof fields.name === "string" ? fields.name.trim().normalize("NFKC") : "";
@@ -225,6 +241,7 @@ function ompStrictFrontmatterProblem(fields: Readonly<Record<string, unknown>>):
   for (const key of ["license", "compatibility", "allowed-tools"] as const) {
     if (fields[key] !== undefined && typeof fields[key] !== "string") return true;
   }
+  if (typeof fields.compatibility === "string" && fields.compatibility.length > 500) return true;
   const metadata = fields.metadata;
   return (
     metadata !== undefined &&
@@ -328,18 +345,30 @@ function planMcpServer(input: LibraryProjectionInput, candidate: Candidate): Mcp
     command = { kind: "bare", value: definition.command };
   }
 
-  const args = definition.args ?? [];
-  for (const arg of args) {
+  // A whole argument that is a relative path names package content and is pinned to the package
+  // root: Claude's stdio config has no cwd, so leaving it relative would resolve it elsewhere.
+  // Paths embedded in a longer argument (`--x=./y`) stay literal; authors use the placeholder.
+  const args: Array<string> = [];
+  for (const raw of definition.args ?? []) {
+    const arg =
+      raw === "." || raw === "./"
+        ? PACKAGE_ROOT_PLACEHOLDER
+        : raw.startsWith("./")
+          ? `${PACKAGE_ROOT_PLACEHOLDER}/${raw.slice(2)}`
+          : raw;
+    if (arg === ".." || arg.startsWith("../")) {
+      return { ok: false, problem: "mcp-definition-invalid" };
+    }
     const withoutRoot = arg.replaceAll(PACKAGE_ROOT_PLACEHOLDER, "");
     if (withoutRoot.includes("${")) return { ok: false, problem: "mcp-definition-invalid" };
-    if (arg === PACKAGE_ROOT_PLACEHOLDER) continue;
     if (arg.startsWith(`${PACKAGE_ROOT_PLACEHOLDER}/`)) {
       if (!insideClosure(arg.slice(PACKAGE_ROOT_PLACEHOLDER.length + 1))) {
         return { ok: false, problem: "mcp-definition-invalid" };
       }
-    } else if (arg.includes(PACKAGE_ROOT_PLACEHOLDER)) {
+    } else if (arg !== PACKAGE_ROOT_PLACEHOLDER && arg.includes(PACKAGE_ROOT_PLACEHOLDER)) {
       return { ok: false, problem: "mcp-definition-invalid" };
     }
+    args.push(arg);
   }
 
   const declaredSecrets = new Set<string>(candidate.component.requiredSecrets);
@@ -579,14 +608,20 @@ export function planLibraryProjection(
           ? exposedName
           : `${pluginName}:${exposedName}`
         : input.harness === "omp"
-          ? `${pluginName}:${mcpServerName(exposedName, candidate.revision.revisionId)}`
-          : mcpServerName(exposedName, candidate.revision.revisionId);
-    const collisionKey = `${kind}\u0000${exposedName.normalize("NFKC").toLowerCase()}`;
-    const existing = seenNames.get(collisionKey);
-    if (existing !== undefined && existing !== key) {
-      return { ok: false, failure: { reason: "name-collision", kind, nativeName: native } };
+          ? `${pluginName}:${mcpServerName(exposedName, candidate.revision.revisionId, candidate.component.id)}`
+          : mcpServerName(exposedName, candidate.revision.revisionId, candidate.component.id);
+    // The source name and the emitted native key must each be unique; keys compare case-folded
+    // because harness config maps and case-insensitive volumes may fold them.
+    for (const collisionKey of [
+      `${kind}\u0000${exposedName.normalize("NFKC").toLowerCase()}`,
+      `${kind}\u0001${native.toLowerCase()}`,
+    ]) {
+      const existing = seenNames.get(collisionKey);
+      if (existing !== undefined && existing !== key) {
+        return { ok: false, failure: { reason: "name-collision", kind, nativeName: native } };
+      }
+      seenNames.set(collisionKey, key);
     }
-    seenNames.set(collisionKey, key);
     nativeNames.set(key, native);
   }
 
@@ -612,7 +647,7 @@ export function planLibraryProjection(
       .map((candidate): LibraryPlannedMcpServer => ({
         ...mcpDecisions.get(keyOf(candidate.entry.packageId, candidate.entry.componentId))!,
         pluginName,
-        name: mcpServerName(candidate.component.exposedName, revisionId),
+        name: mcpServerName(candidate.component.exposedName, revisionId, candidate.component.id),
       }))
       .toSorted((left, right) => compareCodeUnits(left.name, right.name));
     const generated = [
