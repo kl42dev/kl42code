@@ -314,7 +314,7 @@ working. Current logs, message attachments, and browser profiles are kept.
 Select a project in **Settings → Project → Agent capabilities → Local Library**. Each checkout
 shows its destination environment and project. Refresh the Library, inspect an absolute package
 directory on that environment, then confirm its exact revision to import it. The directory must
-contain a valid `t3-package.json`; inspection does not import or execute its contents.
+contain a valid `t3-package.json`. Re-importing the same revision checks and repairs stored files.
 
 Select an imported package or individual components, preview the dependency lock and conflicts,
 then save the reviewed selection. Imports retain older revisions and never update a project's
@@ -324,8 +324,8 @@ provider or change a running session. Native capability observations remain sepa
 
 Reading server directories requires `filesystem.read`. Import also requires `settings.write`;
 changing project selections requires `settings.write`. Paths refer to the selected environment,
-including when controlling it remotely from a phone. Servers without Library support show an
-unavailable message. Registry, URL import and transfers are not available here.
+including when controlling it remotely from a phone. Directory import requires macOS or Linux
+with `/proc` available.
 
 ## Project icons
 

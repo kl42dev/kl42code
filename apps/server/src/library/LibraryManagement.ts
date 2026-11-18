@@ -11,6 +11,7 @@ import * as PackageLibrary from "./PackageLibrary.ts";
 // The wire error deliberately contains no cause, source path, defect text or stored payload.
 const wireError = (error: {
   readonly _tag: string;
+  readonly reason?: unknown;
   readonly actualGeneration?: number;
   readonly conflicts?: LibraryRpc.LibraryOperationError["conflicts"];
 }) => {
@@ -34,6 +35,9 @@ const wireError = (error: {
     case "LibraryComponentNotFoundError":
       return new LibraryRpc.LibraryOperationError({ reason: "revision-unavailable" });
     case "LibrarySourceInvalidError":
+      return new LibraryRpc.LibraryOperationError({
+        reason: error.reason === "unsupported-platform" ? "import-unsupported" : "source-invalid",
+      });
     case "LibraryUnsafeEntryError":
     case "LibrarySourceLimitError":
     case "LibrarySensitiveFileError":
@@ -61,7 +65,7 @@ export class LibraryManagement extends Context.Service<
     ) => Effect.Effect<LibraryRpc.LibraryInspectionView, LibraryRpc.LibraryOperationError>;
     readonly import: (
       input: Input<typeof LibraryRpc.LibraryImportInput>,
-    ) => Effect.Effect<LibraryRpc.LibraryRevisionView, LibraryRpc.LibraryOperationError>;
+    ) => Effect.Effect<LibraryRpc.LibraryImportView, LibraryRpc.LibraryOperationError>;
     readonly getSelection: (
       input: Input<typeof LibraryRpc.LibraryProjectInput>,
     ) => Effect.Effect<LibraryRpc.LibraryProjectSelection, LibraryRpc.LibraryOperationError>;
@@ -129,7 +133,8 @@ const make = Effect.gen(function* () {
     ),
     import: Effect.fn("LibraryManagement.import")(function* (input) {
       const result = yield* library.importDirectory(input).pipe(Effect.mapError(wireError));
-      return yield* readRevision(result.revision);
+      const revision = yield* readRevision(result.revision);
+      return { ...revision, repairedFileCount: result.repairedPaths.length };
     }),
     getSelection: Effect.fn("LibraryManagement.getSelection")(function* (input) {
       yield* requireProject(input.projectId);

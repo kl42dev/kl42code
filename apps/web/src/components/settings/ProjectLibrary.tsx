@@ -39,24 +39,34 @@ export function ProjectLibrary(props: {
   const canImport = useAtomValue(library.import.permissionAtom(props.environmentId));
   const canWrite = useAtomValue(library.commitSelection.permissionAtom(props.environmentId));
   const disabled = !supported || !props.connected || state.busy;
-  const error =
-    state.error === "source-changed"
-      ? gt("Source changed. Inspect it again before importing.")
-      : state.error === "selection-stale"
-        ? gt("Selection changed elsewhere. Refresh and review again.")
-        : state.error === "conflict"
-          ? gt("Resolve selection conflicts before saving.")
-          : state.error === "project-unavailable"
-            ? gt("Project no longer exists on this environment.")
-            : state.error === "revision-unavailable"
-              ? gt("Revision unavailable or invalid. Refresh the Library.")
-              : state.error === "source-invalid"
-                ? gt(
-                    "Source rejected. Use an absolute package directory with a valid manifest and no sensitive or unsafe files.",
-                  )
-                : state.error
-                  ? gt("Library request failed. Refresh and try again.")
-                  : null;
+  const error = (() => {
+    switch (state.error) {
+      case null:
+        return null;
+      case "source-changed":
+        return gt("Source changed. Inspect it again before importing.");
+      case "selection-stale":
+        return gt("Selection changed elsewhere. Preview again before saving.");
+      case "conflict":
+        return gt("Resolve selection conflicts before saving.");
+      case "project-unavailable":
+        return gt("Project no longer exists on this environment.");
+      case "revision-unavailable":
+        return gt(
+          "Revision unavailable or invalid. Re-import the source if stored files are damaged.",
+        );
+      case "import-unsupported":
+        return gt("Directory import is unavailable on this server's platform.");
+      case "source-invalid":
+        return gt(
+          "Source rejected. Use an absolute package directory with a valid manifest and no sensitive or unsafe files.",
+        );
+      case "access-denied":
+        return gt("This connection lacks permission for that Library operation.");
+      default:
+        return gt("Library request failed. Refresh and try again.");
+    }
+  })();
   return (
     <div className="min-w-0 space-y-3 border-t border-border pt-3">
       <p className="break-all text-sm font-medium">{gt("Local Library")}</p>
@@ -68,7 +78,7 @@ export function ProjectLibrary(props: {
       <p className="break-all text-xs text-muted-foreground">
         {props.environmentId} · {props.projectId}
       </p>
-      {!supported ? (
+      {props.connected && config !== null && !supported ? (
         <p className="break-all text-xs text-muted-foreground">
           {gt(
             "Library management is unavailable on this server. Update the destination server to use it.",
@@ -119,11 +129,11 @@ export function ProjectLibrary(props: {
             {gt("Inspect directory")}
           </Button>
         </div>
-      ) : (
+      ) : props.connected && supported ? (
         <p className="break-all text-xs text-muted-foreground">
           {gt("This connection cannot inspect server directories (filesystem.read required).")}
         </p>
-      )}
+      ) : null}
       {state.inspection ? (
         <div className="min-w-0 space-y-3 border-t border-border pt-3">
           <p className="break-all text-xs text-muted-foreground">
@@ -144,6 +154,13 @@ export function ProjectLibrary(props: {
           <p className="break-all text-xs text-muted-foreground">
             {gt("Excluded entries")}: {state.inspection.view.excluded.join(", ") || "∅"}
           </p>
+          {state.inspection.view.alreadyImported ? (
+            <p className="break-all text-xs text-muted-foreground">
+              {gt(
+                "This revision is already imported. Confirm again to check and repair its files.",
+              )}
+            </p>
+          ) : null}
           {state.inspection.view.sameVersionRevisions.length > 0 ? (
             <p className="break-all text-xs text-muted-foreground">
               {gt(
@@ -182,7 +199,11 @@ export function ProjectLibrary(props: {
       ) : null}
       {state.imported ? (
         <p className="break-all text-xs text-muted-foreground">
-          {gt("Imported revisions")}: {state.imported.packageId} · {state.imported.revisionId}
+          {gt("Imported revision")} · {state.imported.summary.packageId} ·{" "}
+          {state.imported.summary.revisionId}
+          {state.imported.repairedFileCount > 0
+            ? ` · ${gt("Library files repaired ({count})", { count: state.imported.repairedFileCount })}`
+            : ""}
         </p>
       ) : null}
       {state.loaded ? (
@@ -208,6 +229,10 @@ export function ProjectLibrary(props: {
                   variant="outline"
                   disabled={disabled || !canRead}
                   onClick={() => void workflow.readRevision(revision)}
+                  aria-label={gt("Inspect imported revision {packageId} {revision}", {
+                    packageId: pkg.packageId,
+                    revision: revision.revisionId.slice("sha256:".length, "sha256:".length + 12),
+                  })}
                 >
                   {gt("Inspect imported revision")}
                 </Button>
@@ -245,6 +270,10 @@ export function ProjectLibrary(props: {
                     size="sm"
                     variant="outline"
                     disabled={disabled || !canWrite}
+                    aria-label={gt("Select component {name} ({componentId})", {
+                      name: component.exposedName,
+                      componentId: component.id,
+                    })}
                     onClick={() =>
                       workflow.add({
                         packageId: state.revision!.summary.packageId,
@@ -279,6 +308,10 @@ export function ProjectLibrary(props: {
                 variant="outline"
                 disabled={disabled || !canWrite}
                 onClick={() => workflow.remove(index)}
+                aria-label={gt("Remove from draft ({packageId} {revision})", {
+                  packageId: entry.packageId,
+                  revision: entry.revisionId.slice("sha256:".length, "sha256:".length + 12),
+                })}
               >
                 {gt("Remove from draft")}
               </Button>

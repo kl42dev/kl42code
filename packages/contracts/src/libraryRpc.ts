@@ -22,6 +22,7 @@ export class LibraryOperationError extends Schema.TaggedError<LibraryOperationEr
       "conflict",
       "project-unavailable",
       "revision-unavailable",
+      "import-unsupported",
       "source-invalid",
       "unavailable",
     ]),
@@ -58,6 +59,10 @@ export const LibraryRevisionView = Schema.Struct({
   summary: LibraryRevisionSummary,
   components: Schema.Array(LibraryResolvedComponent),
 });
+export const LibraryImportView = Schema.Struct({
+  ...LibraryRevisionView.fields,
+  repairedFileCount: NonNegativeInt,
+});
 export const LibraryInspectionView = Schema.Struct({
   ...LibraryRevisionView.fields,
   files: Schema.Array(LibraryRevisionFile),
@@ -66,5 +71,6 @@ export const LibraryInspectionView = Schema.Struct({
   sameVersionRevisions: Schema.Array(LibraryRevisionId),
 });
 export type LibraryInspectionView = typeof LibraryInspectionView.Type;
+export type LibraryImportView = typeof LibraryImportView.Type;
 export type LibraryRevisionView = typeof LibraryRevisionView.Type;
 export { LibraryPackageSummary, LibraryProjectSelection, LibrarySelectionPreview };

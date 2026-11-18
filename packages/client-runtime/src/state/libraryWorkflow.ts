@@ -1,6 +1,12 @@
-import type { EnvironmentId, ProjectId, ServerConfig } from "@t3tools/contracts";
+import {
+  EnvironmentAuthorizationError,
+  type EnvironmentId,
+  type ProjectId,
+  type ServerConfig,
+} from "@t3tools/contracts";
 import {
   LibraryOperationError,
+  type LibraryImportView,
   type LibraryInspectionView,
   type LibraryRevisionView,
 } from "@t3tools/contracts/libraryRpc";
@@ -9,7 +15,6 @@ import type {
   LibraryProjectSelection,
   LibrarySelectionEntry,
   LibrarySelectionPreview,
-  LibraryRevisionSummary,
 } from "@t3tools/contracts/library";
 import * as Schema from "effect/Schema";
 import type { AtomRegistry } from "effect/reactivity";
@@ -21,7 +26,7 @@ export const supportsLibraryManagement = (
 ) => config?.libraryManagement === 1;
 
 type Commands = ReturnType<typeof createLibraryCommands>;
-type Failure = LibraryOperationError["reason"] | "request-failed";
+type Failure = LibraryOperationError["reason"] | "access-denied" | "request-failed";
 export interface LibraryWorkflowState {
   readonly busy: boolean;
   readonly loaded: boolean;
@@ -33,13 +38,14 @@ export interface LibraryWorkflowState {
   readonly previousEntries: ReadonlyArray<LibrarySelectionEntry> | null;
   readonly inspection: { readonly sourcePath: string; readonly view: LibraryInspectionView } | null;
   readonly revision: LibraryRevisionView | null;
-  readonly imported: LibraryRevisionSummary | null;
+  readonly imported: LibraryImportView | null;
   readonly review: {
     readonly entries: ReadonlyArray<LibrarySelectionEntry>;
     readonly preview: LibrarySelectionPreview;
   } | null;
 }
 const isLibraryError = Schema.is(LibraryOperationError);
+const isAuthorizationError = Schema.is(EnvironmentAuthorizationError);
 
 export function createLibraryWorkflow({
   commands,
@@ -83,11 +89,17 @@ export function createLibraryWorkflow({
     try {
       await operation();
     } catch (error) {
+      const failure = isLibraryError(error) ? error : null;
+      const reason = failure?.reason;
       update({
-        error: isLibraryError(error) ? error.reason : "request-failed",
-        actualGeneration: isLibraryError(error) ? (error.actualGeneration ?? null) : null,
-        review: null,
-        ...(isLibraryError(error) && error.reason === "source-changed" ? { inspection: null } : {}),
+        error: reason ?? (isAuthorizationError(error) ? "access-denied" : "request-failed"),
+        actualGeneration: failure?.actualGeneration ?? null,
+        ...(reason === "selection-stale" ||
+        reason === "conflict" ||
+        reason === "project-unavailable"
+          ? { review: null }
+          : {}),
+        ...(reason === "source-changed" ? { inspection: null } : {}),
       });
     } finally {
       update({ busy: false });
@@ -114,6 +126,9 @@ export function createLibraryWorkflow({
           packages,
           selection,
           entries: selection.entries,
+          ...(state.selection?.generation !== selection.generation
+            ? { previousEntries: null }
+            : {}),
           loaded: true,
           review: null,
           revision: null,
@@ -154,7 +169,7 @@ export function createLibraryWorkflow({
         update({
           inspection: null,
           revision,
-          imported: revision.summary,
+          imported: revision,
           packages: [
             ...state.packages.filter((pkg) => pkg.packageId !== revision.summary.packageId),
             { packageId: revision.summary.packageId, revisions },
@@ -191,12 +206,25 @@ export function createLibraryWorkflow({
     preview: () =>
       run(async () => {
         const entries = state.entries;
+        update({ review: null });
         const preview = value(
           await commands.previewSelection.run(registry, {
             environmentId,
             input: { projectId, entries },
           }),
         );
+        if (state.selection?.generation !== preview.baseGeneration) {
+          const selection = value(
+            await commands.getSelection.run(registry, { environmentId, input: { projectId } }),
+          );
+          update({ selection, previousEntries: null });
+          if (selection.generation !== preview.baseGeneration) {
+            throw new LibraryOperationError({
+              reason: "selection-stale",
+              actualGeneration: selection.generation,
+            });
+          }
+        }
         update({ review: { entries, preview } });
       }),
     commit: () =>
@@ -216,7 +244,10 @@ export function createLibraryWorkflow({
         update({
           selection,
           entries: selection.entries,
-          previousEntries: state.selection?.entries ?? [],
+          previousEntries:
+            state.selection?.generation === review.preview.baseGeneration
+              ? state.selection.entries
+              : null,
           review: null,
         });
       }),

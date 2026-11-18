@@ -7,6 +7,7 @@ import type {
   LibraryProjectSelection,
   LibraryRevisionId,
   LibraryRevisionSummary,
+  LibrarySelectionEntry,
 } from "@t3tools/contracts/library";
 import * as Cause from "effect/Cause";
 import * as Layer from "effect/Layer";
@@ -43,7 +44,7 @@ function harness(registry: AtomRegistry.AtomRegistry) {
   );
   const calls: Array<{ method: string; environmentId: EnvironmentId; input: unknown }> = [];
   let available = true;
-  let stale = false;
+  let selected = initial;
   function fake<W extends { environmentId: EnvironmentId; input: unknown }, A, E, Extra>(
     command: AtomCommand<W, A, E> & Extra,
     result: (input: W["input"]) => AtomCommandResult<A, E>,
@@ -66,36 +67,45 @@ function harness(registry: AtomRegistry.AtomRegistry) {
       list: fake(commands.list, () =>
         AsyncResult.success([{ packageId: summary.packageId, revisions: [summary] }]),
       ),
-      getSelection: fake(commands.getSelection, () => AsyncResult.success(initial)),
-      inspect: fake(commands.inspect, () =>
-        AsyncResult.success({
-          summary,
-          components: [],
-          files: [],
-          excluded: [],
-          alreadyImported: false,
-          sameVersionRevisions: [],
-        }),
+      getSelection: fake(commands.getSelection, () => AsyncResult.success(selected)),
+      inspect: fake(commands.inspect, ({ sourcePath }) =>
+        sourcePath === "/missing"
+          ? AsyncResult.failure(Cause.fail(new LibraryOperationError({ reason: "source-invalid" })))
+          : AsyncResult.success({
+              summary,
+              components: [],
+              files: [],
+              excluded: [],
+              alreadyImported: false,
+              sameVersionRevisions: [],
+            }),
       ),
-      import: fake(commands.import, () => AsyncResult.success({ summary, components: [] })),
+      import: fake(commands.import, () =>
+        AsyncResult.success({ summary, components: [], repairedFileCount: 0 }),
+      ),
       previewSelection: fake(commands.previewSelection, () =>
         AsyncResult.success({
           projectId,
-          baseGeneration: 7,
+          baseGeneration: selected.generation,
           locked: [],
           changes: [],
           conflicts: [],
         }),
       ),
-      commitSelection: fake(commands.commitSelection, (input) =>
-        stale
-          ? AsyncResult.failure(
-              Cause.fail(
-                new LibraryOperationError({ reason: "selection-stale", actualGeneration: 8 }),
-              ),
-            )
-          : AsyncResult.success({ ...initial, entries: input.entries, generation: 8 }),
-      ),
+      commitSelection: fake(commands.commitSelection, ({ entries, expectedGeneration }) => {
+        if (expectedGeneration !== selected.generation) {
+          return AsyncResult.failure(
+            Cause.fail(
+              new LibraryOperationError({
+                reason: "selection-stale",
+                actualGeneration: selected.generation,
+              }),
+            ),
+          );
+        }
+        selected = { ...selected, entries, generation: expectedGeneration + 1 };
+        return AsyncResult.success(selected);
+      }),
     },
   });
   return {
@@ -104,8 +114,8 @@ function harness(registry: AtomRegistry.AtomRegistry) {
     unavailable: () => {
       available = false;
     },
-    stale: () => {
-      stale = true;
+    changeSelectionElsewhere: (entries: ReadonlyArray<LibrarySelectionEntry>) => {
+      selected = { ...selected, entries, generation: selected.generation + 1 };
     },
   };
 }
@@ -150,20 +160,45 @@ describe("Library workflow", () => {
   it("invalidates previews after edits or stale selection rejection", async () => {
     const registry = AtomRegistry.make();
     try {
-      const { workflow, calls, stale } = harness(registry);
+      const { workflow, calls, changeSelectionElsewhere } = harness(registry);
       await workflow.refresh();
       await workflow.preview();
       workflow.add({ packageId: summary.packageId, revisionId: summary.revisionId });
       await workflow.commit();
       expect(calls.some((call) => call.method === "library:commitSelection")).toBe(false);
       await workflow.preview();
-      stale();
+      const otherEntry = {
+        packageId: summary.packageId,
+        revisionId: `sha256:${"b".repeat(64)}` as LibraryRevisionId,
+      };
+      changeSelectionElsewhere([otherEntry]);
       await workflow.commit();
       expect(workflow.getSnapshot()).toMatchObject({
         error: "selection-stale",
         review: null,
         selection: initial,
       });
+      await workflow.preview();
+      await workflow.commit();
+      workflow.revert();
+      expect(workflow.getSnapshot().entries).toEqual([otherEntry]);
+    } finally {
+      registry.dispose();
+    }
+  });
+  it("retains a valid review when inspecting another directory fails", async () => {
+    const registry = AtomRegistry.make();
+    try {
+      const { workflow } = harness(registry);
+      await workflow.refresh();
+      workflow.add({ packageId: summary.packageId, revisionId: summary.revisionId });
+      await workflow.preview();
+      const review = workflow.getSnapshot().review;
+      expect(review).not.toBeNull();
+      await workflow.inspect("/missing");
+      expect(workflow.getSnapshot()).toMatchObject({ error: "source-invalid", review });
+      await workflow.commit();
+      expect(workflow.getSnapshot().selection?.generation).toBe(8);
     } finally {
       registry.dispose();
     }

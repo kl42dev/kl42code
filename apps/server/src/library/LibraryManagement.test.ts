@@ -3,6 +3,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import { ProjectId } from "@t3tools/contracts";
 import type { LibraryComponentId } from "@t3tools/contracts/library";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -53,6 +54,49 @@ const source = Effect.fn("Test.librarySource")(function* (
 });
 
 describe("LibraryManagement", () => {
+  it.effect("distinguishes unsupported directory imports from invalid sources", () =>
+    Effect.gen(function* () {
+      const service = yield* LibraryManagement.LibraryManagement;
+      const root = yield* source();
+      const inspected = yield* service.inspect({ sourcePath: root });
+      for (const operation of [
+        service.inspect({ sourcePath: root }).pipe(Effect.asVoid),
+        service
+          .import({ sourcePath: root, expectedRevisionId: inspected.summary.revisionId })
+          .pipe(Effect.asVoid),
+      ]) {
+        const error = yield* operation.pipe(
+          Effect.provideService(HostProcess.Platform, "win32"),
+          Effect.flip,
+        );
+        expect(error).toMatchObject({ reason: "import-unsupported" });
+        expect(JSON.stringify(error)).not.toContain(root);
+      }
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("reports repairs when re-importing a damaged revision", () =>
+    Effect.gen(function* () {
+      const service = yield* LibraryManagement.LibraryManagement;
+      const config = yield* ServerConfig.ServerConfig;
+      const fs = yield* FileSystem.FileSystem;
+      const root = yield* source();
+      const inspected = yield* service.inspect({ sourcePath: root });
+      const input = { sourcePath: root, expectedRevisionId: inspected.summary.revisionId };
+      yield* service.import(input);
+      const digest = inspected.files.find((file) => file.path === "skill/SKILL.md")!.sha256;
+      const hex = digest.slice("sha256:".length);
+      yield* fs.writeFileString(
+        `${config.stateDir}/library/blobs/sha256/${hex.slice(0, 2)}/${hex}`,
+        "Changed blob.",
+      );
+      expect(yield* service.import(input)).toMatchObject({
+        summary: { revisionId: input.expectedRevisionId },
+        repairedFileCount: 1,
+      });
+    }).pipe(Effect.provide(layer)),
+  );
+
   it.effect(
     "inspection never imports; confirmation rejects a changed source and retains previous revisions",
     () =>

@@ -1629,7 +1629,7 @@ const WsLibraryInspectRpc = Rpc.make(WS_METHODS.libraryInspect, {
 });
 const WsLibraryImportRpc = Rpc.make(WS_METHODS.libraryImport, {
   payload: LibraryRpc.LibraryImportInput,
-  success: LibraryRpc.LibraryRevisionView,
+  success: LibraryRpc.LibraryImportView,
   error: Schema.Union([LibraryRpc.LibraryOperationError, EnvironmentAuthorizationError]),
 });
 const WsLibraryGetSelectionRpc = Rpc.make(WS_METHODS.libraryGetSelection, {
