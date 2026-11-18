@@ -22,6 +22,10 @@
     "./library": {
       "types": "./src/library.ts",
       "import": "./src/library.ts"
+    },
+    "./libraryRpc": {
+      "types": "./src/libraryRpc.ts",
+      "default": "./src/libraryRpc.ts"
     }
   },
   "scripts": {

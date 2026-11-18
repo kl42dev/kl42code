@@ -309,6 +309,24 @@ are listed here too.
 Browser captures and rotated logs have separate retention periods. Expired capture links stop
 working. Current logs, message attachments, and browser profiles are kept.
 
+## Local Library selections
+
+Select a project in **Settings → Project → Agent capabilities → Local Library**. Each checkout
+shows its destination environment and project. Refresh the Library, inspect an absolute package
+directory on that environment, then confirm its exact revision to import it. The directory must
+contain a valid `t3-package.json`; inspection does not import or execute its contents.
+
+Select an imported package or individual components, preview the dependency lock and conflicts,
+then save the reviewed selection. Imports retain older revisions and never update a project's
+selection automatically. Remove draft entries and select an older revision to revert, or clear
+and save an empty selection to remove it. These are project selections; they do not activate a
+provider or change a running session. Native capability observations remain separate.
+
+Reading server directories requires `filesystem.read`. Import also requires `settings.write`;
+changing project selections requires `settings.write`. Paths refer to the selected environment,
+including when controlling it remotely from a phone. Servers without Library support show an
+unavailable message. Registry, URL import and transfers are not available here.
+
 ## Project icons
 
 Select the project and open Project to choose an icon, emoji, monogram, or image. The choice applies to

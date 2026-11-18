@@ -1,0 +1,379 @@
+import { RegistryContext, useAtomValue } from "@effect/atom-react";
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts";
+import {
+  createLibraryWorkflow,
+  supportsLibraryManagement,
+} from "@t3tools/client-runtime/state/libraryWorkflow";
+import { useGT } from "gt-react";
+import { useContext, useState, useSyncExternalStore } from "react";
+import { library } from "../../state/library";
+import { serverEnvironment } from "../../state/server";
+import { Button } from "../ui/button";
+import { Input } from "../ui/input";
+
+export function ProjectLibrary(props: {
+  readonly environmentId: EnvironmentId;
+  readonly projectId: ProjectId;
+  readonly connected: boolean;
+}) {
+  const gt = useGT();
+  const config = useAtomValue(serverEnvironment.configValueAtom(props.environmentId));
+  const supported = supportsLibraryManagement(config);
+  const registry = useContext(RegistryContext);
+  const [workflow] = useState(() =>
+    createLibraryWorkflow({
+      commands: library,
+      registry,
+      environmentId: props.environmentId,
+      projectId: props.projectId,
+      available: () =>
+        supportsLibraryManagement(
+          registry.get(serverEnvironment.configValueAtom(props.environmentId)),
+        ),
+    }),
+  );
+  const state = useSyncExternalStore(workflow.subscribe, workflow.getSnapshot);
+  const [sourcePath, setSourcePath] = useState("");
+  const canRead = useAtomValue(library.list.permissionAtom(props.environmentId));
+  const canInspect = useAtomValue(library.inspect.permissionAtom(props.environmentId));
+  const canImport = useAtomValue(library.import.permissionAtom(props.environmentId));
+  const canWrite = useAtomValue(library.commitSelection.permissionAtom(props.environmentId));
+  const disabled = !supported || !props.connected || state.busy;
+  const error =
+    state.error === "source-changed"
+      ? gt("Source changed. Inspect it again before importing.")
+      : state.error === "selection-stale"
+        ? gt("Selection changed elsewhere. Refresh and review again.")
+        : state.error === "conflict"
+          ? gt("Resolve selection conflicts before saving.")
+          : state.error === "project-unavailable"
+            ? gt("Project no longer exists on this environment.")
+            : state.error === "revision-unavailable"
+              ? gt("Revision unavailable or invalid. Refresh the Library.")
+              : state.error === "source-invalid"
+                ? gt(
+                    "Source rejected. Use an absolute package directory with a valid manifest and no sensitive or unsafe files.",
+                  )
+                : state.error
+                  ? gt("Library request failed. Refresh and try again.")
+                  : null;
+  return (
+    <div className="min-w-0 space-y-3 border-t border-border pt-3">
+      <p className="break-all text-sm font-medium">{gt("Local Library")}</p>
+      <p className="break-all text-xs text-muted-foreground">
+        {gt(
+          "Imported packages belong to this environment. Selected revisions belong to this project; provider activation is not included.",
+        )}
+      </p>
+      <p className="break-all text-xs text-muted-foreground">
+        {props.environmentId} · {props.projectId}
+      </p>
+      {!supported ? (
+        <p className="break-all text-xs text-muted-foreground">
+          {gt(
+            "Library management is unavailable on this server. Update the destination server to use it.",
+          )}
+        </p>
+      ) : null}
+      {!props.connected ? (
+        <p className="break-all text-xs text-muted-foreground">
+          {gt("Environment disconnected. Reconnect before changing Library selections.")}
+        </p>
+      ) : null}
+      {error ? (
+        <p role="alert" className="break-all text-sm text-destructive">
+          {error}
+          {state.actualGeneration === null ? "" : ` · ${state.actualGeneration}`}
+        </p>
+      ) : null}
+      <Button
+        size="sm"
+        variant="outline"
+        disabled={disabled || !canRead}
+        onClick={() => void workflow.refresh()}
+      >
+        {gt("Refresh Library and selection")}
+      </Button>
+      <p className="break-all text-xs text-muted-foreground">
+        {gt(
+          "Source directory on this environment (filesystem.read). Import also requires settings.write; selection changes require settings.write.",
+        )}
+      </p>
+      {canInspect ? (
+        <div className="min-w-0 space-y-3 border-t border-border pt-3">
+          <Input
+            aria-label={gt("Source directory")}
+            value={sourcePath}
+            onChange={(event) => {
+              setSourcePath(event.target.value);
+              workflow.discardInspection();
+            }}
+            disabled={state.busy || !props.connected}
+          />
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={disabled || !sourcePath.trim()}
+            onClick={() => void workflow.inspect(sourcePath.trim())}
+          >
+            {gt("Inspect directory")}
+          </Button>
+        </div>
+      ) : (
+        <p className="break-all text-xs text-muted-foreground">
+          {gt("This connection cannot inspect server directories (filesystem.read required).")}
+        </p>
+      )}
+      {state.inspection ? (
+        <div className="min-w-0 space-y-3 border-t border-border pt-3">
+          <p className="break-all text-xs text-muted-foreground">
+            {gt("Confirm exact revision import")}
+          </p>
+          <p className="break-all text-xs text-muted-foreground">{state.inspection.sourcePath}</p>
+          <p className="break-all text-xs text-muted-foreground">
+            {state.inspection.view.summary.packageId} ·{" "}
+            {state.inspection.view.summary.version ?? ""}
+          </p>
+          <p className="break-all text-xs text-muted-foreground">
+            {state.inspection.view.summary.revisionId}
+          </p>
+          <p className="break-all text-xs text-muted-foreground">
+            {gt("Files")}: {state.inspection.view.summary.fileCount} ·{" "}
+            {state.inspection.view.summary.totalBytes} B
+          </p>
+          <p className="break-all text-xs text-muted-foreground">
+            {gt("Excluded entries")}: {state.inspection.view.excluded.join(", ") || "∅"}
+          </p>
+          {state.inspection.view.sameVersionRevisions.length > 0 ? (
+            <p className="break-all text-xs text-muted-foreground">
+              {gt(
+                "This version label already has different revisions. Existing revisions are retained.",
+              )}
+            </p>
+          ) : null}
+          <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-all text-xs">
+            {state.inspection.view.files
+              .map((file) => `${file.path} · ${file.size} B · ${file.sha256}`)
+              .join("\n")}
+          </pre>
+          {state.inspection.view.components.map((component) => (
+            <p className="break-all text-xs text-muted-foreground" key={component.id}>
+              {component.kind} · {component.id} · {component.closure.join(", ")} ·{" "}
+              {component.digest}
+            </p>
+          ))}
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={disabled || !canImport}
+            onClick={() => void workflow.confirmImport()}
+          >
+            {gt("Import confirmed revision")}
+          </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={state.busy}
+            onClick={workflow.discardInspection}
+          >
+            {gt("Cancel import")}
+          </Button>
+        </div>
+      ) : null}
+      {state.imported ? (
+        <p className="break-all text-xs text-muted-foreground">
+          {gt("Imported revisions")}: {state.imported.packageId} · {state.imported.revisionId}
+        </p>
+      ) : null}
+      {state.loaded ? (
+        <div className="min-w-0 space-y-3 border-t border-border pt-3">
+          <p className="break-all text-sm font-medium">{gt("Imported revisions")}</p>
+          {state.packages.length === 0 ? (
+            <p className="break-all text-xs text-muted-foreground">
+              {gt("No imported packages on this environment.")}
+            </p>
+          ) : null}
+          {state.packages.flatMap((pkg) =>
+            pkg.revisions.map((revision) => (
+              <div
+                className="min-w-0 space-y-3 border-t border-border pt-3"
+                key={`${pkg.packageId}:${revision.revisionId}`}
+              >
+                <p className="break-all text-xs text-muted-foreground">
+                  {pkg.packageId} · {revision.version ?? ""} · {revision.importedAt ?? ""}
+                </p>
+                <p className="break-all text-xs text-muted-foreground">{revision.revisionId}</p>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={disabled || !canRead}
+                  onClick={() => void workflow.readRevision(revision)}
+                >
+                  {gt("Inspect imported revision")}
+                </Button>
+              </div>
+            )),
+          )}
+          {state.revision ? (
+            <div className="min-w-0 space-y-3 border-t border-border pt-3">
+              <p className="break-all text-xs text-muted-foreground">
+                {state.revision.summary.packageId} · {state.revision.summary.version ?? ""} ·{" "}
+                {state.revision.summary.revisionId}
+              </p>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={disabled || !canWrite}
+                onClick={() =>
+                  workflow.add({
+                    packageId: state.revision!.summary.packageId,
+                    revisionId: state.revision!.summary.revisionId,
+                  })
+                }
+              >
+                {gt("Select whole package")}
+              </Button>
+              {state.revision.components.map((component) => (
+                <div className="min-w-0 space-y-3 border-t border-border pt-3" key={component.id}>
+                  <p className="break-all text-xs text-muted-foreground">
+                    {component.kind} · {component.exposedName} · {component.id} · {component.digest}
+                  </p>
+                  <p className="break-all text-xs text-muted-foreground">
+                    {gt("Includes dependencies")}: {component.closure.join(", ")}
+                  </p>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={disabled || !canWrite}
+                    onClick={() =>
+                      workflow.add({
+                        packageId: state.revision!.summary.packageId,
+                        revisionId: state.revision!.summary.revisionId,
+                        componentIds: [component.id],
+                      })
+                    }
+                  >
+                    {gt("Select component")}
+                  </Button>
+                </div>
+              ))}
+            </div>
+          ) : null}
+          <p className="break-all text-sm font-medium">{gt("Selection draft")}</p>
+          <p className="break-all text-xs text-muted-foreground">
+            {gt(
+              "To update or revert, remove a draft entry and select the retained revision or individual components. Review dependency changes before saving.",
+            )}
+          </p>
+          {state.entries.map((entry, index) => (
+            <div
+              className="min-w-0 space-y-3 border-t border-border pt-3"
+              key={`${entry.packageId}:${entry.revisionId}`}
+            >
+              <p className="break-all text-xs text-muted-foreground">
+                {entry.packageId} · {entry.revisionId} ·{" "}
+                {entry.componentIds?.join(", ") ?? gt("Whole package")}
+              </p>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={disabled || !canWrite}
+                onClick={() => workflow.remove(index)}
+              >
+                {gt("Remove from draft")}
+              </Button>
+            </div>
+          ))}
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={disabled || !canWrite}
+            onClick={workflow.clear}
+          >
+            {gt("Clear selection draft")}
+          </Button>
+          {state.previousEntries ? (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={disabled || !canWrite}
+              onClick={workflow.revert}
+            >
+              {gt("Restore previous selection draft")}
+            </Button>
+          ) : null}
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={disabled || !canRead}
+            onClick={() => void workflow.preview()}
+          >
+            {gt("Preview selection changes")}
+          </Button>
+          {state.review ? (
+            <div className="min-w-0 space-y-3 border-t border-border pt-3">
+              <p className="break-all text-sm font-medium">
+                {gt("Review updated lock")} · {state.review.preview.baseGeneration}
+              </p>
+              {state.review.preview.changes.map((change) => (
+                <p
+                  className="break-all text-xs text-muted-foreground"
+                  key={`${change.packageId}:${change.componentId}`}
+                >
+                  {change.change} · {change.packageId}/{change.componentId} ·{" "}
+                  {change.fromRevisionId ?? "∅"} → {change.toRevisionId ?? "∅"}
+                </p>
+              ))}
+              {state.review.preview.conflicts.map((conflict) => (
+                <p
+                  role="alert"
+                  className="break-all text-sm text-destructive"
+                  key={JSON.stringify(conflict)}
+                >
+                  {gt("Selection conflict")} · {conflict._tag} ·{" "}
+                  {conflict._tag === "ComponentVersionConflict"
+                    ? `${conflict.packageId}/${conflict.componentId}: ${conflict.revisionIds.join(", ")}`
+                    : `${conflict.kind}/${conflict.exposedName}: ${conflict.components.map((c) => `${c.packageId}/${c.componentId}`).join(", ")}`}
+                </p>
+              ))}
+              {state.review.preview.locked.map((locked) => (
+                <p
+                  className="break-all text-xs text-muted-foreground"
+                  key={`${locked.packageId}:${locked.componentId}`}
+                >
+                  {locked.packageId}/{locked.componentId} · {locked.via} · {locked.revisionId} ·{" "}
+                  {locked.digest}
+                </p>
+              ))}
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={disabled || !canWrite || state.review.preview.conflicts.length > 0}
+                onClick={() => void workflow.commit()}
+              >
+                {gt("Save reviewed selection")}
+              </Button>
+            </div>
+          ) : null}
+          <p className="break-all text-sm font-medium">
+            {gt("Selected lock")} · {state.selection?.generation}
+          </p>
+          {state.selection?.locked.length === 0 ? (
+            <p className="break-all text-xs text-muted-foreground">
+              {gt("No Library components selected for this project.")}
+            </p>
+          ) : null}
+          {state.selection?.locked.map((locked) => (
+            <p
+              className="break-all text-xs text-muted-foreground"
+              key={`${locked.packageId}:${locked.componentId}`}
+            >
+              {locked.packageId}/{locked.componentId} · {locked.via} · {locked.revisionId} ·{" "}
+              {locked.digest}
+            </p>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
+}

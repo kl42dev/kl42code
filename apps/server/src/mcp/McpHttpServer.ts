@@ -1,3 +1,5 @@
+import * as LibraryHandlers from "./toolkits/library/handlers.ts";
+import { LibraryToolkit } from "./toolkits/library/tools.ts";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -1382,6 +1384,7 @@ export const layerTools = Layer.mergeAll(
   layerWorktreeToolkitRegistration,
   layerPullRequestsToolkit,
   layerIssuesToolkit,
+  toolkitRegistration(LibraryToolkit, LibraryHandlers.layer),
   layerDeviceToolkit,
   layerHtmlToolkit,
   layerMessageToolkit,

@@ -1,3 +1,5 @@
+import * as LibraryManagement from "./library/LibraryManagement.ts";
+import * as PackageLibrary from "./library/PackageLibrary.ts";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import type { RelayManagedEndpointRuntimeConfig } from "@t3tools/contracts/relay";
 import * as Random from "effect/Random";
@@ -623,9 +625,15 @@ const layerOrchestrationV2Runtime = RuntimeLayer.layerProduction.pipe(
   ),
 );
 
-const layerOrchestrationApplication = Layer.merge(
+const layerLibraryManagement = LibraryManagement.layer.pipe(
+  Layer.provide(PackageLibrary.layer),
+  Layer.provide(RuntimeLayer.layerProjectService),
+);
+
+const layerOrchestrationApplication = Layer.mergeAll(
   CheckpointDiffQuery.layer,
   NativeChildWorkQuery.layer,
+  layerLibraryManagement,
 ).pipe(Layer.provideMerge(layerCheckpointStore), Layer.provideMerge(layerOrchestrationV2Runtime));
 
 const layerThreadSettlementWorker = Layer.effectDiscard(

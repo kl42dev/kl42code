@@ -1,3 +1,4 @@
+import * as LibraryManagement from "./library/LibraryManagement.ts";
 import * as ProjectSetupService from "./project/ProjectSetupService.ts";
 import { OrchestrationDispatchCommandError } from "@t3tools/contracts";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- A synchronous digest inside the pure provider mapping.
@@ -1453,6 +1454,7 @@ export const layerWsRpc = (
       const applicationEvents = yield* OrchestrationEventStore.OrchestrationEventStore;
       const projectStore = yield* ProjectStore.ProjectStoreV2;
       const projectService = yield* ProjectService.ProjectService;
+      const library = yield* LibraryManagement.LibraryManagement;
       const projectSetup = yield* ProjectSetupService.ProjectSetupService;
       const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
       const scratchThreadPromotion = yield* ScratchThreadPromotion.ScratchThreadPromotion;
@@ -1861,6 +1863,7 @@ export const layerWsRpc = (
         return {
           environment,
           auth,
+          libraryManagement: 1 as const,
           cwd: config.cwd,
           hostname: yield* HostProcess.Hostname,
           keybindingsConfigPath: config.keybindingsConfigPath,
@@ -2943,6 +2946,13 @@ export const layerWsRpc = (
               (cause) => new OrchestrationDispatchCommandError({ message: cause.message, cause }),
             ),
           ),
+        [WS_METHODS.libraryReadRevision]: (input) => library.readRevision(input),
+        [WS_METHODS.libraryInspect]: (input) => library.inspect(input),
+        [WS_METHODS.libraryImport]: (input) => library.import(input),
+        [WS_METHODS.libraryGetSelection]: (input) => library.getSelection(input),
+        [WS_METHODS.libraryPreviewSelection]: (input) => library.previewSelection(input),
+        [WS_METHODS.libraryCommitSelection]: (input) => library.commitSelection(input),
+        [WS_METHODS.libraryList]: () => library.list(),
         [WS_METHODS.projectSetupInspect]: (input) => projectSetup.inspect(input),
         [WS_METHODS.projectSetupPreview]: (input) => projectSetup.preview(input),
         [WS_METHODS.projectSetupApply]: (input) => projectSetup.apply(input),

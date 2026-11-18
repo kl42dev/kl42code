@@ -654,3 +654,66 @@ it.effect("requires every standard-client permission before collecting linked pa
     expect(calls).toBe(1);
   }).pipe(Effect.scoped),
 );
+
+it.effect("separates Library directory reads, imports and project writes before handlers run", () =>
+  Effect.gen(function* () {
+    const tested = [
+      WS_METHODS.libraryInspect,
+      WS_METHODS.libraryImport,
+      WS_METHODS.libraryCommitSelection,
+    ] as const;
+    const group = WsRpcGroup.omit(
+      ...[...WsRpcGroup.requests.keys()].filter(
+        (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, (typeof tested)[number]> =>
+          !(tested as readonly string[]).includes(tag),
+      ),
+    );
+    const handled: string[] = [];
+    const handlers = Layer.mergeAll(
+      group.toLayerHandler(WS_METHODS.libraryInspect, () =>
+        Effect.sync(() => handled.push("inspect")).pipe(Effect.andThen(Effect.never)),
+      ),
+      group.toLayerHandler(WS_METHODS.libraryImport, () =>
+        Effect.sync(() => handled.push("import")).pipe(Effect.andThen(Effect.never)),
+      ),
+      group.toLayerHandler(WS_METHODS.libraryCommitSelection, () =>
+        Effect.sync(() => handled.push("commit")).pipe(Effect.andThen(Effect.never)),
+      ),
+    );
+    const reader = yield* RpcTest.makeClient(group).pipe(
+      Effect.provide(Layer.merge(handlers, RpcAuthorization.layer([AuthOrchestrationReadScope]))),
+    );
+    const settings = yield* RpcTest.makeClient(group).pipe(
+      Effect.provide(Layer.merge(handlers, RpcAuthorization.layer([AuthSettingsWriteScope]))),
+    );
+    const filesystem = yield* RpcTest.makeClient(group).pipe(
+      Effect.provide(Layer.merge(handlers, RpcAuthorization.layer([AuthFilesystemReadScope]))),
+    );
+    const source = { sourcePath: "/synthetic/package" };
+    const revision = {
+      ...source,
+      expectedRevisionId:
+        `sha256:${"a".repeat(64)}` as import("@t3tools/contracts/library").LibraryRevisionId,
+    };
+    expect(yield* reader[WS_METHODS.libraryInspect](source).pipe(Effect.flip)).toMatchObject({
+      requiredPermission: AuthFilesystemReadScope,
+    });
+    expect(yield* settings[WS_METHODS.libraryInspect](source).pipe(Effect.flip)).toMatchObject({
+      requiredPermission: AuthFilesystemReadScope,
+    });
+    expect(yield* settings[WS_METHODS.libraryImport](revision).pipe(Effect.flip)).toMatchObject({
+      requiredPermission: AuthFilesystemReadScope,
+    });
+    expect(yield* filesystem[WS_METHODS.libraryImport](revision).pipe(Effect.flip)).toMatchObject({
+      requiredPermission: AuthSettingsWriteScope,
+    });
+    expect(
+      yield* reader[WS_METHODS.libraryCommitSelection]({
+        projectId: ProjectId.make("project"),
+        entries: [],
+        expectedGeneration: 0,
+      }).pipe(Effect.flip),
+    ).toMatchObject({ requiredPermission: AuthSettingsWriteScope });
+    expect(handled).toEqual([]);
+  }),
+);

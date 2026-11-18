@@ -22,6 +22,13 @@ import { WS_METHODS } from "./rpc.ts";
 export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.agentSessionsScan]: AuthOrchestrationReadScope,
   [WS_METHODS.agentSessionsImport]: AuthOrchestrationOperateScope,
+  [WS_METHODS.libraryList]: AuthOrchestrationReadScope,
+  [WS_METHODS.libraryReadRevision]: AuthOrchestrationReadScope,
+  [WS_METHODS.libraryInspect]: AuthFilesystemReadScope,
+  [WS_METHODS.libraryImport]: AuthFilesystemReadScope,
+  [WS_METHODS.libraryGetSelection]: AuthOrchestrationReadScope,
+  [WS_METHODS.libraryPreviewSelection]: AuthOrchestrationReadScope,
+  [WS_METHODS.libraryCommitSelection]: AuthSettingsWriteScope,
   [WS_METHODS.projectSetupInspect]: AuthFilesystemReadScope,
   [WS_METHODS.projectSetupPreview]: AuthFilesystemReadScope,
   [WS_METHODS.projectSetupApply]: AuthFilesystemWriteScope,
@@ -127,6 +134,7 @@ export function clientRpcRequiredScopes(
     )
       return [AuthSourceControlWriteScope, AuthOrchestrationReadScope];
   }
+  if (method === WS_METHODS.libraryImport) return [AuthFilesystemReadScope, AuthSettingsWriteScope];
   if (method === WS_METHODS.projectSetupApply)
     return [AuthFilesystemWriteScope, AuthSettingsWriteScope];
   if (method === WS_METHODS.projectSetupAdvise)

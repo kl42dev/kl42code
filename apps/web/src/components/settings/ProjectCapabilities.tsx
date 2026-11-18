@@ -1,9 +1,10 @@
+import { ProjectLibrary } from "./ProjectLibrary";
 import { useAtomValue } from "@effect/atom-react";
 import {
   observedProjectSkills,
   projectCapabilityProviders,
 } from "@t3tools/client-runtime/providerSkills";
-import type { EnvironmentId, ServerProvider } from "@t3tools/contracts";
+import type { EnvironmentId, ProjectId, ServerProvider } from "@t3tools/contracts";
 import { useGT } from "gt-react";
 import { useState } from "react";
 
@@ -20,6 +21,7 @@ export function ProjectCapabilities({
   members,
 }: {
   readonly members: ReadonlyArray<{
+    readonly id: ProjectId;
     readonly environmentId: EnvironmentId;
     readonly workspaceRoot: string;
   }>;
@@ -40,6 +42,7 @@ export function ProjectCapabilities({
         return (
           <CheckoutCapabilities
             key={`${member.environmentId}:${member.workspaceRoot}`}
+            projectId={member.id}
             environmentId={member.environmentId}
             cwd={member.workspaceRoot}
             label={environment?.label ?? member.environmentId}
@@ -52,11 +55,13 @@ export function ProjectCapabilities({
 }
 
 function CheckoutCapabilities({
+  projectId,
   environmentId,
   cwd,
   label,
   connected,
 }: {
+  readonly projectId: ProjectId;
   readonly environmentId: EnvironmentId;
   readonly cwd: string;
   readonly label: string;
@@ -94,6 +99,12 @@ function CheckoutCapabilities({
           </div>
         ) : null}
       </div>
+      <ProjectLibrary
+        key={`${environmentId}:${projectId}`}
+        environmentId={environmentId}
+        projectId={projectId}
+        connected={connected}
+      />
       {!connected && selected ? (
         <p className="text-sm text-muted-foreground">
           {gt("Environment disconnected. Showing last reported information.")}

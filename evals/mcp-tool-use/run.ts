@@ -34,6 +34,7 @@ import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import { Tool } from "effect/ai";
+import { LibraryToolkit } from "../../apps/server/src/mcp/toolkits/library/tools.ts";
 import * as McpSchema from "effect/ai/McpSchema";
 import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 
@@ -452,6 +453,7 @@ const t3SourceTools: ReadonlyArray<Tool.Any> = [
   ThreadToolkit,
   AttachmentToolkit,
   ProjectToolkit,
+  LibraryToolkit,
   EnvironmentToolkit,
   ThemeToolkit,
   PreviewControlsToolkit,

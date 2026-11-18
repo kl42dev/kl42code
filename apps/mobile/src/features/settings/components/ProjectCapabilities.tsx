@@ -1,3 +1,4 @@
+import { ProjectLibrary } from "./ProjectLibrary";
 import { useAtomValue } from "@effect/atom-react";
 import {
   observedProjectSkills,
@@ -5,7 +6,7 @@ import {
   isProviderWorkspaceSnapshotScanning,
   type ProviderWorkspaceSnapshotRefreshState,
 } from "@t3tools/client-runtime/providerSkills";
-import type { EnvironmentId, ServerProvider } from "@t3tools/contracts";
+import type { EnvironmentId, ProjectId, ServerProvider } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
 import { useGT } from "gt-react-native";
 import { useState } from "react";
@@ -26,6 +27,7 @@ const idleScan = Atom.make<ProviderWorkspaceSnapshotRefreshState | undefined>(un
 
 interface ProjectCapabilitiesProps {
   readonly members: ReadonlyArray<{
+    readonly id: ProjectId;
     readonly environmentId: EnvironmentId;
     readonly workspaceRoot: string;
   }>;
@@ -56,6 +58,7 @@ function TranslatedProjectCapabilities({ members }: ProjectCapabilitiesProps) {
         return (
           <CheckoutCapabilities
             key={`${member.environmentId}:${member.workspaceRoot}`}
+            projectId={member.id}
             environmentId={member.environmentId}
             cwd={member.workspaceRoot}
             label={environment?.label ?? member.environmentId}
@@ -68,11 +71,13 @@ function TranslatedProjectCapabilities({ members }: ProjectCapabilitiesProps) {
 }
 
 function CheckoutCapabilities({
+  projectId,
   environmentId,
   cwd,
   label,
   connected,
 }: {
+  readonly projectId: ProjectId;
   readonly environmentId: EnvironmentId;
   readonly cwd: string;
   readonly label: string;
@@ -112,6 +117,12 @@ function CheckoutCapabilities({
           </Pressable>
         </Menu>
       ) : null}
+      <ProjectLibrary
+        key={`${environmentId}:${projectId}`}
+        environmentId={environmentId}
+        projectId={projectId}
+        connected={connected}
+      />
       {!connected && selected ? (
         <Text className="text-sm text-foreground-muted">
           {gt("Environment disconnected. Showing last reported information.")}

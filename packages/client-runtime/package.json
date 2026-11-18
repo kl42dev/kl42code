@@ -614,6 +614,14 @@
     "./state/projectSetup": {
       "types": "./src/state/projectSetup.ts",
       "default": "./src/state/projectSetup.ts"
+    },
+    "./state/library": {
+      "types": "./src/state/library.ts",
+      "default": "./src/state/library.ts"
+    },
+    "./state/libraryWorkflow": {
+      "types": "./src/state/libraryWorkflow.ts",
+      "default": "./src/state/libraryWorkflow.ts"
     }
   },
   "scripts": {

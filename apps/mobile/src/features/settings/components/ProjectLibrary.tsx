@@ -1,0 +1,368 @@
+import { RegistryContext, useAtomValue } from "@effect/atom-react";
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts";
+import {
+  createLibraryWorkflow,
+  supportsLibraryManagement,
+} from "@t3tools/client-runtime/state/libraryWorkflow";
+import { useGT } from "gt-react-native";
+import { useContext, useState, useSyncExternalStore } from "react";
+import { library } from "../../../state/library";
+import { serverEnvironment } from "../../../state/server";
+import { AppText as Text, AppTextInput } from "../../../components/ui/AppText";
+import { Button } from "../../../components/ui/Button";
+import { View } from "react-native";
+
+export function ProjectLibrary(props: {
+  readonly environmentId: EnvironmentId;
+  readonly projectId: ProjectId;
+  readonly connected: boolean;
+}) {
+  const gt = useGT();
+  const config = useAtomValue(serverEnvironment.configValueAtom(props.environmentId));
+  const supported = supportsLibraryManagement(config);
+  const registry = useContext(RegistryContext);
+  const [workflow] = useState(() =>
+    createLibraryWorkflow({
+      commands: library,
+      registry,
+      environmentId: props.environmentId,
+      projectId: props.projectId,
+      available: () =>
+        supportsLibraryManagement(
+          registry.get(serverEnvironment.configValueAtom(props.environmentId)),
+        ),
+    }),
+  );
+  const state = useSyncExternalStore(workflow.subscribe, workflow.getSnapshot);
+  const [sourcePath, setSourcePath] = useState("");
+  const canRead = useAtomValue(library.list.permissionAtom(props.environmentId));
+  const canInspect = useAtomValue(library.inspect.permissionAtom(props.environmentId));
+  const canImport = useAtomValue(library.import.permissionAtom(props.environmentId));
+  const canWrite = useAtomValue(library.commitSelection.permissionAtom(props.environmentId));
+  const disabled = !supported || !props.connected || state.busy;
+  const error =
+    state.error === "source-changed"
+      ? gt("Source changed. Inspect it again before importing.")
+      : state.error === "selection-stale"
+        ? gt("Selection changed elsewhere. Refresh and review again.")
+        : state.error === "conflict"
+          ? gt("Resolve selection conflicts before saving.")
+          : state.error === "project-unavailable"
+            ? gt("Project no longer exists on this environment.")
+            : state.error === "revision-unavailable"
+              ? gt("Revision unavailable or invalid. Refresh the Library.")
+              : state.error === "source-invalid"
+                ? gt(
+                    "Source rejected. Use an absolute package directory with a valid manifest and no sensitive or unsafe files.",
+                  )
+                : state.error
+                  ? gt("Library request failed. Refresh and try again.")
+                  : null;
+  return (
+    <View className="gap-3 border-t border-border-subtle pt-3">
+      <Text className="text-sm font-t3-semibold text-foreground">{gt("Local Library")}</Text>
+      <Text selectable className="text-xs text-foreground-muted">
+        {gt(
+          "Imported packages belong to this environment. Selected revisions belong to this project; provider activation is not included.",
+        )}
+      </Text>
+      <Text selectable className="text-xs text-foreground-muted">
+        {props.environmentId} · {props.projectId}
+      </Text>
+      {!supported ? (
+        <Text selectable className="text-xs text-foreground-muted">
+          {gt(
+            "Library management is unavailable on this server. Update the destination server to use it.",
+          )}
+        </Text>
+      ) : null}
+      {!props.connected ? (
+        <Text selectable className="text-xs text-foreground-muted">
+          {gt("Environment disconnected. Reconnect before changing Library selections.")}
+        </Text>
+      ) : null}
+      {error ? (
+        <Text accessibilityRole="alert" className="text-sm text-danger-foreground">
+          {error}
+          {state.actualGeneration === null ? "" : ` · ${state.actualGeneration}`}
+        </Text>
+      ) : null}
+      <Button
+        tone="secondary"
+        disabled={disabled || !canRead}
+        onPress={() => void workflow.refresh()}
+        label={gt("Refresh Library and selection")}
+      />
+      <Text selectable className="text-xs text-foreground-muted">
+        {gt(
+          "Source directory on this environment (filesystem.read). Import also requires settings.write; selection changes require settings.write.",
+        )}
+      </Text>
+      {canInspect ? (
+        <View className="gap-3 border-t border-border-subtle pt-3">
+          <AppTextInput
+            accessibilityLabel={gt("Source directory")}
+            value={sourcePath}
+            onChangeText={(value) => {
+              setSourcePath(value);
+              workflow.discardInspection();
+            }}
+            editable={!state.busy && props.connected}
+            autoCapitalize="none"
+            autoCorrect={false}
+            className="min-h-11 rounded-xl bg-card px-3 text-base text-foreground"
+          />
+          <Button
+            tone="secondary"
+            disabled={disabled || !sourcePath.trim()}
+            onPress={() => void workflow.inspect(sourcePath.trim())}
+            label={gt("Inspect directory")}
+          />
+        </View>
+      ) : (
+        <Text selectable className="text-xs text-foreground-muted">
+          {gt("This connection cannot inspect server directories (filesystem.read required).")}
+        </Text>
+      )}
+      {state.inspection ? (
+        <View className="gap-3 border-t border-border-subtle pt-3">
+          <Text selectable className="text-xs text-foreground-muted">
+            {gt("Confirm exact revision import")}
+          </Text>
+          <Text selectable className="text-xs text-foreground-muted">
+            {state.inspection.sourcePath}
+          </Text>
+          <Text selectable className="text-xs text-foreground-muted">
+            {state.inspection.view.summary.packageId} ·{" "}
+            {state.inspection.view.summary.version ?? ""}
+          </Text>
+          <Text selectable className="text-xs text-foreground-muted">
+            {state.inspection.view.summary.revisionId}
+          </Text>
+          <Text selectable className="text-xs text-foreground-muted">
+            {gt("Files")}: {state.inspection.view.summary.fileCount} ·{" "}
+            {state.inspection.view.summary.totalBytes} B
+          </Text>
+          <Text selectable className="text-xs text-foreground-muted">
+            {gt("Excluded entries")}: {state.inspection.view.excluded.join(", ") || "∅"}
+          </Text>
+          {state.inspection.view.sameVersionRevisions.length > 0 ? (
+            <Text selectable className="text-xs text-foreground-muted">
+              {gt(
+                "This version label already has different revisions. Existing revisions are retained.",
+              )}
+            </Text>
+          ) : null}
+          <Text selectable className="text-xs text-foreground-muted">
+            {state.inspection.view.files
+              .map((file) => `${file.path} · ${file.size} B · ${file.sha256}`)
+              .join("\n")}
+          </Text>
+          {state.inspection.view.components.map((component) => (
+            <Text selectable className="text-xs text-foreground-muted" key={component.id}>
+              {component.kind} · {component.id} · {component.closure.join(", ")} ·{" "}
+              {component.digest}
+            </Text>
+          ))}
+          <Button
+            tone="secondary"
+            disabled={disabled || !canImport}
+            onPress={() => void workflow.confirmImport()}
+            label={gt("Import confirmed revision")}
+          />
+          <Button
+            tone="secondary"
+            disabled={state.busy}
+            onPress={workflow.discardInspection}
+            label={gt("Cancel import")}
+          />
+        </View>
+      ) : null}
+      {state.imported ? (
+        <Text selectable className="text-xs text-foreground-muted">
+          {gt("Imported revisions")}: {state.imported.packageId} · {state.imported.revisionId}
+        </Text>
+      ) : null}
+      {state.loaded ? (
+        <View className="gap-3 border-t border-border-subtle pt-3">
+          <Text className="text-sm font-t3-semibold text-foreground">
+            {gt("Imported revisions")}
+          </Text>
+          {state.packages.length === 0 ? (
+            <Text selectable className="text-xs text-foreground-muted">
+              {gt("No imported packages on this environment.")}
+            </Text>
+          ) : null}
+          {state.packages.flatMap((pkg) =>
+            pkg.revisions.map((revision) => (
+              <View
+                className="gap-3 border-t border-border-subtle pt-3"
+                key={`${pkg.packageId}:${revision.revisionId}`}
+              >
+                <Text selectable className="text-xs text-foreground-muted">
+                  {pkg.packageId} · {revision.version ?? ""} · {revision.importedAt ?? ""}
+                </Text>
+                <Text selectable className="text-xs text-foreground-muted">
+                  {revision.revisionId}
+                </Text>
+                <Button
+                  tone="secondary"
+                  disabled={disabled || !canRead}
+                  onPress={() => void workflow.readRevision(revision)}
+                  label={gt("Inspect imported revision")}
+                />
+              </View>
+            )),
+          )}
+          {state.revision ? (
+            <View className="gap-3 border-t border-border-subtle pt-3">
+              <Text selectable className="text-xs text-foreground-muted">
+                {state.revision.summary.packageId} · {state.revision.summary.version ?? ""} ·{" "}
+                {state.revision.summary.revisionId}
+              </Text>
+              <Button
+                tone="secondary"
+                disabled={disabled || !canWrite}
+                onPress={() =>
+                  workflow.add({
+                    packageId: state.revision!.summary.packageId,
+                    revisionId: state.revision!.summary.revisionId,
+                  })
+                }
+                label={gt("Select whole package")}
+              />
+              {state.revision.components.map((component) => (
+                <View className="gap-3 border-t border-border-subtle pt-3" key={component.id}>
+                  <Text selectable className="text-xs text-foreground-muted">
+                    {component.kind} · {component.exposedName} · {component.id} · {component.digest}
+                  </Text>
+                  <Text selectable className="text-xs text-foreground-muted">
+                    {gt("Includes dependencies")}: {component.closure.join(", ")}
+                  </Text>
+                  <Button
+                    tone="secondary"
+                    disabled={disabled || !canWrite}
+                    onPress={() =>
+                      workflow.add({
+                        packageId: state.revision!.summary.packageId,
+                        revisionId: state.revision!.summary.revisionId,
+                        componentIds: [component.id],
+                      })
+                    }
+                    label={gt("Select component")}
+                  />
+                </View>
+              ))}
+            </View>
+          ) : null}
+          <Text className="text-sm font-t3-semibold text-foreground">{gt("Selection draft")}</Text>
+          <Text selectable className="text-xs text-foreground-muted">
+            {gt(
+              "To update or revert, remove a draft entry and select the retained revision or individual components. Review dependency changes before saving.",
+            )}
+          </Text>
+          {state.entries.map((entry, index) => (
+            <View
+              className="gap-3 border-t border-border-subtle pt-3"
+              key={`${entry.packageId}:${entry.revisionId}`}
+            >
+              <Text selectable className="text-xs text-foreground-muted">
+                {entry.packageId} · {entry.revisionId} ·{" "}
+                {entry.componentIds?.join(", ") ?? gt("Whole package")}
+              </Text>
+              <Button
+                tone="secondary"
+                disabled={disabled || !canWrite}
+                onPress={() => workflow.remove(index)}
+                label={gt("Remove from draft")}
+              />
+            </View>
+          ))}
+          <Button
+            tone="secondary"
+            disabled={disabled || !canWrite}
+            onPress={workflow.clear}
+            label={gt("Clear selection draft")}
+          />
+          {state.previousEntries ? (
+            <Button
+              tone="secondary"
+              disabled={disabled || !canWrite}
+              onPress={workflow.revert}
+              label={gt("Restore previous selection draft")}
+            />
+          ) : null}
+          <Button
+            tone="secondary"
+            disabled={disabled || !canRead}
+            onPress={() => void workflow.preview()}
+            label={gt("Preview selection changes")}
+          />
+          {state.review ? (
+            <View className="gap-3 border-t border-border-subtle pt-3">
+              <Text className="text-sm font-t3-semibold text-foreground">
+                {gt("Review updated lock")} · {state.review.preview.baseGeneration}
+              </Text>
+              {state.review.preview.changes.map((change) => (
+                <Text
+                  selectable
+                  className="text-xs text-foreground-muted"
+                  key={`${change.packageId}:${change.componentId}`}
+                >
+                  {change.change} · {change.packageId}/{change.componentId} ·{" "}
+                  {change.fromRevisionId ?? "∅"} → {change.toRevisionId ?? "∅"}
+                </Text>
+              ))}
+              {state.review.preview.conflicts.map((conflict) => (
+                <Text
+                  accessibilityRole="alert"
+                  className="text-sm text-danger-foreground"
+                  key={JSON.stringify(conflict)}
+                >
+                  {gt("Selection conflict")} · {conflict._tag} ·{" "}
+                  {conflict._tag === "ComponentVersionConflict"
+                    ? `${conflict.packageId}/${conflict.componentId}: ${conflict.revisionIds.join(", ")}`
+                    : `${conflict.kind}/${conflict.exposedName}: ${conflict.components.map((c) => `${c.packageId}/${c.componentId}`).join(", ")}`}
+                </Text>
+              ))}
+              {state.review.preview.locked.map((locked) => (
+                <Text
+                  selectable
+                  className="text-xs text-foreground-muted"
+                  key={`${locked.packageId}:${locked.componentId}`}
+                >
+                  {locked.packageId}/{locked.componentId} · {locked.via} · {locked.revisionId} ·{" "}
+                  {locked.digest}
+                </Text>
+              ))}
+              <Button
+                tone="secondary"
+                disabled={disabled || !canWrite || state.review.preview.conflicts.length > 0}
+                onPress={() => void workflow.commit()}
+                label={gt("Save reviewed selection")}
+              />
+            </View>
+          ) : null}
+          <Text className="text-sm font-t3-semibold text-foreground">
+            {gt("Selected lock")} · {state.selection?.generation}
+          </Text>
+          {state.selection?.locked.length === 0 ? (
+            <Text selectable className="text-xs text-foreground-muted">
+              {gt("No Library components selected for this project.")}
+            </Text>
+          ) : null}
+          {state.selection?.locked.map((locked) => (
+            <Text
+              selectable
+              className="text-xs text-foreground-muted"
+              key={`${locked.packageId}:${locked.componentId}`}
+            >
+              {locked.packageId}/{locked.componentId} · {locked.via} · {locked.revisionId} ·{" "}
+              {locked.digest}
+            </Text>
+          ))}
+        </View>
+      ) : null}
+    </View>
+  );
+}
