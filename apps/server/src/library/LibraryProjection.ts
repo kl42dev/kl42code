@@ -1,16 +1,19 @@
+// @effect-diagnostics nodeBuiltinImport:off
+import * as NodeCrypto from "node:crypto";
+
 import {
   LIBRARY_PACKAGE_MANIFEST_FILE,
   LibraryComponentId,
   LibraryPackageId,
+  LibraryRevisionFile,
   LibraryRevisionId,
   type LibraryLockedComponent,
   type LibraryPackageRevision,
-  type LibraryRevisionFile,
 } from "@t3tools/contracts/library";
 import type { SecretReference } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
-import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
@@ -24,6 +27,13 @@ import {
   type LibraryProjectionHarness,
   type LibraryProjectionPlan,
 } from "./libraryProjectionPlan.ts";
+import {
+  UnsafeStagingEntry,
+  makeStagingTree,
+  type ExpectedFile,
+  type HeldDirectory,
+  type StagingTree,
+} from "./libraryProjectionStaging.ts";
 
 export class LibraryProjectionSourceError extends Schema.TaggedError<LibraryProjectionSourceError>()(
   "LibraryProjectionSourceError",
@@ -47,6 +57,8 @@ export class LibraryProjectionContentError extends Schema.TaggedError<LibraryPro
     path: Schema.NullOr(Schema.String),
     reason: Schema.Literals([
       "record-mismatch",
+      /** Paths that are not unique, portable package paths, or more files than a scan admits. */
+      "file-table-invalid",
       "manifest-missing",
       "manifest-invalid",
       "file-digest-mismatch",
@@ -205,8 +217,10 @@ export class LibraryProjection extends Context.Service<
       readonly secretBindings?: Readonly<Record<string, SecretReference>>;
     }) => Effect.Effect<LibraryProjectionPlan, PlanError>;
     /**
-     * Materializes the plan under `<stagingRoot>/<harness>/<projection id>`, which the caller owns
-     * (environment- or session-scoped). Identical plans share one immutable directory.
+     * Materializes the plan under `<stagingRoot>/<harness>/<projection id>`. The caller owns
+     * `stagingRoot` (environment- or session-scoped): an absolute, link-free directory owned by
+     * this process. Nothing is written or reused through a link; Linux and Darwin only. Identical
+     * plans share one immutable directory.
      */
     readonly prepare: (input: {
       readonly harness: LibraryProjectionHarness;
@@ -220,11 +234,42 @@ export class LibraryProjection extends Context.Service<
   }
 >()("t3/library/LibraryProjection") {}
 
+const isUnsafeStagingEntry = Schema.is(UnsafeStagingEntry);
 const textDecoder = new TextDecoder();
 const textEncoder = new TextEncoder();
 
+// The same bounds the source scan enforces on import.
+const MAX_REVISION_FILES = 10_000;
+const MAX_REVISION_BYTES = 256 * 1024 * 1024;
+const decodeFileTable = Schema.decodeUnknownOption(
+  Schema.Array(LibraryRevisionFile).check(Schema.isMaxLength(MAX_REVISION_FILES)),
+);
+
+/**
+ * A reader's file table is untrusted until it is a bounded set of portable paths that no
+ * case-insensitive volume would merge and where no file also names another file's directory.
+ */
+function isValidFileTable(files: unknown): files is ReadonlyArray<LibraryRevisionFile> {
+  const decoded = decodeFileTable(files);
+  if (decoded._tag === "None") return false;
+  const folded = new Set<string>();
+  let totalBytes = 0;
+  for (const file of decoded.value) {
+    const key = file.path.toLowerCase();
+    if (folded.has(key)) return false;
+    folded.add(key);
+    totalBytes += file.size;
+  }
+  if (totalBytes > MAX_REVISION_BYTES) return false;
+  for (const key of folded) {
+    for (let slash = key.indexOf("/"); slash !== -1; slash = key.indexOf("/", slash + 1)) {
+      if (folded.has(key.slice(0, slash))) return false;
+    }
+  }
+  return true;
+}
+
 const make = Effect.gen(function* () {
-  const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const reader = yield* LibraryRevisionReader;
 
@@ -251,6 +296,13 @@ const make = Effect.gen(function* () {
     readonly revisionId: LibraryRevisionId;
   }) {
     const record = yield* reader.getRevision(ref);
+    if (!isValidFileTable(record.files)) {
+      return yield* new LibraryProjectionContentError({
+        ...ref,
+        path: null,
+        reason: "file-table-invalid",
+      });
+    }
     if (
       record.packageId !== ref.packageId ||
       record.revisionId !== ref.revisionId ||
@@ -366,68 +418,65 @@ const make = Effect.gen(function* () {
   );
 
   const expectedFiles = (projection: LibraryProjectionPlan) =>
-    new Map(
+    new Map<string, ExpectedFile>(
       projection.roots.flatMap((root) =>
         root.files.map((file) => [
           `${root.pluginName}/${file.path}`,
           file.source.kind === "package"
-            ? { sha256: file.source.file.sha256, executable: file.source.file.executable }
-            : { sha256: sha256Digest(file.source.contents), executable: false },
+            ? {
+                size: file.source.file.size,
+                sha256: file.source.file.sha256,
+                executable: file.source.file.executable,
+              }
+            : {
+                size: textEncoder.encode(file.source.contents).byteLength,
+                sha256: sha256Digest(file.source.contents),
+                executable: false,
+              },
         ]),
       ),
     );
 
-  const verifyExisting = Effect.fnUntraced(function* (
-    directory: string,
-    projection: LibraryProjectionPlan,
-  ) {
-    const fail = (cause: unknown) =>
-      new LibraryProjectionStagingError({ operation: "verify-existing", path: directory, cause });
-    const expected = expectedFiles(projection);
-    const entries = yield* fileSystem
-      .readDirectory(directory, { recursive: true })
-      .pipe(Effect.mapError(fail));
-    let fileCount = 0;
-    for (const relative of entries) {
-      const portable = relative.split(path.sep).join("/");
-      const absolute = path.join(directory, relative);
-      const info = yield* fileSystem.lstat(absolute).pipe(Effect.mapError(fail));
-      if (info.type === "Directory") continue;
-      const want = expected.get(portable);
-      if (info.type !== "File" || want === undefined) {
-        return yield* new LibraryProjectionStagingConflictError({ directory });
-      }
-      const bytes = yield* fileSystem.readFile(absolute).pipe(Effect.mapError(fail));
-      if (sha256Digest(bytes) !== want.sha256 || ((info.mode & 0o111) !== 0) !== want.executable) {
-        return yield* new LibraryProjectionStagingConflictError({ directory });
-      }
-      fileCount += 1;
-    }
-    if (fileCount !== expected.size) {
-      return yield* new LibraryProjectionStagingConflictError({ directory });
-    }
-  });
-
   const writePlan = Effect.fnUntraced(function* (
-    directory: string,
+    tree: StagingTree,
+    staging: HeldDirectory,
     projection: LibraryProjectionPlan,
   ) {
     const fail = (cause: unknown) =>
-      new LibraryProjectionStagingError({ operation: "write", path: directory, cause });
+      new LibraryProjectionStagingError({ operation: "write", path: staging.path, cause });
+    const directories = new Map<string, HeldDirectory>([["", staging]]);
+    const directoryFor = Effect.fnUntraced(function* (segments: ReadonlyArray<string>) {
+      let current = staging;
+      for (let index = 0; index < segments.length; index += 1) {
+        const key = segments.slice(0, index + 1).join("/");
+        const known = directories.get(key);
+        if (known !== undefined) {
+          current = known;
+          continue;
+        }
+        const parent = current;
+        current = yield* Effect.tryPromise({
+          try: () => tree.makeDirectory(parent, segments[index]!, "new"),
+          catch: fail,
+        });
+        directories.set(key, current);
+      }
+      return current;
+    });
     for (const root of projection.roots) {
       for (const file of root.files) {
         const bytes =
           file.source.kind === "generated"
             ? textEncoder.encode(file.source.contents)
             : yield* readVerified(root, file.source.file);
-        const target = path.join(directory, root.pluginName, ...file.path.split("/"));
+        const segments = [root.pluginName, ...file.path.split("/")];
+        const parent = yield* directoryFor(segments.slice(0, -1));
         const executable = file.source.kind === "package" && file.source.file.executable;
-        yield* fileSystem
-          .makeDirectory(path.dirname(target), { recursive: true })
-          .pipe(Effect.mapError(fail));
-        yield* fileSystem.writeFile(target, bytes, { flag: "wx" }).pipe(Effect.mapError(fail));
         // Read-only copies keep the projected package immutable for the harness that loads it.
-        yield* fileSystem.chmod(target, executable ? 0o555 : 0o444).pipe(Effect.mapError(fail));
+        yield* Effect.tryPromise({
+          try: () => tree.writeFile(parent, segments.at(-1)!, bytes, executable ? 0o555 : 0o444),
+          catch: fail,
+        });
       }
     }
   });
@@ -491,80 +540,96 @@ const make = Effect.gen(function* () {
 
   const prepare: LibraryProjection["Service"]["prepare"] = Effect.fn("LibraryProjection.prepare")(
     function* (input) {
-      if (!path.isAbsolute(input.stagingRoot)) {
+      const tree = makeStagingTree(yield* HostProcess.Platform);
+      if (!path.isAbsolute(input.stagingRoot) || tree === null) {
         return yield* new LibraryProjectionStagingError({
           operation: "validate-root",
           path: input.stagingRoot,
         });
       }
+      const stagingRoot = path.resolve(input.stagingRoot);
       const projection = yield* plan(input);
-      const harnessDir = path.join(input.stagingRoot, projection.harness);
-      const directory = path.join(
-        harnessDir,
-        projection.projectionId.slice("sha256:".length, "sha256:".length + 32),
-      );
+      const harnessPath = path.join(stagingRoot, projection.harness);
+      const directoryName = projection.projectionId.slice("sha256:".length, "sha256:".length + 32);
+      const directory = path.join(harnessPath, directoryName);
       const finish = (reused: boolean): LibraryPreparedProjection => ({
         plan: projection,
         directory,
         reused,
         activation: activationFor(projection, directory),
       });
+      const step = <A>(
+        operation: LibraryProjectionStagingError["operation"],
+        at: string,
+        run: () => Promise<A>,
+      ) =>
+        Effect.tryPromise({
+          try: run,
+          catch: (cause) => new LibraryProjectionStagingError({ operation, path: at, cause }),
+        });
+      const conflict = new LibraryProjectionStagingConflictError({ directory });
 
-      const exists = yield* fileSystem.exists(directory).pipe(
-        Effect.mapError(
-          (cause) =>
-            new LibraryProjectionStagingError({
-              operation: "verify-existing",
-              path: directory,
-              cause,
-            }),
-        ),
-      );
-      if (exists) {
-        yield* verifyExisting(directory, projection);
-        return finish(true);
-      }
+      // An existing projection is reused only if its own directory, reached without links, holds
+      // exactly the plan; otherwise it is reported and left alone for any session using it.
+      const reuseExisting = Effect.fnUntraced(function* (harness: HeldDirectory) {
+        const existing = yield* Effect.tryPromise({
+          try: async () => {
+            const found = await tree.openExisting(harness, directoryName);
+            if (found === null) return null;
+            if (!(await tree.matches(found, expectedFiles(projection)))) {
+              throw new UnsafeStagingEntry({ reason: "projection content differs from its plan" });
+            }
+            await tree.confirmPath(directory, found);
+            return found;
+          },
+          catch: (cause) =>
+            isUnsafeStagingEntry(cause)
+              ? conflict
+              : new LibraryProjectionStagingError({
+                  operation: "verify-existing",
+                  path: directory,
+                  cause,
+                }),
+        });
+        return existing !== null;
+      });
 
-      const writeFailure = (cause: unknown) =>
-        new LibraryProjectionStagingError({ operation: "write", path: harnessDir, cause });
-      yield* fileSystem
-        .makeDirectory(harnessDir, { recursive: true })
-        .pipe(Effect.mapError(writeFailure));
-      const staging = yield* fileSystem
-        .makeTempDirectory({ directory: harnessDir, prefix: ".staging-" })
-        .pipe(Effect.mapError(writeFailure));
-      const discardStaging = fileSystem
-        .remove(staging, { recursive: true, force: true })
-        .pipe(Effect.ignore);
-
-      const reused = yield* Effect.gen(function* () {
-        yield* writePlan(staging, projection);
-        const renamed = yield* fileSystem.rename(staging, directory).pipe(
-          Effect.as(true),
-          Effect.catch((cause) =>
-            fileSystem.exists(directory).pipe(
-              Effect.orElseSucceed(() => false),
-              Effect.flatMap((raced) =>
-                raced
-                  ? Effect.succeed(false)
-                  : Effect.fail(
-                      new LibraryProjectionStagingError({
-                        operation: "finalize",
-                        path: directory,
-                        cause,
-                      }),
-                    ),
-              ),
-            ),
-          ),
+      const build = Effect.fnUntraced(function* () {
+        const root = yield* step("validate-root", stagingRoot, () => tree.openRoot(stagingRoot));
+        const harness = yield* step("write", harnessPath, () =>
+          tree.makeDirectory(root, projection.harness, "if-missing"),
         );
-        if (renamed) return false;
-        // A concurrent prepare finished the same projection first; keep its directory.
-        yield* discardStaging;
-        yield* verifyExisting(directory, projection);
-        return true;
-      }).pipe(Effect.onError(() => discardStaging));
-      return finish(reused);
+        if (yield* reuseExisting(harness)) return finish(true);
+
+        const stagingName = `.staging-${NodeCrypto.randomBytes(8).toString("hex")}`;
+        const staging = yield* step("write", harnessPath, () =>
+          tree.makeDirectory(harness, stagingName, "new", 0o700),
+        );
+        const discardStaging = Effect.promise(() =>
+          tree.removeOwned(harness, stagingName, staging).catch(() => undefined),
+        );
+        return yield* Effect.gen(function* () {
+          yield* writePlan(tree, staging, projection);
+          const renamed = yield* step("finalize", directory, () =>
+            tree.rename(harness, stagingName, directoryName),
+          );
+          if (renamed) {
+            yield* step("finalize", directory, () => tree.confirmPath(directory, staging));
+            return finish(false);
+          }
+          // A concurrent prepare finished the same projection first; keep its directory.
+          yield* discardStaging;
+          if (!(yield* reuseExisting(harness))) {
+            return yield* new LibraryProjectionStagingError({
+              operation: "finalize",
+              path: directory,
+            });
+          }
+          return finish(true);
+        }).pipe(Effect.onError(() => discardStaging));
+      });
+
+      return yield* build().pipe(Effect.ensuring(Effect.promise(() => tree.close())));
     },
   );
 

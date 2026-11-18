@@ -8,6 +8,7 @@ import type {
   LibraryRevisionId,
 } from "@t3tools/contracts/library";
 import type { SecretReference } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -64,9 +65,9 @@ const baseTree = (overrides: Tree = {}): Tree => ({
 
 const encoder = new TextEncoder();
 
-function makeRevision(tree: Tree) {
+function makeRevision(tree: Tree, extraFiles: ReadonlyArray<LibraryRevisionFile> = []) {
   const contents = new Map<string, Uint8Array>();
-  const files: Array<LibraryRevisionFile> = Object.entries(tree).map(([path, entry]) => {
+  const treeFiles: Array<LibraryRevisionFile> = Object.entries(tree).map(([path, entry]) => {
     const bytes = encoder.encode(typeof entry === "string" ? entry : entry.contents);
     contents.set(path, bytes);
     return {
@@ -76,6 +77,7 @@ function makeRevision(tree: Tree) {
       sha256: sha256Digest(bytes),
     };
   });
+  const files = [...treeFiles, ...extraFiles];
   const built = buildRevision({ files, manifestBytes: contents.get("t3-package.json") ?? null });
   if (!built.ok) throw new Error(`fixture manifest rejected: ${built.problem.reason}`);
   return { revision: built.revision, contents };
@@ -94,15 +96,27 @@ const storeOf = (...trees: ReadonlyArray<Tree>): Store =>
     }),
   );
 
-const readerLayer = (store: Store) =>
-  Layer.succeed(LibraryProjection.LibraryRevisionReader, {
-    getRevision: ({ revisionId }) => Effect.succeed(store.get(revisionId)!.revision),
-    readFile: ({ revisionId, path }) => Effect.succeed(store.get(revisionId)!.contents.get(path)!),
-  });
+type ReadHook = (path: string) => Effect.Effect<void, never, FileSystem.FileSystem>;
 
-const projectionLayer = (store: Store) =>
+const readerLayer = (store: Store, onRead?: ReadHook) =>
+  Layer.effect(
+    LibraryProjection.LibraryRevisionReader,
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      return {
+        getRevision: ({ revisionId }) => Effect.succeed(store.get(revisionId)!.revision),
+        readFile: ({ revisionId, path }) =>
+          (onRead === undefined
+            ? Effect.void
+            : onRead(path).pipe(Effect.provideService(FileSystem.FileSystem, fileSystem))
+          ).pipe(Effect.as(store.get(revisionId)!.contents.get(path)!)),
+      };
+    }),
+  );
+
+const projectionLayer = (store: Store, onRead?: ReadHook) =>
   LibraryProjection.layer.pipe(
-    Layer.provideMerge(readerLayer(store)),
+    Layer.provideMerge(readerLayer(store, onRead)),
     Layer.provideMerge(NodeServices.layer),
   );
 
@@ -626,4 +640,132 @@ describe("LibraryProjection", () => {
       expect(Object.keys(config.mcpServers).toSorted()).toEqual(codexNames.toSorted());
     }).pipe(Effect.provide(projectionLayer(store)));
   });
+
+  it.effect("rejects a reader file table that is not a set of portable package paths", () => {
+    const valid = baseTree();
+    const many: Tree = { ...valid };
+    for (let index = 0; index <= 10_000; index += 1) many[`bulk/${index}.txt`] = "";
+    const duplicate = makeRevision(valid).revision.files.find(
+      (file) => file.path === "shared/checklist.md",
+    )!;
+    const duplicated = makeRevision(valid, [duplicate]);
+    const cases: ReadonlyArray<readonly [string, Store]> = [
+      ["traversal", storeOf(baseTree({ "shared/../../../escaped.txt": "inert marker\n" }))],
+      ["absolute", storeOf(baseTree({ "/shared/abs.txt": "inert\n" }))],
+      ["duplicate", new Map([[duplicated.revision.revisionId, duplicated]])],
+      ["case alias", storeOf(baseTree({ "Shared/checklist.md": "- other\n" }))],
+      [
+        "file and directory alias",
+        storeOf(baseTree({ shared: "a file named like a directory\n" })),
+      ],
+      ["over the file cap", storeOf(many)],
+    ];
+    return Effect.gen(function* () {
+      for (const [label, store] of cases) {
+        const [revisionId] = [...store.keys()] as [LibraryRevisionId];
+        const root = yield* stagingRoot();
+        const error = yield* Effect.gen(function* () {
+          const projection = yield* LibraryProjection.LibraryProjection;
+          return yield* projection
+            .prepare({
+              harness: "omp",
+              locked: lockOf(store, [{ revisionId, componentIds: ["review"] }]),
+              stagingRoot: root,
+            })
+            .pipe(Effect.flip);
+        }).pipe(Effect.provide(projectionLayer(store)));
+        expect(error, label).toMatchObject({
+          _tag: "LibraryProjectionContentError",
+          reason: "file-table-invalid",
+        });
+        const fileSystem = yield* FileSystem.FileSystem;
+        expect(yield* fileSystem.readDirectory(root), label).toEqual([]);
+      }
+    }).pipe(Effect.provide(NodeServices.layer));
+  });
+
+  it.effect("stages only through the verified staging root, never through links", () => {
+    const store = storeOf(baseTree());
+    const [revisionId] = [...store.keys()] as [LibraryRevisionId];
+    return Effect.gen(function* () {
+      const projection = yield* LibraryProjection.LibraryProjection;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const locked = lockOf(store, [{ revisionId, componentIds: ["review"] }]);
+
+      // Without a no-follow lookup primitive the platform is refused rather than staged unsafely.
+      const real = yield* stagingRoot();
+      expect(
+        yield* projection
+          .prepare({ harness: "omp", locked, stagingRoot: real })
+          .pipe(Effect.provideService(HostProcess.Platform, "win32"), Effect.flip),
+      ).toMatchObject({ _tag: "LibraryProjectionStagingError", operation: "validate-root" });
+      expect(yield* fileSystem.readDirectory(real)).toEqual([]);
+
+      // A linked staging root and a linked harness directory are refused, not followed.
+      const outside = yield* stagingRoot();
+      yield* fileSystem.symlink(real, `${outside}/linked-root`);
+      expect(
+        yield* projection
+          .prepare({ harness: "omp", locked, stagingRoot: `${outside}/linked-root` })
+          .pipe(Effect.flip),
+      ).toMatchObject({ _tag: "LibraryProjectionStagingError", operation: "validate-root" });
+      yield* fileSystem.symlink(outside, `${real}/omp`);
+      expect(
+        yield* projection.prepare({ harness: "omp", locked, stagingRoot: real }).pipe(Effect.flip),
+      ).toMatchObject({ _tag: "LibraryProjectionStagingError" });
+      expect(yield* fileSystem.readDirectory(outside)).toEqual(["linked-root"]);
+
+      // A finished projection replaced by a link to its moved tree is not reused or removed.
+      const root = yield* stagingRoot();
+      const first = yield* projection.prepare({ harness: "omp", locked, stagingRoot: root });
+      const moved = `${yield* stagingRoot()}/moved`;
+      yield* fileSystem.rename(first.directory, moved);
+      yield* fileSystem.symlink(moved, first.directory);
+      const movedTree = yield* listTree(moved);
+      expect(
+        yield* projection.prepare({ harness: "omp", locked, stagingRoot: root }).pipe(Effect.flip),
+      ).toMatchObject({ _tag: "LibraryProjectionStagingConflictError" });
+      expect(yield* fileSystem.readLink(first.directory)).toBe(moved);
+      expect(yield* listTree(moved)).toEqual(movedTree);
+    }).pipe(Effect.provide(projectionLayer(store)));
+  });
+
+  it.effect(
+    "stops materializing when the harness directory is swapped for a link mid-write",
+    () => {
+      const store = storeOf(baseTree());
+      const [revisionId] = [...store.keys()] as [LibraryRevisionId];
+      const swap = { root: "", outside: "", done: false };
+      // Runs on the first package read during materialization, after staging has been created.
+      const onRead: ReadHook = (path) =>
+        Effect.gen(function* () {
+          if (swap.done || path !== "shared/checklist.md" || swap.root === "") return;
+          const fileSystem = yield* FileSystem.FileSystem;
+          const harness = `${swap.root}/omp`;
+          const staging = (yield* fileSystem.readDirectory(harness)).find((name) =>
+            name.startsWith(".staging-"),
+          );
+          if (staging === undefined) return;
+          swap.done = true;
+          yield* fileSystem.rename(harness, `${harness}-original`);
+          yield* fileSystem.makeDirectory(`${swap.outside}/${staging}`);
+          yield* fileSystem.symlink(swap.outside, harness);
+        }).pipe(Effect.orDie);
+      return Effect.gen(function* () {
+        const projection = yield* LibraryProjection.LibraryProjection;
+        const fileSystem = yield* FileSystem.FileSystem;
+        swap.root = yield* stagingRoot();
+        swap.outside = yield* stagingRoot();
+        const locked = lockOf(store, [{ revisionId, componentIds: ["review"] }]);
+        const error = yield* projection
+          .prepare({ harness: "omp", locked, stagingRoot: swap.root })
+          .pipe(Effect.flip);
+        expect(swap.done).toBe(true);
+        expect(error._tag).toBe("LibraryProjectionStagingError");
+        const [stagingName] = yield* fileSystem.readDirectory(swap.outside);
+        expect(yield* listTree(swap.outside)).toEqual([]);
+        expect(yield* fileSystem.readDirectory(`${swap.outside}/${stagingName}`)).toEqual([]);
+      }).pipe(Effect.provide(projectionLayer(store, onRead)));
+    },
+  );
 });
