@@ -11,7 +11,7 @@ export class LibrarySourceInvalidError extends Schema.TaggedError<LibrarySourceI
   "LibrarySourceInvalidError",
   {
     sourcePath: Schema.String,
-    reason: Schema.Literals(["not-absolute", "not-found", "not-directory"]),
+    reason: Schema.Literals(["not-absolute", "not-found", "not-directory", "unsupported-platform"]),
   },
 ) {
   override get message(): string {

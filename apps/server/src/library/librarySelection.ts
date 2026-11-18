@@ -56,7 +56,13 @@ export function resolveSelection(
 
   const conflicts: Array<LibrarySelectionConflict> = [];
   const locked: Array<LibraryLockedComponent> = [];
-  for (const group of candidates.values()) {
+  for (const unordered of candidates.values()) {
+    // Equal digests are interchangeable; pick the same supplier whatever the entry order.
+    const group = unordered.toSorted(
+      (left, right) =>
+        Number(right.via === "selected") - Number(left.via === "selected") ||
+        compareCodeUnits(left.revisionId, right.revisionId),
+    );
     const first = group[0]!;
     if (new Set(group.map((candidate) => candidate.digest)).size > 1) {
       conflicts.push({

@@ -58,13 +58,19 @@ export class PackageLibrary extends Context.Service<
     readonly inspectDirectory: (input: {
       readonly sourcePath: string;
     }) => Effect.Effect<LibrarySourceInspection, LibraryScanError | LibraryStorageError>;
-    /** Stores the source as a revision. `expectedRevisionId` rejects a source changed since inspection. */
+    /**
+     * Stores the source as a revision. `expectedRevisionId` rejects a source changed since
+     * inspection. Re-importing an existing revision restores missing or corrupt stored bytes.
+     */
     readonly importDirectory: (input: {
       readonly sourcePath: string;
       readonly expectedRevisionId?: LibraryRevisionId;
     }) => Effect.Effect<
       LibraryIngestResult,
-      LibraryScanError | LibrarySourceChangedError | LibraryStorageError
+      | LibraryScanError
+      | LibrarySourceChangedError
+      | LibraryRevisionCorruptError
+      | LibraryStorageError
     >;
     readonly listPackages: () => Effect.Effect<
       ReadonlyArray<LibraryPackageSummary>,
@@ -77,7 +83,7 @@ export class PackageLibrary extends Context.Service<
       { readonly revision: LibraryPackageRevision; readonly summary: LibraryRevisionSummary },
       RevisionReadError
     >;
-    /** Re-hashes every stored byte of a revision against its record. */
+    /** Re-hashes every stored byte of a revision against its record. Reads verify the manifest. */
     readonly verifyRevision: (input: {
       readonly packageId: LibraryPackageId;
       readonly revisionId: LibraryRevisionId;
@@ -177,13 +183,13 @@ const make = Effect.gen(function* () {
       .pipe(Effect.mapError(storageError("write", target)));
   });
 
-  // Untraced: runs once per file inside the import span.
-  const storeBlob = Effect.fnUntraced(function* (file: LibraryRevisionFile, bytes: Uint8Array) {
-    const target = blobPath(file.sha256);
-    const existing = yield* readOptional(target);
-    if (Option.isSome(existing) && sha256Digest(existing.value) === file.sha256) return;
-    yield* writeAtomic(target, bytes);
-  });
+  const removeQuietly = (target: string) =>
+    fileSystem.remove(target, { recursive: true, force: true }).pipe(Effect.ignore);
+
+  const storedBlobMatches = (file: LibraryRevisionFile, bytes: Option.Option<Uint8Array>) =>
+    Option.isSome(bytes) &&
+    bytes.value.byteLength === file.size &&
+    sha256Digest(bytes.value) === file.sha256;
 
   const toInspection = Effect.fn("PackageLibrary.buildFromScan")(function* (
     sourcePath: string,
@@ -237,7 +243,29 @@ const make = Effect.gen(function* () {
     ) {
       return yield* new LibraryRevisionCorruptError({ packageId, revisionId, reason: "digest" });
     }
-    return revision;
+    // The revision ID covers file tuples only; the manifest, components and closures are derived,
+    // so rebuild them from the hashed manifest bytes before any caller trusts them.
+    const manifestFile = revision.files.find((file) => file.path === LIBRARY_PACKAGE_MANIFEST_FILE);
+    if (manifestFile === undefined) {
+      return yield* new LibraryRevisionCorruptError({ packageId, revisionId, reason: "record" });
+    }
+    const manifestBytes = yield* readOptional(blobPath(manifestFile.sha256));
+    if (!storedBlobMatches(manifestFile, manifestBytes)) {
+      return yield* new LibraryRevisionCorruptError({
+        packageId,
+        revisionId,
+        reason: "blob",
+        entryPath: manifestFile.path,
+      });
+    }
+    const rebuilt = buildRevision({
+      files: revision.files,
+      manifestBytes: Option.getOrNull(manifestBytes),
+    });
+    if (!rebuilt.ok || encodeRevision(rebuilt.revision) !== encodeRevision(revision)) {
+      return yield* new LibraryRevisionCorruptError({ packageId, revisionId, reason: "record" });
+    }
+    return rebuilt.revision;
   });
 
   const listRevisionsOf = Effect.fn("PackageLibrary.listRevisionsOf")(function* (
@@ -311,51 +339,99 @@ const make = Effect.gen(function* () {
   const importDirectory: PackageLibrary["Service"]["importDirectory"] = Effect.fn(
     "PackageLibrary.importDirectory",
   )(function* ({ sourcePath, expectedRevisionId }) {
-    // Validate everything before storing a byte, then store exactly the bytes a second pass hashes.
-    const inspected = yield* toInspection(sourcePath, yield* scanSourceDirectory(sourcePath));
-    if (expectedRevisionId !== undefined && inspected.revisionId !== expectedRevisionId) {
-      return yield* new LibrarySourceChangedError({
-        sourcePath,
-        expectedRevisionId,
-        actualRevisionId: inspected.revisionId,
+    // Every write below holds the mutex, so anything left in tmp is from an interrupted earlier run.
+    yield* removeQuietly(tmpDir);
+    const staging = path.join(tmpDir, yield* random.uuidV4());
+    yield* fileSystem
+      .makeDirectory(staging, { recursive: true })
+      .pipe(Effect.mapError(storageError("create-directory", staging)));
+
+    return yield* Effect.gen(function* () {
+      // Bytes stay in staging until the whole scan matches; blobs already stored are re-hashed.
+      const staged = new Map<string, { readonly source: string; readonly corrupt: boolean }>();
+      const verified = new Set<string>();
+      // Untraced: runs once per file inside the import span.
+      const stage = Effect.fnUntraced(function* (file: LibraryRevisionFile, bytes: Uint8Array) {
+        if (verified.has(file.sha256) || staged.has(file.sha256)) return;
+        const existing = yield* readOptional(blobPath(file.sha256));
+        if (storedBlobMatches(file, existing)) {
+          verified.add(file.sha256);
+          return;
+        }
+        const source = path.join(staging, digestHex(file.sha256));
+        yield* fileSystem
+          .writeFile(source, bytes)
+          .pipe(Effect.mapError(storageError("write", source)));
+        staged.set(file.sha256, { source, corrupt: Option.isSome(existing) });
       });
-    }
-    let created = false;
-    if (!(yield* recordExists(inspected))) {
-      const stored = yield* toInspection(
+
+      const revision = yield* toInspection(
         sourcePath,
-        yield* scanSourceDirectory(sourcePath, storeBlob),
+        yield* scanSourceDirectory(sourcePath, stage),
       );
-      if (stored.revisionId !== inspected.revisionId) {
+      if (expectedRevisionId !== undefined && revision.revisionId !== expectedRevisionId) {
         return yield* new LibrarySourceChangedError({
           sourcePath,
-          expectedRevisionId: inspected.revisionId,
-          actualRevisionId: stored.revisionId,
+          expectedRevisionId,
+          actualRevisionId: revision.revisionId,
         });
       }
-      const importedAt = DateTime.formatIso(yield* DateTime.now);
-      // The record is written last: its presence marks the revision as complete.
-      yield* writeAtomic(
-        localStatePath(stored.packageId, stored.revisionId),
-        prettyJson(
-          encodeLocalState({
-            revisionId: stored.revisionId,
-            source: { kind: "directory", path: sourcePath },
-            importedAt,
-          }),
-        ),
+      // An existing record must itself verify before its bytes are reported as repaired.
+      const exists = yield* loadRevision(revision.packageId, revision.revisionId).pipe(
+        Effect.as(true),
+        Effect.catchTags({ LibraryRevisionNotFoundError: () => Effect.succeed(false) }),
       );
-      yield* writeAtomic(
-        recordPath(stored.packageId, stored.revisionId),
-        prettyJson(encodeRevision(stored)),
+
+      const added: Array<string> = [];
+      const commit = Effect.gen(function* () {
+        for (const [sha256, { source }] of staged) {
+          const target = blobPath(sha256);
+          const replacing = yield* fileSystem
+            .exists(target)
+            .pipe(Effect.mapError(storageError("read", target)));
+          yield* fileSystem
+            .makeDirectory(path.dirname(target), { recursive: true })
+            .pipe(Effect.mapError(storageError("create-directory", path.dirname(target))));
+          yield* fileSystem
+            .rename(source, target)
+            .pipe(Effect.mapError(storageError("write", target)));
+          if (!replacing) added.push(target);
+        }
+        if (exists) return;
+        // The record is written last: its presence marks the revision as complete.
+        yield* writeAtomic(
+          localStatePath(revision.packageId, revision.revisionId),
+          prettyJson(
+            encodeLocalState({
+              revisionId: revision.revisionId,
+              source: { kind: "directory", path: sourcePath },
+              importedAt: DateTime.formatIso(yield* DateTime.now),
+            }),
+          ),
+        );
+        yield* writeAtomic(
+          recordPath(revision.packageId, revision.revisionId),
+          prettyJson(encodeRevision(revision)),
+        );
+      });
+      // Removing blobs this import created restores the state before it; replaced ones were corrupt.
+      yield* commit.pipe(
+        Effect.onError(() => Effect.forEach(added, removeQuietly, { discard: true })),
       );
-      created = true;
-    }
-    return {
-      revision: summarize(inspected, yield* readLocalState(inspected)),
-      created,
-      sameVersionRevisions: yield* sameVersionRevisions(inspected),
-    };
+
+      return {
+        revision: summarize(revision, yield* readLocalState(revision)),
+        created: !exists,
+        // For a new revision a missing blob is expected; only an existing one was repaired.
+        repairedPaths: revision.files
+          .filter((file) => {
+            const restored = staged.get(file.sha256);
+            return restored !== undefined && (exists || restored.corrupt);
+          })
+          .map((file) => file.path),
+        sameVersionRevisions: yield* sameVersionRevisions(revision),
+      };
+    }).pipe(Effect.ensuring(removeQuietly(staging)));
   }, mutex.withPermits(1));
 
   const listPackages: PackageLibrary["Service"]["listPackages"] = Effect.fn(
@@ -389,14 +465,8 @@ const make = Effect.gen(function* () {
     "PackageLibrary.verifyRevision",
   )(function* ({ packageId, revisionId }) {
     const revision = yield* loadRevision(packageId, revisionId);
-    let manifestBytes: Uint8Array | null = null;
     for (const file of revision.files) {
-      const bytes = yield* readOptional(blobPath(file.sha256));
-      if (
-        Option.isNone(bytes) ||
-        bytes.value.byteLength !== file.size ||
-        sha256Digest(bytes.value) !== file.sha256
-      ) {
+      if (!storedBlobMatches(file, yield* readOptional(blobPath(file.sha256)))) {
         return yield* new LibraryRevisionCorruptError({
           packageId,
           revisionId,
@@ -404,11 +474,6 @@ const make = Effect.gen(function* () {
           entryPath: file.path,
         });
       }
-      if (file.path === LIBRARY_PACKAGE_MANIFEST_FILE) manifestBytes = bytes.value;
-    }
-    const rebuilt = buildRevision({ files: revision.files, manifestBytes });
-    if (!rebuilt.ok || encodeRevision(rebuilt.revision) !== encodeRevision(revision)) {
-      return yield* new LibraryRevisionCorruptError({ packageId, revisionId, reason: "record" });
     }
   });
 

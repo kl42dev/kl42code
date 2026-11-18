@@ -10,15 +10,61 @@ export const LIBRARY_PACKAGE_MANIFEST_FILE = "t3-package.json";
 
 const SLUG_PATTERN = /^[a-z0-9]+(?:[._-][a-z0-9]+)*$/;
 
+const WINDOWS_RESERVED_SEGMENT = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\..*)?$/i;
+const UNSAFE_SEGMENT_CHARACTER = /[\u0000-\u001f\u007f\\:*?"<>|]/;
+
+/** UTF-8 length of a string, or -1 when it holds a lone surrogate no filesystem can store. */
+function utf8ByteLength(value: string): number {
+  let bytes = 0;
+  for (const character of value) {
+    const codePoint = character.codePointAt(0)!;
+    if (codePoint >= 0xd800 && codePoint <= 0xdfff) return -1;
+    bytes += codePoint < 0x80 ? 1 : codePoint < 0x800 ? 2 : codePoint < 0x10000 ? 3 : 4;
+  }
+  return bytes;
+}
+
+/**
+ * A segment that every supported filesystem stores as written and no shell or path API
+ * reinterprets. Linux caps a name at 255 bytes, so the bound is UTF-8 bytes, not code units.
+ */
+export function isPortablePathSegment(segment: string): boolean {
+  const bytes = utf8ByteLength(segment);
+  return (
+    bytes > 0 &&
+    bytes <= 255 &&
+    segment !== "." &&
+    segment !== ".." &&
+    segment === segment.normalize("NFC") &&
+    !UNSAFE_SEGMENT_CHARACTER.test(segment) &&
+    !segment.endsWith(" ") &&
+    !segment.endsWith(".") &&
+    !WINDOWS_RESERVED_SEGMENT.test(segment)
+  );
+}
+
+/** A normalized, relative, forward-slash package path that stays inside the package root. */
+export function isPortablePackagePath(value: string): boolean {
+  const bytes = utf8ByteLength(value);
+  return bytes > 0 && bytes <= 1024 && value.split("/").every(isPortablePathSegment);
+}
+
+// IDs name library storage directories and, after projection, native harness folders.
+const portableIdentifier = Schema.makeFilter(isPortablePathSegment, {
+  expected: "an identifier usable as a directory name on every supported filesystem",
+});
+
 export const LibraryPackageId = Schema.String.check(
   Schema.isMaxLength(128),
   Schema.isPattern(SLUG_PATTERN),
+  portableIdentifier,
 ).pipe(Schema.brand("LibraryPackageId"));
 export type LibraryPackageId = typeof LibraryPackageId.Type;
 
 export const LibraryComponentId = Schema.String.check(
   Schema.isMaxLength(128),
   Schema.isPattern(SLUG_PATTERN),
+  portableIdentifier,
 ).pipe(Schema.brand("LibraryComponentId"));
 export type LibraryComponentId = typeof LibraryComponentId.Type;
 
@@ -37,29 +83,6 @@ export const LibrarySecretName = Schema.String.check(
   Schema.isMaxLength(128),
   Schema.isPattern(/^[A-Z][A-Z0-9_]*$/),
 );
-
-const WINDOWS_RESERVED_SEGMENT = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\..*)?$/i;
-const UNSAFE_SEGMENT_CHARACTER = /[\u0000-\u001f\u007f\\:*?"<>|]/;
-
-/** A segment that every supported filesystem stores as written and no shell or path API reinterprets. */
-export function isPortablePathSegment(segment: string): boolean {
-  return (
-    segment.length > 0 &&
-    segment.length <= 255 &&
-    segment !== "." &&
-    segment !== ".." &&
-    segment === segment.normalize("NFC") &&
-    !UNSAFE_SEGMENT_CHARACTER.test(segment) &&
-    !segment.endsWith(" ") &&
-    !segment.endsWith(".") &&
-    !WINDOWS_RESERVED_SEGMENT.test(segment)
-  );
-}
-
-/** A normalized, relative, forward-slash package path that stays inside the package root. */
-export function isPortablePackagePath(value: string): boolean {
-  return value.length > 0 && value.length <= 1024 && value.split("/").every(isPortablePathSegment);
-}
 
 export const LibraryPackagePath = Schema.String.check(
   Schema.makeFilter(isPortablePackagePath, {
@@ -128,7 +151,10 @@ export const LibraryResolvedComponent = Schema.Struct({
   exposedName: ShortText,
   /** The component and its transitive dependencies, sorted. */
   closure: Schema.Array(LibraryComponentId),
-  /** Digest of every file in the closure; equal digests mean identical component content. */
+  /**
+   * Digest of each closure member's definition (kind, path, name, edges, secret names) and files.
+   * Equal digests mean the component behaves identically whichever revision supplies it.
+   */
   digest: LibraryContentDigest,
   requiredSecrets: Schema.Array(LibrarySecretName),
 });
@@ -193,6 +219,8 @@ export type LibrarySourceInspection = typeof LibrarySourceInspection.Type;
 export const LibraryIngestResult = Schema.Struct({
   revision: LibraryRevisionSummary,
   created: Schema.Boolean,
+  /** Files of an existing revision whose stored bytes were missing or corrupt and were restored. */
+  repairedPaths: Schema.Array(LibraryPackagePath),
   sameVersionRevisions: Schema.Array(LibraryRevisionId),
 });
 export type LibraryIngestResult = typeof LibraryIngestResult.Type;

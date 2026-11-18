@@ -107,15 +107,27 @@ export function buildRevision(input: {
     return [...seen].toSorted(compareCodeUnits);
   };
 
+  const sortedSet = (values: ReadonlyArray<string> | undefined) =>
+    [...new Set(values ?? [])].toSorted(compareCodeUnits);
+
   const components: Array<LibraryResolvedComponent> = manifest.components.map((component) => {
     const closure = closureOf(component.id);
     const closureFiles = new Map<string, LibraryRevisionFile>();
     const secrets = new Set<string>();
-    for (const id of closure) {
+    // Everything that changes what a member delivers; descriptions and package labels do not.
+    const definitions = closure.map((id) => {
       const member = byId.get(id)!;
       for (const file of filesUnder(files, member.path)) closureFiles.set(file.path, file);
       for (const secret of member.requires?.secrets ?? []) secrets.add(secret);
-    }
+      return [
+        member.id,
+        member.kind,
+        member.path,
+        member.name ?? member.id,
+        sortedSet(member.dependsOn),
+        sortedSet(member.requires?.secrets),
+      ];
+    });
     return {
       id: component.id,
       kind: component.kind,
@@ -123,7 +135,11 @@ export function buildRevision(input: {
       exposedName: component.name ?? component.id,
       closure,
       digest: sha256Digest(
-        JSON.stringify(["t3-library-component/v1", fileTuples([...closureFiles.values()])]),
+        JSON.stringify([
+          "t3-library-component/v2",
+          definitions,
+          fileTuples([...closureFiles.values()]),
+        ]),
       ),
       requiredSecrets: [...secrets].toSorted(compareCodeUnits),
     };

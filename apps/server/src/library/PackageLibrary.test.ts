@@ -1,5 +1,6 @@
-// @effect-diagnostics nodeBuiltinImport:off
+// @effect-diagnostics nodeBuiltinImport:off - FileSystem cannot create a FIFO, and races spy on native lstat.
 import * as NodeChildProcess from "node:child_process";
+import * as NodeFSP from "node:fs/promises";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -15,9 +16,18 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import type * as PlatformError from "effect/PlatformError";
+import * as Result from "effect/Result";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import { vi } from "vite-plus/test";
 
 import * as ServerConfig from "../config.ts";
 import * as PackageLibrary from "./PackageLibrary.ts";
+import { sha256Digest } from "./libraryRevision.ts";
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof NodeFSP>();
+  return { ...actual, lstat: vi.fn(actual.lstat) };
+});
 
 const libraryLayer = PackageLibrary.layer.pipe(
   Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-library-test-" })),
@@ -100,6 +110,40 @@ const importSource = Effect.fn("importSource")(function* (root: string) {
   return (yield* library.importDirectory({ sourcePath: root })).revision.revisionId;
 });
 
+/** Runs `change` once, right after the scan's `count`-th lstat of a path ending in `suffix`. */
+const changeAfterLstat = Effect.fn("changeAfterLstat")(function* (
+  suffix: string,
+  count: number,
+  change: () => Promise<unknown>,
+) {
+  const native = yield* Effect.promise(() => vi.importActual<typeof NodeFSP>("node:fs/promises"));
+  let seen = 0;
+  const lstat = vi.mocked(NodeFSP.lstat).mockImplementation((async (target: string) => {
+    const stat = await native.lstat(target);
+    if (target.endsWith(suffix) && ++seen === count) await change();
+    return stat;
+  }) as typeof NodeFSP.lstat);
+  yield* Effect.addFinalizer(() => Effect.sync(() => lstat.mockImplementation(native.lstat)));
+});
+
+/** Every regular file under the library root, as relative paths. */
+const libraryFiles = Effect.fn("libraryFiles")(function* () {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const config = yield* ServerConfig.ServerConfig;
+  const root = `${config.stateDir}/library`;
+  if (!(yield* fileSystem.exists(root))) return [];
+  const files: Array<string> = [];
+  for (const entry of yield* fileSystem.readDirectory(root, { recursive: true })) {
+    if ((yield* fileSystem.stat(`${root}/${entry}`)).type === "File") files.push(entry);
+  }
+  return files.toSorted();
+});
+
+const storedBlobPath = (stateDir: string, digest: string) => {
+  const hex = digest.slice("sha256:".length);
+  return `${stateDir}/library/blobs/sha256/${hex.slice(0, 2)}/${hex}`;
+};
+
 describe("PackageLibrary", () => {
   it.effect(
     "imports a directory into a deterministic, verifiable revision without running it",
@@ -128,7 +172,10 @@ describe("PackageLibrary", () => {
         });
         expect(imported.created).toBe(true);
         expect(imported.revision.revisionId).toBe(first.revision.revisionId);
-        expect((yield* library.importDirectory({ sourcePath: root })).created).toBe(false);
+        expect(yield* library.importDirectory({ sourcePath: root })).toMatchObject({
+          created: false,
+          repairedPaths: [],
+        });
 
         yield* library.verifyRevision({
           packageId: PACKAGE_ID,
@@ -180,6 +227,7 @@ describe("PackageLibrary", () => {
 
       expect(error._tag).toBe("LibrarySourceChangedError");
       expect(yield* library.listPackages()).toEqual([]);
+      expect(yield* libraryFiles()).toEqual([]);
     }).pipe(Effect.provide(libraryLayer)),
   );
 
@@ -207,6 +255,134 @@ describe("PackageLibrary", () => {
         reason: "blob",
         entryPath: "shared/checklist.md",
       });
+
+      const reimported = yield* library.importDirectory({ sourcePath: root });
+      expect(reimported).toMatchObject({ created: false, repairedPaths: ["shared/checklist.md"] });
+      yield* library.verifyRevision({ packageId: PACKAGE_ID, revisionId });
+    }).pipe(Effect.provide(libraryLayer)),
+  );
+
+  it.effect("refuses derived metadata that does not match the stored manifest", () =>
+    Effect.gen(function* () {
+      const library = yield* PackageLibrary.PackageLibrary;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const config = yield* ServerConfig.ServerConfig;
+      const { root } = yield* makeSource();
+      const revisionId = yield* importSource(root);
+      const recordPath = `${config.stateDir}/library/revisions/${PACKAGE_ID}/${revisionId.slice(7)}.json`;
+      const record = JSON.parse(yield* fileSystem.readFileString(recordPath));
+      record.components[0].exposedName = "renamed-in-storage";
+      yield* fileSystem.writeFileString(recordPath, JSON.stringify(record));
+      const corrupt = { _tag: "LibraryRevisionCorruptError", reason: "record" };
+
+      expect(
+        yield* library.getRevision({ packageId: PACKAGE_ID, revisionId }).pipe(Effect.flip),
+      ).toMatchObject(corrupt);
+      expect(
+        yield* library
+          .applyProjectSelection({
+            projectId: projectA,
+            entries: [{ packageId: PACKAGE_ID, revisionId }],
+            expectedGeneration: 0,
+          })
+          .pipe(Effect.flip),
+      ).toMatchObject(corrupt);
+      expect(yield* library.importDirectory({ sourcePath: root }).pipe(Effect.flip)).toMatchObject(
+        corrupt,
+      );
+      expect((yield* library.getProjectSelection({ projectId: projectA })).generation).toBe(0);
+    }).pipe(Effect.provide(libraryLayer)),
+  );
+
+  describe("keeps every read inside the source when a directory is swapped for a link", () => {
+    const outsideText = "Synthetic outside-root marker.\n";
+    const cases = [
+      {
+        name: "inspect, after the directory is checked",
+        importing: false,
+        suffix: "/review",
+        count: 1,
+      },
+      {
+        name: "import, after the directory is checked",
+        importing: true,
+        suffix: "/review",
+        count: 1,
+      },
+      {
+        name: "import, on a later pass over the directory",
+        importing: true,
+        suffix: "/review",
+        count: 2,
+      },
+      {
+        name: "import, after a file inside it is checked",
+        importing: true,
+        suffix: "/SKILL.md",
+        count: 2,
+      },
+    ] as const;
+
+    it.effect.each(cases)("$name", (testCase) =>
+      Effect.gen(function* () {
+        const library = yield* PackageLibrary.PackageLibrary;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const config = yield* ServerConfig.ServerConfig;
+        const { root } = yield* makeSource();
+        const scratch = root.slice(0, root.lastIndexOf("/"));
+        yield* writeTree(`${scratch}/outside`, { "SKILL.md": outsideText });
+        const outsideDigest = sha256Digest(outsideText);
+        yield* changeAfterLstat(testCase.suffix, testCase.count, async () => {
+          await NodeFSP.rename(`${root}/skills/review`, `${scratch}/moved-review`);
+          await NodeFSP.symlink(`${scratch}/outside`, `${root}/skills/review`);
+        });
+
+        const scanned = testCase.importing
+          ? library.importDirectory({ sourcePath: root }).pipe(
+              Effect.flatMap(({ revision }) =>
+                library.getRevision({ packageId: PACKAGE_ID, revisionId: revision.revisionId }),
+              ),
+              Effect.map(({ revision }) => revision),
+            )
+          : library
+              .inspectDirectory({ sourcePath: root })
+              .pipe(Effect.map(({ revision }) => revision));
+        const result = yield* Effect.result(scanned);
+
+        if (Result.isSuccess(result)) {
+          expect(result.success.files.map((file) => file.sha256)).not.toContain(outsideDigest);
+        } else {
+          expect(result.failure).toMatchObject({
+            _tag: "LibraryUnsafeEntryError",
+            reason: "changed-during-read",
+          });
+        }
+        expect(yield* fileSystem.exists(storedBlobPath(config.stateDir, outsideDigest))).toBe(
+          false,
+        );
+      }).pipe(Effect.provide(libraryLayer)),
+    );
+  });
+
+  it.effect.each([
+    { name: "inspect", importing: false },
+    { name: "import", importing: true },
+  ])("bounds a file that grows after it was checked ($name)", ({ importing }) =>
+    Effect.gen(function* () {
+      const library = yield* PackageLibrary.PackageLibrary;
+      const { root } = yield* makeSource();
+      yield* changeAfterLstat("/SKILL.md", 1, () =>
+        NodeFSP.truncate(`${root}/skills/plan/SKILL.md`, 32 * 1024 * 1024 + 1),
+      );
+
+      const error = yield* Effect.flip(
+        importing
+          ? Effect.asVoid(library.importDirectory({ sourcePath: root }))
+          : Effect.asVoid(library.inspectDirectory({ sourcePath: root })),
+      );
+
+      expect(error).toMatchObject({ _tag: "LibrarySourceLimitError", limit: "file-size" });
+      expect(yield* libraryFiles()).toEqual([]);
     }).pipe(Effect.provide(libraryLayer)),
   );
 
@@ -258,6 +434,12 @@ describe("PackageLibrary", () => {
         name: "a credential file",
         arrange: (root) => writeTree(root, { ".env": "TRACKER_TOKEN=do-not-store\n" }),
         expected: { _tag: "LibrarySensitiveFileError", entryPaths: [".env"] },
+      },
+      {
+        name: "credential files named in another case",
+        arrange: (root) =>
+          writeTree(root, { ".ENV": "SYNTHETIC=1\n", "shared/.NPMRC": "SYNTHETIC=1\n" }),
+        expected: { _tag: "LibrarySensitiveFileError", entryPaths: [".ENV", "shared/.NPMRC"] },
       },
       {
         name: "a manifest path that escapes the package",
@@ -317,16 +499,39 @@ describe("PackageLibrary", () => {
 
         expect(error).toMatchObject(testCase.expected);
         expect(yield* library.listPackages()).toEqual([]);
+        expect(yield* libraryFiles()).toEqual([]);
       }).pipe(Effect.provide(libraryLayer)),
     );
 
-    it.effect("a relative source path", () =>
+    it.effect.each([
+      {
+        name: "a relative source path",
+        relative: true,
+        platform: undefined,
+        reason: "not-absolute",
+      },
+      {
+        name: "a platform without a confined directory walk",
+        relative: false,
+        platform: "win32",
+        reason: "unsupported-platform",
+      },
+    ] as const)("$name", (testCase) =>
       Effect.gen(function* () {
         const library = yield* PackageLibrary.PackageLibrary;
-        const error = yield* library
-          .inspectDirectory({ sourcePath: "relative/package" })
-          .pipe(Effect.flip);
-        expect(error).toMatchObject({ _tag: "LibrarySourceInvalidError", reason: "not-absolute" });
+        const { root } = yield* makeSource();
+        const inspect = library.inspectDirectory({
+          sourcePath: testCase.relative ? "relative/package" : root,
+        });
+        const error = yield* (
+          testCase.platform === undefined
+            ? inspect
+            : inspect.pipe(Effect.provideService(HostProcess.Platform, testCase.platform))
+        ).pipe(Effect.flip);
+        expect(error).toMatchObject({
+          _tag: "LibrarySourceInvalidError",
+          reason: testCase.reason,
+        });
       }).pipe(Effect.provide(libraryLayer)),
     );
   });
@@ -404,6 +609,14 @@ describe("PackageLibrary", () => {
         expect(compatible.locked.find((item) => item.componentId === "review")?.revisionId).toBe(
           r2,
         );
+        const reversed = yield* library.previewProjectSelection({
+          projectId: projectA,
+          entries: [
+            { packageId: PACKAGE_ID, revisionId: r2, componentIds: [componentId("review")] },
+            { packageId: PACKAGE_ID, revisionId: r1, componentIds: [componentId("plan")] },
+          ],
+        });
+        expect(reversed.locked).toEqual(compatible.locked);
 
         const coupled = [
           { packageId: PACKAGE_ID, revisionId: r1, componentIds: [componentId("plan")] },
@@ -426,6 +639,62 @@ describe("PackageLibrary", () => {
           .pipe(Effect.flip);
         expect(error._tag).toBe("LibrarySelectionConflictError");
         expect((yield* library.getProjectSelection({ projectId: projectA })).generation).toBe(0);
+      }).pipe(Effect.provide(libraryLayer)),
+    );
+
+    it.effect("treats a manifest-only change to a component or its dependency as new content", () =>
+      Effect.gen(function* () {
+        const library = yield* PackageLibrary.PackageLibrary;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const { root } = yield* makeSource();
+        const components = (shared: object, review: object) => [
+          { id: "review", kind: "skill", path: "skills/review", dependsOn: ["shared"], ...review },
+          { id: "plan", kind: "skill", path: "skills/plan", dependsOn: ["shared"] },
+          { id: "shared", kind: "support", path: "shared", ...shared },
+        ];
+        const writeManifest = (shared: object, review: object) =>
+          fileSystem.writeFileString(
+            `${root}/t3-package.json`,
+            manifest({ components: components(shared, review) }),
+          );
+        yield* writeManifest({ requires: { secrets: ["OLD_SECRET"] } }, {});
+        const r1 = yield* importSource(root);
+        yield* writeManifest({ requires: { secrets: ["NEW_SECRET"] } }, {});
+        const r2 = yield* importSource(root);
+        yield* writeManifest({ requires: { secrets: ["NEW_SECRET"] } }, { name: "renamed" });
+        const r3 = yield* importSource(root);
+
+        const dependency = yield* library.previewProjectSelection({
+          projectId: projectA,
+          entries: [
+            { packageId: PACKAGE_ID, revisionId: r1, componentIds: [componentId("shared")] },
+            { packageId: PACKAGE_ID, revisionId: r2, componentIds: [componentId("plan")] },
+          ],
+        });
+        expect(dependency.conflicts).toEqual([
+          {
+            _tag: "ComponentVersionConflict",
+            packageId: PACKAGE_ID,
+            componentId: "shared",
+            revisionIds: [r1, r2].toSorted(),
+          },
+        ]);
+
+        const renamed = yield* library.previewProjectSelection({
+          projectId: projectA,
+          entries: [
+            { packageId: PACKAGE_ID, revisionId: r2, componentIds: [componentId("review")] },
+            { packageId: PACKAGE_ID, revisionId: r3, componentIds: [componentId("review")] },
+          ],
+        });
+        expect(renamed.conflicts).toEqual([
+          {
+            _tag: "ComponentVersionConflict",
+            packageId: PACKAGE_ID,
+            componentId: "review",
+            revisionIds: [r2, r3].toSorted(),
+          },
+        ]);
       }).pipe(Effect.provide(libraryLayer)),
     );
 
