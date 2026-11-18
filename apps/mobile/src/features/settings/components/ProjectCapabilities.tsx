@@ -71,42 +71,44 @@ function CheckoutCapabilities({
 }) {
   const gt = useGT();
   const providers = useAtomValue(serverEnvironment.providersValueAtom(environmentId));
-  const options = projectCapabilityProviders(providers ?? []);
+  const options = projectCapabilityProviders(providers);
   const [selection, setSelection] = useState<string | null>(null);
   const selected =
     options.find((option) => option.key === selection) ??
     options.find((option) => option.provider?.installed && option.provider.enabled) ??
-    options[0]!;
+    options[0];
   return (
     <View className="gap-3 border-t border-border-subtle p-4">
       <Text className="text-base font-t3-semibold text-foreground">{label}</Text>
       <Text selectable className="text-xs text-foreground-muted">
         {cwd}
       </Text>
-      <Menu
-        accessibilityLabel={gt("Provider instance")}
-        actions={options.map((option) => ({
-          id: option.key,
-          title: `${option.label} · ${option.key}`,
-          state: option.key === selected.key ? ("on" as const) : ("off" as const),
-        }))}
-        onPressAction={({ nativeEvent }) => setSelection(nativeEvent.event)}
-      >
-        <Pressable
-          accessibilityRole="button"
+      {selected ? (
+        <Menu
           accessibilityLabel={gt("Provider instance")}
-          className="min-h-11 flex-row items-center justify-between gap-3 rounded-xl bg-card px-3 active:opacity-70"
+          actions={options.map((option) => ({
+            id: option.key,
+            title: option.provider ? `${option.label} · ${option.key}` : option.label,
+            state: option.key === selected.key ? ("on" as const) : ("off" as const),
+          }))}
+          onPressAction={({ nativeEvent }) => setSelection(nativeEvent.event)}
         >
-          <Text className="shrink text-sm text-foreground">{selected.label}</Text>
-          <SymbolView name="chevron.down" size={14} tintColorClassName="accent-chevron" />
-        </Pressable>
-      </Menu>
-      {!connected ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={gt("Provider instance")}
+            className="min-h-11 flex-row items-center justify-between gap-3 rounded-xl bg-card px-3 active:opacity-70"
+          >
+            <Text className="shrink text-sm text-foreground">{selected.label}</Text>
+            <SymbolView name="chevron.down" size={14} tintColorClassName="accent-chevron" />
+          </Pressable>
+        </Menu>
+      ) : null}
+      {!connected && selected ? (
         <Text className="text-sm text-foreground-muted">
           {gt("Environment disconnected. Showing last reported information.")}
         </Text>
       ) : null}
-      {selected.provider ? (
+      {selected?.provider ? (
         <ProviderCapabilities
           key={selected.key}
           environmentId={environmentId}
@@ -116,7 +118,9 @@ function CheckoutCapabilities({
         />
       ) : (
         <Text className="text-sm text-foreground-muted">
-          {gt("This provider is not reported by the selected environment.")}
+          {selected
+            ? gt("This provider is not reported by the selected environment.")
+            : gt("Waiting for provider information.")}
         </Text>
       )}
     </View>
@@ -183,7 +187,7 @@ function ProviderCapabilities({
         disabled={!canScan || pending || scanning}
         onPress={() => void inspect()}
       />
-      {!canRead ? (
+      {connected && !canRead ? (
         <Text className="text-sm text-foreground-muted">
           {gt("This connection cannot inspect provider skills.")}
         </Text>

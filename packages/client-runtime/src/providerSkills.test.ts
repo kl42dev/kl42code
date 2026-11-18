@@ -141,6 +141,7 @@ describe("project capability observations", () => {
       ["missing:claudeAgent", undefined],
       ["missing:omp", undefined],
     ]);
+    expect(projectCapabilityProviders(null)).toEqual([]);
   });
 });
 

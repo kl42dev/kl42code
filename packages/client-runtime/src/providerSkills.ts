@@ -19,7 +19,9 @@ export type ProviderSkillSourceKind = "app" | "repo" | "project" | "personal" | 
 
 const PROJECT_CAPABILITY_DRIVERS = ["codex", "claudeAgent", "omp"] as const;
 
-export function projectCapabilityProviders(providers: ReadonlyArray<ServerProvider>) {
+export function projectCapabilityProviders(providers: ReadonlyArray<ServerProvider> | null) {
+  if (providers === null) return [];
+
   return PROJECT_CAPABILITY_DRIVERS.flatMap((driver) => {
     const matches = providers.filter((provider) => provider.driver === driver);
     const label = driver === "claudeAgent" ? "Claude Code" : driver === "codex" ? "Codex" : "OMP";

@@ -64,12 +64,12 @@ function CheckoutCapabilities({
 }) {
   const gt = useGT();
   const providers = useAtomValue(serverEnvironment.providersValueAtom(environmentId));
-  const options = projectCapabilityProviders(providers ?? []);
+  const options = projectCapabilityProviders(providers);
   const [selection, setSelection] = useState<string | null>(null);
   const selected =
     options.find((option) => option.key === selection) ??
     options.find((option) => option.provider?.installed && option.provider.enabled) ??
-    options[0]!;
+    options[0];
   return (
     <div className="min-w-0 space-y-3 border-t border-border px-4 py-4">
       <div className="flex min-w-0 flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
@@ -77,27 +77,29 @@ function CheckoutCapabilities({
           <p className="text-sm font-medium">{label}</p>
           <p className="break-all text-xs text-muted-foreground">{cwd}</p>
         </div>
-        <div className="w-full sm:w-64 sm:shrink-0">
-          <Select<string> value={selected.key} onValueChange={(value) => setSelection(value)}>
-            <SelectTrigger aria-label={gt("Provider instance")}>
-              <SelectValue>{selected.label}</SelectValue>
-            </SelectTrigger>
-            <SelectPopup>
-              {options.map((option) => (
-                <SelectItem key={option.key} value={option.key}>
-                  {option.label} · {option.key}
-                </SelectItem>
-              ))}
-            </SelectPopup>
-          </Select>
-        </div>
+        {selected ? (
+          <div className="w-full sm:w-64 sm:shrink-0">
+            <Select<string> value={selected.key} onValueChange={(value) => setSelection(value)}>
+              <SelectTrigger aria-label={gt("Provider instance")}>
+                <SelectValue>{selected.label}</SelectValue>
+              </SelectTrigger>
+              <SelectPopup>
+                {options.map((option) => (
+                  <SelectItem key={option.key} value={option.key}>
+                    {option.provider ? `${option.label} · ${option.key}` : option.label}
+                  </SelectItem>
+                ))}
+              </SelectPopup>
+            </Select>
+          </div>
+        ) : null}
       </div>
-      {!connected ? (
+      {!connected && selected ? (
         <p className="text-sm text-muted-foreground">
           {gt("Environment disconnected. Showing last reported information.")}
         </p>
       ) : null}
-      {selected.provider ? (
+      {selected?.provider ? (
         <ProviderCapabilities
           key={selected.key}
           environmentId={environmentId}
@@ -107,7 +109,9 @@ function CheckoutCapabilities({
         />
       ) : (
         <p className="text-sm text-muted-foreground">
-          {gt("This provider is not reported by the selected environment.")}
+          {selected
+            ? gt("This provider is not reported by the selected environment.")
+            : gt("Waiting for provider information.")}
         </p>
       )}
     </div>
@@ -177,7 +181,7 @@ function ProviderCapabilities({
           {pending || scanning ? gt("Inspecting skills…") : gt("Refresh skills")}
         </Button>
       </div>
-      {!canRead ? (
+      {connected && !canRead ? (
         <p className="text-sm text-muted-foreground">
           {gt("This connection cannot inspect provider skills.")}
         </p>
