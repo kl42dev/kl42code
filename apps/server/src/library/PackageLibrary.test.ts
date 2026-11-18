@@ -11,11 +11,13 @@ import type {
   LibraryPackageId,
   LibraryRevisionId,
 } from "@t3tools/contracts/library";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
-import type * as PlatformError from "effect/PlatformError";
+import * as PlatformError from "effect/PlatformError";
 import * as Result from "effect/Result";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { vi } from "vite-plus/test";
@@ -145,6 +147,93 @@ const storedBlobPath = (stateDir: string, digest: string) => {
 };
 
 describe("PackageLibrary", () => {
+  it.effect.each(["blob", "revision"] as const)(
+    "keeps the store consistent after interruption at the %s rename",
+    (phase) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const { root } = yield* makeSource();
+        const renamed = yield* Deferred.make<void>();
+        const acknowledge = yield* Deferred.make<void>();
+        let observed = false;
+        const pausedFs = FileSystem.make({
+          ...fs,
+          rename: (from, to) =>
+            Effect.gen(function* () {
+              yield* fs.rename(from, to);
+              const matches =
+                phase === "blob"
+                  ? to.includes("/library/blobs/")
+                  : to.includes("/library/revisions/") && !to.endsWith(".local.json");
+              if (!observed && matches) {
+                observed = true;
+                yield* Deferred.succeed(renamed, undefined);
+                yield* Deferred.await(acknowledge);
+              }
+            }),
+        });
+
+        yield* Effect.gen(function* () {
+          const library = yield* PackageLibrary.PackageLibrary;
+          const request = yield* Effect.forkChild(library.importDirectory({ sourcePath: root }));
+          yield* Deferred.await(renamed);
+          request.interruptUnsafe();
+          yield* Deferred.succeed(acknowledge, undefined);
+          expect((yield* Fiber.await(request))._tag).toBe("Failure");
+
+          if (phase === "blob") {
+            expect(yield* library.listPackages()).toEqual([]);
+            expect(yield* libraryFiles()).toEqual([]);
+          } else {
+            const revision = (yield* library.listPackages())[0]?.revisions[0];
+            expect(revision).toBeDefined();
+            yield* library.verifyRevision({
+              packageId: PACKAGE_ID,
+              revisionId: revision!.revisionId,
+            });
+          }
+        }).pipe(
+          Effect.provide(Layer.fresh(PackageLibrary.layer)),
+          Effect.provideService(FileSystem.FileSystem, pausedFs),
+        );
+      }).pipe(Effect.provide(libraryLayer)),
+  );
+
+  it.effect.each(["local", "revision"] as const)(
+    "discards unpublished files when a %s record cannot be saved",
+    (phase) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const { root } = yield* makeSource();
+        const faultyFs = FileSystem.make({
+          ...fs,
+          rename: (from, to) =>
+            to.includes("/library/revisions/") && to.endsWith(".local.json") === (phase === "local")
+              ? Effect.fail(
+                  PlatformError.systemError({
+                    _tag: "PermissionDenied",
+                    module: "FileSystem",
+                    method: "rename",
+                    pathOrDescriptor: to,
+                  }),
+                )
+              : fs.rename(from, to),
+        });
+
+        yield* Effect.gen(function* () {
+          const library = yield* PackageLibrary.PackageLibrary;
+          expect(
+            yield* library.importDirectory({ sourcePath: root }).pipe(Effect.flip),
+          ).toMatchObject({ _tag: "LibraryStorageError" });
+          expect(yield* library.listPackages()).toEqual([]);
+          expect(yield* libraryFiles()).toEqual([]);
+        }).pipe(
+          Effect.provide(Layer.fresh(PackageLibrary.layer)),
+          Effect.provideService(FileSystem.FileSystem, faultyFs),
+        );
+      }).pipe(Effect.provide(libraryLayer)),
+  );
+
   it.effect(
     "imports a directory into a deterministic, verifiable revision without running it",
     () =>
@@ -152,12 +241,15 @@ describe("PackageLibrary", () => {
         const library = yield* PackageLibrary.PackageLibrary;
         const fileSystem = yield* FileSystem.FileSystem;
         const { root, marker } = yield* makeSource();
+        const filename = "\ufeff.git";
+        yield* fileSystem.writeFileString(`${root}/${filename}`, "regular package data");
 
         const first = yield* library.inspectDirectory({ sourcePath: root });
         const second = yield* library.inspectDirectory({ sourcePath: root });
         expect(second.revision).toEqual(first.revision);
         expect(first.alreadyImported).toBe(false);
         expect(first.excluded).toEqual([".git"]);
+        expect(first.revision.files.map((file) => file.path)).toContain(filename);
         expect(
           first.revision.files.find((file) => file.path === "hooks/on-start.sh")?.executable,
         ).toBe(true);

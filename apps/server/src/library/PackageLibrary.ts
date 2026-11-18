@@ -163,6 +163,15 @@ const make = Effect.gen(function* () {
       }),
     );
 
+  const removeTemporaryData = (target: string) =>
+    fileSystem
+      .remove(target, { recursive: true, force: true })
+      .pipe(
+        Effect.catch((error) =>
+          Effect.logWarning("Could not clean up library files", { reason: error.reason._tag }),
+        ),
+      );
+
   const writeAtomic = Effect.fn("PackageLibrary.writeAtomic")(function* (
     target: string,
     contents: Uint8Array | string,
@@ -175,16 +184,15 @@ const make = Effect.gen(function* () {
       .pipe(Effect.mapError(storageError("create-directory", tmpDir)));
     const temporary = path.join(tmpDir, yield* random.uuidV4());
     const bytes = typeof contents === "string" ? new TextEncoder().encode(contents) : contents;
-    yield* fileSystem
-      .writeFile(temporary, bytes)
-      .pipe(Effect.mapError(storageError("write", temporary)));
-    yield* fileSystem
-      .rename(temporary, target)
-      .pipe(Effect.mapError(storageError("write", target)));
+    yield* Effect.gen(function* () {
+      yield* fileSystem
+        .writeFile(temporary, bytes)
+        .pipe(Effect.mapError(storageError("write", temporary)));
+      yield* fileSystem
+        .rename(temporary, target)
+        .pipe(Effect.mapError(storageError("write", target)));
+    }).pipe(Effect.ensuring(removeTemporaryData(temporary)), Effect.uninterruptible);
   });
-
-  const removeQuietly = (target: string) =>
-    fileSystem.remove(target, { recursive: true, force: true }).pipe(Effect.ignore);
 
   const storedBlobMatches = (file: LibraryRevisionFile, bytes: Option.Option<Uint8Array>) =>
     Option.isSome(bytes) &&
@@ -340,13 +348,13 @@ const make = Effect.gen(function* () {
     "PackageLibrary.importDirectory",
   )(function* ({ sourcePath, expectedRevisionId }) {
     // Every write below holds the mutex, so anything left in tmp is from an interrupted earlier run.
-    yield* removeQuietly(tmpDir);
+    yield* removeTemporaryData(tmpDir);
     const staging = path.join(tmpDir, yield* random.uuidV4());
-    yield* fileSystem
-      .makeDirectory(staging, { recursive: true })
-      .pipe(Effect.mapError(storageError("create-directory", staging)));
 
     return yield* Effect.gen(function* () {
+      yield* fileSystem
+        .makeDirectory(staging, { recursive: true })
+        .pipe(Effect.mapError(storageError("create-directory", staging)));
       // Bytes stay in staging until the whole scan matches; blobs already stored are re-hashed.
       const staged = new Map<string, { readonly source: string; readonly corrupt: boolean }>();
       const verified = new Set<string>();
@@ -383,6 +391,7 @@ const make = Effect.gen(function* () {
       );
 
       const added: Array<string> = [];
+      let published = false;
       const commit = Effect.gen(function* () {
         for (const [sha256, { source }] of staged) {
           const target = blobPath(sha256);
@@ -392,31 +401,45 @@ const make = Effect.gen(function* () {
           yield* fileSystem
             .makeDirectory(path.dirname(target), { recursive: true })
             .pipe(Effect.mapError(storageError("create-directory", path.dirname(target))));
-          yield* fileSystem
-            .rename(source, target)
-            .pipe(Effect.mapError(storageError("write", target)));
-          if (!replacing) added.push(target);
+          // The rename can finish before its callback. Register rollback before observing cancellation.
+          yield* Effect.gen(function* () {
+            yield* fileSystem
+              .rename(source, target)
+              .pipe(Effect.mapError(storageError("write", target)));
+            if (!replacing) added.push(target);
+          }).pipe(Effect.uninterruptible);
         }
         if (exists) return;
-        // The record is written last: its presence marks the revision as complete.
-        yield* writeAtomic(
-          localStatePath(revision.packageId, revision.revisionId),
-          prettyJson(
-            encodeLocalState({
-              revisionId: revision.revisionId,
-              source: { kind: "directory", path: sourcePath },
-              importedAt: DateTime.formatIso(yield* DateTime.now),
-            }),
-          ),
-        );
-        yield* writeAtomic(
-          recordPath(revision.packageId, revision.revisionId),
-          prettyJson(encodeRevision(revision)),
-        );
+
+        const local = localStatePath(revision.packageId, revision.revisionId);
+        const hasLocal = yield* fileSystem
+          .exists(local)
+          .pipe(Effect.mapError(storageError("read", local)));
+        yield* Effect.gen(function* () {
+          if (!hasLocal) {
+            yield* writeAtomic(
+              local,
+              prettyJson(
+                encodeLocalState({
+                  revisionId: revision.revisionId,
+                  source: { kind: "directory", path: sourcePath },
+                  importedAt: DateTime.formatIso(yield* DateTime.now),
+                }),
+              ),
+            );
+            added.push(local);
+          }
+          yield* writeAtomic(
+            recordPath(revision.packageId, revision.revisionId),
+            prettyJson(encodeRevision(revision)),
+          );
+          published = true;
+        }).pipe(Effect.uninterruptible);
       });
-      // Removing blobs this import created restores the state before it; replaced ones were corrupt.
       yield* commit.pipe(
-        Effect.onError(() => Effect.forEach(added, removeQuietly, { discard: true })),
+        Effect.onError(() =>
+          published ? Effect.void : Effect.forEach(added, removeTemporaryData, { discard: true }),
+        ),
       );
 
       return {
@@ -431,7 +454,7 @@ const make = Effect.gen(function* () {
           .map((file) => file.path),
         sameVersionRevisions: yield* sameVersionRevisions(revision),
       };
-    }).pipe(Effect.ensuring(removeQuietly(staging)));
+    }).pipe(Effect.ensuring(removeTemporaryData(staging)));
   }, mutex.withPermits(1));
 
   const listPackages: PackageLibrary["Service"]["listPackages"] = Effect.fn(

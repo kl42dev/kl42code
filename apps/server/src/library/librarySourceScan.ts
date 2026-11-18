@@ -89,7 +89,7 @@ const compareCodeUnits = (left: string, right: string) =>
 const sameEntry = (left: NodeFS.Stats, right: NodeFS.Stats) =>
   left.ino === right.ino && left.dev === right.dev;
 
-const utf8 = new TextDecoder("utf-8", { fatal: true });
+const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 /** The entry name, or null when its bytes are not UTF-8 and so cannot round-trip portably. */
 const decodeName = (raw: Uint8Array): string | null => {

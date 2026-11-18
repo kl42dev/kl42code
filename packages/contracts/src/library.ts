@@ -219,7 +219,7 @@ export type LibrarySourceInspection = typeof LibrarySourceInspection.Type;
 export const LibraryIngestResult = Schema.Struct({
   revision: LibraryRevisionSummary,
   created: Schema.Boolean,
-  /** Files of an existing revision whose stored bytes were missing or corrupt and were restored. */
+  /** Files restored in an existing revision, or repaired shared blobs used by a new revision. */
   repairedPaths: Schema.Array(LibraryPackagePath),
   sameVersionRevisions: Schema.Array(LibraryRevisionId),
 });
