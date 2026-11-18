@@ -24,7 +24,7 @@ import { vi } from "vite-plus/test";
 
 import * as ServerConfig from "../config.ts";
 import * as PackageLibrary from "./PackageLibrary.ts";
-import { sha256Digest } from "./libraryRevision.ts";
+import { computeRevisionId, sha256Digest } from "./libraryRevision.ts";
 
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof NodeFSP>();
@@ -416,6 +416,117 @@ describe("PackageLibrary", () => {
     }).pipe(Effect.provide(libraryLayer)),
   );
 
+  describe("revision file reads", () => {
+    it.effect("returns verified bytes for exact members only, without running them", () =>
+      Effect.gen(function* () {
+        const library = yield* PackageLibrary.PackageLibrary;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const { root, marker } = yield* makeSource();
+        const revisionId = yield* importSource(root);
+        const ref = { packageId: PACKAGE_ID, revisionId };
+        const text = (bytes: Uint8Array) => new TextDecoder().decode(bytes);
+
+        expect(text(yield* library.readRevisionFile({ ...ref, path: "shared/checklist.md" }))).toBe(
+          "- read the code\n",
+        );
+        const opened = yield* library.openRevision(ref);
+        expect(opened.revision.revisionId).toBe(revisionId);
+        expect(text(yield* opened.readFile("hooks/on-start.sh"))).toContain("touch");
+        expect(yield* fileSystem.exists(marker)).toBe(false);
+
+        for (const path of [
+          "Shared/checklist.md",
+          "./shared/checklist.md",
+          "shared/../shared/checklist.md",
+          "shared",
+          "shared/",
+          ".env.example/",
+          "skills/missing.md",
+          "",
+        ]) {
+          expect(yield* opened.readFile(path).pipe(Effect.flip)).toMatchObject({
+            _tag: "LibraryRevisionFileNotFoundError",
+            path,
+          });
+        }
+      }).pipe(Effect.provide(libraryLayer)),
+    );
+
+    it.effect.each(["tampered", "missing"] as const)(
+      "refuses a %s blob instead of returning its bytes",
+      (damage) =>
+        Effect.gen(function* () {
+          const library = yield* PackageLibrary.PackageLibrary;
+          const fileSystem = yield* FileSystem.FileSystem;
+          const config = yield* ServerConfig.ServerConfig;
+          const { root } = yield* makeSource();
+          const revisionId = yield* importSource(root);
+          const opened = yield* library.openRevision({ packageId: PACKAGE_ID, revisionId });
+          const checklist = opened.revision.files.find(
+            (file) => file.path === "shared/checklist.md",
+          )!;
+          const blob = storedBlobPath(config.stateDir, checklist.sha256);
+          if (damage === "missing") yield* fileSystem.remove(blob);
+          // Same length, different bytes: only the digest can catch it.
+          else yield* fileSystem.writeFileString(blob, "- read the CODE\n");
+
+          const corrupt = {
+            _tag: "LibraryRevisionCorruptError",
+            reason: "blob",
+            entryPath: "shared/checklist.md",
+          };
+          expect(yield* opened.readFile("shared/checklist.md").pipe(Effect.flip)).toMatchObject(
+            corrupt,
+          );
+          expect(
+            yield* library
+              .readRevisionFile({ packageId: PACKAGE_ID, revisionId, path: "shared/checklist.md" })
+              .pipe(Effect.flip),
+          ).toMatchObject(corrupt);
+        }).pipe(Effect.provide(libraryLayer)),
+    );
+
+    it.effect("refuses a record whose file table aliases one member path", () =>
+      Effect.gen(function* () {
+        const library = yield* PackageLibrary.PackageLibrary;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const config = yield* ServerConfig.ServerConfig;
+        const { root } = yield* makeSource();
+        const revisionId = yield* importSource(root);
+        const directory = `${config.stateDir}/library/revisions/${PACKAGE_ID}`;
+        const record = JSON.parse(
+          yield* fileSystem.readFileString(`${directory}/${revisionId.slice(7)}.json`),
+        );
+        const checklist = record.files.find(
+          (file: { path: string }) => file.path === "shared/checklist.md",
+        );
+        // A case alias with other bytes: on a case-insensitive volume both name one file.
+        record.files = [
+          ...record.files,
+          { ...checklist, path: "Shared/checklist.md", sha256: sha256Digest("other\n") },
+        ].toSorted((left: { path: string }, right: { path: string }) =>
+          left.path < right.path ? -1 : left.path > right.path ? 1 : 0,
+        );
+        const forgedId = computeRevisionId(record.files);
+        record.revisionId = forgedId;
+        yield* fileSystem.writeFileString(
+          `${directory}/${forgedId.slice(7)}.json`,
+          JSON.stringify(record),
+        );
+
+        expect(
+          yield* library
+            .readRevisionFile({
+              packageId: PACKAGE_ID,
+              revisionId: forgedId,
+              path: "t3-package.json",
+            })
+            .pipe(Effect.flip),
+        ).toMatchObject({ _tag: "LibraryRevisionCorruptError", reason: "record" });
+      }).pipe(Effect.provide(libraryLayer)),
+    );
+  });
+
   describe("keeps every read inside the source when a directory is swapped for a link", () => {
     const outsideText = "Synthetic outside-root marker.\n";
     const cases = [
@@ -706,6 +817,96 @@ describe("PackageLibrary", () => {
         expect(a.locked.map((item) => item.revisionId)).toEqual([r1, r1]);
         expect(b.locked).toHaveLength(5);
         expect(new Set(b.locked.map((item) => item.revisionId))).toEqual(new Set([r2]));
+        expect(yield* library.resolveProjectSelection({ projectId: projectA })).toEqual({
+          projectId: projectA,
+          generation: 1,
+          locked: a.locked,
+        });
+        expect(yield* library.resolveProjectSelection({ projectId: projectB })).toEqual({
+          projectId: projectB,
+          generation: 1,
+          locked: b.locked,
+        });
+        expect(
+          yield* library.resolveProjectSelection({ projectId: ProjectId.make("project-c") }),
+        ).toEqual({ projectId: "project-c", generation: 0, locked: [] });
+      }).pipe(Effect.provide(libraryLayer)),
+    );
+
+    it.effect("resolves the saved entries, never the saved lock, and leaves the file as is", () =>
+      Effect.gen(function* () {
+        const library = yield* PackageLibrary.PackageLibrary;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const config = yield* ServerConfig.ServerConfig;
+        const { root } = yield* makeSource();
+        const r1 = yield* importSource(root);
+        yield* fileSystem.writeFileString(`${root}/shared/checklist.md`, "- new checklist\n");
+        const r3 = yield* importSource(root);
+        const entries = [
+          { packageId: PACKAGE_ID, revisionId: r1, componentIds: [componentId("review")] },
+        ];
+        const applied = yield* library.applyProjectSelection({
+          projectId: projectA,
+          entries,
+          expectedGeneration: 0,
+        });
+        const selectionFile = `${config.stateDir}/library/selections/${sha256Digest(projectA).slice(7)}.json`;
+        interface SavedSelection {
+          projectId: string;
+          entries: unknown;
+          locked: Array<Record<string, unknown>>;
+        }
+        const rewrite = Effect.fn("rewrite")(function* (change: (saved: SavedSelection) => void) {
+          const saved: SavedSelection = JSON.parse(yield* fileSystem.readFileString(selectionFile));
+          change(saved);
+          const text = JSON.stringify(saved);
+          yield* fileSystem.writeFileString(selectionFile, text);
+          return text;
+        });
+
+        // A lock that names another revision and an unselected component is ignored.
+        const forgedLock = yield* rewrite((saved) => {
+          saved.locked = saved.locked.map((item) => ({ ...item, revisionId: r3 }));
+          saved.locked.push({ ...saved.locked[0], componentId: "on-start", kind: "hook" });
+        });
+        expect(yield* library.resolveProjectSelection({ projectId: projectA })).toEqual({
+          projectId: projectA,
+          generation: 1,
+          locked: applied.locked,
+        });
+        expect(yield* fileSystem.readFileString(selectionFile)).toBe(forgedLock);
+
+        // Entries that could never have been applied together are refused, not delivered.
+        const conflicting = yield* rewrite((saved) => {
+          saved.entries = [
+            { packageId: PACKAGE_ID, revisionId: r1, componentIds: ["plan"] },
+            { packageId: PACKAGE_ID, revisionId: r3, componentIds: ["review"] },
+          ];
+          saved.locked = [];
+        });
+        expect(
+          yield* library.resolveProjectSelection({ projectId: projectA }).pipe(Effect.flip),
+        ).toMatchObject({ _tag: "LibrarySelectionConflictError", projectId: projectA });
+        expect(yield* fileSystem.readFileString(selectionFile)).toBe(conflicting);
+
+        // Another project's saved selection is never resolved for this one.
+        yield* rewrite((saved) => {
+          saved.entries = entries;
+          saved.projectId = projectB;
+        });
+        expect(
+          yield* library.resolveProjectSelection({ projectId: projectA }).pipe(Effect.flip),
+        ).toMatchObject({ _tag: "LibraryStorageError", operation: "read" });
+
+        yield* rewrite((saved) => {
+          saved.projectId = projectA;
+        });
+        yield* fileSystem.remove(
+          `${config.stateDir}/library/revisions/${PACKAGE_ID}/${r1.slice(7)}.json`,
+        );
+        expect(
+          yield* library.resolveProjectSelection({ projectId: projectA }).pipe(Effect.flip),
+        ).toMatchObject({ _tag: "LibraryRevisionNotFoundError", revisionId: r1 });
       }).pipe(Effect.provide(libraryLayer)),
     );
 

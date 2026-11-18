@@ -5,6 +5,7 @@ import {
   LibraryProjectSelection,
   LibraryRevisionLocalState,
   type LibraryIngestResult,
+  type LibraryLockedComponent,
   type LibraryPackageSummary,
   type LibraryRevisionFile,
   type LibraryRevisionId,
@@ -30,6 +31,7 @@ import {
   LibraryComponentNotFoundError,
   LibraryManifestInvalidError,
   LibraryRevisionCorruptError,
+  LibraryRevisionFileNotFoundError,
   LibraryRevisionNotFoundError,
   LibrarySelectionConflictError,
   LibrarySelectionStaleError,
@@ -39,13 +41,35 @@ import {
 } from "./libraryErrors.ts";
 import { buildRevision, computeRevisionId, sha256Digest } from "./libraryRevision.ts";
 import { diffLocks, resolveSelection } from "./librarySelection.ts";
-import { scanSourceDirectory, type ScannedSource } from "./librarySourceScan.ts";
+import {
+  isScannableFileTable,
+  scanSourceDirectory,
+  type ScannedSource,
+} from "./librarySourceScan.ts";
 
 type RevisionReadError =
   | LibraryRevisionNotFoundError
   | LibraryRevisionCorruptError
   | LibraryStorageError;
 type SelectionResolveError = RevisionReadError | LibraryComponentNotFoundError;
+type RevisionFileReadError =
+  | LibraryRevisionFileNotFoundError
+  | LibraryRevisionCorruptError
+  | LibraryStorageError;
+
+/** A verified revision record and reads of its member files. Held by the caller, not cached. */
+export interface LibraryOpenedRevision {
+  readonly revision: LibraryPackageRevision;
+  /** `path` must equal a member path exactly; bytes are returned only when size and SHA-256 match. */
+  readonly readFile: (path: string) => Effect.Effect<Uint8Array, RevisionFileReadError>;
+}
+
+/** A project's lock recomputed from its saved entries and verified manifests. */
+export interface LibraryResolvedProjectSelection {
+  readonly projectId: ProjectId;
+  readonly generation: number;
+  readonly locked: ReadonlyArray<LibraryLockedComponent>;
+}
 
 /**
  * The environment's package library: immutable, content-addressed package revisions and per-project
@@ -88,9 +112,32 @@ export class PackageLibrary extends Context.Service<
       readonly packageId: LibraryPackageId;
       readonly revisionId: LibraryRevisionId;
     }) => Effect.Effect<void, RevisionReadError>;
+    /**
+     * Verifies the revision record once; the handle's reads then re-hash each blob. Open once per
+     * revision for many reads; nothing is cached beyond the handle.
+     */
+    readonly openRevision: (input: {
+      readonly packageId: LibraryPackageId;
+      readonly revisionId: LibraryRevisionId;
+    }) => Effect.Effect<LibraryOpenedRevision, RevisionReadError>;
+    readonly readRevisionFile: (input: {
+      readonly packageId: LibraryPackageId;
+      readonly revisionId: LibraryRevisionId;
+      readonly path: string;
+    }) => Effect.Effect<Uint8Array, RevisionReadError | RevisionFileReadError>;
     readonly getProjectSelection: (input: {
       readonly projectId: ProjectId;
     }) => Effect.Effect<LibraryProjectSelection, LibraryStorageError>;
+    /**
+     * The lock to deliver: recomputed from the saved entries and verified revisions, never read
+     * from the saved lock. Conflicting entries fail; the saved selection is not rewritten.
+     */
+    readonly resolveProjectSelection: (input: {
+      readonly projectId: ProjectId;
+    }) => Effect.Effect<
+      LibraryResolvedProjectSelection,
+      SelectionResolveError | LibrarySelectionConflictError
+    >;
     readonly previewProjectSelection: (input: {
       readonly projectId: ProjectId;
       readonly entries: ReadonlyArray<LibrarySelectionEntry>;
@@ -244,6 +291,9 @@ const make = Effect.gen(function* () {
       return yield* new LibraryRevisionCorruptError({ packageId, revisionId, reason: "record" });
     }
     const revision = decoded.value;
+    if (!isScannableFileTable(revision.files)) {
+      return yield* new LibraryRevisionCorruptError({ packageId, revisionId, reason: "record" });
+    }
     if (
       revision.packageId !== packageId ||
       revision.revisionId !== revisionId ||
@@ -496,6 +546,37 @@ const make = Effect.gen(function* () {
     }
   });
 
+  const openRevision: PackageLibrary["Service"]["openRevision"] = Effect.fn(
+    "PackageLibrary.openRevision",
+  )(function* ({ packageId, revisionId }) {
+    const revision = yield* loadRevision(packageId, revisionId);
+    const members = new Map(revision.files.map((file) => [file.path, file]));
+    const readFile = Effect.fn("PackageLibrary.readRevisionFile")(function* (path: string) {
+      const file = members.get(path);
+      if (file === undefined) {
+        return yield* new LibraryRevisionFileNotFoundError({ packageId, revisionId, path });
+      }
+      const bytes = yield* readOptional(blobPath(file.sha256));
+      if (Option.isNone(bytes) || !storedBlobMatches(file, bytes)) {
+        return yield* new LibraryRevisionCorruptError({
+          packageId,
+          revisionId,
+          reason: "blob",
+          entryPath: file.path,
+        });
+      }
+      return bytes.value;
+    });
+    return { revision, readFile } satisfies LibraryOpenedRevision;
+  });
+
+  const readRevisionFile: PackageLibrary["Service"]["readRevisionFile"] = ({
+    packageId,
+    revisionId,
+    path,
+  }) =>
+    openRevision({ packageId, revisionId }).pipe(Effect.flatMap((opened) => opened.readFile(path)));
+
   const readSelection = Effect.fn("PackageLibrary.readSelection")(function* (projectId: ProjectId) {
     const target = selectionPath(projectId);
     const bytes = yield* readOptional(target);
@@ -542,6 +623,25 @@ const make = Effect.gen(function* () {
     "PackageLibrary.getProjectSelection",
   )(function* ({ projectId }) {
     return yield* readSelection(projectId);
+  });
+
+  const resolveProjectSelection: PackageLibrary["Service"]["resolveProjectSelection"] = Effect.fn(
+    "PackageLibrary.resolveProjectSelection",
+  )(function* ({ projectId }) {
+    const saved = yield* readSelection(projectId);
+    // The file name is a hash of the ID; a copied file must not hand over another project's pins.
+    if (saved.projectId !== projectId) {
+      return yield* new LibraryStorageError({
+        operation: "read",
+        path: selectionPath(projectId),
+        cause: new Error("The saved selection belongs to another project."),
+      });
+    }
+    const resolved = yield* resolveEntries(saved.entries);
+    if (resolved.conflicts.length > 0) {
+      return yield* new LibrarySelectionConflictError({ projectId, conflicts: resolved.conflicts });
+    }
+    return { projectId, generation: saved.generation, locked: resolved.locked };
   });
 
   const previewProjectSelection: PackageLibrary["Service"]["previewProjectSelection"] = Effect.fn(
@@ -591,7 +691,10 @@ const make = Effect.gen(function* () {
     listPackages,
     getRevision,
     verifyRevision,
+    openRevision,
+    readRevisionFile,
     getProjectSelection,
+    resolveProjectSelection,
     previewProjectSelection,
     applyProjectSelection,
   });

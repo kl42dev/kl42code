@@ -136,6 +136,20 @@ export class LibraryComponentNotFoundError extends Schema.TaggedError<LibraryCom
   }
 }
 
+/** The path is not, byte for byte, a file in the revision's verified file table. */
+export class LibraryRevisionFileNotFoundError extends Schema.TaggedError<LibraryRevisionFileNotFoundError>()(
+  "LibraryRevisionFileNotFoundError",
+  {
+    packageId: LibraryPackageId,
+    revisionId: LibraryRevisionId,
+    path: Schema.String,
+  },
+) {
+  override get message(): string {
+    return `Library revision ${this.revisionId} of '${this.packageId}' has no file '${this.path}'.`;
+  }
+}
+
 export class LibraryRevisionCorruptError extends Schema.TaggedError<LibraryRevisionCorruptError>()(
   "LibraryRevisionCorruptError",
   {

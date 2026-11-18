@@ -100,6 +100,28 @@ const decodeName = (raw: Uint8Array): string | null => {
   }
 };
 
+/**
+ * Whether a file table is one this scan could have produced: within its limits, with no two paths
+ * that fold to one case-insensitive name, and no file standing where another path has a directory.
+ */
+export function isScannableFileTable(files: ReadonlyArray<LibraryRevisionFile>): boolean {
+  if (files.length > SCAN_LIMITS.files) return false;
+  const paths = new Set(files.map((file) => file.path));
+  const folded = new Set(files.map((file) => file.path.toLowerCase()));
+  if (folded.size !== files.length) return false;
+  let totalBytes = 0;
+  for (const file of files) {
+    if (file.size > SCAN_LIMITS.fileBytes) return false;
+    totalBytes += file.size;
+    let slash = file.path.indexOf("/");
+    while (slash !== -1) {
+      if (paths.has(file.path.slice(0, slash))) return false;
+      slash = file.path.indexOf("/", slash + 1);
+    }
+  }
+  return totalBytes <= SCAN_LIMITS.totalBytes;
+}
+
 export interface ScannedSource {
   readonly root: string;
   readonly files: ReadonlyArray<LibraryRevisionFile>;
