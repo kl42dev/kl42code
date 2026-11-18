@@ -234,6 +234,36 @@ describe("PackageLibrary", () => {
       }).pipe(Effect.provide(libraryLayer)),
   );
 
+  it.effect("replaces orphaned provenance when publishing a revision", () =>
+    Effect.gen(function* () {
+      const library = yield* PackageLibrary.PackageLibrary;
+      const fs = yield* FileSystem.FileSystem;
+      const config = yield* ServerConfig.ServerConfig;
+      const { root } = yield* makeSource();
+      const { revision } = yield* library.inspectDirectory({ sourcePath: root });
+      const directory = `${config.stateDir}/library/revisions/${revision.packageId}`;
+      const localState = `${directory}/${revision.revisionId.slice("sha256:".length)}.local.json`;
+      const oldDate = "2001-01-01T00:00:00.000Z";
+      yield* fs.makeDirectory(directory, { recursive: true });
+      yield* fs.writeFileString(
+        localState,
+        JSON.stringify({
+          revisionId: revision.revisionId,
+          source: { kind: "directory", path: "/earlier-source" },
+          importedAt: oldDate,
+        }),
+      );
+
+      const imported = yield* library.importDirectory({ sourcePath: root });
+      expect(imported).toMatchObject({ created: true });
+      expect(imported.revision.importedAt).not.toBe(oldDate);
+      expect(JSON.parse(yield* fs.readFileString(localState))).toMatchObject({
+        source: { kind: "directory", path: root },
+        importedAt: imported.revision.importedAt,
+      });
+    }).pipe(Effect.provide(libraryLayer)),
+  );
+
   it.effect(
     "imports a directory into a deterministic, verifiable revision without running it",
     () =>

@@ -163,7 +163,7 @@ const make = Effect.gen(function* () {
       }),
     );
 
-  const removeTemporaryData = (target: string) =>
+  const removeBestEffort = (target: string) =>
     fileSystem
       .remove(target, { recursive: true, force: true })
       .pipe(
@@ -191,7 +191,7 @@ const make = Effect.gen(function* () {
       yield* fileSystem
         .rename(temporary, target)
         .pipe(Effect.mapError(storageError("write", target)));
-    }).pipe(Effect.ensuring(removeTemporaryData(temporary)), Effect.uninterruptible);
+    }).pipe(Effect.ensuring(removeBestEffort(temporary)), Effect.uninterruptible);
   });
 
   const storedBlobMatches = (file: LibraryRevisionFile, bytes: Option.Option<Uint8Array>) =>
@@ -348,7 +348,7 @@ const make = Effect.gen(function* () {
     "PackageLibrary.importDirectory",
   )(function* ({ sourcePath, expectedRevisionId }) {
     // Every write below holds the mutex, so anything left in tmp is from an interrupted earlier run.
-    yield* removeTemporaryData(tmpDir);
+    yield* removeBestEffort(tmpDir);
     const staging = path.join(tmpDir, yield* random.uuidV4());
 
     return yield* Effect.gen(function* () {
@@ -412,23 +412,19 @@ const make = Effect.gen(function* () {
         if (exists) return;
 
         const local = localStatePath(revision.packageId, revision.revisionId);
-        const hasLocal = yield* fileSystem
-          .exists(local)
-          .pipe(Effect.mapError(storageError("read", local)));
         yield* Effect.gen(function* () {
-          if (!hasLocal) {
-            yield* writeAtomic(
-              local,
-              prettyJson(
-                encodeLocalState({
-                  revisionId: revision.revisionId,
-                  source: { kind: "directory", path: sourcePath },
-                  importedAt: DateTime.formatIso(yield* DateTime.now),
-                }),
-              ),
-            );
-            added.push(local);
-          }
+          yield* writeAtomic(
+            local,
+            prettyJson(
+              encodeLocalState({
+                revisionId: revision.revisionId,
+                source: { kind: "directory", path: sourcePath },
+                importedAt: DateTime.formatIso(yield* DateTime.now),
+              }),
+            ),
+          );
+          added.push(local);
+          // The record is published last so readers only see complete revisions.
           yield* writeAtomic(
             recordPath(revision.packageId, revision.revisionId),
             prettyJson(encodeRevision(revision)),
@@ -438,7 +434,7 @@ const make = Effect.gen(function* () {
       });
       yield* commit.pipe(
         Effect.onError(() =>
-          published ? Effect.void : Effect.forEach(added, removeTemporaryData, { discard: true }),
+          published ? Effect.void : Effect.forEach(added, removeBestEffort, { discard: true }),
         ),
       );
 
@@ -454,7 +450,7 @@ const make = Effect.gen(function* () {
           .map((file) => file.path),
         sameVersionRevisions: yield* sameVersionRevisions(revision),
       };
-    }).pipe(Effect.ensuring(removeTemporaryData(staging)));
+    }).pipe(Effect.ensuring(removeBestEffort(staging)));
   }, mutex.withPermits(1));
 
   const listPackages: PackageLibrary["Service"]["listPackages"] = Effect.fn(
