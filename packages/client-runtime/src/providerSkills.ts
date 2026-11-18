@@ -17,6 +17,67 @@ import { type AtomCommand, runAtomCommand } from "./state/runtime.ts";
 
 export type ProviderSkillSourceKind = "app" | "repo" | "project" | "personal" | "system" | "other";
 
+const PROJECT_CAPABILITY_DRIVERS = ["codex", "claudeAgent", "omp"] as const;
+
+export function projectCapabilityProviders(providers: ReadonlyArray<ServerProvider>) {
+  return PROJECT_CAPABILITY_DRIVERS.flatMap((driver) => {
+    const matches = providers.filter((provider) => provider.driver === driver);
+    const label = driver === "claudeAgent" ? "Claude Code" : driver === "codex" ? "Codex" : "OMP";
+    return (matches.length > 0 ? matches : [undefined]).map((provider) => ({
+      key: provider?.instanceId ?? `missing:${driver}`,
+      label: provider?.displayName ?? label,
+      provider,
+    }));
+  });
+}
+
+function observedSkillScope(scope: string | undefined): "environment" | "project" | "provider" {
+  switch (scope?.trim().toLowerCase()) {
+    case "user":
+    case "personal":
+    case "global":
+    case "system":
+    case "admin":
+    case "managed":
+      return "environment";
+    case "repo":
+    case "repository":
+    case "project":
+    case "workspace":
+    case "local":
+      return "project";
+    default:
+      return "provider";
+  }
+}
+
+/** A machine catalog cannot establish what the selected project exposes. */
+export function observedProjectSkills(provider: ServerProvider, cwd: string) {
+  const snapshot = provider.workspaceSnapshots?.find((candidate) => candidate.cwd === cwd);
+  const complete = snapshot !== undefined && !isProviderWorkspaceSnapshotPending(snapshot);
+  const machineCatalogLoaded =
+    provider.catalogDigest === undefined || provider.loadedCatalogDigest === provider.catalogDigest;
+  const skills = complete ? snapshot.skills : machineCatalogLoaded ? provider.skills : [];
+  return {
+    state: complete
+      ? ("observed" as const)
+      : snapshot
+        ? ("pending" as const)
+        : ("unobserved" as const),
+    checkedAt: complete ? snapshot.checkedAt : machineCatalogLoaded ? provider.checkedAt : null,
+    skills: skills.map((skill) => ({
+      skill,
+      // Pending snapshots may be machine fallbacks with a different cwd's project entries.
+      scope:
+        !skill.path.startsWith("omp:skill:") &&
+        (complete || observedSkillScope(skill.scope) === "environment")
+          ? observedSkillScope(skill.scope)
+          : ("provider" as const),
+      syntheticPath: skill.path.startsWith("omp:skill:"),
+    })),
+  };
+}
+
 function normalizePathSeparators(pathValue: string): string {
   return pathValue.replaceAll("\\", "/");
 }

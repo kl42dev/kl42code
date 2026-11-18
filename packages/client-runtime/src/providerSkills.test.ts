@@ -14,6 +14,8 @@ import {
   getProviderSkillsForSlashMenu,
   hasCompleteProviderWorkspaceSnapshot,
   isProviderWorkspaceSnapshotScanning,
+  observedProjectSkills,
+  projectCapabilityProviders,
   resolveProviderSkillsForCwd,
   resolveProviderSlashCommandsForCwd,
   resolveProvidersForCwd,
@@ -40,6 +42,107 @@ const provider = {
     },
   ],
 } satisfies ServerProvider;
+
+describe("project capability observations", () => {
+  it("uses only the selected cwd and preserves disabled entries and duplicate names", () => {
+    const skills = [
+      { name: "shared", path: "/user/shared/SKILL.md", scope: "USER", enabled: false },
+      { name: "shared", path: "/project/shared/SKILL.md", scope: "repo", enabled: true },
+      { name: "other", path: "/project/other/SKILL.md", enabled: true },
+    ];
+    const inventory = observedProjectSkills(
+      {
+        ...provider,
+        workspaceSnapshots: [{ ...provider.workspaceSnapshots[0]!, skills }],
+      },
+      "/workspace/project-a",
+    );
+    expect(inventory.state).toBe("observed");
+    expect(inventory.checkedAt).toBe(provider.workspaceSnapshots[0]!.checkedAt);
+    expect(inventory.skills.map(({ skill, scope }) => [skill, scope])).toEqual([
+      [skills[0], "environment"],
+      [skills[1], "project"],
+      [skills[2], "provider"],
+    ]);
+    expect(observedProjectSkills(provider, "/workspace/project-b").state).toBe("unobserved");
+    expect(observedProjectSkills(provider, "/workspace/project-b").skills[0]?.scope).toBe(
+      "provider",
+    );
+  });
+
+  it("never assigns a fallback catalog's project scope to the selected project", () => {
+    const inventory = observedProjectSkills(
+      {
+        ...provider,
+        skills: [
+          { name: "user", path: "/user/SKILL.md", scope: "user", enabled: true },
+          {
+            name: "different-project",
+            path: "/elsewhere/SKILL.md",
+            scope: "project",
+            enabled: true,
+          },
+        ],
+        workspaceSnapshots: [{ ...provider.workspaceSnapshots[0]!, slashCommandsPending: true }],
+      },
+      "/workspace/project-a",
+    );
+    expect(inventory.state).toBe("pending");
+    expect(inventory.skills.map(({ skill, scope }) => [skill.name, scope])).toEqual([
+      ["user", "environment"],
+      ["different-project", "provider"],
+    ]);
+    const omitted = observedProjectSkills(
+      { ...provider, catalogDigest: "new", loadedCatalogDigest: "old" },
+      "/missing",
+    );
+    expect(omitted.skills).toEqual([]);
+    expect(omitted.checkedAt).toBeNull();
+  });
+
+  it("does not treat OMP synthetic paths as file or project provenance", () => {
+    const inventory = observedProjectSkills(
+      {
+        ...provider,
+        driver: ProviderDriverKind.make("omp"),
+        workspaceSnapshots: [
+          {
+            ...provider.workspaceSnapshots[0]!,
+            skills: [
+              { name: "review", path: "omp:skill:review", scope: "project", enabled: true },
+              {
+                name: "native",
+                path: "/repo/.omp/skills/native/SKILL.md",
+                scope: "project",
+                enabled: true,
+              },
+            ],
+          },
+        ],
+      },
+      "/workspace/project-a",
+    );
+    expect(inventory.skills.map(({ scope, syntheticPath }) => [scope, syntheticPath])).toEqual([
+      ["provider", true],
+      ["project", false],
+    ]);
+  });
+
+  it("retains each harness instance and explicitly represents an unreported harness", () => {
+    const second = { ...provider, instanceId: ProviderInstanceId.make("codex-secondary") };
+    const unsupported = { ...provider, driver: ProviderDriverKind.make("pi") };
+    expect(
+      projectCapabilityProviders([provider, second, unsupported]).map(
+        ({ key, provider: entry }) => [key, entry?.driver],
+      ),
+    ).toEqual([
+      [provider.instanceId, "codex"],
+      [second.instanceId, "codex"],
+      ["missing:claudeAgent", undefined],
+      ["missing:omp", undefined],
+    ]);
+  });
+});
 
 describe("getProviderSkillsForSlashMenu", () => {
   it("shows one row when enabled skills share a name", () => {

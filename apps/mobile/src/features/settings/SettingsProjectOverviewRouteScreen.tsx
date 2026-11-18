@@ -44,6 +44,7 @@ import { leaveSettingsPage } from "./settings-navigation";
 import { workspaceHasColumns } from "../layout/workspace/workspace-selection-store";
 import { DEFAULT_SETTINGS_PAGE } from "../layout/workspace/workspace-tab-navigation";
 import { readUnloadedThreadCount } from "../../state/olderSettledShelf";
+import { ProjectCapabilities } from "./components/ProjectCapabilities";
 import { ProjectSetupAssistant } from "./components/ProjectSetupAssistant";
 
 export function SettingsProjectOverviewRouteScreen() {
@@ -389,6 +390,7 @@ function ProjectOverviewContent(props: {
           />
         ))}
       </SettingsSection>
+      <ProjectCapabilities members={props.members} />
       <SettingsSection title="Checkouts">
         {props.members.map((member, index) => {
           const environment = props.environments.find(
