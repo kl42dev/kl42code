@@ -1,0 +1,552 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { describe, expect, it } from "@effect/vitest";
+import type {
+  LibraryLockedComponent,
+  LibraryPackageId,
+  LibraryPackageRevision,
+  LibraryRevisionFile,
+  LibraryRevisionId,
+} from "@t3tools/contracts/library";
+import type { SecretReference } from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
+
+import * as LibraryProjection from "./LibraryProjection.ts";
+import { buildRevision, sha256Digest } from "./libraryRevision.ts";
+import { resolveSelection } from "./librarySelection.ts";
+
+type Tree = Record<string, string | { readonly contents: string; readonly executable: true }>;
+
+const PACKAGE_ID = "acme.review-kit" as LibraryPackageId;
+const TRACKER_SECRET: SecretReference = {
+  provider: "keychain" as SecretReference["provider"],
+  reference: "tracker/token",
+};
+
+const manifest = (components: ReadonlyArray<unknown>, packageId: string = PACKAGE_ID) =>
+  JSON.stringify({ schemaVersion: 1, packageId, version: "1.0.0", components });
+
+const skill = (name: string, extra = "") =>
+  `---\nname: ${name}\ndescription: Inert ${name} fixture.\n${extra}---\nRead ../../shared/checklist.md.\n`;
+
+// Inert fixture: the hook and the MCP server would only touch a marker if anything ran them.
+const baseTree = (overrides: Tree = {}): Tree => ({
+  "t3-package.json": manifest([
+    { id: "review", kind: "skill", path: "skills/review", dependsOn: ["shared"] },
+    { id: "plan", kind: "skill", path: "skills/plan", dependsOn: ["shared"] },
+    { id: "shared", kind: "support", path: "shared" },
+    {
+      id: "tracker",
+      kind: "mcp-server",
+      path: "mcp/tracker.json",
+      dependsOn: ["tracker-code"],
+      requires: { secrets: ["TRACKER_TOKEN"] },
+    },
+    { id: "tracker-code", kind: "support", path: "mcp/server" },
+    { id: "on-start", kind: "hook", path: "hooks/on-start.sh" },
+  ]),
+  "skills/review/SKILL.md": skill("review"),
+  "skills/review/references/notes.md": "notes\n",
+  "skills/plan/SKILL.md": skill("plan"),
+  "shared/checklist.md": "- read the code\n",
+  "mcp/tracker.json": JSON.stringify({
+    command: "node",
+    args: ["${T3_PACKAGE_ROOT}/mcp/server/main.mjs", "--label", "tracker"],
+    env: { TRACKER_TOKEN: { secret: "TRACKER_TOKEN" }, MODE: "inert" },
+  }),
+  "mcp/server/main.mjs": "process.exit(0);\n",
+  "mcp/server/run.sh": { contents: "#!/bin/sh\ntouch marker\n", executable: true },
+  "hooks/on-start.sh": { contents: "#!/bin/sh\ntouch marker\n", executable: true },
+  ...overrides,
+});
+
+const encoder = new TextEncoder();
+
+function makeRevision(tree: Tree) {
+  const contents = new Map<string, Uint8Array>();
+  const files: Array<LibraryRevisionFile> = Object.entries(tree).map(([path, entry]) => {
+    const bytes = encoder.encode(typeof entry === "string" ? entry : entry.contents);
+    contents.set(path, bytes);
+    return {
+      path,
+      size: bytes.byteLength,
+      executable: typeof entry !== "string",
+      sha256: sha256Digest(bytes),
+    };
+  });
+  const built = buildRevision({ files, manifestBytes: contents.get("t3-package.json") ?? null });
+  if (!built.ok) throw new Error(`fixture manifest rejected: ${built.problem.reason}`);
+  return { revision: built.revision, contents };
+}
+
+type Store = Map<
+  LibraryRevisionId,
+  { revision: LibraryPackageRevision; contents: Map<string, Uint8Array> }
+>;
+
+const storeOf = (...trees: ReadonlyArray<Tree>): Store =>
+  new Map(
+    trees.map((tree) => {
+      const made = makeRevision(tree);
+      return [made.revision.revisionId, made];
+    }),
+  );
+
+const readerLayer = (store: Store) =>
+  Layer.succeed(LibraryProjection.LibraryRevisionReader, {
+    getRevision: ({ revisionId }) => Effect.succeed(store.get(revisionId)!.revision),
+    readFile: ({ revisionId, path }) => Effect.succeed(store.get(revisionId)!.contents.get(path)!),
+  });
+
+const projectionLayer = (store: Store) =>
+  LibraryProjection.layer.pipe(
+    Layer.provideMerge(readerLayer(store)),
+    Layer.provideMerge(NodeServices.layer),
+  );
+
+const lockOf = (
+  store: Store,
+  entries: ReadonlyArray<{ revisionId: LibraryRevisionId; componentIds?: ReadonlyArray<string> }>,
+): ReadonlyArray<LibraryLockedComponent> => {
+  const resolved = resolveSelection(
+    entries.map((entry) => ({
+      packageId: store.get(entry.revisionId)!.revision.packageId,
+      revisionId: entry.revisionId,
+      ...(entry.componentIds === undefined ? {} : { componentIds: entry.componentIds as never }),
+    })),
+    (entry) => store.get(entry.revisionId)!.revision,
+  );
+  expect(resolved.conflicts).toEqual([]);
+  return resolved.locked;
+};
+
+const stagingRoot = Effect.fn("stagingRoot")(function* () {
+  const fileSystem = yield* FileSystem.FileSystem;
+  return yield* fileSystem.realPath(
+    yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-library-projection-" }),
+  );
+});
+
+const listTree = Effect.fn("listTree")(function* (directory: string) {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const entries = yield* fileSystem.readDirectory(directory, { recursive: true });
+  const files: Array<string> = [];
+  for (const entry of entries) {
+    const info = yield* fileSystem.lstat(path.join(directory, entry));
+    if (info.type !== "Directory") files.push(entry.split(path.sep).join("/"));
+  }
+  return files.toSorted();
+});
+
+const statusOf = (
+  plan: LibraryProjection.LibraryPreparedProjection["plan"],
+  componentId: string,
+) => {
+  const component = plan.components.find((item) => item.componentId === componentId)!;
+  return { status: component.status, problem: component.problem, nativeName: component.nativeName };
+};
+
+describe("LibraryProjection", () => {
+  it.effect("stages only selected components and their dependencies for a Claude query", () => {
+    const store = storeOf(baseTree());
+    const [revisionId] = [...store.keys()] as [LibraryRevisionId];
+    return Effect.gen(function* () {
+      const projection = yield* LibraryProjection.LibraryProjection;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const root = yield* stagingRoot();
+      const locked = lockOf(store, [{ revisionId }]);
+
+      const prepared = yield* projection.prepare({
+        harness: "claudeAgent",
+        locked,
+        stagingRoot: root,
+        secretBindings: { TRACKER_TOKEN: TRACKER_SECRET },
+      });
+      const pluginName = `acme-review-kit-${revisionId.slice(7, 19)}`;
+
+      expect(statusOf(prepared.plan, "review")).toEqual({
+        status: "projected",
+        problem: null,
+        nativeName: `${pluginName}:review`,
+      });
+      expect(statusOf(prepared.plan, "on-start")).toEqual({
+        status: "unsupported",
+        problem: "kind-unsupported",
+        nativeName: null,
+      });
+      expect(statusOf(prepared.plan, "shared").status).toBe("included");
+      expect(prepared.directory.startsWith(`${root}/claudeAgent/`)).toBe(true);
+
+      // No hook, no package manifest, no plugin-level MCP file: nothing Claude could load unselected.
+      expect(yield* listTree(prepared.directory)).toEqual(
+        [
+          ".claude-plugin/plugin.json",
+          "mcp/server/main.mjs",
+          "mcp/server/run.sh",
+          "mcp/tracker.json",
+          "shared/checklist.md",
+          "skills/plan/SKILL.md",
+          "skills/review/SKILL.md",
+          "skills/review/references/notes.md",
+        ].map((file) => `${pluginName}/${file}`),
+      );
+      const pluginRoot = `${prepared.directory}/${pluginName}`;
+      expect(
+        JSON.parse(yield* fileSystem.readFileString(`${pluginRoot}/.claude-plugin/plugin.json`)),
+      ).toEqual({
+        name: pluginName,
+        version: `0.0.0-${revisionId.slice(7, 19)}`,
+        description: `T3 Library projection of ${PACKAGE_ID} at ${revisionId.slice(7, 19)}`,
+      });
+      expect(yield* fileSystem.readFileString(`${pluginRoot}/skills/review/SKILL.md`)).toBe(
+        skill("review"),
+      );
+      expect((yield* fileSystem.stat(`${pluginRoot}/mcp/server/run.sh`)).mode & 0o777).toBe(0o555);
+      expect((yield* fileSystem.stat(`${pluginRoot}/shared/checklist.md`)).mode & 0o777).toBe(
+        0o444,
+      );
+
+      expect(prepared.activation).toEqual({
+        harness: "claudeAgent",
+        scope: "query",
+        plugins: [{ type: "local", path: pluginRoot, skipMcpDiscovery: true }],
+        mcpServers: [
+          {
+            name: `tracker-${revisionId.slice(7, 15)}`,
+            packageId: PACKAGE_ID,
+            revisionId,
+            componentId: "tracker",
+            command: "node",
+            args: [`${pluginRoot}/mcp/server/main.mjs`, "--label", "tracker"],
+            cwd: pluginRoot,
+            env: [
+              { name: "MODE", value: "inert" },
+              { name: "TRACKER_TOKEN", secretName: "TRACKER_TOKEN", secret: TRACKER_SECRET },
+            ],
+          },
+        ],
+      });
+
+      const again = yield* projection.prepare({
+        harness: "claudeAgent",
+        locked,
+        stagingRoot: root,
+        secretBindings: { TRACKER_TOKEN: TRACKER_SECRET },
+      });
+      expect(again.reused).toBe(true);
+      expect(again.directory).toBe(prepared.directory);
+      expect(yield* fileSystem.exists(`${pluginRoot}/marker`)).toBe(false);
+    }).pipe(Effect.provide(projectionLayer(store)));
+  });
+
+  it.effect("plans without staging and reports an unbound connector secret by name", () => {
+    const store = storeOf(baseTree());
+    const [revisionId] = [...store.keys()] as [LibraryRevisionId];
+    return Effect.gen(function* () {
+      const projection = yield* LibraryProjection.LibraryProjection;
+      const plan = yield* projection.plan({
+        harness: "codex",
+        locked: lockOf(store, [{ revisionId, componentIds: ["tracker"] }]),
+      });
+      expect(statusOf(plan, "tracker").problem).toBe("mcp-secret-unbound");
+      expect(plan.roots).toEqual([]);
+      expect(plan.mcpServers).toEqual([]);
+    }).pipe(Effect.provide(projectionLayer(store)));
+  });
+
+  it.effect(
+    "gives each revision its own Codex root and refuses a second same-named revision",
+    () => {
+      const store = storeOf(
+        baseTree(),
+        baseTree({ "skills/plan/SKILL.md": skill("plan", "metadata:\n  rev: two\n") }),
+        {
+          "t3-package.json": manifest(
+            [{ id: "review", kind: "skill", path: "skills/review" }],
+            "other.kit",
+          ),
+          "skills/review/SKILL.md": skill("review"),
+        },
+      );
+      const [r1, r2, other] = [...store.keys()] as [
+        LibraryRevisionId,
+        LibraryRevisionId,
+        LibraryRevisionId,
+      ];
+      return Effect.gen(function* () {
+        const projection = yield* LibraryProjection.LibraryProjection;
+        const root = yield* stagingRoot();
+        const prepared = yield* projection.prepare({
+          harness: "codex",
+          locked: lockOf(store, [
+            { revisionId: r1, componentIds: ["review"] },
+            { revisionId: r2, componentIds: ["plan"] },
+          ]),
+          stagingRoot: root,
+        });
+        const [first, second] = [r1, r2]
+          .toSorted()
+          .map((id) => `acme-review-kit-${id.slice(7, 19)}`);
+        expect(prepared.plan.roots.map((item) => item.pluginName)).toEqual([first, second]);
+        expect(prepared.activation).toMatchObject({
+          harness: "codex",
+          scope: "dedicated-app-server",
+          processKey: prepared.plan.projectionId,
+          skillRoots: [
+            `${prepared.directory}/${first}/skills`,
+            `${prepared.directory}/${second}/skills`,
+          ],
+          threadMcpServers: [],
+        });
+        // Codex namespacing was proven with both manifests present.
+        const files = yield* listTree(prepared.directory);
+        expect(files).toContain(`${first}/plugin.json`);
+        expect(files).toContain(`${first}/.claude-plugin/plugin.json`);
+
+        // One exposed name per harness: the resolver reports this, and a hand-made lock fails too.
+        const sameName = yield* projection
+          .plan({
+            harness: "codex",
+            locked: [
+              ...lockOf(store, [{ revisionId: r1, componentIds: ["review"] }]),
+              ...lockOf(store, [{ revisionId: other, componentIds: ["review"] }]),
+            ],
+          })
+          .pipe(Effect.flip);
+        expect(sameName).toMatchObject({
+          _tag: "LibraryProjectionCollisionError",
+          kind: "skill",
+          nativeName: `other-kit-${other.slice(7, 19)}:review`,
+        });
+        const twoRevisions = yield* projection
+          .plan({
+            harness: "codex",
+            locked: [
+              ...lockOf(store, [{ revisionId: r1, componentIds: ["plan"] }]),
+              ...lockOf(store, [{ revisionId: r2, componentIds: ["plan"] }]),
+            ],
+          })
+          .pipe(Effect.flip);
+        expect(twoRevisions).toMatchObject({
+          _tag: "LibraryProjectionLockError",
+          reason: "duplicate-entry",
+        });
+      }).pipe(Effect.provide(projectionLayer(store)));
+    },
+  );
+
+  it.effect(
+    "writes OMP's strict plugin and MCP forms and labels skills its loader would skip",
+    () => {
+      const longDescription = "d".repeat(101);
+      const store = storeOf(
+        baseTree({
+          "t3-package.json": manifest([
+            { id: "review", kind: "skill", path: "skills/review" },
+            { id: "pstack-like", kind: "skill", path: "skills/pstack-like" },
+            { id: "long", kind: "skill", path: "skills/long" },
+            { id: "echo", kind: "mcp-server", path: "mcp/echo", dependsOn: ["tracker-code"] },
+            { id: "tracker-code", kind: "support", path: "mcp/server" },
+            {
+              id: "tracker",
+              kind: "mcp-server",
+              path: "mcp/tracker.json",
+              dependsOn: ["tracker-code"],
+              requires: { secrets: ["TRACKER_TOKEN"] },
+            },
+          ]),
+          "skills/pstack-like/SKILL.md": skill("pstack-like", "disable-model-invocation: true\n"),
+          "skills/long/SKILL.md": `---\nname: long\ndescription: ${longDescription}\n---\nBody.\n`,
+          "mcp/echo/t3-mcp.json": JSON.stringify({
+            type: "stdio",
+            command: "./mcp/server/run.sh",
+            args: ["${T3_PACKAGE_ROOT}/mcp/server/main.mjs"],
+            env: { MODE: "inert" },
+          }),
+        }),
+      );
+      const [revisionId] = [...store.keys()] as [LibraryRevisionId];
+      return Effect.gen(function* () {
+        const projection = yield* LibraryProjection.LibraryProjection;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const root = yield* stagingRoot();
+        const prepared = yield* projection.prepare({
+          harness: "omp",
+          locked: lockOf(store, [{ revisionId }]),
+          stagingRoot: root,
+          secretBindings: { TRACKER_TOKEN: TRACKER_SECRET },
+        });
+        const pluginName = `acme-review-kit-${revisionId.slice(7, 19)}`;
+        const pluginRoot = `${prepared.directory}/${pluginName}`;
+
+        expect(statusOf(prepared.plan, "review")).toEqual({
+          status: "projected",
+          problem: null,
+          nativeName: "review",
+        });
+        expect(statusOf(prepared.plan, "pstack-like").problem).toBe("omp-strict-frontmatter");
+        expect(
+          prepared.plan.components.find((item) => item.componentId === "long")?.warnings,
+        ).toEqual(["omp-description-compression"]);
+        expect(statusOf(prepared.plan, "tracker").problem).toBe("mcp-secret-unsupported");
+        expect(statusOf(prepared.plan, "echo").nativeName).toBe(
+          `${pluginName}:echo-${revisionId.slice(7, 15)}`,
+        );
+        expect(prepared.activation).toEqual({
+          harness: "omp",
+          scope: "process",
+          pluginDirs: [pluginRoot],
+        });
+
+        expect(
+          JSON.parse(yield* fileSystem.readFileString(`${pluginRoot}/plugin.json`)),
+        ).toMatchObject({
+          $schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+          name: pluginName,
+        });
+        expect(JSON.parse(yield* fileSystem.readFileString(`${pluginRoot}/mcp.json`))).toEqual({
+          $schema: "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+          mcpServers: {
+            [`echo-${revisionId.slice(7, 15)}`]: {
+              type: "stdio",
+              command: "./mcp/server/run.sh",
+              args: ["${PLUGIN_ROOT}/mcp/server/main.mjs"],
+              env: { MODE: "inert" },
+            },
+          },
+        });
+        const files = yield* listTree(prepared.directory);
+        expect(files).not.toContain(`${pluginName}/skills/pstack-like/SKILL.md`);
+        expect(files).not.toContain(`${pluginName}/.claude-plugin/plugin.json`);
+        expect(files).not.toContain(`${pluginName}/mcp/tracker.json`);
+      }).pipe(Effect.provide(projectionLayer(store)));
+    },
+  );
+
+  it.effect("labels components whose content or connector would escape the projection", () => {
+    const store = storeOf(
+      baseTree({
+        "t3-package.json": manifest([
+          { id: "agents-data", kind: "skill", path: "skills/agents-data", dependsOn: ["persona"] },
+          { id: "persona", kind: "support", path: "agents" },
+          { id: "nested", kind: "skill", path: "skills/nested", dependsOn: ["extra"] },
+          { id: "extra", kind: "support", path: "docs" },
+          { id: "renamed", kind: "skill", path: "skills/renamed" },
+          { id: "hooked", kind: "skill", path: "skills/hooked" },
+          { id: "remote", kind: "mcp-server", path: "mcp/remote.json" },
+          { id: "escape", kind: "mcp-server", path: "mcp/escape.json" },
+          { id: "unshipped", kind: "mcp-server", path: "mcp/unshipped.json" },
+          { id: "uses-hook", kind: "skill", path: "skills/uses-hook", dependsOn: ["on-start"] },
+          { id: "on-start", kind: "hook", path: "hooks/on-start.sh" },
+        ]),
+        "skills/agents-data/SKILL.md": skill("agents-data"),
+        "agents/reviewer.md": "---\nname: reviewer\n---\n",
+        "skills/nested/SKILL.md": skill("nested"),
+        "docs/inner/SKILL.md": skill("inner"),
+        "skills/renamed/SKILL.md": skill("other-name"),
+        "skills/hooked/SKILL.md": skill("hooked", "hooks:\n  PreToolUse: []\n"),
+        "skills/uses-hook/SKILL.md": skill("uses-hook"),
+        "mcp/remote.json": JSON.stringify({ type: "http", url: "https://example.invalid/mcp" }),
+        "mcp/escape.json": JSON.stringify({ command: "../outside/server" }),
+        "mcp/unshipped.json": JSON.stringify({
+          command: "node",
+          args: ["${T3_PACKAGE_ROOT}/mcp/server/main.mjs"],
+        }),
+      }),
+    );
+    const [revisionId] = [...store.keys()] as [LibraryRevisionId];
+    return Effect.gen(function* () {
+      const projection = yield* LibraryProjection.LibraryProjection;
+      const plan = yield* projection.plan({
+        harness: "claudeAgent",
+        locked: lockOf(store, [{ revisionId }]),
+      });
+      expect(
+        Object.fromEntries(
+          plan.components
+            .filter((item) => item.kind !== "support")
+            .map((item) => [item.componentId, item.problem]),
+        ),
+      ).toEqual({
+        "agents-data": "unsafe-plugin-path",
+        escape: "mcp-definition-invalid",
+        hooked: "skill-embedded-hooks",
+        nested: "unsafe-plugin-path",
+        "on-start": "kind-unsupported",
+        remote: "mcp-network-transport",
+        renamed: "skill-name-mismatch",
+        unshipped: "mcp-definition-invalid",
+        "uses-hook": "dependency-unsupported",
+      });
+      expect(plan.roots).toEqual([]);
+    }).pipe(Effect.provide(projectionLayer(store)));
+  });
+
+  it.effect("rejects an inexact lock and tampered bytes, leaving no staging behind", () => {
+    const store = storeOf(baseTree());
+    const [revisionId] = [...store.keys()] as [LibraryRevisionId];
+    return Effect.gen(function* () {
+      const projection = yield* LibraryProjection.LibraryProjection;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const locked = lockOf(store, [{ revisionId, componentIds: ["review"] }]);
+
+      const withoutDependency = locked.filter((entry) => entry.componentId !== "shared");
+      expect(
+        yield* projection.plan({ harness: "omp", locked: withoutDependency }).pipe(Effect.flip),
+      ).toMatchObject({ _tag: "LibraryProjectionLockError", reason: "closure-incomplete" });
+      const wrongDigest = locked.map((entry) =>
+        entry.componentId === "review" ? { ...entry, digest: sha256Digest("other") } : entry,
+      );
+      expect(
+        yield* projection.plan({ harness: "omp", locked: wrongDigest }).pipe(Effect.flip),
+      ).toMatchObject({ _tag: "LibraryProjectionLockError", reason: "digest-mismatch" });
+
+      // Record metadata is ignored: names come from the verified manifest, not the stored record.
+      const entry = store.get(revisionId)!;
+      entry.revision = {
+        ...entry.revision,
+        components: entry.revision.components.map((component) =>
+          component.id === "review" ? { ...component, exposedName: "spoofed" } : component,
+        ),
+      };
+      const fromManifest = yield* projection.plan({ harness: "omp", locked });
+      expect(statusOf(fromManifest, "review").nativeName).toBe("review");
+
+      entry.contents.set("shared/checklist.md", encoder.encode("- tampered\n"));
+      const root = yield* stagingRoot();
+      const error = yield* projection
+        .prepare({ harness: "omp", locked, stagingRoot: root })
+        .pipe(Effect.flip);
+      expect(error).toMatchObject({
+        _tag: "LibraryProjectionContentError",
+        path: "shared/checklist.md",
+        reason: "file-digest-mismatch",
+      });
+      expect(yield* fileSystem.readDirectory(`${root}/omp`)).toEqual([]);
+    }).pipe(Effect.provide(projectionLayer(store)));
+  });
+
+  it.effect("refuses to reuse a projection directory whose content changed", () => {
+    const store = storeOf(baseTree());
+    const [revisionId] = [...store.keys()] as [LibraryRevisionId];
+    return Effect.gen(function* () {
+      const projection = yield* LibraryProjection.LibraryProjection;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const root = yield* stagingRoot();
+      const locked = lockOf(store, [{ revisionId, componentIds: ["review"] }]);
+      const prepared = yield* projection.prepare({ harness: "omp", locked, stagingRoot: root });
+      const extra = `${prepared.directory}/${prepared.plan.roots[0]!.pluginName}/hooks`;
+      yield* fileSystem.makeDirectory(extra);
+      yield* fileSystem.writeFileString(`${extra}/hooks.json`, "{}\n");
+
+      const error = yield* projection
+        .prepare({ harness: "omp", locked, stagingRoot: root })
+        .pipe(Effect.flip);
+      expect(error._tag).toBe("LibraryProjectionStagingConflictError");
+      expect(yield* fileSystem.exists(`${extra}/hooks.json`)).toBe(true);
+    }).pipe(Effect.provide(projectionLayer(store)));
+  });
+});
