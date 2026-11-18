@@ -15,6 +15,7 @@ import { AppText as Text, AppTextInput } from "../../../components/ui/AppText";
 import { SymbolView } from "../../../components/ui/AppSymbol";
 import { Button } from "../../../components/ui/Button";
 import { Menu } from "../../../components/ui/Menu";
+import { I18nProvider } from "../../../i18n/I18nProvider";
 import { useEnvironments } from "../../../state/environments";
 import { providerWorkspaceSnapshotRefresh } from "../../../state/provider-workspace-snapshot-refresh";
 import { serverEnvironment } from "../../../state/server";
@@ -23,14 +24,22 @@ import { SettingsSection } from "./SettingsSection";
 
 const idleScan = Atom.make<ProviderWorkspaceSnapshotRefreshState | undefined>(undefined);
 
-export function ProjectCapabilities({
-  members,
-}: {
+interface ProjectCapabilitiesProps {
   readonly members: ReadonlyArray<{
     readonly environmentId: EnvironmentId;
     readonly workspaceRoot: string;
   }>;
-}) {
+}
+
+export function ProjectCapabilities(props: ProjectCapabilitiesProps) {
+  return (
+    <I18nProvider>
+      <TranslatedProjectCapabilities {...props} />
+    </I18nProvider>
+  );
+}
+
+function TranslatedProjectCapabilities({ members }: ProjectCapabilitiesProps) {
   const gt = useGT();
   const { environments } = useEnvironments();
   return (
