@@ -1,6 +1,6 @@
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import {
-  sidebarGroupThreadKey,
+  assignSidebarThreads,
   type SidebarGroupsState,
 } from "@t3tools/client-runtime/state/sidebar-groups";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts";
@@ -91,10 +91,14 @@ describe("shared mobile pending move", () => {
     const { rows, start } = fixture();
     const move = start();
     expect(appAtomRegistry.get(pendingThreadOrderAtom)).not.toBeNull();
-    appAtomRegistry.set(sidebarGroupsAtom, {
-      groups: [{ id: "group", name: "Talkyto" }],
-      assignments: { [sidebarGroupThreadKey(rows[0]!)]: "group" },
-    });
+    appAtomRegistry.set(
+      sidebarGroupsAtom,
+      assignSidebarThreads(
+        { groups: [{ id: "group", name: "Talkyto" }], assignments: {} },
+        [rows[0]!],
+        "group",
+      ),
+    );
     expect(appAtomRegistry.get(pendingThreadOrderAtom)).toBeNull();
     expect(move.isPending()).toBe(false);
   });

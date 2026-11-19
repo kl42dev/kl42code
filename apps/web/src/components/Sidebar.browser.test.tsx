@@ -5,8 +5,8 @@ import { createWorkspaceFocusController, workspaceAreaProps } from "../lib/works
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import {
   assignSidebarProjects,
+  assignSidebarThreads,
   resolveSidebarProjectGroupId,
-  sidebarGroupThreadKey,
 } from "@t3tools/client-runtime/state/sidebar-groups";
 import {
   DEFAULT_CLIENT_SETTINGS,
@@ -349,6 +349,7 @@ it.each(["flat", "folders"] as const)(
     const [selected, member] = [threadShell(activeProject.id, 0), threadShell(activeProject.id, 1)];
     const threadRef = { environmentId: activeProject.environmentId, threadId: selected.id };
     const groupId = `drag-${mode}`;
+    const groups = [{ id: groupId, name: "Operations" }];
     const collapseKey = "t3code:sidebar:collapsed-groups";
     const previousCollapse = localStorage.getItem(collapseKey);
     stack.defer(() => {
@@ -360,8 +361,9 @@ it.each(["flat", "folders"] as const)(
       ...DEFAULT_CLIENT_SETTINGS,
       boringSidebarEnabled: mode === "folders",
       sidebarGroupsEnabled: true,
-      sidebarGroups: [{ id: groupId, name: "Operations" }],
-      sidebarGroupAssignments: { [sidebarGroupThreadKey(member)]: groupId },
+      sidebarGroups: groups,
+      sidebarGroupAssignments: assignSidebarThreads({ groups, assignments: {} }, [member], groupId)
+        .assignments,
     });
     vi.mocked(useProjects).mockReturnValue([activeProject]);
     vi.mocked(useQuietThreadShells).mockReturnValue([selected, member]);
@@ -526,14 +528,16 @@ it("keeps a collapsed group's action status when its approval thread is open", a
     },
   };
   const threadRef = { environmentId: activeProject.environmentId, threadId: approval.id };
+  const groups = [{ id: "approval-group", name: "Operations" }];
   __setClientSettingsForTests({
     ...DEFAULT_CLIENT_SETTINGS,
     sidebarGroupsEnabled: true,
-    sidebarGroups: [{ id: "approval-group", name: "Operations" }],
-    sidebarGroupAssignments: {
-      [sidebarGroupThreadKey(approval)]: "approval-group",
-      [sidebarGroupThreadKey(running)]: "approval-group",
-    },
+    sidebarGroups: groups,
+    sidebarGroupAssignments: assignSidebarThreads(
+      { groups, assignments: {} },
+      [approval, running],
+      "approval-group",
+    ).assignments,
   });
   vi.mocked(useProjects).mockReturnValue([activeProject]);
   vi.mocked(useQuietThreadShells).mockReturnValue([approval, running]);

@@ -21,12 +21,34 @@ interface ThreadRef {
   readonly projectId: string;
 }
 
-function sidebarGroupProjectKey(ref: ProjectRef): string {
-  return `project:${JSON.stringify([ref.environmentId, ref.projectId])}`;
+type EntityKind = "project" | "thread";
+
+function scopedAssignmentKey(kind: EntityKind, environmentId: string, id: string): string {
+  return `${kind}:${JSON.stringify([environmentId, id])}`;
 }
 
-function sidebarGroupThreadKey(thread: Pick<ThreadRef, "environmentId" | "id">): string {
-  return `thread:${JSON.stringify([thread.environmentId, thread.id])}`;
+function scopedAssignment(
+  state: SidebarGroupsState,
+  kind: EntityKind,
+  environmentId: string,
+  id: string,
+): string | undefined {
+  return (
+    state.assignments[scopedAssignmentKey(kind, environmentId, id)] ??
+    // The earlier format used a colon as the separator for UUID environment IDs.
+    (environmentId.includes(":") ? undefined : state.assignments[`${kind}:${environmentId}:${id}`])
+  );
+}
+
+function setScopedAssignment(
+  assignments: Record<string, string>,
+  kind: EntityKind,
+  environmentId: string,
+  id: string,
+  groupId: string | null,
+): void {
+  assignments[scopedAssignmentKey(kind, environmentId, id)] = groupId ?? SIDEBAR_GROUP_UNGROUPED;
+  if (!environmentId.includes(":")) delete assignments[`${kind}:${environmentId}:${id}`];
 }
 
 function logicalProjectAssignmentKey(key: string): string {
@@ -41,7 +63,9 @@ export function indexSidebarGroupProjects(
 ): ReadonlyMap<string, string> {
   const keys = new Map<string, string>();
   for (const project of projects) {
-    for (const ref of project.memberProjectRefs) keys.set(sidebarGroupProjectKey(ref), project.key);
+    for (const ref of project.memberProjectRefs) {
+      keys.set(scopedAssignmentKey("project", ref.environmentId, ref.projectId), project.key);
+    }
   }
   return keys;
 }
@@ -64,15 +88,16 @@ function knownGroupId(state: SidebarGroupsState, value: string | undefined): str
 }
 
 function projectGroupId(state: SidebarGroupsState, ref: ProjectRef): string | null {
-  const refKey = sidebarGroupProjectKey(ref);
-  const explicit = state.assignments[refKey];
-  if (explicit === SIDEBAR_GROUP_UNGROUPED) return null;
+  const refKey = scopedAssignmentKey("project", ref.environmentId, ref.projectId);
   const logicalKey = state.projectKeysByRef?.get(refKey);
+  const logicalAssignment =
+    logicalKey === undefined
+      ? undefined
+      : state.assignments[logicalProjectAssignmentKey(logicalKey)];
+  if (logicalAssignment === SIDEBAR_GROUP_UNGROUPED) return null;
   return (
-    knownGroupId(state, explicit) ??
-    (logicalKey === undefined
-      ? null
-      : knownGroupId(state, state.assignments[logicalProjectAssignmentKey(logicalKey)]))
+    knownGroupId(state, logicalAssignment) ??
+    knownGroupId(state, scopedAssignment(state, "project", ref.environmentId, ref.projectId))
   );
 }
 
@@ -81,7 +106,7 @@ export function resolveSidebarThreadGroupId(
   state: SidebarGroupsState,
   thread: ThreadRef,
 ): string | null {
-  const explicit = state.assignments[sidebarGroupThreadKey(thread)];
+  const explicit = scopedAssignment(state, "thread", thread.environmentId, thread.id);
   if (explicit === SIDEBAR_GROUP_UNGROUPED) return null;
   return (
     knownGroupId(state, explicit) ??
@@ -128,12 +153,11 @@ export function assignSidebarProjects(
   // The logical assignment covers newly discovered checkouts. Concrete assignments survive a
   // change in the project's grouping mode.
   if (logicalProjectKey !== undefined) {
-    const key = logicalProjectAssignmentKey(logicalProjectKey);
-    if (groupId === null) delete assignments[key];
-    else assignments[key] = groupId;
+    assignments[logicalProjectAssignmentKey(logicalProjectKey)] =
+      groupId ?? SIDEBAR_GROUP_UNGROUPED;
   }
   for (const ref of refs) {
-    assignments[sidebarGroupProjectKey(ref)] = groupId ?? SIDEBAR_GROUP_UNGROUPED;
+    setScopedAssignment(assignments, "project", ref.environmentId, ref.projectId, groupId);
   }
   return { ...state, assignments };
 }
@@ -145,7 +169,7 @@ export function assignSidebarThreads(
 ): SidebarGroupsState {
   const assignments = { ...state.assignments };
   for (const thread of threads) {
-    assignments[sidebarGroupThreadKey(thread)] = groupId ?? SIDEBAR_GROUP_UNGROUPED;
+    setScopedAssignment(assignments, "thread", thread.environmentId, thread.id, groupId);
   }
   return { ...state, assignments };
 }
@@ -163,12 +187,7 @@ export function deleteSidebarGroup(state: SidebarGroupsState, groupId: string): 
   const groups = state.groups.filter((group) => group.id !== groupId);
   const assignments: Record<string, string> = {};
   for (const [key, value] of Object.entries(state.assignments)) {
-    if (value !== groupId) {
-      assignments[key] = value;
-    } else if (key.startsWith("thread:") || key.startsWith("project:")) {
-      // A concrete member may otherwise inherit a different logical assignment on reconnect.
-      assignments[key] = SIDEBAR_GROUP_UNGROUPED;
-    }
+    assignments[key] = value === groupId ? SIDEBAR_GROUP_UNGROUPED : value;
   }
   return { ...state, groups, assignments };
 }

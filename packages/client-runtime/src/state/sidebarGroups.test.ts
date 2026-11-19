@@ -37,6 +37,27 @@ describe("sidebar group membership", () => {
     const threadOnly = assignSidebarThreads(withGroups("devops"), [serverThread], "devops");
     expect(resolveSidebarThreadGroupId(threadOnly, serverThread)).toBe("devops");
     expect(resolveSidebarThreadGroupId(threadOnly, laptopThread)).toBeNull();
+
+    const left = { environmentId: "env:with", id: "ref", projectId: "p" };
+    const right = { environmentId: "env", id: "with:ref", projectId: "p" };
+    const group = assignSidebarThreads(withGroups("devops"), [left], "devops");
+    expect(resolveSidebarThreadGroupId(group, left)).toBe("devops");
+    expect(resolveSidebarThreadGroupId(group, right)).toBeNull();
+  });
+
+  it("loads earlier memberships and honors a subsequent move", () => {
+    const state: SidebarGroupsState = {
+      ...withGroups("talkyto", "devops"),
+      assignments: {
+        "project:laptop:p1": "talkyto",
+        "thread:laptop:mcp:t1": "devops",
+      },
+    };
+    const delegated = { ...laptopThread, id: "mcp:t1" };
+    expect(resolveSidebarThreadGroupId(state, laptopThread)).toBe("talkyto");
+    expect(resolveSidebarThreadGroupId(state, delegated)).toBe("devops");
+    const moved = assignSidebarThreads(state, [delegated], null);
+    expect(resolveSidebarThreadGroupId(moved, delegated)).toBeNull();
   });
 
   it("includes current and future project threads, and an explicit thread assignment wins", () => {
@@ -105,6 +126,24 @@ describe("sidebar group membership", () => {
       laptopThread,
       serverThread,
     ]);
+  });
+
+  it("applies a logical project's move and deletion to a checkout on reconnect", () => {
+    const local = { environmentId: laptopThread.environmentId, projectId: laptopThread.projectId };
+    const remote = { environmentId: serverThread.environmentId, projectId: serverThread.projectId };
+    const key = "github.com/example/talkyto";
+    const assigned = assignSidebarProjects(withGroups("old", "new"), [local, remote], "old", key);
+    const movedWhileOffline = assignSidebarProjects(assigned, [local], "new", key);
+    const projectKeysByRef = indexSidebarGroupProjects([
+      { key, memberProjectRefs: [local, remote] },
+    ]);
+    const reconnected = { ...movedWhileOffline, projectKeysByRef };
+    expect(resolveSidebarThreadGroupId(reconnected, serverThread)).toBe("new");
+    expect(
+      resolveSidebarThreadGroupId(deleteSidebarGroup(reconnected, "new"), serverThread),
+    ).toBeNull();
+    const ungrouped = assignSidebarProjects(reconnected, [local], null, key);
+    expect(resolveSidebarThreadGroupId(ungrouped, serverThread)).toBeNull();
   });
 
   it("partitions in input order and renders each thread once", () => {

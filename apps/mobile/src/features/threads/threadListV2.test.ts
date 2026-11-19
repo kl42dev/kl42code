@@ -1,5 +1,8 @@
 import { threadSearchMatchKey } from "@t3tools/client-runtime/state/thread-search";
-import { sidebarGroupThreadKey } from "@t3tools/client-runtime/state/sidebar-groups";
+import {
+  assignSidebarProjects,
+  assignSidebarThreads,
+} from "@t3tools/client-runtime/state/sidebar-groups";
 import { createInboxReturnTracker } from "@t3tools/client-runtime/state/thread-inbox";
 import { presentThreadShell } from "@t3tools/client-runtime/state/models";
 import * as DateTime from "effect/DateTime";
@@ -353,13 +356,11 @@ describe("getThreadListV2OrderedSection", () => {
         }),
       );
       const groups = {
-        state: {
-          groups: [{ id: "g", name: "Talkyto" }],
-          assignments: {
-            [sidebarGroupThreadKey(threads[1]!)]: "g",
-            [sidebarGroupThreadKey(threads[3]!)]: "g",
-          },
-        },
+        state: assignSidebarThreads(
+          { groups: [{ id: "g", name: "Talkyto" }], assignments: {} },
+          [threads[1]!, threads[3]!],
+          "g",
+        ),
         collapsedIds: [],
       };
       const orderedInput = { threads, section, now: NOW, sidebarGroups: groups.state };
@@ -604,11 +605,11 @@ describe("buildThreadListV2Items", () => {
     const otherEnvironment = EnvironmentId.make("environment-2");
     const projectId = ProjectId.make("talkyto");
     const groups = {
-      state: {
-        groups: [{ id: "g", name: "Talkyto" }],
-        // Same project id on another machine stays ungrouped.
-        assignments: { [`project:${environmentId}:talkyto`]: "g" },
-      },
+      state: assignSidebarProjects(
+        { groups: [{ id: "g", name: "Talkyto" }], assignments: {} },
+        [{ environmentId, projectId }],
+        "g",
+      ),
       collapsedIds: [] as string[],
     };
     const threads = [
