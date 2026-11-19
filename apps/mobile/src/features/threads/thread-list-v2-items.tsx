@@ -325,7 +325,7 @@ export const ThreadListV2GroupHeader = memo(function ThreadListV2GroupHeader(pro
   const sidebarPane = props.pane === "sidebar";
   const label = [gt("{name} group", { name: group.name })];
   if (!expanded && hiddenCount > 0) {
-    label.push(gt("{count, plural, one {# thread} other {# threads}}", { count: hiddenCount }));
+    label.push(gt("Hidden threads ({count})", { count: hiddenCount }));
   }
   if (!expanded && status === "action") label.push(gt("needs your action"));
   if (!expanded && status === "running") label.push(gt("agent running"));

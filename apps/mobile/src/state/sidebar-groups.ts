@@ -97,7 +97,9 @@ export function useMobileSidebarGroups() {
     moveThread: (thread: EnvironmentThreadShell, groupId: string | "new" | null) =>
       moveTo(groupId, (current, id) => assignSidebarThreads(current, [thread], id)),
     moveProject: (project: HomeProjectScope, groupId: string | "new" | null) =>
-      moveTo(groupId, (current, id) => assignSidebarProjects(current, project.projectRefs, id)),
+      moveTo(groupId, (current, id) =>
+        assignSidebarProjects(current, project.projectRefs, id, project.key),
+      ),
   };
 }
 

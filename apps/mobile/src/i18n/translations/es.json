@@ -41,7 +41,7 @@
   "a119c06a9cceeca6": "Grupos",
   "ca8a1cfb86cc398d": "Organiza proyectos y conversaciones de distintos equipos en grupos plegables en la barra lateral. Mantén pulsada una conversación y selecciona Mover a un grupo. Los grupos se guardan en este dispositivo.",
   "0490a05f04ef1164": "Grupo {name}",
-  "46bb281c89d40594": "{count, plural, one {# conversación} other {# conversaciones}}",
+  "c2b62fa4b39e54a5": "Conversaciones ocultas ({count})",
   "ad39125ee33428a2": "requiere tu intervención",
   "129f4beaf533f745": "el agente está trabajando",
   "84ed83c7bc663a08": "Eliminar grupo",

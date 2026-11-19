@@ -86,7 +86,7 @@
   "a119c06a9cceeca6": "Gruppen",
   "847cfa7eb574d0e7": "Organisieren Sie Projekte und Threads von verschiedenen Geräten in einklappbaren Gruppen in der Seitenleiste. Klicken Sie mit der rechten Maustaste auf ein Projekt oder einen Thread und wählen Sie „In Gruppe verschieben“. Gruppen werden auf diesem Gerät gespeichert.",
   "0490a05f04ef1164": "Gruppe {name}",
-  "46bb281c89d40594": "{count, plural, one {# Thread} other {# Threads}}",
+  "c2b62fa4b39e54a5": "Ausgeblendete Threads ({count})",
   "ad39125ee33428a2": "wartet auf Ihre Eingabe",
   "129f4beaf533f745": "Agent arbeitet",
   "742231470d0c244c": "Neue Gruppe",

@@ -1,4 +1,8 @@
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import {
+  assignSidebarProjects,
+  resolveSidebarProjectGroupId,
+} from "@t3tools/client-runtime/state/sidebar-groups";
 import { EnvironmentId, ProjectId } from "@t3tools/contracts";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
@@ -7,7 +11,10 @@ import { scopedProjectKey } from "../lib/scopedEntities";
 import type { Preferences } from "../persistence/mobile-preferences";
 import { mobilePreferencesAtom } from "./preferences";
 import { environmentProjects } from "./projects";
-import { mobileSidebarProjectScopesAtom } from "./sidebar-group-preferences";
+import {
+  mobileSidebarGroupsAtom,
+  mobileSidebarProjectScopesAtom,
+} from "./sidebar-group-preferences";
 
 vi.mock("./preferences", async () => {
   const { AsyncResult, Atom } = await import("effect/reactivity");
@@ -46,13 +53,11 @@ it("offers whole-project Group assignment across environments before any groups 
     AsyncResult.AsyncResult<Preferences>,
     AsyncResult.AsyncResult<Preferences>
   >;
-  registry.set(
-    environmentProjects.projectsAtom as Atom.Writable<
-      readonly EnvironmentProject[],
-      readonly EnvironmentProject[]
-    >,
-    [local, remote],
-  );
+  const projects = environmentProjects.projectsAtom as Atom.Writable<
+    readonly EnvironmentProject[],
+    readonly EnvironmentProject[]
+  >;
+  registry.set(projects, [local, remote]);
   const savedPreferences: Preferences = {
     sidebarGroupsEnabled: true,
     threadListFilters: { environmentId: local.environmentId, projectKey: null },
@@ -74,4 +79,29 @@ it("offers whole-project Group assignment across environments before any groups 
   expect(target()?.projectRefs).toEqual([
     { environmentId: local.environmentId, projectId: local.id },
   ]);
+
+  registry.set(preferences, AsyncResult.success(savedPreferences));
+  registry.set(projects, [local]);
+  const project = target()!;
+  const sidebarGroups = [{ id: "group", name: "Talkyto" }];
+  const assigned = assignSidebarProjects(
+    { groups: sidebarGroups, assignments: {} },
+    project.projectRefs,
+    "group",
+    project.key,
+  );
+  registry.set(
+    preferences,
+    AsyncResult.success({
+      ...savedPreferences,
+      sidebarGroups,
+      sidebarGroupAssignments: assigned.assignments,
+    }),
+  );
+  registry.set(projects, [local, remote]);
+  expect(
+    resolveSidebarProjectGroupId(registry.get(mobileSidebarGroupsAtom)!, [
+      { environmentId: remote.environmentId, projectId: remote.id },
+    ]),
+  ).toBe("group");
 });

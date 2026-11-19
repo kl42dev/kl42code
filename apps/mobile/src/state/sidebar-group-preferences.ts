@@ -1,4 +1,5 @@
 import {
+  indexSidebarGroupProjects,
   sidebarGroupsActive,
   type SidebarGroupsState,
 } from "@t3tools/client-runtime/state/sidebar-groups";
@@ -42,12 +43,6 @@ const groupingModeAtom = Atom.map(
       .sidebarProjectGroupingMode,
 );
 
-export const mobileSidebarGroupsAtom = Atom.make((get): SidebarGroupsState | null => {
-  const enabled = get(enabledAtom);
-  const state = { groups: get(groupListAtom), assignments: get(assignmentsAtom) };
-  return sidebarGroupsActive(enabled, state) ? state : null;
-});
-
 export const mobileSidebarProjectScopesAtom = Atom.make((get) => {
   if (!get(enabledAtom)) return NO_PROJECT_SCOPES;
   const scopes = buildHomeProjectScopes({
@@ -60,4 +55,15 @@ export const mobileSidebarProjectScopesAtom = Atom.make((get) => {
       scope.projectRefs.map((ref) => [scopedProjectKey(ref.environmentId, ref.projectId), scope]),
     ),
   );
+});
+
+export const mobileSidebarGroupsAtom = Atom.make((get): SidebarGroupsState | null => {
+  const enabled = get(enabledAtom);
+  const state = { groups: get(groupListAtom), assignments: get(assignmentsAtom) };
+  if (!sidebarGroupsActive(enabled, state)) return null;
+  const scopes = new Set(get(mobileSidebarProjectScopesAtom).values());
+  const projectKeysByRef = indexSidebarGroupProjects(
+    Array.from(scopes, ({ key, projectRefs }) => ({ key, memberProjectRefs: projectRefs })),
+  );
+  return { ...state, projectKeysByRef };
 });

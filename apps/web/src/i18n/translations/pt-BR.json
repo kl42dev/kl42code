@@ -86,7 +86,7 @@
   "a119c06a9cceeca6": "Grupos",
   "847cfa7eb574d0e7": "Organize projetos e conversas de diferentes computadores em grupos recolhíveis na barra lateral. Clique com o botão direito em um projeto ou conversa e escolha Mover para um grupo. Os grupos são salvos neste dispositivo.",
   "0490a05f04ef1164": "Grupo {name}",
-  "46bb281c89d40594": "{count, plural, one {# conversa} other {# conversas}}",
+  "c2b62fa4b39e54a5": "Conversas ocultas ({count})",
   "ad39125ee33428a2": "requer sua atenção",
   "129f4beaf533f745": "agente em execução",
   "742231470d0c244c": "Novo grupo",

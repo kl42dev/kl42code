@@ -239,7 +239,7 @@ function SidebarGroupsBetaSection() {
   const enabled = loaded && preferences.value.sidebarGroupsEnabled === true;
   return (
     <View className="gap-3">
-      <SettingsSection title={gt("Groups")}>
+      <SettingsSection>
         <SettingsSwitchRow
           icon="folder"
           label={gt("Groups")}

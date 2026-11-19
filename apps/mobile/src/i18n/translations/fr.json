@@ -41,7 +41,7 @@
   "a119c06a9cceeca6": "Groupes",
   "ca8a1cfb86cc398d": "Organisez les projets et les fils de discussion de différentes machines en groupes repliables dans la barre latérale. Appuyez longuement sur un fil et choisissez Déplacer vers un groupe. Les groupes sont enregistrés sur cet appareil.",
   "0490a05f04ef1164": "Groupe {name}",
-  "46bb281c89d40594": "{count, plural, one {# fil de discussion} other {# fils de discussion}}",
+  "c2b62fa4b39e54a5": "Fils masqués ({count})",
   "ad39125ee33428a2": "nécessite votre intervention",
   "129f4beaf533f745": "agent en cours d’exécution",
   "84ed83c7bc663a08": "Supprimer le groupe",

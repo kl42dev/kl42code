@@ -41,7 +41,7 @@
   "a119c06a9cceeca6": "Groups",
   "ca8a1cfb86cc398d": "Organize projects and threads from different machines into collapsible sidebar groups. Long press a thread and choose Move to Group. Groups are saved on this device.",
   "0490a05f04ef1164": "{name} group",
-  "46bb281c89d40594": "{count, plural, one {# thread} other {# threads}}",
+  "c2b62fa4b39e54a5": "Hidden threads ({count})",
   "ad39125ee33428a2": "needs your action",
   "129f4beaf533f745": "agent running",
   "84ed83c7bc663a08": "Delete group",

@@ -38,7 +38,7 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: {
   const gt = useGT();
   const label = [gt("{name} group", { name: group.name })];
   if (collapsed && hiddenCount > 0) {
-    label.push(gt("{count, plural, one {# thread} other {# threads}}", { count: hiddenCount }));
+    label.push(gt("Hidden threads ({count})", { count: hiddenCount }));
   }
   if (collapsed && status === "action") label.push(gt("needs your action"));
   if (collapsed && status === "running") label.push(gt("agent running"));
