@@ -19,6 +19,7 @@ export function LabsSettingsPanel() {
     <SettingsPageContainer>
       <SettingsSection id="beta" title="Beta">
         <BoringSidebarRow />
+        <SidebarGroupsRow />
         {/* Clerk is only mounted when this build has T3 Connect. */}
         {hasCloudPublicConfig() ? <GuestLinksRowWithSignIn /> : <GuestLinksRow />}
         <LinkedEnvironmentsRow />
@@ -70,6 +71,25 @@ function BoringSidebarMultilineRow() {
             updateSettings({ boringSidebarMultilineRows: Boolean(checked) })
           }
           aria-label="Two-line folder rows"
+        />
+      }
+    />
+  );
+}
+
+/** Client-only: groups live in this device's settings and never reach a server. */
+function SidebarGroupsRow() {
+  const settings = useScopedSettings();
+  const updateSettings = useUpdateScopedSettings();
+  return (
+    <SettingsRow
+      {...searchableSetting("sidebar-groups")}
+      description="Gather projects and single threads from any machine into collapsible sidebar groups. Right-click a project or thread and choose Move to Group. Groups stay on this device and move no files."
+      control={
+        <Switch
+          checked={settings.sidebarGroupsEnabled}
+          onCheckedChange={(checked) => updateSettings({ sidebarGroupsEnabled: Boolean(checked) })}
+          aria-label="Groups"
         />
       }
     />

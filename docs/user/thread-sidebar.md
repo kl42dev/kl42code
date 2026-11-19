@@ -160,6 +160,23 @@ Pinned threads stay above the folders, and Snoozed and Settled stay below them. 
 can drag a thread onto the composer to mention it, but not within the sidebar, and the Working
 section is off. Each device keeps its own choice.
 
+### Gather work into groups (beta)
+
+Turn on **Settings → Labs → Groups** on web, desktop, iOS, or Android to collect projects and
+single threads into named groups at the top of the sidebar, even when they come from different
+machines. Right-click a thread on web and desktop, or long press it on mobile, and choose
+**Move to Group** for that thread or **Move Project to Group** for every thread in its project,
+now and later. On web and desktop you can also right-click a project folder. Pick a group,
+**Ungrouped**, or **New Group…** to name a new one.
+
+A thread you move on its own stays where you put it, even if its project is in another group.
+Groups hold pinned, active, and working threads; Snoozed and Settled stay below. Click a group to
+close it. A closed group shows how many threads it hides, a green dot when one needs your
+approval or answer, and a red dot while an agent runs; when both apply it shows green. To delete
+a group, right-click or long press its name. Its threads return to Ungrouped, and nothing else
+changes. Groups only arrange this device's sidebar: they never move files, checkouts, or threads
+between machines, and other devices do not see them.
+
 ## Settle finished work
 
 Choose **Settle thread** from its menu to move finished work out of the active list

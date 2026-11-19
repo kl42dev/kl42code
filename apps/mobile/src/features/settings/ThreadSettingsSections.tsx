@@ -43,6 +43,7 @@ export function SettingsLabsRouteScreen() {
         contentContainerClassName="gap-6 px-5 pt-4"
         contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 18) + 18 }}
       >
+        <SidebarGroupsBetaSection />
         <MachineBetaSection
           title="Linked environments"
           icon="link"
@@ -221,6 +222,32 @@ export function WorkingSectionSettings() {
         Fold working and monitoring threads into a Working section. They return to the top of the
         list when they need you. While this is on, active threads are ordered by time and cannot be
         moved.
+      </Text>
+    </View>
+  );
+}
+
+/** Device-only, unlike the machine betas: groups live in this device's preferences. */
+function SidebarGroupsBetaSection() {
+  const savePreferences = useAtomSet(updateMobilePreferencesAtom);
+  const preferences = useAtomValue(mobilePreferencesAtom);
+  const loaded = AsyncResult.isSuccess(preferences);
+  const enabled = loaded && preferences.value.sidebarGroupsEnabled === true;
+  return (
+    <View className="gap-3">
+      <SettingsSection title="Beta: Groups">
+        <SettingsSwitchRow
+          icon="folder"
+          label="Groups"
+          value={enabled}
+          disabled={!loaded}
+          onValueChange={(value) => savePreferences({ sidebarGroupsEnabled: value })}
+        />
+      </SettingsSection>
+      <Text className="px-2 text-sm text-foreground-muted">
+        Gather projects and single threads from any machine into collapsible groups in the thread
+        list. Long press a thread and choose Move to Group. Groups stay on this device and never
+        move files or threads.
       </Text>
     </View>
   );

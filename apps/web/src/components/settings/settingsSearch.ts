@@ -499,6 +499,12 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: ["beta boring sidebar folder rows multiline branch pull request details"],
   },
   {
+    id: "sidebar-groups",
+    title: "Groups",
+    to: "/settings/labs",
+    searchTerms: ["beta sidebar groups folders move to group projects threads machines collapse"],
+  },
+  {
     id: "tool-call-visibility",
     title: "Tool calls in chat",
     to: "/settings/chat",

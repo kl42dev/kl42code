@@ -25,9 +25,14 @@ import {
   AuthOrchestrationOperateScope,
   type EnvironmentId,
   type EnvironmentMachineKind,
+  type ScopedProjectRef,
 } from "@t3tools/contracts";
 import { toServerClock } from "@t3tools/client-runtime/clock";
-import type { SnoozePresetSetting } from "@t3tools/contracts/settings";
+import type { SidebarGroup, SnoozePresetSetting } from "@t3tools/contracts/settings";
+import {
+  sidebarGroupAccessibleName,
+  type SidebarGroupStatus,
+} from "@t3tools/client-runtime/state/sidebar-groups";
 import { canSnooze } from "@t3tools/client-runtime/state/thread-settled";
 import type { MenuAction } from "@react-native-menu/menu";
 import { memo, useCallback, useMemo, useState, type ComponentProps } from "react";
@@ -66,6 +71,11 @@ import { ThreadSwipeable } from "../home/thread-swipe-actions";
 import { canTurnThreadIntoProject } from "./turnThreadIntoProject";
 import { buildThreadRowMenuActions, buildThreadRowSnoozePresetActions } from "./thread-row-menu";
 import { runThreadRowMenuAction } from "./thread-row-menu-action";
+import {
+  buildThreadGroupMenuActions,
+  parseThreadGroupMenuEvent,
+  useMobileSidebarGroups,
+} from "../../state/sidebar-groups";
 import {
   THREAD_LIST_V2_SETTLED_PAGE_COUNT,
   resolveThreadListV2SnoozeGateExpiryMs,
@@ -298,6 +308,82 @@ export const ThreadListV2SettledShelfHeader = memo(function ThreadListV2SettledS
   props: ThreadListV2ShelfHeaderProps,
 ) {
   return <ThreadListV2ShelfHeader {...props} kind="settled" />;
+});
+
+const GROUP_MENU_ACTIONS: MenuAction[] = [
+  { id: "delete-group", title: "Delete group", image: "trash", attributes: { destructive: true } },
+];
+
+/**
+ * A Labs group heading its rows. Collapsed, it counts what it hides and shows a dot for the most
+ * urgent hidden row: green when one needs the user, red while an agent runs. The accessibility
+ * label says the same in words. Long press offers Delete group.
+ */
+export const ThreadListV2GroupHeader = memo(function ThreadListV2GroupHeader(props: {
+  readonly group: SidebarGroup;
+  readonly expanded: boolean;
+  readonly hiddenCount: number;
+  readonly status: SidebarGroupStatus | null;
+  readonly pane?: "screen" | "sidebar";
+  readonly onToggle: (groupId: string) => void;
+  readonly onDelete: (group: SidebarGroup) => void;
+}) {
+  const { group, onToggle, onDelete } = props;
+  const sidebarPane = props.pane === "sidebar";
+  const handleMenuAction = useCallback(
+    ({ nativeEvent }: { readonly nativeEvent: { readonly event: string } }) => {
+      if (nativeEvent.event === "delete-group") onDelete(group);
+    },
+    [group, onDelete],
+  );
+  return (
+    <Menu actions={GROUP_MENU_ACTIONS} onPressAction={handleMenuAction} shouldOpenOnLongPress>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={sidebarGroupAccessibleName({
+          name: group.name,
+          collapsed: !props.expanded,
+          threadCount: props.hiddenCount,
+          status: props.status,
+        })}
+        accessibilityHint={`${props.expanded ? "Collapses" : "Expands"} the group. Long press to delete it.`}
+        accessibilityState={{ expanded: props.expanded }}
+        className={cn("mb-1.5 mt-4 flex-row items-center gap-2.5", sidebarPane ? "px-3" : "px-5")}
+        onPress={() => onToggle(group.id)}
+        style={({ pressed }) => ({ opacity: pressed ? 0.6 : 1 })}
+      >
+        <Text
+          numberOfLines={1}
+          className={cn(
+            "shrink text-sm font-t3-medium",
+            sidebarPane ? "text-drawer-foreground" : "text-foreground",
+          )}
+        >
+          {props.expanded || props.hiddenCount === 0
+            ? group.name
+            : `${group.name} (${props.hiddenCount})`}
+        </Text>
+        {!props.expanded && props.status !== null ? (
+          <View
+            className={cn(
+              "size-1.5 rounded-full",
+              props.status === "action" ? "bg-emerald-500" : "bg-danger-foreground",
+            )}
+          />
+        ) : null}
+        <View className={cn("h-px flex-1", sidebarPane ? "bg-drawer-border" : "bg-border")} />
+        <SymbolView
+          name="chevron.down"
+          size={10}
+          tintColorClassName={
+            sidebarPane ? "accent-drawer-foreground-muted" : "accent-foreground-muted"
+          }
+          type="monochrome"
+          style={{ transform: [{ rotate: props.expanded ? "180deg" : "0deg" }] }}
+        />
+      </Pressable>
+    </Menu>
+  );
 });
 
 export const ThreadListV2ShowMoreRow = memo(function ThreadListV2ShowMoreRow(props: {
@@ -676,6 +762,8 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   readonly searchMatch?: EnvironmentThreadSearchMatch;
   readonly searchQuery?: string;
   readonly simultaneousSwipeGesture?: ComponentProps<typeof ThreadSwipeable>["simultaneousWith"];
+  /** Every checkout of the thread's project, for Move Project to Group. */
+  readonly projectRefs?: ReadonlyArray<ScopedProjectRef> | null;
 }) {
   const { width: windowWidth, fontScale } = useWindowDimensions();
   const titleTypography = useScaledTextRole("body");
@@ -688,6 +776,8 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   );
   const titleLineHeight =
     Platform.OS === "android" ? androidTitleLineHeight : titleTypography.lineHeight * fontScale;
+  const sidebarGroups = useMobileSidebarGroups();
+  const projectRefs = props.projectRefs ?? null;
   const {
     thread,
     variant,
@@ -846,9 +936,12 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
     [snoozePresets],
   );
   const canTurnIntoProject = canTurnThreadIntoProject(thread);
+  const groupState = sidebarGroups.enabled ? sidebarGroups.state : null;
+  const groupStateGroups = groupState?.groups;
+  const groupStateAssignments = groupState?.assignments;
   const menuActions = useMemo(
-    () =>
-      buildThreadRowMenuActions({
+    () => [
+      ...buildThreadRowMenuActions({
         nested: Platform.OS === "ios",
         thread,
         variant,
@@ -864,7 +957,18 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
             ? { canMoveUp: props.canMoveUp === true, canMoveDown: props.canMoveDown === true }
             : null,
       }),
+      ...(groupStateGroups && groupStateAssignments
+        ? buildThreadGroupMenuActions({
+            state: { groups: groupStateGroups, assignments: groupStateAssignments },
+            thread,
+            projectRefs,
+          })
+        : []),
+    ],
     [
+      groupStateAssignments,
+      groupStateGroups,
+      projectRefs,
       canTurnIntoProject,
       props.autoSettleOptOutSupported,
       props.canMoveDown,
@@ -880,8 +984,15 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
       variant,
     ],
   );
+  const { moveThread: moveThreadToGroup, moveProject: moveProjectToGroup } = sidebarGroups;
   const handleMenuAction = useCallback(
-    ({ nativeEvent }: { readonly nativeEvent: { readonly event: string } }) =>
+    ({ nativeEvent }: { readonly nativeEvent: { readonly event: string } }) => {
+      const groupEvent = parseThreadGroupMenuEvent(nativeEvent.event);
+      if (groupEvent !== null) {
+        if (groupEvent.scope === "thread") moveThreadToGroup(thread, groupEvent.groupId);
+        else if (projectRefs !== null) moveProjectToGroup(projectRefs, groupEvent.groupId);
+        return;
+      }
       runThreadRowMenuAction({
         event: nativeEvent.event,
         thread,
@@ -909,8 +1020,12 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
           regenerateTitle: handleRegenerateTitle,
           delete: handleDelete,
         },
-      }),
+      });
+    },
     [
+      moveProjectToGroup,
+      moveThreadToGroup,
+      projectRefs,
       onNewThreadOnBranch,
       thread,
       handleArchive,

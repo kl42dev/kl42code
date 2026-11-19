@@ -41,6 +41,7 @@ import {
 import { useQueuedThreadKeys } from "../../state/use-thread-outbox";
 import { useWorkspaceState } from "../../state/workspace";
 import { useSavedRemoteConnections } from "../../state/use-remote-environment-registry";
+import { useMobileSidebarGroups } from "../../state/sidebar-groups";
 import { useThreadListV2 } from "./useThreadListV2";
 import { useSidebarRowThreadKey } from "./useSidebarRowThreadKey";
 import { useThreadJumpShortcuts } from "../keyboard/threadKeyboardShortcuts";
@@ -68,6 +69,7 @@ import {
   ThreadListV2SettledShelfHeader,
   ThreadListV2ShowMoreRow,
   ThreadListV2SnoozedShelfHeader,
+  ThreadListV2GroupHeader,
   ThreadListV2WorkingShelfHeader,
 } from "./thread-list-v2-items";
 import { useThreadRowProviderInstanceResolver } from "./thread-provider-instance";
@@ -268,6 +270,18 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
   } = listEnvironments;
   const resolveProviderInstance = useThreadRowProviderInstanceResolver(providersByEnvironmentId);
   const pendingOrder = usePendingThreadOrder();
+  const sidebarGroups = useMobileSidebarGroups();
+  const projectRefsByProjectKey = new Map(
+    projectScopes.flatMap((scope) =>
+      scope.projectRefs.map(
+        (projectRef) =>
+          [
+            scopedProjectKey(projectRef.environmentId, projectRef.projectId),
+            scope.projectRefs,
+          ] as const,
+      ),
+    ),
+  );
   const {
     layout: threadListV2Layout,
     items: threadListV2Items,
@@ -294,6 +308,8 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     snoozedShelfExpanded,
     settledShelfExpanded,
     selectedThreadKey,
+    sidebarGroups: sidebarGroups.listGroups,
+    collapsedSidebarGroupIds: sidebarGroups.collapsedIds,
   });
   const listItems: readonly SidebarListItem[] =
     settledShelfExpanded && threadListV2Layout.hiddenSettledCount > 0
@@ -489,9 +505,26 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
             onSwipeableClose={handleSwipeableClose}
             onSwipeableWillOpen={handleSwipeableWillOpen}
             simultaneousSwipeGesture={sidebarScrollGesture}
+            projectRefs={
+              projectRefsByProjectKey.get(
+                scopedProjectKey(thread.environmentId, thread.projectId),
+              ) ?? null
+            }
           />
         );
       }
+      case "v2-group":
+        return (
+          <ThreadListV2GroupHeader
+            group={item.group}
+            expanded={item.expanded}
+            hiddenCount={item.hiddenCount}
+            status={item.status}
+            pane="sidebar"
+            onToggle={sidebarGroups.toggleCollapsed}
+            onDelete={(group) => sidebarGroups.confirmDelete(group, threads)}
+          />
+        );
       case "v2-working-shelf":
         return (
           <ThreadListV2WorkingShelfHeader

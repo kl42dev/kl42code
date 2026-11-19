@@ -1,4 +1,5 @@
 import type { OlderSettledScope } from "@t3tools/client-runtime/state/threads";
+import type { SidebarGroupsState } from "@t3tools/client-runtime/state/sidebar-groups";
 import type { EnvironmentId } from "@t3tools/contracts";
 import { useMemo, useSyncExternalStore } from "react";
 
@@ -65,6 +66,9 @@ export function useThreadListV2(input: {
   readonly snoozedShelfExpanded: boolean;
   readonly settledShelfExpanded: boolean;
   readonly selectedThreadKey: string | null;
+  /** Labs groups, from `useMobileSidebarGroups().listGroups`; null keeps the plain list. */
+  readonly sidebarGroups: SidebarGroupsState | null;
+  readonly collapsedSidebarGroupIds: ReadonlyArray<string>;
 }) {
   const { threads, workingShelfEnabled } = input;
   const layoutTime = useMemo(
@@ -131,6 +135,20 @@ export function useThreadListV2(input: {
     visibleCount: input.searchQuery.trim().length === 0 ? input.settledLimit : 0,
   });
   const { isListed, unloadedCount } = olderSettledShelf;
+  // Rebuilt only when the stored groups change, not with each render's fresh wrapper.
+  const groupList = input.sidebarGroups?.groups ?? null;
+  const groupAssignments = input.sidebarGroups?.assignments ?? null;
+  const collapsedGroupIds = input.collapsedSidebarGroupIds;
+  const groups = useMemo(
+    () =>
+      groupList === null || groupAssignments === null
+        ? null
+        : {
+            state: { groups: groupList, assignments: groupAssignments },
+            collapsedIds: collapsedGroupIds,
+          },
+    [groupList, groupAssignments, collapsedGroupIds],
+  );
   const layout = useMemo(
     () =>
       buildThreadListV2Items({
@@ -152,6 +170,7 @@ export function useThreadListV2(input: {
         snoozedShelfExpanded: input.snoozedShelfExpanded,
         settledShelfExpanded: input.settledShelfExpanded,
         selectedThreadKey: input.selectedThreadKey,
+        groups,
         isListedSettled: isListed,
         unloadedSettledCount: unloadedCount(
           threads.filter(
@@ -187,6 +206,7 @@ export function useThreadListV2(input: {
       isListed,
       unloadedCount,
       scopes,
+      groups,
     ],
   );
   useOlderSettledShelfGrowth(olderSettledShelf, layout.listedSettledThreads);
@@ -213,6 +233,7 @@ export function useThreadListV2(input: {
     () =>
       buildThreadListV2ListItems({
         items: layout.items,
+        groups: layout.groups,
         pendingTasks,
         workingCount: layout.workingCount,
         workingShelfExpanded: input.workingShelfExpanded,

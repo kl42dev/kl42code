@@ -528,6 +528,72 @@ describe("buildThreadListV2Items", () => {
     expect(layout.snoozedCount).toBe(2);
   });
 
+  it("lifts grouped inbox rows into groups once, leaving shelves and other machines alone", () => {
+    const otherEnvironment = EnvironmentId.make("environment-2");
+    const projectId = ProjectId.make("talkyto");
+    const groups = {
+      state: {
+        groups: [{ id: "g", name: "Talkyto" }],
+        // Same project id on another machine stays ungrouped.
+        assignments: { [`project:${environmentId}:talkyto`]: "g" },
+      },
+      collapsedIds: [] as string[],
+    };
+    const threads = [
+      makeThread({ id: ThreadId.make("member"), title: "Member", projectId }),
+      makeThread({
+        id: ThreadId.make("asks"),
+        title: "Asks",
+        projectId,
+        hasPendingApprovals: true,
+      }),
+      makeThreadShellFixture({
+        environmentId: otherEnvironment,
+        id: ThreadId.make("member"),
+        title: "Elsewhere",
+        projectId,
+      }),
+      makeThread({
+        id: ThreadId.make("parked"),
+        title: "Parked",
+        projectId,
+        settledOverride: "settled",
+        settledAt: NOW,
+      }),
+    ];
+    const open = buildThreadListV2Items({
+      threads,
+      environmentId: null,
+      searchQuery: "",
+      now: NOW,
+      groups,
+    });
+    expect(open.groups.map((group) => group.items.map((item) => item.thread.title))).toEqual([
+      expect.arrayContaining(["Member", "Asks"]),
+    ]);
+    expect(open.items.map((item) => item.thread.title)).toEqual(["Elsewhere", "Parked"]);
+
+    const closed = buildThreadListV2Items({
+      threads,
+      environmentId: null,
+      searchQuery: "",
+      now: NOW,
+      selectedThreadKey: `${environmentId}:member`,
+      groups: { ...groups, collapsedIds: ["g"] },
+    });
+    expect(closed.groups[0]?.items.map((item) => item.thread.title)).toEqual(["Member"]);
+    const header = buildThreadListV2ListItems({
+      items: closed.items,
+      groups: closed.groups,
+      pendingTasks: [],
+    })[0];
+    expect(header).toMatchObject({ type: "v2-group", hiddenCount: 1, status: "action" });
+
+    const off = buildThreadListV2Items({ threads, environmentId: null, searchQuery: "", now: NOW });
+    expect(off.groups).toEqual([]);
+    expect(off.items).toHaveLength(4);
+  });
+
   it("keeps snoozed threads visible on environments without the snooze capability", () => {
     const layout = buildThreadListV2Items({
       threads: [

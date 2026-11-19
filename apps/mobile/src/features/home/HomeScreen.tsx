@@ -61,6 +61,7 @@ import { useNativeWorkspaceColumnsSupported } from "../../native/NativeWorkspace
 import { useThreadSearch } from "../../state/queries";
 import { requestThreadMessageJump } from "../threads/threadMessageJump";
 import { useThreadListSearchMatches } from "../threads/useThreadListSearchMatches";
+import { useMobileSidebarGroups } from "../../state/sidebar-groups";
 import { useThreadListV2 } from "../threads/useThreadListV2";
 import { useSidebarRowThreadKey } from "../threads/useSidebarRowThreadKey";
 import { useThreadListNow } from "../threads/use-thread-list-now";
@@ -77,6 +78,7 @@ import {
   ThreadListV2SettledShelfHeader,
   ThreadListV2ShowMoreRow,
   ThreadListV2SnoozedShelfHeader,
+  ThreadListV2GroupHeader,
   ThreadListV2WorkingShelfHeader,
 } from "../threads/thread-list-v2-items";
 import { useThreadRowProviderInstanceResolver } from "../threads/thread-provider-instance";
@@ -407,6 +409,18 @@ export function HomeScreen(props: HomeScreenProps) {
   } = listEnvironments;
   const resolveProviderInstance = useThreadRowProviderInstanceResolver(providersByEnvironmentId);
   const pendingOrder = usePendingThreadOrder();
+  const sidebarGroups = useMobileSidebarGroups();
+  const projectRefsByProjectKey = new Map(
+    projectScopes.flatMap((scope) =>
+      scope.projectRefs.map(
+        (projectRef) =>
+          [
+            scopedProjectKey(projectRef.environmentId, projectRef.projectId),
+            scope.projectRefs,
+          ] as const,
+      ),
+    ),
+  );
   const {
     layout: threadListV2Layout,
     items: threadListV2Items,
@@ -433,6 +447,8 @@ export function HomeScreen(props: HomeScreenProps) {
     snoozedShelfExpanded,
     settledShelfExpanded,
     selectedThreadKey,
+    sidebarGroups: sidebarGroups.listGroups,
+    collapsedSidebarGroupIds: sidebarGroups.collapsedIds,
   });
   // Called as `props.onSelectThread(...)`, the compiler would cache this handler on the whole
   // props object, which is new on every render of Home's parent.
@@ -493,6 +509,19 @@ export function HomeScreen(props: HomeScreenProps) {
           onSwipeableWillOpen={handleSwipeableWillOpen}
           simultaneousSwipeGesture={homeScrollGesture}
           activationKey={item.key}
+        />
+      );
+    }
+    if (item.type === "v2-group") {
+      return (
+        <ThreadListV2GroupHeader
+          group={item.group}
+          expanded={item.expanded}
+          hiddenCount={item.hiddenCount}
+          status={item.status}
+          pane={sidebarSurface ? "sidebar" : "screen"}
+          onToggle={sidebarGroups.toggleCollapsed}
+          onDelete={(group) => sidebarGroups.confirmDelete(group, props.threads)}
         />
       );
     }
@@ -594,6 +623,10 @@ export function HomeScreen(props: HomeScreenProps) {
         onSwipeableWillOpen={handleSwipeableWillOpen}
         simultaneousSwipeGesture={homeScrollGesture}
         activationKey={item.key}
+        projectRefs={
+          projectRefsByProjectKey.get(scopedProjectKey(thread.environmentId, thread.projectId)) ??
+          null
+        }
       />
     );
   };
