@@ -18,10 +18,6 @@ export function sidebarGroupRowId(groupId: string) {
   return `group:${groupId}`;
 }
 
-/**
- * A personal sidebar group wrapping projects and threads. Closed, it shows how many rows it
- * hides and a dot for the most urgent of them; its accessible name says the same in words.
- */
 export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: {
   group: SidebarGroup;
   collapsed: boolean;

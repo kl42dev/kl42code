@@ -11,6 +11,7 @@ import {
   moveThreadContextDrag as moveThreadContextDragGhost,
 } from "./chat/threadContextDrag";
 import { discardComposerDraft } from "../lib/discardComposerDraft";
+import { contextMenuSourceOf } from "../contextMenuSource";
 import { requestCustomSnooze } from "./CustomSnoozeDialog";
 import {
   assignSidebarProjects,
@@ -22,6 +23,7 @@ import {
   resolveSidebarProjectGroupId,
   resolveSidebarThreadGroupId,
   sidebarGroupsActive,
+  type SidebarGroupStatus,
   type SidebarGroupsState,
 } from "@t3tools/client-runtime/state/sidebar-groups";
 import type { SidebarGroup as SidebarGroupRecord } from "@t3tools/contracts/settings";
@@ -383,7 +385,8 @@ type SidebarOptimisticDrop = {
 interface SidebarGroupSection {
   readonly group: SidebarGroupRecord;
   readonly collapsed: boolean;
-  readonly hiddenThreads: readonly EnvironmentThreadShell[];
+  readonly hiddenCount: number;
+  readonly status: SidebarGroupStatus | null;
   /** Rows above the group's folders: all of them outside boring mode, pinned ones in it. */
   readonly leadingThreads: readonly EnvironmentThreadShell[];
   readonly folders: ReadonlyArray<{
@@ -612,58 +615,65 @@ function useSidebarThreads(input: {
               : EMPTY_THREADS,
           };
         });
+  const projectFoldersByGroup = new Map<string, SidebarProjectSnapshot[]>();
+  if (sidebarGroups !== null && folderGroups !== null) {
+    for (const folder of folderGroups) {
+      const groupId = resolveSidebarProjectGroupId(sidebarGroups, folder.memberProjectRefs);
+      if (typeof groupId !== "string") continue;
+      const assigned = projectFoldersByGroup.get(groupId);
+      if (assigned) assigned.push(folder);
+      else projectFoldersByGroup.set(groupId, [folder]);
+    }
+  }
   const groupSections =
     sidebarGroups === null || grouping === null
       ? null
       : sidebarGroups.groups.flatMap((group): SidebarGroupSection[] => {
+          const assignedProjects = projectFoldersByGroup.get(group.id) ?? [];
           const pinned = grouping.pinned.grouped.get(group.id) ?? EMPTY_THREADS;
           const unpinned = [
             ...(grouping.active.grouped.get(group.id) ?? EMPTY_THREADS),
             ...(grouping.working.grouped.get(group.id) ?? EMPTY_THREADS),
           ];
           const members = [...pinned, ...unpinned];
-          // A project filter leaves out the groups it empties; unfiltered, an empty group stays
-          // so it can be found and deleted.
-          if (members.length === 0 && scopedProjectKeys !== null) return [];
+          if (members.length === 0 && scopedProjectKeys !== null && assignedProjects.length === 0) {
+            return [];
+          }
           const collapsed = collapsedGroupIds.includes(group.id);
-          const hiddenThreads = collapsed
-            ? members.filter((thread) => threadShellKey(thread) !== routeRowThreadKey)
-            : EMPTY_THREADS;
+          // A closed group still shows the open thread, like a closed folder.
+          const leadingThreads = collapsed ? routeThreadOnly(members, routeRowThreadKey) : members;
           if (collapsed || folderGroups === null) {
             return [
               {
                 group,
                 collapsed,
-                hiddenThreads,
-                // A closed group still shows the open thread, like a closed folder.
-                leadingThreads: collapsed ? routeThreadOnly(members, routeRowThreadKey) : members,
+                hiddenCount: members.length - leadingThreads.length,
+                status: collapsed ? resolveSidebarGroupStatus(members) : null,
+                leadingThreads,
                 folders: [],
                 trailingThreads: EMPTY_THREADS,
               },
             ];
           }
-          // A project assigned to the group keeps its folder there, so it can start a thread.
-          const folders = groupSidebarThreadsByProject(
-            folderGroups,
-            unpinned,
-            (project) =>
-              resolveSidebarProjectGroupId(sidebarGroups, project.memberProjectRefs) === group.id,
-          ).map((folder) => {
-            const folderCollapsed = !resolveProjectExpanded(
-              projectExpandedById,
-              sidebarFolderExpansionKeys(folder.group),
-            );
-            return {
-              group: folder.group,
-              collapsed: folderCollapsed,
-              threads: folderCollapsed
-                ? routeThreadOnly(folder.threads, routeRowThreadKey)
-                : folder.threads,
-              hiddenThreads: folderCollapsed
-                ? folder.threads.filter((thread) => threadShellKey(thread) !== routeRowThreadKey)
-                : EMPTY_THREADS,
-            };
-          });
+          // Direct thread assignments do not give the group a folder for an unassigned project.
+          const folders = groupSidebarThreadsByProject(assignedProjects, unpinned, () => true).map(
+            (folder) => {
+              const folderCollapsed = !resolveProjectExpanded(
+                projectExpandedById,
+                sidebarFolderExpansionKeys(folder.group),
+              );
+              return {
+                group: folder.group,
+                collapsed: folderCollapsed,
+                threads: folderCollapsed
+                  ? routeThreadOnly(folder.threads, routeRowThreadKey)
+                  : folder.threads,
+                hiddenThreads: folderCollapsed
+                  ? folder.threads.filter((thread) => threadShellKey(thread) !== routeRowThreadKey)
+                  : EMPTY_THREADS,
+              };
+            },
+          );
           const foldered = new Set(
             folders.flatMap((folder) => [...folder.threads, ...folder.hiddenThreads]),
           );
@@ -671,7 +681,8 @@ function useSidebarThreads(input: {
             {
               group,
               collapsed,
-              hiddenThreads,
+              hiddenCount: 0,
+              status: null,
               leadingThreads: pinned,
               folders,
               trailingThreads: unpinned.filter((thread) => !foldered.has(thread)),
@@ -1525,6 +1536,29 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       })();
     },
   );
+  const handleProjectScopeContextMenu = (
+    event: ReactMouseEvent<HTMLElement> | ReactKeyboardEvent<HTMLInputElement>,
+    project: SidebarProjectSnapshot,
+  ) => {
+    if (!sidebarGroupsEnabled) {
+      handleProjectSettings(event, project);
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    suppressNextScopeChangeRef.current = true;
+    dispatchProjectScopeMenu({ type: "open-changed", open: false });
+    if ("clientX" in event) {
+      handleProjectFolderContextMenu(
+        project,
+        { x: event.clientX, y: event.clientY },
+        contextMenuSourceOf(event),
+      );
+    } else {
+      const { left, bottom } = event.currentTarget.getBoundingClientRect();
+      handleProjectFolderContextMenu(project, { x: left, y: bottom }, "keyboard");
+    }
+  };
 
   const {
     workingShelfEnabled,
@@ -2231,15 +2265,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     // Update the local list too; threadByKey already omits rows moved into collapsed shelves.
     sidebarListItems = sidebarListItemsFresh;
   }
+  const draggedThreadVisible = dragState === null || threadByKey.has(dragState.activeKey);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- cancels the dnd-kit drag sensor when the dragged row leaves the list
   useEffect(() => {
-    if (
-      dragState !== null &&
-      !sidebarListItems.some((item) => item.kind === "thread" && item.key === dragState.activeKey)
-    ) {
-      cancelThreadDrag();
-    }
-  }, [cancelThreadDrag, dragState, sidebarListItems]);
+    if (!draggedThreadVisible) cancelThreadDrag();
+  }, [cancelThreadDrag, draggedThreadVisible]);
   // Only order, section, or draft changes need layout reads and motion.
   const listMotionLayoutKey = [
     sidebarListItemsKey,
@@ -2393,6 +2423,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       key: activeKey,
       sourceSection: activeSection,
       section: target.section,
+      // oxlint-disable-next-line react/purity -- the drag-end handler samples the time of the drop.
       occurredAt: new Date().toISOString(),
       clearsSnooze:
         plan.kind === "pin" ||
@@ -3387,7 +3418,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                         ) {
                           return;
                         }
-                        if (project) handleProjectSettings(event, project);
+                        if (project) handleProjectScopeContextMenu(event, project);
                       }}
                       onChange={(event) =>
                         dispatchProjectScopeMenu({
@@ -3412,7 +3443,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                             // The icon badge marks selection; Base UI's single value would shade one row.
                             data-selected={undefined}
                             onContextMenu={(event) => {
-                              if (project) handleProjectSettings(event, project);
+                              if (project) handleProjectScopeContextMenu(event, project);
                             }}
                           >
                             <ProjectScopeRowIcon isSelected={isSelected}>
@@ -3801,12 +3832,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                             key={`sidebar-group:${section.group.id}`}
                             group={section.group}
                             collapsed={section.collapsed}
-                            hiddenCount={section.hiddenThreads.length}
-                            status={
-                              section.collapsed
-                                ? resolveSidebarGroupStatus(section.hiddenThreads)
-                                : null
-                            }
+                            hiddenCount={section.hiddenCount}
+                            status={section.status}
                             onToggle={toggleGroup}
                             onContextMenu={handleSidebarGroupContextMenu}
                           />,
