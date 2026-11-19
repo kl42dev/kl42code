@@ -217,10 +217,10 @@ export class LibraryProjection extends Context.Service<
       readonly secretBindings?: Readonly<Record<string, SecretReference>>;
     }) => Effect.Effect<LibraryProjectionPlan, PlanError>;
     /**
-     * Materializes the plan under `<stagingRoot>/<harness>/<projection id>`. The caller owns
-     * `stagingRoot` (environment- or session-scoped): an absolute, link-free directory owned by
-     * this process. Nothing is written or reused through a link; Linux and Darwin only. Identical
-     * plans share one immutable directory.
+     * Materializes the plan under `<stagingRoot>/<harness>/<projection id>` in a caller-owned,
+     * absolute, link-free `stagingRoot`; Linux and Darwin only. On success `directory` was, when
+     * last checked, reached without links and held exactly the plan. Its namespace stays
+     * writable by this user, so nothing is promised about the path once it is handed on.
      */
     readonly prepare: (input: {
       readonly harness: LibraryProjectionHarness;
@@ -540,7 +540,11 @@ const make = Effect.gen(function* () {
 
   const prepare: LibraryProjection["Service"]["prepare"] = Effect.fn("LibraryProjection.prepare")(
     function* (input) {
-      const tree = makeStagingTree(yield* HostProcess.Platform);
+      const tree = makeStagingTree(yield* HostProcess.Platform, {
+        executable: yield* HostProcess.ExecutablePath,
+        isExecutable: yield* HostProcess.IsExecutable,
+        environment: yield* HostProcess.Environment,
+      });
       if (!path.isAbsolute(input.stagingRoot) || tree === null) {
         return yield* new LibraryProjectionStagingError({
           operation: "validate-root",
@@ -549,6 +553,7 @@ const make = Effect.gen(function* () {
       }
       const stagingRoot = path.resolve(input.stagingRoot);
       const projection = yield* plan(input);
+      const expected = expectedFiles(projection);
       const harnessPath = path.join(stagingRoot, projection.harness);
       const directoryName = projection.projectionId.slice("sha256:".length, "sha256:".length + 32);
       const directory = path.join(harnessPath, directoryName);
@@ -576,7 +581,7 @@ const make = Effect.gen(function* () {
           try: async () => {
             const found = await tree.openExisting(harness, directoryName);
             if (found === null) return null;
-            if (!(await tree.matches(found, expectedFiles(projection)))) {
+            if (!(await tree.matches(found, expected))) {
               throw new UnsafeStagingEntry({ reason: "projection content differs from its plan" });
             }
             await tree.confirmPath(directory, found);
@@ -605,30 +610,34 @@ const make = Effect.gen(function* () {
         const staging = yield* step("write", harnessPath, () =>
           tree.makeDirectory(harness, stagingName, "new", 0o700),
         );
-        const discardStaging = Effect.promise(() =>
-          tree.removeOwned(harness, stagingName, staging).catch(() => undefined),
-        );
-        return yield* Effect.gen(function* () {
-          yield* writePlan(tree, staging, projection);
-          const renamed = yield* step("finalize", directory, () =>
-            tree.rename(harness, stagingName, directoryName),
-          );
-          if (renamed) {
-            yield* step("finalize", directory, () => tree.confirmPath(directory, staging));
-            return finish(false);
-          }
+        yield* writePlan(tree, staging, projection);
+        if (
+          !(yield* step("finalize", directory, () =>
+            tree.publish(harness, stagingName, directoryName),
+          ))
+        ) {
           // A concurrent prepare finished the same projection first; keep its directory.
-          yield* discardStaging;
-          if (!(yield* reuseExisting(harness))) {
-            return yield* new LibraryProjectionStagingError({
-              operation: "finalize",
-              path: directory,
-            });
+          yield* step("finalize", directory, () => tree.discard());
+          if (yield* reuseExisting(harness)) return finish(true);
+          return yield* new LibraryProjectionStagingError({
+            operation: "finalize",
+            path: directory,
+          });
+        }
+        // Success means the final path, walked without links, is the staging directory and holds
+        // exactly the plan in entries this prepare created. A mismatch is reported and kept.
+        yield* step("finalize", directory, async () => {
+          await tree.confirmPath(directory, staging);
+          const published = { ...staging, path: directory };
+          if (!(await tree.matches(published, expected, { createdHere: true }))) {
+            throw new UnsafeStagingEntry({ reason: "published projection differs from its plan" });
           }
-          return finish(true);
-        }).pipe(Effect.onError(() => discardStaging));
+        });
+        return finish(false);
       });
 
+      // Closing waits for any filesystem call an interruption abandoned, then removes what this
+      // prepare created and did not publish.
       return yield* build().pipe(Effect.ensuring(Effect.promise(() => tree.close())));
     },
   );

@@ -1,3 +1,7 @@
+// @effect-diagnostics nodeBuiltinImport:off -- tests swap entries at the staging helper's request boundary.
+import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
+
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import type {
@@ -10,13 +14,30 @@ import type {
 import type { SecretReference } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import { vi } from "vite-plus/test";
 
 import * as LibraryProjection from "./LibraryProjection.ts";
 import { buildRevision, sha256Digest } from "./libraryRevision.ts";
 import { resolveSelection } from "./librarySelection.ts";
+
+const spawnHook = vi.hoisted(() => ({
+  current: undefined as ((child: NodeChildProcess.ChildProcess) => void) | undefined,
+}));
+
+vi.mock("node:child_process", async (importOriginal) => {
+  const actual = await importOriginal<typeof NodeChildProcess>();
+  const spawn = (...args: Parameters<typeof actual.spawn>) => {
+    const child = actual.spawn(...args);
+    spawnHook.current?.(child);
+    return child;
+  };
+  return { ...actual, spawn: spawn as typeof actual.spawn };
+});
 
 type Tree = Record<string, string | { readonly contents: string; readonly executable: true }>;
 
@@ -162,6 +183,51 @@ const statusOf = (
   const component = plan.components.find((item) => item.componentId === componentId)!;
   return { status: component.status, problem: component.problem, nativeName: component.nativeName };
 };
+
+/** The staged copy of `relative` under the only `.staging-*` directory below `root/omp`. */
+const stagedPath = (root: string, relative: string) => {
+  const staging = NodeFS.readdirSync(`${root}/omp`).find((name) => name.startsWith(".staging-"))!;
+  const [plugin] = NodeFS.readdirSync(`${root}/omp/${staging}`);
+  return `${root}/omp/${staging}/${plugin}/${relative}`;
+};
+
+/**
+ * Holds the first staging-helper request with operation `op` whose entry name or path matches,
+ * runs `before`, sends it, and runs `after` once the helper has answered it.
+ */
+function interposeStaging(hook: {
+  readonly op: string;
+  readonly matches: (target: string) => boolean;
+  readonly before: () => Promise<void> | void;
+  readonly after?: () => void;
+}) {
+  let fired = false;
+  const answered = Promise.withResolvers<void>();
+  spawnHook.current = (child) => {
+    const send = child.send.bind(child) as (message: unknown) => boolean;
+    child.send = ((message: { op: string; name?: string; path?: string }) => {
+      if (fired || message.op !== hook.op || !hook.matches(message.name ?? message.path ?? "")) {
+        return send(message);
+      }
+      fired = true;
+      void Promise.resolve(hook.before()).then(() => {
+        child.prependOnceListener("message", () => {
+          hook.after?.();
+          answered.resolve();
+        });
+        send(message);
+      });
+      return true;
+    }) as typeof child.send;
+  };
+  return {
+    fired: () => fired,
+    answered: answered.promise,
+    [Symbol.dispose]: () => {
+      spawnHook.current = undefined;
+    },
+  };
+}
 
 describe("LibraryProjection", () => {
   it.effect("stages only selected components and their dependencies for a Claude query", () => {
@@ -768,4 +834,166 @@ describe("LibraryProjection", () => {
       }).pipe(Effect.provide(projectionLayer(store, onRead)));
     },
   );
+
+  it.effect("writes into the staging directory it verified even if its path is replaced", () => {
+    const store = storeOf(baseTree());
+    const [revisionId] = [...store.keys()] as [LibraryRevisionId];
+    return Effect.gen(function* () {
+      const projection = yield* LibraryProjection.LibraryProjection;
+      const root = yield* stagingRoot();
+      let shared = "";
+      // Between the last check of `shared` and the file's creation, a different real directory
+      // takes its name; it is moved out of the projection once the file exists.
+      using hook = interposeStaging({
+        op: "create",
+        matches: (name) => name === "checklist.md",
+        before: () => {
+          shared = stagedPath(root, "shared");
+          NodeFS.renameSync(shared, `${root}/saved-shared`);
+          NodeFS.mkdirSync(shared);
+        },
+        after: () => {
+          NodeFS.renameSync(shared, `${root}/diverted-shared`);
+          NodeFS.renameSync(`${root}/saved-shared`, shared);
+        },
+      });
+      const prepared = yield* projection.prepare({
+        harness: "omp",
+        locked: lockOf(store, [{ revisionId, componentIds: ["review"] }]),
+        stagingRoot: root,
+      });
+      expect(hook.fired()).toBe(true);
+      expect(NodeFS.readdirSync(`${root}/diverted-shared`)).toEqual([]);
+      const plugin = prepared.plan.roots[0]!.pluginName;
+      expect(
+        NodeFS.readFileSync(`${prepared.directory}/${plugin}/shared/checklist.md`, "utf8"),
+      ).toBe("- read the code\n");
+    }).pipe(Effect.provide(projectionLayer(store)));
+  });
+
+  it.effect("fails rather than publish when a staged directory is moved out of the tree", () => {
+    const store = storeOf(baseTree());
+    const [revisionId] = [...store.keys()] as [LibraryRevisionId];
+    return Effect.gen(function* () {
+      const projection = yield* LibraryProjection.LibraryProjection;
+      const root = yield* stagingRoot();
+      using hook = interposeStaging({
+        op: "create",
+        matches: (name) => name === "checklist.md",
+        before: () => {
+          const shared = stagedPath(root, "shared");
+          NodeFS.renameSync(shared, `${root}/moved-shared`);
+          NodeFS.mkdirSync(shared);
+        },
+      });
+      const error = yield* projection
+        .prepare({
+          harness: "omp",
+          locked: lockOf(store, [{ revisionId, componentIds: ["review"] }]),
+          stagingRoot: root,
+        })
+        .pipe(Effect.flip);
+      expect(hook.fired()).toBe(true);
+      expect(error).toMatchObject({ _tag: "LibraryProjectionStagingError", operation: "finalize" });
+      // The incomplete directory is reported, not served: a later prepare refuses to reuse it.
+      const again = yield* projection
+        .prepare({
+          harness: "omp",
+          locked: lockOf(store, [{ revisionId, componentIds: ["review"] }]),
+          stagingRoot: root,
+        })
+        .pipe(Effect.flip);
+      expect(again._tag).toBe("LibraryProjectionStagingConflictError");
+    }).pipe(Effect.provide(projectionLayer(store)));
+  });
+
+  it.effect("cleans up only what it created, never a directory put in its place", () => {
+    const store = storeOf(baseTree());
+    const [revisionId] = [...store.keys()] as [LibraryRevisionId];
+    const locked = lockOf(store, [{ revisionId, componentIds: ["review"] }]);
+    store.get(revisionId)!.contents.set("shared/checklist.md", encoder.encode("- tampered\n"));
+    return Effect.gen(function* () {
+      const projection = yield* LibraryProjection.LibraryProjection;
+      const root = yield* stagingRoot();
+      let staging = "";
+      using hook = interposeStaging({
+        op: "removeDirectory",
+        matches: (name) => name.startsWith(".staging-"),
+        before: () => {
+          staging = `${root}/omp/${NodeFS.readdirSync(`${root}/omp`)[0]}`;
+          NodeFS.renameSync(staging, `${root}/saved-staging`);
+          NodeFS.mkdirSync(staging);
+          NodeFS.writeFileSync(`${staging}/preserve.txt`, "foreign inert marker");
+        },
+      });
+      const error = yield* projection
+        .prepare({ harness: "omp", locked, stagingRoot: root })
+        .pipe(Effect.flip);
+      expect(error._tag).toBe("LibraryProjectionContentError");
+      expect(hook.fired()).toBe(true);
+      expect(NodeFS.readFileSync(`${staging}/preserve.txt`, "utf8")).toBe("foreign inert marker");
+      // Everything the prepare did create was removed from the directory it created.
+      expect(NodeFS.readdirSync(`${root}/saved-staging`)).toEqual([]);
+    }).pipe(Effect.provide(projectionLayer(store)));
+  });
+
+  it.effect("never reports a projection path that became a link while it was verified", () => {
+    const store = storeOf(baseTree());
+    const [revisionId] = [...store.keys()] as [LibraryRevisionId];
+    return Effect.gen(function* () {
+      const projection = yield* LibraryProjection.LibraryProjection;
+      const root = yield* stagingRoot();
+      using hook = interposeStaging({
+        op: "walk",
+        matches: (path) => /\/omp\/[0-9a-f]{32}$/.test(path),
+        before: () => {
+          const final = `${root}/omp/${NodeFS.readdirSync(`${root}/omp`)[0]}`;
+          NodeFS.renameSync(final, `${root}/saved-projection`);
+          NodeFS.symlinkSync(`${root}/saved-projection`, final);
+        },
+      });
+      const error = yield* projection
+        .prepare({
+          harness: "omp",
+          locked: lockOf(store, [{ revisionId, componentIds: ["review"] }]),
+          stagingRoot: root,
+        })
+        .pipe(Effect.flip);
+      expect(hook.fired()).toBe(true);
+      expect(error).toMatchObject({ _tag: "LibraryProjectionStagingError", operation: "finalize" });
+    }).pipe(Effect.provide(projectionLayer(store)));
+  });
+
+  it.effect("settles and removes staging created after its prepare was interrupted", () => {
+    const store = storeOf(baseTree());
+    const [revisionId] = [...store.keys()] as [LibraryRevisionId];
+    return Effect.gen(function* () {
+      const projection = yield* LibraryProjection.LibraryProjection;
+      const root = yield* stagingRoot();
+      const entered = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      using hook = interposeStaging({
+        op: "makeDirectory",
+        matches: (name) => name.startsWith(".staging-"),
+        before: async () => {
+          entered.resolve();
+          await release.promise;
+        },
+      });
+      const fiber = yield* Effect.forkChild(
+        projection.prepare({
+          harness: "omp",
+          locked: lockOf(store, [{ revisionId, componentIds: ["review"] }]),
+          stagingRoot: root,
+        }),
+      );
+      yield* Effect.promise(() => entered.promise);
+      const interrupting = yield* Effect.forkChild(Fiber.interrupt(fiber));
+      release.resolve();
+      yield* Effect.promise(() => hook.answered);
+      yield* Fiber.join(interrupting);
+      expect(Exit.hasInterrupts(yield* Fiber.await(fiber))).toBe(true);
+      expect(NodeFS.readdirSync(`${root}/omp`)).toEqual([]);
+    }).pipe(Effect.provide(projectionLayer(store)));
+  });
 });
