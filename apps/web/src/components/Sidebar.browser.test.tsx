@@ -370,7 +370,13 @@ it.each(["flat", "folders"] as const)(
     vi.mocked(useEnvironmentScope).mockReturnValue(true);
     vi.mocked(useServerConfigs).mockReturnValue(
       new Map([
-        [activeProject.environmentId, { scratchWorkspaceRoot: null } as EnvironmentServerConfig],
+        [
+          activeProject.environmentId,
+          {
+            scratchWorkspaceRoot: null,
+            environment: { capabilities: {} },
+          } as unknown as EnvironmentServerConfig,
+        ],
       ]),
     );
     await using screen = await render(
