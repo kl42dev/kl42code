@@ -16,6 +16,20 @@ import {
 } from "./dialog";
 
 describe("dialog initial focus", () => {
+  it("uses a localized full-width question as the confirmation title", async () => {
+    resetConfirmDialogForTests();
+    await using _screen = await render(<ConfirmDialogHost />);
+
+    const title = "グループ「Talkyto」を削除しますか？";
+    await act(() => {
+      void requestConfirmDialog(
+        `${title}\nグループ内のプロジェクトとスレッドは「未分類」に戻ります。`,
+      );
+    });
+
+    await expect.element(page.getByRole("heading", { name: title, exact: true })).toBeVisible();
+  });
+
   it.each([
     { label: "generic", options: undefined, focused: "Cancel", confirmed: false },
     {
