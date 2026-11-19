@@ -7,7 +7,6 @@ import {
   deleteSidebarGroup,
   resolveSidebarProjectGroupId,
   resolveSidebarThreadGroupId,
-  sidebarGroupThreadKey,
   sidebarGroupsActive,
   type SidebarGroupsState,
 } from "@t3tools/client-runtime/state/sidebar-groups";
@@ -95,10 +94,7 @@ export function useMobileSidebarGroups() {
           };
         },
       }),
-    confirmDelete: (
-      group: SidebarGroup,
-      threads: ReadonlyArray<Pick<EnvironmentThreadShell, "environmentId" | "id" | "projectId">>,
-    ) =>
+    confirmDelete: (group: SidebarGroup) =>
       Dialog.confirm({
         title: gt("Delete group “{name}”?", { name: group.name }),
         message: gt("Its projects and threads return to Ungrouped."),
@@ -106,16 +102,7 @@ export function useMobileSidebarGroups() {
         confirmText: gt("Delete"),
         destructive: true,
         onConfirm: () => {
-          const threadProjects = new Map(
-            threads.map(
-              (thread) =>
-                [
-                  sidebarGroupThreadKey(thread),
-                  { environmentId: thread.environmentId, projectId: thread.projectId },
-                ] as const,
-            ),
-          );
-          update((current) => deleteSidebarGroup(current, group.id, threadProjects));
+          update((current) => deleteSidebarGroup(current, group.id));
         },
       }),
     moveThread: (thread: EnvironmentThreadShell, groupId: string | "new" | null) =>

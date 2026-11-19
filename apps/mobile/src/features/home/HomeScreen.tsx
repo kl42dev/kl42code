@@ -530,7 +530,7 @@ function HomeThreadList(props: HomeScreenProps) {
           status={item.status}
           pane={sidebarSurface ? "sidebar" : "screen"}
           onToggle={sidebarGroups.toggleCollapsed}
-          onDelete={(group) => sidebarGroups.confirmDelete(group, props.threads)}
+          onDelete={sidebarGroups.confirmDelete}
         />
       );
     }

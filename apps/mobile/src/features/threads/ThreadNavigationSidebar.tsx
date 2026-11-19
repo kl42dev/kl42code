@@ -525,7 +525,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
             status={item.status}
             pane="sidebar"
             onToggle={sidebarGroups.toggleCollapsed}
-            onDelete={(group) => sidebarGroups.confirmDelete(group, threads)}
+            onDelete={sidebarGroups.confirmDelete}
           />
         );
       case "v2-working-shelf":

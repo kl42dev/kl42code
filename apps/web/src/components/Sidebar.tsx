@@ -16,11 +16,11 @@ import {
   assignSidebarProjects,
   assignSidebarThreads,
   deleteSidebarGroup,
+  indexSidebarGroupProjects,
   partitionSidebarGroups,
   resolveSidebarGroupStatus,
   resolveSidebarProjectGroupId,
   resolveSidebarThreadGroupId,
-  sidebarGroupThreadKey,
   sidebarGroupsActive,
   type SidebarGroupsState,
 } from "@t3tools/client-runtime/state/sidebar-groups";
@@ -1143,6 +1143,16 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const sidebarGroupsState: SidebarGroupsState = {
     groups: sidebarGroupList,
     assignments: sidebarGroupAssignments,
+    ...(sidebarGroupsEnabled && sidebarGroupList.length > 0
+      ? {
+          projectKeysByRef: indexSidebarGroupProjects(
+            projectGroups.map(({ projectKey, memberProjectRefs }) => ({
+              key: projectKey,
+              memberProjectRefs,
+            })),
+          ),
+        }
+      : {}),
   };
   const listedSidebarGroups = sidebarGroupsActive(sidebarGroupsEnabled, sidebarGroupsState)
     ? sidebarGroupsState
@@ -1440,16 +1450,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           ),
         );
         if (confirmed._tag === "Failure" || !confirmed.value) return;
-        const threadProjects = new Map(
-          threads.map(
-            (thread) =>
-              [
-                sidebarGroupThreadKey(thread),
-                { environmentId: thread.environmentId, projectId: thread.projectId },
-              ] as const,
-          ),
-        );
-        await updateSidebarGroups((state) => deleteSidebarGroup(state, group.id, threadProjects));
+        await updateSidebarGroups((state) => deleteSidebarGroup(state, group.id));
       })();
     },
   );
@@ -1502,7 +1503,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             : parseMoveToGroupSelection(PROJECT_GROUP_MENU, clicked.value);
         if (groupTarget) {
           void applyMoveToGroup(groupTarget, (state, groupId) =>
-            assignSidebarProjects(state, group.memberProjectRefs, groupId),
+            assignSidebarProjects(state, group.memberProjectRefs, groupId, group.projectKey),
           );
           return;
         }
@@ -2965,7 +2966,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           if (threadProjectGroup) {
             const refs = threadProjectGroup.memberProjectRefs;
             void applyMoveToGroup(projectGroupTarget, (state, groupId) =>
-              assignSidebarProjects(state, refs, groupId),
+              assignSidebarProjects(state, refs, groupId, threadProjectGroup.projectKey),
             );
           }
           return;

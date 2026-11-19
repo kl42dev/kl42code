@@ -2,17 +2,12 @@ import type { SidebarGroup, SidebarGroupAssignments } from "@t3tools/contracts/s
 
 import type { EnvironmentThreadShell } from "./models.ts";
 
-/**
- * Personal sidebar groups. Membership is keyed by concrete environment-scoped ids, so the same
- * project or thread id in two environments never collides, and a logical project combined
- * across checkouts is assigned per concrete checkout. A thread's own assignment, including
- * "ungrouped", wins over its project's.
- */
-export const SIDEBAR_GROUP_UNGROUPED = "ungrouped";
+const SIDEBAR_GROUP_UNGROUPED = "ungrouped";
 
 export interface SidebarGroupsState {
   readonly groups: ReadonlyArray<SidebarGroup>;
   readonly assignments: SidebarGroupAssignments;
+  readonly projectKeysByRef?: ReadonlyMap<string, string>;
 }
 
 interface ProjectRef {
@@ -27,11 +22,28 @@ interface ThreadRef {
 }
 
 function sidebarGroupProjectKey(ref: ProjectRef): string {
-  return `project:${ref.environmentId}:${ref.projectId}`;
+  return `project:${JSON.stringify([ref.environmentId, ref.projectId])}`;
 }
 
-export function sidebarGroupThreadKey(thread: Pick<ThreadRef, "environmentId" | "id">): string {
-  return `thread:${thread.environmentId}:${thread.id}`;
+function sidebarGroupThreadKey(thread: Pick<ThreadRef, "environmentId" | "id">): string {
+  return `thread:${JSON.stringify([thread.environmentId, thread.id])}`;
+}
+
+function logicalProjectAssignmentKey(key: string): string {
+  return `logical-project:${key}`;
+}
+
+export function indexSidebarGroupProjects(
+  projects: ReadonlyArray<{
+    readonly key: string;
+    readonly memberProjectRefs: readonly ProjectRef[];
+  }>,
+): ReadonlyMap<string, string> {
+  const keys = new Map<string, string>();
+  for (const project of projects) {
+    for (const ref of project.memberProjectRefs) keys.set(sidebarGroupProjectKey(ref), project.key);
+  }
+  return keys;
 }
 
 /** Groups apply only while the Labs switch is on and at least one group exists. */
@@ -39,13 +51,29 @@ export function sidebarGroupsActive(enabled: boolean, state: SidebarGroupsState)
   return enabled && state.groups.length > 0;
 }
 
+const groupIdsByGroups = new WeakMap<ReadonlyArray<SidebarGroup>, ReadonlySet<string>>();
+
 function knownGroupId(state: SidebarGroupsState, value: string | undefined): string | null {
   if (value === undefined || value === SIDEBAR_GROUP_UNGROUPED) return null;
-  return state.groups.some((group) => group.id === value) ? value : null;
+  let groupIds = groupIdsByGroups.get(state.groups);
+  if (groupIds === undefined) {
+    groupIds = new Set(state.groups.map((group) => group.id));
+    groupIdsByGroups.set(state.groups, groupIds);
+  }
+  return groupIds.has(value) ? value : null;
 }
 
 function projectGroupId(state: SidebarGroupsState, ref: ProjectRef): string | null {
-  return knownGroupId(state, state.assignments[sidebarGroupProjectKey(ref)]);
+  const refKey = sidebarGroupProjectKey(ref);
+  const explicit = state.assignments[refKey];
+  if (explicit === SIDEBAR_GROUP_UNGROUPED) return null;
+  const logicalKey = state.projectKeysByRef?.get(refKey);
+  return (
+    knownGroupId(state, explicit) ??
+    (logicalKey === undefined
+      ? null
+      : knownGroupId(state, state.assignments[logicalProjectAssignmentKey(logicalKey)]))
+  );
 }
 
 /** The group a thread shows in, or null for Ungrouped. A stale group id falls back to the project. */
@@ -90,25 +118,26 @@ export function partitionSidebarGroups<T extends ThreadRef>(
   return { grouped, ungrouped };
 }
 
-/** `groupId` null moves every checkout to Ungrouped. Threads with their own assignment stay put. */
 export function assignSidebarProjects(
   state: SidebarGroupsState,
   refs: ReadonlyArray<ProjectRef>,
   groupId: string | null,
+  logicalProjectKey?: string,
 ): SidebarGroupsState {
   const assignments = { ...state.assignments };
-  for (const ref of refs) {
-    const key = sidebarGroupProjectKey(ref);
+  // The logical assignment covers newly discovered checkouts. Concrete assignments survive a
+  // change in the project's grouping mode.
+  if (logicalProjectKey !== undefined) {
+    const key = logicalProjectAssignmentKey(logicalProjectKey);
     if (groupId === null) delete assignments[key];
     else assignments[key] = groupId;
   }
-  return { groups: state.groups, assignments };
+  for (const ref of refs) {
+    assignments[sidebarGroupProjectKey(ref)] = groupId ?? SIDEBAR_GROUP_UNGROUPED;
+  }
+  return { ...state, assignments };
 }
 
-/**
- * `groupId` null puts threads in Ungrouped: an explicit "ungrouped" where the project would
- * otherwise pull the thread into a group, and no entry where it would not.
- */
 export function assignSidebarThreads(
   state: SidebarGroupsState,
   threads: ReadonlyArray<ThreadRef>,
@@ -116,21 +145,9 @@ export function assignSidebarThreads(
 ): SidebarGroupsState {
   const assignments = { ...state.assignments };
   for (const thread of threads) {
-    const key = sidebarGroupThreadKey(thread);
-    if (groupId !== null) {
-      assignments[key] = groupId;
-    } else if (
-      projectGroupId(state, {
-        environmentId: thread.environmentId,
-        projectId: thread.projectId,
-      }) !== null
-    ) {
-      assignments[key] = SIDEBAR_GROUP_UNGROUPED;
-    } else {
-      delete assignments[key];
-    }
+    assignments[sidebarGroupThreadKey(thread)] = groupId ?? SIDEBAR_GROUP_UNGROUPED;
   }
-  return { groups: state.groups, assignments };
+  return { ...state, assignments };
 }
 
 export function createSidebarGroup(
@@ -139,35 +156,21 @@ export function createSidebarGroup(
 ): SidebarGroupsState {
   const name = group.name.trim();
   if (name.length === 0 || state.groups.some((existing) => existing.id === group.id)) return state;
-  return { groups: [...state.groups, { id: group.id, name }], assignments: state.assignments };
+  return { ...state, groups: [...state.groups, { id: group.id, name }] };
 }
 
-/**
- * Removes the group and only its sidebar membership; projects and threads are untouched. Its
- * displayed members land in Ungrouped: a thread assigned to it gets an explicit "ungrouped" when
- * its project sits in another group, so deleting never moves it somewhere else. `threadProjects`
- * names each thread's project; a thread it does not know is made explicitly Ungrouped.
- */
-export function deleteSidebarGroup(
-  state: SidebarGroupsState,
-  groupId: string,
-  threadProjects: ReadonlyMap<string, ProjectRef>,
-): SidebarGroupsState {
+export function deleteSidebarGroup(state: SidebarGroupsState, groupId: string): SidebarGroupsState {
   const groups = state.groups.filter((group) => group.id !== groupId);
-  const remaining: SidebarGroupsState = { groups, assignments: state.assignments };
   const assignments: Record<string, string> = {};
   for (const [key, value] of Object.entries(state.assignments)) {
     if (value !== groupId) {
       assignments[key] = value;
-      continue;
-    }
-    if (!key.startsWith("thread:")) continue;
-    const project = threadProjects.get(key);
-    if (project === undefined || projectGroupId(remaining, project) !== null) {
+    } else if (key.startsWith("thread:") || key.startsWith("project:")) {
+      // A concrete member may otherwise inherit a different logical assignment on reconnect.
       assignments[key] = SIDEBAR_GROUP_UNGROUPED;
     }
   }
-  return { groups, assignments };
+  return { ...state, groups, assignments };
 }
 
 export type SidebarGroupStatus = "action" | "running";
@@ -192,14 +195,6 @@ function threadNeedsAction(thread: StatusThread): boolean {
   );
 }
 
-const ACTIVE_RUN_STATUSES: ReadonlySet<string> = new Set([
-  "preparing",
-  "queued",
-  "starting",
-  "running",
-  "waiting",
-]);
-
 /**
  * A collapsed group's indicator. A needed action outranks a running agent: the run finishes on
  * its own, the action waits for the user. Idle groups have none. Stops at the first action.
@@ -210,9 +205,7 @@ export function resolveSidebarGroupStatus(
   let running = false;
   for (const thread of threads) {
     if (threadNeedsAction(thread)) return "action";
-    if (!running && thread.runtime != null && ACTIVE_RUN_STATUSES.has(thread.runtime.status)) {
-      running = true;
-    }
+    if (thread.runtime?.status === "running") running = true;
   }
   return running ? "running" : null;
 }

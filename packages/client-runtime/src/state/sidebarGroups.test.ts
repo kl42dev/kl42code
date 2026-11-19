@@ -2,16 +2,15 @@ import { ProviderInstanceId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
-  SIDEBAR_GROUP_UNGROUPED,
   assignSidebarProjects,
   assignSidebarThreads,
   createSidebarGroup,
   deleteSidebarGroup,
+  indexSidebarGroupProjects,
   partitionSidebarGroups,
   resolveSidebarGroupStatus,
   resolveSidebarProjectGroupId,
   resolveSidebarThreadGroupId,
-  sidebarGroupThreadKey,
   sidebarGroupsActive,
   type SidebarGroupsState,
 } from "./sidebarGroups.ts";
@@ -59,17 +58,20 @@ describe("sidebar group membership", () => {
       "talkyto",
     );
     state = assignSidebarThreads(state, [laptopThread], null);
-    expect(state.assignments[sidebarGroupThreadKey(laptopThread)]).toBe(SIDEBAR_GROUP_UNGROUPED);
     expect(resolveSidebarThreadGroupId(state, laptopThread)).toBeNull();
     expect(resolveSidebarThreadGroupId(state, laptopSibling)).toBe("talkyto");
 
-    // Ungrouping a thread whose project has no group leaves no entry behind.
     const plain = assignSidebarThreads(
-      assignSidebarThreads(withGroups("devops"), [serverThread], "devops"),
+      assignSidebarThreads(withGroups("devops", "talkyto"), [serverThread], "devops"),
       [serverThread],
       null,
     );
-    expect(plain.assignments).toEqual({});
+    const movedProject = assignSidebarProjects(
+      plain,
+      [{ environmentId: serverThread.environmentId, projectId: serverThread.projectId }],
+      "talkyto",
+    );
+    expect(resolveSidebarThreadGroupId(movedProject, serverThread)).toBeNull();
   });
 
   it("assigns every checkout of a combined project and reads a shared group only when all agree", () => {
@@ -82,8 +84,27 @@ describe("sidebar group membership", () => {
     state = assignSidebarProjects(state, [refs[1]!], "other");
     expect(resolveSidebarProjectGroupId(state, refs)).toBeUndefined();
     state = assignSidebarProjects(state, refs, null);
-    expect(state.assignments).toEqual({});
     expect(resolveSidebarProjectGroupId(state, refs)).toBeNull();
+  });
+
+  it("inherits a logical project assignment when another checkout is discovered", () => {
+    const local = { environmentId: laptopThread.environmentId, projectId: laptopThread.projectId };
+    const remote = { environmentId: serverThread.environmentId, projectId: serverThread.projectId };
+    const key = "github.com/example/talkyto";
+    const assigned = assignSidebarProjects(withGroups("talkyto"), [local], "talkyto", key);
+    const projectKeysByRef = indexSidebarGroupProjects([
+      { key, memberProjectRefs: [local, remote] },
+    ]);
+    const state = { ...assigned, projectKeysByRef };
+    expect(
+      partitionSidebarGroups(state, [laptopThread, serverThread]).grouped.get("talkyto"),
+    ).toEqual([laptopThread, serverThread]);
+    expect(resolveSidebarProjectGroupId(state, [local, remote])).toBe("talkyto");
+    const moved = assignSidebarProjects(state, [local], null, key);
+    expect(partitionSidebarGroups(moved, [laptopThread, serverThread]).ungrouped).toEqual([
+      laptopThread,
+      serverThread,
+    ]);
   });
 
   it("partitions in input order and renders each thread once", () => {
@@ -109,10 +130,7 @@ describe("sidebar group membership", () => {
   });
 
   it("ignores assignments to a missing group, and is inactive without groups or when off", () => {
-    const stale: SidebarGroupsState = {
-      groups: [],
-      assignments: { [sidebarGroupThreadKey(laptopThread)]: "gone" },
-    };
+    const stale = assignSidebarThreads(EMPTY, [laptopThread], "gone");
     expect(resolveSidebarThreadGroupId(stale, laptopThread)).toBeNull();
     expect(sidebarGroupsActive(true, EMPTY)).toBe(false);
     expect(sidebarGroupsActive(false, withGroups("a"))).toBe(false);
@@ -135,31 +153,29 @@ describe("deleting a sidebar group", () => {
   it("puts its members in Ungrouped without moving them into another group", () => {
     let state = assignSidebarProjects(withGroups("talkyto", "devops"), [p1], "talkyto");
     state = assignSidebarThreads(state, [laptopThread, serverThread], "devops");
-    const threadProjects = new Map([
-      [sidebarGroupThreadKey(laptopThread), p1],
-      [sidebarGroupThreadKey(serverThread), { environmentId: "server", projectId: "p1" }],
-    ]);
-    const deleted = deleteSidebarGroup(state, "devops", threadProjects);
+    const deleted = deleteSidebarGroup(state, "devops");
     expect(deleted.groups.map((group) => group.id)).toEqual(["talkyto"]);
     // Its project is in talkyto, so the thread is held in Ungrouped explicitly.
     expect(resolveSidebarThreadGroupId(deleted, laptopThread)).toBeNull();
-    // No other group would claim this one, so its entry is dropped.
-    expect(deleted.assignments[sidebarGroupThreadKey(serverThread)]).toBeUndefined();
+    expect(resolveSidebarThreadGroupId(deleted, serverThread)).toBeNull();
     expect(resolveSidebarThreadGroupId(deleted, laptopSibling)).toBe("talkyto");
   });
 
-  it("drops project membership and makes unknown threads explicitly Ungrouped", () => {
+  it("drops project membership and keeps a detached thread Ungrouped on reconnect", () => {
+    const detached = { environmentId: "elsewhere", id: "tx", projectId: "px" };
     const state = assignSidebarThreads(
-      assignSidebarProjects(withGroups("talkyto"), [p1], "talkyto"),
-      [{ environmentId: "elsewhere", id: "tx", projectId: "px" }],
+      assignSidebarProjects(withGroups("talkyto", "ops"), [p1], "talkyto", "repo"),
+      [detached],
       "talkyto",
     );
-    const deleted = deleteSidebarGroup(state, "talkyto", new Map());
-    expect(deleted).toEqual({
-      groups: [],
-      assignments: { "thread:elsewhere:tx": SIDEBAR_GROUP_UNGROUPED },
-    });
+    const deleted = deleteSidebarGroup(state, "talkyto");
     expect(resolveSidebarThreadGroupId(deleted, laptopThread)).toBeNull();
+    const ref = { environmentId: detached.environmentId, projectId: detached.projectId };
+    const projectKeysByRef = indexSidebarGroupProjects([{ key: "repo", memberProjectRefs: [ref] }]);
+    expect(resolveSidebarProjectGroupId({ ...deleted, projectKeysByRef }, [ref])).toBeNull();
+    expect(
+      resolveSidebarThreadGroupId(assignSidebarProjects(deleted, [ref], "ops"), detached),
+    ).toBeNull();
   });
 });
 
@@ -185,6 +201,9 @@ describe("sidebar group status", () => {
 
   it("prefers a needed action over a running agent and stays quiet when idle", () => {
     expect(resolveSidebarGroupStatus([idle, idle])).toBeNull();
+    expect(
+      resolveSidebarGroupStatus([{ ...idle, runtime: { ...running.runtime, status: "queued" } }]),
+    ).toBeNull();
     expect(resolveSidebarGroupStatus([idle, running])).toBe("running");
     expect(resolveSidebarGroupStatus([running, { ...idle, hasPendingApprovals: true }])).toBe(
       "action",
