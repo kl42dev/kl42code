@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off -- tests swap entries at the staging helper's request boundary.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
+import * as NodeUtil from "node:util";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
@@ -204,10 +205,16 @@ function interposeStaging(hook: {
   let fired = false;
   const answered = Promise.withResolvers<void>();
   spawnHook.current = (child) => {
-    const send = child.send.bind(child) as (message: unknown) => boolean;
-    child.send = ((message: { op: string; name?: string; path?: string }) => {
+    const send = child.send.bind(child) as (
+      message: unknown,
+      callback?: (error: Error | null) => void,
+    ) => boolean;
+    child.send = ((
+      message: { op: string; name?: string; path?: string },
+      callback?: (error: Error | null) => void,
+    ) => {
       if (fired || message.op !== hook.op || !hook.matches(message.name ?? message.path ?? "")) {
-        return send(message);
+        return send(message, callback);
       }
       fired = true;
       void Promise.resolve(hook.before()).then(() => {
@@ -215,7 +222,7 @@ function interposeStaging(hook: {
           hook.after?.();
           answered.resolve();
         });
-        send(message);
+        send(message, callback);
       });
       return true;
     }) as typeof child.send;
@@ -937,15 +944,45 @@ describe("LibraryProjection", () => {
     }).pipe(Effect.provide(projectionLayer(store)));
   });
 
-  it.effect("never reports a projection path that became a link while it was verified", () => {
+  it.live("contains both the failed spawn and its subsequent IPC failure", () => {
+    const stagingModule = new URL("./libraryProjectionStaging.ts", import.meta.url).href;
+    const program = [
+      "import assert from 'node:assert/strict';",
+      "const { makeStagingTree } = await import(process.argv[1]);",
+      "const root = process.argv[2];",
+      "const tree = makeStagingTree('linux', {",
+      "  executable: root + '/missing-helper', isExecutable: false, environment: {},",
+      "});",
+      "await assert.rejects(tree.openRoot(root), { code: 'ENOENT' });",
+      "await tree.close();",
+      "process.stdout.write('closed');",
+    ].join("\n");
+    return Effect.gen(function* () {
+      const root = yield* stagingRoot();
+      const { stdout, stderr } = yield* Effect.promise(() =>
+        NodeUtil.promisify(NodeChildProcess.execFile)(
+          process.execPath,
+          ["--input-type=module", "-e", program, stagingModule, root],
+          { env: {} },
+        ),
+      );
+      expect(stdout).toBe("closed");
+      expect(stderr).not.toContain("Unhandled");
+    }).pipe(Effect.provide(NodeServices.layer));
+  });
+
+  it.effect.each([
+    { op: "walk", matches: (name: string) => /\/omp\/[0-9a-f]{32}$/.test(name) },
+    { op: "read", matches: (name: string) => name === "checklist.md" },
+  ])("never reports a projection path that became a link during $op", ({ op, matches }) => {
     const store = storeOf(baseTree());
     const [revisionId] = [...store.keys()] as [LibraryRevisionId];
     return Effect.gen(function* () {
       const projection = yield* LibraryProjection.LibraryProjection;
       const root = yield* stagingRoot();
       using hook = interposeStaging({
-        op: "walk",
-        matches: (path) => /\/omp\/[0-9a-f]{32}$/.test(path),
+        op,
+        matches,
         before: () => {
           const final = `${root}/omp/${NodeFS.readdirSync(`${root}/omp`)[0]}`;
           NodeFS.renameSync(final, `${root}/saved-projection`);

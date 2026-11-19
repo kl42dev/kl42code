@@ -55,14 +55,17 @@ const unsafe = (reason: string) => new UnsafeStagingEntry({ reason });
 
 /**
  * Staging for one prepare: every operation names one entry in a directory identified by device
- * and inode. It records what it created; `close` removes the unpublished entries, never
- * recursively and never one that was replaced. Linux and Darwin only.
+ * and inode. Cleanup checks recorded identities and removes entries without recursive deletion.
  */
 export function makeStagingTree(platform: NodeJS.Platform, launch: StagingLaunch) {
   if (platform !== "linux" && platform !== "darwin") return null;
   let helper: NodeChildProcess.ChildProcess | null = null;
-  let exited = Promise.resolve();
-  let answer: { resolve: (value: unknown) => void; reject: (cause: unknown) => void } | null = null;
+  const children = new Map<NodeChildProcess.ChildProcess, Promise<void>>();
+  let answer: {
+    readonly child: NodeChildProcess.ChildProcess;
+    readonly resolve: (value: unknown) => void;
+    readonly reject: (cause: unknown) => void;
+  } | null = null;
   let queue: Promise<unknown> = Promise.resolve();
   let closing = false;
   let here: Identity | null = null;
@@ -70,7 +73,18 @@ export function makeStagingTree(platform: NodeJS.Platform, launch: StagingLaunch
   let unpublished: Array<Created> = [];
   const inFlight = new Set<Promise<unknown>>();
 
-  const start = () => {
+  const lost = (child: NodeChildProcess.ChildProcess, cause: unknown) => {
+    if (helper === child) {
+      helper = null;
+      here = null;
+    }
+    const pending = answer;
+    if (pending?.child !== child) return;
+    answer = null;
+    pending.reject(cause);
+  };
+
+  const start = async () => {
     const child = NodeChildProcess.spawn(
       launch.executable,
       launch.isExecutable ? ["__library-staging"] : ["-e", LIBRARY_STAGING_HELPER_SOURCE],
@@ -81,35 +95,56 @@ export function makeStagingTree(platform: NodeJS.Platform, launch: StagingLaunch
         stdio: ["ignore", "ignore", "inherit", "ipc"],
       },
     );
-    // "close" does not follow a disconnect; a child that never spawned emits only "error".
-    exited = new Promise((resolve) => {
-      child.once("exit", () => resolve());
-      child.once("error", () => resolve());
-    });
-    const lost = (cause: unknown) => {
-      if (helper === child) helper = null;
-      here = null;
-      answer?.reject(cause);
-      answer = null;
+    helper = child;
+    const started = Promise.withResolvers<void>();
+    const exited = Promise.withResolvers<void>();
+    children.set(child, exited.promise);
+    const finish = () => {
+      children.delete(child);
+      exited.resolve();
     };
-    child.once("error", lost);
-    child.once("exit", () => lost(new Error("Library staging helper exited.")));
+    child.once("spawn", () => started.resolve());
+    child.on("error", (cause) => {
+      lost(child, cause);
+      started.reject(cause);
+      if (child.pid === undefined) finish();
+    });
+    child.once("disconnect", () => lost(child, new Error("Library staging helper disconnected.")));
+    child.once("exit", () => {
+      lost(child, new Error("Library staging helper exited."));
+      finish();
+    });
     child.on("message", (message: Response) => {
       const pending = answer;
+      if (pending?.child !== child) return;
       answer = null;
-      if (message.ok) pending?.resolve(message.value);
-      else if (message.unsafe) pending?.reject(unsafe(message.message ?? "unsafe staging entry"));
-      else pending?.reject(Object.assign(new Error(message.message), { code: message.code }));
+      if (message.ok) pending.resolve(message.value);
+      else if (message.unsafe) pending.reject(unsafe(message.message ?? "unsafe staging entry"));
+      else pending.reject(Object.assign(new Error(message.message), { code: message.code }));
     });
+    await started.promise;
     return child;
   };
 
-  const send = <A>(message: Record<string, unknown>) =>
-    new Promise<A>((resolve, reject) => {
-      helper ??= start();
-      answer = { resolve: resolve as (value: unknown) => void, reject };
-      helper.send(message);
+  const send = async <A>(message: Record<string, unknown>): Promise<A> => {
+    const child = helper ?? (await start());
+    return new Promise<A>((resolve, reject) => {
+      const pending = { child, resolve: resolve as (value: unknown) => void, reject };
+      answer = pending;
+      const failedSend = (cause: unknown) => {
+        if (answer !== pending) return;
+        lost(child, cause);
+        if (child.connected) child.disconnect();
+      };
+      try {
+        child.send(message, (error) => {
+          if (error) failedSend(error);
+        });
+      } catch (cause) {
+        failedSend(cause);
+      }
     });
+  };
 
   // The helper's working directory is shared state, so entering a directory and acting in it
   // run as one step that nothing else interleaves with.
@@ -154,12 +189,10 @@ export function makeStagingTree(platform: NodeJS.Platform, launch: StagingLaunch
   };
 
   const walk = (path: string) =>
-    exclusive(async (): Promise<HeldDirectory> => {
-      here = null;
-      const reached = await send<Identity>({ op: "walk", path });
-      here = reached;
-      return { path, ...reached };
-    });
+    exclusive(async (): Promise<HeldDirectory> => ({
+      path,
+      ...(await send<Identity>({ op: "walk", path })),
+    }));
 
   const openExisting = async (parent: HeldDirectory, name: string) => {
     const path = childPath(parent, name);
@@ -227,7 +260,7 @@ export function makeStagingTree(platform: NodeJS.Platform, launch: StagingLaunch
       return renamed;
     }),
 
-    /** Removes the unpublished entries this tree created; anything else stays in place. */
+    /** Attempts non-recursive cleanup of unpublished entries with matching identities. */
     discard: tracked(discard),
 
     /**
@@ -281,7 +314,7 @@ export function makeStagingTree(platform: NodeJS.Platform, launch: StagingLaunch
       },
     ),
 
-    /** The absolute path reaches the directory now, entry by entry, without following links. */
+    /** Observes whether the absolute path reaches the verified directory without following links. */
     confirmPath: tracked(async (path: string, directory: HeldDirectory) => {
       if (!sameEntry(await walk(path), directory)) {
         throw unsafe(`path does not resolve to the verified directory: ${path}`);
@@ -296,9 +329,10 @@ export function makeStagingTree(platform: NodeJS.Platform, launch: StagingLaunch
       closing = true;
       while (inFlight.size > 0) await Promise.allSettled(inFlight);
       await discard();
-      helper?.disconnect();
-      helper = null;
-      await exited;
+      for (const child of children.keys()) {
+        if (child.connected) child.disconnect();
+      }
+      await Promise.all(children.values());
     },
   };
 }

@@ -624,14 +624,13 @@ const make = Effect.gen(function* () {
             path: directory,
           });
         }
-        // Success means the final path, walked without links, is the staging directory and holds
-        // exactly the plan in entries this prepare created. A mismatch is reported and kept.
+        // Check the returned path last, so a link introduced during content verification is rejected.
         yield* step("finalize", directory, async () => {
-          await tree.confirmPath(directory, staging);
           const published = { ...staging, path: directory };
           if (!(await tree.matches(published, expected, { createdHere: true }))) {
             throw new UnsafeStagingEntry({ reason: "published projection differs from its plan" });
           }
+          await tree.confirmPath(directory, staging);
         });
         return finish(false);
       });

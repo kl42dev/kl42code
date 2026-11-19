@@ -8,6 +8,8 @@ export const LIBRARY_STAGING_HELPER_SOURCE = String.raw`
 const fs = process.getBuiltinModule("node:fs");
 const crypto = process.getBuiltinModule("node:crypto");
 const { O_RDONLY, O_WRONLY, O_CREAT, O_EXCL, O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
+// Darwin's no-follow-any flag refuses links in every path component.
+const DARWIN_O_NOFOLLOW_ANY = 0x20000000;
 const uid = BigInt(process.getuid());
 const big = { bigint: true };
 let anchored = false;
@@ -24,9 +26,9 @@ const single = (name) => {
   anchor();
   return name;
 };
-const openDirectory = (name, what) => {
+const openDirectory = (name, what, noFollow = O_NOFOLLOW) => {
   try {
-    return fs.openSync(name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    return fs.openSync(name, O_RDONLY | O_DIRECTORY | noFollow);
   } catch (cause) {
     if (cause.code === "ELOOP" || cause.code === "ENOTDIR") throw unsafe("link or non-directory: " + what);
     throw cause;
@@ -36,20 +38,31 @@ const owned = (stat, what) => {
   if (!stat.isDirectory() || stat.uid !== uid) throw unsafe("not a directory owned by this process: " + what);
   return identity(stat);
 };
-// Opens the entry without following a link, then moves into it and checks that it moved there.
-const into = (name, what) => {
-  const fd = openDirectory(name, what);
-  let stat;
+const walk = (path) => {
+  const names = path.split("/").slice(1);
+  if (!path.startsWith("/") || names.some((name) => name === "" || name === "." || name === "..")) {
+    throw unsafe("not a normalized absolute path: " + path);
+  }
+  if (process.platform === "darwin") {
+    const fd = openDirectory(path, path, DARWIN_O_NOFOLLOW_ANY);
+    try {
+      return owned(fs.fstatSync(fd, big), path);
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+  let fd = openDirectory("/", path);
   try {
-    stat = fs.fstatSync(fd, big);
+    for (const name of names) {
+      const next = openDirectory("/proc/self/fd/" + fd + "/" + name, path);
+      fs.closeSync(fd);
+      fd = next;
+    }
+    if (fs.readlinkSync("/proc/self/fd/" + fd) !== path) throw unsafe("directory was moved: " + path);
+    return owned(fs.fstatSync(fd, big), path);
   } finally {
     fs.closeSync(fd);
   }
-  anchored = false;
-  process.chdir(name);
-  if (!same(fs.statSync(".", big), stat)) throw unsafe("directory was replaced: " + what);
-  anchored = true;
-  return stat;
 };
 const operations = {
   enter({ path, dev, ino }) {
@@ -59,16 +72,7 @@ const operations = {
     anchored = true;
   },
   walk({ path }) {
-    const names = path.split("/").slice(1);
-    if (!path.startsWith("/") || names.some((name) => name === "" || name === "." || name === "..")) {
-      throw unsafe("not a normalized absolute path: " + path);
-    }
-    anchored = false;
-    process.chdir("/");
-    anchored = true;
-    let stat;
-    for (const name of names) stat = into(single(name), path);
-    return owned(stat, path);
+    return walk(path);
   },
   makeDirectory({ name, permissions, exclusive }) {
     try {
@@ -194,7 +198,9 @@ if (typeof process.send === "function") {
         unsafe: cause?.unsafe === true,
       };
     }
-    process.send(response);
+    process.send(response, (error) => {
+      if (error) process.exit(1);
+    });
   });
 } else {
   process.exitCode = 1;
