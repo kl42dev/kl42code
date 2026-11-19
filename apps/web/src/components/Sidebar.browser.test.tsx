@@ -4,32 +4,45 @@ import * as shelfHooks from "../state/olderSettledShelf";
 import { createWorkspaceFocusController, workspaceAreaProps } from "../lib/workspaceFocus";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import {
+  assignSidebarProjects,
+  resolveSidebarProjectGroupId,
+  sidebarGroupThreadKey,
+} from "@t3tools/client-runtime/state/sidebar-groups";
+import {
   DEFAULT_CLIENT_SETTINGS,
   EnvironmentId,
   type LocalApi,
   ProjectId,
+  ProviderInstanceId,
+  RunId,
   ThreadId,
   type ScopedThreadRef,
 } from "@t3tools/contracts";
 import { isMacPlatform } from "@t3tools/shared/keybindings";
+import * as Schema from "effect/Schema";
 import { describe, expect, it, vi } from "vite-plus/test";
-import { userEvent } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 
 import { act, fakeTimers, render } from "../../test/render";
 import { openCommandPalette } from "../commandPaletteBus";
+import { dismissContextMenu, showContextMenuFallback } from "../contextMenuFallback";
 import { makeThreadFixture } from "../test-fixtures";
 import { useHandleNewThread } from "../hooks/useHandleNewThread";
+import { writeLocalStorageValue } from "../hooks/useLocalStorage";
 import { useNowMinute } from "../hooks/useNowMinute";
 import { __setClientSettingsForTests, getClientSettings } from "../hooks/useSettings";
 import { useThreadRouteTarget } from "../hooks/useThreadRouteTarget";
 import { useProjects, useServerConfigs, useQuietThreadShells } from "../state/entities";
+import { useConnectedEnvironmentIds } from "../state/environments";
 import { readEnvironmentScope, useEnvironmentScope } from "../state/session";
 import { useOrchestrationCommand } from "../state/use-orchestration-command";
 import { useTerminalUiStateStore } from "../terminalUiStateStore";
 import { readLocalApi } from "../localApi";
 import type { Project } from "../types";
+import { useUiStateStore } from "../uiStateStore";
 import Sidebar from "./Sidebar";
 import { THREAD_JUMP_HINT_SHOW_DELAY_MS } from "./Sidebar.logic";
+import { THREAD_CONTEXT_DROP_EVENT, threadContextDropTargetProps } from "./chat/threadContextDrag";
 import { SortableThreadRow } from "./sidebar/SidebarThreadRow";
 import { SidebarProvider } from "./ui/sidebar";
 
@@ -38,6 +51,7 @@ vi.mock(import("../state/olderSettledShelf"), async (original) => {
   return { ...actual, useOlderSettledShelf: vi.fn(actual.useOlderSettledShelf) };
 });
 vi.mock("../state/entities", { spy: true });
+vi.mock("../state/environments", { spy: true });
 vi.mock("../hooks/useHandleNewThread", { spy: true });
 vi.mock("../hooks/useNowMinute", { spy: true });
 vi.mock("../hooks/useThreadRouteTarget", { spy: true });
@@ -301,6 +315,246 @@ describe("sidebar thread menu", () => {
     await vi.waitFor(() => expect(show).toHaveBeenCalledTimes(2));
     expect(show.mock.lastCall?.[2]).toBe("mouse");
   });
+});
+
+function pointer(type: string, x: number, y: number) {
+  return new PointerEvent(type, {
+    bubbles: true,
+    cancelable: true,
+    pointerId: 1,
+    isPrimary: true,
+    button: 0,
+    buttons: type === "pointerup" ? 0 : 1,
+    clientX: x,
+    clientY: y,
+  });
+}
+
+function installTestAppCss() {
+  const style = document.createElement("style");
+  style.textContent = appCss;
+  document.head.append(style);
+  return { [Symbol.dispose]: () => style.remove() };
+}
+
+it.each(["flat", "folders"] as const)(
+  "drags an independently grouped thread out of the %s sidebar until its row disappears",
+  async (mode) => {
+    await page.viewport(1400, 900);
+    using stack = new DisposableStack();
+    using _css = installTestAppCss();
+    const previousSettings = getClientSettings();
+    stack.defer(() => __setClientSettingsForTests(previousSettings));
+    const activeProject = project("active");
+    const [selected, member] = [threadShell(activeProject.id, 0), threadShell(activeProject.id, 1)];
+    const threadRef = { environmentId: activeProject.environmentId, threadId: selected.id };
+    const groupId = `drag-${mode}`;
+    const collapseKey = "t3code:sidebar:collapsed-groups";
+    const previousCollapse = localStorage.getItem(collapseKey);
+    stack.defer(() => {
+      if (previousCollapse === null) localStorage.removeItem(collapseKey);
+      else localStorage.setItem(collapseKey, previousCollapse);
+    });
+    localStorage.removeItem(collapseKey);
+    __setClientSettingsForTests({
+      ...DEFAULT_CLIENT_SETTINGS,
+      boringSidebarEnabled: mode === "folders",
+      sidebarGroupsEnabled: true,
+      sidebarGroups: [{ id: groupId, name: "Operations" }],
+      sidebarGroupAssignments: { [sidebarGroupThreadKey(member)]: groupId },
+    });
+    vi.mocked(useProjects).mockReturnValue([activeProject]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([selected, member]);
+    vi.mocked(useThreadRouteTarget).mockReturnValue({ kind: "server", threadRef });
+    vi.mocked(useConnectedEnvironmentIds).mockReturnValue([activeProject.environmentId]);
+    vi.mocked(useEnvironmentScope).mockReturnValue(true);
+    vi.mocked(useServerConfigs).mockReturnValue(
+      new Map([
+        [activeProject.environmentId, { scratchWorkspaceRoot: null } as EnvironmentServerConfig],
+      ]),
+    );
+    await using screen = await render(
+      <SidebarProvider>
+        <div style={{ width: 260, height: 700, display: "flex", flexDirection: "column" }}>
+          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+        </div>
+        <div
+          {...threadContextDropTargetProps()}
+          data-testid="context-drop"
+          style={{ position: "fixed", top: 10, right: 10, width: 100, height: 100 }}
+        />
+      </SidebarProvider>,
+    );
+    const target = screen.getByTestId("context-drop").element() as HTMLElement;
+    const bounds = target.getBoundingClientRect();
+    const x = bounds.x + 10;
+    const y = bounds.y + 10;
+    const row = screen.getByRole("button", { name: /^Thread 1\b/ });
+    await expect.element(row).toBeVisible();
+    const onDrop = vi.fn();
+    target.addEventListener(THREAD_CONTEXT_DROP_EVENT, onDrop);
+    using _release = {
+      [Symbol.dispose]: () => {
+        document.dispatchEvent(pointer("pointerup", -100, 100));
+        target.removeEventListener(THREAD_CONTEXT_DROP_EVENT, onDrop);
+      },
+    };
+    const dragOut = async () => {
+      const source = row.element();
+      const bounds = source.getBoundingClientRect();
+      await act(() => {
+        source.dispatchEvent(pointer("pointerdown", bounds.x + 10, bounds.y + 10));
+        document.dispatchEvent(pointer("pointermove", bounds.x + 30, bounds.y + 10));
+      });
+      await act(() => document.dispatchEvent(pointer("pointermove", x, y)));
+      expect(target).toHaveAttribute("data-thread-context-over", "true");
+    };
+
+    await dragOut();
+    await act(() => document.dispatchEvent(pointer("pointerup", x, y)));
+    expect(onDrop.mock.calls.map(([event]) => (event as CustomEvent).detail)).toEqual([
+      [{ environmentId: member.environmentId, threadId: member.id }],
+    ]);
+    expect(row.element()).toHaveAttribute("data-sidebar-parent", `group:${groupId}`);
+    if (mode === "folders") {
+      await expect
+        .element(screen.getByTestId("sidebar-row-folder").filter({ hasText: selected.title }))
+        .toBeVisible();
+    }
+
+    await dragOut();
+    await act(() =>
+      writeLocalStorageValue(collapseKey, [groupId], [], Schema.Array(Schema.String)),
+    );
+    await expect.element(row).not.toBeInTheDocument();
+    expect(target).not.toHaveAttribute("data-thread-context-over");
+    await act(() => document.dispatchEvent(pointer("pointerup", x, y)));
+    expect(onDrop).toHaveBeenCalledOnce();
+  },
+);
+
+it.each(["flat", "folders"] as const)(
+  "keeps project actions reachable for an empty project in the %s sidebar",
+  async (mode) => {
+    await page.viewport(1400, 900);
+    using stack = new DisposableStack();
+    using _css = installTestAppCss();
+    const previousSettings = getClientSettings();
+    const previousScope = useUiStateStore.getState().sidebarProjectScopeKeys;
+    stack.defer(() => __setClientSettingsForTests(previousSettings));
+    stack.defer(() => useUiStateStore.getState().setSidebarProjectScopeKeys(previousScope));
+    stack.defer(() => dismissContextMenu());
+    useUiStateStore.getState().setSidebarProjectScopeKeys([]);
+    const empty = project("Empty project");
+    const projectRef = { environmentId: empty.environmentId, projectId: empty.id };
+    const groupId = `empty-project-${mode}`;
+    const groups = [{ id: groupId, name: "Operations" }];
+    __setClientSettingsForTests({
+      ...DEFAULT_CLIENT_SETTINGS,
+      boringSidebarEnabled: mode === "folders",
+      sidebarGroupsEnabled: true,
+      sidebarGroups: groups,
+      sidebarGroupAssignments:
+        mode === "folders"
+          ? assignSidebarProjects({ groups, assignments: {} }, [projectRef], groupId).assignments
+          : {},
+    });
+    vi.mocked(useProjects).mockReturnValue([empty]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([]);
+    vi.mocked(useThreadRouteTarget).mockReturnValue(null);
+    vi.mocked(useServerConfigs).mockReturnValue(new Map());
+    vi.mocked(readLocalApi).mockReturnValue({
+      contextMenu: { show: showContextMenuFallback },
+      persistence: { setClientSettings: async () => {} },
+    } as unknown as LocalApi);
+    await using screen = await render(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+    );
+    await userEvent.click(screen.getByLabelText("Filter threads by project"));
+    const option = page.getByRole("option", { name: "Empty project", exact: true });
+    await expect.element(option).toBeVisible();
+    if (mode === "flat") {
+      await userEvent.click(option, { button: "right" });
+      const move = page.getByRole("menuitem", { name: "Move to Group", exact: true });
+      expect(move.element()).toBeVisible();
+      await userEvent.click(move);
+      await userEvent.click(page.getByRole("menuitemradio", { name: "Operations" }));
+      await vi.waitFor(() => {
+        const settings = getClientSettings();
+        expect(
+          resolveSidebarProjectGroupId(
+            { groups: settings.sidebarGroups, assignments: settings.sidebarGroupAssignments },
+            [projectRef],
+          ),
+        ).toBe(groupId);
+      });
+    } else {
+      await userEvent.click(option);
+      await expect
+        .element(screen.getByLabelText("Filter threads by project: Empty project"))
+        .toBeVisible();
+      expect(
+        screen.getByRole("button", { name: "New thread in Empty project" }).element(),
+      ).toBeInTheDocument();
+    }
+  },
+);
+
+it("keeps a collapsed group's action status when its approval thread is open", async () => {
+  using stack = new DisposableStack();
+  const previousSettings = getClientSettings();
+  stack.defer(() => __setClientSettingsForTests(previousSettings));
+  const activeProject = project("active");
+  const approval = { ...threadShell(activeProject.id, 0), hasPendingApprovals: true };
+  const running = {
+    ...threadShell(activeProject.id, 1),
+    runtime: {
+      status: "running" as const,
+      activeRunId: RunId.make("active-run"),
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      providerName: "Codex",
+      lastError: null,
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    },
+  };
+  const threadRef = { environmentId: activeProject.environmentId, threadId: approval.id };
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    sidebarGroupsEnabled: true,
+    sidebarGroups: [{ id: "approval-group", name: "Operations" }],
+    sidebarGroupAssignments: {
+      [sidebarGroupThreadKey(approval)]: "approval-group",
+      [sidebarGroupThreadKey(running)]: "approval-group",
+    },
+  });
+  vi.mocked(useProjects).mockReturnValue([activeProject]);
+  vi.mocked(useQuietThreadShells).mockReturnValue([approval, running]);
+  vi.mocked(useThreadRouteTarget).mockReturnValue({ kind: "server", threadRef });
+  vi.mocked(useHandleNewThread).mockReturnValue({
+    activeDraftThread: null,
+    activeThread: null,
+    defaultProjectRef: { environmentId: activeProject.environmentId, projectId: activeProject.id },
+    defaultProjectFallbackReady: true,
+    handleNewThread: vi.fn().mockResolvedValue(null),
+    routeDraftId: null,
+    routeThreadRef: threadRef,
+  });
+  await using screen = await render(
+    <SidebarProvider>
+      <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+    </SidebarProvider>,
+  );
+  const group = screen.getByRole("button", { name: /^Operations group/ });
+  await expect.element(group).toHaveAttribute("aria-expanded", "true");
+  await act(() => (group.element() as HTMLButtonElement).click());
+  await expect.element(group).toHaveAttribute("aria-expanded", "false");
+  await expect.element(screen.getByText(approval.title)).toBeInTheDocument();
+  await expect.element(screen.getByText(running.title)).not.toBeInTheDocument();
+  await expect
+    .element(screen.getByTestId("sidebar-group-status"))
+    .toHaveAttribute("data-status", "action");
 });
 
 describe("sidebar settled pagination", () => {
