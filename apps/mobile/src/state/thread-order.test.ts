@@ -1,4 +1,8 @@
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+import {
+  sidebarGroupThreadKey,
+  type SidebarGroupsState,
+} from "@t3tools/client-runtime/state/sidebar-groups";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import type { Atom } from "effect/reactivity";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
@@ -12,6 +16,7 @@ import {
   pendingThreadOrderAtom,
 } from "./thread-order";
 import { environmentServerConfigsAtom } from "./server";
+import { mobileSidebarGroupsAtom } from "./sidebar-group-preferences";
 import { steadyNavigationThreadShellsAtom } from "./threads";
 
 vi.mock("./atom-registry", async () => {
@@ -32,6 +37,10 @@ vi.mock("./use-thread-outbox", async () => {
   const { Atom } = await import("effect/reactivity");
   return { queuedThreadKeysAtom: Atom.make(new Set<string>()).pipe(Atom.keepAlive) };
 });
+vi.mock("./sidebar-group-preferences", async () => {
+  const { Atom } = await import("effect/reactivity");
+  return { mobileSidebarGroupsAtom: Atom.make(null).pipe(Atom.keepAlive) };
+});
 
 type ServerConfigs = Atom.Type<typeof environmentServerConfigsAtom>;
 type ServerConfig = ServerConfigs extends ReadonlyMap<EnvironmentId, infer Config> ? Config : never;
@@ -39,6 +48,10 @@ const configsAtom = environmentServerConfigsAtom as Atom.Writable<ServerConfigs,
 const shellsAtom = steadyNavigationThreadShellsAtom as Atom.Writable<
   readonly EnvironmentThreadShell[],
   readonly EnvironmentThreadShell[]
+>;
+const sidebarGroupsAtom = mobileSidebarGroupsAtom as Atom.Writable<
+  SidebarGroupsState | null,
+  SidebarGroupsState | null
 >;
 
 function fixture() {
@@ -74,6 +87,18 @@ function fixture() {
 afterEach(() => appAtomRegistry.reset());
 
 describe("shared mobile pending move", () => {
+  it("releases an order hold when a peer moves into a sidebar group", () => {
+    const { rows, start } = fixture();
+    const move = start();
+    expect(appAtomRegistry.get(pendingThreadOrderAtom)).not.toBeNull();
+    appAtomRegistry.set(sidebarGroupsAtom, {
+      groups: [{ id: "group", name: "Talkyto" }],
+      assignments: { [sidebarGroupThreadKey(rows[0]!)]: "group" },
+    });
+    expect(appAtomRegistry.get(pendingThreadOrderAtom)).toBeNull();
+    expect(move.isPending()).toBe(false);
+  });
+
   it("blocks another pickup after receipts and clears on final canonical upsert", () => {
     const { start, upsert } = fixture();
     const move = start();

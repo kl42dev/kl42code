@@ -1,10 +1,12 @@
 import { threadSearchMatchKey } from "@t3tools/client-runtime/state/thread-search";
+import { sidebarGroupThreadKey } from "@t3tools/client-runtime/state/sidebar-groups";
 import { createInboxReturnTracker } from "@t3tools/client-runtime/state/thread-inbox";
 import { presentThreadShell } from "@t3tools/client-runtime/state/models";
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 import { planPinnedReorder } from "@t3tools/client-runtime/state/thread-sort";
 import {
+  computeThreadMoveAvailability,
   createPendingThreadOrder,
   createThreadMovePlanner,
   threadOrderAfterMove,
@@ -338,6 +340,76 @@ describe("search lists ranked matches", () => {
 });
 
 describe("getThreadListV2OrderedSection", () => {
+  it.each(["active", "pinned"] as const)(
+    "reorders past the next ungrouped %s peer and reserves grouped order keys",
+    (section) => {
+      const orderField = section === "pinned" ? "pinOrderKey" : "activeOrderKey";
+      const threads = ["a", "b", "c", "hidden-first"].map((id, index) =>
+        makeThread({
+          id: ThreadId.make(id),
+          title: id,
+          pinnedAt: section === "pinned" ? NOW : null,
+          [orderField]: ["g", "m", "t", "d"][index],
+        }),
+      );
+      const groups = {
+        state: {
+          groups: [{ id: "g", name: "Talkyto" }],
+          assignments: {
+            [sidebarGroupThreadKey(threads[1]!)]: "g",
+            [sidebarGroupThreadKey(threads[3]!)]: "g",
+          },
+        },
+        collapsedIds: [],
+      };
+      const orderedInput = { threads, section, now: NOW, sidebarGroups: groups.state };
+      const ordered = getThreadListV2OrderedSection(orderedInput);
+      const planning = {
+        allThreads: threads,
+        ordered,
+        section,
+        reorderableEnvironmentIds: new Set([environmentId]),
+      };
+      const availability = computeThreadMoveAvailability(planning);
+      expect(availability.has(`${environmentId}:b`)).toBe(false);
+      const movedId = `${environmentId}:c`;
+      expect(availability.get(movedId)).toEqual({ canMoveUp: true, canMoveDown: false });
+      const assignments = createThreadMovePlanner(planning)(movedId, "up")!;
+      expect(assignments).toHaveLength(1);
+      expect(assignments[0]?.id).toBe(movedId);
+      expect(assignments[0]?.orderKey).toBe("f");
+
+      const layoutInput = { threads, environmentId: null, searchQuery: "", now: NOW, groups };
+      expect(buildThreadListV2Items(layoutInput).items.map(({ thread }) => thread.id)).toEqual([
+        "a",
+        "c",
+      ]);
+      const pendingOrder = createPendingThreadOrder({
+        section,
+        ordered,
+        movedId,
+        direction: "up",
+        assignments,
+      });
+      const moved = threads[2]!;
+      for (const layout of [
+        buildThreadListV2Items({ ...layoutInput, pendingOrder }),
+        buildThreadListV2Items({
+          ...layoutInput,
+          threads: threads.map((thread) =>
+            thread === moved ? { ...moved, [orderField]: assignments[0]!.orderKey } : thread,
+          ),
+        }),
+      ]) {
+        expect(layout.items.map(({ thread }) => thread.id)).toEqual(["c", "a"]);
+        expect(layout.groups[0]?.items.map(({ thread }) => thread.id)).toEqual([
+          "hidden-first",
+          "b",
+        ]);
+      }
+    },
+  );
+
   it("uses each saved order and excludes settled, snoozed, and archived rows", () => {
     const threads = [
       makeThread({ id: ThreadId.make("active-later"), title: "Later", activeOrderKey: "t" }),
@@ -540,7 +612,19 @@ describe("buildThreadListV2Items", () => {
       collapsedIds: [] as string[],
     };
     const threads = [
-      makeThread({ id: ThreadId.make("member"), title: "Member", projectId }),
+      makeThread({
+        id: ThreadId.make("member"),
+        title: "Member",
+        projectId,
+        runtime: {
+          status: "running",
+          activeRunId: RunId.make("active-run"),
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          providerName: "Codex",
+          lastError: null,
+          updatedAt: NOW,
+        },
+      }),
       makeThread({
         id: ThreadId.make("asks"),
         title: "Asks",
@@ -578,10 +662,10 @@ describe("buildThreadListV2Items", () => {
       environmentId: null,
       searchQuery: "",
       now: NOW,
-      selectedThreadKey: `${environmentId}:member`,
+      selectedThreadKey: `${environmentId}:asks`,
       groups: { ...groups, collapsedIds: ["g"] },
     });
-    expect(closed.groups[0]?.items.map((item) => item.thread.title)).toEqual(["Member"]);
+    expect(closed.groups[0]?.items.map((item) => item.thread.title)).toEqual(["Asks"]);
     const header = buildThreadListV2ListItems({
       items: closed.items,
       groups: closed.groups,

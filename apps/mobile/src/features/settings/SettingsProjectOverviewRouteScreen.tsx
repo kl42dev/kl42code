@@ -5,6 +5,7 @@ import { ProjectFavicon } from "../../components/ProjectFavicon";
 import * as Dialog from "../../components/ui/Dialog";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
 import { planProjectRemoval } from "@t3tools/client-runtime/state/projects";
+import { resolveSidebarProjectGroupId } from "@t3tools/client-runtime/state/sidebar-groups";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
@@ -15,6 +16,8 @@ import {
 } from "@t3tools/client-runtime/state/project-grouping";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { useNavigation } from "@react-navigation/native";
+import { useAtomValue } from "@effect/atom-react";
+import { useGT } from "gt-react-native";
 import { useRef, useState } from "react";
 import { Platform, Pressable, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -45,6 +48,17 @@ import { workspaceHasColumns } from "../layout/workspace/workspace-selection-sto
 import { DEFAULT_SETTINGS_PAGE } from "../layout/workspace/workspace-tab-navigation";
 import { readUnloadedThreadCount } from "../../state/olderSettledShelf";
 import { ProjectSetupAssistant } from "./components/ProjectSetupAssistant";
+import { mobileSidebarProjectScopesAtom } from "../../state/sidebar-group-preferences";
+import {
+  buildProjectGroupMenuAction,
+  parseThreadGroupMenuEvent,
+  useMobileSidebarGroups,
+} from "../../state/sidebar-groups";
+import { scopedProjectKey } from "../../lib/scopedEntities";
+import { I18nProvider } from "../../i18n/I18nProvider";
+import { Menu } from "../../components/ui/Menu";
+import { ListRowLayout } from "../../components/ui/ListRowLayout";
+import { SymbolView } from "../../components/ui/AppSymbol";
 
 export function SettingsProjectOverviewRouteScreen() {
   const environmentMenu = useSettingsEnvironmentMenu();
@@ -120,6 +134,52 @@ export function SettingsProjectOverviewRouteScreen() {
         )}
       </ScrollView>
     </SettingsScreen>
+  );
+}
+
+function ProjectSidebarGroupRow(props: { readonly project: EnvironmentProject }) {
+  const gt = useGT();
+  const groups = useMobileSidebarGroups();
+  const scopes = useAtomValue(mobileSidebarProjectScopesAtom);
+  const scope = scopes.get(scopedProjectKey(props.project.environmentId, props.project.id));
+  if (!groups.enabled || scope === undefined) return null;
+  const title = gt("Move Project to Group");
+  const ungroupedLabel = gt("Ungrouped");
+  const currentGroup = resolveSidebarProjectGroupId(groups.state, scope.projectRefs);
+  const currentName =
+    currentGroup === null
+      ? ungroupedLabel
+      : groups.state.groups.find((group) => group.id === currentGroup)?.name;
+  const options = buildProjectGroupMenuAction({
+    state: groups.state,
+    project: scope,
+    title,
+    ungroupedLabel,
+    newGroupLabel: gt("New Group…"),
+  });
+  return (
+    <Menu
+      accessible
+      accessibilityRole="button"
+      accessibilityLabel={[title, currentName].filter(Boolean).join(", ")}
+      title={title}
+      actions={options.subactions ?? []}
+      onPressAction={({ nativeEvent }) => {
+        const destination = parseThreadGroupMenuEvent(nativeEvent.event);
+        if (destination?.scope === "project") groups.moveProject(scope, destination.groupId);
+      }}
+    >
+      <Pressable className="active:opacity-70">
+        <ListRowLayout
+          icon="folder"
+          label={title}
+          detail={currentName}
+          accessory={
+            <SymbolView name="chevron.down" size={14} tintColorClassName="accent-chevron" />
+          }
+        />
+      </Pressable>
+    </Menu>
   );
 }
 
@@ -378,6 +438,9 @@ function ProjectOverviewContent(props: {
       ) : null}
 
       <SettingsSection title="Actions">
+        <I18nProvider>
+          <ProjectSidebarGroupRow project={representative} />
+        </I18nProvider>
         {props.members.map((member) => (
           <ProjectSetupAssistant
             key={`${member.environmentId}:${member.id}`}

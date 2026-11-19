@@ -3,6 +3,7 @@ import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell
 import * as ThreadUndo from "@t3tools/client-runtime/state/thread-undo";
 import { showThreadUndoNotice } from "./thread-undo-notice";
 import { canSnooze } from "@t3tools/client-runtime/state/thread-settled";
+import { resolveSidebarThreadGroupId } from "@t3tools/client-runtime/state/sidebar-groups";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Haptics from "expo-haptics";
@@ -26,6 +27,7 @@ import {
 } from "../../state/threads";
 import { queuedThreadKeysAtom } from "../../state/use-thread-outbox";
 import { useAtomCommand } from "../../state/use-atom-command";
+import { mobileSidebarGroupsAtom } from "../../state/sidebar-group-preferences";
 import {
   beginPendingThreadOrder,
   getPendingThreadOrder,
@@ -607,7 +609,7 @@ export function useThreadListActions(): {
     });
   };
 
-  // Plan against the complete section so filtering does not change a move.
+  // Order is global to the ungrouped section, independent of project and environment filters.
   const reorderPinnedMutation = useAtomCommand(threadEnvironment.reorderPin, {
     reportFailure: false,
   });
@@ -626,6 +628,9 @@ export function useThreadListActions(): {
     );
     if (!current || current.archivedAt !== null) return false;
     thread = current;
+    const sidebarGroups = appAtomRegistry.get(mobileSidebarGroupsAtom);
+    if (sidebarGroups !== null && resolveSidebarThreadGroupId(sidebarGroups, thread) !== null)
+      return false;
     const section =
       typeof direction === "object" && direction.section !== undefined
         ? direction.section
@@ -656,6 +661,7 @@ export function useThreadListActions(): {
       section,
       now: new Date().toISOString(),
       queuedThreadKeys: appAtomRegistry.get(queuedThreadKeysAtom),
+      sidebarGroups,
       settlementEnvironmentIds: new Set(configs.keys()),
       snoozeEnvironmentIds: new Set(configs.keys()),
     });

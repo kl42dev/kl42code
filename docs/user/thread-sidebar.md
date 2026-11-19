@@ -166,8 +166,9 @@ Turn on **Settings → Labs → Groups** on web, desktop, iOS, or Android to col
 single threads into named groups at the top of the sidebar, even when they come from different
 machines. Right-click a thread on web and desktop, or long press it on mobile, and choose
 **Move to Group** for that thread or **Move Project to Group** for every thread in its project,
-now and later. On web and desktop you can also right-click a project folder. Pick a group,
-**Ungrouped**, or **New Group…** to name a new one.
+now and later. On web and desktop you can also right-click a project folder. On mobile, select a
+project in **Settings → Projects** and choose **Move Project to Group**, even for an empty project.
+Pick a group, **Ungrouped**, or **New Group…** to name a new one.
 
 A thread you move on its own stays where you put it, even if its project is in another group.
 Groups hold pinned, active, and working threads; Snoozed and Settled stay below. Click a group to

@@ -31,6 +31,7 @@ import { useThreadSearch } from "../../state/queries";
 import { useThreadListV2ShelfPreferences } from "./use-thread-list-v2-shelf-preferences";
 import { useThreadListNow } from "./use-thread-list-now";
 import { usePendingThreadOrder } from "../../state/thread-order";
+import { mobileSidebarProjectScopesAtom } from "../../state/sidebar-group-preferences";
 import { useThreadListRevealTarget } from "../../state/thread-list-reveal";
 import { threadListEnvironmentsAtom } from "../../state/presentation";
 import {
@@ -274,17 +275,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
   const resolveProviderInstance = useThreadRowProviderInstanceResolver(providersByEnvironmentId);
   const pendingOrder = usePendingThreadOrder();
   const sidebarGroups = useMobileSidebarGroups();
-  const projectRefsByProjectKey = new Map(
-    projectScopes.flatMap((scope) =>
-      scope.projectRefs.map(
-        (projectRef) =>
-          [
-            scopedProjectKey(projectRef.environmentId, projectRef.projectId),
-            scope.projectRefs,
-          ] as const,
-      ),
-    ),
-  );
+  const sidebarProjectScopes = useAtomValue(mobileSidebarProjectScopesAtom);
   const {
     layout: threadListV2Layout,
     items: threadListV2Items,
@@ -508,10 +499,9 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
             onSwipeableClose={handleSwipeableClose}
             onSwipeableWillOpen={handleSwipeableWillOpen}
             simultaneousSwipeGesture={sidebarScrollGesture}
-            projectRefs={
-              projectRefsByProjectKey.get(
-                scopedProjectKey(thread.environmentId, thread.projectId),
-              ) ?? null
+            sidebarProjectScope={
+              sidebarProjectScopes.get(scopedProjectKey(thread.environmentId, thread.projectId)) ??
+              null
             }
           />
         );

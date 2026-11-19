@@ -68,6 +68,7 @@ import { useThreadListNow } from "../threads/use-thread-list-now";
 import { useSearchScrollRestoration } from "../layout/workspace/useSearchScrollRestoration";
 import { useThreadJumpShortcuts } from "../keyboard/threadKeyboardShortcuts";
 import { usePendingThreadOrder } from "../../state/thread-order";
+import { mobileSidebarProjectScopesAtom } from "../../state/sidebar-group-preferences";
 import { useThreadListRevealTarget } from "../../state/thread-list-reveal";
 import { threadListEnvironmentsAtom } from "../../state/presentation";
 import type { PendingNewTask } from "../../state/use-pending-new-tasks";
@@ -419,17 +420,7 @@ function HomeThreadList(props: HomeScreenProps) {
   const resolveProviderInstance = useThreadRowProviderInstanceResolver(providersByEnvironmentId);
   const pendingOrder = usePendingThreadOrder();
   const sidebarGroups = useMobileSidebarGroups();
-  const projectRefsByProjectKey = new Map(
-    projectScopes.flatMap((scope) =>
-      scope.projectRefs.map(
-        (projectRef) =>
-          [
-            scopedProjectKey(projectRef.environmentId, projectRef.projectId),
-            scope.projectRefs,
-          ] as const,
-      ),
-    ),
-  );
+  const sidebarProjectScopes = useAtomValue(mobileSidebarProjectScopesAtom);
   const {
     layout: threadListV2Layout,
     items: threadListV2Items,
@@ -632,9 +623,8 @@ function HomeThreadList(props: HomeScreenProps) {
         onSwipeableWillOpen={handleSwipeableWillOpen}
         simultaneousSwipeGesture={homeScrollGesture}
         activationKey={item.key}
-        projectRefs={
-          projectRefsByProjectKey.get(scopedProjectKey(thread.environmentId, thread.projectId)) ??
-          null
+        sidebarProjectScope={
+          sidebarProjectScopes.get(scopedProjectKey(thread.environmentId, thread.projectId)) ?? null
         }
       />
     );
@@ -654,12 +644,13 @@ function HomeThreadList(props: HomeScreenProps) {
     workingShelfEnabled,
   };
 
-  const hasAnyThreads =
+  const hasThreadList =
+    sidebarGroups.listGroups !== null ||
     props.threads.some((thread) => thread.archivedAt === null) ||
     props.pendingTasks.length > 0 ||
     threadListV2Layout.settledCount > 0;
   // A hidden list gets no layout, so it never reports its rows as laid out.
-  const hasRowsToLayOut = props.visible && hasAnyThreads && threadListV2Items.length > 0;
+  const hasRowsToLayOut = props.visible && threadListV2Items.length > 0;
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- holds the native launch splash, which is outside React, until the rows are gone or this list unmounts; a layout effect runs before the splash hides in this commit
   useLayoutEffect(() => {
     return hasRowsToLayOut ? holdLaunchSplashForHomeRows() : undefined;
@@ -671,7 +662,7 @@ function HomeThreadList(props: HomeScreenProps) {
         "this environment");
   const emptyState = deriveHomeEmptyState(props.catalogState, props.projects.length);
 
-  if (!hasAnyThreads) {
+  if (!hasThreadList) {
     return (
       <View className={containerClassName}>
         <ScreenContent surface={sidebarSurface ? "drawer" : "screen"}>

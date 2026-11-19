@@ -372,6 +372,7 @@ export function getThreadListV2OrderedSection(input: {
   readonly settlementEnvironmentIds?: ReadonlySet<EnvironmentId>;
   readonly snoozeEnvironmentIds?: ReadonlySet<EnvironmentId>;
   readonly queuedThreadKeys?: ReadonlySet<string>;
+  readonly sidebarGroups?: SidebarGroupsState | null;
 }): EnvironmentThreadShell[] {
   const queuedThreadKeys = input.queuedThreadKeys?.size ? input.queuedThreadKeys : undefined;
   const threads = input.threads.filter((thread) => {
@@ -391,10 +392,14 @@ export function getThreadListV2OrderedSection(input: {
     }
     return (thread.pinnedAt != null) === (input.section === "pinned");
   });
+  const sectionThreads =
+    input.sidebarGroups == null
+      ? threads
+      : partitionSidebarGroups(input.sidebarGroups, threads).ungrouped;
   const ordered =
     input.section === "pinned"
-      ? sortPinnedThreadsByOrderKey(threads)
-      : sortActiveThreadsByOrderKey(threads);
+      ? sortPinnedThreadsByOrderKey(sectionThreads)
+      : sortActiveThreadsByOrderKey(sectionThreads);
   const pending =
     input.pendingOrder?.section === input.section
       ? reconcilePendingThreadOrder(input.pendingOrder, ordered)
@@ -417,7 +422,8 @@ export interface ThreadListV2GroupLayout {
   readonly collapsed: boolean;
   /** Its rows; a collapsed group keeps only the selected thread. */
   readonly items: ThreadListV2Item[];
-  readonly hiddenThreads: ReadonlyArray<EnvironmentThreadShell>;
+  readonly hiddenCount: number;
+  readonly status: SidebarGroupStatus | null;
 }
 
 export interface ThreadListV2Layout {
@@ -668,8 +674,8 @@ export function buildThreadListV2ListItems(input: {
       key: `v2-group:${layout.group.id}`,
       group: layout.group,
       expanded: !layout.collapsed,
-      hiddenCount: layout.hiddenThreads.length,
-      status: layout.collapsed ? resolveSidebarGroupStatus(layout.hiddenThreads) : null,
+      hiddenCount: layout.hiddenCount,
+      status: layout.status,
     },
     ...layout.items.map((item) => toThreadItem(item, true)),
   ]);
@@ -818,6 +824,7 @@ export function buildThreadListV2Items(input: {
             ...input,
             section: input.pendingOrder.section,
             pendingOrder: null,
+            sidebarGroups: input.groups?.state ?? null,
           }),
         );
   const query = foldSearchQuery(input.searchQuery);
@@ -974,12 +981,13 @@ export function buildThreadListV2Items(input: {
           const collapsed = groupsInput.collapsedIds.includes(group.id);
           const isSelected = (thread: EnvironmentThreadShell) =>
             `${thread.environmentId}:${thread.id}` === selectedThreadKey;
+          const visible = collapsed ? members.filter(isSelected) : members;
           const pinnedSet = new Set(pinnedMembers);
           return [
             {
               group,
               collapsed,
-              items: (collapsed ? members.filter(isSelected) : members).map((thread) => ({
+              items: visible.map((thread) => ({
                 thread,
                 variant: "card" as const,
                 snoozed: false,
@@ -987,7 +995,8 @@ export function buildThreadListV2Items(input: {
                 wokeAt: resolveThreadListV2WokeAt(thread, { now }),
                 isLast: false,
               })),
-              hiddenThreads: collapsed ? members.filter((thread) => !isSelected(thread)) : [],
+              hiddenCount: members.length - visible.length,
+              status: collapsed ? resolveSidebarGroupStatus(members) : null,
             },
           ];
         });

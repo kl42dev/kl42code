@@ -101,6 +101,7 @@ export function useThreadListV2(input: {
           settlementEnvironmentIds: input.settlementEnvironmentIds,
           snoozeEnvironmentIds: input.snoozeEnvironmentIds,
           queuedThreadKeys: input.queuedThreadKeys,
+          sidebarGroups: input.sidebarGroups,
         }),
       });
     return new Map([
@@ -116,6 +117,7 @@ export function useThreadListV2(input: {
     input.settlementEnvironmentIds,
     input.snoozeEnvironmentIds,
     input.queuedThreadKeys,
+    input.sidebarGroups,
     workingShelfEnabled,
   ]);
   // Older settled threads load in pages; the shelf lists them only as far as they are loaded.
@@ -135,19 +137,17 @@ export function useThreadListV2(input: {
     visibleCount: input.searchQuery.trim().length === 0 ? input.settledLimit : 0,
   });
   const { isListed, unloadedCount } = olderSettledShelf;
-  // Rebuilt only when the stored groups change, not with each render's fresh wrapper.
-  const groupList = input.sidebarGroups?.groups ?? null;
-  const groupAssignments = input.sidebarGroups?.assignments ?? null;
+  const sidebarGroups = input.sidebarGroups;
   const collapsedGroupIds = input.collapsedSidebarGroupIds;
   const groups = useMemo(
     () =>
-      groupList === null || groupAssignments === null
+      sidebarGroups === null
         ? null
         : {
-            state: { groups: groupList, assignments: groupAssignments },
+            state: sidebarGroups,
             collapsedIds: collapsedGroupIds,
           },
-    [groupList, groupAssignments, collapsedGroupIds],
+    [sidebarGroups, collapsedGroupIds],
   );
   const layout = useMemo(
     () =>

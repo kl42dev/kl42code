@@ -25,11 +25,13 @@ import {
   AuthOrchestrationOperateScope,
   type EnvironmentId,
   type EnvironmentMachineKind,
-  type ScopedProjectRef,
 } from "@t3tools/contracts";
 import { toServerClock } from "@t3tools/client-runtime/clock";
 import type { SidebarGroup, SnoozePresetSetting } from "@t3tools/contracts/settings";
-import type { SidebarGroupStatus } from "@t3tools/client-runtime/state/sidebar-groups";
+import {
+  resolveSidebarThreadGroupId,
+  type SidebarGroupStatus,
+} from "@t3tools/client-runtime/state/sidebar-groups";
 import { canSnooze } from "@t3tools/client-runtime/state/thread-settled";
 import type { MenuAction } from "@react-native-menu/menu";
 import { useGT } from "gt-react-native";
@@ -53,6 +55,7 @@ import { cn } from "../../lib/cn";
 import { useUniwindTheme } from "../../lib/useUniwindTheme";
 import { useEnvironmentScope } from "../../state/session";
 import type { PendingNewTask } from "../../state/use-pending-new-tasks";
+import type { HomeProjectScope } from "../home/homeThreadList";
 import {
   pendingDraftBranchNeedsRefs,
   resolvePendingDraftBranch,
@@ -765,7 +768,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   readonly searchQuery?: string;
   readonly simultaneousSwipeGesture?: ComponentProps<typeof ThreadSwipeable>["simultaneousWith"];
   /** Every checkout of the thread's project, for Move Project to Group. */
-  readonly projectRefs?: ReadonlyArray<ScopedProjectRef> | null;
+  readonly sidebarProjectScope?: HomeProjectScope | null;
 }) {
   const { width: windowWidth, fontScale } = useWindowDimensions();
   const titleTypography = useScaledTextRole("body");
@@ -780,7 +783,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
     Platform.OS === "android" ? androidTitleLineHeight : titleTypography.lineHeight * fontScale;
   const sidebarGroups = useMobileSidebarGroups();
   const gt = useGT();
-  const projectRefs = props.projectRefs ?? null;
+  const sidebarProjectScope = props.sidebarProjectScope ?? null;
   const {
     thread,
     variant,
@@ -940,8 +943,9 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   );
   const canTurnIntoProject = canTurnThreadIntoProject(thread);
   const groupState = sidebarGroups.enabled ? sidebarGroups.state : null;
-  const groupStateGroups = groupState?.groups;
-  const groupStateAssignments = groupState?.assignments;
+  const grouped =
+    sidebarGroups.listGroups !== null &&
+    resolveSidebarThreadGroupId(sidebarGroups.listGroups, thread) !== null;
   const menuActions = useMemo(
     () => [
       ...buildThreadRowMenuActions({
@@ -956,15 +960,15 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
         titleRegenerationSupported: props.titleRegenerationSupported,
         canTurnIntoProject,
         reorder:
-          props.reorderSupported === true
+          props.reorderSupported === true && !grouped
             ? { canMoveUp: props.canMoveUp === true, canMoveDown: props.canMoveDown === true }
             : null,
       }),
-      ...(groupStateGroups && groupStateAssignments
+      ...(groupState !== null
         ? buildThreadGroupMenuActions({
-            state: { groups: groupStateGroups, assignments: groupStateAssignments },
+            state: groupState,
             thread,
-            projectRefs,
+            project: sidebarProjectScope,
             labels: {
               moveThread: gt("Move to Group"),
               moveProject: gt("Move Project to Group"),
@@ -975,10 +979,10 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
         : []),
     ],
     [
-      groupStateAssignments,
-      groupStateGroups,
+      groupState,
+      grouped,
       gt,
-      projectRefs,
+      sidebarProjectScope,
       canTurnIntoProject,
       props.autoSettleOptOutSupported,
       props.canMoveDown,
@@ -1000,7 +1004,8 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
       const groupEvent = parseThreadGroupMenuEvent(nativeEvent.event);
       if (groupEvent !== null) {
         if (groupEvent.scope === "thread") moveThreadToGroup(thread, groupEvent.groupId);
-        else if (projectRefs !== null) moveProjectToGroup(projectRefs, groupEvent.groupId);
+        else if (sidebarProjectScope !== null)
+          moveProjectToGroup(sidebarProjectScope, groupEvent.groupId);
         return;
       }
       runThreadRowMenuAction({
@@ -1035,7 +1040,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
     [
       moveProjectToGroup,
       moveThreadToGroup,
-      projectRefs,
+      sidebarProjectScope,
       onNewThreadOnBranch,
       thread,
       handleArchive,
