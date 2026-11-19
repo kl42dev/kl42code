@@ -15,6 +15,7 @@ import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell
 import type { ScopedProjectRef } from "@t3tools/contracts";
 import type { SidebarGroup } from "@t3tools/contracts/settings";
 import { AsyncResult } from "effect/reactivity";
+import { useGT } from "gt-react-native";
 
 import * as Dialog from "../components/ui/Dialog";
 import { uuidv4 } from "../lib/uuid";
@@ -37,6 +38,7 @@ function groupsState(preferences: Preferences): SidebarGroupsState {
 
 /** Labs groups for the thread list; `listGroups` is null while off or with no groups. */
 export function useMobileSidebarGroups() {
+  const gt = useGT();
   const preferencesResult = useAtomValue(mobilePreferencesAtom);
   const savePreferences = useAtomSet(updateMobilePreferencesAtom);
   const preferences = AsyncResult.isSuccess(preferencesResult) ? preferencesResult.value : null;
@@ -64,11 +66,11 @@ export function useMobileSidebarGroups() {
       return;
     }
     Dialog.prompt({
-      title: "New Group",
-      message: "Groups only arrange this list. Nothing moves on disk or between machines.",
-      placeholder: "Name",
+      title: gt("New Group"),
+      placeholder: gt("Name"),
       initialValue: "",
-      confirmText: "Create and move",
+      cancelText: gt("Cancel"),
+      confirmText: gt("Create and move"),
       onConfirm: (name) => {
         if (name.trim().length === 0) return;
         const group = { id: uuidv4(), name };
@@ -98,9 +100,10 @@ export function useMobileSidebarGroups() {
       threads: ReadonlyArray<Pick<EnvironmentThreadShell, "environmentId" | "id" | "projectId">>,
     ) =>
       Dialog.confirm({
-        title: `Delete group "${group.name}"?`,
-        message: "Its projects and threads move to Ungrouped. Nothing else changes.",
-        confirmText: "Delete",
+        title: gt("Delete group “{name}”?", { name: group.name }),
+        message: gt("Its projects and threads return to Ungrouped."),
+        cancelText: gt("Cancel"),
+        confirmText: gt("Delete"),
         destructive: true,
         onConfirm: () => {
           const threadProjects = new Map(
@@ -125,6 +128,8 @@ export function useMobileSidebarGroups() {
 function moveToGroupAction(input: {
   readonly prefix: string;
   readonly title: string;
+  readonly ungroupedLabel: string;
+  readonly newGroupLabel: string;
   readonly groups: ReadonlyArray<SidebarGroup>;
   readonly currentGroupId: string | null | undefined;
 }): MenuAction {
@@ -140,10 +145,10 @@ function moveToGroupAction(input: {
       })),
       {
         id: `${input.prefix}ungrouped`,
-        title: "Ungrouped",
+        title: input.ungroupedLabel,
         state: input.currentGroupId === null ? "on" : "off",
       },
-      { id: `${input.prefix}new`, title: "New Group…", image: "plus" },
+      { id: `${input.prefix}new`, title: input.newGroupLabel, image: "plus" },
     ],
   };
 }
@@ -153,11 +158,19 @@ export function buildThreadGroupMenuActions(input: {
   readonly state: SidebarGroupsState;
   readonly thread: Pick<EnvironmentThreadShell, "environmentId" | "id" | "projectId">;
   readonly projectRefs: ReadonlyArray<ScopedProjectRef> | null;
+  readonly labels: {
+    readonly moveThread: string;
+    readonly moveProject: string;
+    readonly ungroupedLabel: string;
+    readonly newGroupLabel: string;
+  };
 }): MenuAction[] {
   return [
     moveToGroupAction({
       prefix: THREAD_PREFIX,
-      title: "Move to Group",
+      title: input.labels.moveThread,
+      ungroupedLabel: input.labels.ungroupedLabel,
+      newGroupLabel: input.labels.newGroupLabel,
       groups: input.state.groups,
       currentGroupId: resolveSidebarThreadGroupId(input.state, input.thread),
     }),
@@ -165,7 +178,9 @@ export function buildThreadGroupMenuActions(input: {
       ? [
           moveToGroupAction({
             prefix: PROJECT_PREFIX,
-            title: "Move Project to Group",
+            title: input.labels.moveProject,
+            ungroupedLabel: input.labels.ungroupedLabel,
+            newGroupLabel: input.labels.newGroupLabel,
             groups: input.state.groups,
             currentGroupId: resolveSidebarProjectGroupId(input.state, input.projectRefs),
           }),

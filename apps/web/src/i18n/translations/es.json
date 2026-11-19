@@ -75,5 +75,22 @@
   "1d5052cbe70d0b28": "Confirmación al archivar",
   "d5dd27a4eb853248": "Confirmación al eliminar",
   "5503ef439beb8d42": "Confirmación al cerrar terminales",
-  "86b43caa9ff41ea2": "Atajo para salir"
+  "86b43caa9ff41ea2": "Atajo para salir",
+  "84ed83c7bc663a08": "Eliminar grupo",
+  "cbb266f4308a2664": "¿Eliminar el grupo «{name}»?",
+  "ce3ab8a1cd21afab": "Sus proyectos y conversaciones vuelven a Sin grupo.",
+  "35e214388115131c": "Mover a un grupo",
+  "13753e93de46200a": "Sin grupo",
+  "8a1623c961a8b44f": "Nuevo grupo…",
+  "044e52b0dfc493e3": "Mover proyecto a un grupo",
+  "a119c06a9cceeca6": "Grupos",
+  "847cfa7eb574d0e7": "Organiza proyectos y conversaciones de distintos equipos en grupos plegables en la barra lateral. Haz clic derecho en un proyecto o una conversación y selecciona Mover a un grupo. Los grupos se guardan en este dispositivo.",
+  "0490a05f04ef1164": "Grupo {name}",
+  "46bb281c89d40594": "{count, plural, one {# conversación} other {# conversaciones}}",
+  "ad39125ee33428a2": "requiere tu intervención",
+  "129f4beaf533f745": "el agente está trabajando",
+  "742231470d0c244c": "Nuevo grupo",
+  "3070a60b00ad489a": "Nombre",
+  "00ad8aeed0a6c461": "Cancelar",
+  "3d967ad4a4db85f2": "Crear y mover"
 }

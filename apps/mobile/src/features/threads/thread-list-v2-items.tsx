@@ -29,12 +29,10 @@ import {
 } from "@t3tools/contracts";
 import { toServerClock } from "@t3tools/client-runtime/clock";
 import type { SidebarGroup, SnoozePresetSetting } from "@t3tools/contracts/settings";
-import {
-  sidebarGroupAccessibleName,
-  type SidebarGroupStatus,
-} from "@t3tools/client-runtime/state/sidebar-groups";
+import type { SidebarGroupStatus } from "@t3tools/client-runtime/state/sidebar-groups";
 import { canSnooze } from "@t3tools/client-runtime/state/thread-settled";
 import type { MenuAction } from "@react-native-menu/menu";
+import { useGT } from "gt-react-native";
 import { memo, useCallback, useMemo, useState, type ComponentProps } from "react";
 import { Platform, Pressable, Text as RNText, useWindowDimensions, View } from "react-native";
 import type { SwipeableMethods } from "react-native-gesture-handler/ReanimatedSwipeable";
@@ -310,15 +308,6 @@ export const ThreadListV2SettledShelfHeader = memo(function ThreadListV2SettledS
   return <ThreadListV2ShelfHeader {...props} kind="settled" />;
 });
 
-const GROUP_MENU_ACTIONS: MenuAction[] = [
-  { id: "delete-group", title: "Delete group", image: "trash", attributes: { destructive: true } },
-];
-
-/**
- * A Labs group heading its rows. Collapsed, it counts what it hides and shows a dot for the most
- * urgent hidden row: green when one needs the user, red while an agent runs. The accessibility
- * label says the same in words. Long press offers Delete group.
- */
 export const ThreadListV2GroupHeader = memo(function ThreadListV2GroupHeader(props: {
   readonly group: SidebarGroup;
   readonly expanded: boolean;
@@ -328,8 +317,15 @@ export const ThreadListV2GroupHeader = memo(function ThreadListV2GroupHeader(pro
   readonly onToggle: (groupId: string) => void;
   readonly onDelete: (group: SidebarGroup) => void;
 }) {
-  const { group, onToggle, onDelete } = props;
+  const { group, expanded, hiddenCount, status, onToggle, onDelete } = props;
+  const gt = useGT();
   const sidebarPane = props.pane === "sidebar";
+  const label = [gt("{name} group", { name: group.name })];
+  if (!expanded && hiddenCount > 0) {
+    label.push(gt("{count, plural, one {# thread} other {# threads}}", { count: hiddenCount }));
+  }
+  if (!expanded && status === "action") label.push(gt("needs your action"));
+  if (!expanded && status === "running") label.push(gt("agent running"));
   const handleMenuAction = useCallback(
     ({ nativeEvent }: { readonly nativeEvent: { readonly event: string } }) => {
       if (nativeEvent.event === "delete-group") onDelete(group);
@@ -337,16 +333,22 @@ export const ThreadListV2GroupHeader = memo(function ThreadListV2GroupHeader(pro
     [group, onDelete],
   );
   return (
-    <Menu actions={GROUP_MENU_ACTIONS} onPressAction={handleMenuAction} shouldOpenOnLongPress>
+    <Menu
+      actions={[
+        {
+          id: "delete-group",
+          title: gt("Delete group"),
+          image: "trash",
+          attributes: { destructive: true },
+        },
+      ]}
+      onPressAction={handleMenuAction}
+      shouldOpenOnLongPress
+    >
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={sidebarGroupAccessibleName({
-          name: group.name,
-          collapsed: !props.expanded,
-          threadCount: props.hiddenCount,
-          status: props.status,
-        })}
-        accessibilityHint={`${props.expanded ? "Collapses" : "Expands"} the group. Long press to delete it.`}
+        accessibilityLabel={label.join(", ")}
+        accessibilityHint={expanded ? gt("Collapse group") : gt("Expand group")}
         accessibilityState={{ expanded: props.expanded }}
         className={cn("mb-1.5 mt-4 flex-row items-center gap-2.5", sidebarPane ? "px-3" : "px-5")}
         onPress={() => onToggle(group.id)}
@@ -777,6 +779,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   const titleLineHeight =
     Platform.OS === "android" ? androidTitleLineHeight : titleTypography.lineHeight * fontScale;
   const sidebarGroups = useMobileSidebarGroups();
+  const gt = useGT();
   const projectRefs = props.projectRefs ?? null;
   const {
     thread,
@@ -962,12 +965,19 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
             state: { groups: groupStateGroups, assignments: groupStateAssignments },
             thread,
             projectRefs,
+            labels: {
+              moveThread: gt("Move to Group"),
+              moveProject: gt("Move Project to Group"),
+              ungroupedLabel: gt("Ungrouped"),
+              newGroupLabel: gt("New Group…"),
+            },
           })
         : []),
     ],
     [
       groupStateAssignments,
       groupStateGroups,
+      gt,
       projectRefs,
       canTurnIntoProject,
       props.autoSettleOptOutSupported,

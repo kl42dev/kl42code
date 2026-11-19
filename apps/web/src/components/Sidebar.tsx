@@ -33,6 +33,7 @@ import {
 } from "../sidebarGroups";
 import { SidebarGroupHeader, sidebarGroupRowId } from "./sidebar/SidebarGroupHeader";
 import { useAtomValue } from "@effect/atom-react";
+import { useGT } from "gt-react";
 import * as Option from "effect/Option";
 import { Atom } from "effect/reactivity";
 import * as Schema from "effect/Schema";
@@ -1058,6 +1059,7 @@ function readRouteThreadKey(router: AnyRouter): string | null {
 }
 
 export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReveal }) {
+  const gt = useGT();
   const {
     projects,
     serverConfigs,
@@ -1422,7 +1424,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       void (async () => {
         const clicked = await settlePromise(() =>
           api.contextMenu.show(
-            [{ id: "delete-group", label: "Delete group", icon: "trash", destructive: true }],
+            [{ id: "delete-group", label: gt("Delete group"), icon: "trash", destructive: true }],
             position,
             source,
           ),
@@ -1431,8 +1433,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         const confirmed = await settlePromise(() =>
           api.dialogs.confirm(
             [
-              `Delete group "${group.name}"?`,
-              "Its projects and threads move to Ungrouped. Nothing else changes.",
+              gt("Delete group “{name}”?", { name: group.name }),
+              gt("Its projects and threads return to Ungrouped."),
             ].join("\n"),
             { variant: "destructive" },
           ),
@@ -1477,7 +1479,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                 ? [
                     buildMoveToGroupMenuItem({
                       prefix: PROJECT_GROUP_MENU,
-                      label: "Move to Group",
+                      label: gt("Move to Group"),
+                      ungroupedLabel: gt("Ungrouped"),
+                      newGroupLabel: gt("New Group…"),
                       groups: sidebarGroupList,
                       currentGroupId: resolveSidebarProjectGroupId(
                         sidebarGroupsState,
@@ -2880,7 +2884,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               {
                 ...buildMoveToGroupMenuItem({
                   prefix: THREAD_GROUP_MENU,
-                  label: "Move to Group",
+                  label: gt("Move to Group"),
+                  ungroupedLabel: gt("Ungrouped"),
+                  newGroupLabel: gt("New Group…"),
                   groups: sidebarGroupList,
                   currentGroupId: resolveSidebarThreadGroupId(sidebarGroupsState, thread),
                 }),
@@ -2890,7 +2896,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                 ? [
                     buildMoveToGroupMenuItem({
                       prefix: PROJECT_GROUP_MENU,
-                      label: "Move Project to Group",
+                      label: gt("Move Project to Group"),
+                      ungroupedLabel: gt("Ungrouped"),
+                      newGroupLabel: gt("New Group…"),
                       groups: sidebarGroupList,
                       currentGroupId: resolveSidebarProjectGroupId(
                         sidebarGroupsState,

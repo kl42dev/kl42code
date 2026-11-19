@@ -29,10 +29,11 @@ type MoveTarget =
   | { readonly kind: "group"; readonly groupId: string | null }
   | { readonly kind: "new" };
 
-/** "Move to Group": each group, Ungrouped, then New Group…; ids carry `prefix`. */
 export function buildMoveToGroupMenuItem(input: {
   readonly prefix: string;
   readonly label: string;
+  readonly ungroupedLabel: string;
+  readonly newGroupLabel: string;
   readonly groups: ReadonlyArray<SidebarGroup>;
   /** The current group, null for Ungrouped, undefined when members disagree. */
   readonly currentGroupId: string | null | undefined;
@@ -49,11 +50,11 @@ export function buildMoveToGroupMenuItem(input: {
       })),
       {
         id: `${input.prefix}ungrouped`,
-        label: "Ungrouped",
+        label: input.ungroupedLabel,
         checked: input.currentGroupId === null,
         separatorBefore: input.groups.length > 0,
       },
-      { id: `${input.prefix}new`, label: "New Group…", separatorBefore: true },
+      { id: `${input.prefix}new`, label: input.newGroupLabel, separatorBefore: true },
     ],
   };
 }

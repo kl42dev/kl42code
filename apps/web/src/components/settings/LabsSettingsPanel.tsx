@@ -1,8 +1,10 @@
 import { useAuth } from "@clerk/react";
 import { Link } from "@tanstack/react-router";
 import { managedCapabilityDenial } from "@t3tools/contracts";
+import { useGT } from "gt-react";
 
 import { hasCloudPublicConfig } from "~/cloud/publicConfig";
+import { updateClientSettings, useClientSettings } from "~/hooks/useSettings";
 import { useT3ConnectAuthPrompt } from "../clerk/useT3ConnectAuthPrompt";
 import { Button } from "../ui/button";
 import { Switch } from "../ui/switch";
@@ -77,19 +79,21 @@ function BoringSidebarMultilineRow() {
   );
 }
 
-/** Client-only: groups live in this device's settings and never reach a server. */
 function SidebarGroupsRow() {
-  const settings = useScopedSettings();
-  const updateSettings = useUpdateScopedSettings();
+  const gt = useGT();
+  const enabled = useClientSettings((settings) => settings.sidebarGroupsEnabled);
   return (
     <SettingsRow
       {...searchableSetting("sidebar-groups")}
-      description="Gather projects and single threads from any machine into collapsible sidebar groups. Right-click a project or thread and choose Move to Group. Groups stay on this device and move no files."
+      title={gt("Groups")}
+      description={gt(
+        "Organize projects and threads from different machines into collapsible sidebar groups. Right-click a project or thread and choose Move to Group. Groups are saved on this device.",
+      )}
       control={
         <Switch
-          checked={settings.sidebarGroupsEnabled}
-          onCheckedChange={(checked) => updateSettings({ sidebarGroupsEnabled: Boolean(checked) })}
-          aria-label="Groups"
+          checked={enabled}
+          onCheckedChange={(checked) => updateClientSettings({ sidebarGroupsEnabled: checked })}
+          aria-label={gt("Groups")}
         />
       }
     />

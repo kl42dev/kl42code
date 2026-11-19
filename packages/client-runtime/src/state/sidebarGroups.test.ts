@@ -11,7 +11,6 @@ import {
   resolveSidebarGroupStatus,
   resolveSidebarProjectGroupId,
   resolveSidebarThreadGroupId,
-  sidebarGroupAccessibleName,
   sidebarGroupThreadKey,
   sidebarGroupsActive,
   type SidebarGroupsState,
@@ -192,27 +191,5 @@ describe("sidebar group status", () => {
     );
     expect(resolveSidebarGroupStatus([{ ...idle, hasPendingUserInput: true }])).toBe("action");
     expect(resolveSidebarGroupStatus([{ ...idle, pendingGuestMessageCount: 1 }])).toBe("action");
-  });
-
-  it("names the status in words while collapsed", () => {
-    expect(
-      sidebarGroupAccessibleName({
-        name: "Ops",
-        collapsed: true,
-        threadCount: 1,
-        status: "action",
-      }),
-    ).toBe("Ops group, 1 thread, needs your action");
-    expect(
-      sidebarGroupAccessibleName({
-        name: "Ops",
-        collapsed: true,
-        threadCount: 2,
-        status: "running",
-      }),
-    ).toBe("Ops group, 2 threads, agent running");
-    expect(
-      sidebarGroupAccessibleName({ name: "Ops", collapsed: false, threadCount: 2, status: null }),
-    ).toBe("Ops group");
   });
 });

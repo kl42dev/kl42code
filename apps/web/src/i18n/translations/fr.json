@@ -75,5 +75,22 @@
   "1d5052cbe70d0b28": "Confirmation de l'archivage",
   "d5dd27a4eb853248": "Confirmation de la suppression",
   "5503ef439beb8d42": "Confirmation de la fermeture des terminaux",
-  "86b43caa9ff41ea2": "Raccourci Quitter"
+  "86b43caa9ff41ea2": "Raccourci Quitter",
+  "84ed83c7bc663a08": "Supprimer le groupe",
+  "cbb266f4308a2664": "Supprimer le groupe « {name} » ?",
+  "ce3ab8a1cd21afab": "Les projets et les fils de discussion du groupe retournent dans Sans groupe.",
+  "35e214388115131c": "Déplacer vers un groupe",
+  "13753e93de46200a": "Sans groupe",
+  "8a1623c961a8b44f": "Nouveau groupe…",
+  "044e52b0dfc493e3": "Déplacer le projet vers un groupe",
+  "a119c06a9cceeca6": "Groupes",
+  "847cfa7eb574d0e7": "Organisez les projets et les fils de discussion de différentes machines en groupes repliables dans la barre latérale. Faites un clic droit sur un projet ou un fil et choisissez Déplacer vers un groupe. Les groupes sont enregistrés sur cet appareil.",
+  "0490a05f04ef1164": "Groupe {name}",
+  "46bb281c89d40594": "{count, plural, one {# fil de discussion} other {# fils de discussion}}",
+  "ad39125ee33428a2": "nécessite votre intervention",
+  "129f4beaf533f745": "agent en cours d’exécution",
+  "742231470d0c244c": "Nouveau groupe",
+  "3070a60b00ad489a": "Nom",
+  "00ad8aeed0a6c461": "Annuler",
+  "3d967ad4a4db85f2": "Créer et déplacer"
 }

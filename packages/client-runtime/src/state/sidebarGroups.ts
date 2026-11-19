@@ -216,19 +216,3 @@ export function resolveSidebarGroupStatus(
   }
   return running ? "running" : null;
 }
-
-/** Accessible group name that says the status in words, not only by color. */
-export function sidebarGroupAccessibleName(input: {
-  readonly name: string;
-  readonly collapsed: boolean;
-  readonly threadCount: number;
-  readonly status: SidebarGroupStatus | null;
-}): string {
-  const parts = [`${input.name} group`];
-  if (input.collapsed) {
-    parts.push(`${input.threadCount} ${input.threadCount === 1 ? "thread" : "threads"}`);
-    if (input.status === "action") parts.push("needs your action");
-    else if (input.status === "running") parts.push("agent running");
-  }
-  return parts.join(", ");
-}

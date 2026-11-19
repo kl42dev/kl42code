@@ -1,16 +1,13 @@
-import {
-  sidebarGroupAccessibleName,
-  type SidebarGroupStatus,
-} from "@t3tools/client-runtime/state/sidebar-groups";
+import type { SidebarGroupStatus } from "@t3tools/client-runtime/state/sidebar-groups";
 import type { ContextMenuSource } from "@t3tools/contracts";
 import type { SidebarGroup } from "@t3tools/contracts/settings";
+import { useGT } from "gt-react";
 import { ChevronDownIcon, LayersIcon } from "lucide-react";
 import { memo } from "react";
 
 import { cn } from "~/lib/utils";
 import { contextMenuSourceOf } from "../../contextMenuSource";
 
-// The user asked for green when a hidden thread needs them and red while an agent runs.
 const STATUS_DOT_CLASS_NAME = {
   action: "bg-success",
   running: "bg-error",
@@ -38,18 +35,20 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: {
   ) => void;
 }) {
   const { group, collapsed, hiddenCount, status } = props;
+  const gt = useGT();
+  const label = [gt("{name} group", { name: group.name })];
+  if (collapsed && hiddenCount > 0) {
+    label.push(gt("{count, plural, one {# thread} other {# threads}}", { count: hiddenCount }));
+  }
+  if (collapsed && status === "action") label.push(gt("needs your action"));
+  if (collapsed && status === "running") label.push(gt("agent running"));
   return (
     <li data-testid="sidebar-group" className="relative mt-2 list-none first:mt-0">
       <button
         type="button"
         data-sidebar-row={sidebarGroupRowId(group.id)}
         aria-expanded={!collapsed}
-        aria-label={sidebarGroupAccessibleName({
-          name: group.name,
-          collapsed,
-          threadCount: hiddenCount,
-          status,
-        })}
+        aria-label={label.join(", ")}
         onClick={() => props.onToggle(group.id)}
         onContextMenu={(event) => {
           event.preventDefault();

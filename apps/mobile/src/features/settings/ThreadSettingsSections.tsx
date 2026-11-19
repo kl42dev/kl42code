@@ -12,11 +12,13 @@ import { AsyncResult } from "effect/reactivity";
 import type { ComponentProps } from "react";
 import { View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { useGT } from "gt-react-native";
 
 import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts";
 import { supportsSharedSettingsSync } from "@t3tools/client-runtime/state/shared-settings";
 import { AppText as Text } from "../../components/ui/AppText";
 import { useEnvironments } from "../../state/environments";
+import { I18nProvider } from "../../i18n/I18nProvider";
 import { mobilePreferencesAtom, updateMobilePreferencesAtom } from "../../state/preferences";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -43,7 +45,9 @@ export function SettingsLabsRouteScreen() {
         contentContainerClassName="gap-6 px-5 pt-4"
         contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 18) + 18 }}
       >
-        <SidebarGroupsBetaSection />
+        <I18nProvider>
+          <SidebarGroupsBetaSection />
+        </I18nProvider>
         <MachineBetaSection
           title="Linked environments"
           icon="link"
@@ -227,27 +231,27 @@ export function WorkingSectionSettings() {
   );
 }
 
-/** Device-only, unlike the machine betas: groups live in this device's preferences. */
 function SidebarGroupsBetaSection() {
+  const gt = useGT();
   const savePreferences = useAtomSet(updateMobilePreferencesAtom);
   const preferences = useAtomValue(mobilePreferencesAtom);
   const loaded = AsyncResult.isSuccess(preferences);
   const enabled = loaded && preferences.value.sidebarGroupsEnabled === true;
   return (
     <View className="gap-3">
-      <SettingsSection title="Beta: Groups">
+      <SettingsSection title={gt("Groups")}>
         <SettingsSwitchRow
           icon="folder"
-          label="Groups"
+          label={gt("Groups")}
           value={enabled}
           disabled={!loaded}
           onValueChange={(value) => savePreferences({ sidebarGroupsEnabled: value })}
         />
       </SettingsSection>
       <Text className="px-2 text-sm text-foreground-muted">
-        Gather projects and single threads from any machine into collapsible groups in the thread
-        list. Long press a thread and choose Move to Group. Groups stay on this device and never
-        move files or threads.
+        {gt(
+          "Organize projects and threads from different machines into collapsible sidebar groups. Long press a thread and choose Move to Group. Groups are saved on this device.",
+        )}
       </Text>
     </View>
   );

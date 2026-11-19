@@ -1,10 +1,10 @@
+import { useGT } from "gt-react";
 import { useEffect, useId, useState } from "react";
 import { create } from "zustand";
 
 import { Button } from "../ui/button";
 import {
   Dialog,
-  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogPanel,
@@ -37,6 +37,7 @@ export function SidebarGroupNameDialogHost() {
 }
 
 function SidebarGroupNameDialog() {
+  const gt = useGT();
   const id = useId();
   const [name, setName] = useState("");
   const trimmed = name.trim();
@@ -56,29 +57,25 @@ function SidebarGroupNameDialog() {
           }}
         >
           <DialogHeader>
-            <DialogTitle>New Group</DialogTitle>
-            <DialogDescription>
-              Groups only arrange this sidebar. Nothing moves on disk or between machines.
-            </DialogDescription>
+            <DialogTitle>{gt("New Group")}</DialogTitle>
           </DialogHeader>
           <DialogPanel>
             <div className="flex flex-col gap-2">
-              <Label htmlFor={`${id}-name`}>Name</Label>
+              <Label htmlFor={`${id}-name`}>{gt("Name")}</Label>
               <Input
                 id={`${id}-name`}
                 autoFocus
                 value={name}
-                placeholder="Talkyto"
                 onChange={(event) => setName(event.target.value)}
               />
             </div>
           </DialogPanel>
           <DialogFooter>
             <Button type="button" variant="outline" onClick={() => finish(null)}>
-              Cancel
+              {gt("Cancel")}
             </Button>
             <Button type="submit" disabled={trimmed.length === 0}>
-              Create and move
+              {gt("Create and move")}
             </Button>
           </DialogFooter>
         </form>

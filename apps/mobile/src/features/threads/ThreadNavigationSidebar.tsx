@@ -84,6 +84,7 @@ import {
 } from "./threadListV2";
 import { useSelectWorkspaceDetail } from "../layout/workspace/useSelectWorkspaceDetail";
 import { NativeScrollView } from "../../native/NativeScrollViewMarker";
+import { I18nProvider } from "../../i18n/I18nProvider";
 
 type SidebarListItem =
   | ThreadListV2ListItem
@@ -117,7 +118,9 @@ export function ThreadNavigationSidebar(props: ThreadNavigationSidebarProps) {
   return (
     <ThreadPrDemandProvider visible={props.visible}>
       <WorkspaceSidebarColumn width={props.width}>
-        <ThreadNavigationSidebarPane {...props} />
+        <I18nProvider>
+          <ThreadNavigationSidebarPane {...props} />
+        </I18nProvider>
       </WorkspaceSidebarColumn>
     </ThreadPrDemandProvider>
   );

@@ -500,7 +500,7 @@ export const SETTINGS_SEARCH_ITEMS = [
   },
   {
     id: "sidebar-groups",
-    title: "Groups",
+    title: msg("Groups"),
     to: "/settings/labs",
     searchTerms: ["beta sidebar groups folders move to group projects threads machines collapse"],
   },
