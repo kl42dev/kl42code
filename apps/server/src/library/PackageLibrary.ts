@@ -241,10 +241,39 @@ const make = Effect.gen(function* () {
     }).pipe(Effect.ensuring(removeBestEffort(temporary)), Effect.uninterruptible);
   });
 
-  const storedBlobMatches = (file: LibraryRevisionFile, bytes: Option.Option<Uint8Array>) =>
-    Option.isSome(bytes) &&
-    bytes.value.byteLength === file.size &&
-    sha256Digest(bytes.value) === file.sha256;
+  // The enclosing revision or import span covers the per-file reads.
+  const readStoredBlob = Effect.fnUntraced(function* (file: LibraryRevisionFile) {
+    const target = blobPath(file.sha256);
+    return yield* Effect.gen(function* () {
+      const entry = yield* fileSystem.stat(target);
+      if (entry.type !== "File") return { _tag: "Corrupt" } as const;
+      const handle = yield* fileSystem.open(target, { flag: "r" });
+      const stat = yield* handle.stat;
+      if (stat.type !== "File" || stat.size !== BigInt(file.size))
+        return { _tag: "Corrupt" } as const;
+
+      // A sentinel byte catches growth after the opened handle's size check.
+      const buffer = new Uint8Array(file.size + 1);
+      let length = 0;
+      while (length < buffer.length) {
+        const count = yield* handle.read(buffer.subarray(length));
+        if (count === 0) break;
+        length += count;
+      }
+      const bytes = buffer.subarray(0, length);
+      return length === file.size && sha256Digest(bytes) === file.sha256
+        ? ({ _tag: "Verified", bytes } as const)
+        : ({ _tag: "Corrupt" } as const);
+    }).pipe(
+      Effect.scoped,
+      Effect.catchTags({
+        PlatformError: (cause) =>
+          cause.reason._tag === "NotFound"
+            ? Effect.succeed({ _tag: "Missing" } as const)
+            : Effect.fail(storageError("read", target)(cause)),
+      }),
+    );
+  });
 
   const toInspection = Effect.fn("PackageLibrary.buildFromScan")(function* (
     sourcePath: string,
@@ -281,6 +310,7 @@ const make = Effect.gen(function* () {
   const loadRevision = Effect.fn("PackageLibrary.loadRevision")(function* (
     packageId: LibraryPackageId,
     revisionId: LibraryRevisionId,
+    scannedRevision?: LibraryPackageRevision,
   ) {
     const bytes = yield* readOptional(recordPath(packageId, revisionId));
     if (Option.isNone(bytes)) {
@@ -301,14 +331,21 @@ const make = Effect.gen(function* () {
     ) {
       return yield* new LibraryRevisionCorruptError({ packageId, revisionId, reason: "digest" });
     }
+    if (scannedRevision !== undefined) {
+      // Re-import can validate the record using the scanned source if the stored manifest is damaged.
+      if (encodeRevision(scannedRevision) !== encodeRevision(revision)) {
+        return yield* new LibraryRevisionCorruptError({ packageId, revisionId, reason: "record" });
+      }
+      return scannedRevision;
+    }
     // The revision ID covers file tuples only; the manifest, components and closures are derived,
     // so rebuild them from the hashed manifest bytes before any caller trusts them.
     const manifestFile = revision.files.find((file) => file.path === LIBRARY_PACKAGE_MANIFEST_FILE);
     if (manifestFile === undefined) {
       return yield* new LibraryRevisionCorruptError({ packageId, revisionId, reason: "record" });
     }
-    const manifestBytes = yield* readOptional(blobPath(manifestFile.sha256));
-    if (!storedBlobMatches(manifestFile, manifestBytes)) {
+    const manifestBlob = yield* readStoredBlob(manifestFile);
+    if (manifestBlob._tag !== "Verified") {
       return yield* new LibraryRevisionCorruptError({
         packageId,
         revisionId,
@@ -318,7 +355,7 @@ const make = Effect.gen(function* () {
     }
     const rebuilt = buildRevision({
       files: revision.files,
-      manifestBytes: Option.getOrNull(manifestBytes),
+      manifestBytes: manifestBlob.bytes,
     });
     if (!rebuilt.ok || encodeRevision(rebuilt.revision) !== encodeRevision(revision)) {
       return yield* new LibraryRevisionCorruptError({ packageId, revisionId, reason: "record" });
@@ -411,8 +448,8 @@ const make = Effect.gen(function* () {
       // Untraced: runs once per file inside the import span.
       const stage = Effect.fnUntraced(function* (file: LibraryRevisionFile, bytes: Uint8Array) {
         if (verified.has(file.sha256) || staged.has(file.sha256)) return;
-        const existing = yield* readOptional(blobPath(file.sha256));
-        if (storedBlobMatches(file, existing)) {
+        const existing = yield* readStoredBlob(file);
+        if (existing._tag === "Verified") {
           verified.add(file.sha256);
           return;
         }
@@ -420,7 +457,7 @@ const make = Effect.gen(function* () {
         yield* fileSystem
           .writeFile(source, bytes)
           .pipe(Effect.mapError(storageError("write", source)));
-        staged.set(file.sha256, { source, corrupt: Option.isSome(existing) });
+        staged.set(file.sha256, { source, corrupt: existing._tag === "Corrupt" });
       });
 
       const revision = yield* toInspection(
@@ -435,7 +472,7 @@ const make = Effect.gen(function* () {
         });
       }
       // An existing record must itself verify before its bytes are reported as repaired.
-      const exists = yield* loadRevision(revision.packageId, revision.revisionId).pipe(
+      const exists = yield* loadRevision(revision.packageId, revision.revisionId, revision).pipe(
         Effect.as(true),
         Effect.catchTags({ LibraryRevisionNotFoundError: () => Effect.succeed(false) }),
       );
@@ -535,7 +572,8 @@ const make = Effect.gen(function* () {
   )(function* ({ packageId, revisionId }) {
     const revision = yield* loadRevision(packageId, revisionId);
     for (const file of revision.files) {
-      if (!storedBlobMatches(file, yield* readOptional(blobPath(file.sha256)))) {
+      const blob = yield* readStoredBlob(file);
+      if (blob._tag !== "Verified") {
         return yield* new LibraryRevisionCorruptError({
           packageId,
           revisionId,
@@ -556,8 +594,8 @@ const make = Effect.gen(function* () {
       if (file === undefined) {
         return yield* new LibraryRevisionFileNotFoundError({ packageId, revisionId, path });
       }
-      const bytes = yield* readOptional(blobPath(file.sha256));
-      if (Option.isNone(bytes) || !storedBlobMatches(file, bytes)) {
+      const blob = yield* readStoredBlob(file);
+      if (blob._tag !== "Verified") {
         return yield* new LibraryRevisionCorruptError({
           packageId,
           revisionId,
@@ -565,7 +603,7 @@ const make = Effect.gen(function* () {
           entryPath: file.path,
         });
       }
-      return bytes.value;
+      return blob.bytes;
     });
     return { revision, readFile } satisfies LibraryOpenedRevision;
   });

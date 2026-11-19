@@ -353,35 +353,36 @@ describe("PackageLibrary", () => {
     }).pipe(Effect.provide(libraryLayer)),
   );
 
-  it.effect("detects a stored blob that no longer matches its digest", () =>
-    Effect.gen(function* () {
-      const library = yield* PackageLibrary.PackageLibrary;
-      const fileSystem = yield* FileSystem.FileSystem;
-      const config = yield* ServerConfig.ServerConfig;
-      const { root } = yield* makeSource();
-      const revisionId = yield* importSource(root);
-      const { revision } = yield* library.getRevision({ packageId: PACKAGE_ID, revisionId });
-      const checklist = revision.files.find((file) => file.path === "shared/checklist.md")!;
-      const hex = checklist.sha256.slice("sha256:".length);
-      yield* fileSystem.writeFileString(
-        `${config.stateDir}/library/blobs/sha256/${hex.slice(0, 2)}/${hex}`,
-        "tampered\n",
-      );
+  it.effect.each(["shared/checklist.md", "t3-package.json"])(
+    "detects and repairs a stored %s blob that no longer matches its digest",
+    (memberPath) =>
+      Effect.gen(function* () {
+        const library = yield* PackageLibrary.PackageLibrary;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const config = yield* ServerConfig.ServerConfig;
+        const { root } = yield* makeSource();
+        const revisionId = yield* importSource(root);
+        const { revision } = yield* library.getRevision({ packageId: PACKAGE_ID, revisionId });
+        const member = revision.files.find((file) => file.path === memberPath)!;
+        yield* fileSystem.writeFileString(
+          storedBlobPath(config.stateDir, member.sha256),
+          "tampered\n",
+        );
 
-      const error = yield* library
-        .verifyRevision({ packageId: PACKAGE_ID, revisionId })
-        .pipe(Effect.flip);
+        const error = yield* library
+          .verifyRevision({ packageId: PACKAGE_ID, revisionId })
+          .pipe(Effect.flip);
 
-      expect(error).toMatchObject({
-        _tag: "LibraryRevisionCorruptError",
-        reason: "blob",
-        entryPath: "shared/checklist.md",
-      });
+        expect(error).toMatchObject({
+          _tag: "LibraryRevisionCorruptError",
+          reason: "blob",
+          entryPath: memberPath,
+        });
 
-      const reimported = yield* library.importDirectory({ sourcePath: root });
-      expect(reimported).toMatchObject({ created: false, repairedPaths: ["shared/checklist.md"] });
-      yield* library.verifyRevision({ packageId: PACKAGE_ID, revisionId });
-    }).pipe(Effect.provide(libraryLayer)),
+        const reimported = yield* library.importDirectory({ sourcePath: root });
+        expect(reimported).toMatchObject({ created: false, repairedPaths: [memberPath] });
+        yield* library.verifyRevision({ packageId: PACKAGE_ID, revisionId });
+      }).pipe(Effect.provide(libraryLayer)),
   );
 
   it.effect("refuses derived metadata that does not match the stored manifest", () =>
@@ -486,7 +487,78 @@ describe("PackageLibrary", () => {
         }).pipe(Effect.provide(libraryLayer)),
     );
 
-    it.effect("refuses a record whose file table aliases one member path", () =>
+    it.effect.each([
+      { memberPath: "t3-package.json", grows: false },
+      { memberPath: "shared/checklist.md", grows: false },
+      { memberPath: "shared/checklist.md", grows: true },
+    ])(
+      "bounds storage reads for $memberPath (growth during read: $grows)",
+      ({ memberPath, grows }) =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const config = yield* ServerConfig.ServerConfig;
+          const library = yield* PackageLibrary.PackageLibrary;
+          const { root } = yield* makeSource();
+          const revisionId = yield* importSource(root);
+          const ref = { packageId: PACKAGE_ID, revisionId };
+          const { revision } = yield* library.getRevision(ref);
+          const member = revision.files.find((file) => file.path === memberPath)!;
+          const blob = storedBlobPath(config.stateDir, member.sha256);
+          const oversized = new Uint8Array(4096);
+          if (!grows) yield* fs.writeFile(blob, oversized);
+          const grow = (target: string) =>
+            target === blob && grows ? fs.writeFile(blob, oversized) : Effect.void;
+          let bytesRead = 0;
+          const observedFs = FileSystem.make({
+            ...fs,
+            readFile: (target) =>
+              grow(target).pipe(
+                Effect.andThen(fs.readFile(target)),
+                Effect.tap((bytes) =>
+                  Effect.sync(() => {
+                    if (target === blob) bytesRead += bytes.byteLength;
+                  }),
+                ),
+              ),
+            open: (target, options) =>
+              fs.open(target, options).pipe(
+                Effect.map((handle) => ({
+                  ...handle,
+                  stat: handle.stat.pipe(Effect.tap(() => grow(target))),
+                  read: (buffer, readOptions) =>
+                    handle.read(buffer, readOptions).pipe(
+                      Effect.tap((count) =>
+                        Effect.sync(() => {
+                          if (target === blob) bytesRead += count;
+                        }),
+                      ),
+                    ),
+                })),
+              ),
+          });
+          yield* Effect.gen(function* () {
+            const service = yield* PackageLibrary.PackageLibrary;
+            expect(
+              yield* service.readRevisionFile({ ...ref, path: memberPath }).pipe(Effect.flip),
+            ).toMatchObject({
+              _tag: "LibraryRevisionCorruptError",
+              reason: "blob",
+              entryPath: memberPath,
+            });
+            expect(bytesRead).toBe(grows ? member.size + 1 : 0);
+          }).pipe(
+            Effect.provide(Layer.fresh(PackageLibrary.layer)),
+            Effect.provideService(FileSystem.FileSystem, observedFs),
+          );
+        }).pipe(Effect.provide(libraryLayer)),
+    );
+
+    it.effect.each([
+      "Shared/checklist.md",
+      "Shared",
+      "Shared/other.md",
+      `${"nested/".repeat(33)}extra.md`,
+    ])("refuses an invalid file table entry at %s", (alias) =>
       Effect.gen(function* () {
         const library = yield* PackageLibrary.PackageLibrary;
         const fileSystem = yield* FileSystem.FileSystem;
@@ -500,10 +572,9 @@ describe("PackageLibrary", () => {
         const checklist = record.files.find(
           (file: { path: string }) => file.path === "shared/checklist.md",
         );
-        // A case alias with other bytes: on a case-insensitive volume both name one file.
         record.files = [
           ...record.files,
-          { ...checklist, path: "Shared/checklist.md", sha256: sha256Digest("other\n") },
+          { ...checklist, path: alias, sha256: sha256Digest("other\n") },
         ].toSorted((left: { path: string }, right: { path: string }) =>
           left.path < right.path ? -1 : left.path > right.path ? 1 : 0,
         );

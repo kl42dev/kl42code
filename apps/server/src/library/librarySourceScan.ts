@@ -100,26 +100,34 @@ const decodeName = (raw: Uint8Array): string | null => {
   }
 };
 
-/**
- * Whether a file table is one this scan could have produced: within its limits, with no two paths
- * that fold to one case-insensitive name, and no file standing where another path has a directory.
- */
+/** Size and depth limits plus the case-insensitive namespace of the stored tree. */
 export function isScannableFileTable(files: ReadonlyArray<LibraryRevisionFile>): boolean {
   if (files.length > SCAN_LIMITS.files) return false;
-  const paths = new Set(files.map((file) => file.path));
-  const folded = new Set(files.map((file) => file.path.toLowerCase()));
-  if (folded.size !== files.length) return false;
+  const paths = new Map<string, { readonly path: string; readonly directory: boolean }>();
   let totalBytes = 0;
   for (const file of files) {
     if (file.size > SCAN_LIMITS.fileBytes) return false;
     totalBytes += file.size;
-    let slash = file.path.indexOf("/");
-    while (slash !== -1) {
-      if (paths.has(file.path.slice(0, slash))) return false;
-      slash = file.path.indexOf("/", slash + 1);
+    if (totalBytes > SCAN_LIMITS.totalBytes) return false;
+    let depth = 0;
+    for (
+      let slash = file.path.indexOf("/");
+      slash !== -1;
+      slash = file.path.indexOf("/", slash + 1)
+    ) {
+      const parent = file.path.slice(0, slash);
+      depth += 1;
+      if (depth > SCAN_LIMITS.depth) return false;
+      const key = parent.toLowerCase();
+      const previous = paths.get(key);
+      if (previous && (!previous.directory || previous.path !== parent)) return false;
+      if (!previous) paths.set(key, { path: parent, directory: true });
     }
+    const key = file.path.toLowerCase();
+    if (paths.has(key)) return false;
+    paths.set(key, { path: file.path, directory: false });
   }
-  return totalBytes <= SCAN_LIMITS.totalBytes;
+  return true;
 }
 
 export interface ScannedSource {
