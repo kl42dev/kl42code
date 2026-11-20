@@ -2,6 +2,7 @@ import {
   EnvironmentId,
   ORCHESTRATION_V2_WS_METHODS,
   type OrchestrationV2Command,
+  type OrchestrationV2ShellStreamItem,
 } from "@t3tools/contracts";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
@@ -28,9 +29,15 @@ import {
 } from "../connection/teamHostConnections.ts";
 import { EnvironmentCacheStore } from "../platform/persistence.ts";
 import type { RpcSession } from "../rpc/session.ts";
-import { v2Projection, v2ThreadId } from "../state/orchestrationV2TestFixtures.ts";
+import {
+  v2Project,
+  v2Projection,
+  v2ShellSnapshot,
+  v2ThreadId,
+} from "../state/orchestrationV2TestFixtures.ts";
 import { managedRelaySessionAtom, type ManagedRelaySession } from "./managedRelayState.ts";
 import { createTeamHostSettings } from "./teamHostSettings.ts";
+import { teamHostShell } from "./teamHostWorkspace.ts";
 
 const target: TeamHostTarget = {
   teamId: "example-team",
@@ -58,7 +65,9 @@ const firstConnection: TeamHostConnectionState = {
   connection: { ...AVAILABLE_CONNECTION_STATE, phase: "connected", generation: 1 },
 };
 
-const makeLiveHost = Effect.fn("TestTeamHostSettings.makeLiveHost")(function* () {
+const makeLiveHost = Effect.fn("TestTeamHostSettings.makeLiveHost")(function* (
+  shell: ReadonlyArray<OrchestrationV2ShellStreamItem> = [],
+) {
   const dispatch = vi.fn(
     (_generation: number, _command: OrchestrationV2Command) =>
       Effect.succeed({ sequence: 1 }) as Effect.Effect<
@@ -119,6 +128,7 @@ const makeLiveHost = Effect.fn("TestTeamHostSettings.makeLiveHost")(function* ()
           client: {
             [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command: OrchestrationV2Command) =>
               dispatch(state.connection.generation, command),
+            [ORCHESTRATION_V2_WS_METHODS.subscribeShell]: () => Stream.fromIterable(shell),
           } as unknown as RpcSession["client"],
           initialConfig: Effect.die("Unexpected initial config"),
           subscribeServerConfig: () => Stream.never,
@@ -207,6 +217,38 @@ const setup = Effect.fn("TestTeamHostSettings.setup")(function* () {
 });
 
 describe("team host settings", () => {
+  it.effect("keeps active threads when the team host refreshes repository identities", () =>
+    Effect.gen(function* () {
+      const enrichedProject = {
+        ...v2Project,
+        repositoryIdentity: {
+          canonicalKey: "example.test/team/project",
+          locator: {
+            source: "git-remote" as const,
+            remoteName: "origin",
+            remoteUrl: "https://example.test/team/project.git",
+          },
+        },
+      };
+      const { supervisor } = yield* makeLiveHost([
+        { kind: "snapshot", snapshot: v2ShellSnapshot },
+        {
+          kind: "snapshot",
+          resolvedRepositoryIdentityRoots: [v2Project.workspaceRoot],
+          snapshot: { ...v2ShellSnapshot, projects: [enrichedProject], threads: [] },
+        },
+      ]);
+      const snapshots = yield* teamHostShell.pipe(
+        Stream.filter((snapshot) => snapshot !== null),
+        Stream.take(2),
+        Stream.runCollect,
+        Effect.provideService(EnvironmentSupervisor, supervisor),
+      );
+      expect(snapshots[1]?.threads).toEqual(v2ShellSnapshot.threads);
+      expect(snapshots[1]?.projects).toEqual([enrichedProject]);
+    }),
+  );
+
   it.effect("uses the issued host grant, then discards the workspace when the handle closes", () =>
     Effect.gen(function* () {
       const { registry, handle, settings, setConnection, closed, when, waitForDirectory } =

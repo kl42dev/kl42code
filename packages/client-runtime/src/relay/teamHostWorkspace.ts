@@ -24,7 +24,7 @@ import {
   subscribe,
 } from "../rpc/client.ts";
 import { applyOrchestrationV2ProjectionEvent } from "../state/orchestrationV2Projection.ts";
-import { applyShellStreamEvent } from "../state/shellReducer.ts";
+import { applyShellStreamEvent, mergeShellSnapshotProjects } from "../state/shellReducer.ts";
 
 export type TeamHostWorkspacePhase =
   | "available"
@@ -137,7 +137,13 @@ export const teamHostShell = subscribe(ORCHESTRATION_V2_WS_METHODS.subscribeShel
     (): OrchestrationV2ShellSnapshot | null => null,
     (snapshot, item) =>
       item.kind === "snapshot"
-        ? item.snapshot
+        ? mergeShellSnapshotProjects(
+            snapshot,
+            item.snapshot,
+            item.resolvedRepositoryIdentityRoots === undefined
+              ? undefined
+              : { resolvedRepositoryIdentityRoots: item.resolvedRepositoryIdentityRoots },
+          )
         : snapshot && "sequence" in item
           ? applyShellStreamEvent(snapshot, item)
           : snapshot,

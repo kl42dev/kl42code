@@ -149,7 +149,8 @@ function captureTeamHostAdminEnvironment<R, E>(
         if (descriptor.capabilities.teamHostAccess !== TEAM_HOST_ACCESS_VERSION) {
           return yield* new TeamHostAdminError({ reason: "unsupportedHost" });
         }
-        const pinned = HttpClient.mapRequestEffect(http, (outbound) =>
+        // The API client applies its base URL during request preprocessing.
+        const pinned = HttpClient.transform(http, (send, outbound) =>
           verifyConnection().pipe(
             Effect.orDie,
             Effect.andThen(
@@ -157,9 +158,9 @@ function captureTeamHostAdminEnvironment<R, E>(
                 if (new URL(outbound.url).origin !== reviewed.origin) {
                   throw new TeamHostAdminError({ reason: "scopeChanged" });
                 }
-                return outbound;
               }),
             ),
+            Effect.andThen(send),
           ),
         );
         return yield* request.pipe(

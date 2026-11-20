@@ -5,17 +5,30 @@ import {
 } from "@t3tools/contracts/teamHostAccess";
 import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 import { FetchHttpClient } from "effect/http";
 import * as Layer from "effect/Layer";
 import { Atom, AtomRegistry } from "effect/reactivity";
-import { describe, expect, it, vi } from "vite-plus/test";
+import { describe, expect, it } from "@effect/vitest";
+import { vi } from "vite-plus/test";
 
+import {
+  AVAILABLE_CONNECTION_STATE,
+  PrimaryConnectionTarget,
+  type PreparedConnection,
+  type SupervisorConnectionState,
+} from "../connection/model.ts";
+import { EnvironmentRegistry } from "../connection/registry.ts";
+import { EnvironmentSupervisor } from "../connection/supervisor.ts";
+import type { RpcSession } from "../rpc/session.ts";
 import { executeAtomQuery, squashAtomCommandFailure } from "../state/runtime.ts";
 import { managedRelaySessionAtom } from "./managedRelayState.ts";
 import {
   createTeamHostAdminController,
   createTeamHostRelayAdmin,
+  createTeamHostTrustedAdmin,
   TeamHostAdminError,
   type TeamHostRelayAdmin,
   type TeamHostTrustedAdmin,
@@ -160,6 +173,109 @@ function setup(challengeAccountId: string = user.userId) {
 }
 
 describe("team host administration", () => {
+  it.effect("checks the resolved origin before sending the authenticated host status request", () =>
+    Effect.gen(function* () {
+      const origin = "http://localhost:8080";
+      const target = new PrimaryConnectionTarget({
+        environmentId,
+        label: "Fixture host",
+        httpBaseUrl: origin,
+        wsBaseUrl: "ws://localhost:8080",
+      });
+      const session = {} as RpcSession;
+      const prepared = {
+        environmentId,
+        label: target.label,
+        httpBaseUrl: origin,
+        socketUrl: target.wsBaseUrl,
+        httpAuthorization: null,
+        target,
+      };
+      const state = { enrollment: null, hostKeyThumbprint: "a".repeat(43) };
+      const descriptor = {
+        environmentId,
+        label: target.label,
+        platform: { os: "linux", arch: "x64" },
+        serverVersion: "0.0.1",
+        capabilities: { repositoryIdentity: false, teamHostAccess: 1 },
+      };
+      const fetch = vi.fn<typeof globalThis.fetch>(async (url) => {
+        switch (String(url)) {
+          case `${origin}/.well-known/t3/environment`:
+            return Response.json(descriptor);
+          case `${origin}/api/connect/team-host`:
+            return Response.json(state);
+          default:
+            throw new Error("Unexpected fixture destination");
+        }
+      });
+      const supervisor = EnvironmentSupervisor.of({
+        target,
+        state: yield* SubscriptionRef.make<SupervisorConnectionState>({
+          ...AVAILABLE_CONNECTION_STATE,
+          phase: "connected",
+        }),
+        session: yield* SubscriptionRef.make(Option.some(session)),
+        prepared: yield* SubscriptionRef.make<Option.Option<PreparedConnection>>(
+          Option.some(prepared),
+        ),
+        connect: Effect.void,
+        disconnect: Effect.void,
+        retryNow: Effect.void,
+      });
+      const scopedRegistry = {
+        run: <A, E, R>(_id: EnvironmentId, effect: Effect.Effect<A, E, R>) =>
+          Effect.provideService(effect, EnvironmentSupervisor, supervisor),
+      } as EnvironmentRegistry["Service"];
+      const runtime = Atom.runtime(
+        Layer.mergeAll(
+          Layer.succeed(EnvironmentRegistry, scopedRegistry),
+          FetchHttpClient.layer,
+          Digest.layerWebCrypto,
+        ),
+      );
+      const access = Atom.make({
+        session,
+        origin,
+        generation: 0,
+        canApproveViewer: true,
+        canApproveOperator: true,
+      });
+      const registry = AtomRegistry.make();
+      try {
+        const host = createTeamHostTrustedAdmin({
+          runtime,
+          registry,
+          access: () => access,
+          environmentId,
+          fetch,
+        })!;
+        yield* Effect.promise(() => expect(host.status(() => {})).resolves.toEqual(state));
+        expect(fetch.mock.calls[1]?.[1]).toMatchObject({
+          credentials: "include",
+          redirect: "error",
+        });
+
+        fetch.mockClear();
+        yield* SubscriptionRef.set(
+          supervisor.prepared,
+          Option.some({
+            ...prepared,
+            httpBaseUrl: "https://another-host.example.test",
+          }),
+        );
+        yield* Effect.promise(() =>
+          expect(host.status(() => {})).rejects.toMatchObject({ reason: "scopeChanged" }),
+        );
+        expect(fetch.mock.calls.map(([url]) => String(url))).toEqual([
+          `${origin}/.well-known/t3/environment`,
+        ]);
+      } finally {
+        registry.dispose();
+      }
+    }),
+  );
+
   it("sends the live account bearer only on the typed relay request", async () => {
     const fetchRelay = vi.fn<typeof fetch>(async () => Response.json({ teamId, enrollments: [] }));
     const registry = AtomRegistry.make();
