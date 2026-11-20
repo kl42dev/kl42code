@@ -5,7 +5,10 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
-import { discoverClaudeSkills as discoverSkills } from "./ClaudeSkills.ts";
+import {
+  discoverClaudeSkills as discoverSkills,
+  discoverClaudeCapabilityInventory,
+} from "./ClaudeSkills.ts";
 import { planClaudeSkillDispatch } from "./ClaudeSkillDispatch.ts";
 
 // Windows makes the managed directory fixture-controlled without reading host policy or skills.
@@ -29,6 +32,69 @@ const writeSkill = Effect.fn(function* (
 });
 
 it.layer(NodeServices.layer)("discoverClaudeSkills", (it) => {
+  it.effect(
+    "isolates named metadata by instance config directory and exact project without reading account credentials",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const root = yield* fs.makeTempDirectoryScoped();
+        for (const directory of [
+          "account-a",
+          "account-b",
+          "project-a/.claude",
+          "project-b/.claude",
+        ])
+          yield* fs.makeDirectory(`${root}/${directory}`, { recursive: true });
+        yield* fs.writeFileString(
+          `${root}/account-a/settings.json`,
+          JSON.stringify({
+            enabledPlugins: { "plugin-a@shop": true },
+            env: { TOKEN: "private-env" },
+          }),
+        );
+        yield* fs.writeFileString(
+          `${root}/account-b/settings.json`,
+          JSON.stringify({ enabledPlugins: { "plugin-b@shop": false } }),
+        );
+        yield* fs.writeFileString(
+          `${root}/project-a/.mcp.json`,
+          JSON.stringify({
+            mcpServers: {
+              "project-a-connector": {
+                url: "https://private.invalid",
+                env: { TOKEN: "private-token" },
+              },
+            },
+          }),
+        );
+        const first = yield* discoverClaudeCapabilityInventory(
+          { homePath: `${root}/account-a` },
+          `${root}/project-a`,
+          {},
+        ).pipe(Effect.provideService(HostProcess.Platform, "win32"));
+        const second = yield* discoverClaudeCapabilityInventory(
+          { homePath: "" },
+          `${root}/project-b`,
+          { CLAUDE_CONFIG_DIR: `${root}/account-b` },
+        ).pipe(Effect.provideService(HostProcess.Platform, "win32"));
+        assert.deepEqual(
+          first.plugins.entries.map((entry) => entry.name),
+          ["plugin-a@shop"],
+        );
+        assert.deepEqual(
+          first.mcp.entries.map((entry) => entry.name),
+          ["project-a-connector"],
+        );
+        assert.deepEqual(
+          second.plugins.entries.map((entry) => [entry.name, entry.enabled]),
+          [["plugin-b@shop", false]],
+        );
+        assert.deepEqual(second.mcp.entries, []);
+        assert.equal(second.mcp.coverage, "partial");
+        assert.notInclude(JSON.stringify([first, second]), "private");
+      }),
+  );
+
   it.effect("discovers enabled plugin skills with manifest names and ignores skill overrides", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

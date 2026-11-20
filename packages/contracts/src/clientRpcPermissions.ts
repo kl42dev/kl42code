@@ -55,6 +55,7 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   // Listing models spends the stored API key, so only those who can choose a model may.
   [WS_METHODS.serverListTextGeneratorModels]: AuthSettingsWriteScope,
   [WS_METHODS.serverRefreshProviders]: AuthOrchestrationReadScope,
+  [WS_METHODS.serverReadProviderInventory]: AuthOrchestrationReadScope,
   // OMP settings include provider endpoints and stored-credential markers.
   [WS_METHODS.serverGetOmpSettings]: AuthProvidersManageScope,
   [WS_METHODS.serverSetOmpSetting]: AuthProvidersManageScope,

@@ -754,6 +754,9 @@ export function resolveServerConfigValue(
 const snapshotBasis = (provider: ServerProviderEntry | undefined) =>
   provider && {
     enabled: provider.enabled,
+    auth: provider.auth,
+    continuation: provider.continuation,
+    runtimePaths: provider.runtimePaths,
     models: provider.models,
     // The digest stands for the lists, which load with a snapshot and must not unseat it.
     ...(provider.catalogDigest === undefined
@@ -1599,6 +1602,9 @@ export function createServerEnvironmentAtoms<R, E>(
             : registry
                 .get(configValueAtom(environmentId))
                 ?.providers.find((candidate) => candidate.instanceId === instanceId);
+        if (input.inventoryOnly === true && instanceId !== undefined && cwd !== undefined) {
+          return requestGuarded(WS_METHODS.serverReadProviderInventory, { instanceId, cwd });
+        }
         return requestGuarded(WS_METHODS.serverRefreshProviders, {
           ...input,
           workspaceSnapshotsOnDemand: true,
@@ -1632,7 +1638,7 @@ export function createServerEnvironmentAtoms<R, E>(
           registry.update(fetchedWorkspaceSnapshotsAtom(environmentId), (current) =>
             recordFetchedWorkspaceSnapshot(
               current,
-              { instanceId, cwd, fresh: input.fresh === true },
+              { instanceId, cwd, fresh: input.inventoryOnly !== true && input.fresh === true },
               result.providers,
               startedProvider,
             ),
@@ -1648,6 +1654,7 @@ export function createServerEnvironmentAtoms<R, E>(
             input.fresh ?? false,
             input.refreshModels ?? false,
             input.modelCatalogOnly ?? false,
+            input.inventoryOnly ?? false,
           ]),
       },
     }),

@@ -127,8 +127,43 @@ export const ServerProviderSkill = Schema.Struct({
 });
 export type ServerProviderSkill = typeof ServerProviderSkill.Type;
 
+export const ProviderCapabilityEntry = Schema.Struct({
+  name: TrimmedNonEmptyString.check(
+    Schema.isMaxLength(120),
+    Schema.isPattern(/^[a-zA-Z0-9][a-zA-Z0-9_.:@/-]*$/),
+  ),
+  state: Schema.Literals(["configured", "projected", "observed", "loaded", "unknown"]),
+  scope: Schema.Literals(["environment", "project", "session", "unknown"]),
+  enabled: Schema.optionalKey(Schema.Boolean),
+  connection: Schema.optionalKey(
+    Schema.Literals(["connected", "failed", "needs-auth", "pending", "disabled"]),
+  ),
+});
+export type ProviderCapabilityEntry = typeof ProviderCapabilityEntry.Type;
+export const ProviderCapabilityObservation = Schema.Struct({
+  coverage: Schema.Literals(["complete", "partial", "unsupported", "unknown"]),
+  authority: Schema.Literals([
+    "codex-config",
+    "claude-settings",
+    "claude-sdk",
+    "omp-config",
+    "omp-projection",
+    "none",
+  ]),
+  checkedAt: Schema.NullOr(IsoDateTime),
+  entries: Schema.Array(ProviderCapabilityEntry).check(Schema.isMaxLength(200)),
+  sessionId: Schema.optionalKey(TrimmedNonEmptyString),
+});
+export type ProviderCapabilityObservation = typeof ProviderCapabilityObservation.Type;
+export const ProviderCapabilityInventory = Schema.Struct({
+  mcp: ProviderCapabilityObservation,
+  plugins: ProviderCapabilityObservation,
+});
+export type ProviderCapabilityInventory = typeof ProviderCapabilityInventory.Type;
+
 export const ServerProviderWorkspaceSnapshot = Schema.Struct({
   cwd: TrimmedNonEmptyString,
+  capabilityInventory: Schema.optionalKey(ProviderCapabilityInventory),
   checkedAt: IsoDateTime,
   slashCommands: Schema.Array(ServerProviderSlashCommand),
   slashCommandsPending: Schema.optional(Schema.Boolean),
@@ -275,6 +310,7 @@ export const ServerProvider = Schema.Struct({
     Schema.withDecodingDefault(Effect.succeed([])),
   ),
   skills: Schema.Array(ServerProviderSkill).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
+  capabilityInventoryRead: Schema.optionalKey(Schema.Boolean),
   workspaceSnapshots: Schema.optionalKey(Schema.Array(ServerProviderWorkspaceSnapshot)),
   /**
    * Set when the server rescanned a workspace after a session start and its skills or commands

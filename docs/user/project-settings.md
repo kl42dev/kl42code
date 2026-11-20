@@ -309,6 +309,14 @@ are listed here too.
 Browser captures and rotated logs have separate retention periods. Expired capture links stop
 working. Current logs, message attachments, and browser profiles are kept.
 
+## Agent capabilities
+
+In **Settings → Project → Agent capabilities**, choose a provider instance for each checkout.
+**Refresh MCP and plugins** reads safe declarations and existing native observations without
+starting a provider or connector. Configured or projected entries do not confirm runtime loading.
+Native observations identify their session and time; offline or old evidence is marked stale.
+Missing evidence and unsupported inventory are shown separately from a verified empty list.
+
 ## Local Library selections
 
 Select a project in **Settings → Project → Agent capabilities → Local Library**. Each checkout

@@ -1,3 +1,8 @@
+import {
+  codexConfigInventory,
+  unknownCapabilityInventory,
+} from "@t3tools/provider-core/server/capabilityInventory";
+import type { ProviderCapabilityInventory } from "@t3tools/contracts";
 import { pipe } from "effect/Function";
 import * as DocumentText from "../../provider/DocumentText.ts";
 import { revertCodexThread } from "../../provider/CodexThreadRevert.ts";
@@ -1863,7 +1868,7 @@ export const createCodexAdapterV2 = Effect.fn("CodexAdapterV2.createCodexAdapter
   { instanceId, environment, enabled, config }: ProviderAdapterDriverCreateInput<CodexSettings>,
   hooks: Pick<
     CodexAdapterV2Options,
-    "onUsageLimits" | "resolveRuntime" | "compatibility" | "models"
+    "onUsageLimits" | "resolveRuntime" | "compatibility" | "models" | "inventoryIdentity"
   > = {},
 ) {
   const clientFactory = yield* CodexAppServerClientFactory;
@@ -1911,6 +1916,7 @@ export const createCodexAdapterV2 = Effect.fn("CodexAdapterV2.createCodexAdapter
 });
 
 export interface CodexAdapterV2Options {
+  readonly inventoryIdentity?: Effect.Effect<string>;
   readonly instanceId: ProviderInstanceId;
   readonly settings: CodexSettings;
   readonly environment: NodeJS.ProcessEnv;
@@ -1945,9 +1951,31 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
   const { clientFactory, digest, fileSystem, idAllocator, serverConfig } = adapterOptions;
   const continuationRequests = adapterOptions.continuationRequests;
 
+  const inventories = new Map<
+    string,
+    { identity: string; inventory: ProviderCapabilityInventory }
+  >();
+  const observeConfig = Effect.fn("CodexAdapterV2.observeConfig")(function* (
+    cwd: string | null | undefined,
+    config: unknown,
+    identity: string,
+  ) {
+    if (!cwd) return;
+    const checkedAt = DateTime.formatIso(yield* DateTime.now);
+    inventories.delete(cwd);
+    inventories.set(cwd, { identity, inventory: codexConfigInventory(config, checkedAt) });
+    if (inventories.size > 32) inventories.delete(inventories.keys().next().value!);
+  });
   const appServerAdapter = {
     instanceId: adapterOptions.instanceId,
     driver: CODEX_PROVIDER,
+    readCapabilityInventory: Effect.fn("ProviderAdapter.readCapabilityInventory")(function* (
+      cwd: string,
+    ) {
+      const identity = yield* adapterOptions.inventoryIdentity ?? Effect.succeed("");
+      const entry = inventories.get(cwd);
+      return entry?.identity === identity ? entry.inventory : unknownCapabilityInventory();
+    }),
     getCapabilities: Effect.fn("CodexAdapterV2.getCapabilities")(function () {
       return Effect.succeed(CodexProviderCapabilitiesV2);
     }),
@@ -1970,6 +1998,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     }),
                 ),
               );
+        const inventoryIdentity = yield* adapterOptions.inventoryIdentity ?? Effect.succeed("");
         // Set by the Library router: this app-server serves exactly one projection, or none.
         const library =
           input.runtimePolicy.library?.harness === "codex"
@@ -2131,6 +2160,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             cwd: runtimeParams.cwd ?? null,
             includeLayers: false,
           });
+          yield* observeConfig(runtimeParams.cwd, configured.config, inventoryIdentity);
           const servers = Reflect.get(configured.config, "mcp_servers");
           const taken = new Set([
             "t3-code",
@@ -7642,6 +7672,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             const configuredReasoningSummary = yield* client
               .request("config/read", { cwd: turnInput.runtimePolicy.cwd, includeLayers: false })
               .pipe(
+                Effect.tap((response) =>
+                  observeConfig(turnInput.runtimePolicy.cwd, response.config, inventoryIdentity),
+                ),
                 Effect.map((response) => response.config.model_reasoning_summary ?? undefined),
                 Effect.catch(() =>
                   Effect.logDebug("Codex config read failed.").pipe(Effect.as(undefined)),

@@ -1,3 +1,6 @@
+import { readOmpProjectedInventory } from "./capabilityInventory.ts";
+import { unknownCapabilityInventory } from "@t3tools/provider-core/server/capabilityInventory";
+import type { ProviderCapabilityInventory } from "@t3tools/contracts";
 import { mergeOmpSubagentTranscript, type OmpSubagentTranscript } from "./subagentWork.ts";
 import { ompTodoSteps } from "./todo.ts";
 import { ompSessionLease, ompSessionIdentityMatches, ompSessionHeaderId } from "./takeover.ts";
@@ -467,9 +470,13 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
       ...(payload === undefined ? {} : { payload }),
     });
 
+  const inventories = new Map<string, ProviderCapabilityInventory>();
   return ProviderAdapter.ProviderAdapterV2.of({
     instanceId: options.instanceId,
     driver: OMP_PROVIDER,
+    readCapabilityInventory: Effect.fn("ProviderAdapter.readCapabilityInventory")((cwd: string) =>
+      Effect.sync(() => inventories.get(cwd) ?? unknownCapabilityInventory()),
+    ),
     getCapabilities: Effect.fn("OmpAdapter.getCapabilities")(function () {
       return Effect.succeed(OmpProviderCapabilitiesV2);
     }),
@@ -519,6 +526,15 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         extensionPath,
         runtimeMode: input.runtimePolicy.runtimeMode,
       });
+      if (library !== undefined) {
+        const inventory = yield* readOmpProjectedInventory(
+          library.pluginDirs,
+          input.providerSessionId,
+        );
+        inventories.delete(cwd);
+        inventories.set(cwd, inventory);
+        if (inventories.size > 32) inventories.delete(inventories.keys().next().value!);
+      }
       const scopedLaunch = yield* agentScope.wrap({
         command: options.settings.binaryPath || "omp",
         args: launch.args,

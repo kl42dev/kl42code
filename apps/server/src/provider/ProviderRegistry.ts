@@ -1,3 +1,4 @@
+import { unknownCapabilityInventory } from "@t3tools/provider-core/server/capabilityInventory";
 import {
   defaultInstanceIdForDriver,
   isProviderWorkspaceSnapshotCurrent,
@@ -92,6 +93,7 @@ export class ProviderRegistry extends Context.Service<
       /** Directory the driver scans; the snapshot stays keyed by `cwd`. Defaults to `cwd`. */
       readonly scanCwd?: string;
       readonly fresh?: boolean;
+      readonly inventoryOnly?: boolean;
     }) => Effect.Effect<ReadonlyArray<ServerProvider>>;
 
     /**
@@ -180,6 +182,9 @@ export function upsertProviderWorkspaceSnapshot(
       : scopedSnapshot.slashCommands,
     ...(scopedSnapshot.slashCommandsPending ? { slashCommandsPending: true } : {}),
     skills: scopedSnapshot.skills,
+    ...(previousSnapshot?.capabilityInventory === undefined
+      ? {}
+      : { capabilityInventory: previousSnapshot.capabilityInventory }),
     ...(optionDescriptors === undefined ? {} : { optionDescriptors }),
     ...(models === undefined ? {} : { models }),
     ...(scopedSnapshot.workspaceModelsPending ? { modelsPending: true } : {}),
@@ -323,9 +328,18 @@ export const mergeProviderSnapshot = (
   const { message: _uncheckedMessage, ...nextWithoutMessage } = nextProvider;
   const models = mergeProviderModels(nextProvider, previousProvider.models, nextProvider.models);
   // Folder catalogs were compared with the old machine catalog, so every folder rescans.
-  const previousWorkspaceSnapshots = Equal.equals(models, previousProvider.models)
+  const identityUnchanged =
+    Equal.equals(previousProvider.auth, nextProvider.auth) &&
+    Equal.equals(previousProvider.continuation, nextProvider.continuation) &&
+    Equal.equals(previousProvider.runtimePaths, nextProvider.runtimePaths);
+  const scopedSnapshots = identityUnchanged
     ? previousProvider.workspaceSnapshots
-    : previousProvider.workspaceSnapshots?.map((snapshot) => ({
+    : previousProvider.workspaceSnapshots?.map(
+        ({ capabilityInventory: _inventory, ...snapshot }) => snapshot,
+      );
+  const previousWorkspaceSnapshots = Equal.equals(models, previousProvider.models)
+    ? scopedSnapshots
+    : scopedSnapshots?.map((snapshot) => ({
         ...snapshot,
         modelsPending: true,
       }));
@@ -943,13 +957,14 @@ export const layer = Layer.effect(
             .filter((instanceId) => previousSubs.has(instanceId)),
         );
         if (rebuiltInstanceIds.size > 0) {
+          const invalidatedAt = DateTime.formatIso(yield* DateTime.now);
           const [previousProviders, providers] = yield* Ref.modify(
             providersRef,
             (previousProviders) => {
               const providers = previousProviders.map((provider) => {
                 if (!rebuiltInstanceIds.has(provider.instanceId)) return provider;
                 const { workspaceSnapshots: _workspaceSnapshots, ...machineSnapshot } = provider;
-                return machineSnapshot;
+                return { ...machineSnapshot, workspaceRescannedAt: invalidatedAt };
               });
               return [[previousProviders, providers] as const, providers];
             },
@@ -1086,9 +1101,43 @@ export const layer = Layer.effect(
       readonly cwd: string;
       readonly scanCwd?: string;
       readonly fresh?: boolean;
+      readonly inventoryOnly?: boolean;
       // Set by an instance's own report that its workspace skills changed.
       readonly rescan?: ProviderInstance;
     }) {
+      if (input.inventoryOnly === true) {
+        const instance = yield* instanceRegistry.getInstance(input.instanceId);
+        if (!instance) return yield* Ref.get(providersRef);
+        const capabilityInventory = instance.capabilityInventoryForCwd
+          ? yield* instance.capabilityInventoryForCwd(input.scanCwd ?? input.cwd)
+          : unknownCapabilityInventory();
+        if ((yield* instanceRegistry.getInstance(input.instanceId)) !== instance)
+          return yield* Ref.get(providersRef);
+        const checkedAt = DateTime.formatIso(yield* DateTime.now);
+        return yield* updateProviders((providers) =>
+          providers.map((provider) => {
+            if (provider.instanceId !== input.instanceId) return provider;
+            const previous = provider.workspaceSnapshots?.find((entry) => entry.cwd === input.cwd);
+            const snapshot = {
+              ...(previous ?? {
+                cwd: input.cwd,
+                checkedAt,
+                skills: [],
+                slashCommands: [],
+                slashCommandsPending: true,
+              }),
+              capabilityInventory,
+            };
+            return {
+              ...provider,
+              workspaceSnapshots: [
+                ...(provider.workspaceSnapshots ?? []).filter((entry) => entry.cwd !== input.cwd),
+                snapshot,
+              ].slice(-MAX_WORKSPACE_SNAPSHOTS_PER_PROVIDER),
+            };
+          }),
+        );
+      }
       const workspaceSnapshotOf = (candidate: ServerProvider | undefined) =>
         candidate?.workspaceSnapshots?.find((s) => s.cwd === input.cwd);
       // What clients saw before the awaited scan, which may already have published the change.

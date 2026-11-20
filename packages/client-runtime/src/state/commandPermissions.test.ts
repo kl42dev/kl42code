@@ -77,6 +77,7 @@ const setup = Effect.gen(function* () {
 describe("command permissions", () => {
   it.effect.each([
     WS_METHODS.serverRefreshProviders,
+    WS_METHODS.serverReadProviderInventory,
     WS_METHODS.agentSessionsScan,
     WS_METHODS.libraryList,
     WS_METHODS.libraryReadRevision,

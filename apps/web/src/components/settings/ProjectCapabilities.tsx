@@ -1,3 +1,4 @@
+import { NativeCapabilityInventory } from "./NativeCapabilityInventory";
 import { ProjectLibrary } from "./ProjectLibrary";
 import { LibraryCheckoutPin } from "./LibraryCheckoutPin";
 import { useAtomValue } from "@effect/atom-react";
@@ -12,7 +13,6 @@ import { useState } from "react";
 import { useEnvironments } from "../../state/environments";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
-import { useProviderWorkspaceSnapshotRefresh } from "../chat/useProviderWorkspaceSnapshotRefresh";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
@@ -152,11 +152,6 @@ function ProviderCapabilities({
   const available =
     provider.enabled && provider.installed && provider.availability !== "unavailable";
   const canScan = connected && canRead && available;
-  const { scanning } = useProviderWorkspaceSnapshotRefresh({
-    environmentId: canScan ? environmentId : null,
-    instanceId: provider.instanceId,
-    gitCwd: cwd,
-  });
   const refresh = useAtomCommand(serverEnvironment.refreshProviders, { reportFailure: false });
   const [pending, setPending] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -193,10 +188,10 @@ function ProviderCapabilities({
         <Button
           size="sm"
           variant="outline"
-          disabled={!canScan || pending || scanning}
+          disabled={!canScan || pending}
           onClick={() => void inspect()}
         >
-          {pending || scanning ? gt("Inspecting skills…") : gt("Refresh skills")}
+          {pending ? gt("Inspecting skills…") : gt("Refresh skills")}
         </Button>
       </div>
       {connected && !canRead ? (
@@ -290,14 +285,12 @@ function ProviderCapabilities({
               : gt("No verified skills to show. Project availability remains unverified.")}
         </p>
       ) : null}
-      <div className="space-y-1 border-t border-border pt-3">
-        <p className="text-sm font-medium">{gt("MCP and plugins")}</p>
-        <p className="text-xs text-muted-foreground">
-          {gt(
-            "Observation unavailable. This view has no complete MCP or plugin inventory; configured entries and runtime activation are unverified.",
-          )}
-        </p>
-      </div>
+      <NativeCapabilityInventory
+        environmentId={environmentId}
+        cwd={cwd}
+        provider={provider}
+        connected={connected}
+      />
     </div>
   );
 }

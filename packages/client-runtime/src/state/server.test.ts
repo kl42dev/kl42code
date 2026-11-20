@@ -1278,6 +1278,18 @@ describe("server state projection", () => {
       ).providers[0]?.workspaceSnapshots,
     ).toEqual([claudeA]);
 
+    for (const identity of [
+      { auth: { status: "authenticated", profileId: "other-account" } },
+      { continuation: { groupKey: "other-home" } },
+      { runtimePaths: { homePath: "/other-home", shadowHomePath: null } },
+    ]) {
+      expect(
+        withFetchedWorkspaceSnapshots(
+          configWith(true, [{ ...provider(claude), ...identity }] as ServerConfig["providers"]),
+          fetched,
+        ).providers[0]?.workspaceSnapshots,
+      ).toBeUndefined();
+    }
     // New provider-wide commands, such as a live session's, retire the old snapshot.
     expect(
       withFetchedWorkspaceSnapshots(

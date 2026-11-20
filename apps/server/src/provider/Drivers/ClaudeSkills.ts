@@ -1,3 +1,9 @@
+import * as DateTime from "effect/DateTime";
+import type { ProviderCapabilityEntry } from "@t3tools/contracts";
+import {
+  configuredCapabilityEntries,
+  readCapabilityMetadata,
+} from "@t3tools/provider-core/server/capabilityInventory";
 import type { ClaudeSettings, ServerProviderSkill } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -842,3 +848,41 @@ export const discoverClaudeSkills = Effect.fn("discoverClaudeSkills")(function* 
 
   return [...skillsByName.values()].sort((left, right) => left.name.localeCompare(right.name));
 });
+
+export const discoverClaudeCapabilityInventory = Effect.fn("discoverClaudeCapabilityInventory")(
+  function* (
+    config: Pick<ClaudeSettings, "homePath">,
+    cwd: string,
+    environment: NodeJS.ProcessEnv,
+  ) {
+    const path = yield* Path.Path;
+    const platform = yield* HostProcess.Platform;
+    const configDir = yield* resolveClaudeConfigDirPath(config, environment, cwd);
+    const checkedAt = DateTime.formatIso(yield* DateTime.now);
+    const plugins: ProviderCapabilityEntry[] = [];
+    for (const file of claudeSettingsPaths(path, configDir, cwd, platform, environment)) {
+      const record = yield* readCapabilityMetadata(file);
+      plugins.push(
+        ...configuredCapabilityEntries(
+          record?.enabledPlugins,
+          file.startsWith(`${cwd}${path.sep}`) ? "project" : "environment",
+        ),
+      );
+    }
+    const projectMcp = yield* readCapabilityMetadata(path.join(cwd, ".mcp.json"));
+    return {
+      mcp: {
+        authority: "claude-settings" as const,
+        coverage: "partial" as const,
+        checkedAt,
+        entries: configuredCapabilityEntries(projectMcp?.mcpServers, "project"),
+      },
+      plugins: {
+        authority: "claude-settings" as const,
+        coverage: "partial" as const,
+        checkedAt,
+        entries: plugins.slice(0, 200),
+      },
+    };
+  },
+);

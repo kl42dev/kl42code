@@ -931,7 +931,15 @@ it.effect.each([true, false, undefined])(
   "observes native plugin application %s and MCP connections without persisting configuration or errors",
   (pluginsApplied) =>
     Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const pluginRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-inventory-plugin-" });
+      yield* fs.makeDirectory(`${pluginRoot}/.claude-plugin`);
+      yield* fs.writeFileString(
+        `${pluginRoot}/.claude-plugin/plugin.json`,
+        '{"name":"fixture-plugin","private":"secret-manifest-field"}',
+      );
       const records: unknown[] = [];
+      const observations: unknown[] = [];
       const statuses: ClaudeSdk.McpServerStatus[] = [
         {
           name: "secret-server-name",
@@ -959,12 +967,16 @@ it.effect.each([true, false, undefined])(
         const runner = yield* ClaudeAgentSdkQueryRunner;
         const session = yield* runner.open({
           ...resumedMcpQueryInput,
+          onCapabilityObservation: (_kind, observation) =>
+            Effect.sync(() => {
+              observations.push(observation);
+            }),
           options: {
             sessionId: FORK_SESSION_ID,
             model: "fixture-only",
             permissionMode: "default",
             tools: [],
-            plugins: [{ type: "local", path: "/secret-plugin-path", skipMcpDiscovery: true }],
+            plugins: [{ type: "local", path: pluginRoot, skipMcpDiscovery: true }],
             pluginDelivery: "initialize",
           },
         });
@@ -996,6 +1008,20 @@ it.effect.each([true, false, undefined])(
           ),
         ),
       );
+      const named = JSON.stringify(observations);
+      assert.include(named, "secret-server-name");
+      assert.include(named, "fixture-plugin");
+      assert.include(named, `"state":"${pluginsApplied === true ? "loaded" : "unknown"}"`);
+      assert.notInclude(named, pluginRoot);
+      assert.notInclude(named, "secret-manifest-field");
+      for (const privateValue of [
+        "secret-url",
+        "secret-header",
+        "secret-error",
+        "secret-tool",
+        "secret-plugin-path",
+      ])
+        assert.notInclude(named, privateValue);
       const logged = JSON.stringify(records);
       assert.include(logged, '"type":"query.plugins_observed"');
       assert.include(
@@ -1008,5 +1034,5 @@ it.effect.each([true, false, undefined])(
       assert.include(logged, '"failed":1');
       assert.include(logged, '"pending":1');
       assert.notInclude(logged, "secret-");
-    }).pipe(Effect.scoped),
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

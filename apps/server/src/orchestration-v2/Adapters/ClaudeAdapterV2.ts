@@ -1,3 +1,12 @@
+import type {
+  ProviderCapabilityInventory,
+  ProviderCapabilityObservation,
+} from "@t3tools/contracts";
+import {
+  capabilityName,
+  readCapabilityMetadata,
+  unknownCapabilityInventory,
+} from "@t3tools/provider-core/server/capabilityInventory";
 import * as DocumentText from "../../provider/DocumentText.ts";
 import {
   compactDynamicToolOutput,
@@ -164,7 +173,11 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import { resolveAttachmentPath } from "../../attachmentStore.ts";
 import { claudeSessionLibrary, claudeLibraryMcpServers } from "./claudeLibrary.ts";
-import { claudePluginObservation, claudeMcpObservation } from "./claudeCapabilityObservation.ts";
+import {
+  claudePluginObservation,
+  claudeMcpObservation,
+  claudeNamedMcpObservation,
+} from "./claudeCapabilityObservation.ts";
 import { snapshotMcpApp } from "../../mcpApps/McpAppSnapshot.ts";
 import { resolveClaudeSdkExecutablePath } from "../../provider/Drivers/ClaudeExecutable.ts";
 import * as ProviderInstallationGate from "../../provider/ProviderInstallationGate.ts";
@@ -657,6 +670,10 @@ export type ClaudeAgentSdkQueryOptions = Omit<
 } & ClaudeAgentSdkThreadIdentity;
 
 export interface ClaudeAgentSdkQueryOpenInput {
+  readonly onCapabilityObservation?: (
+    kind: "mcp" | "plugins",
+    observation: ProviderCapabilityObservation,
+  ) => Effect.Effect<void>;
   readonly resume?: true;
   readonly options: ClaudeAgentSdkQueryOptions;
   readonly threadId: ThreadId;
@@ -1663,6 +1680,35 @@ export const layerQueryRunner: Layer.Layer<
                       ),
                     },
                   });
+                  if (input.onCapabilityObservation && (sdkOptions.plugins?.length ?? 0) > 0) {
+                    const checkedAt = DateTime.formatIso(yield* DateTime.now);
+                    const entries = [];
+                    for (const plugin of (sdkOptions.plugins ?? []).slice(0, 200)) {
+                      const manifest = yield* readCapabilityMetadata(
+                        `${plugin.path}/.claude-plugin/plugin.json`,
+                      );
+                      const name =
+                        typeof manifest?.name === "string"
+                          ? capabilityName(manifest.name)
+                          : undefined;
+                      if (name)
+                        entries.push({
+                          name,
+                          state:
+                            initialization?.plugins_applied === true
+                              ? ("loaded" as const)
+                              : ("unknown" as const),
+                          scope: "session" as const,
+                        });
+                    }
+                    yield* input.onCapabilityObservation("plugins", {
+                      authority: "claude-sdk",
+                      coverage: "partial",
+                      checkedAt,
+                      sessionId: input.providerSessionId,
+                      entries,
+                    });
+                  }
                   if (mcpServers !== undefined) {
                     // Errors and mcp_status can echo headers; log only server names.
                     const failed = yield* Effect.tryPromise({
@@ -1886,6 +1932,22 @@ export const layerQueryRunner: Layer.Layer<
           try: () => queryRuntime.mcpServerStatus(),
           catch: (cause) => queryRunnerError(cause, "mcpServerStatus"),
         }).pipe(
+          Effect.tap((statuses) =>
+            input.onCapabilityObservation
+              ? DateTime.now.pipe(
+                  Effect.flatMap((now) =>
+                    input.onCapabilityObservation!(
+                      "mcp",
+                      claudeNamedMcpObservation(
+                        statuses,
+                        DateTime.formatIso(now),
+                        input.providerSessionId,
+                      ),
+                    ),
+                  ),
+                )
+              : Effect.void,
+          ),
           Effect.tap((statuses) =>
             logProtocolEvent({
               direction: "incoming",
@@ -5603,6 +5665,7 @@ function claudeProposedPlan(input: unknown): string | null {
 }
 
 export interface ClaudeAdapterV2Options {
+  readonly inventoryIdentity?: Effect.Effect<string>;
   readonly instanceId: ProviderInstanceId;
   readonly settings: ClaudeSettings;
   readonly modelCatalog?: Effect.Effect<ClaudeModelCatalog>;
@@ -5877,10 +5940,21 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
       Effect.provideService(Path.Path, path),
     );
 
+  const inventories = new Map<
+    string,
+    { identity: string; inventory: ProviderCapabilityInventory }
+  >();
   return ProviderAdapter.ProviderAdapterV2.of({
     instanceId: adapterOptions.instanceId,
     driver: CLAUDE_PROVIDER,
     launchEnvironment: adapterOptions.environment,
+    readCapabilityInventory: Effect.fn("ProviderAdapter.readCapabilityInventory")(function* (
+      cwd: string,
+    ) {
+      const identity = yield* adapterOptions.inventoryIdentity ?? Effect.succeed("");
+      const entry = inventories.get(cwd);
+      return entry?.identity === identity ? entry.inventory : unknownCapabilityInventory();
+    }),
     getCapabilities: Effect.fn("ClaudeAdapterV2.getCapabilities")(function () {
       return Effect.succeed(ClaudeProviderCapabilitiesV2);
     }),
@@ -5889,6 +5963,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
     }),
     openSession: Effect.fn("ClaudeAdapterV2.openSession")(
       function* (input: ProviderAdapter.ProviderAdapterV2OpenSessionInput) {
+        const inventoryIdentity = yield* adapterOptions.inventoryIdentity ?? Effect.succeed("");
         const library = yield* Effect.try({
           try: () => claudeSessionLibrary(input.runtimePolicy),
           catch: (cause) =>
@@ -13017,6 +13092,22 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             threadId: turnInput.threadId,
             providerSessionId: input.providerSessionId,
             options: queryOptions,
+            onCapabilityObservation: (kind, observation) =>
+              Effect.sync(() => {
+                const cwd = turnInput.runtimePolicy.cwd;
+                if (!cwd) return;
+                const cached = inventories.get(cwd);
+                const current =
+                  cached?.identity === inventoryIdentity
+                    ? cached.inventory
+                    : unknownCapabilityInventory();
+                inventories.delete(cwd);
+                inventories.set(cwd, {
+                  identity: inventoryIdentity,
+                  inventory: { ...current, [kind]: observation },
+                });
+                if (inventories.size > 32) inventories.delete(inventories.keys().next().value!);
+              }),
             ...(turnInput.resume ? { resume: true } : {}),
           });
           // The SDK spawns the CLI per turn, so only the open waits for a provider update.
@@ -14698,6 +14789,7 @@ export const createClaudeAdapterV2 = Effect.fn("ClaudeAdapterV2Driver.create")(
       | "modelCatalog"
       | "routeModelCatalog"
       | "libraryCliVersion"
+      | "inventoryIdentity"
     > = {},
   ) {
     const { instanceId, environment, enabled, config } = input;

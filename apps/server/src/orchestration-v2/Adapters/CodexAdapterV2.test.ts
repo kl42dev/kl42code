@@ -321,7 +321,10 @@ describe("CodexAdapterV2 Library projection", () => {
     });
 
   /** Fake app-servers answering by method; every outbound request is logged with its server. */
-  const makeLibraryAdapter = (configuredAt: (cwd: unknown) => ReadonlyArray<string> = () => []) =>
+  const makeLibraryAdapter = (
+    configuredAt: (cwd: unknown) => ReadonlyArray<string> = () => [],
+    inventoryIdentity: Effect.Effect<string> = Effect.succeed(""),
+  ) =>
     Effect.gen(function* () {
       const requests: Array<{ server: number; method: string; params: unknown }> = [];
       const closed: Array<number> = [];
@@ -438,6 +441,7 @@ describe("CodexAdapterV2 Library projection", () => {
               );
             }),
         },
+        inventoryIdentity,
         digest: yield* Digest.Digest,
         fileSystem: yield* FileSystem.FileSystem,
         idAllocator: yield* IdAllocator.IdAllocatorV2,
@@ -450,7 +454,13 @@ describe("CodexAdapterV2 Library projection", () => {
 
   it.effect("applies each projection on its own app-server without touching native config", () =>
     Effect.gen(function* () {
-      const { adapter, requests } = yield* makeLibraryAdapter(() => ["user-server"]);
+      let account = "account-a";
+      const { adapter, requests } = yield* makeLibraryAdapter(
+        () => ["user-server"],
+        Effect.sync(() => account),
+      );
+      assert.equal((yield* adapter.readCapabilityInventory!("/workspace")).mcp.coverage, "unknown");
+      assert.deepEqual(requests, []);
       const libraryThread = ThreadId.make("thread-library");
       const plainThread = ThreadId.make("thread-plain");
       const runtime = yield* adapter.openSession({
@@ -470,6 +480,27 @@ describe("CodexAdapterV2 Library projection", () => {
         runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
       });
 
+      const inventory = yield* adapter.readCapabilityInventory!(CODEX_TEST_RUNTIME_POLICY.cwd!);
+      assert.deepEqual(
+        inventory.mcp.entries.map((entry) => [entry.name, entry.state]),
+        [["user-server", "configured"]],
+      );
+      assert.equal(
+        (yield* adapter.readCapabilityInventory!("/another-cwd")).mcp.coverage,
+        "unknown",
+      );
+      account = "account-b";
+      assert.equal(
+        (yield* adapter.readCapabilityInventory!(CODEX_TEST_RUNTIME_POLICY.cwd!)).mcp.coverage,
+        "unknown",
+      );
+      const other = yield* makeLibraryAdapter();
+      assert.equal(
+        (yield* other.adapter.readCapabilityInventory!(CODEX_TEST_RUNTIME_POLICY.cwd!)).mcp
+          .coverage,
+        "unknown",
+      );
+      assert.deepEqual(other.requests, []);
       assert.deepStrictEqual(
         requests.map(({ server, method }) => `${server}:${method}`),
         [

@@ -248,6 +248,11 @@ export const CodexDriver: ProviderDriver<
         config: homeConfig,
       },
       {
+        inventoryIdentity: Effect.suspend(() => snapshot.getSnapshot).pipe(
+          Effect.map((provider) =>
+            JSON.stringify([provider.auth, provider.runtimePaths, provider.continuation]),
+          ),
+        ),
         onUsageLimits: (update) => snapshot.applyUsageLimits(update),
         models: Effect.suspend(() => snapshot.getSnapshot).pipe(
           Effect.map((value) => value.models),
@@ -422,6 +427,7 @@ export const CodexDriver: ProviderDriver<
       snapshot,
       snapshotForCwd,
       consumeResetCredit,
+      capabilityInventoryForCwd: orchestrationAdapter.readCapabilityInventory!,
       orchestrationAdapter,
       textGeneration,
     } satisfies ProviderInstance;

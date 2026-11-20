@@ -492,3 +492,34 @@ export function toggleActivePrompt(
     ? pinned.filter((candidate) => activePromptSkillKey(candidate) !== key)
     : [...pinned, name];
 }
+
+export function observedProjectCapabilities(
+  provider: ServerProvider,
+  cwd: string,
+  connected: boolean,
+  nowMs: number,
+) {
+  const inventory = provider.workspaceSnapshots?.find(
+    (snapshot) => snapshot.cwd === cwd,
+  )?.capabilityInventory;
+  return (["mcp", "plugins"] as const).map((kind) => {
+    const observation = inventory?.[kind];
+    return {
+      kind,
+      coverage: observation?.coverage ?? "unknown",
+      authority: observation?.authority ?? "none",
+      sessionId: observation?.sessionId,
+      checkedAt: observation?.checkedAt ?? null,
+      stale:
+        observation?.checkedAt != null &&
+        (!connected ||
+          !Number.isFinite(Date.parse(observation.checkedAt)) ||
+          nowMs - Date.parse(observation.checkedAt) >= PROVIDER_WORKSPACE_SNAPSHOT_TTL_MS),
+      entries: [
+        ...new Map(
+          (observation?.entries ?? []).map((entry) => [`${entry.name}:${entry.scope}`, entry]),
+        ).values(),
+      ],
+    };
+  });
+}
