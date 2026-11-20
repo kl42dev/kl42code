@@ -14,12 +14,15 @@ import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
+import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
+import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stdio from "effect/Stdio";
 import * as Stream from "effect/Stream";
 import * as HttpRouter from "effect/http/HttpRouter";
+import * as NetAddress from "effect/net/NetAddress";
 
 import * as TeamHostAccessApi from "../team-hosts/TeamHostAccessApi.ts";
 import * as Database from "./Database.ts";
@@ -134,6 +137,20 @@ const serve = Effect.fn("wsConnect.cli.serve")(function* () {
   const port = yield* Config.Port("WS_CONNECT_PORT").pipe(Config.withDefault(8788));
   if (!host.trim())
     return yield* new CommandError({ message: "WS_CONNECT_HOST must name a listen address." });
+  const proxy = yield* Config.option(Config.String("WS_CONNECT_TRUSTED_PROXY_IP"));
+  const trustedProxy = yield* Option.match(proxy, {
+    onNone: () => Effect.undefined,
+    onSome: (value) => {
+      const parsed = NetAddress.ipFromString(value);
+      return Result.isSuccess(parsed)
+        ? Effect.succeed(NetAddress.toCanonical(parsed.success))
+        : Effect.fail(
+            new CommandError({
+              message: "WS_CONNECT_TRUSTED_PROXY_IP must be a single IP address.",
+            }),
+          );
+    },
+  });
   const url = yield* databaseUrl;
   const http = NodeHttpServer.layer(
     () => {
@@ -160,7 +177,10 @@ const serve = Effect.fn("wsConnect.cli.serve")(function* () {
           );
           return yield* Layer.launch(
             HttpRouter.serve(
-              makeSelfHostedRoutes({ additionalRoutes: TeamHostAccessApi.layerFromConfig }),
+              makeSelfHostedRoutes({
+                additionalRoutes: TeamHostAccessApi.layerFromConfig,
+                trustedProxy,
+              }),
               { disableLogger: true },
             ).pipe(Layer.provide(http)),
           ).pipe(

@@ -90,6 +90,19 @@ Serving also applies pending migrations before accepting connections. The defaul
 `127.0.0.1:8788`. Set `WS_CONNECT_HOST` or `WS_CONNECT_PORT` to change it. Use an HTTPS origin for
 client connections outside loopback. Health is available at `GET /health`.
 
+For an internet-facing deployment, keep the Node listener private and use an HTTPS reverse proxy
+that buffers request bodies before forwarding and enforces header, body, and connection limits.
+Login bodies are limited to 4 KiB and must arrive at Node within two seconds. Keep proxy limits for
+other routes compatible with their larger payloads.
+
+The relay admits up to eight login requests per minute per TCP peer (an IPv4 address or IPv6
+`/64`). Behind a reverse proxy, set `WS_CONNECT_TRUSTED_PROXY_IP` to the single IP address the relay
+sees as its immediate peer. The proxy must overwrite `X-Real-IP` with the verified client IP on
+every request. Restrict reachability so only that trusted proxy can connect from the configured
+address. Without that setting, clients behind the same proxy share its login budget. Missing or
+invalid `X-Real-IP` from the configured proxy also falls back to its peer address. The relay ignores
+forwarding headers from all other peers.
+
 Pipe one UTF-8 password line to `vp run self-hosted:bootstrap-admin -- <username> --password-stdin`.
 Passwords require at least 12 Unicode characters and at most 256 UTF-8 bytes. Bootstrap creates
 one admin. The admin creates and manages members under `/v1/ws-connect/admin/users`. Members and
