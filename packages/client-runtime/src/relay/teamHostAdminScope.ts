@@ -1,0 +1,68 @@
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+import { Atom, type AtomRegistry } from "effect/reactivity";
+
+import { managedRelaySessionAtom, type ManagedRelaySession } from "./managedRelayState.ts";
+import { wsConnectAccountAtom } from "./wsConnectSession.ts";
+
+type WsConnectSession = Extract<ManagedRelaySession, { readonly kind: "ws-connect" }>;
+
+export const teamHostAdminSessionAtom = Atom.make((get) => {
+  const session = get(managedRelaySessionAtom);
+  const { account } = get(wsConnectAccountAtom);
+  return session?.kind === "ws-connect" &&
+    account?.role === "admin" &&
+    session.accountId === account.userId
+    ? session
+    : null;
+});
+
+export function readTeamHostAdminSession(registry: AtomRegistry.AtomRegistry) {
+  return registry.get(teamHostAdminSessionAtom);
+}
+
+export class TeamHostAdminScopeError extends Schema.TaggedError<TeamHostAdminScopeError>()(
+  "TeamHostAdminScopeError",
+  { reason: Schema.Literals(["scopeChanged", "sessionExpired"]) },
+) {}
+
+export function createTeamHostAdminScope(
+  registry: AtomRegistry.AtomRegistry,
+  session: WsConnectSession,
+  isCurrentHost: () => boolean = () => true,
+) {
+  const assertCurrent = () => {
+    if (readTeamHostAdminSession(registry) !== session || !isCurrentHost()) {
+      throw new TeamHostAdminScopeError({ reason: "scopeChanged" });
+    }
+  };
+
+  async function run<A>(request: () => Promise<A>): Promise<A> {
+    assertCurrent();
+    try {
+      return await request();
+    } finally {
+      assertCurrent();
+    }
+  }
+
+  return {
+    assertCurrent,
+    run,
+    relay: <A>(
+      request: (headers: { readonly authorization: string }) => Promise<A>,
+      isUnauthorized?: (error: unknown) => boolean,
+    ) =>
+      run(async () => {
+        const token = await Effect.runPromise(session.readAccessToken());
+        assertCurrent();
+        if (!token) throw new TeamHostAdminScopeError({ reason: "sessionExpired" });
+        try {
+          return await request({ authorization: `Bearer ${token}` });
+        } catch (error) {
+          if (isUnauthorized?.(error)) session.onUnauthorized(token);
+          throw error;
+        }
+      }),
+  };
+}

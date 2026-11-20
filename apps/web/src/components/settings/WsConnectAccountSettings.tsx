@@ -14,6 +14,8 @@ import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { SettingsSection } from "./settingsLayout";
 import { searchableSetting } from "./settingsSearch";
+import { TeamHostManagement } from "./TeamHostManagement";
+import { TeamHostMemberPanel } from "./TeamHostMemberPanel";
 
 export function WsConnectAccountSettings() {
   const gt = useGT();
@@ -64,8 +66,20 @@ function AccountPanel({ controller }: { readonly controller: WsConnectSessionCon
             <CredentialField label={gt("Current password")} name="currentPassword" />
             <CredentialField label={gt("New password")} name="newPassword" />
           </AccountForm>
+          <TeamHostMemberPanel />
           {account.role === "admin" ? (
-            <UsersPanel controller={controller} account={account} users={state.users} busy={busy} />
+            <>
+              <UsersPanel
+                controller={controller}
+                account={account}
+                users={state.users}
+                busy={busy}
+              />
+              <TeamHostManagement
+                users={state.users}
+                onLoadUsers={() => void controller.listUsers()}
+              />
+            </>
           ) : null}
         </div>
       ) : (

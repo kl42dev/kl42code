@@ -15,6 +15,8 @@ import { I18nProvider } from "../../../i18n/I18nProvider";
 import { resolveCloudPublicConfig } from "../../cloud/publicConfig";
 import { wsConnectController } from "../../cloud/wsConnect";
 import { SettingsSection } from "./SettingsSection";
+import { TeamHostManagement } from "./TeamHostManagement";
+import { TeamHostMemberPanel } from "./TeamHostMemberPanel";
 
 export function WsConnectAccountSettings() {
   if (!resolveCloudPublicConfig().wsConnect) return null;
@@ -69,8 +71,20 @@ function AccountPanel({ controller }: { readonly controller: WsConnectSessionCon
               controller.changePassword({ currentPassword, newPassword })
             }
           />
+          <TeamHostMemberPanel />
           {account.role === "admin" ? (
-            <UsersPanel controller={controller} account={account} users={state.users} busy={busy} />
+            <>
+              <UsersPanel
+                controller={controller}
+                account={account}
+                users={state.users}
+                busy={busy}
+              />
+              <TeamHostManagement
+                users={state.users}
+                onLoadUsers={() => void controller.listUsers()}
+              />
+            </>
           ) : null}
         </View>
       ) : (
