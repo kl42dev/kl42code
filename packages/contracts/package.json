@@ -30,6 +30,10 @@
     "./libraryPortable": {
       "types": "./src/libraryPortable.ts",
       "import": "./src/libraryPortable.ts"
+    },
+    "./connectRegistry": {
+      "types": "./src/connectRegistry.ts",
+      "import": "./src/connectRegistry.ts"
     }
   },
   "scripts": {

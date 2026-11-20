@@ -11,10 +11,10 @@ import {
 // environments and to the Connect registry. Receivers recompute the tree digest and verify every
 // byte before storing anything; the envelope never carries local paths or credentials.
 
-const LIBRARY_PORTABLE_SCHEMA_VERSION = 1;
+export const LIBRARY_PORTABLE_SCHEMA_VERSION = 1;
 /** First-transport bound on decoded bytes; the local library itself accepts larger revisions. */
 export const LIBRARY_PORTABLE_MAX_DECODED_BYTES = 8 * 1024 * 1024;
-const LIBRARY_PORTABLE_MAX_FILES = 2048;
+export const LIBRARY_PORTABLE_MAX_FILES = 2048;
 const LIBRARY_TREE_DIGEST_VERSION = "t3-library-tree/v1";
 
 const BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
