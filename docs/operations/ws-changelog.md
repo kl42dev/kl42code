@@ -9,6 +9,9 @@
   directory or public GitHub subtree before importing. Select revisions for new Codex, Claude
   Code and OMP sessions, or commit `t3.json` and its generated Library lock to pin a checkout
   and its worktrees. Transfer reviewed revisions over existing environment links.
+- **Agent capabilities** shows named MCP connectors and plugins when configuration or existing
+  runtime observations are available. The panel identifies the source, scope and time of each
+  observation and distinguishes declarations from loaded capabilities.
 - **Connect registry** keeps reviewed Library revisions and registered projects with placements
   in an optional account-scoped relay. Publish and pull explicit revisions, including when the
   source environment is offline. Availability depends on the client's Connect configuration and
