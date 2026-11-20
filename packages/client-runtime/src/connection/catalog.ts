@@ -8,6 +8,7 @@ import {
   RelayConnectionTarget,
   SshConnectionTarget,
   type ConnectionTarget,
+  type RuntimeConnectionTarget,
 } from "./model.ts";
 
 const ConnectionProfileBase = {
@@ -43,15 +44,15 @@ export class SshConnectionProfile extends Schema.TaggedClass<SshConnectionProfil
 export const ConnectionProfile = Schema.Union([BearerConnectionProfile, SshConnectionProfile]);
 export type ConnectionProfile = typeof ConnectionProfile.Type;
 
-export interface ConnectionRoute {
-  readonly target: ConnectionTarget;
+export interface ConnectionRoute<Target extends RuntimeConnectionTarget = ConnectionTarget> {
+  readonly target: Target;
   readonly profile: Option.Option<ConnectionProfile>;
 }
 
-export interface ConnectionCatalogEntry {
-  readonly target: ConnectionTarget;
+export interface ConnectionCatalogEntry<Target extends RuntimeConnectionTarget = ConnectionTarget> {
+  readonly target: Target;
   readonly profile: Option.Option<ConnectionProfile>;
-  readonly alternateRoutes?: ReadonlyArray<ConnectionRoute>;
+  readonly alternateRoutes?: ReadonlyArray<ConnectionRoute<Target>>;
   readonly enabled: boolean;
   readonly unsupportedReason?: string;
   readonly serverUpdateRequired?: boolean;

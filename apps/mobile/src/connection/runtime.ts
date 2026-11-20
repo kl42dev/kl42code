@@ -1,4 +1,8 @@
-import { Connection } from "@t3tools/client-runtime/connection";
+import {
+  Connection,
+  TeamHostPlatform,
+  teamHostPlatformFromAccount,
+} from "@t3tools/client-runtime/connection";
 import { ShellSnapshotLoader } from "@t3tools/client-runtime/state/shell";
 import { PullRequestDiffLoader } from "@t3tools/client-runtime/state/pull-requests";
 import {
@@ -11,6 +15,7 @@ import { Atom } from "effect/reactivity";
 import type { FoundationHotModule } from "../lib/foundation-fast-refresh";
 import { hotSwappableAtomRuntime } from "../lib/hot-swappable-atom-runtime";
 import * as Runtime from "../lib/runtime";
+import { resolveCloudPublicConfig } from "../features/cloud/publicConfig";
 import { appAtomRegistry } from "../state/atom-registry";
 import * as BackgroundActivity from "./background-activity";
 import * as ConnectionPlatform from "./platform";
@@ -18,6 +23,14 @@ import * as ConnectionPlatform from "./platform";
 declare const module: { readonly hot?: FoundationHotModule } | undefined;
 
 const layerProvidedConnectionPlatform = ConnectionPlatform.layer.pipe(Layer.provide(Runtime.layer));
+const layerTeamHostPlatform = Layer.succeed(
+  TeamHostPlatform,
+  teamHostPlatformFromAccount(resolveCloudPublicConfig(), appAtomRegistry, async (input, init) => {
+    // XMLHttpRequest fetch follows redirects even when the caller refuses them.
+    const { fetch } = await import("expo/fetch");
+    return fetch(input instanceof URL ? input.href : input, init);
+  }),
+);
 
 const layerSnapshotLoader = Layer.mergeAll(
   PullRequestDiffLoader.layer,
@@ -48,6 +61,7 @@ const layerProvidedClientConnection = layerSnapshotLoader.pipe(
     Layer.mergeAll(
       Runtime.layer,
       layerProvidedConnectionPlatform,
+      layerTeamHostPlatform,
       BackgroundActivity.layerObserver,
     ),
   ),

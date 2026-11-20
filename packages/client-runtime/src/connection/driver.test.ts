@@ -10,7 +10,13 @@ import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
 import * as RpcSession from "../rpc/session.ts";
 import type { ConnectionCatalogEntry } from "./catalog.ts";
 import * as ConnectionDriver from "./driver.ts";
-import { ConnectionTransientError, SshConnectionTarget, type PreparedConnection } from "./model.ts";
+import {
+  ConnectionBlockedError,
+  ConnectionTransientError,
+  SshConnectionTarget,
+  type PreparedConnection,
+  type TeamHostConnectionTarget,
+} from "./model.ts";
 import * as ConnectionResolver from "./resolver.ts";
 
 const sshTarget = (connectionId: string) =>
@@ -28,6 +34,36 @@ const ENTRY: ConnectionCatalogEntry = {
 };
 
 describe("ConnectionDriver", () => {
+  it.effect("stops a team connection on a definitive denial before trying another origin", () =>
+    Effect.gen(function* () {
+      const denial = new ConnectionBlockedError({ reason: "permission", detail: "Grant denied." });
+      const route = (origin: string) => ({
+        target: {
+          _tag: "TeamHostConnectionTarget",
+          label: "Team environment",
+          environmentId: EnvironmentId.make("environment-1"),
+          origin,
+          probe: Effect.succeed("answered"),
+          prepare: Effect.fail(denial),
+        } satisfies TeamHostConnectionTarget,
+        profile: Option.none(),
+      });
+      const first = route("https://first.example.test");
+      const second = route("https://second.example.test");
+      const tried: Array<string> = [];
+      const result = yield* ConnectionDriver.connectOverRoutes(
+        { ...first, enabled: true, alternateRoutes: [second] },
+        () => Effect.succeed("unchecked" as const),
+        (route) =>
+          Effect.sync(() => tried.push(route.target._tag)).pipe(
+            Effect.andThen(Effect.fail(denial)),
+          ),
+      ).pipe(Effect.scoped, Effect.flip);
+      expect(result).toBe(denial);
+      expect(tried).toHaveLength(1);
+    }),
+  );
+
   it.effect("reports preparing before each route it prepares", () =>
     Effect.gen(function* () {
       const stages = yield* Ref.make<ReadonlyArray<string>>([]);

@@ -20,7 +20,7 @@ import * as Connectivity from "./connectivity.ts";
 import * as ConnectionDriver from "./driver.ts";
 import {
   type ConnectionAttemptError,
-  type ConnectionTarget,
+  type RuntimeConnectionTarget,
   ConnectionTransientError,
   type NetworkStatus,
   NO_REFUSED_ROUTES,
@@ -99,7 +99,7 @@ interface PendingRetryTrace {
 }
 
 type ConnectedLease = ConnectionDriver.EnvironmentConnectionLease & {
-  readonly activeRoute: ConnectionRoute | undefined;
+  readonly activeRoute: ConnectionRoute<RuntimeConnectionTarget> | undefined;
   readonly generation: number;
 };
 
@@ -184,7 +184,7 @@ function backOffSilentRoute(previous: SilentRoute | undefined, now: bigint): Sil
   return { failures, until: now + BigInt(delayMs) * 1_000_000n };
 }
 
-function annotateTarget(target: ConnectionTarget) {
+function annotateTarget(target: RuntimeConnectionTarget) {
   return Effect.annotateCurrentSpan({
     "environment.id": target.environmentId,
     "environment.label": target.label,
@@ -246,7 +246,7 @@ function connectingState(
 }
 
 function failureFromExit<A>(
-  target: ConnectionTarget,
+  target: RuntimeConnectionTarget,
   exit: Exit.Exit<A, TracedAttemptFailure>,
   established: boolean,
   stable: boolean,
@@ -280,7 +280,7 @@ function failureFromExit<A>(
 export class EnvironmentSupervisor extends Context.Service<
   EnvironmentSupervisor,
   {
-    readonly target: ConnectionTarget;
+    readonly target: RuntimeConnectionTarget;
     readonly state: SubscriptionRef.SubscriptionRef<SupervisorConnectionState>;
     readonly session: SubscriptionRef.SubscriptionRef<Option.Option<RpcSession.RpcSession>>;
     readonly prepared: SubscriptionRef.SubscriptionRef<Option.Option<PreparedConnection>>;
@@ -291,7 +291,7 @@ export class EnvironmentSupervisor extends Context.Service<
 >()("@t3tools/client-runtime/connection/supervisor/EnvironmentSupervisor") {}
 
 export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
-  entry: ConnectionCatalogEntry,
+  entry: ConnectionCatalogEntry<RuntimeConnectionTarget>,
   options?: EnvironmentSupervisorOptions,
 ): Effect.fn.Return<
   EnvironmentSupervisor["Service"],
@@ -372,7 +372,8 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     lease: ConnectedLease,
   ) {
     const activeRoute = lease.activeRoute;
-    if (activeRoute === undefined) return;
+    if (activeRoute === undefined || activeRoute.target._tag === "TeamHostConnectionTarget") return;
+    const savedRoute: ConnectionRoute = { ...activeRoute, target: activeRoute.target };
     yield* lease.session.subscribeServerConfig().pipe(
       Stream.filter((event) => event.type === "snapshot"),
       Stream.map((event) => event.config.directEndpoints),
@@ -380,7 +381,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
       Stream.changesWith((previous, next) => JSON.stringify(previous) === JSON.stringify(next)),
       Stream.runForEach((reported) =>
         Effect.gen(function* () {
-          const updated = yield* learn({ activeRoute, reported });
+          const updated = yield* learn({ activeRoute: savedRoute, reported });
           if (Option.isSome(updated)) {
             yield* Ref.set(currentEntry, updated.value);
             yield* requestBetterRouteCheck(lease);
@@ -417,11 +418,9 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
         const id = connectionRouteId(route.target);
         return (cooldowns.get(id) ?? 0n) <= now && (silent.routes.get(id)?.until ?? 0n) <= now;
       });
-    const results = yield* Effect.forEach(
-      better,
-      (route: ConnectionRoute) => driver.preflight(latest, route),
-      { concurrency: "unbounded" },
-    );
+    const results = yield* Effect.forEach(better, (route) => driver.preflight(latest, route), {
+      concurrency: "unbounded",
+    });
     yield* Ref.update(silentRoutes, (previous) => {
       if (previous.generation !== silent.generation) return previous;
       const routes = new Map(previous.routes);
@@ -670,6 +669,14 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
   ) {
     if (next._tag === "DisconnectRequested") {
       return "end" as const;
+    }
+    const authorization = lease.prepared.httpAuthorization;
+    if (
+      authorization?._tag === "TeamHost" &&
+      (next._tag === "Wakeup" || next._tag === "NetworkChanged") &&
+      !(yield* Effect.isSuccess(authorization.valid))
+    ) {
+      return "reset" as const;
     }
     if (next._tag === "BetterRouteAvailable") {
       yield* Ref.set(preferredRouteId, Option.some(next.routeId));
@@ -1336,7 +1343,11 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     Effect.forkScoped,
   );
   yield* wakeups.changes.pipe(
-    Stream.filter(ConnectionWakeups.reachesConnectionSupervisor),
+    Stream.filter(
+      (reason) =>
+        target._tag === "TeamHostConnectionTarget" ||
+        ConnectionWakeups.reachesConnectionSupervisor(reason),
+    ),
     Stream.runForEach((reason) =>
       // A long suspension can hide a network change the platform never reported.
       (reason === "network-changed" || reason === "application-active-long"

@@ -10,6 +10,8 @@ import * as ConnectionResolver from "./resolver.ts";
 import * as ConnectionDriver from "./driver.ts";
 import * as EnvironmentRegistry from "./registry.ts";
 import * as ConnectionOnboarding from "./onboarding.ts";
+import * as TeamHostConnections from "./teamHostConnections.ts";
+import * as TeamHostProtocol from "./teamHostProtocol.ts";
 import { connectionRoutes, hasRelayRoute } from "./routes.ts";
 import * as PlatformConnectionSource from "../platform/source.ts";
 import * as RelayEnvironmentDiscovery from "../relay/discovery.ts";
@@ -77,11 +79,15 @@ export function layerWithOptions(options: RpcSession.RpcSessionOptions) {
   );
   const layerRegistry = EnvironmentRegistry.layer.pipe(Layer.provide(layerDriver));
   const layerOnboarding = ConnectionOnboarding.layer.pipe(Layer.provide(layerRegistry));
+  const layerTeamHosts = TeamHostConnections.layer.pipe(
+    Layer.provide(Layer.merge(layerDriver, TeamHostProtocol.layer)),
+  );
   const layerConnectionServices = Layer.mergeAll(
     layerRegistry,
     RelayEnvironmentDiscovery.layer,
     layerOnboarding,
     ConnectionResolver.layer,
+    layerTeamHosts,
   );
   const layerConnectionStartup = Layer.effectDiscard(
     Effect.gen(function* () {

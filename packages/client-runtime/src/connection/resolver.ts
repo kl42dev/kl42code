@@ -36,7 +36,7 @@ import {
 } from "./pullRequestRoutingPermissions.ts";
 import type {
   BearerConnectionTarget,
-  ConnectionTarget,
+  RuntimeConnectionTarget,
   PreparedConnection,
   PrimaryConnectionTarget,
   RelayConnectionTarget,
@@ -55,7 +55,7 @@ export class ConnectionResolver extends Context.Service<
   ConnectionResolver,
   {
     readonly prepare: (
-      entry: ConnectionCatalogEntry,
+      entry: ConnectionCatalogEntry<RuntimeConnectionTarget>,
     ) => Effect.Effect<PreparedConnection, ConnectionAttemptError>;
     /**
      * Authorizes a socket without the orchestration protocol gate, for hosts
@@ -127,7 +127,9 @@ const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")
   const remote = yield* RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization;
 
   return Effect.fn("clientRuntime.connection.broker.bearer")(function* (
-    entry: ConnectionCatalogEntry & { readonly target: BearerConnectionTarget },
+    entry: ConnectionCatalogEntry<RuntimeConnectionTarget> & {
+      readonly target: BearerConnectionTarget;
+    },
   ) {
     const target = entry.target;
     const profile = yield* Effect.fromOption(entry.profile, () =>
@@ -202,7 +204,9 @@ const makeSshBroker = Effect.fn("clientRuntime.connection.broker.makeSsh")(funct
   const remote = yield* RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization;
 
   return Effect.fn("clientRuntime.connection.broker.ssh")(function* (
-    entry: ConnectionCatalogEntry & { readonly target: SshConnectionTarget },
+    entry: ConnectionCatalogEntry<RuntimeConnectionTarget> & {
+      readonly target: SshConnectionTarget;
+    },
   ) {
     const target = entry.target;
     const profile = yield* Effect.fromOption(entry.profile, () =>
@@ -272,9 +276,9 @@ export const make = Effect.gen(function* () {
   const httpClient = yield* HttpClient.HttpClient;
 
   const authorize = Effect.fn("clientRuntime.connection.broker.authorize")(function* (
-    entry: ConnectionCatalogEntry,
+    entry: ConnectionCatalogEntry<RuntimeConnectionTarget>,
   ) {
-    const target: ConnectionTarget = entry.target;
+    const target = entry.target;
     yield* Effect.annotateCurrentSpan({
       "connection.environment.id": target.environmentId,
       "connection.target.kind": target._tag,
@@ -291,6 +295,8 @@ export const make = Effect.gen(function* () {
           return relay(target);
         case "SshConnectionTarget":
           return ssh({ ...entry, target });
+        case "TeamHostConnectionTarget":
+          return target.prepare;
       }
     })();
     const { descriptor: authorizedDescriptor, ...prepared } = authorized;
@@ -312,7 +318,7 @@ export const make = Effect.gen(function* () {
   });
 
   const prepare = Effect.fn("clientRuntime.connection.broker.prepare")(function* (
-    entry: ConnectionCatalogEntry,
+    entry: ConnectionCatalogEntry<RuntimeConnectionTarget>,
   ) {
     const { prepared, descriptor } = yield* authorize(entry);
     const compatibilityError = orchestrationProtocolCompatibilityError(descriptor);

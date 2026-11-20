@@ -13,6 +13,7 @@ import type {
   ConnectionAttemptError,
   ConnectionAttemptStage,
   PreparedConnection,
+  RuntimeConnectionTarget,
 } from "./model.ts";
 import { ConnectionTransientError } from "./model.ts";
 import { isHostCredentialRefusal } from "./errors.ts";
@@ -29,6 +30,9 @@ import {
 import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
 import * as RpcSession from "../rpc/session.ts";
 import { fetchRemoteEnvironmentDescriptor } from "../environment/descriptor.ts";
+
+type RuntimeEntry = ConnectionCatalogEntry<RuntimeConnectionTarget>;
+type RuntimeRoute = ConnectionRoute<RuntimeConnectionTarget>;
 
 export type ConnectionDriverProgress =
   | {
@@ -66,26 +70,28 @@ export class ConnectionDriver extends Context.Service<
   ConnectionDriver,
   {
     readonly connect: (
-      entry: ConnectionCatalogEntry,
+      entry: RuntimeEntry,
       reportProgress: (progress: ConnectionDriverProgress) => Effect.Effect<void>,
     ) => Effect.Effect<EnvironmentConnectionLease, ConnectionAttemptError, Scope.Scope>;
-    readonly preflight: (
-      entry: ConnectionCatalogEntry,
-      route: ConnectionRoute,
-    ) => Effect.Effect<RoutePreflight>;
+    readonly preflight: (entry: RuntimeEntry, route: RuntimeRoute) => Effect.Effect<RoutePreflight>;
     /** Asks the host behind a live session to answer a fresh request on the session's own origin. */
     readonly checkHost: (prepared: PreparedConnection) => Effect.Effect<RouteCheck>;
   }
 >()("@t3tools/client-runtime/connection/driver/ConnectionDriver") {}
 
 export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")(function* <R>(
-  entry: ConnectionCatalogEntry,
-  checkRoute: (route: ConnectionRoute) => Effect.Effect<RouteCheck>,
+  entry: RuntimeEntry,
+  checkRoute: (route: RuntimeRoute) => Effect.Effect<RouteCheck>,
   connectRoute: (
-    route: ConnectionRoute,
+    route: RuntimeRoute,
   ) => Effect.Effect<RouteConnection, ConnectionAttemptError, R | Scope.Scope>,
 ) {
-  const routes = usableRoutes(entry);
+  const isTeamHost = entry.target._tag === "TeamHostConnectionTarget";
+  const routes = usableRoutes(entry).filter(
+    (route) => (route.target._tag === "TeamHostConnectionTarget") === isTeamHost,
+  );
+  const stopsTrying = (error: ConnectionAttemptError) =>
+    error.reason === "unsupported" || (isTeamHost && error._tag === "ConnectionBlockedError");
   const checks =
     routes.length === 1
       ? []
@@ -96,7 +102,7 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
   let blocked: ConnectionAttemptError | undefined;
   const refusedRouteIds: Array<string> = [];
   // Each route gets its own scope so a half-open session closes before the next try.
-  const attempt = Effect.fnUntraced(function* (route: ConnectionRoute) {
+  const attempt = Effect.fnUntraced(function* (route: RuntimeRoute) {
     const routeScope = yield* Scope.fork(attemptScope);
     const result = yield* connectRoute(route).pipe(
       Scope.provide(routeScope),
@@ -111,7 +117,7 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
     }
     return result;
   });
-  const silent: Array<{ readonly route: ConnectionRoute; readonly index: number }> = [];
+  const silent: Array<{ readonly route: RuntimeRoute; readonly index: number }> = [];
   for (const [index, route] of routes.entries()) {
     const check =
       checks.length === 0
@@ -127,7 +133,7 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
     const result = yield* attempt(route);
     if (result._tag === "Success") return { ...result.success, refusedRouteIds };
     // An incompatible server is the same server on every route.
-    if (result.failure.reason === "unsupported") return yield* result.failure;
+    if (stopsTrying(result.failure)) return yield* result.failure;
   }
   const late = yield* Effect.forEach(silent, ({ index }) => Fiber.join(checks[index]!), {
     concurrency: "unbounded",
@@ -141,7 +147,7 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
     if (transient !== undefined && stillSilent.some((entry) => entry.route === route)) break;
     const result = yield* attempt(route);
     if (result._tag === "Success") return { ...result.success, refusedRouteIds };
-    if (result.failure.reason === "unsupported") return yield* result.failure;
+    if (stopsTrying(result.failure)) return yield* result.failure;
   }
   return yield* (
     transient ??
@@ -202,7 +208,8 @@ export const make = Effect.gen(function* () {
       Effect.provideService(HttpClient.HttpClient, httpClient),
     );
 
-  const checkRoute = (entry: ConnectionCatalogEntry, route: ConnectionRoute) => {
+  const checkRoute = (entry: RuntimeEntry, route: RuntimeRoute) => {
+    if (route.target._tag === "TeamHostConnectionTarget") return route.target.probe;
     const httpBaseUrl = routeHttpBaseUrl(route);
     if (httpBaseUrl === null) return Effect.succeed<RouteCheck>("unchecked");
     return checkDescriptor(httpBaseUrl, entry.target.environmentId, routeKeepsItsHost(route)).pipe(
@@ -212,8 +219,9 @@ export const make = Effect.gen(function* () {
     );
   };
 
-  const checkHost = (prepared: PreparedConnection) =>
-    checkDescriptor(
+  const checkHost = (prepared: PreparedConnection) => {
+    if (prepared.target._tag === "TeamHostConnectionTarget") return prepared.target.probe;
+    return checkDescriptor(
       prepared.httpBaseUrl,
       prepared.environmentId,
       prepared.httpBaseUrl.startsWith("https:"),
@@ -222,9 +230,10 @@ export const make = Effect.gen(function* () {
         attributes: { "connection.target.kind": prepared.target._tag },
       }),
     );
+  };
 
   const connect = Effect.fn("ConnectionDriver.connect")(function* (
-    entry: ConnectionCatalogEntry,
+    entry: RuntimeEntry,
     reportProgress: (progress: ConnectionDriverProgress) => Effect.Effect<void>,
   ) {
     const target = entry.target;
@@ -241,9 +250,34 @@ export const make = Effect.gen(function* () {
         yield* reportProgress({ stage: "preparing" });
         const prepared = yield* resolver.prepare(routeEntry(entry, route));
         yield* reportProgress({ stage: "opening", prepared });
-        const session = yield* sessions.connect(prepared);
+        const authorization = prepared.httpAuthorization;
+        const team = authorization?._tag === "TeamHost" ? authorization : undefined;
+        if (team !== undefined) {
+          yield* Effect.addFinalizer(() => team.release);
+          yield* team.valid;
+        }
+        const opened = yield* sessions.connect(prepared);
+        const session =
+          team === undefined
+            ? opened
+            : {
+                ...opened,
+                closed: Effect.raceFirst(opened.closed, team.ended).pipe(
+                  Effect.tapError((error) =>
+                    error._tag === "ConnectionBlockedError" ? team.deny(error) : Effect.void,
+                  ),
+                ),
+              };
         yield* reportProgress({ stage: "synchronizing", prepared });
-        yield* session.ready;
+        if (team === undefined) yield* session.ready;
+        else {
+          yield* Effect.raceFirst(session.ready, session.closed).pipe(
+            Effect.tapError((error) =>
+              error._tag === "ConnectionBlockedError" ? team.deny(error) : Effect.void,
+            ),
+          );
+          yield* team.valid;
+        }
         // The server closes a socket when its session expires, unless the same key renewed it.
         if (prepared.httpAuthorization?._tag === "Dpop") {
           yield* remote
@@ -263,13 +297,15 @@ export const make = Effect.gen(function* () {
     );
   });
 
-  const preflight = (entry: ConnectionCatalogEntry, route: ConnectionRoute) =>
-    preflightRoute(
-      sendsTokenInClear(connectionRoutes(entry), route)
-        ? Effect.succeed("silent" as const)
-        : checkRoute(entry, route),
-      resolver.prepare(routeEntry(entry, route)),
-    ).pipe(Effect.withSpan("ConnectionDriver.preflight"));
+  const preflight = (entry: RuntimeEntry, route: RuntimeRoute) =>
+    route.target._tag === "TeamHostConnectionTarget"
+      ? Effect.succeed<RoutePreflight>("unchecked")
+      : preflightRoute(
+          sendsTokenInClear(connectionRoutes(entry), route)
+            ? Effect.succeed("silent" as const)
+            : checkRoute(entry, route),
+          resolver.prepare(routeEntry(entry, route)),
+        ).pipe(Effect.withSpan("ConnectionDriver.preflight"));
 
   return ConnectionDriver.of({ connect, preflight, checkHost });
 });

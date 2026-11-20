@@ -1,6 +1,12 @@
-import { EnvironmentId, type ExecutionEnvironmentDescriptor } from "@t3tools/contracts";
+import {
+  type AuthEnvironmentScope,
+  EnvironmentId,
+  type ExecutionEnvironmentDescriptor,
+} from "@t3tools/contracts";
 import { RelayEnvironmentEndpointFailure } from "@t3tools/contracts/relay";
+import type * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import type { HttpMethod } from "effect/http";
 
 const ConnectionTargetBase = {
   environmentId: EnvironmentId,
@@ -46,6 +52,18 @@ export const ConnectionTarget = Schema.Union([
   SshConnectionTarget,
 ]);
 export type ConnectionTarget = typeof ConnectionTarget.Type;
+
+/** The route carries its live account's authority and has no persisted representation. */
+export interface TeamHostConnectionTarget {
+  readonly _tag: "TeamHostConnectionTarget";
+  readonly environmentId: EnvironmentId;
+  readonly label: string;
+  readonly origin: string;
+  readonly probe: Effect.Effect<"answered" | "silent">;
+  readonly prepare: Effect.Effect<PreparedConnection, ConnectionAttemptError>;
+}
+
+export type RuntimeConnectionTarget = ConnectionTarget | TeamHostConnectionTarget;
 
 export const PersistedConnectionTarget = Schema.Union([
   BearerConnectionTarget,
@@ -140,6 +158,24 @@ export type ConnectionAttemptError = ConnectionTransientError | ConnectionBlocke
 
 export const DPOP_ACCESS_TOKEN_REFRESH_SKEW_MS = 60_000;
 
+export interface TeamHostHttpAuthorization {
+  readonly _tag: "TeamHost";
+  readonly permissions: ReadonlyArray<AuthEnvironmentScope>;
+  readonly expiresAtEpochMs: number;
+  readonly valid: Effect.Effect<void, ConnectionAttemptError>;
+  readonly ended: Effect.Effect<never, ConnectionAttemptError>;
+  readonly release: Effect.Effect<void>;
+  readonly deny: (error: ConnectionBlockedError) => Effect.Effect<void>;
+  readonly request: <A, E, R>(
+    method: HttpMethod.HttpMethod,
+    url: string,
+    send: (headers: {
+      readonly authorization: string;
+      readonly dpop: string;
+    }) => Effect.Effect<A, E, R>,
+  ) => Effect.Effect<A, E | ConnectionAttemptError, R>;
+}
+
 export type PreparedHttpAuthorization =
   | {
       readonly _tag: "Bearer";
@@ -149,7 +185,8 @@ export type PreparedHttpAuthorization =
       readonly _tag: "Dpop";
       readonly accessToken: string;
       readonly expiresAtEpochMs: number;
-    };
+    }
+  | TeamHostHttpAuthorization;
 
 export interface PreparedConnection {
   readonly environmentId: EnvironmentId;
@@ -157,7 +194,7 @@ export interface PreparedConnection {
   readonly httpBaseUrl: string;
   readonly socketUrl: string;
   readonly httpAuthorization: PreparedHttpAuthorization | null;
-  readonly target: ConnectionTarget;
+  readonly target: RuntimeConnectionTarget;
   /** What the server said about itself while this connection was prepared. */
   readonly descriptor?: ExecutionEnvironmentDescriptor;
 }

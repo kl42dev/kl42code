@@ -6,7 +6,11 @@ import type {
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Clock from "effect/Clock";
-import { ConnectionBlockedError, ConnectionTransientError } from "./model.ts";
+import {
+  ConnectionBlockedError,
+  ConnectionTransientError,
+  type RuntimeConnectionTarget,
+} from "./model.ts";
 import type { PairingConnectionInput } from "./onboarding.ts";
 import type { ConnectionCatalogEntry } from "./catalog.ts";
 import { connectionRoutes, connectionRouteKind, routeHttpBaseUrl } from "./routes.ts";
@@ -19,9 +23,10 @@ import {
 const isTransientError = Schema.is(ConnectionTransientError);
 const isBlockedError = Schema.is(ConnectionBlockedError);
 
-export function environmentTransferRoutes(entry: ConnectionCatalogEntry) {
+export function environmentTransferRoutes(entry: ConnectionCatalogEntry<RuntimeConnectionTarget>) {
   return connectionRoutes(entry)
     .flatMap((route) => {
+      if (route.target._tag === "TeamHostConnectionTarget") return [];
       const url = routeHttpBaseUrl(route);
       const kind = connectionRouteKind(route);
       if (!url || kind === "loopback" || kind === "relay" || kind === "ssh") return [];
