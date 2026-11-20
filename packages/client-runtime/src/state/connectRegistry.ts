@@ -121,6 +121,7 @@ export type ConnectRegistryRemoval =
       readonly projectId: ConnectRegistryProjectId;
       readonly environmentId: EnvironmentId;
       readonly localProjectId: ProjectId;
+      readonly expectedRevision: number;
     };
 
 export interface ConnectRegistryGitDraft {
@@ -819,6 +820,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
                   environmentId: removal.environmentId,
                   localProjectId: removal.localProjectId,
                 },
+                query: { expectedRevision: removal.expectedRevision },
               }),
             );
             update({ removal: null });

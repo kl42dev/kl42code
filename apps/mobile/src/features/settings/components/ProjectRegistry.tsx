@@ -98,6 +98,7 @@ export function ProjectRegistry(props: {
                 kind: "placement",
                 projectId: linked.project.projectId,
                 ...placement,
+                expectedRevision: linked.placement.revision,
               })
             }
             label={gt("Unlink this checkout")}

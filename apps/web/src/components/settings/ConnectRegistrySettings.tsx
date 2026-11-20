@@ -190,6 +190,7 @@ export function ConnectRegistrySettings() {
                             projectId: project.projectId,
                             environmentId: placement.environmentId as EnvironmentId,
                             localProjectId: placement.localProjectId,
+                            expectedRevision: placement.revision,
                           })
                         }
                       >

@@ -583,6 +583,40 @@ describe("createConnectRegistryWorkflow", () => {
       }),
     ),
   );
+
+  it.effect("unlinks only the reviewed placement revision", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { workflow, signIn } = yield* harness({
+          ...readyRoutes,
+          [`DELETE /v1/registry/projects/p1/placements/${source}/${localProject}`]: (_, url) =>
+            url.searchParams.get("expectedRevision") !== "57"
+              ? json(200, { removed: true })
+              : json(409, {
+                  _tag: "ConnectRegistryConflictError",
+                  code: "registry_conflict",
+                  reason: "revision_mismatch",
+                  currentRevision: 62,
+                }),
+        });
+        signIn("account-1");
+        yield* Effect.promise(() => workflow.refresh({ packages: false, projects: false }));
+        const removal = {
+          kind: "placement" as const,
+          projectId: "p1" as ConnectRegistryProjectId,
+          environmentId: source,
+          localProjectId: localProject,
+          expectedRevision: 57,
+        };
+        workflow.requestRemoval(removal);
+        yield* Effect.promise(() => workflow.confirmRemoval());
+        expect(workflow.getSnapshot()).toMatchObject({
+          error: { kind: "conflict", reason: "revision_mismatch", currentRevision: 62 },
+          removal,
+        });
+      }),
+    ),
+  );
 });
 
 describe("describePlacementObservation", () => {
