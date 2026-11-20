@@ -163,7 +163,7 @@ export type LibraryFileNamespaceProblem = {
  * another, each directory has one spelling and is never also a file, and nesting stays in bounds.
  */
 export function checkLibraryFileNamespace(
-  files: ReadonlyArray<LibraryRevisionFile>,
+  files: ReadonlyArray<Pick<LibraryRevisionFile, "path">>,
 ): LibraryFileNamespaceProblem | null {
   const entries = new Map<string, { readonly path: string; readonly directory: boolean }>();
   for (const file of files) {

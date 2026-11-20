@@ -33,6 +33,7 @@
   "18226a0fb8af3f6b": "Diese URL passt zu mehr als einem Branch oder Tag. Verwenden Sie stattdessen eine Commit-URL.",
   "182e2b977f7b8cd8": "Ein anderes Projekt verwendet bereits diese Registry-ID. Brechen Sie die Registrierung ab und beginnen Sie neu.",
   "19929b6d56bb59d2": "Anbieter installiert",
+  "19e999dd41c4699d": "Beschreibung über 100 Zeichen: OMP kann sie beim Laden des Skills mit einer zusätzlichen Modellanfrage im Hintergrund kürzen.",
   "1a07e4d043f5df4e": "Verbindungen",
   "1a6679bbe62703b2": "SnapShots",
   "1cdc6cd6666e5630": "Speichern, falls anderswo unverändert",

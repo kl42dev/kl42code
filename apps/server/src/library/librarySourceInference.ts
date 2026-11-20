@@ -174,6 +174,7 @@ export function inferLibraryPackage(input: {
     license?: string | undefined;
   } = readMetadata(entries, input.layout);
   const rootSkill = entries.find((entry) => entry.path === "SKILL.md");
+  let bareSkillsFolder = false;
   if (rootSkill !== undefined) {
     // A single skill: its directory becomes `skills/<name>`, where every harness discovers it.
     const frontmatter = parseFrontmatter(textOf(rootSkill.bytes) ?? "");
@@ -191,8 +192,10 @@ export function inferLibraryPackage(input: {
     !entries.some((entry) => /^skills\/[^/]+\/SKILL\.md$/.test(entry.path)) &&
     entries.some((entry) => /^[^/]+\/SKILL\.md$/.test(entry.path))
   ) {
+    // Shared files move with the skills so references like `../docs/x.md` keep resolving.
     entries = entries.map((entry) => ({ ...entry, path: `skills/${entry.path}` }));
     note("rerooted", "skills");
+    bareSkillsFolder = true;
   }
 
   const components: Array<LibraryManifestComponent> = [];
@@ -211,20 +214,44 @@ export function inferLibraryPackage(input: {
     if (match === null || !skillIds.has(match[1]!)) note("nested-skills", entry.path);
   }
 
+  // Sorted so the generated manifest, and so the revision, never depends on listing order.
+  const sortedPaths = entries.map((entry) => entry.path).toSorted(compareCodeUnits);
   const agents: Array<LibraryManifestComponent> = [];
-  for (const entry of entries) {
-    const match = /^agents\/([^/]+)\.md$/i.exec(entry.path);
+  for (const path of sortedPaths) {
+    const match = /^agents\/([^/]+)\.md$/i.exec(path);
     if (match === null) continue;
     const id = slug(`agent-${match[1]!}`, 128);
     if (!isComponentId(id) || agents.some((agent) => agent.id === id)) continue;
-    agents.push({ id: id as LibraryComponentId, kind: "agent", path: entry.path });
-    note("agents-unsupported", entry.path);
+    agents.push({ id: id as LibraryComponentId, kind: "agent", path });
+    note("agents-unsupported", path);
   }
 
-  const topLevel = [...new Set(entries.map((entry) => entry.path.split("/")[0]!))].toSorted(
-    compareCodeUnits,
-  );
   const support: Array<LibraryManifestComponent> = [];
+  const addSupport = (path: string, name: string) => {
+    // Support data with its own SKILL.md would be loaded as an unreviewed skill.
+    if (
+      entries.some(
+        (entry) =>
+          entry.path.startsWith(`${path}/`) &&
+          entry.path.split("/").at(-1)!.toLowerCase() === "skill.md",
+      )
+    ) {
+      return;
+    }
+    const id = slug(`support-${name}`, 128);
+    if (!isComponentId(id) || support.some((component) => component.id === id)) return;
+    support.push({ id: id as LibraryComponentId, kind: "support", path });
+  };
+  if (bareSkillsFolder) {
+    // Below `skills/`, only folders holding SKILL.md are discovered, so nothing here is reserved.
+    const shared = new Set(
+      sortedPaths
+        .map((path) => path.split("/")[1]!)
+        .filter((name) => !skillIds.has(name) && !METADATA_ROOTS.has(name.toLowerCase())),
+    );
+    for (const name of shared) addSupport(`skills/${name}`, name);
+  }
+  const topLevel = [...new Set(sortedPaths.map((path) => path.split("/")[0]!))];
   for (const root of topLevel) {
     if (root === "hooks") {
       components.push({ id: "hooks" as LibraryComponentId, kind: "hook", path: "hooks" });
@@ -237,19 +264,7 @@ export function inferLibraryPackage(input: {
       note("native-config-unsupported", root);
       continue;
     }
-    // Support data with its own SKILL.md would be loaded as an unreviewed skill.
-    if (
-      entries.some(
-        (entry) =>
-          entry.path.startsWith(`${root}/`) &&
-          entry.path.split("/").at(-1)!.toLowerCase() === "skill.md",
-      )
-    ) {
-      continue;
-    }
-    const id = slug(`support-${root}`, 128);
-    if (!isComponentId(id) || support.some((component) => component.id === id)) continue;
-    support.push({ id: id as LibraryComponentId, kind: "support", path: root });
+    addSupport(root, root);
   }
 
   // Conservative closure: every skill carries all shared support data and the siblings it names.

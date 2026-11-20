@@ -33,6 +33,7 @@
   "18226a0fb8af3f6b": "Cette URL correspond à plusieurs branches ou tags. Utilisez plutôt une URL de commit.",
   "182e2b977f7b8cd8": "Un autre projet utilise déjà cet identifiant de registre. Annulez l’inscription et recommencez.",
   "19929b6d56bb59d2": "Fournisseur installé",
+  "19e999dd41c4699d": "Description de plus de 100 caractères : OMP peut la raccourcir avec une requête supplémentaire au modèle en arrière-plan au chargement de la skill.",
   "1a07e4d043f5df4e": "Connexions",
   "1be65659f947b808": "Aucun réglage ne correspond à « {query} ».",
   "1cdc6cd6666e5630": "Enregistrer si inchangé ailleurs",
