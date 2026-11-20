@@ -291,3 +291,5 @@ export const relayRegistryPlacements = pgTable(
     }),
   ],
 );
+
+export { wsTeamHostEnrollments, wsTeamHostGrants, wsTeamHostTeam } from "./wsTeamHostSchema.ts";

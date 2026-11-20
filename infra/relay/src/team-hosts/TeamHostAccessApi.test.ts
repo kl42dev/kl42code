@@ -1,0 +1,1001 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Independently sign and verify host protocol fixtures.
+import * as NodeCrypto from "node:crypto";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- The PostgreSQL client requires a Node wire stream.
+import * as NodeStream from "node:stream";
+
+import { PGlite } from "@electric-sql/pglite";
+import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as PgClient from "@effect/sql-pg/PgClient";
+import { expect, it } from "@effect/vitest";
+import { EnvironmentId } from "@t3tools/contracts";
+import {
+  TEAM_HOST_RELAY_PATH,
+  TeamHostRelayApi,
+  type TeamHostRelayProfile,
+  type TeamHostStartEnrollmentResponse,
+} from "@t3tools/contracts/teamHostRelay";
+import {
+  computeDpopAccessTokenHash,
+  computeDpopJwkThumbprint,
+  type DpopPublicJwk,
+} from "@t3tools/shared/dpop";
+import * as PgDrizzle from "drizzle-orm/effect-postgres";
+import * as Clock from "effect/Clock";
+import * as Config from "effect/Config";
+import * as ConfigProvider from "effect/ConfigProvider";
+import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
+import * as HttpRouter from "effect/http/HttpRouter";
+import * as HttpApiClient from "effect/http-api/HttpApiClient";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Path from "effect/Path";
+import * as Reactivity from "effect/reactivity/Reactivity";
+import * as Redacted from "effect/Redacted";
+import * as Schema from "effect/Schema";
+import * as TestClock from "effect/testing/TestClock";
+import { vi } from "vite-plus/test";
+
+import * as RelayDb from "../db.ts";
+import * as TeamHostAccessApi from "./TeamHostAccessApi.ts";
+import * as TeamHostSigning from "./TeamHostSigning.ts";
+import { TeamHostAssertion, TeamHostChallenge } from "./teamHostProtocol.ts";
+
+const issuer = "https://relay.example.test";
+const now = 1_800_000_000;
+const expiresAt = (seconds: number) => DateTime.formatIso(DateTime.makeUnsafe(seconds * 1_000));
+const hostOrigins = ["https://host.example.test:8443", "https://[fd00::7]"] as const;
+const adminId = "00000000-0000-4000-a000-000000000001";
+const aliceId = "00000000-0000-4000-a000-000000000002";
+const bobId = "00000000-0000-4000-a000-000000000003";
+const accessTokenDigest = (token: string) =>
+  NodeCrypto.createHash("sha256").update(token).digest("hex");
+const decodeChallenge = Schema.decodeUnknownSync(TeamHostChallenge, { onExcessProperty: "error" });
+const decodeAssertion = Schema.decodeUnknownEffect(TeamHostAssertion, {
+  onExcessProperty: "error",
+});
+
+const pgliteStream = (pg: PGlite) => () => {
+  let pending = Buffer.alloc(0);
+  let started = false;
+  let queue = Promise.resolve();
+  const connection = new NodeStream.Duplex({
+    read() {},
+    write(chunk: Buffer, _encoding, done) {
+      pending = Buffer.concat([pending, chunk]);
+      while (pending.length >= (started ? 5 : 4)) {
+        const size = started ? pending.readInt32BE(1) + 1 : pending.readInt32BE(0);
+        if (pending.length < size) break;
+        const message = pending.subarray(0, size);
+        pending = pending.subarray(size);
+        started = true;
+        queue = queue.then(async () => {
+          const reply = await pg.execProtocolRaw(message, { syncToFs: false });
+          if (reply.length > 0) connection.push(Buffer.from(reply));
+        });
+      }
+      done();
+    },
+  });
+  queueMicrotask(() => connection.emit("connect"));
+  return connection;
+};
+
+const makeFixtureClient = Effect.fn("TeamHostFixture.makeClient")(function* (
+  port: number | undefined,
+) {
+  if (port === undefined) {
+    const pg = yield* Effect.acquireRelease(
+      Effect.promise(() => PGlite.create()),
+      (pg) => Effect.promise(() => pg.close()),
+    );
+    return yield* PgClient.makeClient({
+      stream: pgliteStream(pg),
+      password: Redacted.make("in-memory-fixture"),
+      prepare: false,
+    });
+  }
+  const options = {
+    host: "127.0.0.1",
+    port,
+    database: "team_host_fixture",
+    username: "team_host_fixture",
+    connectTimeout: "3 seconds",
+  } as const;
+  const root = yield* PgClient.makeClient(options);
+  const namespace = `team_host_${NodeCrypto.randomBytes(12).toString("hex")}`;
+  yield* Effect.acquireRelease(root`CREATE SCHEMA ${root(namespace)}`, () =>
+    root`DROP SCHEMA ${root(namespace)} CASCADE`.pipe(Effect.orDie),
+  );
+  return yield* PgClient.make({
+    ...options,
+    maxConnections: 6,
+    startupParameters: { search_path: namespace, statement_timeout: "5s" },
+  });
+});
+
+const loadMigrations = Effect.fn("TeamHostFixture.loadMigrations")(function* (
+  sql: PgClient.PgClient,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const migrations = yield* path.fromFileUrl(
+    new URL("../../migrations/postgres/", import.meta.url),
+  );
+  const authPath = path.join(migrations, "20261120120000_ws_connect_auth/migration.sql");
+  const externalAuthMigration = yield* Config.option(
+    Config.String("TEAM_HOST_TEST_AUTH_MIGRATION"),
+  );
+  const auth = yield* Option.match(externalAuthMigration, {
+    onSome: fs.readFileString,
+    onNone: () =>
+      fs.exists(authPath).pipe(
+        Effect.flatMap((exists) =>
+          exists
+            ? fs.readFileString(authPath)
+            : Effect.succeed(
+                // Minimal local account tables until the accounts commit is composed.
+                `CREATE TABLE ws_connect_users (user_id uuid PRIMARY KEY, username text NOT NULL,
+            role text NOT NULL, enabled boolean NOT NULL, password_hash text NOT NULL);
+         --> statement-breakpoint
+         CREATE TABLE ws_connect_sessions (token_digest text PRIMARY KEY,
+            user_id uuid REFERENCES ws_connect_users(user_id), expires_at timestamptz NOT NULL);`,
+              ),
+        ),
+      ),
+  });
+  const baseline = yield* fs.readFileString(
+    path.join(migrations, "20260527044716_baseline/migration.sql"),
+  );
+  const teamHosts = yield* fs.readFileString(
+    path.join(migrations, "20261120122000_team_host_grants/migration.sql"),
+  );
+  for (const migration of [baseline, auth, teamHosts]) {
+    for (const statement of migration.split("--> statement-breakpoint")) {
+      if (statement.trim()) yield* sql.unsafe(statement);
+    }
+  }
+});
+
+const keyFile = Effect.fn("TeamHostFixture.keyFile")(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-team-host-" });
+  const file = path.join(directory, "signing.pem");
+  const { privateKey } = NodeCrypto.generateKeyPairSync("ed25519");
+  yield* fs.writeFileString(file, String(privateKey.export({ format: "pem", type: "pkcs8" })), {
+    mode: 0o600,
+  });
+  return file;
+});
+
+const fixture = Effect.fn("TeamHostFixture.make")(function* (beforeSign?: Effect.Effect<void>) {
+  yield* TestClock.setTime(now * 1_000);
+  const clock = yield* Clock.Clock;
+  const port = Option.getOrUndefined(
+    yield* Config.option(Config.Number("TEAM_HOST_TEST_POSTGRES_PORT")),
+  );
+  const sql = yield* makeFixtureClient(port);
+  yield* loadMigrations(sql);
+  const db = yield* PgDrizzle.makeWithDefaults({ paramsInErrors: false }).pipe(
+    Effect.provideService(PgClient.PgClient, sql),
+  );
+  const signingKeyFile = yield* keyFile();
+  const signingOptions = { issuer, signingKeyFile };
+  const routes =
+    beforeSign === undefined
+      ? TeamHostAccessApi.layerFromConfig.pipe(
+          Layer.provide(
+            ConfigProvider.layer(
+              ConfigProvider.fromUnknown({
+                WS_CONNECT_TEAM_HOST_ISSUER: issuer,
+                WS_CONNECT_TEAM_HOST_SIGNING_KEY_FILE: signingKeyFile,
+              }),
+            ),
+          ),
+        )
+      : TeamHostAccessApi.layer.pipe(
+          Layer.provide(
+            Layer.effect(
+              TeamHostSigning.TeamHostSigning,
+              Effect.map(TeamHostSigning.TeamHostSigning, (signer) => ({
+                ...signer,
+                signAssertion: (claims) =>
+                  beforeSign.pipe(Effect.andThen(signer.signAssertion(claims))),
+              })),
+            ).pipe(Layer.provide(TeamHostSigning.layer(signingOptions))),
+          ),
+        );
+  const app = yield* Effect.acquireRelease(
+    Effect.sync(() =>
+      HttpRouter.toWebHandler(
+        routes.pipe(
+          Layer.provide(Layer.succeed(RelayDb.RelayDb, Object.assign(db, { $client: sql }))),
+          Layer.provide(NodeHttpServer.layerHttpServices),
+          Layer.provide(
+            Layer.succeed(
+              HttpClient.HttpClient,
+              HttpClient.make(() => Effect.die("Fixture forbids outbound HTTP")),
+            ),
+          ),
+        ),
+        { disableLogger: true },
+      ),
+    ),
+    (app) => Effect.promise(() => app.dispose()),
+  );
+  const handle = (request: Request) => app.handler(request, Context.make(Clock.Clock, clock));
+  const client = yield* HttpApiClient.make(TeamHostRelayApi, { baseUrl: issuer }).pipe(
+    Effect.provideService(
+      HttpClient.HttpClient,
+      HttpClient.make((request) =>
+        HttpClientRequest.toWeb(request).pipe(
+          Effect.orDie,
+          Effect.flatMap((webRequest) => Effect.promise(() => handle(webRequest))),
+          Effect.map((response) => HttpClientResponse.fromWeb(request, response)),
+        ),
+      ),
+    ),
+  );
+
+  const createAccount = Effect.fn("TeamHostFixture.createAccount")(function* (
+    userId: string,
+    username: string,
+    role: "admin" | "member",
+  ) {
+    const token = NodeCrypto.randomBytes(32).toString("base64url");
+    yield* sql`
+      INSERT INTO ws_connect_users (user_id, username, role, enabled, password_hash)
+      VALUES (${userId}, ${username}, ${role}, true, 'inert-fixture')
+    `;
+    yield* sql`
+      INSERT INTO ws_connect_sessions (token_digest, user_id, expires_at)
+      VALUES (${accessTokenDigest(token)}, ${userId}, ${expiresAt(now + 3600)})
+    `;
+    return { token, headers: { authorization: `Bearer ${token}` } };
+  });
+  const admin = yield* createAccount(adminId, "admin-fixture", "admin");
+  const alice = yield* createAccount(aliceId, "alice-fixture", "member");
+  const bob = yield* createAccount(bobId, "bob-fixture", "member");
+
+  const call = (method: string, path: string, token: string, body?: unknown, proof?: string) =>
+    Effect.promise(() =>
+      handle(
+        new Request(`${issuer}${path}`, {
+          method,
+          headers: {
+            authorization: `Bearer ${token}`,
+            "x-ws-connect-registry-scope": "team",
+            ...(body === undefined ? {} : { "content-type": "application/json" }),
+            ...(proof === undefined ? {} : { dpop: proof }),
+          },
+          ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        }),
+      ),
+    );
+
+  return {
+    admin,
+    alice,
+    bob,
+    call,
+    sql,
+    realPostgres: port !== undefined,
+    api: client.teamHosts,
+  };
+});
+
+const compact = (...parts: ReadonlyArray<unknown>) =>
+  parts.map((part) => Buffer.from(JSON.stringify(part)).toString("base64url")).join(".");
+
+function signedPayload(token: Redacted.Redacted<string>, publicKey: string, typ: string) {
+  const [head, payload, signature] = Redacted.value(token).split(".");
+  if (!head || !payload || !signature) throw new Error("Expected a compact signed JWT");
+  expect(
+    NodeCrypto.verify(
+      null,
+      Buffer.from(`${head}.${payload}`),
+      publicKey,
+      Buffer.from(signature, "base64url"),
+    ),
+  ).toBe(true);
+  expect(JSON.parse(Buffer.from(head, "base64url").toString("utf8"))).toEqual({
+    typ,
+    alg: "EdDSA",
+  });
+  return JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as unknown;
+}
+
+function hostAcceptance(
+  started: TeamHostStartEnrollmentResponse,
+  profile: TeamHostRelayProfile = "viewer",
+  overrides?: Partial<
+    Record<
+      | "iss"
+      | "aud"
+      | "sub"
+      | "teamId"
+      | "environmentId"
+      | "accountId"
+      | "enrollmentId"
+      | "jti"
+      | "challengeId"
+      | "relayKeyThumbprint"
+      | "iat"
+      | "exp"
+      | "permissions"
+      | "origins",
+      unknown
+    >
+  >,
+) {
+  const challenge = decodeChallenge(
+    signedPayload(started.challenge, started.relaySigningPublicKey, "t3-team-host-challenge+jwt"),
+  );
+  const host = NodeCrypto.generateKeyPairSync("ed25519");
+  const thumbprint = (publicKey: NodeCrypto.KeyObject) => {
+    const { crv, kty, x } = publicKey.export({ format: "jwk" });
+    return NodeCrypto.createHash("sha256")
+      .update(JSON.stringify({ crv, kty, x }))
+      .digest("base64url");
+  };
+  const reviewedHostKeyThumbprint = thumbprint(host.publicKey);
+  const payload = {
+    iss: `t3-env:${started.environmentId}`,
+    aud: issuer,
+    sub: started.environmentId,
+    environmentId: started.environmentId,
+    jti: started.enrollmentId,
+    iat: challenge.iat,
+    exp: challenge.exp,
+    enrollmentId: started.enrollmentId,
+    accountId: challenge.sub,
+    challengeId: challenge.jti,
+    teamId: started.teamId,
+    relayKeyThumbprint: thumbprint(NodeCrypto.createPublicKey(started.relaySigningPublicKey)),
+    environmentPublicKey: host.publicKey.export({ format: "pem", type: "spki" }),
+    origins: hostOrigins,
+    profile,
+    permissions:
+      profile === "viewer"
+        ? ["orchestration:read"]
+        : ["orchestration:read", "orchestration:operate"],
+    ...overrides,
+  };
+  const input = compact({ typ: "t3-team-host-enrollment+jwt", alg: "EdDSA" }, payload);
+  const proof = NodeCrypto.sign(null, Buffer.from(input), host.privateKey).toString("base64url");
+  return {
+    expectedRevision: started.revision,
+    proof: Redacted.make(`${input}.${proof}`),
+    reviewedHostKeyThumbprint,
+    reviewedOrigins: hostOrigins,
+    reviewedProfile: profile,
+  };
+}
+
+function dpop(
+  path: string,
+  token: string,
+  options?: {
+    readonly method?: string;
+    readonly iat?: number;
+    readonly origin?: string;
+    readonly omitHash?: boolean;
+  },
+) {
+  const { privateKey, publicKey } = NodeCrypto.generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const jwk = publicKey.export({ format: "jwk" }) as DpopPublicJwk;
+  const input = compact(
+    { typ: "dpop+jwt", alg: "ES256", jwk },
+    {
+      htm: options?.method ?? "POST",
+      htu: `${options?.origin ?? issuer}${path}`,
+      jti: NodeCrypto.randomUUID(),
+      iat: options?.iat ?? now,
+      ...(options?.omitHash ? {} : { ath: computeDpopAccessTokenHash(token) }),
+    },
+  );
+  const signature = NodeCrypto.sign("sha256", Buffer.from(input), {
+    key: privateKey,
+    dsaEncoding: "ieee-p1363",
+  }).toString("base64url");
+  return { proof: `${input}.${signature}`, thumbprint: computeDpopJwkThumbprint(jwk) };
+}
+
+const issuePath = (enrollmentId: string) => `${TEAM_HOST_RELAY_PATH}/${enrollmentId}/assertions`;
+
+const expectCode = Effect.fn("TeamHostFixture.expectCode")(function* (
+  response: Response,
+  status: number,
+  code: string,
+) {
+  expect(response.status).toBe(status);
+  expect(response.headers.get("cache-control")?.split(", ")).toContain("no-store");
+  const body: unknown = yield* Effect.promise(() => response.json());
+  expect(body).toEqual({ code });
+});
+
+it.layer(Layer.merge(NodeServices.layer, Reactivity.layer))("team host relay", (it) => {
+  it.effect(
+    "isolates the active grant directory and signs only the approved profile without outbound HTTP",
+    () =>
+      Effect.gen(function* () {
+        using outbound = vi
+          .spyOn(globalThis, "fetch")
+          .mockRejectedValue(new Error("Unexpected outbound HTTP"));
+        const { admin, alice, bob, api, call } = yield* fixture();
+        const viewerEnv = EnvironmentId.make("viewer-env");
+        const operatorEnv = EnvironmentId.make("operator-env");
+        const viewer = yield* api.startEnrollment({
+          headers: admin.headers,
+          payload: { environmentId: viewerEnv, expectedRevision: 0 },
+        });
+        const operator = yield* api.startEnrollment({
+          headers: admin.headers,
+          payload: { environmentId: operatorEnv, expectedRevision: 0 },
+        });
+        for (const [started, profile] of [
+          [viewer, "viewer"],
+          [operator, "trusted-operator"],
+        ] as const) {
+          const challenge = signedPayload(
+            started.challenge,
+            started.relaySigningPublicKey,
+            "t3-team-host-challenge+jwt",
+          );
+          expect(challenge).toMatchObject({
+            iss: issuer,
+            aud: `t3-env:${started.environmentId}`,
+            sub: adminId,
+            iat: now,
+            exp: now + 300,
+            teamId: started.teamId,
+            environmentId: started.environmentId,
+            enrollmentId: started.enrollmentId,
+          });
+          const review = hostAcceptance(started, profile);
+          const active = yield* api.completeEnrollment({
+            headers: admin.headers,
+            params: started,
+            payload: review,
+          });
+          expect(active.status).toBe("active");
+          expect(active.enrollment?.origins).toEqual(hostOrigins);
+          expect(active.enrollment?.profile).toBe(profile);
+          expect(active.enrollment && "environmentPublicKey" in active.enrollment).toBe(false);
+        }
+        const grantPath = `${TEAM_HOST_RELAY_PATH}/${viewer.enrollmentId}/grants/${aliceId}`;
+        yield* expectCode(
+          yield* call("GET", `${TEAM_HOST_RELAY_PATH}/enrollments`, alice.token),
+          403,
+          "team_host_admin_required",
+        );
+        yield* expectCode(
+          yield* call("PUT", grantPath, alice.token, {
+            expectedVersion: 0,
+            enabled: true,
+          }),
+          403,
+          "team_host_admin_required",
+        );
+        yield* expectCode(
+          yield* call("PUT", grantPath, admin.token, {
+            expectedVersion: 0,
+            enabled: true,
+            profile: "trusted-operator",
+          }),
+          403,
+          "team_host_profile_forbidden",
+        );
+        const viewerGrant = yield* api.putGrant({
+          headers: admin.headers,
+          params: { enrollmentId: viewer.enrollmentId, accountId: aliceId },
+          payload: { expectedVersion: 0, enabled: true },
+        });
+        const operatorGrant = yield* api.putGrant({
+          headers: admin.headers,
+          params: { enrollmentId: operator.enrollmentId, accountId: bobId },
+          payload: { expectedVersion: 0, enabled: true, profile: "trusted-operator" },
+        });
+        expect(viewerGrant.permissions).toEqual(["orchestration:read"]);
+        expect(operatorGrant.permissions).toEqual(["orchestration:read", "orchestration:operate"]);
+        expect((yield* api.listHosts({ headers: admin.headers })).hosts).toEqual([]);
+        yield* expectCode(
+          yield* call(
+            "POST",
+            issuePath(viewer.enrollmentId),
+            admin.token,
+            { environmentId: viewerEnv },
+            dpop(issuePath(viewer.enrollmentId), admin.token).proof,
+          ),
+          403,
+          "team_host_grant_required",
+        );
+        for (const [started, grant, account, accountId] of [
+          [viewer, viewerGrant, alice, aliceId],
+          [operator, operatorGrant, bob, bobId],
+        ] as const) {
+          const directory = yield* api.listHosts({ headers: account.headers });
+          expect(directory).toEqual({
+            teamId: started.teamId,
+            hosts: [
+              {
+                environmentId: started.environmentId,
+                enrollmentId: started.enrollmentId,
+                origins: hostOrigins,
+                grantId: grant.grantId,
+                grantVersion: 1,
+                profile: grant.profile,
+                permissions: grant.permissions,
+              },
+            ],
+          });
+          const installation = dpop(issuePath(started.enrollmentId), account.token);
+          const [issued, response] = yield* api.issueAssertion({
+            headers: { ...account.headers, dpop: installation.proof },
+            params: started,
+            payload: { environmentId: started.environmentId },
+            responseMode: "decoded-and-response",
+          });
+          expect(response.headers["cache-control"]).toBe("private, no-store");
+          expect(issued.leaseExpiresAt).toBe(expiresAt(now + 300));
+          const claims = yield* decodeAssertion(
+            signedPayload(issued.assertion, started.relaySigningPublicKey, "t3-team-host+jwt"),
+          );
+          expect(claims).toEqual({
+            iss: issuer,
+            aud: `t3-env:${started.environmentId}`,
+            sub: accountId,
+            iat: now,
+            exp: now + 300,
+            jti: expect.any(String),
+            teamId: started.teamId,
+            environmentId: started.environmentId,
+            enrollmentId: started.enrollmentId,
+            grantId: grant.grantId,
+            grantVersion: grant.version,
+            profile: grant.profile,
+            permissions: grant.permissions,
+            cnf: { jkt: installation.thumbprint },
+          });
+        }
+        expect(outbound).not.toHaveBeenCalled();
+      }),
+  );
+
+  it.effect(
+    "requires the independently reviewed proof and consumes the current challenge exactly once",
+    () =>
+      Effect.gen(function* () {
+        const { admin, api, call } = yield* fixture();
+        const environmentId = EnvironmentId.make("reviewed-env");
+        const started = yield* api.startEnrollment({
+          headers: admin.headers,
+          payload: { environmentId, expectedRevision: 0 },
+        });
+        const path = `${TEAM_HOST_RELAY_PATH}/enrollments/${started.enrollmentId}/complete`;
+        const reviewed = hostAcceptance(started);
+        const invalidClaims = [
+          { iss: "t3-env:wrong" },
+          { aud: "https://another-relay.example.test" },
+          { sub: "wrong" },
+          { teamId: "another-team" },
+          { environmentId: "other-env" },
+          { accountId: aliceId },
+          { enrollmentId: "other-enrollment" },
+          { jti: "other-receipt" },
+          { challengeId: "other-challenge" },
+          { relayKeyThumbprint: "a".repeat(43) },
+          { iat: now + 1 },
+          { exp: now + 299 },
+          { permissions: ["orchestration:read", "orchestration:operate"] },
+          { origins: ["https://host.example.test/"] },
+          { origins: [hostOrigins[0], hostOrigins[0]] },
+        ];
+        for (const overrides of invalidClaims) {
+          const rec = hostAcceptance(started, "viewer", overrides);
+          yield* expectCode(
+            yield* call("POST", path, admin.token, { ...rec, proof: Redacted.value(rec.proof) }),
+            400,
+            "team_host_enrollment_proof_invalid",
+          );
+        }
+        const wireProof = { ...reviewed, proof: Redacted.value(reviewed.proof) };
+        for (const review of [
+          { reviewedHostKeyThumbprint: "a".repeat(43) },
+          { reviewedOrigins: [...hostOrigins].reverse() },
+          { reviewedProfile: "trusted-operator" },
+        ]) {
+          yield* expectCode(
+            yield* call("POST", path, admin.token, { ...wireProof, ...review }),
+            400,
+            "team_host_enrollment_proof_invalid",
+          );
+        }
+        const successes = yield* Effect.forEach(
+          [reviewed, reviewed],
+          (payload) =>
+            api.completeEnrollment({
+              headers: admin.headers,
+              params: started,
+              payload,
+            }),
+          { concurrency: 2 },
+        );
+        expect(successes[0]?.status).toBe("active");
+        expect(successes[0]?.revision).toBe(started.revision + 1);
+        expect(successes[0]).toEqual(successes[1]);
+        const different = hostAcceptance(started);
+        yield* expectCode(
+          yield* call("POST", path, admin.token, {
+            ...different,
+            proof: Redacted.value(different.proof),
+          }),
+          409,
+          "team_host_conflict",
+        );
+        const expired = yield* api.startEnrollment({
+          headers: admin.headers,
+          payload: { environmentId: EnvironmentId.make("expired-env"), expectedRevision: 0 },
+        });
+        const stale = hostAcceptance(expired);
+        yield* TestClock.setTime((now + 300) * 1_000);
+        yield* expectCode(
+          yield* call(
+            "POST",
+            `${TEAM_HOST_RELAY_PATH}/enrollments/${expired.enrollmentId}/complete`,
+            admin.token,
+            {
+              ...stale,
+              proof: Redacted.value(stale.proof),
+            },
+          ),
+          409,
+          "team_host_conflict",
+        );
+        expect(
+          yield* api.completeEnrollment({
+            headers: admin.headers,
+            params: started,
+            payload: reviewed,
+          }),
+        ).toEqual(successes[0]);
+      }),
+  );
+
+  it.effect(
+    "binds DPoP to the actual assertion request and stops issuance on account, session or grant revocation",
+    () =>
+      Effect.gen(function* () {
+        const { admin, alice, bob, api, call, sql } = yield* fixture();
+        const environmentId = EnvironmentId.make("dpop-env");
+        const started = yield* api.startEnrollment({
+          headers: admin.headers,
+          payload: { environmentId, expectedRevision: 0 },
+        });
+        yield* api.completeEnrollment({
+          headers: admin.headers,
+          params: started,
+          payload: hostAcceptance(started),
+        });
+        const params = { enrollmentId: started.enrollmentId, accountId: aliceId };
+        const grant = yield* api.putGrant({
+          headers: admin.headers,
+          params,
+          payload: { expectedVersion: 0, enabled: true },
+        });
+        const path = issuePath(started.enrollmentId);
+        const bound = dpop(path, alice.token).proof;
+        for (const proof of [
+          undefined,
+          dpop(path, bob.token).proof,
+          dpop(path, alice.token, { omitHash: true }).proof,
+          dpop(path, alice.token, { method: "GET" }).proof,
+          dpop(`${path}x`, alice.token).proof,
+          dpop(path, alice.token, { origin: "https://other.example.test" }).proof,
+          dpop(path, alice.token, { iat: now - 301 }).proof,
+        ]) {
+          yield* expectCode(
+            yield* call("POST", path, alice.token, { environmentId }, proof),
+            401,
+            "team_host_proof_invalid",
+          );
+        }
+        yield* expectCode(
+          yield* call(
+            "POST",
+            path,
+            alice.token,
+            { environmentId: "wrong-env" },
+            dpop(path, alice.token).proof,
+          ),
+          403,
+          "team_host_grant_required",
+        );
+        expect(
+          (yield* call("POST", path, alice.token, { environmentId, sub: bobId }, bound)).status,
+        ).toBe(400);
+        const issued = yield* Effect.forEach(
+          [bound, bound],
+          (proof) => call("POST", path, alice.token, { environmentId }, proof),
+          { concurrency: 2 },
+        );
+        expect(issued.map((response) => response.status).sort()).toEqual([200, 401]);
+        const previous = yield* api.issueAssertion({
+          headers: { ...alice.headers, dpop: dpop(path, alice.token).proof },
+          params: started,
+          payload: { environmentId },
+        });
+        const fresh = yield* api.issueAssertion({
+          headers: { ...alice.headers, dpop: dpop(path, alice.token).proof },
+          params: started,
+          payload: { environmentId },
+        });
+        const previousClaims = yield* decodeAssertion(
+          signedPayload(previous.assertion, started.relaySigningPublicKey, "t3-team-host+jwt"),
+        );
+        const freshClaims = yield* decodeAssertion(
+          signedPayload(fresh.assertion, started.relaySigningPublicKey, "t3-team-host+jwt"),
+        );
+        expect(previousClaims.jti === freshClaims.jti).toBe(false);
+
+        yield* sql`UPDATE ws_connect_users SET enabled = false WHERE user_id = ${aliceId}`;
+        yield* expectCode(
+          yield* call("GET", TEAM_HOST_RELAY_PATH, alice.token),
+          401,
+          "team_host_auth_invalid",
+        );
+        yield* expectCode(
+          yield* call("POST", path, alice.token, { environmentId }, dpop(path, alice.token).proof),
+          401,
+          "team_host_auth_invalid",
+        );
+        yield* sql`UPDATE ws_connect_users SET enabled = true WHERE user_id = ${aliceId}`;
+        yield* sql`UPDATE ws_connect_sessions SET expires_at = ${expiresAt(now)} WHERE user_id = ${aliceId}`;
+        yield* expectCode(
+          yield* call("POST", path, alice.token, { environmentId }, dpop(path, alice.token).proof),
+          401,
+          "team_host_auth_invalid",
+        );
+        yield* sql`DELETE FROM ws_connect_sessions WHERE user_id = ${aliceId}`;
+        yield* expectCode(
+          yield* call("POST", path, alice.token, { environmentId }, dpop(path, alice.token).proof),
+          401,
+          "team_host_auth_invalid",
+        );
+        yield* sql`
+      INSERT INTO ws_connect_sessions (token_digest, user_id, expires_at)
+      VALUES (${accessTokenDigest(alice.token)}, ${aliceId}, ${expiresAt(now + 3_600)})
+    `;
+        const disabled = yield* api.putGrant({
+          headers: admin.headers,
+          params,
+          payload: { expectedVersion: grant.version, enabled: false },
+        });
+        expect(disabled.version).toBe(grant.version + 1);
+        expect(disabled.grantId).toBe(grant.grantId);
+        const deniedProof = dpop(path, alice.token).proof;
+        yield* expectCode(
+          yield* call("POST", path, alice.token, { environmentId }, deniedProof),
+          403,
+          "team_host_grant_required",
+        );
+        expect((yield* api.listHosts({ headers: alice.headers })).hosts).toEqual([]);
+        const enabled = yield* api.putGrant({
+          headers: admin.headers,
+          params,
+          payload: { expectedVersion: disabled.version, enabled: true },
+        });
+        expect(enabled.grantId).toBe(grant.grantId);
+        yield* expectCode(
+          yield* call("POST", path, alice.token, { environmentId }, deniedProof),
+          401,
+          "team_host_proof_invalid",
+        );
+      }),
+  );
+
+  it.effect(
+    "rejects stale revisions throughout competing activation, revocation and replacement",
+    () =>
+      Effect.gen(function* () {
+        const { admin, alice, api, call } = yield* fixture();
+        const environmentId = EnvironmentId.make("racing-env");
+        const startWire = () =>
+          call("POST", `${TEAM_HOST_RELAY_PATH}/enrollments`, admin.token, {
+            environmentId,
+            expectedRevision: 0,
+          });
+        const starts = yield* Effect.all([startWire(), startWire()], { concurrency: 2 });
+        expect(starts.map((response) => response.status).sort()).toEqual([200, 409]);
+        const directory = yield* api.listEnrollments({ headers: admin.headers });
+        const pending = directory.enrollments[0];
+        if (!pending) return yield* Effect.die("No current pending enrollment");
+        const started = yield* api.startEnrollment({
+          headers: admin.headers,
+          payload: { environmentId, expectedRevision: pending.revision },
+        });
+        expect(started.teamId).toBe(directory.teamId);
+        const review = hostAcceptance(started, "trusted-operator");
+        const completion = `${TEAM_HOST_RELAY_PATH}/enrollments/${started.enrollmentId}/complete`;
+        const disable = `${TEAM_HOST_RELAY_PATH}/${started.enrollmentId}/disable`;
+        const [completeResponse, disableResponse] = yield* Effect.all(
+          [
+            call("POST", completion, admin.token, {
+              ...review,
+              proof: Redacted.value(review.proof),
+            }),
+            call("POST", disable, admin.token, { expectedRevision: started.revision }),
+          ],
+          { concurrency: 2 },
+        );
+        expect([completeResponse.status, disableResponse.status].sort()).toEqual([200, 409]);
+        const active =
+          completeResponse.status === 200
+            ? yield* api.completeEnrollment({
+                headers: admin.headers,
+                params: started,
+                payload: review,
+              })
+            : undefined;
+        const subsequent =
+          active ??
+          (yield* api
+            .startEnrollment({
+              headers: admin.headers,
+              payload: { environmentId, expectedRevision: started.revision + 1 },
+            })
+            .pipe(
+              Effect.flatMap((replacement) =>
+                api.completeEnrollment({
+                  headers: admin.headers,
+                  params: replacement,
+                  payload: hostAcceptance(replacement, "trusted-operator"),
+                }),
+              ),
+            ));
+        const grantPath = `${TEAM_HOST_RELAY_PATH}/${subsequent.enrollmentId}/grants/${aliceId}`;
+        const [first, second] = yield* Effect.all(
+          [
+            call("PUT", grantPath, admin.token, { expectedVersion: 0, enabled: true }),
+            call("PUT", grantPath, admin.token, {
+              expectedVersion: 0,
+              enabled: true,
+              profile: "trusted-operator",
+            }),
+          ],
+          { concurrency: 2 },
+        );
+        expect([first.status, second.status].sort()).toEqual([200, 409]);
+        const { grants } = yield* api.listGrants({ headers: admin.headers, params: subsequent });
+        expect(grants.map((grant) => grant.profile)).toEqual([
+          first.ok ? "viewer" : "trusted-operator",
+        ]);
+        const retired = yield* api.disableEnrollment({
+          headers: admin.headers,
+          params: subsequent,
+          payload: { expectedRevision: subsequent.revision },
+        });
+        const current = yield* api.startEnrollment({
+          headers: admin.headers,
+          payload: { environmentId, expectedRevision: retired.revision },
+        });
+        yield* api.completeEnrollment({
+          headers: admin.headers,
+          params: current,
+          payload: hostAcceptance(current),
+        });
+        yield* expectCode(
+          yield* call("POST", completion, admin.token, {
+            ...review,
+            proof: Redacted.value(review.proof),
+          }),
+          409,
+          "team_host_conflict",
+        );
+        yield* expectCode(
+          yield* call("PUT", grantPath, admin.token, { expectedVersion: 1, enabled: true }),
+          409,
+          "team_host_conflict",
+        );
+        const path = issuePath(subsequent.enrollmentId);
+        yield* expectCode(
+          yield* call("POST", path, alice.token, { environmentId }, dpop(path, alice.token).proof),
+          403,
+          "team_host_grant_required",
+        );
+        expect(yield* api.listHosts({ headers: alice.headers })).toEqual({
+          teamId: started.teamId,
+          hosts: [],
+        });
+      }),
+  );
+
+  it.effect("signs with the account, session, enrollment and grant decision locks held", () =>
+    Effect.gen(function* () {
+      const reachedFence = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const { admin, alice, api, call, sql, realPostgres } = yield* fixture(
+        Deferred.succeed(reachedFence, undefined).pipe(Effect.andThen(Deferred.await(release))),
+      );
+      const environmentId = EnvironmentId.make("fenced-env");
+      const started = yield* api.startEnrollment({
+        headers: admin.headers,
+        payload: { environmentId, expectedRevision: 0 },
+      });
+      yield* api.completeEnrollment({
+        headers: admin.headers,
+        params: started,
+        payload: hostAcceptance(started),
+      });
+      yield* api.putGrant({
+        headers: admin.headers,
+        params: { enrollmentId: started.enrollmentId, accountId: aliceId },
+        payload: { expectedVersion: 0, enabled: true },
+      });
+      yield* sql`UPDATE ws_connect_sessions SET expires_at = ${expiresAt(now + 1)} WHERE user_id = ${aliceId}`;
+      const path = issuePath(started.enrollmentId);
+      const request = yield* api
+        .issueAssertion({
+          headers: { ...alice.headers, dpop: dpop(path, alice.token).proof },
+          params: started,
+          payload: { environmentId },
+        })
+        .pipe(Effect.forkScoped);
+      yield* Effect.gen(function* () {
+        yield* Deferred.await(reachedFence);
+        if (realPostgres) {
+          for (const competingWrite of [
+            sql`SELECT 1 FROM ws_connect_users WHERE user_id = ${aliceId} FOR UPDATE NOWAIT`,
+            sql`SELECT 1 FROM ws_connect_sessions WHERE user_id = ${aliceId} FOR UPDATE NOWAIT`,
+            sql`SELECT 1 FROM ws_team_host_enrollments WHERE enrollment_id = ${started.enrollmentId} FOR UPDATE NOWAIT`,
+            sql`SELECT 1 FROM ws_team_host_grants WHERE enrollment_id = ${started.enrollmentId}
+              AND account_id = ${aliceId} FOR UPDATE NOWAIT`,
+          ]) {
+            expect((yield* Effect.flip(competingWrite)).reason.cause).toMatchObject({
+              code: "55P03",
+            });
+          }
+        }
+        yield* TestClock.setTime((now + 17) * 1_000);
+      }).pipe(Effect.ensuring(Deferred.succeed(release, undefined)));
+      const issued = yield* Fiber.join(request);
+      expect(issued.leaseExpiresAt).toBe(expiresAt(now + 300));
+      yield* expectCode(
+        yield* call("POST", path, alice.token, { environmentId }, dpop(path, alice.token).proof),
+        401,
+        "team_host_auth_invalid",
+      );
+    }),
+  );
+
+  it.effect("requires a canonical issuer and a restrictive Ed25519 key file", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const signingKeyFile = yield* keyFile();
+      const signingLayer = (relayIssuer: string) =>
+        TeamHostSigning.layer({ issuer: relayIssuer, signingKeyFile });
+      const failure = () => Layer.build(signingLayer(issuer)).pipe(Effect.flip);
+      expect((yield* Layer.build(signingLayer(`${issuer}/`)).pipe(Effect.flip)).code).toBe(
+        "invalid_issuer",
+      );
+      yield* fs.chmod(signingKeyFile, 0o644);
+      expect((yield* failure()).code).toBe("invalid_key_file");
+      yield* fs.chmod(signingKeyFile, 0o600);
+      const { privateKey } = NodeCrypto.generateKeyPairSync("ec", { namedCurve: "P-256" });
+      yield* fs.writeFileString(
+        signingKeyFile,
+        String(privateKey.export({ format: "pem", type: "pkcs8" })),
+      );
+      expect((yield* failure()).code).toBe("invalid_key");
+    }),
+  );
+});
