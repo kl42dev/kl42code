@@ -30,7 +30,7 @@ it.each([
   );
 });
 
-it.each(["t3-code", "t3lib-fixture"])(
+it.each(["t3-code", "t3-code__shadow", "fixture__ambiguous", "t3lib-fixture"])(
   "refuses MCP name collisions before starting any process: %s",
   (name) => {
     const library = claudeSessionLibrary({

@@ -188,6 +188,9 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
         onSessionInit: (cwd) => Queue.offer(workspaceRescans, cwd).pipe(Effect.asVoid),
         modelCatalog,
         routeModelCatalog: modelRoutes.route,
+        libraryCliVersion: Effect.suspend(() => snapshot.getSnapshot).pipe(
+          Effect.map((provider) => provider.version),
+        ),
       },
     ).pipe(
       Effect.mapError(

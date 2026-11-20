@@ -676,7 +676,7 @@ describe("LibraryProjection", () => {
   });
 
   it.effect("gives connectors whose names sanitize or truncate alike distinct native keys", () => {
-    const names = ["a.b", "a-b", `${"x".repeat(60)}a`, `${"x".repeat(60)}b`];
+    const names = ["a.b", "a-b", `${"x".repeat(60)}a`, `${"x".repeat(60)}b`, "t3-code__example"];
     const tree: Tree = {
       "t3-package.json": manifest(
         names.map((name, index) => ({
@@ -698,8 +698,10 @@ describe("LibraryProjection", () => {
       const locked = lockOf(store, [{ revisionId }]);
       const codex = yield* projection.plan({ harness: "codex", locked });
       const codexNames = codex.mcpServers.map((server) => server.name);
-      expect(new Set(codexNames).size).toBe(4);
+      expect(new Set(codexNames).size).toBe(names.length);
       expect(codexNames.every((name) => /^[A-Za-z0-9_-]{1,64}$/.test(name))).toBe(true);
+      const claude = yield* projection.plan({ harness: "claudeAgent", locked });
+      expect(claude.mcpServers.every((server) => !server.name.includes("__"))).toBe(true);
       const reversed = yield* projection.plan({ harness: "codex", locked: [...locked].reverse() });
       expect(reversed.mcpServers.map((server) => server.name)).toEqual(codexNames);
 

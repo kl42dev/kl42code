@@ -44,8 +44,12 @@ export function claudeLibraryMcpServers(
 ): NonNullable<Options["mcpServers"]> {
   const servers: NonNullable<Options["mcpServers"]> = Object.create(null);
   for (const server of library?.mcpServers ?? []) {
-    if (server.name === "t3-code" || Object.hasOwn(servers, server.name)) {
-      throw new Error("Library MCP server names must be unique and cannot replace T3 MCP.");
+    if (
+      server.name === "t3-code" ||
+      server.name.includes("__") ||
+      Object.hasOwn(servers, server.name)
+    ) {
+      throw new Error("Library MCP server names must be unique and use an unambiguous prefix.");
     }
     servers[server.name] = {
       type: "stdio",

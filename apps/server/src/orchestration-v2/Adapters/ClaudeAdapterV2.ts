@@ -86,7 +86,7 @@ import * as ProviderProcesses from "../../process/providerProcesses.ts";
 import * as SpawnWorker from "../../process/SpawnWorker.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { applyClaudePromptEffortPrefix } from "@t3tools/shared/model";
-import { compareSemverVersions } from "@t3tools/shared/semver";
+import { compareSemverVersions, parseSemver } from "@t3tools/shared/semver";
 import {
   CLAUDE_RESUME_COMPACTION_COMPACT_ANSWER,
   CLAUDE_RESUME_COMPACTION_NEVER_ANSWER,
@@ -2250,6 +2250,7 @@ export function makeClaudeQueryOptions(input: {
   readonly environment?: NodeJS.ProcessEnv;
   readonly mcpServers?: ClaudeQueryOptions["mcpServers"];
   readonly library?: ReturnType<typeof claudeSessionLibrary>;
+  readonly libraryCliVersion?: string | null;
   /** The thread's T3 MCP session holds the `device` capability. */
   readonly deviceToolsAvailable?: boolean;
   readonly linkedEnvironmentsEnabled?: boolean;
@@ -2405,7 +2406,12 @@ export function makeClaudeQueryOptions(input: {
       ? {}
       : {
           plugins: input.library.plugins.map((plugin) => ({ ...plugin })),
-          pluginDelivery: "initialize" as const,
+          pluginDelivery:
+            input.libraryCliVersion &&
+            parseSemver(input.libraryCliVersion) &&
+            compareSemverVersions(input.libraryCliVersion, "2.1.261") >= 0
+              ? "initialize"
+              : "argv",
         }),
     systemPrompt: {
       type: "preset" as const,
@@ -5600,6 +5606,7 @@ export interface ClaudeAdapterV2Options {
   readonly instanceId: ProviderInstanceId;
   readonly settings: ClaudeSettings;
   readonly modelCatalog?: Effect.Effect<ClaudeModelCatalog>;
+  readonly libraryCliVersion?: Effect.Effect<string | null>;
   readonly environment: NodeJS.ProcessEnv;
   readonly attachmentsDir: string;
   readonly fileSystem: FileSystem.FileSystem;
@@ -12970,7 +12977,15 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 : undefined,
               shouldResume,
             ),
-            ...(library === undefined ? {} : { library }),
+            ...(library === undefined
+              ? {}
+              : {
+                  library,
+                  libraryCliVersion:
+                    library.plugins.length > 0
+                      ? yield* adapterOptions.libraryCliVersion ?? Effect.succeed(null)
+                      : null,
+                }),
             tools: queryPolicy.tools ?? CLAUDE_CODE_PRESET_TOOLS,
             ...(mcpOverrides.allowedTools === undefined
               ? {}
@@ -14676,7 +14691,12 @@ export const createClaudeAdapterV2 = Effect.fn("ClaudeAdapterV2Driver.create")(
     input: ProviderAdapterDriverCreateInput<ClaudeSettings>,
     hooks: Pick<
       ClaudeAdapterV2Options,
-      "scopedLimitNames" | "onUsageLimits" | "onSessionInit" | "modelCatalog" | "routeModelCatalog"
+      | "scopedLimitNames"
+      | "onUsageLimits"
+      | "onSessionInit"
+      | "modelCatalog"
+      | "routeModelCatalog"
+      | "libraryCliVersion"
     > = {},
   ) {
     const { instanceId, environment, enabled, config } = input;

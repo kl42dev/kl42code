@@ -194,6 +194,7 @@ function mcpServerName(exposedName: string, revisionId: string, componentId: str
   const base = exposedName
     .replace(/[^a-zA-Z0-9_-]+/g, "-")
     .replace(/-{2,}/g, "-")
+    .replace(/_{2,}/g, "_")
     .slice(0, 64 - suffix.length - 1)
     .replace(/^-+|-+$/g, "");
   return `${base || "server"}-${suffix}`;

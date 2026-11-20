@@ -3103,6 +3103,27 @@ function makeFakeClaudeCli(answerSetServers = true) {
 }
 
 describe("ClaudeAdapterV2 MCP credential channel", () => {
+  it.each([
+    ["2.1.260", "argv"],
+    [null, "argv"],
+    ["2.1.261", "initialize"],
+    ["2.1.325", "initialize"],
+  ] as const)("delivers Library plugins via the mode supported by Claude %s", (version, mode) => {
+    const plugins = [
+      { type: "local" as const, path: "/verified/library-plugin", skipMcpDiscovery: true as const },
+    ];
+    const options = ClaudeAdapterV2.makeClaudeQueryOptions({
+      modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+      nativeThreadId: "native-thread-library-mode",
+      resume: false,
+      cwd: null,
+      library: { harness: "claudeAgent", plugins, mcpServers: [] },
+      libraryCliVersion: version,
+    });
+    assert.equal(options.pluginDelivery, mode);
+    assert.deepEqual(options.plugins, plugins);
+  });
+
   const t3McpServer = {
     type: "http" as const,
     url: "http://127.0.0.1:43123/mcp",
@@ -3991,7 +4012,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           yield* begin(parallel, 1);
           yield* begin(control, 1);
           assert.deepEqual(first.getOpenedOptions()?.plugins, selected.plugins);
-          assert.equal(first.getOpenedOptions()?.pluginDelivery, "initialize");
+          assert.equal(first.getOpenedOptions()?.pluginDelivery, "argv");
           assert.deepEqual(parallel.getOpenedOptions()?.plugins, library("r2").plugins);
           assert.isUndefined(control.getOpenedOptions()?.plugins);
           assert.isUndefined(control.getOpenedOptions()?.mcpServers);
