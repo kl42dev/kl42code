@@ -13,6 +13,7 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import { FetchHttpClient } from "effect/http";
 
 import * as ServerConfig from "../config.ts";
 import * as LibrarySources from "./LibrarySources.ts";
@@ -565,5 +566,47 @@ it.effect("stops downloads when the request is interrupted and stores nothing", 
     expect(Exit.hasInterrupts(exit)).toBe(true);
     expect(interrupted.value).toBe(true);
     expect(yield* library.listPackages()).toEqual([]);
+  }).pipe(Effect.scoped),
+);
+
+it.effect("live transport stays on fixed origins, never follows redirects and caps bodies", () =>
+  Effect.gen(function* () {
+    const seen: Array<{ url: string; init: RequestInit | undefined }> = [];
+    const responses: Array<Response> = [
+      new Response(null, { status: 302, headers: { location: "https://example.invalid/" } }),
+      new Response("x".repeat(65)),
+      new Response(null, { status: 403, headers: { "x-ratelimit-remaining": "0" } }),
+      new Response("1".repeat(40)),
+    ];
+    const fakeFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      seen.push({ url: String(input), init });
+      return responses.shift()!;
+    }) as typeof globalThis.fetch;
+    const context = yield* LibrarySources.layerTransport.pipe(
+      Layer.provide(FetchHttpClient.layer),
+      Layer.build,
+    );
+    const transport = Context.get(context, LibrarySources.LibraryGithubTransport);
+    const get = (url: string, maxBytes = 64) =>
+      transport
+        .get({ url, headers: { accept: "*/*" }, maxBytes })
+        .pipe(Effect.provideService(FetchHttpClient.Fetch, fakeFetch));
+
+    expect((yield* get("https://example.invalid/x").pipe(Effect.flip)).reason).toBe("url-invalid");
+    expect(seen).toEqual([]);
+    expect((yield* get(`${LibrarySources.GITHUB_API_ORIGIN}/repos/a/b`)).status).toBe(302);
+    expect(seen[0]!.init).toMatchObject({ redirect: "manual", credentials: "omit" });
+    expect(
+      (yield* get(`${LibrarySources.GITHUB_RAW_ORIGIN}/a/b/c/file`).pipe(Effect.flip)).reason,
+    ).toBe("source-limit");
+    expect(yield* get(`${LibrarySources.GITHUB_API_ORIGIN}/repos/a/b`)).toMatchObject({
+      status: 403,
+      rateLimited: true,
+    });
+    const ok = yield* get(`${LibrarySources.GITHUB_API_ORIGIN}/repos/a/b`);
+    expect(new TextDecoder().decode(ok.body)).toBe("1".repeat(40));
+    expect(seen.every((request) => !new Headers(request.init?.headers).has("authorization"))).toBe(
+      true,
+    );
   }).pipe(Effect.scoped),
 );
