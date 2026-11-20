@@ -1,3 +1,4 @@
+import { LibraryGithubSource } from "./LibraryGithubSource";
 import { LibraryTransfer } from "./LibraryTransfer";
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import type { EnvironmentId, ProjectId } from "@t3tools/contracts";
@@ -135,6 +136,11 @@ export function ProjectLibrary(props: {
           {gt("This connection cannot inspect server directories (filesystem.read required).")}
         </Text>
       ) : null}
+      <LibraryGithubSource
+        environmentId={props.environmentId}
+        connected={props.connected}
+        onImported={() => void workflow.refresh()}
+      />
       {state.inspection ? (
         <View className="gap-3 border-t border-border-subtle pt-3">
           <Text selectable className="text-xs text-foreground-muted">

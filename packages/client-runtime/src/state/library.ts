@@ -53,5 +53,13 @@ export function createLibraryCommands<R, E>(runtime: Atom.AtomRuntime<Environmen
       label: "library:commitSelection",
       tag: WS_METHODS.libraryCommitSelection,
     }),
+    inspectSource: createEnvironmentRpcCommand(runtime, {
+      label: "library:inspectSource",
+      tag: WS_METHODS.libraryInspectSource,
+    }),
+    importSource: createEnvironmentRpcCommand(runtime, {
+      label: "library:importSource",
+      tag: WS_METHODS.libraryImportSource,
+    }),
   };
 }
