@@ -1,4 +1,5 @@
 import { EnvironmentTransferPanel } from "./EnvironmentTransferPanel";
+import { ConnectRegistrySettings } from "./components/ConnectRegistrySettings";
 import { ScreenScrollView as ScrollView } from "../../components/ui/ScreenScrollView";
 import { useNavigation } from "@react-navigation/native";
 import { useAtomValue } from "@effect/atom-react";
@@ -158,6 +159,7 @@ export function SettingsEnvironmentsRouteScreen() {
             navigation.navigate("SettingsEnvironmentNew", { routeFor: environmentId })
           }
         />
+        <ConnectRegistrySettings />
         <PullRequestRoutingSettings />
       </ScrollView>
     </SettingsScreen>

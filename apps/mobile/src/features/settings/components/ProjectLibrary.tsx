@@ -1,4 +1,6 @@
 import { LibraryTransfer } from "./LibraryTransfer";
+import { ProjectRegistry } from "./ProjectRegistry";
+import { RegistryPublish } from "./RegistryPublish";
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import type { EnvironmentId, ProjectId } from "@t3tools/contracts";
 import {
@@ -252,6 +254,12 @@ export function ProjectLibrary(props: {
                 revision={state.revision.summary}
                 connected={props.connected}
               />
+              <RegistryPublish
+                key={`registry:${props.environmentId}:${state.revision.summary.revisionId}`}
+                environmentId={props.environmentId}
+                revision={state.revision.summary}
+                connected={props.connected}
+              />
               <Button
                 tone="secondary"
                 disabled={disabled || !canWrite}
@@ -403,6 +411,13 @@ export function ProjectLibrary(props: {
           ))}
         </View>
       ) : null}
+      <ProjectRegistry
+        environmentId={props.environmentId}
+        projectId={props.projectId}
+        connected={props.connected}
+        savedEntries={state.selection?.entries ?? null}
+        inspected={state.revision?.summary ?? null}
+      />
     </View>
   );
 }
