@@ -10,6 +10,7 @@ import {
 } from "@t3tools/client-runtime/state/libraryWorkflow";
 import { useGT } from "gt-react";
 import { useContext, useState, useSyncExternalStore } from "react";
+import { hasCloudPublicConfig } from "../../cloud/publicConfig";
 import { library } from "../../state/library";
 import { serverEnvironment } from "../../state/server";
 import { Button } from "../ui/button";
@@ -23,6 +24,7 @@ export function ProjectLibrary(props: {
   const gt = useGT();
   const config = useAtomValue(serverEnvironment.configValueAtom(props.environmentId));
   const supported = supportsLibraryManagement(config);
+  const registryConfigured = hasCloudPublicConfig();
   const registry = useContext(RegistryContext);
   const [workflow] = useState(() =>
     createLibraryWorkflow({
@@ -260,12 +262,14 @@ export function ProjectLibrary(props: {
                 revision={state.revision.summary}
                 connected={props.connected}
               />
-              <RegistryPublish
-                key={`registry:${props.environmentId}:${state.revision.summary.revisionId}`}
-                environmentId={props.environmentId}
-                revision={state.revision.summary}
-                connected={props.connected}
-              />
+              {registryConfigured ? (
+                <RegistryPublish
+                  key={`registry:${props.environmentId}:${state.revision.summary.revisionId}`}
+                  environmentId={props.environmentId}
+                  revision={state.revision.summary}
+                  connected={props.connected}
+                />
+              ) : null}
               <Button
                 size="sm"
                 variant="outline"
@@ -428,13 +432,15 @@ export function ProjectLibrary(props: {
           ))}
         </div>
       ) : null}
-      <ProjectRegistry
-        environmentId={props.environmentId}
-        projectId={props.projectId}
-        connected={props.connected}
-        savedEntries={state.selection?.entries ?? null}
-        inspected={state.revision?.summary ?? null}
-      />
+      {registryConfigured ? (
+        <ProjectRegistry
+          environmentId={props.environmentId}
+          projectId={props.projectId}
+          connected={props.connected}
+          savedEntries={state.selection?.entries ?? null}
+          inspected={state.revision?.summary ?? null}
+        />
+      ) : null}
     </div>
   );
 }
