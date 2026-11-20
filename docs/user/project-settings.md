@@ -327,6 +327,26 @@ changing project selections requires `settings.write`. Paths refer to the select
 including when controlling it remotely from a phone. Directory import requires macOS or Linux
 with `/proc` available.
 
+## Connect registry
+
+With T3 Connect, your account can keep exact Library revisions and a list of logical projects.
+Open **Settings → Connections → Connect registry** (on mobile, **Settings → Environments**) and
+choose **Check registry**. T3 Code says whether you are signed out, the relay has no registry or
+has it turned off, or the registry is unreachable. The local Library works in every case.
+
+To publish, inspect an imported revision under **Local Library**, choose **Review publish**, and
+confirm the exact file list. A revision must stay within 8 MiB and 2,048 files. To pull, choose
+**Show revisions** and **Review pull**, check the files, then pick the environment to import into.
+Importing only adds the revision to that environment's Library.
+
+Under **Local Library**, **Connect registry project** registers a checkout as a new logical project
+or links it to an existing one. The desired selection is saved only if nobody changed the project
+since you started editing; otherwise reload and edit again. **Report saved selection** records the
+checkout's saved selection with a date. Nothing is applied, synchronized or activated
+automatically. Removing a revision or project, or unlinking a checkout, asks for confirmation and
+never changes local files or Libraries. Switching Connect accounts clears the view and cancels
+any review in progress.
+
 ## Project icons
 
 Select the project and open Project to choose an icon, emoji, monogram, or image. The choice applies to
