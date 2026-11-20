@@ -23,6 +23,10 @@
       "types": "./src/relay.ts",
       "import": "./src/relay.ts"
     },
+    "./teamHostRelay": {
+      "types": "./src/teamHostRelay.ts",
+      "import": "./src/teamHostRelay.ts"
+    },
     "./library": {
       "types": "./src/library.ts",
       "import": "./src/library.ts"

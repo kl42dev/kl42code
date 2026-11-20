@@ -21,6 +21,7 @@ import * as Stdio from "effect/Stdio";
 import * as Stream from "effect/Stream";
 import * as HttpRouter from "effect/http/HttpRouter";
 
+import * as TeamHostAccessApi from "../team-hosts/TeamHostAccessApi.ts";
 import * as Database from "./Database.ts";
 import { makeSelfHostedRoutes } from "./http.ts";
 import * as LocalAuth from "./LocalAuth.ts";
@@ -158,12 +159,19 @@ const serve = Effect.fn("wsConnect.cli.serve")(function* () {
             Effect.forkScoped,
           );
           return yield* Layer.launch(
-            HttpRouter.serve(makeSelfHostedRoutes(), { disableLogger: true }).pipe(
-              Layer.provide(http),
-            ),
+            HttpRouter.serve(
+              makeSelfHostedRoutes({ additionalRoutes: TeamHostAccessApi.layerFromConfig }),
+              { disableLogger: true },
+            ).pipe(Layer.provide(http)),
           ).pipe(
             Effect.mapError(
-              () => new CommandError({ message: "WS Connect could not start the HTTP listener." }),
+              (error) =>
+                new CommandError({
+                  message:
+                    error._tag === "TeamHostSigningConfigError"
+                      ? error.message
+                      : "WS Connect could not start the HTTP listener.",
+                }),
             ),
           );
         }),
