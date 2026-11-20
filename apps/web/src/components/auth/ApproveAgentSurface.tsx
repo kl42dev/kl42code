@@ -1,6 +1,6 @@
 import { useAuth, useClerk } from "@clerk/react";
 import { useAtomValue } from "@effect/atom-react";
-import { managedRelaySessionAtom } from "@t3tools/client-runtime/relay";
+import { hostedManagedRelaySessionAtom } from "@t3tools/client-runtime/relay";
 import {
   type ConnectMcpApprovalCall,
   ConnectMcpApprovalUnavailableError,
@@ -88,7 +88,7 @@ export function ApproveAgentSurface() {
   const clerk = useClerk();
   const { isLoaded, isSignedIn } = useAuth();
   const loadFailed = useClerkLoadFailed();
-  const session = useAtomValue(managedRelaySessionAtom);
+  const session = useAtomValue(hostedManagedRelaySessionAtom);
   const signInOpened = useRef(false);
 
   const openSignIn = () =>

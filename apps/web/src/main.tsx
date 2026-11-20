@@ -5,6 +5,7 @@ import "@fontsource-variable/inter";
 import "./index.css";
 
 import { hasCloudPublicConfig } from "./cloud/publicConfig";
+import { wsConnectController } from "./cloud/wsConnect";
 import { isElectron } from "./env";
 import { startAppServices } from "./appInit";
 import { AppRoot } from "./AppRoot";
@@ -12,6 +13,11 @@ import { whenLocaleReady } from "./i18n/runtime";
 import { reloadOnceForChunkLoadError } from "./lib/chunkReloadGuard";
 
 const router = startAppServices();
+
+if (wsConnectController) {
+  const { refreshSession } = wsConnectController;
+  window.addEventListener("focus", () => void refreshSession());
+}
 
 const clerkPublishableKey = import.meta.env.VITE_CLERK_PUBLISHABLE_KEY as string | undefined;
 

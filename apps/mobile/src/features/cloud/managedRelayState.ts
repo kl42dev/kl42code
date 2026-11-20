@@ -2,7 +2,7 @@ import { useAtomValue } from "@effect/atom-react";
 import {
   createManagedRelayQueryManager,
   deregisterManagedRelayEnvironment,
-  managedRelaySessionAtom,
+  hostedManagedRelaySessionAtom,
   readManagedRelaySnapshotState,
 } from "@t3tools/client-runtime/relay";
 import {
@@ -41,7 +41,7 @@ const EMPTY_ENVIRONMENTS_ATOM = Atom.make(
 ).pipe(Atom.keepAlive, Atom.withLabel("managed-relay:mobile:environments:null"));
 
 export function useManagedRelayEnvironments() {
-  const session = useAtomValue(managedRelaySessionAtom);
+  const session = useAtomValue(hostedManagedRelaySessionAtom);
   const accountId = session?.accountId ?? null;
   const atom = accountId
     ? managedRelayQueryManager.environmentsAtom(accountId)
@@ -62,7 +62,7 @@ export function useManagedRelayEnvironments() {
 }
 
 export function refreshManagedRelayEnvironments(): void {
-  const session = appAtomRegistry.get(managedRelaySessionAtom);
+  const session = appAtomRegistry.get(hostedManagedRelaySessionAtom);
   if (session) {
     managedRelayQueryManager.refreshEnvironments(appAtomRegistry, session.accountId);
   }

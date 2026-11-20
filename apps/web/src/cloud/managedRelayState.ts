@@ -4,7 +4,7 @@ import {
   createManagedRelayT3ChatLinkRequest,
   deregisterManagedRelayEnvironment,
   ManagedRelay,
-  managedRelaySessionAtom,
+  hostedManagedRelaySessionAtom,
   readManagedRelaySnapshotState,
   unlinkManagedRelayT3Chat,
 } from "@t3tools/client-runtime/relay";
@@ -84,7 +84,7 @@ const EMPTY_T3CHAT_LINK_ATOM = Atom.make(
 ).pipe(Atom.keepAlive, Atom.withLabel("managed-relay:web:t3chat-link:null"));
 
 export function useManagedRelayT3ChatLink() {
-  const session = useAtomValue(managedRelaySessionAtom);
+  const session = useAtomValue(hostedManagedRelaySessionAtom);
   const accountId = session?.accountId ?? null;
   const atom = accountId
     ? managedRelayQueryManager.t3ChatLinkAtom(accountId)
@@ -108,7 +108,7 @@ const EMPTY_DEVICES_ATOM = Atom.make(
 ).pipe(Atom.keepAlive, Atom.withLabel("managed-relay:web:devices:null"));
 
 export function useManagedRelayEnvironments() {
-  const session = useAtomValue(managedRelaySessionAtom);
+  const session = useAtomValue(hostedManagedRelaySessionAtom);
   const accountId = session?.accountId ?? null;
   const atom = accountId
     ? managedRelayQueryManager.environmentsAtom(accountId)
@@ -129,7 +129,7 @@ export function useManagedRelayEnvironments() {
 }
 
 export function useManagedRelayDevices() {
-  const session = useAtomValue(managedRelaySessionAtom);
+  const session = useAtomValue(hostedManagedRelaySessionAtom);
   const accountId = session?.accountId ?? null;
   const atom = accountId ? managedRelayQueryManager.devicesAtom(accountId) : EMPTY_DEVICES_ATOM;
   const result = useAtomValue(atom);
@@ -173,7 +173,7 @@ function managedTunnelCap(t3Chat: RelayT3ChatLinkResponse): {
 
 /** Refetches the account's environments and T3 Chat plan after a tunnel changes. */
 export function refreshManagedTunnelUsage() {
-  const accountId = appAtomRegistry.get(managedRelaySessionAtom)?.accountId;
+  const accountId = appAtomRegistry.get(hostedManagedRelaySessionAtom)?.accountId;
   if (!accountId) return;
   managedRelayQueryManager.refreshEnvironments(appAtomRegistry, accountId);
   managedRelayQueryManager.refreshT3ChatLink(appAtomRegistry, accountId);

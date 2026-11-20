@@ -20,6 +20,7 @@ export interface CloudPublicConfig {
   readonly clerkPublishableKey: string | null;
   readonly clerkJwtTemplate: string | null;
   readonly relayUrl: string | null;
+  readonly wsConnect: { readonly url: string | null } | null;
   readonly relayTracing: {
     readonly tracesUrl: string | null;
     readonly tracesDataset: string | null;
@@ -41,14 +42,20 @@ function normalizeSecureUrl(value: string): string | null {
 }
 
 export function resolveCloudPublicConfig(): CloudPublicConfig {
+  const wsConnectUrl = trimNonEmpty(
+    import.meta.env.VITE_T3CODE_WS_CONNECT_URL as string | undefined,
+  );
   return {
     clerkPublishableKey: trimNonEmpty(
       import.meta.env.VITE_CLERK_PUBLISHABLE_KEY as string | undefined,
     ),
     clerkJwtTemplate: trimNonEmpty(import.meta.env.VITE_CLERK_JWT_TEMPLATE as string | undefined),
-    relayUrl: normalizeSecureRelayUrl(
-      (import.meta.env.VITE_T3CODE_RELAY_URL as string | undefined) ?? "",
-    ),
+    relayUrl: wsConnectUrl
+      ? null
+      : normalizeSecureRelayUrl(
+          (import.meta.env.VITE_T3CODE_RELAY_URL as string | undefined) ?? "",
+        ),
+    wsConnect: wsConnectUrl ? { url: normalizeSecureRelayUrl(wsConnectUrl) } : null,
     relayTracing: {
       tracesUrl: normalizeSecureUrl(
         (import.meta.env.VITE_RELAY_OTLP_TRACES_URL as string | undefined) ?? "",
@@ -75,8 +82,11 @@ export function resolveRelayTracingConfig() {
   if (relayTelemetryEnabled() === false) {
     return null;
   }
-  const { relayTracing } = resolveCloudPublicConfig();
-  return relayTracing.tracesUrl && relayTracing.tracesDataset && relayTracing.tracesToken
+  const { wsConnect, relayTracing } = resolveCloudPublicConfig();
+  return !wsConnect &&
+    relayTracing.tracesUrl &&
+    relayTracing.tracesDataset &&
+    relayTracing.tracesToken
     ? {
         tracesUrl: relayTracing.tracesUrl,
         tracesDataset: relayTracing.tracesDataset,
@@ -123,4 +133,8 @@ export function resolveRelayClerkTokenOptions() {
     throw new CloudPublicConfigMissingError({ key: "T3CODE_CLERK_JWT_TEMPLATE" });
   }
   return relayClerkTokenOptions(clerkJwtTemplate);
+}
+
+export function hasConnectRegistryPublicConfig(): boolean {
+  return Boolean(resolveCloudPublicConfig().wsConnect?.url) || hasCloudPublicConfig();
 }

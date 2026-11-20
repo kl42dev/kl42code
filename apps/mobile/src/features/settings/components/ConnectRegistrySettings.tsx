@@ -16,7 +16,7 @@ import { useConnectRegistryWorkflow } from "../../../state/connectRegistry";
 import { useEnvironments } from "../../../state/environments";
 import { library } from "../../../state/library";
 import { serverEnvironment } from "../../../state/server";
-import { hasCloudPublicConfig } from "../../cloud/publicConfig";
+import { hasConnectRegistryPublicConfig } from "../../cloud/publicConfig";
 import {
   ConnectRegistryStatus,
   RegistryRemovalConfirm,
@@ -26,7 +26,7 @@ import { ObservationLine, SelectionEntries } from "./ProjectRegistry";
 import { SettingsSection } from "./SettingsSection";
 
 export function ConnectRegistrySettings() {
-  if (!hasCloudPublicConfig()) return null;
+  if (!hasConnectRegistryPublicConfig()) return null;
   return (
     <I18nProvider>
       <TranslatedConnectRegistrySettings />

@@ -1,3 +1,4 @@
+import { managedRelaySessionAtom } from "@t3tools/client-runtime/relay";
 import { LibraryGithubSource } from "./LibraryGithubSource";
 import { LibraryTransfer } from "./LibraryTransfer";
 import { ProjectRegistry } from "./ProjectRegistry";
@@ -10,7 +11,7 @@ import {
 } from "@t3tools/client-runtime/state/libraryWorkflow";
 import { useGT } from "gt-react-native";
 import { useContext, useState, useSyncExternalStore } from "react";
-import { hasCloudPublicConfig } from "../../cloud/publicConfig";
+import { hasConnectRegistryPublicConfig } from "../../cloud/publicConfig";
 import { library } from "../../../state/library";
 import { serverEnvironment } from "../../../state/server";
 import { AppText as Text, AppTextInput } from "../../../components/ui/AppText";
@@ -25,7 +26,8 @@ export function ProjectLibrary(props: {
   const gt = useGT();
   const config = useAtomValue(serverEnvironment.configValueAtom(props.environmentId));
   const supported = supportsLibraryManagement(config);
-  const registryConfigured = hasCloudPublicConfig();
+  const registryConfigured = hasConnectRegistryPublicConfig();
+  const registryAccountId = useAtomValue(managedRelaySessionAtom)?.accountId;
   const registry = useContext(RegistryContext);
   const [workflow] = useState(() =>
     createLibraryWorkflow({
@@ -423,6 +425,7 @@ export function ProjectLibrary(props: {
       ) : null}
       {registryConfigured ? (
         <ProjectRegistry
+          key={registryAccountId ?? "signed-out"}
           environmentId={props.environmentId}
           projectId={props.projectId}
           connected={props.connected}

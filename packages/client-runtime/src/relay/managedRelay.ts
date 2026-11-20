@@ -43,6 +43,8 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SynchronizedRef from "effect/SynchronizedRef";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientError from "effect/http/HttpClientError";
 import type * as HttpMethod from "effect/http/HttpMethod";
 import * as HttpApiClient from "effect/http-api/HttpApiClient";
@@ -458,6 +460,34 @@ function disabledManagedRelayClient(relayUrl: string): ManagedRelayClient["Servi
     ),
   });
 }
+
+export const layerRegistryOnly = (relayUrl: string) =>
+  Layer.effect(
+    ManagedRelayClient,
+    Effect.gen(function* () {
+      const disabled = disabledManagedRelayClient(relayUrl);
+      const baseUrl = normalizeSecureRelayUrl(relayUrl);
+      if (!baseUrl) return disabled;
+      const httpClient = (yield* HttpClient.HttpClient).pipe(
+        HttpClient.transformResponse((request) =>
+          request.pipe(
+            Effect.provideService(FetchHttpClient.RequestInit, {
+              credentials: "omit",
+              redirect: "error",
+              cache: "no-store",
+            }),
+            Effect.provideService(HttpClient.TracerPropagationEnabled, false),
+          ),
+        ),
+      );
+      const registry = yield* HttpApiClient.group(RelayApi, {
+        group: "registry",
+        httpClient,
+        baseUrl,
+      });
+      return ManagedRelayClient.of({ ...disabled, registry });
+    }),
+  );
 
 /** @public */
 export const make = Effect.fn("ManagedRelayClient.make")(function* (

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
-import { hasCloudPublicConfig } from "./publicConfig.ts";
+import { hasCloudPublicConfig, resolveCloudPublicConfig } from "./publicConfig.ts";
 
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -74,5 +74,18 @@ describe("hasCloudPublicConfig", () => {
 
       expect(hasCloudPublicConfig()).toBe(true);
     });
+
+    it.each(["https://connect.example.com/", "http://connect.example.com"])(
+      "selects explicit WS Connect ahead of valid hosted auth: %s",
+      (url) => {
+        vi.stubGlobal("window", { location: new URL("https://example.com") });
+        vi.stubEnv("VITE_T3CODE_WS_CONNECT_URL", url);
+
+        expect(hasCloudPublicConfig()).toBe(false);
+        expect(resolveCloudPublicConfig().wsConnect).toEqual({
+          url: url.startsWith("https:") ? "https://connect.example.com" : null,
+        });
+      },
+    );
   });
 });
