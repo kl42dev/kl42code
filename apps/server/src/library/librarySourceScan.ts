@@ -5,7 +5,10 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 
 import {
+  LIBRARY_MAX_DIRECTORY_DEPTH,
   LIBRARY_PACKAGE_MANIFEST_FILE,
+  checkLibraryFileNamespace,
+  isLibrarySensitiveFileName,
   isPortablePackagePath,
   isPortablePathSegment,
   type LibraryRevisionFile,
@@ -27,24 +30,10 @@ const SCAN_LIMITS = {
   files: 10_000,
   fileBytes: 32 * 1024 * 1024,
   totalBytes: 256 * 1024 * 1024,
-  depth: 32,
+  depth: LIBRARY_MAX_DIRECTORY_DEPTH,
 } as const;
 
 const EXCLUDED_NAMES = new Set([".git", ".DS_Store"]);
-
-const SENSITIVE_NAME_PATTERNS = [
-  /^\.env$/,
-  /^\.env\.(?!example$|sample$|template$).+$/,
-  /\.(?:pem|key|p12|pfx)$/,
-  /^id_(?:rsa|dsa|ecdsa|ed25519)$/,
-  /^\.(?:netrc|npmrc|pypirc)$/,
-];
-
-// Case-insensitive volumes serve `.ENV` as `.env`, so match the folded name, like the collision key.
-export const isSensitiveName = (name: string) => {
-  const folded = name.toLowerCase();
-  return SENSITIVE_NAME_PATTERNS.some((pattern) => pattern.test(folded));
-};
 
 // Darwin open(2) flag: ELOOP when any path component, the last included, is a symlink. Node does
 // not export it, and the kernel rejects it combined with O_NOFOLLOW (EINVAL).
@@ -103,31 +92,13 @@ const decodeName = (raw: Uint8Array): string | null => {
 /** Size and depth limits plus the case-insensitive namespace of the stored tree. */
 export function isScannableFileTable(files: ReadonlyArray<LibraryRevisionFile>): boolean {
   if (files.length > SCAN_LIMITS.files) return false;
-  const paths = new Map<string, { readonly path: string; readonly directory: boolean }>();
   let totalBytes = 0;
   for (const file of files) {
     if (file.size > SCAN_LIMITS.fileBytes) return false;
     totalBytes += file.size;
     if (totalBytes > SCAN_LIMITS.totalBytes) return false;
-    let depth = 0;
-    for (
-      let slash = file.path.indexOf("/");
-      slash !== -1;
-      slash = file.path.indexOf("/", slash + 1)
-    ) {
-      const parent = file.path.slice(0, slash);
-      depth += 1;
-      if (depth > SCAN_LIMITS.depth) return false;
-      const key = parent.toLowerCase();
-      const previous = paths.get(key);
-      if (previous && (!previous.directory || previous.path !== parent)) return false;
-      if (!previous) paths.set(key, { path: parent, directory: true });
-    }
-    const key = file.path.toLowerCase();
-    if (paths.has(key)) return false;
-    paths.set(key, { path: file.path, directory: false });
   }
-  return true;
+  return checkLibraryFileNamespace(files) === null;
 }
 
 export interface ScannedSource {
@@ -293,7 +264,7 @@ export const scanSourceDirectory = Effect.fn("PackageLibrary.scanSourceDirectory
         continue;
       }
       if (!stat.isFile()) return yield* fail(entryPath, "special-file");
-      if (isSensitiveName(name)) {
+      if (isLibrarySensitiveFileName(name)) {
         sensitive.push(entryPath);
         continue;
       }

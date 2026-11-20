@@ -6,13 +6,12 @@ import {
 } from "@t3tools/contracts/library";
 import {
   LibraryPortableRevision,
-  LIBRARY_PORTABLE_MAX_DECODED_BYTES,
+  LIBRARY_PORTABLE_MAX_FILES,
   checkLibraryPortableFileTable,
 } from "@t3tools/contracts/libraryPortable";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { buildRevision, computeRevisionId, sha256Digest } from "./libraryRevision.ts";
-import { isScannableFileTable, isSensitiveName } from "./librarySourceScan.ts";
 
 export class LibraryPortableInvalidError extends Schema.TaggedError<LibraryPortableInvalidError>()(
   "LibraryPortableInvalidError",
@@ -35,44 +34,24 @@ export class LibraryPortableInvalidError extends Schema.TaggedError<LibraryPorta
   }
 }
 
-const CREDENTIAL_NAMES = new Set([
-  ".ssh",
-  ".aws",
-  ".gnupg",
-  ".git-credentials",
-  "auth.json",
-  "credentials",
-  "credentials.json",
-  "tokens.json",
-  "oauth.json",
-]);
-
 const decode = Schema.decodeEffect(LibraryPortableRevision, { onExcessProperty: "error" });
 
 export const checkPortableFiles = Effect.fn("PackageLibrary.checkPortableFiles")(function* (
   files: ReadonlyArray<LibraryRevisionFile>,
 ) {
   yield* Schema.decodeEffect(
-    Schema.Array(LibraryRevisionFile).check(Schema.isMinLength(1), Schema.isMaxLength(2048)),
+    Schema.Array(LibraryRevisionFile).check(
+      Schema.isMinLength(1),
+      Schema.isMaxLength(LIBRARY_PORTABLE_MAX_FILES),
+    ),
   )(files).pipe(Effect.mapError(() => new LibraryPortableInvalidError({ reason: "table" })));
-  if (files.reduce((sum, file) => sum + file.size, 0) > LIBRARY_PORTABLE_MAX_DECODED_BYTES)
+  const problem = checkLibraryPortableFileTable(files);
+  if (problem === null) return;
+  if (problem.reason === "credential-name")
+    return yield* new LibraryPortableInvalidError({ reason: "credential-name" });
+  if (problem.reason === "too-many-bytes")
     return yield* new LibraryPortableInvalidError({ reason: "limit" });
-  if (checkLibraryPortableFileTable(files) !== null || !isScannableFileTable(files))
-    return yield* new LibraryPortableInvalidError({ reason: "table" });
-  for (const file of files) {
-    if (
-      file.path
-        .split("/")
-        .some(
-          (name) =>
-            isSensitiveName(name) ||
-            CREDENTIAL_NAMES.has(name.toLowerCase()) ||
-            name.toLowerCase() === ".git" ||
-            name.toLowerCase() === ".ds_store",
-        )
-    )
-      return yield* new LibraryPortableInvalidError({ reason: "credential-name" });
-  }
+  return yield* new LibraryPortableInvalidError({ reason: "table" });
 });
 
 export const verifyPortableRevision = Effect.fn("PackageLibrary.verifyPortableRevision")(

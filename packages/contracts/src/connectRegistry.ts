@@ -146,15 +146,12 @@ const SCP_LIKE_REMOTE = /^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:(?!\/\/)[^\s]+$/;
  * file URL, since those are where tokens and machine-local roots end up.
  */
 function isNonSecretGitRemote(value: string): boolean {
-  if (value.length > 2048 || /\s/.test(value)) return false;
+  if (value.length > 2048 || /[\s?#]/.test(value)) return false;
   if (SCP_LIKE_REMOTE.test(value)) return !value.slice(0, value.indexOf("@")).includes(":");
   let url: URL;
   try {
     url = new URL(value);
   } catch {
-    return false;
-  }
-  if (url.search !== "" || url.hash !== "" || value.includes("?") || value.includes("#")) {
     return false;
   }
   if (url.hostname === "" || url.pathname === "" || url.pathname === "/") return false;
@@ -213,6 +210,7 @@ export const ConnectRegistryPlacement = Schema.Struct({
   localProjectId: StoredLocalProjectId,
   kind: ConnectRegistryPlacementKind,
   observation: Schema.NullOr(ConnectRegistryPlacementObservation),
+  /** Opaque compare-and-set token, independent of the project's and never issued twice. */
   revision: PositiveInt,
   linkedAt: IsoDateTime,
   updatedAt: IsoDateTime,
@@ -224,6 +222,7 @@ export const ConnectRegistryProject = Schema.Struct({
   name: ShortText,
   gitReference: Schema.NullOr(ConnectRegistryGitReference),
   desiredSelection: ConnectRegistryDesiredSelection,
+  /** Opaque compare-and-set token; it only grows and is never issued twice in an account. */
   revision: PositiveInt,
   createdAt: IsoDateTime,
   updatedAt: IsoDateTime,
@@ -268,8 +267,18 @@ export type ConnectRegistryUpdateProjectRequest = typeof ConnectRegistryUpdatePr
 export const ConnectRegistryProjectResponse = Schema.Struct({ project: ConnectRegistryProject });
 export type ConnectRegistryProjectResponse = typeof ConnectRegistryProjectResponse.Type;
 
+const ExpectedRevisionParam = Schema.NumberFromString.check(
+  Schema.isInt(),
+  Schema.isGreaterThanOrEqualTo(1),
+);
+
 export const ConnectRegistryRemoveProjectQuery = Schema.Struct({
-  expectedRevision: Schema.NumberFromString.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(1)),
+  expectedRevision: ExpectedRevisionParam,
+});
+
+/** Without `expectedRevision` the unlink is unconditional; send it to unlink only what you saw. */
+export const ConnectRegistryRemovePlacementQuery = Schema.Struct({
+  expectedRevision: Schema.optionalKey(ExpectedRevisionParam),
 });
 
 export const ConnectRegistryListProjectsResponse = Schema.Struct({
@@ -343,6 +352,8 @@ export const ConnectRegistryInvalidRevisionReason = Schema.Literals([
   "identity_mismatch",
   "duplicate_path",
   "path_collision",
+  "path_too_deep",
+  "credential_name",
   "invalid_base64",
   "size_mismatch",
   "digest_mismatch",
@@ -351,6 +362,9 @@ export const ConnectRegistryInvalidRevisionReason = Schema.Literals([
   "manifest_invalid",
   "manifest_package_mismatch",
   "manifest_component_missing",
+  "manifest_duplicate_component",
+  "manifest_unknown_dependency",
+  "manifest_skill_file_missing",
 ]);
 export type ConnectRegistryInvalidRevisionReason = typeof ConnectRegistryInvalidRevisionReason.Type;
 

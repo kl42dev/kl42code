@@ -9,7 +9,9 @@ import { describe, expect, it } from "@effect/vitest";
 import * as PgDrizzle from "drizzle-orm/effect-postgres";
 import { sql, type SQL } from "drizzle-orm";
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
@@ -194,8 +196,63 @@ const makeRelay = (kind: RelayKind) =>
     /** Writes rows straight into the account tables to reach a quota without hundreds of calls. */
     const seed = (query: SQL) =>
       db === null ? Effect.die("no database") : db.execute(query).pipe(Effect.orDie);
-    return { call, seed };
+    return { call, seed, db };
   });
+
+/** The registry service over `db`, for driving it below HTTP against the relay's database. */
+const registryOver = (db: RelayDb.RelayDb["Service"]) =>
+  Effect.service(ConnectRegistry.ConnectRegistry).pipe(
+    Effect.provide(
+      ConnectRegistry.layer.pipe(
+        Layer.provide(RelayDb.RelayTransactions.layer),
+        Layer.provide(Layer.succeed(RelayDb.RelayDb, db)),
+      ),
+    ),
+  );
+
+/**
+ * Holds the first select statement's result until `release`, so another request can commit
+ * between that statement and anything the caller reads next.
+ */
+const pauseAfterFirstSelect = (
+  db: RelayDb.RelayDb["Service"],
+  reached: Deferred.Deferred<void>,
+  release: Deferred.Deferred<void>,
+): RelayDb.RelayDb["Service"] => {
+  let armed = true;
+  const hold = Effect.suspend(() => {
+    if (!armed) return Effect.void;
+    armed = false;
+    return Deferred.succeed(reached, undefined).pipe(Effect.andThen(Deferred.await(release)));
+  });
+  const wrap = (builder: object): unknown =>
+    new Proxy(builder, {
+      get(target, key) {
+        const value: unknown = Reflect.get(target, key);
+        if (key === "pipe") {
+          return (...operations: ReadonlyArray<(effect: unknown) => unknown>) =>
+            operations.reduce<unknown>(
+              (effect, operation) => operation(effect),
+              (target as Effect.Effect<unknown>).pipe(Effect.tap(() => hold)),
+            );
+        }
+        if (typeof value !== "function") return value;
+        return (...args: ReadonlyArray<unknown>) => {
+          const next: unknown = value.apply(target, args);
+          return next !== null && typeof next === "object" && "pipe" in next ? wrap(next) : next;
+        };
+      },
+    });
+  return new Proxy(db, {
+    get(target, key) {
+      if (key === "select") {
+        return (...args: Parameters<typeof target.select>) => wrap(target.select(...args));
+      }
+      const value: unknown = Reflect.get(target, key);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+};
 
 const expectOk = <S extends Schema.Top>(
   schema: S,
@@ -427,10 +484,57 @@ describe("package revisions", () => {
     ),
   );
 
+  it.live("pull returns a whole revision or none when a removal commits mid-read", () =>
+    withRelay("enabled", ({ call, db }) =>
+      Effect.gen(function* () {
+        const revision = envelope("demo-pack", demoFiles());
+        expectOk(
+          ConnectRegistryPublishResponse,
+          yield* call("POST", publishPath, { body: { revision } }),
+        );
+        const reached = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const registry = yield* registryOver(pauseAfterFirstSelect(db!, reached, release));
+        const pull = yield* Effect.forkChild(
+          registry
+            .pull({
+              userId: "user-a",
+              packageId: revision.packageId as never,
+              revisionId: revision.revisionId as never,
+            })
+            .pipe(Effect.result),
+        );
+        yield* Deferred.await(reached);
+        expect(
+          expectOk(
+            ConnectRegistryRemoveResponse,
+            yield* call("DELETE", `${publishPath}/${revision.revisionId}`),
+          ),
+        ).toEqual({ removed: true });
+        yield* Deferred.succeed(release, undefined);
+        const result = yield* Fiber.join(pull);
+        if (result._tag === "Success") {
+          expect(result.success.revision.files).toHaveLength(revision.files.length);
+          expect(result.success.summary.fileCount).toBe(revision.files.length);
+        } else {
+          expect(result.failure).toBeInstanceOf(ConnectRegistryNotFoundError);
+        }
+      }),
+    ),
+  );
+
   it.live("rejects every unverifiable revision before writing", () =>
     withRelay("enabled", ({ call }) =>
       Effect.gen(function* () {
         const valid = envelope("demo-pack", demoFiles());
+        const withComponents = (
+          components: ReadonlyArray<Record<string, unknown>>,
+          file: FixtureFile = { path: "skills/hello/SKILL.md", content: "# Hello\n" },
+        ) =>
+          envelope("demo-pack", [
+            { path: "t3-package.json", content: manifestFor("demo-pack", "1", { components }) },
+            file,
+          ]);
         const tamper = (index: number, change: Record<string, unknown>) => ({
           ...valid,
           files: valid.files.map((entry, at) =>
@@ -502,6 +606,56 @@ describe("package revisions", () => {
           {
             reason: "manifest_component_missing",
             revision: envelope("demo-pack", [demoFiles()[0]!, { path: "README.md", content: "x" }]),
+            path: "skills/hello",
+          },
+          // Directory spellings and depth the local library refuses to load.
+          {
+            reason: "path_collision",
+            revision: envelope("demo-pack", [
+              ...demoFiles(),
+              { path: "Docs/a.md", content: "a" },
+              { path: "docs/b.md", content: "b" },
+            ]),
+            path: "docs/b.md",
+          },
+          {
+            reason: "path_too_deep",
+            revision: envelope("demo-pack", [
+              ...demoFiles(),
+              { path: `${"a/".repeat(33)}x.md`, content: "x" },
+            ]),
+            path: `${"a/".repeat(33)}x.md`,
+          },
+          // Credential-like names no transport carries, whatever the local scan kept.
+          ...[".env", "skills/hello/.ssh/config", "skills/hello/Credentials.json", ".git/HEAD"].map(
+            (path) => ({
+              reason: "credential_name",
+              revision: envelope("demo-pack", [...demoFiles(), { path, content: "x" }]),
+              path,
+            }),
+          ),
+          // Manifest semantics the local library checks before it stores a revision.
+          {
+            reason: "manifest_skill_file_missing",
+            revision: withComponents([{ id: "hello", kind: "skill", path: "skills/hello" }], {
+              path: "skills/hello/README.md",
+              content: "x",
+            }),
+            path: "skills/hello",
+          },
+          {
+            reason: "manifest_unknown_dependency",
+            revision: withComponents([
+              { id: "hello", kind: "skill", path: "skills/hello", dependsOn: ["absent"] },
+            ]),
+            path: "skills/hello",
+          },
+          {
+            reason: "manifest_duplicate_component",
+            revision: withComponents([
+              { id: "hello", kind: "skill", path: "skills/hello" },
+              { id: "hello", kind: "support", path: "skills/hello" },
+            ]),
             path: "skills/hello",
           },
         ];
@@ -795,6 +949,8 @@ describe("projects", () => {
           "https://user:pass@github.com/example/demo.git",
           "https://github.com/example/demo.git?access_token=abc",
           "https://github.com/example/demo.git#token",
+          "git@github.com:example/demo.git?branch=notes",
+          "git@github.com:example/demo.git#notes",
           "ssh://git:pass@github.com/example/demo.git",
           "file:///Users/me/demo",
           "/Users/me/demo",
@@ -872,6 +1028,48 @@ describe("projects", () => {
             yield* call("DELETE", "/v1/registry/projects/demo?expectedRevision=3"),
           ),
         ).toEqual({ removed: false });
+      }),
+    ),
+  );
+
+  it.live("never reuses a revision after a project is removed and registered again", () =>
+    withRelay("enabled", ({ call }) =>
+      Effect.gen(function* () {
+        const old = expectOk(
+          ConnectRegistryRegisterProjectResponse,
+          yield* call("POST", "/v1/registry/projects", { body: project("demo") }),
+        ).project;
+        expectOk(
+          ConnectRegistryRemoveResponse,
+          yield* call("DELETE", `/v1/registry/projects/demo?expectedRevision=${old.revision}`),
+        );
+        const fresh = expectOk(
+          ConnectRegistryRegisterProjectResponse,
+          yield* call("POST", "/v1/registry/projects", {
+            body: project("demo", { name: "New" }),
+          }),
+        ).project;
+        expect(fresh.revision).toBeGreaterThan(old.revision);
+        expect(
+          expectError(
+            ConnectRegistryConflictError,
+            409,
+            yield* call("POST", "/v1/registry/projects/demo", {
+              body: { expectedRevision: old.revision, name: "Delayed" },
+            }),
+          ),
+        ).toMatchObject({ reason: "revision_mismatch", currentRevision: fresh.revision });
+        expect(
+          expectError(
+            ConnectRegistryConflictError,
+            409,
+            yield* call("DELETE", `/v1/registry/projects/demo?expectedRevision=${old.revision}`),
+          ),
+        ).toMatchObject({ reason: "revision_mismatch", currentRevision: fresh.revision });
+        expect(
+          expectOk(ConnectRegistryProjectResponse, yield* call("GET", "/v1/registry/projects/demo"))
+            .project.name,
+        ).toBe("New");
       }),
     ),
   );
@@ -960,20 +1158,18 @@ describe("placements", () => {
             }),
           ),
         ).toMatchObject({ resource: "project" });
-        expectOk(
+        const registered = expectOk(
           ConnectRegistryRegisterProjectResponse,
           yield* call("POST", "/v1/registry/projects", { body: project("demo") }),
-        );
+        ).project;
 
         const link = { expectedRevision: 0, kind: "checkout", observation: observation("pending") };
         const linked = expectOk(
           ConnectRegistryPutPlacementResponse,
           yield* call("POST", placementPath, { body: link }),
         );
-        expect(linked).toMatchObject({
-          created: true,
-          placement: { revision: 1, environmentId: "env-studio" },
-        });
+        expect(linked).toMatchObject({ created: true, placement: { environmentId: "env-studio" } });
+        const first = linked.placement.revision;
         expect(
           expectOk(
             ConnectRegistryPutPlacementResponse,
@@ -989,27 +1185,34 @@ describe("placements", () => {
             409,
             yield* call("POST", placementPath, { body: { ...link, kind: "worktree" } }),
           ),
-        ).toMatchObject({ reason: "placement_exists", currentRevision: 1 });
+        ).toMatchObject({ reason: "placement_exists", currentRevision: first });
 
         const reported = expectOk(
           ConnectRegistryPutPlacementResponse,
           yield* call("POST", placementPath, {
-            body: { expectedRevision: 1, kind: "checkout", observation: observation("applied") },
+            body: {
+              expectedRevision: first,
+              kind: "checkout",
+              observation: observation("applied"),
+            },
           }),
         );
-        expect(reported.placement).toMatchObject({
-          revision: 2,
-          observation: { status: "applied" },
-        });
+        expect(reported.placement.revision).toBeGreaterThan(first);
+        expect(reported.placement.observation).toMatchObject({ status: "applied" });
+        const second = reported.placement.revision;
         expect(
           expectError(
             ConnectRegistryConflictError,
             409,
             yield* call("POST", placementPath, {
-              body: { expectedRevision: 1, kind: "checkout", observation: observation("failed") },
+              body: {
+                expectedRevision: first,
+                kind: "checkout",
+                observation: observation("failed"),
+              },
             }),
           ),
-        ).toMatchObject({ reason: "revision_mismatch", currentRevision: 2 });
+        ).toMatchObject({ reason: "revision_mismatch", currentRevision: second });
 
         // Placement reports do not move the project revision a desired-selection edit expects.
         const shown = expectOk(
@@ -1017,20 +1220,85 @@ describe("placements", () => {
           yield* call("GET", "/v1/registry/projects/demo"),
         );
         expect(shown.project).toMatchObject({
-          revision: 1,
-          placements: [{ localProjectId: "project-local-1", revision: 2 }],
+          revision: registered.revision,
+          placements: [{ localProjectId: "project-local-1", revision: second }],
         });
 
         expect(
-          expectOk(ConnectRegistryRemoveResponse, yield* call("DELETE", placementPath)),
+          expectError(
+            ConnectRegistryConflictError,
+            409,
+            yield* call("DELETE", `${placementPath}?expectedRevision=${first}`),
+          ),
+        ).toMatchObject({ reason: "revision_mismatch", currentRevision: second });
+        expect(
+          expectOk(
+            ConnectRegistryRemoveResponse,
+            yield* call("DELETE", `${placementPath}?expectedRevision=${second}`),
+          ),
         ).toEqual({ removed: true });
         expect(
-          expectOk(ConnectRegistryRemoveResponse, yield* call("DELETE", placementPath)),
+          expectOk(
+            ConnectRegistryRemoveResponse,
+            yield* call("DELETE", `${placementPath}?expectedRevision=${second}`),
+          ),
         ).toEqual({ removed: false });
         expect(
           expectOk(ConnectRegistryProjectResponse, yield* call("GET", "/v1/registry/projects/demo"))
             .project.placements,
         ).toEqual([]);
+      }),
+    ),
+  );
+
+  it.live("never accepts a revision issued before an unlink and relink", () =>
+    withRelay("enabled", ({ call }) =>
+      Effect.gen(function* () {
+        expectOk(
+          ConnectRegistryRegisterProjectResponse,
+          yield* call("POST", "/v1/registry/projects", { body: project("demo") }),
+        );
+        const old = expectOk(
+          ConnectRegistryPutPlacementResponse,
+          yield* call("POST", placementPath, {
+            body: { expectedRevision: 0, kind: "checkout", observation: observation("pending") },
+          }),
+        ).placement;
+        // Unlink without an expected revision stays unconditional for older callers.
+        expect(
+          expectOk(ConnectRegistryRemoveResponse, yield* call("DELETE", placementPath)),
+        ).toEqual({ removed: true });
+        const fresh = expectOk(
+          ConnectRegistryPutPlacementResponse,
+          yield* call("POST", placementPath, {
+            body: { expectedRevision: 0, kind: "worktree", observation: null },
+          }),
+        ).placement;
+        expect(fresh.revision).toBeGreaterThan(old.revision);
+        expect(
+          expectError(
+            ConnectRegistryConflictError,
+            409,
+            yield* call("POST", placementPath, {
+              body: {
+                expectedRevision: old.revision,
+                kind: "checkout",
+                observation: observation("applied"),
+              },
+            }),
+          ),
+        ).toMatchObject({ reason: "revision_mismatch", currentRevision: fresh.revision });
+        expect(
+          expectError(
+            ConnectRegistryConflictError,
+            409,
+            yield* call("DELETE", `${placementPath}?expectedRevision=${old.revision}`),
+          ),
+        ).toMatchObject({ reason: "revision_mismatch", currentRevision: fresh.revision });
+        expect(
+          expectOk(ConnectRegistryProjectResponse, yield* call("GET", "/v1/registry/projects/demo"))
+            .project.placements,
+        ).toMatchObject([{ kind: "worktree", revision: fresh.revision }]);
       }),
     ),
   );

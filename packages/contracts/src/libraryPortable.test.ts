@@ -92,6 +92,33 @@ describe("checkLibraryPortableFileTable", () => {
       problem: { reason: "path-collision", path: "skills/hello/run.sh/extra" },
     },
     {
+      name: "rejects one directory under two spellings",
+      table: [...files, file("Docs/a.md", 1), file("docs/b.md", 1)],
+      problem: { reason: "path-collision", path: "docs/b.md" },
+    },
+    {
+      name: "accepts the local scan's directory depth",
+      table: [...files, file(`${"d/".repeat(32)}x.md`, 1)],
+      problem: null,
+    },
+    {
+      name: "rejects nesting deeper than the local scan reads",
+      table: [...files, file(`${"d/".repeat(33)}x.md`, 1)],
+      problem: { reason: "too-deep", path: `${"d/".repeat(33)}x.md` },
+    },
+    ...[".env.local", "keys/ID_ED25519", ".aws/config", "skills/.DS_Store", "auth.json"].map(
+      (path) => ({
+        name: `rejects the credential-like name ${path}`,
+        table: [...files, file(path, 1)],
+        problem: { reason: "credential-name", path },
+      }),
+    ),
+    {
+      name: "accepts example environment files",
+      table: [...files, file(".env.example", 1)],
+      problem: null,
+    },
+    {
       name: "requires the manifest",
       table: files.slice(1),
       problem: { reason: "manifest-missing" },

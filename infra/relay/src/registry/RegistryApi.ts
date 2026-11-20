@@ -202,8 +202,10 @@ export const layerRegistryApi = HttpApiBuilder.group(
       )
       .handle(
         "removePlacement",
-        Effect.fn("relay.api.registry.removePlacement")(function* ({ params }) {
-          return yield* forAccount((userId) => registry.removePlacement({ userId, ...params }));
+        Effect.fn("relay.api.registry.removePlacement")(function* ({ params, query }) {
+          return yield* forAccount((userId) =>
+            registry.removePlacement({ userId, ...params, ...query }),
+          );
         }),
       );
   }),
