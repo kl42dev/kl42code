@@ -1,0 +1,113 @@
+import { useAtomValue } from "@effect/atom-react";
+import type { EnvironmentId } from "@t3tools/contracts";
+import type { LibraryRevisionSummary } from "@t3tools/contracts/library";
+import { supportsLibraryPortable } from "@t3tools/client-runtime/state/libraryWorkflow";
+import { useGT } from "gt-react";
+
+import { useConnectRegistryWorkflow } from "../../state/connectRegistry";
+import { library } from "../../state/library";
+import { serverEnvironment } from "../../state/server";
+import { Button } from "../ui/button";
+import { ConnectRegistryStatus, RevisionFileList } from "./ConnectRegistryParts";
+
+export function RegistryPublish(props: {
+  readonly environmentId: EnvironmentId;
+  readonly revision: LibraryRevisionSummary;
+  readonly connected: boolean;
+}) {
+  const gt = useGT();
+  const config = useAtomValue(serverEnvironment.configValueAtom(props.environmentId));
+  const allowed = useAtomValue(library.exportRevision.permissionAtom(props.environmentId));
+  const [workflow, state] = useConnectRegistryWorkflow();
+  if (!supportsLibraryPortable(config)) return null;
+  const ready = state.availability.status === "ready";
+  const review = state.publish;
+  const limits =
+    state.availability.status === "ready" ? state.availability.capabilities.limits : null;
+  return (
+    <div className="min-w-0 space-y-3 border-t border-border pt-3">
+      <p className="text-sm font-medium">{gt("Publish to Connect registry")}</p>
+      <ConnectRegistryStatus
+        state={state}
+        onRefresh={() => void workflow.refresh({ packages: false, projects: false })}
+      />
+      {ready ? (
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={!allowed || !props.connected || state.busy}
+          onClick={() =>
+            void workflow.previewPublish({
+              environmentId: props.environmentId,
+              packageId: props.revision.packageId,
+              revisionId: props.revision.revisionId,
+            })
+          }
+        >
+          {gt("Review publish")}
+        </Button>
+      ) : null}
+      {ready && !allowed ? (
+        <p className="text-xs text-muted-foreground">
+          {gt("This connection cannot export revisions (filesystem.read required).")}
+        </p>
+      ) : null}
+      {review ? (
+        <div className="min-w-0 space-y-3">
+          <p className="break-all text-xs text-muted-foreground">
+            {review.view.summary.packageId} · {review.view.summary.version ?? ""} ·{" "}
+            {review.view.summary.revisionId}
+          </p>
+          <p className="text-xs text-muted-foreground">
+            {gt("Files")}: {review.view.files.length} ·{" "}
+            {review.view.files.reduce((sum, file) => sum + file.size, 0)} B
+          </p>
+          <RevisionFileList files={review.view.files} />
+          {review.tooLarge && limits ? (
+            <p role="alert" className="text-sm text-destructive">
+              {gt(
+                "Too large for the registry. The limit is {bytes} B and {files} files per revision.",
+                {
+                  bytes: String(limits.revisionDecodedBytes),
+                  files: String(limits.revisionFiles),
+                },
+              )}
+            </p>
+          ) : (
+            <p className="text-xs text-muted-foreground">
+              {gt(
+                "Publishing uploads exactly these files to your T3 Connect account. Credential-like file names are rejected; review file contents for accidental secrets.",
+              )}
+            </p>
+          )}
+          <div className="flex flex-wrap gap-2">
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={review.tooLarge || !allowed || !props.connected || state.busy}
+              onClick={() => void workflow.confirmPublish()}
+            >
+              {gt("Publish reviewed revision")}
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={state.busy}
+              onClick={workflow.cancelPublish}
+            >
+              {gt("Cancel publish")}
+            </Button>
+          </div>
+        </div>
+      ) : null}
+      {state.published ? (
+        <p className="break-all text-xs text-muted-foreground">
+          {state.published.created
+            ? gt("Published to the registry")
+            : gt("Already in the registry")}{" "}
+          · {state.published.summary.revisionId}
+        </p>
+      ) : null}
+    </div>
+  );
+}

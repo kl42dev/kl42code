@@ -185,7 +185,7 @@ const readyRoutes = {
 };
 
 describe("createConnectRegistryWorkflow", () => {
-  it.effect.each([
+  it.effect.each<readonly [string, () => Reply]>([
     ["ready", () => json(200, capabilities)],
     ["unsupported", () => new Response(null, { status: 404 })],
     [
@@ -205,7 +205,7 @@ describe("createConnectRegistryWorkflow", () => {
     ],
     ["offline", () => "transport" as const],
     ["offline", () => json(503, {})],
-  ] as const)("detects a %s registry from GET /v1/registry", ([status, reply]) =>
+  ])("detects a %s registry from GET /v1/registry", ([status, reply]) =>
     Effect.scoped(
       Effect.gen(function* () {
         const { workflow, signIn, requests } = yield* harness({

@@ -1387,6 +1387,14 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: ["add pair backend host code ssh config agent tunnel saved t3 connect"],
   },
   {
+    id: "connect-registry",
+    title: "Connect registry",
+    to: "/settings/connections",
+    searchTerms: [
+      "library package revision publish pull import registry projects placements desired selection",
+    ],
+  },
+  {
     id: "load-balancing",
     title: "Load balancing",
     to: "/settings/connections",

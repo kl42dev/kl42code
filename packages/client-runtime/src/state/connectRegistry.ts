@@ -278,6 +278,23 @@ function sameLibrarySelection(
   return a.length === b.length && a.every((key, index) => key === b[index]);
 }
 
+export function findRegistryPlacement(
+  projects: ReadonlyArray<ConnectRegistryProject>,
+  environmentId: EnvironmentId,
+  localProjectId: ProjectId,
+): {
+  readonly project: ConnectRegistryProject;
+  readonly placement: ConnectRegistryPlacement;
+} | null {
+  for (const project of projects) {
+    const placement = project.placements.find(
+      (entry) => entry.environmentId === environmentId && entry.localProjectId === localProjectId,
+    );
+    if (placement) return { project, placement };
+  }
+  return null;
+}
+
 /** What a placement last reported, and whether that matches the current desired revision. */
 export function describePlacementObservation(
   project: ConnectRegistryProject,

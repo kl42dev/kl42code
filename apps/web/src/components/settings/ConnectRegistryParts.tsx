@@ -1,0 +1,192 @@
+import type {
+  ConnectRegistryAvailability,
+  ConnectRegistryFailure,
+  ConnectRegistryState,
+  ConnectRegistryWorkflow,
+} from "@t3tools/client-runtime/state/connectRegistry";
+import type { LibraryRevisionFile } from "@t3tools/contracts/library";
+import { useGT } from "gt-react";
+
+import { Button } from "../ui/button";
+
+function useAvailabilityText() {
+  const gt = useGT();
+  return (availability: ConnectRegistryAvailability["status"]) => {
+    switch (availability) {
+      case "signed-out":
+        return gt("Sign in to T3 Connect to use the registry. The local Library stays available.");
+      case "unknown":
+        return gt("Registry not checked yet.");
+      case "checking":
+        return gt("Checking the Connect registry…");
+      case "ready":
+        return gt("Connect registry available.");
+      case "unsupported":
+        return gt("This Connect relay has no registry. The local Library stays available.");
+      case "disabled":
+        return gt("The registry is turned off on this Connect relay.");
+      case "incompatible":
+        return gt("This Connect relay uses a different registry version. Update T3 Code.");
+      case "unauthorized":
+        return gt("T3 Connect rejected this session. Sign in again.");
+      case "offline":
+        return gt(
+          "Connect registry unreachable. The local Library stays available; try again later.",
+        );
+    }
+  };
+}
+
+function useFailureText() {
+  const gt = useGT();
+  const availability = useAvailabilityText();
+  return (failure: ConnectRegistryFailure) => {
+    switch (failure.kind) {
+      case "signed-out":
+      case "unsupported":
+      case "disabled":
+      case "incompatible":
+      case "unauthorized":
+      case "offline":
+        return availability(failure.kind);
+      case "not-found":
+        return gt("That registry record no longer exists. Refresh and try again.");
+      case "conflict":
+        switch (failure.reason) {
+          case "revision_mismatch":
+            return gt(
+              "This record changed elsewhere (now revision {revision}). Reload it before saving.",
+              { revision: String(failure.currentRevision ?? "?") },
+            );
+          case "project_exists":
+            return gt(
+              "A different project already uses this registry ID. Cancel the registration and start again.",
+            );
+          case "placement_exists":
+            return gt("This checkout is already linked with different settings.");
+          case "revision_referenced":
+            return gt(
+              "Projects still select this revision: {projects}. Remove it from their desired selection first.",
+              { projects: failure.referencedBy.join(", ") },
+            );
+        }
+        return gt("Registry request failed. Refresh and try again.");
+      case "limit":
+        return gt("Registry limit reached: {limit}.", { limit: failure.limit });
+      case "invalid-revision":
+        return gt("The registry rejected this revision: {reason}.", { reason: failure.reason });
+      case "invalid-input":
+        return failure.field === "name"
+          ? gt("Enter a project name of up to 256 characters.")
+          : gt(
+              "Enter an https, ssh or user@host:path Git remote without credentials. A ref or commit needs a remote.",
+            );
+      case "changed":
+        return gt("The revision changed since you reviewed it. Review it again.");
+      case "portable-unsupported":
+        return gt(
+          "That environment cannot export or import portable revisions. Update its server.",
+        );
+      case "access-denied":
+        return gt("This connection lacks permission for that environment operation.");
+      case "library":
+        return gt("The environment rejected the revision: {reason}.", { reason: failure.reason });
+      case "request-failed":
+        return gt("Registry request failed. Refresh and try again.");
+    }
+  };
+}
+
+export function ConnectRegistryStatus(props: {
+  readonly state: ConnectRegistryState;
+  readonly onRefresh: () => void;
+}) {
+  const gt = useGT();
+  const availability = useAvailabilityText();
+  const failure = useFailureText();
+  const status = props.state.availability.status;
+  const repeatsAvailability = props.state.error !== null && props.state.error.kind === status;
+  return (
+    <div className="min-w-0 space-y-2">
+      <p className="break-words text-xs text-muted-foreground">{availability(status)}</p>
+      {props.state.error && !repeatsAvailability ? (
+        <p role="alert" className="break-words text-sm text-destructive">
+          {failure(props.state.error)}
+        </p>
+      ) : null}
+      <Button
+        size="sm"
+        variant="outline"
+        disabled={props.state.busy || status === "signed-out"}
+        onClick={props.onRefresh}
+      >
+        {status === "ready" ? gt("Refresh registry") : gt("Check registry")}
+      </Button>
+    </div>
+  );
+}
+
+export function RevisionFileList(props: { readonly files: ReadonlyArray<LibraryRevisionFile> }) {
+  return (
+    <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-all text-xs">
+      {props.files
+        .map(
+          (file) =>
+            `${file.path} · ${file.size} B · ${file.executable ? "x" : "-"} · ${file.sha256}`,
+        )
+        .join("\n")}
+    </pre>
+  );
+}
+
+/** The second step of every irreversible registry action. */
+export function RegistryRemovalConfirm(props: {
+  readonly state: ConnectRegistryState;
+  readonly workflow: ConnectRegistryWorkflow;
+}) {
+  const gt = useGT();
+  const removal = props.state.removal;
+  if (!removal) return null;
+  const description =
+    removal.kind === "revision"
+      ? gt(
+          "Remove {packageId} {revision} from the registry? Environment Libraries keep their copies.",
+          { packageId: removal.packageId, revision: removal.revisionId },
+        )
+      : removal.kind === "project"
+        ? gt(
+            "Remove registry project {projectId} and all its placements? Local projects and files are not changed.",
+            { projectId: removal.projectId },
+          )
+        : gt(
+            "Unlink {environment} / {project} from registry project {projectId}? The local project is not changed.",
+            {
+              environment: removal.environmentId,
+              project: removal.localProjectId,
+              projectId: removal.projectId,
+            },
+          );
+  return (
+    <div className="min-w-0 space-y-2 rounded-lg border border-destructive/32 p-3">
+      <p className="break-all text-sm">{description}</p>
+      <div className="flex flex-wrap gap-2">
+        <Button
+          size="sm"
+          variant="destructive"
+          disabled={props.state.busy}
+          onClick={() => void props.workflow.confirmRemoval()}
+        >
+          {removal.kind === "placement" ? gt("Unlink") : gt("Remove")}
+        </Button>
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={props.state.busy}
+          onClick={props.workflow.cancelRemoval}
+        >
+          {gt("Keep")}
+        </Button>
+      </div>
+    </div>
+  );
+}
