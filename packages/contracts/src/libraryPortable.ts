@@ -17,14 +17,31 @@ export const LIBRARY_PORTABLE_MAX_DECODED_BYTES = 8 * 1024 * 1024;
 const LIBRARY_PORTABLE_MAX_FILES = 2048;
 const LIBRARY_TREE_DIGEST_VERSION = "t3-library-tree/v1";
 
-// Standard alphabet with padding: one encoding per byte string.
-const CANONICAL_BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+const BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/**
+ * Standard alphabet, padded, with zero unused bits, so each byte string has one encoding.
+ * A single linear pass: a regex over an 11 MB string overflows the stack in V8.
+ */
+export function isCanonicalBase64(value: string): boolean {
+  if (value.length % 4 !== 0) return false;
+  const padding = value.endsWith("==") ? 2 : value.endsWith("=") ? 1 : 0;
+  const dataLength = value.length - padding;
+  for (let index = 0; index < dataLength; index++) {
+    if (BASE64_ALPHABET.indexOf(value.charAt(index)) === -1) return false;
+  }
+  if (padding === 0) return true;
+  const last = BASE64_ALPHABET.indexOf(value.charAt(dataLength - 1));
+  return padding === 2 ? (last & 0b1111) === 0 : (last & 0b11) === 0;
+}
+
+const MAX_BASE64_LENGTH = Math.ceil(LIBRARY_PORTABLE_MAX_DECODED_BYTES / 3) * 4;
 
 export const LibraryPortableFile = Schema.Struct({
   file: LibraryRevisionFile,
   contentBase64: Schema.String.check(
-    Schema.isMaxLength(Math.ceil(LIBRARY_PORTABLE_MAX_DECODED_BYTES / 3) * 4),
-    Schema.isPattern(CANONICAL_BASE64),
+    Schema.isMaxLength(MAX_BASE64_LENGTH),
+    Schema.makeFilter(isCanonicalBase64, { expected: "canonical padded standard base64" }),
   ),
 });
 export type LibraryPortableFile = typeof LibraryPortableFile.Type;
