@@ -9,6 +9,7 @@ import {
   TrimmedNonEmptyString,
 } from "./baseSchemas.ts";
 import { RuntimeMode } from "./providerPolicy.ts";
+import { TEAM_HOST_SUBJECT_TOKEN_TYPE, TeamHostJwt, TeamHostSession } from "./teamHostAccess.ts";
 
 export const ServerAuthPolicy = Schema.Literals([
   "desktop-managed-local",
@@ -223,16 +224,28 @@ export const AuthClientPresentationMetadata = Schema.Struct({
 });
 export type AuthClientPresentationMetadata = typeof AuthClientPresentationMetadata.Type;
 
-export const AuthTokenExchangeRequest = Schema.Struct({
-  grant_type: Schema.Literal(AuthTokenExchangeGrantType),
-  subject_token: TrimmedNonEmptyString,
-  subject_token_type: Schema.Literal(AuthEnvironmentBootstrapTokenType),
-  requested_token_type: Schema.Literal(AuthAccessTokenType),
+const optionalTokenExchangeFields = {
   scope: Schema.optionalKey(TrimmedNonEmptyString),
   client_label: Schema.optionalKey(TrimmedNonEmptyString),
   client_device_type: Schema.optionalKey(AuthClientMetadataDeviceType),
   client_os: Schema.optionalKey(TrimmedNonEmptyString),
-}).pipe(HttpApiSchema.asFormUrlEncoded());
+};
+export const AuthTokenExchangeRequest = Schema.Union([
+  Schema.Struct({
+    grant_type: Schema.Literal(AuthTokenExchangeGrantType),
+    subject_token: TrimmedNonEmptyString,
+    subject_token_type: Schema.Literal(AuthEnvironmentBootstrapTokenType),
+    requested_token_type: Schema.Literal(AuthAccessTokenType),
+    ...optionalTokenExchangeFields,
+  }),
+  Schema.Struct({
+    grant_type: Schema.Literal(AuthTokenExchangeGrantType),
+    subject_token_type: Schema.Literal(TEAM_HOST_SUBJECT_TOKEN_TYPE),
+    requested_token_type: Schema.Literal(AuthAccessTokenType),
+    subject_token: TeamHostJwt,
+    ...optionalTokenExchangeFields,
+  }),
+]).pipe(HttpApiSchema.asFormUrlEncoded());
 export type AuthTokenExchangeRequest = typeof AuthTokenExchangeRequest.Type;
 
 export const AuthAccessTokenResult = Schema.Struct({
@@ -240,6 +253,7 @@ export const AuthAccessTokenResult = Schema.Struct({
   issued_token_type: Schema.Literal(AuthAccessTokenType),
   token_type: Schema.Literals(["Bearer", "DPoP"]),
   expires_in: Schema.Number,
+  expires_at: Schema.optionalKey(Schema.DateTimeUtcFromString),
   scope: TrimmedNonEmptyString,
 });
 export type AuthAccessTokenResult = typeof AuthAccessTokenResult.Type;
@@ -393,6 +407,7 @@ export const AuthClientSession = Schema.Struct({
   lastConnectedAt: Schema.NullOr(Schema.DateTimeUtc),
   connected: Schema.Boolean,
   current: Schema.Boolean,
+  teamHost: Schema.optionalKey(TeamHostSession),
 });
 export type AuthClientSession = typeof AuthClientSession.Type;
 
@@ -531,6 +546,7 @@ export const AuthSessionState = Schema.Struct({
   permissions: authScopeResponseFields.permissions,
   sessionMethod: Schema.optionalKey(ServerAuthSessionMethod),
   expiresAt: Schema.optionalKey(Schema.DateTimeUtc),
+  teamHost: Schema.optionalKey(TeamHostSession),
 });
 export type AuthSessionState = typeof AuthSessionState.Type;
 

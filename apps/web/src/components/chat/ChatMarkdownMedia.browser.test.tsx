@@ -40,14 +40,14 @@ vi.mock(import("~/state/session"), async (original) => {
     httpBaseUrl: "http://localhost:1",
     wsBaseUrl: "ws://localhost:1",
   });
-  const prepared: PreparedConnection = {
+  const prepared = {
     environmentId: target.environmentId,
     label: target.label,
     httpBaseUrl: target.httpBaseUrl,
     socketUrl: target.wsBaseUrl,
     httpAuthorization: null,
     target,
-  };
+  } satisfies PreparedConnection;
   return {
     ...(await original()),
     usePreparedConnection: () => Option.some(prepared),

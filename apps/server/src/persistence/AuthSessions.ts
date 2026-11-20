@@ -13,6 +13,8 @@ import {
   AuthSessionId,
   ServerAuthSessionMethod,
 } from "@t3tools/contracts";
+import { TeamHostEnrollmentId } from "@t3tools/contracts/teamHostAccess";
+import * as DateTime from "effect/DateTime";
 
 import {
   type AuthSessionRepositoryError,
@@ -41,6 +43,8 @@ export const AuthSessionRecord = Schema.Struct({
   expiresAt: Schema.DateTimeUtcFromString,
   lastConnectedAt: Schema.NullOr(Schema.DateTimeUtcFromString),
   revokedAt: Schema.NullOr(Schema.DateTimeUtcFromString),
+  proofKeyThumbprint: Schema.NullOr(Schema.String),
+  teamEnrollmentId: Schema.NullOr(TeamHostEnrollmentId),
 });
 export type AuthSessionRecord = typeof AuthSessionRecord.Type;
 
@@ -53,6 +57,7 @@ export const CreateAuthSessionInput = Schema.Struct({
   issuedAt: Schema.DateTimeUtcFromString,
   expiresAt: Schema.DateTimeUtcFromString,
   proofKeyThumbprint: Schema.optionalKey(Schema.String),
+  teamEnrollmentId: Schema.optionalKey(TeamHostEnrollmentId),
 });
 export type CreateAuthSessionInput = typeof CreateAuthSessionInput.Type;
 
@@ -132,6 +137,13 @@ export class AuthSessionRepository extends Context.Service<
     readonly revokeByProofKey: (
       input: RevokeAuthSessionsByProofKeyInput,
     ) => Effect.Effect<ReadonlyArray<AuthSessionId>, AuthSessionRepositoryError>;
+    readonly revokeByTeamEnrollment: (
+      id: TeamHostEnrollmentId,
+      revokedAt: DateTime.Utc,
+    ) => Effect.Effect<ReadonlyArray<AuthSessionId>, AuthSessionRepositoryError>;
+    readonly pruneTeamSessions: (
+      before: DateTime.Utc,
+    ) => Effect.Effect<void, AuthSessionRepositoryError>;
   }
 >()("t3/persistence/AuthSessions/AuthSessionRepository") {}
 
@@ -150,6 +162,8 @@ const AuthSessionDbRow = Schema.Struct({
   expiresAt: Schema.DateTimeUtcFromString,
   lastConnectedAt: Schema.NullOr(Schema.DateTimeUtcFromString),
   revokedAt: Schema.NullOr(Schema.DateTimeUtcFromString),
+  proofKeyThumbprint: Schema.NullOr(Schema.String),
+  teamEnrollmentId: Schema.NullOr(TeamHostEnrollmentId),
 });
 
 const AuthSessionRawDbRow = Schema.Struct({
@@ -167,6 +181,8 @@ const AuthSessionRawDbRow = Schema.Struct({
   expiresAt: Schema.Unknown,
   lastConnectedAt: Schema.Unknown,
   revokedAt: Schema.Unknown,
+  proofKeyThumbprint: Schema.Unknown,
+  teamEnrollmentId: Schema.Unknown,
 });
 
 const decodeAuthSessionDbRow = Schema.decodeUnknownEffect(AuthSessionDbRow);
@@ -189,6 +205,8 @@ function toAuthSessionRecord(row: typeof AuthSessionDbRow.Type): AuthSessionReco
     expiresAt: row.expiresAt,
     lastConnectedAt: row.lastConnectedAt,
     revokedAt: row.revokedAt,
+    proofKeyThumbprint: row.proofKeyThumbprint,
+    teamEnrollmentId: row.teamEnrollmentId,
   };
 }
 
@@ -230,7 +248,8 @@ export const make = Effect.gen(function* () {
           issued_at,
           expires_at,
           revoked_at,
-          proof_key_thumbprint
+          proof_key_thumbprint,
+          team_enrollment_id
         )
         VALUES (
           ${input.sessionId},
@@ -246,7 +265,8 @@ export const make = Effect.gen(function* () {
           ${input.issuedAt},
           ${input.expiresAt},
           NULL,
-          ${input.proofKeyThumbprint ?? null}
+          ${input.proofKeyThumbprint ?? null},
+          ${input.teamEnrollmentId ?? null}
         )
         ${ignoreExisting ? sql`ON CONFLICT(session_id) DO NOTHING` : sql``}
       `,
@@ -273,7 +293,9 @@ export const make = Effect.gen(function* () {
           issued_at AS "issuedAt",
           expires_at AS "expiresAt",
           last_connected_at AS "lastConnectedAt",
-          revoked_at AS "revokedAt"
+          revoked_at AS "revokedAt",
+          proof_key_thumbprint AS "proofKeyThumbprint",
+          team_enrollment_id AS "teamEnrollmentId"
         FROM auth_sessions
         WHERE session_id = ${sessionId}
       `,
@@ -292,6 +314,7 @@ export const make = Effect.gen(function* () {
             : sql`session_id = ${replaceSessionId}`
         }
           AND method = ${session.method}
+          AND team_enrollment_id IS NULL
           AND revoked_at IS NULL
           AND expires_at > ${revokedAt}
         RETURNING session_id AS "sessionId"
@@ -317,7 +340,9 @@ export const make = Effect.gen(function* () {
           issued_at AS "issuedAt",
           expires_at AS "expiresAt",
           last_connected_at AS "lastConnectedAt",
-          revoked_at AS "revokedAt"
+          revoked_at AS "revokedAt",
+          proof_key_thumbprint AS "proofKeyThumbprint",
+          team_enrollment_id AS "teamEnrollmentId"
         FROM auth_sessions
         WHERE revoked_at IS NULL
           AND (expires_at > ${now} OR ${sql.in("session_id", connectedSessionIds)})
@@ -358,6 +383,7 @@ export const make = Effect.gen(function* () {
         FROM auth_sessions
         WHERE session_id = ${sessionId}
           AND proof_key_thumbprint IS NOT NULL
+          AND team_enrollment_id IS NULL
       `,
   });
 
@@ -370,6 +396,7 @@ export const make = Effect.gen(function* () {
         SET revoked_at = ${revokedAt}
         WHERE proof_key_thumbprint = ${proofKeyThumbprint}
           AND revoked_at IS NULL
+          AND team_enrollment_id IS NULL
         RETURNING session_id AS "sessionId"
       `,
   });
@@ -546,6 +573,40 @@ export const make = Effect.gen(function* () {
       Effect.map((rows) => rows.map((row) => row.sessionId)),
     );
 
+  const revokeByTeamEnrollment = Effect.fn("AuthSessionRepository.revokeByTeamEnrollment")(
+    function* (id: TeamHostEnrollmentId, revokedAt: DateTime.Utc) {
+      const rows = yield* sql<{ readonly sessionId: AuthSessionId }>`
+        UPDATE auth_sessions SET revoked_at = ${DateTime.formatIso(revokedAt)}
+        WHERE team_enrollment_id = ${id} AND revoked_at IS NULL
+        RETURNING session_id AS "sessionId"
+      `.pipe(
+        Effect.mapError(
+          toPersistenceSqlOrDecodeError(
+            "AuthSessionRepository.revokeByTeamEnrollment:query",
+            "AuthSessionRepository.revokeByTeamEnrollment:decodeRows",
+          ),
+        ),
+      );
+      return rows.map((row) => row.sessionId);
+    },
+  );
+
+  const pruneTeamSessions = Effect.fn("AuthSessionRepository.pruneTeamSessions")(function* (
+    before: DateTime.Utc,
+  ) {
+    yield* sql`
+        DELETE FROM auth_sessions
+        WHERE team_enrollment_id IS NOT NULL AND expires_at < ${DateTime.formatIso(before)}
+      `.pipe(
+      Effect.mapError(
+        toPersistenceSqlOrDecodeError(
+          "AuthSessionRepository.pruneTeamSessions:query",
+          "AuthSessionRepository.pruneTeamSessions:decodeRows",
+        ),
+      ),
+    );
+  });
+
   return {
     create,
     createReplacingActive,
@@ -557,6 +618,8 @@ export const make = Effect.gen(function* () {
     setLastConnectedAt,
     getProofKeyThumbprint,
     revokeByProofKey,
+    revokeByTeamEnrollment,
+    pruneTeamSessions,
   } satisfies AuthSessionRepository["Service"];
 });
 

@@ -1,4 +1,5 @@
 import {
+  AuthOrchestrationOperateScope,
   EnvironmentAuthorizationError,
   clientRpcRequiredScopes,
   authScopeRequiredResponse,
@@ -195,8 +196,30 @@ const authorizeRequest = Effect.fn("EnvironmentRpc.authorize")(function* (
   method: string,
   input: unknown,
 ) {
-  if (clientRpcRequiredScopes(method, input).length === 0) return;
+  const required = clientRpcRequiredScopes(method, input);
   const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
+  if (supervisor.target._tag === "TeamHostConnectionTarget") {
+    const teamRequired =
+      method === ORCHESTRATION_V2_WS_METHODS.dispatchCommand
+        ? [AuthOrchestrationOperateScope]
+        : required;
+    if (teamRequired.length === 0) return;
+    const prepared = yield* SubscriptionRef.get(supervisor.prepared);
+    const authorization = Option.getOrUndefined(prepared)?.httpAuthorization;
+    const permissions =
+      authorization?._tag === "TeamHost" && (yield* Effect.isSuccess(authorization.valid))
+        ? authorization.permissions
+        : [];
+    const missing = teamRequired.find((scope) => !permissions.includes(scope));
+    if (missing !== undefined) {
+      return yield* new EnvironmentAuthorizationError({
+        ...authScopeRequiredResponse(missing),
+        message: `This connection requires ${missing}.`,
+      });
+    }
+    return;
+  }
+  if (required.length === 0) return;
   const guard = yield* RpcPermissionGuard;
   yield* guard.authorize(supervisor.target.environmentId, method, input);
 });

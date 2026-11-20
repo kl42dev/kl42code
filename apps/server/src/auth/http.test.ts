@@ -21,6 +21,8 @@ import * as HttpApi from "effect/http-api/HttpApi";
 import * as HttpRouter from "effect/http/HttpRouter";
 
 import * as ServerConfig from "../config.ts";
+import * as EnvironmentKeys from "../cloud/environmentKeys.ts";
+import * as TeamHostAccess from "../cloud/TeamHostAccess.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as EnvironmentAuth from "./EnvironmentAuth.ts";
@@ -46,16 +48,17 @@ const layerConfig = Layer.effect(
 ).pipe(Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-auth-http-test-" })));
 
 const layerEnvironmentAuth = EnvironmentAuth.layer.pipe(
-  Layer.provide(ManagedPolicy.layerTest()),
   Layer.provide(SqlitePersistence.layerMemory),
-  Layer.provide(ServerSecretStore.layer),
-  Layer.provide(ServerEnvironment.layerIdentity),
-  Layer.provide(layerConfig),
 );
 const layerRoutes = HttpApiBuilder.layer(AuthTestApi).pipe(
   Layer.provide(AuthHttp.layer),
   Layer.provide(AuthHttp.layerAuthenticatedAuth),
+  Layer.provide(TeamHostAccess.layer),
+  Layer.provide(EnvironmentKeys.layer),
   Layer.provideMerge(layerEnvironmentAuth),
+  Layer.provide(ManagedPolicy.layerTest()),
+  Layer.provideMerge(ServerSecretStore.layer),
+  Layer.provide(ServerEnvironment.layerIdentity),
   Layer.provide(layerConfig),
   Layer.provideMerge(
     HttpPlatform.layer.pipe(
@@ -73,6 +76,30 @@ const postJson = (path: string, body: unknown, headers?: Readonly<Record<string,
     headers: { "content-type": "application/json", ...headers },
     body: encodeJson(body),
   });
+
+it.effect("rejects a team JWT without falling back to a reusable bootstrap credential", () =>
+  Effect.acquireUseRelease(
+    Effect.sync(() => HttpRouter.toWebHandler(layerRoutes, { disableLogger: true })),
+    (environment) =>
+      Effect.promise(async () => {
+        const response = await environment.handler(
+          new Request("https://environment.test/oauth/token", {
+            method: "POST",
+            body: new URLSearchParams({
+              grant_type: AuthTokenExchangeGrantType,
+              subject_token: DEV_TOKEN,
+              subject_token_type: "urn:ietf:params:oauth:token-type:jwt",
+              requested_token_type: AuthAccessTokenType,
+            }),
+          }),
+        );
+        expect(response.status).toBe(401);
+        expect(response.headers.get("www-authenticate")).toBe("DPoP");
+        expect(response.headers.get("cache-control")).toBe("no-store");
+      }),
+    (environment) => Effect.promise(() => environment.dispose()),
+  ),
+);
 
 it.effect("sets the selected browser session cookies through the HTTP route", () =>
   Effect.gen(function* () {

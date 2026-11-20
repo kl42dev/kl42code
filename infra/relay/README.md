@@ -110,7 +110,18 @@ the admin change their own passwords under `/v1/ws-connect/auth/password`. A pas
 a replacement token and revokes the account's previous tokens. Account and administration
 paths and JSON schemas are in [the WS Connect contract](../../packages/contracts/src/wsConnectAuth.ts).
 
-## Deployment
+Web, desktop and mobile clients use this relay when `T3CODE_WS_CONNECT_URL` points to its
+HTTPS origin in their build configuration. Each account gets a private Library. Active
+accounts in the same database can also share the team Library.
+
+For direct team server access, set `WS_CONNECT_TEAM_HOST_ISSUER` to the relay's canonical
+HTTPS origin and `WS_CONNECT_TEAM_HOST_SIGNING_KEY_FILE` to the absolute path of an
+owner-only PKCS#8 Ed25519 private key file. Keep the signing key stable across restarts.
+Each shared host also needs an approved HTTPS origin reachable by its members, with WebSocket
+upgrades forwarded to T3. Members exchange relay assertions directly on that host.
+[Share a server in WS Connect](../../docs/user/remote-access.md#share-a-server-in-ws-connect)
+
+## Hosted Worker deployment
 
 The relay deploys with the Alchemy CLI (`vp run --filter t3code-relay deploy` is `alchemy deploy`
 in this directory):

@@ -1,4 +1,8 @@
-import { Connection } from "@t3tools/client-runtime/connection";
+import {
+  Connection,
+  TeamHostPlatform,
+  teamHostPlatformFromAccount,
+} from "@t3tools/client-runtime/connection";
 import { ShellSnapshotLoader } from "@t3tools/client-runtime/state/shell";
 import {
   BoundedThreadSnapshotLoader,
@@ -10,12 +14,20 @@ import * as Layer from "effect/Layer";
 import { Atom } from "effect/reactivity";
 
 import { isGuestPage } from "../guestPage";
+import { resolveCloudPublicConfig } from "../cloud/publicConfig";
+import { appAtomRegistry } from "../rpc/atomRegistry";
 
 import * as Runtime from "../lib/runtime";
 import * as BackgroundActivityReporter from "../lib/backgroundActivityReporter";
 import * as ConnectionPlatform from "./platform";
 
 const layerProvidedConnectionPlatform = ConnectionPlatform.layer.pipe(Layer.provide(Runtime.layer));
+const layerTeamHostPlatform = Layer.succeed(
+  TeamHostPlatform,
+  teamHostPlatformFromAccount(resolveCloudPublicConfig(), appAtomRegistry, (input, init) =>
+    globalThis.fetch(input, init),
+  ),
+);
 
 const layerSnapshotLoader = Layer.mergeAll(
   BoundedThreadSnapshotLoader.layer,
@@ -44,6 +56,7 @@ const layerProvidedClientConnection = layerSnapshotLoader.pipe(
     Layer.mergeAll(
       Runtime.layer,
       layerProvidedConnectionPlatform,
+      layerTeamHostPlatform,
       BackgroundActivityReporter.layerObserver,
     ),
   ),

@@ -13,6 +13,7 @@ import {
   requireEnvironmentScope,
 } from "../auth/http.ts";
 import { traceLocalHandlerWork } from "../cloud/traceRelayRequest.ts";
+import { teamHostProject } from "../cloud/TeamHostView.ts";
 import * as ServerRuntimeStartup from "../serverRuntimeStartup.ts";
 import * as ProjectCloneTracker from "./ProjectCloneTracker.ts";
 import * as ProjectService from "./ProjectService.ts";
@@ -45,9 +46,17 @@ export const layer = HttpApiBuilder.group(
         "snapshot",
         Effect.fn("environment.projects.snapshot")(function* (args) {
           yield* annotateEnvironmentRequest(args.endpoint.name);
-          yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+          const session = yield* requireEnvironmentScope(AuthOrchestrationReadScope);
           return yield* projects.snapshot.pipe(
             traceLocalHandlerWork,
+            Effect.map((snapshot) =>
+              session.teamHost === undefined
+                ? snapshot
+                : {
+                    ...snapshot,
+                    projects: snapshot.projects.map(teamHostProject),
+                  },
+            ),
             Effect.catch((cause) => failEnvironmentInternal("project_snapshot_failed", cause)),
           );
         }),

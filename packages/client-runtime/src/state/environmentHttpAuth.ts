@@ -10,8 +10,13 @@ import { withRelayClientTracing } from "@t3tools/shared/relayTracing";
 import { FetchHttpClient, type HttpMethod } from "effect/http";
 
 import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
-import type { PreparedConnection, PreparedHttpAuthorization } from "../connection/model.ts";
+import {
+  ConnectionBlockedError,
+  type PreparedConnection,
+  type PreparedHttpAuthorization,
+} from "../connection/model.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
+import { withTeamHostHttp } from "../connection/teamHostPlatform.ts";
 import * as ManagedRelay from "../relay/managedRelay.ts";
 import {
   executeEnvironmentHttpRequest,
@@ -43,7 +48,7 @@ export function withOrchestrationProtocolHeader(
  * `FetchHttpClient` reads `RequestInit` from the fiber context per request.
  */
 const withEnvironmentRequestInit = <A, E, R>(
-  authorization: PreparedHttpAuthorization | null,
+  authorization: Exclude<PreparedHttpAuthorization, { readonly _tag: "TeamHost" }> | null,
   requestInit: RequestInit | undefined,
   request: Effect.Effect<A, E, R>,
 ): Effect.Effect<A, E, R> => {
@@ -58,7 +63,7 @@ const withEnvironmentRequestInit = <A, E, R>(
 
 const buildEnvironmentAuthHeaders = Effect.fn("environmentHttpAuth.buildEnvironmentAuthHeaders")(
   function* (
-    authorization: PreparedHttpAuthorization | null,
+    authorization: Exclude<PreparedHttpAuthorization, { readonly _tag: "TeamHost" }> | null,
     method: HttpMethod.HttpMethod,
     url: string,
     signer: Option.Option<ManagedRelay.ManagedRelayDpopSigner["Service"]>,
@@ -178,10 +183,67 @@ const executeEnvironmentRequest = Effect.fnUntraced(function* <
   let httpBaseUrl = input.prepared.httpBaseUrl;
   const requestUrlFor = (baseUrl: string) =>
     input.url(makeEnvironmentHttpApiUrlBuilder(baseUrl)[input.group]);
+  const team = input.prepared.httpAuthorization;
+  if (team?._tag === "TeamHost") {
+    const url = requestUrlFor(httpBaseUrl);
+    const deny = team.deny(
+      new ConnectionBlockedError({
+        reason: "authentication",
+        detail: "The host refused the team session.",
+        hop: "server",
+        via: "direct",
+      }),
+    );
+    return yield* team
+      .request(input.method, url, (headers) =>
+        withTeamHostHttp(
+          Effect.gen(function* () {
+            const client = yield* makeEnvironmentHttpApiGroupClient(httpBaseUrl, input.group);
+            return yield* executeEnvironmentHttpRequest(
+              url,
+              input.timeoutMs,
+              input.request({ client, headers }),
+            );
+          }),
+          input.requestInit,
+        ).pipe(
+          Effect.tapError((error) =>
+            error._tag === "EnvironmentAuthInvalidError" ||
+            (error._tag === "RemoteEnvironmentAuthUndeclaredStatusError" &&
+              (error.status === 401 ||
+                error.status === 0 ||
+                (error.status >= 300 && error.status < 400)))
+              ? deny
+              : Effect.void,
+          ),
+          Effect.tap((response) =>
+            input.isUnauthorizedResponse?.(response) === true ? deny : Effect.void,
+          ),
+        ),
+      )
+      .pipe(
+        Effect.catchTags({
+          ConnectionBlockedError: (cause) =>
+            Effect.fail(new RemoteEnvironmentAuthFetchError({ message: cause.message, cause })),
+          ConnectionTransientError: (cause) =>
+            Effect.fail(new RemoteEnvironmentAuthFetchError({ message: cause.message, cause })),
+        }),
+        Effect.timeoutOrElse({
+          duration: input.timeoutMs,
+          orElse: () =>
+            Effect.fail(
+              new RemoteEnvironmentAuthTimeoutError({
+                requestUrl: url,
+                timeoutMs: input.timeoutMs,
+              }),
+            ),
+        }),
+      );
+  }
   return yield* Effect.gen(function* () {
     let rejectedAccessToken: string | undefined;
     for (;;) {
-      let authorization = input.prepared.httpAuthorization;
+      let authorization = team;
       if (authorization?._tag === "Dpop") {
         const remote = input.remoteAuthorization;
         if (remote === undefined || Option.isNone(remote)) {

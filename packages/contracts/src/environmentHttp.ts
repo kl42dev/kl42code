@@ -94,6 +94,14 @@ import {
   RelayEnvironmentMintResponse,
   RelayLinkProofRequest,
 } from "./relay.ts";
+import {
+  TeamHostEnrollRequest,
+  TeamHostEnrollResult,
+  type TeamHostSession,
+  TeamHostState,
+  TeamHostUnenrollRequest,
+  TeamHostUnenrollResult,
+} from "./teamHostAccess.ts";
 
 const OptionalBearerHeaders = Schema.Struct({
   authorization: Schema.optionalKey(Schema.String),
@@ -130,6 +138,7 @@ export type EnvironmentAuthInvalidReason = typeof EnvironmentAuthInvalidReason.T
 
 export const EnvironmentOperationForbiddenReason = Schema.Literals([
   "current_session_revoke_not_allowed",
+  "team_host_route_not_allowed",
 ]);
 export type EnvironmentOperationForbiddenReason = typeof EnvironmentOperationForbiddenReason.Type;
 
@@ -303,6 +312,7 @@ export type EnvironmentHttpCommonError = typeof EnvironmentHttpCommonError.Type;
 const EnvironmentAuthenticationErrors = [
   EnvironmentAuthInvalidError,
   EnvironmentInternalError,
+  EnvironmentOperationForbiddenError,
 ] as const;
 
 export class EnvironmentHttpBadRequestError extends Schema.TaggedError<EnvironmentHttpBadRequestError>()(
@@ -430,6 +440,7 @@ export interface EnvironmentSessionPrincipalShape {
   readonly scopes: ReadonlySet<AuthEnvironmentScope>;
   readonly proofKeyThumbprint?: string;
   readonly expiresAt?: DateTime.DateTime;
+  readonly teamHost?: TeamHostSession;
 }
 
 export class EnvironmentAuthenticatedPrincipal extends Context.Service<
@@ -1050,6 +1061,32 @@ class EnvironmentConnectHttpApi extends HttpApiGroup.make("connect")
     }),
   ) {}
 
+class EnvironmentTeamHostHttpApi extends HttpApiGroup.make("teamHost")
+  .add(
+    HttpApiEndpoint.get("state", "/api/connect/team-host", {
+      headers: OptionalBearerHeaders,
+      success: TeamHostState,
+      error: [...EnvironmentHttpCloudErrors, ...EnvironmentScopedOperationErrors],
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("enroll", "/api/connect/team-host/enroll", {
+      headers: OptionalBearerHeaders,
+      payload: TeamHostEnrollRequest,
+      success: TeamHostEnrollResult,
+      error: [...EnvironmentHttpCloudErrors, ...EnvironmentScopedOperationErrors],
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("unenroll", "/api/connect/team-host/unenroll", {
+      headers: OptionalBearerHeaders,
+      payload: TeamHostUnenrollRequest,
+      success: TeamHostUnenrollResult,
+      error: [...EnvironmentHttpCloudErrors, ...EnvironmentScopedOperationErrors],
+    }),
+  )
+  .middleware(EnvironmentAuthenticatedAuth) {}
+
 // Path tokens and optional body signatures authenticate webhooks; read raw bytes to verify signatures.
 const WebhookParams = Schema.Struct({
   hookId: TrimmedNonEmptyString,
@@ -1079,4 +1116,5 @@ export class EnvironmentHttpApi extends HttpApi.make("environment")
   .add(EnvironmentProjectsHttpApi)
   .add(EnvironmentVoiceHttpApi)
   .add(EnvironmentConnectHttpApi)
+  .add(EnvironmentTeamHostHttpApi)
   .add(EnvironmentWebhooksHttpApi) {}

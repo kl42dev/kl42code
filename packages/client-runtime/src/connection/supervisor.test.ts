@@ -39,7 +39,7 @@ import {
   RelayConnectionTarget,
   SshConnectionTarget,
   type ConnectionAttemptError,
-  type ConnectionTarget,
+  type RuntimeConnectionTarget,
   type NetworkStatus,
   type PreparedConnection,
   type SupervisorConnectionState,
@@ -129,7 +129,7 @@ const PROBE_CAPABLE_CONFIG = {
   environment: { capabilities: { connectionProbe: true } },
 } as ServerConfig;
 
-function preparedFor(target: ConnectionTarget): PreparedConnection {
+function preparedFor(target: RuntimeConnectionTarget): PreparedConnection {
   return { ...PREPARED_CONNECTION, target };
 }
 
@@ -170,15 +170,19 @@ const makeHarness = Effect.fn("TestConnectionHarness.make")(function* (options?:
   readonly networkStatus?: NetworkStatus;
   readonly prepare?: (
     attempt: number,
-    target: ConnectionTarget,
+    target: RuntimeConnectionTarget,
   ) => Effect.Effect<PreparedConnection, ConnectionAttemptError>;
   readonly ready?: (attempt: number) => Effect.Effect<void, ConnectionAttemptError>;
   readonly probe?: (attempt: number) => Effect.Effect<void, ConnectionAttemptError>;
   readonly configEvents?: Stream.Stream<ServerConfigStreamEvent> | undefined;
   readonly initialConfig?: (attempt: number) => Effect.Effect<ServerConfig, ConnectionAttemptError>;
-  readonly checkRoute?: (route: ConnectionRoute) => Effect.Effect<ConnectionDriver.RouteCheck>;
+  readonly checkRoute?: (
+    route: ConnectionRoute<RuntimeConnectionTarget>,
+  ) => Effect.Effect<ConnectionDriver.RouteCheck>;
   readonly checkHost?: (prepared: PreparedConnection) => Effect.Effect<ConnectionDriver.RouteCheck>;
-  readonly preflight?: (route: ConnectionRoute) => Effect.Effect<ConnectionDriver.RoutePreflight>;
+  readonly preflight?: (
+    route: ConnectionRoute<RuntimeConnectionTarget>,
+  ) => Effect.Effect<ConnectionDriver.RoutePreflight>;
   readonly inboundFrames?: Effect.Effect<number>;
 }) {
   const networkStatus = yield* SubscriptionRef.make<NetworkStatus>(
@@ -203,7 +207,9 @@ const makeHarness = Effect.fn("TestConnectionHarness.make")(function* (options?:
     changes: SubscriptionRef.changes(networkStatus),
   });
 
-  const prepare = Effect.fn("TestConnectionDriver.prepare")(function* (target: ConnectionTarget) {
+  const prepare = Effect.fn("TestConnectionDriver.prepare")(function* (
+    target: RuntimeConnectionTarget,
+  ) {
     const attempt = yield* Ref.updateAndGet(prepareCount, (count) => count + 1);
     if (options?.prepare) {
       return yield* options.prepare(attempt, target);
@@ -211,11 +217,11 @@ const makeHarness = Effect.fn("TestConnectionHarness.make")(function* (options?:
     return PREPARED_CONNECTION;
   });
 
-  const checkRoute = (route: ConnectionRoute) =>
+  const checkRoute = (route: ConnectionRoute<RuntimeConnectionTarget>) =>
     options?.checkRoute?.(route) ?? Effect.succeed<ConnectionDriver.RouteCheck>("unchecked");
 
   const connectRoute = Effect.fn("TestConnectionDriver.connectRoute")(function* (
-    target: ConnectionTarget,
+    target: RuntimeConnectionTarget,
     reportProgress: (progress: ConnectionDriver.ConnectionDriverProgress) => Effect.Effect<void>,
   ) {
     yield* reportProgress({ stage: "preparing" });
@@ -253,7 +259,7 @@ const makeHarness = Effect.fn("TestConnectionHarness.make")(function* (options?:
   });
 
   const connect = Effect.fn("TestConnectionDriver.connect")(function* (
-    entry: ConnectionCatalogEntry,
+    entry: ConnectionCatalogEntry<RuntimeConnectionTarget>,
     reportProgress: (progress: ConnectionDriver.ConnectionDriverProgress) => Effect.Effect<void>,
   ) {
     yield* reportProgress({ stage: "preparing" });
@@ -2124,7 +2130,7 @@ describe("EnvironmentSupervisor routes", () => {
     Effect.gen(function* () {
       const lanReachable = yield* Ref.make(false);
       const lanRefuses = yield* Ref.make(true);
-      const checkRoute = (route: ConnectionRoute) =>
+      const checkRoute = (route: ConnectionRoute<RuntimeConnectionTarget>) =>
         route.target._tag === "BearerConnectionTarget"
           ? Ref.get(lanReachable).pipe(
               Effect.map((reachable): ConnectionDriver.RouteCheck =>
@@ -2206,7 +2212,7 @@ describe("EnvironmentSupervisor routes", () => {
         enabled: true,
       };
       const lanReachable = yield* Ref.make(false);
-      const checkRoute = (route: ConnectionRoute) =>
+      const checkRoute = (route: ConnectionRoute<RuntimeConnectionTarget>) =>
         connectionRouteId(route.target) === LAN_TARGET.connectionId
           ? Ref.get(lanReachable).pipe(
               Effect.map((reachable): ConnectionDriver.RouteCheck =>
@@ -2216,7 +2222,7 @@ describe("EnvironmentSupervisor routes", () => {
           : Effect.succeed<ConnectionDriver.RouteCheck>(
               route.target._tag === "BearerConnectionTarget" ? "answered" : "unchecked",
             );
-      const prepare = (target: ConnectionTarget) =>
+      const prepare = (target: RuntimeConnectionTarget) =>
         connectionRouteId(target) === loopbackTarget.connectionId
           ? Effect.fail(hostRefusal())
           : Effect.succeed(preparedFor(target));

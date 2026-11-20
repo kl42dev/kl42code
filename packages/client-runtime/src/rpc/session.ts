@@ -194,7 +194,14 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
     const via = connection.target._tag === "RelayConnectionTarget" ? "relay" : "direct";
     const networkHint = via === "relay" ? ` ${NETWORK_BLOCKING_HINT}` : "";
     const mapRpcError = (error: Parameters<typeof mapSessionRpcError>[0]) =>
-      mapSessionRpcError(error, networkHint, via);
+      connection.target._tag === "TeamHostConnectionTarget" && error._tag === "RpcClientError"
+        ? new ConnectionTransientErrorClass({
+            reason: "transport",
+            detail: "The team host RPC connection was interrupted.",
+            hop: "server",
+            via: "direct",
+          })
+        : mapSessionRpcError(error, networkHint, via);
     yield* Effect.annotateCurrentSpan({
       "connection.environment.id": connection.environmentId,
     });
@@ -337,7 +344,10 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
           if (event.type === "snapshot") {
             // Later snapshots may repeat the first one's serverTime. Record
             // before readiness so the first timers already use its clock.
-            if (!(yield* Deferred.isDone(initialConfigDeferred))) {
+            if (
+              connection.target._tag !== "TeamHostConnectionTarget" &&
+              !(yield* Deferred.isDone(initialConfigDeferred))
+            ) {
               const { serverTime } = event.config;
               recordServerClock(connection.environmentId, {
                 serverTimeMs: serverTime === undefined ? undefined : Date.parse(serverTime),

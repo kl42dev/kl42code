@@ -8,7 +8,14 @@ import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 
-import { decodeRelayJwt, RelayJwtError, signRelayJwt, verifyRelayJwt } from "./relayJwt.ts";
+import {
+  decodeRelayJwt,
+  importRelayPublicKey,
+  RelayJwtError,
+  signRelayJwt,
+  verifyCompactRelaySignature,
+  verifyRelayJwt,
+} from "./relayJwt.ts";
 
 const Claims = Schema.Struct({ sub: Schema.String });
 
@@ -24,6 +31,25 @@ const keyPair = Effect.gen(function* () {
 });
 
 describe("relayJwt", () => {
+  it.effect("checks a compact Ed25519 signature against the expected public key", () =>
+    Effect.gen(function* () {
+      const keys = yield* keyPair;
+      const other = yield* keyPair;
+      const token = Redacted.make(
+        yield* signRelayJwt({
+          privateKey: keys.privateKey,
+          typ: "fixture+jwt",
+          payload: { sub: "user" },
+        }),
+      );
+      const expected = yield* importRelayPublicKey(keys.publicKey);
+      const unrelated = yield* importRelayPublicKey(other.publicKey);
+      expect(yield* verifyCompactRelaySignature(token, expected, "fixture+jwt")).toBe(true);
+      expect(yield* verifyCompactRelaySignature(token, unrelated, "fixture+jwt")).toBe(false);
+      expect(yield* verifyCompactRelaySignature(token, expected, "different+jwt")).toBe(false);
+    }).pipe(Effect.provide(NodeCrypto.layer)),
+  );
+
   it.effect("verifies against the ambient clock and reports claim diagnostics", () =>
     Effect.gen(function* () {
       yield* TestClock.setTime(1_000_000);

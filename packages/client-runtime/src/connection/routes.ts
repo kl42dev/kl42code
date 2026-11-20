@@ -12,7 +12,7 @@ import {
   type ConnectionCatalogEntry,
   type ConnectionRoute,
 } from "./catalog.ts";
-import { BearerConnectionTarget, type ConnectionTarget } from "./model.ts";
+import { BearerConnectionTarget, type RuntimeConnectionTarget } from "./model.ts";
 
 export type ConnectionRouteKind =
   | "relay"
@@ -25,7 +25,7 @@ export type ConnectionRouteKind =
 
 export const RELAY_ROUTE_ID = "relay";
 
-export function connectionRouteId(target: ConnectionTarget): string {
+export function connectionRouteId(target: RuntimeConnectionTarget): string {
   switch (target._tag) {
     case "PrimaryConnectionTarget":
       return "primary";
@@ -34,17 +34,21 @@ export function connectionRouteId(target: ConnectionTarget): string {
     case "BearerConnectionTarget":
     case "SshConnectionTarget":
       return target.connectionId;
+    case "TeamHostConnectionTarget":
+      return target.origin;
   }
 }
 
-export function connectionRoutes(entry: ConnectionCatalogEntry): ReadonlyArray<ConnectionRoute> {
+export function connectionRoutes<Target extends RuntimeConnectionTarget>(
+  entry: ConnectionCatalogEntry<Target>,
+): ReadonlyArray<ConnectionRoute<Target>> {
   return [{ target: entry.target, profile: entry.profile }, ...(entry.alternateRoutes ?? [])];
 }
 
-export function entryWithRoutes(
-  entry: ConnectionCatalogEntry,
-  routes: ReadonlyArray<ConnectionRoute>,
-): ConnectionCatalogEntry {
+export function entryWithRoutes<Target extends RuntimeConnectionTarget>(
+  entry: ConnectionCatalogEntry<Target>,
+  routes: ReadonlyArray<ConnectionRoute<Target>>,
+): ConnectionCatalogEntry<Target> {
   const [first, ...rest] = routes;
   if (first === undefined) {
     throw new Error("A saved environment needs at least one route.");
@@ -58,20 +62,21 @@ export function entryWithRoutes(
   };
 }
 
-export function routeEntry(
-  entry: ConnectionCatalogEntry,
-  route: ConnectionRoute,
-): ConnectionCatalogEntry {
+export function routeEntry<Target extends RuntimeConnectionTarget>(
+  entry: ConnectionCatalogEntry<Target>,
+  route: ConnectionRoute<Target>,
+): ConnectionCatalogEntry<Target> {
   return entryWithRoutes(entry, [route]);
 }
 
-export function routeHttpBaseUrl(route: ConnectionRoute): string | null {
+export function routeHttpBaseUrl(route: ConnectionRoute<RuntimeConnectionTarget>): string | null {
   if (route.target._tag === "PrimaryConnectionTarget") return route.target.httpBaseUrl;
+  if (route.target._tag === "TeamHostConnectionTarget") return route.target.origin;
   const profile = Option.getOrNull(route.profile);
   return profile?._tag === "BearerConnectionProfile" ? profile.httpBaseUrl : null;
 }
 
-function routeHostname(route: ConnectionRoute): string | null {
+function routeHostname(route: ConnectionRoute<RuntimeConnectionTarget>): string | null {
   const httpBaseUrl = routeHttpBaseUrl(route);
   if (httpBaseUrl === null) return null;
   try {
@@ -88,13 +93,16 @@ function directAddressKind(hostname: string, tailscale = false) {
   return isPrivateNetworkHost(hostname) ? "lan" : "public";
 }
 
-export function connectionRouteKind(route: ConnectionRoute): ConnectionRouteKind {
+export function connectionRouteKind(
+  route: ConnectionRoute<RuntimeConnectionTarget>,
+): ConnectionRouteKind {
   switch (route.target._tag) {
     case "RelayConnectionTarget":
       return "relay";
     case "SshConnectionTarget":
       return "ssh";
     case "PrimaryConnectionTarget":
+    case "TeamHostConnectionTarget":
     case "BearerConnectionTarget": {
       const hostname = routeHostname(route);
       if (hostname === null) return "public";
@@ -113,7 +121,7 @@ export function connectionRouteKind(route: ConnectionRoute): ConnectionRouteKind
  * a tailnet one too once Tailscale is down, can belong to another machine after
  * a network change, so an answer from it is not kept.
  */
-export function routeKeepsItsHost(route: ConnectionRoute): boolean {
+export function routeKeepsItsHost(route: ConnectionRoute<RuntimeConnectionTarget>): boolean {
   if (routeHttpBaseUrl(route)?.startsWith("https:") === true) return true;
   return connectionRouteKind(route) === "loopback";
 }
@@ -138,11 +146,11 @@ const ROUTE_KIND_RANK: Record<ConnectionRouteKind, number> = {
   relay: 5,
 };
 
-export function insertRoute(
-  routes: ReadonlyArray<ConnectionRoute>,
-  route: ConnectionRoute,
+export function insertRoute<Target extends RuntimeConnectionTarget>(
+  routes: ReadonlyArray<ConnectionRoute<Target>>,
+  route: ConnectionRoute<Target>,
   { aheadOfSameKind = false }: { readonly aheadOfSameKind?: boolean } = {},
-): ReadonlyArray<ConnectionRoute> {
+): ReadonlyArray<ConnectionRoute<Target>> {
   const kind = connectionRouteKind(route);
   const rank = ROUTE_KIND_RANK[kind];
   const index = routes.findIndex((existing) => {
@@ -341,7 +349,7 @@ export function mergeLearnedRoutes(input: {
 // it was paired that way, so a token paired over HTTPS, loopback, or the
 // tailnet keeps to the transports it was issued for.
 function tokenAllowsPlainHttp(
-  routes: ReadonlyArray<ConnectionRoute>,
+  routes: ReadonlyArray<ConnectionRoute<RuntimeConnectionTarget>>,
   credentialId: string,
 ): boolean {
   const credentialRoute = routes.find((route) => connectionRouteId(route.target) === credentialId);
@@ -359,8 +367,8 @@ function tokenAllowsPlainHttp(
  * so a route learned before this rule existed is refused too.
  */
 export function sendsTokenInClear(
-  routes: ReadonlyArray<ConnectionRoute>,
-  route: ConnectionRoute,
+  routes: ReadonlyArray<ConnectionRoute<RuntimeConnectionTarget>>,
+  route: ConnectionRoute<RuntimeConnectionTarget>,
   tailscale?: boolean,
 ): boolean {
   const profile = Option.getOrNull(route.profile);
@@ -377,7 +385,9 @@ export function sendsTokenInClear(
 }
 
 /** Routes a connect may use: none sends a paired token over plain HTTP it wasn't paired over. */
-export function usableRoutes(entry: ConnectionCatalogEntry): ReadonlyArray<ConnectionRoute> {
+export function usableRoutes<Target extends RuntimeConnectionTarget>(
+  entry: ConnectionCatalogEntry<Target>,
+): ReadonlyArray<ConnectionRoute<Target>> {
   const routes = connectionRoutes(entry);
   return routes.filter((route) => !sendsTokenInClear(routes, route));
 }

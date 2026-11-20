@@ -29,6 +29,32 @@ const v2TableCount = Effect.gen(function* () {
 });
 
 describe("runMigrations", () => {
+  it.effect("adds team provenance to existing auth sessions without reclassifying them", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* runMigrations({ toMigrationInclusive: 98 });
+      yield* sql`
+        INSERT INTO auth_sessions (session_id, subject, scopes, method, issued_at, expires_at)
+        VALUES ('legacy', 'cloud-connect', '["orchestration:read"]', 'dpop-access-token',
+          '2026-01-01T00:00:00.000Z', '2026-01-01T01:00:00.000Z')
+      `;
+      assert.deepStrictEqual(yield* runMigrations(), [[99, "AuthTeamHostAccess"]]);
+      const rows = yield* sql`
+        SELECT session_id, subject, scopes, method, team_enrollment_id FROM auth_sessions
+      `;
+      assert.deepEqual(rows, [
+        {
+          session_id: "legacy",
+          subject: "cloud-connect",
+          scopes: '["orchestration:read"]',
+          method: "dpop-access-token",
+          team_enrollment_id: null,
+        },
+      ]);
+      assert.deepStrictEqual(yield* runMigrations(), []);
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
   it.effect("refuses to start when another migration took a V2 id", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;

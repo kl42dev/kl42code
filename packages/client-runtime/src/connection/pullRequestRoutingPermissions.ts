@@ -8,6 +8,7 @@ import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 
 import type { ConnectionCatalogEntry } from "./catalog.ts";
+import type { RuntimeConnectionTarget } from "./model.ts";
 import { ConnectionBlockedError, type ConnectionAttemptError } from "./model.ts";
 
 export const PullRequestRoutingPermission = Schema.Literals(["off", "read", "read-write"]);
@@ -24,7 +25,9 @@ export type StoredPullRequestRoutingPermission = typeof StoredPullRequestRouting
  * by a server alone. With several routes the key covers all of them, sorted so
  * reordering keeps trust but adding or changing an address revokes it.
  */
-export function pullRequestRoutingConnectionKey(entry: ConnectionCatalogEntry): string | null {
+export function pullRequestRoutingConnectionKey(
+  entry: ConnectionCatalogEntry<RuntimeConnectionTarget>,
+): string | null {
   const routes = [
     { target: entry.target, profile: entry.profile },
     ...(entry.alternateRoutes ?? []),
@@ -38,9 +41,10 @@ export function pullRequestRoutingConnectionKey(entry: ConnectionCatalogEntry): 
 }
 
 function routeConnectionKey(
-  target: ConnectionCatalogEntry["target"],
+  target: RuntimeConnectionTarget,
   routeProfile: ConnectionCatalogEntry["profile"],
 ): string | null {
+  if (target._tag === "TeamHostConnectionTarget") return null;
   const entry = { profile: routeProfile };
   if (target._tag === "RelayConnectionTarget")
     return JSON.stringify([target._tag, target.environmentId]);

@@ -171,6 +171,14 @@
       "types": "./src/relay/index.ts",
       "default": "./src/relay/index.ts"
     },
+    "./relay/team-host-admin": {
+      "types": "./src/relay/teamHostAdmin.ts",
+      "default": "./src/relay/teamHostAdmin.ts"
+    },
+    "./relay/team-host-settings": {
+      "types": "./src/relay/teamHostSettings.ts",
+      "default": "./src/relay/teamHostSettings.ts"
+    },
     "./state/auth": {
       "types": "./src/state/auth.ts",
       "default": "./src/state/auth.ts"

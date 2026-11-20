@@ -88,6 +88,29 @@ opens and approve. The new limit applies the next time you add a machine. If you
 cancel or downgrade T3 Chat, machines you already linked stay linked, but you
 cannot add more until you are under the limit again.
 
+## Share a server in WS Connect
+
+Sign in to your team's WS Connect relay under **Settings → Connections** or
+**Settings → Environments** on mobile. Open a server listed under **Team servers**.
+A grant gives you direct access over one of the host's approved HTTPS addresses,
+including a reachable address on a private network.
+
+**Viewer** can read the host's shared threads. **Trusted Operator** can also send
+messages in existing threads and run agents with the authority of the account
+running T3 Code. Share environments whose projects and thread history are suitable
+for the whole team.
+
+To share a host, open **Manage team servers** as a relay administrator with an
+administrator connection to the host. Enter the HTTPS addresses members can reach
+and choose the highest profile the host will allow. Review the relay key before
+approving on the host. Compare the host key fingerprint in the review with the
+fingerprint shown by the host administrator, then confirm it and complete enrollment.
+Grant each member their profile after the enrollment is active.
+
+Revoking a grant stops renewal. A session already issued expires within its short
+lease. Unlinking on the host ends its active team sessions immediately. Work already
+started by an agent continues on the host.
+
 ## NetBird
 
 Connect the host and client to the same NetBird network. On the desktop host,

@@ -95,13 +95,13 @@ it.each([{ cpu: null, accelerated: 2.1 }, { cpu: 5, accelerated: null }, { accel
       httpBaseUrl: window.location.origin,
       wsBaseUrl: "ws://localhost",
     });
-    const local: PreparedConnection = {
+    const local = {
       ...target,
       target,
       socketUrl: target.wsBaseUrl,
       httpAuthorization: null,
-    };
-    const remote: PreparedConnection = {
+    } satisfies PreparedConnection;
+    const remote = {
       environmentId: EnvironmentId.make("voice-remote"),
       label: "Remote GPU",
       httpBaseUrl: "https://voice.example.test",
@@ -112,8 +112,8 @@ it.each([{ cpu: null, accelerated: 2.1 }, { cpu: 5, accelerated: null }, { accel
         label: "Remote GPU",
         connectionId: "remote",
       }),
-    };
-    let prepared = local;
+    } satisfies PreparedConnection;
+    let prepared: typeof local | typeof remote = local;
     const remoteStatus = deferred<Response>();
     const remoteRequested = deferred<void>();
     const status = {
