@@ -7,6 +7,7 @@ import { layerRemoteHttpClient } from "@t3tools/client-runtime/rpc";
 import * as Dpop from "../features/cloud/dpop";
 import * as ManagedRelayLayer from "../features/cloud/managedRelayLayer";
 import { resolveCloudPublicConfig } from "../features/cloud/publicConfig";
+import { fetchWsConnect } from "../features/cloud/wsConnectFetch";
 import * as Tracing from "../features/observability/tracing";
 import * as NativeWebSocket from "../native/nativeWebSocket";
 import * as Persistence from "../persistence/layer";
@@ -15,24 +16,15 @@ import { whenProtectedDataAvailable } from "./protectedData";
 
 declare const module: { readonly hot?: FoundationHotModule } | undefined;
 
-function configuredRelayUrl(): string {
-  return resolveCloudPublicConfig().relay.url ?? "http://relay.invalid";
-}
-
 const layerHttpClient = layerRemoteHttpClient(fetch);
+const cloudConfig = resolveCloudPublicConfig();
+const layerManagedRelay = cloudConfig.wsConnect?.url
+  ? ManagedRelayLayer.layer(cloudConfig.wsConnect.url, "registry-only").pipe(
+      Layer.provide(layerRemoteHttpClient(fetchWsConnect)),
+    )
+  : ManagedRelayLayer.layer(cloudConfig.relay.url ?? "http://relay.invalid");
 
-type RuntimeLayerSource =
-  | ReturnType<typeof ManagedRelayLayer.layer>
-  | typeof NativeWebSocket.layer
-  | typeof Dpop.layer
-  | typeof layerHttpClient
-  | typeof Persistence.layer
-  | typeof Tracing.layer;
-
-const layerRuntime = Layer.merge(
-  ManagedRelayLayer.layer(configuredRelayUrl()),
-  NativeWebSocket.layer,
-).pipe(
+const layerRuntime = Layer.merge(layerManagedRelay, NativeWebSocket.layer).pipe(
   Layer.provideMerge(Dpop.layer),
   Layer.provideMerge(layerHttpClient),
   Layer.provideMerge(Tracing.layer.pipe(Layer.provide(layerHttpClient))),
@@ -43,13 +35,13 @@ const layerRuntime = Layer.merge(
 );
 
 export const runtime: ManagedRuntime.ManagedRuntime<
-  Layer.Success<RuntimeLayerSource>,
-  Layer.Error<RuntimeLayerSource>
+  Layer.Success<typeof layerRuntime>,
+  Layer.Error<typeof layerRuntime>
 > = ManagedRuntime.make(layerRuntime);
 
 export const layer: Layer.Layer<
-  Layer.Success<RuntimeLayerSource>,
-  Layer.Error<RuntimeLayerSource>
+  Layer.Success<typeof layerRuntime>,
+  Layer.Error<typeof layerRuntime>
 > = Layer.effectContext(runtime.contextEffect);
 
 disposeOnFoundationReplace(typeof module === "undefined" ? undefined : module.hot, () =>

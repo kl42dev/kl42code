@@ -15,6 +15,16 @@ afterEach(() => {
 });
 
 describe("loadRepoEnv", () => {
+  it("keeps an invalid WS Connect deployment explicit without embedding the supplied value", () => {
+    const env = loadRepoEnv({
+      baseEnv: { T3CODE_WS_CONNECT_URL: "https://user:fixture@connect.example.test" },
+      repoRoot: makeTemporaryDirectory(),
+    });
+
+    expect(env.T3CODE_WS_CONNECT_URL).toBe("invalid");
+    expect(env.VITE_T3CODE_WS_CONNECT_URL).toBe("invalid");
+  });
+
   it("applies process, root local, and root precedence in that order", () => {
     const repoRoot = makeTemporaryDirectory();
     NodeFS.writeFileSync(
@@ -36,6 +46,7 @@ describe("loadRepoEnv", () => {
           T3CODE_CLERK_JWT_TEMPLATE: "template_ci",
           T3CODE_CLERK_CLI_OAUTH_CLIENT_ID: "oauth_ci",
           T3CODE_RELAY_URL: "https://ci.example.test",
+          T3CODE_WS_CONNECT_URL: "https://connect.example.test",
         },
         repoRoot,
       }),
@@ -49,6 +60,8 @@ describe("loadRepoEnv", () => {
       EXPO_PUBLIC_CLERK_JWT_TEMPLATE: "template_ci",
       T3CODE_RELAY_URL: "https://ci.example.test",
       VITE_T3CODE_RELAY_URL: "https://ci.example.test",
+      T3CODE_WS_CONNECT_URL: "https://connect.example.test",
+      VITE_T3CODE_WS_CONNECT_URL: "https://connect.example.test",
     });
   });
 });

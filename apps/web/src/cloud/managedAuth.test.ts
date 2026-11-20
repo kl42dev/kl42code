@@ -1,4 +1,7 @@
-import { managedRelaySessionAtom } from "@t3tools/client-runtime/relay";
+import {
+  hostedManagedRelaySessionAtom,
+  managedRelaySessionAtom,
+} from "@t3tools/client-runtime/relay";
 import * as Effect from "effect/Effect";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
@@ -32,7 +35,9 @@ describe("managed relay authentication", () => {
   it("clears all token access synchronously before account cleanup can fail", async () => {
     activateManagedRelayAuthentication("account-1", async () => "account-1-token");
     expect(appAtomRegistry.get(managedRelaySessionAtom)?.accountId).toBe("account-1");
-    const token = await Effect.fromNullishOr(appAtomRegistry.get(managedRelaySessionAtom)).pipe(
+    const token = await Effect.fromNullishOr(
+      appAtomRegistry.get(hostedManagedRelaySessionAtom),
+    ).pipe(
       Effect.flatMap((session) => session.readClerkToken()),
       Effect.runPromise,
     );

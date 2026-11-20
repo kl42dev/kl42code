@@ -64,6 +64,8 @@ export interface SettingsSearchItem {
   readonly releaseChannelOnly?: boolean;
   readonly secretsFeatureOnly?: boolean;
   readonly cloudOnly?: boolean;
+  readonly wsConnectOnly?: boolean;
+  readonly connectRegistryOnly?: boolean;
   readonly environmentOnly?: boolean;
   readonly providerSettingsOnly?: boolean;
   readonly localBackendManagementOnly?: boolean;
@@ -82,6 +84,8 @@ export interface SettingsSearchItem {
 export interface SettingsSearchAvailability {
   readonly localEnvironmentDisabled?: boolean;
   readonly hasCloudPublicConfig: boolean;
+  readonly hasWsConnectConfig?: boolean;
+  readonly hasConnectRegistryConfig?: boolean;
   readonly hasEnvironment: boolean;
   readonly hasProviderSettingsEnvironment: boolean;
   readonly canManageLocalBackend: boolean;
@@ -1387,12 +1391,20 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: ["add pair backend host code ssh config agent tunnel saved t3 connect"],
   },
   {
+    id: "ws-connect-account",
+    title: "WS Connect",
+    to: "/settings/connections",
+    searchTerms: ["account username password sign in sign out users admin"],
+    wsConnectOnly: true,
+  },
+  {
     id: "connect-registry",
     title: "Connect registry",
     to: "/settings/connections",
     searchTerms: [
       "library package revision publish pull import registry projects placements desired selection",
     ],
+    connectRegistryOnly: true,
   },
   {
     id: "load-balancing",
@@ -1577,6 +1589,8 @@ export function filterAvailableSettingsSearchItems(
     (item) =>
       (!item.alternateAppIconsOnly || availability.hasAlternateAppIcons === true) &&
       (!item.cloudOnly || availability.hasCloudPublicConfig) &&
+      (!item.wsConnectOnly || availability.hasWsConnectConfig === true) &&
+      (!item.connectRegistryOnly || availability.hasConnectRegistryConfig === true) &&
       (!item.environmentOnly || availability.hasEnvironment) &&
       (!item.providerSettingsOnly || availability.hasProviderSettingsEnvironment) &&
       (!item.localBackendManagementOnly || availability.canManageLocalBackend) &&

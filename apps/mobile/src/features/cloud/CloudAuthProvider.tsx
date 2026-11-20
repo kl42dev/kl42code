@@ -1,9 +1,12 @@
 import { ClerkProvider, getClerkInstance } from "@clerk/expo";
 import { tokenCache } from "@clerk/expo/token-cache";
-import type { ReactNode } from "react";
+import { useEffect, type ReactNode } from "react";
+import { AppState } from "react-native";
 
+import { whenProtectedDataAvailable } from "../../lib/protectedData";
 import { cloudAccountService, deactivateCloudRelayAccount } from "./cloudAccountService";
 import { resolveCloudPublicConfig } from "./publicConfig";
+import { wsConnectController } from "./wsConnect";
 
 const cloudConfig = resolveCloudPublicConfig();
 // Build-time constant: null when this build has no cloud config.
@@ -20,6 +23,18 @@ if (publishableKey) {
 }
 
 export function CloudAuthProvider(props: { readonly children: ReactNode }) {
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- validates the persisted WS Connect session on startup and app activation
+  useEffect(() => {
+    if (!wsConnectController) return;
+    const { refreshSession } = wsConnectController;
+    const refresh = () => void whenProtectedDataAvailable().then(refreshSession);
+    refresh();
+    const subscription = AppState.addEventListener("change", (state) => {
+      if (state === "active") refresh();
+    });
+    return () => subscription.remove();
+  }, []);
+
   if (!publishableKey) {
     return props.children;
   }

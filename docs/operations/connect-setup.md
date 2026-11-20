@@ -34,6 +34,19 @@ Copy `infra/relay/.env.example` to `infra/relay/.env` for relay deployment setti
 Deploy `prod` before personal stages because it owns the retained database that their branches
 depend on. The stack's `PublishClientConfig` action writes the resulting relay URL back to the root `.env`.
 
+### Self-hosted WS Connect clients
+
+Set the public `T3CODE_WS_CONNECT_URL=https://connect.example.com` before building the web, desktop
+or mobile client. Use an HTTPS origin. Serve the identity and Registry routes at that origin
+without redirects. When the web or desktop renderer uses a separate origin, allow it through
+CORS for the identity and Registry routes. This setting selects password auth even when Clerk
+config is present. Only the origin belongs in build configuration.
+
+Open **Settings → Connections → WS Connect** on web or desktop, or **Settings → Environments →
+WS Connect** on mobile. Sign in with an account created by the installation administrator. The
+Connect registry opens that account's private Library. Web and desktop require signing in again
+after a reload. Mobile saves its token in the device's secure storage.
+
 ## CLI OAuth application
 
 In Clerk's OAuth applications settings:

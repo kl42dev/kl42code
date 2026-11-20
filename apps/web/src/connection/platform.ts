@@ -21,7 +21,10 @@ import {
 } from "@t3tools/client-runtime/connection";
 import { bootstrapRemoteBearerSession } from "@t3tools/client-runtime/authorization";
 import { fetchRemoteEnvironmentDescriptor } from "@t3tools/client-runtime/environment";
-import { managedRelayAccountChanges, managedRelaySessionAtom } from "@t3tools/client-runtime/relay";
+import {
+  managedRelayAccountChanges,
+  hostedManagedRelaySessionAtom,
+} from "@t3tools/client-runtime/relay";
 import { EnvironmentRpcRequestObserver } from "@t3tools/client-runtime/rpc";
 import {
   AuthStandardClientScopes,
@@ -349,10 +352,10 @@ const layerCapabilities = Layer.effectContext(
     });
     const cloudSession = ClientCapabilities.CloudSession.of({
       identity: Effect.sync(() =>
-        Option.fromNullishOr(appAtomRegistry.get(managedRelaySessionAtom)),
+        Option.fromNullishOr(appAtomRegistry.get(hostedManagedRelaySessionAtom)),
       ),
       clerkToken: Effect.gen(function* () {
-        const session = appAtomRegistry.get(managedRelaySessionAtom);
+        const session = appAtomRegistry.get(hostedManagedRelaySessionAtom);
         if (session === null) {
           return yield* new ConnectionBlockedError({
             reason: "authentication",

@@ -1,9 +1,10 @@
 import { EnvironmentTransferPanel } from "./EnvironmentTransferPanel";
 import { ConnectRegistrySettings } from "./components/ConnectRegistrySettings";
+import { WsConnectAccountSettings } from "./components/WsConnectAccountSettings";
 import { ScreenScrollView as ScrollView } from "../../components/ui/ScreenScrollView";
 import { useNavigation } from "@react-navigation/native";
 import { useAtomValue } from "@effect/atom-react";
-import { managedRelaySessionAtom } from "@t3tools/client-runtime/relay";
+import { hostedManagedRelaySessionAtom } from "@t3tools/client-runtime/relay";
 import type { EnvironmentId } from "@t3tools/contracts";
 import { useRef, useState } from "react";
 import { RefreshControl } from "../../components/ui/RefreshControl";
@@ -48,7 +49,7 @@ export function SettingsEnvironmentsRouteScreen() {
     ? SHOWCASE_CONNECTED_CLOUD_ENVIRONMENTS
     : environmentSections.connectedCloudEnvironments;
   const headerIconColor = useUniwindTheme()["--color-icon"];
-  const relaySession = useAtomValue(managedRelaySessionAtom);
+  const relaySession = useAtomValue(hostedManagedRelaySessionAtom);
   const refreshRelayEnvironments = useAtomCommand(
     relayEnvironmentDiscovery.refresh,
     "relay environment refresh",
@@ -116,6 +117,7 @@ export function SettingsEnvironmentsRouteScreen() {
         alwaysBounceVertical
         contentInsetAdjustmentBehavior="automatic"
         showsVerticalScrollIndicator={false}
+        keyboardShouldPersistTaps="handled"
         className="flex-1"
         contentContainerClassName="px-5 pt-4"
         contentContainerStyle={{
@@ -159,6 +161,7 @@ export function SettingsEnvironmentsRouteScreen() {
             navigation.navigate("SettingsEnvironmentNew", { routeFor: environmentId })
           }
         />
+        <WsConnectAccountSettings />
         <ConnectRegistrySettings />
         <PullRequestRoutingSettings />
       </ScrollView>

@@ -1,4 +1,5 @@
 import type { EnvironmentId } from "@t3tools/contracts";
+import { RelayAuthInvalidError } from "@t3tools/contracts/relay";
 import { decodeRelayJwt } from "@t3tools/shared/relayJwt";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -6,6 +7,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as HttpClientError from "effect/http/HttpClientError";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 
 import { findErrorTraceId } from "../errors/errorTrace.ts";
@@ -22,10 +24,20 @@ const CLERK_TOKEN_READ_TIMEOUT_MS = 4_000;
 const CLERK_TOKEN_READ_ATTEMPTS = 3;
 const isManagedRelayRequestFailedError = Schema.is(ManagedRelay.ManagedRelayRequestFailedError);
 
-export interface ManagedRelaySession {
+interface HostedManagedRelaySession {
+  readonly kind: "clerk";
   readonly accountId: string;
   readonly readClerkToken: () => Effect.Effect<string | null, ManagedRelaySessionError>;
 }
+
+interface WsConnectManagedRelaySession {
+  readonly kind: "ws-connect";
+  readonly accountId: string;
+  readonly readAccessToken: () => Effect.Effect<string | null>;
+  readonly onUnauthorized: (token: string) => void;
+}
+
+export type ManagedRelaySession = HostedManagedRelaySession | WsConnectManagedRelaySession;
 
 export interface ManagedRelaySessionInput {
   readonly accountId: string;
@@ -68,9 +80,19 @@ export const managedRelaySessionAtom = Atom.make<ManagedRelaySession | null>(nul
   Atom.withLabel("managed-relay:session"),
 );
 
-const managedRelaySessionControls = new WeakMap<ManagedRelaySession, ManagedRelaySessionControl>();
+export const hostedManagedRelaySessionAtom = Atom.make((get) => {
+  const session = get(managedRelaySessionAtom);
+  return session?.kind === "clerk" ? session : null;
+}).pipe(Atom.withLabel("managed-relay:hosted-session"));
 
-export function createManagedRelaySession(input: ManagedRelaySessionInput): ManagedRelaySession {
+const managedRelaySessionControls = new WeakMap<
+  HostedManagedRelaySession,
+  ManagedRelaySessionControl
+>();
+
+export function createManagedRelaySession(
+  input: ManagedRelaySessionInput,
+): HostedManagedRelaySession {
   let cachedToken: { readonly token: string; readonly expiresAtMillis: number } | null = null;
   let pendingToken: {
     readonly operation: Promise<string | null>;
@@ -121,7 +143,8 @@ export function createManagedRelaySession(input: ManagedRelaySessionInput): Mana
     }
   };
 
-  const session: ManagedRelaySession = {
+  const session: HostedManagedRelaySession = {
+    kind: "clerk",
     accountId: input.accountId,
     readClerkToken: Effect.fn("clientRuntime.managedRelaySession.readClerkToken")(function* () {
       for (let attempt = 0; attempt < CLERK_TOKEN_READ_ATTEMPTS; attempt += 1) {
@@ -162,7 +185,7 @@ export function setManagedRelaySession(
     }
     return;
   }
-  if (current?.accountId === input.accountId) {
+  if (current?.kind === "clerk" && current.accountId === input.accountId) {
     const control = managedRelaySessionControls.get(current);
     if (control) {
       // Clerk can replace its token reader during routine same-account refreshes.
@@ -177,17 +200,17 @@ export function setManagedRelaySession(
 export function managedRelayAccountChanges(
   registry: AtomRegistry.AtomRegistry,
 ): Stream.Stream<string | null> {
-  return AtomRegistry.toStream(registry, managedRelaySessionAtom).pipe(
+  return AtomRegistry.toStream(registry, hostedManagedRelaySessionAtom).pipe(
     Stream.map((session) => session?.accountId ?? null),
     Stream.changes,
     Stream.drop(1),
   );
 }
 
-function readSessionClerkToken(
+function requireSessionToken(
   session: ManagedRelaySession,
 ): Effect.Effect<string, ManagedRelaySessionError> {
-  return session.readClerkToken().pipe(
+  return (session.kind === "clerk" ? session.readClerkToken() : session.readAccessToken()).pipe(
     Effect.filterOrFail(
       (token): token is string => Boolean(token),
       () =>
@@ -203,14 +226,16 @@ function requireSessionClerkToken(
   accountId: string,
   action: string,
 ): Effect.Effect<string, ManagedRelaySessionError> {
-  const session = registry.get(managedRelaySessionAtom);
+  const session = registry.get(hostedManagedRelaySessionAtom);
   if (!session || session.accountId !== accountId) {
     return Effect.fail(
       new ManagedRelaySessionError({ message: `Sign in to T3 Connect before ${action}.` }),
     );
   }
-  return readSessionClerkToken(session);
+  return requireSessionToken(session);
 }
+
+const isRelayAuthInvalid = Schema.is(RelayAuthInvalidError);
 
 export const withConnectRegistry = Effect.fn("clientRuntime.connectRegistry.withAccount")(
   function* <A, E, R>(
@@ -229,17 +254,25 @@ export const withConnectRegistry = Effect.fn("clientRuntime.connectRegistry.with
         message: "The Connect registry is unavailable.",
       });
     }
+    if (!session || session.accountId !== accountId) {
+      return yield* new ManagedRelaySessionError({
+        message: "Sign in to T3 Connect before using the Connect registry.",
+      });
+    }
     const requireCurrentSession = () =>
       registry.get(managedRelaySessionAtom) === session
         ? Effect.void
         : Effect.fail(new ManagedRelaySessionError({ message: "The T3 Connect account changed." }));
-    const token = yield* requireSessionClerkToken(
-      registry,
-      accountId,
-      "using the Connect registry",
-    );
+    const token = yield* requireSessionToken(session);
     yield* requireCurrentSession();
     const value = yield* request(registryClient, { authorization: `Bearer ${token}` }).pipe(
+      Effect.tapError((error) =>
+        session.kind === "ws-connect" &&
+        (isRelayAuthInvalid(error) ||
+          (HttpClientError.isHttpClientError(error) && error.response?.status === 401))
+          ? Effect.sync(() => session.onUnauthorized(token))
+          : Effect.void,
+      ),
       Effect.timeoutOrElse({
         duration: "30 seconds",
         orElse: () =>
@@ -293,7 +326,7 @@ function requireClerkToken(
   get: Atom.AtomContext,
   accountId: string,
 ): Effect.Effect<string, ManagedRelaySessionError> {
-  const session = get(managedRelaySessionAtom);
+  const session = get(hostedManagedRelaySessionAtom);
   if (!session || session.accountId !== accountId) {
     return Effect.fail(
       new ManagedRelaySessionError({
@@ -301,7 +334,7 @@ function requireClerkToken(
       }),
     );
   }
-  return readSessionClerkToken(session);
+  return requireSessionToken(session);
 }
 
 function describeManagedRelayFailure(cause: Cause.Cause<unknown>): {
