@@ -165,6 +165,10 @@ export class PackageLibrary extends Context.Service<
       readonly projectId: ProjectId;
       readonly entries: ReadonlyArray<LibrarySelectionEntry>;
     }) => Effect.Effect<LibrarySelectionPreview, SelectionResolveError>;
+    /** Resolves entries not stored here, such as a repository declaration, against local revisions. */
+    readonly resolveSelectionEntries: (input: {
+      readonly entries: ReadonlyArray<LibrarySelectionEntry>;
+    }) => Effect.Effect<ReturnType<typeof resolveSelection>, SelectionResolveError>;
     /** Replaces the selection only when `expectedGeneration` is current and nothing conflicts. */
     readonly applyProjectSelection: (input: {
       readonly projectId: ProjectId;
@@ -718,9 +722,17 @@ const make = Effect.gen(function* () {
         updatedAt: null,
       } satisfies LibraryProjectSelection;
     }
-    return yield* decodeSelection(new TextDecoder().decode(bytes.value)).pipe(
+    const saved = yield* decodeSelection(new TextDecoder().decode(bytes.value)).pipe(
       Effect.mapError(storageError("read", target)),
     );
+    // The file name is a hash of the ID; a copied file must not hand over another project's pins.
+    if (saved.projectId !== projectId) {
+      return yield* storageError(
+        "read",
+        target,
+      )(new Error("The saved selection belongs to another project."));
+    }
+    return saved;
   });
 
   const resolveEntries = Effect.fn("PackageLibrary.resolveEntries")(function* (
@@ -757,14 +769,6 @@ const make = Effect.gen(function* () {
     "PackageLibrary.resolveProjectSelection",
   )(function* ({ projectId }) {
     const saved = yield* readSelection(projectId);
-    // The file name is a hash of the ID; a copied file must not hand over another project's pins.
-    if (saved.projectId !== projectId) {
-      return yield* new LibraryStorageError({
-        operation: "read",
-        path: selectionPath(projectId),
-        cause: new Error("The saved selection belongs to another project."),
-      });
-    }
     const resolved = yield* resolveEntries(saved.entries);
     if (resolved.conflicts.length > 0) {
       return yield* new LibrarySelectionConflictError({ projectId, conflicts: resolved.conflicts });
@@ -826,6 +830,9 @@ const make = Effect.gen(function* () {
     getProjectSelection,
     resolveProjectSelection,
     previewProjectSelection,
+    resolveSelectionEntries: Effect.fn("PackageLibrary.resolveSelectionEntries")(({ entries }) =>
+      resolveEntries(entries),
+    ),
     applyProjectSelection,
   });
 });

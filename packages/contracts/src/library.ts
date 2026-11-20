@@ -1,5 +1,11 @@
 import * as Schema from "effect/Schema";
-import { IsoDateTime, NonNegativeInt, ProjectId, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import {
+  IsoDateTime,
+  NonNegativeInt,
+  PositiveInt,
+  ProjectId,
+  TrimmedNonEmptyString,
+} from "./baseSchemas.ts";
 
 // Portable records (package revisions, component references, selection entries) keep the same
 // identity on every environment and may later travel over environment links or to a registry.
@@ -295,3 +301,33 @@ export const LibrarySelectionPreview = Schema.Struct({
   conflicts: Schema.Array(LibrarySelectionConflict),
 });
 export type LibrarySelectionPreview = typeof LibrarySelectionPreview.Type;
+
+/** Tracked lock beside `t3.json`; it reproduces the file's `library.selection` from local revisions. */
+export const LIBRARY_REPOSITORY_LOCK_FILE = "t3.library.lock.json";
+
+/** The `library` key of a repository's `t3.json`: a source-controlled desired selection. */
+export const LibraryRepositoryDeclaration = Schema.Struct({
+  selection: Schema.Array(LibrarySelectionEntry)
+    .annotate({
+      description:
+        "Exact package revisions (and optionally components) agents in this checkout use. A project selection saved in T3 Code overrides it. Requires t3.library.lock.json and the revisions in the environment's library; nothing is downloaded.",
+    })
+    .check(Schema.isMaxLength(1024)),
+}).annotate({
+  description: "Library packages this repository's checkouts use.",
+});
+export type LibraryRepositoryDeclaration = typeof LibraryRepositoryDeclaration.Type;
+
+/**
+ * Portable, tracked lock for a repository declaration: no project IDs, paths, times or secrets.
+ * `digest` covers every other field; `selectionDigest` ties it to the declared entries.
+ */
+export const LibraryRepositoryLock = Schema.Struct({
+  schemaVersion: Schema.Literal(1),
+  /** Increments each time the lock is written; a write names the generation it replaces. */
+  generation: PositiveInt,
+  selectionDigest: LibraryContentDigest,
+  locked: Schema.Array(LibraryLockedComponent),
+  digest: LibraryContentDigest,
+});
+export type LibraryRepositoryLock = typeof LibraryRepositoryLock.Type;
