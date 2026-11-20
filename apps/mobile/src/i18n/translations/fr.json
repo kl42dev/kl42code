@@ -130,5 +130,14 @@
   "35e214388115131c": "Déplacer vers un groupe",
   "044e52b0dfc493e3": "Déplacer le projet vers un groupe",
   "13753e93de46200a": "Sans groupe",
-  "8a1623c961a8b44f": "Nouveau groupe…"
+  "8a1623c961a8b44f": "Nouveau groupe…",
+  "3fb1bb95c6d88d69": "Transférer la révision exacte",
+  "234fd79fc3401e97": "Vérifier le transfert vers {environment}",
+  "9a5447a908f69afb": "Liez une destination dans Connexions avant le transfert.",
+  "4597000fc3be981b": "Vérifiez chaque fichier avant de l’envoyer. Les noms évoquant des identifiants sont refusés ; vérifiez que le contenu ne contient pas de secrets par erreur. Le transfert ajoute uniquement cette révision à la bibliothèque de destination.",
+  "106259c43a70e643": "Révisions de destination",
+  "ba01a7e397fb81fb": "Envoyer la révision vérifiée",
+  "f450bd76157ab4c3": "Annuler le transfert",
+  "d14cedb5e3166852": "Échec du transfert. Vérifiez les autorisations, la connexion et la compatibilité du serveur, puis vérifiez à nouveau le transfert.",
+  "991189fd4f323414": "Révision disponible dans la bibliothèque de destination"
 }

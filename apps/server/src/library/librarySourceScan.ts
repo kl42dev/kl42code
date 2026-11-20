@@ -41,7 +41,7 @@ const SENSITIVE_NAME_PATTERNS = [
 ];
 
 // Case-insensitive volumes serve `.ENV` as `.env`, so match the folded name, like the collision key.
-const isSensitiveName = (name: string) => {
+export const isSensitiveName = (name: string) => {
   const folded = name.toLowerCase();
   return SENSITIVE_NAME_PATTERNS.some((pattern) => pattern.test(folded));
 };

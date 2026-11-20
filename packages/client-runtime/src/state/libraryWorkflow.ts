@@ -9,6 +9,7 @@ import {
   type LibraryImportView,
   type LibraryInspectionView,
   type LibraryRevisionView,
+  type LibraryTransferPreview,
 } from "@t3tools/contracts/libraryRpc";
 import type {
   LibraryPackageSummary,
@@ -250,6 +251,86 @@ export function createLibraryWorkflow({
               : null,
           review: null,
         });
+      }),
+  };
+}
+
+export const supportsLibraryPortable = (
+  config: Pick<ServerConfig, "libraryPortable"> | null | undefined,
+) => config?.libraryPortable === 1;
+
+export function createLibraryTransferWorkflow({
+  commands,
+  registry,
+  environmentId,
+  available,
+}: {
+  readonly commands: Commands;
+  readonly registry: AtomRegistry.AtomRegistry;
+  readonly environmentId: EnvironmentId;
+  readonly available: () => boolean;
+}) {
+  let state: {
+    readonly busy: boolean;
+    readonly review: LibraryTransferPreview | null;
+    readonly result: LibraryImportView | null;
+    readonly error: boolean;
+  } = { busy: false, review: null, result: null, error: false };
+  const listeners = new Set<() => void>();
+  const update = (patch: Partial<typeof state>) => {
+    state = { ...state, ...patch };
+    for (const listener of listeners) listener();
+  };
+  const value = <A, E>(result: AtomCommandResult<A, E>) => {
+    if (result._tag === "Success") return result.value;
+    throw squashAtomCommandFailure(result);
+  };
+  const run = async (operation: () => Promise<void>) => {
+    if (state.busy || !available()) return;
+    update({ busy: true, error: false, result: null });
+    try {
+      await operation();
+    } catch {
+      update({ error: true, review: null });
+    } finally {
+      update({ busy: false });
+    }
+  };
+  return {
+    getSnapshot: () => state,
+    subscribe: (listener: () => void) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    cancel: () => {
+      if (!state.busy) update({ review: null, error: false });
+    },
+    preview: (input: Parameters<Commands["previewTransfer"]["run"]>[1]["input"]) =>
+      run(async () => {
+        update({ review: null });
+        const review = value(
+          await commands.previewTransfer.run(registry, { environmentId, input }),
+        );
+        update({ review });
+      }),
+    confirm: () =>
+      run(async () => {
+        if (!state.review) return;
+        const input = state.review.destination;
+        const result = value(
+          await commands.transfer.run(registry, {
+            environmentId,
+            input: {
+              packageId: input.packageId,
+              revisionId: input.revisionId,
+              destinationEnvironmentId: input.destinationEnvironmentId,
+              confirmed: true,
+            },
+          }),
+        );
+        update({ review: null, result });
       }),
   };
 }

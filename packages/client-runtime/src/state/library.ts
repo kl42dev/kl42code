@@ -5,6 +5,26 @@ import { createEnvironmentRpcCommand } from "./runtime.ts";
 
 export function createLibraryCommands<R, E>(runtime: Atom.AtomRuntime<EnvironmentRegistry | R, E>) {
   return {
+    previewExport: createEnvironmentRpcCommand(runtime, {
+      label: "library:previewExport",
+      tag: WS_METHODS.libraryPreviewExport,
+    }),
+    exportRevision: createEnvironmentRpcCommand(runtime, {
+      label: "library:exportRevision",
+      tag: WS_METHODS.libraryExportRevision,
+    }),
+    importRevision: createEnvironmentRpcCommand(runtime, {
+      label: "library:importRevision",
+      tag: WS_METHODS.libraryImportRevision,
+    }),
+    previewTransfer: createEnvironmentRpcCommand(runtime, {
+      label: "library:previewTransfer",
+      tag: WS_METHODS.libraryPreviewTransfer,
+    }),
+    transfer: createEnvironmentRpcCommand(runtime, {
+      label: "library:transfer",
+      tag: WS_METHODS.libraryTransfer,
+    }),
     list: createEnvironmentRpcCommand(runtime, {
       label: "library:list",
       tag: WS_METHODS.libraryList,

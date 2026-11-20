@@ -1,3 +1,6 @@
+import * as LibraryPeerReceiver from "./library/LibraryPeerReceiver.ts";
+import * as LibraryTransfer from "./library/LibraryTransfer.ts";
+import * as LibraryHttp from "./library/http.ts";
 import * as LibraryManagement from "./library/LibraryManagement.ts";
 import * as PackageLibrary from "./library/PackageLibrary.ts";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
@@ -861,6 +864,7 @@ const layerMakeRoutes = Layer.mergeAll(
     ServerHttp.layerAssetRoute,
     ServerHttp.layerAttachmentUploadRoute,
     GuestHttp.layer,
+    LibraryHttp.layer.pipe(Layer.provide(LibraryPeerReceiver.layer)),
     DeviceHubProxy.layer,
     ServerBrowserStream.routeLayer,
     ServerHttp.layerStaticAndDevRoute,
@@ -886,6 +890,7 @@ const layerMakeRoutes = Layer.mergeAll(
   Layer.provide(RemoteDelegation.layer.pipe(Layer.provide(ProjectionStoreV2.layer))),
   // Links agents ask for: shown in a thread from /mcp, answered over WebSocket.
   Layer.provide(PeerLinkRequests.layer),
+  Layer.provide(layerLibraryManagement),
   // Share the service so HTTP/WS clients single-flight reads and invalidate each other's cached patches.
   Layer.provide(layerPullRequestService),
   Layer.provide(layerThreadIssueService),
@@ -1366,6 +1371,7 @@ const layerMakeServer = Layer.unwrap(
     );
 
     return layerServerApplication.pipe(
+      Layer.provide(LibraryTransfer.layer.pipe(Layer.provide(PeerLinks.layer))),
       Layer.provide(CloudLink.layer.pipe(Layer.provideMerge(ConnectReachability.layer))),
       Layer.provideMerge(layerRuntimeServices),
       Layer.provideMerge(

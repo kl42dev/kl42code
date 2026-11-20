@@ -688,6 +688,17 @@ it.effect("rejects protected unary and streamed RPCs outside a guarded command",
 
 it.effect.each([
   { method: WS_METHODS.libraryInspect, required: [AuthFilesystemReadScope] },
+  { method: WS_METHODS.libraryPreviewExport, required: [AuthFilesystemReadScope] },
+  { method: WS_METHODS.libraryExportRevision, required: [AuthFilesystemReadScope] },
+  { method: WS_METHODS.libraryImportRevision, required: [AuthSettingsWriteScope] },
+  {
+    method: WS_METHODS.libraryPreviewTransfer,
+    required: [AuthFilesystemReadScope, AuthSettingsWriteScope],
+  },
+  {
+    method: WS_METHODS.libraryTransfer,
+    required: [AuthFilesystemReadScope, AuthSettingsWriteScope],
+  },
   { method: WS_METHODS.libraryImport, required: [AuthFilesystemReadScope, AuthSettingsWriteScope] },
   { method: WS_METHODS.libraryCommitSelection, required: [AuthSettingsWriteScope] },
 ])("checks distinct Library grants on the destination for $method", ({ method, required }) =>

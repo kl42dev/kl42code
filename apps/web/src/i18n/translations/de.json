@@ -172,5 +172,14 @@
   "742231470d0c244c": "Neue Gruppe",
   "3070a60b00ad489a": "Name",
   "00ad8aeed0a6c461": "Abbrechen",
-  "3d967ad4a4db85f2": "Erstellen und verschieben"
+  "3d967ad4a4db85f2": "Erstellen und verschieben",
+  "3fb1bb95c6d88d69": "Exakte Revision übertragen",
+  "234fd79fc3401e97": "Übertragung nach {environment} prüfen",
+  "9a5447a908f69afb": "Verknüpfen Sie vor der Übertragung ein Ziel unter Verbindungen.",
+  "4597000fc3be981b": "Prüfen Sie vor dem Senden jede Datei. Namen, die auf Zugangsdaten hinweisen, werden abgelehnt; prüfen Sie den Dateiinhalt auf versehentlich enthaltene Geheimnisse. Die Übertragung fügt diese Revision nur der Bibliothek des Ziels hinzu.",
+  "106259c43a70e643": "Revisionen am Ziel",
+  "ba01a7e397fb81fb": "Geprüfte Revision senden",
+  "f450bd76157ab4c3": "Übertragung abbrechen",
+  "d14cedb5e3166852": "Übertragung fehlgeschlagen. Prüfen Sie Berechtigungen, Verbindung und Serverunterstützung und prüfen Sie die Übertragung erneut.",
+  "991189fd4f323414": "Revision in der Zielbibliothek verfügbar"
 }

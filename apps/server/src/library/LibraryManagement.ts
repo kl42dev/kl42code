@@ -6,6 +6,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as ProjectService from "../project/ProjectService.ts";
+import { checkPortableFiles } from "./libraryPortable.ts";
 import * as PackageLibrary from "./PackageLibrary.ts";
 
 // The wire error deliberately contains no cause, source path, defect text or stored payload.
@@ -16,6 +17,8 @@ const wireError = (error: {
   readonly conflicts?: LibraryRpc.LibraryOperationError["conflicts"];
 }) => {
   switch (error._tag) {
+    case "LibraryPortableInvalidError":
+      return new LibraryRpc.LibraryOperationError({ reason: "portable-invalid" });
     case "LibrarySourceChangedError":
       return new LibraryRpc.LibraryOperationError({ reason: "source-changed" });
     case "LibrarySelectionStaleError":
@@ -53,6 +56,18 @@ type Input<S extends { readonly Type: unknown }> = S["Type"];
 export class LibraryManagement extends Context.Service<
   LibraryManagement,
   {
+    readonly previewExport: (
+      input: Input<typeof LibraryRpc.LibraryRevisionInput>,
+    ) => Effect.Effect<LibraryRpc.LibraryInspectionView, LibraryRpc.LibraryOperationError>;
+    readonly exportRevision: (
+      input: Input<typeof LibraryRpc.LibraryExportInput>,
+    ) => Effect.Effect<
+      import("@t3tools/contracts/libraryPortable").LibraryPortableRevision,
+      LibraryRpc.LibraryOperationError
+    >;
+    readonly importRevision: (
+      input: Input<typeof LibraryRpc.LibraryPortableImportInput>,
+    ) => Effect.Effect<LibraryRpc.LibraryImportView, LibraryRpc.LibraryOperationError>;
     readonly list: () => Effect.Effect<
       ReadonlyArray<LibraryRpc.LibraryPackageSummary>,
       LibraryRpc.LibraryOperationError
@@ -124,6 +139,28 @@ const make = Effect.gen(function* () {
     return { summary, components: revision.components };
   });
   return LibraryManagement.of({
+    previewExport: Effect.fn("LibraryManagement.previewExport")(function* (input) {
+      yield* library.openRevision({ ...input, portable: true });
+      const { revision, summary } = yield* library.getRevision(input);
+      yield* checkPortableFiles(revision.files);
+      yield* library.verifyRevision(input);
+      return {
+        summary,
+        components: revision.components,
+        files: revision.files,
+        excluded: [],
+        alreadyImported: true,
+        sameVersionRevisions: [],
+      };
+    }, Effect.mapError(wireError)),
+    exportRevision: Effect.fn("LibraryManagement.exportRevision")((input) =>
+      library.exportPortable(input).pipe(Effect.mapError(wireError)),
+    ),
+    importRevision: Effect.fn("LibraryManagement.importRevision")(function* (input) {
+      const result = yield* library.importPortable(input).pipe(Effect.mapError(wireError));
+      const revision = yield* readRevision(result.revision);
+      return { ...revision, repairedFileCount: result.repairedPaths.length };
+    }),
     list: Effect.fn("LibraryManagement.list")(() =>
       library.listPackages().pipe(Effect.mapError(wireError)),
     ),

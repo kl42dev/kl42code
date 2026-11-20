@@ -1,3 +1,4 @@
+import * as LibraryTransfer from "./library/LibraryTransfer.ts";
 import * as LibraryManagement from "./library/LibraryManagement.ts";
 import * as ProjectSetupService from "./project/ProjectSetupService.ts";
 import { OrchestrationDispatchCommandError } from "@t3tools/contracts";
@@ -1455,6 +1456,7 @@ export const layerWsRpc = (
       const projectStore = yield* ProjectStore.ProjectStoreV2;
       const projectService = yield* ProjectService.ProjectService;
       const library = yield* LibraryManagement.LibraryManagement;
+      const libraryTransfer = yield* LibraryTransfer.LibraryTransfer;
       const projectSetup = yield* ProjectSetupService.ProjectSetupService;
       const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
       const scratchThreadPromotion = yield* ScratchThreadPromotion.ScratchThreadPromotion;
@@ -1864,6 +1866,7 @@ export const layerWsRpc = (
           environment,
           auth,
           libraryManagement: 1 as const,
+          libraryPortable: 1 as const,
           cwd: config.cwd,
           hostname: yield* HostProcess.Hostname,
           keybindingsConfigPath: config.keybindingsConfigPath,
@@ -2952,6 +2955,11 @@ export const layerWsRpc = (
         [WS_METHODS.libraryGetSelection]: (input) => library.getSelection(input),
         [WS_METHODS.libraryPreviewSelection]: (input) => library.previewSelection(input),
         [WS_METHODS.libraryCommitSelection]: (input) => library.commitSelection(input),
+        [WS_METHODS.libraryPreviewExport]: (input) => library.previewExport(input),
+        [WS_METHODS.libraryExportRevision]: (input) => library.exportRevision(input),
+        [WS_METHODS.libraryImportRevision]: (input) => library.importRevision(input),
+        [WS_METHODS.libraryPreviewTransfer]: (input) => libraryTransfer.preview(input),
+        [WS_METHODS.libraryTransfer]: (input) => libraryTransfer.send(input),
         [WS_METHODS.libraryList]: () => library.list(),
         [WS_METHODS.projectSetupInspect]: (input) => projectSetup.inspect(input),
         [WS_METHODS.projectSetupPreview]: (input) => projectSetup.preview(input),

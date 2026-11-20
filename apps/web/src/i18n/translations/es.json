@@ -172,5 +172,14 @@
   "742231470d0c244c": "Nuevo grupo",
   "3070a60b00ad489a": "Nombre",
   "00ad8aeed0a6c461": "Cancelar",
-  "3d967ad4a4db85f2": "Crear y mover"
+  "3d967ad4a4db85f2": "Crear y mover",
+  "3fb1bb95c6d88d69": "Transferir revisión exacta",
+  "234fd79fc3401e97": "Revisar transferencia a {environment}",
+  "9a5447a908f69afb": "Vincula un destino en Conexiones antes de transferir.",
+  "4597000fc3be981b": "Revisa cada archivo antes de enviarlo. Se rechazan los nombres que parecen contener credenciales; revisa el contenido por si incluye secretos por error. La transferencia solo añade esta revisión a la biblioteca de destino.",
+  "106259c43a70e643": "Revisiones de destino",
+  "ba01a7e397fb81fb": "Enviar revisión revisada",
+  "f450bd76157ab4c3": "Cancelar transferencia",
+  "d14cedb5e3166852": "La transferencia falló. Comprueba los permisos, la conexión y la compatibilidad del servidor y vuelve a revisarla.",
+  "991189fd4f323414": "Revisión disponible en la biblioteca de destino"
 }

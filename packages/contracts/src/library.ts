@@ -177,10 +177,13 @@ export type LibraryPackageRevision = typeof LibraryPackageRevision.Type;
 /** Environment-local provenance of a revision. Not transferable. */
 export const LibraryRevisionLocalState = Schema.Struct({
   revisionId: LibraryRevisionId,
-  source: Schema.Struct({
-    kind: Schema.Literal("directory"),
-    path: Schema.String,
-  }),
+  source: Schema.Union([
+    Schema.Struct({
+      kind: Schema.Literal("directory"),
+      path: Schema.String,
+    }),
+    Schema.Struct({ kind: Schema.Literal("portable") }),
+  ]),
   importedAt: IsoDateTime,
 });
 export type LibraryRevisionLocalState = typeof LibraryRevisionLocalState.Type;

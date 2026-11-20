@@ -18,6 +18,7 @@ import {
   AuthSourceControlWriteScope,
   AuthTerminalReadScope,
   AuthTerminalOperateScope,
+  EnvironmentId,
   WS_METHODS,
   WsRpcGroup,
 } from "@t3tools/contracts";
@@ -658,6 +659,10 @@ it.effect("requires every standard-client permission before collecting linked pa
 it.effect("separates Library directory reads, imports and project writes before handlers run", () =>
   Effect.gen(function* () {
     const tested = [
+      WS_METHODS.libraryPreviewExport,
+      WS_METHODS.libraryExportRevision,
+      WS_METHODS.libraryImportRevision,
+      WS_METHODS.libraryTransfer,
       WS_METHODS.libraryInspect,
       WS_METHODS.libraryImport,
       WS_METHODS.libraryCommitSelection,
@@ -670,6 +675,10 @@ it.effect("separates Library directory reads, imports and project writes before 
     );
     const handled: string[] = [];
     const handlers = Layer.mergeAll(
+      group.toLayerHandler(WS_METHODS.libraryPreviewExport, () => Effect.never),
+      group.toLayerHandler(WS_METHODS.libraryExportRevision, () => Effect.never),
+      group.toLayerHandler(WS_METHODS.libraryImportRevision, () => Effect.never),
+      group.toLayerHandler(WS_METHODS.libraryTransfer, () => Effect.never),
       group.toLayerHandler(WS_METHODS.libraryInspect, () =>
         Effect.sync(() => handled.push("inspect")).pipe(Effect.andThen(Effect.never)),
       ),
@@ -689,6 +698,27 @@ it.effect("separates Library directory reads, imports and project writes before 
     const filesystem = yield* RpcTest.makeClient(group).pipe(
       Effect.provide(Layer.merge(handlers, RpcAuthorization.layer([AuthFilesystemReadScope]))),
     );
+    const portableIdentity = {
+      packageId: "inert" as import("@t3tools/contracts/library").LibraryPackageId,
+      revisionId:
+        `sha256:${"a".repeat(64)}` as import("@t3tools/contracts/library").LibraryRevisionId,
+    };
+    expect(
+      yield* reader[WS_METHODS.libraryPreviewExport](portableIdentity).pipe(Effect.flip),
+    ).toMatchObject({ requiredPermission: AuthFilesystemReadScope });
+    expect(
+      yield* reader[WS_METHODS.libraryExportRevision]({
+        ...portableIdentity,
+        confirmed: true,
+      }).pipe(Effect.flip),
+    ).toMatchObject({ requiredPermission: AuthFilesystemReadScope });
+    expect(
+      yield* filesystem[WS_METHODS.libraryTransfer]({
+        ...portableIdentity,
+        destinationEnvironmentId: EnvironmentId.make("destination"),
+        confirmed: true,
+      }).pipe(Effect.flip),
+    ).toMatchObject({ requiredPermission: AuthSettingsWriteScope });
     const source = { sourcePath: "/synthetic/package" };
     const revision = {
       ...source,

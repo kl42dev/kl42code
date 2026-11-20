@@ -1,3 +1,4 @@
+import { LibraryPortableRevision } from "./libraryPortable.ts";
 import * as LibraryRpc from "./libraryRpc.ts";
 import {
   LinkedEnvironmentTransferInput,
@@ -466,6 +467,11 @@ import { VcsError } from "./vcs.ts";
 import { Project, ProjectMutation, ProjectMutationError } from "./project.ts";
 
 export const WS_METHODS = {
+  libraryPreviewExport: "library.previewExport",
+  libraryExportRevision: "library.exportRevision",
+  libraryImportRevision: "library.importRevision",
+  libraryPreviewTransfer: "library.previewTransfer",
+  libraryTransfer: "library.transfer",
   libraryList: "library.list",
   libraryReadRevision: "library.readRevision",
   libraryInspect: "library.inspect",
@@ -1612,6 +1618,31 @@ const WsProjectsReadFileRpc = Rpc.make(WS_METHODS.projectsReadFile, {
   error: Schema.Union([ProjectReadFileError, EnvironmentAuthorizationError]),
 });
 
+const WsLibraryPreviewExportRpc = Rpc.make(WS_METHODS.libraryPreviewExport, {
+  payload: LibraryRpc.LibraryRevisionInput,
+  success: LibraryRpc.LibraryInspectionView,
+  error: Schema.Union([LibraryRpc.LibraryOperationError, EnvironmentAuthorizationError]),
+});
+const WsLibraryExportRevisionRpc = Rpc.make(WS_METHODS.libraryExportRevision, {
+  payload: LibraryRpc.LibraryExportInput,
+  success: LibraryPortableRevision,
+  error: Schema.Union([LibraryRpc.LibraryOperationError, EnvironmentAuthorizationError]),
+});
+const WsLibraryImportRevisionRpc = Rpc.make(WS_METHODS.libraryImportRevision, {
+  payload: LibraryRpc.LibraryPortableImportInput,
+  success: LibraryRpc.LibraryImportView,
+  error: Schema.Union([LibraryRpc.LibraryOperationError, EnvironmentAuthorizationError]),
+});
+const WsLibraryPreviewTransferRpc = Rpc.make(WS_METHODS.libraryPreviewTransfer, {
+  payload: LibraryRpc.LibraryTransferInput,
+  success: LibraryRpc.LibraryTransferPreview,
+  error: Schema.Union([LibraryRpc.LibraryOperationError, EnvironmentAuthorizationError]),
+});
+const WsLibraryTransferRpc = Rpc.make(WS_METHODS.libraryTransfer, {
+  payload: LibraryRpc.LibraryTransferConfirmInput,
+  success: LibraryRpc.LibraryImportView,
+  error: Schema.Union([LibraryRpc.LibraryOperationError, EnvironmentAuthorizationError]),
+});
 const WsLibraryListRpc = Rpc.make(WS_METHODS.libraryList, {
   payload: Schema.Struct({}),
   success: Schema.Array(LibraryRpc.LibraryPackageSummary),
@@ -2535,6 +2566,11 @@ export const WsRpcGroup = RpcGroup.make(
   WsProjectsSearchContentsRpc,
   WsProjectsSearchEntriesRpc,
   WsProjectsEnsureScratchRpc,
+  WsLibraryPreviewExportRpc,
+  WsLibraryExportRevisionRpc,
+  WsLibraryImportRevisionRpc,
+  WsLibraryPreviewTransferRpc,
+  WsLibraryTransferRpc,
   WsLibraryListRpc,
   WsLibraryReadRevisionRpc,
   WsLibraryInspectRpc,

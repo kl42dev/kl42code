@@ -24,6 +24,11 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.agentSessionsImport]: AuthOrchestrationOperateScope,
   [WS_METHODS.libraryList]: AuthOrchestrationReadScope,
   [WS_METHODS.libraryReadRevision]: AuthOrchestrationReadScope,
+  [WS_METHODS.libraryPreviewExport]: AuthFilesystemReadScope,
+  [WS_METHODS.libraryExportRevision]: AuthFilesystemReadScope,
+  [WS_METHODS.libraryImportRevision]: AuthSettingsWriteScope,
+  [WS_METHODS.libraryPreviewTransfer]: AuthFilesystemReadScope,
+  [WS_METHODS.libraryTransfer]: AuthFilesystemReadScope,
   [WS_METHODS.libraryInspect]: AuthFilesystemReadScope,
   [WS_METHODS.libraryImport]: AuthFilesystemReadScope,
   [WS_METHODS.libraryGetSelection]: AuthOrchestrationReadScope,
@@ -134,6 +139,8 @@ export function clientRpcRequiredScopes(
     )
       return [AuthSourceControlWriteScope, AuthOrchestrationReadScope];
   }
+  if (method === WS_METHODS.libraryTransfer || method === WS_METHODS.libraryPreviewTransfer)
+    return [AuthFilesystemReadScope, AuthSettingsWriteScope];
   if (method === WS_METHODS.libraryImport) return [AuthFilesystemReadScope, AuthSettingsWriteScope];
   if (method === WS_METHODS.projectSetupApply)
     return [AuthFilesystemWriteScope, AuthSettingsWriteScope];

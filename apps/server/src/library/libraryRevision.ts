@@ -10,6 +10,7 @@ import {
   type LibraryRevisionFile,
   type LibraryRevisionId,
 } from "@t3tools/contracts/library";
+import { libraryTreeDigestInput } from "@t3tools/contracts/libraryPortable";
 import * as Schema from "effect/Schema";
 
 export type ManifestProblem =
@@ -37,9 +38,7 @@ const fileTuples = (files: ReadonlyArray<LibraryRevisionFile>) =>
 
 /** Recomputable from the file list alone, so a receiver can verify a transferred record. */
 export function computeRevisionId(files: ReadonlyArray<LibraryRevisionFile>): LibraryRevisionId {
-  return sha256Digest(
-    JSON.stringify(["t3-library-tree/v1", fileTuples(files)]),
-  ) as LibraryRevisionId;
+  return sha256Digest(libraryTreeDigestInput(files)) as LibraryRevisionId;
 }
 
 const filesUnder = (files: ReadonlyArray<LibraryRevisionFile>, componentPath: string) =>

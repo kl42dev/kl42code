@@ -14,6 +14,9 @@ import {
   type LibrarySelectionPreview,
   type LibrarySourceInspection,
 } from "@t3tools/contracts/library";
+import type { LibraryPortableRevision } from "@t3tools/contracts/libraryPortable";
+import { verifyPortableRevision, checkPortableFiles } from "./libraryPortable.ts";
+import type { LibraryPortableInvalidError } from "./libraryPortable.ts";
 import type { ProjectId } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -96,6 +99,25 @@ export class PackageLibrary extends Context.Service<
       | LibraryRevisionCorruptError
       | LibraryStorageError
     >;
+    readonly exportPortable: (input: {
+      readonly packageId: LibraryPackageId;
+      readonly revisionId: LibraryRevisionId;
+    }) => Effect.Effect<
+      LibraryPortableRevision,
+      RevisionReadError | RevisionFileReadError | LibraryPortableInvalidError
+    >;
+    readonly importPortable: (input: {
+      readonly packageId: LibraryPackageId;
+      readonly revisionId: LibraryRevisionId;
+      readonly revision: LibraryPortableRevision;
+    }) => Effect.Effect<
+      LibraryIngestResult,
+      | LibraryPortableInvalidError
+      | LibraryScanError
+      | LibrarySourceChangedError
+      | LibraryRevisionCorruptError
+      | LibraryStorageError
+    >;
     readonly listPackages: () => Effect.Effect<
       ReadonlyArray<LibraryPackageSummary>,
       LibraryStorageError
@@ -117,6 +139,7 @@ export class PackageLibrary extends Context.Service<
      * revision for many reads; nothing is cached beyond the handle.
      */
     readonly openRevision: (input: {
+      readonly portable?: boolean;
       readonly packageId: LibraryPackageId;
       readonly revisionId: LibraryRevisionId;
     }) => Effect.Effect<LibraryOpenedRevision, RevisionReadError>;
@@ -227,13 +250,13 @@ const make = Effect.gen(function* () {
       .makeDirectory(path.dirname(target), { recursive: true })
       .pipe(Effect.mapError(storageError("create-directory", path.dirname(target))));
     yield* fileSystem
-      .makeDirectory(tmpDir, { recursive: true })
+      .makeDirectory(tmpDir, { recursive: true, mode: 0o700 })
       .pipe(Effect.mapError(storageError("create-directory", tmpDir)));
     const temporary = path.join(tmpDir, yield* random.uuidV4());
     const bytes = typeof contents === "string" ? new TextEncoder().encode(contents) : contents;
     yield* Effect.gen(function* () {
       yield* fileSystem
-        .writeFile(temporary, bytes)
+        .writeFile(temporary, bytes, { mode: 0o600 })
         .pipe(Effect.mapError(storageError("write", temporary)));
       yield* fileSystem
         .rename(temporary, target)
@@ -311,6 +334,7 @@ const make = Effect.gen(function* () {
     packageId: LibraryPackageId,
     revisionId: LibraryRevisionId,
     scannedRevision?: LibraryPackageRevision,
+    portable = false,
   ) {
     const bytes = yield* readOptional(recordPath(packageId, revisionId));
     if (Option.isNone(bytes)) {
@@ -331,6 +355,12 @@ const make = Effect.gen(function* () {
     ) {
       return yield* new LibraryRevisionCorruptError({ packageId, revisionId, reason: "digest" });
     }
+    if (portable)
+      yield* checkPortableFiles(revision.files).pipe(
+        Effect.mapError(
+          () => new LibraryRevisionCorruptError({ packageId, revisionId, reason: "record" }),
+        ),
+      );
     if (scannedRevision !== undefined) {
       // Re-import can validate the record using the scanned source if the stored manifest is damaged.
       if (encodeRevision(scannedRevision) !== encodeRevision(revision)) {
@@ -431,16 +461,24 @@ const make = Effect.gen(function* () {
     };
   });
 
-  const importDirectory: PackageLibrary["Service"]["importDirectory"] = Effect.fn(
-    "PackageLibrary.importDirectory",
-  )(function* ({ sourcePath, expectedRevisionId }) {
+  const ingest = Effect.fn("PackageLibrary.ingest")(function* (
+    sourcePath: string,
+    expectedRevisionId: LibraryRevisionId | undefined,
+    scan: (
+      stage: (
+        file: LibraryRevisionFile,
+        bytes: Uint8Array,
+      ) => Effect.Effect<void, LibraryStorageError>,
+    ) => Effect.Effect<ScannedSource, LibraryScanError | LibraryStorageError>,
+    portable = false,
+  ) {
     // Every write below holds the mutex, so anything left in tmp is from an interrupted earlier run.
     yield* removeBestEffort(tmpDir);
     const staging = path.join(tmpDir, yield* random.uuidV4());
 
     return yield* Effect.gen(function* () {
       yield* fileSystem
-        .makeDirectory(staging, { recursive: true })
+        .makeDirectory(staging, { recursive: true, mode: 0o700 })
         .pipe(Effect.mapError(storageError("create-directory", staging)));
       // Bytes stay in staging until the whole scan matches; blobs already stored are re-hashed.
       const staged = new Map<string, { readonly source: string; readonly corrupt: boolean }>();
@@ -455,15 +493,12 @@ const make = Effect.gen(function* () {
         }
         const source = path.join(staging, digestHex(file.sha256));
         yield* fileSystem
-          .writeFile(source, bytes)
+          .writeFile(source, bytes, { mode: 0o600 })
           .pipe(Effect.mapError(storageError("write", source)));
         staged.set(file.sha256, { source, corrupt: existing._tag === "Corrupt" });
       });
 
-      const revision = yield* toInspection(
-        sourcePath,
-        yield* scanSourceDirectory(sourcePath, stage),
-      );
+      const revision = yield* toInspection(sourcePath, yield* scan(stage));
       if (expectedRevisionId !== undefined && revision.revisionId !== expectedRevisionId) {
         return yield* new LibrarySourceChangedError({
           sourcePath,
@@ -505,7 +540,7 @@ const make = Effect.gen(function* () {
             prettyJson(
               encodeLocalState({
                 revisionId: revision.revisionId,
-                source: { kind: "directory", path: sourcePath },
+                source: portable ? { kind: "portable" } : { kind: "directory", path: sourcePath },
                 importedAt: DateTime.formatIso(yield* DateTime.now),
               }),
             ),
@@ -539,6 +574,61 @@ const make = Effect.gen(function* () {
       };
     }).pipe(Effect.ensuring(removeBestEffort(staging)));
   }, mutex.withPermits(1));
+
+  const importDirectory: PackageLibrary["Service"]["importDirectory"] = Effect.fn(
+    "PackageLibrary.importDirectory",
+  )(({ sourcePath, expectedRevisionId }) =>
+    ingest(sourcePath, expectedRevisionId, (stage) => scanSourceDirectory(sourcePath, stage)),
+  );
+
+  const exportPortable: PackageLibrary["Service"]["exportPortable"] = Effect.fn(
+    "PackageLibrary.exportPortable",
+  )(function* (input) {
+    const opened = yield* openRevision({ ...input, portable: true });
+    yield* checkPortableFiles(opened.revision.files);
+    const files: Array<LibraryPortableRevision["files"][number]> = [];
+    for (const file of opened.revision.files) {
+      files.push({
+        file,
+        contentBase64: Buffer.from(yield* opened.readFile(file.path)).toString("base64"),
+      });
+    }
+    const revision = {
+      schemaVersion: 1 as const,
+      packageId: input.packageId,
+      revisionId: input.revisionId,
+      files,
+    };
+    yield* verifyPortableRevision({ ...input, revision });
+    return revision;
+  });
+
+  const importPortable: PackageLibrary["Service"]["importPortable"] = Effect.fn(
+    "PackageLibrary.importPortable",
+  )(function* (input) {
+    const verified = yield* verifyPortableRevision(input);
+    const revision = verified.revision;
+    return yield* ingest(
+      "portable",
+      revision.revisionId,
+      Effect.fn("PackageLibrary.scanPortable")(function* (stage) {
+        for (const entry of verified.envelope.files) {
+          yield* stage(entry.file, Buffer.from(entry.contentBase64, "base64"));
+        }
+        const manifest = verified.envelope.files.find(
+          (entry) => entry.file.path === LIBRARY_PACKAGE_MANIFEST_FILE,
+        )!;
+        return {
+          root: "portable",
+          files: revision.files,
+          manifestBytes: Buffer.from(manifest.contentBase64, "base64"),
+          totalBytes: revision.files.reduce((sum, file) => sum + file.size, 0),
+          excluded: [],
+        };
+      }),
+      true,
+    );
+  });
 
   const listPackages: PackageLibrary["Service"]["listPackages"] = Effect.fn(
     "PackageLibrary.listPackages",
@@ -586,8 +676,8 @@ const make = Effect.gen(function* () {
 
   const openRevision: PackageLibrary["Service"]["openRevision"] = Effect.fn(
     "PackageLibrary.openRevision",
-  )(function* ({ packageId, revisionId }) {
-    const revision = yield* loadRevision(packageId, revisionId);
+  )(function* ({ packageId, revisionId, portable }) {
+    const revision = yield* loadRevision(packageId, revisionId, undefined, portable);
     const members = new Map(revision.files.map((file) => [file.path, file]));
     const readFile = Effect.fn("PackageLibrary.readRevisionFile")(function* (path: string) {
       const file = members.get(path);
@@ -724,6 +814,8 @@ const make = Effect.gen(function* () {
   }, mutex.withPermits(1));
 
   return PackageLibrary.of({
+    exportPortable,
+    importPortable,
     inspectDirectory,
     importDirectory,
     listPackages,

@@ -130,5 +130,14 @@
   "35e214388115131c": "Mover para um grupo",
   "044e52b0dfc493e3": "Mover projeto para um grupo",
   "13753e93de46200a": "Sem grupo",
-  "8a1623c961a8b44f": "Novo grupo…"
+  "8a1623c961a8b44f": "Novo grupo…",
+  "3fb1bb95c6d88d69": "Transferir revisão exata",
+  "234fd79fc3401e97": "Revisar transferência para {environment}",
+  "9a5447a908f69afb": "Vincule um destino em Conexões antes de transferir.",
+  "4597000fc3be981b": "Revise cada arquivo antes de enviar. Nomes que parecem conter credenciais são rejeitados; verifique se o conteúdo inclui segredos por engano. A transferência apenas adiciona esta revisão à biblioteca de destino.",
+  "106259c43a70e643": "Revisões de destino",
+  "ba01a7e397fb81fb": "Enviar revisão verificada",
+  "f450bd76157ab4c3": "Cancelar transferência",
+  "d14cedb5e3166852": "Falha na transferência. Verifique as permissões, a conexão e a compatibilidade do servidor e revise novamente.",
+  "991189fd4f323414": "Revisão disponível na biblioteca de destino"
 }

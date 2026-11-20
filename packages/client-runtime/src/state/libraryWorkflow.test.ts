@@ -14,7 +14,11 @@ import * as Layer from "effect/Layer";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import type { EnvironmentRegistry } from "../connection/registry.ts";
 import { createLibraryCommands } from "./library.ts";
-import { createLibraryWorkflow, supportsLibraryManagement } from "./libraryWorkflow.ts";
+import {
+  createLibraryWorkflow,
+  supportsLibraryManagement,
+  createLibraryTransferWorkflow,
+} from "./libraryWorkflow.ts";
 import type { AtomCommand, AtomCommandResult } from "./runtime.ts";
 
 const environmentId = EnvironmentId.make("destination");
@@ -221,4 +225,81 @@ describe("Library workflow", () => {
       registry.dispose();
     }
   });
+});
+
+it("requires a reviewed destination before sending, discards cancellations and invalidates failed reviews", async () => {
+  const registry = AtomRegistry.make();
+  const commands = createLibraryCommands(
+    Atom.runtime(Layer.empty as Layer.Layer<EnvironmentRegistry>),
+  );
+  const calls: string[] = [];
+  const input = {
+    packageId: summary.packageId,
+    revisionId: summary.revisionId,
+    destinationEnvironmentId: EnvironmentId.make("linked-destination"),
+  };
+  let fail = false;
+  const workflow = createLibraryTransferWorkflow({
+    registry,
+    commands: {
+      ...commands,
+      previewTransfer: {
+        ...commands.previewTransfer,
+        run: async () => {
+          calls.push("preview");
+          return AsyncResult.success({
+            source: {
+              summary,
+              components: [],
+              files: [],
+              excluded: [],
+              alreadyImported: true,
+              sameVersionRevisions: [],
+            },
+            destination: { ...input, revisions: [], alreadyImported: false },
+          });
+        },
+      },
+      transfer: {
+        ...commands.transfer,
+        run: async (_, request) => {
+          expect(request.environmentId).toBe(environmentId);
+          expect(request.input).toEqual({ ...input, confirmed: true });
+          calls.push("send");
+          return fail
+            ? AsyncResult.failure(
+                Cause.fail(new LibraryOperationError({ reason: "transfer-denied" })),
+              )
+            : AsyncResult.success({ summary, components: [], repairedFileCount: 0 });
+        },
+      },
+    },
+    environmentId,
+    available: () => true,
+  });
+  try {
+    await workflow.confirm();
+    expect(calls).toEqual([]);
+    await workflow.preview(input);
+    expect(calls).toEqual(["preview"]);
+    workflow.cancel();
+    await workflow.confirm();
+    expect(calls).toEqual(["preview"]);
+    await workflow.preview(input);
+    fail = true;
+    await workflow.confirm();
+    expect(workflow.getSnapshot()).toMatchObject({ review: null, error: true, result: null });
+    await workflow.confirm();
+    expect(calls).toEqual(["preview", "preview", "send"]);
+    fail = false;
+    await workflow.preview(input);
+    await workflow.confirm();
+    expect(workflow.getSnapshot()).toMatchObject({
+      review: null,
+      error: false,
+      result: { summary },
+    });
+  } finally {
+    registry.dispose();
+  }
 });

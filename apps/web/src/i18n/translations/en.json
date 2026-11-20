@@ -172,5 +172,14 @@
   "742231470d0c244c": "New Group",
   "3070a60b00ad489a": "Name",
   "00ad8aeed0a6c461": "Cancel",
-  "3d967ad4a4db85f2": "Create and move"
+  "3d967ad4a4db85f2": "Create and move",
+  "3fb1bb95c6d88d69": "Transfer exact revision",
+  "234fd79fc3401e97": "Review transfer to {environment}",
+  "9a5447a908f69afb": "Link a destination in Connections before transferring.",
+  "4597000fc3be981b": "Review every file before sending. Credential-like file names are rejected; review file contents for accidental secrets. Transfer only adds this revision to the destination Library.",
+  "106259c43a70e643": "Destination revisions",
+  "ba01a7e397fb81fb": "Send reviewed revision",
+  "f450bd76157ab4c3": "Cancel transfer",
+  "d14cedb5e3166852": "Transfer failed. Check permissions, connection and server support, then review again.",
+  "991189fd4f323414": "Revision available in destination Library"
 }

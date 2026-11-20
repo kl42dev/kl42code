@@ -1,3 +1,5 @@
+import { LibraryPortableRevision } from "./libraryPortable.ts";
+import { EnvironmentId } from "./baseSchemas.ts";
 import * as Schema from "effect/Schema";
 import { NonNegativeInt, ProjectId, TrimmedNonEmptyString } from "./baseSchemas.ts";
 import {
@@ -18,6 +20,10 @@ export class LibraryOperationError extends Schema.TaggedError<LibraryOperationEr
   {
     reason: Schema.Literals([
       "source-changed",
+      "portable-invalid",
+      "transfer-unavailable",
+      "transfer-denied",
+      "transfer-unsupported",
       "selection-stale",
       "conflict",
       "project-unavailable",
@@ -74,3 +80,31 @@ export type LibraryInspectionView = typeof LibraryInspectionView.Type;
 export type LibraryImportView = typeof LibraryImportView.Type;
 export type LibraryRevisionView = typeof LibraryRevisionView.Type;
 export { LibraryPackageSummary, LibraryProjectSelection, LibrarySelectionPreview };
+
+export const LibraryExportInput = Schema.Struct({
+  ...LibraryRevisionInput.fields,
+  confirmed: Schema.Literal(true),
+});
+export const LibraryPortableImportInput = Schema.Struct({
+  ...LibraryExportInput.fields,
+  revision: LibraryPortableRevision,
+});
+export const LibraryTransferInput = Schema.Struct({
+  ...LibraryRevisionInput.fields,
+  destinationEnvironmentId: EnvironmentId,
+});
+export const LibraryTransferConfirmInput = Schema.Struct({
+  ...LibraryTransferInput.fields,
+  confirmed: Schema.Literal(true),
+});
+export const LibraryDestinationView = Schema.Struct({
+  ...LibraryTransferInput.fields,
+  alreadyImported: Schema.Boolean,
+  revisions: Schema.Array(LibraryRevisionId),
+});
+export const LibraryTransferPreview = Schema.Struct({
+  source: LibraryInspectionView,
+  destination: LibraryDestinationView,
+});
+export type LibraryTransferPreview = typeof LibraryTransferPreview.Type;
+export type LibraryDestinationView = typeof LibraryDestinationView.Type;

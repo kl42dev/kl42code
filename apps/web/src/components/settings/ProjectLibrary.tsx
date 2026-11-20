@@ -1,3 +1,4 @@
+import { LibraryTransfer } from "./LibraryTransfer";
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import type { EnvironmentId, ProjectId } from "@t3tools/contracts";
 import {
@@ -245,6 +246,12 @@ export function ProjectLibrary(props: {
                 {state.revision.summary.packageId} · {state.revision.summary.version ?? ""} ·{" "}
                 {state.revision.summary.revisionId}
               </p>
+              <LibraryTransfer
+                key={`${props.environmentId}:${state.revision.summary.packageId}:${state.revision.summary.revisionId}`}
+                environmentId={props.environmentId}
+                revision={state.revision.summary}
+                connected={props.connected}
+              />
               <Button
                 size="sm"
                 variant="outline"

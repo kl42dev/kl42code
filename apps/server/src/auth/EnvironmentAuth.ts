@@ -93,6 +93,7 @@ export interface McpClientSession {
   /** Another T3 Code environment's link, whose work here stays within it. */
   readonly peerLink: boolean;
   readonly mayShareDevices: boolean;
+  readonly scopes?: ReadonlyArray<AuthEnvironmentScope>;
 }
 
 export interface AuthenticatedSession {
@@ -1560,6 +1561,7 @@ export const make = Effect.gen(function* () {
                 : "read-only",
               peerLink: session.peerLink === true,
               mayShareDevices: session.scopes.includes(AuthPeerDeviceShareScope),
+              scopes: session.scopes,
             } satisfies McpClientSession)
           : Effect.fail(
               new ServerAuthInvalidCredentialError({
