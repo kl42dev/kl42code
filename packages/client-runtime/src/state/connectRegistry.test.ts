@@ -30,6 +30,7 @@ import {
   createConnectRegistryWorkflow,
   describePlacementObservation,
   registryEntryPublication,
+  registrySpaceLockedAtom,
   type ConnectRegistrySessionContext,
 } from "./connectRegistry.ts";
 import { createLibraryCommands } from "./library.ts";
@@ -449,6 +450,52 @@ describe("createConnectRegistryWorkflow", () => {
         ]);
       }),
     ),
+  );
+
+  it.effect(
+    "keeps the current space across views until a dispatched publish reports its result",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const dispatched = Promise.withResolvers<void>();
+          const reply = Promise.withResolvers<Response>();
+          const { workflow, makeWorkflow, registry, signIn } = yield* harness({
+            ...teamRoutes,
+            [`POST ${publishRoute}`]: () => {
+              dispatched.resolve();
+              return reply.promise;
+            },
+          });
+          signIn("account-1");
+          yield* Effect.promise(() => workflow.refresh(workflow.getSnapshot().scopeVersion));
+          yield* Effect.promise(() =>
+            workflow.selectSpace(workflow.getSnapshot().scopeVersion, "team"),
+          );
+          const { scopeVersion } = workflow.getSnapshot();
+          yield* Effect.promise(() =>
+            workflow.previewPublish(scopeVersion, { environmentId: source, packageId, revisionId }),
+          );
+          const publishing = workflow.confirmPublish(scopeVersion, workflow.getSnapshot().publish!);
+          const otherView = makeWorkflow();
+          yield* Effect.promise(() => dispatched.promise);
+          expect(registry.get(registrySpaceLockedAtom)).toBe(true);
+
+          yield* Effect.promise(() =>
+            otherView.selectSpace(otherView.getSnapshot().scopeVersion, "private"),
+          );
+          const spaceWhilePublishing = otherView.getSnapshot().space;
+          reply.resolve(json(200, { revision: summary, created: true }));
+          yield* Effect.promise(() => publishing);
+          expect(spaceWhilePublishing).toBe("team");
+          expect(registry.get(registrySpaceLockedAtom)).toBe(false);
+          expect(workflow.getSnapshot().published).toEqual({ summary, created: true });
+
+          yield* Effect.promise(() =>
+            otherView.selectSpace(otherView.getSnapshot().scopeVersion, "private"),
+          );
+          expect(otherView.getSnapshot().space).toBe("private");
+        }),
+      ),
   );
 
   it.effect("returns to Private if a new capability probe loses Team Library", () =>

@@ -1,8 +1,10 @@
-import type {
-  ConnectRegistryAvailability,
-  ConnectRegistryFailure,
-  ConnectRegistryState,
-  ConnectRegistryWorkflow,
+import { useAtomValue } from "@effect/atom-react";
+import {
+  registrySpaceLockedAtom,
+  type ConnectRegistryAvailability,
+  type ConnectRegistryFailure,
+  type ConnectRegistryState,
+  type ConnectRegistryWorkflow,
 } from "@t3tools/client-runtime/state/connectRegistry";
 import type { ConnectRegistrySpace } from "@t3tools/contracts/connectRegistry";
 import type { LibraryRevisionFile } from "@t3tools/contracts/library";
@@ -121,18 +123,26 @@ export function RegistrySpacePicker(props: {
 }) {
   const gt = useGT();
   const label = useRegistrySpaceLabel();
+  const spaceLocked = useAtomValue(registrySpaceLockedAtom);
   if (!props.state.teamAvailable) return null;
   return (
     <View className="gap-2">
       <Text className="text-xs text-foreground-muted">{gt("Library space")}</Text>
-      <SegmentedControl
-        options={[
-          { value: "private", label: label("private") },
-          { value: "team", label: label("team") },
-        ]}
-        selected={props.state.space}
-        onSelect={props.onSelect}
-      />
+      <View
+        pointerEvents={spaceLocked ? "none" : "auto"}
+        accessible={spaceLocked}
+        accessibilityLabel={spaceLocked ? label(props.state.space) : undefined}
+        accessibilityState={{ disabled: spaceLocked }}
+      >
+        <SegmentedControl
+          options={[
+            { value: "private", label: label("private") },
+            { value: "team", label: label("team") },
+          ]}
+          selected={props.state.space}
+          onSelect={props.onSelect}
+        />
+      </View>
     </View>
   );
 }

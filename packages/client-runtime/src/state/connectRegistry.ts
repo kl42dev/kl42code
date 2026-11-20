@@ -450,6 +450,15 @@ const registrySelectionAtom = Atom.make((get): RegistrySelection => {
     : { account, origin: account?.origin ?? null, space: "private", teamAvailable: false };
 }).pipe(Atom.keepAlive);
 
+const registryWritesAtom = Atom.make<ReadonlyMap<RegistryAccount, number>>(new Map()).pipe(
+  Atom.keepAlive,
+);
+
+export const registrySpaceLockedAtom = Atom.make((get) => {
+  const account = get(registryAccountAtom);
+  return account !== null && get(registryWritesAtom).has(account);
+});
+
 function initialState(selection: RegistrySelection, scopeVersion: number): ConnectRegistryState {
   const { account, space } = selection;
   return {
@@ -547,13 +556,17 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
     readonly call: <A, E>(
       request: (api: RegistryApi, headers: RegistryHeaders) => Effect.Effect<A, E>,
     ) => Promise<A>;
+    readonly write: Context["call"];
     readonly probe: () => Promise<{
       readonly origin: string;
       readonly value: ConnectRegistryCapabilities;
     }>;
     readonly checkRelay: () => Promise<void>;
     readonly guard: () => void;
-    readonly environment: <A, E>(command: () => Promise<AtomCommandResult<A, E>>) => Promise<A>;
+    readonly environment: <A, E>(
+      command: () => Promise<AtomCommandResult<A, E>>,
+      mode?: "write",
+    ) => Promise<A>;
     readonly update: (patch: Partial<ConnectRegistryState>) => void;
   }
 
@@ -564,6 +577,19 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
       update({ error: { kind: "signed-out" } });
       return;
     }
+    let writeStarted = false;
+    const changeWriteCount = (delta: 1 | -1) => {
+      const writes = new Map(registry.get(registryWritesAtom));
+      const count = (writes.get(owner) ?? 0) + delta;
+      if (count > 0) writes.set(owner, count);
+      else writes.delete(owner);
+      registry.set(registryWritesAtom, writes);
+    };
+    const startWrite = () => {
+      if (writeStarted) return;
+      writeStarted = true;
+      changeWriteCount(1);
+    };
     const guard = () => {
       if (!isCurrent(scopeVersion)) throw STALE;
     };
@@ -588,6 +614,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
     const withRegistry = <A, E>(
       request: (api: RegistryApi, headers: RegistryHeaders) => Effect.Effect<A, E>,
       scopedSpace?: ConnectRegistrySpace,
+      mode?: "write",
     ) =>
       runEffect(
         Effect.gen(function* () {
@@ -601,24 +628,31 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
                 scopedSpace === "team"
                   ? { ...bearer, [CONNECT_REGISTRY_SPACE_HEADER]: scopedSpace }
                   : bearer;
+              if (mode === "write") startWrite();
               return request(api, headers);
             }),
           );
           return { origin, value };
         }),
       );
+    const scopedCall = async <A, E>(
+      request: (api: RegistryApi, headers: RegistryHeaders) => Effect.Effect<A, E>,
+      mode?: "write",
+    ) => {
+      if (!ready() || (space === "team" && !teamAvailable)) throw STALE;
+      return (await withRegistry(request, space, mode)).value;
+    };
     const context: Context = {
-      call: async (request) => {
-        if (!ready() || (space === "team" && !teamAvailable)) throw STALE;
-        return (await withRegistry(request, space)).value;
-      },
+      call: scopedCall,
+      write: (request) => scopedCall(request, "write"),
       probe: () => withRegistry((api, headers) => api.getCapabilities({ headers })),
       checkRelay: async () => {
         await runEffect(currentRelay);
       },
       guard,
-      environment: async (command) => {
+      environment: async (command, mode) => {
         guard();
+        if (mode === "write") startWrite();
         const result = await command();
         guard();
         if (result._tag === "Success") return result.value;
@@ -664,6 +698,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
         update({ error: failure, ...(status === "offline" ? { availability: { status } } : {}) });
       }
     } finally {
+      if (writeStarted) changeWriteCount(-1);
       if (isCurrent(scopeVersion)) update({ busy: false });
     }
   };
@@ -763,6 +798,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
       if (
         !isCurrent(scopeVersion) ||
         !selection.account ||
+        registry.get(registrySpaceLockedAtom) ||
         space === selection.space ||
         (space === "team" && !state.teamAvailable)
       )
@@ -862,7 +898,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
           context.update({ publish: null });
           throw new InputFailure({ kind: "changed" });
         }
-        const result = await context.call((api, headers) =>
+        const result = await context.write((api, headers) =>
           api.publishRevision({
             headers,
             params: { packageId },
@@ -922,16 +958,18 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
           throw new InputFailure({ kind: "portable-unsupported" });
         }
         await context.checkRelay();
-        const view = await context.environment(() =>
-          commands.importRevision.run(registry, {
-            environmentId: destinationEnvironmentId,
-            input: {
-              packageId: review.packageId,
-              revisionId: review.revisionId,
-              revision: review.revision,
-              confirmed: true,
-            },
-          }),
+        const view = await context.environment(
+          () =>
+            commands.importRevision.run(registry, {
+              environmentId: destinationEnvironmentId,
+              input: {
+                packageId: review.packageId,
+                revisionId: review.revisionId,
+                revision: review.revision,
+                confirmed: true,
+              },
+            }),
+          "write",
         );
         context.update({ pull: null, pulled: { environmentId: destinationEnvironmentId, view } });
       }),
@@ -947,7 +985,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
         if (!canManage() || state.removal !== removal) return;
         switch (removal.kind) {
           case "revision": {
-            await context.call((api, headers) =>
+            await context.write((api, headers) =>
               api.removeRevision({
                 headers,
                 params: { packageId: removal.packageId, revisionId: removal.revisionId },
@@ -961,7 +999,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
             return;
           }
           case "project": {
-            await context.call((api, headers) =>
+            await context.write((api, headers) =>
               api.removeProject({
                 headers,
                 params: { projectId: removal.projectId },
@@ -985,7 +1023,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
             return;
           }
           case "placement": {
-            await context.call((api, headers) =>
+            await context.write((api, headers) =>
               api.removePlacement({
                 headers,
                 params: {
@@ -1023,7 +1061,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
         const projectId =
           state.registrationId ?? decodeProjectId(options.newProjectId().toLowerCase());
         context.update({ registrationId: projectId });
-        const registered = await context.call((api, headers) =>
+        const registered = await context.write((api, headers) =>
           api.registerProject({
             headers,
             payload: { projectId, name, gitReference, desiredSelection: input.desiredSelection },
@@ -1039,7 +1077,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
               entry.localProjectId === placement.localProjectId,
           )
         ) {
-          const linked = await context.call((api, headers) =>
+          const linked = await context.write((api, headers) =>
             api.putPlacement({
               headers,
               params: {
@@ -1069,7 +1107,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
     ) =>
       run(scopeVersion, async (context) => {
         if (!canManage()) return;
-        const linked = await context.call((api, headers) =>
+        const linked = await context.write((api, headers) =>
           api.putPlacement({
             headers,
             params: {
@@ -1101,7 +1139,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
         );
         if (!project || !placement) return;
         const matches = sameLibrarySelection(input.savedEntries, project.desiredSelection);
-        const updated = await context.call((api, headers) =>
+        const updated = await context.write((api, headers) =>
           Effect.flatMap(DateTime.now, (observedAt) =>
             api.putPlacement({
               headers,
@@ -1176,7 +1214,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
           context.update({ draft: null });
           return;
         }
-        const result = await context.call((api, headers) =>
+        const result = await context.write((api, headers) =>
           api.updateProject({
             headers,
             params: { projectId: draft.projectId },

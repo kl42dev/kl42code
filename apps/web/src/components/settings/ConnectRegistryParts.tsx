@@ -1,8 +1,10 @@
-import type {
-  ConnectRegistryAvailability,
-  ConnectRegistryFailure,
-  ConnectRegistryState,
-  ConnectRegistryWorkflow,
+import { useAtomValue } from "@effect/atom-react";
+import {
+  registrySpaceLockedAtom,
+  type ConnectRegistryAvailability,
+  type ConnectRegistryFailure,
+  type ConnectRegistryState,
+  type ConnectRegistryWorkflow,
 } from "@t3tools/client-runtime/state/connectRegistry";
 import type { ConnectRegistrySpace } from "@t3tools/contracts/connectRegistry";
 import type { LibraryRevisionFile } from "@t3tools/contracts/library";
@@ -119,10 +121,12 @@ export function RegistrySpacePicker(props: {
 }) {
   const gt = useGT();
   const label = useRegistrySpaceLabel();
+  const spaceLocked = useAtomValue(registrySpaceLockedAtom);
   if (!props.state.teamAvailable) return null;
   return (
     <ToggleGroup
       aria-label={gt("Library space")}
+      disabled={spaceLocked}
       value={[props.state.space]}
       onValueChange={([space]) => {
         if (space === "private" || space === "team") props.onSelect(space);
