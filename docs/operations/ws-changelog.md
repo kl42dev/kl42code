@@ -1,5 +1,20 @@
 # WS changelog
 
+## 0.1.11-nightly.20261117.ws-900009.2
+
+- **Groups** in Settings → Labs adds collapsible sidebar groups for whole projects and
+  individual threads across environments. A collapsed group shows work in progress and
+  requests for your attention. Deleting a group returns its projects and threads to Ungrouped.
+- **Library** stores exact package and component revisions in each environment. Review a local
+  directory or public GitHub subtree before importing. Select revisions for new Codex, Claude
+  Code and OMP sessions, or commit `t3.json` and its generated Library lock to pin a checkout
+  and its worktrees. Transfer reviewed revisions over existing environment links.
+- **Connect registry** keeps reviewed Library revisions and registered projects with placements
+  in an optional account-scoped relay. Publish and pull explicit revisions, including when the
+  source environment is offline. Availability depends on the client's Connect configuration and
+  the relay's registry setting.
+- The upstream baseline and its selected commits are recorded in [WS release policy](ws-release.json).
+
 ## 0.1.11-nightly.20261117.ws-900009.1
 
 From [PR #54](https://github.com/klukacin/t3code-ws/pull/54) and
