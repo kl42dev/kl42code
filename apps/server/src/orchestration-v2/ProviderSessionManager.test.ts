@@ -33,6 +33,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { TestClock } from "effect/testing";
 import { HttpServer } from "effect/http";
@@ -40,6 +41,7 @@ import { HttpServer } from "effect/http";
 import { ProviderWorkspaceMissingError } from "../provider/Errors.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ProjectService from "../project/ProjectService.ts";
+import * as LibrarySessionPreparation from "../library/LibrarySessionPreparation.ts";
 import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
@@ -199,6 +201,12 @@ interface TestProviderRuntimeState {
   readonly interruptCount: number;
   readonly resumeCount: number;
   readonly unloadedNativeThreadIds: ReadonlyArray<string>;
+  /** The Library process key each adapter call received; null when none was delivered. */
+  readonly libraryCalls: ReadonlyArray<{
+    readonly call: "open" | "resume" | "start";
+    readonly threadId: ThreadId | null;
+    readonly processKey: string | null;
+  }>;
   readonly eventQueues: ReadonlyMap<
     string,
     Queue.Queue<ProviderAdapter.ProviderAdapterV2Event, Cause.Done>
@@ -211,8 +219,27 @@ const emptyState: TestProviderRuntimeState = {
   interruptCount: 0,
   resumeCount: 0,
   unloadedNativeThreadIds: [],
+  libraryCalls: [],
   eventQueues: new Map(),
 };
+
+const recordLibraryCall = (
+  state: Ref.Ref<TestProviderRuntimeState>,
+  call: TestProviderRuntimeState["libraryCalls"][number]["call"],
+  threadId: ThreadId | null | undefined,
+  policy: ProviderAdapter.ProviderAdapterV2RuntimePolicy | undefined,
+) =>
+  Ref.update(state, (current) => ({
+    ...current,
+    libraryCalls: [
+      ...current.libraryCalls,
+      {
+        call,
+        threadId: threadId ?? null,
+        processKey: policy?.library?.harness === "codex" ? policy.library.processKey : null,
+      },
+    ],
+  }));
 
 const modelSelection = {
   instanceId: ProviderInstanceId.make("codex"),
@@ -508,6 +535,7 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
           const mcpConfig = yield* mcpSessions.read(input.threadId);
           yield* Ref.update(options.mcpConfigs, (configs) => [...configs, mcpConfig]);
         }
+        yield* recordLibraryCall(state, "open", input.threadId, input.runtimePolicy);
         const now = yield* DateTime.now;
         const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event, Cause.Done>();
         let session: OrchestrationV2ProviderSession = {
@@ -575,8 +603,16 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
             Ref.update(state, (current) => ({
               ...current,
               resumeCount: current.resumeCount + 1,
-            })).pipe(Effect.as(threadInput.providerThread)),
-          startTurn: () => options.startTurn ?? Effect.void,
+            })).pipe(
+              Effect.andThen(
+                recordLibraryCall(state, "resume", threadInput.threadId, threadInput.runtimePolicy),
+              ),
+              Effect.as(threadInput.providerThread),
+            ),
+          startTurn: (turnInput) =>
+            recordLibraryCall(state, "start", turnInput.threadId, turnInput.runtimePolicy).pipe(
+              Effect.andThen(options.startTurn ?? Effect.void),
+            ),
           steerTurn: () => Effect.void,
           interruptTurn: () =>
             Ref.update(state, (current) => ({
@@ -651,6 +687,7 @@ function layerTest(input: {
   readonly serverSettingsLayer?: ReturnType<typeof ServerSettings.layerTest>;
   readonly projectServiceLayer?: Layer.Layer<ProjectService.ProjectService>;
   readonly installationGateLayer?: Layer.Layer<ProviderInstallationGate.ProviderInstallationGate>;
+  readonly libraryPreparationLayer?: Layer.Layer<LibrarySessionPreparation.LibrarySessionPreparation>;
 }) {
   const layerConfiguredEventSink =
     input.flakyReleaseWrites !== undefined
@@ -744,6 +781,7 @@ function layerTest(input: {
           input.installationGateLayer ?? ProviderInstallationGate.layer,
           ...(input.serverSettingsLayer === undefined ? [] : [input.serverSettingsLayer]),
           ...(input.projectServiceLayer === undefined ? [] : [input.projectServiceLayer]),
+          ...(input.libraryPreparationLayer === undefined ? [] : [input.libraryPreparationLayer]),
         ),
       ),
     ),
@@ -1090,6 +1128,236 @@ it.effect("ProviderSessionManagerV2 opens independent sessions concurrently", ()
           state,
           idleTimeoutMs: 60_000,
           beforeOpen,
+        }),
+      ),
+    );
+  }),
+);
+
+const isLibrarySessionPreparationError = Schema.is(
+  LibrarySessionPreparation.LibrarySessionPreparationError,
+);
+
+/** Prepares a Codex activation keyed by the project's current entry in `keys`. */
+const layerLibraryPreparation = (
+  keys: Ref.Ref<ReadonlyMap<ProjectId, string>>,
+  failing: Ref.Ref<ReadonlySet<ProjectId>>,
+) =>
+  Layer.succeed(LibrarySessionPreparation.LibrarySessionPreparation, {
+    prepare: ({ projectId }) =>
+      Effect.gen(function* () {
+        if ((yield* Ref.get(failing)).has(projectId)) {
+          return yield* new LibrarySessionPreparation.LibrarySessionPreparationError({
+            projectId,
+            harness: "codex",
+            stage: "revision",
+            cause: "stored revision is corrupt",
+          });
+        }
+        const processKey = (yield* Ref.get(keys)).get(projectId);
+        return processKey === undefined
+          ? undefined
+          : { harness: "codex", processKey, skillRoots: [], threadMcpServers: [] };
+      }),
+  });
+
+it.effect(
+  "ProviderSessionManagerV2 pins each thread's Library projection for the live session",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const projectA = ProjectId.make("project-library-a");
+      const projectB = ProjectId.make("project-library-b");
+      const keys = yield* Ref.make<ReadonlyMap<ProjectId, string>>(new Map([[projectA, "a1"]]));
+      const failing = yield* Ref.make<ReadonlySet<ProjectId>>(new Set());
+      yield* Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+        const now = yield* DateTime.now;
+        const threadA = ThreadId.make("thread-library-a");
+        const threadB = ThreadId.make("thread-library-b");
+        const providerSessionId = idAllocator.derive.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+        });
+        yield* eventSink.write({
+          events: [
+            yield* makeThreadCreatedEvent({
+              idAllocator,
+              threadId: threadA,
+              projectId: projectA,
+              now,
+            }),
+            yield* makeThreadCreatedEvent({
+              idAllocator,
+              threadId: threadB,
+              projectId: projectB,
+              now,
+            }),
+          ],
+        });
+        const providerThreadA = makeProviderThread({
+          idAllocator,
+          threadId: threadA,
+          providerSessionId,
+          now,
+          nativeThreadId: "native-library-a",
+        });
+        const providerThreadB = makeProviderThread({
+          idAllocator,
+          threadId: threadB,
+          providerSessionId,
+          now,
+          nativeThreadId: "native-library-b",
+        });
+
+        const runtime = yield* manager.open({
+          threadId: threadA,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        // The selection changes while thread A's session is live.
+        yield* Ref.set(keys, new Map([[projectA, "a2"]]));
+        yield* manager.open({
+          threadId: threadB,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        // A caller-supplied library is never trusted; the admitted one replaces it.
+        const forged = {
+          ...runtimePolicy,
+          library: { harness: "codex", processKey: "forged", skillRoots: [], threadMcpServers: [] },
+        } satisfies ProviderAdapter.ProviderAdapterV2RuntimePolicy;
+        yield* runtime.resumeThread({
+          providerThread: providerThreadA,
+          threadId: threadA,
+          modelSelection,
+          runtimePolicy: forged,
+        });
+        yield* runtime.resumeThread({
+          providerThread: providerThreadB,
+          threadId: threadB,
+          modelSelection,
+          runtimePolicy: forged,
+        });
+        const runId = idAllocator.derive.run({ threadId: threadA, ordinal: 1 });
+        yield* runtime.startTurn({
+          appThread: (yield* projectionStore.getThreadProjection(threadA)).thread,
+          threadId: threadA,
+          runId,
+          runOrdinal: 1,
+          providerTurnOrdinal: 1,
+          attemptId: idAllocator.derive.runAttempt({ runId, attemptOrdinal: 1 }),
+          rootNodeId: idAllocator.derive.rootNode({ runId }),
+          providerThread: providerThreadA,
+          message: {
+            createdBy: "user",
+            creationSource: "web",
+            messageId: yield* idAllocator.allocate.message({ threadId: threadA, ordinal: 1 }),
+            text: "turn",
+            attachments: [],
+          },
+          modelSelection,
+          runtimePolicy,
+        });
+        assert.deepStrictEqual((yield* Ref.get(state)).libraryCalls, [
+          { call: "open", threadId: threadA, processKey: "a1" },
+          { call: "resume", threadId: threadA, processKey: "a1" },
+          { call: "resume", threadId: threadB, processKey: null },
+          { call: "start", threadId: threadA, processKey: "a1" },
+        ]);
+
+        // Re-attaching after a detach admits the current selection.
+        yield* manager.detach({ providerSessionId, threadId: threadA });
+        yield* manager.open({
+          threadId: threadA,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        yield* runtime.resumeThread({
+          providerThread: providerThreadA,
+          threadId: threadA,
+          modelSelection,
+          runtimePolicy,
+        });
+        assert.deepStrictEqual((yield* Ref.get(state)).libraryCalls.at(-1), {
+          call: "resume",
+          threadId: threadA,
+          processKey: "a2",
+        });
+        assert.equal((yield* Ref.get(state)).openCount, 1);
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 60_000,
+            libraryPreparationLayer: layerLibraryPreparation(keys, failing),
+          }),
+        ),
+      );
+    }),
+);
+
+it.effect("ProviderSessionManagerV2 launches nothing when a Library selection is refused", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    const projectA = ProjectId.make("project-library-refused-a");
+    const projectB = ProjectId.make("project-library-refused-b");
+    const keys = yield* Ref.make<ReadonlyMap<ProjectId, string>>(new Map());
+    const failing = yield* Ref.make<ReadonlySet<ProjectId>>(new Set([projectA, projectB]));
+    yield* Effect.gen(function* () {
+      const eventSink = yield* EventSink.EventSinkV2;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const now = yield* DateTime.now;
+      const threadA = ThreadId.make("thread-library-refused-a");
+      const threadB = ThreadId.make("thread-library-refused-b");
+      const providerSessionId = idAllocator.derive.providerSession({
+        providerInstanceId: modelSelection.instanceId,
+      });
+      yield* eventSink.write({
+        events: [
+          yield* makeThreadCreatedEvent({
+            idAllocator,
+            threadId: threadA,
+            projectId: projectA,
+            now,
+          }),
+          yield* makeThreadCreatedEvent({
+            idAllocator,
+            threadId: threadB,
+            projectId: projectB,
+            now,
+          }),
+        ],
+      });
+      const refused = yield* manager
+        .open({ threadId: threadA, providerSessionId, modelSelection, runtimePolicy })
+        .pipe(Effect.flip);
+      assert.equal(refused._tag, "ProviderSessionOpenError");
+      assert.isTrue("cause" in refused && isLibrarySessionPreparationError(refused.cause));
+      assert.equal((yield* Ref.get(state)).openCount, 0);
+      assert.isFalse(yield* manager.isLive(providerSessionId));
+
+      // A refused thread cannot join a live shared session either; the session keeps running.
+      yield* Ref.set(failing, new Set([projectB]));
+      yield* manager.open({ threadId: threadA, providerSessionId, modelSelection, runtimePolicy });
+      const refusedAttach = yield* manager
+        .open({ threadId: threadB, providerSessionId, modelSelection, runtimePolicy })
+        .pipe(Effect.flip);
+      assert.equal(refusedAttach._tag, "ProviderSessionOpenError");
+      assert.isTrue(yield* manager.isLive(providerSessionId));
+      assert.equal((yield* Ref.get(state)).openCount, 1);
+    }).pipe(
+      Effect.provide(
+        layerTest({
+          state,
+          idleTimeoutMs: 60_000,
+          libraryPreparationLayer: layerLibraryPreparation(keys, failing),
         }),
       ),
     );

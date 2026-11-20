@@ -299,6 +299,250 @@ describe("CodexAdapterV2 runtime policy", () => {
   );
 });
 
+describe("CodexAdapterV2 Library projection", () => {
+  const LIBRARY_SERVER = "notes-0123456789ab";
+  const libraryPolicy = (processKey: string) =>
+    ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+      ...CODEX_TEST_RUNTIME_POLICY,
+      library: {
+        harness: "codex",
+        processKey,
+        skillRoots: [`/state/library/projections/codex/${processKey}/kit/skills`],
+        threadMcpServers: [
+          {
+            name: LIBRARY_SERVER,
+            command: "node",
+            args: [`/state/library/projections/codex/${processKey}/kit/mcp/main.mjs`],
+            cwd: `/state/library/projections/codex/${processKey}/kit`,
+            env: { MODE: "inert" },
+          },
+        ],
+      },
+    });
+
+  /** Fake app-servers answering by method; every outbound request is logged with its server. */
+  const makeLibraryAdapter = (configuredServers: ReadonlyArray<string> = []) =>
+    Effect.gen(function* () {
+      const requests: Array<{ server: number; method: string; params: unknown }> = [];
+      const closed: Array<number> = [];
+      let opened = 0;
+      const resultFor = (method: string, params: unknown) => {
+        switch (method) {
+          case "initialize":
+            return {
+              userAgent: "T3 Code/0.167.0",
+              codexHome: "/tmp/codex-home",
+              platformFamily: "unix",
+              platformOs: "macos",
+            };
+          case "config/read":
+            return {
+              config: {
+                mcp_servers: Object.fromEntries(
+                  configuredServers.map((name) => [name, { command: "user-server" }]),
+                ),
+              },
+              origins: {},
+            };
+          case "thread/start": {
+            const id = `native-${String(threadEnvOf(params))}`;
+            return {
+              thread: {
+                id,
+                sessionId: id,
+                projectId: null,
+                forkedFromId: null,
+                preview: "",
+                ephemeral: false,
+                modelProvider: "openai",
+                createdAt: 1782622440,
+                updatedAt: 1782622440,
+                status: { type: "idle" },
+                path: `/tmp/${id}.jsonl`,
+                cwd: "/workspace",
+                cliVersion: "0.167.0",
+                source: "vscode",
+                threadSource: null,
+                agentNickname: null,
+                agentRole: null,
+                gitInfo: null,
+                name: null,
+                turns: [],
+              },
+              model: "gpt-5.4",
+              modelProvider: "openai",
+              serviceTier: null,
+              cwd: "/workspace",
+              instructionSources: [],
+              approvalPolicy: "on-request",
+              approvalsReviewer: "user",
+              sandbox: { type: "workspaceWrite", writableRoots: [], networkAccess: false },
+              reasoningEffort: "medium",
+            };
+          }
+          default:
+            return {};
+        }
+      };
+      const adapter = yield* CodexAdapterV2.makeCodexAdapterV2({
+        instanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
+        settings: DEFAULT_CODEX_SETTINGS,
+        environment: {},
+        clientFactory: {
+          open: () =>
+            Effect.gen(function* () {
+              const server = ++opened;
+              yield* Effect.addFinalizer(() => Effect.sync(() => closed.push(server)));
+              const input = yield* Queue.unbounded<Uint8Array, Cause.Done>();
+              return yield* CodexClient.make(
+                Stdio.make({
+                  args: Effect.succeed([]),
+                  stdin: Stream.fromQueue(input),
+                  stdout: () =>
+                    Sink.forEach((chunk: string | Uint8Array) => {
+                      const frame = JSON.parse(
+                        typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk),
+                      ) as {
+                        readonly id?: number;
+                        readonly method?: string;
+                        readonly params?: unknown;
+                      };
+                      if (frame.method === undefined) return Effect.void;
+                      requests.push({ server, method: frame.method, params: frame.params });
+                      return frame.id === undefined
+                        ? Effect.void
+                        : Queue.offer(
+                            input,
+                            new TextEncoder().encode(
+                              `${JSON.stringify({ id: frame.id, result: resultFor(frame.method, frame.params) })}\n`,
+                            ),
+                          );
+                    }),
+                  stderr: () => Sink.drain,
+                }),
+              );
+            }),
+        },
+        digest: yield* Digest.Digest,
+        fileSystem: yield* FileSystem.FileSystem,
+        idAllocator: yield* IdAllocator.IdAllocatorV2,
+        serverConfig: yield* ProviderReplayHarness.makeReplayServerConfig("codex-library").pipe(
+          Effect.orDie,
+        ),
+      });
+      return { adapter, requests, closed };
+    });
+
+  it.effect("applies each projection on its own app-server without touching native config", () =>
+    Effect.gen(function* () {
+      const { adapter, requests } = yield* makeLibraryAdapter(["user-server"]);
+      const libraryThread = ThreadId.make("thread-library");
+      const plainThread = ThreadId.make("thread-plain");
+      const runtime = yield* adapter.openSession({
+        threadId: libraryThread,
+        providerSessionId: ProviderSessionId.make("provider-session-library"),
+        modelSelection: CODEX_TEST_MODEL_SELECTION,
+        runtimePolicy: libraryPolicy("k1"),
+      });
+      yield* runtime.ensureThread({
+        threadId: libraryThread,
+        modelSelection: CODEX_TEST_MODEL_SELECTION,
+        runtimePolicy: libraryPolicy("k1"),
+      });
+      yield* runtime.ensureThread({
+        threadId: plainThread,
+        modelSelection: CODEX_TEST_MODEL_SELECTION,
+        runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+      });
+
+      assert.deepStrictEqual(
+        requests.map(({ server, method }) => `${server}:${method}`),
+        [
+          "1:initialize",
+          "1:initialized",
+          "1:config/read",
+          "1:skills/extraRoots/set",
+          "1:thread/start",
+          "2:initialize",
+          "2:initialized",
+          "2:thread/start",
+        ],
+      );
+      assert.deepStrictEqual(requests[3]?.params, {
+        extraRoots: ["/state/library/projections/codex/k1/kit/skills"],
+      });
+      const configOf = (index: number) =>
+        Predicate.hasProperty(requests[index]?.params, "config")
+          ? (requests[index]!.params as { readonly config: Record<string, unknown> }).config
+          : {};
+      assert.deepStrictEqual(configOf(4)[`mcp_servers.${LIBRARY_SERVER}`], {
+        command: "node",
+        args: ["/state/library/projections/codex/k1/kit/mcp/main.mjs"],
+        cwd: "/state/library/projections/codex/k1/kit",
+        env: { MODE: "inert" },
+      });
+      assert.equal(configOf(4)["tools.update_plan.enabled"], true);
+      assert.isFalse(Object.keys(configOf(7)).some((key) => key.startsWith("mcp_servers.notes")));
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
+  it.effect("refuses a Library server name Codex already configures, closing that app-server", () =>
+    Effect.gen(function* () {
+      const { adapter, requests, closed } = yield* makeLibraryAdapter([LIBRARY_SERVER]);
+      const runtime = yield* adapter.openSession({
+        threadId: ThreadId.make("thread-plain"),
+        providerSessionId: ProviderSessionId.make("provider-session-library-conflict"),
+        modelSelection: CODEX_TEST_MODEL_SELECTION,
+        runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+      });
+      const refused = yield* runtime
+        .ensureThread({
+          threadId: ThreadId.make("thread-library"),
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: libraryPolicy("k1"),
+        })
+        .pipe(Effect.flip);
+      assert.equal(refused._tag, "ProviderAdapterOpenSessionError");
+      const cause = "cause" in refused ? refused.cause : undefined;
+      assert.isTrue(
+        Predicate.hasProperty(cause, "detail") &&
+          String(cause.detail).includes(`'${LIBRARY_SERVER}' is already configured`),
+      );
+      assert.deepStrictEqual(closed, [2]);
+      assert.isFalse(requests.some(({ method }) => method === "skills/extraRoots/set"));
+      assert.isFalse(requests.some(({ method }) => method === "thread/start"));
+      // The plain app-server keeps serving its threads.
+      yield* runtime.ensureThread({
+        threadId: ThreadId.make("thread-plain"),
+        modelSelection: CODEX_TEST_MODEL_SELECTION,
+        runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+      });
+      assert.deepStrictEqual(requests.at(-1)?.method, "thread/start");
+      assert.equal(requests.at(-1)?.server, 1);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+});
+
 describe("CodexAdapterV2 native protocol logging", () => {
   it.effect("logs decoded app-server frames once with credentials redacted", () =>
     Effect.gen(function* () {

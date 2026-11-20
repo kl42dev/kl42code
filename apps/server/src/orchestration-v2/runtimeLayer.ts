@@ -1,4 +1,6 @@
 import * as ProjectSetupService from "../project/ProjectSetupService.ts";
+import * as LibrarySessionPreparation from "../library/LibrarySessionPreparation.ts";
+import * as PackageLibrary from "../library/PackageLibrary.ts";
 import * as WorktreeBranchSync from "./WorktreeBranchSync.ts";
 import * as GuestShareService from "../guest/GuestShareService.ts";
 import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
@@ -138,6 +140,7 @@ const layerCommandOutputHubProvided = CommandOutputHub.layer.pipe(
 const layerProviderSessionManagerProvided = ProviderSessionManager.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
+      LibrarySessionPreparation.layer.pipe(Layer.provide(PackageLibrary.layer)),
       layerCommandOutputHubProvided,
       ProviderAdapterRegistry.layerFromProviderInstanceRegistry,
       layerEventSink,

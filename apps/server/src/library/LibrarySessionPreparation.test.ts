@@ -1,0 +1,270 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { describe, expect, it } from "@effect/vitest";
+import { ProjectId, ProviderDriverKind } from "@t3tools/contracts";
+import type { LibraryComponentId, LibraryPackageId } from "@t3tools/contracts/library";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
+
+import * as ServerConfig from "../config.ts";
+import * as LibrarySessionPreparation from "./LibrarySessionPreparation.ts";
+import * as PackageLibrary from "./PackageLibrary.ts";
+import { sha256Digest } from "./libraryRevision.ts";
+
+const testLayer = LibrarySessionPreparation.layer.pipe(
+  Layer.provideMerge(PackageLibrary.layer),
+  Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-library-session-" })),
+  Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+);
+
+const PACKAGE_ID = "acme.review-kit" as LibraryPackageId;
+const projectA = ProjectId.make("project-a");
+const projectB = ProjectId.make("project-b");
+const codex = ProviderDriverKind.make("codex");
+const componentIds = (...ids: ReadonlyArray<string>) => ids as ReadonlyArray<LibraryComponentId>;
+
+const skill = (name: string, body: string) =>
+  `---\nname: ${name}\ndescription: Inert ${name} fixture.\n---\n${body}\n`;
+
+// Inert fixture: nothing here is ever executed; the hook would only touch a marker.
+const tree = (reviewBody: string): Record<string, string> => ({
+  "t3-package.json": JSON.stringify({
+    schemaVersion: 1,
+    packageId: PACKAGE_ID,
+    version: "1.0.0",
+    components: [
+      { id: "review", kind: "skill", path: "skills/review", dependsOn: ["shared"] },
+      { id: "shared", kind: "support", path: "shared" },
+      { id: "notes", kind: "mcp-server", path: "mcp/notes.json", dependsOn: ["notes-code"] },
+      { id: "notes-code", kind: "support", path: "mcp/server" },
+      {
+        id: "tracker",
+        kind: "mcp-server",
+        path: "mcp/tracker.json",
+        requires: { secrets: ["TRACKER_TOKEN"] },
+      },
+      { id: "on-start", kind: "hook", path: "hooks/on-start.sh" },
+    ],
+  }),
+  "skills/review/SKILL.md": skill("review", reviewBody),
+  "shared/checklist.md": "- read the code\n",
+  "mcp/notes.json": JSON.stringify({
+    command: "node",
+    args: ["${T3_PACKAGE_ROOT}/mcp/server/main.mjs"],
+    env: { MODE: "inert" },
+  }),
+  "mcp/server/main.mjs": "process.exit(0);\n",
+  "mcp/tracker.json": JSON.stringify({
+    command: "tracker-mcp",
+    env: { TRACKER_TOKEN: { secret: "TRACKER_TOKEN" } },
+  }),
+  "hooks/on-start.sh": "#!/bin/sh\ntouch marker\n",
+});
+
+const importTree = Effect.fn("importTree")(function* (files: Record<string, string>) {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const library = yield* PackageLibrary.PackageLibrary;
+  const root = yield* fileSystem.realPath(
+    yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-library-session-source-" }),
+  );
+  for (const [relativePath, contents] of Object.entries(files)) {
+    const target = path.join(root, relativePath);
+    yield* fileSystem.makeDirectory(path.dirname(target), { recursive: true });
+    yield* fileSystem.writeFileString(target, contents);
+  }
+  return (yield* library.importDirectory({ sourcePath: root })).revision.revisionId;
+});
+
+const select = Effect.fn("select")(function* (
+  projectId: ProjectId,
+  revisionId: Effect.Success<ReturnType<typeof importTree>>,
+  ids: ReadonlyArray<LibraryComponentId>,
+) {
+  const library = yield* PackageLibrary.PackageLibrary;
+  const current = yield* library.getProjectSelection({ projectId });
+  yield* library.applyProjectSelection({
+    projectId,
+    entries: [{ packageId: PACKAGE_ID, revisionId, componentIds: ids }],
+    expectedGeneration: current.generation,
+  });
+});
+
+const projectionsRoot = Effect.gen(function* () {
+  const config = yield* ServerConfig.ServerConfig;
+  return `${config.stateDir}/library/projections`;
+});
+
+describe("LibrarySessionPreparation", () => {
+  it.effect("takes the unchanged path with no selection or no Library route", () =>
+    Effect.gen(function* () {
+      const preparation = yield* LibrarySessionPreparation.LibrarySessionPreparation;
+      const fileSystem = yield* FileSystem.FileSystem;
+      expect(yield* preparation.prepare({ projectId: projectA, driver: codex })).toBeUndefined();
+
+      const revisionId = yield* importTree(tree("Review v1."));
+      yield* select(projectA, revisionId, componentIds("review"));
+      expect(
+        yield* preparation.prepare({
+          projectId: projectA,
+          driver: ProviderDriverKind.make("cursor"),
+        }),
+      ).toBeUndefined();
+      expect(yield* fileSystem.exists(yield* projectionsRoot)).toBe(false);
+    }).pipe(Effect.provide(testLayer), Effect.scoped),
+  );
+
+  it.effect("delivers each project's exact revision, isolated and stable across calls", () =>
+    Effect.gen(function* () {
+      const preparation = yield* LibrarySessionPreparation.LibrarySessionPreparation;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const root = yield* projectionsRoot;
+      const r1 = yield* importTree(tree("Review v1."));
+      const r2 = yield* importTree(tree("Review v2."));
+      yield* select(projectA, r1, componentIds("review"));
+      yield* select(projectB, r2, componentIds("review", "notes"));
+
+      const [a, b] = yield* Effect.all(
+        [
+          preparation.prepare({ projectId: projectA, driver: codex }),
+          preparation.prepare({ projectId: projectB, driver: codex }),
+        ],
+        { concurrency: "unbounded" },
+      );
+      if (a?.harness !== "codex" || b?.harness !== "codex") {
+        return yield* Effect.die("expected Codex activations");
+      }
+      expect(a.processKey).not.toBe(b.processKey);
+      expect(a.threadMcpServers).toEqual([]);
+      expect(a.skillRoots).toHaveLength(1);
+      expect(a.skillRoots[0]!.startsWith(`${root}/codex/`)).toBe(true);
+      expect(yield* fileSystem.readFileString(`${a.skillRoots[0]}/review/SKILL.md`)).toBe(
+        skill("review", "Review v1."),
+      );
+      expect(yield* fileSystem.readFileString(`${b.skillRoots[0]}/review/SKILL.md`)).toBe(
+        skill("review", "Review v2."),
+      );
+      const pluginRoot = b.skillRoots[0]!.slice(0, -"/skills".length);
+      expect(b.threadMcpServers).toEqual([
+        {
+          name: expect.stringMatching(/^notes-[0-9a-f]{12}$/),
+          command: "node",
+          args: [`${pluginRoot}/mcp/server/main.mjs`],
+          cwd: pluginRoot,
+          env: { MODE: "inert" },
+        },
+      ]);
+
+      // Same selection, same projection: a reopened session loads identical bytes.
+      expect(yield* preparation.prepare({ projectId: projectA, driver: codex })).toEqual(a);
+
+      const claude = yield* preparation.prepare({
+        projectId: projectA,
+        driver: ProviderDriverKind.make("claudeAgent"),
+      });
+      expect(claude).toEqual({
+        harness: "claudeAgent",
+        plugins: [
+          {
+            type: "local",
+            path: expect.stringMatching(new RegExp(`^${root}/claudeAgent/`)),
+            skipMcpDiscovery: true,
+          },
+        ],
+        mcpServers: [],
+      });
+      const omp = yield* preparation.prepare({
+        projectId: projectA,
+        driver: ProviderDriverKind.make("omp"),
+      });
+      expect(omp).toEqual({
+        harness: "omp",
+        pluginDirs: [expect.stringMatching(new RegExp(`^${root}/omp/`))],
+      });
+    }).pipe(Effect.provide(testLayer), Effect.scoped),
+  );
+
+  it.effect("resolves the current selection per call and keeps earlier projections", () =>
+    Effect.gen(function* () {
+      const preparation = yield* LibrarySessionPreparation.LibrarySessionPreparation;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const r1 = yield* importTree(tree("Review v1."));
+      const r2 = yield* importTree(tree("Review v2."));
+      yield* select(projectA, r1, componentIds("review"));
+      const before = yield* preparation.prepare({ projectId: projectA, driver: codex });
+      yield* select(projectA, r2, componentIds("review"));
+      const after = yield* preparation.prepare({ projectId: projectA, driver: codex });
+      if (before?.harness !== "codex" || after?.harness !== "codex") {
+        return yield* Effect.die("expected Codex activations");
+      }
+      expect(after.processKey).not.toBe(before.processKey);
+      // A session admitted with the earlier projection still finds its bytes.
+      expect(yield* fileSystem.readFileString(`${before.skillRoots[0]}/review/SKILL.md`)).toBe(
+        skill("review", "Review v1."),
+      );
+    }).pipe(Effect.provide(testLayer), Effect.scoped),
+  );
+
+  it.effect("fails instead of loading other bytes when stored content is corrupt or missing", () =>
+    Effect.gen(function* () {
+      const preparation = yield* LibrarySessionPreparation.LibrarySessionPreparation;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const config = yield* ServerConfig.ServerConfig;
+      const files = tree("Review v1.");
+      const revisionId = yield* importTree(files);
+      yield* select(projectA, revisionId, componentIds("review"));
+
+      const hex = sha256Digest(files["skills/review/SKILL.md"]!).slice("sha256:".length);
+      const blob = `${config.stateDir}/library/blobs/sha256/${hex.slice(0, 2)}/${hex}`;
+      yield* fileSystem.chmod(blob, 0o644);
+      yield* fileSystem.writeFileString(blob, skill("review", "Review vX."));
+      const corrupt = yield* preparation
+        .prepare({ projectId: projectA, driver: codex })
+        .pipe(Effect.flip);
+      expect(corrupt).toMatchObject({
+        _tag: "LibrarySessionPreparationError",
+        stage: "projection",
+      });
+      const codexRoot = `${yield* projectionsRoot}/codex`;
+      expect(
+        (yield* fileSystem.exists(codexRoot)) ? yield* fileSystem.readDirectory(codexRoot) : [],
+      ).toEqual([]);
+
+      yield* fileSystem.remove(`${config.stateDir}/library/revisions`, { recursive: true });
+      const missing = yield* preparation
+        .prepare({ projectId: projectA, driver: codex })
+        .pipe(Effect.flip);
+      expect(missing).toMatchObject({
+        _tag: "LibrarySessionPreparationError",
+        stage: "selection",
+      });
+    }).pipe(Effect.provide(testLayer), Effect.scoped),
+  );
+
+  it.effect("refuses unsupported components and secret-bound connectors by name", () =>
+    Effect.gen(function* () {
+      const preparation = yield* LibrarySessionPreparation.LibrarySessionPreparation;
+      const revisionId = yield* importTree(tree("Review v1."));
+
+      yield* select(projectA, revisionId, componentIds("review", "on-start"));
+      expect(
+        yield* preparation.prepare({ projectId: projectA, driver: codex }).pipe(Effect.flip),
+      ).toMatchObject({
+        _tag: "LibrarySessionComponentUnsupportedError",
+        componentId: "on-start",
+        problem: "kind-unsupported",
+      });
+
+      yield* select(projectB, revisionId, componentIds("tracker"));
+      expect(
+        yield* preparation.prepare({ projectId: projectB, driver: codex }).pipe(Effect.flip),
+      ).toMatchObject({
+        _tag: "LibrarySessionComponentUnsupportedError",
+        componentId: "tracker",
+        problem: "mcp-secret-unbound",
+      });
+    }).pipe(Effect.provide(testLayer), Effect.scoped),
+  );
+});

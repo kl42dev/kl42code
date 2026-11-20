@@ -16,6 +16,7 @@ import {
   ProviderSessionId,
   ThreadId,
   type OrchestrationV2TurnItem,
+  type ProviderDriverKind,
   type ProviderThreadId,
   type ProviderTurnId,
 } from "@t3tools/contracts";
@@ -50,6 +51,7 @@ import {
 import { ProviderWorkspaceMissingError } from "../provider/Errors.ts";
 import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.ts";
 import * as ProjectService from "../project/ProjectService.ts";
+import * as LibrarySessionPreparation from "../library/LibrarySessionPreparation.ts";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ServerSettings from "../serverSettings.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
@@ -291,8 +293,15 @@ export class ProviderSessionManagerV2 extends Context.Service<
   ProviderSessionManagerV2Shape
 >()("t3/orchestration-v2/ProviderSessionManager/ProviderSessionManagerV2") {}
 
+/**
+ * The Library projection each thread was admitted with in one live session (null: none). It is
+ * mutable and shared by every copy of the entry; a thread is re-admitted only after it detaches.
+ */
+type LibraryAdmissions = Map<ThreadId, ProviderAdapter.ProviderLibraryRuntime | null>;
+
 interface LiveSessionEntry {
   readonly attachedThreadIds: ReadonlySet<ThreadId>;
+  readonly libraryByThread: LibraryAdmissions;
   readonly loadedProviderThreadKeyByThread: ReadonlyMap<ThreadId, string>;
   /** null marks an unknown catalog; undefined means MCP refresh is not configured. */
   readonly openedWithLinkedEnvironments: boolean | null | undefined;
@@ -443,6 +452,27 @@ export const layerWithOptions = (
       const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
       const agentScope = yield* AgentScope;
       const installationGate = yield* ProviderInstallationGate.ProviderInstallationGate;
+      const libraryPreparation = yield* Effect.serviceOption(
+        LibrarySessionPreparation.LibrarySessionPreparation,
+      );
+      // A thread's Library delivery is resolved once per live session and then pinned, so a
+      // selection change reaches new sessions and re-attached threads, never a running one.
+      const admitLibrary = Effect.fn("ProviderSessionManager.admitLibrary")(function* (
+        admitted: LibraryAdmissions,
+        driver: ProviderDriverKind,
+        threadId: ThreadId,
+      ) {
+        if (Option.isNone(libraryPreparation)) return undefined;
+        const known = admitted.get(threadId);
+        if (known !== undefined) return known ?? undefined;
+        const thread = yield* projectionStore.getThread(threadId);
+        const library = yield* libraryPreparation.value.prepare({
+          projectId: thread.projectId,
+          driver,
+        });
+        if (!admitted.has(threadId)) admitted.set(threadId, library ?? null);
+        return admitted.get(threadId) ?? undefined;
+      });
       // Labs flag, read live: Codex per turn (its shared session outlives a toggle), Claude per query.
       // Unreadable settings keep it off.
       const promptSuggestionsEnabled = Option.isNone(serverSettings)
@@ -1660,6 +1690,7 @@ export const layerWithOptions = (
           }
           const attachedThreadIds = new Set(entry.attachedThreadIds);
           attachedThreadIds.delete(input.threadId);
+          entry.libraryByThread.delete(input.threadId);
           const loadedProviderThreadKeyByThread = new Map(entry.loadedProviderThreadKeyByThread);
           loadedProviderThreadKeyByThread.delete(input.threadId);
           const linkedEnvironmentsByThread = new Map(entry.linkedEnvironmentsByThread);
@@ -2322,6 +2353,7 @@ export const layerWithOptions = (
         eventSubscribers: Ref.Ref<
           ReadonlyMap<number, Queue.Queue<ProviderSessionEventSignal, Cause.Done>>
         >,
+        libraryByThread: LibraryAdmissions,
       ): ProviderAdapter.ProviderAdapterV2SessionRuntime => {
         const providerSessionId = runtime.providerSessionId;
         const subscribeEvents = makeEventSubscription(eventSubscribers);
@@ -2335,7 +2367,7 @@ export const layerWithOptions = (
               modelFamily: normalizeModelMetricLabel(model),
             },
           });
-        return {
+        const decorated: ProviderAdapter.ProviderAdapterV2SessionRuntime = {
           ...runtime,
           // Pi replaces its session snapshot as metadata changes.
           get providerSession() {
@@ -2566,6 +2598,106 @@ export const layerWithOptions = (
                   .pipe(turnMetrics("runtime-request-response")),
               ),
             ),
+        };
+        if (Option.isNone(libraryPreparation)) return decorated;
+        const resumeTurn = decorated.resumeTurn;
+        // Every call that loads or starts a thread carries the Library that thread was admitted
+        // with, whatever the caller sent; a thread with no app thread gets none.
+        const libraryPolicy = (
+          threadId: ThreadId | null | undefined,
+          policy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
+        ) =>
+          (threadId == null
+            ? Effect.undefined
+            : admitLibrary(libraryByThread, runtime.driver, threadId)
+          ).pipe(Effect.map((library) => ({ ...policy, library })));
+        return {
+          ...decorated,
+          get providerSession() {
+            return runtime.providerSession;
+          },
+          ensureThread: (input) =>
+            libraryPolicy(input.threadId, input.runtimePolicy).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new ProviderAdapter.ProviderAdapterEnsureThreadError({
+                    driver: runtime.driver,
+                    threadId: input.threadId,
+                    cause,
+                  }),
+              ),
+              Effect.flatMap((runtimePolicy) =>
+                decorated.ensureThread({ ...input, runtimePolicy }),
+              ),
+            ),
+          resumeThread: (input) =>
+            input.runtimePolicy === undefined
+              ? decorated.resumeThread(input)
+              : libraryPolicy(
+                  input.threadId ?? input.providerThread.appThreadId,
+                  input.runtimePolicy,
+                ).pipe(
+                  Effect.mapError(
+                    (cause) =>
+                      new ProviderAdapter.ProviderAdapterResumeThreadError({
+                        driver: runtime.driver,
+                        providerSessionId,
+                        providerThreadId: input.providerThread.id,
+                        cause,
+                      }),
+                  ),
+                  Effect.flatMap((runtimePolicy) =>
+                    decorated.resumeThread({ ...input, runtimePolicy }),
+                  ),
+                ),
+          forkThread: (input) =>
+            input.runtimePolicy === undefined
+              ? decorated.forkThread(input)
+              : libraryPolicy(input.targetThreadId, input.runtimePolicy).pipe(
+                  Effect.mapError(
+                    (cause) =>
+                      new ProviderAdapter.ProviderAdapterForkThreadError({
+                        driver: runtime.driver,
+                        providerThreadId: input.sourceProviderThread.id,
+                        cause,
+                      }),
+                  ),
+                  Effect.flatMap((runtimePolicy) =>
+                    decorated.forkThread({ ...input, runtimePolicy }),
+                  ),
+                ),
+          startTurn: (input) =>
+            libraryPolicy(input.threadId, input.runtimePolicy).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new ProviderAdapter.ProviderAdapterTurnStartError({
+                    driver: runtime.driver,
+                    threadId: input.threadId,
+                    providerThreadId: input.providerThread.id,
+                    runId: input.runId,
+                    cause,
+                  }),
+              ),
+              Effect.flatMap((runtimePolicy) => decorated.startTurn({ ...input, runtimePolicy })),
+            ),
+          ...(resumeTurn === undefined
+            ? {}
+            : {
+                resumeTurn: (input) =>
+                  libraryPolicy(input.threadId, input.runtimePolicy).pipe(
+                    Effect.mapError(
+                      (cause) =>
+                        new ProviderAdapter.ProviderAdapterTurnStartError({
+                          driver: runtime.driver,
+                          threadId: input.threadId,
+                          providerThreadId: input.providerThread.id,
+                          runId: input.runId,
+                          cause,
+                        }),
+                    ),
+                    Effect.flatMap((runtimePolicy) => resumeTurn({ ...input, runtimePolicy })),
+                  ),
+              }),
         };
       };
 
@@ -3033,7 +3165,23 @@ export const layerWithOptions = (
                     cause: `Provider ${existing.runtime.driver} does not support attaching multiple app threads to one session.`,
                   });
                 }
-                if (!attached) yield* agentScope.clear(input.threadId);
+                if (!attached) {
+                  yield* admitLibrary(
+                    existing.libraryByThread,
+                    existing.runtime.driver,
+                    input.threadId,
+                  ).pipe(
+                    Effect.mapError(
+                      (cause) =>
+                        new ProviderSessionOpenError({
+                          instanceId: input.modelSelection.instanceId,
+                          providerSessionId: input.providerSessionId,
+                          cause,
+                        }),
+                    ),
+                  );
+                  yield* agentScope.clear(input.threadId);
+                }
                 yield* ensureThreadAttached({
                   providerSessionId: input.providerSessionId,
                   threadId: input.threadId,
@@ -3044,6 +3192,22 @@ export const layerWithOptions = (
               }
 
               const adapter = yield* registry.get(input.modelSelection.instanceId).pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new ProviderSessionOpenError({
+                      instanceId: input.modelSelection.instanceId,
+                      providerSessionId: input.providerSessionId,
+                      cause,
+                    }),
+                ),
+              );
+              // Prepared before anything is reserved or spawned, so a refused selection launches nothing.
+              const libraryByThread: LibraryAdmissions = new Map();
+              const library = yield* admitLibrary(
+                libraryByThread,
+                adapter.driver,
+                input.threadId,
+              ).pipe(
                 Effect.mapError(
                   (cause) =>
                     new ProviderSessionOpenError({
@@ -3075,7 +3239,7 @@ export const layerWithOptions = (
                     threadId: input.threadId,
                     providerSessionId: input.providerSessionId,
                     modelSelection: input.modelSelection,
-                    runtimePolicy: input.runtimePolicy,
+                    runtimePolicy: { ...input.runtimePolicy, library },
                     promptSuggestions: promptSuggestionsEnabled,
                     ...(input.resumeFromSession === undefined
                       ? {}
@@ -3125,9 +3289,10 @@ export const layerWithOptions = (
               const eventSubscribers = yield* Ref.make<
                 ReadonlyMap<number, Queue.Queue<ProviderSessionEventSignal, Cause.Done>>
               >(new Map());
-              const exposedRuntime = decorateRuntime(runtime, eventSubscribers);
+              const exposedRuntime = decorateRuntime(runtime, eventSubscribers, libraryByThread);
               const entry: LiveSessionEntry = {
                 attachedThreadIds: new Set([input.threadId]),
+                libraryByThread,
                 loadedProviderThreadKeyByThread: new Map(),
                 openedWithLinkedEnvironments,
                 linkedEnvironmentsByThread: new Map(),
@@ -3357,6 +3522,7 @@ export const layerWithOptions = (
               }
               const attachedThreadIds = new Set(entry.attachedThreadIds);
               attachedThreadIds.delete(input.threadId);
+              entry.libraryByThread.delete(input.threadId);
               const loadedProviderThreadKeyByThread = new Map(
                 entry.loadedProviderThreadKeyByThread,
               );

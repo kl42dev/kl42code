@@ -46,6 +46,47 @@ import type {
   ProviderSelectionTransitionPlan,
 } from "./selectionTransition.ts";
 
+/**
+ * A stdio MCP server from a Library package. `env` holds only the package's literal values and is
+ * passed in memory; a server needing a secret is refused before it gets here.
+ */
+export const ProviderLibraryMcpServer = Schema.Struct({
+  name: Schema.String,
+  /** Absolute for package files; a bare name is resolved through the harness's PATH. */
+  command: Schema.String,
+  args: Schema.Array(Schema.String),
+  cwd: Schema.String,
+  env: Schema.Record(Schema.String, Schema.String),
+});
+export type ProviderLibraryMcpServer = typeof ProviderLibraryMcpServer.Type;
+
+/** A project's verified Library projection, in the form one harness loads it. */
+export const ProviderLibraryRuntime = Schema.Union([
+  Schema.Struct({
+    harness: Schema.Literal("codex"),
+    /** Identifies the projection; Codex skill roots are app-server wide, so one app-server per key. */
+    processKey: Schema.String,
+    skillRoots: Schema.Array(Schema.String),
+    threadMcpServers: Schema.Array(ProviderLibraryMcpServer),
+  }),
+  Schema.Struct({
+    harness: Schema.Literal("claudeAgent"),
+    plugins: Schema.Array(
+      Schema.Struct({
+        type: Schema.Literal("local"),
+        path: Schema.String,
+        skipMcpDiscovery: Schema.Literal(true),
+      }),
+    ),
+    mcpServers: Schema.Array(ProviderLibraryMcpServer),
+  }),
+  Schema.Struct({
+    harness: Schema.Literal("omp"),
+    pluginDirs: Schema.Array(Schema.String),
+  }),
+]);
+export type ProviderLibraryRuntime = typeof ProviderLibraryRuntime.Type;
+
 export const ProviderAdapterV2RuntimePolicy = Schema.Struct({
   runtimeMode: RuntimeMode,
   interactionMode: ProviderInteractionMode,
@@ -57,6 +98,11 @@ export const ProviderAdapterV2RuntimePolicy = Schema.Struct({
    * it; adapters use it to refuse native mode choices a user makes beside T3 Code's own.
    */
   maxRuntimeMode: Schema.optional(RuntimeMode),
+  /**
+   * Set only by the provider session manager: the Library projection admitted for this thread
+   * when it joined the live session. Absent means no Library delivery.
+   */
+  library: Schema.optional(ProviderLibraryRuntime),
 });
 export type ProviderAdapterV2RuntimePolicy = typeof ProviderAdapterV2RuntimePolicy.Type;
 
