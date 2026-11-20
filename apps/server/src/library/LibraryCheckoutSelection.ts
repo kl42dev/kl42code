@@ -74,12 +74,14 @@ export class LibraryCheckoutSelection extends Context.Service<
     }) => Effect.Effect<LibraryCheckoutPin, LibraryStorageError>;
     /**
      * Writes only the lock beside `cwd`'s t3.json, from its declaration and local revisions, and
-     * only when the existing lock is at `expectedGeneration` (0 when absent). Never edits t3.json.
+     * only while the existing lock is at `expectedGeneration` (0 when absent) and the declaration
+     * still has the inspected `expectedSelectionDigest`. Never edits t3.json.
      */
     readonly writeRepositoryLock: (input: {
       readonly projectId: ProjectId;
       readonly cwd: string;
       readonly expectedGeneration: number;
+      readonly expectedSelectionDigest: LibraryContentDigest;
     }) => Effect.Effect<LibraryRepositoryLock, ResolveError>;
   }
 >()("t3/library/LibraryCheckoutSelection") {}
@@ -88,7 +90,7 @@ const compareCodeUnits = (left: string, right: string) =>
   left < right ? -1 : left > right ? 1 : 0;
 
 /** Order-insensitive: entry and component order never changes what a declaration resolves to. */
-const selectionDigest = (entries: ReadonlyArray<LibrarySelectionEntry>) =>
+export const selectionDigest = (entries: ReadonlyArray<LibrarySelectionEntry>) =>
   sha256Digest(
     JSON.stringify([
       "t3-library-selection/v1",
@@ -229,14 +231,13 @@ const make = Effect.gen(function* () {
         ),
       );
 
-  const resolveRepository = Effect.fn("LibraryCheckoutSelection.resolveRepository")(function* (
+  /** Every field of the result comes from the one `lock` snapshot it was given. */
+  const verifyLock = Effect.fn("LibraryCheckoutSelection.verifyLock")(function* (
     projectId: ProjectId,
-    checkout: string,
     selection: ReadonlyArray<LibrarySelectionEntry>,
+    lock: LibraryRepositoryLock,
   ) {
-    const lock = yield* readLock(checkout);
-    if (Option.isNone(lock)) return yield* lockError("lock-missing");
-    const { digest, ...body } = lock.value;
+    const { digest, ...body } = lock;
     if (lockDigest(body) !== digest) return yield* lockError("lock-tampered");
     if (selectionDigest(selection) !== body.selectionDigest) {
       return yield* lockError("lock-stale");
@@ -244,6 +245,16 @@ const make = Effect.gen(function* () {
     const locked = yield* resolveDeclared(projectId, selection);
     if (!sameLock(locked, body.locked)) return yield* lockError("lock-mismatch");
     return { source: "repository", generation: body.generation, digest, locked } as const;
+  });
+
+  const resolveRepository = Effect.fn("LibraryCheckoutSelection.resolveRepository")(function* (
+    projectId: ProjectId,
+    checkout: string,
+    selection: ReadonlyArray<LibrarySelectionEntry>,
+  ) {
+    const lock = yield* readLock(checkout);
+    if (Option.isNone(lock)) return yield* lockError("lock-missing");
+    return yield* verifyLock(projectId, selection, lock.value);
   });
 
   const resolveForSession: LibraryCheckoutSelection["Service"]["resolveForSession"] = Effect.fn(
@@ -268,6 +279,7 @@ const make = Effect.gen(function* () {
     const saved = yield* library.getProjectSelection({ projectId });
     const empty = {
       selection: [],
+      selectionDigest: null,
       lockGeneration: 0,
       lockDigest: null,
       locked: [],
@@ -291,21 +303,25 @@ const make = Effect.gen(function* () {
         status: "declaration-invalid",
       };
     }
-    const base = { ...empty, applies: "repository", selection: declared.selection } as const;
-    const lock = yield* readLock(checkout).pipe(Effect.option);
-    if (Option.isNone(lock)) return { ...base, status: "invalid", lockGeneration: null };
-    if (Option.isNone(lock.value)) return { ...base, status: "missing" };
-    const lockGeneration = lock.value.value.generation;
-    const status = yield* resolveRepository(projectId, checkout, declared.selection).pipe(
+    const base = {
+      ...empty,
+      applies: "repository",
+      selection: declared.selection,
+      selectionDigest: selectionDigest(declared.selection),
+    } as const;
+    const read = yield* readLock(checkout).pipe(Effect.option);
+    if (Option.isNone(read)) return { ...base, status: "invalid", lockGeneration: null };
+    if (Option.isNone(read.value)) return { ...base, status: "missing" };
+    const lock = read.value.value;
+    const lockGeneration = lock.generation;
+    const status = yield* verifyLock(projectId, declared.selection, lock).pipe(
       Effect.map((resolved) => ({ resolved })),
       Effect.catchTags({
         LibraryRepositoryLockError: (error) =>
           Effect.succeed(
             error.reason === "lock-stale" || error.reason === "lock-mismatch"
               ? ("stale" as const)
-              : error.reason === "lock-missing"
-                ? ("missing" as const)
-                : ("invalid" as const),
+              : ("invalid" as const),
           ),
         LibrarySelectionConflictError: () => Effect.succeed("conflict" as const),
         LibraryRevisionNotFoundError: () => Effect.succeed("unavailable" as const),
@@ -326,7 +342,7 @@ const make = Effect.gen(function* () {
   const writeRepositoryLock: LibraryCheckoutSelection["Service"]["writeRepositoryLock"] = Effect.fn(
     "LibraryCheckoutSelection.writeRepositoryLock",
   )(
-    function* ({ projectId, cwd, expectedGeneration }) {
+    function* ({ projectId, cwd, expectedGeneration, expectedSelectionDigest }) {
       const checkout = yield* realCheckout(cwd);
       const target = path.join(checkout, LIBRARY_REPOSITORY_LOCK_FILE);
       const storageError = (cause: unknown) =>
@@ -347,6 +363,9 @@ const make = Effect.gen(function* () {
       const declaration = yield* readDeclaration(checkout);
       if (declaration.kind === "absent") return yield* lockError("not-declared");
       if (declaration.kind === "unparsable") return yield* lockError("declaration-invalid");
+      if (selectionDigest(declaration.selection) !== expectedSelectionDigest) {
+        return yield* lockError("declaration-changed");
+      }
       const before = yield* readOptional(target, () => lockError("lock-invalid"));
       if (Option.isSome(before)) {
         // Replacing through a link could write outside the checkout.
@@ -384,6 +403,16 @@ const make = Effect.gen(function* () {
         const latest = yield* readOptional(target, () => lockError("lock-invalid"));
         if (Option.getOrNull(latest) !== Option.getOrNull(before)) {
           return yield* lockError("generation-stale");
+        }
+        // t3.json is edited outside this lock, so it can change while components resolve.
+        const published = yield* readDeclaration(checkout).pipe(
+          Effect.catchTags({ LibraryRepositoryLockError: () => Effect.succeed(null) }),
+        );
+        if (
+          published?.kind !== "declared" ||
+          selectionDigest(published.selection) !== expectedSelectionDigest
+        ) {
+          return yield* lockError("declaration-changed");
         }
         if (Option.isNone(before)) {
           // Exclusive create: a lock written concurrently by another process is never replaced.

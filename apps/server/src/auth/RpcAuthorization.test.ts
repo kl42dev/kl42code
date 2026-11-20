@@ -770,6 +770,7 @@ it.effect("separates Library directory reads, imports and project writes before 
         yield* client[WS_METHODS.libraryWriteCheckoutLock]({
           ...checkout,
           expectedGeneration: 0,
+          expectedSelectionDigest: `sha256:${"0".repeat(64)}`,
         }).pipe(Effect.flip),
       ).toMatchObject({ requiredPermission: AuthFilesystemWriteScope });
     }

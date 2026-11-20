@@ -2,7 +2,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import { ProjectId } from "@t3tools/contracts";
-import type { LibraryComponentId } from "@t3tools/contracts/library";
+import { LIBRARY_REPOSITORY_LOCK_FILE, type LibraryComponentId } from "@t3tools/contracts/library";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -281,12 +281,27 @@ describe("LibraryManagement", () => {
       yield* fs.writeFileString(path.join(root, "t3.json"), t3Json);
       const input = { projectId: project };
 
-      expect(yield* service.inspectCheckout(input)).toMatchObject({
+      const inspected = yield* service.inspectCheckout(input);
+      expect(inspected).toMatchObject({
         applies: "repository",
         status: "missing",
         lockGeneration: 0,
       });
-      const written = yield* service.writeCheckoutLock({ ...input, expectedGeneration: 0 });
+      const reviewed = {
+        ...input,
+        expectedSelectionDigest: inspected.selectionDigest ?? "",
+      };
+      // A declaration other than the inspected one is a changed checkout, not a write.
+      const otherDeclaration = yield* service
+        .writeCheckoutLock({
+          ...reviewed,
+          expectedGeneration: 0,
+          expectedSelectionDigest: `sha256:${"0".repeat(64)}`,
+        })
+        .pipe(Effect.flip);
+      expect(otherDeclaration).toMatchObject({ reason: "lock-changed" });
+      expect(yield* fs.exists(path.join(root, LIBRARY_REPOSITORY_LOCK_FILE))).toBe(false);
+      const written = yield* service.writeCheckoutLock({ ...reviewed, expectedGeneration: 0 });
       expect(written).toMatchObject({ applies: "repository", status: "valid", lockGeneration: 1 });
       expect(written.locked.map((component) => component.componentId)).toEqual([
         "review",
@@ -295,7 +310,7 @@ describe("LibraryManagement", () => {
       expect(yield* fs.readFileString(path.join(root, "t3.json"))).toBe(t3Json);
 
       const stale = yield* service
-        .writeCheckoutLock({ ...input, expectedGeneration: 0 })
+        .writeCheckoutLock({ ...reviewed, expectedGeneration: 0 })
         .pipe(Effect.flip);
       expect(stale).toMatchObject({ reason: "lock-changed", actualGeneration: 1 });
       expect(JSON.stringify(stale)).not.toContain(root);
@@ -307,13 +322,15 @@ describe("LibraryManagement", () => {
         status: "absent",
       });
       expect(
-        yield* service.writeCheckoutLock({ ...input, expectedGeneration: 1 }).pipe(Effect.flip),
+        yield* service.writeCheckoutLock({ ...reviewed, expectedGeneration: 1 }).pipe(Effect.flip),
       ).toMatchObject({ reason: "lock-unwritable" });
 
       const missing = { projectId: other };
       for (const operation of [
         service.inspectCheckout(missing).pipe(Effect.asVoid),
-        service.writeCheckoutLock({ ...missing, expectedGeneration: 0 }).pipe(Effect.asVoid),
+        service
+          .writeCheckoutLock({ ...reviewed, ...missing, expectedGeneration: 0 })
+          .pipe(Effect.asVoid),
       ]) {
         expect(yield* operation.pipe(Effect.flip)).toMatchObject({
           reason: "project-unavailable",

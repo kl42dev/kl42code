@@ -39,7 +39,9 @@ export const wireError = (error: {
     case "LibraryComponentNotFoundError":
       return new LibraryRpc.LibraryOperationError({ reason: "revision-unavailable" });
     case "LibraryRepositoryLockError":
-      return error.reason === "generation-stale" || error.reason === "write-in-progress"
+      return error.reason === "generation-stale" ||
+        error.reason === "declaration-changed" ||
+        error.reason === "write-in-progress"
         ? new LibraryRpc.LibraryOperationError({
             reason: "lock-changed",
             ...(error.actualGeneration === undefined
@@ -215,7 +217,11 @@ const make = Effect.gen(function* () {
       const { workspaceRoot } = yield* requireProject(input.projectId);
       const target = { projectId: input.projectId, cwd: workspaceRoot };
       yield* checkouts
-        .writeRepositoryLock({ ...target, expectedGeneration: input.expectedGeneration })
+        .writeRepositoryLock({
+          ...target,
+          expectedGeneration: input.expectedGeneration,
+          expectedSelectionDigest: input.expectedSelectionDigest,
+        })
         .pipe(Effect.mapError(wireError));
       return yield* checkouts.inspectCheckout(target).pipe(Effect.mapError(wireError));
     }),

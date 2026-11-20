@@ -10,10 +10,13 @@ import { checkoutLockAction, createLibraryCheckoutWorkflow } from "./libraryChec
 
 const environmentId = EnvironmentId.make("destination");
 const projectId = ProjectId.make("destination-project");
+const declaredA = `sha256:${"a".repeat(64)}`;
+const declaredB = `sha256:${"b".repeat(64)}`;
 const pin = (patch: Partial<LibraryCheckoutPin>): LibraryCheckoutPin => ({
   applies: "repository",
   status: "missing",
   selection: [],
+  selectionDigest: declaredA,
   lockGeneration: 0,
   lockDigest: null,
   locked: [],
@@ -40,7 +43,7 @@ describe("checkoutLockAction", () => {
 });
 
 describe("Library checkout workflow", () => {
-  it("writes at the inspected generation and shows the newer lock after a conflict", async () => {
+  it("writes the inspected declaration and generation, showing what changed after a conflict", async () => {
     const registry = AtomRegistry.make();
     try {
       const commands = createLibraryCommands(
@@ -65,7 +68,10 @@ describe("Library checkout workflow", () => {
             ...commands.writeCheckoutLock,
             run: async (_, request) => {
               writes.push(request);
-              if (request.input.expectedGeneration !== onDisk.lockGeneration) {
+              if (
+                request.input.expectedGeneration !== onDisk.lockGeneration ||
+                request.input.expectedSelectionDigest !== onDisk.selectionDigest
+              ) {
                 return AsyncResult.failure(
                   Cause.fail(
                     new LibraryOperationError({
@@ -75,7 +81,11 @@ describe("Library checkout workflow", () => {
                   ),
                 );
               }
-              onDisk = pin({ status: "valid", lockGeneration: onDisk.lockGeneration + 1 });
+              onDisk = pin({
+                status: "valid",
+                selectionDigest: onDisk.selectionDigest,
+                lockGeneration: onDisk.lockGeneration + 1,
+              });
               return AsyncResult.success(onDisk);
             },
           },
@@ -89,18 +99,26 @@ describe("Library checkout workflow", () => {
         actualGeneration: 2,
         pin: { lockGeneration: 2 },
       });
+      // t3.json changed at the same generation: the server refuses, the client re-inspects.
+      onDisk = pin({ status: "stale", selectionDigest: declaredB, lockGeneration: 2 });
       await workflow.writeLock();
-      expect(writes).toEqual([
-        { environmentId, input: { projectId, expectedGeneration: 1 } },
-        { environmentId, input: { projectId, expectedGeneration: 2 } },
-      ]);
+      expect(workflow.getSnapshot()).toMatchObject({
+        error: "lock-changed",
+        pin: { selectionDigest: declaredB, lockGeneration: 2 },
+      });
+      await workflow.writeLock();
+      const write = (expectedGeneration: number, expectedSelectionDigest: string) => ({
+        environmentId,
+        input: { projectId, expectedGeneration, expectedSelectionDigest },
+      });
+      expect(writes).toEqual([write(1, declaredA), write(2, declaredA), write(2, declaredB)]);
       expect(workflow.getSnapshot()).toMatchObject({
         error: null,
-        pin: { status: "valid", lockGeneration: 3 },
+        pin: { status: "valid", selectionDigest: declaredB, lockGeneration: 3 },
       });
       // A valid lock offers nothing to write.
       await workflow.writeLock();
-      expect(writes).toHaveLength(2);
+      expect(writes).toHaveLength(3);
     } finally {
       registry.dispose();
     }

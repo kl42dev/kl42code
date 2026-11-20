@@ -112,8 +112,14 @@ describe("LibraryCheckoutSelection", () => {
       const library = yield* PackageLibrary.PackageLibrary;
       const checkouts = yield* LibraryCheckoutSelection.LibraryCheckoutSelection;
       const { r1, root } = yield* setup();
-      yield* declare(root, [{ packageId: PACKAGE_ID, revisionId: r1 }]);
-      const input = { projectId: projectA, cwd: root, expectedGeneration: 1 };
+      const entries = [{ packageId: PACKAGE_ID, revisionId: r1 }];
+      yield* declare(root, entries);
+      const input = {
+        projectId: projectA,
+        cwd: root,
+        expectedGeneration: 1,
+        expectedSelectionDigest: LibraryCheckoutSelection.selectionDigest(entries),
+      };
       yield* checkouts.writeRepositoryLock({ ...input, expectedGeneration: 0 });
       const publishing = yield* Deferred.make<void>();
       const proceed = yield* Deferred.make<void>();
@@ -204,6 +210,9 @@ describe("LibraryCheckoutSelection", () => {
           projectId: projectA,
           cwd: root,
           expectedGeneration: 0,
+          expectedSelectionDigest: LibraryCheckoutSelection.selectionDigest([
+            { packageId: PACKAGE_ID, revisionId: r1 },
+          ]),
         }),
       );
       const directory = yield* Deferred.await(staged);
@@ -249,6 +258,9 @@ describe("LibraryCheckoutSelection", () => {
         projectId: projectB,
         cwd: worktree,
         expectedGeneration: 0,
+        expectedSelectionDigest: LibraryCheckoutSelection.selectionDigest([
+          { packageId: PACKAGE_ID, revisionId: r2 },
+        ]),
       });
       expect(yield* checkouts.resolveForSession({ projectId: projectA, cwd: root })).toEqual(
         atRoot,
@@ -278,6 +290,7 @@ describe("LibraryCheckoutSelection", () => {
         projectId: projectA,
         cwd: root,
         expectedGeneration: 0,
+        expectedSelectionDigest: LibraryCheckoutSelection.selectionDigest(entries),
       });
       expect(lock.generation).toBe(1);
       expect(lock.locked).toEqual([
@@ -322,6 +335,7 @@ describe("LibraryCheckoutSelection", () => {
         projectId: projectA,
         cwd: root,
         expectedGeneration: 0,
+        expectedSelectionDigest: LibraryCheckoutSelection.selectionDigest(entries),
       });
       const encoded = LibraryCheckoutSelection.encodeRepositoryLock(lock);
 
@@ -379,8 +393,16 @@ describe("LibraryCheckoutSelection", () => {
       const path = yield* Path.Path;
       const checkouts = yield* LibraryCheckoutSelection.LibraryCheckoutSelection;
       const { scratch, r1, root, worktree, other } = yield* setup();
+      const expectedSelectionDigest = LibraryCheckoutSelection.selectionDigest([
+        { packageId: PACKAGE_ID, revisionId: r1 },
+      ]);
       const write = (cwd: string, expectedGeneration: number) =>
-        checkouts.writeRepositoryLock({ projectId: projectA, cwd, expectedGeneration });
+        checkouts.writeRepositoryLock({
+          projectId: projectA,
+          cwd,
+          expectedGeneration,
+          expectedSelectionDigest,
+        });
 
       expect(yield* write(other, 0).pipe(Effect.flip)).toMatchObject({ reason: "not-declared" });
       expect(yield* fileSystem.exists(path.join(other, LIBRARY_REPOSITORY_LOCK_FILE))).toBe(false);
@@ -417,6 +439,9 @@ describe("LibraryCheckoutSelection", () => {
         projectId: projectA,
         cwd: worktree,
         expectedGeneration: 0,
+        expectedSelectionDigest: LibraryCheckoutSelection.selectionDigest([
+          { packageId: PACKAGE_ID, revisionId: r1 },
+        ]),
       });
       yield* library.applyProjectSelection({
         projectId: projectA,
@@ -462,6 +487,7 @@ describe("LibraryCheckoutSelection", () => {
         applies: "none",
         status: "absent",
         selection: [],
+        selectionDigest: null,
         lockGeneration: 0,
         lockDigest: null,
         locked: [],
@@ -491,11 +517,13 @@ describe("LibraryCheckoutSelection", () => {
         projectId: projectA,
         cwd: root,
         expectedGeneration: 0,
+        expectedSelectionDigest: LibraryCheckoutSelection.selectionDigest(entries),
       });
       expect(yield* inspect).toEqual({
         applies: "repository",
         status: "valid",
         selection: entries,
+        selectionDigest: LibraryCheckoutSelection.selectionDigest(entries),
         lockGeneration: 1,
         lockDigest: lock.digest,
         locked: lock.locked,
@@ -535,6 +563,142 @@ describe("LibraryCheckoutSelection", () => {
         applies: "repository",
         status: "declaration-invalid",
         selection: [],
+        selectionDigest: null,
+      });
+    }).pipe(Effect.provide(testLayer)),
+  );
+
+  it.effect("refuses a lock for a declaration other than the inspected one", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const checkouts = yield* LibraryCheckoutSelection.LibraryCheckoutSelection;
+      const { r1, r2, root } = yield* setup();
+      const inspect = checkouts.inspectCheckout({ projectId: projectA, cwd: root });
+      yield* declare(root, [{ packageId: PACKAGE_ID, revisionId: r1 }]);
+      const reviewed = yield* inspect;
+      yield* declare(root, [{ packageId: PACKAGE_ID, revisionId: r2 }]);
+      const t3Json = yield* fs.readFileString(path.join(root, "t3.json"));
+
+      expect(
+        yield* checkouts
+          .writeRepositoryLock({
+            projectId: projectA,
+            cwd: root,
+            expectedGeneration: reviewed.lockGeneration ?? -1,
+            expectedSelectionDigest: reviewed.selectionDigest ?? "",
+          })
+          .pipe(Effect.flip),
+      ).toMatchObject({ _tag: "LibraryRepositoryLockError", reason: "declaration-changed" });
+      expect(yield* fs.exists(path.join(root, LIBRARY_REPOSITORY_LOCK_FILE))).toBe(false);
+      expect(yield* fs.readFileString(path.join(root, "t3.json"))).toBe(t3Json);
+
+      // Locking the new declaration takes another inspection and another explicit write.
+      const refreshed = yield* inspect;
+      expect(refreshed.selectionDigest).not.toBe(reviewed.selectionDigest);
+      const written = yield* checkouts.writeRepositoryLock({
+        projectId: projectA,
+        cwd: root,
+        expectedGeneration: refreshed.lockGeneration ?? -1,
+        expectedSelectionDigest: refreshed.selectionDigest ?? "",
+      });
+      expect(written.locked.map((component) => component.revisionId)).toEqual([r2, r2]);
+    }).pipe(Effect.provide(testLayer)),
+  );
+
+  it.effect("refuses to publish a lock when the declaration changes while it resolves", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const library = yield* PackageLibrary.PackageLibrary;
+      const checkouts = yield* LibraryCheckoutSelection.LibraryCheckoutSelection;
+      const { r1, r2, root, marker } = yield* setup();
+      yield* declare(root, [{ packageId: PACKAGE_ID, revisionId: r1 }]);
+      const reviewed = yield* checkouts.inspectCheckout({ projectId: projectA, cwd: root });
+      const redeclare = declare(root, [{ packageId: PACKAGE_ID, revisionId: r2 }]).pipe(
+        Effect.provideService(FileSystem.FileSystem, fs),
+        Effect.provideService(Path.Path, path),
+        Effect.orDie,
+      );
+      const resolver = yield* isolatedResolver(fs, {
+        ...library,
+        resolveSelectionEntries: (input) =>
+          library.resolveSelectionEntries(input).pipe(Effect.tap(() => redeclare)),
+      });
+      const before = yield* fs.readDirectory(root);
+
+      expect(
+        yield* resolver
+          .writeRepositoryLock({
+            projectId: projectA,
+            cwd: root,
+            expectedGeneration: 0,
+            expectedSelectionDigest: reviewed.selectionDigest ?? "",
+          })
+          .pipe(Effect.flip),
+      ).toMatchObject({ _tag: "LibraryRepositoryLockError", reason: "declaration-changed" });
+      expect(yield* fs.exists(path.join(root, LIBRARY_REPOSITORY_LOCK_FILE))).toBe(false);
+      expect(yield* fs.readDirectory(root)).toEqual(before);
+      expect(yield* checkouts.inspectCheckout({ projectId: projectA, cwd: root })).toMatchObject({
+        status: "missing",
+        lockGeneration: 0,
+      });
+      expect(yield* fs.exists(marker)).toBe(false);
+    }).pipe(Effect.provide(testLayer)),
+  );
+
+  it.effect("inspects generation, digest and components from one lock snapshot", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const library = yield* PackageLibrary.PackageLibrary;
+      const checkouts = yield* LibraryCheckoutSelection.LibraryCheckoutSelection;
+      const { r1, root } = yield* setup();
+      const entries = [{ packageId: PACKAGE_ID, revisionId: r1 }];
+      yield* declare(root, entries);
+      const reviewed = yield* checkouts.inspectCheckout({ projectId: projectA, cwd: root });
+      const first = yield* checkouts.writeRepositoryLock({
+        projectId: projectA,
+        cwd: root,
+        expectedGeneration: 0,
+        expectedSelectionDigest: reviewed.selectionDigest ?? "",
+      });
+      const second = LibraryCheckoutSelection.makeRepositoryLock({
+        generation: 2,
+        entries,
+        locked: first.locked,
+      });
+      let reads = 0;
+      // A concurrent regeneration lands right after the inspection's first lock read.
+      const resolver = yield* isolatedResolver(
+        {
+          ...fs,
+          readFileString: (target, ...rest) =>
+            fs
+              .readFileString(target, ...rest)
+              .pipe(
+                Effect.tap(() =>
+                  target.endsWith(LIBRARY_REPOSITORY_LOCK_FILE) && ++reads === 1
+                    ? fs.writeFileString(
+                        target,
+                        LibraryCheckoutSelection.encodeRepositoryLock(second),
+                      )
+                    : Effect.void,
+                ),
+              ),
+        },
+        library,
+      );
+
+      expect(yield* resolver.inspectCheckout({ projectId: projectA, cwd: root })).toMatchObject({
+        status: "valid",
+        lockGeneration: 1,
+        lockDigest: first.digest,
+        locked: first.locked,
+      });
+      expect(yield* checkouts.inspectCheckout({ projectId: projectA, cwd: root })).toMatchObject({
+        status: "valid",
+        lockGeneration: 2,
+        lockDigest: second.digest,
       });
     }).pipe(Effect.provide(testLayer)),
   );

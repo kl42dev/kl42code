@@ -371,7 +371,8 @@ before starting sessions there.
 A declaration with a current lock replaces the saved project selection in that checkout. If the
 lock is missing, stale, unreadable or names a revision this environment lacks, sessions in that
 checkout fail to start instead of using the saved selection. After editing the declaration,
-choose **Regenerate lock**. If someone else wrote the lock meanwhile, inspect again and retry.
+choose **Regenerate lock**. T3 Code locks only the declaration you inspected: if the lock or
+the declaration changed meanwhile, it shows the current state instead, so review it and retry.
 Remove the `library` key to use the saved project selection again. Generating a lock requires
 `filesystem.write` and `settings.write`.
 

@@ -206,6 +206,8 @@ export class LibraryRepositoryLockError extends Schema.TaggedError<LibraryReposi
       "lock-mismatch",
       "lock-unsafe-path",
       "generation-stale",
+      /** t3.json declares a selection other than the one the writer was asked to lock. */
+      "declaration-changed",
       "write-in-progress",
     ]),
     actualGeneration: Schema.optional(NonNegativeInt),

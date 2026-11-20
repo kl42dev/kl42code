@@ -96,11 +96,16 @@ export function createLibraryCheckoutWorkflow({
       run(async () => {
         const pin = state.pin;
         if (checkoutLockAction(pin) === null || pin?.lockGeneration == null) return;
+        if (pin.selectionDigest === null) return;
         update({
           pin: value(
             await commands.writeCheckoutLock.run(registry, {
               environmentId,
-              input: { projectId, expectedGeneration: pin.lockGeneration },
+              input: {
+                projectId,
+                expectedGeneration: pin.lockGeneration,
+                expectedSelectionDigest: pin.selectionDigest,
+              },
             }),
           ),
         });

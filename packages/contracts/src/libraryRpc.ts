@@ -32,7 +32,7 @@ export class LibraryOperationError extends Schema.TaggedError<LibraryOperationEr
       "revision-unavailable",
       "import-unsupported",
       "source-invalid",
-      /** The checkout's lock changed or is being written elsewhere; inspect again. */
+      /** The checkout's declaration or lock changed, or is being written elsewhere; inspect again. */
       "lock-changed",
       /** No usable declaration, or a lock that must be repaired by hand first. */
       "lock-unwritable",
@@ -129,6 +129,8 @@ export const LibraryCheckoutLockInput = Schema.Struct({
   ...LibraryProjectInput.fields,
   /** The lock generation being replaced; 0 when no lock exists. */
   expectedGeneration: NonNegativeInt,
+  /** The inspected `selectionDigest`: the lock is written only for that declaration. */
+  expectedSelectionDigest: LibraryContentDigest,
 });
 export const LibraryCheckoutLockStatus = Schema.Literals([
   /** t3.json declares no `library`; the environment selection applies. */
@@ -151,6 +153,8 @@ export const LibraryCheckoutPin = Schema.Struct({
   status: LibraryCheckoutLockStatus,
   /** The declared `library.selection`, exactly as t3.json states it. */
   selection: Schema.Array(LibrarySelectionEntry),
+  /** Canonical digest of the declared `selection`; null when nothing usable is declared. */
+  selectionDigest: Schema.NullOr(LibraryContentDigest),
   /** The lock file's generation: 0 when absent, null when unreadable. */
   lockGeneration: Schema.NullOr(NonNegativeInt),
   lockDigest: Schema.NullOr(LibraryContentDigest),

@@ -106,19 +106,17 @@ const makeCheckout = Effect.fn("makeCheckout")(function* (
   const checkout = yield* fileSystem.realPath(
     yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-library-session-checkout-" }),
   );
+  const selection = [{ packageId: PACKAGE_ID, revisionId, componentIds: componentIds("review") }];
   yield* fileSystem.writeFileString(
     `${checkout}/t3.json`,
-    JSON.stringify({
-      library: {
-        selection: [{ packageId: PACKAGE_ID, revisionId, componentIds: ["review"] }],
-      },
-    }),
+    JSON.stringify({ library: { selection } }),
   );
   if (options.lock) {
     yield* checkouts.writeRepositoryLock({
       projectId: projectB,
       cwd: checkout,
       expectedGeneration: 0,
+      expectedSelectionDigest: LibraryCheckoutSelection.selectionDigest(selection),
     });
   }
   return checkout;
