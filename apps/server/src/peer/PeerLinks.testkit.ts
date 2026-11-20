@@ -30,6 +30,7 @@ import * as CloudLink from "../cloud/CloudLink.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ServerHttp from "../http.ts";
+import * as TeamHostAccess from "../cloud/TeamHostAccess.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
@@ -131,6 +132,7 @@ export const servePeer = <E, R>(
           ),
         ),
         Layer.provide(ServerHttp.layerServerEnvironmentHttpApi),
+        Layer.provide(Layer.mock(TeamHostAccess.TeamHostAccess)({ available: false })),
         Layer.provide(AuthHttp.layerAuthenticatedAuth),
       ),
       McpHttpServer.layerMcpTransport(tools).pipe(

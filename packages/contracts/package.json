@@ -38,6 +38,10 @@
     "./connectRegistry": {
       "types": "./src/connectRegistry.ts",
       "import": "./src/connectRegistry.ts"
+    },
+    "./teamHostAccess": {
+      "types": "./src/teamHostAccess.ts",
+      "import": "./src/teamHostAccess.ts"
     }
   },
   "scripts": {
