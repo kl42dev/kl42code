@@ -13,11 +13,16 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as TestClock from "effect/testing/TestClock";
 import { FetchHttpClient } from "effect/http";
 
 import * as ServerConfig from "../config.ts";
 import * as LibrarySources from "./LibrarySources.ts";
 import * as PackageLibrary from "./PackageLibrary.ts";
+import { planLibraryProjection } from "./libraryProjectionPlan.ts";
+import { buildRevision } from "./libraryRevision.ts";
+import { resolveSelection } from "./librarySelection.ts";
+import { inferLibraryPackage } from "./librarySourceInference.ts";
 
 // An inert, in-memory GitHub: refs, git trees and raw blobs served the way the API and raw origin
 // shape them, so the production URL parsing, JSON decoding, blob verification, inference, scan
@@ -103,6 +108,9 @@ const PSTACK: FixtureTree = {
   "linky/skills/a/escape": { content: "../../../etc", mode: "120000" },
   "secret/skills/a/SKILL.md": { content: skill("a", "A.") },
   "secret/skills/a/.env": { content: "INERT=1\n" },
+  "collide/skills/a/SKILL.md": { content: skill("a", "A.") },
+  "collide/docs/A.txt": { content: "A\n" },
+  "collide/DOCS/b.txt": { content: "b\n" },
   "README.md": { content: "repository root\n" },
 };
 
@@ -121,6 +129,7 @@ function makeGithub(initial: {
     raw?: (path: string, bytes: Uint8Array) => Uint8Array;
     rateLimited?: boolean;
     truncated?: boolean;
+    truncatedLevel?: boolean;
     sizeOverride?: number;
     blockRaw?: { started: Deferred.Deferred<void>; interrupted: { value: boolean } };
   } = {};
@@ -211,7 +220,7 @@ function makeGithub(initial: {
               json({
                 sha: treeMatch[1],
                 url: "https://api.github.com/ignored",
-                truncated: deep && overrides.truncated === true,
+                truncated: deep ? overrides.truncated === true : overrides.truncatedLevel === true,
                 tree: entries.map((entry) =>
                   overrides.sizeOverride !== undefined && entry.type === "blob"
                     ? { ...entry, size: overrides.sizeOverride }
@@ -526,6 +535,18 @@ it.effect(
       gh.overrides.truncated = true;
       expect(yield* reason("main/pstack")).toBe("source-limit");
       gh.overrides.truncated = false;
+      // A truncated parent may omit the requested folder; that is a limit, not a missing path.
+      gh.overrides.truncatedLevel = true;
+      expect(yield* reason("main/pstack")).toBe("source-limit");
+      gh.overrides.truncatedLevel = false;
+
+      const beforeCollision = gh.requests.length;
+      expect(yield* reason("main/collide")).toBe("source-invalid");
+      expect(
+        gh.requests
+          .slice(beforeCollision)
+          .some((request) => request.url.startsWith(LibrarySources.GITHUB_RAW_ORIGIN)),
+      ).toBe(false);
 
       gh.overrides.sizeOverride = 1024 * 1024;
       const before = gh.requests.length;
@@ -553,7 +574,7 @@ it.effect(
     }).pipe(Effect.scoped),
 );
 
-it.effect("stops downloads when the request is interrupted and stores nothing", () =>
+it.effect("stops downloads when the request is interrupted or stalls, and stores nothing", () =>
   Effect.gen(function* () {
     const gh = fixture();
     const { sources, library } = yield* setup(gh);
@@ -566,16 +587,31 @@ it.effect("stops downloads when the request is interrupted and stores nothing", 
     expect(Exit.hasInterrupts(exit)).toBe(true);
     expect(interrupted.value).toBe(true);
     expect(yield* library.listPackages()).toEqual([]);
+
+    // A transport that never answers is bounded by the whole-operation deadline.
+    const stalled = yield* Deferred.make<void>();
+    const stalledInterrupted = { value: false };
+    gh.overrides.blockRaw = { started: stalled, interrupted: stalledInterrupted };
+    const pending = yield* sources.inspect(github("main/pstack")).pipe(Effect.forkChild);
+    yield* Deferred.await(stalled);
+    yield* TestClock.adjust(LibrarySources.OPERATION_TIMEOUT);
+    const timedOut = yield* Fiber.join(pending).pipe(Effect.flip);
+    expect(timedOut.reason).toBe("source-unreachable");
+    expect(stalledInterrupted.value).toBe(true);
+    expect(yield* library.listPackages()).toEqual([]);
   }).pipe(Effect.scoped),
 );
 
 it.effect("live transport stays on fixed origins, never follows redirects and caps bodies", () =>
   Effect.gen(function* () {
     const seen: Array<{ url: string; init: RequestInit | undefined }> = [];
+    const errorBody = new ReadableStream<Uint8Array>({
+      start: (controller) => controller.enqueue(new Uint8Array(1024)),
+    });
     const responses: Array<Response> = [
       new Response(null, { status: 302, headers: { location: "https://example.invalid/" } }),
       new Response("x".repeat(65)),
-      new Response(null, { status: 403, headers: { "x-ratelimit-remaining": "0" } }),
+      new Response(errorBody, { status: 403, headers: { "x-ratelimit-remaining": "0" } }),
       new Response("1".repeat(40)),
     ];
     const fakeFetch = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -603,6 +639,8 @@ it.effect("live transport stays on fixed origins, never follows redirects and ca
       status: 403,
       rateLimited: true,
     });
+    // An unread error body is aborted, and so released by fetch, when the exchange ends.
+    expect(seen[2]!.init?.signal?.aborted).toBe(true);
     const ok = yield* get(`${LibrarySources.GITHUB_API_ORIGIN}/repos/a/b`);
     expect(new TextDecoder().decode(ok.body)).toBe("1".repeat(40));
     expect(seen.every((request) => !new Headers(request.init?.headers).has("authorization"))).toBe(
@@ -610,3 +648,92 @@ it.effect("live transport stays on fixed origins, never follows redirects and ca
     );
   }).pipe(Effect.scoped),
 );
+
+it.effect("live transport fails a stalled response or body at its deadline and aborts it", () =>
+  Effect.gen(function* () {
+    for (const phase of ["headers", "body"] as const) {
+      let markStarted!: () => void;
+      const started = new Promise<void>((resolve) => (markStarted = resolve));
+      let signal: AbortSignal | undefined;
+      const fakeFetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+        signal = init?.signal ?? undefined;
+        markStarted();
+        if (phase === "headers") {
+          return await new Promise<Response>((_resolve, reject) =>
+            signal!.addEventListener("abort", () => reject(new Error("inert abort")), {
+              once: true,
+            }),
+          );
+        }
+        return new Response(new ReadableStream<Uint8Array>({ pull: () => new Promise(() => {}) }));
+      }) as typeof globalThis.fetch;
+      const context = yield* LibrarySources.layerTransport.pipe(
+        Layer.provide(FetchHttpClient.layer),
+        Layer.build,
+      );
+      const transport = Context.get(context, LibrarySources.LibraryGithubTransport);
+      const fiber = yield* transport
+        .get({ url: `${LibrarySources.GITHUB_API_ORIGIN}/repos/a/b`, headers: {}, maxBytes: 64 })
+        .pipe(Effect.provideService(FetchHttpClient.Fetch, fakeFetch), Effect.forkChild);
+      yield* Effect.promise(() => started);
+      yield* TestClock.adjust(LibrarySources.REQUEST_TIMEOUT);
+      expect((yield* Fiber.join(fiber).pipe(Effect.flip)).reason).toBe("source-unreachable");
+      expect(signal?.aborted).toBe(true);
+    }
+  }).pipe(Effect.scoped),
+);
+
+it("a generated manifest keeps a bare skills folder's shared files and ignores listing order", () => {
+  const entry = (path: string, content: string) => ({
+    path,
+    bytes: bytesOf(content),
+    executable: false,
+  });
+  const generated = (entries: ReadonlyArray<ReturnType<typeof entry>>) => {
+    const inferred = inferLibraryPackage({ entries, layout: "package", fallbackName: "bare" });
+    if (!inferred.ok) throw new Error(inferred.reason);
+    return inferred.files;
+  };
+  const withAgents = [
+    entry("agents/two.md", "two"),
+    entry("skills/lint/SKILL.md", skill("lint", "Lint.")),
+    entry("agents/one.md", "one"),
+  ];
+  expect(generated(withAgents.toReversed())).toEqual(generated(withAgents));
+
+  const files = generated([
+    entry("lint/SKILL.md", skill("lint", "Read ../docs/rules.md.")),
+    entry("docs/rules.md", "Required support.\n"),
+    entry("README.md", "Bare folder.\n"),
+  ]);
+  const built = buildRevision({
+    files: files.map((entry) => entry.file),
+    manifestBytes: files.find((entry) => entry.file.path === "t3-package.json")!.bytes,
+  });
+  if (!built.ok) throw new Error(JSON.stringify(built.problem));
+  const revision = built.revision;
+  // Re-rooting keeps `../docs/rules.md` resolvable: the shared files move with the skills.
+  expect(revision.components.find((component) => component.id === "lint")?.closure).toEqual([
+    "lint",
+    "support-docs",
+    "support-readme-md",
+  ]);
+  const { locked } = resolveSelection(
+    [{ packageId: revision.packageId, revisionId: revision.revisionId }],
+    () => revision,
+  );
+  for (const harness of ["codex", "claudeAgent", "omp"] as const) {
+    const planned = planLibraryProjection({
+      harness,
+      locked: locked.map((entry) => ({ entry, revision })),
+      secretBindings: {},
+      readText: (_revisionId, path) =>
+        new TextDecoder().decode(files.find((entry) => entry.file.path === path)?.bytes),
+    });
+    if (!planned.ok) throw new Error(planned.failure.reason);
+    expect(planned.plan.components.find((c) => c.componentId === "lint")?.status).toBe("projected");
+    const emitted = planned.plan.roots.flatMap((root) => root.files.map((file) => file.path));
+    expect(emitted).toContain("skills/docs/rules.md");
+    expect(emitted).toContain("skills/README.md");
+  }
+});

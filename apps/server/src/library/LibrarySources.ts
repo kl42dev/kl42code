@@ -2,6 +2,7 @@
 import * as NodeCrypto from "node:crypto";
 
 import {
+  checkLibraryFileNamespace,
   isGithubRefName,
   isPortablePackagePath,
   isPortablePathSegment,
@@ -20,6 +21,7 @@ import type {
   LibrarySourceInspectionView,
 } from "@t3tools/contracts/librarySource";
 import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -94,47 +96,60 @@ const LIMITS = {
   downloads: 8,
 } as const;
 
+// Byte caps do not bound a connection that stalls. One request covers its headers and body; the
+// operation covers ref resolution, listing and every download, but never the store commit.
+export const REQUEST_TIMEOUT = Duration.seconds(60);
+export const OPERATION_TIMEOUT = Duration.minutes(5);
+
 const fail = (reason: LibraryGithubSourceError["reason"]) =>
   Effect.fail(new LibraryGithubSourceError({ reason }));
 
 export const layerTransport = Layer.effect(
   LibraryGithubTransport,
   Effect.gen(function* () {
-    const client = yield* HttpClient.HttpClient;
+    // Scoped: closing the exchange aborts it, so unread error bodies are released, not left to GC.
+    const client = HttpClient.withScope(yield* HttpClient.HttpClient);
     const unreachable = () => new LibraryGithubSourceError({ reason: "source-unreachable" });
     return LibraryGithubTransport.of({
-      get: Effect.fn("LibraryGithubTransport.get")(function* (request) {
-        if (!ALLOWED_ORIGINS.has(new URL(request.url).origin)) return yield* fail("url-invalid");
-        const response = yield* client
-          .execute(HttpClientRequest.get(request.url, { headers: request.headers }))
-          .pipe(
-            // A redirect would leave the two fixed origins; cookies and credentials never apply.
-            Effect.provideService(FetchHttpClient.RequestInit, {
-              redirect: "manual",
-              credentials: "omit",
+      get: Effect.fn("LibraryGithubTransport.get")(
+        function* (request) {
+          if (!ALLOWED_ORIGINS.has(new URL(request.url).origin)) return yield* fail("url-invalid");
+          const response = yield* client
+            .execute(HttpClientRequest.get(request.url, { headers: request.headers }))
+            .pipe(
+              // A redirect would leave the two fixed origins; cookies and credentials never apply.
+              Effect.provideService(FetchHttpClient.RequestInit, {
+                redirect: "manual",
+                credentials: "omit",
+              }),
+              Effect.mapError(unreachable),
+            );
+          const rateLimited =
+            response.status === 429 ||
+            (response.status === 403 && response.headers["x-ratelimit-remaining"] === "0");
+          if (response.status !== 200) {
+            return { status: response.status, rateLimited, body: new Uint8Array() };
+          }
+          const chunks: Array<Uint8Array> = [];
+          let length = 0;
+          let exceeded = false;
+          yield* Stream.runForEachWhile(response.stream, (chunk) =>
+            Effect.sync(() => {
+              length += chunk.byteLength;
+              exceeded = length > request.maxBytes;
+              if (!exceeded) chunks.push(chunk);
+              return !exceeded;
             }),
-            Effect.mapError(unreachable),
-          );
-        const rateLimited =
-          response.status === 429 ||
-          (response.status === 403 && response.headers["x-ratelimit-remaining"] === "0");
-        if (response.status !== 200) {
-          return { status: response.status, rateLimited, body: new Uint8Array() };
-        }
-        const chunks: Array<Uint8Array> = [];
-        let length = 0;
-        let exceeded = false;
-        yield* Stream.runForEachWhile(response.stream, (chunk) =>
-          Effect.sync(() => {
-            length += chunk.byteLength;
-            exceeded = length > request.maxBytes;
-            if (!exceeded) chunks.push(chunk);
-            return !exceeded;
-          }),
-        ).pipe(Effect.mapError(unreachable));
-        if (exceeded) return yield* fail("source-limit");
-        return { status: 200, rateLimited, body: Buffer.concat(chunks) };
-      }),
+          ).pipe(Effect.mapError(unreachable));
+          if (exceeded) return yield* fail("source-limit");
+          return { status: 200, rateLimited, body: Buffer.concat(chunks) };
+        },
+        Effect.scoped,
+        Effect.timeoutOrElse({
+          duration: REQUEST_TIMEOUT,
+          orElse: () => Effect.fail(unreachable()),
+        }),
+      ),
     });
   }),
 );
@@ -339,6 +354,8 @@ const make = Effect.gen(function* () {
       if (Option.isNone(level)) {
         return yield* fail(treeSha === source.commit ? "ref-not-found" : "path-not-found");
       }
+      // A truncated level may omit the folder; report the limit rather than a missing path.
+      if (level.value.truncated) return yield* fail("source-limit");
       const entry = level.value.tree.find((candidate) => candidate.path === segment);
       if (entry === undefined || entry.type !== "tree" || !/^[0-9a-f]{40}$/.test(entry.sha)) {
         return yield* fail("path-not-found");
@@ -387,6 +404,8 @@ const make = Effect.gen(function* () {
       }
       files.push({ path: entry.path, sha: entry.sha, size, executable: entry.mode === "100755" });
     }
+    // Case-folded collisions would be rejected before storage anyway; refuse them before downloads.
+    if (checkLibraryFileNamespace(files) !== null) return yield* fail("source-invalid");
     return { files, excluded, gitlinks };
   });
 
@@ -450,9 +469,16 @@ const make = Effect.gen(function* () {
   const fetchPackage = Effect.fn("LibrarySources.fetchPackage")(function* (
     input: ResolveSourceInput,
   ) {
-    const source = yield* resolveSource(input);
-    const listing = yield* listSubtree(source);
-    const entries = yield* download(source, listing.files);
+    const { source, listing, entries } = yield* Effect.gen(function* () {
+      const source = yield* resolveSource(input);
+      const listing = yield* listSubtree(source);
+      return { source, listing, entries: yield* download(source, listing.files) };
+    }).pipe(
+      Effect.timeoutOrElse({
+        duration: OPERATION_TIMEOUT,
+        orElse: () => fail("source-unreachable"),
+      }),
+    );
     const inferred = inferLibraryPackage({
       entries,
       layout: source.layout,
