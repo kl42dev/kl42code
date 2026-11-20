@@ -30,6 +30,7 @@
   "18226a0fb8af3f6b": "Esta URL corresponde a mais de um branch ou tag. Use uma URL de commit.",
   "182e2b977f7b8cd8": "Outro projeto já usa este ID de registro. Cancele o registro e comece de novo.",
   "19929b6d56bb59d2": "Provedor instalado",
+  "19e999dd41c4699d": "Descrição com mais de 100 caracteres: o OMP pode encurtá-la com uma solicitação adicional ao modelo em segundo plano quando a skill é carregada.",
   "1a07e4d043f5df4e": "Conexões",
   "1a6679bbe62703b2": "SnapShots",
   "1cdc6cd6666e5630": "Salvar se não mudou em outro lugar",

@@ -6,7 +6,7 @@ import {
   supportsLibrarySources,
 } from "@t3tools/client-runtime/state/librarySourceWorkflow";
 import { useGT } from "gt-react";
-import { useContext, useState, useSyncExternalStore } from "react";
+import { Fragment, useContext, useState, useSyncExternalStore } from "react";
 import { library } from "../../state/library";
 import { serverEnvironment } from "../../state/server";
 import { Button } from "../ui/button";
@@ -69,6 +69,12 @@ export function LibraryGithubSource(props: {
         return gt("Submodules are not downloaded.");
     }
   };
+  const warningLabel = (warning: string) =>
+    warning === "omp-description-compression"
+      ? gt(
+          "Description over 100 characters: OMP may shorten it with an extra background model request when the skill loads.",
+        )
+      : warning;
   const error = (() => {
     switch (state.error) {
       case null:
@@ -214,17 +220,30 @@ export function LibraryGithubSource(props: {
           {review.compatibility.map((entry) => {
             const unsupported = entry.components.filter((c) => c.status === "unsupported");
             return (
-              <p className="break-all text-xs text-muted-foreground" key={entry.harness}>
-                {HARNESS_LABELS[entry.harness]} ·{" "}
-                {entry.failure ??
-                  gt("{projected} projected, {unsupported} unsupported", {
-                    projected: entry.components.filter((c) => c.status === "projected").length,
-                    unsupported: unsupported.length,
-                  })}
-                {unsupported.length > 0
-                  ? ` · ${unsupported.map((c) => `${c.componentId}: ${c.problem ?? ""}`).join(", ")}`
-                  : ""}
-              </p>
+              <Fragment key={entry.harness}>
+                <p className="break-all text-xs text-muted-foreground">
+                  {HARNESS_LABELS[entry.harness]} ·{" "}
+                  {entry.failure ??
+                    gt("{projected} projected, {unsupported} unsupported", {
+                      projected: entry.components.filter((c) => c.status === "projected").length,
+                      unsupported: unsupported.length,
+                    })}
+                  {unsupported.length > 0
+                    ? ` · ${unsupported.map((c) => `${c.componentId}: ${c.problem ?? ""}`).join(", ")}`
+                    : ""}
+                </p>
+                {entry.components.flatMap((component) =>
+                  component.warnings.map((warning) => (
+                    <p
+                      className="break-all text-xs text-muted-foreground"
+                      key={`${component.componentId}:${warning}`}
+                    >
+                      {HARNESS_LABELS[entry.harness]} · {component.componentId} ·{" "}
+                      {warningLabel(warning)}
+                    </p>
+                  )),
+                )}
+              </Fragment>
             );
           })}
           <Button
