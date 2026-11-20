@@ -74,6 +74,7 @@ const makeLiveHost = Effect.fn("TestTeamHostSettings.makeLiveHost")(function* ()
     origin,
     probe: Effect.die("Unexpected probe"),
     prepare: Effect.die("Unexpected prepare"),
+    deny: () => Effect.die("Unexpected denial"),
   };
   const supervisor = EnvironmentSupervisor.of({
     target: route,
