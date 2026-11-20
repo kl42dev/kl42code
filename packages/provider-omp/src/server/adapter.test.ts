@@ -25,10 +25,12 @@ import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
+import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { makeOmpAdapterV2 } from "./adapter.ts";
@@ -83,8 +85,10 @@ const makeFakeOmp = Effect.gen(function* () {
   let sessionClaimed = false;
   let model: unknown;
   let modelAfterSwitch: unknown;
-  const spawner = ChildProcessSpawner.make(() =>
+  const launchArgs: string[][] = [];
+  const spawner = ChildProcessSpawner.make((command) =>
     Effect.gen(function* () {
+      if (ChildProcess.isStandardCommand(command)) launchArgs.push(command.args.map(String));
       if (!slowStartup) {
         yield* emit({ type: "ready", protocolVersion: 1 });
         yield* Deferred.succeed(startup, undefined);
@@ -181,6 +185,7 @@ const makeFakeOmp = Effect.gen(function* () {
     });
   return {
     spawner,
+    launchArgs,
     delaySessionStart: () => {
       slowSessionStart = true;
     },
@@ -192,6 +197,9 @@ const makeFakeOmp = Effect.gen(function* () {
       Effect.andThen(Deferred.succeed(startup, undefined)),
     ),
     getPlanMode: () => planModeEnabled,
+    claimSessionOnTitle: () => {
+      claimOnTitle = true;
+    },
     setNativeSession: (id: string, path: string) => {
       nativeSessionId = id;
       sessionFile = path;
@@ -236,10 +244,10 @@ const makeFakeOmp = Effect.gen(function* () {
   };
 });
 type FakeOmp = Effect.Success<typeof makeFakeOmp>;
-const makeAdapter = (fake: FakeOmp) =>
+const makeAdapter = (fake: FakeOmp, launchArgs = "") =>
   makeOmpAdapterV2({
     instanceId: OMP_INSTANCE_ID,
-    settings: { enabled: true, binaryPath: "omp", launchArgs: "", customModels: [] },
+    settings: { enabled: true, binaryPath: "omp", launchArgs, customModels: [] },
     environment: {},
   }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, fake.spawner));
 
@@ -248,13 +256,16 @@ const openRuntime = Effect.fnUntraced(function* (
   model = "default",
   threadId = THREAD_ID,
   providerSessionId = SESSION_ID,
+  policy: ProviderAdapter.ProviderAdapterV2RuntimePolicy & {
+    readonly library?: unknown;
+  } = runtimePolicy,
 ) {
   const adapter = yield* makeAdapter(fake);
   const runtime = yield* adapter.openSession({
     threadId,
     providerSessionId,
     modelSelection: modelSelection(model),
-    runtimePolicy,
+    runtimePolicy: policy,
   });
   const emitted = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
   yield* runtime.events.pipe(
@@ -337,6 +348,115 @@ const startTurn = Effect.fnUntraced(function* (
 });
 
 describe("OmpAdapterV2", () => {
+  it.effect(
+    "pins Library plugin roots per process through resume and keeps reopen and parallel selections independent",
+    () =>
+      Effect.gen(function* () {
+        const selected = { harness: "omp" as const, pluginDirs: ["/verified/r1"] };
+        const fake = yield* makeFakeOmp;
+        const fs = yield* FileSystem.FileSystem;
+        const directory = yield* fs.makeTempDirectoryScoped();
+        const sessionPath = `${directory}/session.jsonl`;
+        yield* fs.writeFileString(sessionPath, '{"type":"session","id":"fixture-session"}\n');
+        fake.setNativeSession("fixture-session", yield* fs.realPath(sessionPath));
+        const first = yield* openRuntime(fake, "default", THREAD_ID, SESSION_ID, {
+          ...runtimePolicy,
+          library: selected,
+        });
+        fake.claimSessionOnTitle();
+        const original = yield* first.runtime.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: modelSelection("default"),
+          runtimePolicy,
+        });
+        assert.include(fake.launchArgs[0]!, "/verified/r1");
+        selected.pluginDirs[0] = "/unverified/mutation";
+        const changedPolicy = {
+          ...runtimePolicy,
+          library: { harness: "omp" as const, pluginDirs: ["/verified/r2"] },
+        };
+        yield* first.runtime.resumeThread({
+          providerThread: original,
+          runtimePolicy: changedPolicy,
+        });
+        assert.lengthOf(fake.launchArgs, 1, "resume must retain the active process");
+        const secondFake = yield* makeFakeOmp;
+        yield* openRuntime(
+          secondFake,
+          "default",
+          ThreadId.make("parallel-library"),
+          ProviderSessionId.make("parallel-library"),
+          changedPolicy,
+        );
+        assert.include(secondFake.launchArgs[0]!, "/verified/r2");
+        assert.notInclude(secondFake.launchArgs[0]!, "/verified/r1");
+        const controlFake = yield* makeFakeOmp;
+        yield* openRuntime(controlFake);
+        assert.notInclude(controlFake.launchArgs[0]!, "--plugin-dir");
+        const reopenedFake = yield* makeFakeOmp;
+        yield* openRuntime(reopenedFake, "default", THREAD_ID, SESSION_ID, changedPolicy);
+        assert.include(reopenedFake.launchArgs[0]!, "/verified/r2");
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect(
+    "forks with an inert helper and keeps Library roots on the actual session process",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const host = yield* ProviderHost.ProviderHost;
+        const directory = yield* fs.makeTempDirectoryScoped();
+        const sourcePath = `${directory}/source.jsonl`;
+        const forkPath = `${host.paths.stateDir}/omp-sessions/fixture-fork-result.jsonl`;
+        yield* fs.makeDirectory(`${host.paths.stateDir}/omp-sessions`, { recursive: true });
+        for (const path of [sourcePath, forkPath])
+          yield* fs.writeFileString(path, '{"type":"session","id":"fixture-session"}\n');
+        const sourceFake = yield* makeFakeOmp;
+        sourceFake.setNativeSession("fixture-session", yield* fs.realPath(sourcePath));
+        sourceFake.claimSessionOnTitle();
+        const forkFake = yield* makeFakeOmp;
+        const canonicalFork = yield* fs.realPath(forkPath);
+        forkFake.setNativeSession("fixture-session", canonicalFork);
+        let launches = 0;
+        const spawner = ChildProcessSpawner.make((command) => {
+          launches += 1;
+          if (launches === 1) return sourceFake.spawner.spawn(command);
+          sourceFake.setNativeSession("fixture-session", canonicalFork);
+          return forkFake.spawner.spawn(command);
+        });
+        const adapter = yield* makeAdapter(
+          { ...sourceFake, spawner },
+          "--plugin-dir /native/plugin",
+        );
+        const policy = {
+          ...runtimePolicy,
+          library: { harness: "omp", pluginDirs: ["/verified/r1"] },
+        };
+        const runtime = yield* adapter.openSession({
+          threadId: THREAD_ID,
+          providerSessionId: SESSION_ID,
+          modelSelection: modelSelection("default"),
+          runtimePolicy: policy,
+        });
+        const source = yield* runtime.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: modelSelection("default"),
+          runtimePolicy: policy,
+        });
+        const forked = yield* runtime.forkThread({
+          sourceProviderThread: source,
+          targetThreadId: ThreadId.make("library-fork-target"),
+          runtimePolicy: policy,
+        });
+        assert.equal(forked.nativeThreadRef?.nativeId, canonicalFork);
+        assert.lengthOf(sourceFake.launchArgs, 1);
+        assert.include(sourceFake.launchArgs[0]!, "/verified/r1");
+        assert.lengthOf(forkFake.launchArgs, 1);
+        assert.notInclude(forkFake.launchArgs[0]!, "--plugin-dir");
+        assert.include(forkFake.launchArgs[0]!, "--no-extensions");
+        assert.include(forkFake.launchArgs[0]!, "--no-tools");
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
   it.effect("allows startup to exceed the command deadline before enabling ask dialogs", () =>
     Effect.gen(function* () {
       const fake = yield* makeFakeOmp;

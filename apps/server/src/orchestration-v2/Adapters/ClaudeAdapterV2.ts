@@ -163,6 +163,7 @@ import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import { resolveAttachmentPath } from "../../attachmentStore.ts";
+import { claudeSessionLibrary, claudeLibraryMcpServers } from "./claudeLibrary.ts";
 import { snapshotMcpApp } from "../../mcpApps/McpAppSnapshot.ts";
 import { resolveClaudeSdkExecutablePath } from "../../provider/Drivers/ClaudeExecutable.ts";
 import * as ProviderInstallationGate from "../../provider/ProviderInstallationGate.ts";
@@ -2210,6 +2211,7 @@ export function makeClaudeQueryOptions(input: {
   readonly sdkSettings?: string | ClaudeSdkSettings;
   readonly environment?: NodeJS.ProcessEnv;
   readonly mcpServers?: ClaudeQueryOptions["mcpServers"];
+  readonly library?: ReturnType<typeof claudeSessionLibrary>;
   /** The thread's T3 MCP session holds the `device` capability. */
   readonly deviceToolsAvailable?: boolean;
   readonly linkedEnvironmentsEnabled?: boolean;
@@ -2310,7 +2312,8 @@ export function makeClaudeQueryOptions(input: {
               : { ENABLE_TOOL_SEARCH: input.toolSearchOverride }),
           },
         } as ClaudeSdkSettings);
-  const deviceInstructions = input.mcpServers !== undefined && input.deviceToolsAvailable === true;
+  const hasT3Mcp = input.mcpServers?.["t3-code"] !== undefined;
+  const deviceInstructions = hasT3Mcp && input.deviceToolsAvailable === true;
   const options: ClaudeAgentSdkQueryOptions = {
     model: compiledSelection.apiModelId,
     // T3 names threads; a supplied title skips Claude's redundant naming request.
@@ -2360,12 +2363,18 @@ export function makeClaudeQueryOptions(input: {
       : {}),
     ...(input.environment === undefined ? {} : { env: input.environment }),
     ...(input.mcpServers === undefined ? {} : { mcpServers: input.mcpServers }),
+    ...(input.library === undefined || input.library.plugins.length === 0
+      ? {}
+      : {
+          plugins: input.library.plugins.map((plugin) => ({ ...plugin })),
+          pluginDelivery: "initialize" as const,
+        }),
     systemPrompt: {
       type: "preset" as const,
       preset: "claude_code" as const,
       append: [
         buildRuntimeInstructions({ harness: "Claude Code" }) +
-          (input.mcpServers === undefined
+          (!hasT3Mcp
             ? ""
             : t3OrchestrationInstructions(input.linkedEnvironmentsEnabled) +
               CLAUDE_BACKGROUND_WAIT_INSTRUCTIONS +
@@ -2518,13 +2527,17 @@ export function claudeMcpQueryOverrides(input: {
   readonly mcpSession: McpProviderSession.McpProviderSessionConfig | undefined;
   readonly readOnlySandbox: boolean;
   readonly allowedTools?: ReadonlyArray<string>;
+  readonly libraryServers?: ClaudeQueryOptions["mcpServers"];
 }): {
   readonly allowedTools?: ReadonlyArray<string>;
   readonly mcpServers?: ClaudeQueryOptions["mcpServers"];
 } {
   const session = input.mcpSession;
   if (session === undefined) {
-    return input.allowedTools === undefined ? {} : { allowedTools: input.allowedTools };
+    return {
+      ...(input.allowedTools === undefined ? {} : { allowedTools: input.allowedTools }),
+      ...(input.libraryServers === undefined ? {} : { mcpServers: input.libraryServers }),
+    };
   }
   const mcpAllowedTools = input.readOnlySandbox
     ? CLAUDE_READ_ONLY_T3_MCP_ALLOWED_TOOLS
@@ -2532,6 +2545,7 @@ export function claudeMcpQueryOverrides(input: {
   return {
     allowedTools: Array.from(new Set([...(input.allowedTools ?? []), ...mcpAllowedTools])),
     mcpServers: {
+      ...input.libraryServers,
       "t3-code": {
         type: "http",
         url: session.endpoint,
@@ -5829,6 +5843,27 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
     }),
     openSession: Effect.fn("ClaudeAdapterV2.openSession")(
       function* (input: ProviderAdapter.ProviderAdapterV2OpenSessionInput) {
+        const library = yield* Effect.try({
+          try: () => claudeSessionLibrary(input.runtimePolicy),
+          catch: (cause) =>
+            new ProviderAdapter.ProviderAdapterOpenSessionError({
+              driver: CLAUDE_PROVIDER,
+              providerSessionId: input.providerSessionId,
+              cause,
+            }),
+        });
+        const libraryServers = yield* Effect.try({
+          try: () =>
+            library === undefined || library.mcpServers.length === 0
+              ? undefined
+              : claudeLibraryMcpServers(library),
+          catch: (cause) =>
+            new ProviderAdapter.ProviderAdapterOpenSessionError({
+              driver: CLAUDE_PROVIDER,
+              providerSessionId: input.providerSessionId,
+              cause,
+            }),
+        });
         const promptSuggestionsEnabled = input.promptSuggestions ?? Effect.succeed(false);
         const sessionScope = yield* Effect.scope;
         const now = yield* DateTime.now;
@@ -12736,6 +12771,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             );
           const mcpOverrides = claudeMcpQueryOverrides({
             mcpSession,
+            ...(libraryServers === undefined ? {} : { libraryServers }),
             readOnlySandbox:
               sandboxPolicyKindForClaudeRuntimePolicy(turnInput.runtimePolicy) === "readOnly",
             ...(queryPolicy.allowedTools === undefined
@@ -12896,6 +12932,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 : undefined,
               shouldResume,
             ),
+            ...(library === undefined ? {} : { library }),
             tools: queryPolicy.tools ?? CLAUDE_CODE_PRESET_TOOLS,
             ...(mcpOverrides.allowedTools === undefined
               ? {}
