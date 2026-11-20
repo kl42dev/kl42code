@@ -150,6 +150,9 @@ The `production` GitHub environment must define these Actions variables:
 - `CLERK_PUBLISHABLE_KEY`
 - `CLERK_JWT_AUDIENCE`
 - `CLERK_JWT_TEMPLATE`
+- `RELAY_REGISTRY_ENABLED`, optional. Defaults to `false`. Set it to `true` to serve the
+  account-scoped Connect registry after applying the registry migrations under
+  `migrations/postgres`. Clients use the existing relay URL and Clerk configuration.
 - `APNS_ENVIRONMENT`
 - `APNS_TEAM_ID`
 - `APNS_KEY_ID`
