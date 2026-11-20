@@ -45,6 +45,7 @@ describe("ConnectionDriver", () => {
           origin,
           probe: Effect.succeed("answered"),
           prepare: Effect.fail(denial),
+          deny: () => Effect.void,
         } satisfies TeamHostConnectionTarget,
         profile: Option.none(),
       });

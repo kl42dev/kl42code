@@ -61,6 +61,7 @@ export interface TeamHostConnectionTarget {
   readonly origin: string;
   readonly probe: Effect.Effect<"answered" | "silent">;
   readonly prepare: Effect.Effect<PreparedConnection, ConnectionAttemptError>;
+  readonly deny: (error: ConnectionBlockedError) => Effect.Effect<void>;
 }
 
 export type RuntimeConnectionTarget = ConnectionTarget | TeamHostConnectionTarget;
@@ -147,6 +148,7 @@ export class ConnectionBlockedError extends Schema.TaggedError<ConnectionBlocked
     ...ConnectionFailureFields,
 
     serverUpdateRequired: Schema.optionalKey(Schema.Boolean),
+    tryAlternateRoute: Schema.optionalKey(Schema.Literal(true)),
   },
 ) {
   override get message(): string {

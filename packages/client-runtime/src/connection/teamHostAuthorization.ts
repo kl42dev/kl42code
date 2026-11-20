@@ -64,6 +64,11 @@ const endedLease = () =>
 const invalidHost = (detail: string) =>
   new ConnectionBlockedError({ reason: "configuration", detail, hop: "server", via: "direct" });
 
+const descriptorFailure = (error: ConnectionAttemptError) =>
+  error._tag === "ConnectionBlockedError"
+    ? new ConnectionBlockedError({ ...error, tryAlternateRoute: true })
+    : error;
+
 interface Lease {
   readonly token: Redacted.Redacted<string>;
   readonly permissions: ReadonlyArray<AuthEnvironmentScope>;
@@ -140,7 +145,9 @@ export const makeTeamHostRoute = Effect.fn("TeamHostAuthorization.makeRoute")(fu
   const blockOnDenial = <A>(operation: Effect.Effect<A, ConnectionAttemptError>) =>
     operation.pipe(
       Effect.tapError((error) =>
-        error._tag === "ConnectionBlockedError" ? options.deny(error) : Effect.void,
+        error._tag === "ConnectionBlockedError" && !error.tryAlternateRoute
+          ? options.deny(error)
+          : Effect.void,
       ),
     );
 
@@ -149,6 +156,7 @@ export const makeTeamHostRoute = Effect.fn("TeamHostAuthorization.makeRoute")(fu
     if (!isCanonicalTeamHostOrigin(origin) || !grant.origins.includes(origin))
       return yield* invalidHost("The team host origin is not approved.");
     const descriptor = yield* options.protocol.descriptor(origin).pipe(
+      Effect.mapError(descriptorFailure),
       Effect.timeoutOrElse({
         duration: DESCRIPTOR_TIMEOUT_MS,
         orElse: () =>
@@ -164,7 +172,9 @@ export const makeTeamHostRoute = Effect.fn("TeamHostAuthorization.makeRoute")(fu
     );
     yield* options.check;
     if (descriptor.environmentId !== grant.environmentId)
-      return yield* invalidHost("The approved origin answered for a different environment.");
+      return yield* descriptorFailure(
+        invalidHost("The approved origin answered for a different environment."),
+      );
     if (descriptor.capabilities.teamHostAccess !== TEAM_HOST_ACCESS_VERSION)
       return yield* new ConnectionBlockedError({
         reason: "unsupported",
@@ -188,17 +198,15 @@ export const makeTeamHostRoute = Effect.fn("TeamHostAuthorization.makeRoute")(fu
     return "answered" as const;
   });
 
-  const verify = blockOnDenial(
-    Effect.gen(function* () {
-      yield* options.check;
-      const now = yield* Clock.monotonicTimeNanos;
-      if (checked !== undefined && now - checked.at < DESCRIPTOR_MAX_AGE_NANOS)
-        return yield* Effect.fromResult(checked.result);
-      const descriptor = yield* readDescriptor();
-      checked = { at: yield* Clock.monotonicTimeNanos, result: Result.succeed(descriptor) };
-      return descriptor;
-    }),
-  );
+  const verify = Effect.gen(function* () {
+    yield* options.check;
+    const now = yield* Clock.monotonicTimeNanos;
+    if (checked !== undefined && now - checked.at < DESCRIPTOR_MAX_AGE_NANOS)
+      return yield* Effect.fromResult(checked.result);
+    const descriptor = yield* readDescriptor();
+    checked = { at: yield* Clock.monotonicTimeNanos, result: Result.succeed(descriptor) };
+    return descriptor;
+  });
 
   const proof = Effect.fn("TeamHostAuthorization.proof")(function* (
     method: HttpMethod.HttpMethod,
@@ -400,7 +408,13 @@ export const makeTeamHostRoute = Effect.fn("TeamHostAuthorization.makeRoute")(fu
         ),
       );
       if ((yield* remainingMs(lease)) <= 0) break;
-      yield* getLease().pipe(Effect.catchTags({ ConnectionTransientError: () => Effect.void }));
+      yield* getLease().pipe(
+        Effect.catchTags({
+          ConnectionTransientError: () => Effect.void,
+          ConnectionBlockedError: (error) =>
+            Effect.fail(error.tryAlternateRoute ? endedLease() : error),
+        }),
+      );
     }
   });
 
@@ -430,6 +444,7 @@ export const makeTeamHostRoute = Effect.fn("TeamHostAuthorization.makeRoute")(fu
     origin,
     probe,
     prepare: Effect.suspend(() => prepare),
+    deny: options.deny,
   };
   const prepare = blockOnDenial(
     Effect.gen(function* () {
@@ -494,9 +509,10 @@ export const makeTeamHostRoute = Effect.fn("TeamHostAuthorization.makeRoute")(fu
               return yield* invalidHost("The request is outside the approved team origin.");
             yield* valid;
             const active = yield* getLease();
+            yield* validLease(lease);
             const accessToken = Redacted.value(active.token);
             const dpop = yield* blockOnDenial(proof(method, url, accessToken));
-            yield* checkPrepared;
+            yield* valid;
             yield* validLease(active);
             const result = yield* send({ authorization: `DPoP ${accessToken}`, dpop }).pipe(
               Effect.provideService(TeamHostPlatform, options.platform),

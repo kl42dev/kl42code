@@ -91,7 +91,9 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
     (route) => (route.target._tag === "TeamHostConnectionTarget") === isTeamHost,
   );
   const stopsTrying = (error: ConnectionAttemptError) =>
-    error.reason === "unsupported" || (isTeamHost && error._tag === "ConnectionBlockedError");
+    isTeamHost && error._tag === "ConnectionBlockedError"
+      ? error.tryAlternateRoute !== true
+      : error.reason === "unsupported";
   const checks =
     routes.length === 1
       ? []
@@ -294,6 +296,12 @@ export const make = Effect.gen(function* () {
         }
         return { prepared, session } satisfies RouteConnection;
       }),
+    ).pipe(
+      Effect.tapError((error) =>
+        target._tag === "TeamHostConnectionTarget" && error._tag === "ConnectionBlockedError"
+          ? target.deny(error)
+          : Effect.void,
+      ),
     );
   });
 

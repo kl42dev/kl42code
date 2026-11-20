@@ -85,6 +85,7 @@ const descriptor: ExecutionEnvironmentDescriptor = {
 const makeHarness = Effect.fn("TestTeamHosts.make")(function* (options?: {
   readonly grant?: TeamHostMemberGrant;
   readonly descriptor?: ExecutionEnvironmentDescriptor;
+  readonly readDescriptor?: TeamHostProtocol["Service"]["descriptor"];
   readonly unavailableOrigin?: string;
   readonly ticketStatus?: number;
   readonly list?: TeamHostProtocol["Service"]["list"];
@@ -166,6 +167,7 @@ const makeHarness = Effect.fn("TestTeamHosts.make")(function* (options?: {
                 reason: "network",
                 detail: "Fixture unreachable.",
               });
+            if (options?.readDescriptor) return yield* options.readDescriptor(origin);
             return options?.descriptor ?? descriptor;
           }),
           issue: Effect.fn("TestTeamHosts.issue")(function* (
@@ -431,17 +433,85 @@ describe("team host connections", () => {
     }),
   );
 
-  it.effect("uses another approved origin when the first cannot be reached", () =>
-    Effect.gen(function* () {
-      const harness = yield* makeHarness({ unavailableOrigin: HOST });
-      const { connection } = yield* connect(harness.service);
-      yield* waitForState(connection, (state) => state.access !== null);
-      expect(harness.descriptors).toEqual([HOST, SECOND_ORIGIN]);
-      expect(harness.exchanges).toEqual([SECOND_ORIGIN]);
-      expect(harness.tickets.map(({ url }) => url)).toEqual([
-        `${SECOND_ORIGIN}/api/auth/websocket-ticket/rpc`,
-      ]);
-    }),
+  it.effect.each(["network failure", "wrong environment", "invalid descriptor"] as const)(
+    "uses another approved origin when the first gives a %s",
+    (failure) =>
+      Effect.gen(function* () {
+        const wrong = { ...descriptor, environmentId: EnvironmentId.make("wrong") };
+        const harness = yield* makeHarness({
+          ...(failure === "network failure" ? { unavailableOrigin: HOST } : {}),
+          readDescriptor: (origin) => {
+            if (origin !== HOST) return Effect.succeed(descriptor);
+            return failure === "wrong environment"
+              ? Effect.succeed(wrong)
+              : Effect.fail(
+                  new ConnectionBlockedError({
+                    reason: "unsupported",
+                    detail: "The first address did not return a descriptor.",
+                    hop: "server",
+                    httpStatus: 404,
+                  }),
+                );
+          },
+        });
+        const { connection } = yield* connect(harness.service);
+        const connected = yield* waitForState(
+          connection,
+          (state) => state.closed || state.access !== null,
+        );
+        expect(connected.access?.profile).toBe("viewer");
+        expect(harness.descriptors).toEqual([HOST, SECOND_ORIGIN]);
+        expect(harness.exchanges).toEqual([SECOND_ORIGIN]);
+        expect(harness.tickets.map(({ url }) => url)).toEqual([
+          `${SECOND_ORIGIN}/api/auth/websocket-ticket/rpc`,
+        ]);
+      }),
+  );
+
+  it.effect.each([403, 401] as const)(
+    "scopes a relay %s to the denied grant or the rejected account",
+    (status) =>
+      Effect.gen(function* () {
+        const second = {
+          ...grant,
+          enrollmentId: "second-enrollment",
+          environmentId: EnvironmentId.make("second-host"),
+          origins: [SECOND_ORIGIN] as const,
+        };
+        const harness = yield* makeHarness({
+          list: () => Effect.succeed({ teamId: "team", hosts: [grant, second] }),
+          readDescriptor: (origin) =>
+            Effect.succeed(
+              origin === SECOND_ORIGIN
+                ? { ...descriptor, environmentId: second.environmentId }
+                : descriptor,
+            ),
+          issue: Effect.fn("TestTeamHosts.denial")(function* ({ enrollmentId }) {
+            if (enrollmentId === second.enrollmentId)
+              return yield* new ConnectionBlockedError({
+                reason: status === 401 ? "authentication" : "permission",
+                detail: "The relay rejected the session.",
+                hop: "relay",
+                httpStatus: status,
+              });
+            return {
+              assertion: Redacted.make("fixture-assertion"),
+              leaseExpiresAtEpochMs: (yield* Clock.currentTimeMillis) + 300_000,
+            };
+          }),
+        });
+        const [firstTarget, secondTarget] = yield* harness.service.list;
+        const first = yield* harness.service.connect(firstTarget!);
+        yield* waitForState(first, (state) => state.access !== null);
+        const denied = yield* harness.service.connect(secondTarget!);
+        yield* waitForState(denied, (state) => state.closed);
+        const remaining = Option.getOrThrow(yield* harness.service.directory.pipe(Stream.runHead));
+        expect(remaining.map((target) => target.enrollmentId)).toEqual(
+          status === 401 ? [] : [grant.enrollmentId],
+        );
+        if (status === 403) expect((yield* first.run(request)).authorization).toMatch(/^DPoP /u);
+        else yield* waitForState(first, (state) => state.closed);
+      }),
   );
 
   it.effect(

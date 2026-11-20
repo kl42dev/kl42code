@@ -387,9 +387,32 @@ const make = Effect.gen(function* () {
             rejectBearer: (bearer) => rejectBearer(owner, bearer),
             deny: (error) =>
               lock.withPermit(
-                Effect.suspend(() =>
-                  Deferred.isDoneUnsafe(closed) ? Effect.void : closeAccount(owner, error),
-                ),
+                Effect.gen(function* () {
+                  if (Deferred.isDoneUnsafe(closed)) return;
+                  if (
+                    error.hop === "device" ||
+                    (error.hop === "relay" && error.reason === "authentication")
+                  ) {
+                    yield* closeAccount(owner, error);
+                    return;
+                  }
+                  if (
+                    error.hop === "relay" &&
+                    (error.reason === "permission" || error.httpStatus === 404)
+                  ) {
+                    owner.hosts.delete(target.enrollmentId);
+                    const listing = yield* SubscriptionRef.get(directory);
+                    if (listing?.owner === owner) {
+                      yield* SubscriptionRef.set(directory, {
+                        owner,
+                        targets: listing.targets.filter(
+                          (item) => item.enrollmentId !== target.enrollmentId,
+                        ),
+                      });
+                    }
+                  }
+                  yield* closeHost(host, error);
+                }),
               ),
           }).pipe(
             Effect.provideService(HttpClient.HttpClient, http),
