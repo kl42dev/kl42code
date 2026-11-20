@@ -164,6 +164,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import { resolveAttachmentPath } from "../../attachmentStore.ts";
 import { claudeSessionLibrary, claudeLibraryMcpServers } from "./claudeLibrary.ts";
+import { claudePluginObservation, claudeMcpObservation } from "./claudeCapabilityObservation.ts";
 import { snapshotMcpApp } from "../../mcpApps/McpAppSnapshot.ts";
 import { resolveClaudeSdkExecutablePath } from "../../provider/Drivers/ClaudeExecutable.ts";
 import * as ProviderInstallationGate from "../../provider/ProviderInstallationGate.ts";
@@ -1071,6 +1072,22 @@ export interface ClaudeAgentSdkLoggedQueryOptions {
 
 export type ClaudeAgentSdkProtocolLogEvent =
   | {
+      readonly direction: "incoming";
+      readonly stage: "decoded";
+      readonly payload: {
+        readonly type: "query.plugins_observed";
+        readonly observation: ReturnType<typeof claudePluginObservation>;
+      };
+    }
+  | {
+      readonly direction: "incoming";
+      readonly stage: "decoded";
+      readonly payload: {
+        readonly type: "query.mcp_observed";
+        readonly observation: ReturnType<typeof claudeMcpObservation>;
+      };
+    }
+  | {
       readonly direction: "outgoing";
       readonly stage: "decoded";
       readonly payload: {
@@ -1612,7 +1629,7 @@ export const layerQueryRunner: Layer.Layer<
           Effect.tap((queryRuntime) =>
             restore(
               Effect.gen(function* () {
-                if (mcpServers !== undefined) {
+                if (mcpServers !== undefined || (sdkOptions.plugins?.length ?? 0) > 0) {
                   const timedOut = (phase: ClaudeMcpRegistrationTimeoutError["phase"]) => () =>
                     Effect.logWarning("orchestration-v2.claude-mcp-registration-timeout", {
                       threadId: input.threadId,
@@ -1627,7 +1644,7 @@ export const layerQueryRunner: Layer.Layer<
                     );
                   // The SDK leaves query() boot unbounded, and it takes about a minute on a host
                   // with CPUs 12x oversubscribed, so it gets its own, longer deadline.
-                  yield* Effect.promise(() =>
+                  const initialization = yield* Effect.promise(() =>
                     queryRuntime.initializationResult().catch(() => undefined),
                   ).pipe(
                     Effect.timeoutOrElse({
@@ -1635,23 +1652,36 @@ export const layerQueryRunner: Layer.Layer<
                       orElse: timedOut("initialize"),
                     }),
                   );
-                  // Errors and mcp_status can echo headers; log only server names.
-                  const failed = yield* Effect.tryPromise({
-                    try: () => queryRuntime.setMcpServers(mcpServers),
-                    catch: (cause) => queryRunnerError(cause, "setMcpServers"),
-                  }).pipe(
-                    Effect.map((result) => Object.keys(result.errors)),
-                    Effect.orElseSucceed(() => Object.keys(mcpServers)),
-                    Effect.timeoutOrElse({
-                      duration: CLAUDE_MCP_REGISTRATION_TIMEOUT,
-                      orElse: timedOut("setMcpServers"),
-                    }),
-                  );
-                  if (failed.length > 0) {
-                    yield* Effect.logWarning("orchestration-v2.claude-mcp-servers-unavailable", {
-                      threadId: input.threadId,
-                      servers: failed,
-                    });
+                  yield* logProtocolEvent({
+                    direction: "incoming",
+                    stage: "decoded",
+                    payload: {
+                      type: "query.plugins_observed",
+                      observation: claudePluginObservation(
+                        sdkOptions.plugins?.length ?? 0,
+                        initialization?.plugins_applied,
+                      ),
+                    },
+                  });
+                  if (mcpServers !== undefined) {
+                    // Errors and mcp_status can echo headers; log only server names.
+                    const failed = yield* Effect.tryPromise({
+                      try: () => queryRuntime.setMcpServers(mcpServers),
+                      catch: (cause) => queryRunnerError(cause, "setMcpServers"),
+                    }).pipe(
+                      Effect.map((result) => Object.keys(result.errors)),
+                      Effect.orElseSucceed(() => Object.keys(mcpServers)),
+                      Effect.timeoutOrElse({
+                        duration: CLAUDE_MCP_REGISTRATION_TIMEOUT,
+                        orElse: timedOut("setMcpServers"),
+                      }),
+                    );
+                    if (failed.length > 0) {
+                      yield* Effect.logWarning("orchestration-v2.claude-mcp-servers-unavailable", {
+                        threadId: input.threadId,
+                        servers: failed,
+                      });
+                    }
                   }
                 }
                 yield* logProtocolEvent({
@@ -1855,7 +1885,15 @@ export const layerQueryRunner: Layer.Layer<
         mcpServerStatus: Effect.tryPromise({
           try: () => queryRuntime.mcpServerStatus(),
           catch: (cause) => queryRunnerError(cause, "mcpServerStatus"),
-        }),
+        }).pipe(
+          Effect.tap((statuses) =>
+            logProtocolEvent({
+              direction: "incoming",
+              stage: "decoded",
+              payload: { type: "query.mcp_observed", observation: claudeMcpObservation(statuses) },
+            }),
+          ),
+        ),
         readMcpResource: ({ server, uri }) =>
           Effect.tryPromise({
             try: () => queryRuntime.readMcpResource(server, uri),
