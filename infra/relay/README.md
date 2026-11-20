@@ -74,6 +74,29 @@ vp run typecheck
 Backend changes should include tests. Prefer testing the real business logic with external
 dependencies represented at their boundary rather than mocking internal behavior.
 
+## Self-hosted WS Connect
+
+The Node runtime serves local accounts and the Connect registry against a dedicated PostgreSQL
+database. Set `WS_CONNECT_DATABASE_URL` in the process environment to an explicit PostgreSQL URL
+with a host, database and username. The database user needs permission to apply the relay
+migrations. Run these commands from `infra/relay`.
+
+```sh
+vp run self-hosted:migrate
+vp run self-hosted:serve
+```
+
+Serving also applies pending migrations before accepting connections. The default listener is
+`127.0.0.1:8788`. Set `WS_CONNECT_HOST` or `WS_CONNECT_PORT` to change it. Use an HTTPS origin for
+client connections outside loopback. Health is available at `GET /health`.
+
+Pipe one UTF-8 password line to `vp run self-hosted:bootstrap-admin -- <username> --password-stdin`.
+Passwords require at least 12 Unicode characters and at most 256 UTF-8 bytes. Bootstrap creates
+one admin. The admin creates and manages members under `/v1/ws-connect/admin/users`. Members and
+the admin change their own passwords under `/v1/ws-connect/auth/password`. A password change issues
+a replacement token and revokes the account's previous tokens. Account and administration
+paths and JSON schemas are in [the WS Connect contract](../../packages/contracts/src/wsConnectAuth.ts).
+
 ## Deployment
 
 The relay deploys with the Alchemy CLI (`vp run --filter t3code-relay deploy` is `alchemy deploy`
