@@ -315,6 +315,24 @@ describe("WS Connect account session", () => {
     },
   );
 
+  it("ignores a user list returned after revalidation removes the admin role", async () => {
+    const { controller, fetch, state } = fixture();
+    const list = Promise.withResolvers<Response>();
+    const downgraded = { ...admin, role: "member" } as const;
+    fetch
+      .mockResolvedValueOnce(auth(admin, firstToken))
+      .mockReturnValueOnce(list.promise)
+      .mockResolvedValueOnce(Response.json({ account: downgraded, expiresAt }));
+
+    await controller.signIn(credentials);
+    const listing = controller.listUsers();
+    await controller.refreshSession();
+    list.resolve(Response.json({ users: [{ ...admin, enabled: true }] }));
+    await listing;
+
+    expect(state()).toMatchObject({ account: downgraded, users: null });
+  });
+
   it("lets manual sign-in take precedence over an in-flight stored session check", async () => {
     const savedSession = Promise.withResolvers<Response>();
     const validationStarted = Promise.withResolvers<void>();

@@ -273,7 +273,12 @@ export function createWsConnectSessionController({
   ) => {
     const token = active?.token;
     if (token === undefined || state().account?.role !== "admin") return Promise.resolve();
-    return run(action, (current) => operation(token, current));
+    return run(action, (current) =>
+      operation(
+        token,
+        () => current() && active?.token === token && state().account?.role === "admin",
+      ),
+    );
   };
 
   async function verifySession(token: string | undefined, current: () => boolean) {
