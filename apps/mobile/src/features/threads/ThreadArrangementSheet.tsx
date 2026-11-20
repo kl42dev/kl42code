@@ -3,6 +3,7 @@ import { SheetHeader } from "../../components/ui/SheetHeader";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+import { partitionSidebarGroups } from "@t3tools/client-runtime/state/sidebar-groups";
 import { effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
 import { sortInboxThreadsByReturn } from "@t3tools/client-runtime/state/thread-inbox";
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
@@ -18,6 +19,7 @@ import { scopedThreadKey } from "../../lib/scopedEntities";
 import { deriveThreadArrangementSizing } from "../../lib/layout";
 import { environmentServerConfigsAtom } from "../../state/server";
 import { threadListEnvironmentsAtom } from "../../state/presentation";
+import { mobileSidebarGroupsAtom } from "../../state/sidebar-group-preferences";
 import { steadyNavigationThreadShellsAtom, steadyShellsHoldingAtom } from "../../state/threads";
 import { sortSettledThreads } from "@t3tools/client-runtime/state/thread-sort";
 import { useOlderSettledShelf, useOlderSettledShelfGrowth } from "../../state/olderSettledShelf";
@@ -171,6 +173,7 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
     fontScale,
   });
   const threads = useAtomValue(steadyNavigationThreadShellsAtom);
+  const sidebarGroups = useAtomValue(mobileSidebarGroupsAtom);
   const configs = useAtomValue(environmentServerConfigsAtom);
   const listEnvironments = useAtomValue(threadListEnvironmentsAtom);
   const queuedThreadKeys = useAtomValue(queuedThreadKeysAtom);
@@ -191,8 +194,10 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
     visibleCount: settledVisibleCount,
   });
   const sections = useMemo(() => {
+    const ungrouped =
+      sidebarGroups === null ? threads : partitionSidebarGroups(sidebarGroups, threads).ungrouped;
     const shared = {
-      threads,
+      threads: ungrouped,
       now,
       queuedThreadKeys,
       pendingOrder,
@@ -202,7 +207,7 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
     const pinned = getThreadListV2OrderedSection({ ...shared, section: "pinned" });
     const active = getThreadListV2OrderedSection({ ...shared, section: "active" });
     const visible = new Set([...pinned, ...active].map(keyOf));
-    const parked = threads.filter(
+    const parked = ungrouped.filter(
       (thread) => thread.archivedAt === null && !visible.has(keyOf(thread)),
     );
     return {
@@ -213,7 +218,7 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
       snoozed: parked.filter((thread) => effectiveSnoozed(thread, { now })),
       settled: sortSettledThreads(parked.filter((thread) => !effectiveSnoozed(thread, { now }))),
     };
-  }, [threads, configs, now, queuedThreadKeys, pendingOrder, workingShelfEnabled]);
+  }, [threads, configs, now, queuedThreadKeys, pendingOrder, workingShelfEnabled, sidebarGroups]);
   const listedSettled = sections.settled.filter(olderSettledShelf.isListed);
   useOlderSettledShelfGrowth(olderSettledShelf, listedSettled);
   const visibleSettled = listedSettled.slice(0, settledVisibleCount);

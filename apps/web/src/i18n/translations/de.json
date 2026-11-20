@@ -155,5 +155,22 @@
   "1d5052cbe70d0b28": "Archivieren bestätigen",
   "d5dd27a4eb853248": "Löschen bestätigen",
   "5503ef439beb8d42": "Bestätigung beim Schließen von Terminals",
-  "86b43caa9ff41ea2": "Tastenkürzel zum Beenden"
+  "86b43caa9ff41ea2": "Tastenkürzel zum Beenden",
+  "84ed83c7bc663a08": "Gruppe löschen",
+  "cbb266f4308a2664": "Gruppe „{name}“ löschen?",
+  "ce3ab8a1cd21afab": "Ihre Projekte und Threads werden wieder unter „Ohne Gruppe“ angezeigt.",
+  "35e214388115131c": "In Gruppe verschieben",
+  "13753e93de46200a": "Ohne Gruppe",
+  "8a1623c961a8b44f": "Neue Gruppe…",
+  "044e52b0dfc493e3": "Projekt in Gruppe verschieben",
+  "a119c06a9cceeca6": "Gruppen",
+  "847cfa7eb574d0e7": "Organisieren Sie Projekte und Threads von verschiedenen Geräten in einklappbaren Gruppen in der Seitenleiste. Klicken Sie mit der rechten Maustaste auf ein Projekt oder einen Thread und wählen Sie „In Gruppe verschieben“. Gruppen werden auf diesem Gerät gespeichert.",
+  "0490a05f04ef1164": "Gruppe {name}",
+  "c2b62fa4b39e54a5": "Ausgeblendete Threads ({count})",
+  "ad39125ee33428a2": "wartet auf Ihre Eingabe",
+  "129f4beaf533f745": "Agent arbeitet",
+  "742231470d0c244c": "Neue Gruppe",
+  "3070a60b00ad489a": "Name",
+  "00ad8aeed0a6c461": "Abbrechen",
+  "3d967ad4a4db85f2": "Erstellen und verschieben"
 }

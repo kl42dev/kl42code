@@ -160,6 +160,25 @@ Pinned threads stay above the folders, and Snoozed and Settled stay below them. 
 can drag a thread onto the composer to mention it, but not within the sidebar, and the Working
 section is off. Each device keeps its own choice.
 
+### Gather work into groups (beta)
+
+Turn on **Settings → Labs → Groups** on web, desktop, iOS, or Android to collect projects and
+single threads into named groups at the top of the sidebar, even when they come from different
+machines. Right-click a thread on web and desktop, or long press it on mobile, and choose
+**Move to Group** for that thread or **Move Project to Group** for the project and its checkouts.
+On web and desktop, right-click a folder or a project in the sidebar's project picker. On mobile,
+open a project in **Settings → Projects** and choose **Move Project to Group** from its actions.
+Pick a group, **Ungrouped**, or **New Group…**.
+
+New checkouts inherit membership when T3 Code recognizes them as part of the grouped project.
+A thread you move individually keeps its own placement. Groups hold pinned, active, and working
+threads. Snoozed and Settled keep their shelves and rejoin their group when they return to the
+active list. A closed group shows the number of hidden threads and a green dot when a conversation
+needs your input, or a red dot while an agent works. Green takes priority.
+
+Right-click or long press a group's name to delete it and return its projects and threads to
+**Ungrouped**. Group settings are saved on this device.
+
 ## Settle finished work
 
 Choose **Settle thread** from its menu to move finished work out of the active list

@@ -116,6 +116,8 @@ const SETTINGS_SEARCH_TERMS = {
   ],
   SettingsLabs: [
     "beta",
+    "groups",
+    "move to group",
     "linked environments",
     "link machine",
     "fast worktree checkout",

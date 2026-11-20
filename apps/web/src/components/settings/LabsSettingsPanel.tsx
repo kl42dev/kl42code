@@ -1,8 +1,10 @@
 import { useAuth } from "@clerk/react";
 import { Link } from "@tanstack/react-router";
 import { managedCapabilityDenial } from "@t3tools/contracts";
+import { useGT } from "gt-react";
 
 import { hasCloudPublicConfig } from "~/cloud/publicConfig";
+import { updateClientSettings, useClientSettings } from "~/hooks/useSettings";
 import { useT3ConnectAuthPrompt } from "../clerk/useT3ConnectAuthPrompt";
 import { Button } from "../ui/button";
 import { Switch } from "../ui/switch";
@@ -19,6 +21,7 @@ export function LabsSettingsPanel() {
     <SettingsPageContainer>
       <SettingsSection id="beta" title="Beta">
         <BoringSidebarRow />
+        <SidebarGroupsRow />
         {/* Clerk is only mounted when this build has T3 Connect. */}
         {hasCloudPublicConfig() ? <GuestLinksRowWithSignIn /> : <GuestLinksRow />}
         <LinkedEnvironmentsRow />
@@ -70,6 +73,27 @@ function BoringSidebarMultilineRow() {
             updateSettings({ boringSidebarMultilineRows: Boolean(checked) })
           }
           aria-label="Two-line folder rows"
+        />
+      }
+    />
+  );
+}
+
+function SidebarGroupsRow() {
+  const gt = useGT();
+  const enabled = useClientSettings((settings) => settings.sidebarGroupsEnabled);
+  return (
+    <SettingsRow
+      {...searchableSetting("sidebar-groups")}
+      title={gt("Groups")}
+      description={gt(
+        "Organize projects and threads from different machines into collapsible sidebar groups. Right-click a project or thread and choose Move to Group. Groups are saved on this device.",
+      )}
+      control={
+        <Switch
+          checked={enabled}
+          onCheckedChange={(checked) => updateClientSettings({ sidebarGroupsEnabled: checked })}
+          aria-label={gt("Groups")}
         />
       }
     />

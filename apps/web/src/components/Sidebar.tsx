@@ -1,5 +1,9 @@
 import { attachSidebarTree } from "../lib/sidebarTree";
-import { type EnvironmentId, type ScopedProjectRef } from "@t3tools/contracts";
+import {
+  type ContextMenuItem,
+  type EnvironmentId,
+  type ScopedProjectRef,
+} from "@t3tools/contracts";
 import type { EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
 import {
   dropThreadContext,
@@ -7,8 +11,31 @@ import {
   moveThreadContextDrag as moveThreadContextDragGhost,
 } from "./chat/threadContextDrag";
 import { discardComposerDraft } from "../lib/discardComposerDraft";
+import { contextMenuSourceOf } from "../contextMenuSource";
 import { requestCustomSnooze } from "./CustomSnoozeDialog";
+import {
+  assignSidebarProjects,
+  assignSidebarThreads,
+  deleteSidebarGroup,
+  indexSidebarGroupProjects,
+  partitionSidebarGroups,
+  resolveSidebarGroupStatus,
+  resolveSidebarProjectGroupId,
+  resolveSidebarThreadGroupId,
+  sidebarGroupsActive,
+  type SidebarGroupStatus,
+  type SidebarGroupsState,
+} from "@t3tools/client-runtime/state/sidebar-groups";
+import type { SidebarGroup as SidebarGroupRecord } from "@t3tools/contracts/settings";
+import {
+  applyMoveToGroup,
+  buildMoveToGroupMenuItem,
+  parseMoveToGroupSelection,
+  updateSidebarGroups,
+} from "../sidebarGroups";
+import { SidebarGroupHeader, sidebarGroupRowId } from "./sidebar/SidebarGroupHeader";
 import { useAtomValue } from "@effect/atom-react";
+import { useGT } from "gt-react";
 import * as Option from "effect/Option";
 import { Atom } from "effect/reactivity";
 import * as Schema from "effect/Schema";
@@ -336,6 +363,11 @@ const SETTLED_TAIL_PAGE_COUNT = 25;
 const SETTLED_SHELF_EXPANDED_KEY = "t3code:sidebar:settled-expanded";
 const SNOOZED_SHELF_EXPANDED_KEY = "t3code:sidebar:snoozed-expanded";
 const WORKING_SHELF_EXPANDED_KEY = "t3code:sidebar:working-expanded";
+const COLLAPSED_GROUPS_KEY = "t3code:sidebar:collapsed-groups";
+const NO_GROUP_IDS: readonly string[] = [];
+const GROUP_IDS_SCHEMA = Schema.Array(Schema.String);
+const THREAD_GROUP_MENU = "thread-group:";
+const PROJECT_GROUP_MENU = "project-group:";
 
 const inboxReturns = createInboxReturnTracker();
 
@@ -349,6 +381,23 @@ type SidebarOptimisticDrop = {
   readonly keysAtDrop: ReadonlyMap<string, string | null>;
   readonly assignedKeys: ReadonlyMap<string, string>;
 };
+
+interface SidebarGroupSection {
+  readonly group: SidebarGroupRecord;
+  readonly collapsed: boolean;
+  readonly hiddenCount: number;
+  readonly status: SidebarGroupStatus | null;
+  /** Rows above the group's folders: all of them outside boring mode, pinned ones in it. */
+  readonly leadingThreads: readonly EnvironmentThreadShell[];
+  readonly folders: ReadonlyArray<{
+    readonly group: SidebarProjectSnapshot;
+    readonly collapsed: boolean;
+    readonly threads: readonly EnvironmentThreadShell[];
+    readonly hiddenThreads: readonly EnvironmentThreadShell[];
+  }>;
+  /** Boring-mode rows whose project has no folder. */
+  readonly trailingThreads: readonly EnvironmentThreadShell[];
+}
 
 interface SidebarThreadPartitionInput {
   readonly threads: readonly EnvironmentThreadShell[];
@@ -430,6 +479,8 @@ function useSidebarThreads(input: {
   readonly folderGroups: readonly SidebarProjectSnapshot[] | null;
   // Keeps folders with no active threads, so a project the user filtered to or pinned can start one.
   readonly keepEmptyFolders: (group: SidebarProjectSnapshot) => boolean;
+  /** Labs groups, null while off or with no groups: the list is then exactly as before. */
+  readonly sidebarGroups: SidebarGroupsState | null;
 }) {
   const {
     projectScopeKey,
@@ -442,6 +493,7 @@ function useSidebarThreads(input: {
     routeRowThreadKey,
     folderGroups,
     keepEmptyFolders: keepEmpty,
+    sidebarGroups,
   } = input;
   // Folders already separate the work, so boring mode has no Working shelf.
   const workingShelfEnabled =
@@ -493,8 +545,24 @@ function useSidebarThreads(input: {
     clockKey: `${nowMinute}:${snoozeWakeClock}:${inboxReturnsVersion}`,
   });
 
-  const { pinnedThreads, activeThreads, workingThreads, snoozedThreads, settledThreads } =
-    partition;
+  const { snoozedThreads, settledThreads } = partition;
+  const [collapsedGroupIds, setCollapsedGroupIds] = useLocalStorage(
+    COLLAPSED_GROUPS_KEY,
+    NO_GROUP_IDS,
+    GROUP_IDS_SCHEMA,
+  );
+  // Groups take the inbox rows (pinned, active, working); Snoozed and Settled stay shelves.
+  const grouping =
+    sidebarGroups === null
+      ? null
+      : {
+          pinned: partitionSidebarGroups(sidebarGroups, partition.pinnedThreads),
+          active: partitionSidebarGroups(sidebarGroups, partition.activeThreads),
+          working: partitionSidebarGroups(sidebarGroups, partition.workingThreads),
+        };
+  const pinnedThreads = grouping?.pinned.ungrouped ?? partition.pinnedThreads;
+  const activeThreads = grouping?.active.ungrouped ?? partition.activeThreads;
+  const workingThreads = grouping?.working.ungrouped ?? partition.workingThreads;
   // Older settled threads load in pages; the shelf lists them only as far as they are loaded.
   const olderSettledShelf = useOlderSettledShelf({
     scopes: olderSettledScopes([...serverConfigs.keys()], scopedProjectKeys),
@@ -547,7 +615,95 @@ function useSidebarThreads(input: {
               : EMPTY_THREADS,
           };
         });
+  const projectFoldersByGroup = new Map<string, SidebarProjectSnapshot[]>();
+  if (sidebarGroups !== null && folderGroups !== null) {
+    for (const folder of folderGroups) {
+      const groupId = resolveSidebarProjectGroupId(sidebarGroups, folder.memberProjectRefs);
+      if (typeof groupId !== "string") continue;
+      const assigned = projectFoldersByGroup.get(groupId);
+      if (assigned) assigned.push(folder);
+      else projectFoldersByGroup.set(groupId, [folder]);
+    }
+  }
+  const groupSections =
+    sidebarGroups === null || grouping === null
+      ? null
+      : sidebarGroups.groups.flatMap((group): SidebarGroupSection[] => {
+          const assignedProjects = projectFoldersByGroup.get(group.id) ?? [];
+          const pinned = grouping.pinned.grouped.get(group.id) ?? EMPTY_THREADS;
+          const unpinned = [
+            ...(grouping.active.grouped.get(group.id) ?? EMPTY_THREADS),
+            ...(grouping.working.grouped.get(group.id) ?? EMPTY_THREADS),
+          ];
+          const members = [...pinned, ...unpinned];
+          if (members.length === 0 && scopedProjectKeys !== null && assignedProjects.length === 0) {
+            return [];
+          }
+          const collapsed = collapsedGroupIds.includes(group.id);
+          // A closed group still shows the open thread, like a closed folder.
+          const leadingThreads = collapsed ? routeThreadOnly(members, routeRowThreadKey) : members;
+          if (collapsed || folderGroups === null) {
+            return [
+              {
+                group,
+                collapsed,
+                hiddenCount: members.length - leadingThreads.length,
+                status: collapsed ? resolveSidebarGroupStatus(members) : null,
+                leadingThreads,
+                folders: [],
+                trailingThreads: EMPTY_THREADS,
+              },
+            ];
+          }
+          // Direct thread assignments do not give the group a folder for an unassigned project.
+          const folders = groupSidebarThreadsByProject(assignedProjects, unpinned, () => true).map(
+            (folder) => {
+              const folderCollapsed = !resolveProjectExpanded(
+                projectExpandedById,
+                sidebarFolderExpansionKeys(folder.group),
+              );
+              return {
+                group: folder.group,
+                collapsed: folderCollapsed,
+                threads: folderCollapsed
+                  ? routeThreadOnly(folder.threads, routeRowThreadKey)
+                  : folder.threads,
+                hiddenThreads: folderCollapsed
+                  ? folder.threads.filter((thread) => threadShellKey(thread) !== routeRowThreadKey)
+                  : EMPTY_THREADS,
+              };
+            },
+          );
+          const foldered = new Set(
+            folders.flatMap((folder) => [...folder.threads, ...folder.hiddenThreads]),
+          );
+          return [
+            {
+              group,
+              collapsed,
+              hiddenCount: 0,
+              status: null,
+              leadingThreads: pinned,
+              folders,
+              trailingThreads: unpinned.filter((thread) => !foldered.has(thread)),
+            },
+          ];
+        });
+  const groupedThreads =
+    groupSections?.flatMap((section) => [
+      ...section.leadingThreads,
+      ...section.folders.flatMap((folder) => folder.threads),
+      ...section.trailingThreads,
+    ]) ?? EMPTY_THREADS;
+  const groupedThreadKeys = new Set(
+    grouping === null
+      ? NO_GROUP_IDS
+      : [grouping.pinned, grouping.active, grouping.working].flatMap((split) =>
+          [...split.grouped.values()].flat().map(threadShellKey),
+        ),
+  );
   const orderedThreads = [
+    ...groupedThreads,
     ...pinnedThreads,
     ...(projectFolders === null
       ? activeThreads
@@ -558,9 +714,9 @@ function useSidebarThreads(input: {
   ];
   const sectionByThreadKey = new Map<string, SidebarSection>();
   for (const [list, section] of [
-    [pinnedThreads, "pinned"],
-    [activeThreads, "active"],
-    [workingThreads, "working"],
+    [partition.pinnedThreads, "pinned"],
+    [partition.activeThreads, "active"],
+    [partition.workingThreads, "working"],
     [snoozedThreads, "snoozed"],
     [settledThreads, "settled"],
   ] as const) {
@@ -570,13 +726,24 @@ function useSidebarThreads(input: {
     ...partition,
     threads,
     workingShelfEnabled,
+    pinnedThreads,
+    activeThreads,
+    workingThreads,
     searchableThreads: [
-      ...pinnedThreads,
-      ...activeThreads,
-      ...workingThreads,
+      ...partition.pinnedThreads,
+      ...partition.activeThreads,
+      ...partition.workingThreads,
       ...snoozedThreads,
       ...settledThreads,
     ],
+    groupSections,
+    groupedThreadKeys,
+    toggleGroup: (groupId: string) =>
+      setCollapsedGroupIds((current) =>
+        current.includes(groupId)
+          ? current.filter((candidate) => candidate !== groupId)
+          : [...current, groupId],
+      ),
     settledVisibleCount,
     settledCount,
     olderSettledShelf,
@@ -903,6 +1070,7 @@ function readRouteThreadKey(router: AnyRouter): string | null {
 }
 
 export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReveal }) {
+  const gt = useGT();
   const {
     projects,
     serverConfigs,
@@ -980,6 +1148,26 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   });
   const boringSidebarEnabled = useClientSettings((settings) => settings.boringSidebarEnabled);
   const folderRowsMultiline = useClientSettings((settings) => settings.boringSidebarMultilineRows);
+  const sidebarGroupsEnabled = useClientSettings((settings) => settings.sidebarGroupsEnabled);
+  const sidebarGroupList = useClientSettings((settings) => settings.sidebarGroups);
+  const sidebarGroupAssignments = useClientSettings((settings) => settings.sidebarGroupAssignments);
+  const sidebarGroupsState: SidebarGroupsState = {
+    groups: sidebarGroupList,
+    assignments: sidebarGroupAssignments,
+    ...(sidebarGroupsEnabled && sidebarGroupList.length > 0
+      ? {
+          projectKeysByRef: indexSidebarGroupProjects(
+            projectGroups.map(({ projectKey, memberProjectRefs }) => ({
+              key: projectKey,
+              memberProjectRefs,
+            })),
+          ),
+        }
+      : {}),
+  };
+  const listedSidebarGroups = sidebarGroupsActive(sidebarGroupsEnabled, sidebarGroupsState)
+    ? sidebarGroupsState
+    : null;
   const newThreadContext = useHandleNewThread();
   // Row callbacks capture only the handler; the rest of the context changes with the route.
   const { handleNewThread } = newThreadContext;
@@ -1250,6 +1438,33 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     if (isMobile) setOpenMobile(false);
     void handleNewThread(scopeProjectRef(group.environmentId, group.id));
   });
+  const handleSidebarGroupContextMenu = useStableCallback(
+    (group: SidebarGroupRecord, position: { x: number; y: number }, source: ContextMenuSource) => {
+      const api = readLocalApi();
+      if (!api) return;
+      void (async () => {
+        const clicked = await settlePromise(() =>
+          api.contextMenu.show(
+            [{ id: "delete-group", label: gt("Delete group"), icon: "trash", destructive: true }],
+            position,
+            source,
+          ),
+        );
+        if (clicked._tag === "Failure" || clicked.value !== "delete-group") return;
+        const confirmed = await settlePromise(() =>
+          api.dialogs.confirm(
+            [
+              gt("Delete group “{name}”?", { name: group.name }),
+              gt("Its projects and threads return to Ungrouped."),
+            ].join("\n"),
+            { variant: "destructive" },
+          ),
+        );
+        if (confirmed._tag === "Failure" || !confirmed.value) return;
+        await updateSidebarGroups((state) => deleteSidebarGroup(state, group.id));
+      })();
+    },
+  );
   const handleProjectFolderContextMenu = useStableCallback(
     (
       group: SidebarProjectSnapshot,
@@ -1272,12 +1487,37 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                   ]
                 : []),
               { id: "project-settings", label: "Project settings", icon: "settings" },
+              ...(sidebarGroupsEnabled
+                ? [
+                    buildMoveToGroupMenuItem({
+                      prefix: PROJECT_GROUP_MENU,
+                      label: gt("Move to Group"),
+                      ungroupedLabel: gt("Ungrouped"),
+                      newGroupLabel: gt("New Group…"),
+                      groups: sidebarGroupList,
+                      currentGroupId: resolveSidebarProjectGroupId(
+                        sidebarGroupsState,
+                        group.memberProjectRefs,
+                      ),
+                    }),
+                  ]
+                : []),
             ],
             position,
             source,
           ),
         );
         if (clicked._tag === "Failure") return;
+        const groupTarget =
+          clicked.value === null
+            ? null
+            : parseMoveToGroupSelection(PROJECT_GROUP_MENU, clicked.value);
+        if (groupTarget) {
+          void applyMoveToGroup(groupTarget, (state, groupId) =>
+            assignSidebarProjects(state, group.memberProjectRefs, groupId, group.projectKey),
+          );
+          return;
+        }
         switch (clicked.value) {
           case "new-thread":
             startThreadInProjectFolder(group);
@@ -1296,6 +1536,29 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       })();
     },
   );
+  const handleProjectScopeContextMenu = (
+    event: ReactMouseEvent<HTMLElement> | ReactKeyboardEvent<HTMLInputElement>,
+    project: SidebarProjectSnapshot,
+  ) => {
+    if (!sidebarGroupsEnabled) {
+      handleProjectSettings(event, project);
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    suppressNextScopeChangeRef.current = true;
+    dispatchProjectScopeMenu({ type: "open-changed", open: false });
+    if ("clientX" in event) {
+      handleProjectFolderContextMenu(
+        project,
+        { x: event.clientX, y: event.clientY },
+        contextMenuSourceOf(event),
+      );
+    } else {
+      const { left, bottom } = event.currentTarget.getBoundingClientRect();
+      handleProjectFolderContextMenu(project, { x: left, y: bottom }, "keyboard");
+    }
+  };
 
   const {
     workingShelfEnabled,
@@ -1333,6 +1596,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     activeKeys,
     pinnedKeysById,
     activeKeysById,
+    groupSections,
+    groupedThreadKeys,
+    toggleGroup,
   } = useSidebarThreads({
     projectScopeKey,
     scopedProjectKeys,
@@ -1349,7 +1615,14 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         : scopedProjectGroups
       : null,
     keepEmptyFolders: (group) =>
-      scopedProjectGroups.length > 0 || (group.pinned && !group.archived),
+      (scopedProjectGroups.length > 0 || (group.pinned && !group.archived)) &&
+      // A project that sits in a sidebar group keeps its empty folder there instead.
+      !(
+        listedSidebarGroups !== null &&
+        typeof resolveSidebarProjectGroupId(listedSidebarGroups, group.memberProjectRefs) ===
+          "string"
+      ),
+    sidebarGroups: listedSidebarGroups,
   });
 
   // Ranked across environments as the palette ranks them, so one
@@ -1724,10 +1997,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   };
 
   // Folder rows only drag out to the composer; folders own their order, so nothing drops in the list.
+  // Grouped rows also only drag out: the group, not a section, places them.
   const isContextDrag =
     projectFolders !== null ||
     dragState?.contextDrag === true ||
-    dragState?.activeSection === "working";
+    dragState?.activeSection === "working" ||
+    (dragState != null && groupedThreadKeys.has(dragState.activeKey));
   const dragTargetSection = isContextDrag ? null : (dragState?.targetSection ?? null);
   const finishThreadDrag = (started: boolean) => {
     dragSensorRef.current = null;
@@ -1990,20 +2265,24 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     // Update the local list too; threadByKey already omits rows moved into collapsed shelves.
     sidebarListItems = sidebarListItemsFresh;
   }
+  const draggedThreadVisible = dragState === null || threadByKey.has(dragState.activeKey);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- cancels the dnd-kit drag sensor when the dragged row leaves the list
   useEffect(() => {
-    if (
-      dragState !== null &&
-      !sidebarListItems.some((item) => item.kind === "thread" && item.key === dragState.activeKey)
-    ) {
-      cancelThreadDrag();
-    }
-  }, [cancelThreadDrag, dragState, sidebarListItems]);
+    if (!draggedThreadVisible) cancelThreadDrag();
+  }, [cancelThreadDrag, draggedThreadVisible]);
   // Only order, section, or draft changes need layout reads and motion.
   const listMotionLayoutKey = [
     sidebarListItemsKey,
     projectFolders
       ?.map((folder) => `${folder.group.projectKey}:${folder.threads.length}`)
+      .join("\n") ?? "",
+    groupSections
+      ?.map(
+        (section) =>
+          `${section.group.id}:${section.collapsed}:${section.leadingThreads.length}:${section.trailingThreads.length}:${section.folders
+            .map((folder) => `${folder.group.projectKey}:${folder.threads.length}`)
+            .join(",")}`,
+      )
       .join("\n") ?? "",
     visibleDraftSessionCount,
     routeDraftIdForRows ?? "",
@@ -2096,6 +2375,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const handleThreadDragEnd = (event: DragEndEvent) => {
     if (projectFolders !== null) return;
     const activeKey = String(event.active.id);
+    if (groupedThreadKeys.has(activeKey)) return;
     const activeSection = sectionByThreadKey.get(activeKey);
     const target =
       event.over === null
@@ -2143,6 +2423,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       key: activeKey,
       sourceSection: activeSection,
       section: target.section,
+      // oxlint-disable-next-line react/purity -- the drag-end handler samples the time of the drop.
       occurredAt: new Date().toISOString(),
       clearsSnooze:
         plan.kind === "pin" ||
@@ -2630,47 +2911,97 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                 projectRef.projectId === thread.projectId,
             ),
           ) ?? null;
-        const clicked = await settlePromise(() =>
-          api.contextMenu.show(
-            buildThreadActionMenuItems({
-              canOperate: readEnvironmentScope(
-                threadRef.environmentId,
-                AuthOrchestrationOperateScope,
-              ),
-              branch: thread.branch ?? null,
-              // An archived project is not a filter choice.
-              projectFilter:
-                threadProjectGroup && !threadProjectGroup.archived
-                  ? {
-                      label: threadProjectGroup.displayName,
-                      isActive: projectScopeKeys.includes(threadProjectGroup.projectKey),
-                    }
-                  : null,
-              isPinned,
-              isSettled,
-              autoSettleEnabled: thread.autoSettleDisabledAt == null,
-              isSnoozed,
-              canSnoozeNow: canSnooze(thread, { now: new Date().toISOString() }),
-              isRegeneratingTitle,
-              isRunning: !threadRuntimeCanArchive(thread.runtime),
-              canShareWithGuest: appAtomRegistry.get(
-                canShareWithGuestAtom(threadRef.environmentId),
-              ),
-              canTurnIntoProject: canTurnThreadIntoProject(threadRef),
-              supports: {
-                settlement: configLoaded,
-                autoSettleOptOut: supportsAutoSettleOptOut,
-                snooze: configLoaded,
-                pinning: configLoaded,
-                titleRegeneration: configLoaded,
+        const groupMenuItems: ContextMenuItem[] = sidebarGroupsEnabled
+          ? [
+              {
+                ...buildMoveToGroupMenuItem({
+                  prefix: THREAD_GROUP_MENU,
+                  label: gt("Move to Group"),
+                  ungroupedLabel: gt("Ungrouped"),
+                  newGroupLabel: gt("New Group…"),
+                  groups: sidebarGroupList,
+                  currentGroupId: resolveSidebarThreadGroupId(sidebarGroupsState, thread),
+                }),
+                separatorBefore: true,
               },
-              snoozePresets,
-            }),
+              ...(threadProjectGroup
+                ? [
+                    buildMoveToGroupMenuItem({
+                      prefix: PROJECT_GROUP_MENU,
+                      label: gt("Move Project to Group"),
+                      ungroupedLabel: gt("Ungrouped"),
+                      newGroupLabel: gt("New Group…"),
+                      groups: sidebarGroupList,
+                      currentGroupId: resolveSidebarProjectGroupId(
+                        sidebarGroupsState,
+                        threadProjectGroup.memberProjectRefs,
+                      ),
+                    }),
+                  ]
+                : []),
+            ]
+          : [];
+        const clicked = await settlePromise(() =>
+          api.contextMenu.show<string>(
+            [
+              ...buildThreadActionMenuItems({
+                canOperate: readEnvironmentScope(
+                  threadRef.environmentId,
+                  AuthOrchestrationOperateScope,
+                ),
+                branch: thread.branch ?? null,
+                // An archived project is not a filter choice.
+                projectFilter:
+                  threadProjectGroup && !threadProjectGroup.archived
+                    ? {
+                        label: threadProjectGroup.displayName,
+                        isActive: projectScopeKeys.includes(threadProjectGroup.projectKey),
+                      }
+                    : null,
+                isPinned,
+                isSettled,
+                autoSettleEnabled: thread.autoSettleDisabledAt == null,
+                isSnoozed,
+                canSnoozeNow: canSnooze(thread, { now: new Date().toISOString() }),
+                isRegeneratingTitle,
+                isRunning: !threadRuntimeCanArchive(thread.runtime),
+                canShareWithGuest: appAtomRegistry.get(
+                  canShareWithGuestAtom(threadRef.environmentId),
+                ),
+                canTurnIntoProject: canTurnThreadIntoProject(threadRef),
+                supports: {
+                  settlement: configLoaded,
+                  autoSettleOptOut: supportsAutoSettleOptOut,
+                  snooze: configLoaded,
+                  pinning: configLoaded,
+                  titleRegeneration: configLoaded,
+                },
+                snoozePresets,
+              }),
+              ...groupMenuItems,
+            ],
             position,
             source,
           ),
         );
         if (clicked._tag === "Failure" || clicked.value === null) return;
+        const threadGroupTarget = parseMoveToGroupSelection(THREAD_GROUP_MENU, clicked.value);
+        if (threadGroupTarget) {
+          void applyMoveToGroup(threadGroupTarget, (state, groupId) =>
+            assignSidebarThreads(state, [thread], groupId),
+          );
+          return;
+        }
+        const projectGroupTarget = parseMoveToGroupSelection(PROJECT_GROUP_MENU, clicked.value);
+        if (projectGroupTarget) {
+          if (threadProjectGroup) {
+            const refs = threadProjectGroup.memberProjectRefs;
+            void applyMoveToGroup(projectGroupTarget, (state, groupId) =>
+              assignSidebarProjects(state, refs, groupId, threadProjectGroup.projectKey),
+            );
+          }
+          return;
+        }
         if (threadActionRequiresOperate(clicked.value) && !checkThreadOperations([thread])) return;
         if (clicked.value?.startsWith("snooze:")) {
           const preset =
@@ -3087,7 +3418,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                         ) {
                           return;
                         }
-                        if (project) handleProjectSettings(event, project);
+                        if (project) handleProjectScopeContextMenu(event, project);
                       }}
                       onChange={(event) =>
                         dispatchProjectScopeMenu({
@@ -3112,7 +3443,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                             // The icon badge marks selection; Base UI's single value would shade one row.
                             data-selected={undefined}
                             onContextMenu={(event) => {
-                              if (project) handleProjectSettings(event, project);
+                              if (project) handleProjectScopeContextMenu(event, project);
                             }}
                           >
                             <ProjectScopeRowIcon isSelected={isSelected}>
@@ -3281,6 +3612,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           {/* A scope can hide every active thread; say so even when its project still has settled ones. */}
           {!isSearchingThreads &&
           !hasProjectFolders &&
+          (groupSections === null || groupSections.length === 0) &&
           visibleDraftSessionCount === 0 &&
           pinnedThreads.length +
             activeThreads.length +
@@ -3361,10 +3693,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                         section: SidebarSection,
                         // The tree row of the project folder this row sits in.
                         folderRow?: string,
+                        // The tree row of the sidebar group this row sits in, outside a folder.
+                        groupRow?: string,
                       ) => {
                         const threadKey = scopedThreadKey(
                           scopeThreadRef(thread.environmentId, thread.id),
                         );
+                        const grouped = groupedThreadKeys.has(threadKey);
                         const isCard =
                           section === "active" || section === "pinned" || section === "working";
                         const rowVariant = folderRow
@@ -3378,7 +3713,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           <SortableThreadRow
                             key={threadKey}
                             sortableId={threadKey}
-                            contextDrag={isContextDrag}
+                            contextDrag={isContextDrag || grouped}
                             sortableDisabled={
                               renamingThreadKey === threadKey ||
                               !draggableThreadKeys.has(threadKey) ||
@@ -3388,6 +3723,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                             variant={rowVariant}
                             navigationParent={
                               folderRow ??
+                              groupRow ??
                               (section === "working" ||
                               section === "snoozed" ||
                               section === "settled"
@@ -3487,6 +3823,51 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           onDraftContextMenu={handleDraftContextMenu}
                         />,
                       ];
+                      for (const section of groupSections ?? []) {
+                        const groupRow = sidebarGroupRowId(section.group.id);
+                        const sectionOf = (thread: EnvironmentThreadShell) =>
+                          sectionByThreadKey.get(threadShellKey(thread)) ?? "active";
+                        items.push(
+                          <SidebarGroupHeader
+                            key={`sidebar-group:${section.group.id}`}
+                            group={section.group}
+                            collapsed={section.collapsed}
+                            hiddenCount={section.hiddenCount}
+                            status={section.status}
+                            onToggle={toggleGroup}
+                            onContextMenu={handleSidebarGroupContextMenu}
+                          />,
+                        );
+                        for (const thread of section.leadingThreads) {
+                          items.push(
+                            renderThreadRow(thread, sectionOf(thread), undefined, groupRow),
+                          );
+                        }
+                        for (const folder of section.folders) {
+                          const folderRowId = `${groupRow}/${sidebarFolderRowId(folder.group.projectKey)}`;
+                          items.push(
+                            <SidebarProjectFolderHeader
+                              key={`${groupRow}/project-folder:${folder.group.projectKey}`}
+                              group={folder.group}
+                              rowId={folderRowId}
+                              parentRowId={groupRow}
+                              collapsed={folder.collapsed}
+                              hiddenThreads={folder.hiddenThreads}
+                              onToggle={toggleProjectFolder}
+                              onNewThread={startThreadInProjectFolder}
+                              onContextMenu={handleProjectFolderContextMenu}
+                            />,
+                          );
+                          for (const thread of folder.threads) {
+                            items.push(renderThreadRow(thread, sectionOf(thread), folderRowId));
+                          }
+                        }
+                        for (const thread of section.trailingThreads) {
+                          items.push(
+                            renderThreadRow(thread, sectionOf(thread), undefined, groupRow),
+                          );
+                        }
+                      }
                       for (const item of sidebarListItems) {
                         if (item.kind === "thread") {
                           // Folders draw active rows in their own place below.

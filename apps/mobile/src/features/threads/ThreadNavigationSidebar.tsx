@@ -31,6 +31,7 @@ import { useThreadSearch } from "../../state/queries";
 import { useThreadListV2ShelfPreferences } from "./use-thread-list-v2-shelf-preferences";
 import { useThreadListNow } from "./use-thread-list-now";
 import { usePendingThreadOrder } from "../../state/thread-order";
+import { mobileSidebarProjectScopesAtom } from "../../state/sidebar-group-preferences";
 import { useThreadListRevealTarget } from "../../state/thread-list-reveal";
 import { threadListEnvironmentsAtom } from "../../state/presentation";
 import {
@@ -41,6 +42,7 @@ import {
 import { useQueuedThreadKeys } from "../../state/use-thread-outbox";
 import { useWorkspaceState } from "../../state/workspace";
 import { useSavedRemoteConnections } from "../../state/use-remote-environment-registry";
+import { useMobileSidebarGroups } from "../../state/sidebar-groups";
 import { useThreadListV2 } from "./useThreadListV2";
 import { useSidebarRowThreadKey } from "./useSidebarRowThreadKey";
 import { useThreadJumpShortcuts } from "../keyboard/threadKeyboardShortcuts";
@@ -68,6 +70,7 @@ import {
   ThreadListV2SettledShelfHeader,
   ThreadListV2ShowMoreRow,
   ThreadListV2SnoozedShelfHeader,
+  ThreadListV2GroupHeader,
   ThreadListV2WorkingShelfHeader,
 } from "./thread-list-v2-items";
 import { useThreadRowProviderInstanceResolver } from "./thread-provider-instance";
@@ -82,6 +85,7 @@ import {
 } from "./threadListV2";
 import { useSelectWorkspaceDetail } from "../layout/workspace/useSelectWorkspaceDetail";
 import { NativeScrollView } from "../../native/NativeScrollViewMarker";
+import { I18nProvider } from "../../i18n/I18nProvider";
 
 type SidebarListItem =
   | ThreadListV2ListItem
@@ -115,7 +119,9 @@ export function ThreadNavigationSidebar(props: ThreadNavigationSidebarProps) {
   return (
     <ThreadPrDemandProvider visible={props.visible}>
       <WorkspaceSidebarColumn width={props.width}>
-        <ThreadNavigationSidebarPane {...props} />
+        <I18nProvider>
+          <ThreadNavigationSidebarPane {...props} />
+        </I18nProvider>
       </WorkspaceSidebarColumn>
     </ThreadPrDemandProvider>
   );
@@ -268,6 +274,8 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
   } = listEnvironments;
   const resolveProviderInstance = useThreadRowProviderInstanceResolver(providersByEnvironmentId);
   const pendingOrder = usePendingThreadOrder();
+  const sidebarGroups = useMobileSidebarGroups();
+  const sidebarProjectScopes = useAtomValue(mobileSidebarProjectScopesAtom);
   const {
     layout: threadListV2Layout,
     items: threadListV2Items,
@@ -294,6 +302,8 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     snoozedShelfExpanded,
     settledShelfExpanded,
     selectedThreadKey,
+    sidebarGroups: sidebarGroups.listGroups,
+    collapsedSidebarGroupIds: sidebarGroups.collapsedIds,
   });
   const listItems: readonly SidebarListItem[] =
     settledShelfExpanded && threadListV2Layout.hiddenSettledCount > 0
@@ -489,9 +499,25 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
             onSwipeableClose={handleSwipeableClose}
             onSwipeableWillOpen={handleSwipeableWillOpen}
             simultaneousSwipeGesture={sidebarScrollGesture}
+            sidebarProjectScope={
+              sidebarProjectScopes.get(scopedProjectKey(thread.environmentId, thread.projectId)) ??
+              null
+            }
           />
         );
       }
+      case "v2-group":
+        return (
+          <ThreadListV2GroupHeader
+            group={item.group}
+            expanded={item.expanded}
+            hiddenCount={item.hiddenCount}
+            status={item.status}
+            pane="sidebar"
+            onToggle={sidebarGroups.toggleCollapsed}
+            onDelete={sidebarGroups.confirmDelete}
+          />
+        );
       case "v2-working-shelf":
         return (
           <ThreadListV2WorkingShelfHeader
