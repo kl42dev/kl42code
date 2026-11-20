@@ -10,6 +10,9 @@ import {
   type LibrarySelectionEntry,
 } from "@t3tools/contracts/library";
 import * as Effect from "effect/Effect";
+import * as Deferred from "effect/Deferred";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
@@ -92,7 +95,135 @@ const copyCheckoutConfig = Effect.fn("copyCheckoutConfig")(function* (from: stri
   }
 });
 
+const isolatedResolver = (
+  fileSystem: FileSystem.FileSystem,
+  library: PackageLibrary.PackageLibrary["Service"],
+) =>
+  LibraryCheckoutSelection.LibraryCheckoutSelection.pipe(
+    Effect.provide(Layer.fresh(LibraryCheckoutSelection.layer)),
+    Effect.provideService(FileSystem.FileSystem, fileSystem),
+    Effect.provideService(PackageLibrary.PackageLibrary, library),
+  );
+
 describe("LibraryCheckoutSelection", () => {
+  it.effect("serializes repository lock publication across service instances", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const library = yield* PackageLibrary.PackageLibrary;
+      const checkouts = yield* LibraryCheckoutSelection.LibraryCheckoutSelection;
+      const { r1, root } = yield* setup();
+      yield* declare(root, [{ packageId: PACKAGE_ID, revisionId: r1 }]);
+      const input = { projectId: projectA, cwd: root, expectedGeneration: 1 };
+      yield* checkouts.writeRepositoryLock({ ...input, expectedGeneration: 0 });
+      const publishing = yield* Deferred.make<void>();
+      const proceed = yield* Deferred.make<void>();
+      const firstService = yield* isolatedResolver(
+        {
+          ...fs,
+          rename: (from, to) =>
+            Deferred.succeed(publishing, undefined).pipe(
+              Effect.andThen(Deferred.await(proceed)),
+              Effect.andThen(fs.rename(from, to)),
+            ),
+        },
+        library,
+      );
+      const first = yield* Effect.forkChild(firstService.writeRepositoryLock(input));
+      yield* Deferred.await(publishing);
+      const competing = yield* checkouts.writeRepositoryLock(input).pipe(Effect.result);
+      yield* Deferred.succeed(proceed, undefined);
+      expect((yield* Fiber.join(first)).generation).toBe(2);
+      expect(competing).toMatchObject({
+        _tag: "Failure",
+        failure: { reason: "write-in-progress" },
+      });
+      expect(
+        (yield* checkouts.writeRepositoryLock({ ...input, expectedGeneration: 2 })).generation,
+      ).toBe(3);
+    }).pipe(Effect.provide(testLayer)),
+  );
+
+  it.effect("uses one saved selection snapshot when a concurrent clear changes precedence", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const library = yield* PackageLibrary.PackageLibrary;
+      const checkouts = yield* LibraryCheckoutSelection.LibraryCheckoutSelection;
+      const { r1, r2, root } = yield* setup();
+      yield* declare(root, [{ packageId: PACKAGE_ID, revisionId: r1 }]);
+      yield* checkouts.writeRepositoryLock({
+        projectId: projectA,
+        cwd: root,
+        expectedGeneration: 0,
+      });
+      const saved = yield* library.applyProjectSelection({
+        projectId: projectA,
+        entries: [{ packageId: PACKAGE_ID, revisionId: r2, componentIds: [REVIEW] }],
+        expectedGeneration: 0,
+      });
+      const resolver = yield* isolatedResolver(fs, {
+        ...library,
+        getProjectSelection: (input) =>
+          library.getProjectSelection(input).pipe(
+            Effect.tap(() =>
+              library
+                .applyProjectSelection({
+                  ...input,
+                  entries: [],
+                  expectedGeneration: saved.generation,
+                })
+                .pipe(Effect.orDie),
+            ),
+          ),
+      });
+      const input = { projectId: projectA, cwd: root };
+      expect(yield* resolver.resolveForSession(input)).toEqual({
+        source: "environment",
+        generation: saved.generation,
+        locked: saved.locked,
+      });
+      expect(yield* checkouts.resolveForSession(input)).toMatchObject({ source: "repository" });
+    }).pipe(Effect.provide(testLayer)),
+  );
+
+  it.effect("cleans a staging directory acquired while a lock write is cancelled", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const library = yield* PackageLibrary.PackageLibrary;
+      const { r1, root } = yield* setup();
+      yield* declare(root, [{ packageId: PACKAGE_ID, revisionId: r1 }]);
+      const initialFiles = yield* fs.readDirectory(root);
+      const staged = yield* Deferred.make<string>();
+      const proceed = yield* Deferred.make<void>();
+      const resolver = yield* isolatedResolver(
+        {
+          ...fs,
+          makeTempDirectory: (options) =>
+            fs.makeTempDirectory(options).pipe(
+              Effect.tap((directory) => Deferred.succeed(staged, directory)),
+              Effect.tap(() => Deferred.await(proceed)),
+            ),
+        },
+        library,
+      );
+      const writer = yield* Effect.forkChild(
+        resolver.writeRepositoryLock({
+          projectId: projectA,
+          cwd: root,
+          expectedGeneration: 0,
+        }),
+      );
+      const directory = yield* Deferred.await(staged);
+      const cancel = yield* Fiber.interrupt(writer).pipe(
+        Effect.forkChild({ startImmediately: true }),
+      );
+      yield* Deferred.succeed(proceed, undefined);
+      yield* Fiber.join(cancel);
+      expect(Exit.hasInterrupts(yield* Fiber.await(writer))).toBe(true);
+      expect(yield* fs.exists(directory)).toBe(false);
+      expect(yield* fs.readDirectory(root)).toEqual(initialFiles);
+    }).pipe(Effect.provide(testLayer)),
+  );
+
   it.effect("keys a session's saved selection by project, whichever checkout it runs in", () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;

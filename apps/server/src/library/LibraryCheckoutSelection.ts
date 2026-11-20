@@ -228,8 +228,8 @@ const make = Effect.gen(function* () {
   )(function* ({ projectId, cwd }) {
     const saved = yield* library.getProjectSelection({ projectId });
     if (saved.entries.length > 0) {
-      const resolved = yield* library.resolveProjectSelection({ projectId });
-      return { source: "environment", generation: resolved.generation, locked: resolved.locked };
+      const locked = yield* resolveDeclared(projectId, saved.entries);
+      return { source: "environment", generation: saved.generation, locked };
     }
     const checkout = yield* realCheckout(cwd);
     const declaration = yield* readDeclaration(checkout);
@@ -248,59 +248,85 @@ const make = Effect.gen(function* () {
 
   const writeRepositoryLock: LibraryCheckoutSelection["Service"]["writeRepositoryLock"] = Effect.fn(
     "LibraryCheckoutSelection.writeRepositoryLock",
-  )(function* ({ projectId, cwd, expectedGeneration }) {
-    const checkout = yield* realCheckout(cwd);
-    const target = path.join(checkout, LIBRARY_REPOSITORY_LOCK_FILE);
-    const declaration = yield* readDeclaration(checkout);
-    if (Option.isNone(declaration)) return yield* lockError("not-declared");
-    const before = yield* readOptional(target, () => lockError("lock-invalid"));
-    if (Option.isSome(before)) {
-      // Replacing through a link could write outside the checkout.
-      const resolvedTarget = yield* fileSystem
-        .realPath(target)
-        .pipe(Effect.mapError(() => lockError("lock-unsafe-path")));
-      if (resolvedTarget !== target) return yield* lockError("lock-unsafe-path");
-    }
-    const current = Option.isSome(before) ? yield* readLock(checkout) : Option.none();
-    const actualGeneration = Option.isSome(current) ? current.value.generation : 0;
-    if (actualGeneration !== expectedGeneration) {
-      return yield* new LibraryRepositoryLockError({
-        reason: "generation-stale",
-        actualGeneration,
-      });
-    }
-    const entries = declaration.value.selection;
-    const locked = yield* resolveDeclared(projectId, entries);
-    const next = makeRepositoryLock({ generation: actualGeneration + 1, entries, locked });
-    const storageError = (cause: unknown) =>
-      new LibraryStorageError({ operation: "write", path: target, cause });
-    const stagingDir = yield* fileSystem
-      .makeTempDirectory({ directory: checkout, prefix: ".t3.library.lock-" })
-      .pipe(Effect.mapError(storageError));
-    const staged = path.join(stagingDir, LIBRARY_REPOSITORY_LOCK_FILE);
-    yield* Effect.gen(function* () {
+  )(
+    function* ({ projectId, cwd, expectedGeneration }) {
+      const checkout = yield* realCheckout(cwd);
+      const target = path.join(checkout, LIBRARY_REPOSITORY_LOCK_FILE);
+      const storageError = (cause: unknown) =>
+        new LibraryStorageError({ operation: "write", path: target, cause });
+      // One checkout can be registered by multiple T3 server processes.
+      const writeLock = `${target}.write-lock`;
+      yield* Effect.acquireRelease(
+        fileSystem.open(writeLock, { flag: "wx", mode: 0o600 }).pipe(
+          Effect.scoped,
+          Effect.mapError((cause) =>
+            cause.reason._tag === "AlreadyExists"
+              ? lockError("write-in-progress")
+              : storageError(cause),
+          ),
+        ),
+        () => fileSystem.remove(writeLock).pipe(Effect.ignore({ log: true })),
+      );
+      const declaration = yield* readDeclaration(checkout);
+      if (Option.isNone(declaration)) return yield* lockError("not-declared");
+      const before = yield* readOptional(target, () => lockError("lock-invalid"));
+      if (Option.isSome(before)) {
+        // Replacing through a link could write outside the checkout.
+        const resolvedTarget = yield* fileSystem
+          .realPath(target)
+          .pipe(Effect.mapError(() => lockError("lock-unsafe-path")));
+        if (resolvedTarget !== target) return yield* lockError("lock-unsafe-path");
+      }
+      const current = Option.isSome(before) ? yield* readLock(checkout) : Option.none();
+      const actualGeneration = Option.isSome(current) ? current.value.generation : 0;
+      if (actualGeneration !== expectedGeneration) {
+        return yield* new LibraryRepositoryLockError({
+          reason: "generation-stale",
+          actualGeneration,
+        });
+      }
+      const entries = declaration.value.selection;
+      const locked = yield* resolveDeclared(projectId, entries);
+      const next = makeRepositoryLock({ generation: actualGeneration + 1, entries, locked });
+      const stagingDir = yield* Effect.acquireRelease(
+        fileSystem
+          .makeTempDirectory({ directory: checkout, prefix: ".t3.library.lock-" })
+          .pipe(Effect.mapError(storageError)),
+        (directory) =>
+          fileSystem
+            .remove(directory, { recursive: true, force: true })
+            .pipe(Effect.ignore({ log: true })),
+      );
+      const staged = path.join(stagingDir, LIBRARY_REPOSITORY_LOCK_FILE);
       yield* fileSystem
         .writeFileString(staged, encodeRepositoryLock(next))
-        .pipe(Effect.mapError(storageError));
-      const latest = yield* readOptional(target, () => lockError("lock-invalid"));
-      if (Option.getOrNull(latest) !== Option.getOrNull(before)) {
-        return yield* lockError("generation-stale");
-      }
-      if (Option.isNone(before)) {
-        // Exclusive create: a lock written concurrently by another process is never replaced.
-        yield* fileSystem
-          .link(staged, target)
-          .pipe(Effect.mapError(() => lockError("generation-stale")));
-      } else {
-        yield* fileSystem.rename(staged, target).pipe(Effect.mapError(storageError));
-      }
-    }).pipe(
-      Effect.ensuring(
-        fileSystem.remove(stagingDir, { recursive: true, force: true }).pipe(Effect.ignore),
-      ),
-    );
-    return next;
-  }, writeMutex.withPermits(1));
+        .pipe(Effect.mapError(storageError), Effect.uninterruptible);
+      // A late native link or rename must finish before another writer acquires the lock.
+      yield* Effect.gen(function* () {
+        const latest = yield* readOptional(target, () => lockError("lock-invalid"));
+        if (Option.getOrNull(latest) !== Option.getOrNull(before)) {
+          return yield* lockError("generation-stale");
+        }
+        if (Option.isNone(before)) {
+          // Exclusive create: a lock written concurrently by another process is never replaced.
+          yield* fileSystem
+            .link(staged, target)
+            .pipe(
+              Effect.mapError((cause) =>
+                cause.reason._tag === "AlreadyExists"
+                  ? lockError("generation-stale")
+                  : storageError(cause),
+              ),
+            );
+        } else {
+          yield* fileSystem.rename(staged, target).pipe(Effect.mapError(storageError));
+        }
+      }).pipe(Effect.uninterruptible);
+      return next;
+    },
+    Effect.scoped,
+    writeMutex.withPermits(1),
+  );
 
   return LibraryCheckoutSelection.of({ resolveForSession, writeRepositoryLock });
 });

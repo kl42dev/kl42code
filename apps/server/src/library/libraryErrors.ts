@@ -206,6 +206,7 @@ export class LibraryRepositoryLockError extends Schema.TaggedError<LibraryReposi
       "lock-mismatch",
       "lock-unsafe-path",
       "generation-stale",
+      "write-in-progress",
     ]),
     actualGeneration: Schema.optional(NonNegativeInt),
     cause: Schema.optional(Schema.Defect()),
