@@ -430,7 +430,7 @@ describe("OmpAdapterV2", () => {
         );
         const policy = {
           ...runtimePolicy,
-          library: { harness: "omp", pluginDirs: ["/verified/r1"] },
+          library: { harness: "omp" as const, pluginDirs: ["/verified/r1"] },
         };
         const runtime = yield* adapter.openSession({
           threadId: THREAD_ID,
