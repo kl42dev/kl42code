@@ -1,8 +1,9 @@
 import { describe, expect, it } from "@effect/vitest";
 import { EnvironmentId, ProjectId } from "@t3tools/contracts";
-import type {
-  ConnectRegistryProject,
-  ConnectRegistryProjectId,
+import {
+  CONNECT_REGISTRY_SPACE_HEADER,
+  type ConnectRegistryProject,
+  type ConnectRegistryProjectId,
 } from "@t3tools/contracts/connectRegistry";
 import type {
   LibraryPackageId,
@@ -24,11 +25,12 @@ import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 
 import type { EnvironmentRegistry } from "../connection/registry.ts";
 import * as ManagedRelay from "../relay/managedRelay.ts";
-import { setManagedRelaySession } from "../relay/managedRelayState.ts";
+import { createManagedRelaySession, managedRelaySessionAtom } from "../relay/managedRelayState.ts";
 import {
   createConnectRegistryWorkflow,
   describePlacementObservation,
   registryEntryPublication,
+  type ConnectRegistrySessionContext,
 } from "./connectRegistry.ts";
 import { createLibraryCommands } from "./library.ts";
 import type { AtomCommand, AtomCommandResult } from "./runtime.ts";
@@ -60,6 +62,8 @@ const summary = {
   sourceEnvironmentId: null,
   publishedAt: "2026-11-20T00:00:00.000Z",
 };
+const revisionRoute = `/v1/registry/packages/${packageId}/revisions/${revisionId}`;
+const publishRoute = `/v1/registry/packages/${packageId}/revisions`;
 const capabilities = {
   schemaVersion: 1,
   portableSchemaVersion: 1,
@@ -106,16 +110,29 @@ function requestBody(request: HttpClientRequest.HttpClientRequest): unknown {
 }
 
 const harness = Effect.fnUntraced(function* (
-  routes: Record<string, (body: unknown, url: URL) => Reply>,
+  routes: Record<string, (body: unknown, url: URL, space: string | undefined) => Reply>,
 ) {
   const registry = AtomRegistry.make();
-  const requests: Array<{ route: string; body: unknown; authorization: string | undefined }> = [];
+  const requests: Array<{
+    route: string;
+    body: unknown;
+    authorization: string | undefined;
+    space: string | undefined;
+    cursor: string | null;
+  }> = [];
   const commandCalls: Array<{ method: string; environmentId: EnvironmentId; input: unknown }> = [];
   const http = HttpClient.make((request, url) => {
     const route = `${request.method} ${decodeURIComponent(url.pathname)}`;
     const body = requestBody(request);
-    requests.push({ route, body, authorization: request.headers.authorization });
-    const reply = routes[route]?.(body, url) ?? new Response(null, { status: 404 });
+    const space = request.headers[CONNECT_REGISTRY_SPACE_HEADER];
+    requests.push({
+      route,
+      body,
+      authorization: request.headers.authorization,
+      space,
+      cursor: url.searchParams.get("cursor"),
+    });
+    const reply = routes[route]?.(body, url, space) ?? new Response(null, { status: 404 });
     if (reply === "transport") {
       return Effect.fail(
         new HttpClientError.HttpClientError({
@@ -128,7 +145,10 @@ const harness = Effect.fnUntraced(function* (
   const api = yield* HttpApiClient.make(RelayApi, { baseUrl: "https://relay.test" }).pipe(
     Effect.provideService(HttpClient.HttpClient, http),
   );
-  const relay = { registry: api.registry } as ManagedRelay.ManagedRelayClient["Service"];
+  const relay = {
+    registry: api.registry,
+    relayUrl: "https://relay.test",
+  } as ManagedRelay.ManagedRelayClient["Service"];
   const runPromise = yield* FiberSet.makeRuntimePromise<ManagedRelay.ManagedRelayClient>().pipe(
     Effect.provideService(ManagedRelay.ManagedRelayClient, relay),
   );
@@ -140,6 +160,7 @@ const harness = Effect.fnUntraced(function* (
     preview: inspection([manifest]),
     portable: new Set([source, destination]),
     duringImport: () => {},
+    readToken: (accountId: string) => Promise.resolve(`token-${accountId}`),
   };
   function fake<W extends { environmentId: EnvironmentId; input: unknown }, A, E, Extra>(
     command: AtomCommand<W, A, E> & Extra,
@@ -154,34 +175,45 @@ const harness = Effect.fnUntraced(function* (
     };
   }
   let ids = 0;
-  const workflow = createConnectRegistryWorkflow({
-    registry,
-    run: (effect) => runPromise(Effect.exit(effect)),
-    portableAvailable: (environmentId) => behavior.portable.has(environmentId),
-    newProjectId: () => `00000000-0000-4000-8000-00000000000${(ids += 1)}`,
-    commands: {
-      previewExport: fake(commands.previewExport, () => AsyncResult.success(behavior.preview)),
-      exportRevision: fake(commands.exportRevision, () => AsyncResult.success(behavior.exported)),
-      importRevision: fake(commands.importRevision, () => {
-        behavior.duringImport();
-        return AsyncResult.success({ ...inspection([manifest]), repairedFileCount: 0 });
-      }),
-    },
-  });
-  const signIn = (accountId: string) =>
-    setManagedRelaySession(registry, {
-      accountId,
-      readClerkToken: () => Promise.resolve(`token-${accountId}`),
+  const makeWorkflow = () =>
+    createConnectRegistryWorkflow({
+      registry,
+      run: (effect) => runPromise(Effect.exit(effect)),
+      portableAvailable: (environmentId) => behavior.portable.has(environmentId),
+      newProjectId: () => `00000000-0000-4000-8000-00000000000${(ids += 1)}`,
+      commands: {
+        previewExport: fake(commands.previewExport, () => AsyncResult.success(behavior.preview)),
+        exportRevision: fake(commands.exportRevision, () => AsyncResult.success(behavior.exported)),
+        importRevision: fake(commands.importRevision, () => {
+          behavior.duringImport();
+          return AsyncResult.success({ ...inspection([manifest]), repairedFileCount: 0 });
+        }),
+      },
     });
+  const workflow = makeWorkflow();
+  const signIn = (accountId: string, account: ConnectRegistrySessionContext = {}) => {
+    const session = {
+      ...createManagedRelaySession({
+        accountId,
+        readClerkToken: () => behavior.readToken(accountId),
+      }),
+      ...account,
+    };
+    registry.set(managedRelaySessionAtom, session);
+  };
   // Keeps the session subscription attached, as a mounted component would.
   workflow.subscribe(() => {});
-  return { workflow, registry, requests, commandCalls, behavior, signIn };
+  return { workflow, makeWorkflow, registry, requests, commandCalls, behavior, signIn };
 });
 
 const readyRoutes = {
   "GET /v1/registry": () => json(200, capabilities),
   "GET /v1/registry/packages": () => json(200, { packages: [], nextCursor: null }),
   "GET /v1/registry/projects": () => json(200, { projects: [], nextCursor: null }),
+};
+const teamRoutes = {
+  ...readyRoutes,
+  "GET /v1/registry": () => json(200, { ...capabilities, teamLibrary: true }),
 };
 
 describe("createConnectRegistryWorkflow", () => {
@@ -213,7 +245,7 @@ describe("createConnectRegistryWorkflow", () => {
           "GET /v1/registry": reply,
         });
         signIn("account-1");
-        yield* Effect.promise(() => workflow.refresh());
+        yield* Effect.promise(() => workflow.refresh(workflow.getSnapshot().scopeVersion));
         expect(workflow.getSnapshot().availability.status).toBe(status);
         expect(requests[0]).toMatchObject({
           route: "GET /v1/registry",
@@ -228,11 +260,366 @@ describe("createConnectRegistryWorkflow", () => {
     Effect.scoped(
       Effect.gen(function* () {
         const { workflow, requests } = yield* harness(readyRoutes);
-        yield* Effect.promise(() => workflow.refresh());
+        yield* Effect.promise(() => workflow.refresh(workflow.getSnapshot().scopeVersion));
         expect(workflow.getSnapshot().availability.status).toBe("signed-out");
         expect(requests).toEqual([]);
       }),
     ),
+  );
+
+  it.effect("omits the selector for an older relay even if team is requested", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { workflow, signIn, requests } = yield* harness(readyRoutes);
+        signIn("account-1");
+        yield* Effect.promise(() => workflow.refresh(workflow.getSnapshot().scopeVersion));
+        yield* Effect.promise(() =>
+          workflow.selectSpace(workflow.getSnapshot().scopeVersion, "team"),
+        );
+        expect(workflow.getSnapshot()).toMatchObject({ space: "private", teamAvailable: false });
+        expect(requests.map(({ space }) => space)).toEqual([undefined, undefined, undefined]);
+      }),
+    ),
+  );
+
+  it.effect(
+    "scopes listings and their cursors even when both spaces have the same package ID",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { workflow, signIn, requests } = yield* harness({
+            ...teamRoutes,
+            "GET /v1/registry/packages": (_, url, space) =>
+              json(200, {
+                packages: url.searchParams.has("cursor")
+                  ? []
+                  : [{ packageId, revisionCount: 1, latestPublishedAt: summary.publishedAt }],
+                nextCursor: url.searchParams.has("cursor") ? null : (space ?? "private"),
+              }),
+            [`GET /v1/registry/packages/${packageId}/revisions`]: (_, url, space) =>
+              json(200, {
+                revisions: url.searchParams.has("cursor")
+                  ? []
+                  : [{ ...summary, name: space ?? "private" }],
+                nextCursor: url.searchParams.has("cursor") ? null : (space ?? "private"),
+              }),
+          });
+          signIn("account-1");
+          yield* Effect.promise(() => workflow.refresh(workflow.getSnapshot().scopeVersion));
+          const privateVersion = workflow.getSnapshot().scopeVersion;
+          yield* Effect.promise(() => workflow.openPackage(privateVersion, packageId));
+          expect(workflow.getSnapshot().revisions?.items[0]?.name).toBe("private");
+
+          yield* Effect.promise(() => workflow.selectSpace(privateVersion, "team"));
+          const teamVersion = workflow.getSnapshot().scopeVersion;
+          expect(workflow.getSnapshot().revisions).toBeNull();
+          yield* Effect.promise(() => workflow.loadMorePackages(privateVersion));
+          yield* Effect.promise(() => workflow.loadMorePackages(teamVersion));
+          yield* Effect.promise(() => workflow.openPackage(teamVersion, packageId));
+          yield* Effect.promise(() => workflow.loadMoreRevisions(teamVersion));
+          expect(workflow.getSnapshot().revisions?.items[0]?.name).toBe("team");
+          expect(requests.map(({ space, cursor }) => [space, cursor])).toEqual([
+            [undefined, null],
+            [undefined, null],
+            [undefined, null],
+            [undefined, null],
+            [undefined, null],
+            ["team", null],
+            ["team", null],
+            ["team", "team"],
+            ["team", null],
+            ["team", "team"],
+          ]);
+        }),
+      ),
+  );
+
+  it.effect("keeps a denied removal in Team when the typed HTTP client returns 403", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { workflow, signIn, requests } = yield* harness({
+          ...teamRoutes,
+          [`DELETE ${revisionRoute}`]: () =>
+            json(403, {
+              _tag: "ConnectRegistrySpaceForbiddenError",
+              code: "registry_space_forbidden",
+            }),
+        });
+        signIn("account-1", { registryRole: "admin" });
+        yield* Effect.promise(() => workflow.refresh(workflow.getSnapshot().scopeVersion));
+        yield* Effect.promise(() =>
+          workflow.selectSpace(workflow.getSnapshot().scopeVersion, "team"),
+        );
+        const { scopeVersion } = workflow.getSnapshot();
+        const removal = { kind: "revision", packageId, revisionId } as const;
+        workflow.requestRemoval(scopeVersion, removal);
+        yield* Effect.promise(() => workflow.confirmRemoval(scopeVersion, removal));
+        expect(workflow.getSnapshot()).toMatchObject({
+          space: "team",
+          removal,
+          error: { kind: "space-forbidden" },
+        });
+        expect(requests.filter(({ route }) => route.startsWith("DELETE "))).toMatchObject([
+          { route: `DELETE ${revisionRoute}`, space: "team" },
+        ]);
+      }),
+    ),
+  );
+
+  it.effect("drops a late Team page and requires new reviews after switching to Private", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const entered = Promise.withResolvers<void>();
+        const page = Promise.withResolvers<Response>();
+        const { workflow, makeWorkflow, signIn, requests, commandCalls } = yield* harness({
+          ...teamRoutes,
+          "GET /v1/registry/projects": (_, url, space) => {
+            if (url.searchParams.has("cursor")) {
+              entered.resolve();
+              return page.promise;
+            }
+            return json(200, {
+              projects: [project(1, { name: space ?? "private" })],
+              nextCursor: space ?? null,
+            });
+          },
+          [`GET ${revisionRoute}`]: () => json(200, { summary, revision: envelope }),
+        });
+        signIn("account-1", { registryRole: "admin" });
+        yield* Effect.promise(() => workflow.refresh(workflow.getSnapshot().scopeVersion));
+        yield* Effect.promise(() =>
+          workflow.selectSpace(workflow.getSnapshot().scopeVersion, "team"),
+        );
+        const teamVersion = workflow.getSnapshot().scopeVersion;
+        yield* Effect.promise(() => workflow.previewPull(teamVersion, { packageId, revisionId }));
+        yield* Effect.promise(() =>
+          workflow.previewPublish(teamVersion, { environmentId: source, packageId, revisionId }),
+        );
+        workflow.requestRemoval(teamVersion, { kind: "revision", packageId, revisionId });
+        workflow.beginEdit(teamVersion, project(1).projectId);
+        const stale = workflow.getSnapshot();
+
+        const pending = workflow.loadMoreProjects(teamVersion);
+        yield* Effect.promise(() => entered.promise);
+        const publishPanel = makeWorkflow();
+        expect(publishPanel.getSnapshot().space).toBe("team");
+        yield* Effect.promise(() =>
+          publishPanel.selectSpace(publishPanel.getSnapshot().scopeVersion, "private"),
+        );
+        expect(workflow.getSnapshot()).toMatchObject({
+          busy: false,
+          space: "private",
+          projects: null,
+          publish: null,
+          pull: null,
+          removal: null,
+          draft: null,
+        });
+
+        yield* Effect.promise(() => workflow.refresh(workflow.getSnapshot().scopeVersion));
+        const privateVersion = workflow.getSnapshot().scopeVersion;
+        yield* Effect.promise(() =>
+          workflow.previewPublish(privateVersion, { environmentId: source, packageId, revisionId }),
+        );
+        yield* Effect.promise(() =>
+          workflow.previewPull(privateVersion, { packageId, revisionId }),
+        );
+        workflow.requestRemoval(privateVersion, { kind: "revision", packageId, revisionId });
+        workflow.beginEdit(privateVersion, project(1).projectId);
+
+        const current = workflow.getSnapshot();
+        page.resolve(
+          json(200, { projects: [project(2, { name: "old team response" })], nextCursor: null }),
+        );
+        yield* Effect.promise(() => pending);
+        yield* Effect.promise(() => workflow.confirmPublish(teamVersion, stale.publish!));
+        yield* Effect.promise(() => workflow.confirmPull(teamVersion, stale.pull!, destination));
+        yield* Effect.promise(() => workflow.confirmRemoval(teamVersion, stale.removal!));
+        yield* Effect.promise(() => workflow.saveDraft(teamVersion, stale.draft!));
+        // A replacement review of the exact same revision still requires its own confirmation.
+        yield* Effect.promise(() => workflow.confirmPublish(privateVersion, stale.publish!));
+        expect(workflow.getSnapshot()).toEqual(current);
+        expect(requests.filter(({ cursor }) => cursor === "team")).toMatchObject([
+          { space: "team" },
+        ]);
+        expect(requests.filter(({ route }) => /^(POST|DELETE) /u.test(route))).toEqual([]);
+        expect(commandCalls.map(({ method }) => method)).toEqual([
+          "library:previewExport",
+          "library:previewExport",
+        ]);
+      }),
+    ),
+  );
+
+  it.effect("returns to Private if a new capability probe loses Team Library", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        let advertisesTeam = true;
+        const { workflow, signIn, requests } = yield* harness({
+          ...teamRoutes,
+          "GET /v1/registry": () =>
+            json(200, advertisesTeam ? { ...capabilities, teamLibrary: true } : capabilities),
+        });
+        signIn("account-1", { registryRole: "admin" });
+        yield* Effect.promise(() => workflow.refresh(workflow.getSnapshot().scopeVersion));
+        yield* Effect.promise(() =>
+          workflow.selectSpace(workflow.getSnapshot().scopeVersion, "team"),
+        );
+        const teamVersion = workflow.getSnapshot().scopeVersion;
+        workflow.requestRemoval(teamVersion, { kind: "revision", packageId, revisionId });
+        const removal = workflow.getSnapshot().removal!;
+        advertisesTeam = false;
+        const before = requests.length;
+        yield* Effect.promise(() => workflow.refresh(teamVersion));
+        yield* Effect.promise(() => workflow.confirmRemoval(teamVersion, removal));
+        expect(workflow.getSnapshot()).toMatchObject({
+          space: "private",
+          teamAvailable: false,
+          packages: null,
+          removal: null,
+          error: { kind: "team-unavailable" },
+        });
+        expect(requests.slice(before)).toMatchObject([
+          { route: "GET /v1/registry", space: undefined },
+        ]);
+      }),
+    ),
+  );
+
+  it.effect(
+    "does not dispatch an approved Team removal after switching space during token lookup",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { workflow, signIn, requests, behavior } = yield* harness(teamRoutes);
+          signIn("account-1", { registryRole: "admin" });
+          yield* Effect.promise(() => workflow.refresh(workflow.getSnapshot().scopeVersion));
+          yield* Effect.promise(() =>
+            workflow.selectSpace(workflow.getSnapshot().scopeVersion, "team"),
+          );
+          const { scopeVersion } = workflow.getSnapshot();
+          workflow.requestRemoval(scopeVersion, { kind: "revision", packageId, revisionId });
+          const removal = workflow.getSnapshot().removal!;
+
+          const entered = Promise.withResolvers<void>();
+          const bearer = Promise.withResolvers<string>();
+          behavior.readToken = () => {
+            entered.resolve();
+            return bearer.promise;
+          };
+          const pending = workflow.confirmRemoval(scopeVersion, removal);
+          yield* Effect.promise(() => entered.promise);
+          const switched = workflow.selectSpace(scopeVersion, "private");
+          bearer.resolve("test-bearer");
+          yield* Effect.promise(() => Promise.all([pending, switched]));
+          expect(workflow.getSnapshot()).toMatchObject({
+            space: "private",
+            removal: null,
+            error: null,
+          });
+          expect(requests.filter(({ route }) => route.startsWith("DELETE "))).toEqual([]);
+        }),
+      ),
+  );
+
+  it.effect("drops a review when the same account ID signs in at another origin", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { workflow, signIn, requests, commandCalls } = yield* harness({
+          ...teamRoutes,
+          [`GET ${revisionRoute}`]: () => json(200, { summary, revision: envelope }),
+        });
+        signIn("account-1", { registryOrigin: "https://relay.test" });
+        yield* Effect.promise(() => workflow.refresh(workflow.getSnapshot().scopeVersion));
+        yield* Effect.promise(() =>
+          workflow.selectSpace(workflow.getSnapshot().scopeVersion, "team"),
+        );
+        yield* Effect.promise(() =>
+          workflow.previewPull(workflow.getSnapshot().scopeVersion, { packageId, revisionId }),
+        );
+        const stale = workflow.getSnapshot();
+        expect(stale.pull).not.toBeNull();
+
+        const before = requests.length;
+        signIn("account-1", { registryOrigin: "https://other.test" });
+        expect(workflow.getSnapshot()).toMatchObject({
+          space: "private",
+          pull: null,
+          teamAvailable: false,
+        });
+        yield* Effect.promise(() =>
+          workflow.confirmPull(stale.scopeVersion, stale.pull!, destination),
+        );
+        yield* Effect.promise(() => workflow.refresh(workflow.getSnapshot().scopeVersion));
+        expect(workflow.getSnapshot().error).toEqual({ kind: "origin-changed" });
+        expect(requests).toHaveLength(before);
+        expect(commandCalls).toEqual([]);
+      }),
+    ),
+  );
+
+  it.effect.each(["member", undefined] as const)(
+    "permits Team publish and pull for role %s while requiring a confirmed admin for management",
+    (role) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { workflow, signIn, requests } = yield* harness({
+            ...teamRoutes,
+            [`POST ${publishRoute}`]: () => json(200, { revision: summary, created: true }),
+            [`GET ${revisionRoute}`]: () => json(200, { summary, revision: envelope }),
+          });
+          signIn("account-1", role ? { registryRole: role } : {});
+          const include = { packages: false, projects: false };
+          yield* Effect.promise(() =>
+            workflow.refresh(workflow.getSnapshot().scopeVersion, include),
+          );
+          yield* Effect.promise(() =>
+            workflow.selectSpace(workflow.getSnapshot().scopeVersion, "team", include),
+          );
+          const { scopeVersion } = workflow.getSnapshot();
+          expect(workflow.getSnapshot().canManage).toBe(false);
+
+          yield* Effect.promise(() =>
+            workflow.previewPublish(scopeVersion, { environmentId: source, packageId, revisionId }),
+          );
+          expect(requests).toHaveLength(2);
+          yield* Effect.promise(() =>
+            workflow.confirmPublish(scopeVersion, workflow.getSnapshot().publish!),
+          );
+          yield* Effect.promise(() =>
+            workflow.previewPull(scopeVersion, { packageId, revisionId }),
+          );
+          yield* Effect.promise(() =>
+            workflow.confirmPull(scopeVersion, workflow.getSnapshot().pull!, destination),
+          );
+          workflow.requestRemoval(scopeVersion, { kind: "revision", packageId, revisionId });
+          yield* Effect.promise(() =>
+            workflow.register(scopeVersion, {
+              name: "Shared site",
+              git: { remote: "", ref: "", commit: "" },
+              desiredSelection: [],
+              placement: null,
+            }),
+          );
+          expect(workflow.getSnapshot()).toMatchObject({
+            published: { created: true },
+            pulled: { environmentId: destination },
+            removal: null,
+          });
+          expect(requests.slice(2)).toMatchObject([
+            {
+              route: `POST ${publishRoute}`,
+              space: "team",
+              authorization: "Bearer token-account-1",
+            },
+            {
+              route: `GET ${revisionRoute}`,
+              space: "team",
+              authorization: "Bearer token-account-1",
+            },
+          ]);
+        }),
+      ),
   );
 
   it.effect("drops data and an open publish review when the Connect account changes", () =>
@@ -247,11 +634,16 @@ describe("createConnectRegistryWorkflow", () => {
             }),
         });
         signIn("account-1");
-        yield* Effect.promise(() => workflow.refresh());
+        yield* Effect.promise(() => workflow.refresh(workflow.getSnapshot().scopeVersion));
         yield* Effect.promise(() =>
-          workflow.previewPublish({ environmentId: source, packageId, revisionId }),
+          workflow.previewPublish(workflow.getSnapshot().scopeVersion, {
+            environmentId: source,
+            packageId,
+            revisionId,
+          }),
         );
-        expect(workflow.getSnapshot().publish?.view.files).toEqual([manifest]);
+        const stale = workflow.getSnapshot();
+        expect(stale.publish?.view.files).toEqual([manifest]);
 
         signIn("account-2");
         expect(workflow.getSnapshot()).toMatchObject({
@@ -261,7 +653,7 @@ describe("createConnectRegistryWorkflow", () => {
           publish: null,
         });
         const before = requests.length;
-        yield* Effect.promise(() => workflow.confirmPublish());
+        yield* Effect.promise(() => workflow.confirmPublish(stale.scopeVersion, stale.publish!));
         expect(requests.length).toBe(before);
         expect(commandCalls.map((call) => call.method)).toEqual(["library:previewExport"]);
       }),
@@ -286,7 +678,7 @@ describe("createConnectRegistryWorkflow", () => {
           },
         });
         signIn("account-1");
-        const pending = workflow.refresh();
+        const pending = workflow.refresh(workflow.getSnapshot().scopeVersion);
         yield* Effect.promise(() => reached);
         signIn("account-2");
         release(json(200, { projects: [project(1)], nextCursor: null }));
@@ -310,11 +702,25 @@ describe("createConnectRegistryWorkflow", () => {
             json(200, { revision: summary, created: true }),
         });
         signIn("account-1");
-        yield* Effect.promise(() => workflow.refresh({ packages: false, projects: false }));
         yield* Effect.promise(() =>
-          workflow.previewPublish({ environmentId: source, packageId, revisionId }),
+          workflow.refresh(workflow.getSnapshot().scopeVersion, {
+            packages: false,
+            projects: false,
+          }),
         );
-        yield* Effect.promise(() => workflow.confirmPublish());
+        yield* Effect.promise(() =>
+          workflow.previewPublish(workflow.getSnapshot().scopeVersion, {
+            environmentId: source,
+            packageId,
+            revisionId,
+          }),
+        );
+        yield* Effect.promise(() =>
+          workflow.confirmPublish(
+            workflow.getSnapshot().scopeVersion,
+            workflow.getSnapshot().publish!,
+          ),
+        );
         expect(commandCalls[1]).toEqual({
           method: "library:exportRevision",
           environmentId: source,
@@ -322,6 +728,7 @@ describe("createConnectRegistryWorkflow", () => {
         });
         expect(requests.at(-1)).toMatchObject({
           route: "POST /v1/registry/packages/acme.review/revisions",
+          space: undefined,
           body: { revision: envelope, sourceEnvironmentId: source },
         });
         expect(workflow.getSnapshot().published).toEqual({ summary, created: true });
@@ -334,9 +741,18 @@ describe("createConnectRegistryWorkflow", () => {
         };
         const published = requests.length;
         yield* Effect.promise(() =>
-          workflow.previewPublish({ environmentId: source, packageId, revisionId }),
+          workflow.previewPublish(workflow.getSnapshot().scopeVersion, {
+            environmentId: source,
+            packageId,
+            revisionId,
+          }),
         );
-        yield* Effect.promise(() => workflow.confirmPublish());
+        yield* Effect.promise(() =>
+          workflow.confirmPublish(
+            workflow.getSnapshot().scopeVersion,
+            workflow.getSnapshot().publish!,
+          ),
+        );
         expect(requests.length).toBe(published);
         expect(workflow.getSnapshot()).toMatchObject({ publish: null, error: { kind: "changed" } });
       }),
@@ -348,13 +764,27 @@ describe("createConnectRegistryWorkflow", () => {
       Effect.gen(function* () {
         const { workflow, signIn, commandCalls, behavior } = yield* harness(readyRoutes);
         signIn("account-1");
-        yield* Effect.promise(() => workflow.refresh({ packages: false, projects: false }));
+        yield* Effect.promise(() =>
+          workflow.refresh(workflow.getSnapshot().scopeVersion, {
+            packages: false,
+            projects: false,
+          }),
+        );
         behavior.preview = inspection([{ ...manifest, size: 8 * 1024 * 1024 + 1 }]);
         yield* Effect.promise(() =>
-          workflow.previewPublish({ environmentId: source, packageId, revisionId }),
+          workflow.previewPublish(workflow.getSnapshot().scopeVersion, {
+            environmentId: source,
+            packageId,
+            revisionId,
+          }),
         );
         expect(workflow.getSnapshot().publish?.tooLarge).toBe(true);
-        yield* Effect.promise(() => workflow.confirmPublish());
+        yield* Effect.promise(() =>
+          workflow.confirmPublish(
+            workflow.getSnapshot().scopeVersion,
+            workflow.getSnapshot().publish!,
+          ),
+        );
         expect(commandCalls.map((call) => call.method)).toEqual(["library:previewExport"]);
       }),
     ),
@@ -371,17 +801,36 @@ describe("createConnectRegistryWorkflow", () => {
               () => json(200, { summary, revision: envelope }),
           });
           signIn("account-1");
-          yield* Effect.promise(() => workflow.refresh({ packages: false, projects: false }));
-          yield* Effect.promise(() => workflow.previewPull({ packageId, revisionId }));
+          yield* Effect.promise(() =>
+            workflow.refresh(workflow.getSnapshot().scopeVersion, {
+              packages: false,
+              projects: false,
+            }),
+          );
+          yield* Effect.promise(() =>
+            workflow.previewPull(workflow.getSnapshot().scopeVersion, { packageId, revisionId }),
+          );
           expect(workflow.getSnapshot().pull).toMatchObject({ files: [manifest], totalBytes: 2 });
 
           behavior.portable.delete(destination);
-          yield* Effect.promise(() => workflow.confirmPull(destination));
+          yield* Effect.promise(() =>
+            workflow.confirmPull(
+              workflow.getSnapshot().scopeVersion,
+              workflow.getSnapshot().pull!,
+              destination,
+            ),
+          );
           expect(workflow.getSnapshot().error).toEqual({ kind: "portable-unsupported" });
           expect(commandCalls).toEqual([]);
 
           behavior.portable.add(destination);
-          yield* Effect.promise(() => workflow.confirmPull(destination));
+          yield* Effect.promise(() =>
+            workflow.confirmPull(
+              workflow.getSnapshot().scopeVersion,
+              workflow.getSnapshot().pull!,
+              destination,
+            ),
+          );
           expect(commandCalls).toEqual([
             {
               method: "library:importRevision",
@@ -406,10 +855,23 @@ describe("createConnectRegistryWorkflow", () => {
             json(200, { summary, revision: envelope }),
         });
         signIn("account-1");
-        yield* Effect.promise(() => workflow.refresh({ packages: false, projects: false }));
-        yield* Effect.promise(() => workflow.previewPull({ packageId, revisionId }));
+        yield* Effect.promise(() =>
+          workflow.refresh(workflow.getSnapshot().scopeVersion, {
+            packages: false,
+            projects: false,
+          }),
+        );
+        yield* Effect.promise(() =>
+          workflow.previewPull(workflow.getSnapshot().scopeVersion, { packageId, revisionId }),
+        );
         behavior.duringImport = () => signIn("account-2");
-        yield* Effect.promise(() => workflow.confirmPull(destination));
+        yield* Effect.promise(() =>
+          workflow.confirmPull(
+            workflow.getSnapshot().scopeVersion,
+            workflow.getSnapshot().pull!,
+            destination,
+          ),
+        );
         expect(workflow.getSnapshot()).toMatchObject({
           accountId: "account-2",
           pulled: null,
@@ -433,85 +895,112 @@ describe("createConnectRegistryWorkflow", () => {
               }),
         });
         signIn("account-1");
-        yield* Effect.promise(() => workflow.refresh({ packages: false, projects: false }));
-        yield* Effect.promise(() => workflow.previewPull({ packageId, revisionId }));
+        yield* Effect.promise(() =>
+          workflow.refresh(workflow.getSnapshot().scopeVersion, {
+            packages: false,
+            projects: false,
+          }),
+        );
+        yield* Effect.promise(() =>
+          workflow.previewPull(workflow.getSnapshot().scopeVersion, { packageId, revisionId }),
+        );
         expect(workflow.getSnapshot()).toMatchObject({ pull: null, error: { kind: "changed" } });
       }),
     ),
   );
 
-  it.effect("retries a failed registration with the same project ID and links the placement", () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        let attempts = 0;
-        const { workflow, signIn, requests } = yield* harness({
-          ...readyRoutes,
-          "POST /v1/registry/projects": (body) =>
-            (attempts += 1) === 1
-              ? "transport"
-              : json(200, {
-                  project: project(1, {
-                    projectId: (body as { projectId: ConnectRegistryProjectId }).projectId,
+  it.effect.each(["private", "team"] as const)(
+    "retries a failed %s registration with the same project ID and links the placement",
+    (space) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          let attempts = 0;
+          const { workflow, signIn, requests } = yield* harness({
+            ...teamRoutes,
+            "POST /v1/registry/projects": (body) =>
+              (attempts += 1) === 1
+                ? "transport"
+                : json(200, {
+                    project: project(1, {
+                      projectId: (body as { projectId: ConnectRegistryProjectId }).projectId,
+                    }),
+                    created: true,
                   }),
+            "POST /v1/registry/projects/00000000-0000-4000-8000-000000000001/placements/source/local-project":
+              () =>
+                json(200, {
+                  placement: {
+                    environmentId: source,
+                    localProjectId: localProject,
+                    kind: "checkout",
+                    observation: null,
+                    revision: 1,
+                    linkedAt: summary.publishedAt,
+                    updatedAt: summary.publishedAt,
+                  },
                   created: true,
                 }),
-          "POST /v1/registry/projects/00000000-0000-4000-8000-000000000001/placements/source/local-project":
-            () =>
-              json(200, {
-                placement: {
-                  environmentId: source,
-                  localProjectId: localProject,
-                  kind: "checkout",
-                  observation: null,
-                  revision: 1,
-                  linkedAt: summary.publishedAt,
-                  updatedAt: summary.publishedAt,
-                },
-                created: true,
-              }),
-        });
-        signIn("account-1");
-        yield* Effect.promise(() => workflow.refresh({ packages: false }));
-        const input = {
-          name: " Site ",
-          git: { remote: "https://example.test/acme/site.git", ref: "", commit: "" },
-          desiredSelection: [],
-          placement: {
-            environmentId: source,
-            localProjectId: localProject,
-            kind: "checkout" as const,
-          },
-        };
-        yield* Effect.promise(() => workflow.register(input));
-        expect(workflow.getSnapshot().error).toEqual({ kind: "offline" });
-        yield* Effect.promise(() => workflow.refresh({ packages: false }));
-        yield* Effect.promise(() => workflow.register(input));
-        const registrations = requests.filter(
-          (entry) => entry.route === "POST /v1/registry/projects",
-        );
-        expect(registrations.map((entry) => entry.body)).toEqual([
-          expect.objectContaining({
-            projectId: "00000000-0000-4000-8000-000000000001",
-            name: "Site",
-          }),
-          expect.objectContaining({ projectId: "00000000-0000-4000-8000-000000000001" }),
-        ]);
-        expect(workflow.getSnapshot()).toMatchObject({
-          registrationId: null,
-          projects: {
-            items: [{ placements: [{ environmentId: source, localProjectId: localProject }] }],
-          },
-        });
+          });
+          signIn("account-1", { registryRole: "admin" });
+          yield* Effect.promise(() =>
+            workflow.refresh(workflow.getSnapshot().scopeVersion, { packages: false }),
+          );
+          yield* Effect.promise(() =>
+            workflow.selectSpace(workflow.getSnapshot().scopeVersion, space, { packages: false }),
+          );
+          const input = {
+            name: " Site ",
+            git: { remote: "https://example.test/acme/site.git", ref: "", commit: "" },
+            desiredSelection: [],
+            placement: {
+              environmentId: source,
+              localProjectId: localProject,
+              kind: "checkout" as const,
+            },
+          };
+          yield* Effect.promise(() =>
+            workflow.register(workflow.getSnapshot().scopeVersion, input),
+          );
+          expect(workflow.getSnapshot().error).toEqual({ kind: "offline" });
+          yield* Effect.promise(() =>
+            workflow.refresh(workflow.getSnapshot().scopeVersion, { packages: false }),
+          );
+          yield* Effect.promise(() =>
+            workflow.register(workflow.getSnapshot().scopeVersion, input),
+          );
+          const registrations = requests.filter(
+            (entry) => entry.route === "POST /v1/registry/projects",
+          );
+          expect(registrations.map((entry) => entry.body)).toEqual([
+            expect.objectContaining({
+              projectId: "00000000-0000-4000-8000-000000000001",
+              name: "Site",
+            }),
+            expect.objectContaining({ projectId: "00000000-0000-4000-8000-000000000001" }),
+          ]);
+          const placementRequests = requests.filter(({ route }) => route.startsWith("POST "));
+          const header = space === "team" ? "team" : undefined;
+          expect(placementRequests.map((request) => request.space)).toEqual([
+            header,
+            header,
+            header,
+          ]);
+          expect(workflow.getSnapshot()).toMatchObject({
+            registrationId: null,
+            projects: {
+              items: [{ placements: [{ environmentId: source, localProjectId: localProject }] }],
+            },
+          });
 
-        yield* Effect.promise(() =>
-          workflow.register({
-            ...input,
-            git: { remote: "https://token@example.test/x.git", ref: "", commit: "" },
-          }),
-        );
-        expect(workflow.getSnapshot().error).toEqual({ kind: "invalid-input", field: "git" });
-      }),
-    ),
+          yield* Effect.promise(() =>
+            workflow.register(workflow.getSnapshot().scopeVersion, {
+              ...input,
+              git: { remote: "https://token@example.test/x.git", ref: "", commit: "" },
+            }),
+          );
+          expect(workflow.getSnapshot().error).toEqual({ kind: "invalid-input", field: "git" });
+        }),
+      ),
   );
 
   it.effect(
@@ -521,7 +1010,7 @@ describe("createConnectRegistryWorkflow", () => {
         Effect.gen(function* () {
           const entry = { packageId, revisionId };
           const { workflow, signIn, requests } = yield* harness({
-            ...readyRoutes,
+            ...teamRoutes,
             "GET /v1/registry/projects": () =>
               json(200, { projects: [project(3)], nextCursor: null }),
             "POST /v1/registry/projects/p1": () =>
@@ -534,18 +1023,33 @@ describe("createConnectRegistryWorkflow", () => {
             "GET /v1/registry/projects/p1": () =>
               json(200, { project: project(4, { desiredSelection: [entry] }) }),
           });
-          signIn("account-1");
-          yield* Effect.promise(() => workflow.refresh({ packages: false }));
-          workflow.beginEdit("p1" as ConnectRegistryProjectId);
-          workflow.addDraftEntry(entry);
-          yield* Effect.promise(() => workflow.saveDraft());
+          signIn("account-1", { registryRole: "admin" });
+          yield* Effect.promise(() =>
+            workflow.refresh(workflow.getSnapshot().scopeVersion, { packages: false }),
+          );
+          yield* Effect.promise(() =>
+            workflow.selectSpace(workflow.getSnapshot().scopeVersion, "team", { packages: false }),
+          );
+          workflow.beginEdit(workflow.getSnapshot().scopeVersion, "p1" as ConnectRegistryProjectId);
+          workflow.addDraftEntry(workflow.getSnapshot().scopeVersion, entry);
+          yield* Effect.promise(() =>
+            workflow.saveDraft(workflow.getSnapshot().scopeVersion, workflow.getSnapshot().draft!),
+          );
           expect(requests.at(-1)?.body).toEqual({ expectedRevision: 3, desiredSelection: [entry] });
           expect(workflow.getSnapshot()).toMatchObject({
             error: { kind: "conflict", reason: "revision_mismatch", currentRevision: 4 },
             draft: { baseRevision: 3, entries: [entry] },
           });
-          yield* Effect.promise(() => workflow.reloadDraft());
+          yield* Effect.promise(() =>
+            workflow.reloadDraft(
+              workflow.getSnapshot().scopeVersion,
+              workflow.getSnapshot().draft!,
+            ),
+          );
           expect(workflow.getSnapshot().draft).toMatchObject({ baseRevision: 4, entries: [entry] });
+          expect(
+            requests.filter(({ route }) => route.endsWith("/p1")).map(({ space }) => space),
+          ).toEqual(["team", "team"]);
         }),
       ),
   );
@@ -565,15 +1069,38 @@ describe("createConnectRegistryWorkflow", () => {
               }),
         });
         signIn("account-1");
-        yield* Effect.promise(() => workflow.refresh({ packages: false, projects: false }));
-        workflow.requestRemoval({ kind: "revision", packageId, revisionId });
+        yield* Effect.promise(() =>
+          workflow.refresh(workflow.getSnapshot().scopeVersion, {
+            packages: false,
+            projects: false,
+          }),
+        );
+        workflow.requestRemoval(workflow.getSnapshot().scopeVersion, {
+          kind: "revision",
+          packageId,
+          revisionId,
+        });
         expect(requests.some((entry) => entry.route.startsWith("DELETE"))).toBe(false);
-        workflow.cancelRemoval();
-        yield* Effect.promise(() => workflow.confirmRemoval());
+        workflow.cancelRemoval(workflow.getSnapshot().scopeVersion);
+        yield* Effect.promise(() =>
+          workflow.confirmRemoval(
+            workflow.getSnapshot().scopeVersion,
+            workflow.getSnapshot().removal!,
+          ),
+        );
         expect(requests.some((entry) => entry.route.startsWith("DELETE"))).toBe(false);
 
-        workflow.requestRemoval({ kind: "revision", packageId, revisionId });
-        yield* Effect.promise(() => workflow.confirmRemoval());
+        workflow.requestRemoval(workflow.getSnapshot().scopeVersion, {
+          kind: "revision",
+          packageId,
+          revisionId,
+        });
+        yield* Effect.promise(() =>
+          workflow.confirmRemoval(
+            workflow.getSnapshot().scopeVersion,
+            workflow.getSnapshot().removal!,
+          ),
+        );
         expect(workflow.getSnapshot().error).toEqual({
           kind: "conflict",
           reason: "revision_referenced",
@@ -587,8 +1114,8 @@ describe("createConnectRegistryWorkflow", () => {
   it.effect("unlinks only the reviewed placement revision", () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const { workflow, signIn } = yield* harness({
-          ...readyRoutes,
+        const { workflow, signIn, requests } = yield* harness({
+          ...teamRoutes,
           [`DELETE /v1/registry/projects/p1/placements/${source}/${localProject}`]: (_, url) =>
             url.searchParams.get("expectedRevision") !== "57"
               ? json(200, { removed: true })
@@ -599,8 +1126,12 @@ describe("createConnectRegistryWorkflow", () => {
                   currentRevision: 62,
                 }),
         });
-        signIn("account-1");
-        yield* Effect.promise(() => workflow.refresh({ packages: false, projects: false }));
+        signIn("account-1", { registryRole: "admin" });
+        const include = { packages: false, projects: false };
+        yield* Effect.promise(() => workflow.refresh(workflow.getSnapshot().scopeVersion, include));
+        yield* Effect.promise(() =>
+          workflow.selectSpace(workflow.getSnapshot().scopeVersion, "team", include),
+        );
         const removal = {
           kind: "placement" as const,
           projectId: "p1" as ConnectRegistryProjectId,
@@ -608,12 +1139,18 @@ describe("createConnectRegistryWorkflow", () => {
           localProjectId: localProject,
           expectedRevision: 57,
         };
-        workflow.requestRemoval(removal);
-        yield* Effect.promise(() => workflow.confirmRemoval());
+        workflow.requestRemoval(workflow.getSnapshot().scopeVersion, removal);
+        yield* Effect.promise(() =>
+          workflow.confirmRemoval(
+            workflow.getSnapshot().scopeVersion,
+            workflow.getSnapshot().removal!,
+          ),
+        );
         expect(workflow.getSnapshot()).toMatchObject({
           error: { kind: "conflict", reason: "revision_mismatch", currentRevision: 62 },
           removal,
         });
+        expect(requests.at(-1)).toMatchObject({ space: "team" });
       }),
     ),
   );

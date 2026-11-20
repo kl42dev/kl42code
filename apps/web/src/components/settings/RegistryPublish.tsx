@@ -8,7 +8,14 @@ import { useConnectRegistryWorkflow } from "../../state/connectRegistry";
 import { library } from "../../state/library";
 import { serverEnvironment } from "../../state/server";
 import { Button } from "../ui/button";
-import { ConnectRegistryStatus, RevisionFileList } from "./ConnectRegistryParts";
+import {
+  ConnectRegistryStatus,
+  RegistrySpacePicker,
+  RevisionFileList,
+  useRegistrySpaceLabel,
+} from "./ConnectRegistryParts";
+
+const PUBLISH_LISTS = { packages: false, projects: false };
 
 export function RegistryPublish(props: {
   readonly environmentId: EnvironmentId;
@@ -19,6 +26,9 @@ export function RegistryPublish(props: {
   const config = useAtomValue(serverEnvironment.configValueAtom(props.environmentId));
   const allowed = useAtomValue(library.exportRevision.permissionAtom(props.environmentId));
   const [workflow, state] = useConnectRegistryWorkflow();
+  const { scopeVersion } = state;
+  const spaceLabel = useRegistrySpaceLabel();
+  const space = spaceLabel(state.space);
   if (!supportsLibraryPortable(config)) return null;
   const ready = state.availability.status === "ready";
   const review = state.publish;
@@ -26,10 +36,14 @@ export function RegistryPublish(props: {
     state.availability.status === "ready" ? state.availability.capabilities.limits : null;
   return (
     <div className="min-w-0 space-y-3 border-t border-border pt-3">
-      <p className="text-sm font-medium">{gt("Publish to Connect registry")}</p>
+      <p className="text-sm font-medium">{gt("Publish to {space}", { space })}</p>
       <ConnectRegistryStatus
         state={state}
-        onRefresh={() => void workflow.refresh({ packages: false, projects: false })}
+        onRefresh={() => void workflow.refresh(scopeVersion, PUBLISH_LISTS)}
+      />
+      <RegistrySpacePicker
+        state={state}
+        onSelect={(space) => void workflow.selectSpace(scopeVersion, space, PUBLISH_LISTS)}
       />
       {ready ? (
         <Button
@@ -37,7 +51,7 @@ export function RegistryPublish(props: {
           variant="outline"
           disabled={!allowed || !props.connected || state.busy}
           onClick={() =>
-            void workflow.previewPublish({
+            void workflow.previewPublish(scopeVersion, {
               environmentId: props.environmentId,
               packageId: props.revision.packageId,
               revisionId: props.revision.revisionId,
@@ -76,7 +90,8 @@ export function RegistryPublish(props: {
           ) : (
             <p className="text-xs text-muted-foreground">
               {gt(
-                "Publishing uploads exactly these files to your T3 Connect account. Credential-like file names are rejected; review file contents for accidental secrets.",
+                "Publishing uploads exactly these files to {space}. Review their contents for accidental secrets.",
+                { space },
               )}
             </p>
           )}
@@ -84,16 +99,16 @@ export function RegistryPublish(props: {
             <Button
               size="sm"
               variant="outline"
-              disabled={review.tooLarge || !allowed || !props.connected || state.busy}
-              onClick={() => void workflow.confirmPublish()}
+              disabled={review.tooLarge || !ready || !allowed || !props.connected || state.busy}
+              onClick={() => void workflow.confirmPublish(scopeVersion, review)}
             >
-              {gt("Publish reviewed revision")}
+              {gt("Publish to {space}", { space })}
             </Button>
             <Button
               size="sm"
               variant="outline"
               disabled={state.busy}
-              onClick={workflow.cancelPublish}
+              onClick={() => workflow.cancelPublish(scopeVersion)}
             >
               {gt("Cancel publish")}
             </Button>

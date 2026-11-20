@@ -3,6 +3,7 @@ import type { EnvironmentId } from "@t3tools/contracts";
 import type { LibraryPackageId } from "@t3tools/contracts/library";
 import {
   describePlacementObservation,
+  type ConnectRegistryState,
   type ConnectRegistryWorkflow,
 } from "@t3tools/client-runtime/state/connectRegistry";
 import { supportsLibraryPortable } from "@t3tools/client-runtime/state/libraryWorkflow";
@@ -15,8 +16,11 @@ import { serverEnvironment } from "../../state/server";
 import { Button } from "../ui/button";
 import {
   ConnectRegistryStatus,
+  RegistryManagementNotice,
   RegistryRemovalConfirm,
+  RegistrySpacePicker,
   RevisionFileList,
+  useRegistrySpaceLabel,
 } from "./ConnectRegistryParts";
 import { SelectionEntries } from "./ProjectRegistry";
 import { SettingsSection } from "./settingsLayout";
@@ -26,6 +30,8 @@ import { searchableSetting } from "./settingsSearch";
 export function ConnectRegistrySettings() {
   const gt = useGT();
   const [workflow, state] = useConnectRegistryWorkflow();
+  const { scopeVersion, pull } = state;
+  const spaceLabel = useRegistrySpaceLabel();
   const { environments } = useEnvironments();
   const labels = new Map(environments.map((entry) => [entry.environmentId, entry.label]));
   const ready = state.availability.status === "ready";
@@ -33,11 +39,17 @@ export function ConnectRegistrySettings() {
     <SettingsSection {...searchableSetting("connect-registry")}>
       <div className="min-w-0 space-y-4 px-4 py-4">
         <p className="break-words text-xs text-muted-foreground">
-          {gt(
-            "Your T3 Connect account can keep exact Library revisions and a list of logical projects. Publishing, pulling and linking are explicit; environment Libraries keep working offline.",
-          )}
+          {gt("Store exact Library revisions and link checkouts to registry projects.")}
         </p>
-        <ConnectRegistryStatus state={state} onRefresh={() => void workflow.refresh()} />
+        <ConnectRegistryStatus
+          state={state}
+          onRefresh={() => void workflow.refresh(scopeVersion)}
+        />
+        <RegistrySpacePicker
+          state={state}
+          onSelect={(space) => void workflow.selectSpace(scopeVersion, space)}
+        />
+        <RegistryManagementNotice state={state} />
         <RegistryRemovalConfirm state={state} workflow={workflow} />
         {ready && state.packages ? (
           <div className="min-w-0 space-y-3 border-t border-border pt-3">
@@ -61,7 +73,7 @@ export function ConnectRegistrySettings() {
                     size="sm"
                     variant="outline"
                     disabled={state.busy}
-                    onClick={() => void workflow.openPackage(pkg.packageId)}
+                    onClick={() => void workflow.openPackage(scopeVersion, pkg.packageId)}
                   >
                     {gt("Show revisions")}
                   </Button>
@@ -76,23 +88,25 @@ export function ConnectRegistrySettings() {
                 size="sm"
                 variant="outline"
                 disabled={state.busy}
-                onClick={() => void workflow.loadMorePackages()}
+                onClick={() => void workflow.loadMorePackages(scopeVersion)}
               >
                 {gt("Load more packages")}
               </Button>
             ) : null}
           </div>
         ) : null}
-        {state.pull ? (
+        {pull ? (
           <div className="min-w-0 space-y-3 border-t border-border pt-3">
-            <p className="text-sm font-medium">{gt("Review pulled revision")}</p>
+            <p className="text-sm font-medium">
+              {gt("Review revision from {space}", { space: spaceLabel(state.space) })}
+            </p>
             <p className="break-all text-xs text-muted-foreground">
-              {state.pull.packageId} · {state.pull.summary.version ?? ""} · {state.pull.revisionId}
+              {pull.packageId} · {pull.summary.version ?? ""} · {pull.revisionId}
             </p>
             <p className="text-xs text-muted-foreground">
-              {gt("Files")}: {state.pull.files.length} · {state.pull.totalBytes} B
+              {gt("Files")}: {pull.files.length} · {pull.totalBytes} B
             </p>
-            <RevisionFileList files={state.pull.files} />
+            <RevisionFileList files={pull.files} />
             <p className="text-xs text-muted-foreground">
               {gt(
                 "Importing adds this exact revision to the chosen environment's Library after it verifies every file. No selection or provider changes follow.",
@@ -108,7 +122,9 @@ export function ConnectRegistrySettings() {
                 <PullDestination
                   key={environment.environmentId}
                   workflow={workflow}
-                  busy={state.busy}
+                  scopeVersion={scopeVersion}
+                  review={pull}
+                  disabled={state.busy}
                   environmentId={environment.environmentId}
                   label={environment.label}
                   connected={environment.connection.phase === "connected"}
@@ -118,7 +134,7 @@ export function ConnectRegistrySettings() {
                 size="sm"
                 variant="outline"
                 disabled={state.busy}
-                onClick={workflow.cancelPull}
+                onClick={() => workflow.cancelPull(scopeVersion)}
               >
                 {gt("Cancel pull")}
               </Button>
@@ -137,9 +153,7 @@ export function ConnectRegistrySettings() {
           <div className="min-w-0 space-y-3 border-t border-border pt-3">
             <p className="text-sm font-medium">{gt("Registered projects")}</p>
             {state.projects.items.length === 0 ? (
-              <p className="text-xs text-muted-foreground">
-                {gt("No registered projects. Register one from a project's Agent capabilities.")}
-              </p>
+              <p className="text-xs text-muted-foreground">{gt("No registered projects.")}</p>
             ) : null}
             {state.projects.items.map((project) => (
               <div
@@ -180,39 +194,43 @@ export function ConnectRegistrySettings() {
                               observed.current ? gt("current") : gt("desired changed since")
                             }`}
                       </span>
-                      <Button
-                        size="sm"
-                        variant="destructive-outline"
-                        disabled={state.busy}
-                        onClick={() =>
-                          workflow.requestRemoval({
-                            kind: "placement",
-                            projectId: project.projectId,
-                            environmentId: placement.environmentId as EnvironmentId,
-                            localProjectId: placement.localProjectId,
-                            expectedRevision: placement.revision,
-                          })
-                        }
-                      >
-                        {gt("Unlink")}
-                      </Button>
+                      {state.canManage ? (
+                        <Button
+                          size="sm"
+                          variant="destructive-outline"
+                          disabled={state.busy}
+                          onClick={() =>
+                            workflow.requestRemoval(state.scopeVersion, {
+                              kind: "placement",
+                              projectId: project.projectId,
+                              environmentId: placement.environmentId as EnvironmentId,
+                              localProjectId: placement.localProjectId,
+                              expectedRevision: placement.revision,
+                            })
+                          }
+                        >
+                          {gt("Unlink")}
+                        </Button>
+                      ) : null}
                     </div>
                   );
                 })}
-                <Button
-                  size="sm"
-                  variant="destructive-outline"
-                  disabled={state.busy}
-                  onClick={() =>
-                    workflow.requestRemoval({
-                      kind: "project",
-                      projectId: project.projectId,
-                      expectedRevision: project.revision,
-                    })
-                  }
-                >
-                  {gt("Remove registry project")}
-                </Button>
+                {state.canManage ? (
+                  <Button
+                    size="sm"
+                    variant="destructive-outline"
+                    disabled={state.busy}
+                    onClick={() =>
+                      workflow.requestRemoval(state.scopeVersion, {
+                        kind: "project",
+                        projectId: project.projectId,
+                        expectedRevision: project.revision,
+                      })
+                    }
+                  >
+                    {gt("Remove registry project")}
+                  </Button>
+                ) : null}
               </div>
             ))}
             {state.projects.nextCursor ? (
@@ -220,7 +238,7 @@ export function ConnectRegistrySettings() {
                 size="sm"
                 variant="outline"
                 disabled={state.busy}
-                onClick={() => void workflow.loadMoreProjects()}
+                onClick={() => void workflow.loadMoreProjects(scopeVersion)}
               >
                 {gt("Load more projects")}
               </Button>
@@ -234,7 +252,7 @@ export function ConnectRegistrySettings() {
 
 function RevisionList(props: {
   readonly workflow: ConnectRegistryWorkflow;
-  readonly state: ReturnType<ConnectRegistryWorkflow["getSnapshot"]>;
+  readonly state: ConnectRegistryState;
 }) {
   const gt = useGT();
   const { workflow, state } = props;
@@ -256,7 +274,7 @@ function RevisionList(props: {
               variant="outline"
               disabled={state.busy}
               onClick={() =>
-                void workflow.previewPull({
+                void workflow.previewPull(state.scopeVersion, {
                   packageId: revision.packageId,
                   revisionId: revision.revisionId,
                 })
@@ -264,20 +282,22 @@ function RevisionList(props: {
             >
               {gt("Review pull")}
             </Button>
-            <Button
-              size="sm"
-              variant="destructive-outline"
-              disabled={state.busy}
-              onClick={() =>
-                workflow.requestRemoval({
-                  kind: "revision",
-                  packageId: revision.packageId as LibraryPackageId,
-                  revisionId: revision.revisionId,
-                })
-              }
-            >
-              {gt("Remove from registry")}
-            </Button>
+            {state.canManage ? (
+              <Button
+                size="sm"
+                variant="destructive-outline"
+                disabled={state.busy}
+                onClick={() =>
+                  workflow.requestRemoval(state.scopeVersion, {
+                    kind: "revision",
+                    packageId: revision.packageId as LibraryPackageId,
+                    revisionId: revision.revisionId,
+                  })
+                }
+              >
+                {gt("Remove from registry")}
+              </Button>
+            ) : null}
           </div>
         </li>
       ))}
@@ -286,7 +306,7 @@ function RevisionList(props: {
           size="sm"
           variant="outline"
           disabled={state.busy}
-          onClick={() => void workflow.loadMoreRevisions()}
+          onClick={() => void workflow.loadMoreRevisions(state.scopeVersion)}
         >
           {gt("Load more revisions")}
         </Button>
@@ -298,7 +318,9 @@ function RevisionList(props: {
 /** Offered only for connected environments that report portable import and grant access. */
 function PullDestination(props: {
   readonly workflow: ConnectRegistryWorkflow;
-  readonly busy: boolean;
+  readonly scopeVersion: number;
+  readonly review: NonNullable<ConnectRegistryState["pull"]>;
+  readonly disabled: boolean;
   readonly environmentId: EnvironmentId;
   readonly label: string;
   readonly connected: boolean;
@@ -311,8 +333,10 @@ function PullDestination(props: {
     <Button
       size="sm"
       variant="outline"
-      disabled={props.busy}
-      onClick={() => void props.workflow.confirmPull(props.environmentId)}
+      disabled={props.disabled}
+      onClick={() =>
+        void props.workflow.confirmPull(props.scopeVersion, props.review, props.environmentId)
+      }
     >
       {gt("Import into {environment}", { environment: props.label })}
     </Button>
