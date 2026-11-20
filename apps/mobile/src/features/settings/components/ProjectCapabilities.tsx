@@ -134,6 +134,7 @@ function CheckoutCapabilities({
         <ProviderCapabilities
           key={selected.key}
           environmentId={environmentId}
+          projectId={projectId}
           cwd={cwd}
           provider={selected.provider}
           connected={connected}
@@ -151,11 +152,13 @@ function CheckoutCapabilities({
 
 function ProviderCapabilities({
   environmentId,
+  projectId,
   cwd,
   provider,
   connected,
 }: {
   readonly environmentId: EnvironmentId;
+  readonly projectId: ProjectId;
   readonly cwd: string;
   readonly provider: ServerProvider;
   readonly connected: boolean;
@@ -296,6 +299,7 @@ function ProviderCapabilities({
       ) : null}
       <NativeCapabilityInventory
         environmentId={environmentId}
+        projectId={projectId}
         cwd={cwd}
         provider={provider}
         connected={connected}

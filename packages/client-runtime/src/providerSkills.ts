@@ -6,6 +6,7 @@ import {
   isProviderWorkspaceSnapshotPending,
   PROVIDER_WORKSPACE_SNAPSHOT_TTL_MS,
   type ProviderInstanceId,
+  type ProviderCapabilityInventory,
   type ServerProvider,
   type ServerProviderSkill,
   type ServerProviderSlashCommand,
@@ -494,14 +495,10 @@ export function toggleActivePrompt(
 }
 
 export function observedProjectCapabilities(
-  provider: ServerProvider,
-  cwd: string,
+  inventory: ProviderCapabilityInventory | undefined,
   connected: boolean,
   nowMs: number,
 ) {
-  const inventory = provider.workspaceSnapshots?.find(
-    (snapshot) => snapshot.cwd === cwd,
-  )?.capabilityInventory;
   return (["mcp", "plugins"] as const).map((kind) => {
     const observation = inventory?.[kind];
     return {

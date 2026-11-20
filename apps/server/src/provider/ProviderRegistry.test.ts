@@ -1061,36 +1061,6 @@ it.layer(
         unchanged.workspaceSnapshots?.map((snapshot) => snapshot.cwd),
         ["/project", "/plain"],
       );
-      const observed = {
-        ...withCatalog,
-        workspaceSnapshots: withCatalog.workspaceSnapshots!.map((snapshot) => ({
-          ...snapshot,
-          capabilityInventory: {
-            mcp: {
-              coverage: "complete" as const,
-              authority: "codex-config" as const,
-              checkedAt: provider.checkedAt,
-              entries: [],
-            },
-            plugins: {
-              coverage: "unknown" as const,
-              authority: "none" as const,
-              checkedAt: null,
-              entries: [],
-            },
-          },
-        })),
-      };
-      assert.equal(
-        ProviderRegistry.mergeProviderSnapshot(observed, provider).workspaceSnapshots?.[0]
-          ?.capabilityInventory?.mcp.coverage,
-        "complete",
-      );
-      const changedAccount = ProviderRegistry.mergeProviderSnapshot(observed, {
-        ...provider,
-        auth: { status: "authenticated", profileId: "other-account" },
-      });
-      assert.equal(changedAccount.workspaceSnapshots?.[0]?.capabilityInventory, undefined);
       // A machine health refresh must not read as a rescan, nor erase the last one.
       const rescanned = { ...withCatalog, workspaceRescannedAt: "2026-03-25T00:01:00.000Z" };
       assert.equal(
@@ -2575,32 +2545,110 @@ it.layer(
           },
         };
         yield* Ref.set(h.instances, [instance]);
-        const result = yield* h.registry.refreshWorkspaceSnapshot({
+        const before = yield* h.registry.getProviders;
+        const result = yield* h.registry.readCapabilityInventory({
           instanceId: instance.instanceId,
-          cwd: "/selected",
-          scanCwd: "/scan-alias",
-          fresh: true,
-          inventoryOnly: true,
+          cwd: "/scan-alias",
         });
         assert.equal(reads, 1);
-        assert.equal(result[0]?.workspaceSnapshots?.[0]?.cwd, "/selected");
-        assert.equal(
-          result[0]?.workspaceSnapshots?.[0]?.capabilityInventory?.mcp.coverage,
-          "complete",
-        );
-        assert.equal(result[0]?.workspaceSnapshots?.[0]?.slashCommandsPending, true);
+        assert.equal(result?.mcp.coverage, "complete");
+        assert.strictEqual(yield* h.registry.getProviders, before);
         yield* Ref.set(h.instances, [h.first.instance]);
-        const absent = yield* h.registry.refreshWorkspaceSnapshot({
+        const absent = yield* h.registry.readCapabilityInventory({
           instanceId: instance.instanceId,
           cwd: "/other",
-          inventoryOnly: true,
         });
-        assert.equal(
-          absent[0]?.workspaceSnapshots?.find((snapshot) => snapshot.cwd === "/other")
-            ?.capabilityInventory?.mcp.coverage,
-          "unknown",
-        );
+        assert.equal(absent?.mcp.coverage, "unknown");
+        assert.strictEqual(yield* h.registry.getProviders, before);
       }).pipe(Effect.scoped),
+    );
+
+    it.effect("rejects late inventory from a replaced instance", () =>
+      Effect.gen(function* () {
+        const h = yield* makeWorkspaceRescanHarness;
+        const instance = {
+          ...h.first.instance,
+          capabilityInventoryForCwd: () =>
+            Ref.set(h.instances, [h.first.instance]).pipe(
+              Effect.as({
+                mcp: {
+                  coverage: "complete" as const,
+                  authority: "codex-config" as const,
+                  checkedAt: "1970-01-01T00:00:00.000Z",
+                  entries: [],
+                },
+                plugins: {
+                  coverage: "unknown" as const,
+                  authority: "none" as const,
+                  checkedAt: null,
+                  entries: [],
+                },
+              }),
+            ),
+        };
+        yield* Ref.set(h.instances, [instance]);
+        const before = yield* h.registry.getProviders;
+        assert.isNull(
+          yield* h.registry.readCapabilityInventory({
+            instanceId: instance.instanceId,
+            cwd: "/late",
+          }),
+        );
+        assert.strictEqual(yield* h.registry.getProviders, before);
+      }).pipe(Effect.scoped),
+    );
+
+    it.effect.each([false, true])(
+      "inventory reads preserve a running scan with seeded=%s",
+      (seeded) =>
+        Effect.gen(function* () {
+          const h = yield* makeWorkspaceRescanHarness;
+          const instance = {
+            ...h.first.instance,
+            capabilityInventoryForCwd: () =>
+              Effect.succeed({
+                mcp: {
+                  coverage: "unknown" as const,
+                  authority: "none" as const,
+                  checkedAt: null,
+                  entries: [],
+                },
+                plugins: {
+                  coverage: "unknown" as const,
+                  authority: "none" as const,
+                  checkedAt: null,
+                  entries: [],
+                },
+              }),
+          };
+          yield* Ref.set(h.instances, [instance]);
+          if (seeded) yield* h.seed("/race");
+          const before = yield* h.registry.getProviders;
+          const pending = yield* h.registry
+            .refreshWorkspaceSnapshot({
+              instanceId: instance.instanceId,
+              cwd: "/race",
+              fresh: seeded,
+            })
+            .pipe(Effect.forkChild);
+          const complete = yield* h.nextScan("/race");
+          const during = yield* h.registry.getProviders;
+          yield* h.registry.readCapabilityInventory({
+            instanceId: instance.instanceId,
+            cwd: "/race",
+          });
+          assert.strictEqual(yield* h.registry.getProviders, during);
+          yield* complete("scanned");
+          yield* Fiber.join(pending);
+          const after = yield* h.registry.getProviders;
+          assert.deepEqual(
+            after[0]?.workspaceSnapshots?.find((s) => s.cwd === "/race")?.skills.map((s) => s.name),
+            ["scanned"],
+          );
+          assert.deepEqual(after[0]?.skills, before[0]?.skills);
+          assert.deepEqual(after[0]?.slashCommands, before[0]?.slashCommands);
+          assert.deepEqual(after[0]?.models, before[0]?.models);
+        }).pipe(Effect.scoped),
     );
 
     it.effect("rescans a requested cwd whose snapshot is still current", () =>

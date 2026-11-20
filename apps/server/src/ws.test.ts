@@ -1442,22 +1442,35 @@ it.effect("on-demand clients get provider config without workspace snapshots", (
           Stream.tap(() => Queue.offer(pulled, undefined)),
         ),
         refresh: () => Effect.sync(() => registryProviders),
-        refreshWorkspaceSnapshot: (input) =>
+        refreshWorkspaceSnapshot: () => Effect.sync(() => registryProviders),
+        readCapabilityInventory: (input) =>
           Effect.sync(() => {
-            if (input.inventoryOnly === true) {
-              assert.deepEqual(input, {
-                instanceId,
-                cwd: "/b",
-                scanCwd: "/b",
-                inventoryOnly: true,
-              });
-              inventoryRead = true;
-            }
-            return registryProviders;
+            assert.deepEqual(input, { instanceId, cwd: "/b" });
+            inventoryRead = true;
+            return {
+              mcp: {
+                coverage: "complete" as const,
+                authority: "codex-config" as const,
+                checkedAt: "2026-10-25T00:00:00.000Z",
+                entries: [],
+              },
+              plugins: {
+                coverage: "unknown" as const,
+                authority: "none" as const,
+                checkedAt: null,
+                entries: [],
+              },
+            };
           }),
       }),
       Layer.mock(ProjectService.ProjectService)({
         workspaceScanDirectory: (cwd) => Effect.succeed(cwd),
+      }),
+      Layer.mock(ProjectStore.ProjectStoreV2)({
+        getShell: (id) => {
+          assert.equal(id, "inventory-project");
+          return Effect.succeedSome({ workspaceRoot: "/b" } as never);
+        },
       }),
       Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
         listInstances: Effect.sync(() => [
@@ -1564,17 +1577,23 @@ it.effect("on-demand clients get provider config without workspace snapshots", (
       _tag: "Request",
       id: RpcMessage.RequestId("inventory"),
       tag: WS_METHODS.serverReadProviderInventory,
-      payload: { instanceId, cwd: "/b" },
+      payload: { instanceId, projectId: ProjectId.make("inventory-project"), cwd: "/unregistered" },
       headers: Headers.empty,
     });
-    const inventoryReply = (yield* Queue.take(responses)) as {
-      providers: ReadonlyArray<ServerProvider>;
-    };
+    const inventoryReply = yield* Queue.take(responses);
     assert.equal(inventoryRead, true);
-    assert.deepEqual(
-      inventoryReply.providers[0]?.workspaceSnapshots?.map((entry) => entry.cwd),
-      ["/b"],
-    );
+    assert.deepEqual(inventoryReply, {
+      cwd: "/b",
+      inventory: {
+        mcp: {
+          coverage: "complete",
+          authority: "codex-config",
+          checkedAt: "2026-10-25T00:00:00.000Z",
+          entries: [],
+        },
+        plugins: { coverage: "unknown", authority: "none", checkedAt: null, entries: [] },
+      },
+    });
 
     // A rescan that only touches a snapshot sends nothing; the next real change does.
     yield* Queue.offer(providerChanges, [

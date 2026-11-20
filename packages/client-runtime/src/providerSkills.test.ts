@@ -590,27 +590,19 @@ describe("provider workspace snapshot refresh atom", () => {
 });
 
 describe("native capability inventory", () => {
-  it("does not borrow another cwd or instance's evidence and distinguishes missing from empty", () => {
-    const scoped = {
-      ...provider,
-      workspaceSnapshots: [
-        {
-          ...provider.workspaceSnapshots[0]!,
-          capabilityInventory: {
-            mcp: {
-              coverage: "complete",
-              authority: "codex-config",
-              checkedAt: "2026-01-01T00:01:00.000Z",
-              entries: [],
-            },
-            plugins: { coverage: "unsupported", authority: "none", checkedAt: null, entries: [] },
-          },
-        },
-      ],
-    } as const satisfies ServerProvider;
+  it("distinguishes missing, empty, stale and offline inventory", () => {
+    const inventory = {
+      mcp: {
+        coverage: "complete",
+        authority: "codex-config",
+        checkedAt: "2026-01-01T00:01:00.000Z",
+        entries: [],
+      },
+      plugins: { coverage: "unsupported", authority: "none", checkedAt: null, entries: [] },
+    } as const;
     const now = Date.parse("2026-01-01T00:02:00.000Z");
     expect(
-      observedProjectCapabilities(scoped, "/workspace/project-a", true, now).map((group) => [
+      observedProjectCapabilities(inventory, true, now).map((group) => [
         group.coverage,
         group.stale,
       ]),
@@ -618,17 +610,8 @@ describe("native capability inventory", () => {
       ["complete", false],
       ["unsupported", false],
     ]);
-    expect(observedProjectCapabilities(scoped, "/elsewhere", true, now)[0]?.coverage).toBe(
-      "unknown",
-    );
-    expect(
-      observedProjectCapabilities(provider, "/workspace/project-a", true, now)[0]?.coverage,
-    ).toBe("unknown");
-    expect(observedProjectCapabilities(scoped, "/workspace/project-a", false, now)[0]?.stale).toBe(
-      true,
-    );
-    expect(
-      observedProjectCapabilities(scoped, "/workspace/project-a", true, now + 300_000)[0]?.stale,
-    ).toBe(true);
+    expect(observedProjectCapabilities(undefined, true, now)[0]?.coverage).toBe("unknown");
+    expect(observedProjectCapabilities(inventory, false, now)[0]?.stale).toBe(true);
+    expect(observedProjectCapabilities(inventory, true, now + 300_000)[0]?.stale).toBe(true);
   });
 });

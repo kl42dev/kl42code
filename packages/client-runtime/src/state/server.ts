@@ -1,6 +1,8 @@
 import {
   type EnvironmentId,
   type ProviderInstanceId,
+  type ProjectId,
+  type ProviderCapabilityInventory,
   type ServerConfig,
   type ServerConfigStreamEvent,
   type ServerLifecycleWelcomePayload,
@@ -767,6 +769,55 @@ const snapshotBasis = (provider: ServerProviderEntry | undefined) =>
       : { workspaceRescannedAt: provider.workspaceRescannedAt }),
   };
 
+const inventoryBasis = (provider: ServerProviderEntry | undefined) =>
+  provider && {
+    driver: provider.driver,
+    enabled: provider.enabled,
+    installed: provider.installed,
+    availability: provider.availability,
+    auth: provider.auth,
+    continuation: provider.continuation,
+    runtimePaths: provider.runtimePaths,
+    workspaceRescannedAt: provider.workspaceRescannedAt,
+  };
+
+interface FetchedCapabilityInventory {
+  readonly projectId: ProjectId;
+  readonly instanceId: ProviderInstanceId;
+  readonly cwd: string;
+  readonly inventory: ProviderCapabilityInventory;
+  readonly basis: ReturnType<typeof inventoryBasis>;
+}
+
+export function recordFetchedCapabilityInventory(
+  current: ReadonlyArray<FetchedCapabilityInventory>,
+  input: { readonly projectId: ProjectId; readonly instanceId: ProviderInstanceId },
+  result: { readonly cwd: string; readonly inventory: ProviderCapabilityInventory | null },
+  provider: ServerProviderEntry | undefined,
+): ReadonlyArray<FetchedCapabilityInventory> {
+  const kept = current.filter(
+    (entry) => entry.projectId !== input.projectId || entry.instanceId !== input.instanceId,
+  );
+  return result.inventory === null || provider === undefined
+    ? kept
+    : [
+        ...kept,
+        { ...input, cwd: result.cwd, inventory: result.inventory, basis: inventoryBasis(provider) },
+      ].slice(-32);
+}
+
+export function currentCapabilityInventories(
+  fetched: ReadonlyArray<FetchedCapabilityInventory>,
+  providers: ServerConfig["providers"],
+) {
+  return fetched.filter((entry) =>
+    Equal.equals(
+      entry.basis,
+      inventoryBasis(providers.find((provider) => provider.instanceId === entry.instanceId)),
+    ),
+  );
+}
+
 interface FetchedWorkspaceSnapshot {
   readonly instanceId: ProviderInstanceId;
   readonly snapshot: ServerProviderWorkspaceSnapshot;
@@ -903,6 +954,12 @@ export function createServerEnvironmentAtoms<R, E>(
     Atom.make<ReadonlyArray<FetchedWorkspaceSnapshot>>([]).pipe(
       Atom.keepAlive,
       Atom.withLabel(`environment-data:server:fetched-workspace-snapshots:${environmentId}`),
+    ),
+  );
+  const fetchedCapabilityInventoriesAtom = Atom.family((environmentId: EnvironmentId) =>
+    Atom.make<ReadonlyArray<FetchedCapabilityInventory>>([]).pipe(
+      Atom.keepAlive,
+      Atom.withLabel(`environment-data:server:fetched-capability-inventories:${environmentId}`),
     ),
   );
   const emptyConfigAtom = Atom.make<ServerConfig | null>(null).pipe(
@@ -1311,6 +1368,14 @@ export function createServerEnvironmentAtoms<R, E>(
       Atom.withLabel(`environment-data:server:providers:${environmentId}`),
     ),
   );
+  const capabilityInventoriesValueAtom = Atom.family((environmentId: EnvironmentId) =>
+    Atom.make((get) =>
+      currentCapabilityInventories(
+        get(fetchedCapabilityInventoriesAtom(environmentId)),
+        get(configValueAtom(environmentId))?.providers ?? [],
+      ),
+    ).pipe(Atom.withLabel(`environment-data:server:capability-inventories:${environmentId}`)),
+  );
   const welcomeStateFamily = Atom.family((environmentId: EnvironmentId) =>
     runtime
       .atom(serverWelcomeStateChanges(environmentId), { initialValue: null })
@@ -1396,6 +1461,7 @@ export function createServerEnvironmentAtoms<R, E>(
     hiddenThreadTagsAtom,
     usageModelFilterAtom,
     providersValueAtom,
+    capabilityInventoriesValueAtom,
     providerAuthState: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
       label: "environment-data:provider:auth-state",
       tag: WS_METHODS.providerAuthSubscribe,
@@ -1597,13 +1663,33 @@ export function createServerEnvironmentAtoms<R, E>(
       execute: (input, registry, environmentId) => {
         const { instanceId, cwd } = input;
         const provider =
-          instanceId === undefined || cwd === undefined
+          instanceId === undefined || (cwd === undefined && input.inventoryOnly !== true)
             ? undefined
             : registry
                 .get(configValueAtom(environmentId))
                 ?.providers.find((candidate) => candidate.instanceId === instanceId);
-        if (input.inventoryOnly === true && instanceId !== undefined && cwd !== undefined) {
-          return requestGuarded(WS_METHODS.serverReadProviderInventory, { instanceId, cwd });
+        if (input.inventoryOnly === true) {
+          const { projectId } = input;
+          if (instanceId === undefined || projectId === undefined)
+            return Effect.succeed({ providers: [] });
+          return requestGuarded(WS_METHODS.serverReadProviderInventory, {
+            instanceId,
+            projectId,
+          }).pipe(
+            Effect.tap((result) =>
+              Effect.sync(() =>
+                registry.update(fetchedCapabilityInventoriesAtom(environmentId), (current) =>
+                  recordFetchedCapabilityInventory(
+                    current,
+                    { instanceId, projectId },
+                    result,
+                    provider,
+                  ),
+                ),
+              ),
+            ),
+            Effect.as({ providers: [] }),
+          );
         }
         return requestGuarded(WS_METHODS.serverRefreshProviders, {
           ...input,
@@ -1620,6 +1706,7 @@ export function createServerEnvironmentAtoms<R, E>(
       },
       onSuccess: ({ environmentId, input }, registry, result, startedProvider) =>
         Effect.sync(() => {
+          if (input.inventoryOnly === true) return;
           const { instanceId, cwd } = input;
           if (instanceId === undefined || cwd === undefined) return;
           const refreshed = result.providers.find((provider) => provider.instanceId === instanceId);
@@ -1638,7 +1725,7 @@ export function createServerEnvironmentAtoms<R, E>(
           registry.update(fetchedWorkspaceSnapshotsAtom(environmentId), (current) =>
             recordFetchedWorkspaceSnapshot(
               current,
-              { instanceId, cwd, fresh: input.inventoryOnly !== true && input.fresh === true },
+              { instanceId, cwd, fresh: input.fresh === true },
               result.providers,
               startedProvider,
             ),
@@ -1655,6 +1742,7 @@ export function createServerEnvironmentAtoms<R, E>(
             input.refreshModels ?? false,
             input.modelCatalogOnly ?? false,
             input.inventoryOnly ?? false,
+            input.projectId ?? null,
           ]),
       },
     }),

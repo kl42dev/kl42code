@@ -55,7 +55,7 @@ import * as Schema from "effect/Schema";
 import * as Rpc from "effect/rpc/Rpc";
 import * as RpcGroup from "effect/rpc/RpcGroup";
 import * as RpcMiddleware from "effect/rpc/RpcMiddleware";
-import { NonNegativeInt, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { NonNegativeInt, ProjectId, TrimmedNonEmptyString } from "./baseSchemas.ts";
 import { SecretSourceCheckResult } from "./settingsSecretValue.ts";
 import { SecretReference } from "./secretReference.ts";
 import {
@@ -381,6 +381,7 @@ import {
   ServerRemoveKeybindingInput,
   ServerRemoveKeybindingResult,
   ServerProviderUpdatedPayload,
+  ProviderCapabilityInventory,
   ServerSelfUpdateError,
   ServerNpmRelease,
   ServerNpmReleaseError,
@@ -763,6 +764,7 @@ export const WsServerRefreshProvidersRpc = Rpc.make(WS_METHODS.serverRefreshProv
     modelCatalogOnly: Schema.optional(Schema.Boolean),
     /** Client selector for the separate metadata RPC; this endpoint ignores it without side effects. */
     inventoryOnly: Schema.optional(Schema.Boolean),
+    projectId: Schema.optional(ProjectId),
     /** Read secret references again; unlocking a vault can prompt on the host, so only explicit user refreshes ask. */
     reloadSecrets: Schema.optional(Schema.Boolean),
     /**
@@ -791,8 +793,11 @@ export const WsServerRefreshProvidersRpc = Rpc.make(WS_METHODS.serverRefreshProv
 });
 
 export const WsServerReadProviderInventoryRpc = Rpc.make(WS_METHODS.serverReadProviderInventory, {
-  payload: Schema.Struct({ instanceId: ProviderInstanceId, cwd: TrimmedNonEmptyString }),
-  success: ServerProviderUpdatedPayload,
+  payload: Schema.Struct({ instanceId: ProviderInstanceId, projectId: ProjectId }),
+  success: Schema.Struct({
+    cwd: TrimmedNonEmptyString,
+    inventory: Schema.NullOr(ProviderCapabilityInventory),
+  }),
   error: Schema.Union([EnvironmentAuthorizationError, ProviderSetupError]),
 });
 

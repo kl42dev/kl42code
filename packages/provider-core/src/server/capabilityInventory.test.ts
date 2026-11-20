@@ -65,5 +65,7 @@ it.effect("bounds metadata reads and never follows file symlinks or returns priv
     yield* fs.writeFileString(`${root}/huge.json`, "x".repeat(256 * 1024 + 1));
     expect(yield* readCapabilityMetadata(`${root}/huge.json`)).toBeUndefined();
     expect(yield* readCapabilityMetadata(`${root}/missing.json`)).toBeUndefined();
+    yield* fs.writeFileString(file, "{ /* malformed */ }");
+    expect(yield* readCapabilityMetadata(file)).toBeUndefined();
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

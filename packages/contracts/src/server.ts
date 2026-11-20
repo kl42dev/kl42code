@@ -163,7 +163,6 @@ export type ProviderCapabilityInventory = typeof ProviderCapabilityInventory.Typ
 
 export const ServerProviderWorkspaceSnapshot = Schema.Struct({
   cwd: TrimmedNonEmptyString,
-  capabilityInventory: Schema.optionalKey(ProviderCapabilityInventory),
   checkedAt: IsoDateTime,
   slashCommands: Schema.Array(ServerProviderSlashCommand),
   slashCommandsPending: Schema.optional(Schema.Boolean),

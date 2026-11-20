@@ -2500,26 +2500,22 @@ export const layerWsRpc = (
         [WS_METHODS.serverReadProviderInventory]:
           // The RPC middleware owns the span; this path only reads the destination instance.
           Effect.fnUntraced(function* (input) {
-            const providers = yield* providerRegistry.refreshWorkspaceSnapshot({
+            const project = yield* projectStore
+              .getShell(input.projectId)
+              .pipe(Effect.orElseSucceed(() => Option.none()));
+            if (Option.isNone(project)) {
+              return yield* new ProviderSetupError({
+                instanceId: input.instanceId,
+                operation: "read-inventory",
+                detail: "Project not found.",
+              });
+            }
+            const cwd = project.value.workspaceRoot;
+            const inventory = yield* providerRegistry.readCapabilityInventory({
               instanceId: input.instanceId,
-              cwd: input.cwd,
-              scanCwd: yield* projectService.workspaceScanDirectory(input.cwd),
-              inventoryOnly: true,
+              cwd,
             });
-            return {
-              providers: providers
-                .filter((provider) => provider.instanceId === input.instanceId)
-                .map((provider) => ({
-                  ...provider,
-                  ...(provider.workspaceSnapshots === undefined
-                    ? {}
-                    : {
-                        workspaceSnapshots: provider.workspaceSnapshots.filter(
-                          (snapshot) => snapshot.cwd === input.cwd,
-                        ),
-                      }),
-                })),
-            };
+            return { cwd, inventory };
           }),
         [WS_METHODS.serverRefreshProviders]:
           /* Request instrumentation already owns the span; keep this helper in that context. */

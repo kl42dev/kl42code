@@ -220,6 +220,7 @@ function makeRegistry(
           })),
         );
       },
+      readCapabilityInventory: () => Effect.succeed(null),
       refreshWorkspaceSnapshot: () => Ref.get(providersRef),
       invalidateModelCaches: () => Effect.void,
       refreshModelCatalog: Effect.void,

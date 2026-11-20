@@ -105,9 +105,9 @@ export const readCapabilityMetadata = Effect.fn("readCapabilityMetadata")(functi
         const buffer = Buffer.alloc(MAX_BYTES + 1);
         const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
         if (bytesRead > MAX_BYTES) return undefined;
-        const parsed = metadataRecord(
-          Option.getOrUndefined(decodeMetadata(buffer.toString("utf8", 0, bytesRead))),
-        );
+        const decoded = decodeMetadata(buffer.toString("utf8", 0, bytesRead));
+        if (Option.isNone(decoded)) return undefined;
+        const parsed = metadataRecord(decoded.value);
         const redactMap = (value: unknown) =>
           Object.fromEntries(
             configuredCapabilityEntries(value, "unknown").map((entry) => [

@@ -1,7 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import { observedProjectCapabilities } from "@t3tools/client-runtime/providerSkills";
 import { minuteTick } from "@t3tools/client-runtime/clock";
-import type { EnvironmentId, ServerProvider } from "@t3tools/contracts";
+import type { EnvironmentId, ProjectId, ServerProvider } from "@t3tools/contracts";
 import { useState, useSyncExternalStore } from "react";
 import { useGT } from "gt-react";
 import { Button } from "../ui/button";
@@ -10,11 +10,13 @@ import { useAtomCommand } from "../../state/use-atom-command";
 
 export function NativeCapabilityInventory({
   environmentId,
+  projectId,
   cwd,
   provider,
   connected,
 }: {
   readonly environmentId: EnvironmentId;
+  readonly projectId: ProjectId;
   readonly cwd: string;
   readonly provider: ServerProvider;
   readonly connected: boolean;
@@ -29,18 +31,32 @@ export function NativeCapabilityInventory({
     minuteTick.getSnapshot,
     minuteTick.getSnapshot,
   );
-  const groups = observedProjectCapabilities(provider, cwd, connected, Date.parse(`${now}:00Z`));
+  const inventories = useAtomValue(serverEnvironment.capabilityInventoriesValueAtom(environmentId));
+  const inventory = inventories.find(
+    (entry) =>
+      entry.projectId === projectId &&
+      entry.instanceId === provider.instanceId &&
+      entry.cwd === cwd,
+  )?.inventory;
+  const groups = observedProjectCapabilities(inventory, connected, Date.parse(`${now}:00Z`));
   const inspect = async () => {
     setPending(true);
     setFailed(false);
     const result = await refresh({
       environmentId,
-      input: { instanceId: provider.instanceId, cwd, inventoryOnly: true },
+      input: { instanceId: provider.instanceId, projectId, cwd, inventoryOnly: true },
     });
     setFailed(result._tag === "Failure");
     setPending(false);
   };
-  const disabled = !connected || !canRead || provider.capabilityInventoryRead !== true || pending;
+  const disabled =
+    !connected ||
+    !canRead ||
+    !provider.enabled ||
+    !provider.installed ||
+    provider.availability === "unavailable" ||
+    provider.capabilityInventoryRead !== true ||
+    pending;
   return (
     <div className="space-y-3 border-t border-border pt-3">
       <p className="text-sm font-medium">{gt("MCP and plugins")}</p>
@@ -63,7 +79,7 @@ export function NativeCapabilityInventory({
             {group.kind === "mcp" ? gt("MCP connectors") : gt("Plugins")}
           </p>
           <p className="text-xs text-muted-foreground">
-            {group.authority === "claude-sdk"
+            {group.authority === "claude-sdk" && group.coverage !== "partial"
               ? gt("Native session observation at the recorded time. Other sessions can differ.")
               : group.coverage === "unsupported"
                 ? gt(
@@ -86,7 +102,7 @@ export function NativeCapabilityInventory({
               {gt("Evidence time")}: {new Date(group.checkedAt).toLocaleString()} ·{" "}
               {group.authority === "codex-config"
                 ? gt("Codex native configuration")
-                : group.authority === "claude-sdk"
+                : group.authority === "claude-sdk" && group.coverage !== "partial"
                   ? gt("Claude native session")
                   : group.authority === "claude-settings"
                     ? gt("Claude settings declarations")
