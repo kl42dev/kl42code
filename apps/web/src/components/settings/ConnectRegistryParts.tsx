@@ -4,10 +4,12 @@ import type {
   ConnectRegistryState,
   ConnectRegistryWorkflow,
 } from "@t3tools/client-runtime/state/connectRegistry";
+import type { ConnectRegistrySpace } from "@t3tools/contracts/connectRegistry";
 import type { LibraryRevisionFile } from "@t3tools/contracts/library";
 import { useGT } from "gt-react";
 
 import { Button } from "../ui/button";
+import { Toggle, ToggleGroup } from "../ui/toggle-group";
 
 function useAvailabilityText() {
   const gt = useGT();
@@ -49,8 +51,16 @@ function useFailureText() {
       case "unauthorized":
       case "offline":
         return availability(failure.kind);
+      case "team-unavailable":
+        return gt("This relay no longer offers Team Library. Check Private Library to continue.");
+      case "space-forbidden":
+        return gt("This account cannot perform that action in the selected Library space.");
+      case "origin-changed":
+        return gt("The Connect relay changed. Check the registry again.");
       case "not-found":
-        return gt("That registry record no longer exists. Refresh and try again.");
+        return failure.resource === "revision"
+          ? gt("That revision is missing from the selected Library space.")
+          : gt("That registry record no longer exists. Refresh and try again.");
       case "conflict":
         switch (failure.reason) {
           case "revision_mismatch":
@@ -95,6 +105,46 @@ function useFailureText() {
         return gt("Registry request failed. Refresh and try again.");
     }
   };
+}
+
+export function useRegistrySpaceLabel() {
+  const gt = useGT();
+  return (space: ConnectRegistrySpace) =>
+    space === "team" ? gt("Team Library") : gt("Private Library");
+}
+
+export function RegistrySpacePicker(props: {
+  readonly state: ConnectRegistryState;
+  readonly onSelect: (space: ConnectRegistrySpace) => void;
+}) {
+  const gt = useGT();
+  const label = useRegistrySpaceLabel();
+  if (!props.state.teamAvailable) return null;
+  return (
+    <ToggleGroup
+      aria-label={gt("Library space")}
+      value={[props.state.space]}
+      onValueChange={([space]) => {
+        if (space === "private" || space === "team") props.onSelect(space);
+      }}
+    >
+      <Toggle value="private">{label("private")}</Toggle>
+      <Toggle value="team">{label("team")}</Toggle>
+    </ToggleGroup>
+  );
+}
+
+export function RegistryManagementNotice({ state }: { readonly state: ConnectRegistryState }) {
+  const gt = useGT();
+  if (state.space !== "team" || state.canManage || state.availability.status !== "ready")
+    return null;
+  return (
+    <p className="text-xs text-muted-foreground">
+      {gt(
+        "Only team administrators can change registry projects and placements or remove published revisions.",
+      )}
+    </p>
+  );
 }
 
 export function ConnectRegistryStatus(props: {
@@ -145,6 +195,7 @@ export function RegistryRemovalConfirm(props: {
   readonly workflow: ConnectRegistryWorkflow;
 }) {
   const gt = useGT();
+  const spaceLabel = useRegistrySpaceLabel();
   const removal = props.state.removal;
   if (!removal) return null;
   const description =
@@ -168,13 +219,18 @@ export function RegistryRemovalConfirm(props: {
           );
   return (
     <div className="min-w-0 space-y-2 rounded-lg border border-destructive/32 p-3">
+      <p className="text-xs text-muted-foreground">{spaceLabel(props.state.space)}</p>
       <p className="break-all text-sm">{description}</p>
       <div className="flex flex-wrap gap-2">
         <Button
           size="sm"
           variant="destructive"
-          disabled={props.state.busy}
-          onClick={() => void props.workflow.confirmRemoval()}
+          disabled={
+            props.state.busy ||
+            props.state.availability.status !== "ready" ||
+            !props.state.canManage
+          }
+          onClick={() => void props.workflow.confirmRemoval(props.state.scopeVersion, removal)}
         >
           {removal.kind === "placement" ? gt("Unlink") : gt("Remove")}
         </Button>
@@ -182,7 +238,7 @@ export function RegistryRemovalConfirm(props: {
           size="sm"
           variant="outline"
           disabled={props.state.busy}
-          onClick={props.workflow.cancelRemoval}
+          onClick={() => props.workflow.cancelRemoval(props.state.scopeVersion)}
         >
           {gt("Keep")}
         </Button>

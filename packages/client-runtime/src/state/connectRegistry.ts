@@ -4,6 +4,7 @@ import {
   type ProjectId,
 } from "@t3tools/contracts";
 import {
+  CONNECT_REGISTRY_SPACE_HEADER,
   ConnectRegistryConflictError,
   ConnectRegistryDisabledError,
   ConnectRegistryGitReference,
@@ -11,6 +12,7 @@ import {
   ConnectRegistryLimitExceededError,
   ConnectRegistryNotFoundError,
   ConnectRegistryProjectId,
+  ConnectRegistrySpaceForbiddenError,
   type ConnectRegistryCapabilities,
   type ConnectRegistryConflictReason,
   type ConnectRegistryInvalidRevisionReason,
@@ -21,6 +23,7 @@ import {
   type ConnectRegistryPlacementStatus,
   type ConnectRegistryProject,
   type ConnectRegistryRevisionSummary,
+  type ConnectRegistrySpace,
 } from "@t3tools/contracts/connectRegistry";
 import type {
   LibraryPackageId,
@@ -42,7 +45,7 @@ import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as HttpClientError from "effect/http/HttpClientError";
-import type { AtomRegistry } from "effect/reactivity";
+import { Atom, type AtomRegistry } from "effect/reactivity";
 
 import * as ManagedRelay from "../relay/managedRelay.ts";
 import {
@@ -55,6 +58,10 @@ import type { createLibraryCommands } from "./library.ts";
 import { squashAtomCommandFailure, type AtomCommandResult } from "./runtime.ts";
 
 type RegistryApi = NonNullable<ManagedRelay.ManagedRelayClient["Service"]["registry"]>;
+interface RegistryHeaders {
+  readonly authorization: string;
+  readonly [CONNECT_REGISTRY_SPACE_HEADER]?: ConnectRegistrySpace;
+}
 type LibraryCommands = Pick<
   ReturnType<typeof createLibraryCommands>,
   "previewExport" | "exportRevision" | "importRevision"
@@ -79,6 +86,9 @@ export type ConnectRegistryFailure =
   | { readonly kind: "incompatible" }
   | { readonly kind: "unauthorized" }
   | { readonly kind: "offline" }
+  | { readonly kind: "team-unavailable" }
+  | { readonly kind: "space-forbidden" }
+  | { readonly kind: "origin-changed" }
   | { readonly kind: "not-found"; readonly resource: "revision" | "project" | "placement" }
   | {
       readonly kind: "conflict";
@@ -145,6 +155,10 @@ interface Page<A> {
 
 export interface ConnectRegistryState {
   readonly accountId: string | null;
+  readonly scopeVersion: number;
+  readonly space: ConnectRegistrySpace;
+  readonly teamAvailable: boolean;
+  readonly canManage: boolean;
   readonly availability: ConnectRegistryAvailability;
   readonly busy: boolean;
   readonly error: ConnectRegistryFailure | null;
@@ -194,6 +208,7 @@ export interface ConnectRegistryWorkflowOptions {
 
 const isDisabled = Schema.is(ConnectRegistryDisabledError);
 const isNotFound = Schema.is(ConnectRegistryNotFoundError);
+const isSpaceForbidden = Schema.is(ConnectRegistrySpaceForbiddenError);
 const isConflict = Schema.is(ConnectRegistryConflictError);
 const isLimit = Schema.is(ConnectRegistryLimitExceededError);
 const isInvalidRevision = Schema.is(ConnectRegistryInvalidRevisionError);
@@ -219,6 +234,7 @@ function classifyConnectRegistryFailure(error: unknown): ConnectRegistryFailure 
   if (error === CLIENT_MISSING) return { kind: "unsupported" };
   if (isDisabled(error)) return { kind: "disabled" };
   if (isNotFound(error)) return { kind: "not-found", resource: error.resource };
+  if (isSpaceForbidden(error)) return { kind: "space-forbidden" };
   if (isConflict(error)) {
     return {
       kind: "conflict",
@@ -240,6 +256,7 @@ function classifyConnectRegistryFailure(error: unknown): ConnectRegistryFailure 
     // Relays without the registry answer every registry path with an empty 404.
     if (status === 404) return { kind: "unsupported" };
     if (status === 401) return { kind: "unauthorized" };
+    if (status === 403) return { kind: "space-forbidden" };
     if (status === 413) return { kind: "limit", limit: "request_body" };
     if (status !== undefined && status >= 200 && status < 300) return { kind: "incompatible" };
     if (status !== undefined && status >= 400 && status < 500) return { kind: "request-failed" };
@@ -394,10 +411,54 @@ function sameFiles(
   return a.length === b.length && a.every((entry, index) => entry === b[index]);
 }
 
-function initialState(session: ManagedRelaySession | null): ConnectRegistryState {
+export interface ConnectRegistrySessionContext {
+  readonly registryOrigin?: string;
+  readonly registryRole?: "admin" | "member";
+}
+
+interface RegistryAccount {
+  readonly id: string;
+  readonly origin: string | null;
+  readonly teamAdmin: boolean;
+}
+
+interface RegistrySelection {
+  readonly account: RegistryAccount | null;
+  readonly origin: string | null;
+  readonly space: ConnectRegistrySpace;
+  readonly teamAvailable: boolean;
+}
+
+const selectedRegistrySpaceAtom = Atom.make<RegistrySelection | null>(null).pipe(Atom.keepAlive);
+const registryAccountAtom = Atom.make((get): RegistryAccount | null => {
+  const session: (ManagedRelaySession & ConnectRegistrySessionContext) | null =
+    get(managedRelaySessionAtom);
+  return (
+    session && {
+      id: session.accountId,
+      origin: session.registryOrigin ?? null,
+      teamAdmin: session.registryRole === "admin",
+    }
+  );
+}).pipe(Atom.keepAlive);
+
+const registrySelectionAtom = Atom.make((get): RegistrySelection => {
+  const account = get(registryAccountAtom);
+  const selected = get(selectedRegistrySpaceAtom);
+  return selected?.account === account
+    ? selected
+    : { account, origin: account?.origin ?? null, space: "private", teamAvailable: false };
+}).pipe(Atom.keepAlive);
+
+function initialState(selection: RegistrySelection, scopeVersion: number): ConnectRegistryState {
+  const { account, space } = selection;
   return {
-    accountId: session?.accountId ?? null,
-    availability: session ? { status: "unknown" } : { status: "signed-out" },
+    accountId: account?.id ?? null,
+    scopeVersion,
+    space,
+    teamAvailable: selection.teamAvailable,
+    canManage: space === "private" || account?.teamAdmin === true,
+    availability: account ? { status: "unknown" } : { status: "signed-out" },
     busy: false,
     error: null,
     packages: null,
@@ -414,18 +475,18 @@ function initialState(session: ManagedRelaySession | null): ConnectRegistryState
 }
 
 const STALE = Symbol("connect-registry-stale");
+const ORIGIN_CHANGED = Symbol("connect-registry-origin-changed");
 
 /**
- * One account-bound view of the Connect registry. Every request carries the account it started
- * with; a session change resets the state and drops results and reviews from the old account.
+ * Registry views share the selected space, with independent lists and reviews. A scope version
+ * also invalidates callbacks from a render before a switch away and back to the same space.
  */
 export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOptions) {
   const { registry, commands } = options;
-  let session = registry.get(managedRelaySessionAtom);
-  let epoch = 0;
-  let state = initialState(session);
+  let selection = registry.get(registrySelectionAtom);
+  let state = initialState(selection, 0);
   const listeners = new Set<() => void>();
-  let detachSession: (() => void) | null = null;
+  let detachSelection: (() => void) | null = null;
 
   const emit = () => {
     for (const listener of listeners) listener();
@@ -435,18 +496,26 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
     emit();
   };
   const sync = () => {
-    const next = registry.get(managedRelaySessionAtom);
-    if (next === session) return;
-    session = next;
-    epoch += 1;
-    state = initialState(next);
+    const next = registry.get(registrySelectionAtom);
+    if (next === selection) return;
+    selection = next;
+    state = initialState(next, state.scopeVersion + 1);
     emit();
   };
+  const setSelection = (next: RegistrySelection) => {
+    registry.set(selectedRegistrySpaceAtom, next);
+    sync();
+  };
+  const isCurrent = (scopeVersion: number) => {
+    sync();
+    return state.scopeVersion === scopeVersion;
+  };
   const ready = () => state.availability.status === "ready";
-  const upsertProject = (project: ConnectRegistryProject) => {
+  const canManage = () => ready() && state.canManage;
+  const upsertProject = (context: Context, project: ConnectRegistryProject) => {
     if (!state.projects) return;
     const exists = state.projects.items.some((entry) => entry.projectId === project.projectId);
-    update({
+    context.update({
       projects: {
         ...state.projects,
         items: exists
@@ -460,6 +529,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
     });
   };
   const replacePlacement = (
+    context: Context,
     projectId: ConnectRegistryProjectId,
     placement: ConnectRegistryPlacement | null,
     key: { readonly environmentId: string; readonly localProjectId: string },
@@ -470,80 +540,131 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
       (entry) =>
         entry.environmentId !== key.environmentId || entry.localProjectId !== key.localProjectId,
     );
-    upsertProject({ ...project, placements: placement ? [...others, placement] : others });
+    upsertProject(context, { ...project, placements: placement ? [...others, placement] : others });
   };
 
   interface Context {
     readonly call: <A, E>(
-      request: (
-        api: RegistryApi,
-        headers: { readonly authorization: string },
-      ) => Effect.Effect<A, E>,
+      request: (api: RegistryApi, headers: RegistryHeaders) => Effect.Effect<A, E>,
     ) => Promise<A>;
-    readonly environment: <A, E>(result: Promise<AtomCommandResult<A, E>>) => Promise<A>;
+    readonly probe: () => Promise<{
+      readonly origin: string;
+      readonly value: ConnectRegistryCapabilities;
+    }>;
+    readonly checkRelay: () => Promise<void>;
+    readonly guard: () => void;
+    readonly environment: <A, E>(command: () => Promise<AtomCommandResult<A, E>>) => Promise<A>;
+    readonly update: (patch: Partial<ConnectRegistryState>) => void;
   }
 
-  const run = async (operation: (context: Context) => Promise<void>) => {
-    sync();
-    if (state.busy) return;
-    const owner = session;
+  const run = async <A>(scopeVersion: number, operation: (context: Context) => Promise<A>) => {
+    if (!isCurrent(scopeVersion) || state.busy) return;
+    const { account: owner, space, origin: expectedOrigin, teamAvailable } = selection;
     if (!owner) {
       update({ error: { kind: "signed-out" } });
       return;
     }
-    const started = epoch;
     const guard = () => {
-      sync();
-      if (epoch !== started) throw STALE;
+      if (!isCurrent(scopeVersion)) throw STALE;
     };
+    const currentRelay = Effect.gen(function* () {
+      if (!isCurrent(scopeVersion)) return yield* Effect.fail(STALE);
+      const relay = yield* ManagedRelay.ManagedRelayClient;
+      if (expectedOrigin !== null && relay.relayUrl !== expectedOrigin) {
+        return yield* Effect.fail(ORIGIN_CHANGED);
+      }
+      if (!relay.registry) return yield* Effect.fail(CLIENT_MISSING);
+      return relay;
+    });
+    const runEffect = async <A, E>(
+      effect: Effect.Effect<A, E, ManagedRelay.ManagedRelayClient>,
+    ) => {
+      guard();
+      const exit = await options.run(effect);
+      guard();
+      if (Exit.isFailure(exit)) throw Cause.squash(exit.cause);
+      return exit.value;
+    };
+    const withRegistry = <A, E>(
+      request: (api: RegistryApi, headers: RegistryHeaders) => Effect.Effect<A, E>,
+      scopedSpace?: ConnectRegistrySpace,
+    ) =>
+      runEffect(
+        Effect.gen(function* () {
+          const relay = yield* currentRelay;
+          const origin = relay.relayUrl;
+          const value = yield* withConnectRegistry(registry, owner.id, (api, bearer) =>
+            Effect.suspend((): Effect.Effect<A, E | typeof STALE> => {
+              if (!isCurrent(scopeVersion)) return Effect.fail(STALE);
+              // Older hosted relays omit this header from their CORS policy.
+              const headers: RegistryHeaders =
+                scopedSpace === "team"
+                  ? { ...bearer, [CONNECT_REGISTRY_SPACE_HEADER]: scopedSpace }
+                  : bearer;
+              return request(api, headers);
+            }),
+          );
+          return { origin, value };
+        }),
+      );
     const context: Context = {
       call: async (request) => {
-        const exit = await options.run(
-          Effect.gen(function* () {
-            const relay = yield* ManagedRelay.ManagedRelayClient;
-            if (!relay.registry) return yield* Effect.fail(CLIENT_MISSING);
-            return yield* withConnectRegistry(registry, owner.accountId, request);
-          }),
-        );
-        guard();
-        if (Exit.isFailure(exit)) throw Cause.squash(exit.cause);
-        return exit.value;
+        if (!ready() || (space === "team" && !teamAvailable)) throw STALE;
+        return (await withRegistry(request, space)).value;
       },
-      environment: async (pending) => {
-        const result = await pending;
+      probe: () => withRegistry((api, headers) => api.getCapabilities({ headers })),
+      checkRelay: async () => {
+        await runEffect(currentRelay);
+      },
+      guard,
+      environment: async (command) => {
+        guard();
+        const result = await command();
         guard();
         if (result._tag === "Success") return result.value;
         throw squashAtomCommandFailure(result);
       },
+      update: (patch) => {
+        guard();
+        update(patch);
+      },
     };
     update({ busy: true, error: null });
     try {
-      await operation(context);
+      guard();
+      return await operation(context);
     } catch (error) {
-      sync();
-      if (error === STALE || epoch !== started) return;
+      if (error === STALE || !isCurrent(scopeVersion)) return;
+      if (error === ORIGIN_CHANGED) {
+        const next = {
+          account: owner,
+          origin: owner.origin,
+          space: "private",
+          teamAvailable: false,
+        } as const;
+        setSelection(next);
+        if (selection === next) update({ error: { kind: "origin-changed" } });
+        return;
+      }
       const failure = classifyConnectRegistryFailure(error);
       const status =
         availabilityFor(failure) ?? (state.availability.status === "checking" ? "offline" : null);
-      update({
-        error: failure,
-        ...(status && status !== "offline"
-          ? {
-              availability: { status } as ConnectRegistryAvailability,
-              packages: null,
-              revisions: null,
-              projects: null,
-              publish: null,
-              pull: null,
-              removal: null,
-              draft: null,
-            }
-          : status === "offline"
-            ? { availability: { status } }
-            : {}),
-      });
+      if (status && status !== "offline") {
+        if (selection.teamAvailable) {
+          const next = { ...selection, space: "private", teamAvailable: false } as const;
+          setSelection(next);
+          if (selection !== next) return;
+        }
+        update({
+          ...initialState(selection, state.scopeVersion + 1),
+          error: failure,
+          availability: { status },
+        });
+      } else {
+        update({ error: failure, ...(status === "offline" ? { availability: { status } } : {}) });
+      }
     } finally {
-      if (epoch === started) update({ busy: false });
+      if (isCurrent(scopeVersion)) update({ busy: false });
     }
   };
 
@@ -551,7 +672,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
     const page = await context.call((api, headers) =>
       api.listPackages({ headers, query: cursor ? { cursor } : {} }),
     );
-    update({
+    context.update({
       packages: {
         items: cursor ? [...(state.packages?.items ?? []), ...page.packages] : page.packages,
         nextCursor: page.nextCursor,
@@ -562,7 +683,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
     const page = await context.call((api, headers) =>
       api.listProjects({ headers, query: cursor ? { cursor } : {} }),
     );
-    update({
+    context.update({
       projects: {
         items: cursor ? [...(state.projects?.items ?? []), ...page.projects] : page.projects,
         nextCursor: page.nextCursor,
@@ -573,7 +694,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
     const page = await context.call((api, headers) =>
       api.listRevisions({ headers, params: { packageId }, query: cursor ? { cursor } : {} }),
     );
-    update({
+    context.update({
       revisions: {
         packageId,
         items:
@@ -585,46 +706,87 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
     });
   };
 
+  type RegistryLists = { readonly packages?: boolean; readonly projects?: boolean };
+  const refresh = async (scopeVersion: number, include: RegistryLists = {}) => {
+    const checkedVersion = await run(scopeVersion, async (context) => {
+      context.update({ availability: { status: "checking" } });
+      const { origin, value: capabilities } = await context.probe();
+      context.guard();
+      const requestedSpace = selection.space;
+      const teamAvailable = capabilities.teamLibrary === true;
+      const space = teamAvailable ? requestedSpace : "private";
+      if (selection.origin !== origin || selection.teamAvailable !== teamAvailable) {
+        const next = { ...selection, origin, space, teamAvailable };
+        setSelection(next);
+        if (selection !== next) return;
+      }
+      const version = state.scopeVersion;
+      update({
+        availability: { status: "ready", capabilities },
+        error: space === requestedSpace ? null : { kind: "team-unavailable" },
+      });
+      if (space === requestedSpace) return version;
+    });
+    if (checkedVersion === undefined || (include.packages === false && include.projects === false))
+      return;
+    await run(checkedVersion, async (context) => {
+      if (include.packages ?? true) await listPackages(context);
+      if (include.projects ?? true) await listProjects(context);
+    });
+  };
+
   return {
-    getSnapshot: () => state,
+    getSnapshot: () => {
+      if (!detachSelection) sync();
+      return state;
+    },
     subscribe: (listener: () => void) => {
       listeners.add(listener);
-      if (!detachSession) {
-        detachSession = registry.subscribe(managedRelaySessionAtom, sync);
+      if (!detachSelection) {
+        detachSelection = registry.subscribe(registrySelectionAtom, sync);
         sync();
       }
       return () => {
         listeners.delete(listener);
-        if (listeners.size === 0 && detachSession) {
-          detachSession();
-          detachSession = null;
+        if (listeners.size === 0 && detachSelection) {
+          detachSelection();
+          detachSelection = null;
         }
       };
     },
-    refresh: (scope: { readonly packages?: boolean; readonly projects?: boolean } = {}) =>
-      run(async (context) => {
-        update({ availability: { status: "checking" } });
-        const capabilities = await context.call((api, headers) => api.getCapabilities({ headers }));
-        update({ availability: { status: "ready", capabilities } });
-        if (scope.packages ?? true) await listPackages(context);
-        if (scope.projects ?? true) await listProjects(context);
-      }),
-    loadMorePackages: () =>
-      run(async (context) => {
+    refresh,
+    selectSpace: async (
+      scopeVersion: number,
+      space: ConnectRegistrySpace,
+      include?: RegistryLists,
+    ) => {
+      if (
+        !isCurrent(scopeVersion) ||
+        !selection.account ||
+        space === selection.space ||
+        (space === "team" && !state.teamAvailable)
+      )
+        return;
+      const next = { ...selection, space };
+      setSelection(next);
+      if (selection === next) await refresh(state.scopeVersion, include);
+    },
+    loadMorePackages: (scopeVersion: number) =>
+      run(scopeVersion, async (context) => {
         const cursor = state.packages?.nextCursor;
         if (ready() && cursor) await listPackages(context, cursor);
       }),
-    loadMoreProjects: () =>
-      run(async (context) => {
+    loadMoreProjects: (scopeVersion: number) =>
+      run(scopeVersion, async (context) => {
         const cursor = state.projects?.nextCursor;
         if (ready() && cursor) await listProjects(context, cursor);
       }),
-    openPackage: (packageId: LibraryPackageId) =>
-      run(async (context) => {
+    openPackage: (scopeVersion: number, packageId: LibraryPackageId) =>
+      run(scopeVersion, async (context) => {
         if (ready()) await listRevisions(context, packageId);
       }),
-    loadMoreRevisions: () =>
-      run(async (context) => {
+    loadMoreRevisions: (scopeVersion: number) =>
+      run(scopeVersion, async (context) => {
         const revisions = state.revisions;
         if (ready() && revisions?.nextCursor) {
           await listRevisions(
@@ -635,19 +797,22 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
         }
       }),
 
-    previewPublish: (input: {
-      readonly environmentId: EnvironmentId;
-      readonly packageId: LibraryPackageId;
-      readonly revisionId: LibraryRevisionId;
-    }) =>
-      run(async (context) => {
+    previewPublish: (
+      scopeVersion: number,
+      input: {
+        readonly environmentId: EnvironmentId;
+        readonly packageId: LibraryPackageId;
+        readonly revisionId: LibraryRevisionId;
+      },
+    ) =>
+      run(scopeVersion, async (context) => {
         const availability = state.availability;
         if (availability.status !== "ready") return;
-        update({ publish: null, published: null });
+        context.update({ publish: null, published: null });
         if (!options.portableAvailable(input.environmentId)) {
           throw new InputFailure({ kind: "portable-unsupported" });
         }
-        const view = await context.environment(
+        const view = await context.environment(() =>
           commands.previewExport.run(registry, {
             environmentId: input.environmentId,
             input: { packageId: input.packageId, revisionId: input.revisionId },
@@ -661,7 +826,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
         }
         const { limits } = availability.capabilities;
         const totalBytes = view.files.reduce((sum, file) => sum + file.size, 0);
-        update({
+        context.update({
           publish: {
             environmentId: input.environmentId,
             view,
@@ -670,18 +835,17 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
           },
         });
       }),
-    cancelPublish: () => {
-      if (!state.busy) update({ publish: null, error: null });
+    cancelPublish: (scopeVersion: number) => {
+      if (isCurrent(scopeVersion) && !state.busy) update({ publish: null, error: null });
     },
-    confirmPublish: () =>
-      run(async (context) => {
-        const review = state.publish;
-        if (!ready() || !review || review.tooLarge) return;
+    confirmPublish: (scopeVersion: number, review: NonNullable<ConnectRegistryState["publish"]>) =>
+      run(scopeVersion, async (context) => {
+        if (!ready() || state.publish !== review || review.tooLarge) return;
         if (!options.portableAvailable(review.environmentId)) {
           throw new InputFailure({ kind: "portable-unsupported" });
         }
         const { packageId, revisionId } = review.view.summary;
-        const revision = await context.environment(
+        const revision = await context.environment(() =>
           commands.exportRevision.run(registry, {
             environmentId: review.environmentId,
             input: { packageId, revisionId, confirmed: true },
@@ -695,7 +859,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
             review.view.files,
           )
         ) {
-          update({ publish: null });
+          context.update({ publish: null });
           throw new InputFailure({ kind: "changed" });
         }
         const result = await context.call((api, headers) =>
@@ -705,18 +869,24 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
             payload: { revision, sourceEnvironmentId: review.environmentId },
           }),
         );
-        update({ publish: null, published: { summary: result.revision, created: result.created } });
+        context.update({
+          publish: null,
+          published: { summary: result.revision, created: result.created },
+        });
         if (state.packages) await listPackages(context);
         if (state.revisions?.packageId === packageId) await listRevisions(context, packageId);
       }),
 
-    previewPull: (input: {
-      readonly packageId: LibraryPackageId;
-      readonly revisionId: LibraryRevisionId;
-    }) =>
-      run(async (context) => {
+    previewPull: (
+      scopeVersion: number,
+      input: {
+        readonly packageId: LibraryPackageId;
+        readonly revisionId: LibraryRevisionId;
+      },
+    ) =>
+      run(scopeVersion, async (context) => {
         if (!ready()) return;
-        update({ pull: null, pulled: null });
+        context.update({ pull: null, pulled: null });
         const result = await context.call((api, headers) =>
           api.pullRevision({ headers, params: input }),
         );
@@ -728,7 +898,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
           throw new InputFailure({ kind: "changed" });
         }
         const files = result.revision.files.map((entry) => entry.file);
-        update({
+        context.update({
           pull: {
             ...input,
             files,
@@ -738,17 +908,21 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
           },
         });
       }),
-    cancelPull: () => {
-      if (!state.busy) update({ pull: null, error: null });
+    cancelPull: (scopeVersion: number) => {
+      if (isCurrent(scopeVersion) && !state.busy) update({ pull: null, error: null });
     },
-    confirmPull: (destinationEnvironmentId: EnvironmentId) =>
-      run(async (context) => {
-        const review = state.pull;
-        if (!review) return;
+    confirmPull: (
+      scopeVersion: number,
+      review: NonNullable<ConnectRegistryState["pull"]>,
+      destinationEnvironmentId: EnvironmentId,
+    ) =>
+      run(scopeVersion, async (context) => {
+        if (state.pull !== review) return;
         if (!options.portableAvailable(destinationEnvironmentId)) {
           throw new InputFailure({ kind: "portable-unsupported" });
         }
-        const view = await context.environment(
+        await context.checkRelay();
+        const view = await context.environment(() =>
           commands.importRevision.run(registry, {
             environmentId: destinationEnvironmentId,
             input: {
@@ -759,19 +933,18 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
             },
           }),
         );
-        update({ pull: null, pulled: { environmentId: destinationEnvironmentId, view } });
+        context.update({ pull: null, pulled: { environmentId: destinationEnvironmentId, view } });
       }),
 
-    requestRemoval: (removal: ConnectRegistryRemoval) => {
-      if (!state.busy) update({ removal, error: null });
+    requestRemoval: (scopeVersion: number, removal: ConnectRegistryRemoval) => {
+      if (isCurrent(scopeVersion) && canManage() && !state.busy) update({ removal, error: null });
     },
-    cancelRemoval: () => {
-      if (!state.busy) update({ removal: null });
+    cancelRemoval: (scopeVersion: number) => {
+      if (isCurrent(scopeVersion) && !state.busy) update({ removal: null });
     },
-    confirmRemoval: () =>
-      run(async (context) => {
-        const removal = state.removal;
-        if (!ready() || !removal) return;
+    confirmRemoval: (scopeVersion: number, removal: ConnectRegistryRemoval) =>
+      run(scopeVersion, async (context) => {
+        if (!canManage() || state.removal !== removal) return;
         switch (removal.kind) {
           case "revision": {
             await context.call((api, headers) =>
@@ -780,7 +953,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
                 params: { packageId: removal.packageId, revisionId: removal.revisionId },
               }),
             );
-            update({ removal: null });
+            context.update({ removal: null });
             if (state.packages) await listPackages(context);
             if (state.revisions?.packageId === removal.packageId) {
               await listRevisions(context, removal.packageId);
@@ -795,7 +968,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
                 query: { expectedRevision: removal.expectedRevision },
               }),
             );
-            update({
+            context.update({
               removal: null,
               ...(state.projects
                 ? {
@@ -823,30 +996,33 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
                 query: { expectedRevision: removal.expectedRevision },
               }),
             );
-            update({ removal: null });
-            replacePlacement(removal.projectId, null, removal);
+            context.update({ removal: null });
+            replacePlacement(context, removal.projectId, null, removal);
             return;
           }
         }
       }),
 
-    register: (input: {
-      readonly name: string;
-      readonly git: ConnectRegistryGitDraft;
-      readonly desiredSelection: ReadonlyArray<LibrarySelectionEntry>;
-      readonly placement: {
-        readonly environmentId: EnvironmentId;
-        readonly localProjectId: ProjectId;
-        readonly kind: ConnectRegistryPlacementKind;
-      } | null;
-    }) =>
-      run(async (context) => {
-        if (!ready()) return;
+    register: (
+      scopeVersion: number,
+      input: {
+        readonly name: string;
+        readonly git: ConnectRegistryGitDraft;
+        readonly desiredSelection: ReadonlyArray<LibrarySelectionEntry>;
+        readonly placement: {
+          readonly environmentId: EnvironmentId;
+          readonly localProjectId: ProjectId;
+          readonly kind: ConnectRegistryPlacementKind;
+        } | null;
+      },
+    ) =>
+      run(scopeVersion, async (context) => {
+        if (!canManage()) return;
         const name = parseName(input.name);
         const gitReference = parseGit(input.git);
         const projectId =
           state.registrationId ?? decodeProjectId(options.newProjectId().toLowerCase());
-        update({ registrationId: projectId });
+        context.update({ registrationId: projectId });
         const registered = await context.call((api, headers) =>
           api.registerProject({
             headers,
@@ -876,20 +1052,23 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
           );
           project = { ...project, placements: [...project.placements, linked.placement] };
         }
-        update({ registrationId: null });
-        upsertProject(project);
+        context.update({ registrationId: null });
+        upsertProject(context, project);
       }),
-    cancelRegistration: () => {
-      if (!state.busy) update({ registrationId: null, error: null });
+    cancelRegistration: (scopeVersion: number) => {
+      if (isCurrent(scopeVersion) && !state.busy) update({ registrationId: null, error: null });
     },
-    link: (input: {
-      readonly projectId: ConnectRegistryProjectId;
-      readonly environmentId: EnvironmentId;
-      readonly localProjectId: ProjectId;
-      readonly kind: ConnectRegistryPlacementKind;
-    }) =>
-      run(async (context) => {
-        if (!ready()) return;
+    link: (
+      scopeVersion: number,
+      input: {
+        readonly projectId: ConnectRegistryProjectId;
+        readonly environmentId: EnvironmentId;
+        readonly localProjectId: ProjectId;
+        readonly kind: ConnectRegistryPlacementKind;
+      },
+    ) =>
+      run(scopeVersion, async (context) => {
+        if (!canManage()) return;
         const linked = await context.call((api, headers) =>
           api.putPlacement({
             headers,
@@ -901,16 +1080,19 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
             payload: { expectedRevision: 0, kind: input.kind, observation: null },
           }),
         );
-        replacePlacement(input.projectId, linked.placement, input);
+        replacePlacement(context, input.projectId, linked.placement, input);
       }),
-    reportObservation: (input: {
-      readonly projectId: ConnectRegistryProjectId;
-      readonly environmentId: EnvironmentId;
-      readonly localProjectId: ProjectId;
-      readonly savedEntries: ReadonlyArray<LibrarySelectionEntry>;
-    }) =>
-      run(async (context) => {
-        if (!ready()) return;
+    reportObservation: (
+      scopeVersion: number,
+      input: {
+        readonly projectId: ConnectRegistryProjectId;
+        readonly environmentId: EnvironmentId;
+        readonly localProjectId: ProjectId;
+        readonly savedEntries: ReadonlyArray<LibrarySelectionEntry>;
+      },
+    ) =>
+      run(scopeVersion, async (context) => {
+        if (!canManage()) return;
         const project = state.projects?.items.find((entry) => entry.projectId === input.projectId);
         const placement = project?.placements.find(
           (entry) =>
@@ -941,38 +1123,45 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
             }),
           ),
         );
-        replacePlacement(input.projectId, updated.placement, input);
+        replacePlacement(context, input.projectId, updated.placement, input);
       }),
 
-    beginEdit: (projectId: ConnectRegistryProjectId) => {
+    beginEdit: (scopeVersion: number, projectId: ConnectRegistryProjectId) => {
+      if (!isCurrent(scopeVersion) || !canManage() || state.busy) return;
       const project = state.projects?.items.find((entry) => entry.projectId === projectId);
-      if (!state.busy && project) update({ draft: draftFrom(project), error: null });
+      if (project) update({ draft: draftFrom(project), error: null });
     },
-    editDraft: (patch: Partial<Pick<ConnectRegistryProjectDraft, "name" | "git" | "entries">>) => {
-      if (!state.busy && state.draft) update({ draft: { ...state.draft, ...patch } });
+    editDraft: (
+      scopeVersion: number,
+      patch: Partial<Pick<ConnectRegistryProjectDraft, "name" | "git" | "entries">>,
+    ) => {
+      if (isCurrent(scopeVersion) && !state.busy && state.draft) {
+        update({ draft: { ...state.draft, ...patch } });
+      }
     },
-    addDraftEntry: (entry: LibrarySelectionEntry) => {
+    addDraftEntry: (scopeVersion: number, entry: LibrarySelectionEntry) => {
+      if (!isCurrent(scopeVersion)) return;
       const draft = state.draft;
       if (state.busy || !draft) return;
       const key = selectionKey(entry);
       if (draft.entries.some((existing) => selectionKey(existing) === key)) return;
       update({ draft: { ...draft, entries: [...draft.entries, entry] } });
     },
-    removeDraftEntry: (index: number) => {
+    removeDraftEntry: (scopeVersion: number, index: number) => {
+      if (!isCurrent(scopeVersion) || state.busy || !state.draft) return;
       const draft = state.draft;
-      if (state.busy || !draft) return;
       update({
         draft: { ...draft, entries: draft.entries.filter((_, position) => position !== index) },
       });
     },
-    cancelEdit: () => {
-      if (!state.busy) update({ draft: null, error: null });
+    cancelEdit: (scopeVersion: number) => {
+      if (isCurrent(scopeVersion) && !state.busy) update({ draft: null, error: null });
     },
-    saveDraft: () =>
-      run(async (context) => {
-        const draft = state.draft;
-        const project = state.projects?.items.find((entry) => entry.projectId === draft?.projectId);
-        if (!ready() || !draft || !project) return;
+    saveDraft: (scopeVersion: number, draft: ConnectRegistryProjectDraft) =>
+      run(scopeVersion, async (context) => {
+        if (!canManage() || state.draft !== draft) return;
+        const project = state.projects?.items.find((entry) => entry.projectId === draft.projectId);
+        if (!project) return;
         const name = parseName(draft.name);
         const gitReference = parseGit(draft.git);
         const nameChanged = name !== project.name;
@@ -984,7 +1173,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
           !selectionChanged &&
           draft.baseRevision === project.revision
         ) {
-          update({ draft: null });
+          context.update({ draft: null });
           return;
         }
         const result = await context.call((api, headers) =>
@@ -999,19 +1188,18 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
             },
           }),
         );
-        update({ draft: null });
-        upsertProject(result.project);
+        context.update({ draft: null });
+        upsertProject(context, result.project);
       }),
     /** Discards the draft and reloads the stored record after a compare-and-set conflict. */
-    reloadDraft: () =>
-      run(async (context) => {
-        const draft = state.draft;
-        if (!ready() || !draft) return;
+    reloadDraft: (scopeVersion: number, draft: ConnectRegistryProjectDraft) =>
+      run(scopeVersion, async (context) => {
+        if (!canManage() || state.draft !== draft) return;
         const result = await context.call((api, headers) =>
           api.getProject({ headers, params: { projectId: draft.projectId } }),
         );
-        upsertProject(result.project);
-        update({ draft: draftFrom(result.project) });
+        upsertProject(context, result.project);
+        context.update({ draft: draftFrom(result.project) });
       }),
   };
 }

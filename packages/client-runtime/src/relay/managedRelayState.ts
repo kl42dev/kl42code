@@ -1,5 +1,6 @@
 import type { EnvironmentId } from "@t3tools/contracts";
 import { RelayAuthInvalidError } from "@t3tools/contracts/relay";
+import type { WsConnectAccount } from "@t3tools/contracts/wsConnectAuth";
 import { decodeRelayJwt } from "@t3tools/shared/relayJwt";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -33,6 +34,8 @@ interface HostedManagedRelaySession {
 interface WsConnectManagedRelaySession {
   readonly kind: "ws-connect";
   readonly accountId: string;
+  readonly registryOrigin?: string;
+  readonly registryRole?: WsConnectAccount["role"];
   readonly readAccessToken: () => Effect.Effect<string | null>;
   readonly onUnauthorized: (token: string) => void;
 }

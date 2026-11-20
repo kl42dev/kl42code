@@ -188,12 +188,14 @@ export function createWsConnectSessionController({
     const changedToken = token !== active?.token;
     active = { token, expiresAtMillis };
     canRestore = false;
-    if (changedToken) {
+    if (changedToken) rejectedDuringChange = false;
+    if (changedToken || previousAccount?.role !== account.role) {
       const issued = revision;
-      rejectedDuringChange = false;
       registry.set(managedRelaySessionAtom, {
         kind: "ws-connect",
         accountId: account.userId,
+        registryOrigin: origin,
+        registryRole: account.role,
         readAccessToken: () =>
           Clock.currentTimeMillis.pipe(
             Effect.map((now) => {

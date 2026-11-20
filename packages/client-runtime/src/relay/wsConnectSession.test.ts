@@ -74,7 +74,11 @@ describe("WS Connect account session", () => {
         expect(state()).toMatchObject({ account: admin, users: null });
         expect(JSON.stringify(state())).not.toContain(firstToken);
         const relay = relaySession();
-        expect(relay?.accountId).toBe(admin.userId);
+        expect(relay).toMatchObject({
+          accountId: admin.userId,
+          registryOrigin: origin,
+          registryRole: "admin",
+        });
         expect(
           yield* relay?.kind === "ws-connect" ? relay.readAccessToken() : Effect.succeed(null),
         ).toBe(firstToken);
@@ -255,6 +259,7 @@ describe("WS Connect account session", () => {
 
     expect(relaySession()).toBeNull();
     await controller.refreshSession();
+    const restoredSession = relaySession();
     expect(fetch).toHaveBeenNthCalledWith(
       1,
       `${origin}/v1/ws-connect/auth/session`,
@@ -266,6 +271,8 @@ describe("WS Connect account session", () => {
     await controller.listUsers();
     await controller.refreshSession();
     expect(state()).toMatchObject({ account: updated, users: null });
+    expect(relaySession()).not.toBe(restoredSession);
+    expect(relaySession()).toMatchObject({ registryOrigin: origin, registryRole: "member" });
     await controller.refreshSession();
     expect(state()).toMatchObject({ account: null, error: "sessionExpired", users: null });
     expect(relaySession()).toBeNull();

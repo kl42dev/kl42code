@@ -4,12 +4,14 @@ import type {
   ConnectRegistryState,
   ConnectRegistryWorkflow,
 } from "@t3tools/client-runtime/state/connectRegistry";
+import type { ConnectRegistrySpace } from "@t3tools/contracts/connectRegistry";
 import type { LibraryRevisionFile } from "@t3tools/contracts/library";
 import { useGT } from "gt-react-native";
 import { View } from "react-native";
 
 import { AppText as Text } from "../../../components/ui/AppText";
 import { Button } from "../../../components/ui/Button";
+import { SegmentedControl } from "../../../components/ui/SegmentedControl";
 
 function useAvailabilityText() {
   const gt = useGT();
@@ -51,8 +53,16 @@ function useFailureText() {
       case "unauthorized":
       case "offline":
         return availability(failure.kind);
+      case "team-unavailable":
+        return gt("This relay no longer offers Team Library. Check Private Library to continue.");
+      case "space-forbidden":
+        return gt("This account cannot perform that action in the selected Library space.");
+      case "origin-changed":
+        return gt("The Connect relay changed. Check the registry again.");
       case "not-found":
-        return gt("That registry record no longer exists. Refresh and try again.");
+        return failure.resource === "revision"
+          ? gt("That revision is missing from the selected Library space.")
+          : gt("That registry record no longer exists. Refresh and try again.");
       case "conflict":
         switch (failure.reason) {
           case "revision_mismatch":
@@ -97,6 +107,47 @@ function useFailureText() {
         return gt("Registry request failed. Refresh and try again.");
     }
   };
+}
+
+export function useRegistrySpaceLabel() {
+  const gt = useGT();
+  return (space: ConnectRegistrySpace) =>
+    space === "team" ? gt("Team Library") : gt("Private Library");
+}
+
+export function RegistrySpacePicker(props: {
+  readonly state: ConnectRegistryState;
+  readonly onSelect: (space: ConnectRegistrySpace) => void;
+}) {
+  const gt = useGT();
+  const label = useRegistrySpaceLabel();
+  if (!props.state.teamAvailable) return null;
+  return (
+    <View className="gap-2">
+      <Text className="text-xs text-foreground-muted">{gt("Library space")}</Text>
+      <SegmentedControl
+        options={[
+          { value: "private", label: label("private") },
+          { value: "team", label: label("team") },
+        ]}
+        selected={props.state.space}
+        onSelect={props.onSelect}
+      />
+    </View>
+  );
+}
+
+export function RegistryManagementNotice({ state }: { readonly state: ConnectRegistryState }) {
+  const gt = useGT();
+  if (state.space !== "team" || state.canManage || state.availability.status !== "ready")
+    return null;
+  return (
+    <Text className="text-xs text-foreground-muted">
+      {gt(
+        "Only team administrators can change registry projects and placements or remove published revisions.",
+      )}
+    </Text>
+  );
 }
 
 export function ConnectRegistryStatus(props: {
@@ -145,6 +196,7 @@ export function RegistryRemovalConfirm(props: {
   readonly workflow: ConnectRegistryWorkflow;
 }) {
   const gt = useGT();
+  const spaceLabel = useRegistrySpaceLabel();
   const removal = props.state.removal;
   if (!removal) return null;
   const description =
@@ -168,19 +220,22 @@ export function RegistryRemovalConfirm(props: {
           );
   return (
     <View className="gap-2 rounded-xl border border-border-subtle p-3">
+      <Text className="text-xs text-foreground-muted">{spaceLabel(props.state.space)}</Text>
       <Text selectable className="text-sm text-foreground">
         {description}
       </Text>
       <Button
         tone="danger"
-        disabled={props.state.busy}
-        onPress={() => void props.workflow.confirmRemoval()}
+        disabled={
+          props.state.busy || props.state.availability.status !== "ready" || !props.state.canManage
+        }
+        onPress={() => void props.workflow.confirmRemoval(props.state.scopeVersion, removal)}
         label={removal.kind === "placement" ? gt("Unlink") : gt("Remove")}
       />
       <Button
         tone="secondary"
         disabled={props.state.busy}
-        onPress={props.workflow.cancelRemoval}
+        onPress={() => props.workflow.cancelRemoval(props.state.scopeVersion)}
         label={gt("Keep")}
       />
     </View>
