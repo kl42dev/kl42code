@@ -691,6 +691,8 @@ export type ServerEventLoopStall = typeof ServerEventLoopStall.Type;
 export const ServerConfig = Schema.Struct({
   libraryPortable: Schema.optionalKey(Schema.Literal(1)),
   libraryManagement: Schema.optionalKey(Schema.Literal(1)),
+  /** `library.inspectSource`/`library.importSource` accept public GitHub sources. */
+  librarySources: Schema.optionalKey(Schema.Literal(1)),
   environment: ExecutionEnvironmentDescriptor,
   auth: ServerAuthDescriptor,
   cwd: TrimmedNonEmptyString,

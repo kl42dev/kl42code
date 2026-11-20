@@ -1,5 +1,6 @@
 import * as LibraryTransfer from "./library/LibraryTransfer.ts";
 import * as LibraryManagement from "./library/LibraryManagement.ts";
+import * as LibrarySources from "./library/LibrarySources.ts";
 import * as ProjectSetupService from "./project/ProjectSetupService.ts";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
@@ -857,6 +858,7 @@ const layerUnusedConfigRpcServices = Layer.mergeAll(
   Layer.mock(ProjectSetupService.ProjectSetupService)({}),
   Layer.mock(LibraryManagement.LibraryManagement)({}),
   Layer.mock(LibraryTransfer.LibraryTransfer)({}),
+  Layer.mock(LibrarySources.LibrarySources)({}),
   Layer.mock(ProjectStore.ProjectStoreV2)({}),
   Layer.mock(ProviderAuthService.ProviderAuthService)({}),
   Layer.mock(ProviderInstallation.ProviderInstallation)({}),

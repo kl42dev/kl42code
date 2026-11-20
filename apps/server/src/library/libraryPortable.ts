@@ -47,6 +47,13 @@ const CREDENTIAL_NAMES = new Set([
   "oauth.json",
 ]);
 
+/** A path segment no portable revision may contain: credential-like names and VCS/OS metadata. */
+export const isUnportableSegment = (name: string) =>
+  isSensitiveName(name) ||
+  CREDENTIAL_NAMES.has(name.toLowerCase()) ||
+  name.toLowerCase() === ".git" ||
+  name.toLowerCase() === ".ds_store";
+
 const decode = Schema.decodeEffect(LibraryPortableRevision, { onExcessProperty: "error" });
 
 export const checkPortableFiles = Effect.fn("PackageLibrary.checkPortableFiles")(function* (
@@ -60,17 +67,7 @@ export const checkPortableFiles = Effect.fn("PackageLibrary.checkPortableFiles")
   if (checkLibraryPortableFileTable(files) !== null || !isScannableFileTable(files))
     return yield* new LibraryPortableInvalidError({ reason: "table" });
   for (const file of files) {
-    if (
-      file.path
-        .split("/")
-        .some(
-          (name) =>
-            isSensitiveName(name) ||
-            CREDENTIAL_NAMES.has(name.toLowerCase()) ||
-            name.toLowerCase() === ".git" ||
-            name.toLowerCase() === ".ds_store",
-        )
-    )
+    if (file.path.split("/").some(isUnportableSegment))
       return yield* new LibraryPortableInvalidError({ reason: "credential-name" });
   }
 });

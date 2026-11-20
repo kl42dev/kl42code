@@ -15,8 +15,11 @@ import {
   type LibrarySourceInspection,
 } from "@t3tools/contracts/library";
 import type { LibraryPortableRevision } from "@t3tools/contracts/libraryPortable";
-import { verifyPortableRevision, checkPortableFiles } from "./libraryPortable.ts";
-import type { LibraryPortableInvalidError } from "./libraryPortable.ts";
+import {
+  checkPortableFiles,
+  LibraryPortableInvalidError,
+  verifyPortableRevision,
+} from "./libraryPortable.ts";
 import type { ProjectId } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -67,6 +70,12 @@ export interface LibraryOpenedRevision {
   readonly readFile: (path: string) => Effect.Effect<Uint8Array, RevisionFileReadError>;
 }
 
+/** One file of a remote source held in memory; `file` was computed from `bytes`. */
+export interface LibrarySourceFile {
+  readonly file: LibraryRevisionFile;
+  readonly bytes: Uint8Array;
+}
+
 /** A project's lock recomputed from its saved entries and verified manifests. */
 export interface LibraryResolvedProjectSelection {
   readonly projectId: ProjectId;
@@ -110,6 +119,29 @@ export class PackageLibrary extends Context.Service<
       readonly packageId: LibraryPackageId;
       readonly revisionId: LibraryRevisionId;
       readonly revision: LibraryPortableRevision;
+    }) => Effect.Effect<
+      LibraryIngestResult,
+      | LibraryPortableInvalidError
+      | LibraryScanError
+      | LibrarySourceChangedError
+      | LibraryRevisionCorruptError
+      | LibraryStorageError
+    >;
+    /**
+     * Builds the revision for in-memory files from a remote source without storing anything. The
+     * table must already be portable; `t3-package.json` must be one of the files.
+     */
+    readonly inspectFiles: (input: {
+      readonly files: ReadonlyArray<LibrarySourceFile>;
+    }) => Effect.Effect<
+      Omit<LibrarySourceInspection, "sourcePath">,
+      LibraryPortableInvalidError | LibraryManifestInvalidError | LibraryStorageError
+    >;
+    /** Stores in-memory files as a revision, recording `source` as its local provenance. */
+    readonly importFiles: (input: {
+      readonly files: ReadonlyArray<LibrarySourceFile>;
+      readonly expectedRevisionId: LibraryRevisionId;
+      readonly source: LibraryRevisionLocalState["source"];
     }) => Effect.Effect<
       LibraryIngestResult,
       | LibraryPortableInvalidError
@@ -474,7 +506,7 @@ const make = Effect.gen(function* () {
         bytes: Uint8Array,
       ) => Effect.Effect<void, LibraryStorageError>,
     ) => Effect.Effect<ScannedSource, LibraryScanError | LibraryStorageError>,
-    portable = false,
+    source: LibraryRevisionLocalState["source"],
   ) {
     // Every write below holds the mutex, so anything left in tmp is from an interrupted earlier run.
     yield* removeBestEffort(tmpDir);
@@ -544,7 +576,7 @@ const make = Effect.gen(function* () {
             prettyJson(
               encodeLocalState({
                 revisionId: revision.revisionId,
-                source: portable ? { kind: "portable" } : { kind: "directory", path: sourcePath },
+                source,
                 importedAt: DateTime.formatIso(yield* DateTime.now),
               }),
             ),
@@ -582,7 +614,10 @@ const make = Effect.gen(function* () {
   const importDirectory: PackageLibrary["Service"]["importDirectory"] = Effect.fn(
     "PackageLibrary.importDirectory",
   )(({ sourcePath, expectedRevisionId }) =>
-    ingest(sourcePath, expectedRevisionId, (stage) => scanSourceDirectory(sourcePath, stage)),
+    ingest(sourcePath, expectedRevisionId, (stage) => scanSourceDirectory(sourcePath, stage), {
+      kind: "directory",
+      path: sourcePath,
+    }),
   );
 
   const exportPortable: PackageLibrary["Service"]["exportPortable"] = Effect.fn(
@@ -630,7 +665,56 @@ const make = Effect.gen(function* () {
           excluded: [],
         };
       }),
-      true,
+      { kind: "portable" },
+    );
+  });
+
+  // Every member's record must describe its bytes, and the table must be portable, before any
+  // revision is derived from it.
+  const checkSourceFiles = Effect.fn("PackageLibrary.checkSourceFiles")(function* (
+    files: ReadonlyArray<LibrarySourceFile>,
+  ) {
+    yield* checkPortableFiles(files.map((entry) => entry.file));
+    for (const { file, bytes } of files) {
+      if (bytes.byteLength !== file.size || sha256Digest(bytes) !== file.sha256)
+        return yield* new LibraryPortableInvalidError({ reason: "digest" });
+    }
+    const manifest = files.find((entry) => entry.file.path === LIBRARY_PACKAGE_MANIFEST_FILE);
+    return {
+      root: "remote",
+      files: files.map((entry) => entry.file),
+      manifestBytes: manifest?.bytes ?? null,
+      totalBytes: files.reduce((sum, entry) => sum + entry.file.size, 0),
+      excluded: [],
+    } satisfies ScannedSource;
+  });
+
+  const inspectFiles: PackageLibrary["Service"]["inspectFiles"] = Effect.fn(
+    "PackageLibrary.inspectFiles",
+  )(function* ({ files }) {
+    const scanned = yield* checkSourceFiles(files);
+    const revision = yield* toInspection("remote", scanned);
+    return {
+      revision,
+      totalBytes: scanned.totalBytes,
+      excluded: [],
+      alreadyImported: yield* recordExists(revision),
+      sameVersionRevisions: yield* sameVersionRevisions(revision),
+    };
+  });
+
+  const importFiles: PackageLibrary["Service"]["importFiles"] = Effect.fn(
+    "PackageLibrary.importFiles",
+  )(function* ({ files, expectedRevisionId, source }) {
+    const scanned = yield* checkSourceFiles(files);
+    return yield* ingest(
+      "remote",
+      expectedRevisionId,
+      Effect.fn("PackageLibrary.stageSourceFiles")(function* (stage) {
+        for (const { file, bytes } of files) yield* stage(file, bytes);
+        return scanned;
+      }),
+      source,
     );
   });
 
@@ -820,6 +904,8 @@ const make = Effect.gen(function* () {
   return PackageLibrary.of({
     exportPortable,
     importPortable,
+    inspectFiles,
+    importFiles,
     inspectDirectory,
     importDirectory,
     listPackages,

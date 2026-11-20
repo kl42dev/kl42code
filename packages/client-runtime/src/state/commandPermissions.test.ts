@@ -701,6 +701,8 @@ it.effect.each([
   },
   { method: WS_METHODS.libraryImport, required: [AuthFilesystemReadScope, AuthSettingsWriteScope] },
   { method: WS_METHODS.libraryCommitSelection, required: [AuthSettingsWriteScope] },
+  { method: WS_METHODS.libraryInspectSource, required: [AuthSettingsWriteScope] },
+  { method: WS_METHODS.libraryImportSource, required: [AuthSettingsWriteScope] },
 ])("checks distinct Library grants on the destination for $method", ({ method, required }) =>
   Effect.gen(function* () {
     const registry = yield* setup;

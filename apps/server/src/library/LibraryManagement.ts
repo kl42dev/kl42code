@@ -10,7 +10,7 @@ import { checkPortableFiles } from "./libraryPortable.ts";
 import * as PackageLibrary from "./PackageLibrary.ts";
 
 // The wire error deliberately contains no cause, source path, defect text or stored payload.
-const wireError = (error: {
+export const wireError = (error: {
   readonly _tag: string;
   readonly reason?: unknown;
   readonly actualGeneration?: number;

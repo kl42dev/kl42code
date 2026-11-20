@@ -180,6 +180,43 @@ export const LibraryPackageRevision = Schema.Struct({
 });
 export type LibraryPackageRevision = typeof LibraryPackageRevision.Type;
 
+const GITHUB_REF_SEGMENT = /^(?!\.)(?!.*\.lock$)(?!.*\.\.)[A-Za-z0-9._+@-]+$/;
+
+/** A git ref name as a GitHub tree URL spells it; a subset of git's rules without escapes. */
+export function isGithubRefName(value: string): boolean {
+  return (
+    value.length > 0 &&
+    value.length <= 255 &&
+    value.split("/").every((segment) => GITHUB_REF_SEGMENT.test(segment))
+  );
+}
+
+/**
+ * An exact public GitHub subtree. `ref` is what the user named; `commit` is what it resolved to
+ * when inspected. Carries no credentials and is safe to show.
+ */
+export const LibraryGithubSource = Schema.Struct({
+  kind: Schema.Literal("github"),
+  owner: Schema.String.check(Schema.isPattern(/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/)),
+  repo: Schema.String.check(
+    Schema.isPattern(/^(?!\.\.?$)[A-Za-z0-9._-]{1,100}$/),
+    Schema.makeFilter((value: string) => !value.toLowerCase().endsWith(".git"), {
+      expected: "a repository name without the .git suffix",
+    }),
+  ),
+  ref: Schema.String.check(Schema.makeFilter(isGithubRefName, { expected: "a git ref name" })),
+  commit: Schema.String.check(Schema.isPattern(/^[0-9a-f]{40}$/)),
+  /** Subtree inside the repository; empty for the repository root. */
+  path: Schema.String.check(
+    Schema.makeFilter((value: string) => value === "" || isPortablePackagePath(value), {
+      expected: "an empty or relative repository path",
+    }),
+  ),
+  /** `claude-distribution` marks an author's Claude Code build of a package, chosen explicitly. */
+  layout: Schema.Literals(["package", "claude-distribution"]),
+});
+export type LibraryGithubSource = typeof LibraryGithubSource.Type;
+
 /** Environment-local provenance of a revision. Not transferable. */
 export const LibraryRevisionLocalState = Schema.Struct({
   revisionId: LibraryRevisionId,
@@ -189,6 +226,7 @@ export const LibraryRevisionLocalState = Schema.Struct({
       path: Schema.String,
     }),
     Schema.Struct({ kind: Schema.Literal("portable") }),
+    LibraryGithubSource,
   ]),
   importedAt: IsoDateTime,
 });
