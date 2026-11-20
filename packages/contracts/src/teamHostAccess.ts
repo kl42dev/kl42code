@@ -117,9 +117,14 @@ export const TeamHostEnrollResult = Schema.Struct({
 });
 export type TeamHostEnrollResult = typeof TeamHostEnrollResult.Type;
 
-export const TeamHostState = Schema.Struct({ enrollment: Schema.NullOr(TeamHostEnrollment) });
+export const TeamHostState = Schema.Struct({
+  enrollment: Schema.NullOr(TeamHostEnrollment),
+  hostKeyThumbprint: JwkThumbprint,
+});
 export type TeamHostState = typeof TeamHostState.Type;
 export const TeamHostUnenrollRequest = Schema.Struct({ enrollmentId: TeamHostEnrollmentId });
+export const TeamHostUnenrollResult = Schema.Struct({ enrollment: Schema.Null });
+export type TeamHostUnenrollResult = typeof TeamHostUnenrollResult.Type;
 
 export const TeamHostSession = Schema.Struct({
   enrollmentId: TeamHostEnrollmentId,

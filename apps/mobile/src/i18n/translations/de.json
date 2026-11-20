@@ -449,5 +449,7 @@
   "ef9bf8fd3a5468af": "Registrierung beim Relay abschließen",
   "f531ef41a4a359a7": "Arbeitsbereich öffnen",
   "fa80e9264c6b385c": "Das Konto oder die Hostverbindung hat sich geändert. Aktualisiere den Status und starte eine neue Prüfung.",
-  "fe8ed6127f1d8a28": "Erneut versuchen"
+  "fe8ed6127f1d8a28": "Erneut versuchen",
+  "15b0addf8989a428": "Der Host hat diese Registrierung genehmigt. Hebe die Verknüpfung am Host auf, um die Prüfung neu zu starten.",
+  "c743444a1fdfb13f": "Ich habe diesen Fingerabdruck mit dem auf dem Host angezeigten Fingerabdruck verglichen."
 }

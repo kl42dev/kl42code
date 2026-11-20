@@ -15,8 +15,10 @@ import {
   teamHostEnvironmentAudience,
 } from "@t3tools/contracts/teamHostAccess";
 import { isLocalLoopbackHost } from "@t3tools/shared/hostClassification";
+import { importRelayPublicKey, verifyCompactRelaySignature } from "@t3tools/shared/relayJwt";
 import type * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
+import * as Jwk from "effect/jose/Jwk";
 import * as Jwt from "effect/jose/Jwt";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
@@ -36,7 +38,7 @@ import {
 } from "../state/runtime.ts";
 import type { createEnvironmentSessionAtoms } from "../state/session.ts";
 import { TeamHostAdminError, type TeamHostTrustedAdmin } from "./teamHostAdmin.ts";
-import { readTeamHostChallenge, teamHostKeyFingerprint } from "./teamHostAdminRelay.ts";
+import { readTeamHostChallenge } from "./teamHostAdminRelay.ts";
 
 type SessionAtoms = Pick<
   ReturnType<typeof createEnvironmentSessionAtoms>,
@@ -235,12 +237,9 @@ export function createTeamHostTrustedAdmin<R, E>(input: {
           method: "GET",
           url: (urls) => urls.state(),
           request: ({ client, headers }) => client.state({ headers }),
-        }).pipe(
-          Effect.map(({ enrollment }) => enrollment),
-          Effect.mapError((error) => hostRequestFailure(error)),
-        ),
+        }).pipe(Effect.mapError((error) => hostRequestFailure(error))),
       ),
-    accept: (assertCurrent, challenge, approval) =>
+    accept: (assertCurrent, challenge, approval, expectedHostKey) =>
       connection.run(
         assertCurrent,
         Effect.gen(function* () {
@@ -268,8 +267,6 @@ export function createTeamHostTrustedAdmin<R, E>(input: {
           );
           const audience = teamHostEnvironmentAudience(environmentId);
           if (
-            decoded.protectedHeader.typ !== TEAM_HOST_ENROLLMENT_TYP ||
-            decoded.protectedHeader.alg !== "EdDSA" ||
             proof.iss !== audience ||
             proof.aud !== challenge.relayIssuer ||
             proof.sub !== environmentId ||
@@ -278,6 +275,9 @@ export function createTeamHostTrustedAdmin<R, E>(input: {
             proof.teamId !== challenge.teamId ||
             proof.accountId !== request.sub ||
             proof.challengeId !== request.jti ||
+            proof.jti !== challenge.enrollmentId ||
+            proof.iat !== request.iat ||
+            proof.exp !== request.exp ||
             proof.relayKeyThumbprint !== challenge.relayKeyThumbprint ||
             proof.profile !== approval.profile ||
             proof.origins.length !== approval.origins.length ||
@@ -285,8 +285,10 @@ export function createTeamHostTrustedAdmin<R, E>(input: {
           ) {
             return yield* new TeamHostAdminError({ reason: "reviewMismatch" });
           }
-          const hostKeyThumbprint = yield* teamHostKeyFingerprint(proof.environmentPublicKey).pipe(
-            Effect.mapError(() => new TeamHostAdminError({ reason: "reviewMismatch" })),
+          const hostKeyThumbprint = yield* verifyTeamHostProof(
+            accepted.proof,
+            proof.environmentPublicKey,
+            expectedHostKey,
           );
           return { ...accepted, hostKeyThumbprint };
         }),
@@ -306,3 +308,18 @@ export function createTeamHostTrustedAdmin<R, E>(input: {
       ),
   };
 }
+
+const verifyTeamHostProof = Effect.fn("teamHostAdmin.verifyHostProof")(
+  function* (proof: Redacted.Redacted<string>, publicKeyPem: string, expectedHostKey: string) {
+    const key = yield* importRelayPublicKey(publicKeyPem);
+    const hostKeyThumbprint = yield* Jwk.thumbprint(key);
+    if (
+      hostKeyThumbprint !== expectedHostKey ||
+      !(yield* verifyCompactRelaySignature(proof, key, TEAM_HOST_ENROLLMENT_TYP))
+    ) {
+      return yield* new TeamHostAdminError({ reason: "reviewMismatch" });
+    }
+    return hostKeyThumbprint;
+  },
+  Effect.mapError(() => new TeamHostAdminError({ reason: "reviewMismatch" })),
+);

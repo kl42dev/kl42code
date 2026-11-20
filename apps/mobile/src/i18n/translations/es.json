@@ -449,5 +449,7 @@
   "ef9bf8fd3a5468af": "Completar el registro en el relé",
   "f531ef41a4a359a7": "Abrir espacio de trabajo",
   "fa80e9264c6b385c": "La cuenta o la conexión con el servidor ha cambiado. Actualiza e inicia una nueva revisión.",
-  "fe8ed6127f1d8a28": "Volver a intentar"
+  "fe8ed6127f1d8a28": "Volver a intentar",
+  "15b0addf8989a428": "El host aprobó este registro. Desvincúlalo del host para iniciar una nueva revisión.",
+  "c743444a1fdfb13f": "Comparé esta huella digital con la que se muestra en el host."
 }

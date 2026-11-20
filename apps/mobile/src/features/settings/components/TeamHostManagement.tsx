@@ -51,7 +51,7 @@ const controllerAtom = Atom.make((get) => {
           }),
       })
     : null;
-});
+}).pipe(Atom.keepAlive);
 
 export function TeamHostManagement({
   users,

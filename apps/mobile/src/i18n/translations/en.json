@@ -449,5 +449,7 @@
   "ef9bf8fd3a5468af": "Complete relay enrollment",
   "f531ef41a4a359a7": "Open workspace",
   "fa80e9264c6b385c": "The account or host connection changed. Refresh and start a new review.",
-  "fe8ed6127f1d8a28": "Try again"
+  "fe8ed6127f1d8a28": "Try again",
+  "15b0addf8989a428": "The host approved this enrollment. Unlink it from the host to start a new review.",
+  "c743444a1fdfb13f": "I compared this fingerprint with the one shown on the host."
 }

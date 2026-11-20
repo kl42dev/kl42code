@@ -26,9 +26,7 @@ export function readTeamHostRelayErrorCode(error: unknown) {
     : null;
 }
 
-export const teamHostKeyFingerprint = Effect.fn("teamHostAdmin.keyFingerprint")(function* (
-  pem: string,
-) {
+const teamHostKeyFingerprint = Effect.fn("teamHostAdmin.keyFingerprint")(function* (pem: string) {
   const key = yield* Jwk.importSpki(pem, "EdDSA");
   return yield* Jwk.thumbprint(key);
 });

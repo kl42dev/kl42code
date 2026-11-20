@@ -3,6 +3,7 @@ import {
   TeamHostEnrollment,
   teamHostEnvironmentAudience,
   TeamHostOrigins,
+  type TeamHostState,
 } from "@t3tools/contracts/teamHostAccess";
 import {
   type TeamHostCompleteEnrollmentRequest,
@@ -91,11 +92,12 @@ export interface TeamHostTrustedAdmin {
   readonly isCurrent: () => boolean;
   readonly canApproveViewer: boolean;
   readonly canApproveOperator: boolean;
-  readonly status: (assertCurrent: () => void) => Promise<TeamHostEnrollment | null>;
+  readonly status: (assertCurrent: () => void) => Promise<TeamHostState>;
   readonly accept: (
     assertCurrent: () => void,
     challenge: RelayChallenge,
     approval: ApprovedHost,
+    hostKeyThumbprint: string,
   ) => Promise<HostAcceptance>;
   readonly unlink: (assertCurrent: () => void, enrollmentId: string) => Promise<void>;
 }
@@ -124,7 +126,8 @@ interface EnrollmentReview extends ApprovedHost {
   readonly relayIssuer: string;
   readonly relayKeyThumbprint: string;
   readonly challengeExpiresAt: string;
-  readonly hostKeyThumbprint: string | null;
+  readonly hostKeyThumbprint: string;
+  readonly hostAccepted: boolean;
 }
 
 interface TeamHostAdminState {
@@ -132,7 +135,7 @@ interface TeamHostAdminState {
   readonly environmentId: EnvironmentId | null;
   readonly enrollments: ReadonlyArray<TeamHostEnrollmentRecord> | null;
   readonly relayError: TeamHostAdminErrorReason | null;
-  readonly host: { readonly enrollment: TeamHostEnrollment | null } | null;
+  readonly host: TeamHostState | null;
   readonly hostError: TeamHostAdminErrorReason | null;
   readonly grants: ReadonlyArray<TeamHostGrant> | null;
   readonly grantError: TeamHostAdminErrorReason | null;
@@ -202,6 +205,7 @@ export function createTeamHostAdminController(input: {
     readonly scope: ReturnType<typeof createTeamHostAdminScope>;
     readonly challenge: RelayChallenge;
     readonly approval: ApprovedHost;
+    readonly hostKeyThumbprint: string;
     readonly acceptance?: HostAcceptance;
   } | null = null;
 
@@ -236,12 +240,9 @@ export function createTeamHostAdminController(input: {
     return { host, scope: createTeamHostAdminScope(registry, session, host.isCurrent) };
   };
 
-  function observeHost(
-    connection: ReturnType<typeof readHost>,
-    enrollment: TeamHostEnrollment | null,
-  ) {
+  function observeHost(connection: ReturnType<typeof readHost>, hostState: TeamHostState) {
     observedHost = connection;
-    update({ host: { enrollment } });
+    update({ host: hostState });
   }
 
   async function loadHost(environmentId: EnvironmentId) {
@@ -301,7 +302,8 @@ export function createTeamHostAdminController(input: {
       await action();
     } catch (error) {
       const reason = describeError(error);
-      if (reason === "scopeChanged" || reason === "reviewMismatch") expireReview();
+      if (reason === "reviewMismatch" || (reason === "scopeChanged" && !review?.acceptance))
+        expireReview();
       if (reason === "staleVersion" || reason === "unavailable" || reason === "reviewMismatch") {
         if (errorKey === "hostError" && state.environmentId !== null)
           await loadHost(state.environmentId);
@@ -327,7 +329,7 @@ export function createTeamHostAdminController(input: {
     },
     refresh: () =>
       run(async () => {
-        if (review && !review.host.isCurrent()) expireReview();
+        if (review && !review.acceptance && !review.host.isCurrent()) expireReview();
         await Promise.all([
           loadRelay(),
           state.environmentId === null ? Promise.resolve() : loadHost(state.environmentId),
@@ -365,9 +367,9 @@ export function createTeamHostAdminController(input: {
         ) {
           throw new TeamHostAdminError({ reason: "permissionDenied" });
         }
-        const installed = await scope.run(() => host.status(scope.assertCurrent));
-        if (installed) {
-          observeHost({ host, scope }, installed);
+        const current = await scope.run(() => host.status(scope.assertCurrent));
+        observeHost({ host, scope }, current);
+        if (current.enrollment) {
           throw new TeamHostAdminError({ reason: "staleVersion" });
         }
         const challenge = await scope.relay(
@@ -391,7 +393,8 @@ export function createTeamHostAdminController(input: {
           throw new TeamHostAdminError({ reason: "reviewMismatch" });
         }
         const approval = { origins, profile };
-        review = { host, scope, challenge, approval };
+        const { hostKeyThumbprint } = current;
+        review = { host, scope, challenge, approval, hostKeyThumbprint };
         replaceEnrollment({
           environmentId,
           enrollmentId: challenge.enrollmentId,
@@ -408,20 +411,22 @@ export function createTeamHostAdminController(input: {
             relayIssuer: challenge.relayIssuer,
             relayKeyThumbprint: challenge.relayKeyThumbprint,
             challengeExpiresAt: challenge.challengeExpiresAt,
-            hostKeyThumbprint: null,
+            hostKeyThumbprint,
+            hostAccepted: false,
           },
         });
       }),
     accept: () =>
       run(async () => {
         const pending = currentReview();
-        const { host, scope, challenge, approval } = pending;
+        const { host, scope, challenge, approval, hostKeyThumbprint } = pending;
         if (pending.acceptance) return;
         const acceptance = await scope.run(() =>
-          host.accept(scope.assertCurrent, challenge, approval),
+          host.accept(scope.assertCurrent, challenge, approval, hostKeyThumbprint),
         );
         const { enrollment } = acceptance;
         if (
+          acceptance.hostKeyThumbprint !== hostKeyThumbprint ||
           enrollment.environmentId !== challenge.environmentId ||
           enrollment.enrollmentId !== challenge.enrollmentId ||
           enrollment.teamId !== challenge.teamId ||
@@ -433,22 +438,32 @@ export function createTeamHostAdminController(input: {
         ) {
           throw new TeamHostAdminError({ reason: "reviewMismatch" });
         }
-        observeHost({ host, scope }, enrollment);
+        observeHost({ host, scope }, { enrollment, hostKeyThumbprint });
         review = { ...pending, acceptance };
         update({
           review: state.review && {
             ...state.review,
-            hostKeyThumbprint: acceptance.hostKeyThumbprint,
+            hostAccepted: true,
           },
         });
       }, "hostError"),
-    complete: () =>
+    complete: (confirmedHostKeyThumbprint: string) =>
       run(async () => {
-        const { scope, host, challenge, acceptance, approval } = currentReview();
-        if (!acceptance) return;
-        const installed = await scope.run(() => host.status(scope.assertCurrent));
-        if (!installed || !sameHostEnrollment(acceptance.enrollment, installed)) {
-          observeHost({ host, scope }, installed);
+        const pending = review;
+        if (!pending?.acceptance) return;
+        const { challenge, acceptance, approval, hostKeyThumbprint } = pending;
+        const { host, scope } = pending.host.isCurrent()
+          ? pending
+          : readHost(challenge.environmentId);
+        if (confirmedHostKeyThumbprint !== hostKeyThumbprint)
+          throw new TeamHostAdminError({ reason: "reviewMismatch" });
+        const current = await scope.run(() => host.status(scope.assertCurrent));
+        observeHost({ host, scope }, current);
+        if (
+          current.hostKeyThumbprint !== hostKeyThumbprint ||
+          !current.enrollment ||
+          !sameHostEnrollment(acceptance.enrollment, current.enrollment)
+        ) {
           expireReview();
           throw new TeamHostAdminError({ reason: "staleVersion" });
         }
@@ -457,7 +472,7 @@ export function createTeamHostAdminController(input: {
             relay.complete(headers, challenge.enrollmentId, {
               expectedRevision: challenge.revision,
               proof: acceptance.proof,
-              reviewedHostKeyThumbprint: acceptance.hostKeyThumbprint,
+              reviewedHostKeyThumbprint: current.hostKeyThumbprint,
               reviewedOrigins: approval.origins,
               reviewedProfile: approval.profile,
             }),
@@ -496,7 +511,7 @@ export function createTeamHostAdminController(input: {
         const { host, scope } = observedHost;
         await scope.run(() => host.unlink(scope.assertCurrent, enrollment.enrollmentId));
         expireReview();
-        observeHost({ host, scope }, null);
+        if (state.host) observeHost({ host, scope }, { ...state.host, enrollment: null });
       }, "hostError"),
     setGrant: (
       enrollmentId: string,

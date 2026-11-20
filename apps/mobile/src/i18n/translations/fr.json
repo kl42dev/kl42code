@@ -449,5 +449,7 @@
   "ef9bf8fd3a5468af": "Terminer l’inscription auprès du relais",
   "f531ef41a4a359a7": "Ouvrir l’espace de travail",
   "fa80e9264c6b385c": "Le compte ou la connexion à l’hôte a changé. Actualisez l’état et lancez une nouvelle vérification.",
-  "fe8ed6127f1d8a28": "Réessayer"
+  "fe8ed6127f1d8a28": "Réessayer",
+  "15b0addf8989a428": "L’hôte a approuvé cet enregistrement. Dissociez-le de l’hôte pour lancer une nouvelle vérification.",
+  "c743444a1fdfb13f": "J’ai comparé cette empreinte à celle affichée sur l’hôte."
 }

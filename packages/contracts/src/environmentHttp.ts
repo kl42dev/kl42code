@@ -100,6 +100,7 @@ import {
   type TeamHostSession,
   TeamHostState,
   TeamHostUnenrollRequest,
+  TeamHostUnenrollResult,
 } from "./teamHostAccess.ts";
 
 const OptionalBearerHeaders = Schema.Struct({
@@ -1080,7 +1081,7 @@ class EnvironmentTeamHostHttpApi extends HttpApiGroup.make("teamHost")
     HttpApiEndpoint.post("unenroll", "/api/connect/team-host/unenroll", {
       headers: OptionalBearerHeaders,
       payload: TeamHostUnenrollRequest,
-      success: TeamHostState,
+      success: TeamHostUnenrollResult,
       error: [...EnvironmentHttpCloudErrors, ...EnvironmentScopedOperationErrors],
     }),
   )

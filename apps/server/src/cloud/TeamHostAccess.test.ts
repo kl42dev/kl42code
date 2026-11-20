@@ -37,6 +37,7 @@ import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpApi from "effect/http-api/HttpApi";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import * as Layer from "effect/Layer";
+import * as Jwk from "effect/jose/Jwk";
 import * as Redacted from "effect/Redacted";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
@@ -279,6 +280,20 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, TestClock.layer())
             Effect.flatMap(Schema.decodeUnknownEffect(ExecutionEnvironmentDescriptor)),
           );
           assert.equal(metadata.capabilities.teamHostAccess, 1);
+          assert.isFalse("hostKeyThumbprint" in metadata);
+          const adminStatePath = "/api/connect/team-host";
+          const adminState = yield* host.request(adminStatePath, {
+            headers: { authorization: `Bearer ${adminWithNoOperate.token}` },
+          });
+          assert.equal(adminState.status, 200);
+          assert.equal(adminState.headers.get("cache-control"), "no-store");
+          const hostKeyThumbprint = yield* Jwk.importSpki(host.hostKey, "EdDSA").pipe(
+            Effect.flatMap(Jwk.thumbprint),
+          );
+          assert.deepEqual(yield* Effect.promise(() => adminState.json()), {
+            enrollment: null,
+            hostKeyThumbprint,
+          });
           const path = "/api/connect/team-host/enroll";
           const forbidden = yield* host.adminRequest(
             path,
@@ -290,6 +305,12 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, TestClock.layer())
             method: "bearer-access-token",
             scopes: ["access:write", "orchestration:read"],
           });
+          assert.equal(
+            (yield* host.request(adminStatePath, {
+              headers: { authorization: `Bearer ${noRelay.token}` },
+            })).status,
+            403,
+          );
           assert.equal((yield* host.adminRequest(path, input, noRelay.token)).status, 403);
           assert.equal(
             (yield* host.adminRequest(path, { ...input, origins: ["https://team-host.test/path"] }))

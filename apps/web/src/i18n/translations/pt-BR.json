@@ -493,5 +493,7 @@
   "ef9bf8fd3a5468af": "Concluir o registro no relay",
   "f531ef41a4a359a7": "Abrir espaço de trabalho",
   "fa80e9264c6b385c": "A conta ou a conexão com o host mudou. Atualize e inicie uma nova revisão.",
-  "fe8ed6127f1d8a28": "Tentar novamente"
+  "fe8ed6127f1d8a28": "Tentar novamente",
+  "15b0addf8989a428": "O host aprovou este registro. Desvincule-o no host para iniciar uma nova revisão.",
+  "c743444a1fdfb13f": "Comparei esta impressão digital com a exibida no host."
 }

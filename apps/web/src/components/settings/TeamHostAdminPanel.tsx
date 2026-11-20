@@ -10,6 +10,7 @@ import { useId, useState, useSyncExternalStore } from "react";
 
 import { requestConfirmDialog } from "../../confirmDialog";
 import { Button } from "../ui/button";
+import { Checkbox } from "../ui/checkbox";
 import { Textarea } from "../ui/textarea";
 
 type AdminState = ReturnType<TeamHostAdminController["getSnapshot"]>;
@@ -117,6 +118,12 @@ export function TeamHostAdminPanel({
                   ? gt("Host linked")
                   : gt("Host unlinked")}
             </p>
+            {host ? (
+              <p>
+                {gt("Host key fingerprint")}{" "}
+                <span className="break-all font-mono">{host.hostKeyThumbprint}</span>
+              </p>
+            ) : null}
             {installed ? (
               <p className="break-all font-mono">
                 {installed.relayIssuer} · {installed.enrollmentId}
@@ -124,6 +131,16 @@ export function TeamHostAdminPanel({
             ) : null}
           </div>
           <AdminError reason={state.hostError} />
+          {!review &&
+          installed &&
+          relay?.status === "pending" &&
+          installed.enrollmentId === relay.enrollmentId ? (
+            <p className="text-xs text-muted-foreground">
+              {gt(
+                "The host approved this enrollment. Unlink it from the host to start a new review.",
+              )}
+            </p>
+          ) : null}
           {relay?.enrollment ? (
             <p className="text-xs text-muted-foreground">
               {gt("Profile ceiling")} · <ProfileLabel profile={relay.enrollment.profile} />
@@ -131,6 +148,7 @@ export function TeamHostAdminPanel({
           ) : null}
           {review ? (
             <Review
+              key={`${review.enrollmentId}:${review.hostKeyThumbprint}`}
               controller={controller}
               review={review}
               busy={busy}
@@ -280,17 +298,18 @@ function Review({
   readonly blocked: boolean;
 }) {
   const gt = useGT();
+  const [fingerprintConfirmed, setFingerprintConfirmed] = useState(false);
   return (
     <div className="min-w-0 space-y-2 border-t border-border pt-3">
       <h4 className="text-sm font-medium">
-        {review.hostKeyThumbprint ? gt("Review host acceptance") : gt("Review relay trust")}
+        {review.hostAccepted ? gt("Review host acceptance") : gt("Review relay trust")}
       </h4>
       <dl className="grid gap-x-4 gap-y-1 text-xs sm:grid-cols-[auto_minmax(0,1fr)]">
         <dt>{gt("Environment ID")}</dt>
         <dd className="break-all font-mono">{review.environmentId}</dd>
         <dt>{gt("Enrollment ID")}</dt>
         <dd className="break-all font-mono">{review.enrollmentId}</dd>
-        {!review.hostKeyThumbprint ? (
+        {!review.hostAccepted ? (
           <>
             <dt>{gt("Challenge expires")}</dt>
             <dd>
@@ -302,12 +321,8 @@ function Review({
         <dd className="break-all font-mono">{review.relayIssuer}</dd>
         <dt>{gt("Relay key fingerprint")}</dt>
         <dd className="break-all font-mono">{review.relayKeyThumbprint}</dd>
-        {review.hostKeyThumbprint ? (
-          <>
-            <dt>{gt("Host key fingerprint")}</dt>
-            <dd className="break-all font-mono">{review.hostKeyThumbprint}</dd>
-          </>
-        ) : null}
+        <dt>{gt("Host key fingerprint")}</dt>
+        <dd className="break-all font-mono">{review.hostKeyThumbprint}</dd>
         <dt>{gt("Approved HTTPS origins")}</dt>
         <dd className="break-all font-mono">
           {review.origins.map((origin) => (
@@ -320,15 +335,23 @@ function Review({
         </dd>
       </dl>
       {review.profile === "trusted-operator" ? <OperatorDetail /> : null}
+      {review.hostAccepted ? (
+        <label className="flex items-center gap-2 text-sm">
+          <Checkbox checked={fingerprintConfirmed} onCheckedChange={setFingerprintConfirmed} />
+          <span>{gt("I compared this fingerprint with the one shown on the host.")}</span>
+        </label>
+      ) : null}
       <div className="flex flex-wrap gap-2">
         <Button
           size="sm"
-          disabled={busy || blocked}
+          disabled={busy || blocked || (review.hostAccepted && !fingerprintConfirmed)}
           onClick={() =>
-            void (review.hostKeyThumbprint ? controller.complete() : controller.accept())
+            void (review.hostAccepted
+              ? controller.complete(fingerprintConfirmed ? review.hostKeyThumbprint : "")
+              : controller.accept())
           }
         >
-          {review.hostKeyThumbprint ? gt("Complete relay enrollment") : gt("Approve on host")}
+          {review.hostAccepted ? gt("Complete relay enrollment") : gt("Approve on host")}
         </Button>
         <Button size="sm" variant="outline" disabled={busy} onClick={controller.cancelReview}>
           {gt("Cancel review")}

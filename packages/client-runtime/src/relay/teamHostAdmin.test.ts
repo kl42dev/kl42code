@@ -28,6 +28,7 @@ const teamId = "team-1";
 const enrollmentId = "enrollment-1";
 const origins = ["https://lab.internal", "https://lab.netbird.cloud"];
 const challengeExpiresAt = "2026-11-20T14:00:00.000Z";
+const hostKeyThumbprint = "host-fingerprint";
 const enrollment = {
   teamId,
   environmentId,
@@ -133,7 +134,10 @@ function setup(challengeAccountId: string = user.userId) {
     isCurrent: vi.fn(() => true),
     canApproveViewer: true,
     canApproveOperator: true,
-    status: vi.fn<TeamHostTrustedAdmin["status"]>(async () => hostEnrollment),
+    status: vi.fn<TeamHostTrustedAdmin["status"]>(async () => ({
+      enrollment: hostEnrollment,
+      hostKeyThumbprint,
+    })),
     accept: vi.fn<TeamHostTrustedAdmin["accept"]>(async () => {
       hostEnrollment = enrollment;
       return {
@@ -200,14 +204,14 @@ describe("team host administration", () => {
       enrollments: [{ status: "pending" }],
     });
 
-    await controller.complete();
+    await controller.complete(hostKeyThumbprint);
     expect(controller.getSnapshot()).toMatchObject({
       host: { enrollment },
       relayError: "unavailable",
       enrollments: [{ status: "active" }],
       review: { hostKeyThumbprint: "host-fingerprint" },
     });
-    await controller.complete();
+    await controller.complete(hostKeyThumbprint);
     expect(relay.complete.mock.calls).toEqual([
       [
         { authorization: "Bearer relay-session" },
@@ -237,27 +241,63 @@ describe("team host administration", () => {
     });
   });
 
-  it("requires a fresh host review after reconnection", async () => {
+  it("preserves acceptance across a host reconnect and rechecks the current host before completion", async () => {
     const { controller, relay, host, startReview } = setup();
     await startReview();
     await controller.accept();
     host.isCurrent.mockReturnValue(false);
-    await controller.complete();
-
-    expect(relay.complete).not.toHaveBeenCalled();
-    expect(controller.getSnapshot()).toMatchObject({ review: null, relayError: "scopeChanged" });
-  });
-
-  it("checks the installed enrollment again before relaying its acceptance", async () => {
-    const { controller, relay, host, startReview } = setup();
-    await startReview();
-    await controller.accept();
-    host.status.mockResolvedValueOnce(null);
-    await controller.complete();
+    await controller.complete(hostKeyThumbprint);
 
     expect(relay.complete).not.toHaveBeenCalled();
     expect(controller.getSnapshot()).toMatchObject({
-      host: { enrollment: null },
+      review: { hostAccepted: true, hostKeyThumbprint },
+      relayError: "scopeChanged",
+    });
+    host.isCurrent.mockReturnValueOnce(false).mockReturnValue(true);
+    await controller.complete(hostKeyThumbprint);
+    expect(relay.complete).toHaveBeenCalledOnce();
+    expect(controller.getSnapshot().review).toBeNull();
+  });
+
+  it("refuses an acceptance whose key differs from the host key in the review", async () => {
+    const { controller, host, relay, startReview } = setup();
+    await startReview();
+    expect(controller.getSnapshot().review).toMatchObject({
+      hostAccepted: false,
+      hostKeyThumbprint,
+    });
+    host.accept.mockResolvedValueOnce({
+      enrollment,
+      proof: Redacted.make("different-host-proof"),
+      hostKeyThumbprint: "different-host-key",
+    });
+    await controller.accept();
+    expect(controller.getSnapshot()).toMatchObject({ review: null, hostError: "reviewMismatch" });
+    expect(relay.complete).not.toHaveBeenCalled();
+  });
+
+  it("requires explicit confirmation of the reviewed host fingerprint", async () => {
+    const { controller, relay, startReview } = setup();
+    await startReview();
+    await controller.accept();
+    await controller.complete("");
+    expect(relay.complete).not.toHaveBeenCalled();
+    expect(controller.getSnapshot()).toMatchObject({ review: null, relayError: "reviewMismatch" });
+  });
+
+  it.each([
+    { enrollment: null, hostKeyThumbprint },
+    { enrollment, hostKeyThumbprint: "changed-host-key" },
+  ])("checks both the enrollment and host key again at completion", async (staleHost) => {
+    const { controller, relay, host, startReview } = setup();
+    await startReview();
+    await controller.accept();
+    host.status.mockResolvedValueOnce(staleHost);
+    await controller.complete(hostKeyThumbprint);
+
+    expect(relay.complete).not.toHaveBeenCalled();
+    expect(controller.getSnapshot()).toMatchObject({
+      host: staleHost,
       enrollments: [{ status: "pending" }],
       review: null,
       relayError: "staleVersion",
@@ -286,7 +326,7 @@ describe("team host administration", () => {
     const { controller, relay, startReview } = setup();
     await startReview();
     await controller.accept();
-    await controller.complete();
+    await controller.complete(hostKeyThumbprint);
     await controller.setGrant(enrollmentId, user, 0, "trusted-operator");
     expect(relay.setGrant).not.toHaveBeenCalled();
 

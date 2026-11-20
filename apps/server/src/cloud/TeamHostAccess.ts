@@ -24,6 +24,7 @@ import {
   type TeamHostEnrollRequest,
   type TeamHostEnrollResult,
   type TeamHostState,
+  type TeamHostUnenrollResult,
   teamHostAllowsProfile,
   teamHostEnvironmentAudience,
 } from "@t3tools/contracts/teamHostAccess";
@@ -113,7 +114,7 @@ export class TeamHostAccess extends Context.Service<
     readonly unenroll: (
       id: TeamHostEnrollmentId,
       scopes: HostAuthority,
-    ) => Effect.Effect<TeamHostState, AdminError | TeamHostEnrollmentConflictError>;
+    ) => Effect.Effect<TeamHostUnenrollResult, AdminError | TeamHostEnrollmentConflictError>;
     readonly exchangeAssertion: (input: {
       readonly assertion: Redacted.Redacted<string>;
       readonly request: HttpServerRequest.HttpServerRequest;
@@ -171,7 +172,12 @@ const make = Effect.gen(function* () {
   const state = Effect.fn("TeamHostAccess.state")(function* (scopes: HostAuthority) {
     yield* requireAuthority(scopes);
     const enrollment = yield* enrollments.current.pipe(Effect.mapError(storageError));
-    return { enrollment: Option.getOrNull(enrollment) };
+    const hostKeyThumbprint = yield* importRelayPublicKey(signingKey.publicKey).pipe(
+      Effect.flatMap(Jwk.thumbprint),
+      Effect.provideService(Digest.Digest, digest),
+      Effect.mapError(storageError),
+    );
+    return { enrollment: Option.getOrNull(enrollment), hostKeyThumbprint };
   });
 
   const enroll: TeamHostAccess["Service"]["enroll"] = Effect.fn("TeamHostAccess.enroll")(
