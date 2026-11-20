@@ -1,3 +1,4 @@
+import { LibraryGithubSource } from "./LibraryGithubSource";
 import { LibraryTransfer } from "./LibraryTransfer";
 import { ProjectRegistry } from "./ProjectRegistry";
 import { RegistryPublish } from "./RegistryPublish";
@@ -137,6 +138,11 @@ export function ProjectLibrary(props: {
           {gt("This connection cannot inspect server directories (filesystem.read required).")}
         </p>
       ) : null}
+      <LibraryGithubSource
+        environmentId={props.environmentId}
+        connected={props.connected}
+        onImported={() => void workflow.refresh()}
+      />
       {state.inspection ? (
         <div className="min-w-0 space-y-3 border-t border-border pt-3">
           <p className="break-all text-xs text-muted-foreground">

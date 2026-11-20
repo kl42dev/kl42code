@@ -100,7 +100,7 @@ const PORTABLE_FORBIDDEN_NAMES = new Set([
   "oauth.json",
 ]);
 
-const isForbiddenPortableName = (name: string) =>
+export const isForbiddenPortableName = (name: string) =>
   isLibrarySensitiveFileName(name) || PORTABLE_FORBIDDEN_NAMES.has(name.toLowerCase());
 
 /**

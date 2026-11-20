@@ -135,7 +135,7 @@ const OMP_DESCRIPTION_COMPRESSION_THRESHOLD = 100;
 // Top-level entries that Claude, Codex or OMP load from a plugin root by convention: agents,
 // hooks, commands, rules, prompts, custom tools, manifests, MCP/LSP/DAP server configs and
 // executables on PATH. Package files never occupy them, so support data cannot become one.
-const RESERVED_ROOT_ENTRIES = new Set([
+export const RESERVED_ROOT_ENTRIES: ReadonlySet<string> = new Set([
   ".agents",
   ".app.json",
   ".claude",
@@ -207,7 +207,7 @@ type Frontmatter =
   | { readonly ok: true; readonly fields: Readonly<Record<string, unknown>> }
   | { readonly ok: false };
 
-function parseFrontmatter(text: string): Frontmatter {
+export function parseFrontmatter(text: string): Frontmatter {
   const match = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(text);
   if (!match) return { ok: false };
   try {

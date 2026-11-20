@@ -36,6 +36,9 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.libraryCommitSelection]: AuthSettingsWriteScope,
   [WS_METHODS.libraryInspectCheckout]: AuthFilesystemReadScope,
   [WS_METHODS.libraryWriteCheckoutLock]: AuthFilesystemWriteScope,
+  // Inspecting a remote source makes the server download it, so it needs the import's grant.
+  [WS_METHODS.libraryInspectSource]: AuthSettingsWriteScope,
+  [WS_METHODS.libraryImportSource]: AuthSettingsWriteScope,
   [WS_METHODS.projectSetupInspect]: AuthFilesystemReadScope,
   [WS_METHODS.projectSetupPreview]: AuthFilesystemReadScope,
   [WS_METHODS.projectSetupApply]: AuthFilesystemWriteScope,

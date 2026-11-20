@@ -3,6 +3,7 @@ import * as LibraryTransfer from "./library/LibraryTransfer.ts";
 import * as LibraryHttp from "./library/http.ts";
 import * as LibraryManagement from "./library/LibraryManagement.ts";
 import * as LibraryCheckoutSelection from "./library/LibraryCheckoutSelection.ts";
+import * as LibrarySources from "./library/LibrarySources.ts";
 import * as PackageLibrary from "./library/PackageLibrary.ts";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import type { RelayManagedEndpointRuntimeConfig } from "@t3tools/contracts/relay";
@@ -629,11 +630,13 @@ const layerOrchestrationV2Runtime = RuntimeLayer.layerProduction.pipe(
   ),
 );
 
-const layerLibraryManagement = LibraryManagement.layer.pipe(
-  Layer.provide(LibraryCheckoutSelection.layer),
-  Layer.provide(PackageLibrary.layer),
-  Layer.provide(RuntimeLayer.layerProjectService),
-);
+const layerLibraryManagement = Layer.mergeAll(
+  LibraryManagement.layer.pipe(
+    Layer.provide(LibraryCheckoutSelection.layer),
+    Layer.provide(RuntimeLayer.layerProjectService),
+  ),
+  LibrarySources.layer.pipe(Layer.provide(LibrarySources.layerTransport)),
+).pipe(Layer.provide(PackageLibrary.layer));
 
 const layerOrchestrationApplication = Layer.mergeAll(
   CheckpointDiffQuery.layer,

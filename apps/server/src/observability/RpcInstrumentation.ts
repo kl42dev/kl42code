@@ -185,6 +185,8 @@ const RPC_AGGREGATES = {
   [WS_METHODS.libraryReadRevision]: "library",
   [WS_METHODS.libraryInspect]: "library",
   [WS_METHODS.libraryImport]: "library",
+  [WS_METHODS.libraryInspectSource]: "library",
+  [WS_METHODS.libraryImportSource]: "library",
   [WS_METHODS.libraryGetSelection]: "library",
   [WS_METHODS.libraryPreviewSelection]: "library",
   [WS_METHODS.libraryCommitSelection]: "library",

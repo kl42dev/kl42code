@@ -37,6 +37,15 @@ export class LibraryOperationError extends Schema.TaggedError<LibraryOperationEr
       /** No usable declaration, or a lock that must be repaired by hand first. */
       "lock-unwritable",
       "unavailable",
+      // Remote sources (library.inspectSource / library.importSource) only.
+      "url-invalid",
+      "ref-not-found",
+      "ref-ambiguous",
+      "path-not-found",
+      "layout-mismatch",
+      "source-limit",
+      "source-unreachable",
+      "rate-limited",
     ]),
     actualGeneration: Schema.optionalKey(NonNegativeInt),
     conflicts: Schema.optionalKey(Schema.Array(LibrarySelectionConflict)),

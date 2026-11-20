@@ -693,6 +693,8 @@ export const ServerConfig = Schema.Struct({
   libraryManagement: Schema.optionalKey(Schema.Literal(1)),
   /** Serves `library.inspectCheckout` and `library.writeCheckoutLock`; older servers omit it. */
   libraryCheckoutLock: Schema.optionalKey(Schema.Literal(1)),
+  /** `library.inspectSource`/`library.importSource` accept public GitHub sources. */
+  librarySources: Schema.optionalKey(Schema.Literal(1)),
   environment: ExecutionEnvironmentDescriptor,
   auth: ServerAuthDescriptor,
   cwd: TrimmedNonEmptyString,

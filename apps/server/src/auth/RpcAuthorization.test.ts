@@ -669,6 +669,8 @@ it.effect("separates Library directory reads, imports and project writes before 
       WS_METHODS.libraryCommitSelection,
       WS_METHODS.libraryInspectCheckout,
       WS_METHODS.libraryWriteCheckoutLock,
+      WS_METHODS.libraryInspectSource,
+      WS_METHODS.libraryImportSource,
     ] as const;
     const group = WsRpcGroup.omit(
       ...[...WsRpcGroup.requests.keys()].filter(
@@ -696,6 +698,12 @@ it.effect("separates Library directory reads, imports and project writes before 
       ),
       group.toLayerHandler(WS_METHODS.libraryWriteCheckoutLock, () =>
         Effect.sync(() => handled.push("write-lock")).pipe(Effect.andThen(Effect.never)),
+      ),
+      group.toLayerHandler(WS_METHODS.libraryInspectSource, () =>
+        Effect.sync(() => handled.push("inspect-source")).pipe(Effect.andThen(Effect.never)),
+      ),
+      group.toLayerHandler(WS_METHODS.libraryImportSource, () =>
+        Effect.sync(() => handled.push("import-source")).pipe(Effect.andThen(Effect.never)),
       ),
     );
     const reader = yield* RpcTest.makeClient(group).pipe(
@@ -764,6 +772,31 @@ it.effect("separates Library directory reads, imports and project writes before 
           expectedGeneration: 0,
         }).pipe(Effect.flip),
       ).toMatchObject({ requiredPermission: AuthFilesystemWriteScope });
+    }
+    const github = {
+      kind: "github" as const,
+      url: "https://github.com/fixture-org/plugins/tree/main/pkg",
+      layout: "package" as const,
+    };
+    for (const client of [reader, filesystem]) {
+      expect(
+        yield* client[WS_METHODS.libraryInspectSource]({ source: github }).pipe(Effect.flip),
+      ).toMatchObject({ requiredPermission: AuthSettingsWriteScope });
+      expect(
+        yield* client[WS_METHODS.libraryImportSource]({
+          source: {
+            kind: "github",
+            owner: "fixture-org",
+            repo: "plugins",
+            ref: "main",
+            commit: "a".repeat(40),
+            path: "pkg",
+            layout: "package",
+          },
+          expectedRevisionId: revision.expectedRevisionId,
+          confirmed: true,
+        }).pipe(Effect.flip),
+      ).toMatchObject({ requiredPermission: AuthSettingsWriteScope });
     }
     expect(handled).toEqual([]);
   }),

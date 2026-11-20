@@ -1,5 +1,6 @@
 import { LibraryPortableRevision } from "./libraryPortable.ts";
 import * as LibraryRpc from "./libraryRpc.ts";
+import * as LibrarySource from "./librarySource.ts";
 import {
   LinkedEnvironmentTransferInput,
   LinkedEnvironmentTransferResult,
@@ -481,6 +482,8 @@ export const WS_METHODS = {
   libraryCommitSelection: "library.commitSelection",
   libraryInspectCheckout: "library.inspectCheckout",
   libraryWriteCheckoutLock: "library.writeCheckoutLock",
+  libraryInspectSource: "library.inspectSource",
+  libraryImportSource: "library.importSource",
   projectSetupInspect: "projectSetup.inspect",
   projectSetupPreview: "projectSetup.preview",
   projectSetupApply: "projectSetup.apply",
@@ -1690,6 +1693,16 @@ const WsLibraryWriteCheckoutLockRpc = Rpc.make(WS_METHODS.libraryWriteCheckoutLo
   success: LibraryRpc.LibraryCheckoutPin,
   error: Schema.Union([LibraryRpc.LibraryOperationError, EnvironmentAuthorizationError]),
 });
+const WsLibraryInspectSourceRpc = Rpc.make(WS_METHODS.libraryInspectSource, {
+  payload: LibrarySource.LibrarySourceInspectInput,
+  success: LibrarySource.LibrarySourceInspectionView,
+  error: Schema.Union([LibraryRpc.LibraryOperationError, EnvironmentAuthorizationError]),
+});
+const WsLibraryImportSourceRpc = Rpc.make(WS_METHODS.libraryImportSource, {
+  payload: LibrarySource.LibrarySourceImportInput,
+  success: LibraryRpc.LibraryImportView,
+  error: Schema.Union([LibraryRpc.LibraryOperationError, EnvironmentAuthorizationError]),
+});
 
 const WsProjectSetupInspectRpc = Rpc.make(WS_METHODS.projectSetupInspect, {
   payload: ProjectSetupInspectInput,
@@ -2592,6 +2605,8 @@ export const WsRpcGroup = RpcGroup.make(
   WsLibraryCommitSelectionRpc,
   WsLibraryInspectCheckoutRpc,
   WsLibraryWriteCheckoutLockRpc,
+  WsLibraryInspectSourceRpc,
+  WsLibraryImportSourceRpc,
   WsProjectSetupInspectRpc,
   WsProjectSetupPreviewRpc,
   WsProjectSetupApplyRpc,

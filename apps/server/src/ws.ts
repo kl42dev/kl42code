@@ -1,5 +1,6 @@
 import * as LibraryTransfer from "./library/LibraryTransfer.ts";
 import * as LibraryManagement from "./library/LibraryManagement.ts";
+import * as LibrarySources from "./library/LibrarySources.ts";
 import * as ProjectSetupService from "./project/ProjectSetupService.ts";
 import { OrchestrationDispatchCommandError } from "@t3tools/contracts";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- A synchronous digest inside the pure provider mapping.
@@ -1457,6 +1458,7 @@ export const layerWsRpc = (
       const projectService = yield* ProjectService.ProjectService;
       const library = yield* LibraryManagement.LibraryManagement;
       const libraryTransfer = yield* LibraryTransfer.LibraryTransfer;
+      const librarySources = yield* LibrarySources.LibrarySources;
       const projectSetup = yield* ProjectSetupService.ProjectSetupService;
       const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
       const scratchThreadPromotion = yield* ScratchThreadPromotion.ScratchThreadPromotion;
@@ -1868,6 +1870,7 @@ export const layerWsRpc = (
           libraryManagement: 1 as const,
           libraryCheckoutLock: 1 as const,
           libraryPortable: 1 as const,
+          librarySources: 1 as const,
           cwd: config.cwd,
           hostname: yield* HostProcess.Hostname,
           keybindingsConfigPath: config.keybindingsConfigPath,
@@ -2964,6 +2967,8 @@ export const layerWsRpc = (
         [WS_METHODS.libraryPreviewTransfer]: (input) => libraryTransfer.preview(input),
         [WS_METHODS.libraryTransfer]: (input) => libraryTransfer.send(input),
         [WS_METHODS.libraryList]: () => library.list(),
+        [WS_METHODS.libraryInspectSource]: (input) => librarySources.inspect(input),
+        [WS_METHODS.libraryImportSource]: (input) => librarySources.import(input),
         [WS_METHODS.projectSetupInspect]: (input) => projectSetup.inspect(input),
         [WS_METHODS.projectSetupPreview]: (input) => projectSetup.preview(input),
         [WS_METHODS.projectSetupApply]: (input) => projectSetup.apply(input),

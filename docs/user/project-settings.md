@@ -329,6 +329,25 @@ changing project selections requires `settings.write`. Paths refer to the select
 including when controlling it remotely from a phone. Directory import requires macOS or Linux
 with `/proc` available.
 
+### Import from GitHub
+
+Under **Import from GitHub**, paste a public `https://github.com/OWNER/REPO/tree/REF/FOLDER` URL
+and inspect it. The environment resolves the branch, tag or commit to an exact commit, downloads
+only that folder, and shows the revision, every file with its executable flag, the components, and
+which components Codex, Claude and OMP could use. Confirm to import exactly that revision; if the
+branch moved in the meantime, the import fails and you inspect again. Nothing in the source runs,
+and no Git credentials or settings are used. Private repositories, symlinks, submodule contents
+and files that look like credentials are not imported.
+
+Folders without `t3-package.json` get a generated manifest when they hold `skills/NAME/SKILL.md`
+folders, a single skill, or a folder of skills. Each skill depends on the package's shared files
+and the sibling skills it links to. Agents, hooks, automations and native configuration are kept
+as files and listed as unsupported. Turn on **Author's Claude Code distribution** only for a
+folder the author built for Claude Code (it has `.claude-plugin/plugin.json`); it is imported as a
+separate `-claude` package. Imports are limited to 2047 files and about 7.5 MB so they stay
+transferable, and require `settings.write`. For a branch whose name matches another branch or tag
+prefix, or has more than three slashes, use a commit URL.
+
 ### Pin a checkout's Library in t3.json
 
 A repository can pin its own selection so every checkout of a branch, including new worktrees,

@@ -634,6 +634,10 @@
     "./state/connectRegistry": {
       "types": "./src/state/connectRegistry.ts",
       "default": "./src/state/connectRegistry.ts"
+    },
+    "./state/librarySourceWorkflow": {
+      "types": "./src/state/librarySourceWorkflow.ts",
+      "default": "./src/state/librarySourceWorkflow.ts"
     }
   },
   "scripts": {
