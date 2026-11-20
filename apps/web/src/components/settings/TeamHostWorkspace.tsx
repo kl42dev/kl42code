@@ -1,7 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import type { TeamHostWorkspaceView } from "@t3tools/client-runtime/relay/team-host-settings";
 import type { OrchestrationV2ThreadProjection, ThreadId } from "@t3tools/contracts";
-import { AsyncResult } from "effect/reactivity";
 import { useGT } from "gt-react";
 import { useId, useState } from "react";
 
@@ -19,6 +18,15 @@ export function TeamHostWorkspace({
   const [threadId, setThreadId] = useState<ThreadId | null>(null);
   const state = useAtomValue(workspace.shell);
   const shell = state._tag === "Success" ? state.value : null;
+  const connected = workspace.phase === "connected";
+  const status = {
+    available: gt("Disconnected"),
+    connecting: gt("Connecting…"),
+    offline: gt("This device is offline."),
+    retrying: gt("Cannot reach the host. Check your LAN or NetBird connection."),
+    denied: gt("Team access was denied. Refresh your grants or contact an administrator."),
+    unavailable: gt("The host could not be verified or reached. Check the approved HTTPS route."),
+  };
 
   return (
     <div className="min-w-0 space-y-3 border-t border-border pt-4">
@@ -31,6 +39,11 @@ export function TeamHostWorkspace({
       {workspace.send === null ? (
         <p className="text-xs text-muted-foreground">{gt("Viewer · Read only")}</p>
       ) : null}
+      {!connected ? (
+        <p role="status" className="text-sm text-muted-foreground">
+          {status[workspace.phase]}
+        </p>
+      ) : null}
       {threadId ? (
         <>
           <Button size="sm" variant="outline" onClick={() => setThreadId(null)}>
@@ -38,7 +51,7 @@ export function TeamHostWorkspace({
           </Button>
           <ThreadConversation key={threadId} threadId={threadId} workspace={workspace} />
         </>
-      ) : shell ? (
+      ) : !connected ? null : shell ? (
         shell.threads.length > 0 ? (
           <ul className="max-h-64 divide-y divide-border overflow-auto">
             {shell.threads.map((thread) => (
@@ -74,37 +87,45 @@ function ThreadConversation({
 }) {
   const gt = useGT();
   const result = useAtomValue(workspace.thread(threadId));
-  const projection = result._tag === "Success" ? AsyncResult.getOrElse(result, () => null) : null;
-  if (!projection)
-    return (
-      <p role="status" className="text-sm text-muted-foreground">
-        {result._tag === "Failure"
-          ? gt("Could not load the thread. Reopen it to try again.")
-          : gt("Loading thread…")}
-      </p>
-    );
+  const connected = workspace.phase === "connected";
+  const projection = connected && result._tag === "Success" ? result.value : null;
   return (
     <div className="space-y-3">
-      <h4 className="break-all text-sm font-medium">{projection.thread.title}</h4>
-      {projection.messages.length > 0 ? (
-        <ol className="max-h-96 space-y-3 overflow-auto">
-          {projection.messages.map((message) => (
-            <li key={message.id} className="space-y-1 rounded-lg border border-border p-2">
-              <p className="text-xs text-muted-foreground">
-                {message.role === "assistant"
-                  ? gt("Assistant")
-                  : message.role === "user"
-                    ? gt("User")
-                    : gt("System")}
-              </p>
-              <p className="text-sm wrap-anywhere whitespace-pre-wrap">{message.text}</p>
-            </li>
-          ))}
-        </ol>
-      ) : (
-        <p className="text-sm text-muted-foreground">{gt("No messages yet.")}</p>
-      )}
-      {workspace.send ? <Reply send={workspace.send} thread={projection.thread} /> : null}
+      {projection ? (
+        <>
+          <h4 className="break-all text-sm font-medium">{projection.thread.title}</h4>
+          {projection.messages.length > 0 ? (
+            <ol className="max-h-96 space-y-3 overflow-auto">
+              {projection.messages.map((message) => (
+                <li key={message.id} className="space-y-1 rounded-lg border border-border p-2">
+                  <p className="text-xs text-muted-foreground">
+                    {message.role === "assistant"
+                      ? gt("Assistant")
+                      : message.role === "user"
+                        ? gt("User")
+                        : gt("System")}
+                  </p>
+                  <p className="text-sm wrap-anywhere whitespace-pre-wrap">{message.text}</p>
+                </li>
+              ))}
+            </ol>
+          ) : (
+            <p className="text-sm text-muted-foreground">{gt("No messages yet.")}</p>
+          )}
+        </>
+      ) : connected ? (
+        <p role="status" className="text-sm text-muted-foreground">
+          {result._tag === "Failure"
+            ? gt("Could not load the thread. Reopen it to try again.")
+            : gt("Loading thread…")}
+        </p>
+      ) : null}
+      {workspace.send ? (
+        <Reply
+          send={workspace.send}
+          thread={workspace.canSend ? (projection?.thread ?? null) : null}
+        />
+      ) : null}
     </div>
   );
 }
@@ -114,19 +135,20 @@ function Reply({
   thread,
 }: {
   readonly send: NonNullable<TeamHostWorkspaceView["send"]>;
-  readonly thread: OrchestrationV2ThreadProjection["thread"];
+  readonly thread: OrchestrationV2ThreadProjection["thread"] | null;
 }) {
   const gt = useGT();
   const id = useId();
   const [message, setMessage] = useState("");
   const [sending, setSending] = useState(false);
-  const [error, setError] = useState(false);
+  const [result, setResult] = useState<Awaited<ReturnType<typeof send>> | null>(null);
   const submit = async () => {
-    if (sending || !message.trim()) return;
+    if (!thread || sending || !message.trim()) return;
     setSending(true);
-    setError(false);
-    if (await send(thread, message.trim())) setMessage("");
-    else setError(true);
+    setResult(null);
+    const outcome = await send(thread, message.trim());
+    if (outcome === "sent") setMessage("");
+    setResult(outcome);
     setSending(false);
   };
   return (
@@ -147,12 +169,16 @@ function Reply({
         disabled={sending}
         rows={2}
       />
-      {error ? (
+      {result === "unconfirmed" ? (
         <p role="alert" className="text-sm text-destructive">
           {gt("Could not confirm the message. Check the thread before retrying.")}
         </p>
+      ) : result === "unavailable" && thread ? (
+        <p role="status" className="text-sm text-muted-foreground">
+          {gt("Try again")}
+        </p>
       ) : null}
-      <Button type="submit" size="sm" disabled={sending || !message.trim()}>
+      <Button type="submit" size="sm" disabled={!thread || sending || !message.trim()}>
         {gt("Send")}
       </Button>
     </form>

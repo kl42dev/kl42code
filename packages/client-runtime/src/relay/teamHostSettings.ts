@@ -31,6 +31,7 @@ import {
   sendTeamHostMessage,
   teamHostShell,
   teamHostThread,
+  type TeamHostWorkspacePhase,
   type TeamHostWorkspaceView,
 } from "./teamHostWorkspace.ts";
 
@@ -45,14 +46,7 @@ interface TeamHostDirectoryRow {
   readonly assignedProfile: TeamHostProfile;
   readonly activeProfile: TeamHostProfile | null;
   readonly open: boolean;
-  readonly phase:
-    | "available"
-    | "connecting"
-    | "connected"
-    | "offline"
-    | "retrying"
-    | "denied"
-    | "unavailable";
+  readonly phase: TeamHostWorkspacePhase;
 }
 
 export interface TeamHostDirectoryView {
@@ -145,8 +139,15 @@ export function createTeamHostSettings<R, E>(
         )
       : Stream.succeed(null);
   });
-  function makeHandleAtoms(handle: TeamHostConnection) {
-    const state = runtime.atom(
+  let nextWorkspaceKey = 0;
+  function makeHandleState(handle: TeamHostConnection) {
+    const createWorkspace = (profile: TeamHostProfile) => ({
+      key: ++nextWorkspaceKey,
+      profile,
+      shell: runtime.atom(handle.follow(teamHostShell)),
+      thread: Atom.family((id: ThreadId) => runtime.atom(handle.follow(teamHostThread(id)))),
+    });
+    return runtime.atom(
       handle.state.pipe(
         Stream.mapEffect((state) =>
           state.access === null
@@ -156,29 +157,29 @@ export function createTeamHostSettings<R, E>(
                 Effect.map((route) => ({ state, route })),
               ),
         ),
+        Stream.mapAccum(
+          (): ReturnType<typeof createWorkspace> | null => null,
+          (previous, connected) => {
+            const { access, closed } = connected.state;
+            const workspace =
+              closed || (access && !access.permissions.includes(AuthOrchestrationReadScope))
+                ? null
+                : access && access.profile !== previous?.profile
+                  ? createWorkspace(access.profile)
+                  : previous;
+            return [workspace, [{ ...connected, workspace }]];
+          },
+        ),
       ),
     );
-    const createWorkspace = () => ({
-      shell: runtime.atom(handle.follow(teamHostShell)),
-      thread: Atom.family((id: ThreadId) => runtime.atom(handle.follow(teamHostThread(id)))),
-    });
-    let workspace: { generation: number; atoms: ReturnType<typeof createWorkspace> } | undefined;
-    return {
-      state,
-      workspace: (generation: number) => {
-        if (workspace?.generation !== generation)
-          workspace = { generation, atoms: createWorkspace() };
-        return workspace.atoms;
-      },
-    };
   }
-  const atomsByHandle = new WeakMap<TeamHostConnection, ReturnType<typeof makeHandleAtoms>>();
-  const handleAtoms = (handle: TeamHostConnection) => {
-    const current = atomsByHandle.get(handle);
+  const stateByHandle = new WeakMap<TeamHostConnection, ReturnType<typeof makeHandleState>>();
+  const handleState = (handle: TeamHostConnection) => {
+    const current = stateByHandle.get(handle);
     if (current) return current;
-    const atoms = makeHandleAtoms(handle);
-    atomsByHandle.set(handle, atoms);
-    return atoms;
+    const state = makeHandleState(handle);
+    stateByHandle.set(handle, state);
+    return state;
   };
 
   const view = Atom.make((get) => {
@@ -207,7 +208,7 @@ export function createTeamHostSettings<R, E>(
         const row = rows.get(target.enrollmentId);
         const handle = row?.handle;
         const connected = handle
-          ? AsyncResult.getOrElse(get(handleAtoms(handle).state), () => null)
+          ? AsyncResult.getOrElse(get(handleState(handle)), () => null)
           : null;
         const state = connected?.state ?? null;
         return {
@@ -222,16 +223,28 @@ export function createTeamHostSettings<R, E>(
           phase: row?.pending || (handle && !state) ? "connecting" : rowPhase(state, row?.failure),
           handle,
           state,
-        } satisfies TeamHostDirectoryRow & {
-          readonly target: typeof target;
-          readonly handle: typeof handle;
-          readonly state: typeof state;
-        };
+          workspace: connected?.workspace ?? null,
+        } satisfies TeamHostDirectoryRow &
+          Record<"target" | "handle" | "state" | "workspace", unknown>;
       }),
     };
   });
 
   type Row = NonNullable<Atom.Type<typeof view>>["rows"][number];
+  const sendGeneration = (
+    registry: AtomRegistry.AtomRegistry,
+    handle: TeamHostConnection,
+    workspace: NonNullable<Row["workspace"]>,
+  ) => {
+    const row = registry
+      .get(view)
+      ?.rows.find((row) => row.handle === handle && row.workspace === workspace);
+    return row?.phase === "connected" &&
+      row.state?.access?.permissions.includes(AuthOrchestrationOperateScope)
+      ? row.state.connection.generation
+      : null;
+  };
+
   const connectCommand = createRuntimeCommand(runtime, {
     label: "team-host-settings:connect",
     execute: Effect.fn("teamHostSettings.connect")(function* (
@@ -249,10 +262,24 @@ export function createTeamHostSettings<R, E>(
   });
   const sendCommand = createRuntimeCommand(runtime, {
     label: "team-host-settings:send",
-    execute: (input: {
-      readonly handle: TeamHostConnection;
-      readonly message: Omit<Parameters<typeof sendTeamHostMessage>[0], "creationSource">;
-    }) => input.handle.run(sendTeamHostMessage({ ...input.message, creationSource })),
+    execute: (
+      input: {
+        readonly handle: TeamHostConnection;
+        readonly workspace: NonNullable<Row["workspace"]>;
+        readonly generation: number;
+        readonly message: Pick<Parameters<typeof sendTeamHostMessage>[1], "thread" | "text">;
+      },
+      registry,
+    ) =>
+      Effect.suspend(() => {
+        if (sendGeneration(registry, input.handle, input.workspace) !== input.generation)
+          return Effect.succeed("unavailable" as const);
+        return sendTeamHostMessage(input.handle, {
+          ...input.message,
+          creationSource,
+          generation: input.generation,
+        });
+      }),
   });
 
   const updateRow = (
@@ -318,31 +345,29 @@ export function createTeamHostSettings<R, E>(
       }
     },
     workspace: (registry: AtomRegistry.AtomRegistry, row: Row): TeamHostWorkspaceView | null => {
-      const { handle, state } = row;
-      if (
-        !handle ||
-        state?.closed ||
-        !state?.access?.permissions.includes(AuthOrchestrationReadScope)
-      )
-        return null;
-      const generation = state.connection.generation;
+      const { handle, phase, state, workspace } = row;
+      if (!handle || !workspace) return null;
       return {
         label: row.label,
-        ...handleAtoms(handle).workspace(generation),
-        send: state.access.permissions.includes(AuthOrchestrationOperateScope)
-          ? async (thread, text) => {
-              const current = registry
-                .get(view)
-                ?.rows.find((candidate) => candidate.handle === handle);
-              if (
-                current?.state?.connection.generation !== generation ||
-                !current.state.access?.permissions.includes(AuthOrchestrationOperateScope)
-              )
-                return false;
-              const result = await sendCommand.run(registry, { handle, message: { thread, text } });
-              return result._tag === "Success";
-            }
-          : null,
+        ...workspace,
+        phase,
+        canSend:
+          phase === "connected" &&
+          (state?.access?.permissions.includes(AuthOrchestrationOperateScope) ?? false),
+        send:
+          workspace.profile === "trusted-operator"
+            ? async (thread, text) => {
+                const generation = sendGeneration(registry, handle, workspace);
+                if (generation === null) return "unavailable";
+                const result = await sendCommand.run(registry, {
+                  handle,
+                  workspace,
+                  generation,
+                  message: { thread, text },
+                });
+                return result._tag === "Success" ? result.value : "unavailable";
+              }
+            : null,
       };
     },
   };

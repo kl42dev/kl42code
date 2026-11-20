@@ -19,6 +19,15 @@ export function TeamHostWorkspace({
   const [threadId, setThreadId] = useState<ThreadId | null>(null);
   const state = useAtomValue(workspace.shell);
   const shell = state._tag === "Success" ? state.value : null;
+  const connected = workspace.phase === "connected";
+  const status = {
+    available: gt("Disconnected"),
+    connecting: gt("Connecting…"),
+    offline: gt("This device is offline."),
+    retrying: gt("Cannot reach the host. Check your LAN or NetBird connection."),
+    denied: gt("Team access was denied. Refresh your grants or contact an administrator."),
+    unavailable: gt("The host could not be verified or reached. Check the approved HTTPS route."),
+  };
 
   return (
     <View className="gap-3 border-t border-border-subtle pt-4">
@@ -29,12 +38,17 @@ export function TeamHostWorkspace({
       {workspace.send === null ? (
         <Text className="text-xs text-foreground-muted">{gt("Viewer · Read only")}</Text>
       ) : null}
+      {!connected ? (
+        <Text accessibilityLiveRegion="polite" className="text-sm text-foreground-muted">
+          {status[workspace.phase]}
+        </Text>
+      ) : null}
       {threadId ? (
         <>
           <Button size="compact" onPress={() => setThreadId(null)} label={gt("Back to threads")} />
           <ThreadConversation key={threadId} threadId={threadId} workspace={workspace} />
         </>
-      ) : shell ? (
+      ) : !connected ? null : shell ? (
         shell.threads.length > 0 ? (
           shell.threads.map((thread) => (
             <Button
@@ -70,37 +84,47 @@ function ThreadConversation({
 }) {
   const gt = useGT();
   const result = useAtomValue(workspace.thread(threadId));
-  const projection = result._tag === "Success" ? result.value : null;
-  if (!projection)
-    return (
-      <Text accessibilityLiveRegion="polite" className="text-sm text-foreground-muted">
-        {result._tag === "Failure"
-          ? gt("Could not load the thread. Reopen it to try again.")
-          : gt("Loading thread…")}
-      </Text>
-    );
+  const connected = workspace.phase === "connected";
+  const projection = connected && result._tag === "Success" ? result.value : null;
   return (
     <View className="gap-3">
-      <Text className="text-sm font-t3-semibold text-foreground">{projection.thread.title}</Text>
-      {projection.messages.length > 0 ? (
-        projection.messages.map((message) => (
-          <View key={message.id} className="gap-1 rounded-lg border border-border-subtle p-2">
-            <Text className="text-xs text-foreground-muted">
-              {message.role === "assistant"
-                ? gt("Assistant")
-                : message.role === "user"
-                  ? gt("User")
-                  : gt("System")}
-            </Text>
-            <Text selectable className="text-sm text-foreground">
-              {message.text}
-            </Text>
-          </View>
-        ))
-      ) : (
-        <Text className="text-sm text-foreground-muted">{gt("No messages yet.")}</Text>
-      )}
-      {workspace.send ? <Reply send={workspace.send} thread={projection.thread} /> : null}
+      {projection ? (
+        <>
+          <Text className="text-sm font-t3-semibold text-foreground">
+            {projection.thread.title}
+          </Text>
+          {projection.messages.length > 0 ? (
+            projection.messages.map((message) => (
+              <View key={message.id} className="gap-1 rounded-lg border border-border-subtle p-2">
+                <Text className="text-xs text-foreground-muted">
+                  {message.role === "assistant"
+                    ? gt("Assistant")
+                    : message.role === "user"
+                      ? gt("User")
+                      : gt("System")}
+                </Text>
+                <Text selectable className="text-sm text-foreground">
+                  {message.text}
+                </Text>
+              </View>
+            ))
+          ) : (
+            <Text className="text-sm text-foreground-muted">{gt("No messages yet.")}</Text>
+          )}
+        </>
+      ) : connected ? (
+        <Text accessibilityLiveRegion="polite" className="text-sm text-foreground-muted">
+          {result._tag === "Failure"
+            ? gt("Could not load the thread. Reopen it to try again.")
+            : gt("Loading thread…")}
+        </Text>
+      ) : null}
+      {workspace.send ? (
+        <Reply
+          send={workspace.send}
+          thread={workspace.canSend ? (projection?.thread ?? null) : null}
+        />
+      ) : null}
     </View>
   );
 }
@@ -110,18 +134,19 @@ function Reply({
   thread,
 }: {
   readonly send: NonNullable<TeamHostWorkspaceView["send"]>;
-  readonly thread: OrchestrationV2ThreadProjection["thread"];
+  readonly thread: OrchestrationV2ThreadProjection["thread"] | null;
 }) {
   const gt = useGT();
   const [message, setMessage] = useState("");
   const [sending, setSending] = useState(false);
-  const [error, setError] = useState(false);
+  const [result, setResult] = useState<Awaited<ReturnType<typeof send>> | null>(null);
   const submit = async () => {
-    if (sending || !message.trim()) return;
+    if (!thread || sending || !message.trim()) return;
     setSending(true);
-    setError(false);
-    if (await send(thread, message.trim())) setMessage("");
-    else setError(true);
+    setResult(null);
+    const outcome = await send(thread, message.trim());
+    if (outcome === "sent") setMessage("");
+    setResult(outcome);
     setSending(false);
   };
   return (
@@ -135,15 +160,19 @@ function Reply({
         onChangeText={setMessage}
         editable={!sending}
       />
-      {error ? (
+      {result === "unconfirmed" ? (
         <Text accessibilityRole="alert" className="text-sm text-danger-foreground">
           {gt("Could not confirm the message. Check the thread before retrying.")}
+        </Text>
+      ) : result === "unavailable" && thread ? (
+        <Text accessibilityLiveRegion="polite" className="text-sm text-foreground-muted">
+          {gt("Try again")}
         </Text>
       ) : null}
       <Button
         size="compact"
         tone="primary"
-        disabled={sending || !message.trim()}
+        disabled={!thread || sending || !message.trim()}
         label={gt("Send")}
         onPress={() => void submit()}
       />

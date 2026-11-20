@@ -25,11 +25,7 @@ function TeamHostDirectory({ directory }: { readonly directory: Directory }) {
   const selectedRow = selected ? directory.rows.find((row) => row.handle === selected) : null;
   const workspace = selectedRow && teamHosts.workspace(registry, selectedRow);
   return workspace ? (
-    <TeamHostWorkspace
-      key={selectedRow.state?.connection.generation}
-      workspace={workspace}
-      close={() => setSelected(null)}
-    />
+    <TeamHostWorkspace key={workspace.key} workspace={workspace} close={() => setSelected(null)} />
   ) : (
     <TeamHostRows
       view={{
