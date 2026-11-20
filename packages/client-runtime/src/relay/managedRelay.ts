@@ -264,6 +264,7 @@ export class ManagedRelayClient extends Context.Service<
   ManagedRelayClient,
   {
     readonly relayUrl: string;
+    readonly registry?: HttpApiClient.ForApi<typeof RelayApi>["registry"];
     readonly listEnvironments: (input: {
       readonly clerkToken: string;
     }) => Effect.Effect<ReadonlyArray<RelayClientEnvironmentRecord>, ManagedRelayClientError>;
@@ -738,6 +739,7 @@ export const make = Effect.fn("ManagedRelayClient.make")(function* (
 
   return ManagedRelayClient.of({
     relayUrl,
+    registry: client.registry,
     listEnvironments: Effect.fnUntraced(
       function* (input) {
         return yield* client.client

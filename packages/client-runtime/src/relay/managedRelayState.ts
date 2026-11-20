@@ -212,6 +212,47 @@ function requireSessionClerkToken(
   return readSessionClerkToken(session);
 }
 
+export const withConnectRegistry = Effect.fn("clientRuntime.connectRegistry.withAccount")(
+  function* <A, E, R>(
+    registry: AtomRegistry.AtomRegistry,
+    accountId: string,
+    request: (
+      client: NonNullable<ManagedRelay.ManagedRelayClient["Service"]["registry"]>,
+      headers: { readonly authorization: string },
+    ) => Effect.Effect<A, E, R>,
+  ) {
+    const session = registry.get(managedRelaySessionAtom);
+    const relay = yield* ManagedRelay.ManagedRelayClient;
+    const registryClient = relay.registry;
+    if (!registryClient) {
+      return yield* new ManagedRelaySessionError({
+        message: "The Connect registry is unavailable.",
+      });
+    }
+    const requireCurrentSession = () =>
+      registry.get(managedRelaySessionAtom) === session
+        ? Effect.void
+        : Effect.fail(new ManagedRelaySessionError({ message: "The T3 Connect account changed." }));
+    const token = yield* requireSessionClerkToken(
+      registry,
+      accountId,
+      "using the Connect registry",
+    );
+    yield* requireCurrentSession();
+    const value = yield* request(registryClient, { authorization: `Bearer ${token}` }).pipe(
+      Effect.timeoutOrElse({
+        duration: "30 seconds",
+        orElse: () =>
+          Effect.fail(
+            new ManagedRelaySessionError({ message: "The Connect registry did not respond." }),
+          ),
+      }),
+    );
+    yield* requireCurrentSession();
+    return value;
+  },
+);
+
 export const deregisterManagedRelayEnvironment = Effect.fn(
   "clientRuntime.managedRelaySession.deregisterEnvironment",
 )(function* (

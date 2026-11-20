@@ -5,6 +5,7 @@ import {
 } from "@t3tools/contracts/relay";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
@@ -20,6 +21,7 @@ import {
   ManagedRelaySessionError,
   managedRelaySessionAtom,
   setManagedRelaySession,
+  withConnectRegistry,
 } from "./managedRelayState.ts";
 
 let registry = AtomRegistry.make();
@@ -161,6 +163,39 @@ describe("createManagedRelayQueryManager", () => {
 
       expect(error).toBeInstanceOf(ManagedRelaySessionError);
       expect(unlinkEnvironment).not.toHaveBeenCalled();
+    }),
+  );
+
+  it.effect("discards registry data returned after changing Connect accounts", () =>
+    Effect.gen(function* () {
+      const entered = yield* Deferred.make<void>();
+      const proceed = yield* Deferred.make<void>();
+      const client = createClient({
+        registry: {} as NonNullable<ManagedRelay.ManagedRelayClient["Service"]["registry"]>,
+      });
+      setSession();
+      const result = yield* withConnectRegistry(registry, "account-1", (_api, headers) =>
+        Effect.gen(function* () {
+          expect(headers.authorization).toBe("Bearer clerk-token");
+          yield* Deferred.succeed(entered, undefined);
+          yield* Deferred.await(proceed);
+          return "previous account package metadata";
+        }),
+      ).pipe(
+        Effect.provideService(ManagedRelay.ManagedRelayClient, client),
+        Effect.result,
+        Effect.forkChild,
+      );
+      yield* Deferred.await(entered);
+      setManagedRelaySession(registry, {
+        accountId: "account-2",
+        readClerkToken: () => Promise.resolve("second-credential"),
+      });
+      yield* Deferred.succeed(proceed, undefined);
+      expect(yield* Fiber.join(result)).toMatchObject({
+        _tag: "Failure",
+        failure: { _tag: "ManagedRelaySessionError" },
+      });
     }),
   );
 
