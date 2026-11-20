@@ -38,6 +38,7 @@ import { LIBRARY_PORTABLE_SCHEMA_VERSION } from "@t3tools/contracts/libraryPorta
 
 import * as RelayDb from "../db.ts";
 import {
+  relayRegistryAccounts,
   relayRegistryPlacements,
   relayRegistryProjects,
   relayRegistryRevisionFiles,
@@ -167,8 +168,10 @@ export class ConnectRegistry extends Context.Service<
         readonly projectId: ConnectRegistryProjectId;
         readonly environmentId: string;
         readonly localProjectId: string;
+        /** When present, unlink only while the placement still has this revision. */
+        readonly expectedRevision?: number | undefined;
       },
-    ) => Effect.Effect<ConnectRegistryRemoveResponse, Errors>;
+    ) => Effect.Effect<ConnectRegistryRemoveResponse, Errors<ConnectRegistryConflictError>>;
   }
 >()("t3code-relay/registry/ConnectRegistry") {}
 
@@ -238,6 +241,18 @@ const make = Effect.gen(function* () {
         )
         .pipe(Effect.andThen(effect)),
     );
+
+  /** Issues the account's next project or placement revision. Call inside the account lock. */
+  const nextRevision = (userId: string) =>
+    db
+      .insert(relayRegistryAccounts)
+      .values({ userId, revisionClock: 1 })
+      .onConflictDoUpdate({
+        target: relayRegistryAccounts.userId,
+        set: { revisionClock: sql`${relayRegistryAccounts.revisionClock} + 1` },
+      })
+      .returning({ revision: relayRegistryAccounts.revisionClock })
+      .pipe(Effect.map((rows) => rows[0]!.revision));
 
   const revisionColumns = {
     packageId: relayRegistryRevisions.packageId,
@@ -412,33 +427,64 @@ const make = Effect.gen(function* () {
 
   const pull: ConnectRegistry["Service"]["pull"] = Effect.fn("relay.registry.pull")(
     function* (input) {
-      const summary = yield* findRevision(input.userId, input.packageId, input.revisionId).pipe(
-        persisted("pull"),
-      );
-      if (!summary) return yield* notFound("revision");
-      const files = yield* db
+      // One statement reads one snapshot, so a removal committing mid-pull cannot split the
+      // summary from its files.
+      const rows = yield* db
         .select({
+          ...revisionColumns,
           path: relayRegistryRevisionFiles.path,
           size: relayRegistryRevisionFiles.size,
           executable: relayRegistryRevisionFiles.executable,
           sha256: relayRegistryRevisionFiles.sha256,
           content: relayRegistryRevisionFiles.content,
         })
-        .from(relayRegistryRevisionFiles)
+        .from(relayRegistryRevisions)
+        .leftJoin(
+          relayRegistryRevisionFiles,
+          and(
+            eq(relayRegistryRevisionFiles.userId, relayRegistryRevisions.userId),
+            eq(relayRegistryRevisionFiles.packageId, relayRegistryRevisions.packageId),
+            eq(relayRegistryRevisionFiles.revisionId, relayRegistryRevisions.revisionId),
+          ),
+        )
         .where(
           and(
-            eq(relayRegistryRevisionFiles.userId, input.userId),
-            eq(relayRegistryRevisionFiles.packageId, input.packageId),
-            eq(relayRegistryRevisionFiles.revisionId, input.revisionId),
+            eq(relayRegistryRevisions.userId, input.userId),
+            eq(relayRegistryRevisions.packageId, input.packageId),
+            eq(relayRegistryRevisions.revisionId, input.revisionId),
           ),
         )
         .orderBy(asc(relayRegistryRevisionFiles.path))
-        .pipe(persisted("pull-files"));
-      const portableFiles = yield* Effect.forEach(files, ({ content, ...file }) =>
-        decodeFile(file).pipe(
-          Effect.map((decoded) => ({ file: decoded, contentBase64: Base64.encode(content) })),
-        ),
+        .pipe(persisted("pull"));
+      const first = rows[0];
+      if (!first) return yield* notFound("revision");
+      const summary = yield* decodeSummary({
+        packageId: first.packageId,
+        revisionId: first.revisionId,
+        version: first.version,
+        name: first.name,
+        fileCount: first.fileCount,
+        totalBytes: first.totalBytes,
+        sourceEnvironmentId: first.sourceEnvironmentId,
+        publishedAt: first.publishedAt,
+      }).pipe(persisted("pull-decode"));
+      // A revision without file rows decodes a null path and fails here as corrupt storage.
+      const portableFiles = yield* Effect.forEach(
+        rows,
+        ({ path, size, executable, sha256, content }) =>
+          decodeFile({ path, size, executable, sha256 }).pipe(
+            Effect.map((file) => ({
+              file,
+              contentBase64: Base64.encode(content ?? new Uint8Array()),
+            })),
+          ),
       ).pipe(persisted("pull-decode"));
+      if (portableFiles.length !== summary.fileCount) {
+        return yield* new ConnectRegistryPersistenceError({
+          operation: "pull-decode",
+          cause: "stored file count differs from the summary",
+        });
+      }
       return {
         summary,
         revision: {
@@ -613,7 +659,7 @@ const make = Effect.gen(function* () {
             name: request.name,
             gitReference: request.gitReference,
             desiredSelection: request.desiredSelection,
-            revision: 1,
+            revision: yield* nextRevision(input.userId),
             createdAt: at,
             updatedAt: at,
           })
@@ -652,7 +698,7 @@ const make = Effect.gen(function* () {
             ...(request.desiredSelection === undefined
               ? {}
               : { desiredSelection: request.desiredSelection }),
-            revision: existing.revision + 1,
+            revision: yield* nextRevision(input.userId),
             updatedAt: at,
           })
           .where(
@@ -764,7 +810,7 @@ const make = Effect.gen(function* () {
               localProjectId: input.localProjectId,
               kind: request.kind,
               observation: request.observation,
-              revision: 1,
+              revision: yield* nextRevision(input.userId),
               linkedAt: at,
               updatedAt: at,
             })
@@ -780,7 +826,7 @@ const make = Effect.gen(function* () {
           .set({
             kind: request.kind,
             observation: request.observation,
-            revision: existing.revision + 1,
+            revision: yield* nextRevision(input.userId),
             updatedAt: at,
           })
           .where(and(placementKey(input), eq(relayRegistryPlacements.revision, existing.revision)))
@@ -794,12 +840,22 @@ const make = Effect.gen(function* () {
   const removePlacement: ConnectRegistry["Service"]["removePlacement"] = Effect.fn(
     "relay.registry.remove_placement",
   )(function* (input) {
-    const removed = yield* db
-      .delete(relayRegistryPlacements)
-      .where(placementKey(input))
-      .returning({ revision: relayRegistryPlacements.revision })
-      .pipe(persisted("remove-placement"));
-    return { removed: removed.length > 0 };
+    return yield* inAccountTransaction(
+      input.userId,
+      Effect.gen(function* () {
+        const [existing] = yield* db
+          .select({ revision: relayRegistryPlacements.revision })
+          .from(relayRegistryPlacements)
+          .where(placementKey(input))
+          .limit(1);
+        if (!existing) return { removed: false };
+        if (input.expectedRevision !== undefined && existing.revision !== input.expectedRevision) {
+          return yield* conflict("revision_mismatch", { currentRevision: existing.revision });
+        }
+        yield* db.delete(relayRegistryPlacements).where(placementKey(input));
+        return { removed: true };
+      }),
+    ).pipe(persisted("remove-placement"));
   });
 
   return ConnectRegistry.of({

@@ -248,6 +248,13 @@ export const relayRegistryRevisionFiles = pgTable(
   ],
 );
 
+// One clock per account issues every project and placement revision, so a record removed and
+// created again never repeats a revision a delayed compare-and-set could still carry.
+export const relayRegistryAccounts = pgTable("relay_registry_accounts", {
+  userId: varchar("user_id", { length: 255 }).primaryKey(),
+  revisionClock: integer("revision_clock").notNull(),
+});
+
 export const relayRegistryProjects = pgTable(
   "relay_registry_projects",
   {

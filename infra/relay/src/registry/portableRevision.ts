@@ -12,6 +12,8 @@ import {
 import {
   LIBRARY_PACKAGE_MANIFEST_FILE,
   LibraryPackageManifest,
+  checkLibraryManifestComponents,
+  type LibraryManifestComponentProblem,
   type LibraryPackageId,
   type LibraryRevisionFile,
 } from "@t3tools/contracts/library";
@@ -52,12 +54,23 @@ const invalid = (reason: ConnectRegistryInvalidRevisionReason, path?: string) =>
     }),
   );
 
+const COMPONENT_REASONS: Record<
+  LibraryManifestComponentProblem["reason"],
+  ConnectRegistryInvalidRevisionReason
+> = {
+  "duplicate-component": "manifest_duplicate_component",
+  "unknown-dependency": "manifest_unknown_dependency",
+  "missing-path": "manifest_component_missing",
+  "skill-without-skill-file": "manifest_skill_file_missing",
+};
+
 const compareCodeUnits = (left: string, right: string) =>
   left < right ? -1 : left > right ? 1 : 0;
 
 /**
- * Checks everything a stored revision must satisfy before any write: identity, path namespace,
- * bytes against their descriptors, the tree digest and the manifest's package identity.
+ * Checks everything a stored revision must satisfy before any write, so any environment's local
+ * library can ingest it: identity, the shared path rules, bytes against their descriptors, the
+ * tree digest and the manifest's package identity and component rules.
  * Package content is hashed and the manifest parsed as JSON; nothing else is interpreted.
  */
 export function verifyPortableRevision(
@@ -76,6 +89,10 @@ export function verifyPortableRevision(
         return invalid("duplicate_path", problem.path);
       case "path-collision":
         return invalid("path_collision", problem.path);
+      case "too-deep":
+        return invalid("path_too_deep", problem.path);
+      case "credential-name":
+        return invalid("credential_name", problem.path);
       case "manifest-missing":
         return invalid("manifest_missing");
       case "too-many-bytes":
@@ -119,11 +136,12 @@ export function verifyPortableRevision(
   const manifest = decodeManifest(json);
   if (manifest._tag === "None") return invalid("manifest_invalid", LIBRARY_PACKAGE_MANIFEST_FILE);
   if (manifest.value.packageId !== packageId) return invalid("manifest_package_mismatch");
-  for (const component of manifest.value.components) {
-    const present = descriptors.some(
-      (file) => file.path === component.path || file.path.startsWith(`${component.path}/`),
-    );
-    if (!present) return invalid("manifest_component_missing", component.path);
+  const componentProblem = checkLibraryManifestComponents(
+    manifest.value,
+    descriptors.map((file) => file.path),
+  );
+  if (componentProblem !== null) {
+    return invalid(COMPONENT_REASONS[componentProblem.reason], componentProblem.componentPath);
   }
 
   return Result.succeed({

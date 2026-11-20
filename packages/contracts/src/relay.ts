@@ -1424,8 +1424,9 @@ const RelayRegistryGroup = HttpApiGroup.make("registry")
       {
         headers: RelayBearerRequestHeaders,
         params: Registry.ConnectRegistryPlacementParams,
+        query: Registry.ConnectRegistryRemovePlacementQuery,
         success: Registry.ConnectRegistryRemoveResponse,
-        error: registryErrors(),
+        error: registryErrors(Registry.ConnectRegistryConflictError),
       },
     ).annotate(OpenApi.Summary, "Unlink an environment placement"),
   )

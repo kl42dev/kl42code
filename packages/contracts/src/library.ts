@@ -144,6 +144,107 @@ export const LibraryRevisionFile = Schema.Struct({
 });
 export type LibraryRevisionFile = typeof LibraryRevisionFile.Type;
 
+/** Directory nesting the local scan reads; a stored tree never goes deeper. */
+export const LIBRARY_MAX_DIRECTORY_DEPTH = 32;
+
+export type LibraryFileNamespaceProblem = {
+  readonly reason: "duplicate-path" | "path-collision" | "too-deep";
+  readonly path: string;
+};
+
+/**
+ * The namespace a stored tree must fit on a case-insensitive volume: no path repeats or folds onto
+ * another, each directory has one spelling and is never also a file, and nesting stays in bounds.
+ */
+export function checkLibraryFileNamespace(
+  files: ReadonlyArray<LibraryRevisionFile>,
+): LibraryFileNamespaceProblem | null {
+  const entries = new Map<string, { readonly path: string; readonly directory: boolean }>();
+  for (const file of files) {
+    let depth = 0;
+    for (
+      let slash = file.path.indexOf("/");
+      slash !== -1;
+      slash = file.path.indexOf("/", slash + 1)
+    ) {
+      depth += 1;
+      if (depth > LIBRARY_MAX_DIRECTORY_DEPTH) return { reason: "too-deep", path: file.path };
+      const parent = file.path.slice(0, slash);
+      const key = parent.toLowerCase();
+      const previous = entries.get(key);
+      if (previous && (!previous.directory || previous.path !== parent)) {
+        return { reason: "path-collision", path: file.path };
+      }
+      if (!previous) entries.set(key, { path: parent, directory: true });
+    }
+    const key = file.path.toLowerCase();
+    const previous = entries.get(key);
+    if (previous) {
+      return {
+        reason:
+          previous.directory || previous.path !== file.path ? "path-collision" : "duplicate-path",
+        path: file.path,
+      };
+    }
+    entries.set(key, { path: file.path, directory: false });
+  }
+  return null;
+}
+
+const SENSITIVE_FILE_NAME_PATTERNS = [
+  /^\.env$/,
+  /^\.env\.(?!example$|sample$|template$).+$/,
+  /\.(?:pem|key|p12|pfx)$/,
+  /^id_(?:rsa|dsa|ecdsa|ed25519)$/,
+  /^\.(?:netrc|npmrc|pypirc)$/,
+];
+
+/** File names the local scan refuses to read. Case-insensitive volumes serve `.ENV` as `.env`. */
+export function isLibrarySensitiveFileName(name: string): boolean {
+  const folded = name.toLowerCase();
+  return SENSITIVE_FILE_NAME_PATTERNS.some((pattern) => pattern.test(folded));
+}
+
+export type LibraryManifestComponentProblem = {
+  readonly reason:
+    | "duplicate-component"
+    | "unknown-dependency"
+    | "missing-path"
+    | "skill-without-skill-file";
+  readonly componentId: string;
+  readonly componentPath: string;
+};
+
+/** Component rules a manifest must meet against its file paths before it becomes a revision. */
+export function checkLibraryManifestComponents(
+  manifest: LibraryPackageManifest,
+  paths: ReadonlyArray<string>,
+): LibraryManifestComponentProblem | null {
+  const problem = (
+    reason: LibraryManifestComponentProblem["reason"],
+    component: LibraryManifestComponent,
+  ) => ({ reason, componentId: component.id, componentPath: component.path });
+  const ids = new Set<string>();
+  for (const component of manifest.components) {
+    if (ids.has(component.id)) return problem("duplicate-component", component);
+    ids.add(component.id);
+  }
+  const present = new Set(paths);
+  for (const component of manifest.components) {
+    if ((component.dependsOn ?? []).some((dependency) => !ids.has(dependency))) {
+      return problem("unknown-dependency", component);
+    }
+    const prefix = `${component.path}/`;
+    if (!present.has(component.path) && !paths.some((path) => path.startsWith(prefix))) {
+      return problem("missing-path", component);
+    }
+    if (component.kind === "skill" && !present.has(`${component.path}/SKILL.md`)) {
+      return problem("skill-without-skill-file", component);
+    }
+  }
+  return null;
+}
+
 export const LibraryResolvedComponent = Schema.Struct({
   id: LibraryComponentId,
   kind: LibraryComponentKind,

@@ -5,6 +5,8 @@ import {
   LibraryPackageId,
   LibraryRevisionFile,
   LibraryRevisionId,
+  checkLibraryFileNamespace,
+  isLibrarySensitiveFileName,
 } from "./library.ts";
 
 // The portable envelope carries a revision's exact file descriptors and bytes between
@@ -75,36 +77,52 @@ export function libraryTreeDigestInput(files: ReadonlyArray<LibraryRevisionFile>
 }
 
 export type LibraryPortableTableProblem =
-  | { readonly reason: "duplicate-path" | "path-collision"; readonly path: string }
+  | {
+      readonly reason: "duplicate-path" | "path-collision" | "too-deep" | "credential-name";
+      readonly path: string;
+    }
   | { readonly reason: "manifest-missing" }
   | { readonly reason: "too-many-bytes" };
 
+// Entries the scan skips plus well-known credential stores. Transports refuse them even where the
+// local scan keeps one, so a revision holding them stays on its own environment.
+const PORTABLE_FORBIDDEN_NAMES = new Set([
+  ".git",
+  ".ds_store",
+  ".ssh",
+  ".aws",
+  ".gnupg",
+  ".git-credentials",
+  "auth.json",
+  "credentials",
+  "credentials.json",
+  "tokens.json",
+  "oauth.json",
+]);
+
+const isForbiddenPortableName = (name: string) =>
+  isLibrarySensitiveFileName(name) || PORTABLE_FORBIDDEN_NAMES.has(name.toLowerCase());
+
 /**
- * Structural checks a receiver runs before decoding bytes: no path repeats or folds onto another
- * on a case-insensitive volume, no file names another file's directory, the manifest is present
- * and the declared sizes fit the transport bound.
+ * Structural checks a receiver runs before decoding bytes: the local library's namespace and
+ * depth rules, no path segment named like a credential, the manifest present and the declared
+ * sizes within the transport bound.
  */
 export function checkLibraryPortableFileTable(
   files: ReadonlyArray<LibraryRevisionFile>,
 ): LibraryPortableTableProblem | null {
-  const exact = new Set<string>();
-  const folded = new Set<string>();
+  const namespace = checkLibraryFileNamespace(files);
+  if (namespace !== null) return namespace;
   let totalBytes = 0;
+  let manifest = false;
   for (const file of files) {
-    if (exact.has(file.path)) return { reason: "duplicate-path", path: file.path };
-    exact.add(file.path);
-    const key = file.path.toLowerCase();
-    if (folded.has(key)) return { reason: "path-collision", path: file.path };
-    folded.add(key);
+    if (file.path.split("/").some(isForbiddenPortableName)) {
+      return { reason: "credential-name", path: file.path };
+    }
+    if (file.path === LIBRARY_PACKAGE_MANIFEST_FILE) manifest = true;
     totalBytes += file.size;
   }
-  for (const file of files) {
-    const key = file.path.toLowerCase();
-    for (let slash = key.indexOf("/"); slash !== -1; slash = key.indexOf("/", slash + 1)) {
-      if (folded.has(key.slice(0, slash))) return { reason: "path-collision", path: file.path };
-    }
-  }
-  if (!exact.has(LIBRARY_PACKAGE_MANIFEST_FILE)) return { reason: "manifest-missing" };
+  if (!manifest) return { reason: "manifest-missing" };
   if (totalBytes > LIBRARY_PORTABLE_MAX_DECODED_BYTES) return { reason: "too-many-bytes" };
   return null;
 }

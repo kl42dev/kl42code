@@ -3,6 +3,7 @@ import * as NodeCrypto from "node:crypto";
 
 import {
   LibraryPackageManifest,
+  checkLibraryManifestComponents,
   type LibraryComponentId,
   type LibraryContentDigest,
   type LibraryPackageRevision,
@@ -67,33 +68,18 @@ export function buildRevision(input: {
   if (decoded._tag === "None") return { ok: false, problem: { reason: "invalid-schema" } };
   const manifest = decoded.value;
 
-  const byId = new Map<string, (typeof manifest.components)[number]>();
-  for (const component of manifest.components) {
-    if (byId.has(component.id)) {
-      return { ok: false, problem: { reason: "duplicate-component", componentId: component.id } };
-    }
-    byId.set(component.id, component);
-  }
   const files = [...input.files].toSorted((left, right) => compareCodeUnits(left.path, right.path));
-  for (const component of manifest.components) {
-    for (const dependency of component.dependsOn ?? []) {
-      if (!byId.has(dependency)) {
-        return { ok: false, problem: { reason: "unknown-dependency", componentId: component.id } };
-      }
-    }
-    if (filesUnder(files, component.path).length === 0) {
-      return { ok: false, problem: { reason: "missing-path", componentId: component.id } };
-    }
-    if (
-      component.kind === "skill" &&
-      !files.some((file) => file.path === `${component.path}/SKILL.md`)
-    ) {
-      return {
-        ok: false,
-        problem: { reason: "skill-without-skill-file", componentId: component.id },
-      };
-    }
+  const componentProblem = checkLibraryManifestComponents(
+    manifest,
+    files.map((file) => file.path),
+  );
+  if (componentProblem !== null) {
+    return {
+      ok: false,
+      problem: { reason: componentProblem.reason, componentId: componentProblem.componentId },
+    };
   }
+  const byId = new Map(manifest.components.map((component) => [component.id, component]));
 
   const closureOf = (rootId: LibraryComponentId) => {
     const seen = new Set<LibraryComponentId>();
