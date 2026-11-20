@@ -1,3 +1,4 @@
+import { discoverClaudeCapabilityInventory } from "./ClaudeSkills.ts";
 import { ClaudeSettings, ProviderDriverKind } from "@t3tools/contracts";
 import * as Cache from "effect/Cache";
 import type * as Cause from "effect/Cause";
@@ -184,6 +185,11 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       },
       {
         scopedLimitNames,
+        inventoryIdentity: Effect.suspend(() => snapshot.getSnapshot).pipe(
+          Effect.map((provider) =>
+            JSON.stringify([provider.auth, provider.runtimePaths, provider.continuation]),
+          ),
+        ),
         onUsageLimits: (update) => snapshot.applyUsageLimits(update),
         onSessionInit: (cwd) => Queue.offer(workspaceRescans, cwd).pipe(Effect.asVoid),
         modelCatalog,
@@ -430,6 +436,19 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
           ),
           Effect.provideService(FileSystem.FileSystem, fileSystem),
           Effect.provideService(Path.Path, path),
+        ),
+      capabilityInventoryForCwd: (cwd: string) =>
+        discoverClaudeCapabilityInventory(effectiveConfig, cwd, processEnv).pipe(
+          Effect.provideService(Path.Path, path),
+          Effect.flatMap((configured) =>
+            orchestrationAdapter.readCapabilityInventory!(cwd).pipe(
+              Effect.map((observed) => ({
+                mcp: observed.mcp.checkedAt === null ? configured.mcp : observed.mcp,
+                plugins:
+                  observed.plugins.checkedAt === null ? configured.plugins : observed.plugins,
+              })),
+            ),
+          ),
         ),
       orchestrationAdapter,
       textGeneration,

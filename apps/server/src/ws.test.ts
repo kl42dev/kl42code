@@ -33,6 +33,7 @@ import {
   WS_METHODS,
   WsRpcGroup,
   WsServerRefreshProvidersRpc,
+  WsServerReadProviderInventoryRpc,
   WsSubscribeServerConfigRpc,
   type AuthAccessStreamEvent,
   type OrchestrationV2AppThread,
@@ -1422,6 +1423,7 @@ it.effect("on-demand clients get provider config without workspace snapshots", (
       ],
     };
     let scansCwd = true;
+    let inventoryRead = false;
     let registryProviders: ReadonlyArray<ServerProvider> = [provider];
     const providerChanges = yield* Queue.unbounded<ReadonlyArray<ServerProvider>>();
     const pulled = yield* Queue.unbounded<void>();
@@ -1438,7 +1440,19 @@ it.effect("on-demand clients get provider config without workspace snapshots", (
           Stream.tap(() => Queue.offer(pulled, undefined)),
         ),
         refresh: () => Effect.sync(() => registryProviders),
-        refreshWorkspaceSnapshot: () => Effect.sync(() => registryProviders),
+        refreshWorkspaceSnapshot: (input) =>
+          Effect.sync(() => {
+            if (input.inventoryOnly === true) {
+              assert.deepEqual(input, {
+                instanceId,
+                cwd: "/b",
+                scanCwd: "/b",
+                inventoryOnly: true,
+              });
+              inventoryRead = true;
+            }
+            return registryProviders;
+          }),
       }),
       Layer.mock(ProjectService.ProjectService)({
         workspaceScanDirectory: (cwd) => Effect.succeed(cwd),
@@ -1494,7 +1508,11 @@ it.effect("on-demand clients get provider config without workspace snapshots", (
       }),
     );
     const server = yield* RpcServer.makeNoSerialization(
-      RpcGroup.make(WsSubscribeServerConfigRpc, WsServerRefreshProvidersRpc),
+      RpcGroup.make(
+        WsSubscribeServerConfigRpc,
+        WsServerRefreshProvidersRpc,
+        WsServerReadProviderInventoryRpc,
+      ),
       {
         ...WS_RPC_SERVER_OPTIONS,
         onFromServer: (response) =>
@@ -1539,6 +1557,22 @@ it.effect("on-demand clients get provider config without workspace snapshots", (
       { name: "machine-skill", path: "/skills/machine-skill", enabled: true },
     ]);
     yield* server.write(0, { _tag: "Ack", requestId: configRequest });
+
+    yield* server.write(0, {
+      _tag: "Request",
+      id: RpcMessage.RequestId("inventory"),
+      tag: WS_METHODS.serverReadProviderInventory,
+      payload: { instanceId, cwd: "/b" },
+      headers: Headers.empty,
+    });
+    const inventoryReply = (yield* Queue.take(responses)) as {
+      providers: ReadonlyArray<ServerProvider>;
+    };
+    assert.equal(inventoryRead, true);
+    assert.deepEqual(
+      inventoryReply.providers[0]?.workspaceSnapshots?.map((entry) => entry.cwd),
+      ["/b"],
+    );
 
     // A rescan that only touches a snapshot sends nothing; the next real change does.
     yield* Queue.offer(providerChanges, [

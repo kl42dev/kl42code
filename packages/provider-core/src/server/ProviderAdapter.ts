@@ -23,6 +23,7 @@ import {
   ProviderInteractionMode,
   ProviderDriverKind,
   ProviderInstanceId,
+  type ProviderCapabilityInventory,
   PositiveInt,
   ProviderUserInputAnswers,
   ProviderSessionId,
@@ -891,6 +892,7 @@ export class ProviderAdapterV2 extends Context.Service<
     readonly driver: ProviderDriverKind;
     /** The environment this instance launches its provider with, when it is not the server's. */
     readonly launchEnvironment?: NodeJS.ProcessEnv;
+    readonly readCapabilityInventory?: (cwd: string) => Effect.Effect<ProviderCapabilityInventory>;
     readonly getCapabilities: () => Effect.Effect<
       OrchestrationV2ProviderCapabilities,
       ProviderAdapterV2Error

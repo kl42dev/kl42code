@@ -15,6 +15,7 @@ import {
   hasCompleteProviderWorkspaceSnapshot,
   isProviderWorkspaceSnapshotScanning,
   observedProjectSkills,
+  observedProjectCapabilities,
   projectCapabilityProviders,
   resolveProviderSkillsForCwd,
   resolveProviderSlashCommandsForCwd,
@@ -585,5 +586,49 @@ describe("provider workspace snapshot refresh atom", () => {
     registry.set(providersAtom, withSnapshot("2026-01-01T00:00:00.000Z"));
     expect(run).not.toHaveBeenCalled();
     unmount();
+  });
+});
+
+describe("native capability inventory", () => {
+  it("does not borrow another cwd or instance's evidence and distinguishes missing from empty", () => {
+    const scoped = {
+      ...provider,
+      workspaceSnapshots: [
+        {
+          ...provider.workspaceSnapshots[0]!,
+          capabilityInventory: {
+            mcp: {
+              coverage: "complete",
+              authority: "codex-config",
+              checkedAt: "2026-01-01T00:01:00.000Z",
+              entries: [],
+            },
+            plugins: { coverage: "unsupported", authority: "none", checkedAt: null, entries: [] },
+          },
+        },
+      ],
+    } as const satisfies ServerProvider;
+    const now = Date.parse("2026-01-01T00:02:00.000Z");
+    expect(
+      observedProjectCapabilities(scoped, "/workspace/project-a", true, now).map((group) => [
+        group.coverage,
+        group.stale,
+      ]),
+    ).toEqual([
+      ["complete", false],
+      ["unsupported", false],
+    ]);
+    expect(observedProjectCapabilities(scoped, "/elsewhere", true, now)[0]?.coverage).toBe(
+      "unknown",
+    );
+    expect(
+      observedProjectCapabilities(provider, "/workspace/project-a", true, now)[0]?.coverage,
+    ).toBe("unknown");
+    expect(observedProjectCapabilities(scoped, "/workspace/project-a", false, now)[0]?.stale).toBe(
+      true,
+    );
+    expect(
+      observedProjectCapabilities(scoped, "/workspace/project-a", true, now + 300_000)[0]?.stale,
+    ).toBe(true);
   });
 });

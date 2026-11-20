@@ -577,6 +577,7 @@ export const WS_METHODS = {
   serverGetConfig: "server.getConfig",
   serverGetNpmRelease: "server.getNpmRelease",
   serverRefreshProviders: "server.refreshProviders",
+  serverReadProviderInventory: "server.readProviderInventory",
   serverUpdateProvider: "server.updateProvider",
   serverUpdateServer: "server.updateServer",
   serverUpdateServerWithProgress: "server.updateServerWithProgress",
@@ -755,6 +756,8 @@ export const WsServerRefreshProvidersRpc = Rpc.make(WS_METHODS.serverRefreshProv
      * only when it changed. The other fields are ignored and the config stream carries the result.
      */
     modelCatalogOnly: Schema.optional(Schema.Boolean),
+    /** Client selector for the separate metadata RPC; this endpoint ignores it without side effects. */
+    inventoryOnly: Schema.optional(Schema.Boolean),
     /** Read secret references again; unlocking a vault can prompt on the host, so only explicit user refreshes ask. */
     reloadSecrets: Schema.optional(Schema.Boolean),
     /**
@@ -778,6 +781,12 @@ export const WsServerRefreshProvidersRpc = Rpc.make(WS_METHODS.serverRefreshProv
      */
     machineCatalog: Schema.optional(Schema.Boolean),
   }),
+  success: ServerProviderUpdatedPayload,
+  error: Schema.Union([EnvironmentAuthorizationError, ProviderSetupError]),
+});
+
+export const WsServerReadProviderInventoryRpc = Rpc.make(WS_METHODS.serverReadProviderInventory, {
+  payload: Schema.Struct({ instanceId: ProviderInstanceId, cwd: TrimmedNonEmptyString }),
   success: ServerProviderUpdatedPayload,
   error: Schema.Union([EnvironmentAuthorizationError, ProviderSetupError]),
 });
@@ -2438,6 +2447,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsServerProbeRpc,
   WsServerGetConfigRpc,
   WsServerRefreshProvidersRpc,
+  WsServerReadProviderInventoryRpc,
   WsServerUpdateProviderRpc,
   WsProviderConsumeResetCreditRpc,
   WsProviderAuthStartRpc,

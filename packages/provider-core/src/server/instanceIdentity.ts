@@ -15,6 +15,9 @@ export const withInstanceIdentity =
     ...snapshot,
     instanceId: input.instanceId,
     driver: input.driverKind,
+    ...(["codex", "claudeAgent", "omp"].includes(input.driverKind)
+      ? { capabilityInventoryRead: true }
+      : {}),
     ...(input.displayName ? { displayName: input.displayName } : {}),
     ...(input.accentColor ? { accentColor: input.accentColor } : {}),
     continuation: { groupKey: input.continuationGroupKey },

@@ -1,3 +1,5 @@
+import type { ProviderCapabilityObservation } from "@t3tools/contracts";
+import { capabilityName } from "@t3tools/provider-core/server/capabilityInventory";
 import type { McpServerStatus } from "@anthropic-ai/claude-agent-sdk";
 
 export function claudePluginObservation(requestedCount: number, applied: boolean | undefined) {
@@ -28,5 +30,29 @@ export function claudeMcpObservation(statuses: ReadonlyArray<McpServerStatus>) {
     reportedServers: statuses.length,
     connections,
     connectedTools,
+  };
+}
+
+export function claudeNamedMcpObservation(
+  statuses: ReadonlyArray<McpServerStatus>,
+  checkedAt: string,
+  sessionId: string,
+): ProviderCapabilityObservation {
+  return {
+    authority: "claude-sdk",
+    coverage:
+      statuses.length <= 200 &&
+      statuses.every((server) => capabilityName(server.name) !== undefined)
+        ? "complete"
+        : "partial",
+    checkedAt,
+    sessionId,
+    entries: statuses.slice(0, 200).flatMap((server) => {
+      const name = capabilityName(server.name);
+      if (!name) return [];
+      return [
+        { name, state: "observed" as const, scope: "session" as const, connection: server.status },
+      ];
+    }),
   };
 }

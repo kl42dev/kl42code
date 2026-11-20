@@ -1,13 +1,11 @@
+import { NativeCapabilityInventory } from "./NativeCapabilityInventory";
 import { ProjectLibrary } from "./ProjectLibrary";
 import { useAtomValue } from "@effect/atom-react";
 import {
   observedProjectSkills,
   projectCapabilityProviders,
-  isProviderWorkspaceSnapshotScanning,
-  type ProviderWorkspaceSnapshotRefreshState,
 } from "@t3tools/client-runtime/providerSkills";
 import type { EnvironmentId, ProjectId, ServerProvider } from "@t3tools/contracts";
-import { Atom } from "effect/reactivity";
 import { useGT } from "gt-react-native";
 import { useState } from "react";
 import { Pressable, View } from "react-native";
@@ -18,12 +16,9 @@ import { Button } from "../../../components/ui/Button";
 import { Menu } from "../../../components/ui/Menu";
 import { I18nProvider } from "../../../i18n/I18nProvider";
 import { useEnvironments } from "../../../state/environments";
-import { providerWorkspaceSnapshotRefresh } from "../../../state/provider-workspace-snapshot-refresh";
 import { serverEnvironment } from "../../../state/server";
 import { useAtomCommand } from "../../../state/use-atom-command";
 import { SettingsSection } from "./SettingsSection";
-
-const idleScan = Atom.make<ProviderWorkspaceSnapshotRefreshState | undefined>(undefined);
 
 interface ProjectCapabilitiesProps {
   readonly members: ReadonlyArray<{
@@ -163,12 +158,6 @@ function ProviderCapabilities({
   const available =
     provider.enabled && provider.installed && provider.availability !== "unavailable";
   const canScan = connected && canRead && available;
-  const scan = useAtomValue(
-    canScan
-      ? providerWorkspaceSnapshotRefresh({ environmentId, instanceId: provider.instanceId, cwd })
-      : idleScan,
-  );
-  const scanning = isProviderWorkspaceSnapshotScanning(scan);
   const refresh = useAtomCommand(serverEnvironment.refreshProviders, { reportFailure: false });
   const [pending, setPending] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -202,9 +191,9 @@ function ProviderCapabilities({
         {provider.version ? ` · ${provider.version}` : ""}
       </Text>
       <Button
-        label={pending || scanning ? gt("Inspecting skills…") : gt("Refresh skills")}
+        label={pending ? gt("Inspecting skills…") : gt("Refresh skills")}
         tone="secondary"
-        disabled={!canScan || pending || scanning}
+        disabled={!canScan || pending}
         onPress={() => void inspect()}
       />
       {connected && !canRead ? (
@@ -298,14 +287,12 @@ function ProviderCapabilities({
               : gt("No verified skills to show. Project availability remains unverified.")}
         </Text>
       ) : null}
-      <View className="gap-1 border-t border-border-subtle pt-3">
-        <Text className="text-sm font-t3-semibold text-foreground">{gt("MCP and plugins")}</Text>
-        <Text className="text-xs text-foreground-muted">
-          {gt(
-            "Observation unavailable. This view has no complete MCP or plugin inventory; configured entries and runtime activation are unverified.",
-          )}
-        </Text>
-      </View>
+      <NativeCapabilityInventory
+        environmentId={environmentId}
+        cwd={cwd}
+        provider={provider}
+        connected={connected}
+      />
     </View>
   );
 }

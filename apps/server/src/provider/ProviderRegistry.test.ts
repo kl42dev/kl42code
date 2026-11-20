@@ -1061,6 +1061,36 @@ it.layer(
         unchanged.workspaceSnapshots?.map((snapshot) => snapshot.cwd),
         ["/project", "/plain"],
       );
+      const observed = {
+        ...withCatalog,
+        workspaceSnapshots: withCatalog.workspaceSnapshots!.map((snapshot) => ({
+          ...snapshot,
+          capabilityInventory: {
+            mcp: {
+              coverage: "complete" as const,
+              authority: "codex-config" as const,
+              checkedAt: provider.checkedAt,
+              entries: [],
+            },
+            plugins: {
+              coverage: "unknown" as const,
+              authority: "none" as const,
+              checkedAt: null,
+              entries: [],
+            },
+          },
+        })),
+      };
+      assert.equal(
+        ProviderRegistry.mergeProviderSnapshot(observed, provider).workspaceSnapshots?.[0]
+          ?.capabilityInventory?.mcp.coverage,
+        "complete",
+      );
+      const changedAccount = ProviderRegistry.mergeProviderSnapshot(observed, {
+        ...provider,
+        auth: { status: "authenticated", profileId: "other-account" },
+      });
+      assert.equal(changedAccount.workspaceSnapshots?.[0]?.capabilityInventory, undefined);
       // A machine health refresh must not read as a rescan, nor erase the last one.
       const rescanned = { ...withCatalog, workspaceRescannedAt: "2026-03-25T00:01:00.000Z" };
       assert.equal(
@@ -2510,6 +2540,67 @@ it.layer(
           ),
         );
       },
+    );
+
+    it.effect("reads inventory without discovery, health refresh or cache invalidation", () =>
+      Effect.gen(function* () {
+        const h = yield* makeWorkspaceRescanHarness;
+        let reads = 0;
+        const instance = {
+          ...h.first.instance,
+          capabilityInventoryForCwd: (cwd: string) =>
+            Effect.sync(() => {
+              reads++;
+              assert.equal(cwd, "/scan-alias");
+              return {
+                mcp: {
+                  coverage: "complete" as const,
+                  authority: "codex-config" as const,
+                  checkedAt: "1970-01-01T00:00:00.000Z",
+                  entries: [],
+                },
+                plugins: {
+                  coverage: "unsupported" as const,
+                  authority: "none" as const,
+                  checkedAt: null,
+                  entries: [],
+                },
+              };
+            }),
+          snapshotForCwd: () => Effect.die("Inventory must not discover provider capabilities"),
+          invalidateCaches: Effect.die("Inventory must not invalidate provider caches"),
+          snapshot: {
+            ...h.first.instance.snapshot,
+            refresh: Effect.die("Inventory must not refresh provider health"),
+          },
+        };
+        yield* Ref.set(h.instances, [instance]);
+        const result = yield* h.registry.refreshWorkspaceSnapshot({
+          instanceId: instance.instanceId,
+          cwd: "/selected",
+          scanCwd: "/scan-alias",
+          fresh: true,
+          inventoryOnly: true,
+        });
+        assert.equal(reads, 1);
+        assert.equal(result[0]?.workspaceSnapshots?.[0]?.cwd, "/selected");
+        assert.equal(
+          result[0]?.workspaceSnapshots?.[0]?.capabilityInventory?.mcp.coverage,
+          "complete",
+        );
+        assert.equal(result[0]?.workspaceSnapshots?.[0]?.slashCommandsPending, true);
+        yield* Ref.set(h.instances, [h.first.instance]);
+        const absent = yield* h.registry.refreshWorkspaceSnapshot({
+          instanceId: instance.instanceId,
+          cwd: "/other",
+          inventoryOnly: true,
+        });
+        assert.equal(
+          absent[0]?.workspaceSnapshots?.find((snapshot) => snapshot.cwd === "/other")
+            ?.capabilityInventory?.mcp.coverage,
+          "unknown",
+        );
+      }).pipe(Effect.scoped),
     );
 
     it.effect("rescans a requested cwd whose snapshot is still current", () =>

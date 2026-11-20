@@ -190,6 +190,10 @@
     "./server/usageLimits": {
       "types": "./src/server/usageLimits.ts",
       "import": "./src/server/usageLimits.ts"
+    },
+    "./server/capabilityInventory": {
+      "types": "./src/server/capabilityInventory.ts",
+      "import": "./src/server/capabilityInventory.ts"
     }
   },
   "scripts": {

@@ -2493,9 +2493,34 @@ export const layerWsRpc = (
               }),
             ),
           ),
+        [WS_METHODS.serverReadProviderInventory]:
+          // The RPC middleware owns the span; this path only reads the destination instance.
+          Effect.fnUntraced(function* (input) {
+            const providers = yield* providerRegistry.refreshWorkspaceSnapshot({
+              instanceId: input.instanceId,
+              cwd: input.cwd,
+              scanCwd: yield* projectService.workspaceScanDirectory(input.cwd),
+              inventoryOnly: true,
+            });
+            return {
+              providers: providers
+                .filter((provider) => provider.instanceId === input.instanceId)
+                .map((provider) => ({
+                  ...provider,
+                  ...(provider.workspaceSnapshots === undefined
+                    ? {}
+                    : {
+                        workspaceSnapshots: provider.workspaceSnapshots.filter(
+                          (snapshot) => snapshot.cwd === input.cwd,
+                        ),
+                      }),
+                })),
+            };
+          }),
         [WS_METHODS.serverRefreshProviders]:
           /* Request instrumentation already owns the span; keep this helper in that context. */
           Effect.fnUntraced(function* (input) {
+            if (input.inventoryOnly === true) return { providers: [] };
             if (input.modelCatalogOnly === true) {
               yield* providerRegistry.refreshModelCatalog;
               return { providers: [] };
