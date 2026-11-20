@@ -21,6 +21,10 @@ import {
 
 export const CONNECT_REGISTRY_SCHEMA_VERSION = 1;
 
+export const CONNECT_REGISTRY_SPACE_HEADER = "x-ws-connect-registry-scope";
+export const ConnectRegistrySpace = Schema.Literals(["private", "team"]);
+export type ConnectRegistrySpace = typeof ConnectRegistrySpace.Type;
+
 export const CONNECT_REGISTRY_LIMITS = {
   revisionDecodedBytes: LIBRARY_PORTABLE_MAX_DECODED_BYTES,
   revisionFiles: LIBRARY_PORTABLE_MAX_FILES,
@@ -51,6 +55,7 @@ export const ConnectRegistryCapabilities = Schema.Struct({
   schemaVersion: Schema.Literal(CONNECT_REGISTRY_SCHEMA_VERSION),
   portableSchemaVersion: Schema.Literal(LIBRARY_PORTABLE_SCHEMA_VERSION),
   limits: ConnectRegistryLimits,
+  teamLibrary: Schema.optionalKey(Schema.Literal(true)),
 });
 export type ConnectRegistryCapabilities = typeof ConnectRegistryCapabilities.Type;
 
@@ -308,6 +313,26 @@ export class ConnectRegistryDisabledError extends Schema.TaggedError<ConnectRegi
 ) {
   override get message(): string {
     return "The Connect registry is not enabled on this relay";
+  }
+}
+
+export class ConnectRegistryInvalidSpaceError extends Schema.TaggedError<ConnectRegistryInvalidSpaceError>()(
+  "ConnectRegistryInvalidSpaceError",
+  { code: Schema.Literal("registry_invalid_space") },
+  { httpApiStatus: 400 },
+) {
+  override get message(): string {
+    return "The Connect registry space must be private or team";
+  }
+}
+
+export class ConnectRegistrySpaceForbiddenError extends Schema.TaggedError<ConnectRegistrySpaceForbiddenError>()(
+  "ConnectRegistrySpaceForbiddenError",
+  { code: Schema.Literal("registry_space_forbidden") },
+  { httpApiStatus: 403 },
+) {
+  override get message(): string {
+    return "This Connect registry operation is forbidden in the requested space";
   }
 }
 

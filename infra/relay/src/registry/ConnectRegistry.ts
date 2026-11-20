@@ -33,6 +33,7 @@ import {
   LibraryPackageId,
   LibraryRevisionFile,
   type LibraryRevisionId,
+  type LibrarySelectionEntry,
 } from "@t3tools/contracts/library";
 import { LIBRARY_PORTABLE_SCHEMA_VERSION } from "@t3tools/contracts/libraryPortable";
 
@@ -91,6 +92,10 @@ interface Account {
   readonly userId: string;
 }
 
+interface ProjectWrite extends Account {
+  readonly requirePublishedSelection?: boolean;
+}
+
 export class ConnectRegistry extends Context.Service<
   ConnectRegistry,
   {
@@ -125,16 +130,20 @@ export class ConnectRegistry extends Context.Service<
       input: Account & Page,
     ) => Effect.Effect<ConnectRegistryListProjectsResponse, Errors>;
     readonly registerProject: (
-      input: Account & { readonly request: ConnectRegistryRegisterProjectRequest },
+      input: ProjectWrite & { readonly request: ConnectRegistryRegisterProjectRequest },
     ) => Effect.Effect<
       ConnectRegistryRegisterProjectResponse,
-      Errors<ConnectRegistryConflictError | ConnectRegistryLimitExceededError>
+      Errors<
+        | ConnectRegistryConflictError
+        | ConnectRegistryLimitExceededError
+        | ConnectRegistryNotFoundError
+      >
     >;
     readonly getProject: (
       input: Account & { readonly projectId: ConnectRegistryProjectId },
     ) => Effect.Effect<ConnectRegistryProject, Errors<ConnectRegistryNotFoundError>>;
     readonly updateProject: (
-      input: Account & {
+      input: ProjectWrite & {
         readonly projectId: ConnectRegistryProjectId;
         readonly request: ConnectRegistryUpdateProjectRequest;
       },
@@ -149,7 +158,7 @@ export class ConnectRegistry extends Context.Service<
       },
     ) => Effect.Effect<ConnectRegistryRemoveResponse, Errors<ConnectRegistryConflictError>>;
     readonly putPlacement: (
-      input: Account & {
+      input: ProjectWrite & {
         readonly projectId: ConnectRegistryProjectId;
         readonly environmentId: string;
         readonly localProjectId: string;
@@ -278,6 +287,35 @@ const make = Effect.gen(function* () {
       )
       .limit(1)
       .pipe(Effect.flatMap((rows) => (rows[0] ? decodeSummary(rows[0]) : Effect.succeed(null))));
+
+  // Check under the same namespace lock that protects revision deletion.
+  const checkPublishedSelection = Effect.fn("relay.registry.check_published_selection")(function* (
+    userId: string,
+    selection: ReadonlyArray<LibrarySelectionEntry>,
+  ) {
+    if (selection.length === 0) return;
+    const published = yield* db
+      .select({
+        packageId: relayRegistryRevisions.packageId,
+        revisionId: relayRegistryRevisions.revisionId,
+      })
+      .from(relayRegistryRevisions)
+      .where(
+        and(
+          eq(relayRegistryRevisions.userId, userId),
+          inArray(
+            relayRegistryRevisions.revisionId,
+            selection.map((entry) => entry.revisionId),
+          ),
+        ),
+      );
+    const keys = new Set(
+      published.map(({ packageId, revisionId }) => `${packageId}/${revisionId}`),
+    );
+    if (selection.some(({ packageId, revisionId }) => !keys.has(`${packageId}/${revisionId}`))) {
+      return yield* notFound("revision");
+    }
+  });
 
   const listPackages: ConnectRegistry["Service"]["listPackages"] = Effect.fn(
     "relay.registry.list_packages",
@@ -644,6 +682,9 @@ const make = Effect.gen(function* () {
           }
           return { project: yield* loadProject(input.userId, existing), created: false };
         }
+        if (input.requirePublishedSelection) {
+          yield* checkPublishedSelection(input.userId, request.desiredSelection);
+        }
         const [usage] = yield* db
           .select({ projects: count() })
           .from(relayRegistryProjects)
@@ -689,6 +730,9 @@ const make = Effect.gen(function* () {
         if (!existing) return yield* notFound("project");
         if (existing.revision !== request.expectedRevision) {
           return yield* conflict("revision_mismatch", { currentRevision: existing.revision });
+        }
+        if (input.requirePublishedSelection && request.desiredSelection !== undefined) {
+          yield* checkPublishedSelection(input.userId, request.desiredSelection);
         }
         const [row] = yield* db
           .update(relayRegistryProjects)
@@ -764,6 +808,11 @@ const make = Effect.gen(function* () {
     "relay.registry.put_placement",
   )(function* (input) {
     const { request } = input;
+    const appliedSelection = request.observation?.appliedSelection;
+    const checkObservation =
+      input.requirePublishedSelection && appliedSelection
+        ? checkPublishedSelection(input.userId, appliedSelection)
+        : Effect.void;
     const at = yield* now;
     return yield* inAccountTransaction(
       input.userId,
@@ -786,6 +835,7 @@ const make = Effect.gen(function* () {
             }
             return yield* conflict("placement_exists", { currentRevision: existing.revision });
           }
+          yield* checkObservation;
           const [usage] = yield* db
             .select({ placements: count() })
             .from(relayRegistryPlacements)
@@ -821,6 +871,7 @@ const make = Effect.gen(function* () {
         if (existing.revision !== request.expectedRevision) {
           return yield* conflict("revision_mismatch", { currentRevision: existing.revision });
         }
+        yield* checkObservation;
         const [row] = yield* db
           .update(relayRegistryPlacements)
           .set({

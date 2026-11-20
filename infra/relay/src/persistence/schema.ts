@@ -207,7 +207,7 @@ export const relayDpopProofs = pgTable(
   ],
 );
 
-// Connect WS registry. Every key starts with the Clerk user so accounts never share rows.
+// Connect WS registry. Each key starts with the authorized registry namespace.
 export const relayRegistryRevisions = pgTable(
   "relay_registry_revisions",
   {

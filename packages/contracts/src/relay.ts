@@ -1314,33 +1314,42 @@ const registryErrors = <const Errors extends ReadonlyArray<Schema.Top>>(...error
     RelayAuthInvalidError,
     RelayInternalError,
     Registry.ConnectRegistryDisabledError,
+    Registry.ConnectRegistryInvalidSpaceError,
+    Registry.ConnectRegistrySpaceForbiddenError,
     ...errors,
   ] as const;
+
+const RelayRegistryRequestHeaders = Schema.Struct({
+  ...RelayBearerRequestHeaders.fields,
+  [Registry.CONNECT_REGISTRY_SPACE_HEADER]: Schema.optionalKey(
+    Schema.String.annotate({ description: "Select private or team. Defaults to private." }),
+  ),
+});
 
 // Optional WS addition. Old relays have no such routes and answer 404, as does a relay with the
 // registry turned off, so clients detect support with `getCapabilities`.
 const RelayRegistryGroup = HttpApiGroup.make("registry")
   .add(
     HttpApiEndpoint.get("getCapabilities", "/v1/registry", {
-      headers: RelayBearerRequestHeaders,
+      headers: RelayRegistryRequestHeaders,
       success: Registry.ConnectRegistryCapabilities,
       error: registryErrors(),
     }).annotate(OpenApi.Summary, "Read Connect registry support and limits"),
     HttpApiEndpoint.get("listPackages", "/v1/registry/packages", {
-      headers: RelayBearerRequestHeaders,
+      headers: RelayRegistryRequestHeaders,
       query: Registry.ConnectRegistryPageQuery,
       success: Registry.ConnectRegistryListPackagesResponse,
       error: registryErrors(),
     }).annotate(OpenApi.Summary, "List published packages"),
     HttpApiEndpoint.get("listRevisions", "/v1/registry/packages/:packageId/revisions", {
-      headers: RelayBearerRequestHeaders,
+      headers: RelayRegistryRequestHeaders,
       params: Registry.ConnectRegistryPackageParams,
       query: Registry.ConnectRegistryPageQuery,
       success: Registry.ConnectRegistryListRevisionsResponse,
       error: registryErrors(),
     }).annotate(OpenApi.Summary, "List a package's published revisions"),
     HttpApiEndpoint.post("publishRevision", "/v1/registry/packages/:packageId/revisions", {
-      headers: RelayBearerRequestHeaders,
+      headers: RelayRegistryRequestHeaders,
       params: Registry.ConnectRegistryPackageParams,
       payload: Registry.ConnectRegistryPublishRequest,
       success: Registry.ConnectRegistryPublishResponse,
@@ -1350,7 +1359,7 @@ const RelayRegistryGroup = HttpApiGroup.make("registry")
       ),
     }).annotate(OpenApi.Summary, "Publish an immutable package revision"),
     HttpApiEndpoint.get("pullRevision", "/v1/registry/packages/:packageId/revisions/:revisionId", {
-      headers: RelayBearerRequestHeaders,
+      headers: RelayRegistryRequestHeaders,
       params: Registry.ConnectRegistryRevisionParams,
       success: Registry.ConnectRegistryPullResponse,
       error: registryErrors(Registry.ConnectRegistryNotFoundError),
@@ -1359,35 +1368,36 @@ const RelayRegistryGroup = HttpApiGroup.make("registry")
       "removeRevision",
       "/v1/registry/packages/:packageId/revisions/:revisionId",
       {
-        headers: RelayBearerRequestHeaders,
+        headers: RelayRegistryRequestHeaders,
         params: Registry.ConnectRegistryRevisionParams,
         success: Registry.ConnectRegistryRemoveResponse,
         error: registryErrors(Registry.ConnectRegistryConflictError),
       },
     ).annotate(OpenApi.Summary, "Remove a published revision"),
     HttpApiEndpoint.get("listProjects", "/v1/registry/projects", {
-      headers: RelayBearerRequestHeaders,
+      headers: RelayRegistryRequestHeaders,
       query: Registry.ConnectRegistryPageQuery,
       success: Registry.ConnectRegistryListProjectsResponse,
       error: registryErrors(),
     }).annotate(OpenApi.Summary, "List registered projects and placements"),
     HttpApiEndpoint.post("registerProject", "/v1/registry/projects", {
-      headers: RelayBearerRequestHeaders,
+      headers: RelayRegistryRequestHeaders,
       payload: Registry.ConnectRegistryRegisterProjectRequest,
       success: Registry.ConnectRegistryRegisterProjectResponse,
       error: registryErrors(
         Registry.ConnectRegistryConflictError,
         Registry.ConnectRegistryLimitExceededError,
+        Registry.ConnectRegistryNotFoundError,
       ),
     }).annotate(OpenApi.Summary, "Register a logical project"),
     HttpApiEndpoint.get("getProject", "/v1/registry/projects/:projectId", {
-      headers: RelayBearerRequestHeaders,
+      headers: RelayRegistryRequestHeaders,
       params: Registry.ConnectRegistryProjectParams,
       success: Registry.ConnectRegistryProjectResponse,
       error: registryErrors(Registry.ConnectRegistryNotFoundError),
     }).annotate(OpenApi.Summary, "Read a registered project"),
     HttpApiEndpoint.post("updateProject", "/v1/registry/projects/:projectId", {
-      headers: RelayBearerRequestHeaders,
+      headers: RelayRegistryRequestHeaders,
       params: Registry.ConnectRegistryProjectParams,
       payload: Registry.ConnectRegistryUpdateProjectRequest,
       success: Registry.ConnectRegistryProjectResponse,
@@ -1397,7 +1407,7 @@ const RelayRegistryGroup = HttpApiGroup.make("registry")
       ),
     }).annotate(OpenApi.Summary, "Update a project if its revision still matches"),
     HttpApiEndpoint.delete("removeProject", "/v1/registry/projects/:projectId", {
-      headers: RelayBearerRequestHeaders,
+      headers: RelayRegistryRequestHeaders,
       params: Registry.ConnectRegistryProjectParams,
       query: Registry.ConnectRegistryRemoveProjectQuery,
       success: Registry.ConnectRegistryRemoveResponse,
@@ -1407,7 +1417,7 @@ const RelayRegistryGroup = HttpApiGroup.make("registry")
       "putPlacement",
       "/v1/registry/projects/:projectId/placements/:environmentId/:localProjectId",
       {
-        headers: RelayBearerRequestHeaders,
+        headers: RelayRegistryRequestHeaders,
         params: Registry.ConnectRegistryPlacementParams,
         payload: Registry.ConnectRegistryPutPlacementRequest,
         success: Registry.ConnectRegistryPutPlacementResponse,
@@ -1422,7 +1432,7 @@ const RelayRegistryGroup = HttpApiGroup.make("registry")
       "removePlacement",
       "/v1/registry/projects/:projectId/placements/:environmentId/:localProjectId",
       {
-        headers: RelayBearerRequestHeaders,
+        headers: RelayRegistryRequestHeaders,
         params: Registry.ConnectRegistryPlacementParams,
         query: Registry.ConnectRegistryRemovePlacementQuery,
         success: Registry.ConnectRegistryRemoveResponse,
@@ -1432,7 +1442,7 @@ const RelayRegistryGroup = HttpApiGroup.make("registry")
   )
   .annotate(
     OpenApi.Description,
-    "Optional account-scoped registry of package revisions and logical projects.",
+    "Optional registry of package revisions and logical projects, with a team space on self-hosted relays.",
   )
   .middleware(RelayClientAuth);
 

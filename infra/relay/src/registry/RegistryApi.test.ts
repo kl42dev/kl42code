@@ -17,13 +17,17 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServer from "effect/http/HttpServer";
 import * as HttpApi from "effect/http-api/HttpApi";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
+import * as HttpApiClient from "effect/http-api/HttpApiClient";
 import * as Reactivity from "effect/reactivity/Reactivity";
 import {
   CONNECT_REGISTRY_LIMITS,
+  CONNECT_REGISTRY_SPACE_HEADER,
   ConnectRegistryCapabilities,
   ConnectRegistryConflictError,
   ConnectRegistryInvalidRevisionError,
@@ -40,7 +44,12 @@ import {
   ConnectRegistryRemoveResponse,
 } from "@t3tools/contracts/connectRegistry";
 import { libraryTreeDigestInput } from "@t3tools/contracts/libraryPortable";
-import { RelayApi, RelayClientAuth, RelayClientPrincipal } from "@t3tools/contracts/relay";
+import {
+  RelayApi,
+  RelayAuthInvalidError,
+  RelayClientAuth,
+  RelayClientPrincipal,
+} from "@t3tools/contracts/relay";
 
 import * as RelayConfiguration from "../Config.ts";
 import * as RelayDb from "../db.ts";
@@ -119,6 +128,37 @@ const layerFixtureClientAuth = Layer.succeed(RelayClientAuth, {
     }),
 });
 
+const alice = { userId: "00000000-0000-4000-a000-000000000001", role: "member" } as const;
+const localAccounts = new Map<string, { userId: string; role: "member" | "admin" }>([
+  ["user-a", alice],
+  ["renewed-user-a", alice],
+  ["user-b", { userId: "00000000-0000-4000-a000-000000000002", role: "member" }],
+  ["admin", { userId: "00000000-0000-4000-a000-000000000003", role: "admin" }],
+]);
+
+const layerFixtureLocalClientAuth = Layer.succeed(RelayClientAuth, {
+  clientBearer: (effect, { credential }) => {
+    const token = Redacted.value(credential);
+    if (token === "without-local-context") {
+      return Effect.provideService(effect, RelayClientPrincipal, { userId: alice.userId, token });
+    }
+    const account = localAccounts.get(token);
+    if (!account) {
+      return Effect.fail(
+        new RelayAuthInvalidError({
+          code: "auth_invalid",
+          reason: "invalid_bearer",
+          traceId: "fixture",
+        }),
+      );
+    }
+    return effect.pipe(
+      Effect.provideService(RelayClientPrincipal, { userId: account.userId, token }),
+      Effect.provideService(RegistryApi.RegistryLocalPrincipal, account),
+    );
+  },
+});
+
 const relaySettings = (
   registryEnabled: boolean,
 ): RelayConfiguration.RelayConfiguration["Service"] => ({
@@ -135,9 +175,9 @@ const relaySettings = (
   registryEnabled,
 });
 
-type RelayKind = "enabled" | "disabled" | "pre-registry";
+type RelayKind = "enabled" | "disabled" | "pre-registry" | "self-hosted";
 
-/** The relay HTTP stack the Worker serves, minus groups these tests do not reach. */
+/** The relay registry HTTP stack, with fixture authentication for each host. */
 const makeRelay = (kind: RelayKind) =>
   Effect.gen(function* () {
     const db =
@@ -148,12 +188,20 @@ const makeRelay = (kind: RelayKind) =>
       kind === "pre-registry" || db === null
         ? HttpApiBuilder.layer(HttpApi.make("RelayApi"))
         : HttpApiBuilder.layer(HttpApi.make("RelayApi").add(RelayApi.groups.registry)).pipe(
-            Layer.provide(RegistryApi.layerRegistryApi),
+            Layer.provide(
+              kind === "self-hosted"
+                ? RegistryApi.layerRegistryApi.pipe(
+                    Layer.provide(RegistryApi.layerSelfHostedRegistryScope),
+                  )
+                : RegistryApi.layerRegistryApi,
+            ),
             Layer.provide(ConnectRegistry.layer),
             Layer.provide(RelayDb.RelayTransactions.layer),
             Layer.provide(Layer.succeed(RelayDb.RelayDb, db)),
-            Layer.provide(RelayConfiguration.layer(relaySettings(kind === "enabled"))),
-            Layer.provide(layerFixtureClientAuth),
+            Layer.provide(RelayConfiguration.layer(relaySettings(kind !== "disabled"))),
+            Layer.provide(
+              kind === "self-hosted" ? layerFixtureLocalClientAuth : layerFixtureClientAuth,
+            ),
           );
     const app = yield* Effect.acquireRelease(
       Effect.sync(() =>
@@ -170,20 +218,26 @@ const makeRelay = (kind: RelayKind) =>
     const call = (
       method: string,
       path: string,
-      options: { readonly account?: string; readonly body?: unknown; readonly raw?: string } = {},
+      options: {
+        readonly account?: string;
+        readonly body?: unknown;
+        readonly raw?: string;
+        readonly headers?: HeadersInit;
+      } = {},
     ) =>
       Effect.promise(async () => {
         const body =
           options.raw ?? (options.body === undefined ? undefined : JSON.stringify(options.body));
+        const headers = new Headers(options.headers);
+        headers.set("authorization", `Bearer ${options.account ?? "user-a"}`);
+        if (body !== undefined) {
+          headers.set("content-type", "application/json");
+          headers.set("content-length", String(body.length));
+        }
         const response = await app.handler(
           new Request(`https://relay.example.test${path}`, {
             method,
-            headers: {
-              authorization: `Bearer ${options.account ?? "user-a"}`,
-              ...(body === undefined
-                ? {}
-                : { "content-type": "application/json", "content-length": String(body.length) }),
-            },
+            headers,
             ...(body === undefined ? {} : { body }),
           }),
         );
@@ -191,12 +245,13 @@ const makeRelay = (kind: RelayKind) =>
         return {
           status: response.status,
           json: text === "" ? null : (JSON.parse(text) as unknown),
+          cacheControl: response.headers.get("cache-control"),
         };
       });
     /** Writes rows straight into the account tables to reach a quota without hundreds of calls. */
     const seed = (query: SQL) =>
       db === null ? Effect.die("no database") : db.execute(query).pipe(Effect.orDie);
-    return { call, seed, db };
+    return { call, handle: app.handler, seed, db };
   });
 
 /** The registry service over `db`, for driving it below HTTP against the relay's database. */
@@ -318,6 +373,9 @@ const demoFiles = (version = "1.0.0", skill = "# Hello\n"): ReadonlyArray<Fixtur
 ];
 
 const publishPath = "/v1/registry/packages/demo-pack/revisions";
+const projectPath = "/v1/registry/projects/demo";
+const teamHeaders = { [CONNECT_REGISTRY_SPACE_HEADER]: "team" };
+const teamAdmin = { account: "admin", headers: teamHeaders };
 
 const project = (projectId: string, overrides: Record<string, unknown> = {}) => ({
   projectId,
@@ -345,7 +403,7 @@ describe("feature detection", () => {
       yield* withRelay("pre-registry", ({ call }) =>
         Effect.gen(function* () {
           const response = yield* call("GET", "/v1/registry");
-          expect(response).toEqual({ status: 404, json: null });
+          expect(response).toMatchObject({ status: 404, json: null });
         }),
       );
       yield* withRelay("disabled", ({ call }) =>
@@ -356,7 +414,7 @@ describe("feature detection", () => {
             ["DELETE", "/v1/registry/packages/demo-pack/revisions/sha256:" + "0".repeat(64)],
           ] as const) {
             const response = yield* call(method, path);
-            expect(response).toEqual({
+            expect(response).toMatchObject({
               status: 404,
               json: { _tag: "ConnectRegistryDisabledError", code: "registry_disabled" },
             });
@@ -370,6 +428,11 @@ describe("feature detection", () => {
             yield* call("GET", "/v1/registry"),
           );
           expect(capabilities.limits).toEqual(CONNECT_REGISTRY_LIMITS);
+          expect(capabilities).not.toHaveProperty("teamLibrary");
+          expect(yield* call("GET", "/v1/registry", { headers: teamHeaders })).toMatchObject({
+            status: 403,
+            json: { code: "registry_space_forbidden" },
+          });
         }),
       );
     }),
@@ -725,7 +788,7 @@ describe("package revisions", () => {
         });
 
         const huge = "x".repeat(CONNECT_REGISTRY_LIMITS.requestBodyBytes + 1);
-        expect(yield* call("POST", publishPath, { raw: huge })).toEqual({
+        expect(yield* call("POST", publishPath, { raw: huge })).toMatchObject({
           status: 413,
           json: null,
         });
@@ -821,74 +884,395 @@ describe("account quotas", () => {
 });
 
 describe("account isolation", () => {
-  it.live("never shows or changes another account's records", () =>
-    withRelay("enabled", ({ call }) =>
+  it.live.each(["enabled", "self-hosted"] as const)(
+    "never shows or changes another account's records on a %s relay",
+    (kind) =>
+      withRelay(kind, ({ call }) =>
+        Effect.gen(function* () {
+          const revision = envelope("demo-pack", demoFiles());
+          expectOk(
+            ConnectRegistryPublishResponse,
+            yield* call("POST", publishPath, { body: { revision } }),
+          );
+          expectOk(
+            ConnectRegistryRegisterProjectResponse,
+            yield* call("POST", "/v1/registry/projects", { body: project("demo") }),
+          );
+
+          const owner = kind === "enabled" ? "user-a" : alice.userId;
+          const b = { account: "user-b", headers: { "x-owner-id": owner } };
+          expect(
+            expectOk(
+              ConnectRegistryListPackagesResponse,
+              yield* call("GET", "/v1/registry/packages", b),
+            ).packages,
+          ).toEqual([]);
+          expect(
+            expectOk(
+              ConnectRegistryListProjectsResponse,
+              yield* call("GET", "/v1/registry/projects", b),
+            ).projects,
+          ).toEqual([]);
+          expect((yield* call("GET", `${publishPath}/${revision.revisionId}`, b)).status).toBe(404);
+          expect((yield* call("GET", `${projectPath}?userId=${owner}`, b)).status).toBe(404);
+          expect(
+            (yield* call("POST", "/v1/registry/projects/demo", {
+              ...b,
+              body: { expectedRevision: 1, name: "Taken" },
+            })).status,
+          ).toBe(404);
+          expect(
+            expectOk(
+              ConnectRegistryRemoveResponse,
+              yield* call("DELETE", `${publishPath}/${revision.revisionId}`, b),
+            ),
+          ).toEqual({ removed: false });
+          expect(
+            expectOk(
+              ConnectRegistryRemoveResponse,
+              yield* call("DELETE", "/v1/registry/projects/demo?expectedRevision=1", b),
+            ),
+          ).toEqual({ removed: false });
+
+          // The same IDs are independent records in another account.
+          expect(
+            expectOk(
+              ConnectRegistryPublishResponse,
+              yield* call("POST", publishPath, { ...b, body: { revision } }),
+            ).created,
+          ).toBe(true);
+          expect(
+            expectOk(
+              ConnectRegistryRegisterProjectResponse,
+              yield* call("POST", "/v1/registry/projects", {
+                ...b,
+                body: project("demo", { name: "B" }),
+              }),
+            ).created,
+          ).toBe(true);
+          expect(
+            expectOk(
+              ConnectRegistryProjectResponse,
+              yield* call("GET", "/v1/registry/projects/demo"),
+            ).project.name,
+          ).toBe("Demo");
+          const ownerBearer = { account: kind === "enabled" ? "user-a" : "renewed-user-a" };
+          expect(
+            (yield* call("GET", `${publishPath}/${revision.revisionId}`, ownerBearer)).status,
+          ).toBe(200);
+        }),
+      ),
+  );
+});
+
+describe("Library spaces", () => {
+  it.live("shares team publications and keeps colliding package and revision IDs separate", () =>
+    withRelay("self-hosted", ({ call, handle }) =>
       Effect.gen(function* () {
         const revision = envelope("demo-pack", demoFiles());
+        const revisionPath = `${publishPath}/${revision.revisionId}`;
+        const bob = { account: "user-b", headers: teamHeaders };
         expectOk(
           ConnectRegistryPublishResponse,
-          yield* call("POST", publishPath, { body: { revision } }),
+          yield* call("POST", publishPath, {
+            body: { revision, sourceEnvironmentId: "private-env" },
+          }),
         );
-        expectOk(
-          ConnectRegistryRegisterProjectResponse,
-          yield* call("POST", "/v1/registry/projects", { body: project("demo") }),
+        expect((yield* call("GET", revisionPath, bob)).status).toBe(404);
+        const published = expectOk(
+          ConnectRegistryPublishResponse,
+          yield* call("POST", publishPath, {
+            headers: teamHeaders,
+            body: { revision, sourceEnvironmentId: "team-env" },
+          }),
         );
-
-        const b = { account: "user-b" };
-        expect(
-          expectOk(
-            ConnectRegistryListPackagesResponse,
-            yield* call("GET", "/v1/registry/packages", b),
-          ).packages,
-        ).toEqual([]);
-        expect(
-          expectOk(
-            ConnectRegistryListProjectsResponse,
-            yield* call("GET", "/v1/registry/projects", b),
-          ).projects,
-        ).toEqual([]);
-        expect((yield* call("GET", `${publishPath}/${revision.revisionId}`, b)).status).toBe(404);
-        expect((yield* call("GET", "/v1/registry/projects/demo", b)).status).toBe(404);
-        expect(
-          (yield* call("POST", "/v1/registry/projects/demo", {
-            ...b,
-            body: { expectedRevision: 1, name: "Taken" },
-          })).status,
-        ).toBe(404);
-        expect(
-          expectOk(
-            ConnectRegistryRemoveResponse,
-            yield* call("DELETE", `${publishPath}/${revision.revisionId}`, b),
-          ),
-        ).toEqual({ removed: false });
-        expect(
-          expectOk(
-            ConnectRegistryRemoveResponse,
-            yield* call("DELETE", "/v1/registry/projects/demo?expectedRevision=1", b),
-          ),
-        ).toEqual({ removed: false });
-
-        // The same IDs are independent records in another account.
+        expect(published.created).toBe(true);
         expect(
           expectOk(
             ConnectRegistryPublishResponse,
-            yield* call("POST", publishPath, { ...b, body: { revision } }),
+            yield* call("POST", publishPath, { ...bob, body: { revision } }),
           ).created,
+        ).toBe(false);
+        expect(
+          (yield* call("GET", `${revisionPath}?space=team`, { account: "user-b" })).status,
+        ).toBe(404);
+
+        expect(
+          expectOk(
+            ConnectRegistryListPackagesResponse,
+            yield* call("GET", "/v1/registry/packages", bob),
+          ).packages,
+        ).toMatchObject([{ packageId: "demo-pack", revisionCount: 1 }]);
+        expect(
+          expectOk(ConnectRegistryListRevisionsResponse, yield* call("GET", publishPath, bob))
+            .revisions,
+        ).toMatchObject([{ revisionId: revision.revisionId, sourceEnvironmentId: "team-env" }]);
+        const client = yield* HttpApiClient.make(RelayApi, {
+          baseUrl: "https://relay.example.test",
+        }).pipe(
+          Effect.provideService(
+            HttpClient.HttpClient,
+            HttpClient.make((request, url) =>
+              Effect.promise(async () =>
+                HttpClientResponse.fromWeb(
+                  request,
+                  await handle(
+                    new Request(url, { method: request.method, headers: request.headers }),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        const [pulled, response] = yield* client.registry.pullRevision({
+          params: published.revision,
+          headers: { authorization: "Bearer user-b", ...teamHeaders },
+          responseMode: "decoded-and-response",
+        });
+        expect(response.headers["cache-control"]).toBe("no-store");
+        expect(pulled.summary.sourceEnvironmentId).toBe("team-env");
+        expect(pulled.revision).toMatchObject({
+          ...revision,
+          files: expect.arrayContaining(revision.files),
+        });
+        expect(pulled.revision.files).toHaveLength(revision.files.length);
+        expect(
+          expectOk(
+            ConnectRegistryPullResponse,
+            yield* call("GET", revisionPath, {
+              headers: { [CONNECT_REGISTRY_SPACE_HEADER]: "private" },
+            }),
+          ).summary.sourceEnvironmentId,
+        ).toBe("private-env");
+
+        expect(
+          expectOk(
+            ConnectRegistryRemoveResponse,
+            yield* call("DELETE", revisionPath, { account: "admin" }),
+          ).removed,
+        ).toBe(false);
+        expect(
+          expectOk(ConnectRegistryRemoveResponse, yield* call("DELETE", revisionPath, teamAdmin))
+            .removed,
+        ).toBe(true);
+        expect((yield* call("GET", revisionPath, bob)).status).toBe(404);
+        expect(
+          expectOk(ConnectRegistryRemoveResponse, yield* call("DELETE", revisionPath)).removed,
+        ).toBe(true);
+      }),
+    ),
+  );
+
+  it.live("rejects malformed selectors and unauthenticated team reads", () =>
+    withRelay("self-hosted", ({ call }) =>
+      Effect.gen(function* () {
+        const revision = envelope("demo-pack", demoFiles());
+        const revisionPath = `${publishPath}/${revision.revisionId}`;
+        yield* call("POST", publishPath, { body: { revision } });
+        for (const headers of [
+          { [CONNECT_REGISTRY_SPACE_HEADER]: "" },
+          { [CONNECT_REGISTRY_SPACE_HEADER]: "Team" },
+          { [CONNECT_REGISTRY_SPACE_HEADER]: `private:${alice.userId}` },
+          new Headers([
+            [CONNECT_REGISTRY_SPACE_HEADER, "private"],
+            [CONNECT_REGISTRY_SPACE_HEADER, "team"],
+          ]),
+        ]) {
+          expect(yield* call("DELETE", revisionPath, { headers })).toMatchObject({
+            status: 400,
+            json: { _tag: "ConnectRegistryInvalidSpaceError", code: "registry_invalid_space" },
+          });
+        }
+        expect(
+          yield* call("GET", revisionPath, { account: "unknown", headers: teamHeaders }),
+        ).toMatchObject({ status: 401, json: { code: "auth_invalid" } });
+        expect(
+          yield* call("GET", revisionPath, { account: "without-local-context" }),
+        ).toMatchObject({ status: 403, json: { code: "registry_space_forbidden" } });
+        expect((yield* call("GET", revisionPath)).status).toBe(200);
+
+        const marker = yield* call("GET", "/v1/registry");
+        expect(marker).toMatchObject({
+          status: 200,
+          json: { teamLibrary: true },
+          cacheControl: "no-store",
+        });
+      }),
+    ),
+  );
+
+  it.live("requires team admin for deleting revisions and editing projects or placements", () =>
+    withRelay("self-hosted", ({ call }) =>
+      Effect.gen(function* () {
+        const revision = envelope("demo-pack", demoFiles());
+        const revisionPath = `${publishPath}/${revision.revisionId}`;
+        const placementPath = `${projectPath}/placements/env/local`;
+        const placementBody = { expectedRevision: 0, kind: "checkout", observation: null };
+        yield* call("POST", publishPath, { headers: teamHeaders, body: { revision } });
+        const registered = expectOk(
+          ConnectRegistryRegisterProjectResponse,
+          yield* call("POST", "/v1/registry/projects", { ...teamAdmin, body: project("demo") }),
+        ).project;
+        const placement = expectOk(
+          ConnectRegistryPutPlacementResponse,
+          yield* call("POST", placementPath, { ...teamAdmin, body: placementBody }),
+        ).placement;
+
+        const memberHeaders = { ...teamHeaders, "x-role": "admin" };
+        for (const [method, path, body] of [
+          ["DELETE", revisionPath],
+          ["POST", "/v1/registry/projects", project("member-project")],
+          ["POST", projectPath, { expectedRevision: registered.revision, name: "Member edit" }],
+          ["DELETE", `${projectPath}?expectedRevision=${registered.revision}`],
+          ["POST", placementPath, { ...placementBody, expectedRevision: placement.revision }],
+          ["DELETE", placementPath],
+        ] as const) {
+          expect(yield* call(method, path, { headers: memberHeaders, body }), path).toMatchObject({
+            status: 403,
+            json: { code: "registry_space_forbidden" },
+          });
+        }
+        expect(
+          expectOk(
+            ConnectRegistryListProjectsResponse,
+            yield* call("GET", "/v1/registry/projects", { headers: teamHeaders }),
+          ).projects,
+        ).toMatchObject([{ projectId: "demo" }]);
+        expect(
+          expectOk(
+            ConnectRegistryProjectResponse,
+            yield* call("GET", projectPath, { headers: teamHeaders }),
+          ).project,
+        ).toMatchObject({ name: "Demo", placements: [placement] });
+
+        const privateProject = expectOk(
+          ConnectRegistryRegisterProjectResponse,
+          yield* call("POST", "/v1/registry/projects", {
+            body: project("demo", { name: "Private" }),
+          }),
+        ).project;
+        expect(
+          expectOk(
+            ConnectRegistryRemoveResponse,
+            yield* call("DELETE", `${projectPath}?expectedRevision=${privateProject.revision}`),
+          ).removed,
+        ).toBe(true);
+        expect(
+          expectOk(ConnectRegistryRemoveResponse, yield* call("DELETE", placementPath, teamAdmin))
+            .removed,
         ).toBe(true);
         expect(
           expectOk(
-            ConnectRegistryRegisterProjectResponse,
-            yield* call("POST", "/v1/registry/projects", {
-              ...b,
-              body: project("demo", { name: "B" }),
+            ConnectRegistryRemoveResponse,
+            yield* call(
+              "DELETE",
+              `${projectPath}?expectedRevision=${registered.revision}`,
+              teamAdmin,
+            ),
+          ).removed,
+        ).toBe(true);
+      }),
+    ),
+  );
+
+  it.live("requires the team's own published revisions in team project selections", () =>
+    withRelay("self-hosted", ({ call }) =>
+      Effect.gen(function* () {
+        const first = envelope("demo-pack", demoFiles());
+        const second = envelope("demo-pack", demoFiles("2.0.0"));
+        const entriesFor = (revision: typeof first) => [
+          { packageId: revision.packageId, revisionId: revision.revisionId },
+        ];
+        for (const revision of [first, second]) {
+          yield* call("POST", publishPath, { account: "admin", body: { revision } });
+        }
+        const registerOptions = {
+          ...teamAdmin,
+          body: project("demo", { desiredSelection: entriesFor(first) }),
+        };
+        const missingRevision = { code: "registry_not_found", resource: "revision" };
+        expect(
+          expectError(
+            ConnectRegistryNotFoundError,
+            404,
+            yield* call("POST", "/v1/registry/projects", registerOptions),
+          ),
+        ).toMatchObject(missingRevision);
+
+        yield* call("POST", publishPath, { headers: teamHeaders, body: { revision: first } });
+        const registered = expectOk(
+          ConnectRegistryRegisterProjectResponse,
+          yield* call("POST", "/v1/registry/projects", registerOptions),
+        ).project;
+        const placementPath = `${projectPath}/placements/env/local`;
+        const placementOptions = {
+          ...teamAdmin,
+          body: {
+            expectedRevision: 0,
+            kind: "checkout",
+            observation: { ...observation("applied"), appliedSelection: entriesFor(second) },
+          },
+        };
+        const updateOptions = {
+          ...teamAdmin,
+          body: { expectedRevision: registered.revision, desiredSelection: entriesFor(second) },
+        };
+        expect(
+          expectError(
+            ConnectRegistryNotFoundError,
+            404,
+            yield* call("POST", projectPath, updateOptions),
+          ),
+        ).toMatchObject(missingRevision);
+        expect(
+          expectError(
+            ConnectRegistryNotFoundError,
+            404,
+            yield* call("POST", placementPath, placementOptions),
+          ),
+        ).toMatchObject(missingRevision);
+
+        yield* call("POST", publishPath, { headers: teamHeaders, body: { revision: second } });
+        const placement = expectOk(
+          ConnectRegistryPutPlacementResponse,
+          yield* call("POST", placementPath, placementOptions),
+        );
+        expect(placement.created).toBe(true);
+        expect(
+          expectError(
+            ConnectRegistryNotFoundError,
+            404,
+            yield* call("POST", placementPath, {
+              ...placementOptions,
+              body: {
+                ...placementOptions.body,
+                expectedRevision: placement.placement.revision,
+                observation: {
+                  ...placementOptions.body.observation,
+                  appliedSelection: [{ packageId: "other-package", revisionId: second.revisionId }],
+                },
+              },
             }),
-          ).created,
+          ),
+        ).toMatchObject(missingRevision);
+        expect(
+          expectOk(ConnectRegistryProjectResponse, yield* call("POST", projectPath, updateOptions))
+            .project.desiredSelection,
+        ).toEqual(entriesFor(second));
+        const revisionPath = `${publishPath}/${second.revisionId}`;
+        expect(
+          expectOk(
+            ConnectRegistryRemoveResponse,
+            yield* call("DELETE", revisionPath, { account: "admin" }),
+          ).removed,
         ).toBe(true);
         expect(
-          expectOk(ConnectRegistryProjectResponse, yield* call("GET", "/v1/registry/projects/demo"))
-            .project.name,
-        ).toBe("Demo");
-        expect((yield* call("GET", `${publishPath}/${revision.revisionId}`)).status).toBe(200);
+          expectError(
+            ConnectRegistryConflictError,
+            409,
+            yield* call("DELETE", revisionPath, teamAdmin),
+          ),
+        ).toMatchObject({ reason: "revision_referenced", referencedBy: ["demo"] });
       }),
     ),
   );
