@@ -75,6 +75,8 @@ import * as HeldHooks from "./hooks/HeldHooks.ts";
 import * as HookInbox from "./hooks/HookInbox.ts";
 import * as HookInboxObject from "./hooks/HookInboxObject.ts";
 import * as MobileTelemetry from "./mobileTelemetry/MobileTelemetry.ts";
+import * as ConnectRegistry from "./registry/ConnectRegistry.ts";
+import * as RegistryApi from "./registry/RegistryApi.ts";
 
 const layerWebcrypto = Layer.mergeAll(
   Digest.layerWebCrypto,
@@ -104,6 +106,7 @@ const layerRelayApi = Layer.mergeAll(
   RelayHttpApi.layerTokenApi,
   RelayHttpApi.layerDpopClientApi,
   RelayHttpApi.layerServerApi,
+  RegistryApi.layerRegistryApi,
 );
 
 const CloudMintKeyPair = Alchemy.KeyPair("CloudMintKeyPair");
@@ -142,6 +145,9 @@ export const layer = Api.make(
     const observability = yield* RelayObservability;
 
     const apnsEnabled = yield* Config.Boolean("APNS_ENABLED").pipe(Config.withDefault(true));
+    const registryEnabled = yield* Config.Boolean("RELAY_REGISTRY_ENABLED").pipe(
+      Config.withDefault(false),
+    );
     const apnsCredentials = apnsEnabled
       ? {
           environment: yield* Config.schema(RelayConfiguration.ApnsEnvironment, "APNS_ENVIRONMENT"),
@@ -246,6 +252,7 @@ export const layer = Api.make(
         ...(t3ChatLinkSecret
           ? { t3Chat: { baseUrl: t3ChatBaseUrl, linkSecret: t3ChatLinkSecret } }
           : {}),
+        registryEnabled,
       });
     });
 
@@ -292,6 +299,7 @@ export const layer = Api.make(
           EnvironmentPublishSignatures.layer,
           ManagedEndpointReaper.layer,
           HeldHooks.layer,
+          ConnectRegistry.layer,
         ),
       ),
       Layer.provideMerge(
@@ -533,7 +541,12 @@ export const layer = Api.make(
         HttpApiScalar.layer(RelayApi, { path: "/docs" }),
         RelayHttpApi.layerDocsRedirectRoute,
       ).pipe(
-        Layer.provide([Etag.layerWeak, layerHttpPlatformNotSupported, RelayHttpApi.layerCors]),
+        Layer.provide([
+          Etag.layerWeak,
+          layerHttpPlatformNotSupported,
+          RelayHttpApi.layerCors,
+          RegistryApi.layerRegistryBodyLimit,
+        ]),
       ),
       RelayHttpApi.layerNotFoundRoute,
     ).pipe(
