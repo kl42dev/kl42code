@@ -13,9 +13,12 @@ export const TeamHostOpaqueId = Schema.String.check(
 export const TeamHostKeyThumbprint = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{43}$/u));
 export const TeamHostHttpsOrigin = Schema.String.check(
   Schema.makeFilter((value: string) => {
-    if (!URL.canParse(value)) return false;
-    const url = new URL(value);
-    return url.protocol === "https:" && url.origin === value;
+    try {
+      const url = new URL(value);
+      return url.protocol === "https:" && url.origin === value;
+    } catch {
+      return false;
+    }
   }),
 );
 export const TeamHostApprovedOrigins = Schema.Array(TeamHostHttpsOrigin).check(

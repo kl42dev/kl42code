@@ -224,9 +224,7 @@ export const AuthClientPresentationMetadata = Schema.Struct({
 });
 export type AuthClientPresentationMetadata = typeof AuthClientPresentationMetadata.Type;
 
-const tokenExchangeFields = {
-  grant_type: Schema.Literal(AuthTokenExchangeGrantType),
-  requested_token_type: Schema.Literal(AuthAccessTokenType),
+const optionalTokenExchangeFields = {
   scope: Schema.optionalKey(TrimmedNonEmptyString),
   client_label: Schema.optionalKey(TrimmedNonEmptyString),
   client_device_type: Schema.optionalKey(AuthClientMetadataDeviceType),
@@ -234,14 +232,18 @@ const tokenExchangeFields = {
 };
 export const AuthTokenExchangeRequest = Schema.Union([
   Schema.Struct({
-    ...tokenExchangeFields,
+    grant_type: Schema.Literal(AuthTokenExchangeGrantType),
     subject_token: TrimmedNonEmptyString,
     subject_token_type: Schema.Literal(AuthEnvironmentBootstrapTokenType),
+    requested_token_type: Schema.Literal(AuthAccessTokenType),
+    ...optionalTokenExchangeFields,
   }),
   Schema.Struct({
-    ...tokenExchangeFields,
-    subject_token: TeamHostJwt,
+    grant_type: Schema.Literal(AuthTokenExchangeGrantType),
     subject_token_type: Schema.Literal(TEAM_HOST_SUBJECT_TOKEN_TYPE),
+    requested_token_type: Schema.Literal(AuthAccessTokenType),
+    subject_token: TeamHostJwt,
+    ...optionalTokenExchangeFields,
   }),
 ]).pipe(HttpApiSchema.asFormUrlEncoded());
 export type AuthTokenExchangeRequest = typeof AuthTokenExchangeRequest.Type;
