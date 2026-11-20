@@ -24,6 +24,8 @@ import {
   varchar,
 } from "drizzle-orm/pg-core";
 
+export { wsConnectSessions, wsConnectUsers } from "./wsConnectAuthSchema.ts";
+
 export const relayMobileDevices = pgTable(
   "relay_mobile_devices",
   {

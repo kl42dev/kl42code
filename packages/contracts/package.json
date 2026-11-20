@@ -15,6 +15,10 @@
       "types": "./src/settings.ts",
       "import": "./src/settings.ts"
     },
+    "./wsConnectAuth": {
+      "types": "./src/wsConnectAuth.ts",
+      "import": "./src/wsConnectAuth.ts"
+    },
     "./relay": {
       "types": "./src/relay.ts",
       "import": "./src/relay.ts"

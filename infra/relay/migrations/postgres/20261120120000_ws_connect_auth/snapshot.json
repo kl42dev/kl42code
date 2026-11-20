@@ -1,0 +1,390 @@
+{
+  "type": "diff",
+  "version": "9",
+  "dialect": "postgres",
+  "id": "d6c4d9c5-54c9-4472-a2f9-fde556ceda01",
+  "prevIds": ["8e6bfefe-5cc4-4fe6-8191-f900e8bfd093"],
+  "footprints": [
+    {
+      "statementType": "create_table",
+      "statementTarget": ["table", "public", "ws_connect_sessions"],
+      "writes": [
+        "s|tbl|public.ws_connect_sessions",
+        "n|tbl|public.ws_connect_sessions",
+        "e|tbl|public.ws_connect_sessions",
+        "n|rel|public.ws_connect_sessions",
+        "n|type|public.ws_connect_sessions",
+        "n|rel|public.ws_connect_sessions_pkey"
+      ],
+      "reads": ["n|sch|public"]
+    },
+    {
+      "statementType": "create_table",
+      "statementTarget": ["table", "public", "ws_connect_users"],
+      "writes": [
+        "s|tbl|public.ws_connect_users",
+        "n|tbl|public.ws_connect_users",
+        "e|tbl|public.ws_connect_users",
+        "n|rel|public.ws_connect_users",
+        "n|type|public.ws_connect_users",
+        "n|rel|public.ws_connect_users_pkey",
+        "n|rel|public.ws_connect_users_username_key"
+      ],
+      "reads": ["n|sch|public"]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": ["index", "public", "ws_connect_sessions", "ws_connect_sessions_user"],
+      "writes": [
+        "s|idx|public.ws_connect_sessions_user",
+        "n|idx|public.ws_connect_sessions_user",
+        "e|idx|public.ws_connect_sessions_user",
+        "n|rel|public.ws_connect_sessions_user"
+      ],
+      "reads": [
+        "n|tbl|public.ws_connect_sessions",
+        "n|sch|public",
+        "n|col|public.ws_connect_sessions.user_id"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": ["index", "public", "ws_connect_sessions", "ws_connect_sessions_expiry"],
+      "writes": [
+        "s|idx|public.ws_connect_sessions_expiry",
+        "n|idx|public.ws_connect_sessions_expiry",
+        "e|idx|public.ws_connect_sessions_expiry",
+        "n|rel|public.ws_connect_sessions_expiry"
+      ],
+      "reads": [
+        "n|tbl|public.ws_connect_sessions",
+        "n|sch|public",
+        "n|col|public.ws_connect_sessions.expires_at"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": ["index", "public", "ws_connect_users", "ws_connect_users_one_admin"],
+      "writes": [
+        "s|idx|public.ws_connect_users_one_admin",
+        "n|idx|public.ws_connect_users_one_admin",
+        "e|idx|public.ws_connect_users_one_admin",
+        "n|rel|public.ws_connect_users_one_admin"
+      ],
+      "reads": [
+        "n|tbl|public.ws_connect_users",
+        "n|sch|public",
+        "n|col|public.ws_connect_users.role"
+      ]
+    },
+    {
+      "statementType": "create_fk",
+      "statementTarget": ["table", "public", "ws_connect_sessions"],
+      "writes": [
+        "s|fk|public.ws_connect_sessions.ws_connect_sessions_user_id_ws_connect_users_user_id_fkey",
+        "n|fk|public.ws_connect_sessions.ws_connect_sessions_user_id_ws_connect_users_user_id_fkey",
+        "e|fk|public.ws_connect_sessions.ws_connect_sessions_user_id_ws_connect_users_user_id_fkey",
+        "n|con|public.ws_connect_sessions.ws_connect_sessions_user_id_ws_connect_users_user_id_fkey"
+      ],
+      "reads": [
+        "n|tbl|public.ws_connect_sessions",
+        "n|sch|public",
+        "n|tbl|public.ws_connect_users",
+        "n|sch|public",
+        "n|col|public.ws_connect_sessions.user_id",
+        "n|col|public.ws_connect_users.user_id",
+        "e|uniqueness|public.ws_connect_users.user_id"
+      ]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "name": "ws_connect_sessions",
+        "isRlsEnabled": false,
+        "entityType": "tables"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "name": "ws_connect_users",
+        "isRlsEnabled": false,
+        "entityType": "tables"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_sessions",
+        "name": "token_digest",
+        "type": "varchar(64)",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_sessions",
+        "name": "user_id",
+        "type": "uuid",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_sessions",
+        "name": "expires_at",
+        "type": "timestamp with time zone",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_users",
+        "name": "user_id",
+        "type": "uuid",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_users",
+        "name": "username",
+        "type": "varchar(64)",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_users",
+        "name": "role",
+        "type": "varchar(6)",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_users",
+        "name": "enabled",
+        "type": "boolean",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "true",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_users",
+        "name": "password_hash",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_sessions",
+        "name": "ws_connect_sessions_user",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "user_id",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          }
+        ],
+        "isUnique": false,
+        "where": null,
+        "with": "",
+        "method": "btree",
+        "concurrently": false,
+        "entityType": "indexes"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_sessions",
+        "name": "ws_connect_sessions_expiry",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "expires_at",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          }
+        ],
+        "isUnique": false,
+        "where": null,
+        "with": "",
+        "method": "btree",
+        "concurrently": false,
+        "entityType": "indexes"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_users",
+        "name": "ws_connect_users_one_admin",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "role",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          }
+        ],
+        "isUnique": true,
+        "where": "\"role\" = 'admin'",
+        "with": "",
+        "method": "btree",
+        "concurrently": false,
+        "entityType": "indexes"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_sessions",
+        "name": "ws_connect_sessions_user_id_ws_connect_users_user_id_fkey",
+        "nameExplicit": false,
+        "columns": ["user_id"],
+        "schemaTo": "public",
+        "tableTo": "ws_connect_users",
+        "columnsTo": ["user_id"],
+        "onUpdate": "NO ACTION",
+        "onDelete": "CASCADE",
+        "entityType": "fks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_sessions",
+        "name": "ws_connect_sessions_pkey",
+        "columns": ["token_digest"],
+        "nameExplicit": false,
+        "entityType": "pks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_users",
+        "name": "ws_connect_users_pkey",
+        "columns": ["user_id"],
+        "nameExplicit": false,
+        "entityType": "pks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_users",
+        "name": "ws_connect_users_username_key",
+        "nameExplicit": false,
+        "columns": ["username"],
+        "nullsNotDistinct": false,
+        "entityType": "uniques"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_users",
+        "name": "ws_connect_users_role",
+        "value": "\"role\" in ('admin', 'member')",
+        "entityType": "checks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_users",
+        "name": "ws_connect_users_active_admin",
+        "value": "\"role\" <> 'admin' or \"enabled\"",
+        "entityType": "checks"
+      }
+    }
+  ]
+}

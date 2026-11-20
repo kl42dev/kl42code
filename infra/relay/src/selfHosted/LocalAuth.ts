@@ -1,0 +1,506 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Node provides scrypt and constant-time digest comparison.
+import * as NodeCrypto from "node:crypto";
+
+import {
+  WsConnectAccessToken,
+  type WsConnectAccount,
+  type WsConnectAdminUser,
+  type WsConnectAuthResponse,
+  WsConnectErrorCode,
+  WsConnectNewPassword,
+  WsConnectPassword,
+  type WsConnectSessionResponse,
+  WsConnectUserId,
+  WsConnectUsername,
+} from "@t3tools/contracts/wsConnectAuth";
+import { and, asc, eq, gt, sql } from "drizzle-orm";
+import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Redacted from "effect/Redacted";
+import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
+
+import * as RelayDb from "../db.ts";
+import { wsConnectSessions, wsConnectUsers } from "../persistence/wsConnectAuthSchema.ts";
+
+export class LocalAuthError extends Schema.TaggedError<LocalAuthError>()("LocalAuthError", {
+  code: Schema.Union([WsConnectErrorCode, Schema.Literal("bootstrap_already_completed")]),
+}) {
+  override get message() {
+    return "WS Connect identity request rejected";
+  }
+}
+
+class LocalAuthSystemError extends Schema.TaggedError<LocalAuthSystemError>()(
+  "LocalAuthSystemError",
+  { operation: Schema.String, cause: Schema.Defect() },
+) {
+  override get message() {
+    return "WS Connect identity operation failed";
+  }
+}
+
+export type Failure = LocalAuthError | LocalAuthSystemError;
+type Secret = Redacted.Redacted<string>;
+type PasswordLogin = { readonly username: string; readonly password: Secret };
+type PasswordChange = { readonly currentPassword: Secret; readonly newPassword: Secret };
+type SessionGrant = Omit<WsConnectAuthResponse, "accessToken"> & { readonly accessToken: Secret };
+
+export class SelfHostedPrincipal extends Context.Service<
+  SelfHostedPrincipal,
+  Pick<WsConnectAccount, "userId" | "role">
+>()("t3code-relay/selfHosted/LocalAuth/SelfHostedPrincipal") {}
+
+export class LocalAuth extends Context.Service<
+  LocalAuth,
+  {
+    readonly bootstrapAdmin: (input: PasswordLogin) => Effect.Effect<WsConnectAccount, Failure>;
+    readonly login: (input: PasswordLogin) => Effect.Effect<SessionGrant, Failure>;
+    readonly session: (token: Secret) => Effect.Effect<WsConnectSessionResponse, Failure>;
+    readonly logout: (token: Secret) => Effect.Effect<void, Failure>;
+    readonly changePassword: (
+      token: Secret,
+      input: PasswordChange,
+    ) => Effect.Effect<SessionGrant, Failure>;
+    readonly listUsers: (
+      token: Secret,
+    ) => Effect.Effect<ReadonlyArray<WsConnectAdminUser>, Failure>;
+    readonly createUser: (
+      token: Secret,
+      input: PasswordLogin,
+    ) => Effect.Effect<WsConnectAdminUser, Failure>;
+    readonly resetPassword: (
+      token: Secret,
+      userId: string,
+      newPassword: Secret,
+    ) => Effect.Effect<void, Failure>;
+    readonly setUserStatus: (
+      token: Secret,
+      userId: string,
+      enabled: boolean,
+    ) => Effect.Effect<WsConnectAdminUser, Failure>;
+    readonly pruneExpiredSessions: Effect.Effect<void, LocalAuthSystemError>;
+  }
+>()("t3code-relay/selfHosted/LocalAuth") {}
+
+const isLocalAuthError = Schema.is(LocalAuthError);
+const isLocalAuthSystemError = Schema.is(LocalAuthSystemError);
+const isUsername = Schema.is(WsConnectUsername);
+const isPassword = Schema.is(WsConnectPassword);
+const isNewPassword = Schema.is(WsConnectNewPassword);
+const isAccessToken = Schema.is(WsConnectAccessToken);
+const isUserId = Schema.is(WsConnectUserId);
+
+const { userId, username, role, enabled } = wsConnectUsers;
+const accountColumns = { userId, username, role };
+const userColumns = { ...accountColumns, enabled };
+const timeOfStatement = sql`statement_timestamp()`;
+
+const accountView = ({ userId, username, role }: WsConnectAccount): WsConnectAccount => ({
+  userId,
+  username,
+  role,
+});
+
+const digestToken = (token: string) => NodeCrypto.createHash("sha256").update(token).digest("hex");
+
+const derivePassword = Effect.fn("wsConnect.auth.scrypt")(function* (
+  password: Secret,
+  salt: Buffer,
+) {
+  // Node cannot cancel scrypt. An aborted request must keep its concurrency permit until it finishes.
+  return yield* Effect.tryPromise({
+    try: () =>
+      new Promise<Buffer>((resolve, reject) => {
+        NodeCrypto.scrypt(
+          Redacted.value(password),
+          salt,
+          32,
+          { N: 32_768, r: 8, p: 3, maxmem: 40 * 1024 * 1024 },
+          (error, key) => (error ? reject(error) : resolve(key)),
+        );
+      }),
+    catch: (cause) => new LocalAuthSystemError({ operation: "scrypt", cause }),
+  }).pipe(Effect.uninterruptible);
+});
+
+const hashPassword = Effect.fn("wsConnect.auth.hashPassword")(function* (password: Secret) {
+  const salt = NodeCrypto.randomBytes(16);
+  const hash = yield* derivePassword(password, salt);
+  return `scrypt-v1:${salt.toString("base64url")}:${hash.toString("base64url")}`;
+});
+
+const verifyPassword = Effect.fn("wsConnect.auth.verifyPassword")(function* (
+  password: Secret,
+  record: string,
+) {
+  const [version, salt, digest] = record.split(":");
+  if (version !== "scrypt-v1" || !salt || !digest) return false;
+  const expected = Buffer.from(digest, "base64url");
+  const derived = yield* derivePassword(password, Buffer.from(salt, "base64url"));
+  return expected.length === derived.length && NodeCrypto.timingSafeEqual(expected, derived);
+});
+
+const persisted =
+  (operation: string) =>
+  <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+    effect.pipe(
+      Effect.mapError((cause) =>
+        isLocalAuthError(cause) || isLocalAuthSystemError(cause)
+          ? cause
+          : new LocalAuthSystemError({ operation, cause }),
+      ),
+    );
+
+const make = Effect.gen(function* () {
+  const db = yield* RelayDb.RelayDb;
+  const kdf = yield* Semaphore.make(2);
+  const sessionLookups = yield* Semaphore.make(8);
+  const dummyHash = `scrypt-v1:${NodeCrypto.randomBytes(16).toString("base64url")}:${NodeCrypto.randomBytes(32).toString("base64url")}`;
+  const attempts = new Map<string, number>();
+  let windowStart = 0;
+  let windowAttempts = 0;
+
+  const withPasswordAttempt = Effect.fn("wsConnect.auth.passwordAttempt")(function* <A, E, R>(
+    key: string,
+    operation: Effect.Effect<A, E, R>,
+  ) {
+    const started = yield* kdf.withPermitsIfAvailable(1)(
+      Effect.gen(function* () {
+        const now = yield* Clock.currentTimeMillis;
+        if (now < windowStart || now - windowStart >= 60_000) {
+          windowStart = now;
+          windowAttempts = 0;
+          attempts.clear();
+        }
+        const prior = attempts.get(key) ?? 0;
+        if (prior >= 8 || windowAttempts >= 60) {
+          return yield* new LocalAuthError({ code: "rate_limited" });
+        }
+        attempts.set(key, prior + 1);
+        windowAttempts++;
+        return yield* operation;
+      }),
+    );
+    if (Option.isNone(started)) return yield* new LocalAuthError({ code: "rate_limited" });
+    return started.value;
+  });
+
+  const lookupSession = Effect.fn("wsConnect.auth.lookupSession")(function* (digest: string) {
+    const [record] = yield* db
+      .select({ ...accountColumns, expiresAt: wsConnectSessions.expiresAt })
+      .from(wsConnectSessions)
+      .innerJoin(wsConnectUsers, eq(wsConnectSessions.userId, wsConnectUsers.userId))
+      .where(
+        and(
+          eq(wsConnectSessions.tokenDigest, digest),
+          eq(wsConnectUsers.enabled, true),
+          gt(wsConnectSessions.expiresAt, timeOfStatement),
+        ),
+      );
+    if (!record) return yield* new LocalAuthError({ code: "invalid_session" });
+    return { account: accountView(record), expiresAt: record.expiresAt.toISOString() };
+  });
+
+  const authenticate = Effect.fn("wsConnect.auth.authenticate")(function* (token: Secret) {
+    const value = Redacted.value(token);
+    if (!isAccessToken(value)) return yield* new LocalAuthError({ code: "invalid_session" });
+    const digest = digestToken(value);
+    const result = yield* sessionLookups.withPermitsIfAvailable(1)(lookupSession(digest));
+    if (Option.isNone(result)) return yield* new LocalAuthError({ code: "rate_limited" });
+    return { ...result.value, digest };
+  });
+
+  const lockUser = Effect.fn("wsConnect.auth.lockUser")(function* (id: string) {
+    const [account] = yield* db
+      .select()
+      .from(wsConnectUsers)
+      .where(eq(wsConnectUsers.userId, id))
+      .for("update");
+    return account;
+  });
+
+  // Credential and session writes share the account lock. Re-read the session after waiting for it.
+  const withLockedSession = Effect.fn("wsConnect.auth.withLockedSession")(function* <A, E, R>(
+    identity: { readonly account: WsConnectAccount; readonly digest: string },
+    use: (account: typeof wsConnectUsers.$inferSelect) => Effect.Effect<A, E, R>,
+  ) {
+    return yield* db.$client.withTransaction(
+      Effect.gen(function* () {
+        const account = yield* lockUser(identity.account.userId);
+        if (!account?.enabled) return yield* new LocalAuthError({ code: "invalid_session" });
+        yield* lookupSession(identity.digest);
+        return yield* use(account);
+      }),
+    );
+  });
+
+  const requireAdmin = Effect.fn("wsConnect.auth.requireAdmin")(function* (token: Secret) {
+    const identity = yield* authenticate(token);
+    if (identity.account.role !== "admin") {
+      return yield* new LocalAuthError({ code: "admin_required" });
+    }
+    return identity;
+  });
+
+  const withAdminMutation = Effect.fn("wsConnect.auth.withAdminMutation")(function* <A, E, R>(
+    admin: { readonly account: WsConnectAccount; readonly digest: string },
+    operation: Effect.Effect<A, E, R>,
+  ) {
+    return yield* withLockedSession(admin, (current): Effect.Effect<A, E | LocalAuthError, R> =>
+      current.role === "admin"
+        ? operation
+        : Effect.fail(new LocalAuthError({ code: "admin_required" })),
+    );
+  });
+
+  const lockMember = Effect.fn("wsConnect.auth.lockMember")(function* (id: string) {
+    if (!isUserId(id)) return yield* new LocalAuthError({ code: "invalid_input" });
+    const account = yield* lockUser(id);
+    if (!account) return yield* new LocalAuthError({ code: "user_not_found" });
+    if (account.role === "admin") {
+      return yield* new LocalAuthError({ code: "admin_account_required" });
+    }
+    return account;
+  });
+
+  const revokeSessions = (id: string) =>
+    db.delete(wsConnectSessions).where(eq(wsConnectSessions.userId, id));
+
+  const issueSession = Effect.fn("wsConnect.auth.issueSession")(function* (
+    account: WsConnectAccount,
+  ) {
+    const token = NodeCrypto.randomBytes(32).toString("base64url");
+    const [record] = yield* db
+      .insert(wsConnectSessions)
+      .values({
+        userId: account.userId,
+        tokenDigest: digestToken(token),
+        expiresAt: sql`${timeOfStatement} + interval '30 days'`,
+      })
+      .returning({ expiresAt: wsConnectSessions.expiresAt });
+    if (!record) return yield* Effect.die("PostgreSQL did not return the new WS Connect session");
+    return {
+      account: accountView(account),
+      accessToken: Redacted.make(token),
+      expiresAt: record.expiresAt.toISOString(),
+    };
+  });
+
+  const bootstrapAdmin = Effect.fn("wsConnect.auth.bootstrapAdmin")(function* (
+    input: PasswordLogin,
+  ) {
+    if (!isUsername(input.username) || !isNewPassword(Redacted.value(input.password))) {
+      return yield* new LocalAuthError({ code: "invalid_input" });
+    }
+    const passwordHash = yield* withPasswordAttempt("bootstrap", hashPassword(input.password));
+    const [account] = yield* db
+      .insert(wsConnectUsers)
+      .values({
+        userId: NodeCrypto.randomUUID(),
+        username: input.username,
+        role: "admin",
+        passwordHash,
+      })
+      .onConflictDoNothing()
+      .returning(accountColumns);
+    if (!account) return yield* new LocalAuthError({ code: "bootstrap_already_completed" });
+    return account;
+  }, persisted("bootstrapAdmin"));
+
+  const login = Effect.fn("wsConnect.auth.login")(function* (input: PasswordLogin) {
+    if (!isUsername(input.username) || !isPassword(Redacted.value(input.password))) {
+      return yield* new LocalAuthError({ code: "invalid_input" });
+    }
+    const verified = yield* withPasswordAttempt(
+      `login:${input.username}`,
+      Effect.gen(function* () {
+        const [candidate] = yield* db
+          .select()
+          .from(wsConnectUsers)
+          .where(eq(wsConnectUsers.username, input.username));
+        const matched = yield* verifyPassword(
+          input.password,
+          candidate?.enabled ? candidate.passwordHash : dummyHash,
+        );
+        if (!candidate?.enabled || !matched) {
+          return yield* new LocalAuthError({ code: "invalid_credentials" });
+        }
+        return candidate;
+      }),
+    );
+    return yield* db.$client.withTransaction(
+      Effect.gen(function* () {
+        const current = yield* lockUser(verified.userId);
+        if (!current?.enabled || current.passwordHash !== verified.passwordHash) {
+          return yield* new LocalAuthError({ code: "invalid_credentials" });
+        }
+        return yield* issueSession(current);
+      }),
+    );
+  }, persisted("login"));
+
+  const session = Effect.fn("wsConnect.auth.session")(function* (token: Secret) {
+    const { account, expiresAt } = yield* authenticate(token);
+    return { account, expiresAt };
+  }, persisted("session"));
+
+  const logout = Effect.fn("wsConnect.auth.logout")(function* (token: Secret) {
+    const identity = yield* authenticate(token);
+    yield* withLockedSession(identity, () =>
+      db.delete(wsConnectSessions).where(eq(wsConnectSessions.tokenDigest, identity.digest)),
+    );
+  }, persisted("logout"));
+
+  const changePassword = Effect.fn("wsConnect.auth.changePassword")(function* (
+    token: Secret,
+    input: PasswordChange,
+  ) {
+    const identity = yield* authenticate(token);
+    if (
+      !isPassword(Redacted.value(input.currentPassword)) ||
+      !isNewPassword(Redacted.value(input.newPassword))
+    ) {
+      return yield* new LocalAuthError({ code: "invalid_input" });
+    }
+    const id = identity.account.userId;
+    const [candidate] = yield* db
+      .select({ passwordHash: wsConnectUsers.passwordHash })
+      .from(wsConnectUsers)
+      .where(eq(wsConnectUsers.userId, id));
+    if (!candidate) return yield* new LocalAuthError({ code: "invalid_session" });
+    const passwordHash = yield* withPasswordAttempt(
+      `change:${id}`,
+      Effect.gen(function* () {
+        if (!(yield* verifyPassword(input.currentPassword, candidate.passwordHash))) {
+          return yield* new LocalAuthError({ code: "invalid_credentials" });
+        }
+        return yield* hashPassword(input.newPassword);
+      }),
+    );
+    return yield* withLockedSession(
+      identity,
+      Effect.fn("wsConnect.auth.rotatePassword")(function* (account) {
+        if (account.passwordHash !== candidate.passwordHash) {
+          return yield* new LocalAuthError({ code: "invalid_session" });
+        }
+        yield* db.update(wsConnectUsers).set({ passwordHash }).where(eq(wsConnectUsers.userId, id));
+        yield* revokeSessions(id);
+        return yield* issueSession(account);
+      }),
+    );
+  }, persisted("changePassword"));
+
+  const listUsers = Effect.fn("wsConnect.auth.listUsers")(function* (token: Secret) {
+    yield* requireAdmin(token);
+    return yield* db.select(userColumns).from(wsConnectUsers).orderBy(asc(wsConnectUsers.username));
+  }, persisted("listUsers"));
+
+  const createUser = Effect.fn("wsConnect.auth.createUser")(function* (
+    token: Secret,
+    input: PasswordLogin,
+  ) {
+    const admin = yield* requireAdmin(token);
+    if (!isUsername(input.username) || !isNewPassword(Redacted.value(input.password))) {
+      return yield* new LocalAuthError({ code: "invalid_input" });
+    }
+    const passwordHash = yield* withPasswordAttempt(
+      `admin:${admin.account.userId}`,
+      hashPassword(input.password),
+    );
+    return yield* withAdminMutation(
+      admin,
+      Effect.gen(function* () {
+        const [user] = yield* db
+          .insert(wsConnectUsers)
+          .values({
+            userId: NodeCrypto.randomUUID(),
+            username: input.username,
+            role: "member",
+            passwordHash,
+          })
+          .onConflictDoNothing({ target: wsConnectUsers.username })
+          .returning(userColumns);
+        if (!user) return yield* new LocalAuthError({ code: "username_taken" });
+        return user;
+      }),
+    );
+  }, persisted("createUser"));
+
+  const resetPassword = Effect.fn("wsConnect.auth.resetPassword")(function* (
+    token: Secret,
+    id: string,
+    newPassword: Secret,
+  ) {
+    const admin = yield* requireAdmin(token);
+    if (!isUserId(id) || !isNewPassword(Redacted.value(newPassword))) {
+      return yield* new LocalAuthError({ code: "invalid_input" });
+    }
+    const passwordHash = yield* withPasswordAttempt(
+      `admin:${admin.account.userId}`,
+      hashPassword(newPassword),
+    );
+    yield* withAdminMutation(
+      admin,
+      Effect.gen(function* () {
+        yield* lockMember(id);
+        yield* db.update(wsConnectUsers).set({ passwordHash }).where(eq(wsConnectUsers.userId, id));
+        yield* revokeSessions(id);
+      }),
+    );
+  }, persisted("resetPassword"));
+
+  const setUserStatus = Effect.fn("wsConnect.auth.setUserStatus")(function* (
+    token: Secret,
+    id: string,
+    enable: boolean,
+  ) {
+    const admin = yield* requireAdmin(token);
+    return yield* withAdminMutation(
+      admin,
+      Effect.gen(function* () {
+        const account = yield* lockMember(id);
+        yield* db
+          .update(wsConnectUsers)
+          .set({ enabled: enable })
+          .where(eq(wsConnectUsers.userId, id));
+        if (!enable) yield* revokeSessions(id);
+        return { ...accountView(account), enabled: enable };
+      }),
+    );
+  }, persisted("setUserStatus"));
+
+  const pruneExpiredSessions = db.$client`
+    DELETE FROM ws_connect_sessions
+    WHERE token_digest IN (
+      SELECT token_digest FROM ws_connect_sessions
+      WHERE expires_at <= statement_timestamp()
+      ORDER BY expires_at
+      LIMIT 4096
+      FOR UPDATE SKIP LOCKED
+    )
+  `.pipe(
+    Effect.asVoid,
+    Effect.mapError(
+      (cause) => new LocalAuthSystemError({ operation: "pruneExpiredSessions", cause }),
+    ),
+  );
+
+  return LocalAuth.of({
+    bootstrapAdmin,
+    login,
+    session,
+    logout,
+    changePassword,
+    listUsers,
+    createUser,
+    resetPassword,
+    setUserStatus,
+    pruneExpiredSessions,
+  });
+});
+
+export const layer = Layer.effect(LocalAuth, make);
