@@ -1975,8 +1975,6 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           input.runtimePolicy.library?.harness === "codex"
             ? input.runtimePolicy.library
             : undefined;
-        const threadRuntimeParams = (params: Parameters<typeof codexThreadRuntimeParams>[0]) =>
-          codexThreadRuntimeParams({ ...params, library });
         const client = yield* clientFactory.open({
           instanceId: adapterOptions.instanceId,
           threadId: input.threadId,
@@ -2041,29 +2039,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         // Codex rejects a second initialize on the shared app-server.
         const initializePermit = yield* Semaphore.make(1);
         // Skill roots are app-server wide, which is why this app-server serves one projection.
-        // A server name already configured would be silently replaced, so it is refused instead.
         const applyLibrary = Effect.fn("CodexAdapterV2.applyLibrary")(function* (
           projection: CodexLibrary,
         ) {
-          if (projection.threadMcpServers.length > 0) {
-            const configured = yield* client.request("config/read", {
-              cwd: input.runtimePolicy.cwd,
-              includeLayers: false,
-            });
-            const servers = Reflect.get(configured.config, "mcp_servers");
-            const taken = new Set([
-              "t3-code",
-              CODEX_T3_DIRECT_MCP_SERVER,
-              ...(servers !== null && typeof servers === "object" ? Object.keys(servers) : []),
-            ]);
-            const conflict = projection.threadMcpServers.find((server) => taken.has(server.name));
-            if (conflict !== undefined) {
-              return yield* new ProviderAdapter.ProviderAdapterProtocolError({
-                driver: CODEX_PROVIDER,
-                detail: `Library MCP server '${conflict.name}' is already configured for Codex.`,
-              });
-            }
-          }
           if (projection.skillRoots.length > 0) {
             yield* client.request("skills/extraRoots/set", { extraRoots: projection.skillRoots });
           }
@@ -2128,6 +2106,36 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             yield* Ref.set(initialized, true);
           }),
         );
+        // Thread config would silently replace a server Codex already configures, so a load is
+        // refused instead. Native config differs per cwd and can change, so every load checks
+        // the cwd it sends.
+        const threadRuntimeParams = Effect.fn("CodexAdapterV2.threadRuntimeParams")(function* (
+          params: Parameters<typeof codexThreadRuntimeParams>[0],
+        ) {
+          const runtimeParams = codexThreadRuntimeParams({ ...params, library });
+          if (library === undefined || library.threadMcpServers.length === 0) {
+            return runtimeParams;
+          }
+          yield* ensureInitialized;
+          const configured = yield* client.request("config/read", {
+            cwd: runtimeParams.cwd ?? null,
+            includeLayers: false,
+          });
+          const servers = Reflect.get(configured.config, "mcp_servers");
+          const taken = new Set([
+            "t3-code",
+            CODEX_T3_DIRECT_MCP_SERVER,
+            ...(servers !== null && typeof servers === "object" ? Object.keys(servers) : []),
+          ]);
+          const conflict = library.threadMcpServers.find((server) => taken.has(server.name));
+          if (conflict !== undefined) {
+            return yield* new ProviderAdapter.ProviderAdapterProtocolError({
+              driver: CODEX_PROVIDER,
+              detail: `Library MCP server '${conflict.name}' is already configured for Codex.`,
+            });
+          }
+          return runtimeParams;
+        });
         // A failed open is discarded, so the next turn spawns the updated binary. A Library
         // app-server is useless without its projection, so it must apply before any thread.
         if (adapterOptions.compatibility !== undefined || library !== undefined) {
@@ -7858,15 +7866,15 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             Effect.catchIf(isCodexThreadNotFoundError, () =>
               readMcpSession(providerThread.appThreadId).pipe(
                 Effect.flatMap((mcpSession) =>
-                  resumeNativeThread(threadId, {
-                    excludeTurns: true,
-                    ...threadRuntimeParams({
-                      threadId: providerThread.appThreadId,
-                      mcpSession,
-                      modelSelection: input.modelSelection,
-                      runtimePolicy: input.runtimePolicy,
-                    }),
+                  threadRuntimeParams({
+                    threadId: providerThread.appThreadId,
+                    mcpSession,
+                    modelSelection: input.modelSelection,
+                    runtimePolicy: input.runtimePolicy,
                   }),
+                ),
+                Effect.flatMap((params) =>
+                  resumeNativeThread(threadId, { excludeTurns: true, ...params }),
                 ),
                 Effect.andThen(request),
               ),
@@ -8030,13 +8038,16 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             ensureInitialized.pipe(
               Effect.andThen(mcpSessions.read(threadInput.threadId)),
               Effect.flatMap((mcpSession) =>
+                threadRuntimeParams({
+                  threadId: threadInput.threadId,
+                  mcpSession,
+                  modelSelection: threadInput.modelSelection,
+                  runtimePolicy: threadInput.runtimePolicy,
+                }),
+              ),
+              Effect.flatMap((params) =>
                 client.request("thread/start", {
-                  ...threadRuntimeParams({
-                    threadId: threadInput.threadId,
-                    mcpSession,
-                    modelSelection: threadInput.modelSelection,
-                    runtimePolicy: threadInput.runtimePolicy,
-                  }),
+                  ...params,
                   // Codex tags the child's MCP calls with thread_source "subagent".
                   ...(IdAllocator.isDelegatedTaskThread(threadInput.threadId)
                     ? { threadSource: "subagent" }
@@ -8068,7 +8079,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               const appThreadId = threadInput.threadId ?? threadInput.providerThread.appThreadId;
               const resume = resumeNativeThread(nativeThreadId, {
                 excludeTurns: true,
-                ...threadRuntimeParams({
+                ...(yield* threadRuntimeParams({
                   threadId: appThreadId,
                   mcpSession: yield* readMcpSession(appThreadId),
                   ...(threadInput.modelSelection === undefined
@@ -8077,7 +8088,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   ...(threadInput.runtimePolicy === undefined
                     ? {}
                     : { runtimePolicy: threadInput.runtimePolicy }),
-                }),
+                })),
               });
               const response = yield* ensureInitialized.pipe(
                 Effect.andThen(resume),
@@ -8910,12 +8921,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               if (!loaded) {
                 yield* resumeNativeThread(threadId, {
                   excludeTurns: true,
-                  ...threadRuntimeParams({
+                  ...(yield* threadRuntimeParams({
                     threadId: threadInput.providerThread.appThreadId,
                     mcpSession: yield* readMcpSession(threadInput.providerThread.appThreadId),
                     modelSelection: input.modelSelection,
                     runtimePolicy: input.runtimePolicy,
-                  }),
+                  })),
                 });
               }
               const response = yield* ensureInitialized.pipe(
@@ -8960,7 +8971,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 threadId,
                 excludeTurns: true,
                 ...(boundary.lastTurnId === undefined ? {} : { lastTurnId: boundary.lastTurnId }),
-                ...threadRuntimeParams({
+                ...(yield* threadRuntimeParams({
                   threadId: threadInput.targetThreadId,
                   mcpSession: yield* mcpSessions.read(threadInput.targetThreadId),
                   ...(threadInput.modelSelection === undefined
@@ -8969,7 +8980,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   ...(threadInput.runtimePolicy === undefined
                     ? {}
                     : { runtimePolicy: threadInput.runtimePolicy }),
-                }),
+                })),
               });
               const response = yield* ensureInitialized.pipe(
                 Effect.andThen(
@@ -9072,6 +9083,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           input.runtimePolicy.library?.harness === "codex"
             ? input.runtimePolicy.library
             : undefined,
+        ...(input.admittedLibrary === undefined ? {} : { admitted: input.admittedLibrary }),
         open: (library) =>
           appServerAdapter.openSession({
             ...input,

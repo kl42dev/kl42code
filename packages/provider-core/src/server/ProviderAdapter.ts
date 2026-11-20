@@ -52,7 +52,10 @@ import type {
  */
 export const ProviderLibraryMcpServer = Schema.Struct({
   name: Schema.String,
-  /** Absolute for package files; a bare name is resolved through the harness's PATH. */
+  /**
+   * Absolute for package files. A bare name stays bare only for Codex, which resolves it on its own
+   * PATH; other harnesses receive it resolved against their launch environment.
+   */
   command: Schema.String,
   args: Schema.Array(Schema.String),
   cwd: Schema.String,
@@ -576,6 +579,13 @@ export interface ProviderAdapterV2OpenSessionInput {
   readonly resumeFromSession?: OrchestrationV2ProviderSession;
   readonly initialNativeThreadId?: string;
   readonly initialProviderItemIdentityVersion?: 2;
+  /**
+   * Set only by the provider session manager: the Library an app thread is admitted with in this
+   * live session. Calls without a runtime policy that can still load a thread natively use it.
+   */
+  readonly admittedLibrary?: (
+    threadId: ThreadId,
+  ) => Effect.Effect<ProviderLibraryRuntime | undefined, ProviderAdapterProtocolError>;
 }
 
 export interface ProviderAdapterV2EnsureThreadInput {
@@ -875,6 +885,8 @@ export class ProviderAdapterV2 extends Context.Service<
   {
     readonly instanceId: ProviderInstanceId;
     readonly driver: ProviderDriverKind;
+    /** The environment this instance launches its provider with, when it is not the server's. */
+    readonly launchEnvironment?: NodeJS.ProcessEnv;
     readonly getCapabilities: () => Effect.Effect<
       OrchestrationV2ProviderCapabilities,
       ProviderAdapterV2Error

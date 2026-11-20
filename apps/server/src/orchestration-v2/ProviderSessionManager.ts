@@ -297,7 +297,11 @@ export class ProviderSessionManagerV2 extends Context.Service<
  * The Library projection each thread was admitted with in one live session (null: none). It is
  * mutable and shared by every copy of the entry; a thread is re-admitted only after it detaches.
  */
-type LibraryAdmissions = Map<ThreadId, ProviderAdapter.ProviderLibraryRuntime | null>;
+interface LibraryAdmissions {
+  readonly driver: ProviderDriverKind;
+  readonly environment: NodeJS.ProcessEnv | undefined;
+  readonly byThread: Map<ThreadId, ProviderAdapter.ProviderLibraryRuntime | null>;
+}
 
 interface LiveSessionEntry {
   readonly attachedThreadIds: ReadonlySet<ThreadId>;
@@ -457,21 +461,33 @@ export const layerWithOptions = (
       );
       // A thread's Library delivery is resolved once per live session and then pinned, so a
       // selection change reaches new sessions and re-attached threads, never a running one.
+      // `cwd` is the checkout the admitting call runs in; the project root stands in only for a
+      // thread with no checkout of its own.
       const admitLibrary = Effect.fn("ProviderSessionManager.admitLibrary")(function* (
         admitted: LibraryAdmissions,
-        driver: ProviderDriverKind,
         threadId: ThreadId,
+        cwd: string | null,
       ) {
         if (Option.isNone(libraryPreparation)) return undefined;
-        const known = admitted.get(threadId);
+        const known = admitted.byThread.get(threadId);
         if (known !== undefined) return known ?? undefined;
         const thread = yield* projectionStore.getThread(threadId);
+        const checkout =
+          cwd ??
+          thread.worktreePath ??
+          (Option.isNone(projectService)
+            ? null
+            : (Option.getOrUndefined(yield* projectService.value.getById(thread.projectId))
+                ?.workspaceRoot ?? null));
         const library = yield* libraryPreparation.value.prepare({
           projectId: thread.projectId,
-          driver,
+          cwd: checkout,
+          driver: admitted.driver,
+          ...(admitted.environment === undefined ? {} : { environment: admitted.environment }),
         });
-        if (!admitted.has(threadId)) admitted.set(threadId, library ?? null);
-        return admitted.get(threadId) ?? undefined;
+        // Concurrent first admissions race; the first one pins and every caller gets it.
+        if (!admitted.byThread.has(threadId)) admitted.byThread.set(threadId, library ?? null);
+        return admitted.byThread.get(threadId) ?? undefined;
       });
       // Labs flag, read live: Codex per turn (its shared session outlives a toggle), Claude per query.
       // Unreadable settings keep it off.
@@ -1690,7 +1706,7 @@ export const layerWithOptions = (
           }
           const attachedThreadIds = new Set(entry.attachedThreadIds);
           attachedThreadIds.delete(input.threadId);
-          entry.libraryByThread.delete(input.threadId);
+          entry.libraryByThread.byThread.delete(input.threadId);
           const loadedProviderThreadKeyByThread = new Map(entry.loadedProviderThreadKeyByThread);
           loadedProviderThreadKeyByThread.delete(input.threadId);
           const linkedEnvironmentsByThread = new Map(entry.linkedEnvironmentsByThread);
@@ -2609,7 +2625,7 @@ export const layerWithOptions = (
         ) =>
           (threadId == null
             ? Effect.undefined
-            : admitLibrary(libraryByThread, runtime.driver, threadId)
+            : admitLibrary(libraryByThread, threadId, policy.cwd)
           ).pipe(Effect.map((library) => ({ ...policy, library })));
         return {
           ...decorated,
@@ -3168,8 +3184,8 @@ export const layerWithOptions = (
                 if (!attached) {
                   yield* admitLibrary(
                     existing.libraryByThread,
-                    existing.runtime.driver,
                     input.threadId,
+                    input.runtimePolicy.cwd,
                   ).pipe(
                     Effect.mapError(
                       (cause) =>
@@ -3202,11 +3218,15 @@ export const layerWithOptions = (
                 ),
               );
               // Prepared before anything is reserved or spawned, so a refused selection launches nothing.
-              const libraryByThread: LibraryAdmissions = new Map();
+              const libraryByThread: LibraryAdmissions = {
+                driver: adapter.driver,
+                environment: adapter.launchEnvironment,
+                byThread: new Map(),
+              };
               const library = yield* admitLibrary(
                 libraryByThread,
-                adapter.driver,
                 input.threadId,
+                input.runtimePolicy.cwd,
               ).pipe(
                 Effect.mapError(
                   (cause) =>
@@ -3240,6 +3260,21 @@ export const layerWithOptions = (
                     providerSessionId: input.providerSessionId,
                     modelSelection: input.modelSelection,
                     runtimePolicy: { ...input.runtimePolicy, library },
+                    ...(Option.isNone(libraryPreparation)
+                      ? {}
+                      : {
+                          admittedLibrary: (threadId: ThreadId) =>
+                            admitLibrary(libraryByThread, threadId, null).pipe(
+                              Effect.mapError(
+                                (cause) =>
+                                  new ProviderAdapter.ProviderAdapterProtocolError({
+                                    driver: adapter.driver,
+                                    detail: "The thread's Library selection could not be loaded",
+                                    cause,
+                                  }),
+                              ),
+                            ),
+                        }),
                     promptSuggestions: promptSuggestionsEnabled,
                     ...(input.resumeFromSession === undefined
                       ? {}
@@ -3522,7 +3557,7 @@ export const layerWithOptions = (
               }
               const attachedThreadIds = new Set(entry.attachedThreadIds);
               attachedThreadIds.delete(input.threadId);
-              entry.libraryByThread.delete(input.threadId);
+              entry.libraryByThread.byThread.delete(input.threadId);
               const loadedProviderThreadKeyByThread = new Map(
                 entry.loadedProviderThreadKeyByThread,
               );

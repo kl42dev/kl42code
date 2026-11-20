@@ -9,11 +9,13 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 
 import * as ServerConfig from "../config.ts";
+import * as LibraryCheckoutSelection from "./LibraryCheckoutSelection.ts";
 import * as LibrarySessionPreparation from "./LibrarySessionPreparation.ts";
 import * as PackageLibrary from "./PackageLibrary.ts";
 import { sha256Digest } from "./libraryRevision.ts";
 
 const testLayer = LibrarySessionPreparation.layer.pipe(
+  Layer.provideMerge(LibraryCheckoutSelection.layer),
   Layer.provideMerge(PackageLibrary.layer),
   Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-library-session-" })),
   Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
@@ -92,6 +94,36 @@ const select = Effect.fn("select")(function* (
   });
 });
 
+const claudeAgent = ProviderDriverKind.make("claudeAgent");
+
+/** A checkout whose t3.json declares `revisionId`, locked when `lock` is set. */
+const makeCheckout = Effect.fn("makeCheckout")(function* (
+  revisionId: Effect.Success<ReturnType<typeof importTree>>,
+  options: { readonly lock: boolean },
+) {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const checkouts = yield* LibraryCheckoutSelection.LibraryCheckoutSelection;
+  const checkout = yield* fileSystem.realPath(
+    yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-library-session-checkout-" }),
+  );
+  yield* fileSystem.writeFileString(
+    `${checkout}/t3.json`,
+    JSON.stringify({
+      library: {
+        selection: [{ packageId: PACKAGE_ID, revisionId, componentIds: ["review"] }],
+      },
+    }),
+  );
+  if (options.lock) {
+    yield* checkouts.writeRepositoryLock({
+      projectId: projectB,
+      cwd: checkout,
+      expectedGeneration: 0,
+    });
+  }
+  return checkout;
+});
+
 const projectionsRoot = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   return `${config.stateDir}/library/projections`;
@@ -102,13 +134,16 @@ describe("LibrarySessionPreparation", () => {
     Effect.gen(function* () {
       const preparation = yield* LibrarySessionPreparation.LibrarySessionPreparation;
       const fileSystem = yield* FileSystem.FileSystem;
-      expect(yield* preparation.prepare({ projectId: projectA, driver: codex })).toBeUndefined();
+      expect(
+        yield* preparation.prepare({ projectId: projectA, cwd: null, driver: codex }),
+      ).toBeUndefined();
 
       const revisionId = yield* importTree(tree("Review v1."));
       yield* select(projectA, revisionId, componentIds("review"));
       expect(
         yield* preparation.prepare({
           projectId: projectA,
+          cwd: null,
           driver: ProviderDriverKind.make("cursor"),
         }),
       ).toBeUndefined();
@@ -128,8 +163,8 @@ describe("LibrarySessionPreparation", () => {
 
       const [a, b] = yield* Effect.all(
         [
-          preparation.prepare({ projectId: projectA, driver: codex }),
-          preparation.prepare({ projectId: projectB, driver: codex }),
+          preparation.prepare({ projectId: projectA, cwd: null, driver: codex }),
+          preparation.prepare({ projectId: projectB, cwd: null, driver: codex }),
         ],
         { concurrency: "unbounded" },
       );
@@ -158,10 +193,13 @@ describe("LibrarySessionPreparation", () => {
       ]);
 
       // Same selection, same projection: a reopened session loads identical bytes.
-      expect(yield* preparation.prepare({ projectId: projectA, driver: codex })).toEqual(a);
+      expect(yield* preparation.prepare({ projectId: projectA, cwd: null, driver: codex })).toEqual(
+        a,
+      );
 
       const claude = yield* preparation.prepare({
         projectId: projectA,
+        cwd: null,
         driver: ProviderDriverKind.make("claudeAgent"),
       });
       expect(claude).toEqual({
@@ -177,6 +215,7 @@ describe("LibrarySessionPreparation", () => {
       });
       const omp = yield* preparation.prepare({
         projectId: projectA,
+        cwd: null,
         driver: ProviderDriverKind.make("omp"),
       });
       expect(omp).toEqual({
@@ -193,9 +232,9 @@ describe("LibrarySessionPreparation", () => {
       const r1 = yield* importTree(tree("Review v1."));
       const r2 = yield* importTree(tree("Review v2."));
       yield* select(projectA, r1, componentIds("review"));
-      const before = yield* preparation.prepare({ projectId: projectA, driver: codex });
+      const before = yield* preparation.prepare({ projectId: projectA, cwd: null, driver: codex });
       yield* select(projectA, r2, componentIds("review"));
-      const after = yield* preparation.prepare({ projectId: projectA, driver: codex });
+      const after = yield* preparation.prepare({ projectId: projectA, cwd: null, driver: codex });
       if (before?.harness !== "codex" || after?.harness !== "codex") {
         return yield* Effect.die("expected Codex activations");
       }
@@ -221,7 +260,7 @@ describe("LibrarySessionPreparation", () => {
       yield* fileSystem.chmod(blob, 0o644);
       yield* fileSystem.writeFileString(blob, skill("review", "Review vX."));
       const corrupt = yield* preparation
-        .prepare({ projectId: projectA, driver: codex })
+        .prepare({ projectId: projectA, cwd: null, driver: codex })
         .pipe(Effect.flip);
       expect(corrupt).toMatchObject({
         _tag: "LibrarySessionPreparationError",
@@ -234,7 +273,7 @@ describe("LibrarySessionPreparation", () => {
 
       yield* fileSystem.remove(`${config.stateDir}/library/revisions`, { recursive: true });
       const missing = yield* preparation
-        .prepare({ projectId: projectA, driver: codex })
+        .prepare({ projectId: projectA, cwd: null, driver: codex })
         .pipe(Effect.flip);
       expect(missing).toMatchObject({
         _tag: "LibrarySessionPreparationError",
@@ -250,7 +289,9 @@ describe("LibrarySessionPreparation", () => {
 
       yield* select(projectA, revisionId, componentIds("review", "on-start"));
       expect(
-        yield* preparation.prepare({ projectId: projectA, driver: codex }).pipe(Effect.flip),
+        yield* preparation
+          .prepare({ projectId: projectA, cwd: null, driver: codex })
+          .pipe(Effect.flip),
       ).toMatchObject({
         _tag: "LibrarySessionComponentUnsupportedError",
         componentId: "on-start",
@@ -259,11 +300,150 @@ describe("LibrarySessionPreparation", () => {
 
       yield* select(projectB, revisionId, componentIds("tracker"));
       expect(
-        yield* preparation.prepare({ projectId: projectB, driver: codex }).pipe(Effect.flip),
+        yield* preparation
+          .prepare({ projectId: projectB, cwd: null, driver: codex })
+          .pipe(Effect.flip),
       ).toMatchObject({
         _tag: "LibrarySessionComponentUnsupportedError",
         componentId: "tracker",
         problem: "mcp-secret-unbound",
+      });
+    }).pipe(Effect.provide(testLayer), Effect.scoped),
+  );
+  it.effect("loads a checkout's locked declaration where the project saved no selection", () =>
+    Effect.gen(function* () {
+      const preparation = yield* LibrarySessionPreparation.LibrarySessionPreparation;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const r1 = yield* importTree(tree("Review v1."));
+      const r2 = yield* importTree(tree("Review v2."));
+      const mainCheckout = yield* makeCheckout(r2, { lock: true });
+      const branchCheckout = yield* makeCheckout(r1, { lock: true });
+      const reviewOf = (activation: unknown) =>
+        Effect.gen(function* () {
+          if (
+            typeof activation !== "object" ||
+            activation === null ||
+            !("harness" in activation) ||
+            activation.harness !== "codex" ||
+            !("skillRoots" in activation) ||
+            !Array.isArray(activation.skillRoots)
+          ) {
+            return yield* Effect.die("expected a Codex activation");
+          }
+          return yield* fileSystem.readFileString(`${activation.skillRoots[0]}/review/SKILL.md`);
+        });
+
+      // Each checkout of the project loads exactly what its own lock pins.
+      expect(
+        yield* reviewOf(
+          yield* preparation.prepare({ projectId: projectB, cwd: mainCheckout, driver: codex }),
+        ),
+      ).toBe(skill("review", "Review v2."));
+      expect(
+        yield* reviewOf(
+          yield* preparation.prepare({ projectId: projectB, cwd: branchCheckout, driver: codex }),
+        ),
+      ).toBe(skill("review", "Review v1."));
+      // A selection saved in T3 Code still wins over the checkout's declaration.
+      yield* select(projectA, r1, componentIds("review"));
+      expect(
+        yield* reviewOf(
+          yield* preparation.prepare({ projectId: projectA, cwd: mainCheckout, driver: codex }),
+        ),
+      ).toBe(skill("review", "Review v1."));
+      // Without a checkout only a saved selection applies.
+      expect(
+        yield* preparation.prepare({ projectId: projectB, cwd: null, driver: codex }),
+      ).toBeUndefined();
+    }).pipe(Effect.provide(testLayer), Effect.scoped),
+  );
+
+  it.effect("refuses a missing or altered checkout lock without staging anything", () =>
+    Effect.gen(function* () {
+      const preparation = yield* LibrarySessionPreparation.LibrarySessionPreparation;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const revisionId = yield* importTree(tree("Review v1."));
+      const unlocked = yield* makeCheckout(revisionId, { lock: false });
+      const altered = yield* makeCheckout(revisionId, { lock: true });
+      const lockPath = `${altered}/t3.library.lock.json`;
+      const lock = JSON.parse(yield* fileSystem.readFileString(lockPath)) as Record<
+        string,
+        unknown
+      >;
+      yield* fileSystem.writeFileString(lockPath, JSON.stringify({ ...lock, generation: 7 }));
+
+      for (const [cwd, reason] of [
+        [unlocked, "lock-missing"],
+        [altered, "lock-tampered"],
+      ] as const) {
+        const refused = yield* preparation
+          .prepare({ projectId: projectB, cwd, driver: codex })
+          .pipe(Effect.flip);
+        expect(refused).toMatchObject({
+          _tag: "LibrarySessionPreparationError",
+          stage: "selection",
+          cause: { _tag: "LibraryRepositoryLockError", reason },
+        });
+      }
+      expect(yield* fileSystem.exists(yield* projectionsRoot)).toBe(false);
+    }).pipe(Effect.provide(testLayer), Effect.scoped),
+  );
+
+  it.effect("gives Claude a bare MCP command resolved in its launch environment", () =>
+    Effect.gen(function* () {
+      const preparation = yield* LibrarySessionPreparation.LibrarySessionPreparation;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const bin = yield* fileSystem.realPath(
+        yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-library-session-bin-" }),
+      );
+      const emptyBin = yield* fileSystem.realPath(
+        yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-library-session-empty-" }),
+      );
+      // Inert: only its executable bit is ever inspected.
+      yield* fileSystem.writeFileString(`${bin}/node`, "#!/bin/sh\nexit 0\n");
+      yield* fileSystem.chmod(`${bin}/node`, 0o755);
+      const revisionId = yield* importTree(tree("Review v1."));
+      yield* select(projectA, revisionId, componentIds("notes"));
+
+      const claude = yield* preparation.prepare({
+        projectId: projectA,
+        cwd: null,
+        driver: claudeAgent,
+        environment: { PATH: bin, SECRET_HOST_VALUE: "never-delivered" },
+      });
+      if (claude?.harness !== "claudeAgent") return yield* Effect.die("expected Claude");
+      expect(claude.mcpServers).toEqual([
+        {
+          name: expect.stringMatching(/^notes-[0-9a-f]{12}$/),
+          command: `${bin}/node`,
+          args: [expect.stringMatching(/^\/.*\/mcp\/server\/main\.mjs$/)],
+          cwd: expect.stringMatching(/^\//),
+          env: { MODE: "inert" },
+        },
+      ]);
+      // Codex resolves a bare name on its own PATH, so it stays bare there.
+      const codexActivation = yield* preparation.prepare({
+        projectId: projectA,
+        cwd: null,
+        driver: codex,
+        environment: { PATH: bin },
+      });
+      if (codexActivation?.harness !== "codex") return yield* Effect.die("expected Codex");
+      expect(codexActivation.threadMcpServers[0]?.command).toBe("node");
+
+      expect(
+        yield* preparation
+          .prepare({
+            projectId: projectA,
+            cwd: null,
+            driver: claudeAgent,
+            environment: { PATH: emptyBin },
+          })
+          .pipe(Effect.flip),
+      ).toMatchObject({
+        _tag: "LibrarySessionComponentUnsupportedError",
+        componentId: "notes",
+        problem: "mcp-command-unresolved",
       });
     }).pipe(Effect.provide(testLayer), Effect.scoped),
   );

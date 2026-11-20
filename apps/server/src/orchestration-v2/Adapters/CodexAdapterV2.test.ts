@@ -321,7 +321,7 @@ describe("CodexAdapterV2 Library projection", () => {
     });
 
   /** Fake app-servers answering by method; every outbound request is logged with its server. */
-  const makeLibraryAdapter = (configuredServers: ReadonlyArray<string> = []) =>
+  const makeLibraryAdapter = (configuredAt: (cwd: unknown) => ReadonlyArray<string> = () => []) =>
     Effect.gen(function* () {
       const requests: Array<{ server: number; method: string; params: unknown }> = [];
       const closed: Array<number> = [];
@@ -339,13 +339,27 @@ describe("CodexAdapterV2 Library projection", () => {
             return {
               config: {
                 mcp_servers: Object.fromEntries(
-                  configuredServers.map((name) => [name, { command: "user-server" }]),
+                  configuredAt(Predicate.hasProperty(params, "cwd") ? params.cwd : undefined).map(
+                    (name) => [name, { command: "user-server" }],
+                  ),
                 ),
               },
               origins: {},
             };
+          case "thread/turns/list":
+            return {
+              data: [{ id: "turn-1", status: "completed", items: [], error: null }],
+              nextCursor: null,
+              prevCursor: null,
+            };
+          case "thread/read":
+          case "thread/resume":
+          case "thread/revert":
           case "thread/start": {
-            const id = `native-${String(threadEnvOf(params))}`;
+            const id =
+              Predicate.hasProperty(params, "threadId") && typeof params.threadId === "string"
+                ? params.threadId
+                : `native-${String(threadEnvOf(params))}`;
             return {
               thread: {
                 id,
@@ -357,7 +371,8 @@ describe("CodexAdapterV2 Library projection", () => {
                 modelProvider: "openai",
                 createdAt: 1782622440,
                 updatedAt: 1782622440,
-                status: { type: "idle" },
+                status: { type: method === "thread/start" ? "idle" : "notLoaded" },
+                historyMode: "paginated",
                 path: `/tmp/${id}.jsonl`,
                 cwd: "/workspace",
                 cliVersion: "0.167.0",
@@ -435,7 +450,7 @@ describe("CodexAdapterV2 Library projection", () => {
 
   it.effect("applies each projection on its own app-server without touching native config", () =>
     Effect.gen(function* () {
-      const { adapter, requests } = yield* makeLibraryAdapter(["user-server"]);
+      const { adapter, requests } = yield* makeLibraryAdapter(() => ["user-server"]);
       const libraryThread = ThreadId.make("thread-library");
       const plainThread = ThreadId.make("thread-plain");
       const runtime = yield* adapter.openSession({
@@ -460,15 +475,15 @@ describe("CodexAdapterV2 Library projection", () => {
         [
           "1:initialize",
           "1:initialized",
-          "1:config/read",
           "1:skills/extraRoots/set",
+          "1:config/read",
           "1:thread/start",
           "2:initialize",
           "2:initialized",
           "2:thread/start",
         ],
       );
-      assert.deepStrictEqual(requests[3]?.params, {
+      assert.deepStrictEqual(requests[2]?.params, {
         extraRoots: ["/state/library/projections/codex/k1/kit/skills"],
       });
       const configOf = (index: number) =>
@@ -496,39 +511,148 @@ describe("CodexAdapterV2 Library projection", () => {
     ),
   );
 
-  it.effect("refuses a Library server name Codex already configures, closing that app-server", () =>
+  it.effect("refuses a Library server name configured at the cwd of each load", () =>
     Effect.gen(function* () {
-      const { adapter, requests, closed } = yield* makeLibraryAdapter([LIBRARY_SERVER]);
+      const { adapter, requests, closed } = yield* makeLibraryAdapter((cwd) =>
+        cwd === "/workspace/b" ? [LIBRARY_SERVER] : [],
+      );
+      const at = (cwd: string, processKey?: string) => ({
+        ...(processKey === undefined ? CODEX_TEST_RUNTIME_POLICY : libraryPolicy(processKey)),
+        cwd,
+      });
+      const ensure = (thread: string, policy: ReturnType<typeof at>) =>
+        runtime.ensureThread({
+          threadId: ThreadId.make(thread),
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: policy,
+        });
       const runtime = yield* adapter.openSession({
-        threadId: ThreadId.make("thread-plain"),
+        threadId: ThreadId.make("thread-a"),
         providerSessionId: ProviderSessionId.make("provider-session-library-conflict"),
         modelSelection: CODEX_TEST_MODEL_SELECTION,
-        runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+        runtimePolicy: at("/workspace/a"),
       });
-      const refused = yield* runtime
-        .ensureThread({
-          threadId: ThreadId.make("thread-library"),
-          modelSelection: CODEX_TEST_MODEL_SELECTION,
-          runtimePolicy: libraryPolicy("k1"),
-        })
-        .pipe(Effect.flip);
-      assert.equal(refused._tag, "ProviderAdapterOpenSessionError");
-      const cause = "cause" in refused ? refused.cause : undefined;
-      assert.isTrue(
-        Predicate.hasProperty(cause, "detail") &&
-          String(cause.detail).includes(`'${LIBRARY_SERVER}' is already configured`),
+      yield* ensure("thread-a", at("/workspace/a", "k1"));
+      // The same projection loaded again in another checkout, then a projection first used there.
+      const refusals = yield* Effect.all([
+        ensure("thread-b", at("/workspace/b", "k1")).pipe(Effect.flip),
+        ensure("thread-c", at("/workspace/b", "k2")).pipe(Effect.flip),
+      ]);
+      for (const refused of refusals) {
+        assert.equal(refused._tag, "ProviderAdapterEnsureThreadError");
+        const cause = "cause" in refused ? refused.cause : undefined;
+        assert.isTrue(
+          Predicate.hasProperty(cause, "detail") &&
+            String(cause.detail).includes(`'${LIBRARY_SERVER}' is already configured`),
+        );
+      }
+      yield* ensure("thread-d", at("/workspace/d", "k2"));
+      yield* ensure("thread-plain", at("/workspace/b"));
+
+      const cwdOf = (params: unknown) =>
+        Predicate.hasProperty(params, "cwd") ? params.cwd : undefined;
+      assert.deepStrictEqual(
+        requests
+          .filter(({ method }) => method === "config/read" || method === "thread/start")
+          .map(({ server, method, params }) => `${server}:${method}:${String(cwdOf(params))}`),
+        [
+          "2:config/read:/workspace/a",
+          "2:thread/start:/workspace/a",
+          "2:config/read:/workspace/b",
+          "3:config/read:/workspace/b",
+          "3:config/read:/workspace/d",
+          "3:thread/start:/workspace/d",
+          "1:thread/start:/workspace/b",
+        ],
       );
-      assert.deepStrictEqual(closed, [2]);
-      assert.isFalse(requests.some(({ method }) => method === "skills/extraRoots/set"));
-      assert.isFalse(requests.some(({ method }) => method === "thread/start"));
-      // The plain app-server keeps serving its threads.
-      yield* runtime.ensureThread({
-        threadId: ThreadId.make("thread-plain"),
+      // A refused load leaves the app-server serving its other checkouts.
+      assert.deepStrictEqual(closed, []);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
+  it.effect("loads a thread no app-server holds with that thread's own admitted Library", () =>
+    Effect.gen(function* () {
+      const { adapter, requests } = yield* makeLibraryAdapter();
+      const loadThread = (name: string) =>
+        Effect.gen(function* () {
+          const previous = yield* adapter.openSession({
+            threadId: ThreadId.make(name),
+            providerSessionId: ProviderSessionId.make(`provider-session-before-${name}`),
+            modelSelection: CODEX_TEST_MODEL_SELECTION,
+            runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          });
+          return yield* previous.ensureThread({
+            threadId: ThreadId.make(name),
+            modelSelection: CODEX_TEST_MODEL_SELECTION,
+            runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          });
+        });
+      const selected = yield* loadThread("thread-b");
+      const plain = yield* loadThread("thread-plain");
+      const refused = yield* loadThread("thread-refused");
+      const admissions = new Map([
+        ["thread-a", libraryPolicy("a-selection").library],
+        ["thread-b", libraryPolicy("b-selection").library],
+        ["thread-plain", undefined],
+      ]);
+      // After a restart: thread A opened the shared session and the others have only durable rows.
+      const runtime = yield* adapter.openSession({
+        threadId: ThreadId.make("thread-a"),
+        providerSessionId: ProviderSessionId.make("provider-session-after-restart"),
         modelSelection: CODEX_TEST_MODEL_SELECTION,
-        runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+        runtimePolicy: libraryPolicy("a-selection"),
+        admittedLibrary: (threadId) =>
+          admissions.has(threadId)
+            ? Effect.succeed(admissions.get(threadId))
+            : Effect.fail(
+                new ProviderAdapter.ProviderAdapterProtocolError({
+                  driver: "codex" as never,
+                  detail: "The thread's Library selection was refused",
+                }),
+              ),
       });
-      assert.deepStrictEqual(requests.at(-1)?.method, "thread/start");
-      assert.equal(requests.at(-1)?.server, 1);
+      const openerServer = requests.at(-1)!.server;
+      requests.length = 0;
+      const rollback = (providerThread: typeof selected) =>
+        runtime.rollbackThread({
+          providerThread,
+          target: { type: "thread_start", checkpointId: "checkpoint" as never, appRunOrdinal: 0 },
+          providerThreadTurns: [{ status: "completed" } as never],
+        });
+      yield* rollback(selected);
+      yield* rollback(plain);
+      assert.isTrue(Exit.isFailure(yield* rollback(refused).pipe(Effect.exit)));
+
+      const resumes = requests.filter(({ method }) => method === "thread/resume");
+      const libraryCwdOf = (params: unknown) => {
+        const server =
+          Predicate.hasProperty(params, "config") && Predicate.isObject(params.config)
+            ? Reflect.get(params.config, `mcp_servers.${LIBRARY_SERVER}`)
+            : undefined;
+        return Predicate.hasProperty(server, "cwd") ? server.cwd : null;
+      };
+      assert.deepStrictEqual(
+        resumes.map(({ params }) =>
+          Predicate.hasProperty(params, "threadId") ? params.threadId : undefined,
+        ),
+        [selected.nativeThreadRef?.nativeId, plain.nativeThreadRef?.nativeId],
+      );
+      assert.deepStrictEqual(
+        resumes.map(({ params }) => libraryCwdOf(params)),
+        ["/state/library/projections/codex/b-selection/kit", null],
+      );
+      assert.isFalse(resumes.some(({ server }) => server === openerServer));
+      assert.notEqual(resumes[0]!.server, resumes[1]!.server);
     }).pipe(
       Effect.scoped,
       Effect.provide(

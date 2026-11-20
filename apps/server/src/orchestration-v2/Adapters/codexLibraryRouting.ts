@@ -1,4 +1,4 @@
-import type { OrchestrationV2ProviderThread, ProviderThreadId } from "@t3tools/contracts";
+import type { OrchestrationV2ProviderThread, ProviderThreadId, ThreadId } from "@t3tools/contracts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -50,9 +50,12 @@ export const CodexAppServerEventSink = Context.Reference<
 });
 
 const libraryOf = (policy: ProviderAdapter.ProviderAdapterV2RuntimePolicy | undefined) =>
-  policy?.library?.harness === "codex" ? policy.library : undefined;
+  codexLibraryOf(policy?.library);
 
 const keyOf = (library: CodexLibrary | undefined) => library?.processKey ?? "";
+
+const codexLibraryOf = (library: ProviderAdapter.ProviderLibraryRuntime | undefined) =>
+  library?.harness === "codex" ? library : undefined;
 
 /**
  * Codex applies skill roots to a whole app-server, while one Codex provider session serves
@@ -63,6 +66,8 @@ const keyOf = (library: CodexLibrary | undefined) => library?.processKey ?? "";
 export const makeLibraryRoutedCodexRuntime = Effect.fn("CodexAdapterV2.makeLibraryRoutedRuntime")(
   function* (input: {
     readonly initial: CodexLibrary | undefined;
+    /** Each app thread's admitted Library; without it, threads loaded elsewhere get none. */
+    readonly admitted?: ProviderAdapter.ProviderAdapterV2OpenSessionInput["admittedLibrary"];
     /** Opens one app-server and its runtime; it must release them when the scope closes. */
     readonly open: (
       library: CodexLibrary | undefined,
@@ -75,6 +80,8 @@ export const makeLibraryRoutedCodexRuntime = Effect.fn("CodexAdapterV2.makeLibra
     >();
     const runtimes = new Map<string, CodexSessionRuntime>();
     const threadKeys = new Map<ProviderThreadId, string>();
+    /** Threads placed by an explicit load, so by an admission; native children follow their parent. */
+    const admittedThreads = new Set<ProviderThreadId>();
     const requestKeys = new Map<string, string>();
     const openPermit = yield* Semaphore.make(1);
 
@@ -130,8 +137,15 @@ export const makeLibraryRoutedCodexRuntime = Effect.fn("CodexAdapterV2.makeLibra
 
     const initialRuntime = yield* runtimeFor(input.initial);
 
-    const routed = (providerThread: OrchestrationV2ProviderThread) =>
-      runtimes.get(threadKeys.get(providerThread.id) ?? keyOf(input.initial)) ?? initialRuntime;
+    const placed = (providerThread: OrchestrationV2ProviderThread) => {
+      const key = threadKeys.get(providerThread.id);
+      return key === undefined ? undefined : runtimes.get(key);
+    };
+
+    const admittedLibrary = (threadId: ThreadId | null | undefined) =>
+      threadId == null || input.admitted === undefined
+        ? Effect.undefined
+        : input.admitted(threadId).pipe(Effect.map(codexLibraryOf));
 
     /** Turn calls carry the admitted Library; a thread already loaded stays where it is. */
     const routedForTurn = (
@@ -167,7 +181,33 @@ export const makeLibraryRoutedCodexRuntime = Effect.fn("CodexAdapterV2.makeLibra
       }
       const providerThread = yield* run(runtime);
       threadKeys.set(providerThread.id, key);
+      admittedThreads.add(providerThread.id);
       return providerThread;
+    });
+
+    /**
+     * For calls without a runtime policy that can still load the thread natively (rollback, MCP
+     * apps, snapshots). A thread no app-server holds, as after a restart, goes where its own
+     * admission puts it, never to the opener's projection; a refused admission fails the call.
+     */
+    const routed = Effect.fnUntraced(function* (providerThread: OrchestrationV2ProviderThread) {
+      const current = placed(providerThread);
+      if (
+        current !== undefined &&
+        (input.admitted === undefined || !admittedThreads.has(providerThread.id))
+      ) {
+        return current;
+      }
+      const library = yield* admittedLibrary(providerThread.appThreadId);
+      if (current !== undefined && threadKeys.get(providerThread.id) === keyOf(library)) {
+        return current;
+      }
+      let target: CodexSessionRuntime | undefined;
+      yield* load(library, current === undefined ? undefined : providerThread, (runtime) => {
+        target = runtime;
+        return Effect.succeed(providerThread);
+      });
+      return target ?? initialRuntime;
     });
 
     const runtime: CodexSessionRuntime = {
@@ -184,22 +224,32 @@ export const makeLibraryRoutedCodexRuntime = Effect.fn("CodexAdapterV2.makeLibra
         Effect.forEach([...runtimes.values()], (inner) => inner.hasPendingBackgroundWork),
       ).pipe(Effect.map((pending) => pending.some(Boolean))),
       hasPendingBackgroundWorkForThread: (providerThread, options) =>
-        Effect.suspend(() =>
-          routed(providerThread).hasPendingBackgroundWorkForThread(providerThread, options),
+        Effect.suspend(
+          () =>
+            placed(providerThread)?.hasPendingBackgroundWorkForThread(providerThread, options) ??
+            Effect.succeed(false),
         ),
       ensureThread: (threadInput) =>
         load(libraryOf(threadInput.runtimePolicy), threadInput.existingProviderThread, (inner) =>
           inner.ensureThread(threadInput),
         ),
       resumeThread: (threadInput) =>
-        threadInput.runtimePolicy === undefined
-          ? Effect.suspend(() => routed(threadInput.providerThread).resumeThread(threadInput))
-          : load(libraryOf(threadInput.runtimePolicy), threadInput.providerThread, (inner) =>
-              inner.resumeThread(threadInput),
-            ),
+        (threadInput.runtimePolicy === undefined
+          ? admittedLibrary(threadInput.threadId ?? threadInput.providerThread.appThreadId)
+          : Effect.succeed(libraryOf(threadInput.runtimePolicy))
+        ).pipe(
+          Effect.flatMap((library) =>
+            load(library, threadInput.providerThread, (inner) => inner.resumeThread(threadInput)),
+          ),
+        ),
       forkThread: (threadInput) =>
-        load(libraryOf(threadInput.runtimePolicy), undefined, (inner) =>
-          inner.forkThread(threadInput),
+        (threadInput.runtimePolicy === undefined
+          ? admittedLibrary(threadInput.targetThreadId)
+          : Effect.succeed(libraryOf(threadInput.runtimePolicy))
+        ).pipe(
+          Effect.flatMap((library) =>
+            load(library, undefined, (inner) => inner.forkThread(threadInput)),
+          ),
         ),
       startTurn: (turnInput) =>
         routedForTurn(turnInput.providerThread, turnInput.runtimePolicy).pipe(
@@ -214,17 +264,36 @@ export const makeLibraryRoutedCodexRuntime = Effect.fn("CodexAdapterV2.makeLibra
           Effect.flatMap((inner) => inner.compactThread(turnInput)),
         ),
       injectHistory: (historyInput) =>
-        Effect.suspend(() => routed(historyInput.providerThread).injectHistory(historyInput)),
+        routed(historyInput.providerThread).pipe(
+          Effect.flatMap((inner) => inner.injectHistory(historyInput)),
+        ),
+      // A running turn lives where its thread is loaded.
       steerTurn: (steerInput) =>
-        Effect.suspend(() => routed(steerInput.providerThread).steerTurn(steerInput)),
+        Effect.suspend(() => {
+          const inner = placed(steerInput.providerThread);
+          return inner === undefined
+            ? routed(steerInput.providerThread).pipe(
+                Effect.flatMap((target) => target.steerTurn(steerInput)),
+              )
+            : inner.steerTurn(steerInput);
+        }),
       applyModelSelection: (selectionInput) =>
-        Effect.suspend(() =>
-          routed(selectionInput.providerThread).applyModelSelection(selectionInput),
+        routed(selectionInput.providerThread).pipe(
+          Effect.flatMap((inner) => inner.applyModelSelection(selectionInput)),
         ),
       unloadThread: (unloadInput) =>
-        Effect.suspend(() => routed(unloadInput.providerThread).unloadThread(unloadInput)),
+        Effect.suspend(
+          () => placed(unloadInput.providerThread)?.unloadThread(unloadInput) ?? Effect.void,
+        ),
       interruptTurn: (interruptInput) =>
-        Effect.suspend(() => routed(interruptInput.providerThread).interruptTurn(interruptInput)),
+        Effect.suspend(() => {
+          const inner = placed(interruptInput.providerThread);
+          return inner === undefined
+            ? routed(interruptInput.providerThread).pipe(
+                Effect.flatMap((target) => target.interruptTurn(interruptInput)),
+              )
+            : inner.interruptTurn(interruptInput);
+        }),
       respondToRuntimeRequest: (requestInput) =>
         Effect.suspend(() =>
           (
@@ -233,23 +302,31 @@ export const makeLibraryRoutedCodexRuntime = Effect.fn("CodexAdapterV2.makeLibra
           ).respondToRuntimeRequest(requestInput),
         ),
       uploadFeedback: (feedbackInput) =>
-        Effect.suspend(() => routed(feedbackInput.providerThread).uploadFeedback(feedbackInput)),
+        routed(feedbackInput.providerThread).pipe(
+          Effect.flatMap((inner) => inner.uploadFeedback(feedbackInput)),
+        ),
       mcpApps: {
         listTools: (toolInput) =>
-          Effect.suspend(() => routed(toolInput.providerThread).mcpApps.listTools(toolInput)),
+          routed(toolInput.providerThread).pipe(
+            Effect.flatMap((inner) => inner.mcpApps.listTools(toolInput)),
+          ),
         callTool: (toolInput) =>
-          Effect.suspend(() => routed(toolInput.providerThread).mcpApps.callTool(toolInput)),
+          routed(toolInput.providerThread).pipe(
+            Effect.flatMap((inner) => inner.mcpApps.callTool(toolInput)),
+          ),
         readResource: (resourceInput) =>
-          Effect.suspend(() =>
-            routed(resourceInput.providerThread).mcpApps.readResource(resourceInput),
+          routed(resourceInput.providerThread).pipe(
+            Effect.flatMap((inner) => inner.mcpApps.readResource(resourceInput)),
           ),
       },
       readThreadSnapshot: (snapshotInput) =>
-        Effect.suspend(() =>
-          routed(snapshotInput.providerThread).readThreadSnapshot(snapshotInput),
+        routed(snapshotInput.providerThread).pipe(
+          Effect.flatMap((inner) => inner.readThreadSnapshot(snapshotInput)),
         ),
       rollbackThread: (rollbackInput) =>
-        Effect.suspend(() => routed(rollbackInput.providerThread).rollbackThread(rollbackInput)),
+        routed(rollbackInput.providerThread).pipe(
+          Effect.flatMap((inner) => inner.rollbackThread(rollbackInput)),
+        ),
     };
     return runtime;
   },

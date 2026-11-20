@@ -278,6 +278,7 @@ function makeThreadCreatedEvent(input: {
   readonly now: DateTime.Utc;
   readonly projectId?: ProjectId;
   readonly delegatedBy?: ThreadId;
+  readonly worktreePath?: string;
 }) {
   return Effect.gen(function* () {
     const projectId =
@@ -300,7 +301,7 @@ function makeThreadCreatedEvent(input: {
       runtimeMode: "full-access",
       interactionMode: "default",
       branch: null,
-      worktreePath: null,
+      worktreePath: input.worktreePath ?? null,
       activeProviderThreadId: providerThreadId,
       lineage:
         input.delegatedBy === undefined
@@ -478,10 +479,9 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
     readonly mcpConfigs?: Ref.Ref<
       ReadonlyArray<McpProviderSession.McpProviderSessionConfig | undefined>
     >;
-    readonly beforeOpen?: (input: {
-      readonly providerSessionId: ProviderSessionId;
-      readonly initialProviderItemIdentityVersion?: 2;
-    }) => Effect.Effect<void>;
+    readonly beforeOpen?: (
+      input: ProviderAdapter.ProviderAdapterV2OpenSessionInput,
+    ) => Effect.Effect<void>;
     readonly hasPendingBackgroundWork?: Effect.Effect<boolean>;
     readonly hasPendingBackgroundWorkForThread?: Effect.Effect<boolean>;
     readonly backgroundTasksEndWithProcess?: boolean;
@@ -660,10 +660,9 @@ function layerTest(input: {
   readonly mcpConfigs?: Ref.Ref<
     ReadonlyArray<McpProviderSession.McpProviderSessionConfig | undefined>
   >;
-  readonly beforeOpen?: (input: {
-    readonly providerSessionId: ProviderSessionId;
-    readonly initialProviderItemIdentityVersion?: 2;
-  }) => Effect.Effect<void>;
+  readonly beforeOpen?: (
+    input: ProviderAdapter.ProviderAdapterV2OpenSessionInput,
+  ) => Effect.Effect<void>;
   readonly failReleaseEventWrites?: boolean;
   readonly flakyReleaseWrites?: FlakyReleaseWrites;
   readonly pauseAttachWrite?: Parameters<typeof layerPausingAttachEventSink>[0];
@@ -1142,10 +1141,12 @@ const isLibrarySessionPreparationError = Schema.is(
 const layerLibraryPreparation = (
   keys: Ref.Ref<ReadonlyMap<ProjectId, string>>,
   failing: Ref.Ref<ReadonlySet<ProjectId>>,
+  asked?: Ref.Ref<ReadonlyArray<{ readonly projectId: ProjectId; readonly cwd: string | null }>>,
 ) =>
   Layer.succeed(LibrarySessionPreparation.LibrarySessionPreparation, {
-    prepare: ({ projectId }) =>
+    prepare: ({ projectId, cwd }) =>
       Effect.gen(function* () {
+        if (asked !== undefined) yield* Ref.update(asked, (all) => [...all, { projectId, cwd }]);
         if ((yield* Ref.get(failing)).has(projectId)) {
           return yield* new LibrarySessionPreparation.LibrarySessionPreparationError({
             projectId,
@@ -1168,8 +1169,20 @@ it.effect(
       const state = yield* Ref.make(emptyState);
       const projectA = ProjectId.make("project-library-a");
       const projectB = ProjectId.make("project-library-b");
-      const keys = yield* Ref.make<ReadonlyMap<ProjectId, string>>(new Map([[projectA, "a1"]]));
+      const projectC = ProjectId.make("project-library-c");
+      const keys = yield* Ref.make<ReadonlyMap<ProjectId, string>>(
+        new Map([
+          [projectA, "a1"],
+          [projectC, "c1"],
+        ]),
+      );
       const failing = yield* Ref.make<ReadonlySet<ProjectId>>(new Set());
+      const asked = yield* Ref.make<
+        ReadonlyArray<{ readonly projectId: ProjectId; readonly cwd: string | null }>
+      >([]);
+      const opened = yield* Ref.make<ProviderAdapter.ProviderAdapterV2OpenSessionInput | null>(
+        null,
+      );
       yield* Effect.gen(function* () {
         const eventSink = yield* EventSink.EventSinkV2;
         const idAllocator = yield* IdAllocator.IdAllocatorV2;
@@ -1178,6 +1191,7 @@ it.effect(
         const now = yield* DateTime.now;
         const threadA = ThreadId.make("thread-library-a");
         const threadB = ThreadId.make("thread-library-b");
+        const threadC = ThreadId.make("thread-library-c");
         const providerSessionId = idAllocator.derive.providerSession({
           providerInstanceId: modelSelection.instanceId,
         });
@@ -1194,6 +1208,13 @@ it.effect(
               threadId: threadB,
               projectId: projectB,
               now,
+            }),
+            yield* makeThreadCreatedEvent({
+              idAllocator,
+              threadId: threadC,
+              projectId: projectC,
+              now,
+              worktreePath: "/checkouts/project-c-branch",
             }),
           ],
         });
@@ -1219,7 +1240,13 @@ it.effect(
           runtimePolicy,
         });
         // The selection changes while thread A's session is live.
-        yield* Ref.set(keys, new Map([[projectA, "a2"]]));
+        yield* Ref.set(
+          keys,
+          new Map([
+            [projectA, "a2"],
+            [projectC, "c1"],
+          ]),
+        );
         yield* manager.open({
           threadId: threadB,
           providerSessionId,
@@ -1270,6 +1297,23 @@ it.effect(
           { call: "start", threadId: threadA, processKey: "a1" },
         ]);
 
+        // Calls without a policy (rollback after a restart) get the target's own admission, not
+        // the opener's; a thread never admitted is admitted in its own checkout first.
+        const admittedLibrary = (yield* Ref.get(opened))?.admittedLibrary;
+        assert.isDefined(admittedLibrary);
+        const keyOf = (library: ProviderAdapter.ProviderLibraryRuntime | undefined) =>
+          library?.harness === "codex" ? library.processKey : null;
+        assert.equal(keyOf(yield* admittedLibrary!(threadA)), "a1");
+        assert.equal(keyOf(yield* admittedLibrary!(threadB)), null);
+        assert.equal(keyOf(yield* admittedLibrary!(threadC)), "c1");
+        yield* Ref.set(failing, new Set([projectC]));
+        assert.equal(keyOf(yield* admittedLibrary!(threadC)), "c1");
+        assert.deepStrictEqual(yield* Ref.get(asked), [
+          { projectId: projectA, cwd: runtimePolicy.cwd },
+          { projectId: projectB, cwd: runtimePolicy.cwd },
+          { projectId: projectC, cwd: "/checkouts/project-c-branch" },
+        ]);
+
         // Re-attaching after a detach admits the current selection.
         yield* manager.detach({ providerSessionId, threadId: threadA });
         yield* manager.open({
@@ -1295,7 +1339,8 @@ it.effect(
           layerTest({
             state,
             idleTimeoutMs: 60_000,
-            libraryPreparationLayer: layerLibraryPreparation(keys, failing),
+            libraryPreparationLayer: layerLibraryPreparation(keys, failing, asked),
+            beforeOpen: (input) => Ref.set(opened, input),
           }),
         ),
       );

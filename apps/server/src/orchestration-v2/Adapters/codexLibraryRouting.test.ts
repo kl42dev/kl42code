@@ -146,7 +146,15 @@ const makeHarness = (
               runtimeRequests: [],
             }),
           ),
-        rollbackThread: () => Effect.die("unused"),
+        rollbackThread: (input) =>
+          record("rollback").pipe(
+            Effect.as({
+              providerThread: input.providerThread,
+              providerTurns: [],
+              messages: [],
+              runtimeRequests: [],
+            }),
+          ),
       };
       return runtime;
     });
@@ -226,6 +234,85 @@ describe("makeLibraryRoutedCodexRuntime", () => {
         // The thread now lives on k2; a stale policy cannot pull it back.
         "start:k2",
       ]);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("routes a call without a policy by the target thread's own admission", () =>
+    Effect.gen(function* () {
+      const harness = makeHarness();
+      const admissions = new Map<string, CodexLibrary | undefined>([
+        ["thread-a", library("k1")],
+        ["thread-b", library("k2")],
+        ["thread-plain", undefined],
+        ["thread-fork", library("k3")],
+      ]);
+      const runtime = yield* makeLibraryRoutedCodexRuntime({
+        initial: library("k1"),
+        admitted: (threadId) =>
+          admissions.has(threadId)
+            ? Effect.succeed(admissions.get(threadId))
+            : Effect.fail(
+                new ProviderAdapter.ProviderAdapterProtocolError({
+                  driver: DRIVER,
+                  detail: "selection refused",
+                }),
+              ),
+        open: harness.open,
+      });
+      const rollback = (thread: OrchestrationV2ProviderThread) =>
+        runtime.rollbackThread({
+          providerThread: thread,
+          target: { type: "thread_start", checkpointId: "c" as never, appRunOrdinal: 0 },
+          providerThreadTurns: [],
+        });
+
+      // Neither thread was loaded here, as after a restart: never the opener's projection.
+      yield* rollback(providerThread("b"));
+      yield* rollback(providerThread("plain"));
+      yield* runtime.resumeThread({ providerThread: providerThread("b") });
+      yield* runtime.forkThread({
+        sourceProviderThread: providerThread("b"),
+        targetThreadId: ThreadId.make("thread-fork"),
+      });
+      const refused = yield* rollback(providerThread("refused")).pipe(Effect.exit);
+      assert.isTrue(Exit.isFailure(refused));
+      // A probe or unload of a thread no app-server holds opens nothing.
+      yield* runtime.unloadThread({ providerThread: providerThread("unseen") });
+      assert.isFalse(yield* runtime.hasPendingBackgroundWorkForThread(providerThread("unseen")));
+      assert.deepStrictEqual(harness.log, [
+        "open:k1",
+        "open:k2",
+        "rollback:k2",
+        "open:plain",
+        "rollback:plain",
+        "resume:k2",
+        "open:k3",
+        "fork:k3",
+      ]);
+      harness.log.length = 0;
+
+      // A thread re-admitted with another projection leaves its previous app-server first.
+      const a = providerThread("a");
+      yield* runtime.resumeThread({ providerThread: a, runtimePolicy: policy("k1") });
+      admissions.set("thread-a", library("k2"));
+      yield* rollback(a);
+      assert.deepStrictEqual(harness.log, [
+        "resume:k1",
+        `unload(${a.appThreadId}):k1`,
+        "rollback:k2",
+      ]);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("never uses the opener's projection for an unknown thread without admissions", () =>
+    Effect.gen(function* () {
+      const harness = makeHarness();
+      const runtime = yield* makeLibraryRoutedCodexRuntime({
+        initial: library("k1"),
+        open: harness.open,
+      });
+      yield* runtime.readThreadSnapshot({ providerThread: providerThread("b") });
+      assert.deepStrictEqual(harness.log, ["open:k1", "open:plain", "snapshot:plain"]);
     }).pipe(Effect.scoped),
   );
 

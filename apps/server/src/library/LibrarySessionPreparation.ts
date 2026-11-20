@@ -8,6 +8,8 @@ import type {
   ProviderLibraryMcpServer,
   ProviderLibraryRuntime,
 } from "@t3tools/provider-core/server/ProviderAdapter";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import { SpawnExecutableResolution } from "@t3tools/shared/shell";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -16,6 +18,7 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import * as ServerConfig from "../config.ts";
+import * as LibraryCheckoutSelection from "./LibraryCheckoutSelection.ts";
 import * as LibraryProjection from "./LibraryProjection.ts";
 import * as PackageLibrary from "./PackageLibrary.ts";
 import type { LibraryProjectionHarness } from "./libraryProjectionPlan.ts";
@@ -55,7 +58,7 @@ export type LibrarySessionPreparationFailure =
   | LibrarySessionComponentUnsupportedError;
 
 /**
- * Turns a project's current Library selection into one harness's session input. Each call
+ * Turns the Library selection a session starts with into one harness's session input. Each call
  * re-resolves the selection, so callers pin the result for the life of what they launch.
  */
 export class LibrarySessionPreparation extends Context.Service<
@@ -64,7 +67,11 @@ export class LibrarySessionPreparation extends Context.Service<
     /** `undefined` means no Library delivery: no selection, or a provider without a Library route. */
     readonly prepare: (input: {
       readonly projectId: ProjectId;
+      /** The checkout the session works in: its worktree, else the project root. */
+      readonly cwd: string | null;
       readonly driver: ProviderDriverKind;
+      /** The provider's launch environment; bare MCP commands resolve on its PATH. */
+      readonly environment?: NodeJS.ProcessEnv;
     }) => Effect.Effect<ProviderLibraryRuntime | undefined, LibrarySessionPreparationFailure>;
   }
 >()("t3/library/LibrarySessionPreparation") {}
@@ -80,6 +87,7 @@ const revisionKey = (ref: { readonly packageId: string; readonly revisionId: str
 
 const make = Effect.gen(function* () {
   const library = yield* PackageLibrary.PackageLibrary;
+  const checkouts = yield* LibraryCheckoutSelection.LibraryCheckoutSelection;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const config = yield* ServerConfig.ServerConfig;
@@ -88,15 +96,22 @@ const make = Effect.gen(function* () {
 
   const prepare: LibrarySessionPreparation["Service"]["prepare"] = Effect.fn(
     "LibrarySessionPreparation.prepare",
-  )(function* ({ projectId, driver }) {
+  )(function* ({ projectId, cwd, driver, environment }) {
     const harness = HARNESS_BY_DRIVER[driver];
     if (harness === undefined) return undefined;
     const fail = (stage: LibrarySessionPreparationError["stage"]) => (cause: unknown) =>
       new LibrarySessionPreparationError({ projectId, harness, stage, cause });
 
-    const { locked } = yield* library
-      .resolveProjectSelection({ projectId })
-      .pipe(Effect.mapError(fail("selection")));
+    // A damaged or stale checkout lock fails here; it never falls back to another selection.
+    const locked =
+      cwd === null
+        ? (yield* library
+            .resolveProjectSelection({ projectId })
+            .pipe(Effect.mapError(fail("selection")))).locked
+        : yield* checkouts.resolveForSession({ projectId, cwd }).pipe(
+            Effect.map((selection) => (selection.source === "none" ? [] : selection.locked)),
+            Effect.mapError(fail("selection")),
+          );
     if (locked.length === 0) return undefined;
 
     // One verified handle per revision, held only for this call.
@@ -177,6 +192,19 @@ const make = Effect.gen(function* () {
     }
 
     const activation = prepared.activation;
+    // Claude takes only absolute commands; Codex resolves bare names on its own PATH.
+    const resolveBareCommand =
+      activation.harness === "claudeAgent"
+        ? yield* Effect.gen(function* () {
+            const resolveExecutable = yield* SpawnExecutableResolution;
+            const platform = yield* HostProcess.Platform;
+            const launchEnvironment = environment ?? (yield* HostProcess.Environment);
+            return (command: string) => {
+              const resolved = resolveExecutable(command, platform, launchEnvironment);
+              return resolved !== undefined && path.isAbsolute(resolved) ? resolved : undefined;
+            };
+          })
+        : undefined;
     const mcpServers: Array<ProviderLibraryMcpServer> = [];
     const definitions =
       activation.harness === "codex"
@@ -199,9 +227,23 @@ const make = Effect.gen(function* () {
         }
         env[entry.name] = entry.value;
       }
+      // Package commands are already absolute paths inside the verified projection.
+      const command =
+        resolveBareCommand === undefined || path.isAbsolute(server.command)
+          ? server.command
+          : resolveBareCommand(server.command);
+      if (command === undefined) {
+        return yield* new LibrarySessionComponentUnsupportedError({
+          projectId,
+          harness,
+          packageId: server.packageId,
+          componentId: server.componentId,
+          problem: "mcp-command-unresolved",
+        });
+      }
       mcpServers.push({
         name: server.name,
-        command: server.command,
+        command,
         args: [...server.args],
         cwd: server.cwd,
         env,
