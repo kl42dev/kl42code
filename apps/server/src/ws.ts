@@ -118,6 +118,17 @@ import { RpcGroup, RpcSerialization, RpcServer } from "effect/rpc";
 import * as CheckpointDiffQuery from "./checkpointing/CheckpointDiffQuery.ts";
 import * as NativeChildWorkQuery from "./orchestration-v2/NativeChildWorkQuery.ts";
 import * as ServerConfig from "./config.ts";
+import {
+  redactTeamHostCapabilityUrls,
+  teamHostLifecycle,
+  teamHostProviders,
+  teamHostProject,
+  teamHostServerConfig,
+  teamHostShellItem,
+  teamHostThreadEvent,
+  teamHostThreadProjection,
+  teamHostTurnItem,
+} from "./cloud/TeamHostView.ts";
 import * as EnvironmentTheme from "./environmentTheme.ts";
 import * as Keybindings from "./keybindings.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
@@ -910,16 +921,19 @@ const enrichProjectShells = Effect.fn("ws.orchestrationV2.enrichProjectShells")(
 );
 
 export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subscribeThread")(
-  function* (input: {
-    readonly threadId: ThreadId;
-    readonly afterSequence?: number;
-    readonly requestCompletionMarker?: boolean;
-    readonly acceptBoundedSnapshot?: boolean;
-    readonly acceptDeferredWork?: boolean;
-    readonly acceptCompactTurnItems?: boolean;
-    readonly acceptDedupedBodies?: boolean;
-    readonly acceptCompactIds?: boolean;
-  }) {
+  function* (
+    input: {
+      readonly threadId: ThreadId;
+      readonly afterSequence?: number;
+      readonly requestCompletionMarker?: boolean;
+      readonly acceptBoundedSnapshot?: boolean;
+      readonly acceptDeferredWork?: boolean;
+      readonly acceptCompactTurnItems?: boolean;
+      readonly acceptDedupedBodies?: boolean;
+      readonly acceptCompactIds?: boolean;
+    },
+    teamHost = false,
+  ) {
     const threadManagement = yield* ThreadManagementService.ThreadManagementService;
     const dedupeBodies = input.acceptDedupedBodies === true;
     // Replay, snapshot, and live tail share one deduper: it must see every delivered record.
@@ -949,6 +963,10 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
         })
         .pipe(
           Stream.map(threadStreamEventItem),
+          (stream) =>
+            teamHost
+              ? Stream.map(stream, (item) => ({ ...item, event: teamHostThreadEvent(item.event) }))
+              : stream,
           coalesceThreadLiveStream,
           Stream.mapError(
             (cause) =>
@@ -974,7 +992,9 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
           Stream.map((stored) => ({
             kind: "event" as const,
             sequence: stored.sequence,
-            event: projectDomainEventForWire(stored.event),
+            event: projectDomainEventForWire(
+              teamHost ? teamHostThreadEvent(stored.event) : stored.event,
+            ),
           })),
           Stream.runCollect,
           Effect.map((items) => Array.from(items)),
@@ -1014,15 +1034,19 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
         ),
       );
       const { snapshotSequence } = snapshot;
+      const rawProjection = teamHost
+        ? teamHostThreadProjection(snapshot.projection)
+        : snapshot.projection;
       const snapshotItem = useBoundedSnapshot
         ? buildBoundedThreadStreamSnapshot({
             ...snapshot,
+            projection: rawProjection,
             compactTurnItems: input.acceptCompactTurnItems === true,
             dedupeBodies,
             compactIds: input.acceptCompactIds === true,
           })
         : (() => {
-            const projection = projectThreadProjectionForWire(snapshot.projection);
+            const projection = projectThreadProjectionForWire(rawProjection);
             return {
               kind: "snapshot" as const,
               snapshotSequence,
@@ -1443,6 +1467,7 @@ export const layerWsRpc = (
   Layer.effectContext(
     Effect.gen(function* () {
       const currentSessionId = currentSession.sessionId;
+      const teamHost = currentSession.teamHost;
       const sql = yield* SqlClient.SqlClient;
       const threadManagement = yield* ThreadManagementService.ThreadManagementService;
       const intakeContext = yield* Effect.context<
@@ -1833,6 +1858,21 @@ export const layerWsRpc = (
         readonly catalogsPerCwd?: ReadonlySet<string>;
         readonly catalogDigests?: boolean;
       }) {
+        if (teamHost !== undefined) {
+          return teamHostServerConfig({
+            environment: yield* serverEnvironment.getDescriptor,
+            auth: yield* serverAuth.getDescriptor(),
+            serverTime: DateTime.formatIso(yield* DateTime.now),
+            ...(teamHost.profile === "trusted-operator"
+              ? {
+                  operator: {
+                    settings: yield* serverSettings.getSettings,
+                    providers: yield* providerRegistry.getProviders,
+                  },
+                }
+              : {}),
+          });
+        }
         const keybindingsConfig = yield* keybindings.loadConfigState;
         const currentProviders = yield* providerRegistry.getProviders;
         const commandProviders = options.usageLimitsCommand
@@ -1952,7 +1992,10 @@ export const layerWsRpc = (
       }).pipe(
         Effect.flatMap((snapshot) =>
           enrichProjectShells(snapshot.projects).pipe(
-            Effect.map(({ projects }) => ({ ...snapshot, projects })),
+            Effect.map(({ projects }) => ({
+              ...snapshot,
+              projects: teamHost === undefined ? projects : projects.map(teamHostProject),
+            })),
           ),
         ),
         Effect.mapError(
@@ -2063,6 +2106,11 @@ export const layerWsRpc = (
           nativeChildWork.getNativeChildWork(input),
         [ORCHESTRATION_V2_WS_METHODS.getTurnItem]: (input) =>
           threadManagement.getTurnItem(input).pipe(
+            Effect.map((response) =>
+              teamHost !== undefined && response.item !== null
+                ? { item: teamHostTurnItem(response.item) }
+                : response,
+            ),
             Effect.mapError(
               (cause) =>
                 new OrchestrationV2GetThreadProjectionError({
@@ -2183,7 +2231,11 @@ export const layerWsRpc = (
                   Effect.map(
                     (snapshot) =>
                       buildBoundedThreadProjection({
-                        projection: projectThreadProjectionForWire(snapshot.projection),
+                        projection: projectThreadProjectionForWire(
+                          teamHost === undefined
+                            ? snapshot.projection
+                            : teamHostThreadProjection(snapshot.projection),
+                        ),
                         snapshotSequence: snapshot.snapshotSequence,
                       }).projection,
                   ),
@@ -2334,12 +2386,14 @@ export const layerWsRpc = (
                 ),
             ),
           ),
-        [ORCHESTRATION_V2_WS_METHODS.subscribeShell]: (input) =>
-          Stream.unwrap(subscribeOrchestrationV2Shell(input)),
+        [ORCHESTRATION_V2_WS_METHODS.subscribeShell]: (input) => {
+          const stream = Stream.unwrap(subscribeOrchestrationV2Shell(input));
+          return teamHost === undefined ? stream : stream.pipe(Stream.map(teamHostShellItem));
+        },
         [ORCHESTRATION_V2_WS_METHODS.subscribeThread]: (input) =>
           Stream.unwrap(
             Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
-              Effect.andThen(subscribeOrchestrationV2Thread(input)),
+              Effect.andThen(subscribeOrchestrationV2Thread(input, teamHost !== undefined)),
             ),
           ),
         [ORCHESTRATION_V2_WS_METHODS.subscribeCommandOutput]: (input) =>
@@ -3410,6 +3464,29 @@ export const layerWsRpc = (
         [WS_METHODS.subscribeServerConfig]: (input) =>
           Stream.unwrap(
             Effect.gen(function* () {
+              if (teamHost !== undefined) {
+                const config = yield* loadServerConfig({
+                  usageLimitsCommand: false,
+                  workspaceSnapshotsOnDemand: false,
+                  deferNetworkDiscovery: true,
+                });
+                const updates =
+                  teamHost.profile === "trusted-operator"
+                    ? providerRegistry.streamChanges.pipe(
+                        Stream.map((providers) => ({
+                          version: 1 as const,
+                          type: "providerStatuses" as const,
+                          payload: { providers: teamHostProviders(providers) },
+                        })),
+                      )
+                    : Stream.never;
+                return Stream.concat(
+                  rpcInitialItems<ServerConfigStreamEvent>([
+                    { version: 1, type: "snapshot", config },
+                  ]),
+                  updates,
+                );
+              }
               const usageLimitsCommand = input.usageLimitsCommand === true;
               const workspaceSnapshotsOnDemand = input.workspaceSnapshotsOnDemand === true;
               // Only providers that can scan a cwd answer the client's on-demand catalog fetch.
@@ -3582,7 +3659,8 @@ export const layerWsRpc = (
               const liveEvents = Stream.fromQueue(liveBuffer).pipe(
                 Stream.filter((event) => event.sequence > snapshot.sequence),
               );
-              return Stream.concat(rpcInitialItems(snapshotEvents), liveEvents);
+              const events = Stream.concat(rpcInitialItems(snapshotEvents), liveEvents);
+              return teamHost === undefined ? events : events.pipe(Stream.map(teamHostLifecycle));
             }),
           ),
         [WS_METHODS.subscribeAuthAccess]: (_input) =>
@@ -3666,6 +3744,20 @@ export const WS_RPC_SERVER_OPTIONS = {
   disableFatalDefects: true,
 } as const;
 
+const layerTeamHostRpcSerialization = Layer.succeed(RpcSerialization.RpcSerialization, {
+  ...RpcSerialization.json,
+  makeUnsafe: () => {
+    const parser = RpcSerialization.json.makeUnsafe();
+    return {
+      ...parser,
+      encode: (frame) => {
+        const encoded = parser.encode(frame);
+        return typeof encoded === "string" ? redactTeamHostCapabilityUrls(encoded) : encoded;
+      },
+    };
+  },
+});
+
 export const layer = Layer.unwrap(
   Effect.gen(function* () {
     const serverBrowser = yield* ServerBrowser.ServerBrowser;
@@ -3708,6 +3800,19 @@ export const layer = Layer.unwrap(
             failEnvironmentInternal("internal_error", error),
           ),
         );
+        const teamHost = session.teamHost;
+        const teamAdmission =
+          teamHost === undefined
+            ? undefined
+            : {
+                profile: teamHost.profile,
+                isActive: sessions
+                  .isTeamSessionActive(session.sessionId, teamHost.deadlineNanos)
+                  .pipe(Effect.orElseSucceed(() => false)),
+              };
+        if (teamAdmission !== undefined && !(yield* teamAdmission.isActive)) {
+          return yield* failEnvironmentAuthInvalid("invalid_credential");
+        }
         // Desktop bootstrap sessions connect to their own backend, including same-machine WSL.
         if (session.subject === "desktop-bootstrap") {
           delete NodeHttpServerRequest.toIncomingMessage(request).headers[
@@ -3723,21 +3828,25 @@ export const layer = Layer.unwrap(
             Effect.provideService(RpcServer.Protocol, withOutputWindow(protocol)),
             Effect.provide(
               Layer.merge(
-                RpcAuthorization.layer(session.scopes, (method, payload) => {
-                  // Anonymous product signal: the feature and its enum variant,
-                  // credited to the connecting client's surface only.
-                  const usage = featureUsage(method, payload);
-                  return usage === undefined
-                    ? Effect.void
-                    : analytics
-                        .record("feature.used", {
-                          ...usage,
-                          ...(clientAnalyticsProps.surface === undefined
-                            ? {}
-                            : { surface: clientAnalyticsProps.surface }),
-                        })
-                        .pipe(Effect.ignore);
-                }),
+                RpcAuthorization.layer(
+                  session.scopes,
+                  (method, payload) => {
+                    // Anonymous product signal: the feature and its enum variant,
+                    // credited to the connecting client's surface only.
+                    const usage = featureUsage(method, payload);
+                    return usage === undefined
+                      ? Effect.void
+                      : analytics
+                          .record("feature.used", {
+                            ...usage,
+                            ...(clientAnalyticsProps.surface === undefined
+                              ? {}
+                              : { surface: clientAnalyticsProps.surface }),
+                          })
+                          .pipe(Effect.ignore);
+                  },
+                  teamAdmission,
+                ),
                 rpcInstrumentationLayer,
               ),
             ),
@@ -3753,7 +3862,9 @@ export const layer = Layer.unwrap(
               reportProfiles,
               readSettingsClient(url.value),
             ).pipe(
-              Layer.provideMerge(RpcSerialization.layerJson),
+              Layer.provideMerge(
+                teamHost === undefined ? RpcSerialization.layerJson : layerTeamHostRpcSerialization,
+              ),
               // Handler-context reporters see only request defects, not server-wide defects.
               Layer.provide(DefectReporter.layer),
               Layer.provide(AcpRegistrySessions.layer),
@@ -3811,13 +3922,19 @@ export const layer = Layer.unwrap(
           () =>
             Effect.raceFirst(
               framedRpcWebSocketHttpEffect,
-              sessions.awaitInvalidation(session.sessionId, session.proofKeyThumbprint).pipe(
-                Effect.as(HttpServerResponse.empty()),
-                Effect.catchTags({
-                  SessionCredentialVerificationError: (error) =>
-                    failEnvironmentInternal("internal_error", error),
-                }),
-              ),
+              sessions
+                .awaitInvalidation(
+                  session.sessionId,
+                  session.proofKeyThumbprint,
+                  teamHost?.deadlineNanos,
+                )
+                .pipe(
+                  Effect.as(HttpServerResponse.empty()),
+                  Effect.catchTags({
+                    SessionCredentialVerificationError: (error) =>
+                      failEnvironmentInternal("internal_error", error),
+                  }),
+                ),
             ),
           () => sessions.markDisconnected(session.sessionId),
         );

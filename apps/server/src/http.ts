@@ -4,6 +4,8 @@ import {
   AuthOrchestrationReadScope,
   EnvironmentHttpApi,
 } from "@t3tools/contracts";
+import { TEAM_HOST_ACCESS_VERSION } from "@t3tools/contracts/teamHostAccess";
+import * as TeamHostAccess from "./cloud/TeamHostAccess.ts";
 import { isDevProxiedPath } from "@t3tools/shared/devProxy";
 import { injectMcpAppCookieBootstrap, injectMcpAppThemeBootstrap } from "@t3tools/shared/mcpApp";
 import { FILE_PREVIEW_SCROLL_SCRIPT } from "@t3tools/shared/htmlRender";
@@ -337,7 +339,7 @@ const authenticateRawRouteWithScope =
         failEnvironmentInternal("internal_error", error),
       ),
     );
-    if (!session.scopes.includes(scope)) {
+    if (session.teamHost !== undefined || !session.scopes.includes(scope)) {
       return yield* failEnvironmentScopeRequired(scope);
     }
   });
@@ -347,11 +349,17 @@ export const layerServerEnvironmentHttpApi = HttpApiBuilder.group(
   "metadata",
   Effect.fnUntraced(function* (handlers) {
     const serverEnvironment = yield* ServerEnvironment.ServerEnvironment;
+    const teamHost = yield* TeamHostAccess.TeamHostAccess;
     return handlers.handle(
       "descriptor",
       Effect.fn("environment.metadata.descriptor")(function* (args) {
         yield* annotateEnvironmentRequest(args.endpoint.name);
-        return yield* serverEnvironment.getDescriptor;
+        const descriptor = yield* serverEnvironment.getDescriptor;
+        if (!teamHost.available) return descriptor;
+        return {
+          ...descriptor,
+          capabilities: { ...descriptor.capabilities, teamHostAccess: TEAM_HOST_ACCESS_VERSION },
+        };
       }, traceRelayRequest),
     );
   }),

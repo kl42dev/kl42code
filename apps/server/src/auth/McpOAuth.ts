@@ -429,6 +429,7 @@ const make = Effect.gen(function* () {
     environmentAuth.authenticateHttpRequest(request).pipe(
       Effect.flatMap((session) =>
         // Approving manages access, and a session may only hand out scopes it holds.
+        session.teamHost === undefined &&
         session.scopes.includes(AuthAccessWriteScope) &&
         session.scopes.includes(AuthOrchestrationReadScope)
           ? // The hosted app may get a fresh credential per call, all bound to one browser key.

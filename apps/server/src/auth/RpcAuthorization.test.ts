@@ -17,12 +17,18 @@ import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthSourceControlWriteScope,
+  CommandId,
+  MessageId,
+  RuntimeRequestId,
+  RunId,
+  ORCHESTRATION_V2_WS_METHODS,
   AuthTerminalReadScope,
   AuthTerminalOperateScope,
   EnvironmentId,
   WS_METHODS,
   WsRpcGroup,
 } from "@t3tools/contracts";
+import { TEAM_HOST_PERMISSIONS } from "@t3tools/contracts/teamHostAccess";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -152,6 +158,105 @@ describe("RPC scope middleware", () => {
     }),
   );
 });
+
+it.effect.each(["viewer", "trusted-operator"] as const)(
+  "checks the team %s profile before running a published method",
+  (profile) =>
+    Effect.gen(function* () {
+      const dispatch = ORCHESTRATION_V2_WS_METHODS.dispatchCommand;
+      const tested = [
+        dispatch,
+        WS_METHODS.assetsCreateUrl,
+        WS_METHODS.guestShareCreate,
+        WS_METHODS.serverProbe,
+      ] as const;
+      const group = WsRpcGroup.omit(
+        ...[...WsRpcGroup.requests.keys()].filter(
+          (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, (typeof tested)[number]> =>
+            !(tested as ReadonlyArray<string>).includes(tag),
+        ),
+      );
+      let active = true;
+      let dispatches = 0;
+      const client = yield* RpcTest.makeClient(group).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            group.toLayerHandler(dispatch, () => Effect.sync(() => ({ sequence: ++dispatches }))),
+            group.toLayerHandler(WS_METHODS.assetsCreateUrl, () =>
+              Effect.die("Team access cannot mint an asset URL."),
+            ),
+            group.toLayerHandler(WS_METHODS.guestShareCreate, () =>
+              Effect.die("Team access cannot mint a guest link."),
+            ),
+            group.toLayerHandler(WS_METHODS.serverProbe, () => Effect.succeed({})),
+            RpcAuthorization.layer(TEAM_HOST_PERMISSIONS[profile], undefined, {
+              profile,
+              isActive: Effect.sync(() => active),
+            }),
+          ),
+        ),
+      );
+      const threadId = ThreadId.make("team-thread");
+      const commandId = CommandId.make("team-command");
+      const send = {
+        type: "message.dispatch" as const,
+        createdBy: "user" as const,
+        creationSource: "web" as const,
+        threadId,
+        commandId,
+        messageId: MessageId.make("message"),
+        text: "ship it",
+        attachments: [],
+      };
+      const process = [
+        {
+          type: "thread.create",
+          threadId,
+          commandId,
+          createdBy: "user",
+          creationSource: "web",
+          projectId: ProjectId.make("team-project"),
+          title: "Team thread",
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "model" },
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+        },
+        { ...send, dispatchMode: { type: "start_immediately" } },
+        { ...send, dispatchMode: { type: "steer_active", targetRunId: RunId.make("run") } },
+        {
+          type: "runtime-request.respond",
+          threadId,
+          commandId,
+          requestId: RuntimeRequestId.make("approval"),
+          decision: "accept",
+        },
+      ] as const;
+      for (const command of process) {
+        expect(yield* client[dispatch](command).pipe(Effect.isSuccess)).toBe(
+          profile === "trusted-operator",
+        );
+      }
+      expect(dispatches).toBe(profile === "trusted-operator" ? process.length : 0);
+      expect(
+        yield* client[dispatch]({ type: "thread.guest-share.close", threadId, commandId }).pipe(
+          Effect.isSuccess,
+        ),
+      ).toBe(false);
+      expect(
+        yield* client[WS_METHODS.assetsCreateUrl]({
+          resource: { _tag: "attachment", attachmentId: "image" },
+        }).pipe(Effect.isSuccess),
+      ).toBe(false);
+      expect(yield* client[WS_METHODS.guestShareCreate]({ threadId }).pipe(Effect.isSuccess)).toBe(
+        false,
+      );
+      expect(yield* client[WS_METHODS.serverProbe]({}).pipe(Effect.isSuccess)).toBe(true);
+      active = false;
+      expect(yield* client[WS_METHODS.serverProbe]({}).pipe(Effect.isSuccess)).toBe(false);
+    }),
+);
 
 it.effect("allows issue reads but requires a source-control grant before commenting", () =>
   Effect.gen(function* () {

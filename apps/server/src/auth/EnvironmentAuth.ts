@@ -25,9 +25,11 @@ import {
   type DpopFailureReason as DpopFailureReasonType,
   mcpClientScopes,
 } from "@t3tools/contracts";
+import { type TeamHostSession, teamHostAllowsProfile } from "@t3tools/contracts/teamHostAccess";
 import { isLocalLoopbackHost } from "@t3tools/shared/hostClassification";
 import { encodeOAuthScope } from "@t3tools/shared/oauthScope";
 import * as Context from "effect/Context";
+import * as Clock from "effect/Clock";
 import * as Digest from "effect/crypto/Digest";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -49,6 +51,7 @@ import { REUSABLE_DEV_SESSION_EXPIRES_AT, resolveReusableDevAuth } from "./Reusa
 import { verifyRequestDpopProof } from "./dpop.ts";
 import { DESKTOP_RENDERER_ORIGINS } from "../httpCors.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as TeamHostEnrollments from "../persistence/TeamHostEnrollments.ts";
 import * as ManagedLimits from "../policy/managedLimits.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import {
@@ -103,6 +106,7 @@ export interface AuthenticatedSession {
   readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
   readonly proofKeyThumbprint?: string;
   readonly expiresAt?: DateTime.DateTime;
+  readonly teamHost?: TeamHostSession & { readonly deadlineNanos: bigint };
 }
 
 const serverAuthInternalErrorContext = {
@@ -611,9 +615,14 @@ export class EnvironmentAuth extends Context.Service<
       use: AuthWebSocketTicketUse,
     ) => Effect.Effect<AuthenticatedSession, ServerAuthCredentialError | ServerAuthInternalError>;
     readonly issueWebSocketTicket: (
-      session: Pick<AuthenticatedSession, "sessionId" | "proofKeyThumbprint">,
+      session: Pick<AuthenticatedSession, "sessionId" | "proofKeyThumbprint"> & {
+        readonly teamHost?: TeamHostSession;
+      },
       input?: { readonly use?: AuthWebSocketTicketUse },
-    ) => Effect.Effect<AuthWebSocketTicketResult, ServerAuthInternalError>;
+    ) => Effect.Effect<
+      AuthWebSocketTicketResult,
+      ServerAuthInvalidCredentialError | ServerAuthInternalError
+    >;
     readonly issueStartupPairingUrl: (
       baseUrl: string,
     ) => Effect.Effect<string, ServerAuthInternalError>;
@@ -798,12 +807,15 @@ export const make = Effect.gen(function* () {
   const descriptor = yield* policy.getDescriptor();
   const config = yield* ServerConfig.ServerConfig;
   const managedPolicy = yield* ManagedPolicy.ManagedPolicy;
+  const teamHostEnrollments = yield* TeamHostEnrollments.TeamHostEnrollments;
+  const environment = yield* ServerEnvironment.ServerEnvironmentIdentity;
+  const environmentId = yield* environment.getEnvironmentId;
   const devAuth = resolveReusableDevAuth(config);
 
   const authenticateToken = (
     token: string,
   ): Effect.Effect<
-    AuthenticatedSession,
+    SessionStore.VerifiedSession,
     ServerAuthInvalidCredentialError | ServerAuthInternalError
   > =>
     sessions.verify(token).pipe(
@@ -818,15 +830,54 @@ export const make = Effect.gen(function* () {
       ),
       mapSessionVerificationErrors,
       Effect.flatMap(rejectMcpClientAudience),
-      Effect.map((session) => ({
-        sessionId: session.sessionId,
-        subject: session.subject,
-        method: session.method,
-        scopes: session.scopes,
-        ...(session.proofKeyThumbprint ? { proofKeyThumbprint: session.proofKeyThumbprint } : {}),
-        ...(session.expiresAt ? { expiresAt: session.expiresAt } : {}),
-      })),
     );
+
+  const sessionForRequest = Effect.fn("EnvironmentAuth.sessionForRequest")(function* (
+    session: SessionStore.VerifiedSession,
+    request: HttpServerRequest.HttpServerRequest,
+  ) {
+    let teamHost: AuthenticatedSession["teamHost"];
+    if (session.teamHost !== undefined) {
+      const rejected = new ServerAuthInvalidCredentialError({
+        diagnostic: "Invalid team host session.",
+      });
+      if (!ManagedLimits.allowsConnect(managedPolicy) || descriptor.policy === "unsafe-no-auth") {
+        return yield* rejected;
+      }
+      const url = requestUrl(request);
+      const enrollment = yield* teamHostEnrollments.current.pipe(
+        Effect.mapError((cause) => new ServerAuthSessionCredentialValidationError({ cause })),
+      );
+      if (
+        Option.isNone(url) ||
+        Option.isNone(enrollment) ||
+        enrollment.value.environmentId !== environmentId ||
+        enrollment.value.enrollmentId !== session.teamHost.enrollmentId ||
+        !teamHostAllowsProfile(enrollment.value.profile, session.teamHost.profile) ||
+        !enrollment.value.origins.includes(url.value.origin) ||
+        session.expiresAt === undefined
+      ) {
+        return yield* rejected;
+      }
+      const observedNanos = yield* Clock.monotonicTimeNanos;
+      const now = yield* DateTime.now;
+      const remainingMs = session.expiresAt.epochMilliseconds - now.epochMilliseconds;
+      if (remainingMs <= 0) return yield* rejected;
+      teamHost = {
+        ...session.teamHost,
+        deadlineNanos: observedNanos + BigInt(remainingMs) * 1_000_000n,
+      };
+    }
+    return {
+      sessionId: session.sessionId,
+      subject: session.subject,
+      method: session.method,
+      scopes: session.scopes,
+      ...(session.proofKeyThumbprint ? { proofKeyThumbprint: session.proofKeyThumbprint } : {}),
+      ...(session.expiresAt ? { expiresAt: session.expiresAt } : {}),
+      ...(teamHost ? { teamHost } : {}),
+    } satisfies AuthenticatedSession;
+  });
 
   const resolveRequestCredential = (request: HttpServerRequest.HttpServerRequest) => {
     const selectedCredential = selectRequestCredential(
@@ -870,6 +921,7 @@ export const make = Effect.gen(function* () {
       );
     }
     return authenticateToken(credential.token).pipe(
+      Effect.flatMap((session) => sessionForRequest(session, request)),
       Effect.flatMap((session) => {
         if (session.proofKeyThumbprint) {
           if (!dpopToken || dpopToken !== credential.token) {
@@ -913,6 +965,14 @@ export const make = Effect.gen(function* () {
             ...authScopeResponse(session.scopes),
             sessionMethod: session.method,
             ...(session.expiresAt ? { expiresAt: DateTime.toUtc(session.expiresAt) } : {}),
+            ...(session.teamHost
+              ? {
+                  teamHost: {
+                    enrollmentId: session.teamHost.enrollmentId,
+                    profile: session.teamHost.profile,
+                  },
+                }
+              : {}),
           }) satisfies AuthSessionState,
       ),
       Effect.catchIf(isServerAuthCredentialError, () =>
@@ -1474,9 +1534,14 @@ export const make = Effect.gen(function* () {
         ...(input?.use === "rpc" && session.proofKeyThumbprint
           ? { proofKeyThumbprint: session.proofKeyThumbprint }
           : {}),
+        ...(session.teamHost ? { teamHost: session.teamHost } : {}),
       })
       .pipe(
-        Effect.mapError((cause) => new ServerAuthWebSocketTokenIssueError({ cause })),
+        Effect.mapError((cause) =>
+          SessionStore.isSessionCredentialInvalidError(cause)
+            ? new ServerAuthInvalidCredentialError({ diagnostic: cause.message })
+            : new ServerAuthWebSocketTokenIssueError({ cause }),
+        ),
         Effect.map(
           (issued) =>
             ({
@@ -1504,11 +1569,17 @@ export const make = Effect.gen(function* () {
           const session = yield* sessions
             .verifyWebSocketToken(websocketTicket)
             .pipe(mapSessionVerificationErrors, Effect.flatMap(rejectMcpClientAudience));
+          if (session.teamHost !== undefined && use !== "rpc") {
+            return yield* new ServerAuthInvalidCredentialError({
+              diagnostic: "Team host sessions require an RPC ticket.",
+            });
+          }
           if (session.audience !== undefined && session.audience !== use) {
             return yield* new ServerAuthInvalidCredentialError({
               diagnostic: `WebSocket ticket was issued for the ${session.audience} route.`,
             });
           }
+          const principal = yield* sessionForRequest(session, request);
           if (session.proofKeyThumbprint) {
             // WebSocket clients cannot set headers, so the proof travels in the query.
             // The proof hashes the ticket; consuming its jti prevents replay after first use.
@@ -1530,20 +1601,17 @@ export const make = Effect.gen(function* () {
               Effect.provideService(Digest.Digest, digest),
             );
           }
-          return {
-            sessionId: session.sessionId,
-            subject: session.subject,
-            method: session.method,
-            scopes: session.scopes,
-            ...(session.proofKeyThumbprint
-              ? { proofKeyThumbprint: session.proofKeyThumbprint }
-              : {}),
-            ...(session.expiresAt ? { expiresAt: session.expiresAt } : {}),
-          };
+          return principal;
         }
       }
 
-      return yield* authenticateRequest(request);
+      const session = yield* authenticateRequest(request);
+      if (session.teamHost !== undefined) {
+        return yield* new ServerAuthInvalidCredentialError({
+          diagnostic: "Team host sessions require an RPC ticket.",
+        });
+      }
+      return session;
     });
 
   const authenticateMcpClient: EnvironmentAuth["Service"]["authenticateMcpClient"] = (request) => {
@@ -1718,6 +1786,7 @@ const revokePairedClientsThePolicyDisallows = Effect.fn(
   const sessions = (yield* stores.sessions.listActive()).filter(
     (session) =>
       disallowed.has(session.subject) ||
+      (disallowed.has(LINK_PAIRED_SUBJECTS.connect) && session.teamHost !== undefined) ||
       // The startup link also pairs browsers on this machine; only a device elsewhere goes.
       (!remoteAllowed &&
         session.subject === INTERNAL_ADMINISTRATIVE_BOOTSTRAP_SUBJECT &&

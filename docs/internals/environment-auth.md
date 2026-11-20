@@ -27,6 +27,20 @@ model. DPoP binds a token to a client's proof key; an invalid proof must fail
 rather than fall back to bearer authentication. The OAuth token-exchange
 vocabulary gives these grants a familiar meaning.
 
+### Direct team access
+
+A host administrator can enroll one environment with a self-hosted WS Connect relay. The host pins
+the relay signing key and the client's HTTPS origins. The relay signs a single-use assertion for an
+explicit member grant and the member's DPoP key. The host exchanges it for an environment session
+with a fixed lease of at most five minutes. A fresh lease requires a fresh grant decision at the
+relay. Removing the enrollment on the host revokes its sessions locally.
+
+Viewer is the default enrollment ceiling and grants environment-wide project and thread viewing.
+An administrator who explicitly raises the ceiling to Trusted Operator can grant agent execution
+and approvals. Trust those members with the T3 process account's OS privileges. Agent execution can
+use those privileges to acquire lasting access independently, even though the team token itself
+cannot issue credentials. Revocation closes the team connection. Committed agent work continues.
+
 ### Guest links are not sessions
 
 A [guest link](../user/guest-links.md) gives one browser read access to one
