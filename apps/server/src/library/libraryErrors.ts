@@ -189,6 +189,33 @@ export class LibrarySelectionConflictError extends Schema.TaggedError<LibrarySel
   }
 }
 
+/** A checkout's `t3.json` library declaration or its tracked lock cannot be used as written. */
+export class LibraryRepositoryLockError extends Schema.TaggedError<LibraryRepositoryLockError>()(
+  "LibraryRepositoryLockError",
+  {
+    reason: Schema.Literals([
+      "declaration-invalid",
+      "not-declared",
+      "lock-missing",
+      "lock-invalid",
+      /** The lock's digest does not cover its contents: it was edited by hand or damaged. */
+      "lock-tampered",
+      /** The declaration changed after the lock was written. */
+      "lock-stale",
+      /** Local revisions resolve the declaration to a different lock. */
+      "lock-mismatch",
+      "lock-unsafe-path",
+      "generation-stale",
+    ]),
+    actualGeneration: Schema.optional(NonNegativeInt),
+    cause: Schema.optional(Schema.Defect()),
+  },
+) {
+  override get message(): string {
+    return `The repository library lock cannot be used: ${this.reason}.`;
+  }
+}
+
 export class LibraryStorageError extends Schema.TaggedError<LibraryStorageError>()(
   "LibraryStorageError",
   {

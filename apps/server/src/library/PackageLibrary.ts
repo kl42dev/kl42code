@@ -142,6 +142,10 @@ export class PackageLibrary extends Context.Service<
       readonly projectId: ProjectId;
       readonly entries: ReadonlyArray<LibrarySelectionEntry>;
     }) => Effect.Effect<LibrarySelectionPreview, SelectionResolveError>;
+    /** Resolves entries not stored here, such as a repository declaration, against local revisions. */
+    readonly resolveSelectionEntries: (input: {
+      readonly entries: ReadonlyArray<LibrarySelectionEntry>;
+    }) => Effect.Effect<ReturnType<typeof resolveSelection>, SelectionResolveError>;
     /** Replaces the selection only when `expectedGeneration` is current and nothing conflicts. */
     readonly applyProjectSelection: (input: {
       readonly projectId: ProjectId;
@@ -734,6 +738,9 @@ const make = Effect.gen(function* () {
     getProjectSelection,
     resolveProjectSelection,
     previewProjectSelection,
+    resolveSelectionEntries: Effect.fn("PackageLibrary.resolveSelectionEntries")(({ entries }) =>
+      resolveEntries(entries),
+    ),
     applyProjectSelection,
   });
 });
