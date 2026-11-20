@@ -76,6 +76,7 @@ import {
   buildOmpRpcLaunch,
   materializeOmpT3McpExtension,
   resolveOmpLaunchArgs,
+  ompSessionLibrary,
 } from "./mcpInjection.ts";
 import { OMP_FILE_CHANGE_TOOLS } from "./mcpExtensionSource.ts";
 
@@ -480,6 +481,15 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
     ) {
       const scope = yield* Effect.scope;
       const cwd = input.runtimePolicy.cwd ?? host.paths.cwd;
+      const library = yield* Effect.try({
+        try: () => ompSessionLibrary(input.runtimePolicy),
+        catch: (cause) =>
+          new ProviderAdapter.ProviderAdapterOpenSessionError({
+            driver: OMP_PROVIDER,
+            providerSessionId: input.providerSessionId,
+            cause,
+          }),
+      });
       const mcpSession = yield* mcpSessions.read(input.threadId);
       const provideCacheFs = <A, E>(effect: Effect.Effect<A, E, FileSystem.FileSystem>) =>
         effect.pipe(
@@ -502,6 +512,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         return yield* protocolError(resolvedLaunchArgs.message);
       }
       const launch = buildOmpRpcLaunch({
+        ...(library === undefined ? {} : { library }),
         launchArgs: resolvedLaunchArgs.args,
         environment: options.environment,
         mcpSession,

@@ -926,3 +926,87 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("Claude CLI pro
     }).pipe(Effect.provide(runner));
   });
 });
+
+it.effect.each([true, false, undefined])(
+  "observes native plugin application %s and MCP connections without persisting configuration or errors",
+  (pluginsApplied) =>
+    Effect.gen(function* () {
+      const records: unknown[] = [];
+      const statuses: ClaudeSdk.McpServerStatus[] = [
+        {
+          name: "secret-server-name",
+          status: "connected",
+          source: "dynamic",
+          config: {
+            type: "http",
+            url: "https://secret.invalid/?token=secret-url",
+            headers: { Authorization: "secret-header" },
+          },
+          tools: [{ name: "secret-tool-name", description: "secret-tool-description" }],
+        },
+        { name: "secret-failed-name", status: "failed", error: "secret-error" },
+        { name: "secret-pending-name", status: "pending" },
+      ];
+      const init = vi.fn(async () => ({ plugins_applied: pluginsApplied }));
+      const querySpy = vi.spyOn(ClaudeSdk, "query").mockReturnValue({
+        initializationResult: init,
+        mcpServerStatus: async () => statuses,
+        close: () => {},
+        [Symbol.asyncDispose]: async () => {},
+      } as unknown as ClaudeSdk.Query);
+      yield* Effect.addFinalizer(() => Effect.sync(() => querySpy.mockRestore()));
+      yield* Effect.gen(function* () {
+        const runner = yield* ClaudeAgentSdkQueryRunner;
+        const session = yield* runner.open({
+          ...resumedMcpQueryInput,
+          options: {
+            sessionId: FORK_SESSION_ID,
+            model: "fixture-only",
+            permissionMode: "default",
+            tools: [],
+            plugins: [{ type: "local", path: "/secret-plugin-path", skipMcpDiscovery: true }],
+            pluginDelivery: "initialize",
+          },
+        });
+        yield* Effect.addFinalizer(() => session.close.pipe(Effect.orDie));
+        assert.equal(
+          init.mock.calls.length,
+          1,
+          "plugin-only sessions need native initialization evidence",
+        );
+        assert.deepEqual(yield* session.mcpServerStatus, statuses);
+      }).pipe(
+        Effect.provide(
+          layerQueryRunner.pipe(
+            Layer.provide(PortScanner.layerTest),
+            Layer.provide(
+              Layer.succeed(ProviderEventLoggers, {
+                native: {
+                  filePath: "/fixture/not-written",
+                  close: () => Effect.void,
+                  write: (record) =>
+                    Effect.sync(() => {
+                      records.push(record);
+                    }),
+                },
+                canonical: undefined,
+              }),
+            ),
+            Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+          ),
+        ),
+      );
+      const logged = JSON.stringify(records);
+      assert.include(logged, '"type":"query.plugins_observed"');
+      assert.include(
+        logged,
+        `"application":"${pluginsApplied === true ? "loaded" : pluginsApplied === false ? "incomplete" : "unavailable"}"`,
+      );
+      assert.include(logged, '"inventory":"unavailable"');
+      assert.include(logged, '"type":"query.mcp_observed"');
+      assert.include(logged, '"connected":1');
+      assert.include(logged, '"failed":1');
+      assert.include(logged, '"pending":1');
+      assert.notInclude(logged, "secret-");
+    }).pipe(Effect.scoped),
+);

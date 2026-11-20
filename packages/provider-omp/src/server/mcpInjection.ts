@@ -1,6 +1,7 @@
 import { tokenizeCliArgs } from "@t3tools/shared/cliArgs";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Schema from "effect/Schema";
 
 import {
   T3_LINKED_ENVIRONMENTS_ENV,
@@ -55,8 +56,10 @@ export const OMP_ARGUMENTS_WITH_VALUES = new Set([
   "--prompt-template",
   "--provider",
   "--profile",
+  "--plugin-dir",
+  "--config",
   "--session-dir",
-  "--skill",
+  "--skills",
   "--system-prompt",
   "--theme",
   "--thinking",
@@ -193,11 +196,12 @@ function withoutExplicitExtensions(args: ReadonlyArray<string>): ReadonlyArray<s
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index];
     if (arg === undefined) continue;
-    if (arg === "--extension" || arg === "-e") {
+    if (arg === "--extension" || arg === "-e" || arg === "--plugin-dir") {
       index += 1;
       continue;
     }
-    if (arg.startsWith("--extension=") || arg.startsWith("-e=")) continue;
+    if (arg.startsWith("--extension=") || arg.startsWith("-e=") || arg.startsWith("--plugin-dir="))
+      continue;
     filtered.push(arg);
   }
   return filtered;
@@ -255,6 +259,20 @@ export const materializeOmpT3McpExtension = Effect.fn("materializeOmpT3McpExtens
   return dest;
 });
 
+const OmpLibraryInput = Schema.Struct({
+  harness: Schema.Literal("omp"),
+  pluginDirs: Schema.Array(Schema.String.check(Schema.isPattern(/^\//))),
+});
+
+const decodeOmpLibrary = Schema.decodeUnknownSync(OmpLibraryInput);
+
+// Structural until the shared session boundary supplies the server-only Library union.
+export function ompSessionLibrary(policy: object): typeof OmpLibraryInput.Type | undefined {
+  if (!("library" in policy) || policy.library === undefined) return undefined;
+  const library = decodeOmpLibrary(policy.library);
+  return { harness: "omp", pluginDirs: [...library.pluginDirs] };
+}
+
 export function buildOmpRpcLaunch(input: {
   readonly launchArgs: ReadonlyArray<string>;
   readonly environment: NodeJS.ProcessEnv;
@@ -265,6 +283,7 @@ export function buildOmpRpcLaunch(input: {
   readonly disableExtensions?: boolean;
   readonly disableTools?: boolean;
   readonly runtimeMode?: "approval-required" | "auto-accept-edits" | "auto" | "full-access";
+  readonly library?: typeof OmpLibraryInput.Type;
 }): {
   readonly args: ReadonlyArray<string>;
   readonly env: NodeJS.ProcessEnv;
@@ -286,6 +305,9 @@ export function buildOmpRpcLaunch(input: {
         ? ["--resume", input.sessionPath]
         : []),
     ...launchArgs,
+    ...(input.disableExtensions === true
+      ? []
+      : (input.library?.pluginDirs ?? []).flatMap((directory) => ["--plugin-dir", directory])),
     "--no-title",
     "--no-lsp",
     // Restrictions must follow launch args so user flags cannot re-enable unattended tools/extensions.

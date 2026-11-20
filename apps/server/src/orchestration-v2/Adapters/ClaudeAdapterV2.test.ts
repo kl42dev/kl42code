@@ -739,6 +739,36 @@ describe("ClaudeAdapterV2 MCP query overrides", () => {
     assert.notEqual(rotatedKey, initialKey);
   });
 
+  it("merges Library MCP beside the T3 bridge without preapproving Library tools", () => {
+    const libraryServers = {
+      "t3lib-fixture": {
+        type: "stdio" as const,
+        command: "/fixture/connector",
+        args: [],
+        env: { FIXTURE: "inert" },
+      },
+    };
+    const merged = ClaudeAdapterV2.claudeMcpQueryOverrides({
+      mcpSession: mcpSessionFor(ThreadId.make("library-merge")),
+      readOnlySandbox: true,
+      libraryServers,
+    });
+    assert.deepEqual(merged.mcpServers, { ...libraryServers, ...T3_MCP_SERVERS });
+    assert.notInclude(merged.allowedTools ?? [], "mcp__t3lib-fixture__*");
+    const withoutBridge = ClaudeAdapterV2.makeClaudeQueryOptions({
+      modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+      nativeThreadId: "library-only",
+      resume: false,
+      cwd: "/workspace",
+      mcpServers: libraryServers,
+    });
+    assert.notInclude(JSON.stringify(withoutBridge.systemPrompt), "delegate_task");
+    assert.notInclude(
+      JSON.stringify(ClaudeAdapterV2.loggedClaudeQueryOptions(withoutBridge)),
+      "inert",
+    );
+  });
+
   it("matches the read-only allowlist to the orchestrator toolkit annotations", () => {
     const readOnlyToolNames = [
       ...Object.values(OrchestratorToolkit.tools),
@@ -3081,6 +3111,10 @@ describe("ClaudeAdapterV2 MCP credential channel", () => {
   const openWith = (
     cli: ReturnType<typeof makeFakeClaudeCli>,
     native?: ProviderEventLoggers.EventNdjsonLogger,
+    queryOverrides?: Pick<
+      ClaudeAdapterV2.ClaudeAgentSdkQueryOptions,
+      "plugins" | "pluginDelivery" | "mcpServers"
+    >,
   ) =>
     Effect.gen(function* () {
       const runner = yield* ClaudeAdapterV2.ClaudeAgentSdkQueryRunner;
@@ -3099,6 +3133,7 @@ describe("ClaudeAdapterV2 MCP credential channel", () => {
           }),
           pathToClaudeCodeExecutable: "/opt/claude/cli.js",
           spawnClaudeCodeProcess: cli.spawn,
+          ...queryOverrides,
         },
       });
     }).pipe(
@@ -3133,6 +3168,39 @@ describe("ClaudeAdapterV2 MCP credential channel", () => {
       assert.isTrue(committed);
       committed = false;
       yield* session.close;
+    }),
+  );
+
+  it.effect("sends Library plugins through native initialize without duplicate MCP discovery", () =>
+    Effect.gen(function* () {
+      const cli = makeFakeClaudeCli();
+      const plugins = [
+        { type: "local" as const, path: "/verified/library-plugin", skipMcpDiscovery: true },
+      ];
+      const libraryServer = {
+        type: "stdio" as const,
+        command: "/fixture/connector",
+        env: { FIXTURE_TOKEN: "inert-library-token" },
+      };
+      const session = yield* openWith(cli, undefined, {
+        plugins,
+        pluginDelivery: "initialize",
+        mcpServers: { "t3-code": t3McpServer, "t3lib-fixture": libraryServer },
+      });
+      yield* session.close;
+      const initialization = cli.controlRequests.find(
+        (request) => Reflect.get(request, "subtype") === "initialize",
+      );
+      assert.deepInclude(initialization, { plugins });
+      assert.deepInclude(cli.controlRequests, {
+        subtype: "mcp_set_servers",
+        servers: { "t3-code": t3McpServer, "t3lib-fixture": libraryServer },
+      });
+      const spawned = JSON.stringify(cli.spawns);
+      assert.include(spawned, "--await-initialize");
+      assert.notInclude(spawned, "/verified/library-plugin");
+      assert.notInclude(spawned, "inert-library-token");
+      assert.notInclude(spawned, "--mcp-config");
     }),
   );
 
@@ -3563,6 +3631,21 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     readonly nativeSessionId?: string;
     readonly settings?: ClaudeSettings;
     readonly modelCatalog?: Effect.Effect<ClaudeModelCatalog>;
+    readonly library?: {
+      readonly harness: "claudeAgent";
+      readonly plugins: readonly {
+        readonly type: "local";
+        readonly path: string;
+        readonly skipMcpDiscovery: true;
+      }[];
+      readonly mcpServers: readonly {
+        readonly name: string;
+        readonly command: string;
+        readonly args: readonly string[];
+        readonly cwd: string;
+        readonly env: Readonly<Record<string, string>>;
+      }[];
+    };
     readonly freshQueueOnReopen?: boolean;
     readonly forkSession?: ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerShape["forkSession"];
     readonly allocateSessionId?: Effect.Effect<string>;
@@ -3623,6 +3706,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Extract<ProviderAdapter.ProviderAdapterV2Event, { type: "provider_thread.updated" }>
         >();
       let openedOptions: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions | undefined;
+      const openedQueries: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions[] = [];
       const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
         instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
         settings: options?.settings ?? DEFAULT_CLAUDE_SETTINGS,
@@ -3651,6 +3735,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           open: (input) =>
             Effect.gen(function* () {
               openedOptions = input.options;
+              openedQueries.push(input.options);
               const processMessages =
                 options?.freshQueueOnReopen === true && processQueues.length > 0
                   ? yield* Queue.unbounded<SDKMessage>()
@@ -3755,7 +3840,10 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         threadId,
         providerSessionId: ProviderSessionId.make("provider-session-claude-wake"),
         modelSelection: CLAUDE_TEST_MODEL_SELECTION,
-        runtimePolicy: CLAUDE_TEST_RUNTIME_POLICY,
+        runtimePolicy: {
+          ...CLAUDE_TEST_RUNTIME_POLICY,
+          ...(options?.library === undefined ? {} : { library: options.library }),
+        },
         promptSuggestions: Effect.succeed(options?.promptSuggestions === true),
       });
       const providerThread = yield* runtime.ensureThread({
@@ -3830,6 +3918,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         planReceipts,
         providerThreadReceipts,
         getOpenedOptions: () => openedOptions,
+        openedQueries,
         terminalEvents,
         hasPendingBackgroundWork,
         until: changes.until,
@@ -3839,6 +3928,145 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       };
     });
   const makeWakeHarness = makeWakeHarnessWithOptions();
+
+  describe("Claude Library session inputs", () => {
+    const library = (revision: string) => ({
+      harness: "claudeAgent" as const,
+      plugins: [
+        { type: "local" as const, path: `/verified/${revision}`, skipMcpDiscovery: true as const },
+      ],
+      mcpServers: [
+        {
+          name: `t3lib-${revision}`,
+          command: "/fixture/connector",
+          args: ["/fixture/input"],
+          cwd: `/verified/${revision}`,
+          env: { FIXTURE_TOKEN: "inert-secret" },
+        },
+      ],
+    });
+    const libraryPolicy = (revision: string) => ({
+      ...CLAUDE_TEST_RUNTIME_POLICY,
+      library: library(revision),
+    });
+    type Harness = Effect.Success<ReturnType<typeof makeWakeHarnessWithOptions>>;
+    const begin = Effect.fnUntraced(function* (
+      harness: Harness,
+      ordinal: number,
+      resume = false,
+      providerThread = harness.providerThread,
+    ) {
+      yield* harness.runtime.startTurn({
+        ...makeClaudeTestTurnInput({
+          threadId: harness.threadId,
+          providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make(`attempt-library-${ordinal}`),
+          providerTurnOrdinal: ordinal,
+          text: "Fixture only",
+          attachments: [],
+          runtimePolicy: libraryPolicy("changed-selection"),
+        }),
+        ...(resume ? { resume: true } : {}),
+      });
+    });
+    const finish = Effect.fnUntraced(function* (harness: Harness, ordinal: number) {
+      yield* harness.offerAndWait(
+        makeResultFrame({ uuid: `library-result-${ordinal}`, result: "Done." }),
+      );
+      yield* Queue.take(harness.terminalReceipts);
+    });
+    it.effect(
+      "pins verified plugins and MCP across turns and resume while parallel sessions stay isolated",
+      () =>
+        Effect.gen(function* () {
+          const selected = library("r1");
+          const first = yield* makeWakeHarnessWithOptions({
+            library: selected,
+            freshQueueOnReopen: true,
+          });
+          const parallel = yield* makeWakeHarnessWithOptions({ library: library("r2") });
+          const control = yield* makeWakeHarnessWithOptions();
+          yield* begin(first, 1);
+          yield* begin(parallel, 1);
+          yield* begin(control, 1);
+          assert.deepEqual(first.getOpenedOptions()?.plugins, selected.plugins);
+          assert.equal(first.getOpenedOptions()?.pluginDelivery, "initialize");
+          assert.deepEqual(parallel.getOpenedOptions()?.plugins, library("r2").plugins);
+          assert.isUndefined(control.getOpenedOptions()?.plugins);
+          assert.isUndefined(control.getOpenedOptions()?.mcpServers);
+          const server = first.getOpenedOptions()?.mcpServers?.["t3lib-r1"];
+          assert.deepEqual(server, {
+            type: "stdio",
+            command: "/bin/sh",
+            args: [
+              "-c",
+              'cd -- "$1" && shift && exec "$@"',
+              "t3-library-mcp",
+              "/verified/r1",
+              "/fixture/connector",
+              "/fixture/input",
+            ],
+            env: { FIXTURE_TOKEN: "inert-secret" },
+          });
+          selected.plugins[0]!.path = "/unverified/mutated";
+          selected.mcpServers[0]!.env.FIXTURE_TOKEN = "mutated";
+          yield* finish(first, 1);
+          yield* begin(first, 2);
+          assert.lengthOf(
+            first.openedQueries,
+            1,
+            "selection changes must not replace a live query",
+          );
+          yield* finish(first, 2);
+          yield* first.runtime.resumeThread({ providerThread: first.providerThread });
+          yield* begin(first, 3, true);
+          assert.lengthOf(first.openedQueries, 2);
+          assert.deepEqual(first.openedQueries[1]?.plugins, library("r1").plugins);
+          assert.deepEqual(first.openedQueries[1]?.mcpServers, first.openedQueries[0]?.mcpServers);
+          assert.equal(first.openedQueries[1]?.resume, WAKE_NATIVE_SESSION);
+          const reopened = yield* makeWakeHarnessWithOptions({ library: library("r3") });
+          yield* begin(reopened, 1);
+          assert.deepEqual(reopened.getOpenedOptions()?.plugins, library("r3").plugins);
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(
+            Layer.mergeAll(
+              IdAllocator.layer,
+              McpProviderSessions.layer,
+              NodeServices.layer,
+              NodeCrypto.layer,
+            ),
+          ),
+        ),
+    );
+    it.effect("keeps a fork's first resumed query on its provider-session Library snapshot", () =>
+      Effect.gen(function* () {
+        const harness = yield* makeWakeHarnessWithOptions({
+          library: library("fork"),
+          forkSession: () => Effect.succeed({ sessionId: "fixture-fork-session" }),
+        });
+        const forked = yield* harness.runtime.forkThread({
+          sourceProviderThread: harness.providerThread,
+          targetThreadId: harness.threadId,
+          runtimePolicy: libraryPolicy("changed-selection"),
+        });
+        yield* begin(harness, 1, false, forked);
+        assert.equal(harness.getOpenedOptions()?.resume, "fixture-fork-session");
+        assert.deepEqual(harness.getOpenedOptions()?.plugins, library("fork").plugins);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+    );
+  });
 
   describe("ClaudeAdapterV2 session title sync", () => {
     type TitleSyncHarness = Effect.Success<ReturnType<typeof makeWakeHarnessWithOptions>>;
