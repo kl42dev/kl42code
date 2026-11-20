@@ -319,33 +319,60 @@ contain a valid `t3-package.json`. Re-importing the same revision checks and rep
 Select an imported package or individual components, preview the dependency lock and conflicts,
 then save the reviewed selection. Imports retain older revisions and never update a project's
 selection automatically. Remove draft entries and select an older revision to revert, or clear
-and save an empty selection to remove it. These are project selections; they do not activate a
-provider or change a running session. Native capability observations remain separate.
+and save an empty selection to remove it. Codex, Claude and OMP sessions receive the selection
+when they start; other providers receive none. A thread keeps the selection it started with
+until its provider session restarts, so a change reaches threads started afterwards. Native
+capability observations remain separate.
 
 Reading server directories requires `filesystem.read`. Import also requires `settings.write`;
 changing project selections requires `settings.write`. Paths refer to the selected environment,
 including when controlling it remotely from a phone. Directory import requires macOS or Linux
 with `/proc` available.
 
+### Pin a checkout's Library in t3.json
+
+A repository can pin its own selection so every checkout of a branch, including new worktrees,
+gets the same revisions. Add the exact revisions to the checkout's `t3.json` as shown below.
+
+```json
+{
+  "library": {
+    "selection": [
+      { "packageId": "acme.review-kit", "revisionId": "sha256:…", "componentIds": ["review"] }
+    ]
+  }
+}
+```
+
+Then open **Checkout Library pin** next to Local Library, choose **Inspect checkout pin**, and
+choose **Generate lock**. T3 Code writes `t3.library.lock.json` beside `t3.json` and leaves
+`t3.json` untouched. Commit both files. Import the revisions into each environment's Library
+before starting sessions there.
+
+A declaration with a current lock replaces the saved project selection in that checkout. If the
+lock is missing, stale, unreadable or names a revision this environment lacks, sessions in that
+checkout fail to start instead of using the saved selection. After editing the declaration,
+choose **Regenerate lock**. If someone else wrote the lock meanwhile, inspect again and retry.
+Remove the `library` key to use the saved project selection again. Generating a lock requires
+`filesystem.write` and `settings.write`.
+
 ## Connect registry
 
-With T3 Connect, your account can keep exact Library revisions and a list of logical projects.
-Open **Settings → Connections → Connect registry** (on mobile, **Settings → Environments**) and
-choose **Check registry**. T3 Code says whether you are signed out, the relay has no registry or
-has it turned off, or the registry is unreachable. The local Library works in every case.
+Use **Settings → Connections → Connect registry** or **Settings → Environments** on mobile.
+Select **Check registry** to see whether your T3 Connect account can reach the registry. The
+local Library works independently of that connection.
 
 To publish, inspect an imported revision under **Local Library**, choose **Review publish**, and
-confirm the exact file list. A revision must stay within 8 MiB and 2,048 files. To pull, choose
-**Show revisions** and **Review pull**, check the files, then pick the environment to import into.
-Importing only adds the revision to that environment's Library.
+confirm the file list. A revision must stay within 8 MiB and 2,048 files. To pull, choose
+**Show revisions** and **Review pull**, check the files, then pick the Library to import into.
+The import adds the revision for future selection in that environment.
 
-Under **Local Library**, **Connect registry project** registers a checkout as a new logical project
-or links it to an existing one. The desired selection is saved only if nobody changed the project
-since you started editing; otherwise reload and edit again. **Report saved selection** records the
-checkout's saved selection with a date. Nothing is applied, synchronized or activated
-automatically. Removing a revision or project, or unlinking a checkout, asks for confirmation and
-never changes local files or Libraries. Switching Connect accounts clears the view and cancels
-any review in progress.
+Under **Local Library**, **Connect registry project** registers a checkout as a new logical
+project or links it to an existing one. Reload the registry project before retrying an edit if
+it changed elsewhere. **Report saved selection** records the checkout's saved environment
+selection and the time it was reported. Manage the selection used to start sessions through
+Local Library or the checkout's repository pin. Removing or unlinking a record requires
+confirmation. Switching Connect accounts clears the view and cancels any open review.
 
 ## Project icons
 

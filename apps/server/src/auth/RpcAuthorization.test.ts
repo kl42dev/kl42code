@@ -3,6 +3,7 @@ import {
   AuthStandardClientScopes,
   AuthDiagnosticsReadScope,
   AuthFilesystemReadScope,
+  AuthFilesystemWriteScope,
   AuthProvidersManageScope,
   AuthSettingsWriteScope,
   AuthAccessWriteScope,
@@ -666,6 +667,8 @@ it.effect("separates Library directory reads, imports and project writes before 
       WS_METHODS.libraryInspect,
       WS_METHODS.libraryImport,
       WS_METHODS.libraryCommitSelection,
+      WS_METHODS.libraryInspectCheckout,
+      WS_METHODS.libraryWriteCheckoutLock,
     ] as const;
     const group = WsRpcGroup.omit(
       ...[...WsRpcGroup.requests.keys()].filter(
@@ -687,6 +690,12 @@ it.effect("separates Library directory reads, imports and project writes before 
       ),
       group.toLayerHandler(WS_METHODS.libraryCommitSelection, () =>
         Effect.sync(() => handled.push("commit")).pipe(Effect.andThen(Effect.never)),
+      ),
+      group.toLayerHandler(WS_METHODS.libraryInspectCheckout, () =>
+        Effect.sync(() => handled.push("inspect-checkout")).pipe(Effect.andThen(Effect.never)),
+      ),
+      group.toLayerHandler(WS_METHODS.libraryWriteCheckoutLock, () =>
+        Effect.sync(() => handled.push("write-lock")).pipe(Effect.andThen(Effect.never)),
       ),
     );
     const reader = yield* RpcTest.makeClient(group).pipe(
@@ -744,6 +753,18 @@ it.effect("separates Library directory reads, imports and project writes before 
         expectedGeneration: 0,
       }).pipe(Effect.flip),
     ).toMatchObject({ requiredPermission: AuthSettingsWriteScope });
+    const checkout = { projectId: ProjectId.make("project") };
+    expect(
+      yield* reader[WS_METHODS.libraryInspectCheckout](checkout).pipe(Effect.flip),
+    ).toMatchObject({ requiredPermission: AuthFilesystemReadScope });
+    for (const client of [settings, filesystem]) {
+      expect(
+        yield* client[WS_METHODS.libraryWriteCheckoutLock]({
+          ...checkout,
+          expectedGeneration: 0,
+        }).pipe(Effect.flip),
+      ).toMatchObject({ requiredPermission: AuthFilesystemWriteScope });
+    }
     expect(handled).toEqual([]);
   }),
 );

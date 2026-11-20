@@ -13,6 +13,8 @@ import {
   LibraryProjectSelection,
   LibrarySelectionPreview,
   LibrarySelectionConflict,
+  LibraryContentDigest,
+  LibraryLockedComponent,
 } from "./library.ts";
 
 export class LibraryOperationError extends Schema.TaggedError<LibraryOperationError>()(
@@ -30,6 +32,10 @@ export class LibraryOperationError extends Schema.TaggedError<LibraryOperationEr
       "revision-unavailable",
       "import-unsupported",
       "source-invalid",
+      /** The checkout's lock changed or is being written elsewhere; inspect again. */
+      "lock-changed",
+      /** No usable declaration, or a lock that must be repaired by hand first. */
+      "lock-unwritable",
       "unavailable",
     ]),
     actualGeneration: Schema.optionalKey(NonNegativeInt),
@@ -108,3 +114,39 @@ export const LibraryTransferPreview = Schema.Struct({
 });
 export type LibraryTransferPreview = typeof LibraryTransferPreview.Type;
 export type LibraryDestinationView = typeof LibraryDestinationView.Type;
+
+/** Addresses the project's registered checkout; the server resolves its path, never the client. */
+export const LibraryCheckoutLockInput = Schema.Struct({
+  ...LibraryProjectInput.fields,
+  /** The lock generation being replaced; 0 when no lock exists. */
+  expectedGeneration: NonNegativeInt,
+});
+export const LibraryCheckoutLockStatus = Schema.Literals([
+  /** t3.json declares no `library`; the environment selection applies. */
+  "absent",
+  "valid",
+  "missing",
+  /** The declaration changed, or local revisions resolve differently, since the lock was written. */
+  "stale",
+  /** The lock is malformed or was edited by hand. */
+  "invalid",
+  /** A declared revision or component is not in this environment's Library. */
+  "unavailable",
+  "conflict",
+  "declaration-invalid",
+]);
+export type LibraryCheckoutLockStatus = typeof LibraryCheckoutLockStatus.Type;
+/** Which selection sessions in a checkout start with. A declared lock never falls back. */
+export const LibraryCheckoutPin = Schema.Struct({
+  applies: Schema.Literals(["repository", "environment", "none"]),
+  status: LibraryCheckoutLockStatus,
+  /** The declared `library.selection`, exactly as t3.json states it. */
+  selection: Schema.Array(LibrarySelectionEntry),
+  /** The lock file's generation: 0 when absent, null when unreadable. */
+  lockGeneration: Schema.NullOr(NonNegativeInt),
+  lockDigest: Schema.NullOr(LibraryContentDigest),
+  /** The components sessions receive: the verified lock, or the environment selection. */
+  locked: Schema.Array(LibraryLockedComponent),
+  environmentGeneration: NonNegativeInt,
+});
+export type LibraryCheckoutPin = typeof LibraryCheckoutPin.Type;

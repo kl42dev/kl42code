@@ -310,7 +310,7 @@ describe("LibrarySessionPreparation", () => {
       });
     }).pipe(Effect.provide(testLayer), Effect.scoped),
   );
-  it.effect("loads a checkout's locked declaration where the project saved no selection", () =>
+  it.effect("loads each checkout's locked declaration before a saved selection", () =>
     Effect.gen(function* () {
       const preparation = yield* LibrarySessionPreparation.LibrarySessionPreparation;
       const fileSystem = yield* FileSystem.FileSystem;
@@ -344,11 +344,19 @@ describe("LibrarySessionPreparation", () => {
           yield* preparation.prepare({ projectId: projectB, cwd: branchCheckout, driver: codex }),
         ),
       ).toBe(skill("review", "Review v1."));
-      // A selection saved in T3 Code still wins over the checkout's declaration.
+      // The checkout's declaration wins; the saved selection applies where nothing is declared.
       yield* select(projectA, r1, componentIds("review"));
       expect(
         yield* reviewOf(
           yield* preparation.prepare({ projectId: projectA, cwd: mainCheckout, driver: codex }),
+        ),
+      ).toBe(skill("review", "Review v2."));
+      const undeclared = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "t3-library-session-undeclared-",
+      });
+      expect(
+        yield* reviewOf(
+          yield* preparation.prepare({ projectId: projectA, cwd: undeclared, driver: codex }),
         ),
       ).toBe(skill("review", "Review v1."));
       // Without a checkout only a saved selection applies.
@@ -371,13 +379,15 @@ describe("LibrarySessionPreparation", () => {
         unknown
       >;
       yield* fileSystem.writeFileString(lockPath, JSON.stringify({ ...lock, generation: 7 }));
+      // A saved selection is never used in place of a broken declared lock.
+      yield* select(projectA, revisionId, componentIds("review"));
 
       for (const [cwd, reason] of [
         [unlocked, "lock-missing"],
         [altered, "lock-tampered"],
       ] as const) {
         const refused = yield* preparation
-          .prepare({ projectId: projectB, cwd, driver: codex })
+          .prepare({ projectId: projectA, cwd, driver: codex })
           .pipe(Effect.flip);
         expect(refused).toMatchObject({
           _tag: "LibrarySessionPreparationError",

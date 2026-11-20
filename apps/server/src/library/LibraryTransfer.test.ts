@@ -23,11 +23,13 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as PackageLibrary from "./PackageLibrary.ts";
 import * as LibraryManagement from "./LibraryManagement.ts";
+import * as LibraryCheckoutSelection from "./LibraryCheckoutSelection.ts";
 import * as LibraryTransfer from "./LibraryTransfer.ts";
 import * as LibraryHttp from "./http.ts";
 
 const endpoint = () =>
   LibraryManagement.layer.pipe(
+    Layer.provide(LibraryCheckoutSelection.layer),
     Layer.provideMerge(PackageLibrary.layer),
     Layer.provide(Layer.mock(ProjectService.ProjectService)({})),
     Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "library-endpoint-" })),

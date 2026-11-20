@@ -53,5 +53,13 @@ export function createLibraryCommands<R, E>(runtime: Atom.AtomRuntime<Environmen
       label: "library:commitSelection",
       tag: WS_METHODS.libraryCommitSelection,
     }),
+    inspectCheckout: createEnvironmentRpcCommand(runtime, {
+      label: "library:inspectCheckout",
+      tag: WS_METHODS.libraryInspectCheckout,
+    }),
+    writeCheckoutLock: createEnvironmentRpcCommand(runtime, {
+      label: "library:writeCheckoutLock",
+      tag: WS_METHODS.libraryWriteCheckoutLock,
+    }),
   };
 }

@@ -148,13 +148,7 @@ describe("LibraryCheckoutSelection", () => {
       const fs = yield* FileSystem.FileSystem;
       const library = yield* PackageLibrary.PackageLibrary;
       const checkouts = yield* LibraryCheckoutSelection.LibraryCheckoutSelection;
-      const { r1, r2, root } = yield* setup();
-      yield* declare(root, [{ packageId: PACKAGE_ID, revisionId: r1 }]);
-      yield* checkouts.writeRepositoryLock({
-        projectId: projectA,
-        cwd: root,
-        expectedGeneration: 0,
-      });
+      const { r2, root } = yield* setup();
       const saved = yield* library.applyProjectSelection({
         projectId: projectA,
         entries: [{ packageId: PACKAGE_ID, revisionId: r2, componentIds: [REVIEW] }],
@@ -181,7 +175,7 @@ describe("LibraryCheckoutSelection", () => {
         generation: saved.generation,
         locked: saved.locked,
       });
-      expect(yield* checkouts.resolveForSession(input)).toMatchObject({ source: "repository" });
+      expect(yield* checkouts.resolveForSession(input)).toEqual({ source: "none" });
     }).pipe(Effect.provide(testLayer)),
   );
 
@@ -249,22 +243,23 @@ describe("LibraryCheckoutSelection", () => {
         source: "none",
       });
 
-      // A tracked declaration in the worktree applies to a project without a saved selection only.
+      // A tracked declaration is authoritative for its own checkout only, whatever was saved.
       yield* declare(worktree, [{ packageId: PACKAGE_ID, revisionId: r2 }]);
       yield* checkouts.writeRepositoryLock({
         projectId: projectB,
         cwd: worktree,
         expectedGeneration: 0,
       });
-      expect(yield* checkouts.resolveForSession({ projectId: projectA, cwd: worktree })).toEqual(
+      expect(yield* checkouts.resolveForSession({ projectId: projectA, cwd: root })).toEqual(
         atRoot,
       );
-      const declared = yield* checkouts.resolveForSession({ projectId: projectB, cwd: worktree });
-      expect(declared).toMatchObject({ source: "repository", generation: 1 });
-      expect(declared.source === "repository" && declared.locked.map((c) => c.revisionId)).toEqual([
-        r2,
-        r2,
-      ]);
+      for (const projectId of [projectA, projectB]) {
+        const declared = yield* checkouts.resolveForSession({ projectId, cwd: worktree });
+        expect(declared).toMatchObject({ source: "repository", generation: 1 });
+        expect(
+          declared.source === "repository" && declared.locked.map((c) => c.revisionId),
+        ).toEqual([r2, r2]);
+      }
       expect(yield* fileSystem.exists(marker)).toBe(false);
     }).pipe(Effect.provide(testLayer)),
   );
@@ -409,7 +404,7 @@ describe("LibraryCheckoutSelection", () => {
     }).pipe(Effect.provide(testLayer)),
   );
 
-  it.effect("falls back when a saved selection or the declaration is removed", () =>
+  it.effect("prefers the declaration and falls back only when it is removed", () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -423,27 +418,124 @@ describe("LibraryCheckoutSelection", () => {
         cwd: worktree,
         expectedGeneration: 0,
       });
-
       yield* library.applyProjectSelection({
         projectId: projectA,
         entries: [{ packageId: PACKAGE_ID, revisionId: r2 }],
         expectedGeneration: 0,
       });
-      expect(yield* resolve).toMatchObject({ source: "environment", generation: 1 });
+      expect(yield* resolve).toMatchObject({ source: "repository", generation: 1 });
 
-      // Clearing the saved selection inherits the checkout's declaration again.
+      // A broken declared lock is an error even though a saved selection exists.
+      yield* fileSystem.remove(path.join(worktree, LIBRARY_REPOSITORY_LOCK_FILE));
+      expect(yield* resolve.pipe(Effect.flip)).toMatchObject({ reason: "lock-missing" });
+
+      // An unparsable t3.json might declare a selection, so the saved one is not substituted.
+      yield* writeFiles(worktree, { "t3.json": `{ "library": ` });
+      expect(yield* resolve.pipe(Effect.flip)).toMatchObject({ reason: "declaration-invalid" });
+
+      // Removing the declaration hands the checkout to the environment selection, then to none.
+      yield* writeFiles(worktree, { "t3.json": `{ "defaultThreadEnvMode": "worktree" }` });
+      expect(yield* resolve).toMatchObject({ source: "environment", generation: 1 });
       yield* library.applyProjectSelection({
         projectId: projectA,
         entries: [],
         expectedGeneration: 1,
       });
-      expect(yield* resolve).toMatchObject({ source: "repository", generation: 1 });
-
-      // Removing the lock alone is an error; removing the declaration means nothing is declared.
-      yield* fileSystem.remove(path.join(worktree, LIBRARY_REPOSITORY_LOCK_FILE));
-      expect(yield* resolve.pipe(Effect.flip)).toMatchObject({ reason: "lock-missing" });
-      yield* writeFiles(worktree, { "t3.json": `{ "defaultThreadEnvMode": "worktree" }` });
       expect(yield* resolve).toEqual({ source: "none" });
+      yield* writeFiles(worktree, { "t3.json": `{ "library": ` });
+      expect(yield* resolve).toEqual({ source: "none" });
+    }).pipe(Effect.provide(testLayer)),
+  );
+
+  it.effect("inspects which selection a checkout uses and why a declared lock is unusable", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const library = yield* PackageLibrary.PackageLibrary;
+      const checkouts = yield* LibraryCheckoutSelection.LibraryCheckoutSelection;
+      const { r1, r2, root, worktree } = yield* setup();
+      const lockPath = path.join(root, LIBRARY_REPOSITORY_LOCK_FILE);
+      const inspect = checkouts.inspectCheckout({ projectId: projectA, cwd: root });
+      const entries = [{ packageId: PACKAGE_ID, revisionId: r1, componentIds: [REVIEW] }];
+
+      expect(yield* inspect).toEqual({
+        applies: "none",
+        status: "absent",
+        selection: [],
+        lockGeneration: 0,
+        lockDigest: null,
+        locked: [],
+        environmentGeneration: 0,
+      });
+      const saved = yield* library.applyProjectSelection({
+        projectId: projectA,
+        entries: [{ packageId: PACKAGE_ID, revisionId: r2 }],
+        expectedGeneration: 0,
+      });
+      expect(yield* inspect).toMatchObject({
+        applies: "environment",
+        status: "absent",
+        locked: saved.locked,
+        environmentGeneration: 1,
+      });
+
+      yield* declare(root, entries);
+      expect(yield* inspect).toMatchObject({
+        applies: "repository",
+        status: "missing",
+        selection: entries,
+        lockGeneration: 0,
+        locked: [],
+      });
+      const lock = yield* checkouts.writeRepositoryLock({
+        projectId: projectA,
+        cwd: root,
+        expectedGeneration: 0,
+      });
+      expect(yield* inspect).toEqual({
+        applies: "repository",
+        status: "valid",
+        selection: entries,
+        lockGeneration: 1,
+        lockDigest: lock.digest,
+        locked: lock.locked,
+        environmentGeneration: 1,
+      });
+      // The worktree has its own checkout state.
+      expect(
+        yield* checkouts.inspectCheckout({ projectId: projectA, cwd: worktree }),
+      ).toMatchObject({ applies: "environment", status: "absent" });
+
+      yield* declare(root, [{ packageId: PACKAGE_ID, revisionId: r2 }]);
+      expect(yield* inspect).toMatchObject({ status: "stale", lockGeneration: 1, locked: [] });
+      yield* fileSystem.writeFileString(
+        lockPath,
+        LibraryCheckoutSelection.encodeRepositoryLock(lock).replace('"review"', '"reviewer"'),
+      );
+      expect(yield* inspect).toMatchObject({ status: "invalid", lockGeneration: 1 });
+      yield* fileSystem.writeFileString(lockPath, "{ not json");
+      expect(yield* inspect).toMatchObject({ status: "invalid", lockGeneration: null });
+      const absent = [
+        { packageId: PACKAGE_ID, revisionId: sha256Digest("not imported") as LibraryRevisionId },
+      ];
+      yield* declare(root, absent);
+      yield* fileSystem.writeFileString(
+        lockPath,
+        LibraryCheckoutSelection.encodeRepositoryLock(
+          LibraryCheckoutSelection.makeRepositoryLock({
+            generation: 3,
+            entries: absent,
+            locked: [],
+          }),
+        ),
+      );
+      expect(yield* inspect).toMatchObject({ status: "unavailable", lockGeneration: 3 });
+      yield* writeFiles(root, { "t3.json": `{ "library": { "selection": "all" } }` });
+      expect(yield* inspect).toMatchObject({
+        applies: "repository",
+        status: "declaration-invalid",
+        selection: [],
+      });
     }).pipe(Effect.provide(testLayer)),
   );
 });

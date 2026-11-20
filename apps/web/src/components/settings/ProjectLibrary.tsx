@@ -75,7 +75,7 @@ export function ProjectLibrary(props: {
       <p className="break-all text-sm font-medium">{gt("Local Library")}</p>
       <p className="break-all text-xs text-muted-foreground">
         {gt(
-          "Imported packages belong to this environment. Selected revisions belong to this project; provider activation is not included.",
+          "Imported packages belong to this environment. Selected revisions belong to this project and apply in checkouts whose t3.json declares no Library selection.",
         )}
       </p>
       <p className="break-all text-xs text-muted-foreground">

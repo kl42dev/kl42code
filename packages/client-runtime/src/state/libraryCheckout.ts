@@ -1,0 +1,109 @@
+import {
+  EnvironmentAuthorizationError,
+  type EnvironmentId,
+  type ProjectId,
+  type ServerConfig,
+} from "@t3tools/contracts";
+import { LibraryOperationError, type LibraryCheckoutPin } from "@t3tools/contracts/libraryRpc";
+import * as Schema from "effect/Schema";
+import type { AtomRegistry } from "effect/reactivity";
+import type { createLibraryCommands } from "./library.ts";
+import { squashAtomCommandFailure, type AtomCommandResult } from "./runtime.ts";
+
+export const supportsLibraryCheckoutLock = (
+  config: Pick<ServerConfig, "libraryCheckoutLock"> | null | undefined,
+) => config?.libraryCheckoutLock === 1;
+
+/** Only a declared lock the writer can replace: never a valid one, nor one to repair by hand. */
+export function checkoutLockAction(
+  pin: LibraryCheckoutPin | null,
+): "generate" | "regenerate" | null {
+  if (pin === null || pin.applies !== "repository" || pin.lockGeneration === null) return null;
+  if (pin.status === "missing") return "generate";
+  return pin.status === "stale" || pin.status === "invalid" ? "regenerate" : null;
+}
+
+type Commands = Pick<
+  ReturnType<typeof createLibraryCommands>,
+  "inspectCheckout" | "writeCheckoutLock"
+>;
+type Failure = LibraryOperationError["reason"] | "access-denied" | "request-failed";
+export interface LibraryCheckoutState {
+  readonly busy: boolean;
+  readonly pin: LibraryCheckoutPin | null;
+  readonly error: Failure | null;
+  readonly actualGeneration: number | null;
+}
+const isLibraryError = Schema.is(LibraryOperationError);
+const isAuthorizationError = Schema.is(EnvironmentAuthorizationError);
+
+export function createLibraryCheckoutWorkflow({
+  commands,
+  registry,
+  environmentId,
+  projectId,
+  available,
+}: {
+  readonly commands: Commands;
+  readonly registry: AtomRegistry.AtomRegistry;
+  readonly environmentId: EnvironmentId;
+  readonly projectId: ProjectId;
+  readonly available: () => boolean;
+}) {
+  let state: LibraryCheckoutState = { busy: false, pin: null, error: null, actualGeneration: null };
+  const listeners = new Set<() => void>();
+  const update = (patch: Partial<LibraryCheckoutState>) => {
+    state = { ...state, ...patch };
+    for (const listener of listeners) listener();
+  };
+  const value = <A, E>(result: AtomCommandResult<A, E>) => {
+    if (result._tag === "Success") return result.value;
+    throw squashAtomCommandFailure(result);
+  };
+  const inspect = async () =>
+    value(await commands.inspectCheckout.run(registry, { environmentId, input: { projectId } }));
+  const run = async (operation: () => Promise<void>) => {
+    if (state.busy || !available()) return;
+    update({ busy: true, error: null, actualGeneration: null });
+    try {
+      await operation();
+    } catch (error) {
+      const failure = isLibraryError(error) ? error : null;
+      update({
+        error:
+          failure?.reason ?? (isAuthorizationError(error) ? "access-denied" : "request-failed"),
+        actualGeneration: failure?.actualGeneration ?? null,
+      });
+      // Show what changed, so a retry names the generation now on disk.
+      if (failure?.reason === "lock-changed") update({ pin: await inspect().catch(() => null) });
+    } finally {
+      update({ busy: false });
+    }
+  };
+  return {
+    getSnapshot: () => state,
+    subscribe: (listener: () => void) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    refresh: () =>
+      run(async () => {
+        update({ pin: await inspect() });
+      }),
+    writeLock: () =>
+      run(async () => {
+        const pin = state.pin;
+        if (checkoutLockAction(pin) === null || pin?.lockGeneration == null) return;
+        update({
+          pin: value(
+            await commands.writeCheckoutLock.run(registry, {
+              environmentId,
+              input: { projectId, expectedGeneration: pin.lockGeneration },
+            }),
+          ),
+        });
+      }),
+  };
+}

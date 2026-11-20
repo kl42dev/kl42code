@@ -2,6 +2,7 @@ import * as LibraryPeerReceiver from "./library/LibraryPeerReceiver.ts";
 import * as LibraryTransfer from "./library/LibraryTransfer.ts";
 import * as LibraryHttp from "./library/http.ts";
 import * as LibraryManagement from "./library/LibraryManagement.ts";
+import * as LibraryCheckoutSelection from "./library/LibraryCheckoutSelection.ts";
 import * as PackageLibrary from "./library/PackageLibrary.ts";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import type { RelayManagedEndpointRuntimeConfig } from "@t3tools/contracts/relay";
@@ -629,6 +630,7 @@ const layerOrchestrationV2Runtime = RuntimeLayer.layerProduction.pipe(
 );
 
 const layerLibraryManagement = LibraryManagement.layer.pipe(
+  Layer.provide(LibraryCheckoutSelection.layer),
   Layer.provide(PackageLibrary.layer),
   Layer.provide(RuntimeLayer.layerProjectService),
 );

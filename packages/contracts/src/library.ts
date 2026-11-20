@@ -411,7 +411,7 @@ export const LibraryRepositoryDeclaration = Schema.Struct({
   selection: Schema.Array(LibrarySelectionEntry)
     .annotate({
       description:
-        "Exact package revisions (and optionally components) agents in this checkout use. A project selection saved in T3 Code overrides it. Requires t3.library.lock.json and the revisions in the environment's library; nothing is downloaded.",
+        "Exact package revisions (and optionally components) agents in this checkout use, in place of the project selection saved in T3 Code. Requires a current t3.library.lock.json and the revisions in the environment's library; nothing is downloaded. Remove the key to use the saved selection.",
     })
     .check(Schema.isMaxLength(1024)),
 }).annotate({

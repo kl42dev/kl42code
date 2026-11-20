@@ -6,6 +6,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as ProjectService from "../project/ProjectService.ts";
+import * as LibraryCheckoutSelection from "./LibraryCheckoutSelection.ts";
 import { checkPortableFiles } from "./libraryPortable.ts";
 import * as PackageLibrary from "./PackageLibrary.ts";
 
@@ -13,7 +14,7 @@ import * as PackageLibrary from "./PackageLibrary.ts";
 const wireError = (error: {
   readonly _tag: string;
   readonly reason?: unknown;
-  readonly actualGeneration?: number;
+  readonly actualGeneration?: number | undefined;
   readonly conflicts?: LibraryRpc.LibraryOperationError["conflicts"];
 }) => {
   switch (error._tag) {
@@ -37,6 +38,15 @@ const wireError = (error: {
     case "LibraryRevisionCorruptError":
     case "LibraryComponentNotFoundError":
       return new LibraryRpc.LibraryOperationError({ reason: "revision-unavailable" });
+    case "LibraryRepositoryLockError":
+      return error.reason === "generation-stale" || error.reason === "write-in-progress"
+        ? new LibraryRpc.LibraryOperationError({
+            reason: "lock-changed",
+            ...(error.actualGeneration === undefined
+              ? {}
+              : { actualGeneration: error.actualGeneration }),
+          })
+        : new LibraryRpc.LibraryOperationError({ reason: "lock-unwritable" });
     case "LibrarySourceInvalidError":
       return new LibraryRpc.LibraryOperationError({
         reason: error.reason === "unsupported-platform" ? "import-unsupported" : "source-invalid",
@@ -90,6 +100,14 @@ export class LibraryManagement extends Context.Service<
     readonly commitSelection: (
       input: Input<typeof LibraryRpc.LibraryCommitInput>,
     ) => Effect.Effect<LibraryRpc.LibraryProjectSelection, LibraryRpc.LibraryOperationError>;
+    /** The project's registered checkout: which selection its sessions use and its lock state. */
+    readonly inspectCheckout: (
+      input: Input<typeof LibraryRpc.LibraryProjectInput>,
+    ) => Effect.Effect<LibraryRpc.LibraryCheckoutPin, LibraryRpc.LibraryOperationError>;
+    /** Regenerates only the checkout's lock from its t3.json declaration; never edits t3.json. */
+    readonly writeCheckoutLock: (
+      input: Input<typeof LibraryRpc.LibraryCheckoutLockInput>,
+    ) => Effect.Effect<LibraryRpc.LibraryCheckoutPin, LibraryRpc.LibraryOperationError>;
   }
 >()("t3/library/LibraryManagement") {}
 
@@ -117,6 +135,7 @@ const inspectionView = (inspection: LibrarySourceInspection): LibraryRpc.Library
 const make = Effect.gen(function* () {
   const library = yield* PackageLibrary.PackageLibrary;
   const projects = yield* ProjectService.ProjectService;
+  const checkouts = yield* LibraryCheckoutSelection.LibraryCheckoutSelection;
   const requireProject = Effect.fn("LibraryManagement.requireProject")(function* (
     projectId: ProjectId,
   ) {
@@ -129,6 +148,7 @@ const make = Effect.gen(function* () {
       );
     if (Option.isNone(project))
       return yield* new LibraryRpc.LibraryOperationError({ reason: "project-unavailable" });
+    return project.value;
   });
   const readRevision = Effect.fn("LibraryManagement.readRevision")(function* (
     input: Input<typeof LibraryRpc.LibraryRevisionInput>,
@@ -184,6 +204,20 @@ const make = Effect.gen(function* () {
     commitSelection: Effect.fn("LibraryManagement.commitSelection")(function* (input) {
       yield* requireProject(input.projectId);
       return yield* library.applyProjectSelection(input).pipe(Effect.mapError(wireError));
+    }),
+    inspectCheckout: Effect.fn("LibraryManagement.inspectCheckout")(function* (input) {
+      const { workspaceRoot } = yield* requireProject(input.projectId);
+      return yield* checkouts
+        .inspectCheckout({ projectId: input.projectId, cwd: workspaceRoot })
+        .pipe(Effect.mapError(wireError));
+    }),
+    writeCheckoutLock: Effect.fn("LibraryManagement.writeCheckoutLock")(function* (input) {
+      const { workspaceRoot } = yield* requireProject(input.projectId);
+      const target = { projectId: input.projectId, cwd: workspaceRoot };
+      yield* checkouts
+        .writeRepositoryLock({ ...target, expectedGeneration: input.expectedGeneration })
+        .pipe(Effect.mapError(wireError));
+      return yield* checkouts.inspectCheckout(target).pipe(Effect.mapError(wireError));
     }),
   });
 });

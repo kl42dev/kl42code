@@ -623,6 +623,10 @@
       "types": "./src/state/library.ts",
       "default": "./src/state/library.ts"
     },
+    "./state/libraryCheckout": {
+      "types": "./src/state/libraryCheckout.ts",
+      "default": "./src/state/libraryCheckout.ts"
+    },
     "./state/libraryWorkflow": {
       "types": "./src/state/libraryWorkflow.ts",
       "default": "./src/state/libraryWorkflow.ts"

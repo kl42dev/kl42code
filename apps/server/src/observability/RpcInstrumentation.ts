@@ -188,6 +188,8 @@ const RPC_AGGREGATES = {
   [WS_METHODS.libraryGetSelection]: "library",
   [WS_METHODS.libraryPreviewSelection]: "library",
   [WS_METHODS.libraryCommitSelection]: "library",
+  [WS_METHODS.libraryInspectCheckout]: "library",
+  [WS_METHODS.libraryWriteCheckoutLock]: "library",
   [WS_METHODS.projectSetupInspect]: "projectSetup",
   [WS_METHODS.projectSetupPreview]: "projectSetup",
   [WS_METHODS.projectSetupApply]: "projectSetup",

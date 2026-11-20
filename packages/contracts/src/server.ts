@@ -691,6 +691,8 @@ export type ServerEventLoopStall = typeof ServerEventLoopStall.Type;
 export const ServerConfig = Schema.Struct({
   libraryPortable: Schema.optionalKey(Schema.Literal(1)),
   libraryManagement: Schema.optionalKey(Schema.Literal(1)),
+  /** Serves `library.inspectCheckout` and `library.writeCheckoutLock`; older servers omit it. */
+  libraryCheckoutLock: Schema.optionalKey(Schema.Literal(1)),
   environment: ExecutionEnvironmentDescriptor,
   auth: ServerAuthDescriptor,
   cwd: TrimmedNonEmptyString,

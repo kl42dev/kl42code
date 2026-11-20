@@ -13,6 +13,7 @@ import * as ServerConfig from "../config.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as PackageLibrary from "./PackageLibrary.ts";
 import * as LibraryManagement from "./LibraryManagement.ts";
+import * as LibraryCheckoutSelection from "./LibraryCheckoutSelection.ts";
 
 const project = ProjectId.make("synthetic-project");
 const other = ProjectId.make("other-project");
@@ -21,6 +22,7 @@ const projects = Layer.succeed(ProjectService.ProjectService, {
     Effect.succeed(id === project || id === other ? Option.some({ id }) : Option.none()),
 } as unknown as ProjectService.ProjectService["Service"]);
 const layer = LibraryManagement.layer.pipe(
+  Layer.provideMerge(LibraryCheckoutSelection.layer),
   Layer.provideMerge(PackageLibrary.layer),
   Layer.provide(projects),
   Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-library-workflows-" })),
@@ -248,5 +250,75 @@ describe("LibraryManagement", () => {
           });
         }
       }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("pins the project's own checkout and regenerates only its lock", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const library = yield* PackageLibrary.PackageLibrary;
+      const root = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "library-checkout-" }),
+      );
+      const service = yield* LibraryManagement.LibraryManagement.pipe(
+        Effect.provide(
+          Layer.fresh(LibraryManagement.layer).pipe(
+            Layer.provide(
+              Layer.succeed(ProjectService.ProjectService, {
+                getById: (id: ProjectId) =>
+                  Effect.succeed(
+                    id === project ? Option.some({ id, workspaceRoot: root }) : Option.none(),
+                  ),
+              } as unknown as ProjectService.ProjectService["Service"]),
+            ),
+          ),
+        ),
+      );
+      const imported = yield* library.importDirectory({ sourcePath: yield* source() });
+      const t3Json = `{\n  // team\n  "defaultThreadEnvMode": "worktree",\n  "library": { "selection": [${JSON.stringify(
+        { packageId: imported.revision.packageId, revisionId: imported.revision.revisionId },
+      )}] },\n}\n`;
+      yield* fs.writeFileString(path.join(root, "t3.json"), t3Json);
+      const input = { projectId: project };
+
+      expect(yield* service.inspectCheckout(input)).toMatchObject({
+        applies: "repository",
+        status: "missing",
+        lockGeneration: 0,
+      });
+      const written = yield* service.writeCheckoutLock({ ...input, expectedGeneration: 0 });
+      expect(written).toMatchObject({ applies: "repository", status: "valid", lockGeneration: 1 });
+      expect(written.locked.map((component) => component.componentId)).toEqual([
+        "review",
+        "support",
+      ]);
+      expect(yield* fs.readFileString(path.join(root, "t3.json"))).toBe(t3Json);
+
+      const stale = yield* service
+        .writeCheckoutLock({ ...input, expectedGeneration: 0 })
+        .pipe(Effect.flip);
+      expect(stale).toMatchObject({ reason: "lock-changed", actualGeneration: 1 });
+      expect(JSON.stringify(stale)).not.toContain(root);
+
+      // Removing the declaration is the way back to the environment selection.
+      yield* fs.writeFileString(path.join(root, "t3.json"), "{}\n");
+      expect(yield* service.inspectCheckout(input)).toMatchObject({
+        applies: "none",
+        status: "absent",
+      });
+      expect(
+        yield* service.writeCheckoutLock({ ...input, expectedGeneration: 1 }).pipe(Effect.flip),
+      ).toMatchObject({ reason: "lock-unwritable" });
+
+      const missing = { projectId: other };
+      for (const operation of [
+        service.inspectCheckout(missing).pipe(Effect.asVoid),
+        service.writeCheckoutLock({ ...missing, expectedGeneration: 0 }).pipe(Effect.asVoid),
+      ]) {
+        expect(yield* operation.pipe(Effect.flip)).toMatchObject({
+          reason: "project-unavailable",
+        });
+      }
+    }).pipe(Effect.provide(layer), Effect.scoped),
   );
 });

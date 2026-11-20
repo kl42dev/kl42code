@@ -479,6 +479,8 @@ export const WS_METHODS = {
   libraryGetSelection: "library.getSelection",
   libraryPreviewSelection: "library.previewSelection",
   libraryCommitSelection: "library.commitSelection",
+  libraryInspectCheckout: "library.inspectCheckout",
+  libraryWriteCheckoutLock: "library.writeCheckoutLock",
   projectSetupInspect: "projectSetup.inspect",
   projectSetupPreview: "projectSetup.preview",
   projectSetupApply: "projectSetup.apply",
@@ -1678,6 +1680,16 @@ const WsLibraryCommitSelectionRpc = Rpc.make(WS_METHODS.libraryCommitSelection, 
   success: LibraryRpc.LibraryProjectSelection,
   error: Schema.Union([LibraryRpc.LibraryOperationError, EnvironmentAuthorizationError]),
 });
+const WsLibraryInspectCheckoutRpc = Rpc.make(WS_METHODS.libraryInspectCheckout, {
+  payload: LibraryRpc.LibraryProjectInput,
+  success: LibraryRpc.LibraryCheckoutPin,
+  error: Schema.Union([LibraryRpc.LibraryOperationError, EnvironmentAuthorizationError]),
+});
+const WsLibraryWriteCheckoutLockRpc = Rpc.make(WS_METHODS.libraryWriteCheckoutLock, {
+  payload: LibraryRpc.LibraryCheckoutLockInput,
+  success: LibraryRpc.LibraryCheckoutPin,
+  error: Schema.Union([LibraryRpc.LibraryOperationError, EnvironmentAuthorizationError]),
+});
 
 const WsProjectSetupInspectRpc = Rpc.make(WS_METHODS.projectSetupInspect, {
   payload: ProjectSetupInspectInput,
@@ -2578,6 +2590,8 @@ export const WsRpcGroup = RpcGroup.make(
   WsLibraryGetSelectionRpc,
   WsLibraryPreviewSelectionRpc,
   WsLibraryCommitSelectionRpc,
+  WsLibraryInspectCheckoutRpc,
+  WsLibraryWriteCheckoutLockRpc,
   WsProjectSetupInspectRpc,
   WsProjectSetupPreviewRpc,
   WsProjectSetupApplyRpc,

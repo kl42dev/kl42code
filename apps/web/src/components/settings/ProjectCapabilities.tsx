@@ -1,4 +1,5 @@
 import { ProjectLibrary } from "./ProjectLibrary";
+import { LibraryCheckoutPin } from "./LibraryCheckoutPin";
 import { useAtomValue } from "@effect/atom-react";
 import {
   observedProjectSkills,
@@ -101,6 +102,12 @@ function CheckoutCapabilities({
       </div>
       <ProjectLibrary
         key={`${environmentId}:${projectId}`}
+        environmentId={environmentId}
+        projectId={projectId}
+        connected={connected}
+      />
+      <LibraryCheckoutPin
+        key={`pin:${environmentId}:${projectId}`}
         environmentId={environmentId}
         projectId={projectId}
         connected={connected}
