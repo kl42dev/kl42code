@@ -13,10 +13,14 @@ import {
   WsConnectUserId,
 } from "@t3tools/contracts/wsConnectAuth";
 import * as ByteSize from "effect/ByteSize";
+import * as Clock from "effect/Clock";
+import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
@@ -27,6 +31,8 @@ import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as HttpApi from "effect/http-api/HttpApi";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
+import * as IpNetwork from "effect/net/IpNetwork";
+import * as NetAddress from "effect/net/NetAddress";
 
 import * as RelayConfiguration from "../Config.ts";
 import * as RelayDb from "../db.ts";
@@ -41,6 +47,10 @@ import {
 import * as LocalAuth from "./LocalAuth.ts";
 
 const AUTH_BODY_LIMIT = 4 * 1024;
+const LOGIN_BODY_READERS = 8;
+const LOGIN_WINDOW_MS = 60_000;
+const LOGIN_ATTEMPTS_PER_SOURCE = 8;
+const LOGIN_SOURCE_LIMIT = 4096;
 const MAX_BODY_SIZE = ByteSize.bytes(CONNECT_REGISTRY_LIMITS.requestBodyBytes);
 const NO_STORE = { "cache-control": "no-store" };
 const routerApi = HttpApi.make("RelayApi").add(RelayApi.groups.registry);
@@ -49,7 +59,10 @@ const jsonDecoder = <S extends Schema.Decoder<unknown>>(schema: S) =>
   Schema.decodeEffect(Schema.fromJsonString(schema), { onExcessProperty: "error" });
 
 const body = Effect.fn("wsConnect.http.identityBody")(
-  function* <A>(decode: (input: string) => Effect.Effect<A, Schema.SchemaError>) {
+  function* <A>(
+    decode: (input: string) => Effect.Effect<A, Schema.SchemaError>,
+    _timeout?: Duration.Input,
+  ) {
     const request = yield* HttpServerRequest.HttpServerRequest;
     if (Number(request.headers["content-length"]) > AUTH_BODY_LIMIT) {
       return yield* new LocalAuth.LocalAuthError({ code: "request_too_large" });
@@ -82,13 +95,16 @@ const body = Effect.fn("wsConnect.http.identityBody")(
       Effect.mapError(() => new LocalAuth.LocalAuthError({ code: "invalid_input" })),
     );
   },
-  Effect.timeoutOrElse({
-    duration: "10 seconds",
-    orElse: () => Effect.fail(new LocalAuth.LocalAuthError({ code: "invalid_input" })),
-  }),
+  (read, _decode, duration = "10 seconds") =>
+    read.pipe(
+      Effect.timeoutOrElse({
+        duration,
+        orElse: () => Effect.fail(new LocalAuth.LocalAuthError({ code: "invalid_input" })),
+      }),
+    ),
 );
 
-const loginBody = body(jsonDecoder(WsConnectLoginRequest));
+const loginBody = body(jsonDecoder(WsConnectLoginRequest), "2 seconds");
 const createUserBody = body(jsonDecoder(WsConnectCreateUserRequest));
 const changePasswordBody = body(jsonDecoder(WsConnectChangePasswordRequest));
 const resetPasswordBody = body(jsonDecoder(WsConnectResetPasswordRequest));
@@ -120,21 +136,86 @@ const authenticatedBearer = Effect.fn("wsConnect.http.authenticatedBody")(functi
   return token;
 });
 
+const parseIp = (value: string | undefined) => {
+  if (value === undefined) return undefined;
+  const parsed = NetAddress.ipFromString(value);
+  return Result.isSuccess(parsed) ? NetAddress.toCanonical(parsed.success) : undefined;
+};
+
+const loginSource = (
+  request: HttpServerRequest.HttpServerRequest,
+  trustedProxy: NetAddress.IpAddress | undefined,
+) => {
+  const peer = parseIp(Option.getOrUndefined(request.peerAddress));
+  const address =
+    peer && Equal.equals(peer, trustedProxy)
+      ? (parseIp(request.headers["x-real-ip"]) ?? peer)
+      : peer;
+  if (!address) return "unknown";
+  return NetAddress.isIpv6Address(address)
+    ? IpNetwork.format(IpNetwork.fromAddressUnsafe(address, 64))
+    : NetAddress.formatIp(address);
+};
+
+const layerLoginRoute = (trustedProxy: NetAddress.IpAddress | undefined) =>
+  HttpRouter.use(
+    Effect.fnUntraced(function* (router) {
+      const auth = yield* LocalAuth.LocalAuth;
+      const bodyReaders = yield* Semaphore.make(LOGIN_BODY_READERS);
+      const attempts = new Map<string, number>();
+      let windowStart = 0;
+
+      const admittedBody = bodyReaders.withPermitsIfAvailable(1)(
+        Effect.gen(function* () {
+          const request = yield* HttpServerRequest.HttpServerRequest;
+          const now = yield* Clock.currentTimeMillis;
+          if (now < windowStart || now - windowStart >= LOGIN_WINDOW_MS) {
+            windowStart = now;
+            attempts.clear();
+          }
+          const source = loginSource(request, trustedProxy);
+          const prior = attempts.get(source) ?? 0;
+          if (prior >= LOGIN_ATTEMPTS_PER_SOURCE) {
+            return yield* new LocalAuth.LocalAuthError({ code: "rate_limited" });
+          }
+          if (prior === 0 && attempts.size >= LOGIN_SOURCE_LIMIT) {
+            // Eviction leaves new sources eligible even when the table fills.
+            const oldest = attempts.keys().next();
+            if (!oldest.done) attempts.delete(oldest.value);
+          }
+          attempts.set(source, prior + 1);
+          return yield* loginBody;
+        }),
+      );
+
+      yield* router.add(
+        "POST",
+        WS_CONNECT_AUTH_PATHS.login,
+        Effect.gen(function* () {
+          const admitted = yield* admittedBody;
+          if (Option.isNone(admitted)) return authErrorResponse("rate_limited", 1);
+          const { username, password } = admitted.value;
+          return sessionGrantResponse(
+            yield* auth.login({ username, password: Redacted.make(password) }),
+          );
+        }).pipe(
+          mapAuthErrors,
+          // Early rejections must not leave a slow upload occupying a Node connection.
+          Effect.map((response) =>
+            [400, 413, 429].includes(response.status)
+              ? HttpServerResponse.setHeader(response, "connection", "close")
+              : response,
+          ),
+        ),
+      );
+    }),
+  );
+
 const layerIdentityRoutes = HttpRouter.use(
   Effect.fnUntraced(function* (router) {
     const auth = yield* LocalAuth.LocalAuth;
     const authenticated = authenticatedBearer(auth);
     const authenticatedAdmin = authenticatedBearer(auth, true);
-    yield* router.add(
-      "POST",
-      WS_CONNECT_AUTH_PATHS.login,
-      Effect.gen(function* () {
-        const { username, password } = yield* loginBody;
-        return sessionGrantResponse(
-          yield* auth.login({ username, password: Redacted.make(password) }),
-        );
-      }).pipe(mapAuthErrors),
-    );
     yield* router.add(
       "GET",
       WS_CONNECT_AUTH_PATHS.session,
@@ -279,31 +360,34 @@ const cors = HttpMiddleware.cors({
   maxAge: 600,
 });
 
-const layerHttpPolicy = HttpRouter.middleware(
+const layerRequestLimit = HttpRouter.middleware(
   Effect.map(
     Semaphore.make(32),
     (requests) =>
       <E, R>(app: Effect.Effect<HttpServerResponse.HttpServerResponse, E, R>) =>
-        cors(
-          requests
-            .withPermitsIfAvailable(1)(
-              app.pipe(Effect.provideService(HttpIncomingMessage.MaxBodySize, MAX_BODY_SIZE)),
-            )
-            .pipe(
-              Effect.map(Option.getOrElse(() => authErrorResponse("rate_limited"))),
-              Effect.map(HttpServerResponse.setHeaders(NO_STORE)),
-              Effect.tap((response) =>
-                Effect.gen(function* () {
-                  const request = yield* HttpServerRequest.HttpServerRequest;
-                  yield* Effect.logInfo("WS Connect HTTP response", {
-                    method: request.method,
-                    status: response.status,
-                  });
-                }),
-              ),
-            ),
-        ),
+        requests
+          .withPermitsIfAvailable(1)(app)
+          .pipe(Effect.map(Option.getOrElse(() => authErrorResponse("rate_limited")))),
   ),
+).layer;
+
+const layerHttpPolicy = HttpRouter.middleware(
+  (app) =>
+    cors(
+      app.pipe(
+        Effect.provideService(HttpIncomingMessage.MaxBodySize, MAX_BODY_SIZE),
+        Effect.map(HttpServerResponse.setHeaders(NO_STORE)),
+        Effect.tap((response) =>
+          Effect.gen(function* () {
+            const request = yield* HttpServerRequest.HttpServerRequest;
+            yield* Effect.logInfo("WS Connect HTTP response", {
+              method: request.method,
+              status: response.status,
+            });
+          }),
+        ),
+      ),
+    ),
   { global: true },
 );
 
@@ -312,12 +396,16 @@ const authForRequests = Layer.effect(LocalAuth.LocalAuth, LocalAuth.LocalAuth);
 
 export const makeSelfHostedRoutes = <A = never, E = never, R = never>(options?: {
   readonly additionalRoutes?: Layer.Layer<A, E, R>;
+  readonly trustedProxy?: NetAddress.IpAddress | undefined;
 }) =>
   Layer.mergeAll(
-    layerRegistryRoutes,
-    layerIdentityRoutes,
-    layerHealthRoute,
-    layerNotFoundRoute,
+    Layer.mergeAll(
+      layerRegistryRoutes,
+      layerIdentityRoutes,
+      layerHealthRoute,
+      layerNotFoundRoute,
+      options?.additionalRoutes ?? Layer.empty,
+    ).pipe(Layer.provide(layerRequestLimit)),
+    layerLoginRoute(options?.trustedProxy),
     layerHttpPolicy,
-    options?.additionalRoutes ?? Layer.empty,
   ).pipe(HttpRouter.provideRequest(authForRequests));

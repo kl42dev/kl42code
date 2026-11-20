@@ -26,13 +26,13 @@ const statuses: Record<WsConnectError["code"], number> = {
   internal_error: 500,
 };
 
-export const authErrorResponse = (code: WsConnectError["code"]) =>
+export const authErrorResponse = (code: WsConnectError["code"], retryAfterSeconds = 60) =>
   HttpServerResponse.jsonUnsafe({ code } satisfies WsConnectError, {
     status: statuses[code],
     headers: {
       "cache-control": "no-store",
       ...(statuses[code] === 401 ? { "www-authenticate": "Bearer" } : {}),
-      ...(code === "rate_limited" ? { "retry-after": "60" } : {}),
+      ...(code === "rate_limited" ? { "retry-after": String(retryAfterSeconds) } : {}),
     },
   });
 
@@ -43,7 +43,7 @@ const internalError = Effect.logError("WS Connect identity operation failed").pi
 const handleAuthError = (error: LocalAuth.Failure) =>
   error._tag === "LocalAuthSystemError" || error.code === "bootstrap_already_completed"
     ? internalError
-    : Effect.succeed(authErrorResponse(error.code));
+    : Effect.succeed(authErrorResponse(error.code, error.retryAfterSeconds));
 
 export const mapAuthErrors = <R>(
   effect: Effect.Effect<HttpServerResponse.HttpServerResponse, LocalAuth.Failure, R>,

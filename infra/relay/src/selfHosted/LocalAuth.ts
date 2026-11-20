@@ -28,6 +28,7 @@ import { wsConnectSessions, wsConnectUsers } from "../persistence/wsConnectAuthS
 
 export class LocalAuthError extends Schema.TaggedError<LocalAuthError>()("LocalAuthError", {
   code: Schema.Union([WsConnectErrorCode, Schema.Literal("bootstrap_already_completed")]),
+  retryAfterSeconds: Schema.optionalKey(Schema.Number),
 }) {
   override get message() {
     return "WS Connect identity request rejected";
@@ -157,7 +158,8 @@ const persisted =
 
 const make = Effect.gen(function* () {
   const db = yield* RelayDb.RelayDb;
-  const kdf = yield* Semaphore.make(2);
+  const loginWork = yield* Semaphore.make(1);
+  const passwordWork = yield* Semaphore.make(2);
   const sessionLookups = yield* Semaphore.make(8);
   const dummyHash = `scrypt-v1:${NodeCrypto.randomBytes(16).toString("base64url")}:${NodeCrypto.randomBytes(32).toString("base64url")}`;
   const attempts = new Map<string, number>();
@@ -168,7 +170,7 @@ const make = Effect.gen(function* () {
     key: string,
     operation: Effect.Effect<A, E, R>,
   ) {
-    const started = yield* kdf.withPermitsIfAvailable(1)(
+    const started = yield* passwordWork.withPermitsIfAvailable(1)(
       Effect.gen(function* () {
         const now = yield* Clock.currentTimeMillis;
         if (now < windowStart || now - windowStart >= 60_000) {
@@ -311,37 +313,40 @@ const make = Effect.gen(function* () {
     return account;
   }, persisted("bootstrapAdmin"));
 
-  const login = Effect.fn("wsConnect.auth.login")(function* (input: PasswordLogin) {
-    if (!isUsername(input.username) || !isPassword(Redacted.value(input.password))) {
-      return yield* new LocalAuthError({ code: "invalid_input" });
-    }
-    const verified = yield* withPasswordAttempt(
-      `login:${input.username}`,
-      Effect.gen(function* () {
-        const [candidate] = yield* db
-          .select()
-          .from(wsConnectUsers)
-          .where(eq(wsConnectUsers.username, input.username));
-        const matched = yield* verifyPassword(
-          input.password,
-          candidate?.enabled ? candidate.passwordHash : dummyHash,
-        );
-        if (!candidate?.enabled || !matched) {
-          return yield* new LocalAuthError({ code: "invalid_credentials" });
-        }
-        return candidate;
-      }),
-    );
-    return yield* db.$client.withTransaction(
-      Effect.gen(function* () {
-        const current = yield* lockUser(verified.userId);
-        if (!current?.enabled || current.passwordHash !== verified.passwordHash) {
-          return yield* new LocalAuthError({ code: "invalid_credentials" });
-        }
-        return yield* issueSession(current);
-      }),
-    );
-  }, persisted("login"));
+  const login = Effect.fn("wsConnect.auth.login")(
+    function* (input: PasswordLogin) {
+      if (!isUsername(input.username) || !isPassword(Redacted.value(input.password))) {
+        return yield* new LocalAuthError({ code: "invalid_input" });
+      }
+      const [candidate] = yield* db
+        .select()
+        .from(wsConnectUsers)
+        .where(eq(wsConnectUsers.username, input.username));
+      const matched = yield* verifyPassword(
+        input.password,
+        candidate?.enabled ? candidate.passwordHash : dummyHash,
+      );
+      if (!candidate?.enabled || !matched) {
+        return yield* new LocalAuthError({ code: "invalid_credentials" });
+      }
+      return yield* db.$client.withTransaction(
+        Effect.gen(function* () {
+          const current = yield* lockUser(candidate.userId);
+          if (!current?.enabled || current.passwordHash !== candidate.passwordHash) {
+            return yield* new LocalAuthError({ code: "invalid_credentials" });
+          }
+          return yield* issueSession(current);
+        }),
+      );
+    },
+    loginWork.withPermitsIfAvailable(1),
+    Effect.flatMap((result) =>
+      Effect.fromOption(result).pipe(
+        Effect.mapError(() => new LocalAuthError({ code: "rate_limited", retryAfterSeconds: 1 })),
+      ),
+    ),
+    persisted("login"),
+  );
 
   const session = Effect.fn("wsConnect.auth.session")(function* (token: Secret) {
     const { account, expiresAt } = yield* authenticate(token);

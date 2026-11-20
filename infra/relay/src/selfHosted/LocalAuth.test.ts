@@ -1,8 +1,11 @@
 import { describe, expect, it } from "@effect/vitest";
 import { sql } from "drizzle-orm";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
+import * as Statement from "effect/sql/Statement";
 
 import * as RelayDb from "../db.ts";
 import * as Database from "./Database.ts";
@@ -15,7 +18,7 @@ const reset = Redacted.make("test reset passphrase");
 const admin = { username: "test-admin", password: initial };
 const member = { username: "test-member", password: initial };
 
-const withDatabase = <A, E>(test: Effect.Effect<A, E, RelayDb.RelayDb>) =>
+const withDatabase = <A, E, R>(test: Effect.Effect<A, E, R>) =>
   Database.migrate.pipe(Effect.andThen(test), Effect.provide(layerTestDatabase));
 
 const makeAuth = Effect.service(LocalAuth.LocalAuth).pipe(Effect.provide(LocalAuth.layer));
@@ -157,18 +160,43 @@ describe("LocalAuth", () => {
       ),
   );
 
-  it.live("bounds repeated password attempts, including attempts at unknown accounts", () =>
+  it.effect("bounds in-flight login work without holding the authenticated password capacity", () =>
     withDatabase(
       Effect.gen(function* () {
         const auth = yield* makeAuth;
-        for (let attempt = 0; attempt < 8; attempt++) {
-          expect(yield* Effect.result(auth.login(member))).toMatchObject({
-            failure: { code: "invalid_credentials" },
-          });
-        }
+        yield* auth.bootstrapAdmin(admin);
+        const signedIn = yield* auth.login(admin);
+        const memberUser = yield* auth.createUser(signedIn.accessToken, member);
+        const memberSession = yield* auth.login(member);
+        const querying = yield* Deferred.make<void>();
+        const pending = yield* auth.login({ ...member, username: "test-unknown" }).pipe(
+          Effect.provideService(Statement.CurrentTransformer, () =>
+            Deferred.succeed(querying, undefined).pipe(Effect.andThen(Effect.never)),
+          ),
+          Effect.forkScoped,
+        );
+        yield* Deferred.await(querying);
+
         expect(yield* Effect.result(auth.login(member))).toMatchObject({
-          failure: { code: "rate_limited" },
+          failure: { code: "rate_limited", retryAfterSeconds: 1 },
         });
+        const [created, changed] = yield* Effect.all(
+          [
+            auth.createUser(signedIn.accessToken, { ...member, username: "test-other" }),
+            auth.changePassword(memberSession.accessToken, {
+              currentPassword: initial,
+              newPassword: replacement,
+            }),
+          ],
+          { concurrency: "unbounded" },
+        );
+        expect(created.username).toBe("test-other");
+        expect(changed.account.userId).toBe(memberUser.userId);
+        yield* auth.resetPassword(signedIn.accessToken, memberUser.userId, reset);
+        yield* Fiber.interrupt(pending);
+        expect((yield* auth.login({ ...member, password: reset })).account.userId).toBe(
+          memberUser.userId,
+        );
       }),
     ),
   );
