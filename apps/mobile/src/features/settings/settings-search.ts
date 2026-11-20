@@ -12,6 +12,10 @@ const SETTINGS_SEARCH_TERMS = {
     "add environment",
     "remote",
     "tailscale",
+    "connect registry",
+    "publish package",
+    "pull revision",
+    "registered projects",
   ],
   SettingsNotifications: ["push", "alerts", "live activity", "agent activity"],
   SettingsAppearance: [
