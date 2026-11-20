@@ -90,6 +90,11 @@ export const ProviderLibraryRuntime = Schema.Union([
 ]);
 export type ProviderLibraryRuntime = typeof ProviderLibraryRuntime.Type;
 
+export interface ProviderAdapterThreadAdmission {
+  readonly cwd: string | null;
+  readonly library: ProviderLibraryRuntime | undefined;
+}
+
 export const ProviderAdapterV2RuntimePolicy = Schema.Struct({
   runtimeMode: RuntimeMode,
   interactionMode: ProviderInteractionMode,
@@ -580,12 +585,11 @@ export interface ProviderAdapterV2OpenSessionInput {
   readonly initialNativeThreadId?: string;
   readonly initialProviderItemIdentityVersion?: 2;
   /**
-   * Set only by the provider session manager: the Library an app thread is admitted with in this
-   * live session. Calls without a runtime policy that can still load a thread natively use it.
+   * Supplies the target app thread's checkout and pinned Library when a native load has no policy.
    */
-  readonly admittedLibrary?: (
+  readonly admittedThread?: (
     threadId: ThreadId,
-  ) => Effect.Effect<ProviderLibraryRuntime | undefined, ProviderAdapterProtocolError>;
+  ) => Effect.Effect<ProviderAdapterThreadAdmission | undefined, ProviderAdapterProtocolError>;
 }
 
 export interface ProviderAdapterV2EnsureThreadInput {

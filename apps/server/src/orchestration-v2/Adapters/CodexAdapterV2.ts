@@ -1530,7 +1530,7 @@ function codexThreadRuntimeParams(input: {
   readonly threadId: ThreadId | null;
   readonly mcpSession: McpProviderSession.McpProviderSessionConfig | undefined;
   readonly modelSelection?: { readonly model: string };
-  readonly runtimePolicy?: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
+  readonly cwd: string | null;
   /** This app-server's Library projection; its servers are thread config, never `config.toml`. */
   readonly library?: CodexLibrary | undefined;
 }): {
@@ -1548,7 +1548,7 @@ function codexThreadRuntimeParams(input: {
           http_headers: { Authorization: mcpSession.authorizationHeader },
         };
   return {
-    ...(input.runtimePolicy?.cwd == null ? {} : { cwd: input.runtimePolicy.cwd }),
+    ...(input.cwd === null ? {} : { cwd: input.cwd }),
     ...(input.modelSelection === undefined ? {} : { model: input.modelSelection.model }),
     config: {
       ...CODEX_THREAD_CONFIG,
@@ -2110,9 +2110,19 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         // refused instead. Native config differs per cwd and can change, so every load checks
         // the cwd it sends.
         const threadRuntimeParams = Effect.fn("CodexAdapterV2.threadRuntimeParams")(function* (
-          params: Parameters<typeof codexThreadRuntimeParams>[0],
+          params: Omit<Parameters<typeof codexThreadRuntimeParams>[0], "cwd" | "library"> & {
+            readonly runtimePolicy?: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
+            readonly fallbackCwd?: string | null;
+          },
         ) {
-          const runtimeParams = codexThreadRuntimeParams({ ...params, library });
+          let cwd = params.runtimePolicy?.cwd ?? params.fallbackCwd ?? null;
+          if (params.runtimePolicy?.cwd == null && input.admittedThread !== undefined) {
+            cwd =
+              params.threadId === null
+                ? null
+                : ((yield* input.admittedThread(params.threadId))?.cwd ?? null);
+          }
+          const runtimeParams = codexThreadRuntimeParams({ ...params, cwd, library });
           if (library === undefined || library.threadMcpServers.length === 0) {
             return runtimeParams;
           }
@@ -7870,7 +7880,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     threadId: providerThread.appThreadId,
                     mcpSession,
                     modelSelection: input.modelSelection,
-                    runtimePolicy: input.runtimePolicy,
+                    fallbackCwd: input.runtimePolicy.cwd,
                   }),
                 ),
                 Effect.flatMap((params) =>
@@ -8925,7 +8935,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     threadId: threadInput.providerThread.appThreadId,
                     mcpSession: yield* readMcpSession(threadInput.providerThread.appThreadId),
                     modelSelection: input.modelSelection,
-                    runtimePolicy: input.runtimePolicy,
+                    fallbackCwd: input.runtimePolicy.cwd,
                   })),
                 });
               }
@@ -9083,7 +9093,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           input.runtimePolicy.library?.harness === "codex"
             ? input.runtimePolicy.library
             : undefined,
-        ...(input.admittedLibrary === undefined ? {} : { admitted: input.admittedLibrary }),
+        ...(input.admittedThread === undefined ? {} : { admitted: input.admittedThread }),
         open: (library) =>
           appServerAdapter.openSession({
             ...input,

@@ -294,13 +294,12 @@ export class ProviderSessionManagerV2 extends Context.Service<
 >()("t3/orchestration-v2/ProviderSessionManager/ProviderSessionManagerV2") {}
 
 /**
- * The Library projection each thread was admitted with in one live session (null: none). It is
- * mutable and shared by every copy of the entry; a thread is re-admitted only after it detaches.
+ * Library admission is shared by every copy of the live entry and pins a selection until detach.
  */
 interface LibraryAdmissions {
   readonly driver: ProviderDriverKind;
   readonly environment: NodeJS.ProcessEnv | undefined;
-  readonly byThread: Map<ThreadId, ProviderAdapter.ProviderLibraryRuntime | null>;
+  readonly byThread: Map<ThreadId, ProviderAdapter.ProviderAdapterThreadAdmission>;
 }
 
 interface LiveSessionEntry {
@@ -463,14 +462,19 @@ export const layerWithOptions = (
       // selection change reaches new sessions and re-attached threads, never a running one.
       // `cwd` is the checkout the admitting call runs in; the project root stands in only for a
       // thread with no checkout of its own.
-      const admitLibrary = Effect.fn("ProviderSessionManager.admitLibrary")(function* (
+      const admitThread = Effect.fn("ProviderSessionManager.admitThread")(function* (
         admitted: LibraryAdmissions,
         threadId: ThreadId,
         cwd: string | null,
       ) {
         if (Option.isNone(libraryPreparation)) return undefined;
         const known = admitted.byThread.get(threadId);
-        if (known !== undefined) return known ?? undefined;
+        if (known !== undefined) {
+          if (cwd === null || known.cwd === cwd) return known;
+          const updated = { ...known, cwd };
+          admitted.byThread.set(threadId, updated);
+          return updated;
+        }
         const thread = yield* projectionStore.getThread(threadId);
         const checkout =
           cwd ??
@@ -486,8 +490,11 @@ export const layerWithOptions = (
           ...(admitted.environment === undefined ? {} : { environment: admitted.environment }),
         });
         // Concurrent first admissions race; the first one pins and every caller gets it.
-        if (!admitted.byThread.has(threadId)) admitted.byThread.set(threadId, library ?? null);
-        return admitted.byThread.get(threadId) ?? undefined;
+        const pinned = admitted.byThread.get(threadId);
+        if (pinned !== undefined) return pinned;
+        const admission = { cwd: checkout, library };
+        admitted.byThread.set(threadId, admission);
+        return admission;
       });
       // Labs flag, read live: Codex per turn (its shared session outlives a toggle), Claude per query.
       // Unreadable settings keep it off.
@@ -2625,8 +2632,8 @@ export const layerWithOptions = (
         ) =>
           (threadId == null
             ? Effect.undefined
-            : admitLibrary(libraryByThread, threadId, policy.cwd)
-          ).pipe(Effect.map((library) => ({ ...policy, library })));
+            : admitThread(libraryByThread, threadId, policy.cwd)
+          ).pipe(Effect.map((admission) => ({ ...policy, library: admission?.library })));
         return {
           ...decorated,
           get providerSession() {
@@ -3182,7 +3189,7 @@ export const layerWithOptions = (
                   });
                 }
                 if (!attached) {
-                  yield* admitLibrary(
+                  yield* admitThread(
                     existing.libraryByThread,
                     input.threadId,
                     input.runtimePolicy.cwd,
@@ -3223,7 +3230,7 @@ export const layerWithOptions = (
                 environment: adapter.launchEnvironment,
                 byThread: new Map(),
               };
-              const library = yield* admitLibrary(
+              const admission = yield* admitThread(
                 libraryByThread,
                 input.threadId,
                 input.runtimePolicy.cwd,
@@ -3259,12 +3266,12 @@ export const layerWithOptions = (
                     threadId: input.threadId,
                     providerSessionId: input.providerSessionId,
                     modelSelection: input.modelSelection,
-                    runtimePolicy: { ...input.runtimePolicy, library },
+                    runtimePolicy: { ...input.runtimePolicy, library: admission?.library },
                     ...(Option.isNone(libraryPreparation)
                       ? {}
                       : {
-                          admittedLibrary: (threadId: ThreadId) =>
-                            admitLibrary(libraryByThread, threadId, null).pipe(
+                          admittedThread: (threadId: ThreadId) =>
+                            admitThread(libraryByThread, threadId, null).pipe(
                               Effect.mapError(
                                 (cause) =>
                                   new ProviderAdapter.ProviderAdapterProtocolError({

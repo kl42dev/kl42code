@@ -250,7 +250,7 @@ describe("makeLibraryRoutedCodexRuntime", () => {
         initial: library("k1"),
         admitted: (threadId) =>
           admissions.has(threadId)
-            ? Effect.succeed(admissions.get(threadId))
+            ? Effect.succeed({ cwd: null, library: admissions.get(threadId) })
             : Effect.fail(
                 new ProviderAdapter.ProviderAdapterProtocolError({
                   driver: DRIVER,

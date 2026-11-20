@@ -601,25 +601,28 @@ describe("CodexAdapterV2 Library projection", () => {
       const plain = yield* loadThread("thread-plain");
       const refused = yield* loadThread("thread-refused");
       const admissions = new Map([
-        ["thread-a", libraryPolicy("a-selection").library],
-        ["thread-b", libraryPolicy("b-selection").library],
-        ["thread-plain", undefined],
+        ["thread-a", { cwd: "/workspace/a", library: libraryPolicy("a-selection").library }],
+        ["thread-b", { cwd: "/workspace/b", library: libraryPolicy("b-selection").library }],
+        ["thread-plain", { cwd: "/workspace/plain", library: undefined }],
       ]);
+      const admittedThread = (threadId: ThreadId) => {
+        const admission = admissions.get(threadId);
+        return admission === undefined
+          ? Effect.fail(
+              new ProviderAdapter.ProviderAdapterProtocolError({
+                driver: "codex" as never,
+                detail: "The thread's Library selection was refused",
+              }),
+            )
+          : Effect.succeed(admission);
+      };
       // After a restart: thread A opened the shared session and the others have only durable rows.
       const runtime = yield* adapter.openSession({
         threadId: ThreadId.make("thread-a"),
         providerSessionId: ProviderSessionId.make("provider-session-after-restart"),
         modelSelection: CODEX_TEST_MODEL_SELECTION,
-        runtimePolicy: libraryPolicy("a-selection"),
-        admittedLibrary: (threadId) =>
-          admissions.has(threadId)
-            ? Effect.succeed(admissions.get(threadId))
-            : Effect.fail(
-                new ProviderAdapter.ProviderAdapterProtocolError({
-                  driver: "codex" as never,
-                  detail: "The thread's Library selection was refused",
-                }),
-              ),
+        runtimePolicy: { ...libraryPolicy("a-selection"), cwd: "/workspace/a" },
+        admittedThread,
       });
       const openerServer = requests.at(-1)!.server;
       requests.length = 0;
@@ -650,6 +653,10 @@ describe("CodexAdapterV2 Library projection", () => {
       assert.deepStrictEqual(
         resumes.map(({ params }) => libraryCwdOf(params)),
         ["/state/library/projections/codex/b-selection/kit", null],
+      );
+      assert.deepStrictEqual(
+        resumes.map(({ params }) => (Predicate.hasProperty(params, "cwd") ? params.cwd : null)),
+        ["/workspace/b", "/workspace/plain"],
       );
       assert.isFalse(resumes.some(({ server }) => server === openerServer));
       assert.notEqual(resumes[0]!.server, resumes[1]!.server);

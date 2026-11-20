@@ -66,8 +66,7 @@ const codexLibraryOf = (library: ProviderAdapter.ProviderLibraryRuntime | undefi
 export const makeLibraryRoutedCodexRuntime = Effect.fn("CodexAdapterV2.makeLibraryRoutedRuntime")(
   function* (input: {
     readonly initial: CodexLibrary | undefined;
-    /** Each app thread's admitted Library; without it, threads loaded elsewhere get none. */
-    readonly admitted?: ProviderAdapter.ProviderAdapterV2OpenSessionInput["admittedLibrary"];
+    readonly admitted?: ProviderAdapter.ProviderAdapterV2OpenSessionInput["admittedThread"];
     /** Opens one app-server and its runtime; it must release them when the scope closes. */
     readonly open: (
       library: CodexLibrary | undefined,
@@ -145,7 +144,9 @@ export const makeLibraryRoutedCodexRuntime = Effect.fn("CodexAdapterV2.makeLibra
     const admittedLibrary = (threadId: ThreadId | null | undefined) =>
       threadId == null || input.admitted === undefined
         ? Effect.undefined
-        : input.admitted(threadId).pipe(Effect.map(codexLibraryOf));
+        : input
+            .admitted(threadId)
+            .pipe(Effect.map((admission) => codexLibraryOf(admission?.library)));
 
     /** Turn calls carry the admitted Library; a thread already loaded stays where it is. */
     const routedForTurn = (

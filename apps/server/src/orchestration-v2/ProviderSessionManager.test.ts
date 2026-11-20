@@ -1297,17 +1297,33 @@ it.effect(
           { call: "start", threadId: threadA, processKey: "a1" },
         ]);
 
-        // Calls without a policy (rollback after a restart) get the target's own admission, not
-        // the opener's; a thread never admitted is admitted in its own checkout first.
-        const admittedLibrary = (yield* Ref.get(opened))?.admittedLibrary;
-        assert.isDefined(admittedLibrary);
-        const keyOf = (library: ProviderAdapter.ProviderLibraryRuntime | undefined) =>
-          library?.harness === "codex" ? library.processKey : null;
-        assert.equal(keyOf(yield* admittedLibrary!(threadA)), "a1");
-        assert.equal(keyOf(yield* admittedLibrary!(threadB)), null);
-        assert.equal(keyOf(yield* admittedLibrary!(threadC)), "c1");
+        const admittedThread = (yield* Ref.get(opened))?.admittedThread;
+        assert.isDefined(admittedThread);
+        const readAdmission = (threadId: ThreadId) =>
+          admittedThread!(threadId).pipe(
+            Effect.map((admission) => ({
+              cwd: admission?.cwd,
+              processKey:
+                admission?.library?.harness === "codex" ? admission.library.processKey : null,
+            })),
+          );
+        assert.deepEqual(yield* readAdmission(threadA), {
+          cwd: runtimePolicy.cwd,
+          processKey: "a1",
+        });
+        assert.deepEqual(yield* readAdmission(threadB), {
+          cwd: runtimePolicy.cwd,
+          processKey: null,
+        });
+        assert.deepEqual(yield* readAdmission(threadC), {
+          cwd: "/checkouts/project-c-branch",
+          processKey: "c1",
+        });
         yield* Ref.set(failing, new Set([projectC]));
-        assert.equal(keyOf(yield* admittedLibrary!(threadC)), "c1");
+        assert.deepEqual(yield* readAdmission(threadC), {
+          cwd: "/checkouts/project-c-branch",
+          processKey: "c1",
+        });
         assert.deepStrictEqual(yield* Ref.get(asked), [
           { projectId: projectA, cwd: runtimePolicy.cwd },
           { projectId: projectB, cwd: runtimePolicy.cwd },
