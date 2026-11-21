@@ -2,15 +2,18 @@ import type {
   EnvironmentId,
   IssueListCursors,
   IssueListEntry,
+  IssueListInput,
   IssueListProjectError,
   IssueListResult,
   IssueListSort,
   IssueScopeRef,
   IssueTrackerSummary,
+  ScopedProjectRef,
   SourceControlProviderKind,
 } from "@t3tools/contracts";
 
-import { mergeIssueListPage } from "./state/issues.ts";
+import { pullRequestFilterProjects, type FilterProject } from "./pullRequestProjectFilter.ts";
+import { mergeIssueListPage, type IssueListTarget } from "./state/issues.ts";
 import { sourceControlClients } from "./sourceControlClients.ts";
 import type { EnvironmentProject } from "./state/shell.ts";
 
@@ -31,6 +34,61 @@ export interface HeldIssuePage {
   readonly nextCursors: IssueListCursors;
   /** Why the last "Load more" failed, until a retry succeeds or a new first page arrives. */
   readonly moreFailure: string | null;
+}
+
+/** Project ids are unique only within an environment. */
+export function issueProjectFilterKey(project: ScopedProjectRef): string {
+  return JSON.stringify([project.environmentId, project.projectId]);
+}
+
+const isChosenProject = (
+  project: Pick<EnvironmentProject, "id" | "environmentId">,
+  chosen: ScopedProjectRef,
+) => project.environmentId === chosen.environmentId && project.id === chosen.projectId;
+
+/** One listing per environment, or only the chosen project's environment, asked for that project. */
+export function issueListTargets(
+  environmentIds: ReadonlyArray<EnvironmentId>,
+  input: IssueListInput,
+  project: ScopedProjectRef | null,
+): ReadonlyArray<IssueListTarget> {
+  if (project === null) return environmentIds.map((environmentId) => ({ environmentId, input }));
+  return environmentIds.includes(project.environmentId)
+    ? [{ environmentId: project.environmentId, input: { ...input, projectId: project.projectId } }]
+    : [];
+}
+
+/**
+ * The project filter's choices, named as the pull request list names them: one per repository
+ * per environment, a shared name told apart. A chosen project that is gone stays listed so the
+ * filter can still be changed.
+ */
+export function issueProjectFilterOptions<Project extends FilterProject>(
+  projects: ReadonlyArray<Project>,
+  chosen: ScopedProjectRef | null,
+  environmentLabels: ReadonlyMap<EnvironmentId, string>,
+) {
+  const options: Array<{
+    readonly key: string;
+    readonly filter: ScopedProjectRef;
+    readonly label: string;
+    readonly project: Project | null;
+  }> = pullRequestFilterProjects(
+    projects,
+    environmentLabels,
+    chosen === null ? undefined : { id: chosen.projectId, environmentId: chosen.environmentId },
+  ).map((project) => {
+    const filter = { environmentId: project.environmentId, projectId: project.id };
+    return { key: issueProjectFilterKey(filter), filter, label: project.title, project };
+  });
+  if (chosen !== null && !projects.some((project) => isChosenProject(project, chosen)))
+    options.push({
+      key: issueProjectFilterKey(chosen),
+      filter: chosen,
+      label: "Unavailable project",
+      project: null,
+    });
+  return options;
 }
 
 export function issueTrackerKey(tracker: Pick<IssueTrackerSummary, "tracker" | "host">): string {
@@ -159,16 +217,21 @@ export function groupIssues(
   );
 }
 
-/** The scopes whose labels and people a list filter offers, each reached through one project. */
+/**
+ * The scopes whose labels and people a list filter offers, each reached through one project.
+ * With a project chosen, only that project's scopes: the listing itself reads no others.
+ */
 export function issueFilterScopes(
   held: ReadonlyMap<EnvironmentId, HeldIssuePage>,
   projects: ReadonlyArray<EnvironmentProject>,
+  chosen: ScopedProjectRef | null = null,
 ) {
   const scopes: Array<{ readonly environmentId: EnvironmentId; readonly input: IssueScopeRef }> =
     [];
   for (const [environmentId, page] of held) {
     for (const project of projects) {
       if (project.environmentId !== environmentId) continue;
+      if (chosen !== null && !isChosenProject(project, chosen)) continue;
       const identity = project.repositoryIdentity;
       const kind = identity?.provider as SourceControlProviderKind | undefined;
       const scope = sourceControlClients.issueScope(identity);

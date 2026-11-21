@@ -16,4 +16,19 @@ describe("issuesSearchFromUrl", () => {
       order: "created",
     });
   });
+
+  it("keeps the project filter only as a whole and apart from the selected issue's project", () => {
+    expect(
+      issuesSearchFromUrl({
+        inProject: "api",
+        inEnvironment: "env-1",
+        selectedProjectId: "web",
+      }),
+    ).toMatchObject({ inProject: "api", inEnvironment: "env-1", selectedProjectId: "web" });
+    // A project id names nothing without its environment, so half a filter is no filter.
+    const half = { inProject: "api" };
+    const search = { ...half, ...issuesSearchFromUrl(half) };
+    expect(search.inProject).toBeUndefined();
+    expect(search.inEnvironment).toBeUndefined();
+  });
 });

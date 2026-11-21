@@ -1,6 +1,6 @@
 import type { EnvironmentId, ProjectId } from "@t3tools/contracts";
 
-interface FilterProject {
+export interface FilterProject {
   readonly id: ProjectId;
   readonly environmentId: EnvironmentId;
   readonly repositoryIdentity?: { readonly canonicalKey?: string | undefined } | null | undefined;

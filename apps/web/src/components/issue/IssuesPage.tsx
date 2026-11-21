@@ -5,6 +5,8 @@ import {
   holdIssuePages,
   issueCursorsForHost,
   issueFilterScopes,
+  issueListTargets,
+  issueProjectFilterOptions,
   issueTrackerKey,
   type HeldIssuePage,
 } from "@t3tools/client-runtime/issue-list";
@@ -26,6 +28,7 @@ import {
   CalendarArrowDownIcon,
   CircleCheckIcon,
   ClockIcon,
+  FolderGit2Icon,
   LayersIcon,
   PenLineIcon,
   Plug2Icon,
@@ -88,7 +91,7 @@ import { useAtomCommand } from "~/state/use-atom-command";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import { useProjects } from "~/state/entities";
 import { useEnvironments, useIssuesSupported } from "~/state/environments";
-import { issueEnvironment, useIssueList, type IssueListTarget } from "~/state/issues";
+import { issueEnvironment, useIssueList } from "~/state/issues";
 import { useDebouncedValue } from "~/state/queries";
 import { primaryServerKeybindingsAtom } from "~/state/server";
 
@@ -178,6 +181,36 @@ export function IssuesPage() {
   );
   const environmentLabels = new Map(environments.map((e) => [e.environmentId, e.label] as const));
 
+  const projectFilter =
+    search.inProject && search.inEnvironment
+      ? { environmentId: search.inEnvironment, projectId: search.inProject }
+      : null;
+  const capableProjects = projects.filter((project) =>
+    capableEnvironments.some((environment) => environment.environmentId === project.environmentId),
+  );
+  const projectOptions = issueProjectFilterOptions(
+    capableProjects,
+    projectFilter,
+    environmentLabels,
+  );
+  const projectMenuOptions: ReadonlyArray<PullRequestFilterOption<string>> = [
+    { value: "", label: "All projects", Icon: LayersIcon },
+    ...projectOptions.map((option) => ({
+      value: option.key,
+      label: option.label,
+      Icon: FolderGit2Icon,
+      ...(option.project === null ? {} : { project: option.project }),
+    })),
+  ];
+  const projectFilterKey =
+    projectFilter === null
+      ? ""
+      : (projectOptions.find(
+          (option) =>
+            option.filter.environmentId === projectFilter.environmentId &&
+            option.filter.projectId === projectFilter.projectId,
+        )?.key ?? "");
+
   const debouncedQuery = useDebouncedValue(search.q ?? "", 300);
   const listInput: IssueListInput = {
     state: search.status,
@@ -189,10 +222,11 @@ export function IssuesPage() {
     ...(search.assignee ? { assignee: search.assignee } : {}),
     ...(search.order ? { sort: search.order } : {}),
   };
-  const targets: ReadonlyArray<IssueListTarget> = capableEnvironments.map((e) => ({
-    environmentId: e.environmentId,
-    input: listInput,
-  }));
+  const targets = issueListTargets(
+    capableEnvironments.map((e) => e.environmentId),
+    listInput,
+    projectFilter,
+  );
   const list = useIssueList(targets);
   useLiveRefresh(list.refresh, { key: JSON.stringify(targets) });
 
@@ -203,10 +237,12 @@ export function IssuesPage() {
   // One tracker group's button carries on that tracker's scopes only.
   const loadMore = async (environmentId: EnvironmentId, host: string) => {
     const page = held.get(environmentId);
+    // The target's input, which carries the project filter the first page was read with.
+    const target = targets.find((candidate) => candidate.environmentId === environmentId);
     const cursors = page ? issueCursorsForHost(page.nextCursors, host) : {};
-    if (!page || Object.keys(cursors).length === 0 || loadingMore !== null) return;
+    if (!page || !target || Object.keys(cursors).length === 0 || loadingMore !== null) return;
     setLoadingMore(`${environmentId} ${host}`);
-    const result = await loadPage({ environmentId, input: { ...listInput, cursors } });
+    const result = await loadPage({ environmentId, input: { ...target.input, cursors } });
     setLoadingMore(null);
     const failure = result._tag === "Failure" ? squashAtomCommandFailure(result) : null;
     setPages((current) => {
@@ -246,7 +282,7 @@ export function IssuesPage() {
       )
     : held;
   const groups = groupIssues(shown, debouncedQuery, projects, search.order ?? "updated");
-  const filterScopes = issueFilterScopes(shown, projects);
+  const filterScopes = issueFilterScopes(shown, projects, projectFilter);
 
   const hostOptions = hostOptionsFor(
     [...held.values()].flatMap((page) => page.answer.trackers),
@@ -263,6 +299,9 @@ export function IssuesPage() {
       ...(merged.label?.length ? { label: merged.label } : {}),
       ...(merged.assignee ? { assignee: merged.assignee } : {}),
       ...(merged.order ? { order: merged.order } : {}),
+      ...(merged.inProject && merged.inEnvironment
+        ? { inProject: merged.inProject, inEnvironment: merged.inEnvironment }
+        : {}),
       ...(merged.selectedEnvironmentId
         ? { selectedEnvironmentId: merged.selectedEnvironmentId }
         : {}),
@@ -621,9 +660,25 @@ export function IssuesPage() {
                       label: view.label,
                       assignee: view.assignee,
                       order: view.order,
+                      inProject: view.inProject,
+                      inEnvironment: view.inEnvironment,
                     })
                   }
                 />
+                {projectMenuOptions.length > 2 || projectFilter !== null ? (
+                  <FilterMenu
+                    label="Filter by project"
+                    value={projectFilterKey}
+                    options={projectMenuOptions}
+                    onChange={(key) => {
+                      const chosen = projectOptions.find((option) => option.key === key)?.filter;
+                      updateSearch({
+                        inProject: chosen?.projectId,
+                        inEnvironment: chosen?.environmentId,
+                      });
+                    }}
+                  />
+                ) : null}
                 {hostOptions.length > 1 ? (
                   <FilterMenu
                     label="Filter by tracker"

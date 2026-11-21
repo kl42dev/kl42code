@@ -20,24 +20,33 @@ const labels = (raw: unknown): ReadonlyArray<string> | undefined => {
   return names.length === 0 ? undefined : names.slice(0, 20);
 };
 
-export const issuesSearchFromUrl = (raw: Record<string, unknown>): IssuesSearch => ({
-  who:
-    raw.who === "assigned" || raw.who === "authored" || raw.who === "mentioned" ? raw.who : "all",
-  status: raw.status === "closed" || raw.status === "all" ? raw.status : "open",
-  ...present("host", bounded(raw.host)),
-  // `q`, `label`, `assignee` and `order` are always own keys: the router lays these over the parent route's
-  // unvalidated search, where a key left out would keep its raw value.
-  q: bounded(raw.q),
-  label: labels(raw.label),
-  assignee: bounded(raw.assignee),
-  order: raw.order === "created" ? "created" : undefined,
-  ...present<"selectedEnvironmentId", EnvironmentId>(
-    "selectedEnvironmentId",
-    bounded(raw.selectedEnvironmentId),
-  ),
-  ...present<"selectedProjectId", ProjectId>("selectedProjectId", bounded(raw.selectedProjectId)),
-  ...present("selectedHost", bounded(raw.selectedHost)),
-  ...present("tracker", bounded(raw.tracker)),
-  ...present("scope", bounded(raw.scope)),
-  ...present("key", bounded(raw.key)),
-});
+export const issuesSearchFromUrl = (raw: Record<string, unknown>): IssuesSearch => {
+  // The list's project filter, apart from `selectedProjectId`, the project of the issue shown.
+  const inProject = bounded(raw.inProject) as ProjectId | undefined;
+  const inEnvironment = bounded(raw.inEnvironment) as EnvironmentId | undefined;
+  const project = inProject && inEnvironment;
+  return {
+    who:
+      raw.who === "assigned" || raw.who === "authored" || raw.who === "mentioned" ? raw.who : "all",
+    status: raw.status === "closed" || raw.status === "all" ? raw.status : "open",
+    ...present("host", bounded(raw.host)),
+    // `q`, `label`, `assignee` and `order` are always own keys: the router lays these over the parent route's
+    // unvalidated search, where a key left out would keep its raw value.
+    q: bounded(raw.q),
+    label: labels(raw.label),
+    assignee: bounded(raw.assignee),
+    order: raw.order === "created" ? "created" : undefined,
+    // Both or neither, and always own keys like `q`.
+    inProject: project ? inProject : undefined,
+    inEnvironment: project ? inEnvironment : undefined,
+    ...present<"selectedEnvironmentId", EnvironmentId>(
+      "selectedEnvironmentId",
+      bounded(raw.selectedEnvironmentId),
+    ),
+    ...present<"selectedProjectId", ProjectId>("selectedProjectId", bounded(raw.selectedProjectId)),
+    ...present("selectedHost", bounded(raw.selectedHost)),
+    ...present("tracker", bounded(raw.tracker)),
+    ...present("scope", bounded(raw.scope)),
+    ...present("key", bounded(raw.key)),
+  };
+};

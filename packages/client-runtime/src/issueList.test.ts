@@ -13,6 +13,9 @@ import {
   holdIssuePages,
   issueCursorsForHost,
   issueFilterScopes,
+  issueListTargets,
+  issueProjectFilterKey,
+  issueProjectFilterOptions,
 } from "./issueList.ts";
 
 const environmentId = "env-1" as EnvironmentId;
@@ -47,6 +50,82 @@ function answer(overrides: Partial<IssueListResult>): IssueListResult {
 function hold(first: IssueListResult) {
   return holdIssuePages([[environmentId, first]], new Map()).get(environmentId)!;
 }
+
+describe("holdIssuePages", () => {
+  it("forgets a continuation that lands after the listing moved to another scope", () => {
+    const everything = answer({ nextCursors: { "github.com acme/api": "c1" } });
+    const continued = continueIssuePage(
+      hold(everything),
+      answer({ entries: [entry({ key: "2" })] }),
+    );
+    // A page asked for under the old scope arrives once the project filter changed the answer.
+    const narrowed = answer({ entries: [entry({ key: "9" })] });
+    const held = holdIssuePages([[environmentId, narrowed]], new Map([[environmentId, continued]]));
+    expect(held.get(environmentId)?.entries.map((row) => row.key)).toEqual(["9"]);
+  });
+});
+
+describe("issueListTargets", () => {
+  const other = "env-2" as EnvironmentId;
+  const input = { state: "open", limit: 50 } as const;
+
+  it("reads every environment, or only the chosen project's", () => {
+    expect(issueListTargets([environmentId, other], input, null)).toEqual([
+      { environmentId, input },
+      { environmentId: other, input },
+    ]);
+    expect(
+      issueListTargets([environmentId, other], input, { environmentId: other, projectId: api }),
+    ).toEqual([{ environmentId: other, input: { ...input, projectId: api } }]);
+    // A chosen project whose environment cannot be read lists nothing rather than everything.
+    expect(
+      issueListTargets([environmentId], input, { environmentId: other, projectId: api }),
+    ).toEqual([]);
+  });
+});
+
+describe("issueProjectFilterOptions", () => {
+  const other = "env-2" as EnvironmentId;
+  const project = (id: string, title: string, env: EnvironmentId, repository: string | null) => ({
+    id: id as ProjectId,
+    environmentId: env,
+    title,
+    workspaceRoot: `/w/${id}`,
+    repositoryIdentity: repository === null ? null : { canonicalKey: `github.com/${repository}` },
+  });
+  const labels = new Map([
+    [environmentId, "Studio"],
+    [other, "VPS"],
+  ]);
+  const projects = [
+    project("api", "api", environmentId, "acme/api"),
+    project("api", "api", other, "acme/api"),
+    project("web", "web", environmentId, "acme/web"),
+    project("web-copy", "web", environmentId, "acme/web"),
+    // A Linear team bound in settings, with no repository behind it.
+    project("planning", "Planning", other, null),
+  ];
+  const labelled = (chosen: Parameters<typeof issueProjectFilterOptions>[1]) =>
+    issueProjectFilterOptions(projects, chosen, labels).map((option) => [option.key, option.label]);
+
+  it("names each project once per environment and keeps a chosen one that went away", () => {
+    const gone = { environmentId: other, projectId: "gone" as ProjectId };
+    expect(labelled(gone)).toEqual([
+      [issueProjectFilterKey({ environmentId, projectId: api }), "api · Studio"],
+      [issueProjectFilterKey({ environmentId: other, projectId: api }), "api · VPS"],
+      [
+        issueProjectFilterKey({ environmentId: other, projectId: "planning" as ProjectId }),
+        "Planning",
+      ],
+      [issueProjectFilterKey({ environmentId, projectId: "web" as ProjectId }), "web"],
+      [issueProjectFilterKey(gone), "Unavailable project"],
+    ]);
+    // A chosen second checkout of a repository is the one its choice reads through.
+    const copy = { environmentId, projectId: "web-copy" as ProjectId };
+    expect(labelled(copy)).toContainEqual([issueProjectFilterKey(copy), "web"]);
+    expect(labelled(copy)).toHaveLength(4);
+  });
+});
 
 describe("continueIssuePage", () => {
   const failure = { projectId: api, projectTitle: "api", message: "rate limited" };
@@ -151,5 +230,46 @@ describe("issueFilterScopes", () => {
       ],
     ]);
     expect(issueFilterScopes(held, [])).toEqual([]);
+  });
+
+  it("offers only the chosen project's repository when a project filter is on", () => {
+    const github = tracker({ tracker: "github" as IssueTrackerKind, host: "github.com" });
+    const repository = (name: string) => ({
+      canonicalKey: `github.com/acme/${name}`,
+      locator: {
+        source: "git-remote" as const,
+        remoteName: "origin",
+        remoteUrl: `https://github.com/acme/${name}.git`,
+      },
+      provider: "github",
+      owner: "acme",
+      name,
+    });
+    const projects = [
+      {
+        id: api,
+        environmentId,
+        title: "api",
+        workspaceRoot: "/w/api",
+        repositoryIdentity: repository("api"),
+      },
+      {
+        id: "web" as ProjectId,
+        environmentId,
+        title: "web",
+        workspaceRoot: "/w/web",
+        repositoryIdentity: repository("web"),
+      },
+    ] as unknown as Parameters<typeof issueFilterScopes>[1];
+    const held = new Map([[environmentId, hold(answer({ trackers: [github], scopes: [] }))]]);
+    expect(
+      issueFilterScopes(held, projects, { environmentId, projectId: "web" as ProjectId }).map(
+        (scope) => scope.input.scope,
+      ),
+    ).toEqual(["acme/web"]);
+    expect(issueFilterScopes(held, projects).map((scope) => scope.input.scope)).toEqual([
+      "acme/api",
+      "acme/web",
+    ]);
   });
 });

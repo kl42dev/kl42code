@@ -1,6 +1,6 @@
 import * as Schema from "effect/Schema";
 
-import { IssueInvolvement, IssueListState } from "@t3tools/contracts";
+import { EnvironmentId, IssueInvolvement, IssueListState, ProjectId } from "@t3tools/contracts";
 
 /**
  * What the issues page remembers between visits; the selection in the URL is not part of it.
@@ -17,6 +17,9 @@ export interface IssueListPreferences {
   readonly label?: ReadonlyArray<string> | undefined;
   readonly assignee?: string | undefined;
   readonly order?: "created" | undefined;
+  /** One project, named with its environment: project ids are unique only within one. */
+  readonly inProject?: ProjectId | undefined;
+  readonly inEnvironment?: EnvironmentId | undefined;
 }
 
 const DEFAULT_ISSUE_LIST_PREFERENCES = {
@@ -35,6 +38,8 @@ export const IssueListPreferencesSchema = Schema.Struct({
   label: Schema.optional(Schema.Array(BoundedPreference).check(Schema.isMaxLength(20))),
   assignee: Schema.optional(BoundedPreference),
   order: Schema.optional(Schema.Literal("created")),
+  inProject: Schema.optional(ProjectId),
+  inEnvironment: Schema.optional(EnvironmentId),
 });
 const decodePreferences = Schema.decodeUnknownOption(IssueListPreferencesSchema);
 
@@ -53,6 +58,8 @@ export function issueListPreferences(search: {
   readonly label?: ReadonlyArray<string> | undefined;
   readonly assignee?: string | undefined;
   readonly order?: "created" | undefined;
+  readonly inProject?: ProjectId | undefined;
+  readonly inEnvironment?: EnvironmentId | undefined;
 }): IssueListPreferences {
   return {
     who: search.who,
@@ -62,6 +69,9 @@ export function issueListPreferences(search: {
     ...(search.label?.length ? { label: search.label } : {}),
     ...(search.assignee ? { assignee: search.assignee } : {}),
     ...(search.order ? { order: search.order } : {}),
+    ...(search.inProject && search.inEnvironment
+      ? { inProject: search.inProject, inEnvironment: search.inEnvironment }
+      : {}),
   };
 }
 

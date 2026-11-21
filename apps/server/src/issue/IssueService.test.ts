@@ -577,6 +577,9 @@ describe("IssueService with a standalone tracker", () => {
       expect(notes.entries.map((entry) => [entry.projectId, entry.scope])).toEqual([
         ["notes", "OPS"],
       ]);
+      // A project filter naming a project that is gone reads nothing rather than every project.
+      const gone = yield* standaloneOnly.list({ state: "open", projectId: "gone" as ProjectId });
+      expect([gone.entries, gone.scopes]).toEqual([[], []]);
 
       // Bindings that cannot be read fail the listing; they are not taken for "none bound".
       const unreadable = yield* makeService({
