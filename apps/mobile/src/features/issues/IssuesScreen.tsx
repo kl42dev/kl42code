@@ -8,6 +8,7 @@ import {
   issueListTargets,
   issueOrder,
   issueProjectFilterOptions,
+  rememberIssueContinuations,
   type EnvironmentIssueEntry,
   type HeldIssuePage,
 } from "@t3tools/client-runtime/issue-list";
@@ -22,7 +23,8 @@ import type {
   ScopedProjectRef,
 } from "@t3tools/contracts";
 import { AsyncResult } from "effect/reactivity";
-import { use, useRef, useState, type ReactNode } from "react";
+import { useGT } from "gt-react-native";
+import { use, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Keyboard, Platform, ScrollView, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
@@ -111,6 +113,7 @@ export function IssuesScreen(
     readonly renderFrame?: (filters: PullRequestFilterMenu | null, list: ReactNode) => ReactNode;
   } = {},
 ) {
+  const gt = useGT();
   const primaryColumn = use(NativePrimaryColumnContext);
   const workspace = useWorkspaceTabs()!;
   const { environments } = useWorkspaceState();
@@ -179,15 +182,17 @@ export function IssuesScreen(
             option.filter.environmentId === project.environmentId &&
             option.filter.projectId === project.projectId,
         );
+  const allProjectsLabel = gt("All projects");
+  const unavailableProjectLabel = gt("Unavailable project");
   const projectChoices = (field = "") => [
     {
       id: `${field}${ALL_PROJECTS}`,
-      title: "All projects",
+      title: allProjectsLabel,
       state: project === null ? ("on" as const) : ("off" as const),
     },
     ...projectOptions.map((option) => ({
       id: `${field}${option.key}`,
-      title: option.label,
+      title: option.label ?? unavailableProjectLabel,
       state: option === chosenProject ? ("on" as const) : ("off" as const),
     })),
   ];
@@ -195,21 +200,26 @@ export function IssuesScreen(
     setProject(projectOptions.find((option) => option.key === key)?.filter ?? null);
 
   const [pages, setPages] = useState<ReadonlyMap<EnvironmentId, HeldIssuePage>>(new Map());
+  const currentAnswers = useRef(list.answers);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- gives in-flight pagination callbacks the last committed listing
+  useLayoutEffect(() => {
+    currentAnswers.current = list.answers;
+  }, [list.answers]);
   const held = holdIssuePages(list.answers, pages);
   const loadPage = useAtomCommand(issueEnvironment.listPage, { reportFailure: false });
   const [loadingMore, setLoadingMore] = useState(false);
   const loading = useRef(false);
-  const continuable = [...held].filter(([, page]) => Object.keys(page.nextCursors).length > 0);
+  const continuable = targets.flatMap((target) => {
+    const page = held.get(target.environmentId);
+    return page && Object.keys(page.nextCursors).length > 0 ? [{ ...target, page }] : [];
+  });
   const moreFailure = [...held.values()].find((page) => page.moreFailure)?.moreFailure ?? null;
   const loadMore = async (retry = false) => {
     if (loading.current || (moreFailure !== null && !retry)) return;
     loading.current = true;
     setLoadingMore(true);
     const loaded = await Promise.all(
-      continuable.map(async ([environmentId, page]) => {
-        // The target's input, which carries the project filter the first page was read with.
-        const input =
-          targets.find((target) => target.environmentId === environmentId)?.input ?? listInput;
+      continuable.map(async ({ environmentId, input, page }) => {
         const result = await loadPage({
           environmentId,
           input: { ...input, cursors: page.nextCursors },
@@ -228,7 +238,8 @@ export function IssuesScreen(
     );
     loading.current = false;
     setLoadingMore(false);
-    setPages(new Map([...held, ...loaded]));
+    const answers = currentAnswers.current;
+    setPages((current) => rememberIssueContinuations(current, answers, loaded));
   };
 
   const groups = groupIssues(held, query, projects, sort);
@@ -285,7 +296,7 @@ export function IssuesScreen(
               title: "Involvement",
               subactions: choices(INVOLVEMENT, involvement, "involvement"),
             },
-            { id: "project", title: "Project", subactions: projectChoices(PROJECT_FIELD) },
+            { id: "project", title: gt("Project"), subactions: projectChoices(PROJECT_FIELD) },
             {
               id: "labels",
               title: labels.length === 0 ? "Labels…" : `Labels (${labels.length})…`,
@@ -446,9 +457,13 @@ export function IssuesScreen(
               />
               {projectOptions.length > 1 || project !== null ? (
                 <ListFilterMenu
-                  label={chosenProject?.label ?? "All projects"}
+                  label={
+                    project === null
+                      ? allProjectsLabel
+                      : (chosenProject?.label ?? unavailableProjectLabel)
+                  }
                   active={project !== null}
-                  accessibilityLabel="Filter by project"
+                  accessibilityLabel={gt("Filter by project")}
                   actions={projectChoices()}
                   onSelect={(key) => {
                     selectProject(key);

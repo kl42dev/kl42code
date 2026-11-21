@@ -495,5 +495,8 @@
   "fa80e9264c6b385c": "The account or host connection changed. Refresh and start a new review.",
   "fe8ed6127f1d8a28": "Try again",
   "15b0addf8989a428": "The host approved this enrollment. Unlink it from the host to start a new review.",
-  "c743444a1fdfb13f": "I compared this fingerprint with the one shown on the host."
+  "c743444a1fdfb13f": "I compared this fingerprint with the one shown on the host.",
+  "e54720cac68f2adb": "All projects",
+  "6a97fd3aaafa6dce": "Filter by project",
+  "1cf216566c1ee064": "Unavailable project"
 }

@@ -495,5 +495,8 @@
   "fa80e9264c6b385c": "La cuenta o la conexión con el servidor ha cambiado. Actualiza e inicia una nueva revisión.",
   "fe8ed6127f1d8a28": "Volver a intentar",
   "15b0addf8989a428": "El host aprobó este registro. Desvincúlalo del host para iniciar una nueva revisión.",
-  "c743444a1fdfb13f": "Comparé esta huella digital con la que se muestra en el host."
+  "c743444a1fdfb13f": "Comparé esta huella digital con la que se muestra en el host.",
+  "e54720cac68f2adb": "Todos los proyectos",
+  "6a97fd3aaafa6dce": "Filtrar por proyecto",
+  "1cf216566c1ee064": "Proyecto no disponible"
 }

@@ -7,6 +7,7 @@ import {
   issueFilterScopes,
   issueListTargets,
   issueProjectFilterOptions,
+  rememberIssueContinuations,
   issueTrackerKey,
   type HeldIssuePage,
 } from "@t3tools/client-runtime/issue-list";
@@ -35,7 +36,8 @@ import {
   UserCheckIcon,
   UsersIcon,
 } from "lucide-react";
-import { Fragment, useEffect, useState, type ReactNode } from "react";
+import { useGT } from "gt-react";
+import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
 import { RefreshIcon } from "~/components/ui/refresh-icon";
 import { IssueDetailPanel } from "~/components/issue/IssueDetailPanel";
@@ -169,6 +171,7 @@ function hostOptionsFor(trackers: ReadonlyArray<IssueTrackerSummary>, chosen: st
 }
 
 export function IssuesPage() {
+  const gt = useGT();
   const navigate = useNavigate({ from: "/issues" });
   const search = useSearch({ from: "/_chat/issues" });
   const { environments } = useEnvironments();
@@ -194,10 +197,10 @@ export function IssuesPage() {
     environmentLabels,
   );
   const projectMenuOptions: ReadonlyArray<PullRequestFilterOption<string>> = [
-    { value: "", label: "All projects", Icon: LayersIcon },
+    { value: "", label: gt("All projects"), Icon: LayersIcon },
     ...projectOptions.map((option) => ({
       value: option.key,
-      label: option.label,
+      label: option.label ?? gt("Unavailable project"),
       Icon: FolderGit2Icon,
       ...(option.project === null ? {} : { project: option.project }),
     })),
@@ -231,6 +234,11 @@ export function IssuesPage() {
   useLiveRefresh(list.refresh, { key: JSON.stringify(targets) });
 
   const [pages, setPages] = useState<ReadonlyMap<EnvironmentId, HeldIssuePage>>(new Map());
+  const currentAnswers = useRef(list.answers);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- gives in-flight pagination callbacks the last committed listing
+  useLayoutEffect(() => {
+    currentAnswers.current = list.answers;
+  }, [list.answers]);
   const held = holdIssuePages(list.answers, pages);
   const loadPage = useAtomCommand(issueEnvironment.listPage, { reportFailure: false });
   const [loadingMore, setLoadingMore] = useState<string | null>(null);
@@ -245,20 +253,17 @@ export function IssuesPage() {
     const result = await loadPage({ environmentId, input: { ...target.input, cursors } });
     setLoadingMore(null);
     const failure = result._tag === "Failure" ? squashAtomCommandFailure(result) : null;
-    setPages((current) => {
-      const next = new Map(current);
-      next.set(
-        environmentId,
-        continueIssuePage(
-          page,
-          result._tag === "Failure"
-            ? { failure: failure instanceof Error ? failure.message : "The next page failed." }
-            : result.value,
-          cursors,
-        ),
-      );
-      return next;
-    });
+    const continued = continueIssuePage(
+      page,
+      result._tag === "Failure"
+        ? { failure: failure instanceof Error ? failure.message : "The next page failed." }
+        : result.value,
+      cursors,
+    );
+    const answers = currentAnswers.current;
+    setPages((current) =>
+      rememberIssueContinuations(current, answers, [[environmentId, continued]]),
+    );
   };
 
   // Rows grouped per tracker account, so a tracker that cannot be read says so where its rows
@@ -667,7 +672,7 @@ export function IssuesPage() {
                 />
                 {projectMenuOptions.length > 2 || projectFilter !== null ? (
                   <FilterMenu
-                    label="Filter by project"
+                    label={gt("Filter by project")}
                     value={projectFilterKey}
                     options={projectMenuOptions}
                     onChange={(key) => {

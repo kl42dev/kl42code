@@ -12,7 +12,7 @@ import type {
   SourceControlProviderKind,
 } from "@t3tools/contracts";
 
-import { pullRequestFilterProjects, type FilterProject } from "./pullRequestProjectFilter.ts";
+import { labelFilterProjects, type FilterProject } from "./pullRequestProjectFilter.ts";
 import { mergeIssueListPage, type IssueListTarget } from "./state/issues.ts";
 import { sourceControlClients } from "./sourceControlClients.ts";
 import type { EnvironmentProject } from "./state/shell.ts";
@@ -59,9 +59,8 @@ export function issueListTargets(
 }
 
 /**
- * The project filter's choices, named as the pull request list names them: one per repository
- * per environment, a shared name told apart. A chosen project that is gone stays listed so the
- * filter can still be changed.
+ * Keep distinct checkouts because their issue tracker bindings can differ. A missing selection
+ * stays listed so the filter can still be cleared.
  */
 export function issueProjectFilterOptions<Project extends FilterProject>(
   projects: ReadonlyArray<Project>,
@@ -71,13 +70,9 @@ export function issueProjectFilterOptions<Project extends FilterProject>(
   const options: Array<{
     readonly key: string;
     readonly filter: ScopedProjectRef;
-    readonly label: string;
+    readonly label: string | null;
     readonly project: Project | null;
-  }> = pullRequestFilterProjects(
-    projects,
-    environmentLabels,
-    chosen === null ? undefined : { id: chosen.projectId, environmentId: chosen.environmentId },
-  ).map((project) => {
+  }> = labelFilterProjects(projects, environmentLabels).map((project) => {
     const filter = { environmentId: project.environmentId, projectId: project.id };
     return { key: issueProjectFilterKey(filter), filter, label: project.title, project };
   });
@@ -85,7 +80,7 @@ export function issueProjectFilterOptions<Project extends FilterProject>(
     options.push({
       key: issueProjectFilterKey(chosen),
       filter: chosen,
-      label: "Unavailable project",
+      label: null,
       project: null,
     });
   return options;
@@ -118,6 +113,18 @@ export function holdIssuePages(
     );
   }
   return next;
+}
+
+export function rememberIssueContinuations(
+  pages: ReadonlyMap<EnvironmentId, HeldIssuePage>,
+  answers: ReadonlyArray<readonly [EnvironmentId, IssueListResult]>,
+  continuations: ReadonlyArray<readonly [EnvironmentId, HeldIssuePage]>,
+): ReadonlyMap<EnvironmentId, HeldIssuePage> {
+  const active = new Map(answers);
+  const completed = continuations.filter(
+    ([environmentId, page]) => active.get(environmentId) === page.answer,
+  );
+  return completed.length === 0 ? pages : new Map([...pages, ...completed]);
 }
 
 /** The cursors of one tracker host, so its "Load more" leaves the other trackers where they are. */

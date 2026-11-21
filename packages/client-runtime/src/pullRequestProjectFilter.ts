@@ -40,8 +40,15 @@ export function pullRequestFilterProjects<Project extends FilterProject>(
     if (!byRepository.has(key) || selected) byRepository.set(key, project);
   }
 
+  return labelFilterProjects([...byRepository.values()], environmentLabels);
+}
+
+export function labelFilterProjects<Project extends FilterProject>(
+  projects: ReadonlyArray<Project>,
+  environmentLabels: ReadonlyMap<EnvironmentId, string>,
+) {
   const byServer = distinguishTitles(
-    [...byRepository.values()],
+    projects,
     (project) => environmentLabels.get(project.environmentId) ?? project.environmentId,
   );
   const byPath = distinguishTitles(byServer, (project) => project.workspaceRoot);

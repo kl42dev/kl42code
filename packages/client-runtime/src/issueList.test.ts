@@ -16,6 +16,7 @@ import {
   issueListTargets,
   issueProjectFilterKey,
   issueProjectFilterOptions,
+  rememberIssueContinuations,
 } from "./issueList.ts";
 
 const environmentId = "env-1" as EnvironmentId;
@@ -52,16 +53,32 @@ function hold(first: IssueListResult) {
 }
 
 describe("holdIssuePages", () => {
-  it("forgets a continuation that lands after the listing moved to another scope", () => {
-    const everything = answer({ nextCursors: { "github.com acme/api": "c1" } });
-    const continued = continueIssuePage(
-      hold(everything),
-      answer({ entries: [entry({ key: "2" })] }),
+  it("keeps current pages and their cursor when another project's continuation arrives", () => {
+    const alphaCursors = { "github.com acme/api": "a2" };
+    const betaCursors = { "github.com acme/web": "b2" };
+    const alpha = answer({ entries: [entry({ key: "1" })], nextCursors: alphaCursors });
+    const beta = answer({ entries: [entry({ key: "9" })], nextCursors: betaCursors });
+    const continuedBeta = continueIssuePage(
+      hold(beta),
+      answer({ entries: [entry({ key: "10" })], nextCursors: { "github.com acme/web": "b3" } }),
     );
-    // A page asked for under the old scope arrives once the project filter changed the answer.
-    const narrowed = answer({ entries: [entry({ key: "9" })] });
-    const held = holdIssuePages([[environmentId, narrowed]], new Map([[environmentId, continued]]));
-    expect(held.get(environmentId)?.entries.map((row) => row.key)).toEqual(["9"]);
+    const loaded = new Map([[environmentId, continuedBeta]]);
+    const lateAlpha = continueIssuePage(hold(alpha), answer({ entries: [entry({ key: "2" })] }));
+    const after = rememberIssueContinuations(
+      loaded,
+      [[environmentId, beta]],
+      [[environmentId, lateAlpha]],
+    );
+    expect(holdIssuePages([[environmentId, beta]], after).get(environmentId)).toEqual(
+      continuedBeta,
+    );
+    expect(
+      rememberIssueContinuations(
+        loaded,
+        [[environmentId, alpha]],
+        [[environmentId, lateAlpha]],
+      ).get(environmentId),
+    ).toEqual(lateAlpha);
   });
 });
 
@@ -108,7 +125,7 @@ describe("issueProjectFilterOptions", () => {
   const labelled = (chosen: Parameters<typeof issueProjectFilterOptions>[1]) =>
     issueProjectFilterOptions(projects, chosen, labels).map((option) => [option.key, option.label]);
 
-  it("names each project once per environment and keeps a chosen one that went away", () => {
+  it("offers distinct checkouts because their Linear bindings can differ", () => {
     const gone = { environmentId: other, projectId: "gone" as ProjectId };
     expect(labelled(gone)).toEqual([
       [issueProjectFilterKey({ environmentId, projectId: api }), "api · Studio"],
@@ -117,13 +134,18 @@ describe("issueProjectFilterOptions", () => {
         issueProjectFilterKey({ environmentId: other, projectId: "planning" as ProjectId }),
         "Planning",
       ],
-      [issueProjectFilterKey({ environmentId, projectId: "web" as ProjectId }), "web"],
-      [issueProjectFilterKey(gone), "Unavailable project"],
+      [
+        issueProjectFilterKey({ environmentId, projectId: "web" as ProjectId }),
+        "web · Studio · /w/web",
+      ],
+      [
+        issueProjectFilterKey({ environmentId, projectId: "web-copy" as ProjectId }),
+        "web · Studio · /w/web-copy",
+      ],
+      [issueProjectFilterKey(gone), null],
     ]);
-    // A chosen second checkout of a repository is the one its choice reads through.
     const copy = { environmentId, projectId: "web-copy" as ProjectId };
-    expect(labelled(copy)).toContainEqual([issueProjectFilterKey(copy), "web"]);
-    expect(labelled(copy)).toHaveLength(4);
+    expect(labelled(copy)).toEqual(labelled(null));
   });
 });
 
