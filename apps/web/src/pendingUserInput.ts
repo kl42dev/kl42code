@@ -2,6 +2,7 @@ import type {
   PreviewAnnotationContextRecord,
   PreviewAnnotationPayload,
   ReviewCommentContextRecord,
+  OrchestrationV2UserInputQuestion,
   ThreadContextRecord,
   UserInputQuestion,
 } from "@t3tools/contracts";
@@ -74,7 +75,9 @@ export function threadContextsReferencedByAnswer(
   return threadContexts.filter((record) => referencedIds.has(record.contextId));
 }
 
-export interface PendingUserInputProgress<Q extends UserInputQuestion = UserInputQuestion> {
+type PendingQuestion = UserInputQuestion & Pick<OrchestrationV2UserInputQuestion, "formField">;
+
+export interface PendingUserInputProgress<Q extends PendingQuestion = PendingQuestion> {
   questionIndex: number;
   activeQuestion: Q | null;
   activeDraft: PendingUserInputDraftAnswer | undefined;
@@ -127,7 +130,7 @@ export function withdrawDisplacedCustomAnswerFromPrompt(
 }
 
 function countAnsweredPendingUserInputQuestions(
-  questions: ReadonlyArray<UserInputQuestion>,
+  questions: ReadonlyArray<PendingQuestion>,
   draftAnswers: Record<string, PendingUserInputDraftAnswer>,
 ): number {
   return questions.reduce((count, question) => {
@@ -137,7 +140,7 @@ function countAnsweredPendingUserInputQuestions(
   }, 0);
 }
 
-export function derivePendingUserInputProgress<Q extends UserInputQuestion>(
+export function derivePendingUserInputProgress<Q extends PendingQuestion>(
   questions: ReadonlyArray<Q>,
   draftAnswers: Record<string, PendingUserInputDraftAnswer>,
   questionIndex: number,

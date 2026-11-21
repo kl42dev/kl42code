@@ -365,7 +365,7 @@ const layerBase: Layer.Layer<
           if (
             event.type !== "runtime-request.updated" ||
             event.payload.kind !== "user_input" ||
-            event.payload.status !== "cancelled"
+            (event.payload.status !== "cancelled" && event.payload.status !== "expired")
           )
             continue;
           const current = yield* projectionStore.getRuntimeRequest(
@@ -385,7 +385,10 @@ const layerBase: Layer.Layer<
         return events.filter((event) => {
           switch (event.type) {
             case "runtime-request.updated":
-              return event.payload.status !== "cancelled" || !staleRequests.has(event.payload.id);
+              return (
+                (event.payload.status !== "cancelled" && event.payload.status !== "expired") ||
+                !staleRequests.has(event.payload.id)
+              );
             case "node.updated":
               return event.payload.status !== "cancelled" || !staleNodes.has(event.payload.id);
             case "turn-item.updated":

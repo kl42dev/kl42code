@@ -98,7 +98,9 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
   // Keep question identity stable for its shortcut listener.
   const progress = derivePendingUserInputProgress(prompt.questions, answers, questionIndex);
   const activeQuestion = progress.activeQuestion;
-  const customAnswerActive = progress.customAnswer.trim().length > 0;
+  const customAnswerActive =
+    progress.customAnswer.trim().length > 0 &&
+    !(activeQuestion?.formField?.kind === "choice" && activeQuestion.multiSelect);
   // Read before later hooks to preserve the question's compiler cache.
   const draftSelectedOptions = activeQuestion?.options.map(
     (option) =>
@@ -131,7 +133,7 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
 
   const handleOptionSelection = (questionId: string, optionValue: string) => {
     if (disabled || isResponding) return;
-    if (activeQuestion?.multiSelect) {
+    if (activeQuestion?.multiSelect || activeQuestion?.formField) {
       onToggleOption(questionId, optionValue);
       return;
     }
@@ -244,7 +246,7 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
               render={<span role="button" tabIndex={0} />}
               aria-label={gt("Dismiss question without answering")}
               title={gt("Dismiss question without answering")}
-              disabled={isResponding}
+              disabled={responseDisabled}
               data-pending-user-input-dismiss
               onClick={(event) => {
                 event.preventDefault();

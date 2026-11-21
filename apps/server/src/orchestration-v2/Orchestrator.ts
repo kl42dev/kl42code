@@ -134,6 +134,7 @@ import {
   visibleDeltaRunOrdinals,
 } from "./ContextHandoffService.ts";
 import { notificationTurnItem } from "@t3tools/provider-core/server/notification";
+import { encodeOmpFormAnswers, OMP_PROVIDER } from "@t3tools/provider-omp/server";
 import {
   cancelledBeforeStart,
   continuationFailedBeforePrompt,
@@ -11506,8 +11507,36 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause: `Provider session ${providerSessionId} was not found.`,
         });
       }
+      const approvalTurnItem = context.item;
+      const formRequest =
+        runtimeRequest.kind === "user_input" &&
+        runtimeRequest.responseCapability.type === "live" &&
+        runtimeRequest.responseCapability.supportsDismissal === true &&
+        providerSession?.driver === OMP_PROVIDER;
       let answers = command.answers;
-      if (runtimeRequest.kind === "user_input" && answers !== undefined) {
+      if (formRequest) {
+        const cancelling = command.decision === "cancel";
+        const validation =
+          (command.decision !== undefined && !cancelling) ||
+          (cancelling && answers !== undefined) ||
+          Object.values(command.attachmentsByQuestionId ?? {}).some(
+            (attachments) => attachments.length > 0,
+          )
+            ? { error: "Submit form answers without attachments or dismiss the form." }
+            : cancelling
+              ? { answers: undefined }
+              : approvalTurnItem?.type === "user_input_request"
+                ? encodeOmpFormAnswers(approvalTurnItem.questions, answers)
+                : { error: "The form has not finished loading." };
+        if ("error" in validation) {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: validation.error,
+          });
+        }
+        answers = validation.answers;
+      } else if (runtimeRequest.kind === "user_input" && answers !== undefined) {
         const decoded = yield* decodeUserInputAnswers(answers).pipe(mapDispatchError(command));
         answers = Object.fromEntries(
           Object.entries(decoded).map(([questionId, answer]) => [
@@ -11517,7 +11546,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         );
       }
 
-      const approvalTurnItem = context.item;
       const resolvedNodeStatus =
         command.decision === "decline" || command.decision === "cancel"
           ? ("cancelled" as const)
@@ -11591,7 +11619,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const now = yield* DateTime.now;
       const resolvedRequest = {
         ...runtimeRequest,
-        status: "resolved" as const,
+        status:
+          formRequest && command.decision === "cancel"
+            ? ("cancelled" as const)
+            : ("resolved" as const),
         resolvedAt: now,
         ...(command.decision === undefined ? {} : { decision: command.decision }),
         ...(command.feedback === undefined ? {} : { feedback: command.feedback }),
@@ -11894,7 +11925,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause: "This question has already been answered.",
         });
       }
-      if (request.kind !== "user_input" || request.responseCapability.type !== "message") {
+      if (
+        request.kind !== "user_input" ||
+        (request.responseCapability.type !== "message" &&
+          !(
+            request.responseCapability.type === "live" &&
+            request.responseCapability.supportsDismissal === true
+          ))
+      ) {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
           commandType: command.type,

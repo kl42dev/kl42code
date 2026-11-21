@@ -6,7 +6,10 @@ import { TextInputWrapper } from "expo-paste-input";
 import { AppTextInput as TextInput } from "../../components/ui/AppText";
 import { useNativePaste } from "../../lib/useNativePaste";
 import { convertPastedImagesToAttachments } from "../../lib/composerImages";
-import { PROVIDER_SEND_TURN_MAX_ATTACHMENTS, type UserInputQuestion } from "@t3tools/contracts";
+import {
+  PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
+  type OrchestrationV2UserInputQuestion,
+} from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
 import { View, type TextInputInstance } from "react-native";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
@@ -35,8 +38,8 @@ import {
 
 export function QuestionAttachments(props: {
   requestId: string;
-  question: UserInputQuestion;
-  questions: ReadonlyArray<UserInputQuestion>;
+  question: OrchestrationV2UserInputQuestion;
+  questions: ReadonlyArray<OrchestrationV2UserInputQuestion>;
   disabled: boolean;
   value: string;
   onChangeText: (value: string) => void;
@@ -101,7 +104,13 @@ export function QuestionAttachments(props: {
   };
   const paste = useNativePaste((uris) => {
     const scope = pickerScope.current;
-    if (!selectedThread || props.disabled || !configs.get(selectedThread.environmentId)) return;
+    if (
+      !selectedThread ||
+      props.disabled ||
+      props.question.formField ||
+      !configs.get(selectedThread.environmentId)
+    )
+      return;
     const key = questionAttachmentDraftKey(
       selectedThread.environmentId,
       selectedThread.id,
@@ -133,7 +142,7 @@ export function QuestionAttachments(props: {
   if (!selectedThread || props.question.allowCustomAnswer === false) return null;
   const { environmentId, id: threadId } = selectedThread;
   const capabilities = configs.get(environmentId)?.environment.capabilities;
-  const canAttach = capabilities !== undefined;
+  const canAttach = capabilities !== undefined && props.question.formField === undefined;
   const key = questionAttachmentDraftKey(
     environmentId,
     threadId,

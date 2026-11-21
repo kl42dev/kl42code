@@ -20,6 +20,7 @@ import type { AtomCommandResult } from "./runtime.ts";
 import type { ThreadStructure, ThreadStructureVisibleTurnItem } from "./models.ts";
 import { mFallback, msg } from "gt-i18n";
 import type { MFunctionType } from "gt-i18n/types";
+import type { PendingUserInputDraftAnswer } from "./pendingUserInput.ts";
 
 export type ApprovalResponder = (
   requestId: RuntimeRequestId,
@@ -104,20 +105,25 @@ export interface PendingThreadRequests {
   readonly userInputs: ReadonlyArray<ThreadPendingUserInput>;
 }
 
-export function seedUserInputDraftAnswers<Draft extends { readonly customAnswer?: string }>(
+export function seedUserInputDraftAnswers(
   questions: ReadonlyArray<
-    Pick<OrchestrationV2UserInputQuestion, "id" | "allowCustomAnswer" | "initialAnswer">
+    Pick<
+      OrchestrationV2UserInputQuestion,
+      "id" | "allowCustomAnswer" | "initialAnswer" | "formField"
+    >
   >,
-  drafts: Record<string, Draft>,
-): Record<string, Draft | { customAnswer: string }> {
+  drafts: Record<string, PendingUserInputDraftAnswer>,
+): Record<string, PendingUserInputDraftAnswer> {
   // Entries, not assignment, so an id such as `__proto__` becomes an own draft.
-  const seeds = questions.flatMap((question) =>
-    question.initialAnswer === undefined ||
-    question.allowCustomAnswer === false ||
-    Object.hasOwn(drafts, question.id)
-      ? []
-      : [[question.id, { customAnswer: question.initialAnswer }] as const],
-  );
+  const seeds = questions.flatMap((question): Array<[string, PendingUserInputDraftAnswer]> => {
+    if (Object.hasOwn(drafts, question.id)) return [];
+    if (question.formField?.kind === "choice" && question.formField.initialOptionValues) {
+      return [[question.id, { selectedOptionValues: question.formField.initialOptionValues }]];
+    }
+    return question.initialAnswer !== undefined && question.allowCustomAnswer !== false
+      ? [[question.id, { customAnswer: question.initialAnswer }]]
+      : [];
+  });
   return seeds.length === 0 ? drafts : { ...drafts, ...Object.fromEntries(seeds) };
 }
 
@@ -267,7 +273,11 @@ export function derivePendingThreadRequests(
           multiSelect: question.multiSelect ?? false,
         })),
         responseCapability,
-        dismissible: item.responseMode === "message" || responseCapability === "message",
+        dismissible:
+          item.responseMode === "message" ||
+          request.responseCapability.type === "message" ||
+          (request.responseCapability.type === "live" &&
+            request.responseCapability.supportsDismissal === true),
         ...(item.responseMode === "message" || responseCapability === "message"
           ? { responseMode: "message" as const }
           : {}),

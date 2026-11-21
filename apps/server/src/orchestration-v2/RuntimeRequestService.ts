@@ -86,8 +86,18 @@ export const layer: Layer.Layer<
               requestId: input.requestId,
             });
           }
-          // Dispatch persists resolution before this effect runs; pending requests are not executable.
-          if (request.status !== "resolved") {
+          // Dispatch persists the answer or dismissal before delivery; pending requests are not executable.
+          if (
+            request.status !== "resolved" &&
+            !(
+              request.kind === "user_input" &&
+              request.status === "cancelled" &&
+              request.decision === "cancel" &&
+              input.decision === "cancel" &&
+              request.responseCapability.type === "live" &&
+              request.responseCapability.supportsDismissal === true
+            )
+          ) {
             return yield* new RuntimeRequestResponseExecutionError({
               reason: "request-not-ready",
               threadId: input.threadId,

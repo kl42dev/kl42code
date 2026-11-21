@@ -17,6 +17,7 @@ import {
   IsoDateTime,
   OrchestratorMcpFailure,
   OrchestrationV2DispatchCommandResult,
+  OrchestrationV2UserInputQuestion,
   ThreadId,
   RunId,
   NonNegativeInt,
@@ -127,6 +128,7 @@ const question = Schema.Struct({
   allowCustomAnswer: Schema.optional(Schema.Boolean),
   initialAnswer: Schema.optional(Schema.String),
   required: Schema.optional(Schema.Boolean),
+  formField: OrchestrationV2UserInputQuestion.fields.formField,
 });
 const PendingRequestTool = Tool.make("t3_pending_request", {
   ...commandTool,

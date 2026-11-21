@@ -236,6 +236,7 @@ it.effect("a pending question read keeps option previews", () => {
       header: "Review",
       question: "Post it?",
       options: [{ label: "Post", description: "Publish the draft", preview: "Full proposed text" }],
+      formField: { kind: "choice" as const, initialOptionValues: ["Post"] },
     },
   ];
   return Effect.gen(function* () {

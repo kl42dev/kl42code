@@ -26,6 +26,7 @@ import {
   type OrchestrationV2Run,
   type OrchestrationV2ShellSnapshot,
   type OrchestrationV2RuntimeRequest,
+  type OrchestrationV2UserInputQuestion,
   ProjectId,
   type PullRequestCheck,
   type PullRequestDetail,
@@ -2299,6 +2300,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
     threadId: ThreadId,
     runId: RunId | null,
     responseCapability: OrchestrationV2RuntimeRequest["responseCapability"],
+    questions?: ReadonlyArray<OrchestrationV2UserInputQuestion>,
   ) {
     const eventSink = yield* EventSink.EventSinkV2;
     const now = yield* DateTime.now;
@@ -2373,7 +2375,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
             completedAt: null,
             updatedAt: now,
             requestId,
-            questions: [
+            questions: questions ?? [
               { id: "color", header: "Color", question: "Which color?", options: [] },
               {
                 id: "sizes",
@@ -2396,6 +2398,114 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
     });
     return { requestId, nodeId, itemId };
   });
+
+  it.effect.each(["submit", "dismiss"] as const)(
+    "validates live OMP form responses before dispatch and can %s them",
+    (action) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const threadId = ThreadId.make(`omp-form-${action}`);
+        const providerSessionId = ProviderSessionId.make(`${threadId}-session`);
+        const driver = ProviderDriverKind.make("omp");
+        const now = yield* DateTime.now;
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make(`${threadId}:create`),
+          createdBy: "user",
+          creationSource: "web",
+          threadId,
+          projectId: ProjectId.make(`${threadId}-project`),
+          title: "Form test",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: process.cwd(),
+        });
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make(`${threadId}:session`),
+              type: "provider-session.attached",
+              threadId,
+              driver,
+              occurredAt: now,
+              payload: {
+                id: providerSessionId,
+                driver,
+                providerInstanceId: modelSelection.instanceId,
+                status: "running",
+                cwd: process.cwd(),
+                model: modelSelection.model,
+                capabilities: CodexProviderCapabilitiesV2,
+                createdAt: now,
+                updatedAt: now,
+                lastError: null,
+              },
+            },
+          ],
+        });
+        const { requestId } = yield* seedPendingQuestion(
+          threadId,
+          null,
+          {
+            type: "live",
+            providerSessionId,
+            supportsDismissal: true,
+          },
+          [
+            {
+              id: "limit",
+              header: "Form",
+              question: "Limit?",
+              required: true,
+              options: [],
+              formField: { kind: "text", inputType: "number", min: 1, max: 10 },
+            },
+          ],
+        );
+        const rejectedId = CommandId.make(`${threadId}:invalid`);
+        const response = {
+          type: "runtime-request.respond" as const,
+          threadId,
+          requestId,
+        };
+        const rejected = yield* orchestrator
+          .dispatch({
+            ...response,
+            commandId: rejectedId,
+            answers: { limit: "11" },
+          })
+          .pipe(Effect.flip);
+        assert.isTrue(
+          rejected._tag === "OrchestratorDispatchError" && rejected.cause === "limit: Maximum 10.",
+        );
+        assert.deepEqual(yield* outbox.listByCommandId(rejectedId), []);
+        const pending = yield* orchestrator.getThreadProjection(threadId);
+        assert.equal(
+          pending.runtimeRequests.find((request) => request.id === requestId)?.status,
+          "pending",
+        );
+        const commandId = CommandId.make(`${threadId}:reply`);
+        yield* orchestrator.dispatch(
+          action === "submit"
+            ? { ...response, commandId, answers: { limit: 7 } }
+            : { type: "thread.user-input.dismiss", commandId, threadId, requestId },
+        );
+        const [delivery] = yield* outbox.listByCommandId(commandId);
+        const resolved = yield* orchestrator.getThreadProjection(threadId);
+        const request = resolved.runtimeRequests.find((candidate) => candidate.id === requestId);
+        assert.deepEqual(delivery?.request, {
+          type: "runtime-request.respond",
+          providerSessionId,
+          requestId,
+          ...(action === "submit" ? { answers: { limit: "7" } } : { decision: "cancel" }),
+        });
+        assert.equal(request?.status, action === "submit" ? "resolved" : "cancelled");
+      }),
+  );
 
   it.effect.each([
     { trigger: "startup", scope: "run" },

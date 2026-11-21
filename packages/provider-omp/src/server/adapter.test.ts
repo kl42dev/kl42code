@@ -2,6 +2,7 @@ import { assert, describe, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   NodeId,
+  OrchestrationV2UserInputQuestion,
   ProviderInstanceId,
   ProviderDriverKind,
   ProviderSessionId,
@@ -71,8 +72,8 @@ const makeFakeOmp = Effect.gen(function* () {
     Queue.offer(stdout, new TextEncoder().encode(`${encodeJsonLine(record)}\n`));
   const startup = yield* Deferred.make<void>();
   let slowStartup = false;
-  const sessionStarted = yield* Deferred.make<void>();
   let slowSessionStart = false;
+  const startupResponses: OmpRpcRecord[] = [];
   let buffered = "";
   let todoPhases: unknown = [];
   let capabilities: unknown = {};
@@ -80,6 +81,8 @@ const makeFakeOmp = Effect.gen(function* () {
   let sessionFile = FAKE_SESSION_FILE;
   let nativeSessionId = "fixture-session";
   let planModeEnabled = true;
+  let askDialogSupported = true;
+  let promptAdmission: unknown = {};
   let relocateOnTitle = false;
   let claimOnTitle = false;
   let sessionClaimed = false;
@@ -109,8 +112,6 @@ const makeFakeOmp = Effect.gen(function* () {
               const record = decodeJsonLine(line) as OmpRpcRecord;
               yield* Queue.offer(requests, record);
               if (record["type"] === "extension_ui_response") continue;
-              if (slowSessionStart && record["type"] !== "set_ask_dialog")
-                yield* Deferred.await(sessionStarted);
               if (record["type"] === "set_session_name" && relocateOnTitle) {
                 sessionFile = `${sessionFile}.sibling`;
                 sessionClaimed = true;
@@ -157,14 +158,22 @@ const makeFakeOmp = Effect.gen(function* () {
                                 ? { models: [] }
                                 : record["type"] === "set_model"
                                   ? model
-                                  : {};
-              yield* emit({
+                                  : record["type"] === "prompt"
+                                    ? promptAdmission
+                                    : {};
+              const success = record["type"] !== "set_ask_dialog" || askDialogSupported;
+              const response = {
                 type: "response",
                 id: record["id"],
                 command: record["type"],
-                success: true,
-                data,
-              });
+                success,
+                ...(success ? { data } : { error: "Unknown command: set_ask_dialog" }),
+              };
+              if (slowSessionStart && record["type"] !== "set_ask_dialog") {
+                startupResponses.push(response);
+              } else {
+                yield* emit(response);
+              }
             }
           }),
         ),
@@ -189,7 +198,10 @@ const makeFakeOmp = Effect.gen(function* () {
     delaySessionStart: () => {
       slowSessionStart = true;
     },
-    finishSessionStart: Deferred.succeed(sessionStarted, undefined),
+    finishSessionStart: Effect.gen(function* () {
+      slowSessionStart = false;
+      yield* Effect.forEach(startupResponses.splice(0), emit, { discard: true });
+    }),
     delayStartup: () => {
       slowStartup = true;
     },
@@ -197,6 +209,12 @@ const makeFakeOmp = Effect.gen(function* () {
       Effect.andThen(Deferred.succeed(startup, undefined)),
     ),
     getPlanMode: () => planModeEnabled,
+    useLegacyDialogs: () => {
+      askDialogSupported = false;
+    },
+    setPromptAdmission: (data: unknown) => {
+      promptAdmission = data;
+    },
     claimSessionOnTitle: () => {
       claimOnTitle = true;
     },
@@ -279,7 +297,27 @@ const openRuntime = Effect.fnUntraced(function* (
         if (predicate(event)) return event;
       }
     });
-  return { runtime, takeEvent };
+  const takeUiRequest = Effect.fnUntraced(function* (nativeId: string) {
+    const event = yield* takeEvent(
+      (event) =>
+        event.type === "runtime_request.updated" &&
+        event.runtimeRequest.nativeRequestRef?.nativeId === nativeId &&
+        event.runtimeRequest.status === "pending",
+    );
+    if (event.type !== "runtime_request.updated") throw new Error("Missing UI request");
+    return event.runtimeRequest;
+  });
+  return { runtime, takeEvent, takeUiRequest };
+});
+
+const smallForm = (
+  id: string,
+  html = '<form><label>Name <input name="name" value="Suggested"></label></form>',
+) => ({
+  type: "extension_ui_request",
+  method: "form",
+  id,
+  html,
 });
 
 const makeAppThread = Effect.fnUntraced(function* (model: string, threadId = THREAD_ID) {
@@ -1213,6 +1251,442 @@ describe("OmpAdapterV2", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
+  it.effect("round-trips an OMP 19 form through the adapter's JSONL response", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeOmp;
+      fake.setPromptAdmission({ agentInvoked: true });
+      const { runtime, takeEvent } = yield* openRuntime(fake);
+      const providerThread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      yield* startTurn(runtime, providerThread, "default", [], "/questions");
+      const prompt = yield* fake.takeRequest("prompt");
+      assert.isString(prompt["id"]);
+      yield* fake.emit({
+        type: "prompt_result",
+        id: "previous-prompt",
+        status: "error",
+        sessionSettled: true,
+        error: { message: "Previous prompt failed" },
+      });
+      yield* fake.emit({ type: "agent_start" });
+      yield* fake.emit({ type: "agent_end", isTerminal: false, messages: [] });
+      yield* fake.emit({
+        type: "extension_ui_request",
+        id: "ui_19",
+        method: "form",
+        html: `<form><h2>Storage settings</h2><p>Choose a backend for the local index.</p>
+          <fieldset><legend>Database</legend>
+          <label><input name="db" type="radio" value="pg-v2" checked required>Postgres</label>
+          <label><input name="db" type="radio" value="sqlite">SQLite</label>
+          </fieldset><label>Modules <select name="modules" multiple>
+            <option value="auth">Authentication</option><option value="search">Search</option>
+            <option value="off" disabled>Unavailable</option>
+          </select></label>
+          <label>Maximum rows <input name="limit" type="number" min="1" max="10" value="5"></label>
+          <label>Project code <input name="code" required minlength="2" pattern="[a-z][a-z0-9]+"></label>
+          <label>Notes <textarea name="notes"></textarea></label>
+          <input type="hidden" name="nonce" value="server-owned"></form>`,
+      });
+      yield* fake.emit({ type: "command_output", text: "form frame handled" });
+      const event = yield* takeEvent(
+        (event) =>
+          (event.type === "turn_item.updated" &&
+            (event.turnItem.type === "user_input_request" ||
+              (event.turnItem.type === "system_notice" &&
+                event.turnItem.message === "form frame handled"))) ||
+          event.type === "turn.terminal",
+      );
+      if (event.type !== "turn_item.updated" || event.turnItem.type !== "user_input_request") {
+        throw new Error("OMP 19 form never reached T3 as a question");
+      }
+      const { requestId, questions } = event.turnItem;
+      assert.deepEqual(
+        questions.map((question) => question.id),
+        ["db", "modules", "limit", "code", "notes"],
+      );
+      assert.includeDeepMembers(
+        [...questions[0]!.options],
+        [{ label: "Postgres", description: "Selected by default", value: "pg-v2" }],
+      );
+      assert.isFalse(questions[1]!.options.some((option) => option.value === "off"));
+      assert.include(questions[0]!.question, "Choose a backend for the local index");
+      assert.notInclude(JSON.stringify(event.turnItem), "server-owned");
+      for (const invalid of [
+        { decision: "acceptForSession" as const },
+        { answers: { db: "pg-v2", limit: "11", code: "db" } },
+        { answers: { db: "pg-v2", modules: ["off"] } },
+        { answers: { db: "pg-v2", nonce: "override" } },
+        { answers: { db: "pg-v2", code: "DB" } },
+        { answers: { db: "pg-v2", code: "  " } },
+      ]) {
+        const rejected = yield* runtime
+          .respondToRuntimeRequest({ requestId, ...invalid })
+          .pipe(Effect.flip);
+        assert.isTrue(
+          rejected._tag === "ProviderAdapterRuntimeRequestResponseError" &&
+            rejected.requestId === requestId,
+        );
+      }
+      yield* runtime.respondToRuntimeRequest({
+        requestId,
+        answers: {
+          db: "pg-v2",
+          modules: ["search", "auth"],
+          limit: "7",
+          code: "db",
+          notes: "  Keep spaces\n",
+        },
+      });
+      assert.deepEqual(yield* fake.takeRequest("extension_ui_response"), {
+        type: "extension_ui_response",
+        id: "ui_19",
+        data: {
+          db: "pg-v2",
+          modules: ["search", "auth"],
+          limit: 7,
+          code: "db",
+          notes: "  Keep spaces\n",
+        },
+      });
+      yield* fake.emit({
+        type: "prompt_result",
+        id: prompt["id"],
+        status: "completed",
+        sessionSettled: false,
+      });
+      yield* fake.emit({ type: "command_output", text: "waiting for settlement" });
+      const beforeSettlement = yield* takeEvent(
+        (event) =>
+          event.type === "turn.terminal" ||
+          (event.type === "turn_item.updated" &&
+            event.turnItem.type === "system_notice" &&
+            event.turnItem.message === "waiting for settlement"),
+      );
+      assert.equal(beforeSettlement.type, "turn_item.updated");
+      yield* fake.emit({ type: "session_settled" });
+      const terminal = yield* takeEvent((event) => event.type === "turn.terminal");
+      assert.isTrue(terminal.type === "turn.terminal" && terminal.status === "completed");
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("finishes a local OMP command on explicit no-agent admission", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeOmp;
+      fake.setPromptAdmission({ agentInvoked: false });
+      const { runtime, takeEvent } = yield* openRuntime(fake);
+      const providerThread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      yield* startTurn(runtime, providerThread, "default", [], "/local");
+      const terminal = yield* takeEvent((event) => event.type === "turn.terminal");
+      assert.isTrue(terminal.type === "turn.terminal" && terminal.status === "completed");
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("accepts the question and answer shapes understood by a T3 900009.3 client", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeOmp;
+      const { runtime, takeEvent } = yield* openRuntime(fake);
+      const thread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      yield* startTurn(runtime, thread);
+      yield* fake.emit(
+        smallForm(
+          "compat",
+          `<form>
+        <fieldset><legend>Modules</legend>
+          <label><input name="modules" type="checkbox" value="auth" checked>Authentication</label>
+          <label><input name="modules" type="checkbox" value="search">Search</label>
+        </fieldset>
+        <label>Environment <select name="env" multiple>
+          <option>Web</option><option>Mobile</option>
+        </select></label>
+        <label for="count">Count</label><input id="count" name=" count " type="range" value="3">
+      </form>`,
+        ),
+      );
+      const item = yield* takeEvent(
+        (event) =>
+          event.type === "turn_item.updated" && event.turnItem.type === "user_input_request",
+      );
+      if (item.type !== "turn_item.updated" || item.turnItem.type !== "user_input_request")
+        throw new Error("Missing form");
+      const { formField: _, ...legacyFields } = OrchestrationV2UserInputQuestion.fields;
+      const decodeLegacy = Schema.decodeUnknownEffect(Schema.Array(Schema.Struct(legacyFields)));
+      const [modules, environment, count] = yield* decodeLegacy(item.turnItem.questions);
+      assert.isDefined(
+        modules?.options.find(
+          (option) => option.value === "auth" && option.description === "Selected by default",
+        ),
+      );
+      const skip = environment?.options.find((option) => option.label === "Leave blank");
+      assert.isDefined(skip?.value);
+      assert.equal(count?.initialAnswer, "3");
+      yield* runtime.respondToRuntimeRequest({
+        requestId: item.turnItem.requestId,
+        // Old clients submit custom text for multi-select as a single string.
+        answers: { modules: "Another", env: [skip!.value!], [count!.id]: "3" },
+      });
+      assert.deepEqual(yield* fake.takeRequest("extension_ui_response"), {
+        type: "extension_ui_response",
+        id: "compat",
+        data: { modules: ["Another"], " count ": 3 },
+      });
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("answers WS 18 extension asks and retains select/input/editor/confirm fallback", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeOmp;
+      const { runtime, takeUiRequest } = yield* openRuntime(fake);
+      yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      assert.isTrue((yield* fake.takeRequest("set_ask_dialog"))["enabled"]);
+      for (const { request, reply, expected } of [
+        {
+          request: {
+            id: "ask-v18",
+            method: "ask",
+            questions: [
+              { id: "db", question: "Database?", options: [{ label: "SQLite" }] },
+              { id: "note", question: "Note?", options: [] },
+            ],
+          },
+          reply: { answers: { db: "SQLite", note: "Keep the file" } },
+          expected: {
+            answers: [
+              { id: "db", selectedOptions: ["SQLite"] },
+              { id: "note", selectedOptions: [], customInput: "Keep the file" },
+            ],
+          },
+        },
+        {
+          request: {
+            id: "select-v18",
+            method: "select",
+            title: "Which value?",
+            options: ["  exact label  "],
+          },
+          reply: { answers: { "select-v18": "  exact label  " } },
+          expected: { value: "  exact label  " },
+        },
+        {
+          request: { id: "input-v18", method: "input", title: "Name" },
+          reply: { answers: { "input-v18": "" } },
+          expected: { value: "" },
+        },
+        {
+          request: { id: "editor-v18", method: "editor", title: "Notes", prefill: "Draft" },
+          reply: { answers: { "editor-v18": " Draft\n" } },
+          expected: { value: " Draft\n" },
+        },
+        {
+          request: { id: "confirm-v18", method: "confirm", title: "Continue?" },
+          reply: { decision: "decline" as const },
+          expected: { confirmed: false },
+        },
+      ]) {
+        yield* fake.emit({ type: "extension_ui_request", ...request });
+        const pending = yield* takeUiRequest(request.id);
+        yield* runtime.respondToRuntimeRequest({ requestId: pending.id, ...reply });
+        assert.deepEqual(yield* fake.takeRequest("extension_ui_response"), {
+          type: "extension_ui_response",
+          id: request.id,
+          ...expected,
+        });
+      }
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("registers a peer that declines set_ask_dialog", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeOmp;
+      fake.useLegacyDialogs();
+      const { runtime } = yield* openRuntime(fake);
+      const providerThread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      assert.equal(providerThread.nativeThreadRef?.nativeId, FAKE_SESSION_FILE);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("applies only the owning child's cancel target and discards a late answer", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeOmp;
+      fake.setCapabilities({ childApprovals: 1 });
+      const { runtime, takeUiRequest, takeEvent } = yield* openRuntime(fake);
+      const thread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      yield* startTurn(runtime, thread);
+      const owner = {
+        rootSessionId: "fixture-session",
+        subagent: { agentId: "child", sessionId: "child-session" },
+      };
+      yield* fake.emit({
+        type: "subagent_lifecycle",
+        payload: { id: "child", agent: "worker", status: "started", parentToolCallId: "parent" },
+      });
+      yield* fake.emit({ ...smallForm("child-form"), ...owner });
+      const child = yield* takeUiRequest("child-form");
+      yield* fake.emit(smallForm("root-form"));
+      const root = yield* takeUiRequest("root-form");
+      assert.isNotNull(child.providerTurnId);
+      assert.equal(child.providerTurnId, root.providerTurnId);
+      const cancel = {
+        type: "extension_ui_request",
+        id: "root-form",
+        method: "cancel",
+        targetId: "child-form",
+      };
+      for (const wrong of [
+        cancel,
+        { ...cancel, ...owner, targetId: "root-form" },
+        { ...cancel, ...owner, rootSessionId: "other-root" },
+        { ...cancel, ...owner, subagent: { ...owner.subagent, sessionId: "other-session" } },
+      ]) {
+        yield* fake.emit(wrong);
+      }
+      yield* fake.emit({ type: "command_output", text: "foreign cancels ignored" });
+      const afterWrongCancels = yield* takeEvent(
+        (event) =>
+          (event.type === "runtime_request.updated" &&
+            event.runtimeRequest.status === "cancelled") ||
+          (event.type === "turn_item.updated" &&
+            event.turnItem.type === "system_notice" &&
+            event.turnItem.message === "foreign cancels ignored"),
+      );
+      assert.equal(afterWrongCancels.type, "turn_item.updated");
+      yield* fake.emit({ ...cancel, ...owner });
+      const closed = yield* takeEvent(
+        (event) =>
+          event.type === "runtime_request.updated" && event.runtimeRequest.status === "cancelled",
+      );
+      assert.isTrue(
+        closed.type === "runtime_request.updated" && closed.runtimeRequest.id === child.id,
+      );
+      const rejected = yield* runtime
+        .respondToRuntimeRequest({
+          requestId: child.id,
+          answers: { name: "Late" },
+        })
+        .pipe(Effect.flip);
+      assert.include(String(rejected.cause), "No pending");
+      yield* runtime.respondToRuntimeRequest({ requestId: root.id, decision: "cancel" });
+      assert.deepEqual(yield* fake.takeRequest("extension_ui_response"), {
+        type: "extension_ui_response",
+        id: "root-form",
+        cancelled: true,
+      });
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("answers a startup form and uses timeout cancellation only for a deadline", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeOmp;
+      fake.delaySessionStart();
+      const { runtime, takeUiRequest, takeEvent } = yield* openRuntime(fake);
+      const registration = yield* runtime
+        .ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: modelSelection("default"),
+          runtimePolicy,
+        })
+        .pipe(Effect.forkScoped);
+      yield* fake.takeRequest("set_subagent_subscription");
+      yield* fake.emit(smallForm("startup"));
+      const startup = yield* takeUiRequest("startup");
+      assert.isNull(startup.providerTurnId);
+      yield* runtime.respondToRuntimeRequest({
+        requestId: startup.id,
+        answers: { name: "Entered" },
+      });
+      assert.deepEqual(yield* fake.takeRequest("extension_ui_response"), {
+        type: "extension_ui_response",
+        id: "startup",
+        data: { name: "Entered" },
+      });
+      yield* fake.finishSessionStart;
+      const thread = yield* Fiber.join(registration);
+      yield* startTurn(runtime, thread);
+      yield* fake.emit({ ...smallForm("deadline"), timeout: 50 });
+      const pending = yield* takeUiRequest("deadline");
+      yield* TestClock.adjust("50 millis");
+      const expired = yield* takeEvent(
+        (event) =>
+          event.type === "runtime_request.updated" && event.runtimeRequest.status === "expired",
+      );
+      assert.isTrue(
+        expired.type === "runtime_request.updated" && expired.runtimeRequest.id === pending.id,
+      );
+      assert.deepEqual(yield* fake.takeRequest("extension_ui_response"), {
+        type: "extension_ui_response",
+        id: "deadline",
+        cancelled: true,
+        timedOut: true,
+      });
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("cancels sensitive or unsupported dialogs without submitting data", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeOmp;
+      const { runtime, takeUiRequest } = yield* openRuntime(fake);
+      yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      for (const request of [
+        smallForm(
+          "password",
+          '<form><input name="password" type="password" value="synthetic"></form>',
+        ),
+        smallForm("otp", '<form><input name="code" autocomplete="one-time-code"></form>'),
+        smallForm(
+          "hidden-only",
+          '<form><input name="hidden" type="hidden" value="synthetic"></form>',
+        ),
+        smallForm("file", '<form><input name="upload" type="file" required></form>'),
+        smallForm(
+          "conflicting-names",
+          '<form><input name="same"><select name="same"><option>One</option></select></form>',
+        ),
+        {
+          type: "extension_ui_request",
+          id: "legacy-secret",
+          method: "input",
+          title: "Password",
+          secret: true,
+        },
+      ]) {
+        yield* fake.emit(request);
+        assert.deepEqual(yield* fake.takeRequest("extension_ui_response"), {
+          type: "extension_ui_response",
+          id: request.id,
+          cancelled: true,
+        });
+      }
+      yield* fake.emit(smallForm("safe"));
+      yield* takeUiRequest("safe");
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
   it.effect("cancels a native question when OMP sends its targetId", () =>
     Effect.gen(function* () {
       const fake = yield* makeFakeOmp;
@@ -1279,7 +1753,10 @@ describe("OmpAdapterV2", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
-  it.effect("cancels startup dialogs when Omp exits before a turn exists", () =>
+  it.effect.each([
+    { type: "extension_ui_request", id: "startup", method: "confirm", title: "Trust project?" },
+    smallForm("startup"),
+  ])("cancels a startup $method when OMP disconnects before a turn exists", (request) =>
     Effect.gen(function* () {
       const fake = yield* makeFakeOmp;
       const { runtime, takeEvent } = yield* openRuntime(fake);
@@ -1288,12 +1765,7 @@ describe("OmpAdapterV2", () => {
         modelSelection: modelSelection("default"),
         runtimePolicy,
       });
-      yield* fake.emit({
-        type: "extension_ui_request",
-        id: "startup",
-        method: "confirm",
-        title: "Trust project?",
-      });
+      yield* fake.emit(request);
       const pending = yield* takeEvent(
         (event) =>
           event.type === "runtime_request.updated" && event.runtimeRequest.status === "pending",
@@ -1307,6 +1779,47 @@ describe("OmpAdapterV2", () => {
           event.runtimeRequest.id === pending.runtimeRequest.id &&
           event.runtimeRequest.status === "cancelled",
       );
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("cancels forms on session identity change even without native plan review", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeOmp;
+      const { runtime, takeUiRequest, takeEvent } = yield* openRuntime(fake);
+      yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      yield* fake.emit(smallForm("old-session-form"));
+      const old = yield* takeUiRequest("old-session-form");
+      yield* fake.emit({
+        type: "session_identity_changed",
+        sessionId: "new-session",
+        sessionFile: "/fake/new.jsonl",
+      });
+      const ended = yield* takeEvent(
+        (event) =>
+          event.type === "runtime_request.updated" && event.runtimeRequest.status === "cancelled",
+      );
+      assert.isTrue(ended.type === "runtime_request.updated" && ended.runtimeRequest.id === old.id);
+      assert.deepEqual(yield* fake.takeRequest("extension_ui_response"), {
+        type: "extension_ui_response",
+        id: "old-session-form",
+        cancelled: true,
+      });
+      yield* fake.emit(smallForm("new-session-form"));
+      const current = yield* takeUiRequest("new-session-form");
+      assert.notEqual(current.id, old.id);
+      yield* runtime.respondToRuntimeRequest({
+        requestId: current.id,
+        answers: { name: "New answer" },
+      });
+      assert.deepEqual(yield* fake.takeRequest("extension_ui_response"), {
+        type: "extension_ui_response",
+        id: "new-session-form",
+        data: { name: "New answer" },
+      });
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
