@@ -105,6 +105,42 @@ worktree. The installer uses the indexed gitlink and `.gitmodules` URL. T3
 dependency setup and standard CI checkouts can leave the submodule
 uninitialized.
 
+For existing WS clones, automatic worktree setup reads the shared submodule
+URL. After updating the main T3 checkout, inspect its cached URL.
+
+```sh
+git config --local --get-all submodule.omp.url
+```
+
+If the cached URL is `https://github.com/klukacin/oh-my-pi.git` or
+`git@github.com:klukacin/oh-my-pi.git`, update it once.
+
+```sh
+git config --local submodule.omp.url https://github.com/klukacin/oh-my-pi-ws.git
+```
+
+Git registers an unset submodule URL from `.gitmodules` during
+initialization. If `omp/.git` exists, inspect the submodule's own origin.
+
+```sh
+git -C omp config --local --get-all remote.origin.url
+```
+
+If it has a single origin URL matching either former WS URL above, migrate
+that origin too. Fetch the indexed pin into the submodule's local cache while
+keeping its current checkout in place.
+
+```sh
+git -C omp remote set-url origin https://github.com/klukacin/oh-my-pi-ws.git
+git -C omp fetch --no-tags origin "$(git rev-parse :omp)"
+```
+
+Keep custom mirror URLs and make the pinned commit available on the mirror
+for automatic worktree setup. `vp run omp:install` reuses local objects and
+fetches a missing pin through the tracked private URL. To use a mirror for
+that fetch, configure a Git `url.<mirror>.insteadOf` rule for the new private
+HTTPS URL or prefetch the pin from the mirror.
+
 Use the Bun version required by `omp/packages/natives/package.json` and the
 Rust toolchain in `omp/rust-toolchain.toml`. The native build also requires the
 host platform's compiler tools. `vp run omp:build` builds the host native addon
