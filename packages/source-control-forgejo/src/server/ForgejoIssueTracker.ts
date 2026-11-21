@@ -421,6 +421,20 @@ export const make: Effect.Effect<IssueTrackerApi, never, ForgejoCli.ForgejoCli> 
           `${repoPath(input.scope)}/issues?${params}`,
           page,
           ForgejoIssue,
+        ).pipe(
+          // Forgejo answers 404 for the issues of a repository that has them switched off.
+          Effect.catchIf(
+            (error) => error.reason === "not-found",
+            (error) =>
+              getRepository(input, "listIssues").pipe(
+                Effect.orElseSucceed(() => null),
+                Effect.flatMap((repository) =>
+                  repository?.has_issues === false
+                    ? Effect.succeed({ rows: [], nextCursor: null })
+                    : Effect.fail(error),
+                ),
+              ),
+          ),
         );
         return {
           items: rows
