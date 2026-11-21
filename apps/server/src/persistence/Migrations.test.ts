@@ -57,124 +57,139 @@ describe("runMigrations", () => {
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 
-  it.effect.each(["fresh", "shipped WS"])(
-    "migrates %s SQLite state and can reopen it twice",
-    (from) =>
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const directory = yield* fs.makeTempDirectoryScoped();
-        const database = NodeSqliteClient.layer({
-          filename: path.join(directory, "statev2.sqlite"),
-        });
-        const seeded = from === "shipped WS";
-        if (seeded) {
-          yield* Effect.gen(function* () {
-            const sql = yield* SqlClient.SqlClient;
-            yield* runMigrations({ toMigrationInclusive: 99 });
-            yield* sql`
+  it.effect.each([null, 99, 109])("migrates SQLite from head %s and can reopen it twice", (from) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const directory = yield* fs.makeTempDirectoryScoped();
+      const database = NodeSqliteClient.layer({
+        filename: path.join(directory, "statev2.sqlite"),
+      });
+      const seeded = from !== null;
+      if (from !== null) {
+        yield* Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* runMigrations({ toMigrationInclusive: from });
+          yield* sql`
             INSERT INTO auth_team_host_enrollments (enrollment_id, enrollment_json, challenge_digest)
             VALUES ('enrollment', '{}', 'fixture-digest')
           `;
-            yield* sql`
+          yield* sql`
             INSERT INTO auth_team_host_replay_uses (kind, namespace, jti, expires_at)
             VALUES ('proof', 'enrollment', 'fixture-jti', '2026-01-01T01:00:00.000Z')
           `;
-            yield* sql`
+          yield* sql`
             INSERT INTO auth_sessions (session_id, subject, scopes, method, issued_at, expires_at, team_enrollment_id)
             VALUES ('grant', 'team', '["orchestration:read"]', 'dpop-access-token',
               '2026-01-01T00:00:00.000Z', '2026-01-01T01:00:00.000Z', 'enrollment')
           `;
-            yield* sql`
+          yield* sql`
             INSERT INTO projection_projects (project_id, title, workspace_root, scripts_json, created_at, updated_at)
             VALUES ('project', 'Project', '/fixture/project', '[]', '2026-01-01', '2026-01-01')
           `;
-            yield* sql`
+          yield* sql`
+            INSERT INTO issue_tracker_bindings (project_id, tracker, scope, updated_at)
+            VALUES ('project', 'linear', 'ENG', '2026-01-01')
+          `;
+          yield* sql`
             INSERT INTO orchestration_v2_projection_threads (
               thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
               created_at, updated_at, payload_json
             ) VALUES ('thread', 'project', 'Thread', 'codex', 'full-access', 'default',
               '2026-01-01', '2026-01-01', '{}')
           `;
+          if (from === 99)
             yield* sql`
             INSERT INTO orchestration_v2_projection_turn_item_counts (thread_id, run_key, item_count)
             VALUES ('thread', '', 2), ('thread', 'missing-run', 1)
           `;
-          }).pipe(Effect.provide(database));
-        }
+        }).pipe(Effect.provide(database));
+      }
 
-        for (const restart of [false, true, true]) {
-          yield* Effect.gen(function* () {
-            const sql = yield* SqlClient.SqlClient;
-            if (restart) yield* sql`PRAGMA query_only = ON`;
-            assert.deepStrictEqual(
-              yield* runMigrations(),
-              restart ? [] : migrationManifest.filter(([id]) => !seeded || id > 99),
-            );
-            assert.deepStrictEqual(yield* history, migrationManifest);
-            assert.deepStrictEqual(
-              (yield* history).filter(([id]) => id >= 99),
-              [
-                [99, "AuthTeamHostAccess"],
-                [106, "BackgroundRecoveryIndexes"],
-                [107, "TurnStartReadIndexes"],
-                [108, "DelegatedTaskReadIndexes"],
-                [109, "ThreadItemCounts"],
-              ],
-            );
-            assert.deepStrictEqual(
-              yield* sql`
+      for (const restart of [false, true, true]) {
+        yield* Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          if (restart) yield* sql`PRAGMA query_only = ON`;
+          assert.deepStrictEqual(
+            yield* runMigrations(),
+            restart ? [] : migrationManifest.filter(([id]) => id > (from ?? 0)),
+          );
+          assert.deepStrictEqual(yield* history, migrationManifest);
+          assert.deepStrictEqual(
+            (yield* history).filter(([id]) => id >= 99),
+            [
+              [99, "AuthTeamHostAccess"],
+              [106, "BackgroundRecoveryIndexes"],
+              [107, "TurnStartReadIndexes"],
+              [108, "DelegatedTaskReadIndexes"],
+              [109, "ThreadItemCounts"],
+              [110, "IssueTrackerAdditionalScopes"],
+              [111, "ProjectionProjectsTrackedFolders"],
+              [112, "TaskFolders"],
+            ],
+          );
+          assert.deepStrictEqual(
+            yield* sql`
               SELECT name FROM sqlite_master WHERE type = 'index' AND name IN (
                 'auth_team_host_one_current', 'auth_team_host_replay_expiry',
-                'auth_sessions_team_enrollment',
+                'auth_sessions_team_enrollment', 'idx_task_folders_real_root',
                 'orchestration_v2_projection_turn_items_usage_limit_idx',
                 'orchestration_v2_projection_messages_deferred_command_idx',
                 'orchestration_v2_projection_messages_delegated_task_idx',
                 'orchestration_v2_projection_runs_hidden_items_idx'
               ) ORDER BY name
             `,
-              [
-                "auth_sessions_team_enrollment",
-                "auth_team_host_one_current",
-                "auth_team_host_replay_expiry",
-                "orchestration_v2_projection_messages_deferred_command_idx",
-                "orchestration_v2_projection_messages_delegated_task_idx",
-                "orchestration_v2_projection_runs_hidden_items_idx",
-                "orchestration_v2_projection_turn_items_usage_limit_idx",
-              ].map((name) => ({ name })),
-            );
-            assert.deepStrictEqual(
-              yield* sql`
+            [
+              "auth_sessions_team_enrollment",
+              "auth_team_host_one_current",
+              "auth_team_host_replay_expiry",
+              "idx_task_folders_real_root",
+              "orchestration_v2_projection_messages_deferred_command_idx",
+              "orchestration_v2_projection_messages_delegated_task_idx",
+              "orchestration_v2_projection_runs_hidden_items_idx",
+              "orchestration_v2_projection_turn_items_usage_limit_idx",
+            ].map((name) => ({ name })),
+          );
+          assert.deepStrictEqual(
+            yield* sql`
               SELECT session_id, scopes, enrollment_id
               FROM auth_sessions JOIN auth_team_host_enrollments
                 ON team_enrollment_id = enrollment_id
             `,
-              seeded
-                ? [
-                    {
-                      session_id: "grant",
-                      scopes: '["orchestration:read"]',
-                      enrollment_id: "enrollment",
-                    },
-                  ]
-                : [],
-            );
-            assert.deepStrictEqual(
-              yield* sql`SELECT kind, namespace, jti FROM auth_team_host_replay_uses`,
-              seeded ? [{ kind: "proof", namespace: "enrollment", jti: "fixture-jti" }] : [],
-            );
-            assert.deepStrictEqual(
-              yield* sql`
+            seeded
+              ? [
+                  {
+                    session_id: "grant",
+                    scopes: '["orchestration:read"]',
+                    enrollment_id: "enrollment",
+                  },
+                ]
+              : [],
+          );
+          assert.deepStrictEqual(
+            yield* sql`SELECT kind, namespace, jti FROM auth_team_host_replay_uses`,
+            seeded ? [{ kind: "proof", namespace: "enrollment", jti: "fixture-jti" }] : [],
+          );
+          assert.deepStrictEqual(
+            yield* sql`
+                SELECT binding.scope, binding.additional_scopes, project.tracked_folders_json
+                FROM issue_tracker_bindings binding
+                JOIN projection_projects project ON project.project_id = binding.project_id
+              `,
+            seeded ? [{ scope: "ENG", additional_scopes: "[]", tracked_folders_json: "[]" }] : [],
+          );
+          assert.deepStrictEqual(
+            yield* sql`
               SELECT thread.thread_id, project.project_id, counts.item_count
               FROM orchestration_v2_projection_threads thread
               JOIN projection_projects project ON project.project_id = thread.project_id
               JOIN orchestration_v2_projection_thread_item_counts counts ON counts.thread_id = thread.thread_id
             `,
-              seeded ? [{ thread_id: "thread", project_id: "project", item_count: 2 }] : [],
-            );
-          }).pipe(Effect.provide(database));
-        }
-      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+            from === 99 ? [{ thread_id: "thread", project_id: "project", item_count: 2 }] : [],
+          );
+        }).pipe(Effect.provide(database));
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
   it.effect("refuses to start when another migration took a V2 id", () =>

@@ -472,7 +472,7 @@ function HomeThreadList(props: HomeScreenProps) {
     }
     onSelectThread(thread);
   };
-  useThreadJumpShortcuts(threadListV2Items, selectThread);
+  useThreadJumpShortcuts(threadListV2Items, selectThread, props.onSelectPendingTask);
   useThreadListRevealTarget(
     threadListV2Items,
     (index) => void listRef.current?.scrollToIndex({ index, viewPosition: 0.5, animated: true }),

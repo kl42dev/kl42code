@@ -30,6 +30,7 @@ export type CodexSessionRuntime = ProviderAdapter.ProviderAdapterV2SessionRuntim
       | "unloadThread"
       | "uploadFeedback"
       | "mcpApps"
+      | "mcpSignIn"
     >
   >;
 
@@ -328,6 +329,16 @@ export const makeLibraryRoutedCodexRuntime = Effect.fn("CodexAdapterV2.makeLibra
         readResource: (resourceInput) =>
           routed(resourceInput.providerThread).pipe(
             Effect.flatMap((inner) => inner.mcpApps.readResource(resourceInput)),
+          ),
+      },
+      mcpSignIn: {
+        start: (signInInput) =>
+          routed(signInInput.providerThread).pipe(
+            Effect.flatMap((inner) => inner.mcpSignIn.start(signInInput)),
+          ),
+        complete: (signInInput) =>
+          routed(signInInput.providerThread).pipe(
+            Effect.flatMap((inner) => inner.mcpSignIn.complete(signInInput)),
           ),
       },
       readThreadSnapshot: (snapshotInput) =>

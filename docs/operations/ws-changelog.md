@@ -1,5 +1,18 @@
 # WS changelog
 
+## 0.1.12-nightly.20261121.ws-900011.1 (source milestone)
+
+- Merged `v0.1.12-nightly.20261121.5064` (`1a9a858d457340dfb7007b66171eec50a6f3f75e`).
+  Projects can span several repositories. A task folder gives selected repositories their own
+  worktrees, diffs and Git actions. Existing projects keep their checkout and thread history.
+- Project Issues can cover several Linear teams. The existing team remains the default for new
+  issues, and agents can specify another team in the project's binding.
+- Linked environments can serve read-only threads. Eligible users can connect from a linked thread
+  or link through an intermediary. WS device sharing still requires its own explicit grant.
+- SQLite adds `110_IssueTrackerAdditionalScopes`, `111_ProjectionProjectsTrackedFolders` and
+  `112_TaskFolders`. Upgrades keep recorded WS migration IDs. Restore the pre-upgrade database
+  snapshot when returning to an earlier release.
+
 ## 0.1.11-nightly.20261120.ws-900010.1 (source milestone)
 
 - Merged stable `v0.1.11` (`59651c1761f6c63e9b6056839067066968e6a406`), published November

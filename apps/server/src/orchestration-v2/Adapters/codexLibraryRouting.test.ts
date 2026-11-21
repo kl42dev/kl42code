@@ -138,6 +138,13 @@ const makeHarness = (
           callTool: () => Effect.die("unused"),
           readResource: () => Effect.die("unused"),
         },
+        mcpSignIn: {
+          start: () =>
+            record("sign-in").pipe(
+              Effect.as({ authorizationUrl: `https://${key}.example.test/authorize` }),
+            ),
+          complete: () => record("complete-sign-in").pipe(Effect.asVoid),
+        },
         readThreadSnapshot: (input) =>
           record("snapshot").pipe(
             Effect.as({
@@ -203,6 +210,15 @@ describe("makeLibraryRoutedCodexRuntime", () => {
       yield* runtime.interruptTurn({ providerThread: a, providerTurnId: ProviderTurnId.make("t") });
       yield* runtime.readThreadSnapshot({ providerThread: c });
       yield* runtime.unloadThread({ providerThread: b });
+      assert.isDefined(runtime.mcpSignIn);
+      const credentials = { providerThread: c, server: "fixture" };
+      assert.deepStrictEqual(yield* runtime.mcpSignIn.start(credentials), {
+        authorizationUrl: "https://k2.example.test/authorize",
+      });
+      yield* runtime.mcpSignIn.complete({
+        ...credentials,
+        callbackUrl: "http://localhost/callback",
+      });
       assert.deepStrictEqual(harness.log, [
         "start:k1",
         "start:plain",
@@ -210,6 +226,8 @@ describe("makeLibraryRoutedCodexRuntime", () => {
         "interrupt:k1",
         "snapshot:k2",
         `unload(${b.appThreadId}):plain`,
+        "sign-in:k2",
+        "complete-sign-in:k2",
       ]);
       assert.isTrue(yield* runtime.hasPendingBackgroundWork);
     }).pipe(Effect.scoped),

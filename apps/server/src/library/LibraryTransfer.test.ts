@@ -124,6 +124,7 @@ it.effect(
             : Effect.succeed({
                 url: "http://fixture.invalid",
                 token: "inert-fixture",
+                capabilities: { repositoryIdentity: false },
                 link: {
                   environmentId: input.destinationEnvironmentId,
                   access: linkedAccess,
