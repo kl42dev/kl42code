@@ -224,7 +224,7 @@ function IssuesList(props: IssuesScreenProps) {
   });
   const moreFailure = [...held.values()].find((page) => page.moreFailure)?.moreFailure ?? null;
   const loadMore = async (retry = false) => {
-    if (loading.current || (moreFailure !== null && !retry)) return;
+    if (continuable.length === 0 || loading.current || (moreFailure !== null && !retry)) return;
     loading.current = true;
     setLoadingMore(true);
     const loaded = await Promise.all(
@@ -454,16 +454,6 @@ function IssuesList(props: IssuesScreenProps) {
                   scrollToTop();
                 }}
               />
-              <ListFilterMenu
-                label={INVOLVEMENT[involvement]}
-                active={involvement !== "all"}
-                accessibilityLabel="Filter by involvement"
-                actions={choices(INVOLVEMENT, involvement)}
-                onSelect={(id) => {
-                  setInvolvement(id as IssueInvolvement);
-                  scrollToTop();
-                }}
-              />
               {projectOptions.length > 1 || project !== null ? (
                 <ListFilterMenu
                   label={
@@ -480,6 +470,16 @@ function IssuesList(props: IssuesScreenProps) {
                   }}
                 />
               ) : null}
+              <ListFilterMenu
+                label={INVOLVEMENT[involvement]}
+                active={involvement !== "all"}
+                accessibilityLabel="Filter by involvement"
+                actions={choices(INVOLVEMENT, involvement)}
+                onSelect={(id) => {
+                  setInvolvement(id as IssueInvolvement);
+                  scrollToTop();
+                }}
+              />
               <Chip
                 label={
                   labels.length === 0
