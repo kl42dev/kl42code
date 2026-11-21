@@ -6,7 +6,8 @@ The WS OMP fork adds protocol capabilities that the public OMP package does not
 provide. Updating that executable through upstream npm, Bun or `omp update` would
 silently remove those capabilities. WS installations therefore use authenticated
 assets from `klukacin/t3code-ws-releases`, independently of the T3 server binary.
-The public OMP source pin contains no private distribution configuration.
+The `omp/` gitlink pins build source from the private `klukacin/oh-my-pi-ws`
+repository. T3's build overlays and launcher own the private update policy.
 
 An existing OMP instance keeps its identity, environment, local configuration,
 credentials and sessions. Only its binary path changes on initial adoption. The

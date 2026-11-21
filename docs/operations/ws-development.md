@@ -5,6 +5,7 @@ WS maintains an independent private development line. Upstream changes are selec
 ## Repository roles
 
 - `https://github.com/klukacin/t3code-ws`: authoritative private WS source, with `main` as the integration branch and feature branches for work.
+- `klukacin/oh-my-pi-ws` is the authoritative private source for the OMP gitlink. [WS OMP source](https://github.com/klukacin/oh-my-pi-ws)
 - `https://github.com/klukacin/t3code-ws-releases`: private immutable build artifacts, checksums, and release manifests.
 - `https://github.com/klukacin/t3code`: public contribution fork. Transfer only changes deliberately selected for an upstream PR.
 - `https://github.com/pingdotgg/t3code`: upstream reference, not the WS publication destination.
@@ -88,7 +89,6 @@ are rejected. Retain companion files and executable permissions. Apply
 `scripts/ws-omp-build-overlay.py` only to a disposable exact-pin build checkout
 before compilation; record its before/after hashes. The overlay disables the
 raw executable's public startup checks and interactive/background self-update.
-Never apply it to the public source fork or relabel existing binaries.
 
 For Linux native builds hosted on macOS, also apply
 `scripts/ws-omp-linux-overlay.py` before Bazel runs. It verifies the OMP pin and
@@ -99,10 +99,51 @@ empty Linux archive. Native execution on Linux remains a separate release smoke.
 See [runtime ownership decision](../internals/ws-omp-runtime.md) and
 [WS changelog](ws-changelog.md). T3 automatic update feeds remain a separate concern.
 
-`omp/` is a submodule of the public `klukacin/oh-my-pi` contribution fork. Its Git commit, not a floating branch or an installed global CLI, identifies the OMP source for a WS build. OMP dependencies and tests are separate from the T3 workspace. Keep private T3 changes and credentials out of the public fork.
+`omp/` pins the exact WS OMP source commit for builds. Authenticate Git for the
+private source repository before running `vp run omp:install`. T3 dependency
+setup and standard CI checkouts can leave the submodule uninitialized.
 
-Initialize the pinned checkout with `vp run omp:install`. Use the Bun version required by `omp/packages/natives/package.json` and the Rust toolchain in `omp/rust-toolchain.toml`; the selected native build also requires the host platform's compiler tools. `vp run omp:build` builds the host native addon and executable under `omp/packages/coding-agent/dist/`. It does not install over a global `omp` or publish artifacts. To test a candidate, explicitly select that executable in the OMP provider's binary path on an isolated T3 environment. Record the T3 commit, OMP commit, toolchain versions and executable digest with each build. A submodule pointer alone does not prove the running provider uses that binary.
+A fresh checkout gets the source URL from `.gitmodules`. An older linked
+worktree may inherit the public URL from shared Git configuration. To
+initialize `omp/` there, pass the tracked URL for this command:
 
-Maintain OMP changes on a `t3/rpc-support-<upstream version>` branch of the OMP fork, currently `t3/rpc-support-18.22.0`. For an explicitly selected upstream tag, fetch it from `https://github.com/can1357/oh-my-pi.git` and replay the WS patches onto it as a new branch named after that version. Resolve conflicts, and run the focused protocol/lifecycle regressions before building. Never force-push an older `t3/rpc-support*` branch: released runtimes are pinned to commits on it and must stay fetchable for rollback. Preserve the fork's `main` branch. Push the OMP branch before committing its new gitlink in T3, so another machine can fetch the pinned revision. Review that gitlink update in a private `t3code-ws` PR; do not run `git submodule update --remote` in a release build.
+```sh
+omp_source=$(git config -f .gitmodules --get submodule.omp.url)
+git -c submodule.omp.active=true -c "submodule.omp.url=$omp_source" \
+  submodule update --checkout -- omp
+```
 
-For upstream contributions, select only the OMP commits relevant to that contribution and target the original repository after explicit publication approval. Once upstream includes an equivalent fix, integrate it and retire our corresponding patch. Keep upstream licenses in the submodule. Do not publish OMP binaries or activate a WS update channel as a side effect of a source PR.
+If the submodule is already initialized with the old remote, fetch and check
+out the pin before running `vp run omp:install`:
+
+```sh
+omp_source=$(git config -f .gitmodules --get submodule.omp.url)
+git -C omp fetch "$omp_source" "$(git rev-parse HEAD:omp)"
+git submodule update --checkout --no-fetch -- omp
+```
+
+Use `git submodule sync -- omp` only in a disposable standalone clone. Linked
+worktrees share their parent Git configuration.
+
+Use the Bun version required by `omp/packages/natives/package.json` and the
+Rust toolchain in `omp/rust-toolchain.toml`. The native build also requires the
+host platform's compiler tools. `vp run omp:build` builds the host native addon
+and executable under `omp/packages/coding-agent/dist/`. To test a candidate,
+explicitly select that executable in the OMP provider's binary path on an
+isolated T3 environment. Record the T3 commit, OMP commit, toolchain versions
+and executable digest with each build.
+
+Maintain OMP changes on a private `t3/rpc-support-<upstream version>` branch.
+Fetch the maintainer-selected tag from upstream and replay the WS patches onto
+a new branch for that version. Resolve conflicts and run the focused protocol
+and lifecycle regressions before building. Keep deployed source and earlier
+release commits reachable in the private repository for rollback. After
+publication approval, publish the source branch to `klukacin/oh-my-pi-ws` and
+verify the exact commit is fetchable before updating the gitlink in a private
+`t3code-ws` PR. Release builds use the recorded gitlink. [OMP upstream](https://github.com/can1357/oh-my-pi)
+
+Use the public contribution fork for explicitly approved upstream changes.
+Start those contributions from the selected upstream base and target the
+original repository. Keep upstream licenses in the submodule. Retire a WS
+patch once its upstream equivalent is integrated. Binary publication and
+channel activation follow the separate release process. [OMP contribution fork](https://github.com/klukacin/oh-my-pi)
