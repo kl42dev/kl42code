@@ -37,6 +37,7 @@ import { EmptyState } from "../../components/ui/EmptyState";
 import { usePaneRole } from "../../components/ui/Pane";
 import { RefreshControl } from "../../components/ui/RefreshControl";
 import { useContentTopInset } from "../../components/ui/useBarInset";
+import { I18nProvider } from "../../i18n/I18nProvider";
 import { NativeScrollView } from "../../native/NativeScrollViewMarker";
 import { useNativeColumnLayoutMetrics } from "../../native/native-layout-metrics";
 import { NativePrimaryColumnContext } from "../../native/v5-workspace-context";
@@ -105,14 +106,22 @@ const rowKey = (item: EnvironmentIssueEntry) =>
     issueKey: item.key,
   });
 
-export function IssuesScreen(
-  props: {
-    readonly sidebar?: boolean;
-    readonly selectedIssueKey?: string | null;
-    /** Places the list under a header of the caller's (the Android toolbar). */
-    readonly renderFrame?: (filters: PullRequestFilterMenu | null, list: ReactNode) => ReactNode;
-  } = {},
-) {
+interface IssuesScreenProps {
+  readonly sidebar?: boolean;
+  readonly selectedIssueKey?: string | null;
+  /** Places the list under a header of the caller's (the Android toolbar). */
+  readonly renderFrame?: (filters: PullRequestFilterMenu | null, list: ReactNode) => ReactNode;
+}
+
+export function IssuesScreen(props: IssuesScreenProps = {}) {
+  return (
+    <I18nProvider>
+      <IssuesList {...props} />
+    </I18nProvider>
+  );
+}
+
+function IssuesList(props: IssuesScreenProps) {
   const gt = useGT();
   const primaryColumn = use(NativePrimaryColumnContext);
   const workspace = useWorkspaceTabs()!;
