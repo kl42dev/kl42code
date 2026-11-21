@@ -149,13 +149,13 @@ explicitly select that executable in the OMP provider's binary path on an
 isolated T3 environment. Record the T3 commit, OMP commit, toolchain versions
 and executable digest with each build.
 
-Maintain OMP changes on a private `t3/rpc-support-<upstream version>` branch.
-Fetch the maintainer-selected tag from upstream and replay the WS patches onto
-a new branch for that version. Resolve conflicts and run the focused protocol
-and lifecycle regressions before building. Keep deployed source and earlier
-release commits reachable in the private repository for rollback. After
-publication approval, publish the source branch to `klukacin/oh-my-pi-ws` and
-verify the exact commit is fetchable before updating the gitlink in a private
+Use `maintenance/18.x` as the target for private OMP 18.x maintenance branches.
+Integrate the maintainer-selected upstream tag with the WS source and run the
+focused protocol and lifecycle regressions before building. Keep deployed source
+and earlier release commits reachable in the private repository for rollback.
+Use the matching T3 source and build inputs when rebuilding an older release.
+After publication approval, publish the source branch to `klukacin/oh-my-pi-ws`
+and verify the exact commit is fetchable before updating the gitlink in a private
 `t3code-ws` PR. Release builds use the recorded gitlink. [OMP upstream](https://github.com/can1357/oh-my-pi)
 
 Use the public contribution fork for explicitly approved upstream changes.
