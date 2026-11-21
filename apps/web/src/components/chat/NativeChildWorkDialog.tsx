@@ -11,6 +11,7 @@ import type {
   OrchestrationV2NativeChildWork,
   ThreadId,
 } from "@t3tools/contracts";
+import { T, useGT } from "gt-react";
 import { ListTreeIcon } from "lucide-react";
 import { useState } from "react";
 
@@ -43,12 +44,18 @@ export function NativeChildWorkDialog(props: {
     <Dialog open={open} onOpenChange={setOpen}>
       <Button size="sm" variant="ghost" onClick={() => setOpen(true)}>
         <ListTreeIcon />
-        <span className="@max-[420px]/composer-surface:sr-only">Subagent work</span>
+        <span className="@max-[420px]/composer-surface:sr-only">
+          <T>Subagent work</T>
+        </span>
       </Button>
       <DialogPopup className="max-w-2xl">
         <DialogHeader>
-          <DialogTitle>Subagent work</DialogTitle>
-          <DialogDescription>Inspect the provider’s recorded work.</DialogDescription>
+          <DialogTitle>
+            <T>Subagent work</T>
+          </DialogTitle>
+          <DialogDescription>
+            <T>Inspect the provider’s recorded work.</T>
+          </DialogDescription>
         </DialogHeader>
         {open ? (
           <NativeChildWorkContent
@@ -82,10 +89,12 @@ function NativeChildWorkContent(props: {
         {query.error !== null ? (
           <p className="text-sm text-destructive-foreground">{query.error}</p>
         ) : children === undefined ? (
-          <p className="text-sm text-muted-foreground">Loading…</p>
+          <p className="text-sm text-muted-foreground">
+            <T>Loading…</T>
+          </p>
         ) : children.length === 0 ? (
           <p className="text-sm text-muted-foreground">
-            The provider has no record of which subagents this call started.
+            <T>The provider has no record of which subagents this call started.</T>
           </p>
         ) : (
           children.map((child) => <NativeChild key={child.conversationId} child={child} />)
@@ -101,7 +110,7 @@ function NativeChildWorkContent(props: {
       ) : null}
       <DialogFooter variant="bare">
         <Button size="sm" variant="outline" disabled={query.isPending} onClick={query.refresh}>
-          Refresh
+          <T>Refresh</T>
         </Button>
       </DialogFooter>
     </>
@@ -110,17 +119,23 @@ function NativeChildWorkContent(props: {
 
 function NativeChild(props: { readonly child: OrchestrationV2NativeChildWork }) {
   const { child } = props;
+  const gt = useGT();
+  const role = child.role || gt("Subagent");
   return (
-    <section aria-label={child.role || "Subagent"} className="flex min-w-0 flex-col gap-2">
-      <h3 className="text-sm font-medium text-foreground">{child.role || "Subagent"}</h3>
+    <section aria-label={role} className="flex min-w-0 flex-col gap-2">
+      <h3 className="text-sm font-medium text-foreground">{role}</h3>
       <p className="whitespace-pre-wrap break-words text-sm text-muted-foreground">
         {child.prompt}
       </p>
       {child.truncated ? (
-        <p className="text-xs text-muted-foreground">Earlier steps are not shown.</p>
+        <p className="text-xs text-muted-foreground">
+          <T>Earlier steps are not shown.</T>
+        </p>
       ) : null}
       {child.steps === null ? (
-        <p className="text-xs text-muted-foreground">No transcript yet.</p>
+        <p className="text-xs text-muted-foreground">
+          <T>No transcript yet.</T>
+        </p>
       ) : (
         <ol className="m-0 flex list-none flex-col gap-2 border-s ps-3">
           {child.steps.map((step) => (
@@ -160,6 +175,7 @@ function NativeChildSteering(props: {
   subagentId: NodeId;
   onSent: () => void;
 }) {
+  const gt = useGT();
   const allowed = useAtomValue(
     orchestrationEnvironment.steerNativeChild.permissionAtom(props.environmentId),
   );
@@ -179,7 +195,7 @@ function NativeChildSteering(props: {
     if (result._tag === "Success") {
       setMessage("");
       props.onSent();
-    } else if (result._tag === "Failure") setError("Could not send the message.");
+    } else if (result._tag === "Failure") setError(gt("Could not send the message."));
   };
   const stop = async () => {
     if (
@@ -194,7 +210,7 @@ function NativeChildSteering(props: {
       environmentId: props.environmentId,
       input: { threadId: props.threadId, subagentId: props.subagentId },
     }).finally(() => setSending(false));
-    if (result._tag === "Failure") setError("Could not stop the subagent.");
+    if (result._tag === "Failure") setError(gt("Could not stop the subagent."));
     else props.onSent();
   };
   return (
@@ -206,8 +222,8 @@ function NativeChildSteering(props: {
           </p>
         ) : null}
         <Textarea
-          aria-label="Message subagent"
-          placeholder="Message this subagent…"
+          aria-label={gt("Message subagent")}
+          placeholder={gt("Message this subagent…")}
           value={message}
           maxLength={16384}
           disabled={!allowed || sending}
@@ -219,7 +235,7 @@ function NativeChildSteering(props: {
           disabled={!allowed || sending || !message.trim()}
           onClick={() => void send()}
         >
-          {sending ? "Working…" : "Send message"}
+          {sending ? gt("Working…") : gt("Send message")}
         </Button>
         <Button
           size="sm"
@@ -227,7 +243,7 @@ function NativeChildSteering(props: {
           disabled={!allowed || sending}
           onClick={() => void stop()}
         >
-          Stop subagent
+          {gt("Stop subagent")}
         </Button>
       </div>
     </DialogPanel>

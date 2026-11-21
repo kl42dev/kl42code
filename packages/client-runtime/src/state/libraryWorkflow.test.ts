@@ -10,6 +10,7 @@ import type {
   LibrarySelectionEntry,
 } from "@t3tools/contracts/library";
 import * as Cause from "effect/Cause";
+import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import type { EnvironmentRegistry } from "../connection/registry.ts";
@@ -55,10 +56,14 @@ function harness(registry: AtomRegistry.AtomRegistry) {
   ): AtomCommand<W, A, E> & Extra {
     return {
       ...command,
-      run: async (_, input) => {
-        calls.push({ method: command.label, ...input });
-        return result(input.input);
-      },
+      run: (_, input) =>
+        Effect.suspend(() => {
+          calls.push({ method: command.label, ...input });
+          const outcome = result(input.input);
+          return outcome._tag === "Success"
+            ? Effect.succeed(outcome.value)
+            : Effect.failCause(outcome.cause);
+        }),
     };
   }
   const workflow = createLibraryWorkflow({
@@ -245,33 +250,33 @@ it("requires a reviewed destination before sending, discards cancellations and i
       ...commands,
       previewTransfer: {
         ...commands.previewTransfer,
-        run: async () => {
-          calls.push("preview");
-          return AsyncResult.success({
-            source: {
-              summary,
-              components: [],
-              files: [],
-              excluded: [],
-              alreadyImported: true,
-              sameVersionRevisions: [],
-            },
-            destination: { ...input, revisions: [], alreadyImported: false },
-          });
-        },
+        run: () =>
+          Effect.sync(() => {
+            calls.push("preview");
+            return {
+              source: {
+                summary,
+                components: [],
+                files: [],
+                excluded: [],
+                alreadyImported: true,
+                sameVersionRevisions: [],
+              },
+              destination: { ...input, revisions: [], alreadyImported: false },
+            };
+          }),
       },
       transfer: {
         ...commands.transfer,
-        run: async (_, request) => {
-          expect(request.environmentId).toBe(environmentId);
-          expect(request.input).toEqual({ ...input, confirmed: true });
-          calls.push("send");
-          return fail
-            ? AsyncResult.failure(
-                Cause.fail(new LibraryOperationError({ reason: "transfer-denied" })),
-              )
-            : AsyncResult.success({ summary, components: [], repairedFileCount: 0 });
-        },
+        run: (_, request) =>
+          Effect.suspend(() => {
+            expect(request.environmentId).toBe(environmentId);
+            expect(request.input).toEqual({ ...input, confirmed: true });
+            calls.push("send");
+            return fail
+              ? Effect.fail(new LibraryOperationError({ reason: "transfer-denied" }))
+              : Effect.succeed({ summary, components: [], repairedFileCount: 0 });
+          }),
       },
     },
     environmentId,

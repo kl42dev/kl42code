@@ -5,6 +5,8 @@ import type { MenuAction } from "@react-native-menu/menu";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import { canSnooze } from "@t3tools/client-runtime/state/thread-settled";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
+import { useNavigation } from "@react-navigation/native";
+import { useMessages, useGT } from "gt-react-native";
 import { use, useLayoutEffect, useRef, useState } from "react";
 import { Platform, Pressable, Text, useWindowDimensions, View } from "react-native";
 
@@ -30,6 +32,7 @@ import {
   resolveThreadListV2SwipeActions,
 } from "./threadListV2";
 import { canTurnThreadIntoProject } from "./turnThreadIntoProject";
+import { useCanShareWithGuest } from "./useCanShareWithGuest";
 import { useThreadListNow } from "./use-thread-list-now";
 
 const DOUBLE_TAP_MS = 350;
@@ -64,12 +67,13 @@ export function ThreadHeaderTitle(props: {
       lastTapAt.current = now;
     }
   };
+  const gt = useGT();
   const ios = Platform.OS === "ios";
   const title = (
     <Pressable
       accessibilityRole="header"
       accessibilityLabel={props.subtitle ? `${props.title}, ${props.subtitle}` : props.title}
-      accessibilityActions={onReveal ? [{ name: "reveal", label: "Show in thread list" }] : []}
+      accessibilityActions={onReveal ? [{ name: "reveal", label: gt("Show in thread list") }] : []}
       onAccessibilityAction={(event) => {
         if (event.nativeEvent.actionName === "reveal") onReveal?.();
       }}
@@ -126,6 +130,9 @@ export function useThreadHeaderTitle(input: {
   readonly subtitle: string;
 }) {
   const { thread } = input;
+  const resolve = useMessages();
+  const navigation = useNavigation();
+  const canShareWithGuest = useCanShareWithGuest(thread?.environmentId ?? null);
   const { layout, revealPrimarySidebar } = useAdaptiveWorkspaceLayout();
   const selectDetail = useSelectWorkspaceDetail();
   const actions = useThreadListActions();
@@ -164,29 +171,32 @@ export function useThreadHeaderTitle(input: {
     snoozable: thread ? canSnooze(thread, { now }) : false,
     snoozed,
   });
-  const snoozePresets = resolveThreadListV2SnoozePresets({
-    secondary: swipeActions.secondary,
-    now,
-    presets: snoozePresetSettings,
-  });
+  const snoozePresets = resolveThreadListV2SnoozePresets(
+    { secondary: swipeActions.secondary, now, presets: snoozePresetSettings },
+    resolve,
+  );
   const menuActions =
     thread && canOperate
-      ? buildThreadRowMenuActions({
-          nested: Platform.OS === "ios",
-          thread,
-          variant,
-          snoozed,
-          settlementSupported,
-          snoozePresetActions:
-            swipeActions.secondary === "snooze"
-              ? buildThreadRowSnoozePresetActions(snoozePresets)
-              : null,
-          pinningSupported: has(environments.pinningEnvironmentIds),
-          autoSettleOptOutSupported: has(environments.autoSettleOptOutEnvironmentIds),
-          titleRegenerationSupported: has(environments.titleRegenerationEnvironmentIds),
-          canTurnIntoProject: canTurnThreadIntoProject(thread),
-          reorder: null,
-        })
+      ? buildThreadRowMenuActions(
+          {
+            nested: Platform.OS === "ios",
+            thread,
+            variant,
+            snoozed,
+            settlementSupported,
+            snoozePresetActions:
+              swipeActions.secondary === "snooze"
+                ? buildThreadRowSnoozePresetActions(snoozePresets, resolve)
+                : null,
+            pinningSupported: has(environments.pinningEnvironmentIds),
+            autoSettleOptOutSupported: has(environments.autoSettleOptOutEnvironmentIds),
+            titleRegenerationSupported: has(environments.titleRegenerationEnvironmentIds),
+            canTurnIntoProject: canTurnThreadIntoProject(thread),
+            canShareWithGuest,
+            reorder: null,
+          },
+          resolve,
+        )
       : null;
   const markUnread = useAtomCommand(threadEnvironment.markUnread, { reportFailure: false });
   const runMenuAction = (event: string) => {
@@ -194,6 +204,7 @@ export function useThreadHeaderTitle(input: {
     runThreadRowMenuAction({
       event,
       thread,
+      resolve,
       displayedSnoozePresets: snoozePresets,
       snoozePresets: snoozePresetSettings,
       handlers: {
@@ -221,6 +232,11 @@ export function useThreadHeaderTitle(input: {
         archive: () => void actions.archiveThread(thread),
         markUnread: () =>
           void markUnread({ environmentId: thread.environmentId, input: { threadId: thread.id } }),
+        shareGuest: () =>
+          navigation.navigate("ThreadGuestShare", {
+            environmentId: thread.environmentId,
+            threadId: thread.id,
+          }),
         rename: () => actions.renameThread(thread),
         regenerateTitle: () => void actions.regenerateThreadTitle(thread),
         delete: () => actions.confirmDeleteThread(thread),

@@ -24,10 +24,11 @@ import {
 } from "./ConnectRegistryParts";
 import { SelectionEntries } from "./ProjectRegistry";
 import { SettingsSection } from "./settingsLayout";
-import { searchableSetting } from "./settingsSearch";
+import { useSearchableSetting } from "./settingsSearch";
 
 /** Account-wide registry: published packages and registered projects with their placements. */
 export function ConnectRegistrySettings() {
+  const searchableSetting = useSearchableSetting();
   const gt = useGT();
   const [workflow, state] = useConnectRegistryWorkflow();
   const { scopeVersion, pull } = state;

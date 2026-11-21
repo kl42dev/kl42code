@@ -13,11 +13,12 @@ import { wsConnectController } from "../../cloud/wsConnect";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { SettingsSection } from "./settingsLayout";
-import { searchableSetting } from "./settingsSearch";
+import { useSearchableSetting } from "./settingsSearch";
 import { TeamHostManagement } from "./TeamHostManagement";
 import { TeamHostMemberPanel } from "./TeamHostMemberPanel";
 
 export function WsConnectAccountSettings() {
+  const searchableSetting = useSearchableSetting();
   const gt = useGT();
   if (!resolveCloudPublicConfig().wsConnect) return null;
 

@@ -26,6 +26,7 @@ export type CodexSessionRuntime = ProviderAdapter.ProviderAdapterV2SessionRuntim
       | "injectHistory"
       | "resumeTurn"
       | "applyModelSelection"
+      | "applyThreadTitle"
       | "unloadThread"
       | "uploadFeedback"
       | "mcpApps"
@@ -282,6 +283,15 @@ export const makeLibraryRoutedCodexRuntime = Effect.fn("CodexAdapterV2.makeLibra
         routed(selectionInput.providerThread).pipe(
           Effect.flatMap((inner) => inner.applyModelSelection(selectionInput)),
         ),
+      applyThreadTitle: (titleInput) =>
+        Effect.suspend(() => {
+          const inner = placed(titleInput.providerThread);
+          return inner === undefined
+            ? routed(titleInput.providerThread).pipe(
+                Effect.flatMap((target) => target.applyThreadTitle(titleInput)),
+              )
+            : inner.applyThreadTitle(titleInput);
+        }),
       unloadThread: (unloadInput) =>
         Effect.suspend(
           () => placed(unloadInput.providerThread)?.unloadThread(unloadInput) ?? Effect.void,

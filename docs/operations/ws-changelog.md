@@ -1,5 +1,32 @@
 # WS changelog
 
+## 0.1.11-nightly.20261120.ws-900010.1 (source milestone)
+
+- Merged stable `v0.1.11` (`59651c1761f6c63e9b6056839067066968e6a406`), published November
+  20, 2026. The version format keeps `nightly` in the display version for the stable baseline.
+- Upstream `47888ec226` includes the cleanup fetch timeout and garbage-collection fixes,
+  `8009cd8c3b` includes live Codex speed changes, and `d085ee5d15` includes HEIC decoding under
+  the desktop content security policy. All three are part of this baseline.
+- Upstream `6927cfe2ad` supplies local workspace selection when the bundled desktop server is
+  off. Folder activation and the command palette use the same selection, which finds the paired
+  service sharing the desktop app's T3 home.
+- SQLite keeps `099_AuthTeamHostAccess` as shipped and records upstream migrations 099–102 as
+  WS 106–109. Any following upstream migrations use the same +7 offset, so upstream 103–105
+  advance WS databases at 109 to 110–112.
+
+## 0.1.11-nightly.20261117.ws-900009.3
+
+- Shipped server, desktop and mobile source `6ac922cfd4033c4b53f87e9c3fbb5b31d311d671`,
+  tree `b448312b4e8797ff3497b351b36be881a119793d`. It uses upstream
+  `v0.1.11-nightly.20261117.4838` (`ea6d3fc30fb066635f31326f49b85cdee8fbf8d7`) and the
+  three upstream fixes listed under 900009.1.
+- The T3 source records OMP gitlink `da78c119a61f5d49cb24032475aa2eeb16bb4d45`. The separately
+  built WS OMP runtime `18.22.0-ws.900009.2` used `5d3e8741f444bdf36e385e6750516d02fde26b0f`,
+  which includes two subsequent settings commits.
+- Self-hosted WS Connect adds local accounts, private and team Library spaces, and direct access
+  to enrolled team servers. Host administrators choose the maximum profile, and members use
+  short leases bound to their device key. Unlinking a host ends its team sessions.
+
 ## 0.1.11-nightly.20261117.ws-900009.2
 
 - **Groups** in Settings → Labs adds collapsible sidebar groups for whole projects and

@@ -34,6 +34,7 @@ import { executeConnectedEnvironmentHttpRequest } from "../state/environmentHttp
 import {
   createEnvironmentCommand,
   environmentConnectionAtom,
+  runAtomCommand,
   squashAtomCommandFailure,
 } from "../state/runtime.ts";
 import type { createEnvironmentSessionAtoms } from "../state/session.ts";
@@ -169,7 +170,12 @@ function captureTeamHostAdminEnvironment<R, E>(
         );
       }),
     });
-    const result = await command.run(registry, { environmentId, input: null });
+    const result = await runAtomCommand(
+      registry,
+      command,
+      { environmentId, input: null },
+      { reportFailure: false },
+    );
     if (result._tag === "Failure") throw squashAtomCommandFailure(result);
     return result.value;
   };

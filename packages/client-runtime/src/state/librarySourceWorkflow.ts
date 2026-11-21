@@ -9,7 +9,7 @@ import type { LibrarySourceInspectionView } from "@t3tools/contracts/librarySour
 import * as Schema from "effect/Schema";
 import type { AtomRegistry } from "effect/reactivity";
 import type { createLibraryCommands } from "./library.ts";
-import { squashAtomCommandFailure, type AtomCommandResult } from "./runtime.ts";
+import { runAtomCommand, squashAtomCommandFailure, type AtomCommandResult } from "./runtime.ts";
 
 export const supportsLibrarySources = (
   config: Pick<ServerConfig, "librarySources"> | null | undefined,
@@ -83,10 +83,15 @@ export function createLibrarySourceWorkflow({
       run(async () => {
         update({ review: null });
         const review = value(
-          await commands.inspectSource.run(registry, {
-            environmentId,
-            input: { source: { kind: "github", url, layout } },
-          }),
+          await runAtomCommand(
+            registry,
+            commands.inspectSource,
+            {
+              environmentId,
+              input: { source: { kind: "github", url, layout } },
+            },
+            { reportFailure: false },
+          ),
         );
         update({ review });
       }),
@@ -98,14 +103,19 @@ export function createLibrarySourceWorkflow({
         const review = state.review;
         if (!review) return;
         const imported = value(
-          await commands.importSource.run(registry, {
-            environmentId,
-            input: {
-              source: review.source,
-              expectedRevisionId: review.summary.revisionId,
-              confirmed: true,
+          await runAtomCommand(
+            registry,
+            commands.importSource,
+            {
+              environmentId,
+              input: {
+                source: review.source,
+                expectedRevisionId: review.summary.revisionId,
+                confirmed: true,
+              },
             },
-          }),
+            { reportFailure: false },
+          ),
         );
         update({ review: null, imported });
         onImported(imported);

@@ -11,6 +11,7 @@ import type {
   ThreadId,
 } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
+import { T, Var, useGT } from "gt-react";
 import { Atom } from "effect/reactivity";
 
 import { appAtomRegistry } from "~/rpc/atomRegistry";
@@ -163,15 +164,25 @@ export function BranchRestoreConfirmHost(props: {
       <AlertDialogPopup>
         <AlertDialogHeader>
           <AlertDialogTitle>
-            Switch to <code className="font-medium">{props.threadBranch}</code>?
+            <T>
+              Switch to{" "}
+              <code className="font-medium">
+                <Var>{props.threadBranch}</Var>
+              </code>
+              ?
+            </T>
           </AlertDialogTitle>
           <AlertDialogDescription>
-            You have uncommitted changes. They'll carry over to the other branch, or block the
-            switch if they conflict.
+            <T>
+              You have uncommitted changes. They'll carry over to the other branch, or block the
+              switch if they conflict.
+            </T>
           </AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>
-          <AlertDialogClose render={<Button variant="outline" />}>Cancel</AlertDialogClose>
+          <AlertDialogClose render={<Button variant="outline" />}>
+            <T>Cancel</T>
+          </AlertDialogClose>
           <Button
             variant="default"
             disabled={!props.canWriteSourceControl}
@@ -180,7 +191,7 @@ export function BranchRestoreConfirmHost(props: {
               props.onConfirm();
             }}
           >
-            Switch branch
+            <T>Switch branch</T>
           </Button>
         </AlertDialogFooter>
       </AlertDialogPopup>
@@ -225,22 +236,30 @@ export function RevertConfirmHost(props: {
     >
       <AlertDialogPopup>
         <AlertDialogHeader>
-          <AlertDialogTitle>Edit from here?</AlertDialogTitle>
+          <AlertDialogTitle>
+            <T>Edit from here?</T>
+          </AlertDialogTitle>
           <AlertDialogDescription>
-            Rewind chat to before this message. Your prompt and attachments return to the composer.
-            “Revert files too” also undoes your own edits.
+            <T>
+              Rewind chat to before this message. Your prompt and attachments return to the
+              composer. “Revert files too” also undoes your own edits.
+            </T>
           </AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>
-          <AlertDialogClose render={<Button variant="outline" />}>Cancel</AlertDialogClose>
+          <AlertDialogClose render={<Button variant="outline" />}>
+            <T>Cancel</T>
+          </AlertDialogClose>
           <Button
             variant="destructive-outline"
             disabled={!canRestoreFiles}
             onClick={() => confirm(true)}
           >
-            Revert files too
+            <T>Revert files too</T>
           </Button>
-          <Button onClick={() => confirm(false)}>Revert and keep changes</Button>
+          <Button onClick={() => confirm(false)}>
+            <T>Revert and keep changes</T>
+          </Button>
         </AlertDialogFooter>
       </AlertDialogPopup>
     </AlertDialog>
@@ -258,6 +277,7 @@ export function RuntimeModeChangeHost(props: {
   readonly environmentId: EnvironmentId;
   readonly thread: Pick<OrchestrationV2ThreadShell, "id" | "runtimeModeChange">;
 }) {
+  const gt = useGT();
   const selectedMode = useThreadOverlay(runtimeModeChangeAtom, props.threadKey);
   const setMode = useOrchestrationCommand(threadEnvironment.setRuntimeMode);
   const canChange = useEnvironmentScope(props.environmentId, AuthOrchestrationOperateScope);
@@ -277,12 +297,14 @@ export function RuntimeModeChangeHost(props: {
         <div className="flex items-center gap-2 px-4 py-2 text-sm" role="status">
           <span>
             {change.status === "waiting"
-              ? "Permission change is waiting for current work to finish."
+              ? gt("Permission change is waiting for current work to finish.")
               : change.status === "applying"
-                ? "Applying permission change…"
+                ? gt("Applying permission change…")
                 : change.status === "failed"
-                  ? `Permission change failed: ${change.error ?? "Try again."}`
-                  : "Permission change applied."}
+                  ? gt("Permission change failed: {error}", {
+                      error: change.error ?? gt("Try again."),
+                    })
+                  : gt("Permission change applied.")}
           </span>
           {(change.status === "waiting" || change.status === "failed") && (
             <Button
@@ -291,7 +313,7 @@ export function RuntimeModeChangeHost(props: {
               disabled={disabled}
               onClick={() => void request(change.requestedMode, "cancel")}
             >
-              Cancel change
+              {gt("Cancel change")}
             </Button>
           )}
         </div>
@@ -304,26 +326,29 @@ export function RuntimeModeChangeHost(props: {
       >
         <AlertDialogPopup>
           <AlertDialogHeader>
-            <AlertDialogTitle>Change permissions?</AlertDialogTitle>
+            <AlertDialogTitle>{gt("Change permissions?")}</AlertDialogTitle>
             <AlertDialogDescription>
-              Work is still active. Stop it and apply the new permissions now, or wait until it
-              finishes. The current permissions remain active until the change is confirmed.
+              {gt(
+                "Work is still active. Stop it and apply the new permissions now, or wait until it finishes. The current permissions remain active until the change is confirmed.",
+              )}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogClose render={<Button variant="outline" />}>Cancel</AlertDialogClose>
+            <AlertDialogClose render={<Button variant="outline" />}>
+              {gt("Cancel")}
+            </AlertDialogClose>
             <Button
               variant="destructive-outline"
               disabled={disabled}
               onClick={() => selectedMode && void request(selectedMode, "interrupt")}
             >
-              Stop and change now
+              {gt("Stop and change now")}
             </Button>
             <Button
               disabled={disabled}
               onClick={() => selectedMode && void request(selectedMode, "when-idle")}
             >
-              Wait until finished
+              {gt("Wait until finished")}
             </Button>
           </AlertDialogFooter>
         </AlertDialogPopup>

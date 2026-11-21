@@ -1,7 +1,7 @@
 import type { PreviewSessionSnapshot } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { resolveBrowserScreenTab } from "./browserTabs";
+import { loopbackUrlForDevice, resolveBrowserScreenTab } from "./browserTabs";
 
 const tab = (tabId: string, updatedAt: string) =>
   ({ tabId, updatedAt, navStatus: { _tag: "Idle" } }) as unknown as PreviewSessionSnapshot;
@@ -32,5 +32,22 @@ describe("resolveBrowserScreenTab", () => {
     const input = { tabs: [older, opened], pendingTabId: null, listedSincePending: false };
     expect(resolveBrowserScreenTab({ ...input, selectedTabId: "tab_old" }).tab).toBe(older);
     expect(resolveBrowserScreenTab({ ...input, selectedTabId: "tab_gone" }).tab).toBe(opened);
+  });
+});
+
+describe("loopbackUrlForDevice", () => {
+  it("opens only the environment's loopback pages on this device", () => {
+    expect(loopbackUrlForDevice("http://localhost:5173/app?x=1")).toBe(
+      "http://localhost:5173/app?x=1",
+    );
+    expect(loopbackUrlForDevice("http://127.0.0.1:3000/")).toBe("http://127.0.0.1:3000/");
+    expect(loopbackUrlForDevice("http://[::1]:3000/")).toBe("http://[::1]:3000/");
+    // The unspecified address would name the phone's own interfaces.
+    expect(loopbackUrlForDevice("http://0.0.0.0:3000/")).toBe("http://localhost:3000/");
+    expect(loopbackUrlForDevice("http://[::]:3000/")).toBe("http://localhost:3000/");
+    expect(loopbackUrlForDevice("https://example.com/")).toBeNull();
+    expect(loopbackUrlForDevice("http://192.168.1.5:3000/")).toBeNull();
+    expect(loopbackUrlForDevice("file:///tmp/a.html")).toBeNull();
+    expect(loopbackUrlForDevice("")).toBeNull();
   });
 });

@@ -12,7 +12,7 @@ import { clientHostEnvironmentAtom } from "~/state/clientHostEnvironment";
 import { readEnvironmentSupportsServerBrowser } from "~/state/entities";
 import { readEnvironmentScope } from "~/state/session";
 import { resolveDiscoveredServerUrl, resolvePreviewLinkOpen } from "./browserTargetResolver";
-import { isPreviewAvailableFor } from "./previewRuntime";
+import { isPreviewAvailableFor, readDesktopLoadsLoopback } from "./previewRuntime";
 import { isWebUrl } from "./webUrl";
 
 export interface ResolveLinkTargetInput {
@@ -66,6 +66,7 @@ export function resolvePreviewLink(
     runtime,
     environmentIsRemote: isRemoteEnvironmentThread(threadRef),
     serverBrowser: readEnvironmentSupportsServerBrowser(threadRef.environmentId),
+    desktopTunnel: readDesktopLoadsLoopback(threadRef.environmentId),
     rewriteLoopbackUrl: (loopbackUrl) =>
       resolveDiscoveredServerUrl(threadRef.environmentId, loopbackUrl),
   });

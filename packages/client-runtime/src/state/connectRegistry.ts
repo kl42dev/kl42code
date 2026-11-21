@@ -55,7 +55,7 @@ import {
   type ManagedRelaySession,
 } from "../relay/managedRelayState.ts";
 import type { createLibraryCommands } from "./library.ts";
-import { squashAtomCommandFailure, type AtomCommandResult } from "./runtime.ts";
+import { runAtomCommand, squashAtomCommandFailure, type AtomCommandResult } from "./runtime.ts";
 
 type RegistryApi = NonNullable<ManagedRelay.ManagedRelayClient["Service"]["registry"]>;
 interface RegistryHeaders {
@@ -849,10 +849,15 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
           throw new InputFailure({ kind: "portable-unsupported" });
         }
         const view = await context.environment(() =>
-          commands.previewExport.run(registry, {
-            environmentId: input.environmentId,
-            input: { packageId: input.packageId, revisionId: input.revisionId },
-          }),
+          runAtomCommand(
+            registry,
+            commands.previewExport,
+            {
+              environmentId: input.environmentId,
+              input: { packageId: input.packageId, revisionId: input.revisionId },
+            },
+            { reportFailure: false },
+          ),
         );
         if (
           view.summary.packageId !== input.packageId ||
@@ -882,10 +887,15 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
         }
         const { packageId, revisionId } = review.view.summary;
         const revision = await context.environment(() =>
-          commands.exportRevision.run(registry, {
-            environmentId: review.environmentId,
-            input: { packageId, revisionId, confirmed: true },
-          }),
+          runAtomCommand(
+            registry,
+            commands.exportRevision,
+            {
+              environmentId: review.environmentId,
+              input: { packageId, revisionId, confirmed: true },
+            },
+            { reportFailure: false },
+          ),
         );
         if (
           revision.packageId !== packageId ||
@@ -960,15 +970,20 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
         await context.checkRelay();
         const view = await context.environment(
           () =>
-            commands.importRevision.run(registry, {
-              environmentId: destinationEnvironmentId,
-              input: {
-                packageId: review.packageId,
-                revisionId: review.revisionId,
-                revision: review.revision,
-                confirmed: true,
+            runAtomCommand(
+              registry,
+              commands.importRevision,
+              {
+                environmentId: destinationEnvironmentId,
+                input: {
+                  packageId: review.packageId,
+                  revisionId: review.revisionId,
+                  revision: review.revision,
+                  confirmed: true,
+                },
               },
-            }),
+              { reportFailure: false },
+            ),
           "write",
         );
         context.update({ pull: null, pulled: { environmentId: destinationEnvironmentId, view } });

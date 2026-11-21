@@ -6,10 +6,12 @@ import { createModelSelection } from "@t3tools/shared/model";
 import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import { ServerConfig } from "../../apps/server/src/config.ts";
 import { makeClaudeTextGeneration } from "../../apps/server/src/textGeneration/ClaudeTextGeneration.ts";
 import { mergeClaudeProcessEnvironment } from "../../apps/server/src/provider/Drivers/ClaudeHome.ts";
 import { makeOmpTextGeneration } from "../../packages/provider-omp/src/server/textGeneration.ts";
@@ -177,5 +179,13 @@ await Effect.runPromise(
     yield* Effect.log(
       `${rows.filter((row) => row.passed).length}/${rows.length} samples passed; results in ${out}`,
     );
-  }).pipe(Effect.scoped, Effect.provide([NodeServices.layer, FetchHttpClient.layer])),
+  }).pipe(
+    Effect.provide([
+      ServerConfig.layerTest(process.cwd(), { prefix: "t3-project-setup-eval-state-" }).pipe(
+        Layer.provideMerge(NodeServices.layer),
+      ),
+      FetchHttpClient.layer,
+    ]),
+    Effect.scoped,
+  ),
 );

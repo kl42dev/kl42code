@@ -1,4 +1,6 @@
+import { useGT, useMessages } from "gt-react-native";
 import { useAtom, useAtomValue } from "@effect/atom-react";
+import { serverUpdateFailureText } from "@t3tools/client-runtime/state/server";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentId } from "@t3tools/contracts";
 import { AsyncResult } from "effect/reactivity";
@@ -30,6 +32,8 @@ export function OutdatedServerUpdateSection({
   readonly environmentId: EnvironmentId;
   readonly label: string;
 }) {
+  const gt = useGT();
+  const messages = useMessages();
   const describe = useAtomCommand(describeOutdatedServer, { reportFailure: false });
   const update = useAtomCommand(updateOutdatedServer, { reportFailure: false });
   const state = useAtomValue(serverEnvironment.updateStateAtom(environmentId));
@@ -60,7 +64,10 @@ export function OutdatedServerUpdateSection({
     const description = await describe(environmentId);
     setReadingSupport(false);
     if (AsyncResult.isFailure(description)) {
-      Dialog.alert("Could not read server version", String(squashAtomCommandFailure(description)));
+      Dialog.alert(
+        gt("Could not read server version"),
+        String(squashAtomCommandFailure(description)),
+      );
       return;
     }
     setExactSupported(supportsExactEnvironmentUpdate(description.value.capabilities));
@@ -69,18 +76,21 @@ export function OutdatedServerUpdateSection({
   function requestUpdate(targetVersion: string | null | undefined, exact = false) {
     if (busy || !targetVersion) return;
     Dialog.alert(
-      `Update ${label}?`,
-      `Install T3 Code ${targetVersion}. T3 Code restarts on that machine and reconnects. Running threads may be interrupted.`,
+      gt("Update {environment}?", { environment: label }),
+      gt(
+        "Install {product} {version}. {product} restarts on that machine and reconnects. Running threads may be interrupted.",
+        { product: "T3 Code", version: targetVersion },
+      ),
       [
-        { text: "Cancel", style: "cancel" },
+        { text: gt("Cancel"), style: "cancel" },
         {
-          text: "Update",
+          text: gt("Update", { $context: "verb, install an update" }),
           onPress: async () => {
             setCheckErrorDismissed(true);
             const description = await describe(environmentId);
             if (AsyncResult.isFailure(description)) {
               Dialog.alert(
-                "Could not read server version",
+                gt("Could not read server version"),
                 String(squashAtomCommandFailure(description)),
               );
               return;
@@ -88,8 +98,10 @@ export function OutdatedServerUpdateSection({
             if (exact && !supportsExactEnvironmentUpdate(description.value.capabilities)) {
               setExactSupported(false);
               Dialog.alert(
-                "Exact version unavailable",
-                "Install the matching build directly on this machine. Exact updates require the background service.",
+                gt("Exact version unavailable"),
+                gt(
+                  "Install the matching build directly on this machine. Exact updates require the background service.",
+                ),
               );
               return;
             }
@@ -108,30 +120,34 @@ export function OutdatedServerUpdateSection({
     <SettingsSection title="T3 Code">
       <View className="gap-1 p-4">
         <Text className="text-base text-foreground">
-          {release ? `Version ${release.fromVersion}` : "Update required"}
+          {release
+            ? gt("Version {version}", { version: release.fromVersion })
+            : gt("Update required")}
         </Text>
         <Text className="text-sm text-foreground-muted">
           {state.status === "running"
             ? state.stage === "resuming"
-              ? "Restarting and reconnecting…"
+              ? gt("Restarting and reconnecting…")
               : state.stage === "installing"
-                ? "Installing update…"
-                : "Downloading update…"
+                ? gt("Installing update…")
+                : gt("Downloading update…")
             : release
               ? release.targetVersion
-                ? `Public version ${release.targetVersion} is available.`
-                : "No newer public release was found."
-              : "This app needs a newer version of T3 Code on this machine."}
+                ? gt("Public version {version} is available.", { version: release.targetVersion })
+                : gt("No newer public release was found.")
+              : gt("This app needs a newer version of {product} on this machine.", {
+                  product: "T3 Code",
+                })}
         </Text>
         {error || state.status === "failed" ? (
           <Text selectable accessibilityRole="alert" className="text-sm text-danger-foreground">
-            {error ?? (state.status === "failed" ? state.message : null)}
+            {error ?? (state.status === "failed" ? serverUpdateFailureText(state, messages) : null)}
           </Text>
         ) : null}
       </View>
       <SettingsActionRow
         icon="arrow.clockwise"
-        label="Check public releases"
+        label={gt("Check public releases")}
         disabled={busy}
         loading={checking}
         onPress={check}
@@ -139,7 +155,11 @@ export function OutdatedServerUpdateSection({
       {release?.targetVersion ? (
         <SettingsActionRow
           icon="arrow.up.circle"
-          label={state.status === "failed" ? "Retry update" : `Update to ${release.targetVersion}`}
+          label={
+            state.status === "failed"
+              ? gt("Retry update")
+              : gt("Update to {version}", { version: release.targetVersion })
+          }
           disabled={busy}
           loading={state.status === "running"}
           onPress={() => requestUpdate(release?.targetVersion)}
@@ -147,36 +167,38 @@ export function OutdatedServerUpdateSection({
       ) : null}
       <SettingsActionRow
         icon="info.circle"
-        label="Check exact-version support"
+        label={gt("Check exact-version support")}
         disabled={busy}
         loading={readingSupport}
         onPress={() => void checkExactSupport()}
       />
       {exactSupported === false ? (
         <Text className="p-4 text-sm text-foreground-muted">
-          Exact updates require the background service. For a desktop-managed server, install the
-          matching desktop build on this machine.
+          {gt(
+            "Exact updates require the background service. For a desktop-managed server, install the matching desktop build on this machine.",
+          )}
         </Text>
       ) : null}
       {exactSupported === true ? (
         <View className="gap-2 p-4">
           <Text className="text-sm text-foreground-muted">
-            For a private build, enter its exact desktop version. Configure the private update
-            mirror on this machine first. Public release checks do not discover private builds.
+            {gt(
+              "For a private build, enter its exact desktop version. Configure the private update mirror on this machine first. Public release checks do not discover private builds.",
+            )}
           </Text>
           <TextInput
-            accessibilityLabel="Exact server version"
+            accessibilityLabel={gt("Exact server version")}
             value={exactVersion}
             onChangeText={setExactVersion}
             autoCapitalize="none"
             autoCorrect={false}
             editable={!busy}
-            placeholder="Exact version from your desktop build"
+            placeholder={gt("Exact version from your desktop build")}
             className="rounded-lg border border-border p-3 text-foreground"
           />
           <SettingsActionRow
             icon="arrow.up.circle"
-            label="Install exact version"
+            label={gt("Install exact version")}
             disabled={busy || !exactVersion.trim()}
             onPress={() => requestUpdate(exactVersion.trim(), true)}
           />

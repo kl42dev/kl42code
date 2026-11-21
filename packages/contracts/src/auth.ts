@@ -49,6 +49,7 @@ export const AuthAccessWriteScope = "access:write" as const;
 export const AuthPeerDeviceShareScope = "peer:share-devices" as const;
 export const AuthRelayReadScope = "relay:read" as const;
 export const AuthRelayWriteScope = "relay:write" as const;
+export const AuthRelayConfigureScope = "relay:configure" as const;
 export const AuthEnvironmentScope = Schema.Literals([
   AuthOrchestrationReadScope,
   AuthOrchestrationOperateScope,
@@ -68,6 +69,7 @@ export const AuthEnvironmentScope = Schema.Literals([
   AuthPeerDeviceShareScope,
   AuthRelayReadScope,
   AuthRelayWriteScope,
+  AuthRelayConfigureScope,
 ]);
 export type AuthEnvironmentScope = typeof AuthEnvironmentScope.Type;
 export const AuthEnvironmentScopes = Schema.Array(AuthEnvironmentScope);
@@ -119,7 +121,9 @@ export function authScopeRequiredResponse(requiredPermission: AuthEnvironmentSco
     requiredScope:
       requiredPermission === AuthPeerDeviceShareScope
         ? AuthAccessWriteScope
-        : (legacyParents[requiredPermission] ?? requiredPermission),
+        : requiredPermission === AuthRelayConfigureScope
+          ? AuthRelayWriteScope
+          : (legacyParents[requiredPermission] ?? requiredPermission),
     requiredPermission,
   };
 }
@@ -171,6 +175,11 @@ export const AuthStandardClientScopes = [
   AuthAccessReadScope,
   AuthAccessWriteScope,
   AuthRelayWriteScope,
+] as const;
+
+export const AuthAdministrativeClientScopes = [
+  ...AuthStandardClientScopes,
+  AuthRelayConfigureScope,
 ] as const;
 
 export const AuthTokenExchangeGrantType =
@@ -234,7 +243,8 @@ export const AuthTokenExchangeRequest = Schema.Union([
   Schema.Struct({
     grant_type: Schema.Literal(AuthTokenExchangeGrantType),
     subject_token: TrimmedNonEmptyString,
-    subject_token_type: Schema.Literal(AuthEnvironmentBootstrapTokenType),
+    /** An access token renews its own session with a proof from its bound device key. */
+    subject_token_type: Schema.Literals([AuthEnvironmentBootstrapTokenType, AuthAccessTokenType]),
     requested_token_type: Schema.Literal(AuthAccessTokenType),
     ...optionalTokenExchangeFields,
   }),

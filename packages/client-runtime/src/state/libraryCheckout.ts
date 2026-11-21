@@ -8,7 +8,7 @@ import { LibraryOperationError, type LibraryCheckoutPin } from "@t3tools/contrac
 import * as Schema from "effect/Schema";
 import type { AtomRegistry } from "effect/reactivity";
 import type { createLibraryCommands } from "./library.ts";
-import { squashAtomCommandFailure, type AtomCommandResult } from "./runtime.ts";
+import { runAtomCommand, squashAtomCommandFailure, type AtomCommandResult } from "./runtime.ts";
 
 export const supportsLibraryCheckoutLock = (
   config: Pick<ServerConfig, "libraryCheckoutLock"> | null | undefined,
@@ -61,7 +61,14 @@ export function createLibraryCheckoutWorkflow({
     throw squashAtomCommandFailure(result);
   };
   const inspect = async () =>
-    value(await commands.inspectCheckout.run(registry, { environmentId, input: { projectId } }));
+    value(
+      await runAtomCommand(
+        registry,
+        commands.inspectCheckout,
+        { environmentId, input: { projectId } },
+        { reportFailure: false },
+      ),
+    );
   const run = async (operation: () => Promise<void>) => {
     if (state.busy || !available()) return;
     update({ busy: true, error: null, actualGeneration: null });
@@ -99,14 +106,19 @@ export function createLibraryCheckoutWorkflow({
         if (pin.selectionDigest === null) return;
         update({
           pin: value(
-            await commands.writeCheckoutLock.run(registry, {
-              environmentId,
-              input: {
-                projectId,
-                expectedGeneration: pin.lockGeneration,
-                expectedSelectionDigest: pin.selectionDigest,
+            await runAtomCommand(
+              registry,
+              commands.writeCheckoutLock,
+              {
+                environmentId,
+                input: {
+                  projectId,
+                  expectedGeneration: pin.lockGeneration,
+                  expectedSelectionDigest: pin.selectionDigest,
+                },
               },
-            }),
+              { reportFailure: false },
+            ),
           ),
         });
       }),

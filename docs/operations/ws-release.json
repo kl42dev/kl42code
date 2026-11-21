@@ -5,22 +5,18 @@
   "contributionRepository": "https://github.com/klukacin/t3code",
   "upstream": {
     "repository": "https://github.com/pingdotgg/t3code",
-    "commit": "ea6d3fc30fb066635f31326f49b85cdee8fbf8d7",
-    "tag": "v0.1.11-nightly.20261117.4838",
-    "additionalCommits": [
-      "47888ec2269408b6e749d7d0bfa30e95a572ae52",
-      "8009cd8c3bc173a6baee11f2014357d7d120ad66",
-      "d085ee5d155064d98a27e4e936f0316b1d92e70e"
-    ],
+    "commit": "59651c1761f6c63e9b6056839067066968e6a406",
+    "tag": "v0.1.11",
+    "additionalCommits": [],
     "integrationMode": "manual"
   },
   "versionPolicy": {
     "format": "<base-version>-nightly.<baseline-date>.ws-<series>.<revision>",
     "baseVersion": "0.1.11",
-    "baselineDate": "20261117",
-    "series": 900009,
-    "nextRevision": 2,
-    "nextVersion": "0.1.11-nightly.20261117.ws-900009.2"
+    "baselineDate": "20261120",
+    "series": 900010,
+    "nextRevision": 1,
+    "nextVersion": "0.1.11-nightly.20261120.ws-900010.1"
   },
   "legacyRelease": "0.1.8-nightly.20261109.900002",
   "automaticFeedEnabled": false,

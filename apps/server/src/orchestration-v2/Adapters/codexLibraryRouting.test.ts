@@ -128,6 +128,7 @@ const makeHarness = (
         injectHistory: () => record("inject").pipe(Effect.as(true)),
         steerTurn: () => record("steer"),
         applyModelSelection: () => record("select"),
+        applyThreadTitle: () => record("rename"),
         unloadThread: (input) => record(`unload(${input.providerThread.appThreadId})`),
         interruptTurn: () => record("interrupt"),
         respondToRuntimeRequest: () => record("respond"),
@@ -198,12 +199,14 @@ describe("makeLibraryRoutedCodexRuntime", () => {
 
       yield* runtime.startTurn(turnInput(a, "k1"));
       yield* runtime.startTurn(turnInput(b));
+      yield* runtime.applyThreadTitle({ providerThread: a, title: "Renamed" });
       yield* runtime.interruptTurn({ providerThread: a, providerTurnId: ProviderTurnId.make("t") });
       yield* runtime.readThreadSnapshot({ providerThread: c });
       yield* runtime.unloadThread({ providerThread: b });
       assert.deepStrictEqual(harness.log, [
         "start:k1",
         "start:plain",
+        "rename:k1",
         "interrupt:k1",
         "snapshot:k2",
         `unload(${b.appThreadId}):plain`,

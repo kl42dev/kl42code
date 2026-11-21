@@ -1,3 +1,5 @@
+import { mFallback, msg } from "gt-i18n";
+import type { MFunctionType } from "gt-i18n/types";
 import { type PeerLinkSummary, WS_METHODS } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -54,6 +56,11 @@ export function createPeerLinkEnvironmentAtoms<R, E>(
       onSuccess: ({ environmentId }, registry) =>
         Effect.sync(() => registry.refresh(list({ environmentId, input: {} }))),
     }),
+    // Leaves the list alone: a batch refreshes it once, when it ends (`runLinkBatch`).
+    linkInBatch: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:peer-links:link-in-batch",
+      tag: WS_METHODS.peerLinksLink,
+    }),
     unlink: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:peer-links:unlink",
       tag: WS_METHODS.peerLinksUnlink,
@@ -100,8 +107,15 @@ export function peerLinkHealth(link: PeerLinkSummary, now: DateTime.Utc): PeerLi
 
 const isRpcUnavailableError = Schema.is(EnvironmentRpcUnavailableError);
 
-export function linkedEnvironmentTransferFailureMessage(error: unknown): string {
+export function linkedEnvironmentTransferFailureMessage(
+  error: unknown,
+  resolve: MFunctionType = mFallback,
+): string {
   return isRpcUnavailableError(error)
     ? error.message
-    : "Could not load linked environments. Check that this connection has all standard-client permissions and Linked environments is enabled.";
+    : resolve(
+        msg(
+          "Could not load linked environments. Check that this connection has all standard-client permissions and Linked environments is enabled.",
+        ),
+      );
 }

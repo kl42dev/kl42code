@@ -97,6 +97,7 @@ const unitTestProject = {
     setupFiles: [
       "../../packages/shared/src/testing/longTempDir.ts",
       "../../packages/shared/src/testing/providerEnv.ts",
+      "../../packages/shared/src/testing/gitEnv.ts",
     ],
   },
 } satisfies TestProjectInlineConfiguration;
@@ -112,6 +113,11 @@ const browserTestProject = {
     include: [
       "vite-plus/test/browser",
       "@base-ui/react/autocomplete",
+      "@base-ui/react/combobox",
+      "@dnd-kit/core",
+      "@dnd-kit/modifiers",
+      "@tiptap/pm/history",
+      "@tiptap/pm/state",
       "saxes",
       "@betteroffice/docx/editor",
       "@betteroffice/docx/layout",
@@ -124,9 +130,11 @@ const browserTestProject = {
       "fast-xml-parser",
       "entities",
       "dompurify",
+      "effect/reactivity/Atom",
       "heic-to/csp",
       "jszip",
       "pdfjs-dist",
+      "remark-gfm",
       "sql.js",
       "tiff",
     ],

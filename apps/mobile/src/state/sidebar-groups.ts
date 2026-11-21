@@ -1,4 +1,4 @@
-import { useAtomSet, useAtomValue } from "@effect/atom-react";
+import { useAtomValue } from "@effect/atom-react";
 import type { MenuAction } from "@react-native-menu/menu";
 import {
   assignSidebarProjects,
@@ -17,7 +17,8 @@ import { useGT } from "gt-react-native";
 import * as Dialog from "../components/ui/Dialog";
 import type { HomeProjectScope } from "../features/home/homeThreadList";
 import { uuidv4 } from "../lib/uuid";
-import { mobilePreferencesAtom, updateMobilePreferencesAtom } from "./preferences";
+import { useAtomCommand } from "./use-atom-command";
+import { mobilePreferencesAtom, saveMobilePreferences } from "./preferences";
 import { sidebarGroupsState, mobileSidebarGroupsAtom } from "./sidebar-group-preferences";
 
 const NO_IDS: readonly string[] = [];
@@ -30,7 +31,7 @@ const PROJECT_PREFIX = "project-group:";
 export function useMobileSidebarGroups() {
   const gt = useGT();
   const preferencesResult = useAtomValue(mobilePreferencesAtom);
-  const savePreferences = useAtomSet(updateMobilePreferencesAtom);
+  const savePreferences = useAtomCommand(saveMobilePreferences);
   const preferences = AsyncResult.isSuccess(preferencesResult) ? preferencesResult.value : null;
   const enabled = preferences?.sidebarGroupsEnabled === true;
   const collapsedIds = preferences?.collapsedSidebarGroups ?? NO_IDS;
@@ -39,7 +40,7 @@ export function useMobileSidebarGroups() {
 
   // Transforms read the newest stored value, so quick successive picks all land.
   const update = (transform: (state: SidebarGroupsState) => SidebarGroupsState) =>
-    savePreferences({
+    void savePreferences({
       transform: (current) => {
         const next = transform(sidebarGroupsState(current));
         return { sidebarGroups: next.groups, sidebarGroupAssignments: next.assignments };
@@ -73,7 +74,7 @@ export function useMobileSidebarGroups() {
     collapsedIds,
     listGroups,
     toggleCollapsed: (groupId: string) =>
-      savePreferences({
+      void savePreferences({
         transform: (current) => {
           const ids = current.collapsedSidebarGroups ?? NO_IDS;
           return {

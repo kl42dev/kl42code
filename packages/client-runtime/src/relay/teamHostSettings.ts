@@ -25,7 +25,7 @@ import {
   type TeamHostConnectionState,
   type TeamHostTarget,
 } from "../connection/teamHostConnections.ts";
-import { createRuntimeCommand } from "../state/runtime.ts";
+import { createRuntimeCommand, runAtomCommand } from "../state/runtime.ts";
 import { managedRelaySessionAtom, type ManagedRelaySession } from "./managedRelayState.ts";
 import {
   sendTeamHostMessage,
@@ -312,7 +312,12 @@ export function createTeamHostSettings<R, E>(
       )
         return;
       updateRow(registry, session, enrollmentId, { handle: row.handle, pending: true });
-      const result = await connectCommand.run(registry, { target: row.target, handle: row.handle });
+      const result = await runAtomCommand(
+        registry,
+        connectCommand,
+        { target: row.target, handle: row.handle },
+        { reportFailure: false },
+      );
       if (result._tag === "Success") {
         updateRow(registry, session, enrollmentId, { handle: result.value, pending: false });
       } else {
@@ -336,7 +341,9 @@ export function createTeamHostSettings<R, E>(
       const row = registry.get(view)?.rows.find((candidate) => candidate.handle === handle);
       const { session } = registry.get(handles);
       if (!row || !session) return;
-      const result = await disconnectCommand.run(registry, handle);
+      const result = await runAtomCommand(registry, disconnectCommand, handle, {
+        reportFailure: false,
+      });
       if (
         result._tag === "Success" &&
         registry.get(handles).rows.get(row.enrollmentId)?.handle === handle
@@ -359,12 +366,17 @@ export function createTeamHostSettings<R, E>(
             ? async (thread, text) => {
                 const generation = sendGeneration(registry, handle, workspace);
                 if (generation === null) return "unavailable";
-                const result = await sendCommand.run(registry, {
-                  handle,
-                  workspace,
-                  generation,
-                  message: { thread, text },
-                });
+                const result = await runAtomCommand(
+                  registry,
+                  sendCommand,
+                  {
+                    handle,
+                    workspace,
+                    generation,
+                    message: { thread, text },
+                  },
+                  { reportFailure: false },
+                );
                 return result._tag === "Success" ? result.value : "unavailable";
               }
             : null,

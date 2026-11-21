@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vite-plus/test";
 import { EnvironmentId, ProjectId } from "@t3tools/contracts";
 import { LibraryOperationError, type LibraryCheckoutPin } from "@t3tools/contracts/libraryRpc";
-import * as Cause from "effect/Cause";
+import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
+import { Atom, AtomRegistry } from "effect/reactivity";
 import type { EnvironmentRegistry } from "../connection/registry.ts";
 import { createLibraryCommands } from "./library.ts";
 import { checkoutLockAction, createLibraryCheckoutWorkflow } from "./libraryCheckout.ts";
@@ -59,35 +59,35 @@ describe("Library checkout workflow", () => {
         commands: {
           inspectCheckout: {
             ...commands.inspectCheckout,
-            run: async (_, request) => {
-              expect(request).toEqual({ environmentId, input: { projectId } });
-              return AsyncResult.success(onDisk);
-            },
+            run: (_, request) =>
+              Effect.suspend(() => {
+                expect(request).toEqual({ environmentId, input: { projectId } });
+                return Effect.succeed(onDisk);
+              }),
           },
           writeCheckoutLock: {
             ...commands.writeCheckoutLock,
-            run: async (_, request) => {
-              writes.push(request);
-              if (
-                request.input.expectedGeneration !== onDisk.lockGeneration ||
-                request.input.expectedSelectionDigest !== onDisk.selectionDigest
-              ) {
-                return AsyncResult.failure(
-                  Cause.fail(
+            run: (_, request) =>
+              Effect.suspend(() => {
+                writes.push(request);
+                if (
+                  request.input.expectedGeneration !== onDisk.lockGeneration ||
+                  request.input.expectedSelectionDigest !== onDisk.selectionDigest
+                ) {
+                  return Effect.fail(
                     new LibraryOperationError({
                       reason: "lock-changed",
                       actualGeneration: onDisk.lockGeneration ?? 0,
                     }),
-                  ),
-                );
-              }
-              onDisk = pin({
-                status: "valid",
-                selectionDigest: onDisk.selectionDigest,
-                lockGeneration: onDisk.lockGeneration + 1,
-              });
-              return AsyncResult.success(onDisk);
-            },
+                  );
+                }
+                onDisk = pin({
+                  status: "valid",
+                  selectionDigest: onDisk.selectionDigest,
+                  lockGeneration: onDisk.lockGeneration + 1,
+                });
+                return Effect.succeed(onDisk);
+              }),
           },
         },
       });

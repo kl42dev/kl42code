@@ -17,7 +17,11 @@ import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import * as DesktopUpdates from "../updates/DesktopUpdates.ts";
 
 import { createInitialDesktopUpdateState } from "../updates/updateMachine.ts";
-import { listen, resolveStartupRecoveryOffer } from "./DesktopStartupRecovery.ts";
+import {
+  desktopRecoveryReleaseUrl,
+  listen,
+  resolveStartupRecoveryOffer,
+} from "./DesktopStartupRecovery.ts";
 
 const updateState = (patch: Partial<DesktopUpdateState>): DesktopUpdateState => ({
   ...createInitialDesktopUpdateState(
@@ -94,6 +98,27 @@ describe("resolveStartupRecoveryOffer", () => {
     expect(resolveStartupRecoveryOffer(updateState({ status: "up-to-date" }), null)).toEqual({
       _tag: "Releases",
     });
+  });
+
+  it("does not offer upstream releases or cached public updates on WS", () => {
+    const currentVersion = "0.1.11-nightly.20261120.ws-900010.1";
+    const previousVersion = "0.1.11-nightly.20261117.ws-900009.3";
+    const state = updateState({
+      currentVersion,
+      status: "downloaded",
+      downloadedVersion: "0.1.12",
+    });
+    expect(resolveStartupRecoveryOffer(state, "0.1.11")).toEqual({ _tag: "Releases" });
+    expect(resolveStartupRecoveryOffer(state, previousVersion)).toEqual({
+      _tag: "Reinstall",
+      version: previousVersion,
+    });
+    expect(desktopRecoveryReleaseUrl(currentVersion, previousVersion)).toBe(
+      `https://github.com/klukacin/t3code-ws-releases/releases/tag/${previousVersion}`,
+    );
+    expect(desktopRecoveryReleaseUrl(currentVersion)).toBe(
+      "https://github.com/klukacin/t3code-ws-releases/releases",
+    );
   });
 });
 

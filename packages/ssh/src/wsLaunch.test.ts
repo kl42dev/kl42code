@@ -423,6 +423,12 @@ cp "$WS_FIXTURE/SHA256SUMS" "$WS_FIXTURE/${stem}.tar.gz" "$destination/"
         const gh = NodePath.join(bin, "gh");
         const authenticatedGh = NodeFS.readFileSync(gh, "utf8");
         NodeFS.writeFileSync(gh, "#!/bin/sh\nexit 4\n", { mode: 0o755 });
+        const pathRuntime = NodePath.join(bin, "t3");
+        NodeFS.writeFileSync(
+          pathRuntime,
+          `#!/bin/sh\ntouch "$WS_FIXTURE/path-runtime"\nprintf 't3 v${version}\\n'\n`,
+          { mode: 0o755 },
+        );
         const cached = NodeChildProcess.spawnSync(
           "/bin/sh",
           ["-c", script, "runner", "--version"],
@@ -432,6 +438,7 @@ cp "$WS_FIXTURE/SHA256SUMS" "$WS_FIXTURE/${stem}.tar.gz" "$destination/"
           },
         );
         assert.equal(cached.status, 0, cached.stderr);
+        assert.isFalse(NodeFS.existsSync(NodePath.join(root, "path-runtime")));
         NodeFS.rmSync(installed, { recursive: true });
         const denied = NodeChildProcess.spawnSync(
           "/bin/sh",
@@ -443,6 +450,7 @@ cp "$WS_FIXTURE/SHA256SUMS" "$WS_FIXTURE/${stem}.tar.gz" "$destination/"
         );
         assert.notEqual(denied.status, 0);
         assert.include(denied.stderr, "Check gh authentication");
+        assert.isFalse(NodeFS.existsSync(NodePath.join(root, "path-runtime")));
         assert.isFalse(NodeFS.existsSync(NodePath.join(root, "public-fetch")));
         NodeFS.rmSync(gh);
         const missing = NodeChildProcess.spawnSync(

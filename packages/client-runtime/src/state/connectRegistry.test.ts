@@ -169,10 +169,14 @@ const harness = Effect.fnUntraced(function* (
   ): AtomCommand<W, A, E> & Extra {
     return {
       ...command,
-      run: async (_, input) => {
-        commandCalls.push({ method: command.label, ...input });
-        return result();
-      },
+      run: (_, input) =>
+        Effect.suspend(() => {
+          commandCalls.push({ method: command.label, ...input });
+          const outcome = result();
+          return outcome._tag === "Success"
+            ? Effect.succeed(outcome.value)
+            : Effect.failCause(outcome.cause);
+        }),
     };
   }
   let ids = 0;

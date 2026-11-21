@@ -7,9 +7,9 @@ import type {
 } from "@t3tools/contracts/library";
 import { LibraryOperationError, type LibraryImportView } from "@t3tools/contracts/libraryRpc";
 import type { LibrarySourceInspectionView } from "@t3tools/contracts/librarySource";
-import * as Cause from "effect/Cause";
+import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
+import { Atom, AtomRegistry } from "effect/reactivity";
 import type { EnvironmentRegistry } from "../connection/registry.ts";
 import { createLibraryCommands } from "./library.ts";
 import { createLibrarySourceWorkflow } from "./librarySourceWorkflow.ts";
@@ -47,7 +47,7 @@ const review: LibrarySourceInspectionView = {
   compatibility: [],
 };
 
-function harness(importResult: () => AsyncResult.AsyncResult<LibraryImportView, unknown>) {
+function harness(importResult: () => Effect.Effect<LibraryImportView, LibraryOperationError>) {
   const registry = AtomRegistry.make();
   const commands = createLibraryCommands(
     Atom.runtime(Layer.empty as Layer.Layer<EnvironmentRegistry>),
@@ -62,17 +62,19 @@ function harness(importResult: () => AsyncResult.AsyncResult<LibraryImportView, 
     commands: {
       inspectSource: {
         ...commands.inspectSource,
-        run: async (_, request) => {
-          calls.push({ method: "inspect", input: request.input });
-          return AsyncResult.success(review);
-        },
+        run: (_, request) =>
+          Effect.suspend(() => {
+            calls.push({ method: "inspect", input: request.input });
+            return Effect.succeed(review);
+          }),
       },
       importSource: {
         ...commands.importSource,
-        run: async (_, request) => {
-          calls.push({ method: "import", input: request.input });
-          return importResult() as never;
-        },
+        run: (_, request) =>
+          Effect.suspend(() => {
+            calls.push({ method: "import", input: request.input });
+            return importResult();
+          }),
       },
     },
   });
@@ -81,9 +83,7 @@ function harness(importResult: () => AsyncResult.AsyncResult<LibraryImportView, 
 
 describe("Library source workflow", () => {
   it("imports only the inspected commit and revision, and drops a preview the server calls stale", async () => {
-    const ok = harness(() =>
-      AsyncResult.success({ summary, components: [], repairedFileCount: 0 }),
-    );
+    const ok = harness(() => Effect.succeed({ summary, components: [], repairedFileCount: 0 }));
     try {
       await ok.workflow.confirm();
       expect(ok.calls).toEqual([]);
@@ -103,7 +103,7 @@ describe("Library source workflow", () => {
     }
 
     const stale = harness(() =>
-      AsyncResult.failure(Cause.fail(new LibraryOperationError({ reason: "source-changed" }))),
+      Effect.fail(new LibraryOperationError({ reason: "source-changed" })),
     );
     try {
       await stale.workflow.inspect(

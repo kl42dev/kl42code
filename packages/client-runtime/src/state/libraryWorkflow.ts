@@ -20,7 +20,7 @@ import type {
 import * as Schema from "effect/Schema";
 import type { AtomRegistry } from "effect/reactivity";
 import type { createLibraryCommands } from "./library.ts";
-import { squashAtomCommandFailure, type AtomCommandResult } from "./runtime.ts";
+import { runAtomCommand, squashAtomCommandFailure, type AtomCommandResult } from "./runtime.ts";
 
 export const supportsLibraryManagement = (
   config: Pick<ServerConfig, "libraryManagement"> | null | undefined,
@@ -119,9 +119,21 @@ export function createLibraryWorkflow({
     },
     refresh: () =>
       run(async () => {
-        const packages = value(await commands.list.run(registry, { environmentId, input: {} }));
+        const packages = value(
+          await runAtomCommand(
+            registry,
+            commands.list,
+            { environmentId, input: {} },
+            { reportFailure: false },
+          ),
+        );
         const selection = value(
-          await commands.getSelection.run(registry, { environmentId, input: { projectId } }),
+          await runAtomCommand(
+            registry,
+            commands.getSelection,
+            { environmentId, input: { projectId } },
+            { reportFailure: false },
+          ),
         );
         update({
           packages,
@@ -140,7 +152,12 @@ export function createLibraryWorkflow({
       run(async () => {
         update({ inspection: null });
         const view = value(
-          await commands.inspect.run(registry, { environmentId, input: { sourcePath } }),
+          await runAtomCommand(
+            registry,
+            commands.inspect,
+            { environmentId, input: { sourcePath } },
+            { reportFailure: false },
+          ),
         );
         update({ inspection: { sourcePath, view } });
       }),
@@ -152,13 +169,18 @@ export function createLibraryWorkflow({
         const inspected = state.inspection;
         if (!inspected) return;
         const revision = value(
-          await commands.import.run(registry, {
-            environmentId,
-            input: {
-              sourcePath: inspected.sourcePath,
-              expectedRevisionId: inspected.view.summary.revisionId,
+          await runAtomCommand(
+            registry,
+            commands.import,
+            {
+              environmentId,
+              input: {
+                sourcePath: inspected.sourcePath,
+                expectedRevisionId: inspected.view.summary.revisionId,
+              },
             },
-          }),
+            { reportFailure: false },
+          ),
         );
         const known = state.packages.find((pkg) => pkg.packageId === revision.summary.packageId);
         const revisions = [
@@ -180,7 +202,14 @@ export function createLibraryWorkflow({
     readRevision: (input: Parameters<Commands["readRevision"]["run"]>[1]["input"]) =>
       run(async () => {
         update({ revision: null });
-        const revision = value(await commands.readRevision.run(registry, { environmentId, input }));
+        const revision = value(
+          await runAtomCommand(
+            registry,
+            commands.readRevision,
+            { environmentId, input },
+            { reportFailure: false },
+          ),
+        );
         update({ revision });
       }),
     add: (entry: LibrarySelectionEntry) => {
@@ -209,14 +238,24 @@ export function createLibraryWorkflow({
         const entries = state.entries;
         update({ review: null });
         const preview = value(
-          await commands.previewSelection.run(registry, {
-            environmentId,
-            input: { projectId, entries },
-          }),
+          await runAtomCommand(
+            registry,
+            commands.previewSelection,
+            {
+              environmentId,
+              input: { projectId, entries },
+            },
+            { reportFailure: false },
+          ),
         );
         if (state.selection?.generation !== preview.baseGeneration) {
           const selection = value(
-            await commands.getSelection.run(registry, { environmentId, input: { projectId } }),
+            await runAtomCommand(
+              registry,
+              commands.getSelection,
+              { environmentId, input: { projectId } },
+              { reportFailure: false },
+            ),
           );
           update({ selection, previousEntries: null });
           if (selection.generation !== preview.baseGeneration) {
@@ -233,14 +272,19 @@ export function createLibraryWorkflow({
         const review = state.review;
         if (!review || review.preview.conflicts.length > 0) return;
         const selection = value(
-          await commands.commitSelection.run(registry, {
-            environmentId,
-            input: {
-              projectId,
-              entries: review.entries,
-              expectedGeneration: review.preview.baseGeneration,
+          await runAtomCommand(
+            registry,
+            commands.commitSelection,
+            {
+              environmentId,
+              input: {
+                projectId,
+                entries: review.entries,
+                expectedGeneration: review.preview.baseGeneration,
+              },
             },
-          }),
+            { reportFailure: false },
+          ),
         );
         update({
           selection,
@@ -311,7 +355,12 @@ export function createLibraryTransferWorkflow({
       run(async () => {
         update({ review: null });
         const review = value(
-          await commands.previewTransfer.run(registry, { environmentId, input }),
+          await runAtomCommand(
+            registry,
+            commands.previewTransfer,
+            { environmentId, input },
+            { reportFailure: false },
+          ),
         );
         update({ review });
       }),
@@ -320,15 +369,20 @@ export function createLibraryTransferWorkflow({
         if (!state.review) return;
         const input = state.review.destination;
         const result = value(
-          await commands.transfer.run(registry, {
-            environmentId,
-            input: {
-              packageId: input.packageId,
-              revisionId: input.revisionId,
-              destinationEnvironmentId: input.destinationEnvironmentId,
-              confirmed: true,
+          await runAtomCommand(
+            registry,
+            commands.transfer,
+            {
+              environmentId,
+              input: {
+                packageId: input.packageId,
+                revisionId: input.revisionId,
+                destinationEnvironmentId: input.destinationEnvironmentId,
+                confirmed: true,
+              },
             },
-          }),
+            { reportFailure: false },
+          ),
         );
         update({ review: null, result });
       }),
