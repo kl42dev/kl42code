@@ -100,30 +100,10 @@ See [runtime ownership decision](../internals/ws-omp-runtime.md) and
 [WS changelog](ws-changelog.md). T3 automatic update feeds remain a separate concern.
 
 `omp/` pins the exact WS OMP source commit for builds. Authenticate Git for the
-private source repository before running `vp run omp:install`. T3 dependency
-setup and standard CI checkouts can leave the submodule uninitialized.
-
-A fresh checkout gets the source URL from `.gitmodules`. An older linked
-worktree may inherit the public URL from shared Git configuration. To
-initialize `omp/` there, pass the tracked URL for this command:
-
-```sh
-omp_source=$(git config -f .gitmodules --get submodule.omp.url)
-git -c submodule.omp.active=true -c "submodule.omp.url=$omp_source" \
-  submodule update --checkout -- omp
-```
-
-If the submodule is already initialized with the old remote, fetch and check
-out the pin before running `vp run omp:install`:
-
-```sh
-omp_source=$(git config -f .gitmodules --get submodule.omp.url)
-git -C omp fetch "$omp_source" "$(git rev-parse HEAD:omp)"
-git submodule update --checkout --no-fetch -- omp
-```
-
-Use `git submodule sync -- omp` only in a disposable standalone clone. Linked
-worktrees share their parent Git configuration.
+private source repository and run `vp run omp:install` in a clone or linked
+worktree. The installer uses the indexed gitlink and `.gitmodules` URL. T3
+dependency setup and standard CI checkouts can leave the submodule
+uninitialized.
 
 Use the Bun version required by `omp/packages/natives/package.json` and the
 Rust toolchain in `omp/rust-toolchain.toml`. The native build also requires the

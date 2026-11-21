@@ -60,7 +60,7 @@
     "dist:desktop:win:x64": "node scripts/build-desktop-artifact.ts --platform win --target nsis --arch x64",
     "release:smoke": "node scripts/release-smoke.ts",
     "clean": "rm -rf node_modules apps/*/node_modules packages/*/node_modules apps/*/dist apps/*/dist-electron packages/*/dist .vite-plus apps/*/.vite-plus packages/*/.vite-plus",
-    "omp:install": "git submodule update --init -- omp && bun install --cwd omp --frozen-lockfile --ignore-scripts",
+    "omp:install": "node scripts/install-omp-source.ts && bun install --cwd omp --frozen-lockfile --ignore-scripts",
     "omp:build": "bun run --cwd omp build:native && bun run --cwd omp/packages/coding-agent build",
     "sync:repos": "node scripts/sync-reference-repos.ts"
   },
