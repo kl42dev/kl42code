@@ -267,6 +267,43 @@ function providerConfigRecord(config: unknown): Readonly<Record<string, unknown>
     : {};
 }
 
+function withoutRedirectedEndpointCredentials(
+  current: ServerSettings,
+  next: ServerSettings,
+): ServerSettings {
+  let providerInstances: Record<string, ProviderInstanceConfig> | undefined;
+  for (const [id, instance] of Object.entries(next.providerInstances)) {
+    if (instance.driver !== "codex" && instance.driver !== "claudeAgent") continue;
+    const previous = providerConfigRecord(
+      current.providerInstances[ProviderInstanceId.make(id)]?.config,
+    );
+    const {
+      endpointUrl,
+      endpointCredential,
+      endpointCredentialKind: _kind,
+      ...rest
+    } = providerConfigRecord(instance.config);
+    if (
+      !endpointCredential ||
+      (endpointCredential !== SECRET_REDACTED && endpointCredential !== previous.endpointCredential)
+    )
+      continue;
+    const before =
+      typeof previous.endpointUrl === "string"
+        ? parseProviderEndpointUrl(previous.endpointUrl)
+        : undefined;
+    const after =
+      typeof endpointUrl === "string" ? parseProviderEndpointUrl(endpointUrl) : undefined;
+    if (before?.origin === after?.origin) continue;
+    providerInstances ??= { ...next.providerInstances };
+    providerInstances[id] = {
+      ...instance,
+      config: { ...rest, ...(endpointUrl === undefined ? {} : { endpointUrl }) },
+    };
+  }
+  return providerInstances === undefined ? next : { ...next, providerInstances };
+}
+
 const secretProviderConfigGuards = new Map(
   secretProviderDefinitions.definitions.map((definition) => [
     definition.kind as string,
@@ -761,7 +798,10 @@ const make = Effect.gen(function* () {
   // Locks are laid over every settings value that leaves this service, never persisted.
   const toEffective = (settings: ServerSettings) =>
     resolveTextGenerationProvider(
-      managedProviders.applyLimits(managed.applyLocks(settings)),
+      withoutRedirectedEndpointCredentials(
+        settings,
+        managedProviders.applyLimits(managed.applyLocks(settings)),
+      ),
       managedProviders.isDriverAllowed,
     );
   const writeSemaphore = yield* Semaphore.make(1);
@@ -1318,7 +1358,10 @@ const make = Effect.gen(function* () {
         // After vetting, which can keep stored variables a policy hides from clients.
         const persisted = yield* persistSettingsSecrets(
           current,
-          withoutRemovedSecretProviderReferences(current, vettedProviders.settings),
+          withoutRemovedSecretProviderReferences(
+            current,
+            withoutRedirectedEndpointCredentials(current, vettedProviders.settings),
+          ),
         );
         const next = yield* normalizeServerSettings(persisted.settings);
         const materializedNext = yield* Effect.uninterruptibleMask(() =>

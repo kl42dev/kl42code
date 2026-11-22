@@ -684,19 +684,41 @@ export const readClaudeSettingsEnv = Effect.fn("readClaudeSettingsEnv")(function
   config: Pick<ClaudeSettings, "homePath">,
   cwd: string | undefined,
   environment: NodeJS.ProcessEnv,
+  scope: "combined" | "home" | "managed" = "combined",
 ): Effect.fn.Return<typeof SettingsEnv.Type, never, FileSystem.FileSystem | Path.Path> {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const platform = yield* HostProcess.Platform;
+  const managedPaths = [...claudeManagedSettingsPaths(path, platform, environment)];
+  const managedDirectory = claudeManagedDirectory(path, platform, environment);
+  if (scope !== "home" && managedDirectory) {
+    const directory = path.join(managedDirectory, "managed-settings.d");
+    const names = yield* fileSystem.readDirectory(directory).pipe(Effect.orElseSucceed(() => []));
+    managedPaths.push(
+      ...names
+        .filter((name) => name.endsWith(".json"))
+        .toSorted()
+        .map((name) => path.join(directory, name)),
+    );
+  }
   const configDirPath = yield* resolveClaudeConfigDirPath(config, environment, cwd);
+  const homePaths = [
+    path.join(configDirPath, "settings.json"),
+    ...(scope === "home" && cwd
+      ? [
+          path.join(cwd, ".claude", "settings.json"),
+          path.join(cwd, ".claude", "settings.local.json"),
+        ]
+      : []),
+  ];
   const settingsEnv: typeof SettingsEnv.Type = {};
-  for (const settingsPath of claudeSettingsPaths(
-    path,
-    configDirPath,
-    undefined,
-    platform,
-    environment,
-  )) {
+  const settingsPaths =
+    scope === "managed"
+      ? managedPaths
+      : scope === "home"
+        ? homePaths
+        : [...homePaths, ...managedPaths];
+  for (const settingsPath of settingsPaths) {
     const contents = yield* fileSystem
       .readFileString(settingsPath)
       .pipe(Effect.orElseSucceed(() => undefined));

@@ -1,3 +1,4 @@
+import { readClaudeEndpointStatus } from "../providerEndpointStatus.ts";
 import { discoverClaudeCapabilityInventory } from "./ClaudeSkills.ts";
 import { ClaudeSettings, ProviderDriverKind } from "@t3tools/contracts";
 import * as Cache from "effect/Cache";
@@ -23,6 +24,7 @@ import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import {
   createClaudeAdapterV2,
+  readClaudeLaunchArgSettings,
   type ClaudeAdapterV2DriverEnv,
 } from "../../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
 import { ProviderDriverError } from "../Errors.ts";
@@ -286,6 +288,29 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       Effect.map((result) => result.capabilities),
     );
 
+    const endpointStatus = Effect.gen(function* () {
+      const launchSettings = yield* readClaudeLaunchArgSettings({
+        settings: effectiveConfig,
+        cwd: stateDir,
+        fileSystem,
+        path,
+      }).pipe(Effect.orElseSucceed(() => undefined));
+      return yield* readClaudeEndpointStatus(
+        effectiveConfig,
+        processEnv,
+        environment,
+        launchSettings?.env?.ANTHROPIC_BASE_URL,
+        stateDir,
+      );
+    }).pipe(
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(Path.Path, path),
+    );
+    const stampEndpoint = (draft: Parameters<typeof stampIdentity>[0]) =>
+      endpointStatus.pipe(
+        Effect.map((status) => stampIdentity({ ...draft, endpointStatus: status })),
+      );
+
     const checkProvider = catalogService.refreshInBackground.pipe(
       Effect.andThen(
         modelCatalog.pipe(
@@ -310,7 +335,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
               ? Cache.invalidateAll(capabilitiesProbeCache)
               : Effect.void,
           ),
-          Effect.map(stampIdentity),
+          Effect.flatMap(stampEndpoint),
         ),
       ),
       // Disabled, failed version checks and interruption never reach the probe.
@@ -329,7 +354,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       initialSnapshot: (settings) =>
         modelCatalog.pipe(
           Effect.flatMap((catalog) => makePendingClaudeProvider(settings.provider, catalog)),
-          Effect.map(stampIdentity),
+          Effect.flatMap(stampEndpoint),
         ),
       checkProvider,
       invalidateUsageCache: Cache.invalidateAll(capabilitiesProbeCache),

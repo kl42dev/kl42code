@@ -1,3 +1,4 @@
+import { resolveClaudeEndpointFlags } from "./providerEndpointStatus.ts";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- the SDK's spawn hook returns a Node child process.
 import * as NodeChildProcess from "node:child_process";
 
@@ -53,10 +54,7 @@ import {
   hasClaudeManagedMcpConfig,
   makeClaudeEnvironment,
 } from "./Drivers/ClaudeHome.ts";
-import {
-  claudeEndpointFlagSettings,
-  isolateEndpointEnvironment,
-} from "./providerProcessEnvironment.ts";
+import { isolateEndpointEnvironment } from "./providerProcessEnvironment.ts";
 import {
   customClaudeApiEndpointHost,
   discoverClaudeSkills,
@@ -280,7 +278,7 @@ export function buildClaudeCapabilitiesProbeQueryOptions(input: {
   readonly managedMcpConfig: boolean;
   readonly spawnVia: "env" | "launcher-thread" | undefined;
   readonly endpointFlags?: Pick<
-    NonNullable<ReturnType<typeof claudeEndpointFlagSettings>>,
+    NonNullable<Effect.Success<ReturnType<typeof resolveClaudeEndpointFlags>>>,
     "env" | "apiKeyHelper"
   >;
 }): ClaudeQueryOptions {
@@ -509,7 +507,7 @@ const probeClaudeCapabilities = (
       claudeSettings,
       isolateEndpointEnvironment("claudeAgent", claudeSettings, environment ?? process.env),
     );
-    const endpoint = claudeEndpointFlagSettings(claudeSettings);
+    const endpoint = yield* resolveClaudeEndpointFlags(claudeSettings, claudeEnvironment);
     const executablePath = yield* resolveClaudeSdkExecutablePath(
       claudeSettings.binaryPath,
       claudeEnvironment,
@@ -850,7 +848,8 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
 
   // First-party account fields cannot verify custom endpoint credentials.
   const baseUrl =
-    claudeEndpointFlagSettings(claudeSettings)?.env.ANTHROPIC_BASE_URL ??
+    (yield* resolveClaudeEndpointFlags(claudeSettings, resolvedEnvironment))?.env
+      .ANTHROPIC_BASE_URL ??
     (yield* readClaudeSettingsEnv(claudeSettings, cwd, resolvedEnvironment)).ANTHROPIC_BASE_URL ??
     resolvedEnvironment.ANTHROPIC_BASE_URL;
   const customApiEndpoint = customClaudeApiEndpointHost(baseUrl) !== undefined;

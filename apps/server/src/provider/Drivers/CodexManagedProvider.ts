@@ -1,3 +1,4 @@
+import { readCodexEndpointStatus } from "../providerEndpointStatus.ts";
 import { resolveCodexLaunchArgs } from "../codexLaunchArgs.ts";
 import {
   ProviderDriverKind,
@@ -60,6 +61,12 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
     homePath: runtime.homeLayout.sharedHomePath,
     shadowHomePath: runtime.homeLayout.mode === "authOverlay" ? runtime.homePath : null,
   };
+  const endpointStatus = yield* readCodexEndpointStatus(
+    { ...config, setupMode: "managed" },
+    runtime.homePath,
+    {},
+    undefined,
+  );
   const pending = makePendingCodexProvider({
     ...config,
     enabled,
@@ -71,6 +78,7 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
         models: runtime.customEndpoint ? draft.models : [],
         setup,
         runtimePaths,
+        endpointStatus,
       }),
     ),
   );
@@ -91,7 +99,7 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
         Effect.flatMap((effective) =>
           checkCodexProviderStatus(effective.config, undefined, effective.environment),
         ),
-        Effect.map((draft) => stamp({ ...draft, setup, runtimePaths })),
+        Effect.map((draft) => stamp({ ...draft, setup, runtimePaths, endpointStatus })),
         Effect.orElseSucceed(() => ({
           ...base,
           installed: true,
@@ -191,6 +199,7 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
           })),
           setup,
           runtimePaths,
+          endpointStatus,
           ...(draft.slashCommands
             ? {
                 slashCommands: draft.slashCommands.filter((command) => command.name !== "feedback"),

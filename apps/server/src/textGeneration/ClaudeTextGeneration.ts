@@ -1,3 +1,4 @@
+import { resolveClaudeEndpointFlags } from "../provider/providerEndpointStatus.ts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -38,7 +39,6 @@ import { readClaudeLaunchArgSettings } from "../orchestration-v2/Adapters/Claude
 import { resolveAttachmentPath } from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
 import {
-  claudeEndpointFlagSettings,
   endpointCredentialValue,
   isolateEndpointEnvironment,
   redactEndpointCredential,
@@ -124,7 +124,6 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
     claudeSettings,
     isolateEndpointEnvironment("claudeAgent", claudeSettings, environment ?? process.env),
   );
-  const endpoint = claudeEndpointFlagSettings(claudeSettings);
   const credential = endpointCredentialValue(claudeSettings.endpointCredential);
   const scopedModelCatalog = modelCatalog.pipe(
     Effect.map((catalog) => scopeClaudeModelCatalog(catalog, claudeSettings.customModels)),
@@ -263,6 +262,7 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
         (cause) => new TextGenerationError({ operation, detail: cause.message, cause }),
       ),
     );
+    const endpoint = yield* resolveClaudeEndpointFlags(claudeSettings, claudeEnvironment);
     const settings = {
       ...launchArgSettings,
       ...(endpoint === undefined

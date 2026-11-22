@@ -1,3 +1,4 @@
+import { readCodexEndpointStatus } from "../providerEndpointStatus.ts";
 import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/snapshotProbe";
 import { CodexSettings, ProviderDriverKind } from "@t3tools/contracts";
 import * as Digest from "effect/crypto/Digest";
@@ -273,6 +274,28 @@ export const CodexDriver: ProviderDriver<
       ),
     );
 
+    const endpointStatus = readCodexEndpointStatus(
+      effectiveConfig,
+      homeLayout.sharedHomePath,
+      processEnv,
+      environment,
+    ).pipe(
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(Path.Path, pathService),
+    );
+    const withEndpoint = (draft: Parameters<typeof stampIdentity>[0]) =>
+      endpointStatus.pipe(
+        Effect.map((status) =>
+          stampIdentity({
+            ...draft,
+            endpointStatus:
+              status.source === "vendorDefault" && draft.auth.type === "chatgpt"
+                ? { ...status, hostname: "chatgpt.com" }
+                : status,
+          }),
+        ),
+      );
+
     // Kick the TTL-gated manifest refresh in the background and classify with the in-memory
     // manifest, so a slow or hung fetch never delays the provider check.
     const checkProvider = modelCatalog.refreshInBackground.pipe(
@@ -280,10 +303,11 @@ export const CodexDriver: ProviderDriver<
         Effect.zipWith(
           checkCodexProviderStatus(effectiveConfig, undefined, processEnv),
           currentCatalog,
-          (draft, catalog) => stampIdentity(applyCodexModelCatalog(draft, catalog)),
+          applyCodexModelCatalog,
           { concurrent: true },
         ),
       ),
+      Effect.flatMap(withEndpoint),
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(Path.Path, pathService),
@@ -298,8 +322,8 @@ export const CodexDriver: ProviderDriver<
         Effect.zipWith(
           makePendingCodexProvider(settings.provider),
           currentCatalog,
-          (draft, catalog) => stampIdentity(applyCodexModelCatalog(draft, catalog)),
-        ),
+          applyCodexModelCatalog,
+        ).pipe(Effect.flatMap(withEndpoint)),
       checkProvider,
       enrichSnapshot: ({ settings, snapshot, publishSnapshot }) =>
         resolveMaintenance().pipe(
