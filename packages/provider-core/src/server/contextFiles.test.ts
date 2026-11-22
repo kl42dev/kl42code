@@ -365,6 +365,56 @@ describe("resolveContextFiles", () => {
     ).pipe(Effect.provide(NodeServices.layer)),
   );
 
+  it.effect(
+    "resolves links above the workspace and home roots without following links below them",
+    () =>
+      withTempFixture((root) =>
+        Effect.gen(function* () {
+          const physical = NodePath.join(root, "physical");
+          const alias = NodePath.join(root, "alias");
+          const repo = NodePath.join(alias, "repo");
+          const home = NodePath.join(alias, "home");
+          const outside = NodePath.join(root, "outside");
+          yield* Effect.promise(async () => {
+            await NodeFSP.mkdir(NodePath.join(physical, "repo", ".git"), { recursive: true });
+            await writeFixtureFile(NodePath.join(physical, "repo", "AGENTS.md"), "workspace");
+            await writeFixtureFile(NodePath.join(physical, "home", "AGENTS.md"), "home");
+            await writeFixtureFile(NodePath.join(outside, "AGENTS.md"), "outside workspace");
+            await NodeFSP.symlink(physical, alias, "dir");
+            await NodeFSP.symlink(outside, NodePath.join(repo, "linked"), "dir");
+          });
+
+          const result = yield* resolveContextFiles({
+            cwd: repo,
+            projectRoot: repo,
+            homeDirectory: home,
+            platform: yield* HostProcess.Platform,
+            includeHostEntries: true,
+            declaration: {
+              status: "known",
+              rules: [
+                { scope: "cwd", pattern: { kind: "file", relativePath: "AGENTS.md" } },
+                { scope: "cwd", pattern: { kind: "file", relativePath: "linked/AGENTS.md" } },
+                { scope: "user", pattern: { kind: "file", relativePath: "AGENTS.md" } },
+              ],
+              precedence: ["user", "cwd"],
+              sizeLimit: { kind: "none" },
+            },
+          });
+          expect(result.files).toMatchObject([
+            { path: "~/AGENTS.md", skipped: false, sizeBytes: 4 },
+            { path: NodePath.join(repo, "AGENTS.md"), skipped: false, sizeBytes: 9 },
+            {
+              path: NodePath.join(repo, "linked", "AGENTS.md"),
+              skipped: true,
+              sizeBytes: null,
+              skipReason: "outside-allowed-roots",
+            },
+          ]);
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("requires an explicit provider root for a config folder outside the home", () =>
     withTempFixture((root) =>
       Effect.gen(function* () {

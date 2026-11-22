@@ -37,9 +37,6 @@ const make = Effect.gen(function* () {
   const homeDirectory = yield* HostProcess.HomeDirectory;
   const platform = yield* HostProcess.Platform;
 
-  const isExistingDirectory = (dir: string) =>
-    isContextFilesWorkspaceDirectory(dir, platform).pipe(Effect.provideService(Path.Path, path));
-
   const list = Effect.fn("ThreadContextFiles.list")(function* (
     threadId: ThreadId,
     { includeHostEntries = false }: { readonly includeHostEntries?: boolean } = {},
@@ -62,6 +59,10 @@ const make = Effect.gen(function* () {
         Effect.mapError(() => new ThreadContextFilesListError({ threadId, reason: "workspace" })),
       );
     const projectRoot = Option.getOrUndefined(project)?.workspaceRoot ?? null;
+    const isExistingDirectory = (dir: string) =>
+      isContextFilesWorkspaceDirectory(dir, platform, projectRoot).pipe(
+        Effect.provideService(Path.Path, path),
+      );
 
     let cwd: string | null = null;
     if (thread.worktreePath !== null && (yield* isExistingDirectory(thread.worktreePath))) {

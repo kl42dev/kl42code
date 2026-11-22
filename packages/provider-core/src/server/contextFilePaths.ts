@@ -17,6 +17,11 @@ export interface ContextFilePath {
   readonly stat: NodeFS.Stats;
 }
 
+export interface ContextFileRoot {
+  readonly requested: string;
+  readonly path: string;
+}
+
 export type ContextPathFailure = "missing" | "unreadable" | "outside-allowed-roots";
 type PathStep =
   | ContextFilePath
@@ -51,11 +56,32 @@ export class ContextFilePaths {
   readonly #path: Path.Path;
   readonly #platform: NodeJS.Platform;
   readonly #signal: AbortSignal;
+  readonly #roots = new Map<string, Promise<ContextFileRoot>>();
 
   constructor(path: Path.Path, platform: NodeJS.Platform, signal: AbortSignal) {
     this.#path = path;
     this.#platform = platform;
     this.#signal = signal;
+  }
+
+  root(requested: string): Promise<ContextFileRoot> {
+    const cached = this.#roots.get(requested);
+    if (cached) return cached;
+    const resolved = this.#resolveRoot(requested);
+    this.#roots.set(requested, resolved);
+    return resolved;
+  }
+
+  async #resolveRoot(requested: string): Promise<ContextFileRoot> {
+    this.#signal.throwIfAborted();
+    const path = this.#path;
+    // Resolve ancestors of the allowed root. The root itself still has to pass the no-follow open.
+    try {
+      const parent = await NodeFSP.realpath(path.dirname(requested));
+      return { requested, path: path.join(parent, path.basename(requested)) };
+    } catch {
+      return { requested, path: requested };
+    }
   }
 
   async #openPhysical(target: string, flags: number): Promise<NodeFSP.FileHandle> {
@@ -130,13 +156,28 @@ export class ContextFilePaths {
 
   async find(
     candidate: string,
-    roots: ReadonlyArray<string>,
-    projectedFile?: { readonly root: string; readonly path: string },
+    roots: ReadonlyArray<ContextFileRoot>,
+    projectedFile?: { readonly root: ContextFileRoot; readonly path: string },
   ): Promise<ContextFilePath | ContextPathFailure> {
     const path = this.#path;
-    const rootFor = (target: string) =>
-      roots.find((root) => isWithinRoot(path, target, root)) ??
-      (target === projectedFile?.path ? projectedFile.root : undefined);
+    const rootFor = (target: string) => {
+      for (const root of roots) {
+        if (isWithinRoot(path, target, root.requested)) {
+          return {
+            root: root.path,
+            target: path.join(root.path, path.relative(root.requested, target)),
+          };
+        }
+        if (isWithinRoot(path, target, root.path)) return { root: root.path, target };
+      }
+      if (projectedFile) {
+        const { root, path: requested } = projectedFile;
+        const physical = path.join(root.path, path.relative(root.requested, requested));
+        if (target === requested || target === physical)
+          return { root: root.path, target: physical };
+      }
+      return undefined;
+    };
     let target = candidate;
     let requiresDirectory = false;
     const seen = new Set<string>();
@@ -144,8 +185,10 @@ export class ContextFilePaths {
     try {
       while (seen.size <= MAX_LINKS && !seen.has(target)) {
         seen.add(target);
-        const root = rootFor(target);
-        if (root === undefined) return "outside-allowed-roots";
+        const location = rootFor(target);
+        if (location === undefined) return "outside-allowed-roots";
+        const { root } = location;
+        target = location.target;
         if (target === root) {
           await using handle = await this.#openPhysical(root, DIRECTORY_FLAGS);
           this.#signal.throwIfAborted();
@@ -175,18 +218,20 @@ export class ContextFilePaths {
     return "unreadable";
   }
 
-  async isWorkspaceDirectory(target: string): Promise<boolean> {
-    if (contextFilePathsSupported(this.#platform))
-      return typeof (await this.find(target, [target])) !== "string";
-
-    // Other platforms check configured folder names and omit the rule inventory.
+  async isWorkspaceDirectory(directory: string, root: ContextFileRoot): Promise<boolean> {
     const path = this.#path;
-    let directory = path.parse(target).root;
+    const target = path.join(root.path, path.relative(root.requested, directory));
     try {
-      for (const name of path.relative(directory, target).split(path.sep)) {
+      if (contextFilePathsSupported(this.#platform)) {
+        await using handle = await this.#openPhysical(target, DIRECTORY_FLAGS);
+        return (await handle.stat()).isDirectory();
+      }
+      // Other platforms check configured folder names and omit the rule inventory.
+      let current = path.parse(target).root;
+      for (const name of path.relative(current, target).split(path.sep)) {
         this.#signal.throwIfAborted();
-        directory = path.join(directory, name);
-        if (!(await NodeFSP.lstat(directory)).isDirectory()) return false;
+        current = path.join(current, name);
+        if (!(await NodeFSP.lstat(current)).isDirectory()) return false;
       }
       return true;
     } catch {

@@ -7,6 +7,7 @@ import {
   contextFilePathsSupported,
   isWithinRoot,
   type ContextFilePath,
+  type ContextFileRoot,
   type ContextPathFailure,
 } from "./contextFilePaths.ts";
 
@@ -173,22 +174,24 @@ interface AncestorInfo {
 
 interface WorkspaceWalk {
   readonly ancestors: ReadonlyArray<AncestorInfo>;
-  readonly workspaceRoot: string;
+  readonly workspaceRoot: ContextFileRoot;
   readonly hitDepthCap: boolean;
+}
+
+function workspaceBase(path: Path.Path, cwd: string, projectRoot: string | null): string {
+  return projectRoot !== null && isWithinRoot(path, cwd, projectRoot) ? projectRoot : cwd;
 }
 
 async function walkWorkspaceAncestors(input: {
   readonly path: Path.Path;
   readonly cwd: string;
-  readonly projectRoot: string | null;
+  readonly fallbackRoot: ContextFileRoot;
   readonly home: string;
   readonly files: ContextFilePaths;
   readonly maxAncestorDepth: number;
   readonly signal: AbortSignal;
 }): Promise<WorkspaceWalk> {
-  const { path, cwd, projectRoot, home, files, maxAncestorDepth, signal } = input;
-  const fallbackRoot =
-    projectRoot !== null && isWithinRoot(path, cwd, projectRoot) ? projectRoot : cwd;
+  const { path, cwd, fallbackRoot, home, files, maxAncestorDepth, signal } = input;
   const walked: Array<AncestorInfo> = [];
   let current = cwd;
   let hitDepthCap = false;
@@ -197,9 +200,15 @@ async function walkWorkspaceAncestors(input: {
     if (current === home && depth > 0) break;
     walked.push({ dir: current, depth });
 
-    const git = await files.find(path.join(current, ".git"), [current]);
+    const root = isWithinRoot(path, current, fallbackRoot.requested)
+      ? {
+          requested: current,
+          path: path.join(fallbackRoot.path, path.relative(fallbackRoot.requested, current)),
+        }
+      : await files.root(current);
+    const git = await files.find(path.join(current, ".git"), [root]);
     if (typeof git !== "string" && (git.stat.isDirectory() || git.stat.isFile())) {
-      return { ancestors: walked, workspaceRoot: current, hitDepthCap: false };
+      return { ancestors: walked, workspaceRoot: root, hitDepthCap: false };
     }
 
     const parent = path.dirname(current);
@@ -212,7 +221,7 @@ async function walkWorkspaceAncestors(input: {
   }
 
   return {
-    ancestors: walked.filter(({ dir }) => isWithinRoot(path, dir, fallbackRoot)),
+    ancestors: walked.filter(({ dir }) => isWithinRoot(path, dir, fallbackRoot.requested)),
     workspaceRoot: fallbackRoot,
     hitDepthCap,
   };
@@ -293,7 +302,7 @@ async function fileInNonemptyDirectory(
   scan: ContextScan,
   candidate: string,
   directory: string,
-  allowedRoots: ReadonlyArray<string>,
+  allowedRoots: ReadonlyArray<ContextFileRoot>,
 ): Promise<ContextFilePath | ContextPathFailure | undefined> {
   const { files, budget } = scan;
   const parent = await files.find(directory, allowedRoots);
@@ -319,7 +328,7 @@ async function scanDirectoryGlob(input: {
   readonly extensions: ReadonlyArray<string>;
   readonly recursive: boolean;
   readonly scope: ContextFileScope;
-  readonly allowedRoots: ReadonlyArray<string>;
+  readonly allowedRoots: ReadonlyArray<ContextFileRoot>;
   readonly scan: ContextScan;
   readonly maxGlobDepth: number;
   readonly shouldStop: () => boolean;
@@ -392,11 +401,16 @@ async function scanDirectoryGlob(input: {
 }
 
 export const isContextFilesWorkspaceDirectory = Effect.fn("contextFiles.isWorkspaceDirectory")(
-  function* (directory: string, platform: NodeJS.Platform) {
+  function* (directory: string, platform: NodeJS.Platform, projectRoot: string | null) {
     const path = yield* Path.Path;
-    return yield* Effect.promise((signal) =>
-      new ContextFilePaths(path, platform, signal).isWorkspaceDirectory(path.resolve(directory)),
-    );
+    return yield* Effect.promise(async (signal) => {
+      const files = new ContextFilePaths(path, platform, signal);
+      const cwd = path.resolve(directory);
+      const root = await files.root(
+        workspaceBase(path, cwd, projectRoot && path.resolve(projectRoot)),
+      );
+      return files.isWorkspaceDirectory(cwd, root);
+    });
   },
 );
 
@@ -428,13 +442,14 @@ export const resolveContextFiles = Effect.fn("contextFiles.resolve")(function* (
     const files = new ContextFilePaths(path, input.platform, signal);
     const home = path.resolve(input.homeDirectory);
     const cwd = path.resolve(input.cwd);
-    if (!(await files.isWorkspaceDirectory(cwd)) || signal.aborted) return empty;
-
     const projectRoot = input.projectRoot ? path.resolve(input.projectRoot) : null;
+    const fallbackRoot = await files.root(workspaceBase(path, cwd, projectRoot));
+    if (!(await files.isWorkspaceDirectory(cwd, fallbackRoot)) || signal.aborted) return empty;
+
     const walk = await walkWorkspaceAncestors({
       path,
       cwd,
-      projectRoot,
+      fallbackRoot,
       home,
       files,
       maxAncestorDepth,
@@ -478,7 +493,6 @@ export const resolveContextFiles = Effect.fn("contextFiles.resolve")(function* (
 
     const defaultConfigDir = path.resolve(home, input.declaration.defaultUserConfigDir ?? ".");
     const configDir = path.resolve(input.userConfigDir?.trim() || defaultConfigDir);
-    const configDirAllowedRoots = configDir === defaultConfigDir ? [home] : [configDir];
     const sharedConfigDir = input.sharedUserConfigDir
       ? path.resolve(input.sharedUserConfigDir)
       : null;
@@ -509,7 +523,7 @@ export const resolveContextFiles = Effect.fn("contextFiles.resolve")(function* (
         readonly baseDir: string;
         readonly scope: ContextFileScope;
         readonly depth: number;
-        readonly allowedRoots: ReadonlyArray<string>;
+        readonly allowedRoots: ReadonlyArray<ContextFileRoot>;
         readonly slotKey: string | null;
       }> = [];
 
@@ -521,7 +535,7 @@ export const resolveContextFiles = Effect.fn("contextFiles.resolve")(function* (
             baseDir: resolvedRoot,
             scope: "system",
             depth: -1,
-            allowedRoots: [resolvedRoot],
+            allowedRoots: [await files.root(resolvedRoot)],
             slotKey: rule.slot === "one-per-scope" ? "system" : null,
           });
         }
@@ -531,7 +545,9 @@ export const resolveContextFiles = Effect.fn("contextFiles.resolve")(function* (
           baseDir: useConfigDir ? configDir : home,
           scope: "user",
           depth: -1,
-          allowedRoots: useConfigDir ? configDirAllowedRoots : [home],
+          allowedRoots: [
+            await files.root(useConfigDir && configDir !== defaultConfigDir ? configDir : home),
+          ],
           slotKey: rule.slot === "one-per-scope" ? "user" : null,
         });
       } else if (rule.scope === "cwd") {
@@ -565,7 +581,7 @@ export const resolveContextFiles = Effect.fn("contextFiles.resolve")(function* (
           const projectedFile =
             target.scope === "user" && rule.base === "config-dir" && sharedConfigDir !== null
               ? {
-                  root: sharedConfigDir,
+                  root: await files.root(sharedConfigDir),
                   path: path.join(sharedConfigDir, rule.pattern.relativePath),
                 }
               : undefined;
