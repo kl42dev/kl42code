@@ -3,6 +3,7 @@ import { PullRequestUnavailableError, SourceControlProviderKind } from "@t3tools
 import { limitRecoveryCommand } from "./UsageLimitRecoveryWorker.ts";
 import { createOrchestrationV2TurnItemVisibility } from "@t3tools/shared/orchestrationV2Timeline";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import { T3_MCP_ACTIVE_PROMPTS_PATH } from "@t3tools/provider-core/server/mcpSession";
 import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -57,6 +58,7 @@ import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as SqlClient from "effect/sql/SqlClient";
+import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 
 import { createAttachmentId } from "../attachmentStore.ts";
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
@@ -67,9 +69,10 @@ import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore
 import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as McpHttpServer from "../mcp/McpHttpServer.ts";
+import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as McpSessionRegistryTestkit from "../mcp/McpSessionRegistry.testkit.ts";
 import * as ModelManifest from "../provider/ModelManifest.ts";
-import * as ActivePrompts from "../provider/ActivePrompts.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
@@ -14404,7 +14407,7 @@ it.layer(layerQueueResumeDisabledInstanceTest)(
 
 it.layer(NodeServices.layer)("RuntimeLayer shared ActivePrompts service", (it) => {
   it.effect(
-    "shares one ActivePrompts instance with ProjectService across the turn path and pull path",
+    "shares one ActivePrompts instance with ProjectService across the turn and MCP pull route",
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
@@ -14612,9 +14615,46 @@ it.layer(NodeServices.layer)("RuntimeLayer shared ActivePrompts service", (it) =
         yield* Effect.gen(function* () {
           const orchestrator = yield* Orchestrator.OrchestratorV2;
           const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
-          const activePrompts = yield* ActivePrompts.ActivePrompts;
           const pid = ProjectId.make("project:active-prompts-shared");
           const tid = ThreadId.make("thread:active-prompts-shared");
+          const pullRoute = yield* HttpRouter.toHttpEffect(
+            McpHttpServer.layerActivePromptsRoute.pipe(
+              Layer.provide(ServerSettings.layerTest({ activePromptsEnabled: true })),
+              Layer.provide(
+                Layer.mock(McpSessionRegistry.McpSessionRegistry)({
+                  resolve: (token) =>
+                    Effect.succeed(
+                      token === "provider-test"
+                        ? {
+                            environmentId: EnvironmentId.make("environment:active-prompts-shared"),
+                            requestNamespace: "provider-session",
+                            thread: {
+                              threadId: tid,
+                              providerSessionId: "provider-session",
+                              providerInstanceId: modelSelection.instanceId,
+                            },
+                            client: undefined,
+                            capabilities: new Set(),
+                            issuedAt: 1,
+                          }
+                        : undefined,
+                    ),
+                }),
+              ),
+            ),
+          );
+          const pull = Effect.fn("SharedActivePromptsTest.pull")(function* () {
+            const request = HttpServerRequest.fromWeb(
+              new Request(`http://local.test/mcp${T3_MCP_ACTIVE_PROMPTS_PATH}`, {
+                headers: { authorization: "Bearer provider-test" },
+              }),
+            );
+            const response = yield* pullRoute.pipe(
+              Effect.provideService(HttpServerRequest.HttpServerRequest, request),
+            );
+            assert.equal(response.status, 200);
+            return yield* Effect.promise(() => HttpServerResponse.toWeb(response).json());
+          });
           const now = yield* DateTime.now;
           yield* seedProject({
             projectId: pid,
@@ -14669,18 +14709,7 @@ it.layer(NodeServices.layer)("RuntimeLayer shared ActivePrompts service", (it) =
             { id: cursorInstanceId, cwd: goneWorktree, scanCwd: projectRoot },
           ]);
 
-          // The pull path resolves the same foreign pin on the cleaned-up managed worktree.
-          const pull = yield* activePrompts.forThread({
-            threadId: tid,
-            instanceId: modelSelection.instanceId,
-          });
-          assert.deepEqual(pull, [
-            { name: "worktree-rule", path: skillFile, body: "Rule from project." },
-          ]);
-
-          // And it shares the exact same ActivePrompts instance as the turn path: "nowhere"
-          // was already cached in missingPins by the turn, so pulling only "nowhere" does zero
-          // further discovery.
+          // The first pull must use the turn's miss cache before any pull can seed its own.
           yield* orchestrator.dispatch({
             type: "thread.active-prompts.set",
             commandId: CommandId.make(`${tid}:pins-nowhere`),
@@ -14688,14 +14717,18 @@ it.layer(NodeServices.layer)("RuntimeLayer shared ActivePrompts service", (it) =
             skillNames: ["nowhere"],
           });
           const listsBeforeMissingPull = listInstancesCalls;
-          assert.deepEqual(
-            yield* activePrompts.forThread({
-              threadId: tid,
-              instanceId: modelSelection.instanceId,
-            }),
-            [],
-          );
+          assert.deepEqual(yield* pull(), { skills: [] });
           assert.equal(listInstancesCalls, listsBeforeMissingPull);
+
+          yield* orchestrator.dispatch({
+            type: "thread.active-prompts.set",
+            commandId: CommandId.make(`${tid}:pins-worktree-rule`),
+            threadId: tid,
+            skillNames: ["worktree-rule"],
+          });
+          assert.deepEqual(yield* pull(), {
+            skills: [{ name: "worktree-rule", path: skillFile, body: "Rule from project." }],
+          });
         }).pipe(Effect.provide(runtimeLayer));
       }),
   );
