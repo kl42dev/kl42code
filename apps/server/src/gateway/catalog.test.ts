@@ -1,5 +1,5 @@
+import { describe, expect, it } from "@effect/vitest";
 import * as Result from "effect/Result";
-import { describe, expect, it } from "vitest";
 
 import { findGatewayRoute, gatewayRoutes, GatewayRouteUnavailable } from "./catalog.ts";
 

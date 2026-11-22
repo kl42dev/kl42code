@@ -1,6 +1,8 @@
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
+import type { GatewayCapabilities } from "./exchange.ts";
+
 export class GatewayRouteUnavailable extends Schema.TaggedError<GatewayRouteUnavailable>()(
   "GatewayRouteUnavailable",
   {},
@@ -17,7 +19,7 @@ const gatewayV1 = {
     functionTools: true,
     images: false,
     reasoning: "vendor-default",
-  },
+  } satisfies GatewayCapabilities,
   authHeader: "authorization",
   authScheme: "Bearer",
   unverified: [
