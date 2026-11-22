@@ -3572,9 +3572,9 @@ export const OrchestrationV2Command = Schema.Union([
     type: Schema.Literal("thread.active-prompts.set"),
     commandId: CommandId,
     threadId: ThreadId,
-    /** The full pinned list, in order; empty unpins everything. */
-    skillNames: Schema.Array(ActivePromptSkillName).check(
-      Schema.isMaxLength(MAX_ACTIVE_PROMPT_SKILLS),
+    /** The full pinned list, in order; empty disables all on this thread; null inherits project/environment defaults. */
+    skillNames: Schema.NullOr(
+      Schema.Array(ActivePromptSkillName).check(Schema.isMaxLength(MAX_ACTIVE_PROMPT_SKILLS)),
     ),
   }),
   Schema.Struct({

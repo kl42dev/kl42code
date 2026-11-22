@@ -40,6 +40,10 @@ First WS release candidate on `v0.1.12-nightly.20261121.5064`
   `rollback --legacy` to restore the host's previously installed, verified 18.x runtime, which
   can be 18.22.0.
   [T3 PR #63](https://github.com/klukacin/t3code-ws/pull/63) · [OMP rollback](ws-development.md#omp-source-and-builds)
+- **Active prompts** (Labs) now opens a full manager on web, desktop and mobile with explicit
+  On/Off switches, separated Active vs Available lists, inline `SKILL.md` preview, editing,
+  creation and deletion, plus project and environment default active prompts that threads inherit
+  until customized or reset.
 - Upgrading from 900009.3 preserves WS migration 99 and applies seven SQLite migrations
   (106–112) for recovery and read indexes, thread item counts, issue scopes, tracked project
   folders and task folders. Take a consistent snapshot of

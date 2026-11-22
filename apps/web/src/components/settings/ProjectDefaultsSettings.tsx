@@ -8,6 +8,7 @@ import { createModelSelection, pickModelSelection } from "@t3tools/shared/model"
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { useNavigate } from "@tanstack/react-router";
 import { T, useGT, useMessages } from "gt-react";
+import { useState } from "react";
 
 import { useClientSettings } from "../../hooks/useSettings";
 import {
@@ -15,14 +16,18 @@ import {
   getCustomModelOptionsByInstance,
 } from "../../modelSelection";
 import { providerInstanceEntriesFor } from "../../providerInstances";
+import { useProject } from "../../state/entities";
 import { useEnvironmentProviders, useEnvironments } from "../../state/environments";
 import { firstManagedDenial } from "../../state/managedPolicy";
 import { EMPTY_SERVER_PROVIDERS } from "../../state/server";
 import { resolveEnvModeLabel, WORKTREE_SUBMODULES_LABELS } from "../BranchToolbar.logic";
+import { ActivePromptsManagerDialog } from "../chat/ActivePromptsManagerDialog";
 import { ProviderModelPicker } from "../chat/ProviderModelPicker";
 import { runtimeModeConfig, runtimeModeOptions } from "../chat/runtimeModeConfig";
 import { PULL_REQUEST_MERGE_METHOD_LABELS } from "../pullRequest/pullRequestDetail.logic";
 import { TraitsPicker } from "../chat/TraitsPicker";
+import { Badge } from "../ui/badge";
+import { Button } from "../ui/button";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { toastManager } from "../ui/toast";
 import { Switch } from "../ui/switch";
@@ -111,6 +116,14 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
   const mixedAutoPull = useScopedSettingsMixed(["defaultAutoPull"]);
   const mixedAgentCredits = useScopedSettingsMixed(["removeAgentCreditsOnMerge"]);
   const mixedMergeMethod = useScopedSettingsMixed(["pullRequestMergeMethod"]);
+  const mixedActivePrompts = useScopedSettingsMixed(["defaultActivePromptSkills"]);
+  const [activePromptsDialogOpen, setActivePromptsDialogOpen] = useState(false);
+  const scopedProject = useProject(
+    target?.projectId ? { environmentId: target.environmentId, projectId: target.projectId } : null,
+  );
+  const showActivePromptsDefaults =
+    representative?.serverConfig?.environment.capabilities.activePromptsManage === true &&
+    representative.serverConfig.settings.activePromptsEnabled === true;
   const modelSource = useScopedSettingSource(["defaultModelSelection"]);
   const isProjectScope = scope.kind === "project" || scope.kind === "checkout";
   const unavailable = connectedEnvironments.length === 0;
@@ -350,6 +363,63 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
     />
   ) : null;
 
+  const activePromptsDefaultsRow =
+    showActivePromptsDefaults && representative ? (
+      <>
+        <SettingsRow
+          serverScoped
+          settingKeys={["defaultActivePromptSkills"]}
+          mixed={mixedActivePrompts}
+          {...searchableSetting("default-active-prompts")}
+          description={
+            isProjectScope
+              ? gt("Skills applied by default to threads in this project.")
+              : gt(
+                  "Skills applied by default to threads on this environment. Projects and individual threads can override this.",
+                )
+          }
+          resetAction={
+            settings.defaultActivePromptSkills.length > 0 ? (
+              <SettingResetButton
+                ariaLabel={gt("Reset default active prompts to off")}
+                tooltip={gt("Turn default active prompts off")}
+                onClick={() => updateSettings({ defaultActivePromptSkills: [] })}
+              />
+            ) : null
+          }
+          control={
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              {mixedActivePrompts ? (
+                <Badge size="sm" variant="secondary">
+                  {gt("Mixed", { $context: "values differ across targets" })}
+                </Badge>
+              ) : settings.defaultActivePromptSkills.length > 0 ? (
+                <Badge size="sm" variant="success">
+                  {gt("{count} on", { count: settings.defaultActivePromptSkills.length })}
+                </Badge>
+              ) : (
+                <Badge size="sm" variant="secondary">
+                  {gt("Off")}
+                </Badge>
+              )}
+              <Button size="sm" variant="outline" onClick={() => setActivePromptsDialogOpen(true)}>
+                {gt("Manage")}
+              </Button>
+            </div>
+          }
+        />
+        <ActivePromptsManagerDialog
+          open={activePromptsDialogOpen}
+          onOpenChange={setActivePromptsDialogOpen}
+          environmentId={representative.environmentId}
+          projectId={target?.projectId ?? null}
+          projectName={scopedProject?.title}
+          gitCwd={scopedProject?.workspaceRoot ?? null}
+          initialScope={isProjectScope && target?.projectId ? "project" : "environment"}
+        />
+      </>
+    ) : null;
+
   return (
     <SettingsSection
       id={category === "source-control" ? "source-control-defaults" : "project-defaults"}
@@ -360,6 +430,7 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
           {modelRow}
           {fallbackRow}
           {workspaceRow}
+          {activePromptsDefaultsRow}
         </>
       ) : category === "general" ? (
         <>
@@ -438,6 +509,7 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
             }
           />
           {workspaceRow}
+          {activePromptsDefaultsRow}
         </>
       ) : (
         <>

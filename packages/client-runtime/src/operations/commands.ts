@@ -169,8 +169,8 @@ export interface SetThreadInteractionModeInput extends ThreadCommandInput {
 }
 
 export interface SetThreadActivePromptsInput extends ThreadCommandInput {
-  /** The full pinned list; empty unpins every skill. */
-  readonly skillNames: ReadonlyArray<string>;
+  /** The full pinned list; empty disables all on this thread; null resets to project/environment defaults. */
+  readonly skillNames: ReadonlyArray<string> | null;
 }
 
 interface StartThreadBootstrap {

@@ -170,7 +170,9 @@ const ThreadConfigureTool = Tool.make("t3_thread_configure", {
     threadId: Schema.optional(ThreadId),
     modelSelection: Schema.optional(ModelSelection),
     activePromptSkills: Schema.optional(
-      Schema.Array(ActivePromptSkillName).check(Schema.isMaxLength(MAX_ACTIVE_PROMPT_SKILLS)),
+      Schema.NullOr(
+        Schema.Array(ActivePromptSkillName).check(Schema.isMaxLength(MAX_ACTIVE_PROMPT_SKILLS)),
+      ),
     ),
   }),
   success: Schema.Union([threadConfiguration, OrchestrationV2DispatchCommandResult]),

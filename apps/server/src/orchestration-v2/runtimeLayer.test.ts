@@ -3925,6 +3925,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         ["pin", ["review", "review", "tests"], ["review", "tests"]],
         ["reorder", ["tests", "review"], ["tests", "review"]],
         ["unpin-all", [], []],
+        ["reset-to-defaults", null, undefined],
       ] as const) {
         yield* orchestrator.dispatch({
           type: "thread.active-prompts.set",
@@ -3938,7 +3939,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           step,
         );
         assert.deepEqual(
-          shellOf(yield* orchestrator.getShellSnapshot()).activePromptSkills ?? [],
+          shellOf(yield* orchestrator.getShellSnapshot()).activePromptSkills,
           expected,
           step,
         );

@@ -64,7 +64,7 @@ export function SettingsLabsRouteScreen() {
           capability="activePrompts"
           setting="activePromptsEnabled"
           description={gt(
-            "Pin skills to a thread from its menu so their instructions apply to every turn until you unpin them. Off keeps pins and tells agents they no longer apply.",
+            "Manage and inspect skills pinned as standing instructions for threads, projects, or the whole environment. Off keeps pins and tells agents they no longer apply.",
           )}
         />
         <MachineBetaSection

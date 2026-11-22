@@ -2015,7 +2015,7 @@ export function threadShellFromProjection(
     autoSettleDisabledAt: projection.thread.autoSettleDisabledAt ?? null,
     pinOrderKey: projection.thread.pinOrderKey ?? null,
     ...(projection.thread.tags?.length ? { tags: projection.thread.tags } : {}),
-    ...(projection.thread.activePromptSkills?.length
+    ...(projection.thread.activePromptSkills !== undefined
       ? { activePromptSkills: projection.thread.activePromptSkills }
       : {}),
     lastVisitedAt: projection.thread.lastVisitedAt,
@@ -2317,7 +2317,7 @@ function shellFromState(input: {
     autoSettleDisabledAt: input.state.thread.autoSettleDisabledAt ?? null,
     pinOrderKey: input.state.thread.pinOrderKey ?? null,
     ...(input.state.thread.tags?.length ? { tags: input.state.thread.tags } : {}),
-    ...(input.state.thread.activePromptSkills?.length
+    ...(input.state.thread.activePromptSkills !== undefined
       ? { activePromptSkills: input.state.thread.activePromptSkills }
       : {}),
     lastVisitedAt: input.state.thread.lastVisitedAt,

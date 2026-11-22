@@ -1,0 +1,291 @@
+import "~/index.css";
+import {
+  DEFAULT_SERVER_SETTINGS,
+  EnvironmentId,
+  ProjectId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ThreadId,
+  type ServerProviderSkill,
+} from "@t3tools/contracts";
+import { expect, it, vi } from "vite-plus/test";
+import { page, userEvent } from "vite-plus/test/browser";
+
+const environmentId = EnvironmentId.make("env-active-prompts");
+const projectId = ProjectId.make("proj-active-prompts");
+const threadId = ThreadId.make("thread-active-prompts");
+const instanceId = ProviderInstanceId.make("claudeAgent");
+
+const state = vi.hoisted(() => ({
+  threadPins: undefined as ReadonlyArray<string> | undefined,
+  envDefaults: [] as ReadonlyArray<string>,
+  projectDefaults: undefined as ReadonlyArray<string> | undefined,
+  skills: [] as ReadonlyArray<ServerProviderSkill>,
+  skillBodies: {} as Record<string, { raw: string; body: string; filePath: string }>,
+  setActivePromptsCalls: [] as Array<ReadonlyArray<string> | null>,
+  updateSettingsCalls: [] as Array<unknown>,
+  writeSkillCalls: [] as Array<{ skillName: string; content: string }>,
+  createSkillCalls: [] as Array<{ name: string; scope: string; body: string }>,
+}));
+
+function setup(overrides?: {
+  threadPins?: ReadonlyArray<string> | undefined;
+  envDefaults?: ReadonlyArray<string>;
+  projectDefaults?: ReadonlyArray<string> | undefined;
+}) {
+  state.threadPins = overrides?.threadPins;
+  state.envDefaults = overrides?.envDefaults ?? [];
+  state.projectDefaults = overrides?.projectDefaults;
+  state.skills = [
+    {
+      name: "review",
+      description: "Check edge cases and tests",
+      path: "/repo/.claude/skills/review/SKILL.md",
+      scope: "project",
+      enabled: true,
+    },
+    {
+      name: "concise",
+      description: "Keep replies short",
+      path: "/home/.claude/skills/concise/SKILL.md",
+      scope: "user",
+      enabled: true,
+    },
+  ];
+  state.skillBodies = {
+    review: {
+      raw: "---\nname: review\ndescription: Check edge cases and tests\n---\n\nAlways verify edge cases.",
+      body: "Always verify edge cases.",
+      filePath: "/repo/.claude/skills/review/SKILL.md",
+    },
+    concise: {
+      raw: "---\nname: concise\n---\n\nKeep answers brief.",
+      body: "Keep answers brief.",
+      filePath: "/home/.claude/skills/concise/SKILL.md",
+    },
+  };
+  state.setActivePromptsCalls = [];
+  state.updateSettingsCalls = [];
+  state.writeSkillCalls = [];
+  state.createSkillCalls = [];
+}
+
+vi.mock(import("~/state/entities"), () => ({
+  useQuietThreadShell: (() => ({
+    id: threadId,
+    environmentId,
+    projectId,
+    providerInstanceId: instanceId,
+    source: state.threadPins === undefined ? {} : { activePromptSkills: state.threadPins },
+  })) as never,
+  useServerConfigs: (() =>
+    new Map([
+      [
+        environmentId,
+        {
+          environment: {
+            capabilities: { activePrompts: true, activePromptsManage: true },
+          },
+          settings: {
+            ...DEFAULT_SERVER_SETTINGS,
+            activePromptsEnabled: true,
+            defaultActivePromptSkills: [...state.envDefaults],
+            projectSettingsOverrides:
+              state.projectDefaults === undefined
+                ? {}
+                : { [projectId]: { defaultActivePromptSkills: [...state.projectDefaults] } },
+          },
+        },
+      ],
+    ])) as never,
+}));
+
+vi.mock(import("~/state/environments"), () => ({
+  useEnvironmentProviders: (() =>
+    new Map([
+      [
+        environmentId,
+        [
+          {
+            instanceId,
+            driver: ProviderDriverKind.make("claudeAgent"),
+            enabled: true,
+            installed: true,
+            status: "ready",
+            auth: { status: "authenticated" },
+            checkedAt: "2026-11-22T00:00:00.000Z",
+            models: [],
+            slashCommands: [],
+            skills: state.skills,
+          },
+        ],
+      ],
+    ])) as never,
+}));
+
+vi.mock(import("~/state/session"), () => ({
+  useEnvironmentScope: () => true,
+}));
+
+vi.mock(import("./useProviderWorkspaceSnapshotRefresh"), () => ({
+  useProviderWorkspaceSnapshotRefresh: () => ({ refresh: () => {}, scanning: false }),
+}));
+
+vi.mock(import("~/components/ChatMarkdown"), (() => ({
+  default: ({ text }: { text: string }) => <div data-testid="markdown-preview">{text}</div>,
+})) as never);
+
+vi.mock(import("~/state/threads"), (() => ({
+  threadEnvironment: { setActivePrompts: "setActivePrompts" },
+})) as never);
+
+vi.mock(import("~/state/server"), (() => ({
+  serverEnvironment: {
+    updateSettings: "updateSettings",
+    readActivePromptSkill: "readActivePromptSkill",
+    writeActivePromptSkill: "writeActivePromptSkill",
+    createActivePromptSkill: "createActivePromptSkill",
+    deleteActivePromptSkill: "deleteActivePromptSkill",
+  },
+})) as never);
+
+vi.mock(import("~/state/use-atom-command"), () => ({
+  useAtomCommand: ((command: unknown) => async (target: { input: Record<string, unknown> }) => {
+    if (command === "setActivePrompts") {
+      state.setActivePromptsCalls.push(target.input.skillNames as ReadonlyArray<string> | null);
+      return { _tag: "Success", value: { sequence: 1 } };
+    }
+    if (command === "updateSettings") {
+      state.updateSettingsCalls.push(target.input.patch);
+      return { _tag: "Success", value: {} };
+    }
+    if (command === "readActivePromptSkill") {
+      const name = String(target.input.skillName);
+      const entry = state.skillBodies[name];
+      if (!entry) {
+        return {
+          _tag: "Success",
+          value: {
+            found: false,
+            name,
+            filePath: null,
+            editable: false,
+            deletable: false,
+            rawContent: null,
+            body: null,
+            truncated: false,
+            unavailableReason: "missing",
+          },
+        };
+      }
+      return {
+        _tag: "Success",
+        value: {
+          found: true,
+          name,
+          filePath: entry.filePath,
+          editable: true,
+          deletable: true,
+          rawContent: entry.raw,
+          body: entry.body,
+          truncated: false,
+        },
+      };
+    }
+    if (command === "writeActivePromptSkill") {
+      const skillName = String(target.input.skillName);
+      const content = String(target.input.content);
+      state.writeSkillCalls.push({ skillName, content });
+      return {
+        _tag: "Success",
+        value: { filePath: state.skillBodies[skillName]?.filePath ?? "", body: content },
+      };
+    }
+    if (command === "createActivePromptSkill") {
+      const name = String(target.input.name);
+      const scope = String(target.input.scope);
+      const body = String(target.input.body);
+      state.createSkillCalls.push({ name, scope, body });
+      return {
+        _tag: "Success",
+        value: { name, filePath: `/repo/.claude/skills/${name}/SKILL.md`, scope },
+      };
+    }
+    return { _tag: "Success", value: { deleted: true, filePath: "" } };
+  }) as never,
+}));
+
+import { act, render } from "../../../test/render";
+import { ActivePromptsControl } from "./ActivePromptsControl";
+
+it("shows clear Off/On status, previews and edits content, and manages defaults without closing", async () => {
+  await page.viewport(1200, 800);
+  setup({ projectDefaults: ["review"] });
+  // Trigger + modal tests do not depend on TanStack Router routes.
+  await using screen = await render(
+    <ActivePromptsControl
+      environmentId={environmentId}
+      threadId={threadId}
+      projectId={projectId}
+      projectName="Demo"
+      gitCwd="/repo"
+    />,
+    { router: false },
+  );
+
+  // Trigger displays the inherited project prompt and explicit "1 on" status pill.
+  const trigger = screen.getByRole("button", { name: "Active prompts" });
+  await expect.element(trigger.getByText("review")).toBeVisible();
+  await expect.element(trigger.getByText("1 on")).toBeVisible();
+
+  // Open manager modal: active and available prompts are separated, and preview loads automatically.
+  await userEvent.click(trigger);
+  await expect
+    .element(page.getByText("Inherited from project defaults. Applied to every turn."))
+    .toBeVisible();
+  await expect.element(page.getByText("Active (1)")).toBeVisible();
+  await expect.element(page.getByText("Available (1)")).toBeVisible();
+  await expect.element(page.getByTestId("markdown-preview")).toBeVisible();
+  expect(page.getByTestId("markdown-preview").element().textContent).toContain(
+    "Always verify edge cases.",
+  );
+
+  // Flipping a switch enables the second prompt and keeps the dialog open.
+  await act(async () => {
+    (page.getByRole("switch", { name: "Enable concise" }).element() as HTMLElement).click();
+  });
+  expect(state.setActivePromptsCalls).toEqual([["review", "concise"]]);
+  await expect.element(page.getByRole("dialog")).toBeVisible();
+
+  // Editing and saving updates the skill file via RPC.
+  await userEvent.click(page.getByRole("button", { name: "Edit" }));
+  const editor = page.getByRole("textbox", { name: "Prompt markdown content" });
+  await userEvent.clear(editor);
+  await userEvent.type(editor, "Updated standing instructions.");
+  await userEvent.click(page.getByRole("button", { name: "Save" }));
+  expect(state.writeSkillCalls).toEqual([
+    { skillName: "review", content: "Updated standing instructions." },
+  ]);
+
+  // Creating a new prompt writes via createSkill and activates it.
+  await userEvent.click(page.getByRole("button", { name: "New" }));
+  await userEvent.type(page.getByLabelText("Name"), "security-audit");
+  await userEvent.type(page.getByLabelText("Instructions (Markdown)"), "Check auth boundaries.");
+  await userEvent.click(page.getByRole("button", { name: "Create prompt" }));
+  expect(state.createSkillCalls).toEqual([
+    { name: "security-audit", scope: "project", body: "Check auth boundaries." },
+  ]);
+
+  // Switching to Project defaults tab lets the user save project-level defaults.
+  await userEvent.click(page.getByRole("tab", { name: /Project defaults/ }));
+  await act(async () => {
+    (page.getByRole("switch", { name: "Enable concise" }).element() as HTMLElement).click();
+  });
+  expect(state.updateSettingsCalls).toEqual([
+    {
+      projectSettingsOverrides: {
+        [projectId]: { defaultActivePromptSkills: ["review", "concise"] },
+      },
+    },
+  ]);
+});

@@ -1,5 +1,7 @@
 import {
+  DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
+  ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
   type ServerProvider,
@@ -17,6 +19,7 @@ import {
   observedProjectSkills,
   observedProjectCapabilities,
   projectCapabilityProviders,
+  resolveEffectiveActivePrompts,
   resolveProviderSkillsForCwd,
   resolveProviderSlashCommandsForCwd,
   resolveProvidersForCwd,
@@ -612,5 +615,115 @@ describe("native capability inventory", () => {
     expect(observedProjectCapabilities(undefined, true, now)[0]?.coverage).toBe("unknown");
     expect(observedProjectCapabilities(inventory, false, now)[0]?.stale).toBe(true);
     expect(observedProjectCapabilities(inventory, true, now + 300_000)[0]?.stale).toBe(true);
+  });
+});
+
+describe("resolveEffectiveActivePrompts", () => {
+  const projectA = ProjectId.make("project-a");
+  const projectB = ProjectId.make("project-b");
+  const serverSettings = {
+    ...DEFAULT_SERVER_SETTINGS,
+    defaultActivePromptSkills: ["env-rule"],
+    projectSettingsOverrides: {
+      [projectA]: { defaultActivePromptSkills: ["project-rule"] },
+    },
+  };
+
+  it("distinguishes thread overrides, empty overrides, project defaults, and environment defaults", () => {
+    expect(
+      resolveEffectiveActivePrompts({
+        threadPins: undefined,
+        serverSettings,
+        projectId: projectA,
+      }),
+    ).toMatchObject({
+      effective: ["project-rule"],
+      hasThreadOverride: false,
+      source: "project",
+      defaultSource: "project",
+    });
+
+    expect(
+      resolveEffectiveActivePrompts({
+        threadPins: undefined,
+        serverSettings,
+        projectId: projectB,
+      }),
+    ).toMatchObject({
+      effective: ["env-rule"],
+      hasThreadOverride: false,
+      source: "environment",
+      defaultSource: "environment",
+    });
+
+    expect(
+      resolveEffectiveActivePrompts({
+        threadPins: [],
+        serverSettings,
+        projectId: projectA,
+      }),
+    ).toMatchObject({
+      effective: [],
+      hasThreadOverride: true,
+      source: "thread",
+    });
+
+    expect(
+      resolveEffectiveActivePrompts({
+        threadPins: ["custom"],
+        serverSettings,
+        projectId: projectA,
+      }),
+    ).toMatchObject({
+      effective: ["custom"],
+      hasThreadOverride: true,
+      source: "thread",
+    });
+  });
+
+  it("includes path and scope on activePromptChoices", () => {
+    const choices = activePromptChoices(
+      ["review", "missing"],
+      [
+        {
+          name: "review",
+          path: "/repo/.claude/skills/review/SKILL.md",
+          scope: "project",
+          enabled: true,
+        },
+        {
+          name: "style",
+          path: "/home/.claude/skills/style/SKILL.md",
+          scope: "user",
+          enabled: true,
+        },
+      ],
+    );
+    expect(choices).toEqual([
+      {
+        name: "review",
+        description: undefined,
+        path: "/repo/.claude/skills/review/SKILL.md",
+        scope: "project",
+        pinned: true,
+        available: true,
+      },
+      {
+        name: "missing",
+        description: undefined,
+        path: undefined,
+        scope: undefined,
+        pinned: true,
+        available: false,
+      },
+      {
+        name: "style",
+        description: undefined,
+        path: "/home/.claude/skills/style/SKILL.md",
+        scope: "user",
+        pinned: false,
+        available: true,
+      },
+    ]);
   });
 });

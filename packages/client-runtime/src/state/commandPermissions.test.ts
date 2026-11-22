@@ -327,6 +327,32 @@ describe("command permissions", () => {
 });
 
 it.effect.each([
+  { method: WS_METHODS.activePromptsReadSkill, scope: AuthFilesystemReadScope },
+  { method: WS_METHODS.activePromptsWriteSkill, scope: AuthFilesystemWriteScope },
+  { method: WS_METHODS.activePromptsCreateSkill, scope: AuthFilesystemWriteScope },
+  { method: WS_METHODS.activePromptsDeleteSkill, scope: AuthFilesystemWriteScope },
+])("requires $scope on the destination for $method", ({ method, scope }) =>
+  Effect.gen(function* () {
+    const registry = yield* setup;
+    const command = createCommandPermissions(runtime, method);
+    registry.set(
+      sessions(env),
+      AsyncResult.success({ ...grant(false), scopes: [], permissions: [] }),
+    );
+    expect(registry.get(command.permissionAtom(env))).toBe(false);
+    expect((yield* command.authorize(registry, env).pipe(Effect.flip))._tag).toBe(
+      "EnvironmentAuthorizationError",
+    );
+    registry.set(
+      sessions(env),
+      AsyncResult.success({ ...grant(false), scopes: [scope], permissions: [scope] }),
+    );
+    expect(registry.get(command.permissionAtom(env))).toBe(true);
+    yield* command.authorize(registry, env);
+  }),
+);
+
+it.effect.each([
   { method: WS_METHODS.projectSetupApply, filesystem: AuthFilesystemWriteScope },
   { method: WS_METHODS.projectSetupAdvise, filesystem: AuthFilesystemReadScope },
 ])("requires both setup grants on the destination for $method", ({ method, filesystem }) =>

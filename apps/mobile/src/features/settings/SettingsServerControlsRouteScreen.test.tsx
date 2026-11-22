@@ -120,6 +120,9 @@ vi.mock("./components/SettingsSwitchRow", () => ({
     </button>
   ),
 }));
+vi.mock("../threads/ThreadActivePromptsSheet", () => ({
+  ThreadActivePromptsSheet: () => null,
+}));
 vi.mock("./components/SettingsRow", () => ({ SettingsRow: () => null }));
 vi.mock("./components/BranchNamingSettings", () => ({
   BranchNamingSettings: (props: { onChange: (patch: ServerSettingsPatch) => void }) => {

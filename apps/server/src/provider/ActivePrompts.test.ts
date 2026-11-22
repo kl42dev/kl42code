@@ -10,6 +10,7 @@ import {
   type ServerProviderSkill,
   ThreadId,
 } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -438,4 +439,235 @@ it.layer(NodeServices.layer)("ActivePrompts.forThread", (it) => {
       }).pipe(Effect.provide(layer));
     }).pipe(Effect.provide(Logger.layer([logger], { mergeWithExisting: false })));
   });
+
+  it.effect(
+    "inherits environment and project default active prompts and revokes when defaults clear",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-active-prompts-defaults-" });
+        const envSkill = yield* writeSkill(root, "env-rule", "Environment rule.");
+        const projSkill = yield* writeSkill(root, "proj-rule", "Project rule.");
+        const skills: ReadonlyArray<ServerProviderSkill> = [
+          { name: "env-rule", path: envSkill.file, enabled: true },
+          { name: "proj-rule", path: projSkill.file, enabled: true },
+        ];
+        let currentSettings = {
+          ...DEFAULT_SERVER_SETTINGS,
+          activePromptsEnabled: true,
+          defaultActivePromptSkills: ["env-rule"],
+          projectSettingsOverrides: {
+            [projectId]: { defaultActivePromptSkills: ["proj-rule"] },
+          },
+        };
+        const otherProject = ProjectId.make("project:other-defaults");
+        const layer = ActivePrompts.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ServerSettings.ServerSettingsService)({
+                getSettings: Effect.sync(() => currentSettings),
+              }),
+              Layer.mock(ProviderRegistry)({
+                refreshWorkspaceSnapshot: ({ cwd }) =>
+                  Effect.succeed([makeProvider({ workspace: { cwd, skills } })]),
+              }),
+              layerUnusedStores,
+            ),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const service = yield* ActivePrompts.ActivePrompts;
+          // Project override wins over environment default when thread has no explicit override.
+          const projectBlock = yield* service.forTurn({
+            appThread: { id: threadId, projectId },
+            instanceId,
+            cwd: "/repo",
+          });
+          assert.include(projectBlock!, "Project rule.");
+          assert.notInclude(projectBlock!, "Environment rule.");
+
+          // Thread in another project inherits environment default.
+          const otherThread = ThreadId.make("thread:other-project-defaults");
+          const envBlock = yield* service.forTurn({
+            appThread: { id: otherThread, projectId: otherProject },
+            instanceId,
+            cwd: "/repo",
+          });
+          assert.include(envBlock!, "Environment rule.");
+
+          // Explicit empty override on the thread turns off inherited defaults.
+          const disabledBlock = yield* service.forTurn({
+            appThread: { id: threadId, projectId, activePromptSkills: [] },
+            instanceId,
+            cwd: "/repo",
+          });
+          assert.include(disabledBlock!, "Earlier active prompts no longer apply.");
+
+          // Clearing defaults revokes previously-delivered defaults once, then returns undefined.
+          currentSettings = {
+            ...DEFAULT_SERVER_SETTINGS,
+            activePromptsEnabled: true,
+            defaultActivePromptSkills: [],
+            projectSettingsOverrides: {},
+          };
+          const revoked = yield* service.forTurn({
+            appThread: { id: otherThread, projectId: otherProject },
+            instanceId,
+            cwd: "/repo",
+          });
+          assert.include(revoked!, "Earlier active prompts no longer apply.");
+          assert.isUndefined(
+            yield* service.forTurn({
+              appThread: { id: otherThread, projectId: otherProject },
+              instanceId,
+              cwd: "/repo",
+            }),
+          );
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect("reads, edits, creates, and deletes active prompt skill files safely", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const workspace = yield* fs.makeTempDirectoryScoped({ prefix: "t3-active-prompts-ws-" });
+      const home = yield* fs.makeTempDirectoryScoped({ prefix: "t3-active-prompts-home-" });
+      const review = yield* writeSkill(
+        workspace,
+        "review",
+        "---\nname: review\ndescription: Review code\n---\n\nCheck edge cases.\n",
+      );
+      const systemSkill = yield* writeSkill(workspace, "sys", "System prompt.");
+
+      let skills: ReadonlyArray<ServerProviderSkill> = [
+        { name: "review", path: review.file, scope: "project", enabled: true },
+        { name: "sys", path: systemSkill.file, scope: "system", enabled: true },
+        { name: "virtual", path: "omp:skill:virtual", scope: "app", enabled: true },
+      ];
+      let refreshedCount = 0;
+
+      const makeLayer = (driver: ProviderDriverKind) =>
+        ActivePrompts.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              ServerSettings.layerTest({ activePromptsEnabled: true }),
+              Layer.succeed(HostProcess.HomeDirectory, home),
+              Layer.mock(ProviderRegistry)({
+                getProviders: Effect.sync(() => [{ ...makeProvider({ skills }), driver }]),
+                refreshInstance: () =>
+                  Effect.sync(() => {
+                    refreshedCount += 1;
+                    return [{ ...makeProvider({ skills }), driver }];
+                  }),
+                refreshWorkspaceSnapshot: ({ cwd }) =>
+                  Effect.sync(() => {
+                    refreshedCount += 1;
+                    return [{ ...makeProvider({ workspace: { cwd, skills } }), driver }];
+                  }),
+              }),
+              layerUnusedStores,
+            ),
+          ),
+        );
+
+      yield* Effect.gen(function* () {
+        const service = yield* ActivePrompts.ActivePrompts;
+
+        const read = yield* service.readSkill({
+          instanceId,
+          cwd: workspace,
+          skillName: "review",
+        });
+        assert.isTrue(read.found);
+        assert.isTrue(read.editable);
+        assert.isTrue(read.deletable);
+        assert.equal(read.body, "Check edge cases.");
+        assert.include(read.rawContent!, "description: Review code");
+
+        const readVirtual = yield* service.readSkill({
+          instanceId,
+          cwd: workspace,
+          skillName: "virtual",
+        });
+        assert.isTrue(readVirtual.found);
+        assert.isFalse(readVirtual.editable);
+        assert.equal(readVirtual.unavailableReason, "virtual");
+
+        const readSystem = yield* service.readSkill({
+          instanceId,
+          cwd: workspace,
+          skillName: "sys",
+        });
+        assert.isTrue(readSystem.found);
+        assert.isFalse(readSystem.editable);
+        assert.isFalse(readSystem.deletable);
+
+        // Editing updates disk and refreshes provider snapshot.
+        const saved = yield* service.writeSkill({
+          instanceId,
+          cwd: workspace,
+          skillName: "review",
+          content: "---\nname: review\n---\n\nAlways verify types.\n",
+        });
+        assert.equal(saved.body, "Always verify types.");
+        assert.include(yield* fs.readFileString(review.file), "Always verify types.");
+        assert.isAbove(refreshedCount, 0);
+
+        // System skill cannot be edited or deleted.
+        const editSys = yield* service
+          .writeSkill({
+            instanceId,
+            cwd: workspace,
+            skillName: "sys",
+            content: "hijack",
+          })
+          .pipe(Effect.flip);
+        assert.equal(editSys.code, "not_editable");
+
+        // Creating a project skill for claudeAgent writes to .claude/skills/<slug>/SKILL.md.
+        const created = yield* service.createSkill({
+          instanceId,
+          cwd: workspace,
+          scope: "project",
+          name: "Strict Review",
+          description: "Rule: check everything",
+          body: "Be thorough.",
+        });
+        assert.equal(
+          created.filePath,
+          path.join(workspace, ".claude", "skills", "strict-review", "SKILL.md"),
+        );
+        const createdContents = yield* fs.readFileString(created.filePath);
+        assert.include(createdContents, 'description: "Rule: check everything"');
+        assert.include(createdContents, "Be thorough.");
+
+        // Duplicate creation fails cleanly.
+        const duplicate = yield* service
+          .createSkill({
+            instanceId,
+            cwd: workspace,
+            scope: "project",
+            name: "Strict Review",
+            body: "Again.",
+          })
+          .pipe(Effect.flip);
+        assert.equal(duplicate.code, "already_exists");
+
+        // Deleting removes SKILL.md and its empty directory.
+        skills = [
+          ...skills,
+          { name: "Strict Review", path: created.filePath, scope: "project", enabled: true },
+        ];
+        const removed = yield* service.deleteSkill({
+          instanceId,
+          cwd: workspace,
+          skillName: "Strict Review",
+        });
+        assert.isTrue(removed.deleted);
+        assert.isFalse(yield* fs.exists(created.filePath));
+        assert.isFalse(yield* fs.exists(path.dirname(created.filePath)));
+      }).pipe(Effect.provide(makeLayer(ProviderDriverKind.make("claudeAgent"))));
+    }),
+  );
 });

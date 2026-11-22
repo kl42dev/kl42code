@@ -1,50 +1,37 @@
-import {
-  AuthOrchestrationOperateScope,
-  type EnvironmentId,
-  type ThreadId,
-} from "@t3tools/contracts";
+import { type EnvironmentId, type ProjectId, type ThreadId } from "@t3tools/contracts";
 import {
   activePromptChoices,
+  resolveEffectiveActivePrompts,
   resolveProviderSkillsForCwd,
-  toggleActivePrompt,
 } from "@t3tools/client-runtime/providerSkills";
-import { ChevronDownIcon, PinIcon } from "lucide-react";
+import { useGT } from "gt-react";
+import { AlertTriangleIcon, ChevronRightIcon, PinIcon } from "lucide-react";
+import { useState } from "react";
 
 import { cn } from "~/lib/utils";
 import { useQuietThreadShell, useServerConfigs } from "~/state/entities";
 import { useEnvironmentProviders } from "~/state/environments";
-import { useEnvironmentScope } from "~/state/session";
-import { threadEnvironment } from "~/state/threads";
-import { useAtomCommand } from "~/state/use-atom-command";
-import {
-  Menu,
-  MenuCheckboxItem,
-  MenuGroup,
-  MenuGroupLabel,
-  MenuItem,
-  MenuItemLabel,
-  MenuPopup,
-  MenuSeparator,
-  MenuTrigger,
-} from "../ui/menu";
+import { Badge } from "../ui/badge";
+import { ActivePromptsManagerDialog } from "./ActivePromptsManagerDialog";
 import { ThreadDetailsControl } from "./ThreadDetailsControl";
 import {
   THREAD_DETAILS_PANEL_CHEVRON_CLASS,
   THREAD_DETAILS_PANEL_ICON_CLASS,
   THREAD_DETAILS_PANEL_LABEL_CLASS,
 } from "./threadDetailsPanelStyles";
-import { useProviderWorkspaceSnapshotRefresh } from "./useProviderWorkspaceSnapshotRefresh";
 
-const NO_PINS: ReadonlyArray<string> = [];
-
-/** Labs: pin the thread provider's skills as standing instructions for its later turns. */
+/** Labs: manage and inspect the thread's active prompts (standing instructions). */
 export function ActivePromptsControl(props: {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
+  readonly projectId?: ProjectId | null | undefined;
+  readonly projectName?: string | undefined;
   readonly gitCwd: string | null;
 }) {
-  const enabled =
-    useServerConfigs().get(props.environmentId)?.settings.activePromptsEnabled === true;
+  const gt = useGT();
+  const [open, setOpen] = useState(false);
+  const serverConfig = useServerConfigs().get(props.environmentId);
+  const enabled = serverConfig?.settings.activePromptsEnabled === true;
   const shell = useQuietThreadShell({
     environmentId: props.environmentId,
     threadId: props.threadId,
@@ -52,84 +39,61 @@ export function ActivePromptsControl(props: {
   const provider = useEnvironmentProviders()
     .get(props.environmentId)
     ?.find((candidate) => candidate.instanceId === shell?.providerInstanceId);
-  const { refresh, scanning } = useProviderWorkspaceSnapshotRefresh({
-    environmentId: props.environmentId,
-    gitCwd: props.gitCwd,
-    instanceId: shell?.providerInstanceId,
-  });
-  const canOperate = useEnvironmentScope(props.environmentId, AuthOrchestrationOperateScope);
-  const setActivePrompts = useAtomCommand(threadEnvironment.setActivePrompts, "active prompts");
+
   if (!enabled || shell === null) return null;
 
-  const pinned = shell.source.activePromptSkills ?? NO_PINS;
+  const projectId = props.projectId ?? shell.projectId;
+  const effectiveState = resolveEffectiveActivePrompts({
+    threadPins: shell.source.activePromptSkills,
+    serverSettings: serverConfig?.settings,
+    projectId,
+  });
   const choices = activePromptChoices(
-    pinned,
+    effectiveState.effective,
     provider ? resolveProviderSkillsForCwd(provider, props.gitCwd) : [],
   );
-  const save = (skillNames: ReadonlyArray<string>) =>
-    void setActivePrompts({
-      environmentId: props.environmentId,
-      input: { threadId: props.threadId, skillNames },
-    });
+  const activeCount = effectiveState.effective.length;
+  const missingCount = choices.filter((choice) => choice.pinned && !choice.available).length;
 
   return (
-    <Menu onOpenChange={(open) => (open ? refresh() : undefined)}>
-      <MenuTrigger
-        render={
-          <ThreadDetailsControl
-            size="sm"
-            variant="ghost"
-            aria-label="Active prompts"
-            disabled={!canOperate}
-          />
-        }
+    <>
+      <ThreadDetailsControl
+        size="sm"
+        variant="ghost"
+        aria-label={gt("Active prompts")}
+        onClick={() => setOpen(true)}
       >
-        <PinIcon className={THREAD_DETAILS_PANEL_ICON_CLASS} />
-        <span className={cn("min-w-0 flex-1 truncate", THREAD_DETAILS_PANEL_LABEL_CLASS)}>
-          {pinned.length === 0 ? "Active prompts" : pinned.join(", ")}
-        </span>
-        <ChevronDownIcon className={THREAD_DETAILS_PANEL_CHEVRON_CLASS} />
-      </MenuTrigger>
-      <MenuPopup align="end" className="w-(--anchor-width) min-w-64">
-        <MenuGroup>
-          <MenuGroupLabel>Apply to every turn</MenuGroupLabel>
-          {choices.length === 0 ? (
-            <MenuItem disabled>
-              <MenuItemLabel>
-                {scanning ? "Looking for skills…" : "This provider lists no skills here."}
-              </MenuItemLabel>
-            </MenuItem>
-          ) : (
-            choices.map((choice) => (
-              <MenuCheckboxItem
-                key={choice.name}
-                checked={choice.pinned}
-                onCheckedChange={() => save(toggleActivePrompt(pinned, choice.name))}
-              >
-                <span className="flex min-w-0 flex-col">
-                  <span className="truncate">{choice.name}</span>
-                  {!choice.available || choice.description ? (
-                    // One line each: providers can list many skills with long descriptions.
-                    <span className="truncate text-secondary-label text-xs">
-                      {choice.available
-                        ? choice.description
-                        : "Not found; skipped until it is back"}
-                    </span>
-                  ) : null}
-                </span>
-              </MenuCheckboxItem>
-            ))
+        <PinIcon
+          className={cn(
+            THREAD_DETAILS_PANEL_ICON_CLASS,
+            activeCount > 0 && "text-success-foreground",
           )}
-        </MenuGroup>
-        {pinned.length > 0 ? (
-          <>
-            <MenuSeparator />
-            <MenuItem onClick={() => save([])}>
-              <MenuItemLabel>Unpin all</MenuItemLabel>
-            </MenuItem>
-          </>
+        />
+        <span className={cn("min-w-0 flex-1 truncate", THREAD_DETAILS_PANEL_LABEL_CLASS)}>
+          {activeCount === 0 ? gt("Active prompts") : effectiveState.effective.join(", ")}
+        </span>
+        {missingCount > 0 ? (
+          <Badge size="sm" variant="warning" className="shrink-0">
+            <AlertTriangleIcon className="size-2.5" />
+            {missingCount}
+          </Badge>
         ) : null}
-      </MenuPopup>
-    </Menu>
+        <Badge size="sm" variant={activeCount > 0 ? "success" : "secondary"} className="shrink-0">
+          {activeCount > 0 ? gt("{count} on", { count: activeCount }) : gt("Off")}
+        </Badge>
+        <ChevronRightIcon className={THREAD_DETAILS_PANEL_CHEVRON_CLASS} />
+      </ThreadDetailsControl>
+
+      <ActivePromptsManagerDialog
+        open={open}
+        onOpenChange={setOpen}
+        environmentId={props.environmentId}
+        threadId={props.threadId}
+        projectId={projectId}
+        projectName={props.projectName}
+        gitCwd={props.gitCwd}
+        instanceId={shell.providerInstanceId}
+      />
+    </>
   );
 }

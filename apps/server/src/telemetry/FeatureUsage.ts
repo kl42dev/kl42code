@@ -42,7 +42,10 @@ const COMMAND_FEATURES: {
   "thread.interaction-mode.set": (command) =>
     use("thread.interaction_mode.set", command.interactionMode),
   "thread.active-prompts.set": (command) =>
-    use("thread.active_prompts.set", command.skillNames.length > 0 ? "on" : "off"),
+    use(
+      "thread.active_prompts.set",
+      command.skillNames === null ? "reset" : command.skillNames.length > 0 ? "on" : "off",
+    ),
   "run.interrupt": () => ({ feature: "run.interrupt" }),
   "queued-message.promote-to-steer": () => ({ feature: "queue.steer" }),
   "queued-run.edit": () => ({ feature: "queue.edit" }),

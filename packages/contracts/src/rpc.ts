@@ -1,3 +1,14 @@
+import {
+  ActivePromptCreateSkillInput,
+  ActivePromptCreateSkillResult,
+  ActivePromptDeleteSkillInput,
+  ActivePromptDeleteSkillResult,
+  ActivePromptReadSkillInput,
+  ActivePromptReadSkillResult,
+  ActivePromptSkillError,
+  ActivePromptWriteSkillInput,
+  ActivePromptWriteSkillResult,
+} from "./activePrompts.ts";
 import { LibraryPortableRevision } from "./libraryPortable.ts";
 import * as LibraryRpc from "./libraryRpc.ts";
 import * as LibrarySource from "./librarySource.ts";
@@ -517,6 +528,10 @@ export const WS_METHODS = {
   projectSetupPreview: "projectSetup.preview",
   projectSetupApply: "projectSetup.apply",
   projectSetupAdvise: "projectSetup.advise",
+  activePromptsReadSkill: "activePrompts.readSkill",
+  activePromptsWriteSkill: "activePrompts.writeSkill",
+  activePromptsCreateSkill: "activePrompts.createSkill",
+  activePromptsDeleteSkill: "activePrompts.deleteSkill",
   projectsListEntries: "projects.listEntries",
   projectsListIgnoredFiles: "projects.listIgnoredFiles",
   projectsReadFile: "projects.readFile",
@@ -1723,6 +1738,30 @@ const WsProjectsReadFileRpc = Rpc.make(WS_METHODS.projectsReadFile, {
   error: Schema.Union([ProjectReadFileError, EnvironmentAuthorizationError]),
 });
 
+const WsActivePromptsReadSkillRpc = Rpc.make(WS_METHODS.activePromptsReadSkill, {
+  payload: ActivePromptReadSkillInput,
+  success: ActivePromptReadSkillResult,
+  error: Schema.Union([ActivePromptSkillError, EnvironmentAuthorizationError]),
+});
+
+const WsActivePromptsWriteSkillRpc = Rpc.make(WS_METHODS.activePromptsWriteSkill, {
+  payload: ActivePromptWriteSkillInput,
+  success: ActivePromptWriteSkillResult,
+  error: Schema.Union([ActivePromptSkillError, EnvironmentAuthorizationError]),
+});
+
+const WsActivePromptsCreateSkillRpc = Rpc.make(WS_METHODS.activePromptsCreateSkill, {
+  payload: ActivePromptCreateSkillInput,
+  success: ActivePromptCreateSkillResult,
+  error: Schema.Union([ActivePromptSkillError, EnvironmentAuthorizationError]),
+});
+
+const WsActivePromptsDeleteSkillRpc = Rpc.make(WS_METHODS.activePromptsDeleteSkill, {
+  payload: ActivePromptDeleteSkillInput,
+  success: ActivePromptDeleteSkillResult,
+  error: Schema.Union([ActivePromptSkillError, EnvironmentAuthorizationError]),
+});
+
 const WsLibraryPreviewExportRpc = Rpc.make(WS_METHODS.libraryPreviewExport, {
   payload: LibraryRpc.LibraryRevisionInput,
   success: LibraryRpc.LibraryInspectionView,
@@ -2758,6 +2797,10 @@ export const WsRpcGroup = RpcGroup.make(
   WsProjectSetupPreviewRpc,
   WsProjectSetupApplyRpc,
   WsProjectSetupAdviseRpc,
+  WsActivePromptsReadSkillRpc,
+  WsActivePromptsWriteSkillRpc,
+  WsActivePromptsCreateSkillRpc,
+  WsActivePromptsDeleteSkillRpc,
   WsProjectsCreateNewRpc,
   WsProjectsCreateFromThreadRpc,
   WsProjectsWriteFileRpc,

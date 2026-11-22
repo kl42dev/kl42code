@@ -16,7 +16,7 @@ import {
   type ThreadGitControlsProps,
 } from "./ThreadGitControls";
 import { useThreadHeaderTitle } from "./ThreadHeaderTitle";
-import { useThreadActivePromptsMenu } from "./useThreadActivePromptsMenu";
+import { useThreadActivePromptsControl } from "./useThreadActivePromptsMenu";
 
 export function ThreadHeader(props: {
   readonly title: string;
@@ -39,26 +39,27 @@ export function ThreadHeader(props: {
   const { panes } = useWorkspacePaneState();
   const gitMenu = useThreadGitMenuDefinition(props.gitControls);
   const terminalMenu = threadTerminalMenu(props.gitControls, m);
-  const activePromptsMenu = useThreadActivePromptsMenu({
+  const activePrompts = useThreadActivePromptsControl({
     thread: props.thread,
     cwd: props.threadCwd ?? null,
   });
   const filesVisible = props.inspectorMode === "files" && panes.auxiliaryPaneVisible;
-  const actions: AppBarAction[] = props.hasThreadCwd
-    ? [
-        {
-          accessibilityLabel: filesVisible ? gt("Close files") : gt("Open files"),
-          icon: "folder",
-          selected: filesVisible,
-          disabled: !props.gitControls.canOpenFiles,
-          separateBackground: false,
-          onPress: filesVisible ? toggleAuxiliaryPane : props.onOpenFilesInspector,
-        },
-      ]
-    : [];
-  const menus = [gitMenu, terminalMenu, activePromptsMenu].filter(
-    (menu): menu is AppBarMenu => menu !== null,
-  );
+  const actions: AppBarAction[] = [
+    ...(props.hasThreadCwd
+      ? [
+          {
+            accessibilityLabel: filesVisible ? gt("Close files") : gt("Open files"),
+            icon: "folder" as const,
+            selected: filesVisible,
+            disabled: !props.gitControls.canOpenFiles,
+            separateBackground: false,
+            onPress: filesVisible ? toggleAuxiliaryPane : props.onOpenFilesInspector,
+          },
+        ]
+      : []),
+    ...(activePrompts.action ? [activePrompts.action] : []),
+  ];
+  const menus = [gitMenu, terminalMenu].filter((menu): menu is AppBarMenu => menu !== null);
   const { titleContent, customSnoozeSheet } = useThreadHeaderTitle(props);
 
   return (
@@ -83,6 +84,7 @@ export function ThreadHeader(props: {
         hideBottomBorder
       />
       {customSnoozeSheet}
+      {activePrompts.sheet}
     </>
   );
 }
