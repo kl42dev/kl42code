@@ -3,6 +3,8 @@ import {
   ActivePromptCreateSkillResult,
   ActivePromptDeleteSkillInput,
   ActivePromptDeleteSkillResult,
+  ActivePromptListSkillsInput,
+  ActivePromptListSkillsResult,
   ActivePromptReadSkillInput,
   ActivePromptReadSkillResult,
   ActivePromptSkillError,
@@ -528,6 +530,7 @@ export const WS_METHODS = {
   projectSetupPreview: "projectSetup.preview",
   projectSetupApply: "projectSetup.apply",
   projectSetupAdvise: "projectSetup.advise",
+  activePromptsListSkills: "activePrompts.listSkills",
   activePromptsReadSkill: "activePrompts.readSkill",
   activePromptsWriteSkill: "activePrompts.writeSkill",
   activePromptsCreateSkill: "activePrompts.createSkill",
@@ -1738,6 +1741,12 @@ const WsProjectsReadFileRpc = Rpc.make(WS_METHODS.projectsReadFile, {
   error: Schema.Union([ProjectReadFileError, EnvironmentAuthorizationError]),
 });
 
+const WsActivePromptsListSkillsRpc = Rpc.make(WS_METHODS.activePromptsListSkills, {
+  payload: ActivePromptListSkillsInput,
+  success: ActivePromptListSkillsResult,
+  error: EnvironmentAuthorizationError,
+});
+
 const WsActivePromptsReadSkillRpc = Rpc.make(WS_METHODS.activePromptsReadSkill, {
   payload: ActivePromptReadSkillInput,
   success: ActivePromptReadSkillResult,
@@ -2797,6 +2806,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsProjectSetupPreviewRpc,
   WsProjectSetupApplyRpc,
   WsProjectSetupAdviseRpc,
+  WsActivePromptsListSkillsRpc,
   WsActivePromptsReadSkillRpc,
   WsActivePromptsWriteSkillRpc,
   WsActivePromptsCreateSkillRpc,

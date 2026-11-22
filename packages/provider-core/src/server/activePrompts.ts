@@ -14,19 +14,19 @@ const ACTIVE_PROMPTS_PREAMBLE =
 const ACTIVE_PROMPTS_CLEARED =
   "No active prompts apply to this thread now. Earlier active prompts no longer apply.";
 
-/**
- * What the OMP and Pi extensions pull at each agent start: the pinned skill names that apply now,
- * which the agent reads from its own skill files. `null` for a thread that never pinned a skill;
- * an empty list revokes earlier active prompts.
- */
-export interface ActivePromptsPull {
-  readonly skills: ReadonlyArray<string> | null;
-}
-
 export interface ResolvedActivePrompt {
   readonly name: string;
   readonly path: string;
   readonly body: string;
+}
+
+/**
+ * What the OMP and Pi extensions pull at each agent start, in pin order: a skill name the agent
+ * reads from its own skill files, or a skill T3 read from another provider's copy because the agent
+ * lists none. `null` for a thread that never pinned a skill; an empty list revokes earlier ones.
+ */
+export interface ActivePromptsPull {
+  readonly skills: ReadonlyArray<string | ResolvedActivePrompt> | null;
 }
 
 export function stripSkillFrontmatter(contents: string): string {
@@ -125,8 +125,8 @@ function t3RenderActivePrompts(prompts: Array<{ name: string; path: string; body
   return ["<t3_active_prompts>", T3_ACTIVE_PROMPTS_PREAMBLE, ...sections, ...omittedNote, "</t3_active_prompts>"].join("\\n\\n");
 }
 
-// T3 names the pinned skills; the agent reads them from the files it already loads skills from.
-// Any failure starts the agent without active prompts rather than holding it up.
+// T3 names the pinned skills the agent reads from the files it already loads skills from, and
+// sends the text of those it lacks. Any failure starts the agent without active prompts.
 async function t3ActivePrompts(endpoint: string, token: string, skillFile: (name: string) => string | undefined): Promise<string> {
   try {
     const response = await fetch(endpoint + T3_ACTIVE_PROMPTS_PATH, {
@@ -138,6 +138,13 @@ async function t3ActivePrompts(endpoint: string, token: string, skillFile: (name
     if (!Array.isArray(pull.skills)) return "";
     const prompts: Array<{ name: string; path: string; body: string }> = [];
     for (const name of pull.skills) {
+      if (typeof name === "object" && name !== null) {
+        const sent = name as { name?: unknown; path?: unknown; body?: unknown };
+        if (typeof sent.name === "string" && typeof sent.path === "string" && typeof sent.body === "string" && sent.body !== "") {
+          prompts.push({ name: sent.name, path: sent.path, body: sent.body });
+        }
+        continue;
+      }
       if (typeof name !== "string") continue;
       const path = skillFile(name);
       if (path === undefined) continue;

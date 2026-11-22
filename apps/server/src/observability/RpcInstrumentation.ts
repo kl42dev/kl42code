@@ -206,6 +206,7 @@ const RPC_AGGREGATES = {
   [WS_METHODS.projectSetupPreview]: "projectSetup",
   [WS_METHODS.projectSetupApply]: "projectSetup",
   [WS_METHODS.projectSetupAdvise]: "projectSetup",
+  [WS_METHODS.activePromptsListSkills]: "workspace",
   [WS_METHODS.activePromptsReadSkill]: "workspace",
   [WS_METHODS.activePromptsWriteSkill]: "workspace",
   [WS_METHODS.activePromptsCreateSkill]: "workspace",

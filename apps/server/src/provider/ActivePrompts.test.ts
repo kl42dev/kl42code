@@ -25,6 +25,8 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PubSub from "effect/PubSub";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
+import { renderActivePromptsBlock } from "@t3tools/provider-core/server/activePrompts";
 
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
@@ -438,6 +440,7 @@ it.layer(NodeServices.layer)("ActivePrompts.forThread", (it) => {
           Layer.mergeAll(
             ServerSettings.layerTest({ activePromptsEnabled: true }),
             Layer.mock(ProviderRegistry)({
+              getProviders: Effect.succeed([makeProvider({})]),
               refreshWorkspaceSnapshot: ({ cwd }) =>
                 Effect.succeed([makeProvider({ workspace: { cwd, skills } })]),
             }),
@@ -1580,6 +1583,342 @@ it.layer(NodeServices.layer)("ActivePrompts shared personal folders", (it) => {
           ),
           Effect.provideService(HostProcess.HomeDirectory, home),
           Effect.provideService(HostProcess.Environment, environment),
+        );
+      }),
+  );
+});
+
+const providerOf = (
+  id: string,
+  input: {
+    readonly enabled?: boolean;
+    readonly skills?: ReadonlyArray<ServerProviderSkill>;
+    readonly workspace?: {
+      readonly cwd: string;
+      readonly skills: ReadonlyArray<ServerProviderSkill>;
+    };
+  },
+): ServerProvider => ({
+  ...makeProvider(input),
+  instanceId: ProviderInstanceId.make(id),
+  driver: ProviderDriverKind.make(id),
+  enabled: input.enabled ?? true,
+});
+
+// Instances whose driver scans folders; the rest discover no skills.
+const layerInstances = (discovering: ReadonlyArray<string>) =>
+  Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+    listInstances: Effect.succeed(
+      discovering.map(
+        (id) =>
+          ({
+            instanceId: ProviderInstanceId.make(id),
+            snapshotForCwd: () => Effect.die("not scanned in tests"),
+          }) as unknown as ProviderInstance,
+      ),
+    ),
+  });
+
+it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
+  it.effect("merges every enabled instance by name and says which lists were read", () =>
+    Effect.gen(function* () {
+      const cwd = "/repo";
+      const shared = {
+        name: "style",
+        path: "/home/me/.agents/skills/style/SKILL.md",
+        enabled: true,
+      };
+      const providers = [
+        providerOf("claudeAgent", {
+          workspace: {
+            cwd,
+            skills: [
+              { name: "Review", path: "/repo/.claude/skills/review/SKILL.md", enabled: true },
+              { ...shared, path: "/home/me/.claude/skills/style/SKILL.md", scope: "user" },
+            ],
+          },
+        }),
+        providerOf("cursor", {
+          workspace: {
+            cwd,
+            skills: [
+              shared,
+              { name: "review", path: "/repo/.agents/skills/review", enabled: true },
+            ],
+          },
+        }),
+        providerOf("fx", { workspace: { cwd, skills: [shared] } }),
+        // Discovery failed: the registry kept its machine list and no folder snapshot.
+        providerOf("codex", {
+          skills: [
+            { name: "system-only", path: "/codex/skills/sys", scope: "system", enabled: true },
+          ],
+        }),
+        // Still scanning: its earlier folder list stands in, marked pending.
+        providerOf("opencode", {
+          workspace: {
+            cwd,
+            skills: [{ name: "late", path: "/repo/.opencode/skills/late", enabled: false }],
+          },
+        }),
+        providerOf("kiro", {}),
+        providerOf("acpRegistry", {
+          skills: [{ name: "Review", path: "acp://skill/review", enabled: true }],
+        }),
+        providerOf("grok", { enabled: false, skills: [shared] }),
+      ];
+      const scanned: Array<string> = [];
+      const layer = ActivePrompts.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            ServerSettings.layerTest({ activePromptsEnabled: true }),
+            Layer.mock(ProviderRegistry)({
+              getProviders: Effect.succeed(providers),
+              refreshWorkspaceSnapshot: ({ instanceId: id }) =>
+                Effect.gen(function* () {
+                  scanned.push(id);
+                  if (id === "opencode") return yield* Effect.never;
+                  return providers;
+                }),
+            }),
+            layerInstances(["claudeAgent", "cursor", "fx", "codex", "opencode"]),
+            layerUnusedStores,
+          ),
+        ),
+      );
+      const catalog = yield* Effect.gen(function* () {
+        const service = yield* ActivePrompts.ActivePrompts;
+        const fiber = yield* Effect.forkChild(service.listSkills({ cwd }));
+        yield* TestClock.adjust("5 seconds");
+        return yield* Fiber.join(fiber);
+      }).pipe(Effect.provide(layer));
+
+      assert.deepEqual(scanned.toSorted(), ["claudeAgent", "codex", "cursor", "fx", "opencode"]);
+      assert.deepEqual(
+        catalog.instances.map(({ instanceId: id, status }) => `${id}:${status}`),
+        [
+          "claudeAgent:ready",
+          "cursor:ready",
+          "fx:ready",
+          "codex:failed",
+          "opencode:pending",
+          "kiro:unsupported",
+          "acpRegistry:ready",
+        ],
+      );
+      assert.deepEqual(
+        catalog.skills.map((skill) => skill.name),
+        ["late", "Review", "style", "system-only"],
+      );
+      const byName = new Map(catalog.skills.map((skill) => [skill.name, skill.copies] as const));
+      // Project copies first, then personal, then synthetic ones no file backs.
+      assert.deepEqual(byName.get("Review"), [
+        {
+          origin: "provider",
+          path: "/repo/.claude/skills/review/SKILL.md",
+          scope: "project",
+          enabled: true,
+          instanceIds: [ProviderInstanceId.make("claudeAgent")],
+        },
+        {
+          origin: "provider",
+          path: "/repo/.agents/skills/review",
+          scope: "project",
+          enabled: true,
+          instanceIds: [ProviderInstanceId.make("cursor")],
+        },
+        {
+          origin: "provider",
+          path: "acp://skill/review",
+          scope: "other",
+          enabled: true,
+          instanceIds: [ProviderInstanceId.make("acpRegistry")],
+        },
+      ]);
+      // One file listed by several instances is one copy; a disabled instance adds nothing.
+      assert.deepEqual(
+        byName.get("style")?.map((copy) => [copy.path, copy.scope, copy.instanceIds.join(",")]),
+        [
+          ["/home/me/.claude/skills/style/SKILL.md", "personal", "claudeAgent"],
+          [shared.path, "personal", "cursor,fx"],
+        ],
+      );
+      assert.deepEqual(
+        byName.get("system-only")?.map((copy) => copy.scope),
+        ["system"],
+      );
+      assert.deepEqual(
+        byName.get("late")?.map((copy) => copy.enabled),
+        [false],
+      );
+    }),
+  );
+
+  it.effect(
+    "delivers a pin the turn provider lacks from another provider's file, in a stable order",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-active-prompts-catalog-" });
+        const cwd = path.join(root, "repo");
+        const home = path.join(root, "home");
+        const own = yield* writeSkill(path.join(cwd, ".claude/skills"), "own", "Own rule.");
+        const offElsewhere = yield* writeSkill(
+          path.join(home, ".agents/skills"),
+          "off-here",
+          "Off.",
+        );
+        const shared = yield* writeSkill(
+          path.join(home, ".agents/skills"),
+          "shared",
+          "Shared rule.",
+        );
+        const personal = yield* writeSkill(
+          path.join(home, ".agents/skills"),
+          "ordered",
+          "Personal.",
+        );
+        const project = yield* writeSkill(path.join(cwd, ".agents/skills"), "ordered", "Project.");
+        const fallback = yield* writeSkill(
+          path.join(home, ".agents/skills"),
+          "broken",
+          "Fallback.",
+        );
+        const providers = [
+          providerOf("claudeAgent", {
+            workspace: {
+              cwd,
+              skills: [
+                { name: "own", path: own.file, enabled: true },
+                {
+                  name: "off-here",
+                  path: path.join(home, ".claude/skills/off-here"),
+                  enabled: false,
+                },
+              ],
+            },
+          }),
+          providerOf("cursor", {
+            workspace: {
+              cwd,
+              skills: [
+                { name: "shared", path: shared.file, enabled: true },
+                { name: "off-here", path: offElsewhere.file, enabled: true },
+                { name: "ordered", path: personal.file, enabled: true },
+                { name: "broken", path: fallback.file, enabled: true },
+              ],
+            },
+          }),
+          providerOf("codex", {
+            workspace: {
+              cwd,
+              skills: [
+                { name: "Ordered", path: project.file, enabled: true },
+                // Listed first by scope, but its file is gone, so the next copy delivers.
+                { name: "broken", path: path.join(cwd, ".agents/skills/broken"), enabled: true },
+              ],
+            },
+          }),
+          providerOf("omp", {
+            workspace: {
+              cwd,
+              skills: [{ name: "agent-only", path: "omp:skill:agent-only", enabled: true }],
+            },
+          }),
+        ];
+        let catalogReads = 0;
+        const scanned: Array<string> = [];
+        const warnings: Array<unknown> = [];
+        const logger = Logger.make(({ logLevel, message }) => {
+          if (logLevel === "Warn") warnings.push(message);
+        });
+        const stored: Pick<
+          OrchestrationV2AppThread,
+          "id" | "projectId" | "worktreePath" | "activePromptSkills"
+        > = {
+          id: threadId,
+          projectId,
+          worktreePath: cwd,
+          activePromptSkills: ["agent-only", "shared"],
+        };
+        const layer = ActivePrompts.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              ServerSettings.layerTest({ activePromptsEnabled: true }),
+              Layer.mock(ProviderRegistry)({
+                getProviders: Effect.sync(() => {
+                  catalogReads++;
+                  return providers;
+                }),
+                refreshWorkspaceSnapshot: ({ instanceId: id }) =>
+                  Effect.sync(() => {
+                    scanned.push(id);
+                    return providers;
+                  }),
+              }),
+              layerInstances(["claudeAgent", "cursor", "codex", "omp"]),
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getThread: () => Effect.succeed(stored as OrchestrationV2AppThread),
+              }),
+              Layer.mock(ProjectStore.ProjectStoreV2)({}),
+            ),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const service = yield* ActivePrompts.ActivePrompts;
+          const turn = (pins: ReadonlyArray<string>) =>
+            service.forTurn({
+              appThread: { id: threadId, activePromptSkills: pins },
+              instanceId,
+              cwd,
+              conversationHasEarlierTurns: false,
+            });
+
+          // Pins the turn provider lists itself never read the other providers.
+          assert.include(yield* turn(["own"]), "Own rule.");
+          assert.equal(catalogReads, 0);
+          assert.deepEqual(scanned, ["claudeAgent"]);
+
+          const block = yield* turn([
+            "own",
+            "ordered",
+            "shared",
+            "broken",
+            "agent-only",
+            "off-here",
+            "nowhere",
+          ]);
+          // The same block a provider listing them all would get, in pin order.
+          assert.equal(
+            block,
+            renderActivePromptsBlock([
+              { name: "own", path: own.file, body: "Own rule." },
+              { name: "ordered", path: project.file, body: "Project." },
+              { name: "shared", path: shared.file, body: "Shared rule." },
+              { name: "broken", path: fallback.file, body: "Fallback." },
+            ]),
+          );
+          assert.equal(catalogReads, 1);
+          // Synthetic locators are never opened, and a copy the turn provider turned off stays off.
+          assert.lengthOf(warnings, 1);
+          assert.deepEqual((warnings[0] as ReadonlyArray<unknown>)[1], {
+            threadId,
+            instanceId,
+            unavailable: [
+              { skill: "agent-only", reason: "missing or disabled" },
+              { skill: "off-here", reason: "missing or disabled" },
+              { skill: "nowhere", reason: "missing or disabled" },
+            ],
+          });
+
+          // OMP reads its own skills; one it lacks arrives as the text T3 read.
+          assert.deepEqual(
+            yield* service.forThread({ threadId, instanceId: ProviderInstanceId.make("omp") }),
+            ["agent-only", { name: "shared", path: shared.file, body: "Shared rule." }],
+          );
+        }).pipe(
+          Effect.provide(Layer.merge(layer, Logger.layer([logger], { mergeWithExisting: false }))),
         );
       }),
   );

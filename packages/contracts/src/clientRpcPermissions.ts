@@ -43,6 +43,8 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.projectSetupPreview]: AuthFilesystemReadScope,
   [WS_METHODS.projectSetupApply]: AuthFilesystemWriteScope,
   [WS_METHODS.projectSetupAdvise]: AuthSettingsWriteScope,
+  // Lists what `server.refreshProviders` already shows per provider, for every provider at once.
+  [WS_METHODS.activePromptsListSkills]: AuthOrchestrationReadScope,
   [WS_METHODS.activePromptsReadSkill]: AuthFilesystemReadScope,
   [WS_METHODS.activePromptsWriteSkill]: AuthFilesystemWriteScope,
   [WS_METHODS.activePromptsCreateSkill]: AuthFilesystemWriteScope,
