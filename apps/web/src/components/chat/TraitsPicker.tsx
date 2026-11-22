@@ -98,15 +98,15 @@ type TraitsPersistence =
   | {
       threadRef?: ScopedThreadRef;
       draftId?: DraftId;
-      isChatThread?: boolean;
-      onChatDefaultModelSelectionChange?: (selection: ModelSelection) => void;
+      isChatThread?: boolean | undefined;
+      onChatDefaultModelSelectionChange?: ((selection: ModelSelection) => void) | undefined;
       /** Runs after a change is written to the draft. */
       onDraftModelOptionsChange?: () => void;
       onModelOptionsChange?: never;
     }
   | {
       threadRef?: undefined;
-      isChatThread?: boolean;
+      isChatThread?: boolean | undefined;
       onChatDefaultModelSelectionChange?: never;
       onDraftModelOptionsChange?: never;
       onModelOptionsChange: (nextOptions: ProviderOptions | undefined) => void;

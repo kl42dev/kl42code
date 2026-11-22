@@ -445,10 +445,25 @@ describe("chatMode", () => {
       expect(isDraftInSidebarMode(devOnlyScratchDraft, "chat", context)).toBe(false);
 
       const projects = [
-        { id: scratchA, environmentId: ENV_A, workspaceRoot: "/a/scratch", isScratch: true },
-        { id: codeA, environmentId: ENV_A, workspaceRoot: "/a/repo", isScratch: false },
-        { id: scratchB, environmentId: ENV_B, workspaceRoot: "/b/scratch", isScratch: true },
-        { id: scratchC, environmentId: ENV_C, workspaceRoot: "/c/scratch", isScratch: true },
+        {
+          id: scratchA,
+          environmentId: ENV_A,
+          workspaceRoot: "/a/scratch",
+          isScratch: true as const,
+        },
+        { id: codeA, environmentId: ENV_A, workspaceRoot: "/a/repo" },
+        {
+          id: scratchB,
+          environmentId: ENV_B,
+          workspaceRoot: "/b/scratch",
+          isScratch: true as const,
+        },
+        {
+          id: scratchC,
+          environmentId: ENV_C,
+          workspaceRoot: "/c/scratch",
+          isScratch: true as const,
+        },
       ];
       const olderByEnv = new Map([
         [

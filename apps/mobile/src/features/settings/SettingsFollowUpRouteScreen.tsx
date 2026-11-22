@@ -68,15 +68,17 @@ export function SettingsFollowUpRouteScreen() {
     chatEnvironments.resolution.status !== "none" && !chatEnvironments.resolution.isExplicit
       ? chatEnvironments.resolution.primary.label
       : null;
+  const resolution = chatEnvironments.resolution;
   const unavailableSavedPrimary =
-    chatEnvironments.resolution.status === "primary-chat-disabled" ||
-    (chatEnvironments.resolution.status === "primary-offline" &&
-      chatEnvironments.resolution.isExplicit &&
-      !chatEnvironments.selectable.some(
-        (env) => env.environmentId === chatEnvironments.resolution.primary.environmentId,
-      ))
-      ? chatEnvironments.resolution
-      : null;
+    resolution.status === "primary-chat-disabled"
+      ? resolution
+      : resolution.status === "primary-offline" &&
+          resolution.isExplicit &&
+          !chatEnvironments.selectable.some(
+            (env) => env.environmentId === resolution.primary.environmentId,
+          )
+        ? resolution
+        : null;
 
   async function toggleOfferChat(environmentId: EnvironmentId, nextValue: boolean) {
     setSavingEnvironmentIds((current) => new Set(current).add(environmentId));

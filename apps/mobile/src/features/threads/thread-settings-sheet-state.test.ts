@@ -164,11 +164,16 @@ describe("thread settings sheet state", () => {
     rememberModelOptions("codex", "gpt-next", [{ id: "effort", value: "medium" }], "code");
     rememberModelOptions("codex", "gpt-next", [{ id: "effort", value: "high" }], "chat");
 
-    expect(
-      withRememberedModelOptions({ instanceId: "codex", model: "gpt-next" }, "code").options,
-    ).toEqual([{ id: "effort", value: "medium" }]);
-    expect(
-      withRememberedModelOptions({ instanceId: "codex", model: "gpt-next" }, "chat").options,
-    ).toEqual([{ id: "effort", value: "high" }]);
+    const baseSelection: {
+      readonly instanceId: string;
+      readonly model: string;
+      readonly options?: ReadonlyArray<ProviderOptionSelection>;
+    } = { instanceId: "codex", model: "gpt-next" };
+    expect(withRememberedModelOptions(baseSelection, "code").options).toEqual([
+      { id: "effort", value: "medium" },
+    ]);
+    expect(withRememberedModelOptions(baseSelection, "chat").options).toEqual([
+      { id: "effort", value: "high" },
+    ]);
   });
 });

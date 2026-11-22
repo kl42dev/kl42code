@@ -1823,6 +1823,8 @@ describe("buildChatSidebarThreadStates", () => {
       snoozedAt: null,
       snoozedUntil: null,
       pinnedAt: null,
+      hasPendingApprovals: false,
+      hasPendingUserInput: false,
     };
     const settled = {
       ...active,

@@ -480,6 +480,7 @@ function HomeThreadList(props: HomeScreenProps) {
   const {
     items: threadListV2Items,
     contentOnlyThreadKeys,
+    settledCount: activeModeSettledCount,
     footer: listFooter,
   } = useMobileModeThreadList({
     sidebarMode: props.sidebarMode,
@@ -724,7 +725,7 @@ function HomeThreadList(props: HomeScreenProps) {
     sidebarGroups.listGroups !== null ||
     props.threads.some((thread) => thread.archivedAt === null) ||
     props.pendingTasks.length > 0 ||
-    threadListV2Layout.settledCount > 0;
+    activeModeSettledCount > 0;
   // A hidden list gets no layout, so it never reports its rows as laid out.
   const hasRowsToLayOut = props.visible && threadListV2Items.length > 0;
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- holds the native launch splash, which is outside React, until the rows are gone or this list unmounts; a layout effect runs before the splash hides in this commit

@@ -1,6 +1,9 @@
 import type { EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
-import { resolveThreadWorkingStartedAt } from "@t3tools/client-runtime/state/models";
+import {
+  resolveThreadWorkingStartedAt,
+  type EnvironmentThreadShell,
+} from "@t3tools/client-runtime/state/models";
 import { isShownUnderParent } from "@t3tools/client-runtime/state/threads";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { threadPullRequestSearchTerms } from "@t3tools/shared/threadPullRequests";
@@ -1506,7 +1509,14 @@ export function buildChatSidebarThreadStates(input: {
   readonly threads: ReadonlyArray<
     Pick<
       EnvironmentThreadShell,
-      "id" | "environmentId" | "settledOverride" | "snoozedAt" | "snoozedUntil" | "pinnedAt"
+      | "id"
+      | "environmentId"
+      | "settledOverride"
+      | "snoozedAt"
+      | "snoozedUntil"
+      | "pinnedAt"
+      | "hasPendingApprovals"
+      | "hasPendingUserInput"
     >
   >;
   readonly loadedEnvironmentIds: ReadonlySet<EnvironmentId>;

@@ -3038,22 +3038,25 @@ describe("composerDraftStore checkout pull request", () => {
       chatDraftId,
     );
 
+    const codexDriver = ProviderDriverKind.make("codex");
+    const codexInstanceId = ProviderInstanceId.make("codex");
+
     store.setProviderModelOptions(
       codeDraftId,
-      "codex",
+      codexDriver,
       [{ id: "reasoningEffort", value: "medium" }],
       {
-        instanceId: ProviderInstanceId.make("codex"),
+        instanceId: codexInstanceId,
         model: "gpt-5.4",
         persistSticky: true,
       },
     );
     store.setProviderModelOptions(
       chatDraftId,
-      "codex",
+      codexDriver,
       [{ id: "reasoningEffort", value: "high" }],
       {
-        instanceId: ProviderInstanceId.make("codex"),
+        instanceId: codexInstanceId,
         model: "gpt-5.4",
         persistSticky: false,
         optionScope: "chat",
@@ -3061,13 +3064,13 @@ describe("composerDraftStore checkout pull request", () => {
     );
 
     const next = useComposerDraftStore.getState();
-    expect(next.stickyModelSelectionByProvider.codex?.options).toEqual([
+    expect(next.stickyModelSelectionByProvider[codexInstanceId]?.options).toEqual([
       { id: "reasoningEffort", value: "medium" },
     ]);
-    expect(next.stickyOptionsByModelByProvider.codex?.["gpt-5.4"]).toEqual([
+    expect(next.stickyOptionsByModelByProvider[codexInstanceId]?.["gpt-5.4"]).toEqual([
       { id: "reasoningEffort", value: "medium" },
     ]);
-    expect(next.chatOptionsByModelByProvider.codex?.["gpt-5.4"]).toEqual([
+    expect(next.chatOptionsByModelByProvider[codexInstanceId]?.["gpt-5.4"]).toEqual([
       { id: "reasoningEffort", value: "high" },
     ]);
     resetComposerDraftStore();

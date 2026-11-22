@@ -338,6 +338,7 @@ export function useMobileModeThreadList(input: {
     contentOnlyThreadKeys: isChatMode
       ? chatList.contentOnlyThreadKeys
       : codeList.contentOnlyThreadKeys,
+    settledCount: isChatMode ? chatList.hiddenCount : codeList.layout.settledCount,
     footer,
   };
 }

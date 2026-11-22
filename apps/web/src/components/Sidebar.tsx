@@ -1015,7 +1015,10 @@ function useChatSidebarThreads(input: {
     ? filterChatViewThreads(threads, context, delegatedUnderParent)
     : EMPTY_THREADS;
   const snoozeWakeClock = useSnoozeWakeClock(chatThreads);
-  const snoozeNow = snoozeWakeClock ?? `${nowMinute}:00.000Z`;
+  const nowMinuteMs = Date.parse(`${nowMinute}:00.000Z`);
+  const snoozeNow = new Date(
+    Number.isFinite(nowMinuteMs) ? Math.max(snoozeWakeClock, nowMinuteMs) : snoozeWakeClock,
+  ).toISOString();
   const loadedEnvironmentIds = enabled ? new Set(context.serverConfigByEnvironmentId.keys()) : null;
   const chatThreadStates =
     enabled && loadedEnvironmentIds !== null

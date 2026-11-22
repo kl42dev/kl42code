@@ -53,15 +53,17 @@ export function HomeChatHeader(props: {
         : props.resolution.status === "primary-offline"
           ? gt("{environment} (offline)", { environment: props.resolution.primary.label })
           : gt("No chat host");
+  const resolution = props.resolution;
   const unavailableSavedPrimary =
-    props.resolution.status === "primary-chat-disabled" ||
-    (props.resolution.status === "primary-offline" &&
-      props.resolution.isExplicit &&
-      !props.selectableEnvironments.some(
-        (env) => env.environmentId === props.resolution.primary.environmentId,
-      ))
-      ? props.resolution.primary
-      : null;
+    resolution.status === "primary-chat-disabled"
+      ? resolution.primary
+      : resolution.status === "primary-offline" &&
+          resolution.isExplicit &&
+          !props.selectableEnvironments.some(
+            (env) => env.environmentId === resolution.primary.environmentId,
+          )
+        ? resolution.primary
+        : null;
 
   return (
     <View className="gap-2 px-5 pt-1 pb-2">

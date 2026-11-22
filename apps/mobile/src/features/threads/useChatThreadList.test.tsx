@@ -30,36 +30,34 @@ it("requests older settled Chat pages, exposes hiddenCount/loading/failed/retry,
   const envId = EnvironmentId.make("env-chat");
   const scratchId = ProjectId.make("scratch-1");
   const frontier = { settledAt: "2026-11-01T00:00:00.000Z" };
-  const initialShelfAtom = Atom.make<ReadonlyMap<EnvironmentId, OlderSettledShelfEnvironment>>(
-    new Map([
-      [
-        envId,
-        {
-          older: {
-            before: "2026-11-01T00:00:00.000Z",
-            beforeMs: Date.parse("2026-11-01T00:00:00.000Z"),
-            counts: new Map([[scratchId, 5]]),
-          },
-          pages: { reads: [], frontier, status: "ready" },
+  const initialShelfMap: ReadonlyMap<EnvironmentId, OlderSettledShelfEnvironment> = new Map([
+    [
+      envId,
+      {
+        older: {
+          before: "2026-11-01T00:00:00.000Z",
+          beforeMs: Date.parse("2026-11-01T00:00:00.000Z"),
+          counts: new Map([[scratchId, 5]]),
         },
-      ],
-    ]),
-  );
-  const pageOneShelfAtom = Atom.make<ReadonlyMap<EnvironmentId, OlderSettledShelfEnvironment>>(
-    new Map([
-      [
-        envId,
-        {
-          older: {
-            before: "2026-11-01T00:00:00.000Z",
-            beforeMs: Date.parse("2026-11-01T00:00:00.000Z"),
-            counts: new Map([[scratchId, 5]]),
-          },
-          pages: { reads: [], frontier, status: "pending" },
+        pages: { reads: [], frontier, status: "ready" as const },
+      },
+    ],
+  ]);
+  const initialShelfAtom = Atom.make(initialShelfMap);
+  const pageOneShelfMap: ReadonlyMap<EnvironmentId, OlderSettledShelfEnvironment> = new Map([
+    [
+      envId,
+      {
+        older: {
+          before: "2026-11-01T00:00:00.000Z",
+          beforeMs: Date.parse("2026-11-01T00:00:00.000Z"),
+          counts: new Map([[scratchId, 5]]),
         },
-      ],
-    ]),
-  );
+        pages: { reads: [], frontier, status: "pending" as const },
+      },
+    ],
+  ]);
+  const pageOneShelfAtom = Atom.make(pageOneShelfMap);
   const shelfSpy = vi
     .mocked(olderSettledThreads.shelfAtom)
     .mockImplementation((scopes) =>
@@ -73,7 +71,7 @@ it("requests older settled Chat pages, exposes hiddenCount/loading/failed/retry,
     environmentId: envId,
     title: "Scratch",
     workspaceRoot: "/scratch",
-    isScratch: true,
+    isScratch: true as const,
     repositoryIdentity: null,
     defaultModelSelection: null,
     createdAt: "2026-01-01T00:00:00.000Z",
@@ -233,7 +231,7 @@ it("partitions Code and Chat cleanly in the shared mode thread list hook", async
     environmentId: envId,
     title: "Scratch",
     workspaceRoot: "/scratch",
-    isScratch: true,
+    isScratch: true as const,
     repositoryIdentity: null,
     defaultModelSelection: null,
     createdAt: "2026-01-01T00:00:00.000Z",
@@ -245,7 +243,6 @@ it("partitions Code and Chat cleanly in the shared mode thread list hook", async
     environmentId: envId,
     title: "Repo",
     workspaceRoot: "/repo",
-    isScratch: false,
     repositoryIdentity: null,
     defaultModelSelection: null,
     createdAt: "2026-01-01T00:00:00.000Z",
