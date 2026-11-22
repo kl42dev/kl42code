@@ -8,11 +8,13 @@ import { it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Redacted from "effect/Redacted";
-import { expect } from "vite-plus/test";
+import { expect, vi } from "vite-plus/test";
 
 import { authenticateBackupArchive, writeBackupArchive } from "./backupCrypto.ts";
 import { backupMemberTotal } from "./backupLayout.ts";
 import { extractBackupTar, packBackupTar } from "./backupTar.ts";
+
+vi.mock("node:fs/promises", { spy: true });
 
 const metadata = {
   formatVersion: 1,
@@ -124,6 +126,69 @@ it("rejects an incorrect passphrase and a changed authentication tag", async () 
   await expect(authenticateBackupArchive(archive, passphrase, authenticated)).rejects.toMatchObject(
     {
       reason: "authentication",
+    },
+  );
+  expect(await NodeFSP.readdir(temp.path)).toEqual(["snapshot.t3backup"]);
+});
+
+it.each([
+  ["header read failure", "read"],
+  ["stream read failure", "read"],
+  ["stream abort", "aborted"],
+])("reports an authentication %s accurately and cleans up output", async (failure, reason) => {
+  await using temp = await temporaryDirectory();
+  const archive = NodePath.join(temp.path, "snapshot.t3backup");
+  const authenticated = NodePath.join(temp.path, "authenticated.gz");
+  const passphrase = Redacted.make(NodeCrypto.randomUUID());
+  await writeBackupArchive(archive, passphrase, fixtureTar());
+
+  await using input = await NodeFSP.open(archive, "r");
+  using _open = vi.spyOn(NodeFSP, "open").mockResolvedValueOnce(input);
+  const signal = new AbortController();
+  const readError = Object.assign(new Error("fixture input failure"), { code: "EIO" });
+  if (failure === "header read failure") {
+    vi.spyOn(input, "read").mockRejectedValueOnce(readError);
+  } else {
+    const createReadStream = input.createReadStream.bind(input);
+    vi.spyOn(input, "createReadStream").mockImplementationOnce((options) => {
+      const stream = createReadStream(options);
+      if (failure === "stream abort") signal.abort();
+      else stream.destroy(readError);
+      return stream;
+    });
+  }
+
+  await expect(
+    authenticateBackupArchive(archive, passphrase, authenticated, signal.signal),
+  ).rejects.toMatchObject({ reason });
+  expect(await NodeFSP.readdir(temp.path)).toEqual(["snapshot.t3backup"]);
+});
+
+it("reports an authentication output write failure and cleans up output", async () => {
+  await using temp = await temporaryDirectory();
+  const archive = NodePath.join(temp.path, "snapshot.t3backup");
+  const authenticated = NodePath.join(temp.path, "authenticated.gz");
+  const passphrase = Redacted.make(NodeCrypto.randomUUID());
+  await writeBackupArchive(archive, passphrase, fixtureTar());
+
+  await using input = await NodeFSP.open(archive, "r");
+  await using output = await NodeFSP.open(authenticated, "wx", 0o600);
+  using _open = vi
+    .spyOn(NodeFSP, "open")
+    .mockResolvedValueOnce(input)
+    .mockResolvedValueOnce(output);
+  const createWriteStream = output.createWriteStream.bind(output);
+  using _write = vi.spyOn(output, "createWriteStream").mockImplementationOnce((options) => {
+    const stream = createWriteStream(options);
+    vi.spyOn(stream, "_write").mockImplementationOnce((_chunk, _encoding, callback) => {
+      callback(Object.assign(new Error("fixture output failure"), { code: "EIO" }));
+    });
+    return stream;
+  });
+
+  await expect(authenticateBackupArchive(archive, passphrase, authenticated)).rejects.toMatchObject(
+    {
+      reason: "write",
     },
   );
   expect(await NodeFSP.readdir(temp.path)).toEqual(["snapshot.t3backup"]);
