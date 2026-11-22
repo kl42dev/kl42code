@@ -146,17 +146,19 @@ describe("discoverFxSkills", () => {
       );
 
       const skills = yield* discoverFxSkills({ cwd: workspace, environment: { HOME: home } });
+      const realHome = yield* fileSystem.realPath(home);
+      const realWorkspace = yield* fileSystem.realPath(workspace);
 
       assert.deepEqual(
         skills.map((skill) => [skill.name, skill.path]),
         [
-          ["été", path.join(home, ".fx/skills/accent-lower/SKILL.md")],
-          ["Été", path.join(home, ".fx/skills/accent-upper/SKILL.md")],
-          ["bom-folder", path.join(home, ".fx/skills/bom-folder/SKILL.md")],
-          ["plain", path.join(home, ".fx/skills/plain/SKILL.md")],
-          ["replacement", path.join(home, ".fx/skills/replacement/SKILL.md")],
-          ["review", path.join(workspace, ".fx/skills/review/SKILL.md")],
-          ["Review", path.join(home, ".claude/skills/review/SKILL.md")],
+          ["été", path.join(realHome, ".fx/skills/accent-lower/SKILL.md")],
+          ["Été", path.join(realHome, ".fx/skills/accent-upper/SKILL.md")],
+          ["bom-folder", path.join(realHome, ".fx/skills/bom-folder/SKILL.md")],
+          ["plain", path.join(realHome, ".fx/skills/plain/SKILL.md")],
+          ["replacement", path.join(realHome, ".fx/skills/replacement/SKILL.md")],
+          ["review", path.join(realWorkspace, ".fx/skills/review/SKILL.md")],
+          ["Review", path.join(realHome, ".claude/skills/review/SKILL.md")],
         ],
       );
     }).pipe(Effect.provide(NodeServices.layer)),
@@ -164,36 +166,48 @@ describe("discoverFxSkills", () => {
 
   // Nix home-manager and dotfile setups link ~/.fx/skills; fx then loads
   // nothing from it, while the compatibility roots still count.
-  it.effect("lists nothing from a linked ~/.fx/skills", () =>
-    Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const home = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-fx-skills-home-" });
-      for (const [root, name] of [
-        ["dotfiles/fx-skills", "managed"],
-        [".claude/skills", "compat"],
-      ] as const) {
-        yield* fileSystem.makeDirectory(path.join(home, root, name), { recursive: true });
-        yield* fileSystem.writeFileString(
-          path.join(home, root, name, "SKILL.md"),
-          `---\nname: ${name}\n---\n`,
+  it.effect(
+    "lists nothing from a linked ~/.fx/skills even through a symlinked HOME and missing cwd",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempRoot = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-fx-skills-home-",
+        });
+        const home = path.join(tempRoot, "real-home");
+        const linkedHome = path.join(tempRoot, "linked-home");
+        yield* fileSystem.makeDirectory(home);
+        yield* fileSystem.symlink(home, linkedHome);
+        for (const [root, name] of [
+          ["dotfiles/fx-skills", "managed"],
+          [".claude/skills", "compat"],
+          // ~/skills is not an fx home root and must not be scanned as a workspace ancestor.
+          ["skills", "home-shared"],
+        ] as const) {
+          yield* fileSystem.makeDirectory(path.join(home, root, name), { recursive: true });
+          yield* fileSystem.writeFileString(
+            path.join(home, root, name, "SKILL.md"),
+            `---\nname: ${name}\n---\n`,
+          );
+        }
+        yield* fileSystem.makeDirectory(path.join(home, ".fx"));
+        yield* fileSystem.symlink(
+          path.join(home, "dotfiles/fx-skills"),
+          path.join(home, ".fx/skills"),
         );
-      }
-      yield* fileSystem.makeDirectory(path.join(home, ".fx"));
-      yield* fileSystem.symlink(
-        path.join(home, "dotfiles/fx-skills"),
-        path.join(home, ".fx/skills"),
-      );
 
-      const skills = yield* discoverFxSkills({
-        cwd: path.join(home, "app"),
-        environment: { HOME: home },
-      });
+        for (const candidateHome of [home, linkedHome]) {
+          const skills = yield* discoverFxSkills({
+            cwd: path.join(candidateHome, "missing-app", "nested"),
+            environment: { HOME: candidateHome },
+          });
 
-      assert.deepEqual(
-        skills.map((skill) => skill.name),
-        ["compat"],
-      );
-    }).pipe(Effect.provide(NodeServices.layer)),
+          assert.deepEqual(
+            skills.map((skill) => skill.name),
+            ["compat"],
+          );
+        }
+      }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

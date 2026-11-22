@@ -359,11 +359,25 @@ export const discoverFxSkills = Effect.fn("discoverFxSkills")(function* (input: 
   const configuredHome = input.environment.HOME?.trim();
   if (!configuredHome) return [];
   const fileSystem = yield* FileSystem.FileSystem;
-  const realPath = (target: string) =>
-    fileSystem.realPath(target).pipe(Effect.orElseSucceed(() => target));
-  const home = yield* realPath(configuredHome);
-  const cwd = yield* realPath(input.cwd);
   const path = yield* Path.Path;
+  // Canonicalize through the deepest existing ancestor so a missing cwd still matches HOME across symlinks.
+  const canonicalPath = Effect.fnUntraced(function* (target: string) {
+    const resolved = path.resolve(target);
+    const missing: Array<string> = [];
+    let current = resolved;
+    for (;;) {
+      const real = yield* fileSystem.realPath(current).pipe(Effect.option);
+      if (Option.isSome(real)) {
+        return missing.length === 0 ? real.value : path.join(real.value, ...missing);
+      }
+      const parent = path.dirname(current);
+      if (parent === current) return resolved;
+      missing.unshift(path.basename(current));
+      current = parent;
+    }
+  });
+  const home = yield* canonicalPath(configuredHome);
+  const cwd = yield* canonicalPath(input.cwd);
   const seenFolders = new Set<string>();
   // `$review` and `$Review` each load the skill whose name matches the typed
   // case, so only an exact repeat of a name is dropped.
