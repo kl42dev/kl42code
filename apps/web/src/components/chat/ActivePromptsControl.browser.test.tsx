@@ -42,6 +42,7 @@ const state = vi.hoisted(() => ({
   threadPins: undefined as ReadonlyArray<string> | undefined,
   envDefaults: [] as ReadonlyArray<string>,
   projectDefaults: undefined as ReadonlyArray<string> | undefined,
+  projectDisabledProviders: [] as ReadonlyArray<ProviderInstanceId>,
   skills: [] as ReadonlyArray<ServerProviderSkill>,
   skillBodies: {} as Record<string, { raw: string; body: string; filePath: string }>,
   setActivePromptsCalls: [] as Array<ReadonlyArray<string> | null>,
@@ -75,11 +76,13 @@ function setup(overrides?: {
   threadPins?: ReadonlyArray<string> | undefined;
   envDefaults?: ReadonlyArray<string>;
   projectDefaults?: ReadonlyArray<string> | undefined;
+  projectDisabledProviders?: ReadonlyArray<ProviderInstanceId>;
 }) {
   state.threadInstructionsRead = overrides?.threadInstructionsRead ?? false;
   state.threadPins = overrides?.threadPins;
   state.envDefaults = overrides?.envDefaults ?? [];
   state.projectDefaults = overrides?.projectDefaults;
+  state.projectDisabledProviders = overrides?.projectDisabledProviders ?? [];
   state.skills = [
     {
       name: "review",
@@ -147,9 +150,22 @@ vi.mock(import("~/state/entities"), () => ({
             activePromptsEnabled: true,
             defaultActivePromptSkills: [...state.envDefaults],
             projectSettingsOverrides:
-              state.projectDefaults === undefined
+              state.projectDefaults === undefined && state.projectDisabledProviders.length === 0
                 ? {}
-                : { [projectId]: { defaultActivePromptSkills: [...state.projectDefaults] } },
+                : {
+                    [projectId]: {
+                      ...(state.projectDefaults === undefined
+                        ? {}
+                        : { defaultActivePromptSkills: [...state.projectDefaults] }),
+                      ...(state.projectDisabledProviders.length === 0
+                        ? {}
+                        : {
+                            providerInstances: Object.fromEntries(
+                              state.projectDisabledProviders.map((id) => [id, { enabled: false }]),
+                            ),
+                          }),
+                    },
+                  },
           },
         },
       ],
@@ -642,6 +658,109 @@ it("marks a provider-disabled pin as Off rather than Missing on the control and 
   const headerBadges = heading.element().parentElement?.textContent ?? "";
   expect(headerBadges).toContain("Off");
   expect(headerBadges).not.toContain("Missing");
+});
+
+it("builds the pending local catalog from every globally enabled provider and matches selection case-insensitively", async () => {
+  await page.viewport(1200, 800);
+  const codex = ProviderInstanceId.make("codex");
+  setup({ projectDisabledProviders: [codex] });
+  state.catalogCapability = true;
+  state.extraProviders = [
+    {
+      instanceId: codex,
+      driver: ProviderDriverKind.make("codex"),
+      enabled: true,
+      installed: true,
+      status: "ready",
+      auth: { status: "authenticated" },
+      checkedAt: "2026-11-22T00:00:00.000Z",
+      models: [],
+      slashCommands: [],
+      skills: [
+        {
+          name: "codex-only",
+          description: "From a provider disabled on this project",
+          path: "/home/.agents/skills/codex-only/SKILL.md",
+          scope: "user",
+          enabled: true,
+        },
+      ],
+    },
+  ];
+  await using screen = await render(
+    <ActivePromptsControl
+      environmentId={environmentId}
+      threadId={threadId}
+      projectId={projectId}
+      projectName="Demo"
+      gitCwd="/repo-parity"
+    />,
+    { router: false },
+  );
+
+  await userEvent.click(screen.getByRole("button", { name: "Active prompts" }));
+  // Before the server catalog answers, globally enabled codex still contributes to the local catalog.
+  await expect.element(page.getByRole("option", { name: /codex-only/ })).toBeVisible();
+
+  // Select "concise" locally, then resolve a server catalog whose casing is "Concise" after "alpha".
+  await userEvent.click(page.getByRole("button", { name: /^concise\b/ }));
+  await expect.element(page.getByRole("heading", { name: "concise" })).toBeVisible();
+
+  await act(async () => {
+    state.catalogAnswer?.resolve({
+      skills: [
+        {
+          name: "alpha",
+          copies: [
+            {
+              origin: "provider",
+              id: "file:/repo/.claude/skills/alpha/SKILL.md",
+              path: "/repo/.claude/skills/alpha/SKILL.md",
+              scope: "project",
+              enabled: true,
+              instanceIds: [instanceId],
+              listings: [
+                {
+                  instanceId,
+                  name: "alpha",
+                  path: "/repo/.claude/skills/alpha/SKILL.md",
+                  enabled: true,
+                },
+              ],
+            },
+          ],
+        },
+        {
+          name: "Concise",
+          copies: [
+            {
+              origin: "provider",
+              id: "file:/home/.claude/skills/concise/SKILL.md",
+              path: "/home/.claude/skills/concise/SKILL.md",
+              scope: "personal",
+              enabled: true,
+              instanceIds: [instanceId],
+              listings: [
+                {
+                  instanceId,
+                  name: "Concise",
+                  path: "/home/.claude/skills/concise/SKILL.md",
+                  enabled: true,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+      instances: [
+        { instanceId, status: "ready" },
+        { instanceId: codex, status: "ready" },
+      ],
+    } satisfies ActivePromptListSkillsResult);
+  });
+
+  // Selection follows the normalised skill key instead of resetting to "alpha".
+  await expect.element(page.getByRole("heading", { name: "Concise" })).toBeVisible();
 });
 
 it("shows T3 instructions in the thread detail pane and clears selection on scope changes", async () => {

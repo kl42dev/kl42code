@@ -114,10 +114,10 @@ export class ProviderRegistry extends Context.Service<
       readonly keepOtherInstances?: boolean;
     }) => Effect.Effect<ReadonlyArray<ServerProvider>>;
 
-    /** How current an instance's skill list for a folder is, apart from its models and commands. */
+    /** How current an instance's skill list for a folder (or machine, when `cwd` is null) is, apart from its models and commands. */
     readonly workspaceSkillInventory: (input: {
       readonly instanceId: ProviderInstanceId;
-      readonly cwd: string;
+      readonly cwd: string | null;
     }) => Effect.Effect<WorkspaceSkillInventory>;
 
     /**
@@ -601,11 +601,11 @@ export const layer = Layer.effect(
     const workspaceRefreshesRef = yield* Ref.make<
       ReadonlyMap<ProviderInstance, ReadonlyMap<string, Deferred.Deferred<void>>>
     >(new Map());
-    // Folders whose last scan failed, by instance; a later published scan clears its entry.
+    // Folders (or machine lists, keyed by null) whose last scan failed; a later published scan clears its entry.
     const workspaceScanFailuresRef = yield* Ref.make<ReadonlySet<string>>(new Set());
-    const scanFailureKey = (instanceId: ProviderInstanceId, cwd: string) =>
+    const scanFailureKey = (instanceId: ProviderInstanceId, cwd: string | null) =>
       JSON.stringify([instanceId, cwd]);
-    const setScanFailure = (instanceId: ProviderInstanceId, cwd: string, failed: boolean) =>
+    const setScanFailure = (instanceId: ProviderInstanceId, cwd: string | null, failed: boolean) =>
       Ref.update(workspaceScanFailuresRef, (failures) => {
         const key = scanFailureKey(instanceId, cwd);
         if (failures.has(key) === failed) return failures;
@@ -814,8 +814,14 @@ export const layer = Layer.effect(
       if (!(yield* isCurrentInstance(instance))) {
         return yield* Ref.get(providersRef);
       }
-      const nextProvider = yield* probe;
-      return yield* correlateSnapshotWithSource(providerSource, nextProvider).pipe(
+      if (probe._tag === "Failure") {
+        if (!Cause.hasInterruptsOnly(probe.cause)) {
+          yield* setScanFailure(instance.instanceId, null, true);
+        }
+        return yield* probe;
+      }
+      yield* setScanFailure(instance.instanceId, null, false);
+      return yield* correlateSnapshotWithSource(providerSource, probe.value).pipe(
         Effect.flatMap(syncProvider),
       );
     });
@@ -1401,9 +1407,27 @@ export const layer = Layer.effect(
     const workspaceSkillInventory = Effect.fn("ProviderRegistry.workspaceSkillInventory")(
       function* (input: {
         readonly instanceId: ProviderInstanceId;
-        readonly cwd: string;
+        readonly cwd: string | null;
       }): Effect.fn.Return<WorkspaceSkillInventory> {
         const instance = yield* instanceRegistry.getInstance(input.instanceId);
+        if (input.cwd === null) {
+          const provider = (yield* Ref.get(providersRef)).find(
+            (candidate) => candidate.instanceId === input.instanceId,
+          );
+          const failed = (yield* Ref.get(workspaceScanFailuresRef)).has(
+            scanFailureKey(input.instanceId, null),
+          );
+          if (failed) {
+            return {
+              outcome: (provider?.skills.length ?? 0) > 0 ? "stale" : "failed",
+              snapshot: undefined,
+            };
+          }
+          if (instance?.snapshotForCwd === undefined && (provider?.skills.length ?? 0) === 0) {
+            return { outcome: "unsupported" };
+          }
+          return { outcome: "current", snapshot: undefined };
+        }
         if (instance?.snapshotForCwd === undefined) return { outcome: "unsupported" };
         // Claims first: a scan publishes before it releases its claim.
         const scanning = (yield* Ref.get(workspaceRefreshesRef)).get(instance)?.has(input.cwd);

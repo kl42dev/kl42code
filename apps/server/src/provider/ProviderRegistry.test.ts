@@ -3087,7 +3087,11 @@ it.layer(
       "tells current, stale, failed and running skill lists apart and rereads one instance alone",
       () =>
         Effect.gen(function* () {
-          const makeInstance = (id: string, scan: (cwd: string) => Effect.Effect<string>) => {
+          const makeInstance = (
+            id: string,
+            scan: (cwd: string) => Effect.Effect<string>,
+            onRefresh?: (base: ServerProvider) => Effect.Effect<ServerProvider>,
+          ) => {
             const driver = ProviderDriverKind.make(id);
             const instanceId = ProviderInstanceId.make(id);
             const provider = {
@@ -3103,6 +3107,7 @@ it.layer(
               slashCommands: [],
               skills: [],
             } as const satisfies ServerProvider;
+            let currentSnapshot: ServerProvider = provider;
             const instance: ProviderInstance = {
               instanceId,
               driverKind: driver,
@@ -3117,8 +3122,16 @@ it.layer(
                       packageName: null,
                     }),
                   ),
-                getSnapshot: Effect.succeed(provider),
-                refresh: Effect.succeed(provider),
+                getSnapshot: Effect.sync(() => currentSnapshot),
+                refresh: onRefresh
+                  ? onRefresh(provider).pipe(
+                      Effect.tap((next) =>
+                        Effect.sync(() => {
+                          currentSnapshot = next;
+                        }),
+                      ),
+                    )
+                  : Effect.succeed(provider),
                 streamChanges: Stream.empty,
                 applyUsageLimits: () => Effect.void,
               },
@@ -3135,21 +3148,31 @@ it.layer(
             return instance;
           };
           let mode: "ok" | "fail" | "hang" = "fail";
+          let machineMode: "ok" | "fail" = "ok";
+          let machineSkills: ReadonlyArray<ServerProvider["skills"][number]> = [];
           let codexScans = 0;
           const scanStarted = yield* Deferred.make<void>();
           const release = yield* Deferred.make<void>();
-          const codex = makeInstance("codex", () =>
-            Effect.suspend(() => {
-              codexScans++;
-              if (mode === "fail") return Effect.die("scan failed");
-              if (mode === "hang") {
-                return Deferred.succeed(scanStarted, undefined).pipe(
-                  Effect.andThen(Deferred.await(release)),
-                  Effect.as("late"),
-                );
-              }
-              return Effect.succeed(`skill-${codexScans}`);
-            }),
+          const codex = makeInstance(
+            "codex",
+            () =>
+              Effect.suspend(() => {
+                codexScans++;
+                if (mode === "fail") return Effect.die("scan failed");
+                if (mode === "hang") {
+                  return Deferred.succeed(scanStarted, undefined).pipe(
+                    Effect.andThen(Deferred.await(release)),
+                    Effect.as("late"),
+                  );
+                }
+                return Effect.succeed(`skill-${codexScans}`);
+              }),
+            (base) =>
+              Effect.suspend(() =>
+                machineMode === "fail"
+                  ? Effect.die("machine refresh failed")
+                  : Effect.succeed({ ...base, skills: machineSkills }),
+              ),
           );
           const cursor = makeInstance("cursor", () => Effect.succeed("cursor-skill"));
           const instances = [codex, cursor];
@@ -3237,6 +3260,24 @@ it.layer(
             const published = yield* registry.workspaceSkillInventory(other);
             assert.equal(published.outcome, "current");
             assert.deepEqual(skillsOf(published), ["late"]);
+
+            // Machine-level refresh failures (cwd: null) are tracked the same way.
+            const machineAt = { instanceId: codex.instanceId, cwd: null };
+            machineMode = "fail";
+            yield* registry.refreshInstance(codex.instanceId);
+            assert.equal((yield* registry.workspaceSkillInventory(machineAt)).outcome, "failed");
+            machineMode = "ok";
+            machineSkills = [
+              { name: "machine", path: "/home/.codex/skills/machine", enabled: true },
+            ];
+            yield* registry.refreshInstance(codex.instanceId);
+            assert.equal((yield* registry.workspaceSkillInventory(machineAt)).outcome, "current");
+            machineMode = "fail";
+            yield* registry.refreshInstance(codex.instanceId);
+            assert.equal((yield* registry.workspaceSkillInventory(machineAt)).outcome, "stale");
+            machineMode = "ok";
+            yield* registry.refreshInstance(codex.instanceId);
+            assert.equal((yield* registry.workspaceSkillInventory(machineAt)).outcome, "current");
           }).pipe(Effect.provide(runtimeServices));
         }),
     );

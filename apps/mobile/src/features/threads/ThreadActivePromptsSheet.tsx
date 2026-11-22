@@ -75,6 +75,25 @@ export type MobileActivePromptsScope = "thread" | "project" | "environment";
 
 const IDLE_SCAN = Atom.make(null);
 
+function formatScopeLabel(scope: string | undefined, gt: ReturnType<typeof useGT>): string | null {
+  switch (scope) {
+    case "project":
+    case "repo":
+      return gt("Project");
+    case "user":
+    case "personal":
+      return gt("Personal");
+    case "system":
+      return gt("System");
+    case "app":
+      return gt("App");
+    case "other":
+      return null;
+    default:
+      return scope ?? null;
+  }
+}
+
 export interface ThreadActivePromptsSheetProps {
   readonly environmentId: EnvironmentId;
   readonly threadId?: ThreadId | undefined;
@@ -272,7 +291,9 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
   });
 
   // Until the server answers, the lists this client holds stand in.
-  const catalog = catalogState.catalog ?? localActivePromptCatalog(availableProviders, props.cwd);
+  const catalog =
+    catalogState.catalog ??
+    localActivePromptCatalog(catalogCapability ? providers : availableProviders, props.cwd);
   const problems = activePromptCatalogProblems(catalogCapability ? catalog : null);
   const pendingCount = problems.pending.length;
   const staleCount = problems.stale.length;
@@ -295,7 +316,7 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
     catalogCapability,
     pinned: currentScopePins,
     catalog,
-    providers: availableProviders,
+    providers: catalogCapability ? providers : availableProviders,
     provider,
     cwd: props.cwd,
     instanceId: activeScope === "thread" ? (props.instanceId ?? null) : null,
@@ -1152,6 +1173,7 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
                       </Text>
                       <Text className="text-xs text-foreground-muted" numberOfLines={1}>
                         {[
+                          formatScopeLabel(copy.scope, gt),
                           providersText(copy.instanceIds),
                           off.length === 0
                             ? null

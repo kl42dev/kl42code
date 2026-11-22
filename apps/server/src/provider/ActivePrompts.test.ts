@@ -1636,6 +1636,7 @@ interface RegistryFixture {
   readonly machineRefreshes: Array<string>;
   instanceLists: number;
   readonly onScan?: (instanceId: string) => Effect.Effect<void> | undefined;
+  readonly onMachineRefresh?: (instanceId: string) => Effect.Effect<void, unknown> | undefined;
   readonly inventory?: (instanceId: string) => WorkspaceSkillInventory | undefined;
   readonly discovering: ReadonlyArray<string>;
   thread?: Pick<
@@ -1645,18 +1646,22 @@ interface RegistryFixture {
 }
 
 const registryFixture = (
-  input: Pick<RegistryFixture, "providers" | "discovering" | "onScan" | "inventory" | "thread">,
+  input: Pick<
+    RegistryFixture,
+    "providers" | "discovering" | "onScan" | "onMachineRefresh" | "inventory" | "thread"
+  >,
 ): RegistryFixture => ({ ...input, scans: [], machineRefreshes: [], instanceLists: 0 });
 
 // A held list is current until a test says otherwise; none held and no scan is `missing`.
 const heldInventory = (
   fixture: RegistryFixture,
   id: string,
-  cwd: string,
+  cwd: string | null,
 ): WorkspaceSkillInventory => {
   const custom = fixture.inventory?.(id);
   if (custom !== undefined) return custom;
   if (!fixture.discovering.includes(id)) return { outcome: "unsupported" };
+  if (cwd === null) return { outcome: "current", snapshot: undefined };
   const snapshot = fixture.providers
     .find((provider) => provider.instanceId === id)
     ?.workspaceSnapshots?.find((candidate) => candidate.cwd === cwd);
@@ -1674,10 +1679,12 @@ const layerFixture = <E = never>(
         Layer.mock(ProviderRegistry)({
           getProviders: Effect.sync(() => fixture.providers),
           refreshInstance: (id) =>
-            Effect.sync(() => {
+            Effect.suspend(() => {
               fixture.machineRefreshes.push(id);
-              return fixture.providers;
-            }),
+              return (fixture.onMachineRefresh?.(id) ?? Effect.void).pipe(
+                Effect.andThen(Effect.sync(() => fixture.providers)),
+              );
+            }) as Effect.Effect<ReadonlyArray<ServerProvider>>,
           refreshWorkspaceSnapshot: ({ instanceId: id, cwd, ...rest }) =>
             Effect.suspend(() => {
               fixture.scans.push({ instanceId: id, cwd, input: rest });
@@ -1926,6 +1933,39 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
         assert.deepEqual(fixture.scans, []);
         assert.deepEqual(fixture.machineRefreshes, ["claudeAgent", "cursor", "kiro"]);
       }).pipe(Effect.provide(layerFixture(fixture, projectService)));
+    }),
+  );
+
+  it.effect("reports failed and timed-out machine refreshes as stale, failed, or pending", () =>
+    Effect.gen(function* () {
+      const fixture = registryFixture({
+        discovering: ["claudeAgent", "codex", "cursor", "opencode"],
+        providers: [
+          providerOf("claudeAgent", {}),
+          providerOf("codex", {
+            skills: [{ name: "held", path: "/home/.codex/skills/held/SKILL.md", enabled: true }],
+          }),
+          providerOf("cursor", {}),
+          providerOf("opencode", {}),
+        ],
+        onMachineRefresh: (id) => {
+          if (id === "codex" || id === "cursor") return Effect.fail("probe failed");
+          if (id === "opencode") return Effect.never;
+          return undefined;
+        },
+      });
+      yield* Effect.gen(function* () {
+        const service = yield* ActivePrompts.ActivePrompts;
+        const fiber = yield* Effect.forkChild(service.listSkills({ cwd: null, refresh: true }));
+        yield* TestClock.adjust("4 seconds");
+        const catalog = yield* Fiber.join(fiber);
+        assert.deepEqual(catalog.instances, [
+          { instanceId: ProviderInstanceId.make("claudeAgent"), status: "ready" },
+          { instanceId: ProviderInstanceId.make("codex"), status: "stale" },
+          { instanceId: ProviderInstanceId.make("cursor"), status: "failed" },
+          { instanceId: ProviderInstanceId.make("opencode"), status: "pending" },
+        ]);
+      }).pipe(Effect.provide(layerFixture(fixture)));
     }),
   );
 

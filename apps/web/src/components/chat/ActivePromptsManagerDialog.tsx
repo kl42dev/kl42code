@@ -3,6 +3,7 @@ import {
   type ActivePromptSkillCreationRoots,
   type ActivePromptSkillScope,
   activePromptSkillCreationRoots,
+  activePromptSkillKey,
   activePromptSkillSlug,
   AuthFilesystemReadScope,
   AuthFilesystemWriteScope,
@@ -307,7 +308,8 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
 
   // Until the server answers, the lists this client holds stand in.
   const catalog =
-    catalogState.catalog ?? localActivePromptCatalog(availableProviders, props.gitCwd);
+    catalogState.catalog ??
+    localActivePromptCatalog(catalogCapability ? providers : availableProviders, props.gitCwd);
   const catalogLoading = catalogCapability ? catalogState.loading : scanning;
   const problems = activePromptCatalogProblems(catalogCapability ? catalog : null);
   const pendingProviders = problems.pending.map(labelOf);
@@ -333,7 +335,7 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
     catalogCapability,
     pinned: currentScopePins,
     catalog,
-    providers: availableProviders,
+    providers: catalogCapability ? providers : availableProviders,
     provider,
     cwd: props.gitCwd,
     instanceId: activeScope === "thread" ? (threadInstanceId ?? null) : null,
@@ -352,10 +354,13 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
   const activeChoices = filteredChoices.filter((choice) => choice.pinned);
   const inactiveChoices = filteredChoices.filter((choice) => !choice.pinned);
 
+  const selectedKey = selectedName === null ? null : activePromptSkillKey(selectedName);
   const selectedChoice: ActivePromptCatalogChoice | null =
-    selectedName === null
+    selectedKey === null
       ? (choices[0] ?? null)
-      : (choices.find((choice) => choice.name === selectedName) ?? choices[0] ?? null);
+      : (choices.find((choice) => activePromptSkillKey(choice.name) === selectedKey) ??
+        choices[0] ??
+        null);
   const selectedSkillName = selectedChoice?.name ?? null;
   const selectedCopy = activePromptSelectedCopy(selectedChoice, selectedCopyId);
   // A file is read, edited and deleted through an instance that lists that copy.
