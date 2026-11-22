@@ -53,6 +53,7 @@ import type {
   ProviderThreadId,
   ProviderTurnId,
   RunAttemptId,
+  ThreadUsageTotals,
 } from "@t3tools/contracts";
 import {
   IDLE_COMPACTION_TEXT,
@@ -109,6 +110,7 @@ import {
   JAVASCRIPT_TRIM_WHITESPACE,
 } from "./deferredCommandMessage.ts";
 import { readableSearchText } from "./messageSearchIndex.ts";
+import { isTerminalProviderTurn, makeThreadUsageTotals } from "./threadUsageTotals.ts";
 import {
   isFoldableWorkItem,
   isThreadHistoryUserTurn,
@@ -462,7 +464,7 @@ const inheritsForkConversation = ({
 
 export type ProjectionRecordField = Exclude<
   keyof OrchestrationV2ThreadProjection,
-  "thread" | "updatedAt" | "visibleTurnItems"
+  "thread" | "updatedAt" | "visibleTurnItems" | "usageTotals"
 >;
 export type ProjectionRecords<K extends ProjectionRecordField> = Pick<
   OrchestrationV2ThreadProjection,
@@ -605,9 +607,13 @@ export interface ProjectionStoreV2Shape {
     filter?: ProjectionRecordFilter,
   ) => Effect.Effect<ProjectionRecords<K>, ProjectionStoreV2Error>;
 
-  readonly apply: (
-    event: OrchestrationV2DomainEvent,
-  ) => Effect.Effect<void, ProjectionStoreV2Error>;
+  readonly apply: (event: OrchestrationV2DomainEvent) => Effect.Effect<
+    {
+      readonly payload: OrchestrationV2ProviderTurn;
+      readonly usageTotals?: ThreadUsageTotals;
+    } | void,
+    ProjectionStoreV2Error
+  >;
   readonly getPullRequestSnapshot: (options: {
     readonly threadId?: ThreadId;
     readonly unsettledOnly?: boolean;
@@ -964,17 +970,25 @@ function attributePendingBackgroundTasks(
   };
 }
 
-function upsertProviderTurn(
-  turns: ReadonlyArray<OrchestrationV2ProviderTurn>,
+function mergeProviderTurn(
+  current: OrchestrationV2ProviderTurn | undefined,
   next: OrchestrationV2ProviderTurn,
-): Array<OrchestrationV2ProviderTurn> {
-  const current = turns.find((turn) => turn.id === next.id);
-  return upsertById(turns, {
+): OrchestrationV2ProviderTurn {
+  const tokenUsage = next.tokenUsage ?? current?.tokenUsage;
+  if (!isTerminalProviderTurn(next)) {
+    return tokenUsage === undefined ? next : { ...next, tokenUsage };
+  }
+  const turnTokenUsage = next.turnTokenUsage ?? current?.turnTokenUsage;
+  const cost =
+    current?.cost?.source === "providerReported" && next.cost?.source !== "providerReported"
+      ? current.cost
+      : (next.cost ?? current?.cost);
+  return {
     ...next,
-    ...((next.tokenUsage ?? current?.tokenUsage) === undefined
-      ? {}
-      : { tokenUsage: next.tokenUsage ?? current?.tokenUsage }),
-  });
+    ...(tokenUsage === undefined ? {} : { tokenUsage }),
+    ...(turnTokenUsage === undefined ? {} : { turnTokenUsage }),
+    ...(cost === undefined ? {} : { cost }),
+  };
 }
 
 function preserveRunRecordedFields(
@@ -1183,7 +1197,14 @@ export function applyToProjection(
     case "provider-turn.updated":
       return {
         ...base,
-        providerTurns: upsertProviderTurn(base.providerTurns, event.payload),
+        ...(event.usageTotals === undefined ? {} : { usageTotals: event.usageTotals }),
+        providerTurns: upsertById(
+          base.providerTurns,
+          mergeProviderTurn(
+            base.providerTurns.find((turn) => turn.id === event.payload.id),
+            event.payload,
+          ),
+        ),
       };
     case "runtime-request.updated":
       return {
@@ -2353,6 +2374,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
   ProjectionStoreV2,
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
+    const threadUsageTotals = makeThreadUsageTotals(sql);
 
     // SQLite uses the partial conversation index of migration 082 only for this exact predicate.
     const CONVERSATION_INDEX_EXCLUDED_TYPES = sql.literal(
@@ -2474,6 +2496,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             if (cached.index.threadIds.includes(event.threadId)) timelineIndexes.delete(key);
           }
           const batch = yield* ProviderBatchProjectionState;
+          let terminalUpdate:
+            | {
+                readonly payload: OrchestrationV2ProviderTurn;
+                readonly usageTotals?: ThreadUsageTotals;
+              }
+            | undefined;
           // These rewrite the thread row from what they read, so a deferred bump must land first.
           const rewrittenThreadId = event.type.startsWith("thread.")
             ? event.threadId
@@ -2978,8 +3006,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               break;
             }
             case "provider-turn.updated": {
+              const terminal = isTerminalProviderTurn(event.payload);
               const existingRows =
-                event.payload.tokenUsage === undefined
+                terminal || event.payload.tokenUsage === undefined
                   ? yield* sql<PayloadRow>`
                     SELECT payload_json
                     FROM orchestration_v2_projection_provider_turns
@@ -2988,13 +3017,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   `
                   : [];
               const existing = existingRows[0];
-              const providerTurn =
+              const current =
                 existing === undefined
-                  ? event.payload
-                  : upsertProviderTurn(
-                      [yield* decodeProviderTurnPayload(existing.payload_json)],
-                      event.payload,
-                    )[0]!;
+                  ? undefined
+                  : yield* decodeProviderTurnPayload(existing.payload_json);
+              const providerTurn = mergeProviderTurn(current, event.payload);
               const payloadJson = yield* encodeProviderTurnPayload(providerTurn);
               const payload = parseEncodedPayload(payloadJson);
               yield* sql`
@@ -3034,6 +3061,17 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 completed_at = excluded.completed_at,
                 payload_json = excluded.payload_json
             `;
+              if (terminal) {
+                const usageTotals = yield* threadUsageTotals.record(
+                  event.threadId,
+                  current,
+                  providerTurn,
+                );
+                terminalUpdate =
+                  usageTotals === undefined
+                    ? { payload: providerTurn }
+                    : { payload: providerTurn, usageTotals };
+              }
               break;
             }
             case "runtime-request.updated": {
@@ -3395,6 +3433,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             if (batch !== undefined) batch.threadTouches.set(event.threadId, updatedAt);
             else yield* writeThreadTouches(sql, new Map([[event.threadId, updatedAt]]));
           }
+          return terminalUpdate;
         },
         (effect, event) =>
           effect.pipe(
@@ -5629,9 +5668,18 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         effect.pipe(Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause }))),
     );
 
+    const withThreadUsageTotals = Effect.fn("ProjectionStore.withThreadUsageTotals")(function* (
+      projection: OrchestrationV2ThreadProjection,
+    ) {
+      const usageTotals = yield* threadUsageTotals.read(projection.thread.id);
+      return usageTotals === undefined ? projection : { ...projection, usageTotals };
+    });
+
     const getThreadProjection: ProjectionStoreV2Shape["getThreadProjection"] = (threadId) =>
       sql
-        .withTransaction(readProjection(threadId, new Set()))
+        .withTransaction(
+          readProjection(threadId, new Set()).pipe(Effect.flatMap(withThreadUsageTotals)),
+        )
         .pipe(
           Effect.mapError((cause) =>
             isProjectionStoreThreadNotFoundError(cause) || isProjectionStoreReadError(cause)
@@ -8288,7 +8336,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             return {
               schemaVersion: ORCHESTRATION_V2_PROJECTION_SCHEMA_VERSION,
               snapshotSequence: rows[0]?.snapshot_sequence ?? 0,
-              projection: windowProjection,
+              projection: yield* withThreadUsageTotals(windowProjection),
             };
           }),
         )

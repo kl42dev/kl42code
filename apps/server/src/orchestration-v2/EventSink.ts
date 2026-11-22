@@ -32,6 +32,7 @@ import { replayAndBufferProjectedLiveEvents } from "./LiveStreamBudget.ts";
 import type { UnsequencedProjectEvent } from "../persistence/OrchestrationEventStore.ts";
 import { projectStoredEventForWire } from "./WireProjection.ts";
 import { makeRunOutcomeRecorder, type RunOutcome } from "./RunMetrics.ts";
+import { isTerminalProviderTurn } from "./threadUsageTotals.ts";
 
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
@@ -450,21 +451,48 @@ const layerBase: Layer.Layer<
       `;
     });
 
-    const applyStoredEvents =
-      /* This helper runs for individual orchestration events; the enclosing operation owns the span. */
-      Effect.fnUntraced(function* (storedEvents: ReadonlyArray<OrchestrationV2StoredEvent>) {
+    // The enclosing write span covers the projection and append in its transaction.
+    const appendProjectedEvents = Effect.fnUntraced(function* (
+      events: ReadonlyArray<OrchestrationV2DomainEvent>,
+      commandId?: CommandId,
+    ) {
+      const append = (events: ReadonlyArray<OrchestrationV2DomainEvent>) =>
+        eventStore.append({ ...(commandId === undefined ? {} : { commandId }), events });
+      const terminal = (event: OrchestrationV2DomainEvent) =>
+        event.type === "provider-turn.updated" && isTerminalProviderTurn(event.payload);
+      let storedEvents: ReadonlyArray<OrchestrationV2StoredEvent>;
+      if (events.some(terminal)) {
+        const stored: Array<OrchestrationV2StoredEvent> = [];
+        for (const event of events) {
+          // Compute totals from the same projection state the terminal event will describe.
+          if (event.type === "provider-turn.updated" && isTerminalProviderTurn(event.payload)) {
+            const update = yield* projectionStore.apply(event);
+            stored.push(
+              ...(yield* append([update === undefined ? event : { ...event, ...update }])),
+            );
+          } else {
+            const items = yield* append([event]);
+            stored.push(...items);
+            for (const item of items) yield* projectionStore.apply(item.event);
+          }
+        }
+        storedEvents = stored;
+      } else {
+        storedEvents = yield* append(events);
         yield* Effect.forEach(storedEvents, (stored) => projectionStore.apply(stored.event), {
           concurrency: 1,
+          discard: true,
         });
-        const sequence = storedEvents.at(-1)?.sequence;
-        if (sequence !== undefined) {
-          const batch = yield* CurrentProviderBatch;
-          if (batch !== undefined) batch.projectedSequence = sequence;
-          else yield* recordProjectedSequence(sequence);
-        }
-        // Read lineage here, on the connection this transaction holds; see makeRunOutcomeRecorder.
-        return yield* runOutcomes.prepare(storedEvents);
-      });
+      }
+      const sequence = storedEvents.at(-1)?.sequence;
+      if (sequence !== undefined) {
+        const batch = yield* CurrentProviderBatch;
+        if (batch !== undefined) batch.projectedSequence = sequence;
+        else yield* recordProjectedSequence(sequence);
+      }
+      // Read lineage here, on the connection this transaction holds; see makeRunOutcomeRecorder.
+      return { storedEvents, outcomes: yield* runOutcomes.prepare(storedEvents) };
+    });
 
     // The enclosing write or commit span already traces this per-event projection merge.
     const updateDelegatedCompletionOnly = Effect.fnUntraced(function* (
@@ -526,11 +554,10 @@ const layerBase: Layer.Layer<
               ? yield* guardUserInputCancellations(events)
               : events,
           );
-          const committed = yield* eventStore.append({
-            ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
-            events: normalized,
-          });
-          const outcomes = yield* applyStoredEvents(committed);
+          const { storedEvents: committed, outcomes } = yield* appendProjectedEvents(
+            normalized,
+            input.commandId,
+          );
           yield* effectOutbox.enqueue(input.effects);
           return { committed, outcomes };
         }).pipe(Effect.withTracerEnabled(false)),
@@ -604,11 +631,10 @@ const layerBase: Layer.Layer<
                 ? yield* guardUserInputCancellations(input.events)
                 : input.events,
             );
-            const storedEvents = yield* eventStore.append({
-              ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
-              events: normalized,
-            });
-            const outcomes = yield* applyStoredEvents(storedEvents);
+            const { storedEvents, outcomes } = yield* appendProjectedEvents(
+              normalized,
+              input.commandId,
+            );
             yield* effectOutbox.enqueue(input.effects ?? []);
             return { committed: true as const, storedEvents, outcomes };
           }),
@@ -670,11 +696,10 @@ const layerBase: Layer.Layer<
               ? yield* guardUserInputCancellations(input.events)
               : input.events,
           );
-          const storedEvents = yield* eventStore.append({
-            ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
-            events: normalized,
-          });
-          const outcomes = yield* applyStoredEvents(storedEvents);
+          const { storedEvents, outcomes } = yield* appendProjectedEvents(
+            normalized,
+            input.commandId,
+          );
           return { committed: true as const, storedEvents, outcomes };
         }),
         (result) =>
@@ -702,8 +727,7 @@ const layerBase: Layer.Layer<
           }
 
           const normalized = yield* normalizeEvents(events);
-          const storedEvents = yield* eventStore.append({ events: normalized });
-          const outcomes = yield* applyStoredEvents(storedEvents);
+          const { storedEvents, outcomes } = yield* appendProjectedEvents(normalized);
           return { committed: true as const, storedEvents, outcomes };
         }),
         (result) =>
@@ -846,10 +870,10 @@ const layerBase: Layer.Layer<
               ? input.events
               : yield* updateDelegatedCompletionOnly(input.events, (id) => id === runId),
           );
-          const storedEvents = yield* eventStore.append({
-            commandId: input.commandId,
-            events: normalized,
-          });
+          const { storedEvents, outcomes } = yield* appendProjectedEvents(
+            normalized,
+            input.commandId,
+          );
           // A Stop that changes nothing can still queue the stop of its delegated tasks.
           const sequence =
             storedEvents.at(-1)?.sequence ??
@@ -861,7 +885,6 @@ const layerBase: Layer.Layer<
               new Error(`Command ${input.commandId} produced no orchestration events.`),
             );
           }
-          const outcomes = yield* applyStoredEvents(storedEvents);
           yield* effectOutbox.enqueue(input.effects);
           const receipt: CommandReceiptStore.CommandReceiptV2 = {
             commandId: input.commandId,

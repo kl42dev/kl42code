@@ -835,7 +835,7 @@ describe("OpenCodeAdapterV2", () => {
     }).pipe(Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer))),
   );
 
-  it.effect.each(["completed", "failed", "unavailable"] as const)(
+  it.effect.each(["completed", "failed", "unavailable", "reconnected", "unresolved"] as const)(
     "normalizes OpenCode step usage for %s turns",
     (ending) =>
       Effect.gen(function* () {
@@ -934,6 +934,17 @@ describe("OpenCodeAdapterV2", () => {
           );
           yield* Effect.promise(() => nativeEvents.push(step("old", "old-assistant")));
         }
+        if (ending === "reconnected") {
+          yield* Effect.promise(() =>
+            nativeEvents.push({ type: "server.connected", properties: {} }),
+          );
+          yield* Effect.promise(() =>
+            nativeEvents.push({ type: "server.connected", properties: {} }),
+          );
+        }
+        if (ending === "unresolved") {
+          yield* Effect.promise(() => nativeEvents.push(step("unowned", "unresolved-assistant")));
+        }
         if (ending === "failed") {
           yield* Effect.promise(() =>
             nativeEvents.push({
@@ -974,6 +985,12 @@ describe("OpenCodeAdapterV2", () => {
                 reasoningTokens: 4,
                 hasSubagents: false,
               },
+        );
+        assert.deepEqual(
+          completed?.providerTurn.cost,
+          ending === "completed" || ending === "failed"
+            ? { amount: 0.02, currency: "USD", source: "providerReported" }
+            : undefined,
         );
         // The thread's context window reads tokenUsage: the last step's context fill.
         if (ending === "completed") {
