@@ -72,8 +72,15 @@ export async function connectHost(
       inFlight = true;
       try {
         peer.send(message);
-        const reply = decodeFrame(PiDurableReply, await peer.read(deadline));
-        if (reply.id !== message.id) throw new HostError({ code: "invalid-frame" });
+        const frame = await peer.read(deadline);
+        let reply;
+        try {
+          reply = decodeFrame(PiDurableReply, frame);
+          if (reply.id !== message.id) throw new HostError({ code: "invalid-frame" });
+        } catch (cause) {
+          peer.close();
+          throw cause;
+        }
         if (reply.kind === "error") throw new HostError({ code: reply.code });
         return reply;
       } finally {

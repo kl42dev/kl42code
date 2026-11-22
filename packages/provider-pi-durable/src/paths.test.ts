@@ -8,6 +8,15 @@ import { hostSupported, resolveHostPaths } from "./paths.ts";
 
 const instanceId = ProviderInstanceId.make("pi-path-test");
 
+it.skipIf(!hostSupported)("reports a missing home as a typed path error", () => {
+  using temp = NodeFS.mkdtempDisposableSync(NodePath.join(NodeFS.realpathSync("/tmp"), "pd-"));
+  const baseDir = NodePath.join(temp.path, "missing");
+  const stateDir = NodePath.join(baseDir, "userdata");
+  expect(() => resolveHostPaths({ baseDir, stateDir }, instanceId)).toThrow(
+    expect.objectContaining({ code: "unsafe-path" }),
+  );
+});
+
 it.skipIf(!hostSupported).each([
   { ancestor: 0o775, base: 0o775, state: 0o700, allowed: true },
   { ancestor: 0o1777, base: 0o700, state: 0o700, allowed: true },

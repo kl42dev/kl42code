@@ -77,7 +77,13 @@ function requireLocal(path: string) {
 }
 
 function canonicalRoots(input: HostRootPaths): HostRootPaths {
-  const baseDir = NodeFS.realpathSync(input.baseDir);
+  let baseDir: string;
+  try {
+    baseDir = NodeFS.realpathSync(input.baseDir);
+  } catch (cause) {
+    if (hasErrno(cause, "ENOENT")) throw new HostError({ code: "unsafe-path" });
+    throw cause;
+  }
   const relative = NodePath.relative(input.baseDir, input.stateDir);
   if (
     relative === "" ||
