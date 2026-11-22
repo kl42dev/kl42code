@@ -198,6 +198,7 @@ function mergeComposerDraftStates(
     ),
     ...pick("stickyModelSelectionByProvider"),
     ...pick("stickyOptionsByModelByProvider"),
+    ...pick("chatOptionsByModelByProvider"),
     ...pick("stickyActiveProvider"),
   };
 }
@@ -442,6 +443,9 @@ const PersistedComposerDraftStoreState = Schema.Struct({
   stickyOptionsByModelByProvider: Schema.optionalKey(
     Schema.Record(ProviderInstanceId, Schema.Record(Schema.String, ProviderOptionSelections)),
   ),
+  chatOptionsByModelByProvider: Schema.optionalKey(
+    Schema.Record(ProviderInstanceId, Schema.Record(Schema.String, ProviderOptionSelections)),
+  ),
   stickyActiveProvider: Schema.optionalKey(Schema.NullOr(ProviderInstanceId)),
 });
 type PersistedComposerDraftStoreState = typeof PersistedComposerDraftStoreState.Type;
@@ -568,6 +572,9 @@ interface ComposerDraftStoreState {
   stickyOptionsByModelByProvider: Partial<
     Record<ProviderInstanceId, Partial<Record<string, ReadonlyArray<ProviderOptionSelection>>>>
   >;
+  chatOptionsByModelByProvider: Partial<
+    Record<ProviderInstanceId, Partial<Record<string, ReadonlyArray<ProviderOptionSelection>>>>
+  >;
   stickyActiveProvider: ProviderInstanceId | null;
   getComposerDraft: (target: ComposerThreadTarget) => ComposerThreadDraftState | null;
   getDraftSessionByLogicalProjectKey: (logicalProjectKey: string) => ProjectDraftSession | null;
@@ -664,6 +671,7 @@ interface ComposerDraftStoreState {
       instanceId?: ProviderInstanceId | null | undefined;
       model?: string | null | undefined;
       persistSticky?: boolean;
+      optionScope?: "code" | "chat";
     },
   ) => void;
   setRuntimeMode: (
@@ -869,6 +877,7 @@ const EMPTY_PERSISTED_DRAFT_STORE_STATE = Object.freeze<PersistedComposerDraftSt
   logicalProjectDraftThreadKeyByLogicalProjectKey: {},
   stickyModelSelectionByProvider: {},
   stickyOptionsByModelByProvider: {},
+  chatOptionsByModelByProvider: {},
   stickyActiveProvider: null,
 });
 
@@ -2531,6 +2540,7 @@ export function partializeComposerDraftStoreState(
     stickyOptionsByModelByProvider: compactStickyOptionsByModel(
       state.stickyOptionsByModelByProvider,
     ),
+    chatOptionsByModelByProvider: compactStickyOptionsByModel(state.chatOptionsByModelByProvider),
     stickyActiveProvider: state.stickyActiveProvider,
   };
 }
@@ -2602,6 +2612,10 @@ function normalizeCurrentPersistedComposerDraftStoreState(
       normalizedPersistedState.stickyOptionsByModelByProvider === undefined
         ? seedStickyOptionsByModel(stickyModelSelectionByProvider)
         : compactStickyOptionsByModel(normalizedPersistedState.stickyOptionsByModelByProvider),
+    chatOptionsByModelByProvider:
+      normalizedPersistedState.chatOptionsByModelByProvider === undefined
+        ? {}
+        : compactStickyOptionsByModel(normalizedPersistedState.chatOptionsByModelByProvider),
     stickyActiveProvider,
   };
 }
@@ -2846,6 +2860,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
         rewindingThreadKeys: new Set<string>(),
         stickyModelSelectionByProvider: {},
         stickyOptionsByModelByProvider: {},
+        chatOptionsByModelByProvider: {},
         stickyActiveProvider: null,
         getComposerDraft: (target) => getComposerDraftState(get(), target),
         getDraftSessionByLogicalProjectKey: (logicalProjectKey) => {
@@ -3474,8 +3489,36 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
 
             let nextStickyMap = state.stickyModelSelectionByProvider;
             let nextOptionsByModel = state.stickyOptionsByModelByProvider;
+            let nextChatOptionsByModel = state.chatOptionsByModelByProvider;
             let nextStickyActiveProvider = state.stickyActiveProvider;
-            if (options?.persistSticky === true) {
+            const persistCodeSticky =
+              options?.persistSticky === true && options?.optionScope !== "chat";
+            const persistChatOptions = options?.optionScope === "chat";
+            if (persistChatOptions) {
+              const rememberedModel =
+                normalizeCustomModelSlug(options?.model) ??
+                base.modelSelectionByProvider[instanceKey]?.model ??
+                fallbackModel;
+              if (providerOpts) {
+                nextChatOptionsByModel = {
+                  ...state.chatOptionsByModelByProvider,
+                  [instanceKey]: {
+                    ...state.chatOptionsByModelByProvider[instanceKey],
+                    [rememberedModel]: providerOpts,
+                  },
+                };
+              } else {
+                const rememberedByModel = {
+                  ...state.chatOptionsByModelByProvider[instanceKey],
+                };
+                delete rememberedByModel[rememberedModel];
+                nextChatOptionsByModel = {
+                  ...state.chatOptionsByModelByProvider,
+                  [instanceKey]: rememberedByModel,
+                };
+              }
+            }
+            if (persistCodeSticky) {
               nextStickyMap = { ...state.stickyModelSelectionByProvider };
               const stickyBase =
                 nextStickyMap[instanceKey] ??
@@ -3535,11 +3578,16 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
 
             return {
               draftsByThreadKey: nextDraftsByThreadKey,
-              ...(options?.persistSticky === true
+              ...(persistCodeSticky
                 ? {
                     stickyModelSelectionByProvider: nextStickyMap,
                     stickyOptionsByModelByProvider: nextOptionsByModel,
                     stickyActiveProvider: nextStickyActiveProvider,
+                  }
+                : {}),
+              ...(persistChatOptions
+                ? {
+                    chatOptionsByModelByProvider: nextChatOptionsByModel,
                   }
                 : {}),
             };
@@ -4577,6 +4625,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             normalizedPersisted.logicalProjectDraftThreadKeyByLogicalProjectKey,
           stickyModelSelectionByProvider: normalizedPersisted.stickyModelSelectionByProvider ?? {},
           stickyOptionsByModelByProvider: normalizedPersisted.stickyOptionsByModelByProvider ?? {},
+          chatOptionsByModelByProvider: normalizedPersisted.chatOptionsByModelByProvider ?? {},
           stickyActiveProvider: normalizedPersisted.stickyActiveProvider ?? null,
         };
       },

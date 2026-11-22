@@ -545,6 +545,7 @@ export function NewTaskFlowProvider(
     selectedProviderStatus ?? undefined,
     selectedProjectDraft.interactionMode ?? DEFAULT_PROVIDER_INTERACTION_MODE,
   );
+  const optionScope = isScratchDraft ? "chat" : "code";
   const setSelectedModelKey = (
     key: string | null,
     options?: ReadonlyArray<ProviderOptionSelection>,
@@ -558,6 +559,7 @@ export function NewTaskFlowProvider(
     }
     const selection = withRememberedModelOptions(
       options ? { ...option.selection, options } : option.selection,
+      optionScope,
     );
     updateComposerDraftSettings(selectedProjectDraftKey, { modelSelection: selection });
     if (isScratchDraft) {
@@ -572,7 +574,7 @@ export function NewTaskFlowProvider(
     if (!selectedModel || !selectedProjectDraftKey) {
       return;
     }
-    rememberModelOptions(selectedModel.instanceId, selectedModel.model, options ?? []);
+    rememberModelOptions(selectedModel.instanceId, selectedModel.model, options ?? [], optionScope);
     const nextSelection: ModelSelection = options
       ? { ...selectedModel, options }
       : {

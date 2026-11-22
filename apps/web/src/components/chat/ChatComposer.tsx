@@ -287,6 +287,7 @@ import {
 } from "../../state/primaryEnvironment";
 import type { ReviewCommentContext } from "../../reviewCommentContext";
 import { useComposerRestingTransition } from "./useComposerRestingTransition";
+import { persistClientSettingsPatch } from "../../hooks/useSettings";
 import { ComposerCommandMenuLayer } from "./ComposerCommandMenuLayer";
 import { useRestingComposerControlsLayout } from "./useRestingComposerControlsLayout";
 import { useProviderWorkspaceSnapshotRefresh } from "./useProviderWorkspaceSnapshotRefresh";
@@ -381,6 +382,7 @@ export interface ChatComposerProps {
   routeKind: "server" | "draft";
   routeThreadRef: ScopedThreadRef;
   draftId: DraftId | null;
+  isScratchProject?: boolean;
   multipleModelSelections: ReadonlyArray<ModelSelection> | null;
   supportsMultipleModels: boolean;
   onMultipleModelSelectionsChange: React.Dispatch<
@@ -2581,6 +2583,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       routeKind={routeKind}
       routeThreadRef={routeThreadRef}
       draftId={draftId}
+      {...(props.isScratchProject ? { isScratchProject: true } : {})}
       selectedProvider={selectedProvider}
       selectedInstanceId={selectedInstanceId}
       selectedModel={selectedModel}
@@ -3232,13 +3235,27 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           direction,
         });
         if (!change) return;
+        const isChatThread = props.isScratchProject === true;
         useComposerDraftStore
           .getState()
           .setProviderModelOptions(composerDraftTarget, selectedProvider, change.modelOptions, {
             instanceId: selectedInstanceId,
             model: selectedModel,
-            persistSticky: true,
+            persistSticky: !isChatThread,
+            ...(isChatThread ? { optionScope: "chat" as const } : {}),
           });
+        if (isChatThread && selectedInstanceId && selectedModel) {
+          void persistClientSettingsPatch({
+            chatDefaultModelSelection:
+              change.modelOptions.length > 0
+                ? {
+                    instanceId: selectedInstanceId,
+                    model: selectedModel,
+                    options: [...change.modelOptions],
+                  }
+                : { instanceId: selectedInstanceId, model: selectedModel },
+          });
+        }
         applyThreadModelPick(composerDraftTarget);
         if (change.prompt !== promptRef.current) {
           applyPromptReplacementStable(0, promptRef.current.length, change.prompt, {
@@ -3438,6 +3455,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       multipleModelSelections,
       setMultipleModelSelections,
       routeKind,
+      props.isScratchProject,
       noProviderAvailable,
       providerSendBlockReason,
       selectedPromptEffort,

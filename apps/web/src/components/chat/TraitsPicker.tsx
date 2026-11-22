@@ -35,6 +35,7 @@ import {
   MenuTrigger,
 } from "../ui/menu";
 import { useComposerDraftStore, DraftId } from "../../composerDraftStore";
+import { persistClientSettingsPatch } from "../../hooks/useSettings";
 import { getProviderModelCapabilities, keepsUnavailableModelOptions } from "../../providerModels";
 import { m, type MessageResolver } from "~/i18n/messages";
 import { cn } from "~/lib/utils";
@@ -98,12 +99,14 @@ type TraitsPersistence =
   | {
       threadRef?: ScopedThreadRef;
       draftId?: DraftId;
+      isChatThread?: boolean;
       /** Runs after a change is written to the draft. */
       onDraftModelOptionsChange?: () => void;
       onModelOptionsChange?: never;
     }
   | {
       threadRef?: undefined;
+      isChatThread?: boolean;
       onDraftModelOptionsChange?: never;
       onModelOptionsChange: (nextOptions: ProviderOptions | undefined) => void;
     };
@@ -336,11 +339,21 @@ export function useTraitsSelection({
     if (!threadTarget) {
       return;
     }
+    const isChatThread = persistence.isChatThread === true;
     setProviderModelOptions(threadTarget, provider, nextOptions, {
       ...(instanceId ? { instanceId } : {}),
       model,
-      persistSticky: true,
+      persistSticky: !isChatThread,
+      ...(isChatThread ? { optionScope: "chat" as const } : {}),
     });
+    if (isChatThread && instanceId && model) {
+      void persistClientSettingsPatch({
+        chatDefaultModelSelection:
+          nextOptions && nextOptions.length > 0
+            ? { instanceId, model, options: [...nextOptions] }
+            : { instanceId, model },
+      });
+    }
     persistence.onDraftModelOptionsChange?.();
   };
   const selected = getTraitsSectionVisibility({

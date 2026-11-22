@@ -248,8 +248,14 @@ export function useComposerSelection(input: ComposerSelectionInput) {
       if (options?.focusComposer !== false) scheduleComposerFocus();
       return;
     }
-    const rememberedOptions =
-      useComposerDraftStore.getState().stickyOptionsByModelByProvider[instanceId]?.[resolvedModel];
+    const draftStore = useComposerDraftStore.getState();
+    const rememberedOptions = isScratchProject
+      ? (draftStore.chatOptionsByModelByProvider[instanceId]?.[resolvedModel] ??
+        (settings.chatDefaultModelSelection?.instanceId === instanceId &&
+        settings.chatDefaultModelSelection.model === resolvedModel
+          ? settings.chatDefaultModelSelection.options
+          : undefined))
+      : draftStore.stickyOptionsByModelByProvider[instanceId]?.[resolvedModel];
     const threadSelection = activeThread.modelSelection;
     // This pick replaces the stored options, so the thread's own model carries them over.
     const pickOptions =

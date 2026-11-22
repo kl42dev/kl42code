@@ -6,7 +6,7 @@ import { getProviderOptionDescriptors } from "@t3tools/shared/model";
 
 import type { ModelOption } from "../../lib/modelOptions";
 import { appAtomRegistry } from "../../state/atom-registry";
-import { modelOptionMemoryAtom } from "../../state/use-composer-drafts";
+import { chatModelOptionMemoryAtom, modelOptionMemoryAtom } from "../../state/use-composer-drafts";
 import {
   rememberModelOptions,
   withRememberedModelOptions,
@@ -66,6 +66,7 @@ afterEach(() => {
   vi.clearAllTimers();
   vi.useRealTimers();
   appAtomRegistry.set(modelOptionMemoryAtom, {});
+  appAtomRegistry.set(chatModelOptionMemoryAtom, {});
 });
 
 describe("thread settings sheet state", () => {
@@ -157,5 +158,17 @@ describe("thread settings sheet state", () => {
         },
       ]),
     ).toBe(false);
+  });
+
+  it("partitions remembered model options between Code and Chat scopes", () => {
+    rememberModelOptions("codex", "gpt-next", [{ id: "effort", value: "medium" }], "code");
+    rememberModelOptions("codex", "gpt-next", [{ id: "effort", value: "high" }], "chat");
+
+    expect(
+      withRememberedModelOptions({ instanceId: "codex", model: "gpt-next" }, "code").options,
+    ).toEqual([{ id: "effort", value: "medium" }]);
+    expect(
+      withRememberedModelOptions({ instanceId: "codex", model: "gpt-next" }, "chat").options,
+    ).toEqual([{ id: "effort", value: "high" }]);
   });
 });
