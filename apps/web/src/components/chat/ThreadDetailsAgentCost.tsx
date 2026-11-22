@@ -1,5 +1,7 @@
-import type { AgentPanelConfig } from "@t3tools/client-runtime/state/agent-panel";
-import { formatAgentPanelCosts } from "@t3tools/client-runtime/state/agent-panel-copy";
+import {
+  formatAgentPanelCosts,
+  type AgentPanelConfig,
+} from "@t3tools/client-runtime/state/threads";
 import type { ScopedThreadRef } from "@t3tools/contracts";
 import { useGT, useLocale, useMessages } from "gt-react";
 import { Coins } from "lucide-react";

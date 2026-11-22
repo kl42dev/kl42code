@@ -121,6 +121,7 @@ import {
   threadRouteOpensDraft,
 } from "./thread-route-hydration";
 import { ThreadHeader } from "./ThreadHeader";
+import { AgentInspector } from "./AgentInspector";
 import { resumeThread } from "./resume-thread";
 import {
   useAndroidWorkspaceBack,
@@ -609,6 +610,11 @@ function ThreadRouteContent(
     setChosenInspectorMode(props.renderInspector === undefined ? "files" : "route");
     showInspector();
   };
+  const handleOpenAgentInspector = () => {
+    navigation.setParams({ inspector: undefined });
+    setChosenInspectorMode("agent");
+    showInspector();
+  };
   const handleSelectInspectorFile = (path: string) => {
     if (selectedThread === null) {
       return;
@@ -663,6 +669,29 @@ function ThreadRouteContent(
         }}
       />
     ) : null;
+  const agentCompactDisabled =
+    !canOperateThread ||
+    routeConnectionState !== "connected" ||
+    selectedThreadCreation !== null ||
+    selectedThread?.latestUserMessageAt == null ||
+    composer.activeThreadBusy ||
+    composer.runlessWorkActive ||
+    composer.isCompacting ||
+    composer.queueHeld ||
+    composer.selectedThreadQueueCount > 0 ||
+    selectedThread.hasPendingApprovals ||
+    selectedThread.hasPendingUserInput;
+  const sendAgentCommand = composer.onSendCommand;
+  const renderAgentInspector = () =>
+    selectedThread === null ? null : (
+      <AgentInspector
+        key={scopedThreadKey(selectedThread.environmentId, selectedThread.id)}
+        threadRef={scopeThreadRef(selectedThread.environmentId, selectedThread.id)}
+        projectPath={selectedThreadProject?.workspaceRoot ?? null}
+        compactDisabled={agentCompactDisabled}
+        onSendCommand={sendAgentCommand}
+      />
+    );
   const inspectorContent: InspectorContent | null =
     inspectorMode === null
       ? null
@@ -678,6 +707,7 @@ function ThreadRouteContent(
                   },
                 ]
               : []),
+            ...(inspectorMode === "agent" ? [{ key: "agent", render: renderAgentInspector }] : []),
             { key: "files", render: renderFilesInspector, prewarm: true },
             { key: "git", render: renderGitInspector, prewarm: true },
             ...(props.renderInspector ? [{ key: "route", render: props.renderInspector }] : []),
@@ -1054,6 +1084,9 @@ function ThreadRouteContent(
                 threadCwd={selectedThreadCwd}
                 inspectorMode={inspectorMode}
                 onOpenFilesInspector={handleOpenFilesInspector}
+                onOpenAgentInspector={
+                  selectedThreadCreation === null ? handleOpenAgentInspector : undefined
+                }
                 onReturnToThread={props.onReturnToThread}
               />
             )

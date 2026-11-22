@@ -11,9 +11,11 @@ import {
   type OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import { mFallback } from "gt-i18n";
 import { describe, expect, it } from "vite-plus/test";
 
 import { selectAgentPanel, type AgentPanelConfig } from "./agentPanel.ts";
+import { presentAgentPanel } from "./agentPanelCopy.ts";
 import { v2Now, v2Projection } from "./orchestrationV2TestFixtures.ts";
 
 const activeInstance = ProviderInstanceId.make("codex-work");
@@ -254,6 +256,35 @@ describe("selectAgentPanel", () => {
           ],
         },
       },
+    });
+  });
+
+  it("keeps a limit window readable when its optional reset time is invalid", () => {
+    const [provider] = config.providers;
+    const panel = select(projection, {
+      ...config,
+      providers: [
+        {
+          ...provider!,
+          usageLimits: {
+            checkedAt: DateTime.formatIso(v2Now),
+            windows: [
+              {
+                id: "weekly",
+                kind: "weekly",
+                label: "Weekly",
+                usedPercent: 30,
+                resetsAt: "invalid",
+              },
+            ],
+          },
+        },
+      ],
+    })!;
+    expect(presentAgentPanel(panel, "en", mFallback).sessionRows).toContainEqual({
+      id: "limit:weekly",
+      label: "Weekly",
+      value: "70% left",
     });
   });
 

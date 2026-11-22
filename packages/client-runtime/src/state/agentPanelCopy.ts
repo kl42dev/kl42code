@@ -89,9 +89,10 @@ export function presentAgentPanel(panel: AgentPanel, locale: string, resolve: MF
   const formatDate = (iso: string) => dateFormat.format(Date.parse(iso));
   const formatLimit = (limit: NonNullable<ServerProvider["usageLimits"]>["windows"][number]) => {
     const left = remainingPercent(limit);
-    return limit.resetsAt === undefined
-      ? resolve(msg("{left}% left", { left }))
-      : resolve(msg("{left}% left · Resets {time}", { left, time: formatDate(limit.resetsAt) }));
+    const resetsAt = Date.parse(limit.resetsAt ?? "");
+    return Number.isFinite(resetsAt)
+      ? resolve(msg("{left}% left · Resets {time}", { left, time: dateFormat.format(resetsAt) }))
+      : resolve(msg("{left}% left", { left }));
   };
 
   const instance =

@@ -1,8 +1,8 @@
 import {
   agentPanelMatchesSelection,
+  presentAgentPanel,
   type AgentPanelConfig,
-} from "@t3tools/client-runtime/state/agent-panel";
-import { presentAgentPanel } from "@t3tools/client-runtime/state/agent-panel-copy";
+} from "@t3tools/client-runtime/state/threads";
 import type { ModelSelection, ScopedThreadRef } from "@t3tools/contracts";
 import { msg, useGT, useLocale, useMessages } from "gt-react";
 import { Check, Copy } from "lucide-react";

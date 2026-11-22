@@ -1248,6 +1248,13 @@ export function createEnvironmentThreadStateAtoms<R, E>(
   };
 }
 
+export {
+  agentPanelMatchesSelection,
+  selectAgentPanel,
+  selectAgentPanelThreadCosts,
+  type AgentPanelConfig,
+} from "./agentPanel.ts";
+export { formatAgentPanelCosts, presentAgentPanel } from "./agentPanelCopy.ts";
 export * from "./archivedThreads.ts";
 export * from "./checkpointDiff.ts";
 export * as BoundedThreadSnapshotLoader from "./boundedThreadSnapshotHttp.ts";

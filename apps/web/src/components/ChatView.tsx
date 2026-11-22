@@ -1,4 +1,4 @@
-import { agentPanelMatchesSelection } from "@t3tools/client-runtime/state/agent-panel";
+import { agentPanelMatchesSelection } from "@t3tools/client-runtime/state/threads";
 import { m } from "../i18n/messages";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { useGT, useMessages } from "gt-react";

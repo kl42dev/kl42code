@@ -6038,5 +6038,18 @@
   "5b4c71b36b979e80": "Cost",
   "d78a2033d2b54305": "Observed tool uses",
   "39d81537a3b31373": "Totals cover recorded measurements. Input includes cache tokens and output includes reasoning tokens.",
-  "5d044fecdf8000dc": "The last turn reported partial token usage."
+  "5d044fecdf8000dc": "The last turn reported partial token usage.",
+  "76d5960ec126e526": "Could not copy session ID",
+  "a804574cf2c93da6": "Copy native session ID",
+  "6b1c0d7732da6648": "Failed to compact context.",
+  "0abca3fbac926579": "Agent details are unavailable.",
+  "51a1d52c0e4eb89a": "Session",
+  "8fcd54ccbde728bd": "Context",
+  "be5ed0a87f5e9d01": "Compact now",
+  "be2d5cc2fc4d26de": "Stats",
+  "43bfcf103c0040ee": "Recorded totals",
+  "41f1fd14584716ba": "Last turn",
+  "a2d405c9545b593e": "{label}. Recorded totals {total}. Last turn {last}.",
+  "4c7fddd4cb229779": "Close agent panel",
+  "1de91acd75c291c5": "Open agent panel"
 }

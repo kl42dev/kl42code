@@ -1,0 +1,203 @@
+import {
+  agentPanelMatchesSelection,
+  presentAgentPanel,
+} from "@t3tools/client-runtime/state/threads";
+import type { MessageId, ScopedThreadRef } from "@t3tools/contracts";
+import { useGT, useLocale, useMessages } from "gt-react-native";
+import { useState, type ReactNode } from "react";
+import { View } from "react-native";
+
+import { AppBar } from "../../components/ui/AppBar";
+import { AppText as Text } from "../../components/ui/AppText";
+import { Button } from "../../components/ui/Button";
+import * as Dialog from "../../components/ui/Dialog";
+import { IconButton } from "../../components/ui/IconButton";
+import { ScreenScrollView } from "../../components/ui/ScreenScrollView";
+import { tryCopyTextWithHaptic } from "../../lib/copyTextWithHaptic";
+import { useMobileAgentPanel } from "./agentPanel.logic";
+
+function InspectorSection(props: {
+  readonly title: string;
+  readonly action?: ReactNode;
+  readonly children: ReactNode;
+}) {
+  return (
+    <View className="gap-3 border-b border-border py-4">
+      <View className="flex-row flex-wrap items-center justify-between gap-2">
+        <Text accessibilityRole="header" className="font-t3-semibold text-base">
+          {props.title}
+        </Text>
+        {props.action}
+      </View>
+      {props.children}
+    </View>
+  );
+}
+
+function CopySessionId({ value }: { readonly value: string }) {
+  const gt = useGT();
+  const [copied, setCopied] = useState(false);
+  const copy = async () => {
+    if (await tryCopyTextWithHaptic(value, { target: "native session ID" })) setCopied(true);
+    else Dialog.alert(gt("Could not copy session ID"));
+  };
+  return (
+    <IconButton
+      accessibilityLabel={copied ? gt("Copied") : gt("Copy native session ID")}
+      icon={copied ? "checkmark" : "doc.on.doc"}
+      onPress={copy}
+    />
+  );
+}
+
+function InspectorRows(props: {
+  readonly rows: ReadonlyArray<{
+    readonly id: string;
+    readonly label: string;
+    readonly value: string;
+    readonly copyable?: boolean;
+  }>;
+}) {
+  return (
+    <View className="gap-2">
+      {props.rows.map((row) => (
+        <View key={row.id} className="flex-row items-start gap-3">
+          <Text className="min-w-0 flex-[2] text-sm text-foreground-muted">{row.label}</Text>
+          <View className="min-w-0 flex-[3] flex-row items-center gap-1">
+            <Text selectable={row.copyable === true} className="min-w-0 flex-1 text-sm">
+              {row.value}
+            </Text>
+            {row.copyable ? <CopySessionId key={row.value} value={row.value} /> : null}
+          </View>
+        </View>
+      ))}
+    </View>
+  );
+}
+
+export function AgentInspector(props: {
+  readonly threadRef: ScopedThreadRef;
+  readonly projectPath: string | null;
+  readonly compactDisabled: boolean;
+  readonly onSendCommand: (text: string) => Promise<MessageId | null>;
+}) {
+  const gt = useGT();
+  const resolve = useMessages();
+  const locale = useLocale();
+  const { panel, compactTarget } = useMobileAgentPanel(props.threadRef, props.projectPath);
+  const [submitting, setSubmitting] = useState(false);
+  const canCompact =
+    panel?.context.manualCompaction === true &&
+    !props.compactDisabled &&
+    !submitting &&
+    agentPanelMatchesSelection(panel.session.selection, compactTarget);
+  const compact = async () => {
+    if (!canCompact) return;
+    setSubmitting(true);
+    try {
+      await props.onSendCommand("/compact");
+    } catch {
+      Dialog.alert(gt("Failed to compact context."));
+    }
+    setSubmitting(false);
+  };
+
+  const rows = panel === null ? null : presentAgentPanel(panel, locale, resolve);
+  return (
+    <>
+      <AppBar title={gt("Agent")} />
+      <ScreenScrollView
+        contentInsetAdjustmentBehavior="automatic"
+        contentContainerClassName="px-4 pb-8"
+        className="flex-1 bg-screen"
+      >
+        {rows === null ? (
+          <Text className="py-4 text-sm text-foreground-muted">
+            {gt("Agent details are unavailable.")}
+          </Text>
+        ) : (
+          <>
+            <InspectorSection title={gt("Session")}>
+              <InspectorRows rows={rows.sessionRows} />
+            </InspectorSection>
+            <InspectorSection
+              title={gt("Context")}
+              action={
+                panel?.context.manualCompaction === true ? (
+                  <Button
+                    label={gt("Compact now")}
+                    disabled={!canCompact}
+                    loading={submitting}
+                    size="compact"
+                    onPress={compact}
+                  />
+                ) : null
+              }
+            >
+              {rows.contextMeter.used === null ? null : (
+                <View
+                  accessibilityElementsHidden
+                  importantForAccessibility="no-hide-descendants"
+                  className="relative h-1 rounded-full bg-subtle-strong"
+                >
+                  <View
+                    className="h-full rounded-full bg-foreground/65"
+                    style={{ width: `${rows.contextMeter.used}%` }}
+                  />
+                  {rows.contextMeter.ticks.map((tick) => (
+                    <View
+                      key={tick}
+                      className="absolute -top-0.5 h-2 w-px bg-foreground"
+                      style={{ left: `${tick}%` }}
+                    />
+                  ))}
+                </View>
+              )}
+              <InspectorRows rows={rows.contextRows} />
+            </InspectorSection>
+            <InspectorSection title={gt("Stats")}>
+              <View className="gap-2">
+                <View
+                  accessibilityElementsHidden
+                  importantForAccessibility="no-hide-descendants"
+                  className="flex-row gap-2"
+                >
+                  <View className="flex-[1.1]" />
+                  <Text className="min-w-0 flex-1 font-t3-medium text-xs text-foreground-muted">
+                    {gt("Recorded totals")}
+                  </Text>
+                  <Text className="min-w-0 flex-1 font-t3-medium text-xs text-foreground-muted">
+                    {gt("Last turn")}
+                  </Text>
+                </View>
+                {rows.statsRows.map(({ id, label, total, last }) => (
+                  <View
+                    key={id}
+                    accessible
+                    accessibilityLabel={gt("{label}. Recorded totals {total}. Last turn {last}.", {
+                      label,
+                      total,
+                      last,
+                    })}
+                    className="flex-row items-start gap-2"
+                  >
+                    <Text className="min-w-0 flex-[1.1] text-xs text-foreground-muted">
+                      {label}
+                    </Text>
+                    <Text className="min-w-0 flex-1 text-xs tabular-nums">{total}</Text>
+                    <Text className="min-w-0 flex-1 text-xs tabular-nums">{last}</Text>
+                  </View>
+                ))}
+              </View>
+              {rows.statsNotes.map((note) => (
+                <Text key={note} className="text-xs text-foreground-muted">
+                  {note}
+                </Text>
+              ))}
+            </InspectorSection>
+          </>
+        )}
+      </ScreenScrollView>
+    </>
+  );
+}

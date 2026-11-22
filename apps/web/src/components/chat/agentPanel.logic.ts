@@ -2,7 +2,7 @@ import {
   selectAgentPanel,
   selectAgentPanelThreadCosts,
   type AgentPanelConfig,
-} from "@t3tools/client-runtime/state/agent-panel";
+} from "@t3tools/client-runtime/state/threads";
 import type { ScopedThreadRef } from "@t3tools/contracts";
 
 import { useQuietThreadProjection, useQuietThreadShell } from "../../state/entities";
