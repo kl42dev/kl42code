@@ -47,12 +47,10 @@ const make = Effect.gen(function* () {
   const path = yield* Path.Path;
   const env = yield* HostProcess.Environment;
   const managed = env[SERVICE_LAUNCHER_CONTEXT_ENV] !== undefined;
-  const runtimeDir = path.join(config.baseDir, "runtime");
 
   const consumeDesktopMarker = Effect.fn("shutdownIntent.consumeDesktopMarker")(function* (
-    name: string,
+    markerPath: string,
   ) {
-    const markerPath = path.join(runtimeDir, name);
     const marker = yield* fs.stat(markerPath).pipe(Effect.option);
     if (Option.isNone(marker)) return false;
     yield* fs.remove(markerPath).pipe(Effect.ignore);
@@ -67,8 +65,13 @@ const make = Effect.gen(function* () {
   // The tunnel finalizer and the provider shutdown path share the result of consuming the markers.
   return yield* Effect.cached(
     Effect.gen(function* (): Effect.fn.Return<ShutdownDisposition> {
-      const desktopUpdate = yield* consumeDesktopMarker(DESKTOP_UPDATE_RESTART_MARKER_FILE);
-      const desktopQuit = yield* consumeDesktopMarker(desktopQuitMarkerFile(process.pid));
+      const runtimeDir = path.join(config.baseDir, "runtime");
+      const desktopUpdate = yield* consumeDesktopMarker(
+        path.join(runtimeDir, DESKTOP_UPDATE_RESTART_MARKER_FILE),
+      );
+      const desktopQuit = yield* consumeDesktopMarker(
+        path.join(runtimeDir, desktopQuitMarkerFile(process.pid)),
+      );
       if (desktopUpdate) return "update";
       const serviceStopping = yield* fs
         .exists(path.join(runtimeDir, SERVICE_STOP_MARKER_FILE))
