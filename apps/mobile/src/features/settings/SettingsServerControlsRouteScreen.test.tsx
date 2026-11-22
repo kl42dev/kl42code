@@ -143,6 +143,10 @@ vi.mock("./settings-environment-filter", () => ({
       },
     ],
     selectedProjectKey: mocks.projectSelected ? "project" : null,
+    selectedProjectGroup: mocks.projectSelected ? { key: "project", label: "Project" } : undefined,
+    selectedProjectMembers: mocks.projectSelected
+      ? mocks.targets.map((target) => ({ environmentId: target.environmentId, id: "project" }))
+      : [],
   }),
 }));
 

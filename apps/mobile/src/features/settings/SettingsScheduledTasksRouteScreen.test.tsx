@@ -111,6 +111,7 @@ vi.mock("./settings-environment-filter", () => ({
     ],
     selectedProjectKey: null,
     projectGroups: [],
+    selectedProjectMembers: [],
   }),
 }));
 vi.mock("../../lib/modelOptions", () => ({

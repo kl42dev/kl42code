@@ -1,4 +1,5 @@
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+import type { ScopedProjectRef } from "@t3tools/contracts";
 
 import { useGT, useMessages } from "gt-react-native";
 
@@ -17,6 +18,7 @@ import {
 } from "./ThreadGitControls";
 import { useThreadHeaderTitle } from "./ThreadHeaderTitle";
 import { useThreadActivePromptsControl } from "./useThreadActivePromptsMenu";
+import { useThreadProjectHeaderItems } from "./useThreadProjectHeaderItems";
 
 export function ThreadHeader(props: {
   readonly title: string;
@@ -26,6 +28,8 @@ export function ThreadHeader(props: {
   readonly gitControls: ThreadGitControlsProps;
   readonly onReturnToThread?: () => void;
   readonly draft?: boolean;
+  /** The project the thread or draft belongs to; null for one this client can't place. */
+  readonly projectRef: ScopedProjectRef | null;
   readonly hasThreadCwd: boolean;
   /** A saved thread's folder; drafts have no pins. */
   readonly threadCwd?: string | null;
@@ -43,6 +47,7 @@ export function ThreadHeader(props: {
     thread: props.thread,
     cwd: props.threadCwd ?? null,
   });
+  const project = useThreadProjectHeaderItems(props.projectRef);
   const filesVisible = props.inspectorMode === "files" && panes.auxiliaryPaneVisible;
   const actions: AppBarAction[] = [
     ...(props.hasThreadCwd
@@ -58,8 +63,11 @@ export function ThreadHeader(props: {
         ]
       : []),
     ...(activePrompts.action ? [activePrompts.action] : []),
+    ...(project.action ? [project.action] : []),
   ];
-  const menus = [gitMenu, terminalMenu].filter((menu): menu is AppBarMenu => menu !== null);
+  const menus = [gitMenu, terminalMenu, project.menu].filter(
+    (menu): menu is AppBarMenu => menu !== null,
+  );
   const { titleContent, customSnoozeSheet } = useThreadHeaderTitle(props);
 
   return (

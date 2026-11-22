@@ -204,12 +204,17 @@ export function useThreadActionMenu(input: {
               candidate.environmentId === thread.environmentId && candidate.id === thread.projectId,
           );
           if (!project) return;
-          const projectKey =
-            logicalProjectKeyByPhysicalKey.get(derivePhysicalProjectKey(project)) ??
-            deriveLogicalProjectKeyFromSettings(project, projectGroupingSettings);
+          const checkout = derivePhysicalProjectKey(project);
+          // The thread's own checkout, which a sibling on the same machine would otherwise share.
           void router.navigate({
-            to: "/projects/$projectKey",
-            params: { projectKey },
+            to: "/settings/projects",
+            search: {
+              project:
+                logicalProjectKeyByPhysicalKey.get(checkout) ??
+                deriveLogicalProjectKeyFromSettings(project, projectGroupingSettings),
+              machine: project.environmentId,
+              checkout,
+            },
           });
           return;
         }

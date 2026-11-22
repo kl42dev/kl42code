@@ -51,13 +51,15 @@ export function useScheduledTaskDestinationLabel(
 
 /** The form draft lives in an atom, so it survives while its native picker routes are on top. */
 export function useScheduledTaskEditor() {
-  const { selectedTargets, selectedProjectKey, projectGroups } = useSettingsEnvironmentFilter();
-  const selectedGroup = projectGroups.find((group) => group.key === selectedProjectKey);
+  const { selectedTargets, selectedProjectKey, selectedProjectMembers } =
+    useSettingsEnvironmentFilter();
   const configs = useServerConfigs();
   const projects = useProjects();
   const defaultTarget = settingsTargetsForProject(
     selectedTargets,
-    selectedProjectKey === null ? null : selectedGroup,
+    selectedProjectKey === null
+      ? null
+      : { members: selectedProjectMembers.map((project) => ({ project })) },
   )[0];
   const draftForEnvironment = useCallback(
     (environmentId: EnvironmentId) => {
@@ -66,9 +68,8 @@ export function useScheduledTaskEditor() {
       );
       const project =
         environmentProjects.find((project) =>
-          selectedGroup?.members.some(
-            (member) =>
-              member.project.environmentId === environmentId && member.project.id === project.id,
+          selectedProjectMembers.some(
+            (member) => member.environmentId === environmentId && member.id === project.id,
           ),
         ) ??
         environmentProjects.find(
@@ -80,7 +81,7 @@ export function useScheduledTaskEditor() {
         scheduledTaskDefaultModel(configs.get(environmentId) ?? null, project ?? null),
       );
     },
-    [configs, projects, selectedGroup],
+    [configs, projects, selectedProjectMembers],
   );
   // Direct links can open the new-task form before environments have connected.
   const defaultEditor = useMemo(

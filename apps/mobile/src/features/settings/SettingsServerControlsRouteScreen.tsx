@@ -193,13 +193,13 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
   const environmentMenu = useSettingsEnvironmentMenu();
   const insets = useSafeAreaInsets();
   const navigation = useNavigation();
-  const { selectedTargets, projectGroups, selectedProjectKey } = useSettingsEnvironmentFilter();
-  const selectedProject = projectGroups.find((group) => group.key === selectedProjectKey);
+  const { selectedTargets, selectedProjectKey, selectedProjectGroup, selectedProjectMembers } =
+    useSettingsEnvironmentFilter();
   const writableEnvironments = useEnvironmentsWithScope(selectedTargets, AuthSettingsWriteScope);
   const projectSelected = selectedProjectKey !== null;
   const targets = resolveMobileSettingsTargets(
     selectedTargets,
-    projectSelected ? (selectedProject?.members.map((member) => member.project) ?? []) : null,
+    projectSelected ? selectedProjectMembers : null,
   );
   const [pendingWrites, setPendingWrites] = useState(0);
   const [activePromptsSheetOpen, setActivePromptsSheetOpen] = useState(false);
@@ -318,7 +318,7 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
             <ManagedPolicyNotice targets={targets} />
             {projectSelected ? (
               <SettingsProjectOverridesSection
-                projectLabel={selectedProject?.label ?? gt("Unavailable project")}
+                projectLabel={selectedProjectGroup?.label ?? gt("Unavailable project")}
                 hasOverrides={targets.some((target) =>
                   PAGE_PROJECT_KEYS[props.page].some((key) => target.sources[key] === "project"),
                 )}
@@ -628,10 +628,10 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
         <ThreadActivePromptsSheet
           environmentId={reference.environment.environmentId}
           projectId={reference.projectId}
-          projectName={selectedProject?.label}
+          projectName={selectedProjectGroup?.label}
           cwd={
-            selectedProject?.members.find((member) => member.project.id === reference.projectId)
-              ?.project.workspaceRoot ?? null
+            selectedProjectMembers.find((project) => project.id === reference.projectId)
+              ?.workspaceRoot ?? null
           }
           initialScope={reference.projectId !== null ? "project" : "environment"}
           onClose={() => setActivePromptsSheetOpen(false)}

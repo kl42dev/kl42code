@@ -32,15 +32,21 @@ const REMEMBERED_SETTINGS_PAGES: ReadonlySet<string> = new Set(
   SETTINGS_PAGE_TARGETS.filter((page) => page !== "SettingsProjectOverview"),
 );
 
-export function rememberedSettingsPage(selections: WorkspaceSelections): SettingsPageTarget {
+export function rememberedSettingsPage(
+  selections: WorkspaceSelections,
+  wsConnectConfigured: boolean,
+): SettingsPageTarget {
   if (selections.settings === "SettingsMicrophone") return "SettingsVoice";
+  if (selections.settings === "SettingsWsConnect" && !wsConnectConfigured)
+    return DEFAULT_SETTINGS_PAGE;
   return selections.settings && REMEMBERED_SETTINGS_PAGES.has(selections.settings)
     ? (selections.settings as SettingsPageTarget)
     : DEFAULT_SETTINGS_PAGE;
 }
 
-/** Whether a remembered chat, pull request or issue can still be opened. */
+/** Availability of destinations saved by the workspace tabs. */
 export interface WorkspaceSelectionCheck {
+  readonly wsConnectConfigured: boolean;
   readonly thread: (selection: ThreadSelection) => boolean;
   readonly pullRequest: (selection: PullRequestSelection) => boolean;
   readonly issue: (selection: IssueSelection) => boolean;
@@ -266,7 +272,9 @@ export function workspaceTabNavigationState<
 ) {
   const overlays = options.overlays ?? [];
   if (tab === "settings") {
-    const page = options.columns ? rememberedSettingsPage(selections) : undefined;
+    const page = options.columns
+      ? rememberedSettingsPage(selections, options.check.wsConnectConfigured)
+      : undefined;
     const settings = settingsNavigationState(
       state,
       page,

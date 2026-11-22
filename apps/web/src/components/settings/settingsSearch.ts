@@ -8,6 +8,7 @@ import {
   sourceControlClients,
   type SourceControlDefinition,
 } from "@t3tools/client-runtime/source-control-clients";
+import { hasWsConnectPublicConfig } from "~/cloud/publicConfig";
 import { isWsReleaseVersion } from "@t3tools/shared/cliRelease";
 import { DEFAULT_KEYBINDINGS } from "@t3tools/shared/keybindings";
 import * as Schema from "effect/Schema";
@@ -37,6 +38,8 @@ export type SettingsPath =
   | "/settings/worktrees"
   | "/settings/connections"
   | "/settings/access"
+  | "/settings/ws-connect"
+  | "/settings/library"
   | "/settings/secrets"
   | "/settings/maintenance"
   | "/settings/labs"
@@ -120,6 +123,8 @@ export const SETTINGS_SECTION_LABELS: Readonly<Record<SettingsPath, string>> = {
   "/settings/worktrees": msg("Worktrees"),
   "/settings/connections": msg("Environments"),
   "/settings/access": msg("Sharing & access"),
+  "/settings/ws-connect": msg("WS Connect"),
+  "/settings/library": msg("Library"),
   "/settings/secrets": msg("Secrets"),
   "/settings/maintenance": msg("Maintenance"),
   "/settings/labs": msg("Labs"),
@@ -175,6 +180,8 @@ export const SETTINGS_NAV_GROUPS: ReadonlyArray<{
     paths: [
       "/settings/connections",
       "/settings/access",
+      ...(hasWsConnectPublicConfig() ? (["/settings/ws-connect"] as const) : []),
+      "/settings/library",
       ...(isSecretsFeatureEnabled ? (["/settings/secrets"] as const) : []),
     ],
   },
@@ -1366,6 +1373,14 @@ export const SETTINGS_SEARCH_ITEMS = [
     ],
   },
   {
+    id: "project-library",
+    title: msg("Local Library"),
+    to: "/settings/projects",
+    searchTerms: [
+      "agent capabilities skills import package revision selection checkout library pin t3.json lock github",
+    ],
+  },
+  {
     id: "project-repositories",
     title: msg("Repositories"),
     to: "/settings/projects",
@@ -1492,16 +1507,26 @@ export const SETTINGS_SEARCH_ITEMS = [
   {
     id: "ws-connect-account",
     title: msg("WS Connect"),
-    to: "/settings/connections",
-    searchTerms: ["account username password sign in sign out users admin"],
+    to: "/settings/ws-connect",
+    searchTerms: [
+      "account username password sign in sign out users admin team hosts roles members",
+    ],
     wsConnectOnly: true,
+  },
+  {
+    id: "library-checkouts",
+    title: msg("Project Library"),
+    to: "/settings/library",
+    searchTerms: [
+      "local library import package revision selection pin checkout t3.json lock github skills",
+    ],
   },
   {
     id: "connect-registry",
     title: msg("Connect registry"),
-    to: "/settings/connections",
+    to: "/settings/library",
     searchTerms: [
-      "library package revision publish pull import registry projects placements desired selection",
+      "library private team published packages revision publish pull import registry projects placements desired selection",
     ],
     connectRegistryOnly: true,
   },
@@ -1568,6 +1593,8 @@ const SETTINGS_CATEGORY_SCOPES: Readonly<Record<SettingsPath, SettingsSearchScop
   "/settings/worktrees": "project-defaults",
   "/settings/connections": "connections",
   "/settings/access": "connections",
+  "/settings/ws-connect": "connections",
+  "/settings/library": "connections",
   "/settings/secrets": null,
   "/settings/scheduled-tasks": null,
   "/settings/maintenance": null,

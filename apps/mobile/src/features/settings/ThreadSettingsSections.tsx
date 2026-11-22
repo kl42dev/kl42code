@@ -92,14 +92,12 @@ export function AutoSettleSettingsRows(props: {
   readonly pending: boolean;
 }) {
   const gt = useGT();
-  const { selectedTargets, projectGroups, selectedProjectKey } = useSettingsEnvironmentFilter();
-  const selectedProject = projectGroups.find((group) => group.key === selectedProjectKey);
+  const { selectedTargets, selectedProjectKey, selectedProjectMembers } =
+    useSettingsEnvironmentFilter();
   const writableEnvironments = useEnvironmentsWithScope(selectedTargets, AuthSettingsWriteScope);
   const projectSelected = selectedProjectKey !== null;
 
-  const projectMembers = projectSelected
-    ? (selectedProject?.members.map((member) => member.project) ?? [])
-    : null;
+  const projectMembers = projectSelected ? selectedProjectMembers : null;
   const displayTargets = resolveMobileSettingsTargets(
     selectedTargets.filter(supportsSharedSettingsSync),
     projectMembers,

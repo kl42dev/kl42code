@@ -2,7 +2,11 @@ import { useMessages } from "gt-react";
 import { AuthEnvironmentMaintainScope } from "@t3tools/contracts";
 
 import { usePrimaryCloudLinkState } from "~/cloud/cloudLinkState";
-import { hasCloudPublicConfig, resolveCloudPublicConfig } from "~/cloud/publicConfig";
+import {
+  hasCloudPublicConfig,
+  hasWsConnectPublicConfig,
+  resolveCloudPublicConfig,
+} from "~/cloud/publicConfig";
 import { isElectron } from "~/env";
 import { isLocalEnvironmentDisabled } from "~/localEnvironment";
 import { desktopAppIconStateAtom } from "~/state/desktopAppIcon";
@@ -75,7 +79,7 @@ export function useAvailableSettingsSearchItems() {
     hasAlternateAppIcons: (desktopAppIcon.data?.available.length ?? 0) > 0,
     localEnvironmentDisabled,
     hasCloudPublicConfig: cloudPublicConfig,
-    hasWsConnectConfig: wsConnect !== null,
+    hasWsConnectConfig: hasWsConnectPublicConfig(),
     hasConnectRegistryConfig: cloudPublicConfig || Boolean(wsConnect?.url),
     hasEnvironment,
     hasProviderSettingsEnvironment,

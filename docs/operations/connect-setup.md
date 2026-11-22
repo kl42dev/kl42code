@@ -42,9 +42,9 @@ without redirects. When the web or desktop renderer uses a separate origin, allo
 CORS for the identity and Registry routes. This setting selects password auth even when Clerk
 config is present. Only the origin belongs in build configuration.
 
-Open **Settings → Connections → WS Connect** on web or desktop, or **Settings → Environments →
-WS Connect** on mobile. Sign in with an account created by the installation administrator. The
-Connect registry opens that account's private Library. Web and desktop require signing in again
+Open **Settings → Connections → WS Connect** on web, desktop or mobile. Sign in with an account
+created by the installation administrator. **Settings → Connections → Library** then opens that
+account's Private Library in the Connect registry. Web and desktop require signing in again
 after a reload. Mobile saves its token in the device's secure storage.
 
 ## CLI OAuth application
