@@ -42,6 +42,64 @@ describe("ServerProvider", () => {
       expect(decodeServerProvider(wire)).toEqual(decoded);
     }
   });
+
+  it.each([
+    ["legacy", {}],
+    ["partial", { capabilities: { delivery: { steer: false }, skills: {} } }],
+    [
+      "advertised",
+      {
+        capabilities: {
+          delivery: { steer: true, restart: false, queue: true },
+          context: {
+            usageReporting: "live",
+            manualCompaction: true,
+            autoCompaction: { mode: "native", scope: "instance" },
+          },
+          usage: {
+            tokens: {
+              input: true,
+              output: true,
+              cacheRead: false,
+              cacheWrite: true,
+              reasoning: true,
+            },
+            costSource: "provider-reported",
+          },
+          instructions: { channel: "system", userSections: false },
+          contextFiles: { names: ["AGENTS.md"], reload: "session" },
+          tools: { introspection: "mcp" },
+          memory: { mode: "native" },
+          durability: {
+            turnsSurviveRestart: false,
+            resumesInFlightTurns: false,
+            pendingRequestsSurviveRestart: false,
+          },
+          skills: {
+            projectRoots: [".agents/skills"],
+            personalRoots: "unknown",
+            extraRoots: [{ mechanism: "test-plugin", scope: "session" }],
+            nativeDisable: "unknown",
+            builtInRecognition: "unknown",
+            pluginRecognition: "path-prefix",
+            nameRules: "frontmatter",
+          },
+          conversationRollback: true,
+        },
+      },
+    ],
+  ] as const)("preserves %s capabilities on the provider wire", (_, fields) => {
+    const codec = Schema.toCodecJson(ServerProvider);
+    const decoded = Schema.decodeSync(codec)({ ...baseProviderSnapshot, ...fields });
+    const wire = Schema.encodeSync(codec)(decoded);
+    if ("capabilities" in fields) {
+      expect(decoded.capabilities).toEqual(fields.capabilities);
+      expect(wire).toHaveProperty("capabilities", fields.capabilities);
+    } else {
+      expect(decoded).not.toHaveProperty("capabilities");
+      expect(wire).not.toHaveProperty("capabilities");
+    }
+  });
 });
 
 describe("provider status deltas", () => {
@@ -51,12 +109,19 @@ describe("provider status deltas", () => {
       models: [{ slug: "gpt", name: "GPT", isCustom: false, capabilities: null }],
       slashCommands: [{ name: "compact" }],
       skills: [{ name: "review", path: "/skills/review", enabled: true }],
+      capabilities: { delivery: { steer: true } },
     });
     const claude = decodeServerProvider({ ...baseProviderSnapshot, instanceId: "claudeAgent" });
     const previous = [codex];
     const next = [
       claude,
-      { ...codex, checkedAt: "2026-04-10T00:05:00.000Z", skills: [], message: "Checked" },
+      {
+        ...codex,
+        checkedAt: "2026-04-10T00:05:00.000Z",
+        skills: [],
+        message: "Checked",
+        capabilities: { delivery: { steer: false, queue: true } },
+      },
     ];
 
     const deltas = serverProviderDeltas(previous, next);
