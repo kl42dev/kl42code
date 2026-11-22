@@ -131,8 +131,12 @@ export class ContextFilePaths {
   async find(
     candidate: string,
     roots: ReadonlyArray<string>,
+    projectedFile?: { readonly root: string; readonly path: string },
   ): Promise<ContextFilePath | PathFailure> {
     const path = this.#path;
+    const rootFor = (target: string) =>
+      roots.find((root) => isWithinRoot(path, target, root)) ??
+      (target === projectedFile?.path ? projectedFile.root : undefined);
     let target = candidate;
     let requiresDirectory = false;
     const seen = new Set<string>();
@@ -140,7 +144,7 @@ export class ContextFilePaths {
     try {
       while (seen.size <= MAX_LINKS && !seen.has(target)) {
         seen.add(target);
-        const root = roots.find((allowed) => isWithinRoot(path, target, allowed));
+        const root = rootFor(target);
         if (root === undefined) return "outside-allowed-roots";
         if (target === root) {
           await using handle = await this.#openPhysical(root, DIRECTORY_FLAGS);
@@ -152,7 +156,7 @@ export class ContextFilePaths {
         for (const [index, part] of parts.entries()) {
           const step = await this.#step(parent, part);
           if ("redirect" in step) {
-            if (!roots.some((allowed) => isWithinRoot(path, step.redirect, allowed))) {
+            if (rootFor(step.redirect) === undefined) {
               return "outside-allowed-roots";
             }
             requiresDirectory ||= step.requiresDirectory && index === parts.length - 1;

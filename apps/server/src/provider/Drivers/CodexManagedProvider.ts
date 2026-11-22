@@ -27,7 +27,7 @@ import {
   type ProviderDriverCreateInput,
   type ProviderInstance,
 } from "@t3tools/provider-core/server/driver";
-import { codexContinuationIdentity } from "./CodexHomeLayout.ts";
+import { codexContextFilesConfig, codexContinuationIdentity } from "./CodexHomeLayout.ts";
 import { withInstanceIdentity } from "@t3tools/provider-core/server/instanceIdentity";
 import { HttpClient } from "effect/http";
 const DRIVER = ProviderDriverKind.make("codex");
@@ -306,9 +306,7 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
     enabled,
     snapshot,
     capabilityInventoryForCwd: orchestrationAdapter.readCapabilityInventory!,
-    contextFilesConfig: {
-      userConfigDir: runtime.homeLayout.effectiveHomePath ?? runtime.homeLayout.sharedHomePath,
-    },
+    contextFilesConfig: codexContextFilesConfig(runtime.homeLayout),
     orchestrationAdapter,
     textGeneration,
     auth: runtime.auth.controller,

@@ -53,6 +53,7 @@ import {
   type ProviderSnapshotSettings,
 } from "@t3tools/provider-core/server/snapshotSettings";
 import {
+  codexContextFilesConfig,
   codexContinuationIdentity,
   codexHomeLaunchArgs,
   materializeCodexShadowHome,
@@ -444,9 +445,7 @@ export const CodexDriver: ProviderDriver<
       snapshotForCwd,
       consumeResetCredit,
       capabilityInventoryForCwd: orchestrationAdapter.readCapabilityInventory!,
-      contextFilesConfig: {
-        userConfigDir: homeLayout.effectiveHomePath ?? homeLayout.sharedHomePath,
-      },
+      contextFilesConfig: codexContextFilesConfig(homeLayout),
       orchestrationAdapter,
       textGeneration,
     } satisfies ProviderInstance;

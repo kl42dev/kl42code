@@ -80,7 +80,7 @@ const make = Effect.gen(function* () {
       homeDirectory,
       platform,
       declaration: instance.contextFiles ?? UNKNOWN_CONTEXT_FILES_DECLARATION,
-      userConfigDir: instance.contextFilesConfig?.userConfigDir,
+      ...instance.contextFilesConfig,
       includeHostEntries,
     }).pipe(Effect.provideService(Path.Path, path));
 

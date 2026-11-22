@@ -55,6 +55,7 @@ import * as ProviderHostLive from "./ProviderHostLive.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 import type { AnyProviderDriver, ProviderInstance } from "@t3tools/provider-core/server/driver";
+import { resolveContextFiles } from "@t3tools/provider-core/server/contextFiles";
 
 vi.mock("@anthropic-ai/claude-agent-sdk", { spy: true });
 
@@ -369,6 +370,74 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
       const snapshot = yield* instance!.snapshot.getSnapshot;
       expect(snapshot.enabled).toBe(false);
     }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect.each(["existing", "managed"] as const)(
+    "lists the shared AGENTS.md through the %s Codex shadow home",
+    (setupMode) =>
+      Effect.gen(function* () {
+        if (yield* HostProcess.isWindows) return;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fileSystem.realPath(yield* fileSystem.makeTempDirectoryScoped());
+        const home = path.join(root, "home");
+        const sharedHome = path.join(root, "shared");
+        const shadowHome = path.join(root, "shadow");
+        const cwd = path.join(root, "workspace");
+        yield* fileSystem.makeDirectory(home);
+        yield* fileSystem.makeDirectory(sharedHome);
+        yield* fileSystem.makeDirectory(shadowHome);
+        yield* fileSystem.makeDirectory(path.join(cwd, ".git"), { recursive: true });
+        yield* fileSystem.writeFileString(path.join(sharedHome, "AGENTS.md"), "shared rules");
+        yield* fileSystem.writeFileString(path.join(sharedHome, "other.md"), "unrelated");
+        yield* fileSystem.symlink(
+          path.join(sharedHome, "AGENTS.md"),
+          path.join(shadowHome, "AGENTS.md"),
+        );
+        const instanceId = ProviderInstanceId.make("codex-shadow");
+        const { registry } = yield* makeProviderInstanceRegistry({
+          drivers: [CodexDriver],
+          configMap: {
+            [instanceId]: {
+              driver: CodexDriver.driverKind,
+              enabled: false,
+              config: makeCodexConfig({
+                setupMode,
+                homePath: sharedHome,
+                shadowHomePath: shadowHome,
+              }),
+            },
+          },
+        });
+        const instance = yield* registry.getInstance(instanceId);
+        expect(instance?.contextFiles).toBe(CodexDriver.contextFiles);
+
+        const list = resolveContextFiles({
+          cwd,
+          homeDirectory: home,
+          platform: yield* HostProcess.Platform,
+          declaration: instance!.contextFiles!,
+          ...instance!.contextFilesConfig,
+          includeHostEntries: true,
+        });
+        const result = yield* list;
+        expect(result.files).toMatchObject([
+          {
+            scope: "user",
+            path: path.join(shadowHome, "AGENTS.md"),
+            skipped: false,
+            sizeBytes: 12,
+          },
+        ]);
+        yield* fileSystem.remove(path.join(shadowHome, "AGENTS.md"));
+        yield* fileSystem.symlink(
+          path.join(sharedHome, "other.md"),
+          path.join(shadowHome, "AGENTS.md"),
+        );
+        expect((yield* list).files).toMatchObject([
+          { scope: "user", skipped: true, sizeBytes: null, skipReason: "outside-allowed-roots" },
+        ]);
+      }).pipe(Effect.provide(layerTest)),
   );
 
   it.effect("lists a blocked driver's instances as unavailable without running them", () =>

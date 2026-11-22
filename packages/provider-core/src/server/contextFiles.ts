@@ -70,6 +70,8 @@ export interface DriverContextFilesDeclaration {
 
 export interface ProviderContextFilesInstanceConfig {
   readonly userConfigDir?: string | undefined;
+  /** The shared source of same-name rule links materialized in a provider's shadow home. */
+  readonly sharedUserConfigDir?: string | undefined;
 }
 
 export const UNKNOWN_CONTEXT_FILES_DECLARATION: DriverContextFilesDeclaration = {
@@ -104,14 +106,13 @@ export interface ResolveContextFilesLimits {
   readonly maxFileBytes?: number;
 }
 
-export interface ResolveContextFilesInput {
+export interface ResolveContextFilesInput extends ProviderContextFilesInstanceConfig {
   readonly cwd: string;
   readonly projectRoot?: string | null | undefined;
   readonly homeDirectory: string;
   readonly platform: NodeJS.Platform;
   readonly declaration: DriverContextFilesDeclaration;
   readonly includeHostEntries?: boolean;
-  readonly userConfigDir?: string | undefined;
   /** Overrides `declaration.systemRoots[platform]` when provided (for isolated testing). */
   readonly systemRoots?: ReadonlyArray<string> | undefined;
   readonly limits?: ResolveContextFilesLimits | undefined;
@@ -426,6 +427,9 @@ export const resolveContextFiles = Effect.fn("contextFiles.resolve")(function* (
     const defaultConfigDir = path.resolve(home, input.declaration.defaultUserConfigDir ?? ".");
     const configDir = path.resolve(input.userConfigDir?.trim() || defaultConfigDir);
     const configDirAllowedRoots = configDir === defaultConfigDir ? [home] : [configDir];
+    const sharedConfigDir = input.sharedUserConfigDir
+      ? path.resolve(input.sharedUserConfigDir)
+      : null;
 
     const workspaceAllowedRoots = [walk.workspaceRoot];
 
@@ -496,7 +500,14 @@ export const resolveContextFiles = Effect.fn("contextFiles.resolve")(function* (
         if (target.slotKey !== null && claimedSlots.has(target.slotKey)) continue;
         if (rule.pattern.kind === "file") {
           const candidatePath = path.join(target.baseDir, rule.pattern.relativePath);
-          const candidate = await files.find(candidatePath, target.allowedRoots);
+          const projectedFile =
+            target.scope === "user" && rule.base === "config-dir" && sharedConfigDir !== null
+              ? {
+                  root: sharedConfigDir,
+                  path: path.join(sharedConfigDir, rule.pattern.relativePath),
+                }
+              : undefined;
+          const candidate = await files.find(candidatePath, target.allowedRoots, projectedFile);
           const inspected = await inspectCandidateFile(
             scan,
             candidate,
