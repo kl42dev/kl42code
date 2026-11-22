@@ -3338,6 +3338,7 @@
   "fb76406df6246b4d": "环境默认",
   "a2ec1318e1be36a5": "无法加载此环境中的技能",
   "0221bc89cd582850": "来自 {count} 个提供方的技能",
+  "b45d4b3d7eefe462": "Could not refresh",
   "3cab28407daacce5": "{count} 个仍在加载",
   "6afd3b7259fe6020": "{count} 个未及时响应",
   "81ec4181cb2b2e66": "{count} 个可能已过期",

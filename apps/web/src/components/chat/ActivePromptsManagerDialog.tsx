@@ -649,7 +649,9 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
     (activeScope === "thread" && effectiveState.hasThreadOverride && canManageCapability) ||
     (activeScope === "project" && effectiveState.projectOverride !== undefined);
 
-  const missingCount = choices.filter((choice) => choice.pinned && !choice.available).length;
+  const missingCount = choices.filter(
+    (choice) => choice.pinned && choice.delivery === "missing",
+  ).length;
   const activeCount = currentScopePins.length;
 
   const statusDescription =
@@ -851,6 +853,9 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
                   {catalogState.failed && catalogState.catalog === null
                     ? gt("Could not load the skills on this environment")
                     : gt("Skills from {count} providers", { count: catalog.instances.length })}
+                  {catalogState.failed && catalogState.catalog !== null
+                    ? ` · ${gt("Could not refresh")}`
+                    : null}
                   {pendingProviders.length > 0
                     ? ` · ${
                         catalogState.loading || catalogState.catalog === null
@@ -1268,11 +1273,13 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
                             : "secondary"
                       }
                     >
-                      {!selectedChoice.available
-                        ? gt("Missing")
-                        : selectedChoice.pinned
-                          ? gt("Active")
-                          : gt("Inactive")}
+                      {offForThread(selectedChoice)
+                        ? gt("Off", { $context: "a skill the thread's provider turned off" })
+                        : !selectedChoice.available
+                          ? gt("Missing")
+                          : selectedChoice.pinned
+                            ? gt("Active")
+                            : gt("Inactive")}
                     </Badge>
                     {deliveredByT3(selectedChoice) ? (
                       <Badge size="sm" variant="info">

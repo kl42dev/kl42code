@@ -56,7 +56,9 @@ export function ActivePromptsControl(props: {
     instanceId: shell.providerInstanceId,
   });
   const activeCount = effectiveState.effective.length;
-  const missingCount = choices.filter((choice) => choice.pinned && !choice.available).length;
+  const missingCount = choices.filter(
+    (choice) => choice.pinned && choice.delivery === "missing",
+  ).length;
 
   return (
     <>

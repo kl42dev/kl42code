@@ -51,9 +51,22 @@ const state = vi.hoisted(() => ({
   catalogCapability: false,
   extraProviders: [] as Array<Record<string, unknown>>,
   readSkillCalls: [] as Array<{ instanceId: string; skillName: string }>,
+  deleteSkillCalls: [] as Array<{
+    skillName: string;
+    expectedFileId?: string;
+    expectedRevision?: string;
+  }>,
   catalogAnswer: undefined as
-    | { promise: Promise<unknown>; resolve: (value: unknown) => void }
+    | {
+        promise: Promise<unknown>;
+        resolve: (value: unknown) => void;
+        reject: (error: unknown) => void;
+      }
     | undefined,
+  catalogResponses: [] as Array<
+    | { readonly ok: true; readonly value: ActivePromptListSkillsResult }
+    | { readonly ok: false; readonly error: unknown }
+  >,
   instructionsResponses: [] as Array<ThreadInstructionsReadResult | ThreadInstructionsReadError>,
 }));
 
@@ -102,7 +115,9 @@ function setup(overrides?: {
   state.catalogCapability = false;
   state.extraProviders = [];
   state.readSkillCalls = [];
+  state.deleteSkillCalls = [];
   state.catalogAnswer = undefined;
+  state.catalogResponses = [];
   state.instructionsResponses = [];
 }
 
@@ -188,11 +203,16 @@ vi.mock(import("~/state/server"), (async () => {
       // A real command, so the catalog flows through the shared atom as in the app.
       listActivePromptSkills: {
         label: "list",
-        run: () =>
-          Effect.promise(() => {
+        run: () => {
+          const queued = state.catalogResponses.shift();
+          if (queued !== undefined) {
+            return queued.ok ? Effect.succeed(queued.value) : Effect.fail(queued.error);
+          }
+          return Effect.promise(() => {
             state.catalogAnswer ??= Promise.withResolvers<unknown>();
             return state.catalogAnswer.promise;
-          }),
+          });
+        },
       },
       updateSettings: "updateSettings",
       readThreadInstructions: {
@@ -481,6 +501,123 @@ it("lists every provider's skills on all tabs once the server answers, and reads
     await userEvent.click(page.getByRole("tab", { name: tab }));
     await expect.element(page.getByRole("option", { name: /personal-only/ })).toBeVisible();
   }
+
+  // A failed refresh after an earlier load keeps the list and says so next to Retry.
+  state.catalogResponses = [{ ok: false, error: new Error("refresh failed") }];
+  await userEvent.click(page.getByRole("button", { name: "Refresh skills" }));
+  await expect.element(page.getByText(/Could not refresh/)).toBeVisible();
+  await expect.element(page.getByRole("button", { name: "Retry" })).toBeVisible();
+  await expect.element(page.getByRole("option", { name: /personal-only/ })).toBeVisible();
+});
+
+it("marks a provider-disabled pin as Off rather than Missing on the control and detail header", async () => {
+  await page.viewport(1200, 800);
+  setup({ threadPins: ["off-skill"] });
+  const codex = ProviderInstanceId.make("codex");
+  state.catalogCapability = true;
+  state.skills = [
+    {
+      name: "off-skill",
+      description: "Turned off in Claude",
+      path: "/home/.agents/skills/off-skill/SKILL.md",
+      scope: "user",
+      enabled: false,
+    },
+  ];
+  state.extraProviders = [
+    {
+      instanceId: codex,
+      driver: ProviderDriverKind.make("codex"),
+      enabled: true,
+      installed: true,
+      status: "ready",
+      auth: { status: "authenticated" },
+      checkedAt: "2026-11-22T00:00:00.000Z",
+      models: [],
+      slashCommands: [],
+      skills: [
+        {
+          name: "off-skill",
+          description: "Turned off in Claude",
+          path: "/home/.agents/skills/off-skill/SKILL.md",
+          scope: "user",
+          enabled: true,
+        },
+      ],
+    },
+  ];
+  state.skillBodies = {
+    "codex:off-skill": {
+      raw: "Off skill body.",
+      body: "Off skill body.",
+      filePath: "/home/.agents/skills/off-skill/SKILL.md",
+    },
+  };
+  state.catalogResponses = [
+    {
+      ok: true,
+      value: {
+        skills: [
+          {
+            name: "off-skill",
+            copies: [
+              {
+                origin: "provider",
+                id: "file:/home/.agents/skills/off-skill/SKILL.md",
+                path: "/home/.agents/skills/off-skill/SKILL.md",
+                scope: "personal",
+                enabled: true,
+                instanceIds: [instanceId, codex],
+                listings: [
+                  {
+                    instanceId,
+                    name: "off-skill",
+                    path: "/home/.agents/skills/off-skill/SKILL.md",
+                    enabled: false,
+                  },
+                  {
+                    instanceId: codex,
+                    name: "off-skill",
+                    path: "/home/.agents/skills/off-skill/SKILL.md",
+                    enabled: true,
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+        instances: [
+          { instanceId, status: "ready" },
+          { instanceId: codex, status: "ready" },
+        ],
+      },
+    },
+  ];
+  await using screen = await render(
+    <ActivePromptsControl
+      environmentId={environmentId}
+      threadId={threadId}
+      projectId={projectId}
+      projectName="Demo"
+      gitCwd="/repo-off"
+    />,
+    { router: false },
+  );
+
+  // Trigger shows "1 on" without a warning missing-count badge.
+  const trigger = screen.getByRole("button", { name: "Active prompts" });
+  await expect.element(trigger.getByText("1 on")).toBeVisible();
+  expect(trigger.getByText("1", { exact: true }).elements()).toHaveLength(0);
+
+  await userEvent.click(trigger);
+  await expect.element(page.getByText("Skills from 2 providers")).toBeVisible();
+  expect(page.getByText("1 missing").elements()).toHaveLength(0);
+  const heading = page.getByRole("heading", { name: "off-skill" });
+  await expect.element(heading).toBeVisible();
+  // Detail header badge says Off, never Missing.
+  const headerBadges = heading.element().parentElement?.textContent ?? "";
+  expect(headerBadges).toContain("Off");
+  expect(headerBadges).not.toContain("Missing");
 });
 
 it("shows T3 instructions in the thread detail pane and clears selection on scope changes", async () => {

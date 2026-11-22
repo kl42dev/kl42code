@@ -728,6 +728,9 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
                       catalogState.failed && catalogState.catalog === null
                         ? gt("Could not load the skills on this environment")
                         : gt("Skills from {count} providers", { count: catalog.instances.length }),
+                      catalogState.failed && catalogState.catalog !== null
+                        ? gt("Could not refresh")
+                        : null,
                       pendingCount === 0
                         ? null
                         : catalogState.loading || catalogState.catalog === null
