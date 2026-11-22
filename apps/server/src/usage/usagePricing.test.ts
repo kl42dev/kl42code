@@ -93,6 +93,46 @@ describe("usage pricing", () => {
     expect(
       price({ turnTokenUsage: { ...lastTurn.turnTokenUsage, localCommand: true } }),
     ).toBeUndefined();
+    expect(
+      price({ turnTokenUsage: { ...lastTurn.turnTokenUsage, usageStatus: "partial" } }),
+    ).toBeUndefined();
+  });
+
+  it("does not apply a per-request context tier to a provider turn total", () => {
+    const model = "long-context-model";
+    const table = parseRateTable({
+      [model]: {
+        ...rate(2e-6, 0.2e-6),
+        input_cost_per_token_above_272k_tokens: 4e-6,
+        output_cost_per_token_above_272k_tokens: 20e-6,
+      },
+    });
+    const usage = {
+      usageScope: "main_agent",
+      usageStatus: "complete",
+      hasSubagents: false,
+      inputTokens: 400_000,
+      cachedInputTokens: 300_000,
+      outputTokens: 5_000,
+    } as const;
+    expect(priceProviderTurn(table, { model, turnTokenUsage: usage })).toBeUndefined();
+    expect(
+      priceProviderTurn(table, {
+        model,
+        turnTokenUsage: { ...usage, inputTokens: 272_000, cachedInputTokens: 250_000 },
+      }),
+    ).toMatchObject({ source: "modelPriced", currency: "USD" });
+
+    const overrides = createOverrideRateTable({
+      [model]: {
+        inputCostPerMillionTokens: 2,
+        outputCostPerMillionTokens: 10,
+        cacheReadCostPerMillionTokens: 0.2,
+      },
+    });
+    expect(
+      priceProviderTurn(table, { model, turnTokenUsage: usage }, { overrides })?.amount,
+    ).toBeCloseTo(0.31);
   });
 
   it("prices Cursor cache savings at the base model rate", () => {

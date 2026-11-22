@@ -419,8 +419,7 @@ export function priceProviderTurn(
   if (turn.cost !== undefined) return turn.cost;
   const usage = turn.turnTokenUsage;
   if (
-    usage?.inputTokens === undefined ||
-    usage.outputTokens === undefined ||
+    usage?.usageStatus !== "complete" ||
     usage.localCommand === true ||
     (usage.models?.length ?? 0) > 1
   ) {
@@ -434,27 +433,27 @@ export function priceProviderTurn(
   const cacheCreationTokens = usage.cacheCreationTokens ?? 0;
   const uncachedInputTokens = usage.inputTokens - cachedInputTokens - cacheCreationTokens;
   if (uncachedInputTokens < 0) return undefined;
-  const priced = priceUsage(
-    table,
-    {
-      model: alias ?? model,
-      ...(rateModel === undefined ? {} : { rateModel }),
-      speed: options.speed ?? "standard",
-      reportedCostUsd: null,
-      totals: {
-        uncachedInputTokens,
-        cachedInputTokens,
-        cacheCreationTokens,
-        outputTokens: usage.outputTokens,
-        reasoningTokens: usage.reasoningTokens ?? 0,
-      },
+  const record: PricedRecord = {
+    model: alias ?? model,
+    ...(rateModel === undefined ? {} : { rateModel }),
+    speed: options.speed ?? "standard",
+    reportedCostUsd: null,
+    totals: {
+      uncachedInputTokens,
+      cachedInputTokens,
+      cacheCreationTokens,
+      outputTokens: usage.outputTokens,
+      reasoningTokens: usage.reasoningTokens ?? 0,
     },
-    options.overrides,
-  );
-  return priced.costSource === "modelPriced" &&
-    Number.isFinite(priced.costUsd) &&
-    priced.costUsd >= 0
-    ? { amount: priced.costUsd, currency: "USD", source: "modelPriced" }
+  };
+  const rate = options.overrides?.get(record.model.trim()) ?? recordRate(table, record);
+  // Turn counters sum requests, so they only establish the base rate below every threshold.
+  if (rate === null || rate.contextTiers.some((tier) => usage.inputTokens > tier.thresholdTokens)) {
+    return undefined;
+  }
+  const amount = sumCategories(costByCategory(record, ratesAt(rate, record.speed, record.totals)));
+  return Number.isFinite(amount) && amount >= 0
+    ? { amount, currency: "USD", source: "modelPriced" }
     : undefined;
 }
 
