@@ -15,7 +15,7 @@ import { View } from "react-native";
 import { AppText as Text } from "../../../components/ui/AppText";
 import { Button } from "../../../components/ui/Button";
 import { SegmentedControl } from "../../../components/ui/SegmentedControl";
-import { hasWsConnectPublicConfig } from "../../cloud/publicConfig";
+import { isWsConnectAvailable } from "../../cloud/publicConfig";
 
 function useAvailabilityText() {
   const gt = useGT();
@@ -200,9 +200,7 @@ export function ConnectRegistryStatus(props: {
     props.state.error === props.state.refreshError;
   const openSignIn = () =>
     navigation.dispatch(
-      CommonActions.navigate(
-        hasWsConnectPublicConfig() ? "SettingsWsConnect" : "SettingsEnvironments",
-      ),
+      CommonActions.navigate(isWsConnectAvailable() ? "SettingsWsConnect" : "SettingsEnvironments"),
     );
   return (
     <View className="gap-2">

@@ -1,8 +1,11 @@
 import { useAtomValue } from "@effect/atom-react";
 import {
   type WsConnectAccountState,
+  type WsConnectAddressSettings,
   type WsConnectSessionController,
   wsConnectAccountAtom,
+  wsConnectAddressAtom,
+  wsConnectOriginAtom,
 } from "@t3tools/client-runtime/relay";
 import { WS_CONNECT_PASSWORD_MAX_BYTES } from "@t3tools/contracts/wsConnectAuth";
 import { useGT } from "gt-react-native";
@@ -11,15 +14,16 @@ import { View } from "react-native";
 
 import { AppText as Text, AppTextInput } from "../../../components/ui/AppText";
 import { Button } from "../../../components/ui/Button";
+import * as Dialog from "../../../components/ui/Dialog";
 import { I18nProvider } from "../../../i18n/I18nProvider";
-import { hasWsConnectPublicConfig } from "../../cloud/publicConfig";
-import { wsConnectController } from "../../cloud/wsConnect";
+import { isWsConnectAvailable } from "../../cloud/publicConfig";
+import { wsConnectAddressController, wsConnectController } from "../../cloud/wsConnect";
 import { SettingsSection } from "./SettingsSection";
 import { TeamHostManagement } from "./TeamHostManagement";
 import { TeamHostMemberPanel } from "./TeamHostMemberPanel";
 
 export function WsConnectAccountSettings() {
-  if (!hasWsConnectPublicConfig()) return null;
+  if (!isWsConnectAvailable()) return null;
   return (
     <I18nProvider>
       <AccountSection />
@@ -29,24 +33,145 @@ export function WsConnectAccountSettings() {
 
 function AccountSection() {
   const gt = useGT();
+  const address = useAtomValue(wsConnectAddressAtom);
+  const origin = useAtomValue(wsConnectOriginAtom);
+  const state = useAtomValue(wsConnectAccountAtom);
   return (
     <SettingsSection title={gt("WS Connect")}>
       <View className="gap-4 p-4">
-        {wsConnectController ? (
-          <AccountPanel controller={wsConnectController} />
+        {address ? (
+          <RelayAddressForm settings={address} />
         ) : (
-          <Text accessibilityRole="alert" className="text-sm text-danger-foreground">
-            {gt("WS Connect requires an HTTPS origin.")}
+          <Text accessibilityLiveRegion="polite" className="text-sm text-foreground-muted">
+            {gt("Loading relay address…")}
           </Text>
         )}
+        {origin ? (
+          <AccountPanel
+            key={origin}
+            controller={wsConnectController}
+            origin={origin}
+            state={state}
+          />
+        ) : null}
+        <AccountStatus state={state} onRestoreRetry={wsConnectController.refreshSession} />
       </View>
     </SettingsSection>
   );
 }
 
-function AccountPanel({ controller }: { readonly controller: WsConnectSessionController }) {
+function RelayAddressForm({ settings }: { readonly settings: WsConnectAddressSettings }) {
   const gt = useGT();
-  const state = useAtomValue(wsConnectAccountAtom);
+  const [draft, setDraft] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<"invalid" | "failed" | null>(null);
+  const value = draft ?? settings.override ?? "";
+  const canSave = !busy && value !== (settings.override ?? "");
+  const label = gt("Relay address");
+
+  async function change(value: string) {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    const result = await wsConnectAddressController.change(
+      value,
+      (previous, next) =>
+        new Promise((resolve) =>
+          Dialog.confirm({
+            title: label,
+            message:
+              next === null
+                ? gt(
+                    "Remove the WS Connect relay address {previous}? This signs you out and disconnects Team Hosts.",
+                    { previous },
+                  )
+                : gt(
+                    "Change the WS Connect relay from {previous} to {next}? This signs you out and disconnects Team Hosts.",
+                    { previous, next },
+                  ),
+            confirmText: gt("Save address"),
+            onConfirm: () => resolve(true),
+            onCancel: () => resolve(false),
+          }),
+        ),
+    );
+    setBusy(false);
+    if (result === "saved") setDraft(null);
+    else if (result !== "cancelled") setError(result);
+  }
+
+  return (
+    <View className="gap-2 border-b border-border-subtle pb-4">
+      <Text className="text-sm font-t3-semibold text-foreground">{label}</Text>
+      <Text className="text-sm text-foreground">
+        {settings.origin ?? gt("No relay address is configured.")}
+      </Text>
+      {settings.source ? (
+        <Text className="text-xs text-foreground-muted">
+          {settings.source === "build"
+            ? gt("Using the build default.")
+            : settings.source === "configured"
+              ? gt("Using the configured default.")
+              : gt("Using your custom address.")}
+        </Text>
+      ) : null}
+      <AppTextInput
+        accessibilityLabel={label}
+        className="min-h-11 rounded-xl bg-card px-3 text-base text-foreground"
+        autoCapitalize="none"
+        autoCorrect={false}
+        keyboardType="url"
+        editable={!busy}
+        value={value}
+        onChangeText={(next) => {
+          setDraft(next);
+          setError(null);
+        }}
+        onSubmitEditing={() => {
+          if (canSave) void change(value);
+        }}
+      />
+      <View className="flex-row flex-wrap gap-2">
+        <Button
+          size="compact"
+          disabled={!canSave}
+          label={gt("Save address")}
+          onPress={() => void change(value)}
+        />
+        {settings.override !== null ? (
+          <Button
+            size="compact"
+            disabled={busy}
+            label={gt("Use default address")}
+            onPress={() => void change("")}
+          />
+        ) : null}
+      </View>
+      {error ? (
+        <Text
+          accessibilityRole="alert"
+          accessibilityLiveRegion="polite"
+          className="text-sm text-danger-foreground"
+        >
+          {error === "invalid"
+            ? gt("Enter an HTTPS origin. HTTP works only on loopback.")
+            : gt("Could not save the relay address.")}
+        </Text>
+      ) : null}
+    </View>
+  );
+}
+
+function AccountPanel({
+  controller,
+  origin,
+  state,
+}: {
+  readonly controller: WsConnectSessionController;
+  readonly origin: string;
+  readonly state: WsConnectAccountState;
+}) {
+  const gt = useGT();
   const { account, pending } = state;
   const busy = pending !== null;
   return (
@@ -71,7 +196,7 @@ function AccountPanel({ controller }: { readonly controller: WsConnectSessionCon
               controller.changePassword({ currentPassword, newPassword })
             }
           />
-          <TeamHostMemberPanel />
+          {origin.startsWith("https:") ? <TeamHostMemberPanel /> : null}
           {account.role === "admin" ? (
             <>
               <UsersPanel
@@ -88,14 +213,18 @@ function AccountPanel({ controller }: { readonly controller: WsConnectSessionCon
           ) : null}
         </View>
       ) : (
-        <AccountForm
-          busy={busy}
-          fields={["username", "password"]}
-          submitLabel={gt("Sign in")}
-          onSubmit={({ username, password }) => controller.signIn({ username, password })}
-        />
+        <View className="gap-3">
+          <Text className="text-sm text-foreground">
+            {gt("Signing in to {address}", { address: origin })}
+          </Text>
+          <AccountForm
+            busy={busy}
+            fields={["username", "password"]}
+            submitLabel={gt("Sign in")}
+            onSubmit={({ username, password }) => controller.signIn({ username, password })}
+          />
+        </View>
       )}
-      <AccountStatus state={state} onRestoreRetry={controller.refreshSession} />
     </>
   );
 }

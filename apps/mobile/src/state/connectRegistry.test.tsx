@@ -18,7 +18,7 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock("@react-navigation/native", () => ({ useIsFocused: () => mocks.focused }));
-vi.mock("../features/cloud/publicConfig", () => ({ hasConnectRegistryPublicConfig: () => true }));
+vi.mock("../features/cloud/wsConnect", () => ({ useHasConnectRegistryPublicConfig: () => true }));
 vi.mock("../lib/appState", () => ({ useAppActive: () => mocks.foreground }));
 vi.mock("../lib/runtime", () => ({ runtime: { runPromiseExit: mocks.run } }));
 vi.mock("../lib/uuid", () => ({ uuidv4: () => "unused" }));

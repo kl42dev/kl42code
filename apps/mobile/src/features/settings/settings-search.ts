@@ -23,6 +23,7 @@ const SETTINGS_SEARCH_TERMS = {
     "tailscale",
   ],
   SettingsWsConnect: [
+    msg("relay address", { $context: "settings search keyword" }),
     msg("sign in", { $context: "settings search keyword" }),
     msg("sign out", { $context: "settings search keyword" }),
     msg("password", { $context: "settings search keyword" }),

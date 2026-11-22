@@ -16,7 +16,7 @@ import { useConnectRegistryWorkflow } from "../../../state/connectRegistry";
 import { useEnvironments } from "../../../state/environments";
 import { library } from "../../../state/library";
 import { serverEnvironment } from "../../../state/server";
-import { hasConnectRegistryPublicConfig } from "../../cloud/publicConfig";
+import { useHasConnectRegistryPublicConfig } from "../../cloud/wsConnect";
 import {
   ConnectRegistryStatus,
   RegistryManagementNotice,
@@ -29,7 +29,7 @@ import { ObservationLine, SelectionEntries } from "./ProjectRegistry";
 import { SettingsSection } from "./SettingsSection";
 
 export function ConnectRegistrySettings() {
-  if (!hasConnectRegistryPublicConfig()) return null;
+  if (!useHasConnectRegistryPublicConfig()) return null;
   return (
     <I18nProvider>
       <TranslatedConnectRegistrySettings />

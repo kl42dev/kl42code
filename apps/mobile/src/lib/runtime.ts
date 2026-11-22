@@ -7,7 +7,7 @@ import { wsConnectOriginAtom } from "@t3tools/client-runtime/relay";
 
 import * as Dpop from "../features/cloud/dpop";
 import * as ManagedRelayLayer from "../features/cloud/managedRelayLayer";
-import { resolveCloudPublicConfig } from "../features/cloud/publicConfig";
+import { isWsConnectAvailable, resolveCloudPublicConfig } from "../features/cloud/publicConfig";
 import { fetchWsConnect } from "../features/cloud/wsConnectFetch";
 import * as Tracing from "../features/observability/tracing";
 import * as NativeWebSocket from "../native/nativeWebSocket";
@@ -20,7 +20,7 @@ declare const module: { readonly hot?: FoundationHotModule } | undefined;
 
 const layerHttpClient = layerRemoteHttpClient(fetch);
 const cloudConfig = resolveCloudPublicConfig();
-const layerManagedRelay = cloudConfig.wsConnect?.url
+const layerManagedRelay = isWsConnectAvailable()
   ? ManagedRelayLayer.layerRegistryOnly(() => appAtomRegistry.get(wsConnectOriginAtom)).pipe(
       Layer.provide(layerRemoteHttpClient(fetchWsConnect)),
     )

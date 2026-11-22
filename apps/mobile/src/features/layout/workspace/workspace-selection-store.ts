@@ -18,7 +18,7 @@ import { rootStackState, type RootStackNavigation } from "../../../lib/root-stac
 import { workspaceRoutesOf } from "../workspace-overlay-routes";
 import type { WorkspaceSelections } from "../../../persistence/mobile-preferences";
 import { appAtomRegistry } from "../../../state/atom-registry";
-import { hasWsConnectPublicConfig } from "../../cloud/publicConfig";
+import { isWsConnectAvailable } from "../../cloud/publicConfig";
 import { environmentPresentations } from "../../../state/presentation";
 import {
   environmentThreadShells,
@@ -116,7 +116,7 @@ function environmentRemoved(environmentId: string) {
  */
 export const workspaceSelectionCheck: WorkspaceSelectionCheck = {
   get wsConnectConfigured() {
-    return hasWsConnectPublicConfig();
+    return isWsConnectAvailable();
   },
   thread: (selection) => {
     if (environmentRemoved(selection.environmentId)) return false;

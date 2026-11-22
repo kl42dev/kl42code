@@ -1,6 +1,6 @@
 import Constants from "expo-constants";
 import { relayClerkTokenOptions } from "@t3tools/shared/relayAuth";
-import { normalizeSecureRelayUrl } from "@t3tools/shared/relayUrl";
+import { normalizeSecureRelayUrl, normalizeWsConnectUrl } from "@t3tools/shared/relayUrl";
 import * as Schema from "effect/Schema";
 
 export class CloudPublicConfigMissingError extends Schema.TaggedError<CloudPublicConfigMissingError>()(
@@ -69,7 +69,7 @@ export function resolveCloudPublicConfig(extra: ExpoExtra = Constants.expoConfig
     relay: {
       url: wsConnectUrl ? null : normalizeSecureRelayUrl(trimNonEmpty(extra?.relay?.url) ?? ""),
     },
-    wsConnect: wsConnectUrl ? { url: normalizeSecureRelayUrl(wsConnectUrl) } : null,
+    wsConnect: wsConnectUrl ? { url: normalizeWsConnectUrl(wsConnectUrl) } : null,
     observability: {
       tracesUrl: normalizeSecureUrl(extra?.observability?.tracesUrl),
       tracesDataset: trimNonEmpty(extra?.observability?.tracesDataset),
@@ -83,12 +83,8 @@ export function hasCloudPublicConfig(): boolean {
   return Boolean(config.clerk.publishableKey && config.clerk.jwtTemplate && config.relay.url);
 }
 
-export function hasWsConnectPublicConfig(): boolean {
-  return resolveCloudPublicConfig().wsConnect !== null;
-}
-
-export function hasConnectRegistryPublicConfig(): boolean {
-  return Boolean(resolveCloudPublicConfig().wsConnect?.url) || hasCloudPublicConfig();
+export function isWsConnectAvailable(): boolean {
+  return !hasCloudPublicConfig();
 }
 
 type Configured<T> = {
