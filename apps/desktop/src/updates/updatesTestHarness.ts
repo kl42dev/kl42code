@@ -236,6 +236,7 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
                 ),
           setAppIcon: () => Effect.die("unexpected app icon change"),
           setWslBackendEnabled: () => Effect.die("unexpected WSL backend toggle"),
+          setWsConnectUrl: () => Effect.die("unexpected WS Connect address change"),
           setWslDistro: () => Effect.die("unexpected WSL distro change"),
           setLocalEnvironmentEnabled: () => Effect.die("unexpected local environment toggle"),
           setWslOnly: () => Effect.die("unexpected WSL-only toggle"),

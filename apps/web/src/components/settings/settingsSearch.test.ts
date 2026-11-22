@@ -29,7 +29,7 @@ vi.mock("~/env", async (importOriginal) => ({
 
 vi.mock("~/cloud/publicConfig", async (importOriginal) => ({
   ...(await importOriginal<typeof import("~/cloud/publicConfig")>()),
-  hasWsConnectPublicConfig: () => true,
+  isWsConnectAvailable: () => true,
 }));
 
 const ITEMS: ReadonlyArray<SettingsSearchItem> = [

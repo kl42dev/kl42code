@@ -1,7 +1,8 @@
 import { Link } from "@tanstack/react-router";
 import { T, useGT } from "gt-react";
 
-import { hasConnectRegistryPublicConfig, hasWsConnectPublicConfig } from "../../cloud/publicConfig";
+import { isWsConnectAvailable } from "../../cloud/publicConfig";
+import { useHasConnectRegistryPublicConfig } from "../../cloud/wsConnect";
 import { Button } from "../ui/button";
 import { ConnectRegistrySettings } from "./ConnectRegistrySettings";
 import { SettingsPageContainer, SettingsRow, SettingsSection } from "./settingsLayout";
@@ -11,7 +12,7 @@ import { useSearchableSetting } from "./settingsSearch";
 export function LibrarySettings() {
   const gt = useGT();
   const searchableSetting = useSearchableSetting();
-  const registry = hasConnectRegistryPublicConfig();
+  const registry = useHasConnectRegistryPublicConfig();
   return (
     <SettingsPageContainer>
       <SettingsSection {...searchableSetting("library-checkouts")}>
@@ -38,7 +39,7 @@ export function LibrarySettings() {
             )}
           />
         ) : null}
-        {hasWsConnectPublicConfig() ? (
+        {isWsConnectAvailable() ? (
           <SettingsRow
             title={gt("WS Connect")}
             description={gt("Sign in to use Connect registry and Team Library.")}

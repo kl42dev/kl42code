@@ -12,6 +12,7 @@ import * as PrimaryEnvironmentHttpLayer from "../environments/primary/httpLayer"
 import * as Dpop from "../cloud/dpop";
 import * as ManagedRelayLayer from "../cloud/managedRelayLayer";
 import {
+  isWsConnectAvailable,
   relayTelemetryEnabled,
   resolveCloudPublicConfig,
   resolveRelayTracingConfig,
@@ -21,7 +22,7 @@ import { appAtomRegistry } from "../rpc/atomRegistry";
 
 const layerHttpClient = layerRemoteHttpClient((input, init) => globalThis.fetch(input, init));
 const cloudConfig = resolveCloudPublicConfig();
-const layerManagedRelay = cloudConfig.wsConnect?.url
+const layerManagedRelay = isWsConnectAvailable()
   ? ManagedRelayLayer.layerRegistryOnly(() => appAtomRegistry.get(wsConnectOriginAtom))
   : ManagedRelayLayer.layer(cloudConfig.relayUrl ?? "http://relay.invalid");
 const layerRelayTracing = RelayTracing.layer(

@@ -6,7 +6,7 @@ import {
 import { supportsLibraryPortable } from "@t3tools/client-runtime/state/libraryWorkflow";
 import { useContext, useEffect, useState, useSyncExternalStore } from "react";
 
-import { hasConnectRegistryPublicConfig } from "../cloud/publicConfig";
+import { useHasConnectRegistryPublicConfig } from "../cloud/wsConnect";
 import { runtime } from "../lib/runtime";
 import { randomUUID } from "../lib/utils";
 import { library } from "./library";
@@ -18,7 +18,7 @@ export function useConnectRegistryWorkflow(options?: {
   readonly enabled?: boolean;
 }) {
   const registry = useContext(RegistryContext);
-  const enabled = hasConnectRegistryPublicConfig() && (options?.enabled ?? true);
+  const enabled = useHasConnectRegistryPublicConfig() && (options?.enabled ?? true);
   const wantPackages = options?.include?.packages ?? true;
   const wantProjects = options?.include?.projects ?? true;
   const [workflow] = useState(() =>

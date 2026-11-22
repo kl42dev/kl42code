@@ -7,6 +7,7 @@ import {
   type DesktopUpdateChannel,
 } from "@t3tools/contracts";
 import { fromLenientJson } from "@t3tools/shared/schemaJson";
+import { normalizeWsConnectUrl } from "@t3tools/shared/relayUrl";
 import { resolveSymlinkTarget } from "@t3tools/shared/symlink";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -44,6 +45,7 @@ export interface DesktopSettings {
   readonly wslDistro: string | null;
   // Requires restart because the pool chooses its primary spec at layer initialization.
   readonly wslOnly: boolean;
+  readonly wsConnectUrl: string | null;
 }
 
 export interface DesktopSettingsChange {
@@ -85,6 +87,7 @@ export const DEFAULT_DESKTOP_SETTINGS: DesktopSettings = {
   wslBackendEnabled: false,
   wslDistro: null,
   wslOnly: false,
+  wsConnectUrl: null,
 };
 
 const DesktopWindowBoundsDocument = Schema.Struct({
@@ -114,6 +117,7 @@ const DesktopSettingsDocument = Schema.Struct({
   wslMode: optionalReadableKey(Schema.Literals(["local", "wsl"])),
   wslDistro: optionalReadableKey(Schema.NullOr(Schema.String)),
   wslOnly: optionalReadableKey(Schema.Boolean),
+  wsConnectUrl: optionalReadableKey(Schema.NullOr(Schema.String)),
 });
 
 type DesktopSettingsDocument = typeof DesktopSettingsDocument.Type;
@@ -137,6 +141,7 @@ const DesktopSettingsWriteOperation = Schema.Literals([
   "create-directory",
   "write-temporary-file",
   "replace-settings-file",
+  "persistence-disabled",
 ]);
 type DesktopSettingsWriteOperation = typeof DesktopSettingsWriteOperation.Type;
 
@@ -187,6 +192,9 @@ export class DesktopAppSettings extends Context.Service<
     readonly setWslOnly: (
       enabled: boolean,
     ) => Effect.Effect<DesktopSettingsChange, DesktopSettingsWriteError>;
+    readonly setWsConnectUrl: (
+      url: string | null,
+    ) => Effect.Effect<boolean, DesktopSettingsWriteError>;
     readonly applyWslWindowsFallback: Effect.Effect<
       DesktopSettingsChange,
       DesktopSettingsWriteError
@@ -249,6 +257,7 @@ function normalizeDesktopSettingsDocument(
     wslBackendEnabled,
     wslDistro: normalizeWslDistro(parsed.wslDistro),
     wslOnly: parsed.wslOnly === true,
+    wsConnectUrl: normalizeWsConnectUrl(parsed.wsConnectUrl ?? ""),
   };
 }
 
@@ -299,8 +308,24 @@ function toDesktopSettingsDocument(
   if (settings.wslOnly !== defaults.wslOnly) {
     document.wslOnly = settings.wslOnly;
   }
+  if (settings.wsConnectUrl !== null) {
+    document.wsConnectUrl = settings.wsConnectUrl;
+  }
 
   return document;
+}
+
+function updateWsConnectUrl(
+  url: string | null,
+  persist: (
+    update: (settings: DesktopSettings) => DesktopSettings,
+  ) => Effect.Effect<DesktopSettingsChange, DesktopSettingsWriteError>,
+) {
+  const wsConnectUrl = url === null ? null : normalizeWsConnectUrl(url);
+  if (url !== null && wsConnectUrl === null) return Effect.succeed(false);
+  return persist((settings) =>
+    settings.wsConnectUrl === wsConnectUrl ? settings : { ...settings, wsConnectUrl },
+  ).pipe(Effect.as(true));
 }
 
 function setServerExposureMode(
@@ -516,6 +541,7 @@ export const make = Effect.gen(function* () {
 
   const persist = (
     update: (settings: DesktopSettings) => DesktopSettings,
+    requirePersistence = false,
   ): Effect.Effect<DesktopSettingsChange, DesktopSettingsWriteError> =>
     SynchronizedRef.modifyEffect(settingsRef, (settings) => {
       const nextSettings = update(settings);
@@ -539,7 +565,15 @@ export const make = Effect.gen(function* () {
                   }),
                 ),
               )
-            : Effect.void,
+            : requirePersistence
+              ? Effect.fail(
+                  new DesktopSettingsWriteError({
+                    operation: "persistence-disabled",
+                    path: environment.desktopSettingsPath,
+                    cause: undefined,
+                  }),
+                )
+              : Effect.void,
         ),
         Effect.as([settingsChange(nextSettings, true), nextSettings] as const),
       );
@@ -547,6 +581,9 @@ export const make = Effect.gen(function* () {
 
   return DesktopAppSettings.of({
     get: SynchronizedRef.get(settingsRef),
+    setWsConnectUrl: Effect.fn("desktop.settings.setWsConnectUrl")((url) =>
+      updateWsConnectUrl(url, (update) => persist(update, true)),
+    ),
     load: Effect.gen(function* () {
       const settings = yield* readSettings(
         fileSystem,
@@ -651,6 +688,9 @@ export const layerTest = (initialSettings: DesktopSettings = DEFAULT_DESKTOP_SET
 
       return DesktopAppSettings.of({
         get: SynchronizedRef.get(settingsRef),
+        setWsConnectUrl: Effect.fn("desktop.settings.setWsConnectUrl")((url) =>
+          updateWsConnectUrl(url, update),
+        ),
         load: SynchronizedRef.get(settingsRef),
         setMainWindowBounds: Effect.fn("DesktopAppSettings.setMainWindowBounds")(
           function (bounds, isMaximized) {

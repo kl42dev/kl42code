@@ -3,7 +3,7 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 import * as NodeUtil from "node:util";
-import { normalizeSecureRelayUrl } from "@t3tools/shared/relayUrl";
+import { normalizeWsConnectUrl } from "@t3tools/shared/relayUrl";
 
 export interface T3CodePublicConfig {
   readonly clerkPublishableKey: string | undefined;
@@ -134,7 +134,7 @@ function resolvePublicConfig(...sources: readonly Environment[]): T3CodePublicCo
       "VITE_CLERK_CLI_OAUTH_CLIENT_ID",
     ),
     relayUrl: firstNonEmpty(sources, "T3CODE_RELAY_URL", "VITE_T3CODE_RELAY_URL"),
-    wsConnectUrl: wsConnectUrl ? (normalizeSecureRelayUrl(wsConnectUrl) ?? "invalid") : undefined,
+    wsConnectUrl: wsConnectUrl ? (normalizeWsConnectUrl(wsConnectUrl) ?? "invalid") : undefined,
     mobileOtlpTracesUrl: firstNonEmpty(
       sources,
       "T3CODE_MOBILE_OTLP_TRACES_URL",

@@ -285,6 +285,7 @@ function layerTest(input: {
     setUpdateChannel: () => Effect.die("unexpected update channel change"),
     setAppIcon: () => Effect.die("unexpected app icon change"),
     setWslBackendEnabled: () => Effect.die("unexpected WSL backend toggle"),
+    setWsConnectUrl: () => Effect.die("unexpected WS Connect address change"),
     setWslDistro: () => Effect.die("unexpected WSL distro change"),
     setWslOnly: () => Effect.die("unexpected WSL-only toggle"),
     setLocalEnvironmentEnabled: () => Effect.die("unexpected local environment toggle"),

@@ -4,6 +4,18 @@ import * as Schema from "effect/Schema";
 
 const usersPath = "/v1/ws-connect/admin/users";
 
+export const WS_CONNECT_CLIENT_CONFIG_PATH = "/api/client-config";
+export const WsConnectClientConfig = Schema.Struct({
+  wsConnectUrl: Schema.optionalKey(Schema.NullOr(Schema.String)),
+});
+export type WsConnectClientConfig = typeof WsConnectClientConfig.Type;
+
+export const DesktopWsConnectUrlSettings = Schema.Struct({
+  override: Schema.NullOr(Schema.String),
+  runtimeDefault: Schema.NullOr(Schema.String),
+});
+export type DesktopWsConnectUrlSettings = typeof DesktopWsConnectUrlSettings.Type;
+
 export const WS_CONNECT_AUTH_PATHS = {
   login: "/v1/ws-connect/auth/login",
   session: "/v1/ws-connect/auth/session",

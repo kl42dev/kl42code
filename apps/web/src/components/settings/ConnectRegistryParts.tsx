@@ -11,7 +11,7 @@ import type { ConnectRegistrySpace } from "@t3tools/contracts/connectRegistry";
 import type { LibraryRevisionFile } from "@t3tools/contracts/library";
 import { useGT } from "gt-react";
 
-import { hasWsConnectPublicConfig } from "../../cloud/publicConfig";
+import { isWsConnectAvailable } from "../../cloud/publicConfig";
 import { Button } from "../ui/button";
 import { Toggle, ToggleGroup } from "../ui/toggle-group";
 
@@ -188,9 +188,7 @@ export function ConnectRegistryStatus(props: {
     props.state.refreshError !== null &&
     props.state.refreshError.kind !== "team-unavailable" &&
     props.state.error === props.state.refreshError;
-  const signInTarget = hasWsConnectPublicConfig()
-    ? "/settings/ws-connect"
-    : "/settings/connections";
+  const signInTarget = isWsConnectAvailable() ? "/settings/ws-connect" : "/settings/connections";
   return (
     <div className="min-w-0 space-y-2">
       {statusText ? (

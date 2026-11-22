@@ -16,6 +16,7 @@ import { type ClientSettings, type QuitConfirmationMode, SnapShotShortcut } from
 import type { EditorId } from "./editor.ts";
 import { KeybindingShortcut, type PreviewForwardedShortcut } from "./keybindings.ts";
 import type {
+  DesktopWsConnectUrlSettings,
   WsConnectSessionLoadResult,
   WsConnectSessionSaveResult,
   WsConnectSessionStorageUpdate,
@@ -1162,6 +1163,9 @@ export interface DesktopBridge {
   setClientSettings: (settings: ClientSettings) => Promise<void>;
   getConnectionCatalog: () => Promise<string | null>;
   setConnectionCatalog: (catalog: string) => Promise<boolean>;
+  getWsConnectUrl?: () => DesktopWsConnectUrlSettings | undefined;
+  setWsConnectUrl?: (url: string | null) => Promise<boolean>;
+  forgetWsConnectSession?: () => Promise<WsConnectSessionSaveResult>;
   getWsConnectSession?: (origin: string) => Promise<WsConnectSessionLoadResult>;
   setWsConnectSession?: (
     input: WsConnectSessionStorageUpdate,

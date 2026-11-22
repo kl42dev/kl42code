@@ -279,31 +279,35 @@ describe("DesktopWsConnectSessionStore", () => {
     ),
   );
 
-  it.effect("keeps the last encrypted file while a protected store is unavailable", () =>
-    withStore((behavior) =>
-      Effect.gen(function* () {
-        const store = yield* DesktopWsConnectSessionStore.DesktopWsConnectSessionStore;
-        const environment = yield* DesktopEnvironment.DesktopEnvironment;
-        const fileSystem = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const sessionPath = path.join(
-          yield* DesktopUserData.resolveUserDataPath(environment),
-          "ws-connect-session.json",
-        );
+  it.effect(
+    "keeps the last encrypted file while a protected store is locked until it is discarded",
+    () =>
+      withStore((behavior) =>
+        Effect.gen(function* () {
+          const store = yield* DesktopWsConnectSessionStore.DesktopWsConnectSessionStore;
+          const environment = yield* DesktopEnvironment.DesktopEnvironment;
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const sessionPath = path.join(
+            yield* DesktopUserData.resolveUserDataPath(environment),
+            "ws-connect-session.json",
+          );
 
-        yield* store.set({ operation: "save", origin, token: validToken });
-        const previous = yield* fileSystem.readFileString(sessionPath);
+          yield* store.set({ operation: "save", origin, token: validToken });
+          const previous = yield* fileSystem.readFileString(sessionPath);
 
-        yield* Ref.set(behavior, { available: false, failEncrypt: false, failDecrypt: false });
-        assert.deepStrictEqual(yield* store.get(origin), { status: "launchOnly" });
-        assert.equal(
-          yield* store.set({ operation: "save", origin, token: validToken }),
-          "launchOnly",
-        );
-        assert.isTrue(yield* fileSystem.exists(sessionPath));
-        assert.isTrue((yield* fileSystem.readFileString(sessionPath)) === previous);
-      }),
-    ),
+          yield* Ref.set(behavior, { available: false, failEncrypt: false, failDecrypt: false });
+          assert.deepStrictEqual(yield* store.get(origin), { status: "launchOnly" });
+          assert.equal(
+            yield* store.set({ operation: "save", origin, token: validToken }),
+            "launchOnly",
+          );
+          assert.isTrue(yield* fileSystem.exists(sessionPath));
+          assert.isTrue((yield* fileSystem.readFileString(sessionPath)) === previous);
+          assert.equal(yield* store.forget, "saved");
+          assert.isFalse(yield* fileSystem.exists(sessionPath));
+        }),
+      ),
   );
 
   it.effect("reports a redacted status when stale storage cannot be removed", () =>

@@ -4,9 +4,10 @@ import ReactDOM from "react-dom/client";
 import "@fontsource-variable/inter";
 import "./index.css";
 
-import { hasCloudPublicConfig } from "./cloud/publicConfig";
-import { wsConnectController } from "./cloud/wsConnect";
+import { hasCloudPublicConfig, isWsConnectAvailable } from "./cloud/publicConfig";
+import { wsConnectAddressController, wsConnectController } from "./cloud/wsConnect";
 import { isElectron } from "./env";
+import { isGuestPage } from "./guestPage";
 import { startAppServices } from "./appInit";
 import { AppRoot } from "./AppRoot";
 import { whenLocaleReady } from "./i18n/runtime";
@@ -14,10 +15,11 @@ import { reloadOnceForChunkLoadError } from "./lib/chunkReloadGuard";
 
 const router = startAppServices();
 
-if (wsConnectController) {
-  const { refreshSession } = wsConnectController;
-  void refreshSession();
-  window.addEventListener("focus", () => void refreshSession());
+if (isWsConnectAvailable() && !isGuestPage()) {
+  const refresh = () =>
+    void wsConnectAddressController.load().then(wsConnectController.refreshSession);
+  refresh();
+  window.addEventListener("focus", refresh);
 }
 
 const clerkPublishableKey = import.meta.env.VITE_CLERK_PUBLISHABLE_KEY as string | undefined;

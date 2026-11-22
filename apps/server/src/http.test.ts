@@ -4,6 +4,7 @@ import * as NodeHttpPlatform from "@effect/platform-node/NodeHttpPlatform";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Context from "effect/Context";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -27,6 +28,7 @@ import { ORCHESTRATION_PROTOCOL_HEADER } from "@t3tools/contracts";
 import { FILE_PREVIEW_SCROLL_SCRIPT } from "@t3tools/shared/htmlRender";
 
 import * as ServerConfig from "./config.ts";
+import * as ServerSettings from "./serverSettings.ts";
 
 import { assetResponseHeaders, assetFileResponse, downloadContentDisposition } from "./http.ts";
 import * as ServerHttp from "./http.ts";
@@ -172,6 +174,43 @@ describe("browser API CORS", () => {
       await dispose();
     }
   });
+});
+
+describe("public WS Connect client config", () => {
+  it.each([
+    ["https://SETTINGS.example.test/", "https://env.example.test", "https://settings.example.test"],
+    ["https://settings.example.test/path", "http://127.0.0.1:8940", "http://127.0.0.1:8940"],
+    [undefined, "http://insecure.example.test", null],
+  ] as const)(
+    "serves only the normalized relay address from %s / %s",
+    async (wsConnectUrl, environment, expected) => {
+      const layer = ServerHttp.layerWsConnectClientConfigRoute.pipe(
+        Layer.provideMerge(
+          ServerSettings.ServerSettingsService.layerTest(
+            wsConnectUrl === undefined ? {} : { wsConnectUrl },
+          ),
+        ),
+        Layer.provide(
+          ConfigProvider.layer(
+            ConfigProvider.fromEnv({ env: { T3CODE_WS_CONNECT_URL: environment } }),
+          ),
+        ),
+      );
+      const { handler, dispose } = HttpRouter.toWebHandler(layer, { disableLogger: true });
+      try {
+        const response = await handler(
+          new Request(
+            "https://backend.example.test/api/client-config?wsConnectUrl=https://other.example.test",
+          ),
+        );
+        expect(response.status).toBe(200);
+        expect(response.headers.get("cache-control")).toBe("no-store");
+        expect(await response.json()).toEqual({ wsConnectUrl: expected });
+      } finally {
+        await dispose();
+      }
+    },
+  );
 });
 
 describe("untraced requests", () => {

@@ -81,6 +81,7 @@ export class DesktopWsConnectSessionStore extends Context.Service<
     readonly set: (
       input: WsConnectSessionStorageUpdate,
     ) => Effect.Effect<WsConnectSessionSaveResult, DesktopWsConnectSessionStoreError>;
+    readonly forget: Effect.Effect<WsConnectSessionSaveResult, DesktopWsConnectSessionStoreError>;
   }
 >()("@t3tools/desktop/app/DesktopWsConnectSessionStore") {}
 
@@ -233,6 +234,7 @@ export const make = Effect.gen(function* () {
   });
 
   return DesktopWsConnectSessionStore.of({
+    forget: lock.withPermit(sessionPath.pipe(Effect.flatMap(removeSession))),
     get: Effect.fn("desktop.wsConnectSessionStore.get")(function* (
       origin: string,
     ): Effect.fn.Return<WsConnectSessionLoadResult, DesktopWsConnectSessionStoreError> {
