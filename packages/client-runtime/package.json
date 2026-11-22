@@ -183,6 +183,10 @@
       "types": "./src/platform/index.ts",
       "default": "./src/platform/index.ts"
     },
+    "./thread-instructions": {
+      "types": "./src/threadInstructions.ts",
+      "default": "./src/threadInstructions.ts"
+    },
     "./providerSkills": {
       "types": "./src/providerSkills.ts",
       "default": "./src/providerSkills.ts"

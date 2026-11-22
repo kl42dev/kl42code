@@ -8,7 +8,9 @@ import {
   ProviderInstanceId,
   ThreadId,
   type ServerProviderSkill,
+  type ThreadInstructionsReadResult,
 } from "@t3tools/contracts";
+import { Atom } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
@@ -17,7 +19,23 @@ const projectId = ProjectId.make("proj-active-prompts");
 const threadId = ThreadId.make("thread-active-prompts");
 const instanceId = ProviderInstanceId.make("claudeAgent");
 
+const instructionText = "# Runtime metadata\n\n  Use the environment for this thread.";
+const instructions = {
+  source: "resolved-settings",
+  driver: ProviderDriverKind.make("claudeAgent"),
+  sections: [
+    {
+      id: "runtime-info",
+      channel: "system-prompt-append",
+      conditions: ["always"],
+      text: instructionText,
+      utf8Bytes: 58,
+    },
+  ],
+} satisfies ThreadInstructionsReadResult;
+
 const state = vi.hoisted(() => ({
+  threadInstructionsRead: false,
   threadPins: undefined as ReadonlyArray<string> | undefined,
   envDefaults: [] as ReadonlyArray<string>,
   projectDefaults: undefined as ReadonlyArray<string> | undefined,
@@ -36,10 +54,12 @@ const state = vi.hoisted(() => ({
 }));
 
 function setup(overrides?: {
+  threadInstructionsRead?: boolean;
   threadPins?: ReadonlyArray<string> | undefined;
   envDefaults?: ReadonlyArray<string>;
   projectDefaults?: ReadonlyArray<string> | undefined;
 }) {
+  state.threadInstructionsRead = overrides?.threadInstructionsRead ?? false;
   state.threadPins = overrides?.threadPins;
   state.envDefaults = overrides?.envDefaults ?? [];
   state.projectDefaults = overrides?.projectDefaults;
@@ -99,6 +119,7 @@ vi.mock(import("~/state/entities"), () => ({
               activePrompts: true,
               activePromptsManage: true,
               activePromptsCatalog: state.catalogCapability,
+              threadInstructionsRead: state.threadInstructionsRead,
             },
           },
           settings: {
@@ -169,6 +190,11 @@ vi.mock(import("~/state/server"), (async () => {
           }),
       },
       updateSettings: "updateSettings",
+      readThreadInstructions: {
+        label: "read",
+        permissionAtom: () => Atom.make(true),
+        run: () => Effect.succeed(instructions),
+      },
       readActivePromptSkill: "readActivePromptSkill",
       writeActivePromptSkill: "writeActivePromptSkill",
       createActivePromptSkill: "createActivePromptSkill",
@@ -447,4 +473,41 @@ it("lists every provider's skills on all tabs once the server answers, and reads
     await userEvent.click(page.getByRole("tab", { name: tab }));
     await expect.element(page.getByRole("option", { name: /personal-only/ })).toBeVisible();
   }
+});
+
+it("shows T3 instructions in the thread detail pane and clears selection on scope changes", async () => {
+  await page.viewport(1200, 800);
+  setup({ threadInstructionsRead: true });
+  // The manager is mounted by the thread control without using a route.
+  await using screen = await render(
+    <ActivePromptsControl
+      environmentId={environmentId}
+      threadId={threadId}
+      projectId={projectId}
+      projectName="Demo"
+      gitCwd="/repo"
+    />,
+    { router: false },
+  );
+  await userEvent.click(screen.getByRole("button", { name: "Active prompts" }));
+  const t3 = page.getByRole("region", { name: "T3", exact: true });
+  await expect.element(t3.getByText("1 section · 58 B")).toBeVisible();
+  await expect.element(t3.getByText("Based on settings for the next session.")).toBeVisible();
+  await userEvent.click(t3.getByRole("button", { name: /Agent runtime/ }));
+  await expect.element(page.getByRole("heading", { name: "Agent runtime" })).toBeVisible();
+  await expect.element(page.getByText("System prompt addition")).toBeVisible();
+  expect(page.getByText(/Use the environment for this thread/).element().textContent).toBe(
+    instructionText,
+  );
+  await expect
+    .element(page.getByRole("button", { name: "Edit", exact: true }))
+    .not.toBeInTheDocument();
+
+  await userEvent.click(page.getByRole("tab", { name: /Project defaults/ }));
+  await expect.element(t3).not.toBeInTheDocument();
+  await userEvent.click(page.getByRole("tab", { name: /This thread/ }));
+  await expect.element(t3).toBeVisible();
+  await expect
+    .element(page.getByRole("heading", { name: "Agent runtime" }))
+    .not.toBeInTheDocument();
 });

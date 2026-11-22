@@ -16,6 +16,7 @@ import {
   type ProviderInstanceId,
   type ServerSettingsPatch,
   type ThreadId,
+  type ThreadInstructionSection,
 } from "@t3tools/contracts";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
@@ -56,6 +57,11 @@ import { serverEnvironment } from "../../state/server";
 import { useEnvironmentScope } from "../../state/session";
 import { threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
+import {
+  ThreadT3InstructionDetail,
+  ThreadT3Instructions,
+  useThreadInstructions,
+} from "./ThreadT3Instructions";
 
 export type MobileActivePromptsScope = "thread" | "project" | "environment";
 
@@ -188,6 +194,21 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
       : (availableScopes[0] ?? "thread");
 
   const [activeScope, setActiveScope] = useState<MobileActivePromptsScope>(initialScope);
+  const instructions = useThreadInstructions({
+    environmentId: props.environmentId,
+    threadId: props.threadId,
+    active: activeScope === "thread",
+    capability: config?.environment.capabilities.threadInstructionsRead === true,
+  });
+  const [instructionSelection, setInstructionSelection] = useState<ThreadInstructionSection | null>(
+    null,
+  );
+  const selectedInstruction =
+    instructions.kind === "ready" &&
+    instructionSelection !== null &&
+    instructions.sections.includes(instructionSelection)
+      ? instructionSelection
+      : null;
   const [view, setView] = useState<"list" | "detail" | "create">("list");
   const [searchQuery, setSearchQuery] = useState("");
   // The detail is bound to the name, copy and instance it was opened for, not to the latest catalog.
@@ -575,6 +596,7 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
   return (
     <Sheet title={sheetTitle} onClose={props.onClose} dismissDisabled={busy}>
       <ScrollView
+        key={selectedInstruction ? "t3-instruction" : "prompts"}
         className="flex-1 bg-sheet-solid"
         contentInsetAdjustmentBehavior="automatic"
         contentContainerClassName="gap-4 p-4"
@@ -591,7 +613,12 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
           </View>
         ) : null}
 
-        {view === "list" ? (
+        {selectedInstruction ? (
+          <ThreadT3InstructionDetail
+            section={selectedInstruction}
+            onBack={() => setInstructionSelection(null)}
+          />
+        ) : view === "list" ? (
           <>
             {availableScopes.length > 1 ? (
               <SegmentedControl
@@ -800,6 +827,8 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
                 activeChoices.map(renderRow)
               )}
             </View>
+
+            <ThreadT3Instructions state={instructions} onSelect={setInstructionSelection} />
 
             <View className="gap-2">
               <Text className="px-1 text-xs font-semibold uppercase text-foreground-muted">

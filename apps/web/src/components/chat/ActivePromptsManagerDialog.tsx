@@ -15,6 +15,7 @@ import {
   type ProviderInstanceId,
   type ServerSettingsPatch,
   type ThreadId,
+  type ThreadInstructionSection,
 } from "@t3tools/contracts";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
@@ -71,6 +72,11 @@ import { Spinner } from "../ui/spinner";
 import { Switch } from "../ui/switch";
 import { toastManager } from "../ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+import {
+  ActivePromptT3InstructionDetail,
+  ActivePromptT3Instructions,
+  useThreadInstructions,
+} from "./ActivePromptT3Instructions";
 import { useActivePromptCatalog } from "./useActivePromptCatalog";
 import { useProviderWorkspaceSnapshotRefresh } from "./useProviderWorkspaceSnapshotRefresh";
 
@@ -253,6 +259,21 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
       : (availableScopes[0] ?? "thread");
 
   const [activeScope, setActiveScope] = useState<ActivePromptsManagerScope>(defaultScope);
+  const instructions = useThreadInstructions({
+    environmentId: props.environmentId,
+    threadId: props.threadId,
+    active: activeScope === "thread",
+    capability: serverConfig?.environment.capabilities.threadInstructionsRead === true,
+  });
+  const [instructionSelection, setInstructionSelection] = useState<ThreadInstructionSection | null>(
+    null,
+  );
+  const selectedInstruction =
+    instructions.kind === "ready" &&
+    instructionSelection !== null &&
+    instructions.sections.includes(instructionSelection)
+      ? instructionSelection
+      : null;
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedName, setSelectedName] = useState<string | null>(null);
   const [selectedCopyId, setSelectedCopyId] = useState<string | null>(null);
@@ -340,6 +361,7 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
     ? activePromptCopyInstance(selectedCopy, threadInstanceId)
     : resolvedInstanceId;
   const selectChoice = (name: string | null) => {
+    setInstructionSelection(null);
     setSelectedName(name);
     setSelectedCopyId(null);
   };
@@ -795,7 +817,10 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
                           ? "bg-background text-foreground shadow-xs"
                           : "text-muted-foreground hover:text-foreground",
                       )}
-                      onClick={() => setActiveScope(scope)}
+                      onClick={() => {
+                        if (scope !== activeScope) setInstructionSelection(null);
+                        setActiveScope(scope);
+                      }}
                     >
                       <span>{label}</span>
                       {count > 0 ? (
@@ -957,6 +982,7 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
                 onClick={() => {
                   setNewScope(props.gitCwd ? "project" : "user");
                   setPanelMode("create");
+                  setInstructionSelection(null);
                   setConfirmingDelete(false);
                 }}
               >
@@ -1034,12 +1060,27 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
                 </>
               )}
             </div>
+            <ActivePromptT3Instructions
+              state={instructions}
+              selected={selectedInstruction}
+              onSelect={(section) => {
+                selectChoice(null);
+                setInstructionSelection(section);
+                setPanelMode("preview");
+                setConfirmingDelete(false);
+              }}
+            />
           </ScrollArea>
         </div>
 
         {/* Right pane: Content preview, editor, or create form */}
         <div className="flex min-h-0 flex-col bg-background">
-          {panelMode === "create" ? (
+          {selectedInstruction ? (
+            <ActivePromptT3InstructionDetail
+              key={selectedInstruction.id}
+              section={selectedInstruction}
+            />
+          ) : panelMode === "create" ? (
             <div className="flex min-h-0 flex-1 flex-col">
               <div className="flex items-center justify-between border-b px-5 py-3">
                 <div>
@@ -1554,6 +1595,7 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
                   onClick={() => {
                     setNewScope(props.gitCwd ? "project" : "user");
                     setPanelMode("create");
+                    setInstructionSelection(null);
                   }}
                 >
                   <PlusIcon className="size-3.5" />
