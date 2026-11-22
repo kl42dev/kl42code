@@ -1188,22 +1188,28 @@ export function buildChatThreadListV2Items(
     });
   const groups =
     query.length > 0
-      ? filterChatDateGroups(baseGroups, (thread) => {
-          const titleMatched =
-            scoreThreadSearch(query, threadSearchSubject(thread, null), nowMs, {
-              picks: false,
-            }) !== null;
-          if (titleMatched) return true;
-          const matchKey = threadSearchMatchKey({
-            environmentId: thread.environmentId,
-            threadId: thread.id,
-          });
-          if (input.matchedThreadKeys?.has(matchKey)) {
+      ? (() => {
+          const titleMatches = new Set(
+            rankSearchItems(
+              baseGroups.flatMap((group) => group.threads),
+              (thread, options) =>
+                scoreThreadSearch(query, threadSearchSubject(thread, null), nowMs, {
+                  ...options,
+                  picks: false,
+                }),
+            ).map(({ item }) => item),
+          );
+          return filterChatDateGroups(baseGroups, (thread) => {
+            if (titleMatches.has(thread)) return true;
+            const matchKey = threadSearchMatchKey({
+              environmentId: thread.environmentId,
+              threadId: thread.id,
+            });
+            if (!input.matchedThreadKeys?.has(matchKey)) return false;
             contentOnlyThreadKeys.add(matchKey);
             return true;
-          }
-          return false;
-        })
+          });
+        })()
       : baseGroups;
   const snoozePresetMinute = `${input.now.slice(0, 16)}:00.000Z`;
   const pendingQuery = input.searchQuery.trim().toLocaleLowerCase();

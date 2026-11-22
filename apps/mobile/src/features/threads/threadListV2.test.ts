@@ -2120,7 +2120,7 @@ describe("buildChatThreadListV2Items settled and snoozed state", () => {
   it("reuses pre-grouped date buckets during search filtering without re-sorting", () => {
     const first = makeThread({
       id: ThreadId.make("chat-first"),
-      title: "Alpha notes",
+      title: "Conversation notes",
       createdAt: "2026-06-02T00:00:00.000Z",
     });
     const second = makeThread({
@@ -2136,7 +2136,7 @@ describe("buildChatThreadListV2Items settled and snoozed state", () => {
       threads: [first, second],
       preGrouped,
       now: NOW,
-      searchQuery: "alpha",
+      searchQuery: "conversaton",
       matchedThreadKeys: new Set([secondMatchKey]),
     });
 
