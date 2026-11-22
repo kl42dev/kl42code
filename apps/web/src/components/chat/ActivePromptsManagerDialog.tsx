@@ -367,6 +367,7 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
   };
 
   const detailRequestKey =
+    selectedInstruction === null &&
     panelMode !== "create" &&
     selectedSkillName !== null &&
     canManageCapability &&
@@ -696,7 +697,10 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
     catalogCapability && activeScope === "thread" && choice.delivery === "disabled";
 
   const renderChoiceRow = (choice: ActivePromptCatalogChoice) => {
-    const isSelected = panelMode !== "create" && selectedChoice?.name === choice.name;
+    const isSelected =
+      selectedInstruction === null &&
+      panelMode !== "create" &&
+      selectedChoice?.name === choice.name;
     const scopeText = formatScopeLabel(choice.scope, gt);
     return (
       <div
@@ -1064,7 +1068,6 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
               state={instructions}
               selected={selectedInstruction}
               onSelect={(section) => {
-                selectChoice(null);
                 setInstructionSelection(section);
                 setPanelMode("preview");
                 setConfirmingDelete(false);

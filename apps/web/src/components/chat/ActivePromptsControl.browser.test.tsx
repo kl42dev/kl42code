@@ -493,8 +493,13 @@ it("shows T3 instructions in the thread detail pane and clears selection on scop
   const t3 = page.getByRole("region", { name: "T3", exact: true });
   await expect.element(t3.getByText("1 section · 58 B")).toBeVisible();
   await expect.element(t3.getByText("Based on settings for the next session.")).toBeVisible();
+  await userEvent.click(page.getByRole("button", { name: /^review\b/ }));
+  await vi.waitFor(() => expect(state.readSkillCalls.at(-1)?.skillName).toBe("review"));
+  state.readSkillCalls = [];
   await userEvent.click(t3.getByRole("button", { name: /Agent runtime/ }));
   await expect.element(page.getByRole("heading", { name: "Agent runtime" })).toBeVisible();
+  expect(page.getByRole("option", { selected: true }).elements()).toHaveLength(0);
+  expect(state.readSkillCalls).toEqual([]);
   await expect.element(page.getByText("System prompt addition")).toBeVisible();
   expect(page.getByText(/Use the environment for this thread/).element().textContent).toBe(
     instructionText,
