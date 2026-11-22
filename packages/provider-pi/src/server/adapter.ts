@@ -213,7 +213,6 @@ export const piStaticCapabilities = ProviderAdapter.makeStaticProviderCapabiliti
     },
     instructions: { channel: "system" },
     contextFiles: { names: ["AGENTS.md"] },
-    skills: {},
   },
 );
 

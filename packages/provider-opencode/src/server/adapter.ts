@@ -227,7 +227,6 @@ export function getOpenCodeStaticCapabilities(settings: OpenCodeSettings | undef
               OpenCodeProviderCapabilitiesV2.sessions.pendingRequestsSurviveRestart,
           },
         }),
-    skills: {},
   });
 }
 

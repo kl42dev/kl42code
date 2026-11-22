@@ -209,7 +209,6 @@ export const museStaticCapabilities = ProviderAdapter.makeStaticProviderCapabili
       costSource: "none",
     },
     instructions: { channel: "prompt-prefix" },
-    skills: {},
   },
 );
 

@@ -89,9 +89,7 @@ const KiroProviderCapabilitiesV2 = {
 
 export const kiroStaticCapabilities = makeAcpStaticProviderCapabilities(
   KiroProviderCapabilitiesV2,
-  {
-    skills: {},
-  },
+  {},
 );
 
 const KiroCompactResult = Schema.Struct({ success: Schema.Boolean });

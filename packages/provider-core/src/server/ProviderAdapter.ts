@@ -972,7 +972,7 @@ export function providerConversationRollbackSupport(
 
 export function makeStaticProviderCapabilities(
   sessionPolicy: OrchestrationV2ProviderCapabilities,
-  details: ServerProviderCapabilities & Required<Pick<ServerProviderCapabilities, "skills">>,
+  details: ServerProviderCapabilities,
 ): ServerProviderCapabilities {
   return {
     tools: { introspection: "none" },
@@ -988,16 +988,6 @@ export function makeStaticProviderCapabilities(
       turnsSurviveRestart: false,
       resumesInFlightTurns: false,
       pendingRequestsSurviveRestart: sessionPolicy.sessions.pendingRequestsSurviveRestart,
-    },
-    skills: {
-      projectRoots: "unknown",
-      personalRoots: "unknown",
-      extraRoots: "unknown",
-      nativeDisable: "unknown",
-      builtInRecognition: "unknown",
-      pluginRecognition: "unknown",
-      nameRules: "unknown",
-      ...details.skills,
     },
     conversationRollback: providerConversationRollbackSupport(sessionPolicy) === "supported",
   };

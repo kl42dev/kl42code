@@ -389,15 +389,10 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
         expect(capabilities?.delivery?.restart, kind).toBe(restart);
         expect(capabilities?.context?.manualCompaction, kind).toBe(manualCompaction);
         expect(capabilities?.conversationRollback, kind).toBe(rollback);
-        expect(Object.keys(capabilities?.skills ?? {}).sort(), kind).toEqual([
-          "builtInRecognition",
-          "extraRoots",
-          "nameRules",
-          "nativeDisable",
-          "personalRoots",
-          "pluginRecognition",
-          "projectRoots",
-        ]);
+        expect(Object.values(capabilities?.skills ?? {}), kind).not.toContain("unknown");
+        if (capabilities?.skills !== undefined) {
+          expect(Object.keys(capabilities.skills), kind).not.toHaveLength(0);
+        }
       }
 
       const acpRegistry = drivers.find((driver) => driver.driverKind === "acpRegistry")!;
