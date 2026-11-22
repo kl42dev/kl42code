@@ -276,6 +276,7 @@ import * as TriageService from "./triage/TriageService.ts";
 import * as PullRequestService from "./pullRequest/PullRequestService.ts";
 import * as IssueService from "./issue/IssueService.ts";
 import * as ThreadIssueService from "./orchestration-v2/ThreadIssueService.ts";
+import * as ThreadContextFiles from "./orchestration-v2/ThreadContextFiles.ts";
 import * as ThreadInstructions from "./orchestration-v2/ThreadInstructions.ts";
 import * as IssueTrackerConnections from "./issue/IssueTrackerConnections.ts";
 import * as PullRequestReviewGuideService from "./pullRequest/PullRequestReviewGuideService.ts";
@@ -1481,6 +1482,7 @@ export const layerWsRpc = (
       const sql = yield* SqlClient.SqlClient;
       const threadManagement = yield* ThreadManagementService.ThreadManagementService;
       const threadInstructions = yield* ThreadInstructions.ThreadInstructions;
+      const threadContextFiles = yield* ThreadContextFiles.ThreadContextFiles;
       const intakeContext = yield* Effect.context<
         | ThreadManagementService.ThreadManagementService
         | ThreadLaunchService.ThreadLaunchService
@@ -2247,6 +2249,10 @@ export const layerWsRpc = (
         [WS_METHODS.threadInstructionsRead]: ({ threadId }) =>
           Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": threadId }).pipe(
             Effect.andThen(threadInstructions.read(threadId)),
+          ),
+        [WS_METHODS.threadContextFilesList]: ({ threadId }) =>
+          Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": threadId }).pipe(
+            Effect.andThen(threadContextFiles.list(threadId)),
           ),
         [ORCHESTRATION_V2_WS_METHODS.getThreadProjection]: (input) =>
           Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(

@@ -128,6 +128,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   activePromptsCatalog: Schema.optionalKey(Schema.Boolean),
   /** Serves `thread.instructions.read`. */
   threadInstructionsRead: Schema.optionalKey(Schema.Boolean),
+  /** Serves `thread.contextFiles.list`. */
+  threadContextFilesList: Schema.optionalKey(Schema.Boolean),
   threadAutoSettlementScope: Schema.optionalKey(Schema.Boolean),
   threadRestartContinuation: Schema.optionalKey(Schema.Boolean),
   projectSettingsOverrides: Schema.optionalKey(Schema.Boolean),
