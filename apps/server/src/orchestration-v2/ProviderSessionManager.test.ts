@@ -4,6 +4,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import {
+  defaultInstanceIdForDriver,
   EnvironmentId,
   MessageId,
   type ModelSelection,
@@ -49,6 +50,7 @@ import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderS
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { CLAUDE_PROVIDER } from "./Adapters/ClaudeAdapterV2.ts";
 import {
   CodexProviderCapabilitiesV2,
   normalizeCodexThreadLoadModelSelection,
@@ -309,6 +311,8 @@ function makeThreadCreatedEvent(input: {
   readonly projectId?: ProjectId;
   readonly delegatedBy?: ThreadId;
   readonly worktreePath?: string;
+  readonly selection?: ModelSelection;
+  readonly driver?: ProviderDriverKind;
 }) {
   return Effect.gen(function* () {
     const projectId =
@@ -317,17 +321,18 @@ function makeThreadCreatedEvent(input: {
         fixtureName: "provider-session-manager",
       }));
     const providerThreadId = input.idAllocator.derive.providerThread({
-      driver: CODEX_DRIVER,
+      driver: input.driver ?? CODEX_DRIVER,
       nativeThreadId: "native-thread",
     });
+    const selection = input.selection ?? modelSelection;
     const thread: OrchestrationV2AppThread = {
       createdBy: "user",
       creationSource: "web",
       id: input.threadId,
       projectId,
       title: "Provider session manager",
-      providerInstanceId: modelSelection.instanceId,
-      modelSelection,
+      providerInstanceId: selection.instanceId,
+      modelSelection: selection,
       runtimeMode: "full-access",
       interactionMode: "default",
       branch: null,
@@ -502,6 +507,8 @@ function unimplemented(detail: string) {
 const makeProviderAdapter = Effect.fnUntraced(function* (
   state: Ref.Ref<TestProviderRuntimeState>,
   options: {
+    readonly driver?: ProviderDriverKind;
+    readonly instanceId?: ProviderInstanceId;
     readonly failEventStream?: boolean;
     readonly normalizeThreadLoadModelSelection?: (selection: ModelSelection) => ModelSelection;
     readonly capabilities?: OrchestrationV2ProviderCapabilities;
@@ -545,8 +552,8 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
     ).pipe(Effect.andThen(Effect.never)),
   );
   return ProviderAdapter.ProviderAdapterV2.of({
-    instanceId: ProviderInstanceId.make("codex"),
-    driver: CODEX_DRIVER,
+    instanceId: options.instanceId ?? modelSelection.instanceId,
+    driver: options.driver ?? CODEX_DRIVER,
     getCapabilities: () => Effect.succeed(options.capabilities ?? CodexCapabilities),
     planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
     openSession: (input) =>
@@ -689,6 +696,8 @@ function layerTest(input: {
   readonly state: Ref.Ref<TestProviderRuntimeState>;
   readonly idleTimeoutMs: number;
   readonly maxIdlePinMs?: number;
+  readonly driver?: ProviderDriverKind;
+  readonly instanceId?: ProviderInstanceId;
   readonly failEventStream?: boolean;
   readonly normalizeThreadLoadModelSelection?: (selection: ModelSelection) => ModelSelection;
   readonly capabilities?: OrchestrationV2ProviderCapabilities;
@@ -743,6 +752,8 @@ function layerTest(input: {
               : layerTestEventSink;
   const layerRegistry = Layer.unwrap(
     makeProviderAdapter(input.state, {
+      ...(input.driver === undefined ? {} : { driver: input.driver }),
+      ...(input.instanceId === undefined ? {} : { instanceId: input.instanceId }),
       failEventStream: input.failEventStream ?? false,
       ...(input.normalizeThreadLoadModelSelection === undefined
         ? {}
@@ -3061,6 +3072,57 @@ it.effect(
         ),
       );
     }),
+);
+
+const FUTURE_INSTRUCTION_DRIVER = ProviderDriverKind.make("future-driver");
+
+it.effect.each([
+  {
+    driver: CLAUDE_PROVIDER,
+    expectedIds: ["runtime-info", "claude.background-wait", "claude.send-to-user"],
+  },
+  { driver: FUTURE_INSTRUCTION_DRIVER, expectedIds: [] },
+])("reads built-in instructions for $driver threads", ({ driver, expectedIds }) =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    const selection = { instanceId: defaultInstanceIdForDriver(driver), model: "model" };
+    yield* Effect.gen(function* () {
+      const eventSink = yield* EventSink.EventSinkV2;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const instructions = yield* ThreadInstructions.ThreadInstructions;
+      const threadId = ThreadId.make("read-instructions");
+      yield* eventSink.write({
+        events: [
+          yield* makeThreadCreatedEvent({
+            idAllocator,
+            threadId,
+            now: yield* DateTime.now,
+            driver,
+            selection,
+          }),
+        ],
+      });
+
+      const result = yield* instructions.read(threadId);
+      assert.equal(result.driver, driver);
+      assert.lengthOf(
+        result.sections.filter(({ id }) => expectedIds.includes(id)),
+        expectedIds.length,
+      );
+      if (driver === FUTURE_INSTRUCTION_DRIVER) assert.isEmpty(result.sections);
+    }).pipe(
+      Effect.provide(
+        ThreadInstructions.layer.pipe(
+          Layer.provideMerge(
+            Layer.merge(
+              RuntimePolicy.layer,
+              layerTest({ state, driver, instanceId: selection.instanceId, idleTimeoutMs: 1_000 }),
+            ),
+          ),
+        ),
+      ),
+    );
+  }),
 );
 
 it.effect("reads a thread's configured instructions and then uses the live MCP settings", () =>

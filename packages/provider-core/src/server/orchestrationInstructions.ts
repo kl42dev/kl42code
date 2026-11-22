@@ -1,8 +1,9 @@
-import type {
-  ProviderInteractionMode,
-  ThreadInstructionChannel,
-  ThreadInstructionCondition,
-  ThreadInstructionId,
+import {
+  ProviderDriverKind,
+  type ProviderInteractionMode,
+  type ThreadInstructionChannel,
+  type ThreadInstructionCondition,
+  type ThreadInstructionId,
 } from "@t3tools/contracts";
 import {
   buildWorkspaceInstructions,
@@ -10,6 +11,32 @@ import {
   runtimeInfoText,
   type T3RuntimeInstructionInput,
 } from "./runtimeInstructions.ts";
+
+function instructionDriver<const Kind extends string>(kind: Kind) {
+  return ProviderDriverKind.make(kind) as ProviderDriverKind & Kind;
+}
+
+export const T3_INSTRUCTION_DRIVERS = {
+  claudeAgent: instructionDriver("claudeAgent"),
+  omlx: instructionDriver("omlx"),
+  codex: instructionDriver("codex"),
+  opencode: instructionDriver("opencode"),
+  cursor: instructionDriver("cursor"),
+  muse: instructionDriver("muse"),
+  antigravity: instructionDriver("antigravity"),
+  grok: instructionDriver("grok"),
+  kiro: instructionDriver("kiro"),
+  fx: instructionDriver("fx"),
+  acpRegistry: instructionDriver("acpRegistry"),
+  omp: instructionDriver("omp"),
+  pi: instructionDriver("pi"),
+} as const;
+export type T3InstructionDriver =
+  (typeof T3_INSTRUCTION_DRIVERS)[keyof typeof T3_INSTRUCTION_DRIVERS];
+
+export function isT3InstructionDriver(driver: ProviderDriverKind): driver is T3InstructionDriver {
+  return Object.values(T3_INSTRUCTION_DRIVERS).some((kind) => kind === driver);
+}
 
 // Codex truncates entries over 4,000 bytes; keep each section self-contained and below that limit.
 const T3_CODE_ORCHESTRATION_SECTIONS = [
@@ -129,7 +156,7 @@ export function t3AcpPromptWithInstructions(
     readonly previousState?: T3AcpInstructionState;
   },
   sections = t3InstructionSections({
-    driver: "acpRegistry",
+    driver: T3_INSTRUCTION_DRIVERS.acpRegistry,
     ...input.state,
     device: input.state.hasDeviceTools,
   }),
@@ -218,7 +245,7 @@ export interface T3InstructionOverrides {
 }
 
 interface T3InstructionInput extends T3InstructionOverrides {
-  readonly driver: string;
+  readonly driver: T3InstructionDriver;
   readonly hasT3Mcp?: boolean;
   readonly browser?: boolean;
   readonly device?: boolean;
@@ -233,13 +260,13 @@ const orchestrationIds = [
   "orchestration.threads",
   "orchestration.preview",
 ] as const;
-const acpHarnesses: Readonly<Record<string, string | undefined>> = {
-  antigravity: "Antigravity",
-  grok: "Grok",
-  kiro: "Kiro",
-  fx: "fx",
-  acpRegistry: "acpRegistry",
-};
+const acpHarnesses = new Map<T3InstructionDriver, string>([
+  [T3_INSTRUCTION_DRIVERS.antigravity, "Antigravity"],
+  [T3_INSTRUCTION_DRIVERS.grok, "Grok"],
+  [T3_INSTRUCTION_DRIVERS.kiro, "Kiro"],
+  [T3_INSTRUCTION_DRIVERS.fx, "fx"],
+  [T3_INSTRUCTION_DRIVERS.acpRegistry, "acpRegistry"],
+]);
 
 export function t3InstructionSections(
   input: T3InstructionInput,
@@ -298,20 +325,21 @@ export function t3InstructionSections(
       runtimeInfoText({
         harness,
         model: harness === "Claude Code" ? undefined : input.model,
-        modelName: input.driver === "codex" ? input.modelName : undefined,
+        modelName: input.driver === T3_INSTRUCTION_DRIVERS.codex ? input.modelName : undefined,
         reasoningEffort:
-          input.driver === "codex" || input.driver === "muse" ? input.reasoningEffort : undefined,
+          input.driver === T3_INSTRUCTION_DRIVERS.codex ||
+          input.driver === T3_INSTRUCTION_DRIVERS.muse
+            ? input.reasoningEffort
+            : undefined,
       }),
-      input.driver === "codex" ? "t3-mcp" : "always",
+      input.driver === T3_INSTRUCTION_DRIVERS.codex ? "t3-mcp" : "always",
     );
     if (input.sessionPullRequestLinking !== true) {
-      linking(channel, input.driver === "codex" ? "t3-mcp" : "always");
+      linking(channel, input.driver === T3_INSTRUCTION_DRIVERS.codex ? "t3-mcp" : "always");
     }
-    if (input.driver !== "codex") workspace(channel);
+    if (input.driver !== T3_INSTRUCTION_DRIVERS.codex) workspace(channel);
   };
-  const acpHarness =
-    input.acpHarness ??
-    (Object.hasOwn(acpHarnesses, input.driver) ? acpHarnesses[input.driver] : undefined);
+  const acpHarness = input.acpHarness ?? acpHarnesses.get(input.driver);
   if (acpHarness !== undefined) {
     if (input.sessionPullRequestLinking === true)
       linking("session-system-prompt-append", "provider");
@@ -334,8 +362,8 @@ export function t3InstructionSections(
     return sections;
   }
   switch (input.driver) {
-    case "claude":
-    case "omlx": {
+    case T3_INSTRUCTION_DRIVERS.claudeAgent:
+    case T3_INSTRUCTION_DRIVERS.omlx: {
       const channel = "system-prompt-append";
       runtime("Claude Code", channel);
       orchestration(channel);
@@ -362,7 +390,7 @@ export function t3InstructionSections(
       }
       break;
     }
-    case "codex": {
+    case T3_INSTRUCTION_DRIVERS.codex: {
       const channel = "additional-context";
       if (mcp) {
         orchestration(channel);
@@ -380,7 +408,7 @@ export function t3InstructionSections(
       workspace(channel);
       break;
     }
-    case "opencode": {
+    case T3_INSTRUCTION_DRIVERS.opencode: {
       if (input.openCodeGeneration === "v2") {
         const channel = "session-instructions";
         runtime("OpenCode", channel);
@@ -401,7 +429,7 @@ export function t3InstructionSections(
       }
       break;
     }
-    case "cursor":
+    case T3_INSTRUCTION_DRIVERS.cursor:
       orchestration("wrapped-user-prompt");
       device("wrapped-user-prompt");
       if (mcp)
@@ -414,13 +442,14 @@ export function t3InstructionSections(
         );
       runtime("Cursor", "appended-user-prompt");
       break;
-    case "muse":
+    case T3_INSTRUCTION_DRIVERS.muse:
       runtime("Muse Code", "prompt-text-block");
       break;
-    case "omp":
-    case "pi":
+    case T3_INSTRUCTION_DRIVERS.omp:
+    case T3_INSTRUCTION_DRIVERS.pi:
       orchestration("extension-system-prompt");
-      if (mcp && input.driver === "pi") linking("extension-system-prompt", "provider", "t3-mcp");
+      if (mcp && input.driver === T3_INSTRUCTION_DRIVERS.pi)
+        linking("extension-system-prompt", "provider", "t3-mcp");
       break;
   }
   return sections;

@@ -2846,7 +2846,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             resolveExtractedTextPath: host.resolveExtractedTextPath,
           });
           const sections = t3InstructionSections({
-            driver: "cursor",
+            driver: CURSOR_DRIVER_KIND,
             hasT3Mcp: mcpServers !== undefined,
             device: hasDeviceTools,
             linkedEnvironmentsEnabled:

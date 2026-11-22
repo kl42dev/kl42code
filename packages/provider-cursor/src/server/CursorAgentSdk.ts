@@ -1,3 +1,4 @@
+import { T3_INSTRUCTION_DRIVERS } from "@t3tools/provider-core/server/orchestrationInstructions";
 import type {
   AgentMessage,
   AgentOptions,
@@ -12,7 +13,6 @@ import type {
 import {
   NonNegativeInt,
   type OrchestrationV2ProviderSession,
-  ProviderDriverKind,
   type ThreadId,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
@@ -29,7 +29,7 @@ import * as CursorSdk from "./CursorSdk.ts";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 
 export const CURSOR_AGENT_SDK_PROTOCOL = "cursor-agent-sdk.local" as const;
-export const CURSOR_PROVIDER = ProviderDriverKind.make("cursor");
+export const CURSOR_PROVIDER = T3_INSTRUCTION_DRIVERS.cursor;
 
 export class CursorAgentSdkRunnerError extends Schema.TaggedError<CursorAgentSdkRunnerError>()(
   "CursorAgentSdkRunnerError",

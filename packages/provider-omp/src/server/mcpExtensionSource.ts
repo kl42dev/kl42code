@@ -1,7 +1,10 @@
 import { ACTIVE_PROMPTS_EXTENSION_SOURCE } from "@t3tools/provider-core/server/activePrompts";
 import { T3_LINKED_ENVIRONMENTS_ENV } from "@t3tools/provider-core/server/mcpSession";
 // No T3 imports inside the string; resolve Omp and typebox from the user's Omp install.
-import { t3InstructionSections } from "@t3tools/provider-core/server/orchestrationInstructions";
+import {
+  T3_INSTRUCTION_DRIVERS,
+  t3InstructionSections,
+} from "@t3tools/provider-core/server/orchestrationInstructions";
 
 export const OMP_T3_MCP_EXTENSION_FILENAME = "omp-t3-mcp-extension.ts";
 
@@ -22,12 +25,20 @@ const URL_ENV = ${JSON.stringify(T3_MCP_URL_ENV)};
 const TOKEN_ENV = ${JSON.stringify(T3_MCP_BEARER_ENV)};
 const RUNTIME_MODE_ENV = ${JSON.stringify(T3_OMP_RUNTIME_MODE_ENV)};
 const ORCHESTRATION_INSTRUCTIONS = ${JSON.stringify(
-  t3InstructionSections({ driver: "omp", hasT3Mcp: true, linkedEnvironmentsEnabled: false })
+  t3InstructionSections({
+    driver: T3_INSTRUCTION_DRIVERS.omp,
+    hasT3Mcp: true,
+    linkedEnvironmentsEnabled: false,
+  })
     .map(({ text }) => text)
     .join("\n\n"),
 )};
 const LINKED_ORCHESTRATION_INSTRUCTIONS = ${JSON.stringify(
-  t3InstructionSections({ driver: "omp", hasT3Mcp: true, linkedEnvironmentsEnabled: true })
+  t3InstructionSections({
+    driver: T3_INSTRUCTION_DRIVERS.omp,
+    hasT3Mcp: true,
+    linkedEnvironmentsEnabled: true,
+  })
     .map(({ text }) => text)
     .join("\n\n"),
 )};

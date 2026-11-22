@@ -1,7 +1,6 @@
 import { MspError, type ProcessExit, type SendUserTurnOptions } from "@muse-code/sdk";
 import {
   MUSE_DEFAULT_MODEL,
-  ProviderDriverKind,
   type ModelSelection,
   type OrchestrationV2AppThread,
   type OrchestrationV2ConversationMessage,
@@ -43,6 +42,7 @@ import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import {
+  T3_INSTRUCTION_DRIVERS,
   t3InstructionSections,
   t3RuntimePrompt,
 } from "@t3tools/provider-core/server/orchestrationInstructions";
@@ -106,7 +106,7 @@ import {
 import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
 import { museItemStatus, museToolPresentation } from "./itemPresentation.ts";
 
-const MUSE_PROVIDER = ProviderDriverKind.make("muse");
+const MUSE_PROVIDER = T3_INSTRUCTION_DRIVERS.muse;
 const isOpenSessionError = Schema.is(ProviderAdapter.ProviderAdapterOpenSessionError);
 const isProtocolError = Schema.is(ProviderAdapter.ProviderAdapterProtocolError);
 
@@ -2211,7 +2211,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
                     type: "text",
                     text: t3RuntimePrompt(
                       t3InstructionSections({
-                        driver: "muse",
+                        driver: MUSE_PROVIDER,
                         model: session.model ?? undefined,
                         reasoningEffort: effort,
                         runtimePolicy: turnInput.runtimePolicy,

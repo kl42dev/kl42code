@@ -1,14 +1,18 @@
 import { assert, it } from "@effect/vitest";
 
-import { t3InstructionSections } from "./orchestrationInstructions.ts";
+import {
+  T3_INSTRUCTION_DRIVERS,
+  type T3InstructionDriver,
+  t3InstructionSections,
+} from "./orchestrationInstructions.ts";
 
 const orchestration = ["orchestration.core", "orchestration.threads", "orchestration.preview"];
 const runtime = ["runtime-info", "pull-request-linking"];
 const acp = ["acp.interaction-mode", "browser", "devices", ...orchestration, "acp.mcp-fallback"];
 
-it.each([
+const driverSections = [
   [
-    "claude",
+    T3_INSTRUCTION_DRIVERS.claudeAgent,
     [
       ...runtime,
       ...orchestration,
@@ -19,7 +23,7 @@ it.each([
     ],
   ],
   [
-    "omlx",
+    T3_INSTRUCTION_DRIVERS.omlx,
     [
       ...runtime,
       ...orchestration,
@@ -29,18 +33,30 @@ it.each([
       "claude.subagent-devices",
     ],
   ],
-  ["codex", [...orchestration, ...runtime, "browser", "devices"]],
-  ["opencode", [...orchestration, "devices", ...runtime]],
-  ["cursor", [...orchestration, "devices", "cursor.background-wait", ...runtime]],
-  ["muse", runtime],
-  ["antigravity", [...acp, ...runtime]],
-  ["grok", [...acp, ...runtime]],
-  ["kiro", [...acp, ...runtime]],
-  ["fx", [...acp, ...runtime]],
-  ["acpRegistry", [...acp, ...runtime]],
-  ["omp", orchestration],
-  ["pi", [...orchestration, "pull-request-linking"]],
-] as const)("orders the built-in instructions for %s", (driver, ids) => {
+  [T3_INSTRUCTION_DRIVERS.codex, [...orchestration, ...runtime, "browser", "devices"]],
+  [T3_INSTRUCTION_DRIVERS.opencode, [...orchestration, "devices", ...runtime]],
+  [
+    T3_INSTRUCTION_DRIVERS.cursor,
+    [...orchestration, "devices", "cursor.background-wait", ...runtime],
+  ],
+  [T3_INSTRUCTION_DRIVERS.muse, runtime],
+  [T3_INSTRUCTION_DRIVERS.antigravity, [...acp, ...runtime]],
+  [T3_INSTRUCTION_DRIVERS.grok, [...acp, ...runtime]],
+  [T3_INSTRUCTION_DRIVERS.kiro, [...acp, ...runtime]],
+  [T3_INSTRUCTION_DRIVERS.fx, [...acp, ...runtime]],
+  [T3_INSTRUCTION_DRIVERS.acpRegistry, [...acp, ...runtime]],
+  [T3_INSTRUCTION_DRIVERS.omp, orchestration],
+  [T3_INSTRUCTION_DRIVERS.pi, [...orchestration, "pull-request-linking"]],
+] as const satisfies ReadonlyArray<readonly [T3InstructionDriver, ReadonlyArray<string>]>;
+
+it("covers every production instruction driver", () => {
+  assert.sameMembers(
+    driverSections.map(([driver]) => driver),
+    Object.values(T3_INSTRUCTION_DRIVERS),
+  );
+});
+
+it.each(driverSections)("orders the built-in instructions for %s", (driver, ids) => {
   assert.deepEqual(
     t3InstructionSections({ driver, hasT3Mcp: true, browser: true, device: true }).map(
       ({ id }) => id,
@@ -51,7 +67,7 @@ it.each([
 
 it("uses OpenCode 2's session entry and withholds tools when attachment failed", () => {
   const input = {
-    driver: "opencode",
+    driver: T3_INSTRUCTION_DRIVERS.opencode,
     openCodeGeneration: "v2",
     hasT3Mcp: true,
     device: true,
@@ -70,7 +86,7 @@ it("uses OpenCode 2's session entry and withholds tools when attachment failed",
 
 it("keeps Codex's separate workspace entry when the thread has no MCP attachment", () => {
   const sections = t3InstructionSections({
-    driver: "codex",
+    driver: T3_INSTRUCTION_DRIVERS.codex,
     browser: true,
     device: true,
     runtimePolicy: {
@@ -91,7 +107,7 @@ it("keeps Codex's separate workspace entry when the thread has no MCP attachment
 
 it("keeps Antigravity's negotiated PR notes in the session and the ACP Plan text in the turn", () => {
   const sections = t3InstructionSections({
-    driver: "antigravity",
+    driver: T3_INSTRUCTION_DRIVERS.antigravity,
     interactionMode: "plan",
     sessionPullRequestLinking: true,
   });

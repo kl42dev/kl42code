@@ -29,7 +29,6 @@ import {
   type OrchestrationV2Subagent,
   type OrchestrationV2TurnItem,
   type PlanId,
-  ProviderDriverKind,
   ProviderSetupError,
   type ProviderInstanceId,
   type ProviderRequestKind,
@@ -66,6 +65,7 @@ import {
 } from "@t3tools/provider-core/server/nativeProtocolLogging";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import {
+  T3_INSTRUCTION_DRIVERS,
   t3InstructionSections,
   t3OrchestrationSystemPrompt,
   t3RuntimePrompt,
@@ -89,7 +89,7 @@ import {
 } from "@t3tools/provider-core/server/subagentProjection";
 import { openCodeCommandFailed, openCodeToolOutput, openCodeToolTurnItem } from "./toolItems.ts";
 
-export const OPENCODE_PROVIDER = ProviderDriverKind.make("opencode");
+export const OPENCODE_PROVIDER = T3_INSTRUCTION_DRIVERS.opencode;
 export const OPENCODE_DEFAULT_INSTANCE_ID = defaultInstanceIdForDriver(OPENCODE_PROVIDER);
 export const OPENCODE_SDK_PROTOCOL = "opencode-sdk.sse" as const;
 const DEFAULT_OPENCODE_SETTINGS = Schema.decodeSync(OpenCodeSettings)({});
@@ -1098,7 +1098,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
         const hasT3Mcp = mcpSession !== undefined && !connection.external;
         const orchestrationSystemPrompt = t3OrchestrationSystemPrompt(
           t3InstructionSections({
-            driver: "opencode",
+            driver: OPENCODE_PROVIDER,
             hasT3Mcp,
             device: mcpSession?.capabilities?.has("device") === true,
             linkedEnvironmentsEnabled: mcpSession?.linkedEnvironmentsEnabled,
@@ -3522,7 +3522,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
               orchestrationSystemPrompt,
               t3RuntimePrompt(
                 t3InstructionSections({
-                  driver: "opencode",
+                  driver: OPENCODE_PROVIDER,
                   model: turn.modelSelection.model,
                   runtimePolicy: turn.runtimePolicy,
                 }),

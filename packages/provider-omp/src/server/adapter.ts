@@ -1,3 +1,4 @@
+import { T3_INSTRUCTION_DRIVERS } from "@t3tools/provider-core/server/orchestrationInstructions";
 import { readOmpProjectedInventory } from "./capabilityInventory.ts";
 import { unknownCapabilityInventory } from "@t3tools/provider-core/server/capabilityInventory";
 import type { ProviderCapabilityInventory } from "@t3tools/contracts";
@@ -16,7 +17,6 @@ import { getModelSelectionStringOptionValue, modelSelectionsEqual } from "@t3too
 import { readToolOutputImage } from "@t3tools/shared/toolOutput";
 import * as Predicate from "effect/Predicate";
 import {
-  ProviderDriverKind,
   type ChatAttachment,
   PlanId,
   type ModelSelection,
@@ -87,7 +87,7 @@ import {
 } from "./mcpInjection.ts";
 import { OMP_FILE_CHANGE_TOOLS } from "./mcpExtensionSource.ts";
 
-export const OMP_PROVIDER = ProviderDriverKind.make("omp");
+export const OMP_PROVIDER = T3_INSTRUCTION_DRIVERS.omp;
 const OMP_DRIVER_KIND = OMP_PROVIDER;
 const DEFAULT_OMP_SETTINGS = Schema.decodeSync(OmpSettings)({});
 

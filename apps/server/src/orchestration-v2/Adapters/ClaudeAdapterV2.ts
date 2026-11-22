@@ -234,6 +234,7 @@ import {
 } from "../../provider/claudeUsageLimits.ts";
 import type { ManagedServerProvider } from "@t3tools/provider-core/server/snapshot";
 import {
+  T3_INSTRUCTION_DRIVERS,
   t3InstructionSections,
   t3OrchestrationSystemPrompt,
   t3RuntimePrompt,
@@ -269,7 +270,7 @@ import {
   subagentThreadTitle,
 } from "@t3tools/provider-core/server/subagentProjection";
 
-export const CLAUDE_PROVIDER = ProviderDriverKind.make("claudeAgent");
+export const CLAUDE_PROVIDER = T3_INSTRUCTION_DRIVERS.claudeAgent;
 /** The query exited before the turn attached, so the prompt was never offered. */
 export const CLAUDE_QUERY_ENDED_BEFORE_TURN_DETAIL =
   "Claude provider query ended before the turn could start.";
@@ -2427,7 +2428,10 @@ function makeClaudeActivePromptsHook(state: ClaudeActivePromptsState): HookCallb
   };
 }
 
+type ClaudeInstructionDriver = typeof CLAUDE_PROVIDER | typeof T3_INSTRUCTION_DRIVERS.omlx;
+
 export function makeClaudeQueryOptions(input: {
+  readonly driver?: ClaudeInstructionDriver;
   readonly modelSelection: ModelSelection;
   readonly modelCatalog?: ClaudeModelCatalog;
   readonly nativeThreadId: string;
@@ -2576,7 +2580,7 @@ export function makeClaudeQueryOptions(input: {
           },
         } as ClaudeSdkSettings);
   const sections = t3InstructionSections({
-    driver: "claude",
+    driver: input.driver ?? CLAUDE_PROVIDER,
     hasT3Mcp: input.mcpServers?.["t3-code"] !== undefined,
     device: input.deviceToolsAvailable ?? false,
     linkedEnvironmentsEnabled: input.linkedEnvironmentsEnabled,
@@ -5950,7 +5954,7 @@ function claudeProposedPlan(input: unknown): string | null {
 
 export interface ClaudeAdapterV2Options {
   readonly inventoryIdentity?: Effect.Effect<string>;
-  readonly driver?: ProviderDriverKind;
+  readonly driver?: ClaudeInstructionDriver;
   readonly instanceId: ProviderInstanceId;
   readonly settings: ClaudeSettings;
   readonly modelCatalog?: Effect.Effect<ClaudeModelCatalog>;
@@ -5991,7 +5995,7 @@ export interface ClaudeAdapterV2Options {
 export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
   adapterOptions: ClaudeAdapterV2Options,
 ) {
-  const CLAUDE_PROVIDER = adapterOptions.driver ?? ProviderDriverKind.make("claudeAgent");
+  const CLAUDE_PROVIDER = adapterOptions.driver ?? T3_INSTRUCTION_DRIVERS.claudeAgent;
   const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
@@ -13557,6 +13561,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             injected: undefined,
           };
           const queryOptions = makeClaudeQueryOptions({
+            driver: CLAUDE_PROVIDER,
             activePromptsHook: makeClaudeActivePromptsHook(activePrompts),
             modelSelection: turnInput.modelSelection,
             modelCatalog: catalog,

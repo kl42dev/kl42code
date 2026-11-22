@@ -4435,7 +4435,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       }
       state.mcpRegistrationFailed = wanted !== undefined && !mcpAvailable;
       const sections = t3InstructionSections({
-        driver: "opencode",
+        driver,
         openCodeGeneration: "v2",
         hasT3Mcp: mcpAvailable,
         device: mcpSession?.capabilities?.has("device") === true,
