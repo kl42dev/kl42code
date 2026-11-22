@@ -1173,11 +1173,32 @@ export const layer = Layer.effect(
         : undefined;
       if (runningScan) yield* Deferred.await(runningScan);
       if (input.fresh) {
+        // Other instances reading this checkout hold, or are scanning, a list from before the
+        // change: their scans may not publish, and their clients must fetch again.
+        const released = yield* Ref.modify(workspaceRefreshesRef, (refreshes) => {
+          const ids = new Set<ProviderInstanceId>();
+          const next = new Map(refreshes);
+          for (const [instance, cwds] of refreshes) {
+            if (instance.instanceId === input.instanceId || !cwds.has(input.cwd)) continue;
+            const kept = new Map(cwds);
+            kept.delete(input.cwd);
+            if (kept.size) next.set(instance, kept);
+            else next.delete(instance);
+            ids.add(instance.instanceId);
+          }
+          return [ids, ids.size === 0 ? refreshes : next] as const;
+        });
+        const invalidatedAt = DateTime.formatIso(yield* DateTime.now);
         yield* updateProviders((providers) =>
           providers.map((candidate) =>
-            candidate.instanceId === input.instanceId
-              ? candidate
-              : dropProviderWorkspaceSnapshot(candidate, input.cwd),
+            candidate.instanceId !== input.instanceId &&
+            (released.has(candidate.instanceId) ||
+              candidate.workspaceSnapshots?.some((snapshot) => snapshot.cwd === input.cwd))
+              ? {
+                  ...dropProviderWorkspaceSnapshot(candidate, input.cwd),
+                  workspaceRescannedAt: invalidatedAt,
+                }
+              : candidate,
           ),
         );
       }

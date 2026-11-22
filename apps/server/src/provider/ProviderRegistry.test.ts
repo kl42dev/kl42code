@@ -174,14 +174,17 @@ const makeWorkspaceRescanHarness = Effect.gen(function* () {
     skills: [],
   } as const satisfies ServerProvider;
   const scans = yield* Queue.unbounded<{
+    readonly instanceId: ProviderInstanceId;
     readonly cwd: string;
     readonly result: Deferred.Deferred<ProviderWorkspaceSnapshot>;
   }>();
-  const makeInstance = Effect.gen(function* () {
+  // Another id stands for a second provider instance reading the same checkout.
+  const makeInstanceFor = Effect.fnUntraced(function* (id: ProviderInstanceId) {
     const rescans = yield* Queue.unbounded<string>();
     const reports = yield* Queue.unbounded<string>();
+    const ownProvider = { ...provider, instanceId: id };
     const instance: ProviderInstance = {
-      instanceId,
+      instanceId: id,
       driverKind: driver,
       continuationIdentity: { driverKind: driver, continuationKey: "claude:rescan-test" },
       displayName: undefined,
@@ -194,8 +197,8 @@ const makeWorkspaceRescanHarness = Effect.gen(function* () {
               packageName: null,
             }),
           ),
-        getSnapshot: Effect.succeed(provider),
-        refresh: Effect.succeed(provider),
+        getSnapshot: Effect.succeed(ownProvider),
+        refresh: Effect.succeed(ownProvider),
         streamChanges: Stream.empty,
         applyUsageLimits: () => Effect.void,
       },
@@ -206,7 +209,7 @@ const makeWorkspaceRescanHarness = Effect.gen(function* () {
       snapshotForCwd: (cwd) =>
         Effect.gen(function* () {
           const result = yield* Deferred.make<ProviderWorkspaceSnapshot>();
-          yield* Queue.offer(scans, { cwd, result });
+          yield* Queue.offer(scans, { instanceId: id, cwd, result });
           return yield* Deferred.await(result);
         }),
       orchestrationAdapter: {} as ProviderInstance["orchestrationAdapter"],
@@ -214,6 +217,7 @@ const makeWorkspaceRescanHarness = Effect.gen(function* () {
     };
     return { instance, rescans, reports };
   });
+  const makeInstance = makeInstanceFor(instanceId);
   const first = yield* makeInstance;
   const instances = yield* Ref.make([first.instance]);
   const changes = yield* PubSub.unbounded<void>();
@@ -273,6 +277,7 @@ const makeWorkspaceRescanHarness = Effect.gen(function* () {
   return {
     first,
     makeInstance,
+    makeInstanceFor,
     instances,
     changes,
     registry,
@@ -2873,6 +2878,86 @@ it.layer(
         assert.isString(scannedAt);
         assert.equal(yield* h.rescannedAtOf, scannedAt);
       }),
+    );
+
+    it.effect("tells other instances on the same checkout that a fresh scan dropped theirs", () =>
+      Effect.gen(function* () {
+        const h = yield* makeWorkspaceRescanHarness;
+        const claude = h.first.instance.instanceId;
+        const second = yield* h.makeInstanceFor(ProviderInstanceId.make("omlx"));
+        const omlx = second.instance.instanceId;
+        yield* Ref.set(h.instances, [h.first.instance, second.instance]);
+        yield* PubSub.publish(h.changes, undefined);
+        yield* h.registry.streamChanges.pipe(
+          Stream.filter((providers) => providers.some((p) => p.instanceId === omlx)),
+          Stream.runHead,
+        );
+        const providerOf = (id: ProviderInstanceId) =>
+          Effect.map(h.registry.getProviders, (all) => all.find((p) => p.instanceId === id));
+        const skillsAt = (id: ProviderInstanceId, cwd: string) =>
+          Effect.map(providerOf(id), (p) =>
+            p?.workspaceSnapshots?.find((s) => s.cwd === cwd)?.skills.map((s) => s.name),
+          );
+        const scan = Effect.fnUntraced(function* (input: {
+          readonly id: ProviderInstanceId;
+          readonly cwd: string;
+          readonly fresh?: boolean;
+          readonly found: string;
+        }) {
+          const running = yield* h.registry
+            .refreshWorkspaceSnapshot({
+              instanceId: input.id,
+              cwd: input.cwd,
+              fresh: input.fresh ?? false,
+            })
+            .pipe(Effect.forkChild);
+          const next = yield* Queue.take(h.scans);
+          assert.deepEqual([next.instanceId, next.cwd], [input.id, input.cwd]);
+          yield* Deferred.succeed(next.result, {
+            ...(yield* providerOf(input.id))!,
+            skills: [{ name: input.found, path: `/shared/${input.found}/SKILL.md`, enabled: true }],
+          });
+          return yield* Fiber.join(running);
+        });
+
+        // Warm: both instances hold the shared checkout; Claude also holds another folder.
+        yield* scan({ id: claude, cwd: "/shared", found: "existing" });
+        yield* scan({ id: omlx, cwd: "/shared", found: "existing" });
+        yield* scan({ id: claude, cwd: "/elsewhere", found: "existing" });
+        assert.isUndefined((yield* providerOf(claude))?.workspaceRescannedAt);
+        // A skill created through oMLX rescans that checkout fresh.
+        yield* scan({ id: omlx, cwd: "/shared", fresh: true, found: "created" });
+        assert.isUndefined(yield* skillsAt(claude, "/shared"));
+        assert.deepEqual(yield* skillsAt(claude, "/elsewhere"), ["existing"]);
+        // Claude's clients hold the old list, so they are told to fetch again.
+        const stamped = (yield* providerOf(claude))?.workspaceRescannedAt;
+        assert.isString(stamped);
+        // Their refetch rescans once and finds the new skill, without stamping again.
+        yield* scan({ id: claude, cwd: "/shared", found: "created" });
+        assert.deepEqual(yield* skillsAt(claude, "/shared"), ["created"]);
+        assert.equal((yield* providerOf(claude))?.workspaceRescannedAt, stamped);
+
+        // Cold: an instance that never scanned the folder learns nothing.
+        yield* scan({ id: omlx, cwd: "/cold", fresh: true, found: "created" });
+        assert.equal((yield* providerOf(claude))?.workspaceRescannedAt, stamped);
+
+        // Claude's scan in flight read the folder before the change, so it must not publish.
+        const stale = yield* h.registry
+          .refreshWorkspaceSnapshot({ instanceId: claude, cwd: "/race" })
+          .pipe(Effect.forkChild);
+        const staleScan = yield* Queue.take(h.scans);
+        assert.deepEqual([staleScan.instanceId, staleScan.cwd], [claude, "/race"]);
+        yield* scan({ id: omlx, cwd: "/race", fresh: true, found: "created" });
+        yield* Deferred.succeed(staleScan.result, {
+          ...(yield* providerOf(claude))!,
+          skills: [{ name: "existing", path: "/race/existing/SKILL.md", enabled: true }],
+        });
+        yield* Fiber.join(stale);
+        assert.isUndefined(yield* skillsAt(claude, "/race"));
+        // Its next request scans again; a skill that is truly gone stays absent.
+        yield* scan({ id: claude, cwd: "/race", found: "other" });
+        assert.deepEqual(yield* skillsAt(claude, "/race"), ["other"]);
+      }).pipe(Effect.scoped),
     );
 
     it.effect("starts no scan for a reported cwd nobody requested", () =>
