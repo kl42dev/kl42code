@@ -642,6 +642,34 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
                     label={catalogUnsettled ? gt("Retry") : gt("Refresh")}
                     onPress={refreshCatalog}
                   />
+                  {[
+                    problems.pending.length > 0
+                      ? gt("Still reading: {providers}", {
+                          providers: problems.pending.map(labelOf).join(", "),
+                        })
+                      : null,
+                    problems.stale.length > 0
+                      ? gt("Refresh failed, showing an earlier list: {providers}", {
+                          providers: problems.stale.map(labelOf).join(", "),
+                        })
+                      : null,
+                    problems.failed.length > 0
+                      ? gt("Could not read: {providers}", {
+                          providers: problems.failed.map(labelOf).join(", "),
+                        })
+                      : null,
+                    problems.unsupported.length > 0
+                      ? gt("Lists no skills: {providers}", {
+                          providers: problems.unsupported.map(labelOf).join(", "),
+                        })
+                      : null,
+                  ]
+                    .filter((line) => line !== null)
+                    .map((line) => (
+                      <Text key={line} className="w-full text-xs text-foreground-muted">
+                        {line}
+                      </Text>
+                    ))}
                 </View>
               ) : props.instanceId === undefined && availableProviders.length > 1 && provider ? (
                 <Menu
