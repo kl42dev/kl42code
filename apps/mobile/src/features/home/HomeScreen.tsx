@@ -100,13 +100,12 @@ import { useThreadRowProviderInstanceResolver } from "../threads/thread-provider
 import { useOpenThreadPullRequests } from "../threads/use-open-thread-pull-requests";
 import type { ThreadPrPresentation } from "../../state/thread-pr-presentation";
 import {
-  buildChatThreadListV2Items,
   threadListV2ListItemsAreEqual,
   THREAD_LIST_V2_SETTLED_INITIAL_COUNT,
   THREAD_LIST_V2_SETTLED_PAGE_COUNT,
   type ThreadListV2ListItem,
 } from "../threads/threadListV2";
-import { useOlderSettledShelf } from "../../state/olderSettledShelf";
+import { useMobileChatThreadList } from "../threads/useChatThreadList";
 import { useThreadListV2ShelfPreferences } from "../threads/use-thread-list-v2-shelf-preferences";
 import { HomeChatHeader } from "./HomeChatHeader";
 import type { useMobileChatEnvironments } from "./useChatMode";
@@ -545,53 +544,32 @@ function HomeThreadList(props: HomeScreenProps) {
     sidebarGroups: sidebarGroups.listGroups,
     collapsedSidebarGroupIds: sidebarGroups.collapsedIds,
   });
-  const chatOlderSettledScopes = useMemo(
-    () =>
-      buildModeOlderSettledScopes({
-        mode: "chat",
-        environmentIds: [...settlementEnvironmentIds],
-        projects: props.projects,
-        context: props.chatEnvironments.classificationContext,
-      }),
-    [props.chatEnvironments.classificationContext, props.projects, settlementEnvironmentIds],
+  const chatMatchedThreadKeys = useMemo(
+    () => new Set(threadSearchMatchByKey.keys()),
+    [threadSearchMatchByKey],
   );
-  useOlderSettledShelf({
-    scopes: chatOlderSettledScopes,
-    expanded: isChatMode,
-    visibleCount: hasSearchQuery ? 0 : 200,
+  const chatList = useMobileChatThreadList({
+    enabled: isChatMode,
+    threads: props.threads,
+    projects: props.projects,
+    classificationContext: props.chatEnvironments.classificationContext,
+    settlementEnvironmentIds,
+    snoozeEnvironmentIds,
+    queuedThreadKeys,
+    searchQuery: props.searchQuery,
+    matchedThreadKeys: chatMatchedThreadKeys,
+    selectedThreadKey,
+    now,
+    locale,
   });
-  const chatList = useMemo(
-    () =>
-      isChatMode
-        ? buildChatThreadListV2Items(
-            {
-              threads: chatThreads,
-              now,
-              locale,
-              searchQuery: props.searchQuery,
-              matchedThreadKeys: new Set(threadSearchMatchByKey.keys()),
-              queuedThreadKeys,
-              snoozeEnvironmentIds,
-            },
-            m,
-          )
-        : null,
-    [
-      chatThreads,
-      isChatMode,
-      locale,
-      m,
-      now,
-      props.searchQuery,
-      queuedThreadKeys,
-      snoozeEnvironmentIds,
-      threadSearchMatchByKey,
-    ],
-  );
-  const threadListV2Items = isChatMode ? (chatList?.items ?? []) : codeListItems;
+  const threadListV2Items = isChatMode ? chatList.items : codeListItems;
   const contentOnlyThreadKeys = isChatMode
-    ? (chatList?.contentOnlyThreadKeys ?? codeContentOnlyThreadKeys)
+    ? chatList.contentOnlyThreadKeys
     : codeContentOnlyThreadKeys;
+  const showChatFooter =
+    isChatMode && (chatList.hiddenCount > 0 || chatList.loading || chatList.failed);
+  const showCodeFooter =
+    !isChatMode && settledShelfExpanded && threadListV2Layout.hiddenSettledCount > 0;
   // Called as `props.onSelectThread(...)`, the compiler would cache this handler on the whole
   // props object, which is new on every render of Home's parent.
   const { onSelectThread } = props;
@@ -973,7 +951,7 @@ function HomeThreadList(props: HomeScreenProps) {
       />
     );
 
-  if (Platform.OS === "android" && threadListV2Items.length === 0) {
+  if (Platform.OS === "android" && threadListV2Items.length === 0 && !showChatFooter) {
     return (
       <ScreenContent surface="screen">
         <View
@@ -1021,9 +999,20 @@ function HomeThreadList(props: HomeScreenProps) {
                 // Lifted above the rows so an iOS filter menu's dismissal morph is not covered.
                 ListHeaderComponentStyle={{ zIndex: 1 }}
                 ListFooterComponent={
-                  !isChatMode &&
-                  settledShelfExpanded &&
-                  threadListV2Layout.hiddenSettledCount > 0 ? (
+                  showChatFooter ? (
+                    <ThreadListV2ShowMoreRow
+                      hiddenCount={chatList.hiddenCount}
+                      {...(chatList.loading
+                        ? { state: "loading" as const }
+                        : chatList.failed
+                          ? { state: "failed" as const }
+                          : {})}
+                      onPress={() => {
+                        chatList.retry();
+                        chatList.showMore();
+                      }}
+                    />
+                  ) : showCodeFooter ? (
                     <ThreadListV2ShowMoreRow
                       hiddenCount={threadListV2Layout.hiddenSettledCount}
                       {...(olderSettledShelf.loading
@@ -1038,7 +1027,7 @@ function HomeThreadList(props: HomeScreenProps) {
                     />
                   ) : null
                 }
-                ListEmptyComponent={v2ListEmpty}
+                ListEmptyComponent={showChatFooter ? null : v2ListEmpty}
                 style={{ flex: 1 }}
                 automaticallyAdjustsScrollIndicatorInsets={Platform.OS === "ios"}
                 contentInsetAdjustmentBehavior="never"

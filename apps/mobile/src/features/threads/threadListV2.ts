@@ -1156,6 +1156,7 @@ export function buildChatThreadListV2Items(
     readonly matchedThreadKeys?: ReadonlySet<string>;
     readonly queuedThreadKeys?: ReadonlySet<string>;
     readonly snoozeEnvironmentIds?: ReadonlySet<EnvironmentId>;
+    readonly settlementEnvironmentIds?: ReadonlySet<EnvironmentId>;
   },
   resolve: MessageResolver = m,
 ): {
