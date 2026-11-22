@@ -421,8 +421,22 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
     ]) {
       const capabilities = acpRegistry.getStaticCapabilities?.(settings);
       expect(capabilities?.delivery).not.toHaveProperty("restart");
-      expect(capabilities?.usage).not.toHaveProperty("tokens");
+      expect(capabilities?.usage?.tokens).toBeUndefined();
     }
+  });
+
+  it("omits static cost for ACP agents without a cost-reporting fixture", () => {
+    for (const driver of BUILT_IN_DRIVERS) {
+      if (!["antigravity", "fx", "grok", "kiro", "acpRegistry"].includes(driver.driverKind)) {
+        continue;
+      }
+      const capabilities = driver.getStaticCapabilities?.(driver.defaultConfig());
+      expect(capabilities?.usage?.costSource, driver.driverKind).toBeUndefined();
+    }
+    const registry = BUILT_IN_DRIVERS.find((driver) => driver.driverKind === "acpRegistry")!;
+    const decode = Schema.decodeSync(registry.configSchema);
+    const glm = decode({ agentId: "glm-acp-agent" });
+    expect(registry.getStaticCapabilities?.(glm)?.usage?.costSource).toBeUndefined();
   });
 
   it.effect("treats an explicit in-config enabled:false as disabling despite the envelope", () =>

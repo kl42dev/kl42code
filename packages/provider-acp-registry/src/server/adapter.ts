@@ -199,6 +199,12 @@ function isGlmAgent(settings: AcpRegistrySettings): boolean {
     : settings.agentId === "glm-acp-agent";
 }
 
+function isClaudeAcpAgent(settings: AcpRegistrySettings): boolean {
+  return settings.source === "local"
+    ? /^claude-agent-acp(\.exe|\.cmd)?$/i.test(settings.commandPath.split(/[\\/]/).pop() ?? "")
+    : settings.agentId === "claude-acp";
+}
+
 function acpRegistrySessionCapabilities(isCopilot: boolean) {
   // Cancelling a Copilot prompt also kills the background agents it started.
   return isCopilot
@@ -216,6 +222,9 @@ export function getAcpRegistryStaticCapabilities(settings: AcpRegistrySettings |
   const sessionPolicy = acpRegistrySessionCapabilities(configured && isCopilotAgent(settings));
   return makeAcpStaticProviderCapabilities(sessionPolicy, {
     reportsPerTurnPromptUsage: configured ? isGlmAgent(settings) : null,
+    ...(configured && isClaudeAcpAgent(settings)
+      ? { usage: { costSource: "provider-reported" } }
+      : {}),
     ...(configured
       ? {}
       : {
@@ -263,12 +272,7 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
     registryAgentId === "kimi-code" ||
     (options.settings.source === "local" &&
       /^kimi(\.exe|\.cmd)?$/i.test(options.settings.commandPath.split(/[\\/]/).pop() ?? ""));
-  const isClaude =
-    registryAgentId === "claude-acp" ||
-    (options.settings.source === "local" &&
-      /^claude-agent-acp(\.exe|\.cmd)?$/i.test(
-        options.settings.commandPath.split(/[\\/]/).pop() ?? "",
-      ));
+  const isClaude = isClaudeAcpAgent(options.settings);
   const isDroid =
     registryAgentId === "factory-droid" ||
     (options.settings.source === "local" &&

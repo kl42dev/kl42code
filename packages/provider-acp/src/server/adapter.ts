@@ -917,10 +917,10 @@ export function makeAcpStaticProviderCapabilities(
     ...snapshot,
     context: { usageReporting: "conditional", ...snapshot.context },
     instructions: { channel: "prompt-prefix", ...snapshot.instructions },
-    usage: {
-      ...(reportsPerTurnPromptUsage === null
-        ? {}
-        : {
+    ...(reportsPerTurnPromptUsage === null
+      ? {}
+      : {
+          usage: {
             tokens: {
               input: reportsPerTurnPromptUsage,
               output: reportsPerTurnPromptUsage,
@@ -928,10 +928,9 @@ export function makeAcpStaticProviderCapabilities(
               cacheWrite: reportsPerTurnPromptUsage,
               reasoning: reportsPerTurnPromptUsage,
             },
-          }),
-      costSource: "provider-reported",
-      ...snapshot.usage,
-    },
+            ...snapshot.usage,
+          },
+        }),
   });
 }
 

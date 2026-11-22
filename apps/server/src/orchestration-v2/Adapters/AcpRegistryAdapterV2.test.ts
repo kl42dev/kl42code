@@ -56,7 +56,10 @@ import {
   makeTurnInput,
 } from "./AcpAdapterV2.testkit.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
-import { AcpRegistryAdapterV2Driver } from "@t3tools/provider-acp-registry/server";
+import {
+  AcpRegistryAdapterV2Driver,
+  AcpRegistryDriver,
+} from "@t3tools/provider-acp-registry/server";
 import {
   ACP_REGISTRY_PROVIDER,
   makeAcpRegistryAdapterV2,
@@ -1959,6 +1962,19 @@ describe("AcpRegistryAdapterV2", () => {
           { usedTokens: 2_500, maxTokens: 10_000, cost: { amount: 0.42, currency: "USD" } },
         ],
       );
+      for (const config of [
+        { agentId: "claude-acp" },
+        { source: "local", commandPath: "/opt/bin/claude-agent-acp" },
+      ]) {
+        const settings = yield* decodeAcpRegistryAdapterSettings(config);
+        const capabilities = AcpRegistryDriver.getStaticCapabilities?.(settings);
+        assert.equal(
+          capabilities?.usage?.costSource,
+          childThreads.some((thread) => thread.contextUsage?.cost !== undefined)
+            ? "provider-reported"
+            : undefined,
+        );
+      }
       assert.deepEqual(childThreads.at(-1)?.nativeMetadata, {
         title: "Child review",
         updatedAt: "2026-10-19T00:00:00Z",
