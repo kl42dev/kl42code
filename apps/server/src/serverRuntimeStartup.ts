@@ -487,7 +487,7 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
       if (workerFiber !== null) {
         yield* Fiber.interrupt(workerFiber).pipe(Effect.ignore);
       }
-      yield* piDurableHosts.shutdown(yield* shutdownIntent);
+      yield* piDurableHosts.shutdown(shutdownIntent.read);
       yield* providerRuntimeRecovery.prepareForShutdown.pipe(
         Effect.ensuring(providerSessions.shutdown),
       );

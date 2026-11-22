@@ -22,12 +22,13 @@ import {
   SERVER_EXIT_CODE_MANAGED_POLICY,
   SERVER_EXIT_CODE_STATE_DIR_OWNED,
   DesktopBackendBootstrap,
-  desktopQuitMarkerFile,
   type DesktopBackendBootstrap as DesktopBackendBootstrapValue,
+  type DesktopHostTelemetryMessage,
   PRIMARY_LOCAL_ENVIRONMENT_ID,
   DesktopTelemetryControlMessage,
   type DesktopTelemetryControlMessage as DesktopTelemetryControlMessageValue,
 } from "@t3tools/contracts";
+import { PI_DURABLE_CONTROL_DIRECTORY } from "@t3tools/contracts/piDurableHost";
 import { isRunningDatabaseMigrations } from "@t3tools/shared/databaseMigrationLog";
 import { waitForHttpReady as waitForHttpReadyShared } from "@t3tools/shared/httpReadiness";
 
@@ -45,6 +46,7 @@ const DEFAULT_BACKEND_READINESS_INTERVAL = Duration.millis(100);
 const DEFAULT_BACKEND_READINESS_REQUEST_TIMEOUT = Duration.seconds(1);
 // Match the service launcher's grace period so backends can stop provider sessions.
 const DEFAULT_BACKEND_TERMINATE_GRACE = Duration.seconds(5);
+const DESKTOP_QUIT_CONTROL_TIMEOUT = Duration.seconds(1);
 // Allow SIGKILL and the spawner exit wait after the SIGTERM grace so quit cannot
 // orphan a backend whose shutdown hangs.
 export const BACKEND_QUIT_STOP_TIMEOUT = Duration.sum(
@@ -84,6 +86,7 @@ export interface DesktopBackendStartConfig extends BackendProcessContext {
   readonly httpBaseUrl: URL;
   readonly captureOutput: boolean;
   readonly preflightFailure: Option.Option<PreflightFailure>;
+  readonly stateDir?: string;
   readonly runningDistro?: string;
   readonly wslRuntimeId?: string;
   readonly wslT3Home?: string | null;
@@ -207,7 +210,7 @@ interface RunBackendProcessOptions extends DesktopBackendStartConfig {
   ) => Effect.Effect<void>;
   readonly readinessTimeout?: Duration.Duration;
   readonly outputDrainTimeout?: Duration.Duration;
-  readonly onStarted?: (pid: number) => Effect.Effect<void>;
+  readonly onStarted?: (pid: number, recordQuit: Effect.Effect<void>) => Effect.Effect<void>;
   readonly onExitObserved?: () => Effect.Effect<void>;
   readonly onReady?: (pid: number) => Effect.Effect<void>;
   readonly onReadinessFailure?: (error: BackendReadinessTimeoutError) => Effect.Effect<void>;
@@ -275,6 +278,7 @@ interface ActiveBackendRun {
   readonly pid: Option.Option<number>;
   readonly exitObserved: boolean;
   readonly stopRequested: boolean;
+  readonly recordQuit?: Effect.Effect<void>;
 }
 
 interface BackendManagerState {
@@ -434,6 +438,9 @@ const encodeBootstrapJson = Schema.encodeEffect(Schema.fromJsonString(DesktopBac
 const decodeDesktopTelemetryControlLine = Schema.decodeUnknownEffect(
   Schema.fromJsonString(DesktopTelemetryControlMessage),
 );
+const desktopQuitFrame = new TextEncoder().encode(
+  `${JSON.stringify({ version: 1, type: "desktopQuit" } satisfies DesktopHostTelemetryMessage)}\n`,
+);
 
 export const runBackendProcess = Effect.fn("runBackendProcess")(function* (
   options: RunBackendProcessOptions,
@@ -453,6 +460,9 @@ export const runBackendProcess = Effect.fn("runBackendProcess")(function* (
   );
   const onOutput = options.onOutput ?? (() => Effect.void);
   const bootstrapStream = Stream.encodeText(Stream.make(`${bootstrapJson}\n`));
+  const quitRequested = yield* Deferred.make<void>();
+  const quitRecorded = yield* Deferred.make<void>();
+  let supportsDesktopQuit = false;
   const additionalFds: Record<`fd${number}`, ChildProcess.AdditionalFdConfig> = {};
   if (options.bootstrapDelivery === "fd3") {
     additionalFds.fd3 = {
@@ -462,7 +472,11 @@ export const runBackendProcess = Effect.fn("runBackendProcess")(function* (
     if (options.bootstrap.desktopTelemetryFd !== undefined) {
       additionalFds[`fd${options.bootstrap.desktopTelemetryFd}`] = {
         type: "input",
-        stream: options.desktopTelemetryStream,
+        stream: Stream.merge(
+          options.desktopTelemetryStream,
+          Stream.fromEffect(Deferred.await(quitRequested)).pipe(Stream.as(desktopQuitFrame)),
+          { haltStrategy: "left" },
+        ),
       };
     }
     if (options.bootstrap.desktopTelemetryControlFd !== undefined) {
@@ -511,7 +525,16 @@ export const runBackendProcess = Effect.fn("runBackendProcess")(function* (
   const outputFibers: Array<Fiber.Fiber<void, never>> = [];
   const serverReady = yield* Deferred.make<void>();
 
-  yield* options.onStarted?.(handle.pid) ?? Effect.void;
+  const recordQuit = Effect.suspend(() =>
+    supportsDesktopQuit
+      ? Deferred.succeed(quitRequested, undefined).pipe(
+          Effect.andThen(Deferred.await(quitRecorded)),
+          Effect.timeoutOption(DESKTOP_QUIT_CONTROL_TIMEOUT),
+          Effect.asVoid,
+        )
+      : Effect.void,
+  );
+  yield* options.onStarted?.(handle.pid, recordQuit) ?? Effect.void;
   if (options.bootstrap.desktopTelemetryControlFd !== undefined) {
     const controlFd = options.bootstrap.desktopTelemetryControlFd;
     const handleControl = options.onDesktopTelemetryControl ?? (() => Effect.void);
@@ -521,11 +544,16 @@ export const runBackendProcess = Effect.fn("runBackendProcess")(function* (
       Stream.filter((line) => line.trim().length > 0),
       Stream.runForEach((line) =>
         decodeDesktopTelemetryControlLine(line).pipe(
-          Effect.flatMap((message) =>
-            message.type === "serverReady"
-              ? Deferred.succeed(serverReady, undefined)
-              : handleControl(message),
-          ),
+          Effect.flatMap((message) => {
+            if (message.type === "serverReady") {
+              supportsDesktopQuit = message.supportsDesktopQuit === true;
+              return Deferred.succeed(serverReady, undefined);
+            }
+            if (message.type === "desktopQuitRecorded") {
+              return Deferred.succeed(quitRecorded, undefined);
+            }
+            return handleControl(message);
+          }),
           Effect.catchCause((cause) =>
             logBackendProcessWarning("ignored invalid desktop telemetry control message", {
               fd: controlFd,
@@ -956,10 +984,11 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
           onDesktopBrowserCommand: desktopBrowserHost.handleCommandLine,
           onDesktopTelemetryControl: (message) =>
             desktopTelemetryPublisher.handleControlForSource(spec.id, message),
-          onStarted: Effect.fn("desktop.backendInstance.onStarted")(function* (pid) {
+          onStarted: Effect.fn("desktop.backendInstance.onStarted")(function* (pid, recordQuit) {
             yield* updateActiveRun(runId, (run) => ({
               ...run,
               pid: Option.some(pid),
+              recordQuit,
             }));
             yield* Ref.set(outputTail, "");
             outputDecoders = makeOutputDecoders();
@@ -1155,33 +1184,19 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
       onNone: () => Effect.void,
       // The enclosing operation owns the span for this inline handler.
       onSome: Effect.fnUntraced(function* (run) {
-        const pid = Option.getOrUndefined(run.pid);
-        const baseDir = config?.bootstrap.t3Home;
-        let marker: string | undefined;
+        const stateDir = config?.stateDir;
         if (
           options?.quit &&
           !run.exitObserved &&
-          pid !== undefined &&
-          baseDir &&
-          !config?.runningDistro
+          run.recordQuit !== undefined &&
+          stateDir !== undefined &&
+          (yield* fileSystem
+            .exists(path.join(stateDir, PI_DURABLE_CONTROL_DIRECTORY))
+            .pipe(Effect.orElseSucceed(() => false)))
         ) {
-          const runtimeDir = path.join(baseDir, "runtime");
-          const quitMarker = path.join(runtimeDir, desktopQuitMarkerFile(pid));
-          marker = yield* fileSystem.makeDirectory(runtimeDir, { recursive: true }).pipe(
-            Effect.andThen(fileSystem.writeFileString(quitMarker, "", { mode: 0o600 })),
-            Effect.as(quitMarker),
-            Effect.catch(() =>
-              logInstanceWarning("could not record explicit backend quit").pipe(
-                Effect.as(undefined),
-              ),
-            ),
-          );
+          yield* run.recordQuit;
         }
-        yield* closeRun(run, parentScope, options).pipe(
-          Effect.ensuring(
-            marker === undefined ? Effect.void : fileSystem.remove(marker).pipe(Effect.ignore),
-          ),
-        );
+        yield* closeRun(run, parentScope, options);
         const cleanup = yield* mutex.withPermits(1)(
           SubscriptionRef.modify(
             state,

@@ -307,6 +307,7 @@ const layerNativeTelemetry = NativeTelemetryClient.layer.pipe(
 );
 const layerDesktopTelemetryReceiver = DesktopTelemetryReceiver.layer.pipe(
   Layer.provideMerge(layerServerSettings),
+  Layer.provide(layerShutdownIntent),
 );
 
 const layerResourceTelemetry = ResourceTelemetry.layer.pipe(

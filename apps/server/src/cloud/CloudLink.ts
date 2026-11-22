@@ -1231,7 +1231,7 @@ const make = Effect.gen(function* () {
       return false;
     }
     // Update handoffs reuse the tunnel: replacing it adds 1-2 minutes of hostname propagation.
-    if ((yield* shutdownIntent) === "update") {
+    if (yield* shutdownIntent.updatePending) {
       yield* Effect.logInfo("Keeping the managed tunnel across the update restart");
       return false;
     }

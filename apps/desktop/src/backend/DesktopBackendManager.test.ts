@@ -203,61 +203,112 @@ function makeTestInstance(input: MakeInstanceInput) {
 }
 
 describe("DesktopBackendManager", () => {
-  it.effect.each([false, true])(
-    "reports readiness and scopes the backend quit marker (quit=%s)",
-    (quit) =>
+  it.effect.each([
+    { quit: false, hasHostState: true, acknowledged: true },
+    { quit: true, hasHostState: false, acknowledged: true },
+    { quit: true, hasHostState: true, acknowledged: true },
+    { quit: true, hasHostState: true, acknowledged: false },
+  ])(
+    "keeps quit intent off disk (quit=$quit, state=$hasHostState, acknowledged=$acknowledged)",
+    ({ quit, hasHostState, acknowledged }) =>
       Effect.gen(function* () {
         const events: string[] = [];
-        const probe = yield* Deferred.make<void>();
-        const ready = yield* Deferred.make<void>();
+        const fsCalls: string[] = [];
+        const quitReceived = yield* Deferred.make<void>();
         const exit = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
+        const stateDir = "/tmp/t3/userdata";
+        const config = { ...baseConfig, stateDir };
         const instance = yield* makeTestInstance({
+          config,
+          desktopTelemetryStream: Stream.never,
           fileSystem: {
-            makeDirectory: () => Effect.void,
-            writeFileString: (path, _data, options) =>
+            exists: (path) =>
               Effect.sync(() => {
-                assert.equal(options?.mode, 0o600);
-                events.push(path);
+                fsCalls.push(`exists ${path}`);
+                return path !== `${stateDir}/pd` || hasHostState;
+              }),
+            makeDirectory: (path) =>
+              Effect.sync(() => {
+                fsCalls.push(`mkdir ${path}`);
+              }),
+            writeFileString: (path) =>
+              Effect.sync(() => {
+                fsCalls.push(`write ${path}`);
+              }),
+            remove: (path) =>
+              Effect.sync(() => {
+                fsCalls.push(`remove ${path}`);
               }),
           },
           spawnerLayer: Layer.succeed(
             ChildProcessSpawner.ChildProcessSpawner,
-            ChildProcessSpawner.make(() =>
-              Effect.acquireRelease(
-                Effect.succeed(
-                  makeProcess({
-                    exitCode: Deferred.await(exit),
-                    kill: () =>
-                      Deferred.succeed(exit, ChildProcessSpawner.ExitCode(0)).pipe(Effect.asVoid),
-                  }),
-                ),
-                () =>
-                  Effect.sync(() => {
-                    events.push("released");
-                  }).pipe(Effect.andThen(Deferred.succeed(exit, ChildProcessSpawner.ExitCode(0)))),
-              ),
+            ChildProcessSpawner.make((command) =>
+              Effect.gen(function* () {
+                assert.equal(command._tag, "StandardCommand");
+                const input =
+                  command._tag === "StandardCommand" && command.options.additionalFds?.fd4;
+                if (input && input.type === "input" && input.stream) {
+                  yield* input.stream.pipe(
+                    Stream.decodeText(),
+                    Stream.splitLines,
+                    Stream.runForEach((line) =>
+                      Effect.gen(function* () {
+                        assert.deepEqual(JSON.parse(line), { version: 1, type: "desktopQuit" });
+                        events.push("quit request");
+                        yield* Deferred.succeed(quitReceived, undefined);
+                      }),
+                    ),
+                    Effect.forkScoped,
+                  );
+                }
+                return yield* Effect.acquireRelease(
+                  Effect.succeed(
+                    makeProcess({
+                      exitCode: Deferred.await(exit),
+                      kill: () =>
+                        Deferred.succeed(exit, ChildProcessSpawner.ExitCode(0)).pipe(Effect.asVoid),
+                      getOutputFd: () =>
+                        Stream.encodeText(
+                          Stream.concat(
+                            Stream.make(
+                              '{"version":1,"type":"serverReady","supportsDesktopQuit":true}\n',
+                            ),
+                            acknowledged
+                              ? Stream.fromEffect(Deferred.await(quitReceived)).pipe(
+                                  Stream.as('{"version":1,"type":"desktopQuitRecorded"}\n'),
+                                )
+                              : Stream.never,
+                          ),
+                        ),
+                    }),
+                  ),
+                  () =>
+                    Effect.sync(() => {
+                      events.push("released");
+                    }).pipe(
+                      Effect.andThen(Deferred.succeed(exit, ChildProcessSpawner.ExitCode(0))),
+                    ),
+                );
+              }),
             ),
           ),
-          httpClientLayer: Layer.succeed(
-            HttpClient.HttpClient,
-            HttpClient.make((request) =>
-              Deferred.succeed(probe, undefined).pipe(
-                Effect.andThen(Deferred.await(ready)),
-                Effect.as(HttpClientResponse.fromWeb(request, new Response("{}"))),
-              ),
-            ),
-          ),
+          httpClientLayer: layerHttpClient(() => Effect.never),
         });
         yield* instance.start;
-        yield* Deferred.await(probe);
-        const waiter = yield* instance.waitForReady(Duration.seconds(15)).pipe(Effect.forkChild);
-        yield* Deferred.succeed(ready, undefined);
-        assert.isTrue(yield* Fiber.join(waiter));
-        yield* instance.stop({ quit });
+        assert.isTrue(yield* instance.waitForReady(Duration.seconds(15)));
+        fsCalls.length = 0;
+        const stopping = yield* instance.stop({ quit }).pipe(Effect.forkChild);
+        if (!acknowledged) {
+          yield* Deferred.await(quitReceived);
+          assert.deepEqual(events, ["quit request"]);
+          yield* TestClock.adjust("1 second");
+        }
+        yield* Fiber.join(stopping);
         assert.isFalse(yield* instance.waitForReady(Duration.seconds(15)));
+        assert.deepEqual(fsCalls, quit ? [`exists ${stateDir}/pd`] : []);
         assert.deepEqual(
           events,
-          quit ? ["/tmp/t3/runtime/desktop-quit-123", "released"] : ["released"],
+          quit && hasHostState ? ["quit request", "released"] : ["released"],
         );
       }),
   );

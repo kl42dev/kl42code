@@ -5,7 +5,10 @@ import * as NodePath from "node:path";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import type { ProviderInstanceId } from "@t3tools/contracts";
-import { PiDurableHostRecord } from "@t3tools/contracts/piDurableHost";
+import {
+  PI_DURABLE_CONTROL_DIRECTORY,
+  PiDurableHostRecord,
+} from "@t3tools/contracts/piDurableHost";
 import * as Schema from "effect/Schema";
 
 import { HostError } from "./protocol/management.ts";
@@ -97,7 +100,7 @@ export function resolveHostPaths(input: HostRootPaths, instanceId: ProviderInsta
   if (!hostSupported) throw new HostError({ code: "unsupported-platform" });
   const roots = canonicalRoots(input);
   const key = NodeCrypto.createHash("sha256").update(instanceId).digest("base64url").slice(0, 16);
-  const controlRoot = NodePath.join(roots.stateDir, "pd");
+  const controlRoot = NodePath.join(roots.stateDir, PI_DURABLE_CONTROL_DIRECTORY);
   const controlDir = NodePath.join(controlRoot, key);
   const storageParent = NodePath.join(roots.stateDir, "pi-durable");
   const storageRoot = NodePath.join(storageParent, key);
@@ -234,7 +237,7 @@ export function readHostRecord(paths: HostPaths) {
 export function listHostInstances(input: HostRootPaths) {
   if (!hostSupported) return [];
   const roots = canonicalRoots(input);
-  const root = NodePath.join(roots.stateDir, "pd");
+  const root = NodePath.join(roots.stateDir, PI_DURABLE_CONTROL_DIRECTORY);
   if (!checkDirectory(root, true)) return [];
   const found: ProviderInstanceId[] = [];
   for (const name of NodeFS.readdirSync(root)) {

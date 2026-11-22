@@ -27,7 +27,7 @@ it.effect.each([
     const files = new Set(marker ? [marker] : []);
     const noFiles = FileSystem.makeNoop({});
     return Effect.gen(function* () {
-      const read = yield* ShutdownIntent;
+      const { read } = yield* ShutdownIntent;
       expect(yield* read).toBe(intent);
       files.clear();
       expect(yield* read).toBe(intent);

@@ -2,7 +2,10 @@
 import * as NodeChildProcess from "node:child_process";
 
 import type { ProviderInstanceId } from "@t3tools/contracts";
-import type { PiDurableRuntime } from "@t3tools/contracts/piDurableHost";
+import {
+  PI_DURABLE_CONTROL_DIRECTORY,
+  type PiDurableRuntime,
+} from "@t3tools/contracts/piDurableHost";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import {
   HostError,
@@ -18,6 +21,7 @@ import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 
@@ -47,7 +51,7 @@ export class PiDurableHostLifecycle extends Context.Service<
       instanceId: ProviderInstanceId,
       epoch: string,
     ) => Effect.Effect<Awaited<ReturnType<Supervisor["stop"]>>, HostError>;
-    readonly shutdown: (intent: ShutdownDisposition) => Effect.Effect<void>;
+    readonly shutdown: (intent: Effect.Effect<ShutdownDisposition>) => Effect.Effect<void>;
   }
 >()("t3/provider/PiDurableHostLifecycle") {}
 
@@ -76,6 +80,7 @@ function spawnHost(
 const make = Effect.gen(function* () {
   const { paths } = yield* ProviderHost.ProviderHost;
   const path = yield* Path.Path;
+  const fs = yield* FileSystem.FileSystem;
   const agentScope = yield* AgentScope;
   const platform = yield* HostProcess.Platform;
   const environment = yield* HostProcess.Environment;
@@ -162,8 +167,13 @@ const make = Effect.gen(function* () {
     "PiDurableHostLifecycle.shutdown",
   )(
     function* (intent) {
+      if (closing) return;
       closing = true;
-      if (intent !== "quit" || !hostSupported) return;
+      if (!hostSupported) return;
+      const hasState = yield* fs
+        .exists(path.join(paths.stateDir, PI_DURABLE_CONTROL_DIRECTORY))
+        .pipe(Effect.orElseSucceed(() => false));
+      if (!hasState || (yield* intent) !== "quit") return;
       yield* Effect.tryPromise({
         try: async () => {
           const deadline = AbortSignal.timeout(4000);
@@ -195,7 +205,7 @@ const make = Effect.gen(function* () {
     ),
   );
 
-  yield* Effect.addFinalizer(() => shutdown("detach"));
+  yield* Effect.addFinalizer(() => shutdown(Effect.succeed("detach")));
   return PiDurableHostLifecycle.of({ startOrAttach, status, stop, shutdown });
 });
 
