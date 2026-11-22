@@ -15,6 +15,7 @@ import { useAndroidControlSizing } from "../../../components/ui/useAndroidContro
 import { useToolbarLayout } from "../../../components/ui/useToolbarLayout";
 import { rootNavigationRef } from "../../../lib/rootNavigation";
 import { useWorkspaceConnectionState } from "../../../state/workspace";
+import { hasWsConnectPublicConfig } from "../../cloud/publicConfig";
 import { androidWorkspaceNavigationColors } from "./android-workspace-navigation-colors";
 import {
   androidWorkspaceTabNavigationState,
@@ -144,7 +145,12 @@ export function AndroidWorkspaceNavigation(props: {
           if (root && rootState) {
             navigation.dispatch({
               ...CommonActions.reset(
-                androidWorkspaceTabNavigationState(rootState, tab, layout.usesSplitView),
+                androidWorkspaceTabNavigationState(
+                  rootState,
+                  tab,
+                  layout.usesSplitView,
+                  hasWsConnectPublicConfig(),
+                ),
               ),
               target: root.key,
             });

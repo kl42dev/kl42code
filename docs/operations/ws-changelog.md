@@ -19,6 +19,12 @@ First WS release candidate on `v0.1.12-nightly.20261121.5064`
 - Desktop folder selection can use the paired local service when the bundled server is off.
   The composer ranks path prefixes first. The stable upgrade also includes a timeout for Git
   cleanup fetches, live Codex speed changes and HEIC image support in the desktop client.
+- **WS Connect** and **Library** are separate pages under Settings → Connections on web, desktop
+  and mobile instead of sections of Environments. Library lists Private and Team Library packages
+  and opens a project's Library selection. Old links to those sections still open them.
+- Thread details and the thread menu on web and desktop, and the thread's top bar on mobile (the
+  More actions menu on Android), open the thread's project settings on its own environment and
+  checkout, also when the project has another checkout on the same machine.
 - Claude Code loads the checkout's pinned Library plugins alongside configured `--plugin-dir`
   entries. The Library copy takes precedence when the same path appears twice.
   [T3 PR #61](https://github.com/klukacin/t3code-ws/pull/61)

@@ -12965,5 +12965,13 @@
   "b8a1d8674e96010b": "Minimum length {length}",
   "ae7e9a12d7c3ab51": "Maximum length {length}",
   "8bee8e20b85d2177": "Format {pattern}",
-  "29ea79cb3aeabe1a": "Answer"
+  "29ea79cb3aeabe1a": "Answer",
+  "9e9b9fed98451626": "Packages published to your Private Library or Team Library are listed under Connect registry.",
+  "6b82a59fb04d2c5a": "Sign in to use Connect registry and Team Library.",
+  "0b6fe0d5ed0e5ce1": "Open project Library",
+  "f8a4356455c55664": "Open WS Connect",
+  "569571a2b12ca3fe": "Library",
+  "b853b52965361081": "Project Library",
+  "dde9696b17d4af57": "Project",
+  "15a6942a08f2a3d8": "Imported revisions are stored in each environment's Library. Choose a project's revisions under Projects → Agent capabilities; a checkout's t3.json can pin its own."
 }

@@ -44,6 +44,7 @@ export function settingsOpenIn(workspaceRoutes: readonly { readonly name: string
 export function restoreSettingsLinkState(
   state: PartialState<NavigationState> | undefined,
   page: SettingsPageName | undefined,
+  wsConnectConfigured: boolean,
 ) {
   if (!state) return state;
   const routes = [...state.routes];
@@ -53,9 +54,12 @@ export function restoreSettingsLinkState(
   if (list < 0) routes.splice(first, 0, { name: "Settings" });
   const top = routes.at(-1);
   if (page && top?.name === "Settings") routes.push({ name: page });
-  return routes.length === state.routes.length
-    ? state
-    : { ...state, index: routes.length - 1, routes };
+  if (!wsConnectConfigured && routes.at(-1)?.name === "SettingsWsConnect") {
+    routes[routes.length - 1] = { name: "SettingsEnvironments" };
+  } else if (routes.length === state.routes.length) {
+    return state;
+  }
+  return { ...state, index: routes.length - 1, routes };
 }
 
 type SettingsPageArgs<Name extends SettingsPageName> = undefined extends RootParams[Name]

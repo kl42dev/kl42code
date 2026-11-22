@@ -27,6 +27,11 @@ vi.mock("~/env", async (importOriginal) => ({
   isSecretsFeatureEnabled: false,
 }));
 
+vi.mock("~/cloud/publicConfig", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("~/cloud/publicConfig")>()),
+  hasWsConnectPublicConfig: () => true,
+}));
+
 const ITEMS: ReadonlyArray<SettingsSearchItem> = [
   {
     id: "word-wrap",
@@ -250,6 +255,44 @@ describe("searchSettings", () => {
     }
   });
 
+  it("lists WS Connect and Library as their own Connections pages", () => {
+    expect(SETTINGS_NAV_GROUPS.find((group) => group.heading === "Connections")?.paths).toEqual([
+      "/settings/connections",
+      "/settings/access",
+      "/settings/ws-connect",
+      "/settings/library",
+    ]);
+  });
+
+  it("finds WS Connect, published packages and each checkout's Library", () => {
+    const items = filterAvailableSettingsSearchItems({
+      hasCloudPublicConfig: false,
+      hasWsConnectConfig: true,
+      hasConnectRegistryConfig: true,
+      hasEnvironment: true,
+      hasProviderSettingsEnvironment: true,
+      canManageLocalBackend: true,
+      isWslSettingsRowVisible: false,
+      hasThreadAutoSettlement: false,
+    });
+    for (const [query, id, to] of [
+      ["ws connect", "ws-connect-account", "/settings/ws-connect"],
+      ["team hosts", "ws-connect-account", "/settings/ws-connect"],
+      ["team library", "connect-registry", "/settings/library"],
+      ["private library", "connect-registry", "/settings/library"],
+      ["published packages", "connect-registry", "/settings/library"],
+      ["project library", "library-checkouts", "/settings/library"],
+      ["local library", "project-library", "/settings/projects"],
+    ] as const) {
+      expect(searchSettings(query, items)[0], query).toMatchObject({ id, to });
+    }
+    expect(
+      searchSettings("library", items)
+        .map((item) => item.to)
+        .toSorted(),
+    ).toEqual(["/settings/library", "/settings/library", "/settings/projects"]);
+  });
+
   it("keeps catalog result ids unique", () => {
     const ids = SETTINGS_SEARCH_ITEMS.map((item) => item.id);
     expect(new Set(ids).size).toBe(ids.length);
@@ -286,6 +329,18 @@ describe("settings search targets", () => {
     }
     for (const id of ["tool-call-visibility", "boring-sidebar"]) {
       expect(getSettingsSearchTargetScope(id)!.scope).toBeNull();
+    }
+  });
+
+  it("opens a checkout's Library in the project scope", () => {
+    const local = getSettingsSearchTargetScope("project-library")!;
+    expect(local.scope).toBe("project");
+    expect(isSettingsSearchScopeAvailable(local.scope, "checkout")).toBe(true);
+    expect(isSettingsSearchScopeAvailable(local.scope, "all")).toBe(false);
+    for (const id of ["library-checkouts", "connect-registry", "ws-connect-account"]) {
+      expect(isSettingsSearchScopeAvailable(getSettingsSearchTargetScope(id)!.scope, "all")).toBe(
+        true,
+      );
     }
   });
 });
@@ -406,6 +461,12 @@ describe("movedSettingsPath", () => {
     expect(movedSettingsPath("/settings/storage", "")).toBe("/settings/maintenance");
     expect(movedSettingsPath("/settings/integrations", "devices")).toBe("/settings/devices");
     expect(movedSettingsPath("/settings/beta", "")).toBe("/settings/labs");
+    expect(movedSettingsPath("/settings/connections", "ws-connect-account")).toBe(
+      "/settings/ws-connect",
+    );
+    expect(movedSettingsPath("/settings/connections", "connect-registry")).toBe(
+      "/settings/library",
+    );
   });
 
   it("leaves current pages alone", () => {

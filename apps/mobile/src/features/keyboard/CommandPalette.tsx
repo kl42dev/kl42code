@@ -60,6 +60,7 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import { serverEnvironment } from "../../state/server";
 import { useWorkspaceEnvironments } from "../../state/workspace";
 import { useSavedRemoteConnections } from "../../state/use-remote-environment-registry";
+import { hasWsConnectPublicConfig } from "../cloud/publicConfig";
 import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
 import { ThreadSearchMatchExcerpt } from "../threads/thread-search-match";
 import { pickTriageEnvironment } from "../triage/triageTarget";
@@ -340,6 +341,24 @@ export function CommandPalette(props: {
         title: gt("Manage environments"),
         searchTerms: ["connections", "server", "remote"],
         run: () => openSettings(navigation, "SettingsEnvironments"),
+      },
+      ...(hasWsConnectPublicConfig()
+        ? [
+            {
+              key: "wsConnect",
+              kind: "action" as const,
+              title: gt("WS Connect"),
+              searchTerms: ["account", "sign in", "users", "team hosts"],
+              run: () => openSettings(navigation, "SettingsWsConnect"),
+            },
+          ]
+        : []),
+      {
+        key: "library",
+        kind: "action",
+        title: gt("Library"),
+        searchTerms: ["registry", "packages", "private", "team", "import", "pins"],
+        run: () => openSettings(navigation, "SettingsLibrary"),
       },
       {
         key: "scheduledTasks",

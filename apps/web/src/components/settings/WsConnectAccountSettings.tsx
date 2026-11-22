@@ -8,7 +8,7 @@ import { WS_CONNECT_PASSWORD_MAX_BYTES } from "@t3tools/contracts/wsConnectAuth"
 import { useGT } from "gt-react";
 import { useId, useState, type ReactNode } from "react";
 
-import { resolveCloudPublicConfig } from "../../cloud/publicConfig";
+import { hasWsConnectPublicConfig } from "../../cloud/publicConfig";
 import { wsConnectController } from "../../cloud/wsConnect";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
@@ -20,7 +20,7 @@ import { TeamHostMemberPanel } from "./TeamHostMemberPanel";
 export function WsConnectAccountSettings() {
   const searchableSetting = useSearchableSetting();
   const gt = useGT();
-  if (!resolveCloudPublicConfig().wsConnect) return null;
+  if (!hasWsConnectPublicConfig()) return null;
 
   return (
     <SettingsSection {...searchableSetting("ws-connect-account")} title={gt("WS Connect")}>

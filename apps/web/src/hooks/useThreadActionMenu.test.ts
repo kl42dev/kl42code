@@ -20,6 +20,7 @@ function deferred<T>() {
 const state = vi.hoisted(() => ({
   granted: new Set<string>(),
   effects: [] as string[],
+  navigations: [] as unknown[],
   completed: deferred<void>(),
   show: vi.fn<
     (
@@ -40,7 +41,12 @@ vi.mock("react", () => ({
   useMemo: (factory: () => unknown) => factory(),
 }));
 vi.mock("@tanstack/react-router", () => ({
-  useRouter: () => ({ navigate: async () => recordEffect("project-settings") }),
+  useRouter: () => ({
+    navigate: async (options: unknown) => {
+      state.navigations.push(options);
+      recordEffect("project-settings");
+    },
+  }),
 }));
 vi.mock("../state/session", () => ({
   readEnvironmentScope: (environmentId: string, scope: string) =>
@@ -59,7 +65,10 @@ vi.mock("../state/entities", () => ({
     runtime: null,
     latestRun: null,
   }),
-  useProjects: () => [{ id: "project", environmentId: "secondary" }],
+  useProjects: () => [
+    { id: "sibling", environmentId: "secondary", workspaceRoot: "/project-2" },
+    { id: "project", environmentId: "secondary", workspaceRoot: "/project" },
+  ],
 }));
 vi.mock("../state/environments", () => ({ usePrimaryEnvironmentId: () => "primary" }));
 vi.mock("../state/threads", () => ({ threadEnvironment: { updateMetadata: "metadata" } }));
@@ -82,7 +91,8 @@ vi.mock("../localApi", () => ({
 }));
 vi.mock("@t3tools/client-runtime/state/project-grouping", () => ({
   deriveLogicalProjectKeyFromSettings: () => "project",
-  derivePhysicalProjectKey: () => "project",
+  derivePhysicalProjectKey: (project: { environmentId: string; workspaceRoot: string }) =>
+    `${project.environmentId}:${project.workspaceRoot}`,
   selectProjectGroupingSettings: () => ({}),
 }));
 vi.mock("../sidebarProjectGrouping", () => ({
@@ -161,6 +171,7 @@ const createMenu = (options: { readonly onFind?: (threadRef: typeof target) => v
 beforeEach(() => {
   state.granted = new Set(["primary"]);
   state.effects = [];
+  state.navigations = [];
   state.completed = deferred<void>();
   state.show.mockReset().mockResolvedValue(null);
 });
@@ -192,5 +203,17 @@ describe("thread menu permissions", () => {
     expect(items[0]?.disabled).not.toBe(true);
     expect(state.effects).toEqual(["find"]);
     expect(onFind).toHaveBeenCalledExactlyOnceWith(target);
+  });
+
+  it("opens Project settings on the thread's own checkout, beside a sibling on its machine", async () => {
+    state.show.mockResolvedValue("project-settings");
+    createMenu().openMenu(position);
+    await state.completed.promise;
+    expect(state.navigations).toEqual([
+      {
+        to: "/settings/projects",
+        search: { project: "project", machine: "secondary", checkout: "secondary:/project" },
+      },
+    ]);
   });
 });

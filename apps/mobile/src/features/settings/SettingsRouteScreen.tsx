@@ -22,7 +22,7 @@ import { useNativeColumnLayoutMetrics } from "../../native/native-layout-metrics
 import { deriveProjectGroupLabel } from "@t3tools/client-runtime/state/project-grouping";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
-import { hasCloudPublicConfig } from "../cloud/publicConfig";
+import { hasCloudPublicConfig, hasWsConnectPublicConfig } from "../cloud/publicConfig";
 import { useAdaptiveWorkspaceLayout } from "../layout/adaptive-workspace-context";
 import { useSavedRemoteConnections } from "../../state/use-remote-environment-registry";
 import { SettingsRow } from "./components/SettingsRow";
@@ -60,7 +60,7 @@ function useSettingsListPlacement() {
   const selected = useNavigationState((state) => {
     const list = state.routes.findIndex((route) => route.name === "Settings");
     return list < 0
-      ? rememberedSettingsPage(currentWorkspaceSelections())
+      ? rememberedSettingsPage(currentWorkspaceSelections(), hasWsConnectPublicConfig())
       : (state.routes[list + 1]?.name ?? null);
   });
   return { sidebar, selected };
@@ -133,6 +133,7 @@ function ConfiguredSettingsRouteScreen() {
           onPress: () => navigation.navigate("SettingsAuth"),
         },
         environmentsRow(gt("Environments"), Object.keys(savedConnectionsById).length),
+        ...accountServiceRows(gt("WS Connect"), gt("Library")),
         {
           id: "SettingsNotifications",
           icon: "bell.badge",
@@ -149,7 +150,10 @@ function LocalSettingsRouteScreen() {
   const { savedConnectionsById } = useSavedRemoteConnections();
   return (
     <SettingsList
-      connections={[environmentsRow(gt("Environments"), Object.keys(savedConnectionsById).length)]}
+      connections={[
+        environmentsRow(gt("Environments"), Object.keys(savedConnectionsById).length),
+        ...accountServiceRows(gt("WS Connect"), gt("Library")),
+      ]}
     />
   );
 }
@@ -163,6 +167,28 @@ function environmentsRow(label: string, count: number): SettingsListRow {
     valuePosition: "trailing",
     target: "SettingsEnvironments",
   };
+}
+
+/** WS Connect appears only in builds configured for it; every checkout has a Library. */
+function accountServiceRows(wsConnectLabel: string, libraryLabel: string): SettingsListRow[] {
+  return [
+    ...(hasWsConnectPublicConfig()
+      ? [
+          {
+            id: "SettingsWsConnect",
+            icon: "person.2",
+            label: wsConnectLabel,
+            target: "SettingsWsConnect",
+          } as const,
+        ]
+      : []),
+    {
+      id: "SettingsLibrary",
+      icon: "books.vertical",
+      label: libraryLabel,
+      target: "SettingsLibrary",
+    },
+  ];
 }
 
 function SettingsList(props: { readonly connections: readonly SettingsListRow[] }) {
@@ -228,15 +254,16 @@ function SettingsList(props: { readonly connections: readonly SettingsListRow[] 
 
 function useSettingsIndexSections(): SettingsListSection[] {
   const gt = useGT();
-  const { selectedTargets, projectGroups, selectedProjectKey } = useSettingsEnvironmentFilter();
+  const {
+    selectedTargets,
+    selectedProjectGroup: selectedProject,
+    selectedProjectKey,
+    selectedProjectMembers,
+  } = useSettingsEnvironmentFilter();
   const noServerTargets = selectedTargets.length === 0;
-  const selectedProject = projectGroups.find((group) => group.key === selectedProjectKey);
-  const scopedProjectMembers =
-    selectedProject?.members
-      .map((member) => member.project)
-      .filter((project) =>
-        selectedTargets.some((target) => target.environmentId === project.environmentId),
-      ) ?? [];
+  const scopedProjectMembers = selectedProjectMembers.filter((project) =>
+    selectedTargets.some((target) => target.environmentId === project.environmentId),
+  );
   const projectLabel =
     selectedProject && scopedProjectMembers.length > 0
       ? deriveProjectGroupLabel({

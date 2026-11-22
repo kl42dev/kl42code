@@ -32,7 +32,12 @@ const { StackRouter } = NodeModule.createRequire(
 )("@react-navigation/routers") as {
   readonly StackRouter: typeof import("@react-navigation/native").StackRouter;
 };
-const available = { thread: () => true, pullRequest: () => true, issue: () => true };
+const available = {
+  thread: () => true,
+  pullRequest: () => true,
+  issue: () => true,
+  wsConnectConfigured: true,
+};
 const names = (state: { routes: readonly { name: string }[] }) =>
   state.routes.map((route) => route.name);
 
@@ -119,6 +124,20 @@ describe("opening a workspace tab", () => {
         workspaceTabNavigationState(state, "settings", { settings: "SettingsMicrophone" }, columns),
       ),
     ).toEqual(["Home", "Settings", "SettingsVoice"]);
+    const wsConnect = { settings: "SettingsWsConnect" };
+    expect(names(workspaceTabNavigationState(state, "settings", wsConnect, columns))).toEqual([
+      "Home",
+      "Settings",
+      "SettingsWsConnect",
+    ]);
+    expect(
+      names(
+        workspaceTabNavigationState(state, "settings", wsConnect, {
+          ...columns,
+          check: { ...available, wsConnectConfigured: false },
+        }),
+      ),
+    ).toEqual(["Home", "Settings", "SettingsEnvironments"]);
     // A hidden tab renders its page under the key that opening the tab later uses.
     for (const tab of ["pullRequests", "settings"] as const) {
       expect(workspaceTabNavigationState(state, tab, selections, columns).routes.at(-1)?.key).toBe(
@@ -179,7 +198,7 @@ describe("opening a workspace tab", () => {
   });
 
   it("falls back to the list for a chat that no longer exists, or an unknown Settings page", () => {
-    const missing = { thread: () => false, pullRequest: () => true, issue: () => true };
+    const missing = { ...available, thread: () => false };
     expect(
       names(
         workspaceTabNavigationState(
@@ -226,15 +245,33 @@ describe("Settings links", () => {
     const linked = restoreSettingsLinkState(
       { routes: [{ name: "Home" }, { name: "SettingsKeyboard" }] },
       undefined,
+      true,
     );
     expect(names(linked!)).toEqual(["Home", "Settings", "SettingsKeyboard"]);
     const bare = { routes: [{ name: "Home" }, { name: "Settings" }] };
-    expect(names(restoreSettingsLinkState(bare, "SettingsAppearance")!)).toEqual([
+    expect(names(restoreSettingsLinkState(bare, "SettingsAppearance", true)!)).toEqual([
       "Home",
       "Settings",
       "SettingsAppearance",
     ]);
-    expect(restoreSettingsLinkState(bare, undefined)).toBe(bare);
+    expect(restoreSettingsLinkState(bare, undefined, true)).toBe(bare);
+  });
+
+  it("opens Environments for WS Connect links only when WS Connect is unavailable", () => {
+    const screens = { Home: "", Settings: "settings", SettingsWsConnect: "settings/ws-connect" };
+    for (const path of ["settings/ws-connect", "settings"]) {
+      const link = getStateFromPath(path, { initialRouteName: "Home", screens });
+      expect(names(restoreSettingsLinkState(link, "SettingsWsConnect", false)!)).toEqual([
+        "Home",
+        "Settings",
+        "SettingsEnvironments",
+      ]);
+      expect(names(restoreSettingsLinkState(link, "SettingsWsConnect", true)!)).toEqual([
+        "Home",
+        "Settings",
+        "SettingsWsConnect",
+      ]);
+    }
   });
 
   it("opens a link sent to the running app on the Settings tab, as its button does", () => {
@@ -264,6 +301,6 @@ describe("Settings links", () => {
 
   it("opens the sign-in link as a modal over the workspace", () => {
     const state = { routes: [{ name: "Home" }, { name: "SettingsAuth" }] };
-    expect(restoreSettingsLinkState(state, "SettingsAppearance")).toBe(state);
+    expect(restoreSettingsLinkState(state, "SettingsAppearance", true)).toBe(state);
   });
 });

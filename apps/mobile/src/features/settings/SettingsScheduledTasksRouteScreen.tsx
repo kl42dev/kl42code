@@ -449,12 +449,13 @@ export function SettingsScheduledTasksRouteScreen() {
       subscription.remove();
     };
   });
-  const { availableTargets, selectedTargets, selectedProjectKey, projectGroups } =
+  const { availableTargets, selectedTargets, selectedProjectKey, selectedProjectMembers } =
     useSettingsEnvironmentFilter();
-  const selectedGroup = projectGroups.find((group) => group.key === selectedProjectKey);
   const visibleEnvironments = settingsTargetsForProject(
     selectedTargets,
-    selectedProjectKey === null ? null : selectedGroup,
+    selectedProjectKey === null
+      ? null
+      : { members: selectedProjectMembers.map((project) => ({ project })) },
   );
   const { startEditor, resetEditor } = useScheduledTaskEditor();
   const navigation = useNavigation<NativeStackNavigationProp<ScheduledTaskRoutes>>();
@@ -497,11 +498,9 @@ export function SettingsScheduledTasksRouteScreen() {
               projectIds={
                 selectedProjectKey === null
                   ? null
-                  : (selectedGroup?.members
-                      .filter(
-                        (member) => member.project.environmentId === environment.environmentId,
-                      )
-                      .map((member) => member.project.id) ?? [])
+                  : selectedProjectMembers
+                      .filter((project) => project.environmentId === environment.environmentId)
+                      .map((project) => project.id)
               }
               onEdit={(task) => {
                 startEditor({

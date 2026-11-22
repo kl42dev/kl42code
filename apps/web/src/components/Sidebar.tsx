@@ -143,6 +143,7 @@ import {
   projectGroupsSpanEnvironments,
   resolveSidebarProjectScopeKeys,
   getSidebarProjectSettingsKey,
+  getSidebarProjectSettingsSearch,
   type SidebarProjectSnapshot,
 } from "../sidebarProjectGrouping";
 import { resolveProjectExpanded, useUiStateStore } from "../uiStateStore";
@@ -1414,15 +1415,22 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       if (isMobile) {
         setOpenMobile(false);
       }
-      void router.navigate({
-        to: "/projects/$projectKey",
-        params: {
-          projectKey: getSidebarProjectSettingsKey(
+      if (projectRef) {
+        void router.navigate({
+          to: "/settings/projects",
+          search: getSidebarProjectSettingsSearch(
             projectGroup,
             projectGroupingSettings,
             projects,
             projectRef,
           ),
+        });
+        return;
+      }
+      void router.navigate({
+        to: "/projects/$projectKey",
+        params: {
+          projectKey: getSidebarProjectSettingsKey(projectGroup, projectGroupingSettings, projects),
         },
       });
     },

@@ -12951,5 +12951,13 @@
   "b8a1d8674e96010b": "Longitud mínima {length}",
   "ae7e9a12d7c3ab51": "Longitud máxima {length}",
   "8bee8e20b85d2177": "Formato {pattern}",
-  "29ea79cb3aeabe1a": "Respuesta"
+  "29ea79cb3aeabe1a": "Respuesta",
+  "9e9b9fed98451626": "Los paquetes publicados en tu Biblioteca privada o Biblioteca del equipo aparecen en Registro de Connect.",
+  "6b82a59fb04d2c5a": "Inicia sesión para usar el Registro de Connect y la Biblioteca del equipo.",
+  "0b6fe0d5ed0e5ce1": "Abrir biblioteca del proyecto",
+  "f8a4356455c55664": "Abrir WS Connect",
+  "569571a2b12ca3fe": "Biblioteca",
+  "b853b52965361081": "Biblioteca del proyecto",
+  "dde9696b17d4af57": "Proyecto",
+  "15a6942a08f2a3d8": "Las revisiones importadas se guardan en la Biblioteca de cada entorno. Elige las revisiones de un proyecto en Proyectos → Capacidades del agente; el t3.json de una copia de trabajo puede fijar las suyas."
 }

@@ -48,6 +48,13 @@ Settings that are environment-wide stay read-only while a project is selected. W
 targets disagree, a control shows **Mixed** until you choose one value. Appearance, keyboard,
 and other phone-only settings ignore the filter.
 
+To change the settings of the project a thread belongs to, select the project row at the top of
+the thread details card or **Project settings** in the thread's menu on web and desktop. On iOS,
+choose **Project → Project settings** in the thread's top bar; on Android, it is in the top bar's
+**More actions** menu. Settings opens on the thread's own checkout and environment, even when other
+projects share its name or the project has another checkout on the same machine. On mobile, choose
+**Show all checkouts** to see the whole project; changing the filter also leaves the checkout.
+
 ## Projects with several repositories
 
 A project covers every repository inside its folder, and any folder you add under **Settings →
@@ -324,10 +331,14 @@ Missing evidence and unsupported inventory are shown separately from a verified 
 
 ## Local Library selections
 
-Select a project in **Settings → Project → Agent capabilities → Local Library**. Each checkout
-shows its destination environment and project. Refresh the Library, inspect an absolute package
+Select a project in **Settings → Projects → Agent capabilities → Local Library**. From
+**Settings → Connections → Library**, choose **Open project Library** on web or desktop, or
+**Local Library** on mobile. This keeps the selected project and checkout.
+Each checkout shows its destination environment and project. Refresh the Library, inspect an absolute package
 directory on that environment, then confirm its exact revision to import it. The directory must
 contain a valid `t3-package.json`. Re-importing the same revision checks and repairs stored files.
+Imported revisions are stored in that environment's Library, where every project on it can use
+them. The selection belongs to the project; a checkout's `t3.json` pin replaces it in that checkout.
 
 Select an imported package or individual components, preview the dependency lock and conflicts,
 then save the reviewed selection. Imports retain older revisions and never update a project's
@@ -391,8 +402,8 @@ Remove the `library` key to use the saved project selection again. Generating a 
 
 ## Connect registry
 
-Use **Settings → Connections → Connect registry** or **Settings → Environments** on mobile.
-Select **Check registry** to see whether your T3 Connect account can reach the registry. The
+Open **Settings → Connections → Library** on web, desktop or mobile. Connect registry lists the
+packages published to your Private Library or Team Library. Select **Check registry** to see whether your T3 Connect account can reach the registry. The
 local Library works independently of that connection.
 
 **Private Library** belongs to your account and is selected when you sign in. If your Connect

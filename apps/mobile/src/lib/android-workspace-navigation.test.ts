@@ -222,7 +222,10 @@ describe("Android Settings tab", () => {
   type State = ReturnType<typeof router.getInitialState>;
   type Tab = AndroidWorkspaceNavigationTab;
   const openTab = (state: State, tab: Tab, columns = false) =>
-    apply(state, CommonActions.reset(androidWorkspaceTabNavigationState(state, tab, columns)));
+    apply(
+      state,
+      CommonActions.reset(androidWorkspaceTabNavigationState(state, tab, columns, true)),
+    );
 
   it("opens a default Settings page beside the category list in wide layouts", () => {
     const settings = openTab(legacyHistory(), "settings", true);

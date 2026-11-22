@@ -242,6 +242,7 @@ import { getTerminalFocusOwner } from "../lib/terminalFocus";
 import { draftModelSelectionApplies, threadHasStarted } from "../lib/chatThreadActions";
 import {
   deriveLogicalProjectKeyFromSettings,
+  derivePhysicalProjectKey,
   selectProjectGroupingSettings,
 } from "@t3tools/client-runtime/state/project-grouping";
 import {
@@ -1209,10 +1210,15 @@ export default function ChatView(props: ChatViewProps) {
       ? deriveLogicalProjectKeyFromSettings(activeProject, projectGroupingSettings)
       : undefined;
   const handleOpenDraftProjectSettings = () => {
-    if (!activeDraftLogicalProjectKey) return;
+    if (!activeDraftLogicalProjectKey || !activeProject) return;
+    // The draft's own checkout, which a sibling on the same machine would otherwise share.
     void navigate({
-      to: "/projects/$projectKey",
-      params: { projectKey: activeDraftLogicalProjectKey },
+      to: "/settings/projects",
+      search: {
+        project: activeDraftLogicalProjectKey,
+        machine: activeProject.environmentId,
+        checkout: derivePhysicalProjectKey(activeProject),
+      },
     });
   };
   const handleOpenDraftProjectSettingsStable = useStableCallback(handleOpenDraftProjectSettings);

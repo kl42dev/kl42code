@@ -5,6 +5,7 @@ import {
   type ScopedThreadRef,
   type ThreadPullRequestLink,
 } from "@t3tools/contracts";
+import { derivePhysicalProjectKey } from "@t3tools/client-runtime/state/project-grouping";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
@@ -16,6 +17,7 @@ const state = vi.hoisted(() => ({
   folder: "",
   pullRequests: [] as unknown[],
   configLoaded: true,
+  projects: [] as unknown[],
 }));
 
 vi.mock(import("~/state/entities"), async (importOriginal) => ({
@@ -30,7 +32,7 @@ vi.mock(import("~/state/entities"), async (importOriginal) => ({
           workspaceRoot: state.workspaceRoot,
           scripts: [],
         }) as never,
-  useProjects: (() => []) as never,
+  useProjects: (() => state.projects) as never,
   useQuietThreadShell: ((ref: unknown) =>
     ref === null
       ? null
@@ -111,8 +113,10 @@ function setup(input: {
   folder: string;
   pullRequests?: ThreadPullRequestLink[];
   configLoaded?: boolean;
+  projects?: unknown[];
 }) {
   state.configLoaded = input.configLoaded ?? true;
+  state.projects = input.projects ?? [];
   state.workspaceRoot = input.workspaceRoot;
   state.folder = input.folder;
   state.pullRequests = input.pullRequests ?? [];
@@ -215,4 +219,34 @@ it("offers no Initialize Git before the server config says where No project live
   await expect
     .element(page.getByRole("button", { name: "Initialize Git" }))
     .not.toBeInTheDocument();
+});
+
+it("opens Project settings on the thread's own checkout, not a same-named project elsewhere", async () => {
+  const plain = (environmentId: string) => ({
+    id: "project",
+    environmentId,
+    title: "plain",
+    workspaceRoot: "/work/plain",
+    scripts: [],
+    defaultModelSelection: null,
+    createdAt: "2026-11-22T00:00:00.000Z",
+    updatedAt: "2026-11-22T00:00:00.000Z",
+  });
+  using fixture = setup({
+    workspaceRoot: "/work/plain",
+    folder: "/work/plain",
+    projects: [plain("elsewhere"), plain("environment")],
+  });
+  await using _screen = await render(<Panel fixture={fixture} />);
+  const link = page.getByRole("link", { name: "Project settings for plain" });
+  await expect.element(link).toBeVisible();
+  const href = new URL(link.element().getAttribute("href")!, "http://localhost");
+  expect(href.pathname).toBe("/settings/projects");
+  expect(href.searchParams.get("machine")).toBe("environment");
+  expect(href.searchParams.get("checkout")).toBe(
+    derivePhysicalProjectKey({
+      environmentId: threadRef.environmentId,
+      workspaceRoot: "/work/plain",
+    }),
+  );
 });
