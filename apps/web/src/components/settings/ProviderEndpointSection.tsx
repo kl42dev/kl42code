@@ -3,6 +3,7 @@ import {
   providerEndpointMutation,
   providerEndpointSourceLabels,
   readProviderEndpointSettings,
+  supportsProviderEndpointCredentialKind,
   type ProviderEndpointDraft,
 } from "@t3tools/client-runtime/provider-endpoint-settings";
 import type {
@@ -69,7 +70,6 @@ export function ProviderEndpointSection({
     reportDefect: false,
   });
   const disabled = readOnly || managed !== undefined || !allowed || pending;
-  const credentialType = gt("Endpoint credential type");
 
   async function save(action: "save" | "clearCredential" | "clearEndpoint") {
     if (disabled) return;
@@ -143,24 +143,26 @@ export function ProviderEndpointSection({
           description={saved.credentialSet ? gt("Credential set") : gt("No credential set")}
           control={
             <div className="flex w-full min-w-0 flex-col gap-2 @min-[32rem]/settings-row:w-60">
-              <Select
-                value={draft.credentialKind}
-                disabled={disabled}
-                onValueChange={(credentialKind) => {
-                  if (credentialKind === "apiKey" || credentialKind === "token")
-                    setDraft({ ...draft, credentialKind });
-                }}
-              >
-                <SelectTrigger aria-label={credentialType}>
-                  <SelectValue>
-                    {draft.credentialKind === "apiKey" ? gt("API key") : gt("Bearer token")}
-                  </SelectValue>
-                </SelectTrigger>
-                <SelectPopup>
-                  <SelectItem value="apiKey">{gt("API key")}</SelectItem>
-                  <SelectItem value="token">{gt("Bearer token")}</SelectItem>
-                </SelectPopup>
-              </Select>
+              {supportsProviderEndpointCredentialKind(instance.driver) ? (
+                <Select
+                  value={draft.credentialKind}
+                  disabled={disabled}
+                  onValueChange={(credentialKind) => {
+                    if (credentialKind === "apiKey" || credentialKind === "token")
+                      setDraft({ ...draft, credentialKind });
+                  }}
+                >
+                  <SelectTrigger aria-label={gt("Endpoint credential type")}>
+                    <SelectValue>
+                      {draft.credentialKind === "apiKey" ? gt("API key") : gt("Bearer token")}
+                    </SelectValue>
+                  </SelectTrigger>
+                  <SelectPopup>
+                    <SelectItem value="apiKey">{gt("API key")}</SelectItem>
+                    <SelectItem value="token">{gt("Bearer token")}</SelectItem>
+                  </SelectPopup>
+                </Select>
+              ) : null}
               <Input
                 aria-label={gt("New endpoint credential")}
                 placeholder={

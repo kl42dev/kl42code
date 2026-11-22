@@ -4,6 +4,7 @@ import {
   providerEndpointSettingKeys,
   providerEndpointSourceLabels,
   readProviderEndpointSettings,
+  supportsProviderEndpointCredentialKind,
 } from "@t3tools/client-runtime/provider-endpoint-settings";
 import {
   isManagedSettingPath,
@@ -122,20 +123,22 @@ export function ProviderEndpointSettings({
           <Text textRole="footnote">
             {saved.credentialSet ? gt("Credential set") : gt("No credential set")}
           </Text>
-          <View className="flex-row flex-wrap gap-2">
-            <ControlPill
-              variant={draft.credentialKind === "apiKey" ? "primary" : "pill"}
-              label={gt("API key")}
-              disabled={disabled}
-              onPress={() => setDraft({ ...draft, credentialKind: "apiKey" })}
-            />
-            <ControlPill
-              variant={draft.credentialKind === "token" ? "primary" : "pill"}
-              label={gt("Bearer token")}
-              disabled={disabled}
-              onPress={() => setDraft({ ...draft, credentialKind: "token" })}
-            />
-          </View>
+          {supportsProviderEndpointCredentialKind(driver) ? (
+            <View className="flex-row flex-wrap gap-2">
+              <ControlPill
+                variant={draft.credentialKind === "apiKey" ? "primary" : "pill"}
+                label={gt("API key")}
+                disabled={disabled}
+                onPress={() => setDraft({ ...draft, credentialKind: "apiKey" })}
+              />
+              <ControlPill
+                variant={draft.credentialKind === "token" ? "primary" : "pill"}
+                label={gt("Bearer token")}
+                disabled={disabled}
+                onPress={() => setDraft({ ...draft, credentialKind: "token" })}
+              />
+            </View>
+          ) : null}
           <TextInput
             accessibilityLabel={gt("New endpoint credential")}
             className={inputClassName}

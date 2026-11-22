@@ -46,6 +46,10 @@ export type ProviderEndpointDraft = {
   readonly ignoreMachineProviderVariables: boolean;
 };
 
+export function supportsProviderEndpointCredentialKind(driver: ProviderInstanceConfig["driver"]) {
+  return driver === "claudeAgent";
+}
+
 export function providerEndpointMutation(
   instanceId: ProviderInstanceId,
   instance: ProviderInstanceConfig,
@@ -55,6 +59,7 @@ export function providerEndpointMutation(
   const saved = readProviderEndpointSettings(instance);
   const baseUrl = action === "save" ? draft.baseUrl.trim() : saved.baseUrl;
   const credential = draft.credential.trim();
+  const canChooseKind = supportsProviderEndpointCredentialKind(instance.driver);
   if (action === "save" && (baseUrl || credential) && !parseProviderEndpointUrl(baseUrl)) {
     return {
       error: msg("Enter an HTTP or HTTPS base URL without credentials, a query, or a fragment."),
@@ -63,6 +68,7 @@ export function providerEndpointMutation(
   if (
     action === "save" &&
     baseUrl &&
+    canChooseKind &&
     saved.credentialSet &&
     draft.credentialKind !== saved.credentialKind &&
     !credential
@@ -92,7 +98,12 @@ export function providerEndpointMutation(
               ...(action === "clearCredential"
                 ? { credential: null }
                 : credential
-                  ? { credential: { kind: draft.credentialKind, value: Redacted.make(credential) } }
+                  ? {
+                      credential: {
+                        kind: canChooseKind ? draft.credentialKind : "apiKey",
+                        value: Redacted.make(credential),
+                      },
+                    }
                   : {}),
             },
     },

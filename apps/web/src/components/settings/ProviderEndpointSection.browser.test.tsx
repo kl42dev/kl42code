@@ -110,3 +110,20 @@ it.each([
     .element(screen.getByRole("button", { name: "Clear credential" }))
     .not.toBeInTheDocument();
 });
+
+it.each([
+  { driver: "codex", offersType: false },
+  { driver: "claudeAgent", offersType: true },
+])(
+  "offers a credential type selector only when it is used ($driver)",
+  async ({ driver, offersType }) => {
+    fixture.mutate.mockReset();
+    await using screen = await render(section({ driver: ProviderDriverKind.make(driver) }));
+    const selector = screen.getByRole("combobox", { name: "Endpoint credential type" });
+    if (offersType) {
+      await expect.element(selector).toBeVisible();
+    } else {
+      await expect.element(selector).not.toBeInTheDocument();
+    }
+  },
+);
