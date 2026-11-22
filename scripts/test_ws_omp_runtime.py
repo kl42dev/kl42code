@@ -11,6 +11,7 @@ import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT=Path(__file__).resolve().parents[1]
 SOURCE=(ROOT/'packages/provider-omp/src/server/wsOmpRuntimeSource.ts').read_text().split('String.raw`',1)[1].rsplit('`;',1)[0]
@@ -51,7 +52,7 @@ except FileNotFoundError:
 ''')
         gh.chmod(0o755)
 
-    def publish(self, major, *, asset_major=None, version=None, executable_version=None, key=None, release_revision=None):
+    def publish(self, major, *, asset_major=None, version=None, executable_version=None, key=None, release_revision=None, observe_smoke=False):
         version = version or f'{major}.1.0-ws.900010.1'
         tag = f'0.1.12-nightly.20261121.ws-900010.{release_revision or major}'
         folder = self.assets / tag
@@ -63,6 +64,16 @@ args = sys.argv[1:]
 if args == ['--version']:
     print('omp/{executable_version or version}')
 elif '--no-session' in args:
+    if {observe_smoke!r} and '--no-skills' in args:
+        import fcntl
+        with open({str(self.root / 'launch.lock')!r}, 'a') as gate:
+            try:
+                fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                admitted = True
+            except BlockingIOError:
+                admitted = False
+        with open({str(self.base / 'smoke-admission.log')!r}, 'a') as trace:
+            print({major}, admitted, file=trace)
     print(json.dumps({{"type": "ready"}}), flush=True)
     for line in sys.stdin:
         print(json.dumps({{"id": "capabilities", "success": True, "data": {{"capabilities": {{"nativePlanReview": 1, "childApprovals": 1}}}}}}), flush=True)
@@ -279,6 +290,19 @@ class BridgeRuntimeTests(unittest.TestCase):
         self.succeeds(f.command('rollback', '--legacy', launcher='omp-bridge'))
         self.assertEqual((f.root / 'active-bridge.json').read_bytes(), receipts)
 
+    def test_installed_smoke_excludes_launch_admission_until_activation(self):
+        f = self.fixture
+        old = f.publish(18, observe_smoke=True)
+        new = f.publish(19, observe_smoke=True)
+        self.succeeds(f.command('update'))
+        self.succeeds(f.command('update', channel=19))
+        self.succeeds(f.command('rollback', '--legacy', launcher='omp-bridge'))
+        self.assertEqual(self.succeeds(f.command('--version', launcher='omp-bridge')), old)
+        self.succeeds(f.command('update', launcher='omp-bridge'))
+        self.assertEqual(self.succeeds(f.command('--version', launcher='omp-bridge')), new)
+        self.assertEqual((f.base / 'smoke-admission.log').read_text().splitlines(),
+                         ['18 True', '19 True', '18 False', '19 False'])
+
     def test_detached_daemon_and_handover_defer_rollback(self):
         f = self.fixture
         f.publish(18)
@@ -323,6 +347,34 @@ class BridgeRuntimeTests(unittest.TestCase):
         self.assertEqual((f.root / 'active-bridge.json').read_bytes(), active)
         (owners / 'fixed-id').unlink()
         self.succeeds(f.command('rollback', launcher='omp-bridge'))
+
+    def test_darwin_inspection_ignores_only_unrelated_mount_warnings(self):
+        f = self.fixture
+        binary = f.root / 'versions/18.1.0-ws.900010.1/dist/omp'
+        binary.parent.mkdir(parents=True)
+        binary.touch()
+
+        def mount_warning(path):
+            return (f"lsof: WARNING: can't stat() nfs file system {path}\n"
+                    "      Output information may be incomplete.\n").encode()
+
+        warning = mount_warning('/Volumes/Unreachable archive')
+        for status, stdout, stderr, running in (
+            (1, b'', warning, False),
+            (0, b'1234\n', warning, True),
+            (1, b'', mount_warning(f.root.resolve()), None),
+            (1, b'', warning + b'lsof: status error on runtime: Permission denied\n', None),
+            (2, b'', warning, None),
+        ):
+            with self.subTest(status=status, stderr=stderr, running=running):
+                with patch.object(sys, 'platform', 'darwin'), patch.object(
+                    subprocess, 'run', return_value=subprocess.CompletedProcess([], status, stdout, stderr),
+                ):
+                    if running is None:
+                        with self.assertRaisesRegex(RuntimeError, 'Could not inspect'):
+                            scope['untracked_runtime_running'](f.root, 18)
+                    else:
+                        self.assertIs(scope['untracked_runtime_running'](f.root, 18), running)
 
     @unittest.skipUnless(sys.platform == 'linux', 'legacy abstract Unix sockets are Linux-only')
     def test_legacy_abstract_socket_blocks_activation(self):
