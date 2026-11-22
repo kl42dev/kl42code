@@ -157,6 +157,8 @@ export const layer = Layer.effect(
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const homeDirectory = yield* Effect.serviceOption(HostProcess.HomeDirectory);
+    // Read once here: references resolve in the caller's context, which may not be this layer's.
+    const hostEnvironment = yield* HostProcess.Environment;
     const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
     // Without it no folder counts as a project, so file management only reaches personal skills.
     const knownWorkspaces = yield* Effect.serviceOption(KnownWorkspaces);
@@ -274,6 +276,22 @@ export const layer = Layer.effect(
     const realPathOrNull = (value: string) =>
       fileSystem.realPath(value).pipe(Effect.orElseSucceed(() => null));
 
+    // A folder that may not exist yet, such as a first `~/.claude`: its nearest existing ancestor, resolved.
+    const realPathThroughExisting = Effect.fn("ActivePrompts.realPathThroughExisting")(function* (
+      value: string,
+    ) {
+      const missing: Array<string> = [];
+      let existing = path.resolve(value);
+      while (!(yield* fileSystem.exists(existing).pipe(Effect.orElseSucceed(() => false)))) {
+        const parent = path.dirname(existing);
+        if (parent === existing) return null;
+        missing.unshift(path.basename(existing));
+        existing = parent;
+      }
+      const real = yield* realPathOrNull(existing);
+      return real === null ? null : path.join(real, ...missing);
+    });
+
     // The skill's own file, resolved through any links, and only when it is a regular file.
     const locateSkillFile = Effect.fn("ActivePrompts.locateSkillFile")(function* (
       skillPath: string,
@@ -339,14 +357,20 @@ export const layer = Layer.effect(
     ) {
       const instance = (yield* currentSettings).providerInstances[instanceId];
       const homePath = (instance?.config as { readonly homePath?: unknown } | undefined)?.homePath;
-      const environment = yield* mergeProviderInstanceEnvironment(
-        instance?.environment,
-        process.env,
+      const home = Option.isSome(homeDirectory) ? homeDirectory.value : undefined;
+      const inHome = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+        home === undefined
+          ? effect
+          : effect.pipe(Effect.provideService(HostProcess.HomeDirectory, home));
+      const environment = yield* inHome(
+        mergeProviderInstanceEnvironment(instance?.environment, hostEnvironment),
       );
-      return yield* resolveClaudeConfigDirPath(
-        { homePath: typeof homePath === "string" ? homePath : "" },
-        environment,
-        cwd ?? undefined,
+      return yield* inHome(
+        resolveClaudeConfigDirPath(
+          { homePath: typeof homePath === "string" ? homePath : "" },
+          environment,
+          cwd ?? undefined,
+        ),
       ).pipe(Effect.provideService(Path.Path, path));
     });
 
@@ -577,12 +601,13 @@ export const layer = Layer.effect(
         return unavailableRead(skill, skill.name, "unreadable");
       }
       const file = read.success;
-      // What a turn delivers is shown even when T3 may not change it.
-      const refusal = yield* changeRefusal({
-        real: file.real,
-        scope: skill.scope,
-        roots: yield* trustedRoots({ instanceId: input.instanceId, cwd: input.cwd, workspace }),
+      const roots = yield* trustedRoots({
+        instanceId: input.instanceId,
+        cwd: input.cwd,
+        workspace,
       });
+      // What a turn delivers is shown even when T3 may not change it.
+      const refusal = yield* changeRefusal({ real: file.real, scope: skill.scope, roots });
       const editable = refusal === undefined && file.revision !== undefined;
       return {
         found: true,
@@ -592,7 +617,7 @@ export const layer = Layer.effect(
         path: skill.path,
         filePath: file.file,
         editable,
-        deletable: editable && (yield* linkFreeWithinRoot(file, workspace)),
+        deletable: editable && linkFreeWithinRoot(file, roots),
         rawContent: file.rawContent,
         body: file.body,
         truncated: file.truncated,
@@ -601,29 +626,17 @@ export const layer = Layer.effect(
     });
 
     // Deleting through a link would remove a shared skill's source, so only a file reached without one.
-    const linkFreeWithinRoot = Effect.fn("ActivePrompts.linkFreeWithinRoot")(function* (
+    const linkFreeWithinRoot = (
       file: { readonly file: string; readonly real: string },
-      workspace: { readonly lexical: string; readonly real: string } | null,
-    ) {
-      const roots = [
-        ...(workspace === null ? [] : [workspace]),
-        ...(Option.isSome(homeDirectory)
-          ? [
-              {
-                lexical: path.resolve(homeDirectory.value),
-                real: yield* realPathOrNull(homeDirectory.value),
-              },
-            ]
-          : []),
-      ];
+      roots: ReadonlyArray<{ readonly lexical: string; readonly real: string }>,
+    ) => {
       const lexical = path.resolve(file.file);
       return roots.some(
         (root) =>
-          root.real !== null &&
           isWithinRoot(path, lexical, root.lexical) &&
           path.relative(root.lexical, lexical) === path.relative(root.real, file.real),
       );
-    });
+    };
 
     const writeSkill = Effect.fn("ActivePrompts.writeSkill")(function* (
       input: ActivePromptWriteSkillInput,
@@ -707,7 +720,7 @@ export const layer = Layer.effect(
         const base = creationRoots.claudeConfig
           ? yield* claudeConfigDirectory(input.instanceId, workspace?.lexical ?? null)
           : home;
-        const realBase = yield* realPathOrNull(base);
+        const realBase = yield* realPathThroughExisting(base);
         if (realBase === null) {
           return yield* new ActivePromptSkillError({
             code: "io_error",
@@ -735,13 +748,7 @@ export const layer = Layer.effect(
       }
       // A linked folder on the way could place the skill elsewhere; check before and after creating it.
       const outsideRoot = Effect.fnUntraced(function* (directory: string) {
-        let existing = directory;
-        while (!(yield* fileSystem.exists(existing).pipe(Effect.orElseSucceed(() => false)))) {
-          const parent = path.dirname(existing);
-          if (parent === existing) return true;
-          existing = parent;
-        }
-        const real = yield* realPathOrNull(existing);
+        const real = yield* realPathThroughExisting(directory);
         return (
           real === null ||
           !isWithinRoot(path, real, root.real) ||
@@ -787,9 +794,8 @@ export const layer = Layer.effect(
     const deleteSkill = Effect.fn("ActivePrompts.deleteSkill")(function* (
       input: ActivePromptDeleteSkillInput,
     ) {
-      const workspace = yield* requireRegisteredWorkspace(input.cwd);
       const target = yield* resolveSkillForChange(input);
-      if (!(yield* linkFreeWithinRoot(target, workspace))) {
+      if (!linkFreeWithinRoot(target, target.roots)) {
         return yield* new ActivePromptSkillError({
           code: "not_editable",
           detail: `Skill '${target.skill.name}' is linked from elsewhere; remove the link or delete its source directly.`,

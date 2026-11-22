@@ -617,6 +617,7 @@ it.layer(NodeServices.layer)("ActivePrompts.forThread", (it) => {
           Layer.mergeAll(
             ServerSettings.layerTest({ activePromptsEnabled: true }),
             Layer.succeed(HostProcess.HomeDirectory, home),
+            Layer.succeed(HostProcess.Environment, { HOME: home }),
             Layer.mock(KnownWorkspaces)({
               contains: (realPath) =>
                 fs.realPath(workspace).pipe(
@@ -767,6 +768,11 @@ it.layer(NodeServices.layer)("ActivePrompts.forThread", (it) => {
           prefix: "t3-active-prompts-claude-",
         });
         const existing = yield* writeSkill(path.join(claudeHome, "skills"), "mine", "Mine.");
+        // In the same root: a link to a skill elsewhere, and a system skill.
+        const elsewhere = yield* fs.makeTempDirectoryScoped({ prefix: "t3-active-prompts-other-" });
+        const shared = yield* writeSkill(elsewhere, "shared", "Shared.");
+        yield* fs.symlink(shared.directory, path.join(claudeHome, "skills", "linked"));
+        yield* writeSkill(path.join(claudeHome, "skills"), "builtin", "Built in.");
         // Discovery reads `<Claude home>/skills/<folder>/SKILL.md`.
         const discovered = fs.readDirectory(path.join(claudeHome, "skills")).pipe(
           Effect.orElseSucceed(() => []),
@@ -774,7 +780,7 @@ it.layer(NodeServices.layer)("ActivePrompts.forThread", (it) => {
             names.map((name): ServerProviderSkill => ({
               name,
               path: path.join(claudeHome, "skills", name, "SKILL.md"),
-              scope: "user",
+              scope: name === "builtin" ? "system" : "user",
               enabled: true,
             })),
           ),
@@ -807,6 +813,7 @@ it.layer(NodeServices.layer)("ActivePrompts.forThread", (it) => {
                 },
               }),
               Layer.succeed(HostProcess.HomeDirectory, home),
+              Layer.succeed(HostProcess.Environment, { HOME: home }),
               Layer.mock(ProviderRegistry)({
                 getProviders: providers,
                 refreshInstance: () => providers,
@@ -844,6 +851,93 @@ it.layer(NodeServices.layer)("ActivePrompts.forThread", (it) => {
           );
           assert.isTrue(created.discovered);
           assert.isFalse(yield* fs.exists(path.join(home, ".claude")));
+
+          // Link-free skills in the configured root can be deleted, folder and all.
+          const deletable = yield* service.readSkill({
+            instanceId: providerInstance,
+            cwd: null,
+            skillName: "personal-rule",
+          });
+          assert.isTrue(deletable.deletable);
+          for (const skillName of ["personal-rule", "mine"]) {
+            yield* service.deleteSkill({ instanceId: providerInstance, cwd: null, skillName });
+            assert.isFalse(yield* fs.exists(path.join(claudeHome, "skills", skillName)));
+          }
+          // A linked skill and a system skill in the same root stay.
+          for (const skillName of ["linked", "builtin"]) {
+            const refused = yield* service
+              .deleteSkill({ instanceId: providerInstance, cwd: null, skillName })
+              .pipe(Effect.flip);
+            assert.equal(refused.code, "not_editable");
+          }
+          assert.equal(yield* fs.readFileString(shared.file), "Shared.");
+          assert.isTrue(yield* fs.exists(path.join(claudeHome, "skills", "builtin", "SKILL.md")));
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect.each(["claudeAgent", "omlx"])(
+    "creates the first personal %s skill in a home that has no Claude folder yet",
+    (driver) =>
+      Effect.gen(function* () {
+        const providerInstance = ProviderInstanceId.make(driver);
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const home = yield* fs.makeTempDirectoryScoped({ prefix: "t3-active-prompts-home-" });
+        const skillsRoot = path.join(home, ".claude", "skills");
+        const providers = fs.readDirectory(skillsRoot).pipe(
+          Effect.orElseSucceed(() => []),
+          Effect.map((names) => [
+            {
+              ...makeProvider({
+                skills: names.map((name) => ({
+                  name,
+                  path: path.join(skillsRoot, name, "SKILL.md"),
+                  scope: "user",
+                  enabled: true,
+                })),
+              }),
+              instanceId: providerInstance,
+              driver: ProviderDriverKind.make(driver),
+            },
+          ]),
+        );
+        const layer = ActivePrompts.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              ServerSettings.layerTest({
+                activePromptsEnabled: true,
+                providerInstances: {
+                  [providerInstance]: { driver: ProviderDriverKind.make(driver) },
+                },
+              }),
+              Layer.succeed(HostProcess.HomeDirectory, home),
+              Layer.succeed(HostProcess.Environment, { HOME: home }),
+              Layer.mock(ProviderRegistry)({
+                getProviders: providers,
+                refreshInstance: () => providers,
+              }),
+              layerUnusedStores,
+            ),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const service = yield* ActivePrompts.ActivePrompts;
+          const created = yield* service.createSkill({
+            instanceId: providerInstance,
+            cwd: null,
+            scope: "user",
+            name: "First Rule",
+            body: "Be brief.",
+          });
+          assert.equal(created.filePath, path.join(skillsRoot, "first-rule", "SKILL.md"));
+          assert.isTrue(created.discovered);
+          yield* service.deleteSkill({
+            instanceId: providerInstance,
+            cwd: null,
+            skillName: "first-rule",
+          });
+          assert.isFalse(yield* fs.exists(path.join(skillsRoot, "first-rule")));
         }).pipe(Effect.provide(layer));
       }),
   );
@@ -864,28 +958,38 @@ it.layer(NodeServices.layer)("ActivePrompts.forThread", (it) => {
       const outsideSkill = yield* writeSkill(elsewhere, "foreign", "Foreign rule.");
       const foreignLink = path.join(workspace, ".agents", "skills", "foreign");
       yield* fs.symlink(outsideSkill.directory, foreignLink);
+      // A Library revision under T3's state folder, which itself sits inside the home folder.
+      const t3Home = path.join(home, ".t3");
+      const library = yield* writeSkill(
+        path.join(t3Home, "userdata", "library", "projections", "fixture", "skills"),
+        "library-rule",
+        "Library rule.",
+      );
 
       const skills: ReadonlyArray<ServerProviderSkill> = [
         { name: "linked", path: path.join(linkedDirectory, "SKILL.md"), enabled: true },
         { name: "foreign", path: foreignLink, enabled: true },
+        { name: "library-rule", path: library.file, scope: "user", enabled: true },
       ];
       const layer = ActivePrompts.layer.pipe(
         Layer.provide(
           Layer.mergeAll(
             ServerSettings.layerTest({ activePromptsEnabled: true }),
             Layer.succeed(HostProcess.HomeDirectory, home),
+            Layer.succeed(HostProcess.Environment, { HOME: home }),
             Layer.mock(KnownWorkspaces)({ contains: () => Effect.succeed(true) }),
             Layer.mock(ProviderRegistry)({
               refreshWorkspaceSnapshot: ({ cwd }) =>
                 Effect.succeed([makeProvider({ workspace: { cwd, skills } })]),
             }),
             layerUnusedStores,
+            ServerConfig.layerTest(workspace, t3Home),
           ),
         ),
       );
       yield* Effect.gen(function* () {
         const service = yield* ActivePrompts.ActivePrompts;
-        for (const skillName of ["linked", "foreign"]) {
+        for (const skillName of ["linked", "foreign", "library-rule"]) {
           // What a turn would deliver stays visible, read-only.
           const read = yield* service.readSkill({ instanceId, cwd: workspace, skillName });
           assert.isFalse(read.editable);
@@ -907,6 +1011,7 @@ it.layer(NodeServices.layer)("ActivePrompts.forThread", (it) => {
         }
         assert.equal(yield* fs.readFileString(ordinary), "HARMLESS FIXTURE TEXT");
         assert.equal(yield* fs.readFileString(outsideSkill.file), "Foreign rule.");
+        assert.equal(yield* fs.readFileString(library.file), "Library rule.");
       }).pipe(Effect.provide(layer));
     }),
   );
@@ -926,6 +1031,7 @@ it.layer(NodeServices.layer)("ActivePrompts.forThread", (it) => {
           Layer.mergeAll(
             ServerSettings.layerTest({ activePromptsEnabled: true }),
             Layer.succeed(HostProcess.HomeDirectory, home),
+            Layer.succeed(HostProcess.Environment, { HOME: home }),
             Layer.mock(KnownWorkspaces)({ contains: () => Effect.succeed(true) }),
             Layer.mock(ProviderRegistry)({
               refreshWorkspaceSnapshot: ({ cwd }) =>
