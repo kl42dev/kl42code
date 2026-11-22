@@ -565,11 +565,27 @@ describe("UsageService", () => {
               ),
           }),
         );
+        const priceTurn = service.priceTurn({
+          driver: ProviderDriverKind.make("codex"),
+          turn: {
+            model: "gpt-6-astra",
+            turnTokenUsage: {
+              usageScope: "main_agent",
+              usageStatus: "complete",
+              hasSubagents: false,
+              inputTokens: 0,
+              outputTokens: 1,
+            },
+          },
+          selection: undefined,
+        });
         const initialPricing = yield* service.refreshRates;
+        assert.deepEqual(yield* priceTurn, { amount: 1, currency: "USD", source: "modelPriced" });
         yield* TestClock.adjust(61_000);
         const pending = yield* service.readSummary(WINDOW).pipe(Effect.forkChild);
         yield* Deferred.await(resolving);
         yield* service.refreshRates;
+        assert.deepEqual(yield* priceTurn, { amount: 2, currency: "USD", source: "modelPriced" });
         yield* Deferred.succeed(release, undefined);
         const original = yield* Fiber.join(pending);
         assert.strictEqual(original.buckets[0]?.costUsd, 1);

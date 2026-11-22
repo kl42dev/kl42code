@@ -34,6 +34,7 @@ import {
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import { UsageLimitResetFallback } from "../usage/UsageLimitSources.ts";
+import { ProviderTurnPricing } from "../usage/ProviderTurnPricing.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -41,6 +42,7 @@ import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter"
 import { makeProviderFailureTurnItem } from "@t3tools/provider-core/server/failure";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import { stripUnservedToolOutputImageBytes } from "./toolOutputImageBytes.ts";
+import { isTerminalProviderTurn } from "./threadUsageTotals.ts";
 import { boundFileChangeForStorage } from "./WireProjection.ts";
 
 export class ProviderEventNormalizeError extends Schema.TaggedError<ProviderEventNormalizeError>()(
@@ -258,6 +260,7 @@ export const layer: Layer.Layer<
     const agentScope = yield* AgentScope;
     const instances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
     const usageLimitResets = yield* UsageLimitResetFallback;
+    const priceTurn = yield* ProviderTurnPricing;
     const scope = yield* Effect.scope;
     const completedTurnAnalytics = new Set<string>();
 
@@ -522,25 +525,37 @@ export const layer: Layer.Layer<
                     })),
                   ];
             }
-            case "provider_turn.updated":
+            case "provider_turn.updated": {
+              const { providerTurn, driver, threadId } = input.event;
+              const terminal = isTerminalProviderTurn(providerTurn);
+              const cost =
+                !terminal || providerTurn.cost !== undefined
+                  ? providerTurn.cost
+                  : yield* priceTurn({
+                      driver,
+                      turn: providerTurn,
+                      selection:
+                        input.analyticsContext?.segment === "native_child"
+                          ? undefined
+                          : input.analyticsContext?.modelSelection,
+                    });
               return [
-                ...(["completed", "interrupted", "failed", "cancelled"].includes(
-                  input.event.providerTurn.status,
-                )
+                ...(terminal
                   ? yield* dismissNativeUserInputs(
                       input,
-                      input.event.providerTurn.id,
-                      input.event.threadId,
+                      providerTurn.id,
+                      threadId,
                       input.event.retainedRuntimeRequestIds,
                     )
                   : []),
                 yield* makeDomainEvent(input, {
                   type: "provider-turn.updated",
-                  ...(input.event.threadId === undefined ? {} : { threadId: input.event.threadId }),
-                  payload: input.event.providerTurn,
-                  nodeId: input.event.providerTurn.nodeId,
+                  ...(threadId === undefined ? {} : { threadId }),
+                  payload: cost === undefined ? providerTurn : { ...providerTurn, cost },
+                  nodeId: providerTurn.nodeId,
                 }),
               ];
+            }
             case "node.updated":
               // Adapters send an unchanged node again with each text delta. Compare with the
               // stored node, not the last one sent, because the server also writes nodes.

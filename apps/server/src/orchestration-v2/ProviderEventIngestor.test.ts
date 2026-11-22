@@ -52,6 +52,8 @@ import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts"
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import { UsageLimitResetFallback } from "../usage/UsageLimitSources.ts";
+import { ProviderTurnPricing } from "../usage/ProviderTurnPricing.ts";
+import { parseRateTable, priceProviderTurn } from "../usage/usagePricing.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import type { ServerProvider } from "@t3tools/contracts";
@@ -361,6 +363,16 @@ it.effect("records accepted billed turn usage once without billing the context w
       }),
     runSettled: () => Effect.void,
   });
+  const rates = parseRateTable({
+    [modelSelection.model]: {
+      input_cost_per_token: 0.125,
+      cache_read_input_token_cost: 0.0625,
+      output_cost_per_token: 0.25,
+    },
+  });
+  const layerPricing = Layer.succeed(ProviderTurnPricing, ({ turn, selection }) =>
+    Effect.succeed(priceProviderTurn(rates, turn, { model: selection?.model })),
+  );
   return Effect.gen(function* () {
     const now = yield* DateTime.now;
     const eventSink = yield* EventSink.EventSinkV2;
@@ -419,7 +431,18 @@ it.effect("records accepted billed turn usage once without billing the context w
       },
       event: { type: "provider_turn.updated" as const, driver: CODEX_DRIVER, providerTurn },
     };
-    yield* ingestor.ingestNormalized(input);
+    const persisted = yield* ingestor.ingestNormalized(input);
+    const cost = { amount: 5.625, currency: "USD", source: "modelPriced" } as const;
+    assert.deepInclude(persisted[0]?.event, {
+      type: "provider-turn.updated",
+      usageTotals: { inputTokens: 40, cachedInputTokens: 30, outputTokens: 10, costs: [cost] },
+    });
+    assert.deepInclude(persisted[0]?.event.payload, { cost });
+    const events = yield* EventStore.EventStoreV2;
+    const replay = yield* events
+      .read({ threadId: threadEvent.threadId, eventType: "provider-turn.updated" })
+      .pipe(Stream.runCollect);
+    assert.deepEqual(Array.from(replay), persisted);
     yield* ingestor.ingestNormalized(input);
     const ignored = yield* ingestor.ingestNormalized({
       ...input,
@@ -446,7 +469,7 @@ it.effect("records accepted billed turn usage once without billing the context w
       providerTurn,
       context: input.analyticsContext,
     });
-  }).pipe(Effect.provide(layerTest.pipe(Layer.provide(layerAnalytics))));
+  }).pipe(Effect.provide(layerTest.pipe(Layer.provide(Layer.merge(layerAnalytics, layerPricing)))));
 });
 
 it.effect(
@@ -763,6 +786,17 @@ layer("ProviderEventIngestorV2", (it) => {
               status: input.status,
               startedAt: now,
               completedAt,
+              ...(input.status === "completed"
+                ? {
+                    turnTokenUsage: {
+                      usageScope: "main_agent",
+                      usageStatus: "complete",
+                      hasSubagents: false,
+                      inputTokens: input.ordinal * 100,
+                      outputTokens: input.ordinal * 10,
+                    },
+                  }
+                : {}),
             },
           },
           {
@@ -887,6 +921,7 @@ layer("ProviderEventIngestorV2", (it) => {
       });
 
       const projection = yield* projectionStore.getThreadProjection(threadId);
+      assert.deepEqual(projection.usageTotals, { inputTokens: 600, outputTokens: 60 });
       const runIds = [otherProviderRun, keptRun, abandonedRun, unlocatedRun, rewindingRun];
       assert.deepEqual(
         runIds.map((runId) => projection.runs.find((run) => run.id === runId)?.status),

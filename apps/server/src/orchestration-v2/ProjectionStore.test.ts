@@ -13,6 +13,7 @@ import {
   MessageId,
   type ModelSelection,
   type OrchestrationV2ProviderThread,
+  OrchestrationV2ProviderTurnJson,
   type OrchestrationV2TurnItem,
   type OrchestrationV2ThreadHistoryPage,
   type OrchestrationV2ThreadShellSnapshot,
@@ -81,6 +82,9 @@ const modelSelection = {
 const driver = ProviderDriverKind.make("codex");
 const providerInstanceId = modelSelection.instanceId;
 const encodeUnknownJsonString = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+const encodeProviderTurnJson = Schema.encodeEffect(
+  Schema.fromJsonString(OrchestrationV2ProviderTurnJson),
+);
 
 const traceSqlStatements = () => {
   const statements: Array<string> = [];
@@ -3952,9 +3956,10 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
     "command reads skip finished leaf nodes of finished runs",
     () => commandReadsSkipSettledLeafNodes,
   );
-  it.effect("preserves stored provider usage when a terminal update omits it", () =>
+  it.effect("projects legacy and terminal usage once", () =>
     Effect.gen(function* () {
       const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
       const now = yield* DateTime.now;
       const threadId = ThreadId.make("thread:provider-usage-reload");
       const providerThreadId = ProviderThreadId.make("provider-thread:provider-usage-reload");
@@ -4016,46 +4021,117 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         startedAt: now,
         completedAt: null,
       };
-      yield* projectionStore.apply({
-        id: EventId.make("event:provider-usage-reload:running"),
-        type: "provider-turn.updated",
-        threadId,
-        nodeId,
-        driver,
-        occurredAt: now,
-        payload: { ...providerTurn, tokenUsage: initialUsage },
-      });
-      yield* projectionStore.apply({
-        id: EventId.make("event:provider-usage-reload:completed"),
-        type: "provider-turn.updated",
-        threadId,
-        nodeId,
-        driver,
-        occurredAt: now,
-        payload: { ...providerTurn, status: "completed", completedAt: now },
-      });
-
-      const reloaded = yield* projectionStore.getThreadProjection(threadId);
-      assert.deepEqual(reloaded.providerTurns[0]?.tokenUsage, initialUsage);
-      assert.strictEqual(reloaded.providerTurns[0]?.status, "completed");
-
-      yield* projectionStore.apply({
-        id: EventId.make("event:provider-usage-reload:replacement"),
-        type: "provider-turn.updated",
-        threadId,
-        nodeId,
-        driver,
-        occurredAt: now,
-        payload: {
-          ...providerTurn,
-          status: "completed",
-          completedAt: now,
-          tokenUsage: replacementUsage,
+      const legacyTurn = {
+        ...providerTurn,
+        id: ProviderTurnId.make("provider-turn:legacy"),
+        ordinal: 2,
+        status: "completed" as const,
+        completedAt: now,
+        turnTokenUsage: {
+          usageScope: "main_agent" as const,
+          usageStatus: "complete" as const,
+          hasSubagents: false,
+          inputTokens: 100,
+          cachedInputTokens: 0,
+          outputTokens: 20,
         },
+      };
+      const legacyPayload = yield* encodeProviderTurnJson(legacyTurn);
+      yield* sql`
+        INSERT INTO orchestration_v2_projection_provider_turns
+          (provider_turn_id, thread_id, provider_thread_id, node_id, ordinal, status, payload_json)
+        VALUES (${legacyTurn.id}, ${threadId}, ${providerThreadId}, ${nodeId}, 2, 'completed', ${legacyPayload})
+      `;
+      const initialTotals = { inputTokens: 100, cachedInputTokens: 0, outputTokens: 20 };
+      const legacy = yield* projectionStore.getThreadSnapshotWindow(threadId, { rowLimit: 0 });
+      assert.deepEqual(legacy.projection.usageTotals, initialTotals);
+
+      const applyTurn = (suffix: string, payload: OrchestrationV2ProviderTurnJson) =>
+        projectionStore.apply({
+          id: EventId.make(`event:usage:${suffix}`),
+          type: "provider-turn.updated",
+          threadId,
+          nodeId,
+          occurredAt: now,
+          payload,
+        });
+      const usage = {
+        usageScope: "main_agent" as const,
+        usageStatus: "partial" as const,
+        hasSubagents: false,
+        inputTokens: 10,
+        outputTokens: 5,
+        reasoningTokens: 3,
+      };
+      yield* applyTurn("running", {
+        ...providerTurn,
+        tokenUsage: initialUsage,
+        turnTokenUsage: usage,
+      });
+      assert.deepEqual(
+        (yield* projectionStore.getThreadProjection(threadId)).usageTotals,
+        initialTotals,
+      );
+      const failed = {
+        ...providerTurn,
+        status: "failed" as const,
+        completedAt: now,
+        cost: { amount: 0.25, currency: "USD", source: "providerReported" as const },
+      };
+      yield* applyTurn("failed", failed);
+      yield* applyTurn("repeated", {
+        ...failed,
+        tokenUsage: replacementUsage,
+        cost: { amount: 2, currency: "USD", source: "modelPriced" },
+      });
+      const reloaded = yield* projectionStore.getThreadProjection(threadId);
+      const failedTurn = reloaded.providerTurns.find((turn) => turn.id === providerTurn.id);
+      assert.deepEqual(failedTurn?.tokenUsage, replacementUsage);
+      assert.deepEqual(failedTurn?.turnTokenUsage, usage);
+      assert.deepEqual(reloaded.usageTotals, {
+        inputTokens: 110,
+        cachedInputTokens: 0,
+        outputTokens: 25,
+        reasoningTokens: 3,
+        costs: [failed.cost],
       });
 
-      const replaced = yield* projectionStore.getThreadProjection(threadId);
-      assert.deepEqual(replaced.providerTurns[0]?.tokenUsage, replacementUsage);
+      const extraTurn = {
+        ...legacyTurn,
+        id: ProviderTurnId.make("provider-turn:estimated"),
+        ordinal: 3,
+        turnTokenUsage: { ...usage, inputTokens: 20, outputTokens: 8 },
+        cost: { amount: 0.125, currency: "USD", source: "modelPriced" as const },
+      };
+      const { tracer, statements } = traceSqlStatements();
+      yield* applyTurn("estimated", extraTurn).pipe(Effect.withTracer(tracer));
+      assert.isFalse(
+        statements.some(
+          (query) =>
+            query.includes("FROM orchestration_v2_projection_provider_turns") &&
+            !query.includes("provider_turn_id ="),
+        ),
+      );
+      const inEuro = {
+        ...extraTurn,
+        id: ProviderTurnId.make("provider-turn:euros"),
+        ordinal: 4,
+        cost: { amount: 0.5, currency: "EUR", source: "providerReported" as const },
+      };
+      yield* applyTurn("euros", inEuro);
+      // A late terminal correction replaces the turn's earlier contribution.
+      yield* applyTurn("corrected", {
+        ...extraTurn,
+        turnTokenUsage: { ...extraTurn.turnTokenUsage, outputTokens: 9 },
+      });
+      const bounded = yield* projectionStore.getThreadSnapshotWindow(threadId, { rowLimit: 0 });
+      assert.deepEqual(bounded.projection.usageTotals, {
+        inputTokens: 150,
+        cachedInputTokens: 0,
+        outputTokens: 42,
+        reasoningTokens: 9,
+        costs: [inEuro.cost, { amount: 0.375, currency: "USD", source: "mixed" }],
+      });
     }),
   );
 

@@ -1,4 +1,6 @@
 import type {
+  OrchestrationV2ProviderTurn,
+  TurnCost,
   UsageCategoryCost,
   UsageCostSource,
   UsageModelPriceOverride,
@@ -401,6 +403,59 @@ export function priceUsage(
     },
     speedPremiumUsd: premiumUsd * scale,
   };
+}
+
+export function priceProviderTurn(
+  table: RateTable,
+  turn: Pick<OrchestrationV2ProviderTurn, "turnTokenUsage" | "model" | "cost">,
+  options: {
+    readonly model?: string | undefined;
+    readonly rateModel?: ((model: string) => string | undefined) | undefined;
+    readonly speed?: UsageSpeed;
+    readonly overrides?: RateTable;
+    readonly aliases?: ReadonlyMap<string, string>;
+  } = {},
+): TurnCost | undefined {
+  if (turn.cost !== undefined) return turn.cost;
+  const usage = turn.turnTokenUsage;
+  if (
+    usage?.inputTokens === undefined ||
+    usage.outputTokens === undefined ||
+    usage.localCommand === true ||
+    (usage.models?.length ?? 0) > 1
+  ) {
+    return undefined;
+  }
+  const model = usage.models?.[0] ?? turn.model ?? options.model;
+  if (model === undefined) return undefined;
+  const alias = options.aliases?.get(model);
+  const rateModel = alias === undefined ? options.rateModel?.(model) : undefined;
+  const cachedInputTokens = usage.cachedInputTokens ?? 0;
+  const cacheCreationTokens = usage.cacheCreationTokens ?? 0;
+  const uncachedInputTokens = usage.inputTokens - cachedInputTokens - cacheCreationTokens;
+  if (uncachedInputTokens < 0) return undefined;
+  const priced = priceUsage(
+    table,
+    {
+      model: alias ?? model,
+      ...(rateModel === undefined ? {} : { rateModel }),
+      speed: options.speed ?? "standard",
+      reportedCostUsd: null,
+      totals: {
+        uncachedInputTokens,
+        cachedInputTokens,
+        cacheCreationTokens,
+        outputTokens: usage.outputTokens,
+        reasoningTokens: usage.reasoningTokens ?? 0,
+      },
+    },
+    options.overrides,
+  );
+  return priced.costSource === "modelPriced" &&
+    Number.isFinite(priced.costUsd) &&
+    priced.costUsd >= 0
+    ? { amount: priced.costUsd, currency: "USD", source: "modelPriced" }
+    : undefined;
 }
 
 export function cacheSavingsUsd(

@@ -8,6 +8,7 @@ import {
   lookupRate,
   parseRateTable,
   priceUsage,
+  priceProviderTurn,
 } from "./usagePricing.ts";
 
 const rate = (input: number, cacheRead?: number) => ({
@@ -53,6 +54,45 @@ describe("usage pricing", () => {
       });
     }
     expect(cacheSavingsUsd(table, record("example-model"), overrides)).toBe(1.5);
+  });
+
+  it("prices a provider turn with disjoint cache categories and preserves reported cost", () => {
+    const table = parseRateTable({ "example-model": rate(1e-6, 0.1e-6) });
+    const overrides = createOverrideRateTable({
+      "example-model": {
+        inputCostPerMillionTokens: 2,
+        outputCostPerMillionTokens: 8,
+        cacheReadCostPerMillionTokens: 0.5,
+        cacheWriteCostPerMillionTokens: 3,
+      },
+    });
+    const lastTurn = {
+      turnTokenUsage: {
+        usageScope: "main_agent",
+        usageStatus: "complete",
+        hasSubagents: false,
+        inputTokens: 3_000_000,
+        cachedInputTokens: 1_000_000,
+        cacheCreationTokens: 1_000_000,
+        outputTokens: 1_000_000,
+        reasoningTokens: 500_000,
+        models: ["example-model"],
+      },
+    } as const;
+    const price = (turn: Parameters<typeof priceProviderTurn>[1]) =>
+      priceProviderTurn(table, turn, { model: "requested-model", overrides });
+    expect(price(lastTurn)).toEqual({ amount: 13.5, currency: "USD", source: "modelPriced" });
+    const cost = { amount: 0, currency: "EUR", source: "providerReported" } as const;
+    expect(price({ ...lastTurn, cost })).toEqual(cost);
+    expect(
+      price({ turnTokenUsage: { ...lastTurn.turnTokenUsage, models: ["unknown"] } }),
+    ).toBeUndefined();
+    expect(
+      price({ turnTokenUsage: { ...lastTurn.turnTokenUsage, models: ["example-model", "other"] } }),
+    ).toBeUndefined();
+    expect(
+      price({ turnTokenUsage: { ...lastTurn.turnTokenUsage, localCommand: true } }),
+    ).toBeUndefined();
   });
 
   it("prices Cursor cache savings at the base model rate", () => {

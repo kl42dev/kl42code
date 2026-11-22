@@ -1,6 +1,7 @@
 import {
   type ProviderInstanceConfig,
   ProviderInstanceId,
+  type TurnCost,
   USAGE_CONTRACT_VERSION,
   type ServerSettings as ServerSettingsValue,
   type UsageProviderKind,
@@ -31,6 +32,7 @@ import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import { formatMalformedUsageWarning } from "@t3tools/shared/usageFormat";
 import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { getCodexServiceTierOptionValue } from "../codexModelOptions.ts";
 import { BUILT_IN_USAGE_DRIVERS, type BuiltInUsageReadersEnv } from "../provider/builtInDrivers.ts";
 import type { ProviderDriver } from "@t3tools/provider-core/server/driver";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
@@ -43,9 +45,12 @@ import { canonicalModelFilter, resolveModelAliases, UsageAggregator } from "./us
 import {
   createOverrideRateTable,
   isUnlistedModel,
+  lookupRate,
   parseRateTable,
+  priceProviderTurn,
   type RateTable,
 } from "./usagePricing.ts";
+import { ProviderTurnPricing, type ProviderTurnPricingInput } from "./ProviderTurnPricing.ts";
 import {
   DESKTOP_HOST_SCOPE_ENV,
   listTranscriptFiles,
@@ -92,6 +97,11 @@ const scanReaders = BUILT_IN_USAGE_DRIVERS.flatMap((driver) =>
 const providerRateModels = new Map(
   BUILT_IN_USAGE_DRIVERS.flatMap(({ usage }) =>
     usage?.rateModel === undefined ? [] : [[usage.provider, usage.rateModel] as const],
+  ),
+);
+const turnRateModels = new Map(
+  BUILT_IN_USAGE_DRIVERS.flatMap(({ driverKind, usage }) =>
+    usage?.rateModel === undefined ? [] : [[driverKind, usage.rateModel] as const],
   ),
 );
 
@@ -161,6 +171,8 @@ export class UsageService extends Context.Service<
   {
     readonly readSummary: (input: UsageSummaryInput) => Effect.Effect<UsageSummary, UsageReadError>;
     readonly refreshRates: Effect.Effect<UsagePricing>;
+    readonly warmRates: Effect.Effect<void>;
+    readonly priceTurn: (input: ProviderTurnPricingInput) => Effect.Effect<TurnCost | undefined>;
   }
 >()("t3/usage/UsageService") {}
 
@@ -344,6 +356,61 @@ export const make = Effect.gen(function* () {
     Effect.map(pricing),
     Effect.withSpan("UsageService.refreshRates"),
   );
+
+  let turnRateRefreshPending = false;
+  const maintainTurnRates = Effect.fn("UsageService.maintainTurnRates")(function* () {
+    const now = yield* Clock.currentTimeMillis;
+    if (
+      turnRateRefreshPending ||
+      (ratesFetchedAtMs !== null && now - ratesFetchedAtMs < RATES_TTL_MS) ||
+      (ratesLastFailedAtMs !== null && now - ratesLastFailedAtMs < RATES_REFRESH_FLOOR_MS)
+    ) {
+      return;
+    }
+    turnRateRefreshPending = true;
+    yield* ensureRates(false).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          turnRateRefreshPending = false;
+        }),
+      ),
+      Effect.interruptible,
+      Effect.forkDetach,
+    );
+  }, Effect.uninterruptible);
+
+  const priceTurn = Effect.fn("UsageService.priceTurn")(function* ({
+    driver,
+    turn,
+    selection,
+  }: ProviderTurnPricingInput) {
+    if (turn.cost !== undefined) return turn.cost;
+    const usage = turn.turnTokenUsage;
+    if (usage?.inputTokens === undefined || usage.outputTokens === undefined) return undefined;
+    yield* loadSavedRates;
+    yield* maintainTurnRates();
+    const settings = yield* settingsService.getSettings.pipe(Effect.orElseSucceed(() => undefined));
+    const tier = driver === "codex" ? getCodexServiceTierOptionValue(selection) : undefined;
+    return priceProviderTurn(rates, turn, {
+      model: selection?.model,
+      rateModel:
+        turnRateModels.get(driver) ??
+        ((model) => {
+          if (driver !== "pi" && driver !== "omp" && driver !== "opencode") return undefined;
+          return lookupRate(rates, model) === null
+            ? model.slice(model.lastIndexOf("/") + 1)
+            : model;
+        }),
+      speed:
+        tier === "ultrafast" ? tier : tier === "fast" || tier === "priority" ? "fast" : "standard",
+      ...(settings === undefined
+        ? {}
+        : {
+            overrides: createOverrideRateTable(settings.usagePriceOverrides),
+            aliases: resolveModelAliases(settings.usageModelAliases),
+          }),
+    });
+  });
 
   const readSettings = settingsService.getSettings.pipe(
     Effect.catchCause(
@@ -1252,7 +1319,22 @@ export const make = Effect.gen(function* () {
     return yield* Deferred.await(deferred);
   });
 
-  return { readSummary, refreshRates, awaitPersisted } as const;
+  return {
+    readSummary,
+    refreshRates,
+    awaitPersisted,
+    warmRates: ensureRates(false),
+    priceTurn,
+  } as const;
 });
 
 export const layer = Layer.effect(UsageService, make);
+
+export const layerProviderTurnPricing = Layer.effect(
+  ProviderTurnPricing,
+  Effect.gen(function* () {
+    const usage = yield* UsageService;
+    yield* usage.warmRates.pipe(Effect.forkScoped);
+    return usage.priceTurn;
+  }),
+);

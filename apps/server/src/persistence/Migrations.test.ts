@@ -11,6 +11,7 @@ import { migrationManifest, runMigrations } from "./Migrations.ts";
 
 const v2Migrations = migrationManifest.filter(([id]) => id >= 55);
 const newerMigrationId = Math.max(...migrationManifest.map(([id]) => id)) + 1;
+const previousHeads = [null, 99, 109, 112];
 
 const history = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -57,7 +58,7 @@ describe("runMigrations", () => {
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 
-  it.effect.each([null, 99, 109])("migrates SQLite from head %s and can reopen it twice", (from) =>
+  it.effect.each(previousHeads)("migrates SQLite from head %s and can reopen it twice", (from) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -126,6 +127,7 @@ describe("runMigrations", () => {
               [110, "IssueTrackerAdditionalScopes"],
               [111, "ProjectionProjectsTrackedFolders"],
               [112, "TaskFolders"],
+              [113, "ThreadUsageTotals"],
             ],
           );
           assert.deepStrictEqual(
