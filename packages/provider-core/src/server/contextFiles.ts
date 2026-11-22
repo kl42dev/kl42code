@@ -90,6 +90,22 @@ export const UNKNOWN_CONTEXT_FILES_DECLARATION: DriverContextFilesDeclaration = 
   sizeLimit: { kind: "unknown" },
 };
 
+export function contextFileRuleNames(
+  declaration: DriverContextFilesDeclaration,
+): ReadonlyArray<string> {
+  return Array.from(
+    new Set(
+      declaration.rules.flatMap(({ pattern }) =>
+        pattern.kind === "file"
+          ? [pattern.relativePath]
+          : pattern.extensions.map(
+              (extension) => `${pattern.directory}/${pattern.recursive ? "**/" : ""}*${extension}`,
+            ),
+      ),
+    ),
+  );
+}
+
 export interface ResolvedContextFile {
   readonly path: string;
   readonly scope: ContextFileScope;

@@ -5,7 +5,10 @@ import * as NodePath from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
-import { resolveContextFiles } from "@t3tools/provider-core/server/contextFiles";
+import {
+  contextFileRuleNames,
+  resolveContextFiles,
+} from "@t3tools/provider-core/server/contextFiles";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 
@@ -73,6 +76,10 @@ describe("built-in driver contextFiles declarations", () => {
     const claude = BUILT_IN_DRIVERS.find((driver) => driver.driverKind === "claudeAgent");
     const omlx = BUILT_IN_DRIVERS.find((driver) => driver.driverKind === "omlx");
     expect(omlx?.contextFiles).toBe(claude?.contextFiles);
+    expect(contextFileRuleNames(claude!.contextFiles!)).toEqual([
+      "CLAUDE.md",
+      ".claude/rules/**/*.md",
+    ]);
   });
 
   it.effect.each(EXPECTED_DRIVERS)(
