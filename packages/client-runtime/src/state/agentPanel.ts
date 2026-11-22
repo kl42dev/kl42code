@@ -295,6 +295,34 @@ export function selectAgentPanel(input: {
 
 export type AgentPanel = NonNullable<ReturnType<typeof selectAgentPanel>>;
 
+export function agentPanelCompactionBlocked(input: {
+  readonly sendUnavailable: boolean;
+  readonly runActive: boolean;
+  readonly awaitingInput: boolean;
+  readonly freshSessionPending: boolean;
+  readonly queueHeld: boolean;
+  readonly hasQueuedRuns: boolean;
+}): boolean {
+  return (
+    input.sendUnavailable ||
+    input.runActive ||
+    input.awaitingInput ||
+    input.freshSessionPending ||
+    input.queueHeld ||
+    input.hasQueuedRuns
+  );
+}
+
+export function selectAgentPanelCompaction(
+  panel: AgentPanel | null,
+  target: ModelSelection | null | undefined,
+  blocked: boolean,
+): "hidden" | "disabled" | "enabled" {
+  if (panel?.context.manualCompaction !== true) return "hidden";
+  if (blocked || !agentPanelMatchesSelection(panel.session.selection, target)) return "disabled";
+  return "enabled";
+}
+
 export function agentPanelMatchesSelection(
   session: ModelSelection | null,
   target: ModelSelection | null | undefined,

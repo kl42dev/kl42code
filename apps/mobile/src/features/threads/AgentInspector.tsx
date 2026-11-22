@@ -1,6 +1,6 @@
 import {
-  agentPanelMatchesSelection,
   presentAgentPanel,
+  selectAgentPanelCompaction,
 } from "@t3tools/client-runtime/state/threads";
 import type { MessageId, ScopedThreadRef } from "@t3tools/contracts";
 import { useGT, useLocale, useMessages } from "gt-react-native";
@@ -92,13 +92,13 @@ export function AgentInspector({
   const { panel, compactTarget } = useMobileAgentPanel(threadRef, projectPath);
   const [submitting, setSubmitting] = useState(false);
   const rows = panel === null ? null : presentAgentPanel(panel, locale, resolve);
-  const canCompact =
-    panel?.context.manualCompaction === true &&
-    !compactDisabled &&
-    !submitting &&
-    agentPanelMatchesSelection(panel.session.selection, compactTarget);
+  const compaction = selectAgentPanelCompaction(
+    panel,
+    compactTarget,
+    compactDisabled || submitting,
+  );
   const compact = async () => {
-    if (!canCompact) return;
+    if (compaction !== "enabled") return;
     setSubmitting(true);
     try {
       await onSendCommand("/compact");
@@ -128,15 +128,15 @@ export function AgentInspector({
             <InspectorSection
               title={gt("Context")}
               action={
-                panel?.context.manualCompaction === true ? (
+                compaction === "hidden" ? null : (
                   <Button
                     label={gt("Compact now")}
-                    disabled={!canCompact}
+                    disabled={compaction === "disabled"}
                     loading={submitting}
                     size="compact"
                     onPress={compact}
                   />
-                ) : null
+                )
               }
             >
               {rows.contextMeter.used === null ? null : (

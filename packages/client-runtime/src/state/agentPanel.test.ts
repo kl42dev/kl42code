@@ -16,7 +16,12 @@ import * as DateTime from "effect/DateTime";
 import { mFallback } from "gt-i18n";
 import { describe, expect, it } from "vite-plus/test";
 
-import { selectAgentPanel, type AgentPanelConfig } from "./agentPanel.ts";
+import {
+  agentPanelCompactionBlocked,
+  selectAgentPanel,
+  selectAgentPanelCompaction,
+  type AgentPanelConfig,
+} from "./agentPanel.ts";
 import { presentAgentPanel } from "./agentPanelCopy.ts";
 import { v2Now, v2Projection } from "./orchestrationV2TestFixtures.ts";
 
@@ -116,6 +121,45 @@ function select(
     environmentLabel: "Remote Studio",
   });
 }
+
+describe("selectAgentPanelCompaction", () => {
+  const panel = selectAgentPanel({
+    config,
+    projection,
+    shell: null,
+    projectPath: null,
+    environmentLabel: "Work",
+  });
+  const ready = {
+    sendUnavailable: false,
+    runActive: false,
+    awaitingInput: false,
+    freshSessionPending: false,
+    queueHeld: false,
+    hasQueuedRuns: false,
+  };
+
+  it("enables compaction for a writable, idle session with the current model selected", () => {
+    expect(selectAgentPanelCompaction(panel, selection, agentPanelCompactionBlocked(ready))).toBe(
+      "enabled",
+    );
+    expect(selectAgentPanelCompaction(panel, { ...selection, model: "other" }, false)).toBe(
+      "disabled",
+    );
+  });
+
+  it.each([
+    "sendUnavailable",
+    "runActive",
+    "awaitingInput",
+    "freshSessionPending",
+    "queueHeld",
+    "hasQueuedRuns",
+  ] as const)("disables compaction when %s", (blocker) => {
+    const blocked = agentPanelCompactionBlocked({ ...ready, [blocker]: true });
+    expect(selectAgentPanelCompaction(panel, selection, blocked)).toBe("disabled");
+  });
+});
 
 describe("selectAgentPanel", () => {
   it("uses the active native session and its provider account during a provider switch", () => {

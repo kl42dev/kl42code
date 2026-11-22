@@ -1,4 +1,7 @@
-import { agentPanelMatchesSelection } from "@t3tools/client-runtime/state/threads";
+import {
+  agentPanelCompactionBlocked,
+  agentPanelMatchesSelection,
+} from "@t3tools/client-runtime/state/threads";
 import { m } from "../i18n/messages";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { useGT, useMessages } from "gt-react";
@@ -2606,26 +2609,45 @@ export default function ChatView(props: ChatViewProps) {
     pendingHandoffSelectionUsable ? pendingHandoffSelection : null,
     providerStatuses,
   );
-  const compactThreadUnavailable =
+  const compactSendUnavailable =
     !canOperateThread ||
     !activeThread ||
     !activeThreadHasCompactableConversation ||
     !activeProject ||
     !isServerThread ||
-    !manualCompactionProviderAvailable ||
-    isWorking ||
     isRevertingCheckpoint ||
     threadDetailLoading ||
     isPreparingWorktree ||
     activeEnvironmentUnavailable ||
-    feedbackUploading ||
-    pendingApprovals.length > 0 ||
-    pendingUserInputs.length > 0;
-  const compactDisabled = compactThreadUnavailable;
+    feedbackUploading;
+  const compactAwaitingInput = pendingApprovals.length > 0 || pendingUserInputs.length > 0;
+  const compactDisabled =
+    compactSendUnavailable ||
+    !manualCompactionProviderAvailable ||
+    isWorking ||
+    compactAwaitingInput;
   const freshSessionAvailable =
     activeMessageCount > 0 && serverConfig?.environment.capabilities.freshContext === true;
   const freshSessionArmed = useFreshSessionArmed(routeThreadKey);
   const freshSessionPending = freshSessionAvailable && freshSessionArmed;
+  const queuedRunCount = serverProjection ? getUserQueuedThreadRuns(serverProjection).length : 0;
+  const agentCompactDisabled = agentPanelCompactionBlocked({
+    sendUnavailable:
+      compactSendUnavailable ||
+      !clientSettingsHydrated ||
+      isProviderSubagent ||
+      activeThread?.archivedAt != null ||
+      !pendingHandoffSelectionUsable ||
+      pendingHandoff !== null,
+    runActive: isWorking,
+    awaitingInput:
+      compactAwaitingInput ||
+      serverThread?.hasPendingApprovals === true ||
+      serverThread?.hasPendingUserInput === true,
+    freshSessionPending,
+    queueHeld: hasHeldQueuedRuns,
+    hasQueuedRuns: queuedRunCount > 0,
+  });
   // The context window is the current conversation's, so neither a handoff destination nor
   // the fresh session armed by /clear inherits it.
   const resumeCompactionTokens =
@@ -3020,7 +3042,7 @@ export default function ChatView(props: ChatViewProps) {
 
   const onAgentCompactContext = useStableCallback((selection: ModelSelection) => {
     if (
-      pendingHandoff !== null ||
+      agentCompactDisabled ||
       !agentPanelMatchesSelection(
         selection,
         composerRef.current?.getSendContext().selectedModelSelection,
@@ -3028,7 +3050,7 @@ export default function ChatView(props: ChatViewProps) {
     ) {
       return;
     }
-    onCompactContext();
+    void sendStandaloneCommand("/compact", gt("Failed to compact context."));
   });
 
   const {
@@ -3289,7 +3311,6 @@ export default function ChatView(props: ChatViewProps) {
   const shownThreadSyncPhase = activeEnvironmentUnavailable ? null : delayedThreadSyncPhase;
   const hasThreadNow =
     attentionNow !== null || workNow !== null || goalNow !== null || shownThreadSyncPhase !== null;
-  const queuedRunCount = serverProjection ? getUserQueuedThreadRuns(serverProjection).length : 0;
   // The queue control is mounted for every server thread but joins the footer only while it shows
   // something, by its own rule: an optimistic message stops counting once the server has it.
   const hasQueuedTurns =
@@ -3424,7 +3445,7 @@ export default function ChatView(props: ChatViewProps) {
             : { environment: serverConfig.environment, providers: providerStatuses },
         projectPath: activeProject?.workspaceRoot ?? null,
         environmentLabel: activeEnvironment?.label ?? activeThread.environmentId,
-        compactDisabled: compactDisabled || pendingHandoff !== null,
+        compactDisabled: agentCompactDisabled,
         compactTarget: pendingHandoffSelection,
         onCompact: onAgentCompactContext,
       }}
@@ -3914,7 +3935,7 @@ export default function ChatView(props: ChatViewProps) {
                                 activeThreadModelSelection={activeThread?.modelSelection}
                                 activeProjectId={activeProject?.id ?? null}
                                 projectName={activeProject?.title}
-                                compactThreadUnavailable={compactThreadUnavailable}
+                                compactThreadUnavailable={compactDisabled}
                                 compactDisabled={compactDisabled}
                                 resolvedTheme={resolvedTheme}
                                 settings={settings}

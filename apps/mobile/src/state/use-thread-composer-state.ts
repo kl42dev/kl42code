@@ -1090,6 +1090,8 @@ export function useThreadComposerState(input: {
     selectedThreadAnnouncedRun,
     selectedThreadDetailBehindShell,
     selectedThreadQueueCount,
+    hasQueuedRuns: selectedThreadQueueCount > 0 || (queueWorkflow?.queuedRuns.length ?? 0) > 0,
+    freshSessionPending: selectedDraft.freshContext === true,
     selectedThreadQueuedMessages,
     dispatchingQueuedMessageId,
     activeWorkStartedAt,

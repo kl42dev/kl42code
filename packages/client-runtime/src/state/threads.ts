@@ -1249,8 +1249,10 @@ export function createEnvironmentThreadStateAtoms<R, E>(
 }
 
 export {
+  agentPanelCompactionBlocked,
   agentPanelMatchesSelection,
   selectAgentPanel,
+  selectAgentPanelCompaction,
   selectAgentPanelThreadCosts,
   type AgentPanelConfig,
 } from "./agentPanel.ts";

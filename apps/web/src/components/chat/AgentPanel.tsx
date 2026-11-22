@@ -1,6 +1,6 @@
 import {
-  agentPanelMatchesSelection,
   presentAgentPanel,
+  selectAgentPanelCompaction,
   type AgentPanelConfig,
 } from "@t3tools/client-runtime/state/threads";
 import type { ModelSelection, ScopedThreadRef } from "@t3tools/contracts";
@@ -111,7 +111,7 @@ export function AgentPanel({
 
   const rows = presentAgentPanel(panel, locale, resolve);
   const selection = panel.session.selection;
-  const canCompact = !compactDisabled && agentPanelMatchesSelection(selection, compactTarget);
+  const compaction = selectAgentPanelCompaction(panel, compactTarget, compactDisabled);
 
   return (
     <ScrollArea viewportTabIndex={0} aria-label={resolve(msg("Agent"))}>
@@ -121,19 +121,19 @@ export function AgentPanel({
       <AgentPanelSection
         title={gt("Context")}
         action={
-          panel.context.manualCompaction ? (
+          compaction === "hidden" ? null : (
             <Button
               type="button"
               variant="outline"
               size="xs"
-              disabled={!canCompact}
+              disabled={compaction === "disabled"}
               onClick={() => {
                 if (selection) onCompact(selection);
               }}
             >
               {gt("Compact now")}
             </Button>
-          ) : null
+          )
         }
       >
         {rows.contextMeter.used === null ? null : (

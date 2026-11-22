@@ -1,5 +1,9 @@
 import { createMemoryHistory } from "@tanstack/react-router";
-import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import {
+  scopedThreadKey,
+  scopeProjectRef,
+  scopeThreadRef,
+} from "@t3tools/client-runtime/environment";
 import {
   EnvironmentId,
   IssueTrackerKind,
@@ -22,6 +26,7 @@ import { expect, it, vi } from "vite-plus/test";
 import { cdp, page, userEvent } from "vite-plus/test/browser";
 
 import { AppRoot } from "~/AppRoot";
+import { armFreshSession, disarmFreshSession } from "~/components/chat/freshSessionArms";
 // The route loads ChatView lazily, and its first transform (React Compiler over ~4k lines)
 // takes 6-11s; importing it here keeps that out of the test's timeout.
 import "~/components/ChatView";
@@ -40,6 +45,7 @@ import { primaryServerKeybindingsAtom, serverEnvironment } from "~/state/server"
 import { environmentThreadDetails } from "~/state/threads";
 import {
   ENVIRONMENT_ID,
+  CODEX_PROVIDER,
   PROJECT_ID,
   answerAssetUrls,
   answerRpc,
@@ -49,6 +55,7 @@ import {
   hasPendingAssetUrl,
   installFakeEnvironment,
   rejectPendingCommand,
+  runningRun,
   threadWithHistory,
   threadWithQuestion,
   type FakeDriver,
@@ -783,6 +790,71 @@ it("opens the Agent surface from the panel menu, command palette, and a configur
   await page.getByTestId("composer-editor").click();
   await userEvent.keyboard("{Control>}{Shift>}g{/Shift}{/Control}");
   await expect.element(panel).toBeVisible();
+});
+
+it("uses the compaction capability when the command catalog is empty", async () => {
+  await page.viewport(1280, 800);
+  const thread = threadWithHistory("agent-compaction", 1);
+  const ref = scopeThreadRef(ENVIRONMENT_ID, thread.id);
+  const key = scopedThreadKey(ref);
+  using _environment = installFakeEnvironment([thread], {
+    providers: [
+      {
+        ...CODEX_PROVIDER,
+        capabilities: { context: { manualCompaction: true } },
+        slashCommands: [],
+      },
+    ],
+    acceptCommands: true,
+  });
+  using _freshSession = { [Symbol.dispose]: () => disarmFreshSession(key) };
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+  );
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, {
+    // AppRoot brings its own router.
+    router: false,
+  });
+  await expect.element(page.getByText(`Answer 0 for ${thread.id}.`)).toBeVisible();
+  await act(() => useRightPanelStore.getState().open(ref, "agent"));
+  const compact = page.getByRole("button", { name: "Compact now" });
+  await expect.element(compact).toBeEnabled();
+
+  await act(() => armFreshSession(key));
+  await expect.element(compact).toBeDisabled();
+  await act(() => disarmFreshSession(key));
+  await expect.element(compact).toBeEnabled();
+
+  const queued = {
+    ...runningRun(thread.id, "agent-compaction-queued", 2, "queued-message"),
+    status: "queued" as const,
+    queueHeld: false,
+  };
+  await act(() => emitThreadEvent(thread.id, { type: "run.created", payload: queued }));
+  await expect.element(compact).toBeDisabled();
+  await act(() =>
+    emitThreadEvent(thread.id, {
+      type: "run.updated",
+      payload: { ...queued, status: "cancelled" },
+    }),
+  );
+  await expect.element(compact).toBeEnabled();
+
+  const editor = page.getByTestId("composer-editor");
+  await editor.click();
+  await userEvent.keyboard("Draft to keep");
+  await compact.click();
+  await vi.waitFor(() =>
+    expect(dispatchedCommands()).toContainEqual(
+      expect.objectContaining({ threadId: thread.id, type: "message.dispatch", text: "/compact" }),
+    ),
+  );
+  expect(editor.element().textContent).toContain("Draft to keep");
 });
 
 it("a shortcut conditioned on rightPanelOpen sees the thread's open right panel", async () => {

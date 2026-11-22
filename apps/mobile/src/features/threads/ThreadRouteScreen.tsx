@@ -54,6 +54,7 @@ import { vcsEnvironment } from "../../state/vcs";
 import { EmptyState } from "../../components/ui/EmptyState";
 import { LoadingScreen } from "../../components/LoadingScreen";
 import { scopedThreadKey } from "../../lib/scopedEntities";
+import { isModelSelectionUnavailable } from "../../lib/modelOptions";
 import { useDelayedStatus } from "../../lib/useDelayedStatus";
 import { connectionRetryLabel } from "./floating-working-status";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
@@ -101,6 +102,8 @@ import { resolveLatestMergeBackRun } from "@t3tools/client-runtime/state/thread-
 import { threadEnvironment } from "../../state/threads";
 import {
   EMPTY_ENVIRONMENT_THREAD_STATE,
+  agentPanelCompactionBlocked,
+  agentPanelMatchesSelection,
   threadErrorText,
 } from "@t3tools/client-runtime/state/threads";
 import { useProjects } from "../../state/entities";
@@ -963,19 +966,28 @@ function ThreadRouteContent({
           : chosenInspectorMode;
     return mode === "files" && selectedThreadCwd === null ? null : mode;
   })();
-  const agentCompactDisabled =
-    !canOperateThread ||
-    routeConnectionState !== "connected" ||
-    selectedThreadCreation !== null ||
-    selectedThread.latestUserMessageAt == null ||
-    composer.activeThreadBusy ||
-    composer.runlessWorkActive ||
-    composer.isCompacting ||
-    composer.queueHeld ||
-    composer.selectedThreadQueueCount > 0 ||
-    selectedThread.hasPendingApprovals ||
-    selectedThread.hasPendingUserInput;
   const serverConfig = routeEnvironmentRuntime?.serverConfig ?? null;
+  const agentCompactDisabled = agentPanelCompactionBlocked({
+    sendUnavailable:
+      !canOperateThread ||
+      routeConnectionState !== "connected" ||
+      selectedThreadCreation !== null ||
+      selectedThread.latestUserMessageAt == null ||
+      selectedThread.archivedAt !== null ||
+      isProviderNativeSubagentThread(selectedThread.source) ||
+      composer.pendingHandoff !== null ||
+      !agentPanelMatchesSelection(selectedThread.modelSelection, composer.modelSelection) ||
+      isModelSelectionUnavailable(serverConfig, composer.modelSelection, selectedThread.projectId),
+    runActive: composer.activeThreadBusy || composer.runlessWorkActive || composer.isCompacting,
+    awaitingInput:
+      selectedThread.hasPendingApprovals ||
+      selectedThread.hasPendingUserInput ||
+      requests.activePendingApproval !== null ||
+      requests.activePendingUserInput !== null,
+    freshSessionPending: composer.freshSessionPending,
+    queueHeld: composer.queueHeld,
+    hasQueuedRuns: composer.hasQueuedRuns,
+  });
   const renderThreadRouteBody = () => (
     <>
       <GitActionProgressOverlay
