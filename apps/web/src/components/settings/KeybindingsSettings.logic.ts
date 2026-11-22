@@ -9,6 +9,7 @@ import {
 } from "@t3tools/contracts";
 import {
   DEFAULT_RESOLVED_KEYBINDINGS,
+  mergeWithDefaultKeybindings,
   parseKeybindingShortcut,
   parseKeybindingWhenExpression,
   US_SHIFTED_TO_UNSHIFTED_KEYS,
@@ -442,6 +443,38 @@ export function supportedKeybindingTargets<
   TTarget extends { readonly serverConfig: KeybindingTargetServerConfig | null | undefined },
 >(targets: ReadonlyArray<TTarget>, command: KeybindingCommand): ReadonlyArray<TTarget> {
   return targets.filter((target) => serverSupportsKeybindingCommand(target.serverConfig, command));
+}
+
+type ShortcutEnvironmentConfig = KeybindingTargetServerConfig & {
+  readonly keybindings: ResolvedKeybindingsConfig;
+};
+
+/** The representative owns ordinary shortcuts; every capable server contributes its view switch. */
+export function keybindingsForShortcutEnvironments(
+  representative: ShortcutEnvironmentConfig | null,
+  connected: ReadonlyArray<ShortcutEnvironmentConfig | null>,
+): ResolvedKeybindingsConfig {
+  const command = "sidebar.switchMode";
+  const representativeBindings = representative?.keybindings ?? [];
+  const representativeSupportsSwitch = serverSupportsKeybindingCommand(representative, command);
+  const base = representativeSupportsSwitch
+    ? representativeBindings
+    : representativeBindings.filter((binding) => binding.command !== command);
+  const seen = new Set(
+    base.filter((binding) => binding.command === command).map((binding) => JSON.stringify(binding)),
+  );
+  const additional: ResolvedKeybindingRule[] = [];
+  for (const config of connected) {
+    if (config === null || !serverSupportsKeybindingCommand(config, command)) continue;
+    for (const binding of config.keybindings) {
+      if (binding.command !== command) continue;
+      const key = JSON.stringify(binding);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      additional.push(binding);
+    }
+  }
+  return mergeWithDefaultKeybindings(additional.length === 0 ? base : [...additional, ...base]);
 }
 
 export function buildKeybindingCommandOptions(

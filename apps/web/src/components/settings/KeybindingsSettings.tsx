@@ -32,10 +32,7 @@ import {
   type ServerRemoveKeybindingInput,
   type ServerUpsertKeybindingInput,
 } from "@t3tools/contracts";
-import {
-  mergeWithDefaultKeybindings,
-  parseKeybindingWhenExpression,
-} from "@t3tools/shared/keybindings";
+import { parseKeybindingWhenExpression } from "@t3tools/shared/keybindings";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
@@ -76,6 +73,8 @@ import { Toggle } from "../ui/toggle";
 import { toastManager } from "../ui/toast";
 import {
   buildKeybindingRows,
+  keybindingsForShortcutEnvironments,
+  serverSupportsKeybindingCommand,
   filterKeybindingRows,
   buildKeybindingCommandOptions,
   buildWhenVariableOptions,
@@ -1493,8 +1492,10 @@ function keybindingAnchorIds(rows: ReturnType<typeof buildKeybindingRows>) {
 function useKeybindingCatalog() {
   const sendShortcut = useClientSettings((settings) => settings.sendShortcut);
   const { environment, connectedEnvironments } = useSettingsScope();
-  const serverKeybindings = environment?.serverConfig?.keybindings;
-  const merged = mergeWithDefaultKeybindings(serverKeybindings ?? []);
+  const merged = keybindingsForShortcutEnvironments(
+    environment?.serverConfig ?? null,
+    connectedEnvironments.map((entry) => entry.serverConfig),
+  );
   const m = useMessages();
   return {
     commandOptions: buildKeybindingCommandOptions(merged, m, connectedEnvironments),
@@ -1540,6 +1541,9 @@ export function KeybindingsSettingsPanel() {
   }
   const whenVariables = buildWhenVariableOptions();
   const { commandOptions, allRows } = useKeybindingCatalog();
+  const switchModeUnavailable = connectedEnvironments
+    .filter((entry) => !serverSupportsKeybindingCommand(entry.serverConfig, "sidebar.switchMode"))
+    .map((entry) => entry.label);
   const rows = filterKeybindingRows(allRows, query, m);
   const groups = groupKeybindingRows(rows);
   const anchorIds = keybindingAnchorIds(rows);
@@ -1717,6 +1721,13 @@ export function KeybindingsSettingsPanel() {
         </div>
       </SettingsSection>
 
+      {switchModeUnavailable.length > 0 ? (
+        <p className="text-xs text-muted-foreground">
+          {gt("Update {environments} to assign the Switch Code / Chat shortcut there.", {
+            environments: switchModeUnavailable.join(", "),
+          })}
+        </p>
+      ) : null}
       {!canWriteSettings ? (
         <p className="text-xs text-muted-foreground">
           {connectedEnvironments.length === 0
