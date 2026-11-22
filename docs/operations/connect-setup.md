@@ -36,19 +36,25 @@ depend on. The stack's `PublishClientConfig` action writes the resulting relay U
 
 ### Self-hosted WS Connect clients
 
-Set the public `T3CODE_WS_CONNECT_URL=https://connect.example.com` before building the web, desktop
-or mobile client. Use an HTTPS origin. Serve the identity and Registry routes at that origin
-without redirects. When the web or desktop renderer uses a separate origin, allow it through
-CORS for the identity and Registry routes. This setting selects password auth even when Clerk
-config is present. Only the origin belongs in build configuration.
+Set the public `T3CODE_WS_CONNECT_URL=https://connect.example.com` at build time to provide a
+default for web, desktop and mobile. WS builds use password auth. Serve the identity and Registry
+routes at that origin without redirects. When the web or desktop renderer uses a separate origin,
+allow it through CORS for the identity and Registry routes. Use an HTTPS origin. HTTP is available
+only on loopback for local development.
 
-Open **Settings → Connections → WS Connect** on web, desktop or mobile. Sign in with an account
-created by the installation administrator. **Settings → Connections → Library** then opens that
-account's Private Library in the Connect registry. The browser client keeps its token in memory and
-requires signing in again after a reload. Desktop uses the operating system's secure storage to
-save the sign-in for its app profile. When secure storage cannot be used, the account screen shows
-that the sign-in lasts for the current launch. Mobile saves its token in the device's secure
-storage.
+Desktop also reads `T3CODE_WS_CONNECT_URL` from its launch environment. For server-served web,
+configure `wsConnectUrl` in the server's `settings.json` or managed policy, or set
+`T3CODE_WS_CONNECT_URL` in the server environment. The browser reads the default from its own
+origin's `/api/client-config`. Hosted static web uses its build default. On each client, a custom
+address saved in WS Connect settings takes precedence. Clearing it selects the configured default
+when present, then the build default.
+
+Open **Settings → Connections → WS Connect** and sign in with an account created by the relay
+administrator. **Settings → Connections → Library** opens that account's Private Library in the
+Connect registry. Browser sign-in lasts until reload. Desktop and mobile use secure storage to
+remember sign-in for the relay that issued it and erase it when the active relay changes. When
+desktop secure storage cannot be used, the account screen shows that sign-in lasts for the
+current launch.
 
 ## CLI OAuth application
 
