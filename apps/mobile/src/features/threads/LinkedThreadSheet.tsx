@@ -315,8 +315,7 @@ export function LinkedThreadView(props: {
       navigation.dispatch(StackActions.replace("ConnectionsNew", { linked: target.environmentId }));
     }
   };
-  const agentPanel =
-    showAgent && projection !== null ? <LinkedAgentInspector target={target} /> : null;
+  const agentPanel = showAgent ? <LinkedAgentInspector target={target} /> : null;
   return (
     <View collapsable={false} className={inInspector ? "flex-1 bg-screen" : "flex-1 bg-sheet"}>
       <ThreadInspectorHeader
@@ -336,7 +335,9 @@ export function LinkedThreadView(props: {
             />
           </View>
         )}
-        {agentPanel ?? (
+        {projection !== null && agentPanel ? (
+          agentPanel
+        ) : (
           <ScrollView
             ref={scroll}
             nestedScrollEnabled
@@ -396,7 +397,9 @@ export function LinkedThreadView(props: {
           className="gap-2 px-3 pt-1.5"
           style={{ paddingBottom: Math.max(insets.bottom, 10) + 6 }}
         >
-          {agentPanel && failure ? <FailureCard failure={failure} stale onRetry={retry} /> : null}
+          {projection !== null && agentPanel && failure ? (
+            <FailureCard failure={failure} stale onRetry={retry} />
+          ) : null}
           <LinkedThreadComposer
             label={label}
             via={via}
