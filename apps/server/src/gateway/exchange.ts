@@ -122,7 +122,7 @@ export type GatewayUpstream = (
   request: GatewayRequest,
 ) => Effect.Effect<Stream.Stream<GatewayEvent>, GatewayFailure, Scope.Scope>;
 
-interface GatewayContinuationBinding {
+export interface GatewayContinuationBinding {
   readonly environmentId: EnvironmentId;
   readonly instanceId: ProviderInstanceId;
   readonly routeId: GatewayRoute["id"];

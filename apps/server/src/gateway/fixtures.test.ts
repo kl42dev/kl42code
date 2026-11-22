@@ -65,7 +65,11 @@ const sendFixtureRequest = Effect.fn("GatewayFixtures.sendRequest")(
       if (destination.origin !== origin)
         throw new Error("Fixture request must stay on its stub origin");
       const headers = Object.fromEntries(
-        request.headerNames.map((name) => [name, headerValues[name]]),
+        request.headerNames.map((name) => {
+          const value = headerValues[name];
+          if (value === undefined) throw new Error(`Fixture header ${name} has no test value`);
+          return [name, value];
+        }),
       );
       const response = await new Promise<NodeHttp.IncomingMessage>((resolve, reject) => {
         const outgoing = NodeHttp.request(
@@ -251,6 +255,13 @@ it.live.each([
     upstream: {
       route: Result.getOrThrow(findGatewayRoute("glm", "glm-5.3")),
       path: "/api/anthropic/v1/messages",
+    },
+  },
+  {
+    name: "Kimi coding Messages upstream",
+    upstream: {
+      route: Result.getOrThrow(findGatewayRoute("kimi", "kimi-k3.1-pro")),
+      path: "/coding/v1/messages",
     },
   },
 ])("replays the Messages tool block and linked result on the $name", ({ upstream }) =>
