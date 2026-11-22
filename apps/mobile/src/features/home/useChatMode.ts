@@ -186,6 +186,7 @@ async function startMobileChatOnEnvironment(
       environmentId: String(project.environmentId),
       projectId: String(project.id),
       title: project.title,
+      focusComposer: true,
     },
   });
   return true;
