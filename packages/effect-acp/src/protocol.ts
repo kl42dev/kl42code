@@ -951,6 +951,7 @@ export const makeAcpPatchedProtocol = Effect.fn("makeAcpPatchedProtocol")(functi
       Exit.match(exit, {
         onFailure: (cause) => {
           const error = new AcpError.AcpTransportError({
+            operation: "write-output-stream",
             detail: Cause.hasInterruptsOnly(cause)
               ? "The ACP output writer was interrupted while closing"
               : "Failed to write an outgoing ACP message",

@@ -13,9 +13,11 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as PlatformError from "effect/PlatformError";
 import * as Scope from "effect/Scope";
 import * as Result from "effect/Result";
 import * as Scheduler from "effect/Scheduler";
+import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { ChildProcessSpawner } from "effect/process";
@@ -434,6 +436,44 @@ describe("AcpSessionRuntime", () => {
           })
           .pipe(Effect.flip),
       ).toBe(events[0]?.error);
+    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.effect("preserves the diagnostic when a child closes stdin during initialize", () =>
+    Effect.gen(function* () {
+      const pipeError = PlatformError.systemError({
+        _tag: "Unknown",
+        module: "ChildProcess",
+        method: "fromWritable(stdin)",
+        cause: new Error("write EPIPE"),
+      });
+      const child = ChildProcessSpawner.makeHandle({
+        pid: ChildProcessSpawner.ProcessId(1),
+        exitCode: Effect.fail(pipeError),
+        isRunning: Effect.succeed(false),
+        kill: () => Effect.void,
+        stdin: Sink.forEach(() => Effect.fail(pipeError)),
+        stdout: Stream.never,
+        stderr: Stream.make(
+          new TextEncoder().encode("Could not start.\nAuthorization: Bearer fixture-value\n"),
+        ),
+        all: Stream.empty,
+        getInputFd: () => Sink.drain,
+        getOutputFd: () => Stream.empty,
+        unref: Effect.succeed(Effect.void),
+      });
+      const runtime = yield* AcpSessionRuntime.make(mockRuntimeOptions).pipe(
+        Effect.provideService(
+          ChildProcessSpawner.ChildProcessSpawner,
+          ChildProcessSpawner.make(() => Effect.succeed(child)),
+        ),
+      );
+      const error = yield* runtime.initialize().pipe(Effect.flip);
+      expect(error).toMatchObject({
+        _tag: "AcpTransportError",
+        operation: "write-output-stream",
+        stderr: "Could not start.\nAuthorization: Bearer [redacted]",
+      });
     }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
 
