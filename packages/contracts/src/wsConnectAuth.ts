@@ -47,6 +47,23 @@ export const WsConnectNewPassword = WsConnectPassword.check(
 
 export const WsConnectAccessToken = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{43}$/u));
 
+const WsConnectSessionStorageIssue = Schema.Literals(["launchOnly", "clearFailed"]);
+
+export const WsConnectSessionLoadResult = Schema.Union([
+  Schema.Struct({
+    status: Schema.Literal("ready"),
+    token: Schema.NullOr(Schema.String),
+  }),
+  Schema.Struct({ status: WsConnectSessionStorageIssue }),
+]);
+export type WsConnectSessionLoadResult = typeof WsConnectSessionLoadResult.Type;
+
+export const WsConnectSessionSaveResult = Schema.Union([
+  Schema.Literal("saved"),
+  WsConnectSessionStorageIssue,
+]);
+export type WsConnectSessionSaveResult = typeof WsConnectSessionSaveResult.Type;
+
 export const WsConnectAccount = Schema.Struct({
   userId: WsConnectUserId,
   username: WsConnectUsername,

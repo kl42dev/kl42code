@@ -12199,6 +12199,8 @@
   "8ad84265b5711f2b": "Statut de l’utilisateur mis à jour.",
   "61bbdd3f189ad7a8": "Mot de passe réinitialisé.",
   "884058f5c1e3458f": "Impossible de mettre à jour le stockage sécurisé de la session sur cet appareil.",
+  "850b26baecbfa451": "Votre connexion est conservée uniquement jusqu’à la fermeture de l’application.",
+  "b715127984f2af1b": "Impossible de supprimer la connexion enregistrée sur cet appareil.",
   "eb61b42f989896b8": "{domains} et {last}",
   "fa338b04cd05c0cf": "{count, plural, one {{domains} et {count} autre} other {{domains} et {count} autres}}",
   "f37c0766ca212865": "Faible",

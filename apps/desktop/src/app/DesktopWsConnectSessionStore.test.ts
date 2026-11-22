@@ -129,19 +129,19 @@ describe("DesktopWsConnectSessionStore", () => {
         const path = yield* Path.Path;
         const sessionPath = path.join(environment.stateDir, "ws-connect-session.json");
 
-        assert.deepStrictEqual(yield* store.get(origin), Option.none());
-        assert.isTrue(yield* store.set({ origin, token: validToken }));
+        assert.deepStrictEqual(yield* store.get(origin), { status: "ready", token: null });
+        assert.equal(yield* store.set({ origin, token: validToken }), "saved");
 
         const raw = yield* fileSystem.readFileString(sessionPath);
         assert.notInclude(raw, validToken);
         assert.notInclude(raw, origin);
 
-        assert.deepStrictEqual(yield* store.get(origin), Option.some(validToken));
-        assert.deepStrictEqual(yield* store.get(otherOrigin), Option.none());
+        assert.deepStrictEqual(yield* store.get(origin), { status: "ready", token: validToken });
+        assert.deepStrictEqual(yield* store.get(otherOrigin), { status: "ready", token: null });
 
-        assert.isTrue(yield* store.set({ origin, token: null }));
+        assert.equal(yield* store.set({ origin, token: null }), "saved");
         assert.isFalse(yield* fileSystem.exists(sessionPath));
-        assert.deepStrictEqual(yield* store.get(origin), Option.none());
+        assert.deepStrictEqual(yield* store.get(origin), { status: "ready", token: null });
       }),
     ),
   );
@@ -156,12 +156,12 @@ describe("DesktopWsConnectSessionStore", () => {
           const path = yield* Path.Path;
           const sessionPath = path.join(environment.stateDir, "ws-connect-session.json");
 
-          assert.isTrue(yield* store.set({ origin, token: validToken }));
+          assert.equal(yield* store.set({ origin, token: validToken }), "saved");
           yield* Ref.update(behavior, (state) => ({ ...state, backend: "basic_text" }));
 
-          assert.isTrue(Option.isNone(yield* store.get(origin)));
+          assert.deepStrictEqual(yield* store.get(origin), { status: "launchOnly" });
           assert.isFalse(yield* fileSystem.exists(sessionPath));
-          assert.isFalse(yield* store.set({ origin, token: validToken }));
+          assert.equal(yield* store.set({ origin, token: validToken }), "launchOnly");
           assert.isFalse(yield* fileSystem.exists(sessionPath));
         }),
       { backend: "gnome_libsecret" },
@@ -169,34 +169,44 @@ describe("DesktopWsConnectSessionStore", () => {
     ),
   );
 
-  it.effect(
-    "falls back without writing plain text and removes stale encrypted files when safe storage is unavailable",
-    () =>
-      withStore((behavior) =>
+  it.effect("keeps the last encrypted file while a protected store is unavailable", () =>
+    withStore((behavior) =>
+      Effect.gen(function* () {
+        const store = yield* DesktopWsConnectSessionStore.DesktopWsConnectSessionStore;
+        const environment = yield* DesktopEnvironment.DesktopEnvironment;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const sessionPath = path.join(environment.stateDir, "ws-connect-session.json");
+
+        yield* store.set({ origin, token: validToken });
+        const previous = yield* fileSystem.readFileString(sessionPath);
+
+        yield* Ref.set(behavior, { available: false, failEncrypt: false, failDecrypt: false });
+        assert.deepStrictEqual(yield* store.get(origin), { status: "launchOnly" });
+        assert.equal(yield* store.set({ origin, token: validToken }), "launchOnly");
+        assert.isTrue(yield* fileSystem.exists(sessionPath));
+        assert.isTrue((yield* fileSystem.readFileString(sessionPath)) === previous);
+      }),
+    ),
+  );
+
+  it.effect("reports a redacted status when stale storage cannot be removed", () =>
+    withStore(
+      () =>
         Effect.gen(function* () {
           const store = yield* DesktopWsConnectSessionStore.DesktopWsConnectSessionStore;
           const environment = yield* DesktopEnvironment.DesktopEnvironment;
           const fileSystem = yield* FileSystem.FileSystem;
           const path = yield* Path.Path;
           const sessionPath = path.join(environment.stateDir, "ws-connect-session.json");
+          yield* fileSystem.makeDirectory(sessionPath, { recursive: true });
 
-          // Start with unavailable encryption: nothing may be written to disk.
-          yield* Ref.set(behavior, { available: false, failEncrypt: false, failDecrypt: false });
-          assert.isFalse(yield* store.set({ origin, token: validToken }));
-          assert.isFalse(yield* fileSystem.exists(sessionPath));
-          assert.deepStrictEqual(yield* store.get(origin), Option.none());
-
-          // Persist while available, then lose safe storage: get returns none and set drops stale file.
-          yield* Ref.set(behavior, { available: true, failEncrypt: false, failDecrypt: false });
-          assert.isTrue(yield* store.set({ origin, token: validToken }));
-          assert.isTrue(yield* fileSystem.exists(sessionPath));
-
-          yield* Ref.set(behavior, { available: false, failEncrypt: false, failDecrypt: false });
-          assert.deepStrictEqual(yield* store.get(origin), Option.none());
-          assert.isFalse(yield* store.set({ origin, token: validToken }));
-          assert.isFalse(yield* fileSystem.exists(sessionPath));
+          assert.deepStrictEqual(yield* store.get(origin), { status: "clearFailed" });
+          assert.deepStrictEqual(yield* store.set({ origin, token: validToken }), "clearFailed");
         }),
-      ),
+      { backend: "basic_text" },
+      "linux",
+    ),
   );
 
   it.effect("never includes tokens or raw crypto errors in store failures", () =>
@@ -211,19 +221,13 @@ describe("DesktopWsConnectSessionStore", () => {
         assert.notInclude(JSON.stringify(validationError), badToken);
 
         yield* Ref.set(behavior, { available: true, failEncrypt: true, failDecrypt: false });
-        const encryptError = yield* store.set({ origin, token: validToken }).pipe(Effect.flip);
-        assert.equal(encryptError.operation, "encrypt-session");
-        assert.notInclude(encryptError.message, validToken);
-        assert.notInclude(JSON.stringify(encryptError), validToken);
+        assert.equal(yield* store.set({ origin, token: validToken }), "launchOnly");
 
         yield* Ref.set(behavior, { available: true, failEncrypt: false, failDecrypt: false });
-        assert.isTrue(yield* store.set({ origin, token: validToken }));
+        assert.equal(yield* store.set({ origin, token: validToken }), "saved");
 
         yield* Ref.set(behavior, { available: true, failEncrypt: false, failDecrypt: true });
-        const decryptError = yield* store.get(origin).pipe(Effect.flip);
-        assert.equal(decryptError.operation, "decrypt-session");
-        assert.notInclude(decryptError.message, validToken);
-        assert.notInclude(JSON.stringify(decryptError), validToken);
+        assert.deepStrictEqual(yield* store.get(origin), { status: "launchOnly" });
       }),
     ),
   );
@@ -263,11 +267,11 @@ describe("DesktopWsConnectSessionStore", () => {
             yield* Effect.promise(() =>
               Promise.resolve(invokeSet(appSender, { origin, token: validToken })),
             ),
-            true,
+            "saved",
           );
-          assert.equal(
+          assert.deepStrictEqual(
             yield* Effect.promise(() => Promise.resolve(invokeGet(appSender, origin))),
-            validToken,
+            { status: "ready", token: validToken },
           );
 
           // Untrusted senders (e.g. preview guests) cannot read or write the stored token.
@@ -283,11 +287,11 @@ describe("DesktopWsConnectSessionStore", () => {
             yield* Effect.promise(() =>
               Promise.resolve(invokeSet(appSender, { origin, token: validToken })),
             ),
-            false,
+            "launchOnly",
           );
-          assert.equal(
+          assert.deepStrictEqual(
             yield* Effect.promise(() => Promise.resolve(invokeGet(appSender, origin))),
-            null,
+            { status: "launchOnly" },
           );
         }),
       ),

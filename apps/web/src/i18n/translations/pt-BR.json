@@ -12199,6 +12199,8 @@
   "8ad84265b5711f2b": "Status do usuário atualizado.",
   "61bbdd3f189ad7a8": "Senha redefinida.",
   "884058f5c1e3458f": "Não foi possível atualizar o armazenamento seguro da sessão neste dispositivo.",
+  "850b26baecbfa451": "Você continua conectado apenas até fechar o aplicativo.",
+  "b715127984f2af1b": "Não foi possível remover o login salvo neste dispositivo.",
   "eb61b42f989896b8": "{domains} e {last}",
   "fa338b04cd05c0cf": "{count, plural, one {{domains} e mais {count}} other {{domains} e mais {count}}}",
   "f37c0766ca212865": "Baixo",

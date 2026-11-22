@@ -1,4 +1,7 @@
-import { createWsConnectSessionController } from "@t3tools/client-runtime/relay";
+import {
+  createWsConnectSessionController,
+  type WsConnectSessionStorage,
+} from "@t3tools/client-runtime/relay";
 import type { DesktopBridge } from "@t3tools/contracts";
 import { WsConnectAccessToken } from "@t3tools/contracts/wsConnectAuth";
 import * as Schema from "effect/Schema";
@@ -11,18 +14,17 @@ const isAccessToken = Schema.is(WsConnectAccessToken);
 export function createDesktopWsConnectSessionStorage(
   origin: string,
   bridge: Pick<DesktopBridge, "getWsConnectSession" | "setWsConnectSession"> | undefined,
-) {
+): WsConnectSessionStorage | undefined {
   const getSession = bridge?.getWsConnectSession;
   const setSession = bridge?.setWsConnectSession;
   if (!getSession || !setSession) return undefined;
   return {
     load: async () => {
-      const token = await getSession(origin);
-      return token !== null && isAccessToken(token) ? token : null;
+      const result = await getSession(origin);
+      if (result.status !== "ready") return result;
+      return { status: "ready", token: isAccessToken(result.token) ? result.token : null };
     },
-    save: async (token: string | null) => {
-      await setSession({ origin, token });
-    },
+    save: (token) => setSession({ origin, token }),
   };
 }
 

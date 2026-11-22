@@ -4,7 +4,11 @@ import { AtomRegistry } from "effect/reactivity";
 import { afterEach, beforeEach, vi } from "vite-plus/test";
 
 import { managedRelaySessionAtom } from "./managedRelayState.ts";
-import { createWsConnectSessionController, wsConnectAccountAtom } from "./wsConnectSession.ts";
+import {
+  createWsConnectSessionController,
+  type WsConnectSessionStorage,
+  wsConnectAccountAtom,
+} from "./wsConnectSession.ts";
 
 const origin = "https://connect.example.test";
 const admin = {
@@ -22,10 +26,7 @@ const firstToken = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG";
 const secondToken = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefg";
 const credentials = { username: "admin", password: "fixture-password 🔒 " };
 
-function fixture(storage?: {
-  readonly load: () => Promise<string | null>;
-  readonly save: (token: string | null) => Promise<void>;
-}) {
+function fixture(storage?: WsConnectSessionStorage) {
   const registry = AtomRegistry.make();
   const fetch = vi.fn<typeof globalThis.fetch>();
   const controller = createWsConnectSessionController({ origin, registry, fetch, storage });
@@ -246,8 +247,8 @@ describe("WS Connect account session", () => {
 
   it("validates a stored token, updates profile permissions, and clears a revoked session", async () => {
     const storage = {
-      load: vi.fn(async () => firstToken),
-      save: vi.fn(async (_token: string | null) => undefined),
+      load: vi.fn(async () => ({ status: "ready" as const, token: firstToken })),
+      save: vi.fn(async (_token: string | null) => "saved" as const),
     };
     const { controller, fetch, state, relaySession } = fixture(storage);
     const updated = { ...admin, username: "renamed", role: "member" };
@@ -344,8 +345,8 @@ describe("WS Connect account session", () => {
     const savedSession = Promise.withResolvers<Response>();
     const validationStarted = Promise.withResolvers<void>();
     const storage = {
-      load: async () => firstToken,
-      save: vi.fn(async (_token: string | null) => undefined),
+      load: async () => ({ status: "ready" as const, token: firstToken }),
+      save: vi.fn(async (_token: string | null) => "saved" as const),
     };
     const { controller, fetch, state, relaySession } = fixture(storage);
     fetch
@@ -369,8 +370,8 @@ describe("WS Connect account session", () => {
   it("drops the stored token when sign-out wins the restore race", async () => {
     const load = Promise.withResolvers<string>();
     const storage = {
-      load: () => load.promise,
-      save: vi.fn(async (_token: string | null) => undefined),
+      load: async () => ({ status: "ready" as const, token: await load.promise }),
+      save: vi.fn(async (_token: string | null) => "saved" as const),
     };
     const { controller, fetch, state, relaySession } = fixture(storage);
 
@@ -398,8 +399,8 @@ describe("WS Connect account session", () => {
 
   it("clears a refused restored token on startup without treating the user as signed in", async () => {
     const storage = {
-      load: vi.fn(async () => firstToken),
-      save: vi.fn(async (_token: string | null) => undefined),
+      load: vi.fn(async () => ({ status: "ready" as const, token: firstToken })),
+      save: vi.fn(async (_token: string | null) => "saved" as const),
     };
     const { controller, fetch, state, relaySession } = fixture(storage);
     fetch.mockResolvedValueOnce(error(401));
@@ -418,8 +419,8 @@ describe("WS Connect account session", () => {
 
   it("keeps a stored token across transient restore errors and clears it on sign-out, password rotation, or account disable", async () => {
     const storage = {
-      load: vi.fn(async () => firstToken),
-      save: vi.fn(async (_token: string | null) => undefined),
+      load: vi.fn(async () => ({ status: "ready" as const, token: firstToken })),
+      save: vi.fn(async (_token: string | null) => "saved" as const),
     };
     const { controller, fetch, state, relaySession } = fixture(storage);
     fetch

@@ -305,6 +305,11 @@ function AccountStatus({ state }: { readonly state: WsConnectAccountState }) {
     userStatusChanged: gt("User status updated."),
     userPasswordReset: gt("Password reset."),
   };
+  const storageIssues = {
+    readFailed: gt("Could not update secure session storage on this device."),
+    launchOnly: state.account ? gt("Your sign-in is kept for this launch only.") : null,
+    clearFailed: gt("Could not remove the saved sign-in from this device."),
+  };
   return (
     <>
       {state.error ? (
@@ -315,9 +320,9 @@ function AccountStatus({ state }: { readonly state: WsConnectAccountState }) {
       <div role="status" className="text-sm text-muted-foreground empty:hidden">
         {state.pending ? gt("Working…") : state.notice ? notices[state.notice] : null}
       </div>
-      {state.storageFailed ? (
+      {state.storageIssue && storageIssues[state.storageIssue] ? (
         <p role="status" className="text-sm text-muted-foreground">
-          {gt("Could not update secure session storage on this device.")}
+          {storageIssues[state.storageIssue]}
         </p>
       ) : null}
     </>

@@ -1,4 +1,7 @@
-import { createWsConnectSessionController } from "@t3tools/client-runtime/relay";
+import {
+  createWsConnectSessionController,
+  type WsConnectSessionStorage,
+} from "@t3tools/client-runtime/relay";
 import { WsConnectAccessToken } from "@t3tools/contracts/wsConnectAuth";
 import * as Schema from "effect/Schema";
 import * as SecureStore from "expo-secure-store";
@@ -11,11 +14,11 @@ const STORAGE_KEY = "t3code.ws-connect.session";
 const storageOptions = { keychainAccessible: SecureStore.WHEN_UNLOCKED_THIS_DEVICE_ONLY };
 const isAccessToken = Schema.is(WsConnectAccessToken);
 
-function sessionStorage(origin: string) {
+function sessionStorage(origin: string): WsConnectSessionStorage {
   return {
     load: async () => {
       const stored = await SecureStore.getItemAsync(STORAGE_KEY, storageOptions);
-      if (stored === null) return null;
+      if (stored === null) return { status: "ready", token: null };
       const record: unknown = JSON.parse(stored);
       if (
         record === null ||
@@ -25,14 +28,22 @@ function sessionStorage(origin: string) {
         !("token" in record) ||
         !isAccessToken(record.token)
       ) {
-        return null;
+        return { status: "ready", token: null };
       }
-      return record.token;
+      return { status: "ready", token: record.token };
     },
-    save: (token: string | null) =>
-      token === null
-        ? SecureStore.deleteItemAsync(STORAGE_KEY, storageOptions)
-        : SecureStore.setItemAsync(STORAGE_KEY, JSON.stringify({ origin, token }), storageOptions),
+    save: async (token) => {
+      if (token === null) {
+        await SecureStore.deleteItemAsync(STORAGE_KEY, storageOptions);
+      } else {
+        await SecureStore.setItemAsync(
+          STORAGE_KEY,
+          JSON.stringify({ origin, token }),
+          storageOptions,
+        );
+      }
+      return "saved";
+    },
   };
 }
 

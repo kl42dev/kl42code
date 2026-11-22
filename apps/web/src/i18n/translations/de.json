@@ -12201,6 +12201,8 @@
   "8ad84265b5711f2b": "Benutzerstatus aktualisiert.",
   "61bbdd3f189ad7a8": "Passwort zurückgesetzt.",
   "884058f5c1e3458f": "Der sichere Sitzungsspeicher auf diesem Gerät konnte nicht aktualisiert werden.",
+  "850b26baecbfa451": "Du bleibst nur bis zum Schließen der App angemeldet.",
+  "b715127984f2af1b": "Die gespeicherte Anmeldung konnte nicht von diesem Gerät entfernt werden.",
   "eb61b42f989896b8": "{domains} und {last}",
   "fa338b04cd05c0cf": "{count, plural, one {{domains} und {count} weitere} other {{domains} und {count} weitere}}",
   "f37c0766ca212865": "Niedrig",

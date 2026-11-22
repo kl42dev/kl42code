@@ -5,7 +5,9 @@ import type {
   WsConnectCreateUserRequest,
   WsConnectLoginRequest,
   WsConnectResetPasswordRequest,
+  WsConnectSessionLoadResult,
   WsConnectSessionResponse,
+  WsConnectSessionSaveResult,
 } from "@t3tools/contracts/wsConnectAuth";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
@@ -53,7 +55,12 @@ export interface WsConnectAccountState {
     | "userStatusChanged"
     | "userPasswordReset"
     | null;
-  readonly storageFailed: boolean;
+  readonly storageIssue: "readFailed" | "launchOnly" | "clearFailed" | null;
+}
+
+export interface WsConnectSessionStorage {
+  readonly load: () => Promise<WsConnectSessionLoadResult>;
+  readonly save: (token: string | null) => Promise<WsConnectSessionSaveResult>;
 }
 
 const emptyState: WsConnectAccountState = {
@@ -62,7 +69,7 @@ const emptyState: WsConnectAccountState = {
   pending: null,
   error: null,
   notice: null,
-  storageFailed: false,
+  storageIssue: null,
 };
 
 export const wsConnectAccountAtom = Atom.make(emptyState).pipe(
@@ -108,12 +115,7 @@ export function createWsConnectSessionController({
   readonly registry: AtomRegistry.AtomRegistry;
   readonly origin: string;
   readonly fetch: typeof globalThis.fetch;
-  readonly storage?:
-    | {
-        readonly load: () => Promise<string | null>;
-        readonly save: (token: string | null) => Promise<void>;
-      }
-    | undefined;
+  readonly storage?: WsConnectSessionStorage | undefined;
 }) {
   const client = createWsConnectAuthClient(origin, fetch);
   let active: { readonly token: string; readonly expiresAtMillis: number } | null = null;
@@ -133,6 +135,9 @@ export function createWsConnectSessionController({
   const state = () => registry.get(wsConnectAccountAtom);
   const update = (patch: Partial<WsConnectAccountState>) =>
     registry.set(wsConnectAccountAtom, { ...state(), ...patch });
+  const setStorageIssue = (issue: WsConnectAccountState["storageIssue"]) => {
+    if (state().storageIssue !== issue) update({ storageIssue: issue });
+  };
 
   const persist = (token: string | null) => {
     if (!storage) return Promise.resolve();
@@ -140,11 +145,11 @@ export function createWsConnectSessionController({
     storageQueue = storageQueue
       .then(() => storage.save(token))
       .then(
-        () => {
-          if (revision === started && state().storageFailed) update({ storageFailed: false });
+        (status) => {
+          if (revision === started) setStorageIssue(status === "saved" ? null : status);
         },
         () => {
-          if (revision === started) update({ storageFailed: true });
+          if (revision === started) setStorageIssue(token === null ? "clearFailed" : "launchOnly");
         },
       );
     return storageQueue;
@@ -284,11 +289,15 @@ export function createWsConnectSessionController({
   };
 
   async function verifySession(token: string | undefined, current: () => boolean) {
-    if (token === undefined) {
+    if (token === undefined && storage) {
       try {
-        token = (await storage?.load()) ?? undefined;
+        const loaded = await storage.load();
+        if (!current()) return;
+        setStorageIssue(loaded.status === "ready" ? null : loaded.status);
+        if (loaded.status !== "ready") return;
+        token = loaded.token ?? undefined;
       } catch {
-        if (current()) update({ storageFailed: true });
+        if (current()) setStorageIssue("readFailed");
         return;
       }
     }

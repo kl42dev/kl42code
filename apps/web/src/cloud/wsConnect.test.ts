@@ -1,3 +1,9 @@
+import {
+  createWsConnectSessionController,
+  wsConnectAccountAtom,
+} from "@t3tools/client-runtime/relay";
+import type { DesktopBridge } from "@t3tools/contracts";
+import { AtomRegistry } from "effect/reactivity";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import { createDesktopWsConnectSessionStorage } from "./wsConnect";
@@ -11,17 +17,17 @@ describe("createDesktopWsConnectSessionStorage", () => {
     expect(createDesktopWsConnectSessionStorage(origin, {})).toBeUndefined();
   });
 
-  it("loads valid tokens, rejects malformed values, and tolerates unavailable safe storage", async () => {
+  it("loads valid tokens and forwards redacted storage outcomes", async () => {
     const getWsConnectSession = vi
-      .fn<(origin: string) => Promise<string | null>>()
-      .mockResolvedValueOnce(validToken)
-      .mockResolvedValueOnce("not-a-valid-token")
-      .mockResolvedValueOnce(null);
+      .fn<NonNullable<DesktopBridge["getWsConnectSession"]>>()
+      .mockResolvedValueOnce({ status: "ready", token: validToken })
+      .mockResolvedValueOnce({ status: "ready", token: "not-a-valid-token" })
+      .mockResolvedValueOnce({ status: "clearFailed" });
     const setWsConnectSession = vi
-      .fn<(input: { readonly origin: string; readonly token: string | null }) => Promise<boolean>>()
-      .mockResolvedValueOnce(true)
-      .mockResolvedValueOnce(false)
-      .mockResolvedValueOnce(true);
+      .fn<NonNullable<DesktopBridge["setWsConnectSession"]>>()
+      .mockResolvedValueOnce("saved")
+      .mockResolvedValueOnce("launchOnly")
+      .mockResolvedValueOnce("clearFailed");
 
     const storage = createDesktopWsConnectSessionStorage(origin, {
       getWsConnectSession,
@@ -29,17 +35,47 @@ describe("createDesktopWsConnectSessionStorage", () => {
     });
     expect(storage).toBeDefined();
 
-    expect(await storage!.load()).toBe(validToken);
-    expect(await storage!.load()).toBeNull();
-    expect(await storage!.load()).toBeNull();
+    expect(await storage!.load()).toEqual({ status: "ready", token: validToken });
+    expect(await storage!.load()).toEqual({ status: "ready", token: null });
+    expect(await storage!.load()).toEqual({ status: "clearFailed" });
 
-    await expect(storage!.save(validToken)).resolves.toBeUndefined();
-    await expect(storage!.save(validToken)).resolves.toBeUndefined();
-    await expect(storage!.save(null)).resolves.toBeUndefined();
+    await expect(storage!.save(validToken)).resolves.toBe("saved");
+    await expect(storage!.save(validToken)).resolves.toBe("launchOnly");
+    await expect(storage!.save(null)).resolves.toBe("clearFailed");
 
     expect(getWsConnectSession).toHaveBeenCalledWith(origin);
     expect(setWsConnectSession).toHaveBeenNthCalledWith(1, { origin, token: validToken });
     expect(setWsConnectSession).toHaveBeenNthCalledWith(2, { origin, token: validToken });
     expect(setWsConnectSession).toHaveBeenNthCalledWith(3, { origin, token: null });
+  });
+
+  it("keeps a sign-in for this launch when the desktop bridge refuses the save", async () => {
+    vi.useFakeTimers({ now: new Date("2030-01-01T00:00:00.000Z") });
+    const registry = AtomRegistry.make();
+    const account = {
+      userId: "de77443d-b1c9-49a7-80cd-60a18e01c351",
+      username: "admin",
+      role: "admin",
+    };
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(
+        Response.json({ accessToken: validToken, account, expiresAt: "2030-01-01T00:10:00.000Z" }),
+      );
+    const storage = createDesktopWsConnectSessionStorage(origin, {
+      getWsConnectSession: async () => ({ status: "ready", token: null }),
+      setWsConnectSession: async () => "launchOnly",
+    });
+    const controller = createWsConnectSessionController({ registry, origin, fetch, storage });
+
+    try {
+      await controller.signIn({ username: account.username, password: "fixture-password" });
+      expect(registry.get(wsConnectAccountAtom)).toMatchObject({
+        account,
+        storageIssue: "launchOnly",
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
