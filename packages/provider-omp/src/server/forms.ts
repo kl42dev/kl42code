@@ -76,6 +76,14 @@ function attr(node: HtmlElement, key: string): string | undefined {
   return typeof value === "string" ? value : undefined;
 }
 
+function labelTarget(node: HtmlElement): string | undefined {
+  const target = node.properties.htmlFor;
+  if (typeof target === "string") return target;
+  return Array.isArray(target) && target.length === 1 && typeof target[0] === "string"
+    ? target[0]
+    : undefined;
+}
+
 function numberAttr(node: HtmlElement, key: string): number | undefined {
   const value = node.properties[key];
   if (typeof value !== "number" && (typeof value !== "string" || value.trim() === "")) {
@@ -305,17 +313,29 @@ export function readOmpForm(html: string): OmpForm | null {
 
 function projectForm(document: HtmlRoot): OmpForm | null {
   const root = elements(document).find((element) => element.tagName === "form") ?? document;
-  const labels = new Map<string, string>();
+  const controlIds = new Set(
+    elements(root)
+      .filter((node) => controls.has(node.tagName))
+      .map((node) => attr(node, "id")),
+  );
+  const detachedLabels = new Map<string, HtmlElement>();
   for (const node of elements(root)) {
-    const target = node.tagName === "label" ? attr(node, "htmlFor") : undefined;
-    if (target && !labels.has(target)) labels.set(target, labelText(node));
+    const target = node.tagName === "label" ? labelTarget(node) : undefined;
+    if (target && controlIds.has(target) && !detachedLabels.has(target)) {
+      detachedLabels.set(target, node);
+    }
   }
   const labelsFromTables = tableControlLabels(root);
   const hiddenValues = new Map<string, string>();
   const fields = new Map<string, Control>();
   let title = "";
   let context = "";
-  const collect = (parent: HtmlRoot | HtmlElement, section = "", wrappingLabel = "") => {
+  const collect = (
+    parent: HtmlRoot | HtmlElement,
+    section = "",
+    wrappingLabel = "",
+    inTable = false,
+  ) => {
     for (const node of parent.children) {
       if (node.type === "text") {
         if (!wrappingLabel) context += node.value.replace(/\s+/g, " ");
@@ -331,11 +351,13 @@ function projectForm(document: HtmlRoot): OmpForm | null {
           if (type === "hidden") hiddenValues.set(name, attr(node, "value") ?? "");
           continue;
         }
+        const detachedLabel = detachedLabels.get(attr(node, "id") ?? "");
         const label =
           labelsFromTables.get(node) ||
           wrappingLabel ||
-          (labels.get(attr(node, "id") ?? "") ??
-            oneLine(attr(node, "ariaLabel") ?? attr(node, "title") ?? ""));
+          (detachedLabel
+            ? labelText(detachedLabel)
+            : oneLine(attr(node, "ariaLabel") ?? attr(node, "title") ?? ""));
         const required = node.properties.required === true;
         const fieldText = { name, label, section, context: context.trim(), required };
         const previous = fields.get(name);
@@ -399,12 +421,15 @@ function projectForm(document: HtmlRoot): OmpForm | null {
         }
         context = "";
       } else if (tag === "label") {
-        collect(node, section, labelText(node));
+        const target = labelTarget(node);
+        // OMP's normal traversal consumes associated labels separately from their controls.
+        if (!inTable && target && detachedLabels.get(target) === node) continue;
+        collect(node, section, labelText(node), inTable);
       } else if (tag === "fieldset") {
         const legend = node.children.find(
           (child) => child.type === "element" && child.tagName === "legend",
         );
-        collect(node, (legend && oneLine(textOf(legend))) || section, wrappingLabel);
+        collect(node, (legend && oneLine(textOf(legend))) || section, wrappingLabel, inTable);
       } else if (/^h[1-6]$/.test(tag)) {
         const heading = oneLine(textOf(node));
         title ||= heading;
@@ -420,7 +445,7 @@ function projectForm(document: HtmlRoot): OmpForm | null {
       } else if (tag !== "legend") {
         const boundary = block.has(tag) ? "\n" : "";
         context += boundary;
-        collect(node, section, wrappingLabel);
+        collect(node, section, wrappingLabel, inTable || tag === "table");
         context += boundary;
       }
     }

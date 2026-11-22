@@ -1644,6 +1644,13 @@ describe("OmpAdapterV2", () => {
       unavailableOther: { id: "owner", value: "Platform", label: "Other team" },
     },
     {
+      name: "a detached label that also wraps a control",
+      html: `<form><label for="toggle">Optional <input type="checkbox" id="toggle" name="toggle" checked></label>
+        <label>Version <input name="version" value="1.2"></label></form>`,
+      answers: { version: "1.2" },
+      omittedQuestion: "toggle",
+    },
+    {
       name: "a checkbox group with a same-name hidden value",
       html: `<form><input type="hidden" name="modules" value="hidden-fallback">
         <label>Search <input type="checkbox" name="modules" value="search" required></label>
@@ -1651,7 +1658,7 @@ describe("OmpAdapterV2", () => {
       answers: { modules: ["search"] },
       unavailableOther: { id: "modules", value: "hidden-fallback", label: "Search" },
     },
-  ])("matches OMP 19 for $name", ({ html, answers, unavailableOther }) =>
+  ])("matches OMP 19 for $name", ({ html, answers, unavailableOther, omittedQuestion }) =>
     Effect.gen(function* () {
       const fake = yield* makeFakeOmp;
       const { runtime, takeEvent } = yield* openRuntime(fake);
@@ -1673,6 +1680,7 @@ describe("OmpAdapterV2", () => {
         throw new Error("A supported OMP frame was discarded");
       }
       const { questions, requestId } = event.turnItem;
+      if (omittedQuestion) assert.isFalse(questions.some(({ id }) => id === omittedQuestion));
       if (unavailableOther) {
         const { id, value, label } = unavailableOther;
         const question = questions.find((question) => question.id === id);

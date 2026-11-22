@@ -133,7 +133,7 @@ const question = Schema.Struct({
 const PendingRequestTool = Tool.make("t3_pending_request", {
   ...commandTool,
   description:
-    "Manage pending user questions in a thread. Omit `threadId` for this thread. Use `list` for IDs and `read` with a `requestId` to see a question. Use `respond` with `answers` to answer it, or `dismiss` to close a question marked dismissible without answering. Permission requests require their approval flow.",
+    "List pending user questions or read one by `requestId`. Use `respond` with `answers` or `dismiss` to close without answering if dismissible. Omit `threadId` for this thread. Approvals use their own flow.",
   parameters: Schema.Struct({
     action: Schema.Literals(["list", "read", "respond", "dismiss"]),
     environmentId: OrchestratorMcpEnvironmentTarget,
