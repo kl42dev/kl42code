@@ -11,10 +11,8 @@ import type { LegendListRef } from "@legendapp/list/react-native";
 import { AnimatedLegendList } from "@legendapp/list/reanimated";
 import { THREAD_LIST_ROW_LAYOUT } from "../threads/threadListAnimations";
 import {
-  buildModeOlderSettledScopes,
   filterChatViewThreads,
   isCodeViewThread,
-  isDraftInSidebarMode,
   shouldHideScratchProjectInCodeView,
 } from "@t3tools/client-runtime/state/chat-mode";
 import {
@@ -75,7 +73,6 @@ import { useThreadSearch } from "../../state/queries";
 import { requestThreadMessageJump } from "../threads/threadMessageJump";
 import { useThreadListSearchMatches } from "../threads/useThreadListSearchMatches";
 import { useMobileSidebarGroups } from "../../state/sidebar-groups";
-import { useThreadListV2 } from "../threads/useThreadListV2";
 import { useSidebarRowThreadKey } from "../threads/useSidebarRowThreadKey";
 import { useThreadListNow } from "../threads/use-thread-list-now";
 import { useSearchScrollRestoration } from "../layout/workspace/useSearchScrollRestoration";
@@ -105,9 +102,9 @@ import {
   THREAD_LIST_V2_SETTLED_PAGE_COUNT,
   type ThreadListV2ListItem,
 } from "../threads/threadListV2";
-import { useMobileChatThreadList } from "../threads/useChatThreadList";
+import { useMobileModeThreadList } from "../threads/useChatThreadList";
 import { useThreadListV2ShelfPreferences } from "../threads/use-thread-list-v2-shelf-preferences";
-import { HomeChatHeader } from "./HomeChatHeader";
+import { formatMobileChatEmptyDetail, HomeChatHeader } from "./HomeChatHeader";
 import type { useMobileChatEnvironments } from "./useChatMode";
 import type { HomeListFilterMenuEnvironment } from "./home-list-filter-menu";
 import {
@@ -480,51 +477,18 @@ function HomeThreadList(props: HomeScreenProps) {
   const pendingOrder = usePendingThreadOrder();
   const sidebarGroups = useMobileSidebarGroups();
   const sidebarProjectScopes = useAtomValue(mobileSidebarProjectScopesAtom);
-  const codePendingTasks = useMemo(
-    () =>
-      props.pendingTasks.filter((task) =>
-        isDraftInSidebarMode(task, "code", props.chatEnvironments.classificationContext),
-      ),
-    [props.chatEnvironments.classificationContext, props.pendingTasks],
-  );
-  const codeOlderSettledScopes = useMemo(
-    () =>
-      buildModeOlderSettledScopes({
-        mode: "code",
-        environmentIds:
-          props.selectedEnvironmentId === null
-            ? [...settlementEnvironmentIds]
-            : [props.selectedEnvironmentId],
-        projects: props.projects,
-        selectedProjectKeys:
-          v2ScopedProjectGroup === null
-            ? null
-            : new Set(
-                v2ScopedProjectGroup.projectRefs.map((ref) =>
-                  scopedProjectKey(ref.environmentId, ref.projectId),
-                ),
-              ),
-        context: props.chatEnvironments.classificationContext,
-      }),
-    [
-      props.chatEnvironments.classificationContext,
-      props.projects,
-      props.selectedEnvironmentId,
-      settlementEnvironmentIds,
-      v2ScopedProjectGroup,
-    ],
-  );
   const {
-    layout: threadListV2Layout,
-    items: codeListItems,
-    contentOnlyThreadKeys: codeContentOnlyThreadKeys,
-    olderSettledShelf,
-  } = useThreadListV2({
-    threads: codeThreads,
-    pendingTasks: codePendingTasks,
-    environmentId: props.selectedEnvironmentId,
-    projectRefs: v2ScopedProjectGroup === null ? null : v2ScopedProjectGroup.projectRefs,
-    olderSettledScopes: codeOlderSettledScopes,
+    items: threadListV2Items,
+    contentOnlyThreadKeys,
+    footer: listFooter,
+  } = useMobileModeThreadList({
+    sidebarMode: props.sidebarMode,
+    threads: props.threads,
+    projects: props.projects,
+    pendingTasks: props.pendingTasks,
+    classificationContext: props.chatEnvironments.classificationContext,
+    selectedEnvironmentId: props.selectedEnvironmentId,
+    selectedProjectRefs: v2ScopedProjectGroup === null ? null : v2ScopedProjectGroup.projectRefs,
     searchQuery: props.searchQuery,
     searchMatches: threadSearchMatchByKey,
     settlementEnvironmentIds,
@@ -532,8 +496,10 @@ function HomeThreadList(props: HomeScreenProps) {
     pinReorderEnvironmentIds,
     activeReorderEnvironmentIds,
     queuedThreadKeys,
-    settledLimit: settledVisibleCount,
+    settledVisibleCount,
+    onShowMoreCodeSettled: showMoreSettled,
     now,
+    locale,
     pendingOrder,
     shelfPreferencesLoaded,
     workingShelfEnabled,
@@ -544,32 +510,7 @@ function HomeThreadList(props: HomeScreenProps) {
     sidebarGroups: sidebarGroups.listGroups,
     collapsedSidebarGroupIds: sidebarGroups.collapsedIds,
   });
-  const chatMatchedThreadKeys = useMemo(
-    () => new Set(threadSearchMatchByKey.keys()),
-    [threadSearchMatchByKey],
-  );
-  const chatList = useMobileChatThreadList({
-    enabled: isChatMode,
-    threads: props.threads,
-    projects: props.projects,
-    classificationContext: props.chatEnvironments.classificationContext,
-    settlementEnvironmentIds,
-    snoozeEnvironmentIds,
-    queuedThreadKeys,
-    searchQuery: props.searchQuery,
-    matchedThreadKeys: chatMatchedThreadKeys,
-    selectedThreadKey,
-    now,
-    locale,
-  });
-  const threadListV2Items = isChatMode ? chatList.items : codeListItems;
-  const contentOnlyThreadKeys = isChatMode
-    ? chatList.contentOnlyThreadKeys
-    : codeContentOnlyThreadKeys;
-  const showChatFooter =
-    isChatMode && (chatList.hiddenCount > 0 || chatList.loading || chatList.failed);
-  const showCodeFooter =
-    !isChatMode && settledShelfExpanded && threadListV2Layout.hiddenSettledCount > 0;
+  const showChatFooter = isChatMode && listFooter !== null;
   // Called as `props.onSelectThread(...)`, the compiler would cache this handler on the whole
   // props object, which is new on every render of Home's parent.
   const { onSelectThread } = props;
@@ -884,21 +825,7 @@ function HomeThreadList(props: HomeScreenProps) {
     </>
   );
 
-  const chatEmptyDetail =
-    props.chatEnvironments.resolution.status === "ready"
-      ? gt("Start a new chat on {environment}.", {
-          environment: props.chatEnvironments.resolution.primary.label,
-        })
-      : props.chatEnvironments.resolution.status === "primary-chat-disabled"
-        ? gt(
-            "{environment} no longer offers Chat. Tap New chat to choose another connected environment.",
-            { environment: props.chatEnvironments.resolution.primary.label },
-          )
-        : props.chatEnvironments.resolution.status === "primary-offline"
-          ? gt("{environment} is offline. Tap New chat to choose another connected environment.", {
-              environment: props.chatEnvironments.resolution.primary.label,
-            })
-          : gt("Connect an environment with Offer Chat enabled in Settings to start a chat.");
+  const chatEmptyDetail = formatMobileChatEmptyDetail(props.chatEnvironments.resolution, gt);
 
   const v2ListEmpty =
     hasSearchQuery && threadSearch.isPending ? (
@@ -999,31 +926,11 @@ function HomeThreadList(props: HomeScreenProps) {
                 // Lifted above the rows so an iOS filter menu's dismissal morph is not covered.
                 ListHeaderComponentStyle={{ zIndex: 1 }}
                 ListFooterComponent={
-                  showChatFooter ? (
+                  listFooter ? (
                     <ThreadListV2ShowMoreRow
-                      hiddenCount={chatList.hiddenCount}
-                      {...(chatList.loading
-                        ? { state: "loading" as const }
-                        : chatList.failed
-                          ? { state: "failed" as const }
-                          : {})}
-                      onPress={() => {
-                        chatList.retry();
-                        chatList.showMore();
-                      }}
-                    />
-                  ) : showCodeFooter ? (
-                    <ThreadListV2ShowMoreRow
-                      hiddenCount={threadListV2Layout.hiddenSettledCount}
-                      {...(olderSettledShelf.loading
-                        ? { state: "loading" as const }
-                        : olderSettledShelf.failed
-                          ? { state: "failed" as const }
-                          : {})}
-                      onPress={() => {
-                        olderSettledShelf.retry();
-                        showMoreSettled();
-                      }}
+                      hiddenCount={listFooter.hiddenCount}
+                      {...(listFooter.state === undefined ? {} : { state: listFooter.state })}
+                      onPress={listFooter.onPress}
                     />
                   ) : null
                 }

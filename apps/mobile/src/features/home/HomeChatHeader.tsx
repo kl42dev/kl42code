@@ -11,6 +11,29 @@ import { AppText as Text } from "../../components/ui/AppText";
 import { SegmentedControl } from "../../components/ui/SegmentedControl";
 import { ListFilterMenu } from "../layout/workspace/ListFilterMenu";
 
+export function formatMobileChatEmptyDetail(
+  resolution: PrimaryChatEnvironmentResolution,
+  gt: ReturnType<typeof useGT>,
+): string {
+  if (resolution.status === "ready") {
+    return gt("Start a new chat on {environment}.", {
+      environment: resolution.primary.label,
+    });
+  }
+  if (resolution.status === "primary-chat-disabled") {
+    return gt(
+      "{environment} no longer offers Chat. Tap New chat to choose another connected environment.",
+      { environment: resolution.primary.label },
+    );
+  }
+  if (resolution.status === "primary-offline") {
+    return gt("{environment} is offline. Tap New chat to choose another connected environment.", {
+      environment: resolution.primary.label,
+    });
+  }
+  return gt("Connect an environment with Offer Chat enabled in Settings to start a chat.");
+}
+
 export function HomeChatHeader(props: {
   readonly mode: SidebarMode;
   readonly onModeChange: (mode: SidebarMode) => void;

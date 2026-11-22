@@ -10,7 +10,7 @@ import { expect, it, vi } from "vite-plus/test";
 
 import { olderSettledThreads } from "../../state/threads";
 import { makeRawThreadShell } from "../../test-fixtures";
-import { useMobileChatThreadList } from "./useChatThreadList";
+import { useMobileChatThreadList, useMobileModeThreadList } from "./useChatThreadList";
 
 vi.mock("../../state/threads", () => ({
   olderSettledThreads: {
@@ -212,4 +212,134 @@ it("requests older settled Chat pages, exposes hiddenCount/loading/failed/retry,
       .at(-1)!
       .items.some((item) => item.type === "v2-thread" && item.item.thread.id === olderChat.id),
   ).toBe(true);
+});
+
+it("partitions Code and Chat cleanly in the shared mode thread list hook", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  using _globals = { [Symbol.dispose]: () => vi.unstubAllGlobals() };
+
+  const envId = EnvironmentId.make("env-shared");
+  const scratchId = ProjectId.make("scratch-shared");
+  const codeId = ProjectId.make("code-shared");
+  const emptyShelfAtom = Atom.make<ReadonlyMap<EnvironmentId, OlderSettledShelfEnvironment>>(
+    new Map(),
+  );
+  vi.mocked(olderSettledThreads.shelfAtom).mockReturnValue(emptyShelfAtom);
+  const registry = AtomRegistry.make();
+  using _registry = { [Symbol.dispose]: () => registry.dispose() };
+
+  const scratchProject = {
+    id: scratchId,
+    environmentId: envId,
+    title: "Scratch",
+    workspaceRoot: "/scratch",
+    isScratch: true,
+    repositoryIdentity: null,
+    defaultModelSelection: null,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+    scripts: [],
+  };
+  const codeProject = {
+    id: codeId,
+    environmentId: envId,
+    title: "Repo",
+    workspaceRoot: "/repo",
+    isScratch: false,
+    repositoryIdentity: null,
+    defaultModelSelection: null,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+    scripts: [],
+  };
+  const projects = [scratchProject, codeProject];
+  const chatThread = presentThreadShell(
+    envId,
+    makeRawThreadShell({ id: ThreadId.make("chat-1"), projectId: scratchId, title: "Quick chat" }),
+  );
+  const codeThread = presentThreadShell(
+    envId,
+    makeRawThreadShell({ id: ThreadId.make("code-1"), projectId: codeId, title: "Fix bug" }),
+  );
+  const threads = [chatThread, codeThread];
+  const envSet = new Set([envId]);
+  const emptySet = new Set<string>();
+  const emptyMatches = new Map<string, unknown>();
+  const classificationContext = {
+    projectByKey: new Map([
+      [`${envId}:${scratchId}`, scratchProject],
+      [`${envId}:${codeId}`, codeProject],
+    ]),
+    serverConfigByEnvironmentId: new Map([
+      [
+        envId,
+        {
+          scratchWorkspaceRoot: "/scratch",
+          settings: { ...DEFAULT_SERVER_SETTINGS, offerChat: true },
+        },
+      ],
+    ]),
+    connectedEnvironmentIds: envSet,
+  };
+
+  const seen: Array<ReturnType<typeof useMobileModeThreadList>> = [];
+  function Probe(props: { readonly mode: "code" | "chat" }) {
+    return (
+      <RegistryContext value={registry}>
+        <Inner mode={props.mode} />
+      </RegistryContext>
+    );
+  }
+  function Inner(props: { readonly mode: "code" | "chat" }) {
+    const result = useMobileModeThreadList({
+      sidebarMode: props.mode,
+      threads,
+      projects,
+      pendingTasks: [],
+      classificationContext,
+      selectedEnvironmentId: null,
+      selectedProjectRefs: null,
+      searchQuery: "",
+      searchMatches: emptyMatches,
+      settlementEnvironmentIds: envSet,
+      snoozeEnvironmentIds: envSet,
+      pinReorderEnvironmentIds: envSet,
+      activeReorderEnvironmentIds: envSet,
+      queuedThreadKeys: emptySet,
+      settledVisibleCount: 25,
+      onShowMoreCodeSettled: () => {},
+      now: "2026-11-22T12:00:00.000Z",
+      locale: "en-US",
+      pendingOrder: null,
+      shelfPreferencesLoaded: true,
+      workingShelfEnabled: false,
+      workingShelfExpanded: false,
+      snoozedShelfExpanded: false,
+      settledShelfExpanded: false,
+      selectedThreadKey: null,
+      sidebarGroups: null,
+      collapsedSidebarGroupIds: [],
+    });
+    useLayoutEffect(() => {
+      seen.push(result);
+    });
+    return null;
+  }
+
+  const root = createRoot(document.createElement("div"));
+  using _root = { [Symbol.dispose]: () => act(() => root.unmount()) };
+
+  await act(async () => root.render(<Probe mode="code" />));
+  const codeIds = seen
+    .at(-1)!
+    .items.filter((item) => item.type === "v2-thread")
+    .map((item) => item.item.thread.id);
+  expect(codeIds).toEqual([codeThread.id]);
+
+  await act(async () => root.render(<Probe mode="chat" />));
+  const chatIds = seen
+    .at(-1)!
+    .items.filter((item) => item.type === "v2-thread")
+    .map((item) => item.item.thread.id);
+  expect(chatIds).toEqual([chatThread.id]);
 });

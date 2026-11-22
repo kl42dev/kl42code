@@ -8,6 +8,7 @@ import { useNavigation, useNavigationState } from "@react-navigation/native";
 import { scopedThreadKey } from "../../../lib/scopedEntities";
 import { uuidv4 } from "../../../lib/uuid";
 import { usePendingTaskListActions } from "../../home/usePendingTaskListActions";
+import { triggerMobileNewChat } from "../../home/useChatMode";
 import { useAdaptiveWorkspaceLayout, useWorkspacePaneState } from "../adaptive-workspace-context";
 import { openSettings } from "../../settings/settings-navigation";
 import { ThreadNavigationSidebar } from "../../threads/ThreadNavigationSidebar";
@@ -58,6 +59,8 @@ export function WorkspaceThreadSidebar() {
       onRequestVisibility={revealPrimarySidebar}
       selectedThreadKey={selectedThread}
       onOpenSettings={() => openWorkspaceTab("settings")}
+      onOpenChatSettings={() => openSettings(navigation, "SettingsFollowUp")}
+      onStartNewChat={() => triggerMobileNewChat(selectThreadRoute)}
       onOpenEnvironmentSettings={() => openSettings(navigation, "SettingsEnvironments")}
       onNewThreadInProject={(project: EnvironmentProject) =>
         selectThreadRoute({

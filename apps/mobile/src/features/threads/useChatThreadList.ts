@@ -1,28 +1,41 @@
 import {
   buildModeOlderSettledScopes,
   filterChatViewThreads,
+  isCodeViewThread,
+  isDraftInSidebarMode,
   type ChatThreadClassificationContext,
 } from "@t3tools/client-runtime/state/chat-mode";
 import type {
   EnvironmentProject,
   EnvironmentThreadShell,
 } from "@t3tools/client-runtime/state/shell";
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { SidebarGroupsState } from "@t3tools/client-runtime/state/sidebar-groups";
+import type { EnvironmentId, SidebarMode } from "@t3tools/contracts";
 import { useMessages } from "gt-react-native";
 import { useMemo, useState } from "react";
 
-import { scopedThreadKey } from "../../lib/scopedEntities";
+import { scopedProjectKey, scopedThreadKey } from "../../lib/scopedEntities";
 import { useOlderSettledShelf, useOlderSettledShelfGrowth } from "../../state/olderSettledShelf";
+import type { PendingNewTask } from "../../state/use-pending-new-tasks";
 import {
   buildChatThreadListV2Items,
   THREAD_LIST_V2_SETTLED_INITIAL_COUNT,
   THREAD_LIST_V2_SETTLED_PAGE_COUNT,
   type ThreadListV2ListItem,
 } from "./threadListV2";
+import { useThreadListV2 } from "./useThreadListV2";
 
 const EMPTY_THREADS: ReadonlyArray<EnvironmentThreadShell> = [];
+const EMPTY_PENDING: ReadonlyArray<PendingNewTask> = [];
 const EMPTY_ITEMS: ReadonlyArray<ThreadListV2ListItem> = [];
 const EMPTY_KEY_SET: ReadonlySet<string> = new Set();
+const EMPTY_MATCHES: ReadonlyMap<string, unknown> = new Map();
+
+export interface MobileThreadListFooter {
+  readonly hiddenCount: number;
+  readonly state?: "loading" | "failed";
+  readonly onPress: () => void;
+}
 
 export function useMobileChatThreadList(input: {
   readonly enabled: boolean;
@@ -140,5 +153,172 @@ export function useMobileChatThreadList(input: {
     failed: olderSettledShelf.failed,
     retry: olderSettledShelf.retry,
     showMore,
+  };
+}
+
+/**
+ * Shared Code/Chat thread list derivation mounted by both HomeScreen (phone / iOS native column)
+ * and ThreadNavigationSidebar (Android split / iPad fallback). Keeps the hidden view dormant so
+ * updates and search keystrokes only run work for the visible view.
+ */
+export function useMobileModeThreadList(input: {
+  readonly sidebarMode: SidebarMode;
+  readonly threads: ReadonlyArray<EnvironmentThreadShell>;
+  readonly projects: ReadonlyArray<EnvironmentProject>;
+  readonly pendingTasks: ReadonlyArray<PendingNewTask>;
+  readonly classificationContext: ChatThreadClassificationContext;
+  readonly selectedEnvironmentId: EnvironmentId | null;
+  readonly selectedProjectRefs: Parameters<typeof useThreadListV2>[0]["projectRefs"];
+  readonly searchQuery: string;
+  readonly searchMatches: ReadonlyMap<string, unknown>;
+  readonly settlementEnvironmentIds: ReadonlySet<EnvironmentId>;
+  readonly snoozeEnvironmentIds: ReadonlySet<EnvironmentId>;
+  readonly pinReorderEnvironmentIds: ReadonlySet<EnvironmentId>;
+  readonly activeReorderEnvironmentIds: ReadonlySet<EnvironmentId>;
+  readonly queuedThreadKeys: ReadonlySet<string>;
+  readonly settledVisibleCount: number;
+  readonly onShowMoreCodeSettled: () => void;
+  readonly now: string;
+  readonly locale?: string;
+  readonly pendingOrder: Parameters<typeof useThreadListV2>[0]["pendingOrder"];
+  readonly shelfPreferencesLoaded: boolean;
+  readonly workingShelfEnabled: boolean;
+  readonly workingShelfExpanded: boolean;
+  readonly snoozedShelfExpanded: boolean;
+  readonly settledShelfExpanded: boolean;
+  readonly selectedThreadKey: string | null;
+  readonly sidebarGroups: SidebarGroupsState | null;
+  readonly collapsedSidebarGroupIds: ReadonlyArray<string>;
+}) {
+  const isChatMode = input.sidebarMode === "chat";
+
+  const codeThreads = useMemo(
+    () =>
+      isChatMode
+        ? EMPTY_THREADS
+        : input.threads.filter((thread) => isCodeViewThread(thread, input.classificationContext)),
+    [input.classificationContext, input.threads, isChatMode],
+  );
+  const codePendingTasks = useMemo(
+    () =>
+      isChatMode
+        ? EMPTY_PENDING
+        : input.pendingTasks.filter((task) =>
+            isDraftInSidebarMode(task, "code", input.classificationContext),
+          ),
+    [input.classificationContext, input.pendingTasks, isChatMode],
+  );
+  const codeOlderSettledScopes = useMemo(
+    () =>
+      isChatMode
+        ? []
+        : buildModeOlderSettledScopes({
+            mode: "code",
+            environmentIds:
+              input.selectedEnvironmentId === null
+                ? [...input.settlementEnvironmentIds]
+                : [input.selectedEnvironmentId],
+            projects: input.projects,
+            selectedProjectKeys:
+              input.selectedProjectRefs == null
+                ? null
+                : new Set(
+                    input.selectedProjectRefs.map((ref) =>
+                      scopedProjectKey(ref.environmentId, ref.projectId),
+                    ),
+                  ),
+            context: input.classificationContext,
+          }),
+    [
+      input.classificationContext,
+      input.projects,
+      input.selectedEnvironmentId,
+      input.selectedProjectRefs,
+      input.settlementEnvironmentIds,
+      isChatMode,
+    ],
+  );
+
+  const codeList = useThreadListV2({
+    threads: codeThreads,
+    pendingTasks: codePendingTasks,
+    environmentId: input.selectedEnvironmentId,
+    projectRefs: input.selectedProjectRefs,
+    olderSettledScopes: codeOlderSettledScopes,
+    searchQuery: isChatMode ? "" : input.searchQuery,
+    searchMatches: isChatMode ? EMPTY_MATCHES : input.searchMatches,
+    settlementEnvironmentIds: input.settlementEnvironmentIds,
+    snoozeEnvironmentIds: input.snoozeEnvironmentIds,
+    pinReorderEnvironmentIds: input.pinReorderEnvironmentIds,
+    activeReorderEnvironmentIds: input.activeReorderEnvironmentIds,
+    queuedThreadKeys: input.queuedThreadKeys,
+    settledLimit: input.settledVisibleCount,
+    now: input.now,
+    pendingOrder: input.pendingOrder,
+    shelfPreferencesLoaded: input.shelfPreferencesLoaded,
+    workingShelfEnabled: input.workingShelfEnabled,
+    workingShelfExpanded: input.workingShelfExpanded,
+    snoozedShelfExpanded: input.snoozedShelfExpanded,
+    settledShelfExpanded: !isChatMode && input.settledShelfExpanded,
+    selectedThreadKey: input.selectedThreadKey,
+    sidebarGroups: input.sidebarGroups,
+    collapsedSidebarGroupIds: input.collapsedSidebarGroupIds,
+  });
+
+  const chatMatchedThreadKeys = useMemo(
+    () => (isChatMode ? new Set(input.searchMatches.keys()) : EMPTY_KEY_SET),
+    [input.searchMatches, isChatMode],
+  );
+  const chatList = useMobileChatThreadList({
+    enabled: isChatMode,
+    threads: input.threads,
+    projects: input.projects,
+    classificationContext: input.classificationContext,
+    settlementEnvironmentIds: input.settlementEnvironmentIds,
+    snoozeEnvironmentIds: input.snoozeEnvironmentIds,
+    queuedThreadKeys: input.queuedThreadKeys,
+    searchQuery: isChatMode ? input.searchQuery : "",
+    matchedThreadKeys: chatMatchedThreadKeys,
+    selectedThreadKey: input.selectedThreadKey,
+    now: input.now,
+    ...(input.locale !== undefined ? { locale: input.locale } : {}),
+  });
+
+  const footer: MobileThreadListFooter | null = isChatMode
+    ? chatList.hiddenCount > 0 || chatList.loading || chatList.failed
+      ? {
+          hiddenCount: chatList.hiddenCount,
+          ...(chatList.loading
+            ? { state: "loading" as const }
+            : chatList.failed
+              ? { state: "failed" as const }
+              : {}),
+          onPress: () => {
+            chatList.retry();
+            chatList.showMore();
+          },
+        }
+      : null
+    : input.settledShelfExpanded && codeList.layout.hiddenSettledCount > 0
+      ? {
+          hiddenCount: codeList.layout.hiddenSettledCount,
+          ...(codeList.olderSettledShelf.loading
+            ? { state: "loading" as const }
+            : codeList.olderSettledShelf.failed
+              ? { state: "failed" as const }
+              : {}),
+          onPress: () => {
+            codeList.olderSettledShelf.retry();
+            input.onShowMoreCodeSettled();
+          },
+        }
+      : null;
+
+  return {
+    items: isChatMode ? chatList.items : codeList.items,
+    contentOnlyThreadKeys: isChatMode
+      ? chatList.contentOnlyThreadKeys
+      : codeList.contentOnlyThreadKeys,
+    footer,
   };
 }
