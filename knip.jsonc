@@ -170,6 +170,10 @@
       "entry": ["test/fixtures/*.ts"],
       "ignoreIssues": { "src/_generated/**": ["exports", "types"] },
     },
+    "packages/provider-pi-durable": {
+      "includeEntryExports": true,
+      "entry": ["src/host/main.ts", "src/server/hostSupervisor.fixture.ts"],
+    },
     "packages/issue-tracker-linear": {
       // graphqlgen reads its config; the generated operations export every selection's class.
       "entry": ["graphql.config.ts"],

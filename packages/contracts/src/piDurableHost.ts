@@ -134,6 +134,7 @@ export const PiDurableRequest = Schema.Union([
     pin: PiDurableRuntimePin,
     mode: Schema.Literals(["current", "existing-work"]),
   }),
+  Schema.Struct({ kind: Schema.Literal("detach"), id: Id, generation: Positive }),
   PiDurableSessionRequest,
 ]);
 export type PiDurableRequest = typeof PiDurableRequest.Type;
@@ -168,6 +169,7 @@ export const PiDurableReply = Schema.Union([
     generation: Positive,
     admission: Schema.Literals(["open", "existing-work-only"]),
   }),
+  Schema.Struct({ kind: Schema.Literal("detach-reply"), id: Id }),
   Schema.Struct({
     kind: Schema.Literal("error"),
     id: Id,

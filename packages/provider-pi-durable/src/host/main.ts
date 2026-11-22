@@ -1,0 +1,296 @@
+// @effect-diagnostics nodeBuiltinImport:off globalTimers:off -- this standalone entry owns the Unix listener and lease.
+import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
+import * as NodeNet from "node:net";
+
+import {
+  PiDurableAuthenticate,
+  PiDurableHello,
+  PiDurableHostRecord,
+  PiDurableRequest,
+  PiDurableRuntime,
+  type PiDurableAgreement,
+  type PiDurableHostStatus,
+  type PiDurableProtocolErrorCode,
+  type PiDurableReply,
+  type PiDurableVersionOffer,
+  type PiDurableWorkCounts,
+} from "@t3tools/contracts/piDurableHost";
+import * as Schema from "effect/Schema";
+
+import { writePrivateFile } from "../paths.ts";
+import {
+  authenticateProof,
+  HostError,
+  isHostError,
+  makeProof,
+  negotiateVersions,
+  sameRuntimePin,
+  V1_OFFER,
+} from "../protocol/management.ts";
+import {
+  decodeFrame,
+  makeJsonlPeer,
+  MANAGEMENT_TIMEOUT_MS,
+  type JsonlPeer,
+} from "../protocol/peer.ts";
+import type { HostLaunchInput } from "../server/hostSupervisor.ts";
+import { hasWork, makeIdleExit } from "./idle.ts";
+import { acquireHostOwnership, HOST_BUSY_EXIT } from "./ownership.ts";
+
+const MAX_PEERS = 16;
+const STOP_DRAIN_MS = 5_000;
+
+export interface HostWork {
+  readonly counts: () => PiDurableWorkCounts;
+  readonly subscribe: (change: () => void) => () => void;
+  readonly interruptAndClose: () => Promise<void>;
+}
+
+const idleWork: HostWork = {
+  counts: () => ({ active: 0, background: 0, parked: 0 }),
+  subscribe: () => () => undefined,
+  interruptAndClose: () => Promise.resolve(),
+};
+
+interface Controller {
+  readonly peer: JsonlPeer;
+  readonly generation: number;
+  readonly admission: "open" | "existing-work-only";
+}
+
+export async function serveHost(
+  input: HostLaunchInput,
+  { offer = V1_OFFER, work = idleWork }: { offer?: PiDurableVersionOffer; work?: HostWork } = {},
+) {
+  const ownership = acquireHostOwnership(input, offer);
+  const { paths, record, key } = ownership;
+  const peers = new Set<JsonlPeer>();
+  let controller: Controller | undefined;
+  let generation = 0;
+  let stopPhase: "stopping" | "stop-stalled" | undefined;
+  let drainStarted = false;
+  const finished = Promise.withResolvers<void>();
+
+  function log(event: "ready" | "stopping" | "stop-stalled" | "stopped") {
+    try {
+      writePrivateFile(paths.log, `${event}\n`);
+    } catch {
+      // A diagnostic write cannot block release of the ownership lease.
+    }
+  }
+
+  const status = (): PiDurableHostStatus => {
+    const counts = work.counts();
+    return {
+      instanceId: record.instanceId,
+      epoch: record.epoch,
+      runtime: record.runtime,
+      offer,
+      phase: stopPhase ?? (hasWork(counts) ? "running" : "idle"),
+      work: counts,
+      controllerAttached: controller !== undefined,
+    };
+  };
+
+  const refreshIdle = () => {
+    if (stopPhase === undefined) idle.update(controller !== undefined, work.counts());
+  };
+
+  function fence() {
+    if (stopPhase !== undefined) return;
+    stopPhase = "stopping";
+    controller = undefined;
+    idle.cancel();
+  }
+
+  const server = NodeNet.createServer();
+  const closeServer = () => new Promise<void>((resolve) => server.close(() => resolve()));
+  let unsubscribe = () => {};
+
+  function drain() {
+    if (drainStarted) return;
+    drainStarted = true;
+    log("stopping");
+    const stalled = () => {
+      stopPhase = "stop-stalled";
+      log("stop-stalled");
+    };
+    const deadline = setTimeout(stalled, STOP_DRAIN_MS).unref();
+    void Promise.resolve()
+      .then(work.interruptAndClose)
+      .then(
+        async () => {
+          clearTimeout(deadline);
+          unsubscribe();
+          const closing = closeServer();
+          for (const peer of peers) peer.flushAndClose();
+          await closing;
+          log("stopped");
+          ownership.release();
+          finished.resolve();
+        },
+        () => {
+          clearTimeout(deadline);
+          stalled();
+        },
+      )
+      .catch(finished.reject);
+  }
+
+  const stop = () => {
+    fence();
+    drain();
+  };
+  const idle = makeIdleExit(stop);
+
+  function handle(peer: JsonlPeer, agreement: PiDurableAgreement, request: PiDurableRequest) {
+    const error = (code: PiDurableProtocolErrorCode) =>
+      peer.send({ kind: "error", id: request.id, code } satisfies PiDurableReply);
+    switch (request.kind) {
+      case "status":
+        return peer.send({
+          kind: "status-reply",
+          id: request.id,
+          status: status(),
+        } satisfies PiDurableReply);
+      case "stop":
+        if (request.epoch !== record.epoch) return error("stale-epoch");
+        if (
+          stopPhase === undefined &&
+          request.mode === "idle-replacement" &&
+          (controller !== undefined || hasWork(work.counts()))
+        ) {
+          return error("replacement-blocked");
+        }
+        fence();
+        try {
+          return peer.send({
+            kind: "stop-reply",
+            id: request.id,
+            status: status(),
+            holdQueue: request.mode === "interrupt",
+          } satisfies PiDurableReply);
+        } finally {
+          drain();
+        }
+      case "attach": {
+        if (stopPhase !== undefined) return error("stopping");
+        if (agreement.data.state !== "compatible") return error("incompatible-data");
+        if (!sameRuntimePin(request.pin, record.runtime.pin)) return error("replacement-blocked");
+        if (controller !== undefined) return error("controller-busy");
+        if (request.mode === "existing-work" && !hasWork(work.counts()))
+          return error("replacement-blocked");
+        const admission = request.mode === "current" ? "open" : "existing-work-only";
+        controller = { peer, generation: ++generation, admission };
+        refreshIdle();
+        return peer.send({
+          kind: "attach-reply",
+          id: request.id,
+          generation,
+          admission,
+        } satisfies PiDurableReply);
+      }
+      case "detach":
+      case "session":
+        if (stopPhase !== undefined) return error("stopping");
+        if (controller?.peer !== peer || controller.generation !== request.generation) {
+          return error("stale-controller");
+        }
+        if (request.kind === "session") return error("unsupported-operation");
+        controller = undefined;
+        refreshIdle();
+        return peer.send({ kind: "detach-reply", id: request.id } satisfies PiDurableReply);
+    }
+  }
+
+  async function servePeer(peer: JsonlPeer) {
+    const signal = AbortSignal.timeout(MANAGEMENT_TIMEOUT_MS);
+    const hello = decodeFrame(PiDurableHello, await peer.read(signal));
+    if (hello.instanceId !== record.instanceId || hello.epoch !== record.epoch) {
+      throw new HostError({ code: "identity-mismatch" });
+    }
+    const nonce = NodeCrypto.randomBytes(32).toString("hex");
+    const transcript = {
+      instanceId: record.instanceId,
+      epoch: record.epoch,
+      clientNonce: hello.nonce,
+      hostNonce: nonce,
+      clientOffer: hello.offer,
+      hostOffer: offer,
+    };
+    peer.send({ kind: "challenge", nonce, offer, proof: makeProof(key, "host", transcript) });
+    const auth = decodeFrame(PiDurableAuthenticate, await peer.read(signal));
+    if (!authenticateProof(key, "client", transcript, auth.proof)) {
+      throw new HostError({ code: "auth-failed" });
+    }
+    const agreement = negotiateVersions(hello.offer, offer);
+    peer.send({ kind: "ready", agreement });
+    if (agreement.management === null) {
+      peer.flushAndClose();
+      return;
+    }
+    for (;;) {
+      const request = decodeFrame(PiDurableRequest, await peer.read());
+      handle(peer, agreement, request);
+    }
+  }
+
+  server.on("connection", (socket) => {
+    if (peers.size >= MAX_PEERS) {
+      socket.destroy();
+      return;
+    }
+    const peer = makeJsonlPeer(socket);
+    peers.add(peer);
+    void peer.closed.then(() => {
+      peers.delete(peer);
+      if (controller?.peer === peer) {
+        controller = undefined;
+        refreshIdle();
+      }
+    });
+    void servePeer(peer).catch(() => peer.close());
+  });
+
+  try {
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(paths.socket, () => {
+        server.off("error", reject);
+        resolve();
+      });
+    });
+    NodeFS.chmodSync(paths.socket, 0o600);
+    unsubscribe = work.subscribe(refreshIdle);
+    refreshIdle();
+    log("ready");
+    ownership.publish();
+    return { record, finished: finished.promise, stop };
+  } catch (cause) {
+    idle.cancel();
+    unsubscribe();
+    for (const peer of peers) peer.close();
+    await closeServer();
+    ownership.release();
+    throw cause;
+  }
+}
+
+const LaunchInput = Schema.Struct({
+  paths: Schema.Struct({ baseDir: Schema.String, stateDir: Schema.String }),
+  instanceId: PiDurableHostRecord.fields.instanceId,
+  runtime: PiDurableRuntime,
+});
+
+if (import.meta.main) {
+  try {
+    const input = decodeFrame(LaunchInput, JSON.parse(process.argv[2] ?? ""));
+    const host = await serveHost(input);
+    process.once("SIGTERM", host.stop);
+    process.once("SIGINT", host.stop);
+    await host.finished;
+  } catch (cause) {
+    process.exitCode = isHostError(cause) && cause.code === "starting-or-busy" ? HOST_BUSY_EXIT : 1;
+  }
+}

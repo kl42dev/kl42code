@@ -1,0 +1,224 @@
+// @effect-diagnostics nodeBuiltinImport:off globalTimers:off -- discovery waits on an owner-published local file.
+import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
+
+import type { ProviderInstanceId } from "@t3tools/contracts";
+import type {
+  PiDurableHostRecord,
+  PiDurableRuntime,
+  PiDurableRuntimePin,
+  PiDurableVersionOffer,
+} from "@t3tools/contracts/piDurableHost";
+
+import {
+  checkControlPaths,
+  readHostRecord,
+  resolveHostPaths,
+  type HostPaths,
+  type HostRootPaths,
+} from "../paths.ts";
+import { HostError, isHostError, sameRuntimePin, V1_OFFER } from "../protocol/management.ts";
+import { MANAGEMENT_TIMEOUT_MS } from "../protocol/peer.ts";
+import { connectHost, type HostClient } from "./hostClient.ts";
+
+const HOST_BUSY_EXIT = 75;
+const START_TIMEOUT_MS = 8000;
+
+export interface HostLaunchInput {
+  readonly paths: HostRootPaths;
+  readonly instanceId: ProviderInstanceId;
+  readonly runtime: PiDurableRuntime;
+}
+
+export interface HostLaunchHandle {
+  readonly pid: number;
+  readonly exit: Promise<{ readonly code: number | null; readonly signal: NodeJS.Signals | null }>;
+}
+
+export type LaunchHost = (input: HostLaunchInput) => Promise<HostLaunchHandle>;
+
+function watchHostRecord<A>(
+  paths: HostPaths,
+  match: (record: PiDurableHostRecord | undefined) => A | undefined,
+) {
+  const ready = Promise.withResolvers<A>();
+  const check = () => {
+    try {
+      const value = match(readHostRecord(paths));
+      if (value !== undefined) ready.resolve(value);
+    } catch (cause) {
+      ready.reject(cause);
+    }
+  };
+  const watcher = NodeFS.watch(paths.controlDir, check);
+  watcher.on("error", ready.reject);
+  const deadline = setTimeout(
+    () => ready.reject(new HostError({ code: "timeout" })),
+    START_TIMEOUT_MS,
+  ).unref();
+  check();
+  return {
+    promise: ready.promise,
+    close: () => {
+      watcher.close();
+      clearTimeout(deadline);
+    },
+  };
+}
+
+async function attach(
+  client: HostClient,
+  record: PiDurableHostRecord,
+  pin: PiDurableRuntimePin,
+  mode: "current" | "existing-work",
+) {
+  try {
+    const reply = await client.request({ kind: "attach", id: NodeCrypto.randomUUID(), pin, mode });
+    if (reply.kind !== "attach-reply") throw new HostError({ code: "invalid-frame" });
+    const { generation, admission } = reply;
+    return {
+      epoch: record.epoch,
+      generation,
+      admission,
+      agreement: client.agreement,
+      request: client.request,
+      close: client.close,
+      closed: client.closed,
+      async detach() {
+        try {
+          const reply = await client.request({
+            kind: "detach",
+            id: NodeCrypto.randomUUID(),
+            generation,
+          });
+          if (reply.kind !== "detach-reply") throw new HostError({ code: "invalid-frame" });
+        } finally {
+          client.close();
+        }
+      },
+    };
+  } catch (cause) {
+    client.close();
+    throw cause;
+  }
+}
+
+export type HostController = Awaited<ReturnType<typeof attach>>;
+
+async function sendStop(
+  client: HostClient,
+  epoch: string,
+  mode: "interrupt" | "idle-replacement",
+  signal?: AbortSignal,
+) {
+  const reply = await client.request(
+    { kind: "stop", id: NodeCrypto.randomUUID(), epoch, mode },
+    signal,
+  );
+  if (reply.kind !== "stop-reply") throw new HostError({ code: "invalid-frame" });
+  return { state: "accepted" as const, holdQueue: reply.holdQueue, status: reply.status };
+}
+
+export function makeHostSupervisor(roots: HostRootPaths, instanceId: ProviderInstanceId) {
+  async function status(offer = V1_OFFER, signal = AbortSignal.timeout(MANAGEMENT_TIMEOUT_MS)) {
+    const paths = resolveHostPaths(roots, instanceId);
+    const record = readHostRecord(paths);
+    if (record === undefined) return undefined;
+    const client = await connectHost(paths, record, offer, signal);
+    try {
+      return { status: await client.status(signal), agreement: client.agreement };
+    } finally {
+      client.close();
+    }
+  }
+
+  async function stop(
+    epoch: string,
+    offer = V1_OFFER,
+    signal = AbortSignal.timeout(MANAGEMENT_TIMEOUT_MS),
+  ) {
+    const paths = resolveHostPaths(roots, instanceId);
+    const record = readHostRecord(paths);
+    if (record === undefined) return { state: "stopped" as const, holdQueue: false as const };
+    const client = await connectHost(paths, record, offer, signal);
+    try {
+      return await sendStop(client, epoch, "interrupt", signal);
+    } finally {
+      client.close();
+    }
+  }
+
+  async function attachExisting(pin: PiDurableRuntimePin, offer = V1_OFFER) {
+    const paths = resolveHostPaths(roots, instanceId);
+    const record = readHostRecord(paths);
+    if (record === undefined) return undefined;
+    const client = await connectHost(paths, record, offer);
+    return attach(client, record, pin, "existing-work");
+  }
+
+  async function startOrAttach(
+    input: {
+      readonly enabled: boolean;
+      readonly runtime: PiDurableRuntime;
+      readonly offer?: PiDurableVersionOffer;
+    },
+    launch: LaunchHost,
+  ) {
+    if (!input.enabled) return undefined;
+    const offer = input.offer ?? V1_OFFER;
+    const paths = resolveHostPaths(roots, instanceId);
+    const previous = readHostRecord(paths);
+    if (previous !== undefined) {
+      const client = await connectHost(paths, previous, offer).catch((cause: unknown) => {
+        if (isHostError(cause) && cause.code === "unreachable") return undefined;
+        throw cause;
+      });
+      if (client !== undefined) {
+        if (sameRuntimePin(input.runtime.pin, previous.runtime.pin)) {
+          return attach(client, previous, input.runtime.pin, "current");
+        }
+        try {
+          const state = await client.status();
+          if (state.phase === "stopping" || state.phase === "stop-stalled") {
+            throw new HostError({ code: "stopping" });
+          }
+          await sendStop(client, previous.epoch, "idle-replacement");
+        } finally {
+          client.close();
+        }
+        const retired = watchHostRecord(
+          paths,
+          (record) => record?.epoch !== previous.epoch || undefined,
+        );
+        try {
+          await retired.promise;
+        } finally {
+          retired.close();
+        }
+      }
+    }
+
+    checkControlPaths(paths, true);
+    const published = (record: PiDurableHostRecord | undefined) =>
+      record?.epoch !== previous?.epoch ? record : undefined;
+    const watcher = watchHostRecord(paths, published);
+    try {
+      const earlyExit = launch({ paths: paths.roots, instanceId, runtime: input.runtime })
+        .then((handle) => handle.exit)
+        .then(({ code }) => {
+          const record = published(readHostRecord(paths));
+          if (record !== undefined) return record;
+          throw new HostError({
+            code: code === HOST_BUSY_EXIT ? "starting-or-busy" : "launch-failed",
+          });
+        });
+      const record = await Promise.race([watcher.promise, earlyExit]);
+      const client = await connectHost(paths, record, offer);
+      return attach(client, record, input.runtime.pin, "current");
+    } finally {
+      watcher.close();
+    }
+  }
+
+  return { status, stop, startOrAttach, attachExisting };
+}

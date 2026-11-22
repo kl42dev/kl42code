@@ -47,6 +47,8 @@ export class HostError extends Schema.TaggedError<HostError, { readonly brand: u
   }
 }
 
+export const isHostError = Schema.is(HostError);
+
 export function negotiateVersions(
   client: PiDurableVersionOffer,
   host: PiDurableVersionOffer,
