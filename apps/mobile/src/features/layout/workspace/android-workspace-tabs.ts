@@ -17,12 +17,13 @@ const WORKSPACE_ROUTES = new Set(["Home", "Thread", "PullRequest", "Issue"]);
 export function androidWorkspaceTabNavigationState(
   state: NavigationState,
   tab: AndroidWorkspaceNavigationTab,
-  columns = false,
+  columns: boolean,
+  wsConnectConfigured: boolean,
 ) {
   const home = androidWorkspaceNavigationState(state);
   if (tab !== "settings") return home;
   const page = columns
-    ? rememberedSettingsPage(workspaceSelectionsIn(state.routes, {}))
+    ? rememberedSettingsPage(workspaceSelectionsIn(state.routes, {}), wsConnectConfigured)
     : undefined;
   const current = state.routes.find((route) => route.name === page);
   return settingsNavigationState(state, page, current?.params);

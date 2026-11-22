@@ -60,7 +60,7 @@ function useSettingsListPlacement() {
   const selected = useNavigationState((state) => {
     const list = state.routes.findIndex((route) => route.name === "Settings");
     return list < 0
-      ? rememberedSettingsPage(currentWorkspaceSelections())
+      ? rememberedSettingsPage(currentWorkspaceSelections(), hasWsConnectPublicConfig())
       : (state.routes[list + 1]?.name ?? null);
   });
   return { sidebar, selected };

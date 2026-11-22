@@ -32,7 +32,12 @@ const { StackRouter } = NodeModule.createRequire(
 )("@react-navigation/routers") as {
   readonly StackRouter: typeof import("@react-navigation/native").StackRouter;
 };
-const available = { thread: () => true, pullRequest: () => true, issue: () => true };
+const available = {
+  thread: () => true,
+  pullRequest: () => true,
+  issue: () => true,
+  wsConnectConfigured: true,
+};
 const names = (state: { routes: readonly { name: string }[] }) =>
   state.routes.map((route) => route.name);
 
@@ -119,6 +124,20 @@ describe("opening a workspace tab", () => {
         workspaceTabNavigationState(state, "settings", { settings: "SettingsMicrophone" }, columns),
       ),
     ).toEqual(["Home", "Settings", "SettingsVoice"]);
+    const wsConnect = { settings: "SettingsWsConnect" };
+    expect(names(workspaceTabNavigationState(state, "settings", wsConnect, columns))).toEqual([
+      "Home",
+      "Settings",
+      "SettingsWsConnect",
+    ]);
+    expect(
+      names(
+        workspaceTabNavigationState(state, "settings", wsConnect, {
+          ...columns,
+          check: { ...available, wsConnectConfigured: false },
+        }),
+      ),
+    ).toEqual(["Home", "Settings", "SettingsEnvironments"]);
     // A hidden tab renders its page under the key that opening the tab later uses.
     for (const tab of ["pullRequests", "settings"] as const) {
       expect(workspaceTabNavigationState(state, tab, selections, columns).routes.at(-1)?.key).toBe(
@@ -179,7 +198,7 @@ describe("opening a workspace tab", () => {
   });
 
   it("falls back to the list for a chat that no longer exists, or an unknown Settings page", () => {
-    const missing = { thread: () => false, pullRequest: () => true, issue: () => true };
+    const missing = { ...available, thread: () => false };
     expect(
       names(
         workspaceTabNavigationState(
