@@ -1,4 +1,5 @@
 import { RegistryContext } from "@effect/atom-react";
+import { useIsFocused } from "@react-navigation/native";
 import {
   createConnectRegistryWorkflow,
   type ConnectRegistryListOptions,
@@ -7,8 +8,10 @@ import { supportsLibraryPortable } from "@t3tools/client-runtime/state/libraryWo
 import { useContext, useEffect, useState, useSyncExternalStore } from "react";
 
 import { hasConnectRegistryPublicConfig } from "../features/cloud/publicConfig";
+import { useAppActive } from "../lib/appState";
 import { runtime } from "../lib/runtime";
 import { uuidv4 } from "../lib/uuid";
+import { NativeWorkspaceTabActivityContext } from "../native/v5-workspace-context";
 import { library } from "./library";
 import { serverEnvironment } from "./server";
 
@@ -18,7 +21,15 @@ export function useConnectRegistryWorkflow(options?: {
   readonly enabled?: boolean;
 }) {
   const registry = useContext(RegistryContext);
-  const enabled = hasConnectRegistryPublicConfig() && (options?.enabled ?? true);
+  const focused = useIsFocused();
+  const appActive = useAppActive();
+  const tabActive = useContext(NativeWorkspaceTabActivityContext)?.active ?? true;
+  const enabled =
+    focused &&
+    appActive &&
+    tabActive &&
+    hasConnectRegistryPublicConfig() &&
+    (options?.enabled ?? true);
   const wantPackages = options?.include?.packages ?? true;
   const wantProjects = options?.include?.projects ?? true;
   const [workflow] = useState(() =>
