@@ -287,12 +287,14 @@ export const layer = Layer.effect(
     ) {
       if (Option.isNone(providerRegistry)) return undefined;
       const registry = providerRegistry.value;
+      const scanCwd = cwd === null ? undefined : yield* scanDirectory(cwd);
       const providers =
         cwd === null
           ? yield* fresh ? registry.refreshInstance(instanceId) : registry.getProviders
           : yield* registry.refreshWorkspaceSnapshot({
               instanceId,
               cwd,
+              ...(scanCwd === undefined || scanCwd === cwd ? {} : { scanCwd }),
               ...(fresh ? { fresh: true } : {}),
             });
       return providers.find((candidate) => candidate.instanceId === instanceId);

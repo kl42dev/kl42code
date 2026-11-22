@@ -818,7 +818,7 @@ export const layer = Layer.effect(
         if (!Cause.hasInterruptsOnly(probe.cause)) {
           yield* setScanFailure(instance.instanceId, null, true);
         }
-        return yield* probe;
+        return yield* Effect.failCause(probe.cause);
       }
       yield* setScanFailure(instance.instanceId, null, false);
       return yield* correlateSnapshotWithSource(providerSource, probe.value).pipe(

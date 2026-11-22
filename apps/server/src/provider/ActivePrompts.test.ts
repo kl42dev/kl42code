@@ -1635,8 +1635,11 @@ interface RegistryFixture {
   }>;
   readonly machineRefreshes: Array<string>;
   instanceLists: number;
-  readonly onScan?: (instanceId: string) => Effect.Effect<void> | undefined;
-  readonly onMachineRefresh?: (instanceId: string) => Effect.Effect<void, unknown> | undefined;
+  readonly onScan?: (
+    instanceId: string,
+    input: { readonly cwd: string; readonly scanCwd?: string },
+  ) => Effect.Effect<void> | undefined;
+  readonly onMachineRefresh?: (instanceId: string) => Effect.Effect<void> | undefined;
   readonly inventory?: (instanceId: string) => WorkspaceSkillInventory | undefined;
   readonly discovering: ReadonlyArray<string>;
   thread?: Pick<
@@ -1684,13 +1687,16 @@ const layerFixture = <E = never>(
               return (fixture.onMachineRefresh?.(id) ?? Effect.void).pipe(
                 Effect.andThen(Effect.sync(() => fixture.providers)),
               );
-            }) as Effect.Effect<ReadonlyArray<ServerProvider>>,
+            }),
           refreshWorkspaceSnapshot: ({ instanceId: id, cwd, ...rest }) =>
             Effect.suspend(() => {
               fixture.scans.push({ instanceId: id, cwd, input: rest });
-              return (fixture.onScan?.(id) ?? Effect.void).pipe(
-                Effect.andThen(Effect.sync(() => fixture.providers)),
-              );
+              return (
+                fixture.onScan?.(id, {
+                  cwd,
+                  ...(rest.scanCwd === undefined ? {} : { scanCwd: rest.scanCwd }),
+                }) ?? Effect.void
+              ).pipe(Effect.andThen(Effect.sync(() => fixture.providers)));
             }),
           workspaceSkillInventory: ({ instanceId: id, cwd }) =>
             Effect.sync(() => heldInventory(fixture, id, cwd)),
@@ -1949,7 +1955,7 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
           providerOf("opencode", {}),
         ],
         onMachineRefresh: (id) => {
-          if (id === "codex" || id === "cursor") return Effect.fail("probe failed");
+          if (id === "codex" || id === "cursor") return Effect.die("probe failed");
           if (id === "opencode") return Effect.never;
           return undefined;
         },
@@ -1967,6 +1973,81 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
         ]);
       }).pipe(Effect.provide(layerFixture(fixture)));
     }),
+  );
+
+  it.effect(
+    "resolves a foreign pin on both the turn path and pull path for a cleaned-up managed worktree",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-active-prompts-gone-wt-" });
+        const projectRoot = path.join(root, "repo");
+        const goneWorktree = path.join(root, "worktrees/gone");
+        const foreignSkill = yield* writeSkill(
+          path.join(projectRoot, ".agents/skills"),
+          "worktree-rule",
+          "Rule from project.",
+        );
+        const fixture = registryFixture({
+          discovering: ["claudeAgent", "cursor"],
+          providers: [providerOf("claudeAgent", {}), providerOf("cursor", {})],
+          onScan: (id, scan) =>
+            id === "cursor" && scan.scanCwd === projectRoot
+              ? Effect.sync(() => {
+                  fixture.providers = fixture.providers.map((provider) =>
+                    provider.instanceId === ProviderInstanceId.make("cursor")
+                      ? withSnapshot(provider, scan.cwd, [
+                          {
+                            name: "worktree-rule",
+                            path: foreignSkill.file,
+                            scope: "project",
+                            enabled: true,
+                          },
+                        ])
+                      : provider,
+                  );
+                })
+              : undefined,
+          thread: {
+            id: threadId,
+            projectId,
+            worktreePath: goneWorktree,
+            activePromptSkills: ["worktree-rule"],
+          },
+        });
+        const projectService = Layer.mock(ProjectService)({
+          workspaceScanDirectory: (cwd) => Effect.succeed(cwd === goneWorktree ? projectRoot : cwd),
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* ActivePrompts.ActivePrompts;
+          const block = yield* service.forTurn({
+            appThread: { id: threadId, activePromptSkills: ["worktree-rule"] },
+            instanceId,
+            cwd: goneWorktree,
+            conversationHasEarlierTurns: false,
+          });
+          assert.equal(
+            block,
+            renderActivePromptsBlock([
+              { name: "worktree-rule", path: foreignSkill.file, body: "Rule from project." },
+            ]),
+          );
+          // Both the turn provider's own scan and the foreign provider's scan read through the project.
+          assert.deepEqual(
+            fixture.scans.map(({ instanceId: id, cwd, input }) => [id, cwd, input]),
+            [
+              ["claudeAgent", goneWorktree, { scanCwd: projectRoot }],
+              ["cursor", goneWorktree, { scanCwd: projectRoot }],
+            ],
+          );
+
+          const pull = yield* service.forThread({ threadId, instanceId });
+          assert.deepEqual(pull, [
+            { name: "worktree-rule", path: foreignSkill.file, body: "Rule from project." },
+          ]);
+        }).pipe(Effect.provide(layerFixture(fixture, projectService)));
+      }),
   );
 
   it.effect(

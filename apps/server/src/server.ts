@@ -97,7 +97,6 @@ import * as ProviderInstanceRegistryHydration from "./provider/ProviderInstanceR
 import * as ProjectSettingsOverrideSweep from "./provider/ProjectSettingsOverrideSweep.ts";
 import * as TerminalManager from "./terminal/Manager.ts";
 import * as McpHttpServer from "./mcp/McpHttpServer.ts";
-import * as ActivePrompts from "./provider/ActivePrompts.ts";
 import * as PeerForwarding from "./peer/PeerForwarding.ts";
 import * as RemoteDelegation from "./peer/RemoteDelegation.ts";
 import * as PeerClientPairing from "./peer/PeerClientPairing.ts";
@@ -645,6 +644,8 @@ const layerTaskFolders = TaskFolders.layer.pipe(
 );
 
 const layerOrchestrationV2Runtime = RuntimeLayer.layerProduction.pipe(
+  // Shared ActivePrompts checks project folders against the same KnownWorkspaces instance as routes.
+  Layer.provide(layerKnownWorkspaces),
   Layer.provide(UsageLimitSources.layerResetFallback),
   Layer.provide(layerTaskFolders),
   Layer.provide(layerScheduledTaskWebhookOrigin),
@@ -926,19 +927,6 @@ const layerMakeRoutes = Layer.mergeAll(
     RemoteDelegation.RemoteDelegation.pipe(Effect.flatMap((remote) => remote.start())),
   ),
 ).pipe(
-  // File management checks project folders against the shared KnownWorkspaces instance; the
-  // project service reads a cleaned-up worktree's skills through its project.
-  Layer.provide(
-    ActivePrompts.layer.pipe(
-      Layer.provide(
-        Layer.mergeAll(
-          ProjectionStoreV2.layer,
-          layerKnownWorkspaces,
-          RuntimeLayer.layerProjectService,
-        ),
-      ),
-    ),
-  ),
   Layer.provide(
     PullRequestReviewGuideService.layer.pipe(Layer.provide(PullRequestReviewGuides.layer)),
   ),
