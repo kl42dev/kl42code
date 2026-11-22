@@ -1,0 +1,281 @@
+import {
+  NodeId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ProviderThreadId,
+  ProviderTurnId,
+  TurnItemId,
+  type OrchestrationV2ProviderThread,
+  type OrchestrationV2ProviderTurn,
+  type OrchestrationV2ThreadProjection,
+  type OrchestrationV2TurnItem,
+} from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
+import { describe, expect, it } from "vite-plus/test";
+
+import { selectAgentPanel, type AgentPanelConfig } from "./agentPanel.ts";
+import { v2Now, v2Projection } from "./orchestrationV2TestFixtures.ts";
+
+const activeInstance = ProviderInstanceId.make("codex-work");
+const previousInstance = v2Projection.thread.providerInstanceId;
+const activeThreadId = ProviderThreadId.make("active");
+const retiredThreadId = ProviderThreadId.make("retired");
+const startedAt = DateTime.makeUnsafe("2026-06-20T00:01:00Z");
+const completedAt = DateTime.makeUnsafe("2026-06-20T00:01:04Z");
+const selection = { instanceId: activeInstance, model: "gpt-5.4" };
+const providerThread: OrchestrationV2ProviderThread = {
+  id: activeThreadId,
+  driver: ProviderDriverKind.make("codex"),
+  providerInstanceId: activeInstance,
+  providerSessionId: null,
+  appThreadId: v2Projection.thread.id,
+  ownerNodeId: null,
+  nativeThreadRef: {
+    driver: ProviderDriverKind.make("codex"),
+    nativeId: "native-work",
+    strength: "strong",
+  },
+  nativeConversationHeadRef: null,
+  status: "idle",
+  firstRunOrdinal: 2,
+  lastRunOrdinal: 2,
+  handoffIds: [],
+  forkedFrom: null,
+  createdAt: v2Now,
+  updatedAt: startedAt,
+  nativeMetadata: { modelSelection: { ...selection, options: [{ id: "effort", value: "high" }] } },
+};
+const retiredThread: OrchestrationV2ProviderThread = {
+  ...providerThread,
+  id: retiredThreadId,
+  providerInstanceId: previousInstance,
+  nativeThreadRef: null,
+};
+const config: AgentPanelConfig = {
+  environment: { capabilities: { threadUsageTotals: true } },
+  providers: [
+    {
+      instanceId: activeInstance,
+      driver: ProviderDriverKind.make("codex"),
+      displayName: "Work Codex",
+      models: [],
+      auth: { status: "authenticated", label: "Work account" },
+      capabilities: {
+        context: { usageReporting: "live", manualCompaction: true },
+        usage: { tokens: { input: true, output: true, cacheWrite: false } },
+      },
+    },
+    {
+      instanceId: previousInstance,
+      driver: ProviderDriverKind.make("codex"),
+      models: [],
+      auth: { status: "authenticated", label: "Personal account" },
+      capabilities: { context: { usageReporting: "none", manualCompaction: false } },
+    },
+  ],
+};
+
+const projection: OrchestrationV2ThreadProjection = {
+  ...v2Projection,
+  thread: { ...v2Projection.thread, activeProviderThreadId: activeThreadId },
+  providerThreads: [retiredThread, providerThread],
+};
+
+const finishedTurn: OrchestrationV2ProviderTurn = {
+  id: ProviderTurnId.make("finished"),
+  providerThreadId: activeThreadId,
+  nodeId: NodeId.make("root"),
+  runAttemptId: null,
+  nativeTurnRef: null,
+  ordinal: 1,
+  status: "failed",
+  startedAt,
+  completedAt,
+  turnTokenUsage: {
+    usageScope: "main_agent",
+    usageStatus: "partial",
+    hasSubagents: false,
+    inputTokens: 0,
+  },
+  cost: { amount: 0, currency: "USD", source: "providerReported" },
+};
+
+function select(
+  detail: OrchestrationV2ThreadProjection | null,
+  serverConfig: AgentPanelConfig | null = config,
+) {
+  return selectAgentPanel({
+    projection: detail,
+    shell: null,
+    config: serverConfig,
+    projectPath: "/work/project",
+    environmentLabel: "Remote Studio",
+  });
+}
+
+describe("selectAgentPanel", () => {
+  it("uses the active native session and its provider account during a provider switch", () => {
+    expect(select(projection, config)?.session).toMatchObject({
+      title: "Thread",
+      projectPath: "/work/project",
+      environment: "Remote Studio",
+      providerName: "Work Codex",
+      instanceId: activeInstance,
+      account: { kind: "known", value: "Work account" },
+      status: { kind: "known", value: "idle" },
+      nativeSessionId: { kind: "known", value: "native-work" },
+      model: { kind: "known", value: "gpt-5.4" },
+      options: [{ id: "effort", label: "effort", value: "high" }],
+    });
+    expect(select(projection)?.context.manualCompaction).toBe(true);
+  });
+
+  it("keeps context scoped to the active conversation, including completed compaction", () => {
+    const compaction = {
+      id: TurnItemId.make("compact-current"),
+      type: "compaction",
+      status: "completed",
+      driver: ProviderDriverKind.make("codex"),
+      threadId: projection.thread.id,
+      runId: null,
+      nodeId: null,
+      providerThreadId: activeThreadId,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 2,
+      title: null,
+      startedAt,
+      completedAt,
+      updatedAt: completedAt,
+      beforeTokenCount: 88,
+      afterTokenCount: 0,
+    } satisfies OrchestrationV2TurnItem;
+    const panel = select({
+      ...projection,
+      providerTurns: [
+        {
+          ...finishedTurn,
+          tokenUsage: {
+            usedTokens: 88,
+            maxTokens: 100,
+            autoCompactThreshold: 90,
+            updatedAt: DateTime.formatIso(startedAt),
+          },
+        },
+        {
+          ...finishedTurn,
+          id: ProviderTurnId.make("earlier"),
+          providerThreadId: retiredThreadId,
+          tokenUsage: {
+            usedTokens: 999,
+            maxTokens: 1000,
+            updatedAt: DateTime.formatIso(completedAt),
+          },
+        },
+      ],
+      visibleTurnItems: [
+        {
+          item: compaction,
+          position: 0,
+          visibility: "local",
+          sourceThreadId: projection.thread.id,
+          sourceItemId: compaction.id,
+        },
+        {
+          item: { ...compaction, providerThreadId: retiredThreadId, afterTokenCount: 50 },
+          position: 1,
+          visibility: "local",
+          sourceThreadId: projection.thread.id,
+          sourceItemId: TurnItemId.make("compact-retired"),
+        },
+      ],
+    });
+    expect(panel?.context).toMatchObject({
+      window: { kind: "known", value: { usedTokens: 0, maxTokens: 100, usedPercentage: 0 } },
+      autoCompactThreshold: 90,
+      lastCompaction: {
+        kind: "known",
+        value: { at: DateTime.formatIso(completedAt), before: 88, after: 0 },
+      },
+    });
+  });
+
+  it("keeps the last settled turn distinct from in-flight work and threads' recorded totals", () => {
+    const panel = select({
+      ...projection,
+      providerTurns: [
+        {
+          ...finishedTurn,
+          id: ProviderTurnId.make("retired-higher-ordinal"),
+          providerThreadId: retiredThreadId,
+          ordinal: 8,
+          completedAt: startedAt,
+        },
+        finishedTurn,
+        {
+          ...finishedTurn,
+          id: ProviderTurnId.make("running"),
+          ordinal: 2,
+          status: "running",
+          startedAt: completedAt,
+          completedAt: null,
+        },
+      ],
+      usageTotals: {
+        inputTokens: 210,
+        costs: [
+          { amount: 0.001, currency: "USD", source: "mixed" },
+          { amount: 0.1, currency: "EUR", source: "providerReported" },
+        ],
+      },
+    });
+    expect(panel?.stats).toMatchObject({
+      lastTurn: {
+        tokens: expect.arrayContaining([
+          { key: "input", measurement: { kind: "known", value: 0 } },
+          { key: "output", measurement: { kind: "unknown" } },
+          { key: "cacheWrite", measurement: { kind: "unsupported" } },
+        ]),
+        usageStatus: "partial",
+        cost: { kind: "known", value: [finishedTurn.cost] },
+        duration: { kind: "known", value: 4000 },
+      },
+      totals: {
+        tokens: expect.arrayContaining([
+          { key: "input", measurement: { kind: "known", value: 210 } },
+          { key: "cacheWrite", measurement: { kind: "unknown" } },
+        ]),
+        cost: {
+          kind: "known",
+          value: [
+            { amount: 0.001, currency: "USD", source: "mixed" },
+            { amount: 0.1, currency: "EUR", source: "providerReported" },
+          ],
+        },
+      },
+    });
+  });
+
+  it.each([
+    { name: "older environment", serverConfig: null, context: "unknown" },
+    { name: "explicit lack of context reporting", serverConfig: config, context: "unsupported" },
+  ])("preserves unavailable measurements for $name", ({ serverConfig, context }) => {
+    const panel = select(
+      {
+        ...v2Projection,
+        providerTurns: [finishedTurn],
+        usageTotals: { inputTokens: 42 },
+      },
+      serverConfig,
+    );
+    expect(panel?.context.window.kind).toBe(context);
+    expect(panel?.context.manualCompaction).toBe(false);
+    expect(panel?.stats.totals.tokens.find(({ key }) => key === "input")?.measurement.kind).toBe(
+      serverConfig === null ? "unknown" : "known",
+    );
+    expect(panel?.stats.lastTurn.tokens.find(({ key }) => key === "input")?.measurement.kind).toBe(
+      serverConfig === null ? "unknown" : "known",
+    );
+  });
+});

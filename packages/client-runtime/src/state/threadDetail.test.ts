@@ -132,6 +132,10 @@ describe("sameThreadStructure", () => {
   it("sees changes outside the turn items", () => {
     expect(sameThreadStructure(before, { ...before, runs: [] })).toBe(false);
   });
+
+  it("sees a snapshot lose usage totals after reconnecting to an older server", () => {
+    expect(sameThreadStructure({ ...before, usageTotals: { inputTokens: 0 } }, before)).toBe(false);
+  });
 });
 
 describe("lastVisitedAtAtom", () => {

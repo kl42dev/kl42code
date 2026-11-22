@@ -174,6 +174,36 @@ describe("applyOrchestrationV2ProjectionEvent", () => {
     expect(next?.providerTurns[0]?.tokenUsage).toEqual(running.tokenUsage);
   });
 
+  it("replaces thread usage totals on terminal events and retains them when omitted", () => {
+    const initial = { inputTokens: 400, cachedInputTokens: 40 };
+    const corrected = { inputTokens: 375 };
+    const projection = { ...emptyProjection, usageTotals: initial };
+    const event = {
+      id: "event-usage-totals",
+      type: "provider-turn.updated",
+      threadId,
+      occurredAt: now,
+      payload: {
+        id: ProviderTurnId.make("usage-turn"),
+        providerThreadId: ProviderThreadId.make("usage-thread"),
+        nodeId: NodeId.make("usage-node"),
+        runAttemptId: null,
+        nativeTurnRef: null,
+        ordinal: 1,
+        status: "completed",
+        startedAt: now,
+        completedAt: now,
+      },
+    } as OrchestrationV2DomainEvent;
+    expect(applyOrchestrationV2ProjectionEvent(projection, event)?.usageTotals).toBe(initial);
+    expect(
+      applyOrchestrationV2ProjectionEvent(projection, {
+        ...event,
+        usageTotals: corrected,
+      } as OrchestrationV2DomainEvent)?.usageTotals,
+    ).toBe(corrected);
+  });
+
   it("applies thread lifecycle payloads instead of leaving stale metadata", () => {
     const archivedAt = DateTime.makeUnsafe("2026-06-20T01:00:00.000Z");
     const event = {
