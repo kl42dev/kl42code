@@ -59,6 +59,7 @@ export class LocalAuth extends Context.Service<
   LocalAuth,
   {
     readonly bootstrapAdmin: (input: PasswordLogin) => Effect.Effect<WsConnectAccount, Failure>;
+    readonly resetAdminPassword: (input: PasswordLogin) => Effect.Effect<void, Failure>;
     readonly login: (input: PasswordLogin) => Effect.Effect<SessionGrant, Failure>;
     readonly session: (token: Secret) => Effect.Effect<WsConnectSessionResponse, Failure>;
     readonly logout: (token: Secret) => Effect.Effect<void, Failure>;
@@ -313,6 +314,28 @@ const make = Effect.gen(function* () {
     return account;
   }, persisted("bootstrapAdmin"));
 
+  const resetAdminPassword = Effect.fn("wsConnect.auth.resetAdminPassword")(function* (
+    input: PasswordLogin,
+  ) {
+    if (!isUsername(input.username) || !isNewPassword(Redacted.value(input.password))) {
+      return yield* new LocalAuthError({ code: "invalid_input" });
+    }
+    const passwordHash = yield* hashPassword(input.password);
+    yield* db.$client.withTransaction(
+      Effect.gen(function* () {
+        const [account] = yield* db
+          .select({ userId, role })
+          .from(wsConnectUsers)
+          .where(eq(username, input.username))
+          .for("update");
+        if (!account) return yield* new LocalAuthError({ code: "user_not_found" });
+        if (account.role !== "admin") return yield* new LocalAuthError({ code: "admin_required" });
+        yield* db.update(wsConnectUsers).set({ passwordHash }).where(eq(userId, account.userId));
+        yield* revokeSessions(account.userId);
+      }),
+    );
+  }, persisted("resetAdminPassword"));
+
   const login = Effect.fn("wsConnect.auth.login")(
     function* (input: PasswordLogin) {
       if (!isUsername(input.username) || !isPassword(Redacted.value(input.password))) {
@@ -496,6 +519,7 @@ const make = Effect.gen(function* () {
 
   return LocalAuth.of({
     bootstrapAdmin,
+    resetAdminPassword,
     login,
     session,
     logout,
