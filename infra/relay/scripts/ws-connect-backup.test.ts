@@ -1,0 +1,300 @@
+// @effect-diagnostics nodeBuiltinImport:off -- Use disposable files and the real PostgreSQL and age executables.
+import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
+import * as NodeReadline from "node:readline";
+import * as NodePath from "node:path";
+import * as NodeURL from "node:url";
+
+import { expect, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as Redacted from "effect/Redacted";
+
+import * as RelayDb from "../src/db.ts";
+import * as Database from "../src/selfHosted/Database.ts";
+import { verifyBackupMembers } from "./ws-connect-backup.ts";
+
+const backupScript = NodeURL.fileURLToPath(new URL("./ws-connect-backup.sh", import.meta.url));
+const relayCli = NodeURL.fileURLToPath(new URL("../src/selfHosted/main.ts", import.meta.url));
+
+function makeKey(path: string) {
+  const key = NodeCrypto.generateKeyPairSync("ed25519");
+  NodeFS.writeFileSync(path, key.privateKey.export({ format: "pem", type: "pkcs8" }), {
+    mode: 0o600,
+  });
+  return key.publicKey.export({ format: "jwk" });
+}
+
+it("checks archive member digests and the signing key thumbprint offline", async () => {
+  const directory = NodeFS.mkdtempSync(NodePath.join("/tmp", "ws-connect-manifest-"));
+  try {
+    const publicKey = makeKey(NodePath.join(directory, "signing-key.pem"));
+    const config = "WS_CONNECT_TEAM_HOST_ISSUER='https://relay.example.test'\n";
+    NodeFS.writeFileSync(NodePath.join(directory, "config.env"), config);
+    NodeFS.writeFileSync(
+      NodePath.join(directory, "database.pgdump"),
+      "payload for manifest checks",
+    );
+    const sha256 = Object.fromEntries(
+      ["config.env", "database.pgdump", "signing-key.pem"].map((name) => [
+        name,
+        NodeCrypto.createHash("sha256")
+          .update(NodeFS.readFileSync(NodePath.join(directory, name)))
+          .digest("hex"),
+      ]),
+    );
+    const migration = "a".repeat(64);
+    const signingKeyThumbprint = NodeCrypto.createHash("sha256")
+      .update(`{"crv":"Ed25519","kty":"OKP","x":"${publicKey.x}"}`)
+      .digest("base64url");
+    const manifest = {
+      formatVersion: 1,
+      issuer: "https://relay.example.test",
+      signingKeyThumbprint,
+      latestMigrationHash: migration,
+      migrationHashes: [migration],
+      rowCounts: [["drizzle", "__drizzle_migrations", "1"]],
+      sha256,
+    };
+    const manifestFile = NodePath.join(directory, "manifest.json");
+    NodeFS.writeFileSync(manifestFile, JSON.stringify(manifest));
+    await expect(verifyBackupMembers(directory)).resolves.toEqual(manifest);
+
+    NodeFS.writeFileSync(
+      NodePath.join(directory, "config.env"),
+      config + "WS_CONNECT_PORT='9090'\n",
+    );
+    await expect(verifyBackupMembers(directory)).rejects.toThrow("SHA-256 mismatch for config.env");
+    NodeFS.writeFileSync(NodePath.join(directory, "config.env"), config);
+
+    NodeFS.writeFileSync(
+      manifestFile,
+      JSON.stringify({ ...manifest, signingKeyThumbprint: "A".repeat(43) }),
+    );
+    await expect(verifyBackupMembers(directory)).rejects.toThrow("Signing key thumbprint mismatch");
+  } finally {
+    NodeFS.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+const fixtureEnv = Object.fromEntries(
+  Object.entries(process.env).filter(([name]) => !/^(?:PG|WS_CONNECT_)/u.test(name)),
+);
+
+function command(program: string, args: ReadonlyArray<string>, env = fixtureEnv, input?: string) {
+  return NodeChildProcess.spawnSync(program, args, { env, input, encoding: "utf8" });
+}
+
+function output(result: ReturnType<typeof command>, stage: string) {
+  if (result.status !== 0) throw new Error(`${stage} failed (exit ${result.status}).`);
+  return result.stdout.trim();
+}
+
+function startPostgres(cluster: string, directory: string) {
+  const server = NodeChildProcess.spawn(
+    "postgres",
+    ["-D", cluster, "-c", "listen_addresses=", "-c", `unix_socket_directories=${directory}`],
+    { env: { ...fixtureEnv, LC_ALL: "C" }, stdio: ["ignore", "ignore", "pipe"] },
+  );
+  const stopped = new Promise<void>((resolve) => {
+    server.once("close", () => resolve());
+  });
+  const ready = new Promise<void>((resolve, reject) => {
+    const lines = NodeReadline.createInterface({ input: server.stderr });
+    lines.on("line", (line) => {
+      if (line.includes("database system is ready to accept connections")) resolve();
+    });
+    server.once("error", () => reject(new Error("Could not start disposable PostgreSQL.")));
+    server.once("close", () => reject(new Error("Disposable PostgreSQL exited before readiness.")));
+  });
+  return { server, ready, stopped };
+}
+
+it.live.each(["recipient", "passphrase"] as const)(
+  "backs up, verifies and restores a disposable relay database using %s encryption",
+  (mode, context) =>
+    Effect.gen(function* () {
+      const required = ["age", "postgres", "initdb", "psql", "pg_dump", "pg_restore"];
+      required.push(mode === "recipient" ? "age-keygen" : "expect");
+      const missing = required.filter(
+        (program) => command("sh", ["-c", 'command -v "$1"', "sh", program]).status !== 0,
+      );
+      if (missing.length > 0) {
+        const reason = `Disposable WS Connect backup integration requires ${missing.join(", ")}.`;
+        process.stdout.write(reason + "\n");
+        return context.skip(reason);
+      }
+
+      const directory = yield* Effect.acquireRelease(
+        Effect.sync(() => NodeFS.mkdtempSync(NodePath.join("/tmp", "ws-connect-backup-"))),
+        (directory) =>
+          Effect.sync(() => NodeFS.rmSync(directory, { recursive: true, force: true })),
+      );
+      const cluster = NodePath.join(directory, "cluster");
+      output(
+        command("initdb", [
+          "-D",
+          cluster,
+          "--username=relay_fixture",
+          "--auth=trust",
+          "--encoding=UTF8",
+          "--locale=C",
+          "--no-sync",
+        ]),
+        "initdb",
+      );
+      const postgres = yield* Effect.acquireRelease(
+        Effect.sync(() => startPostgres(cluster, directory)),
+        ({ server, stopped }) =>
+          Effect.promise(async () => {
+            if (server.exitCode === null && server.signalCode === null) server.kill("SIGINT");
+            await stopped;
+          }),
+      );
+      yield* Effect.promise(() => postgres.ready);
+
+      const databaseUrl = (database: string) =>
+        `postgresql://relay_fixture@${encodeURIComponent(directory)}/${database}?sslmode=disable`;
+      const sql = (database: string, statement: string) =>
+        output(
+          command("psql", [
+            "-X",
+            "-w",
+            "-qAt",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-d",
+            databaseUrl(database),
+            "-c",
+            statement,
+          ]),
+          "fixture SQL",
+        );
+      sql("postgres", "CREATE DATABASE source_relay");
+      sql("postgres", "CREATE DATABASE restored_relay");
+
+      const sourceKey = NodePath.join(directory, "source.pem");
+      const targetKey = NodePath.join(directory, "restored.pem");
+      makeKey(sourceKey);
+      const issuer = "https://relay.example.test";
+      const sourceEnv = {
+        ...fixtureEnv,
+        WS_CONNECT_DATABASE_URL: databaseUrl("source_relay"),
+        WS_CONNECT_TEAM_HOST_ISSUER: issuer,
+        WS_CONNECT_TEAM_HOST_SIGNING_KEY_FILE: sourceKey,
+        WS_CONNECT_PORT: "9090",
+      };
+      const targetEnv = {
+        ...sourceEnv,
+        WS_CONNECT_DATABASE_URL: databaseUrl("restored_relay"),
+        WS_CONNECT_TEAM_HOST_SIGNING_KEY_FILE: targetKey,
+      };
+      output(
+        command(
+          process.execPath,
+          [relayCli, "bootstrap-admin", "test-admin", "--password-stdin"],
+          sourceEnv,
+          NodeCrypto.randomBytes(24).toString("hex") + "\n",
+        ),
+        "bootstrap fixture admin",
+      );
+      sql(
+        "source_relay",
+        `
+        INSERT INTO ws_connect_sessions (user_id, token_digest, expires_at)
+        SELECT user_id, repeat('1', 64), '2100-01-01' FROM ws_connect_users
+      `,
+      );
+
+      let encryption: string[];
+      let decryption: string[];
+      if (mode === "recipient") {
+        const identity = NodePath.join(directory, "age-identity");
+        const recipients = NodePath.join(directory, "age-recipients");
+        output(command("age-keygen", ["-o", identity]), "fixture age identity generation");
+        NodeFS.writeFileSync(
+          recipients,
+          output(command("age-keygen", ["-y", identity]), "fixture recipient derivation") + "\n",
+        );
+        encryption = ["--recipient-file", recipients];
+        decryption = ["--identity-file", identity];
+      } else {
+        const passphrase = NodePath.join(directory, "age-passphrase");
+        NodeFS.writeFileSync(passphrase, NodeCrypto.randomBytes(24).toString("hex") + "\n", {
+          mode: 0o600,
+        });
+        encryption = decryption = ["--passphrase-file", passphrase];
+      }
+
+      const backups = NodePath.join(directory, "archives");
+      NodeFS.mkdirSync(backups);
+      const runBackup = (dir: string) =>
+        output(
+          command(backupScript, ["backup", ...encryption, "--output-dir", dir], sourceEnv),
+          "backup",
+        );
+      const archive = runBackup(backups);
+      expect(NodeFS.lstatSync(archive).mode & 0o777).toBe(0o600);
+      output(command(backupScript, ["verify", archive, ...decryption]), "verify");
+      const restore = (env = targetEnv, ...options: string[]) =>
+        command(backupScript, ["restore", archive, ...decryption, ...options], env);
+
+      if (mode === "recipient") {
+        const nonempty = restore({
+          ...targetEnv,
+          WS_CONNECT_DATABASE_URL: sourceEnv.WS_CONNECT_DATABASE_URL,
+        });
+        expect(nonempty.status).toBe(1);
+        expect(nonempty.stderr).toContain("already contains tables");
+
+        yield* Effect.gen(function* () {
+          const db = yield* RelayDb.RelayDb;
+          yield* db.$client.withTransaction(
+            Effect.sync(() => {
+              const connected = restore();
+              expect(connected.status).toBe(1);
+              expect(connected.stderr).toContain("relay is connected");
+            }),
+          );
+        }).pipe(Effect.provide(Database.layer(Redacted.make(targetEnv.WS_CONNECT_DATABASE_URL))));
+
+        sql(
+          "source_relay",
+          `
+          UPDATE drizzle.__drizzle_migrations SET hash = repeat('0', 64)
+          WHERE id = (SELECT max(id) FROM drizzle.__drizzle_migrations)
+        `,
+        );
+        const unknownBackups = NodePath.join(directory, "unknown-archives");
+        NodeFS.mkdirSync(unknownBackups);
+        const unknown = command(
+          backupScript,
+          ["restore", runBackup(unknownBackups), ...decryption],
+          targetEnv,
+        );
+        expect(unknown.status).toBe(1);
+        expect(unknown.stderr).toContain("unknown relay migration");
+      }
+
+      makeKey(targetKey);
+      const keyExists = restore();
+      expect(keyExists.status).toBe(1);
+      expect(keyExists.stderr).toContain("signing key already exists");
+      expect(
+        sql("restored_relay", "SELECT count(*) FROM pg_tables WHERE schemaname = 'public'"),
+      ).toBe("0");
+
+      const restored = output(
+        restore(targetEnv, "--force", ...(mode === "passphrase" ? ["--purge-sessions"] : [])),
+        "restore",
+      );
+      expect(restored).toContain("WS_CONNECT_PORT='9090'");
+      expect(restored).not.toContain("WS_CONNECT_DATABASE_URL");
+      expect(NodeFS.lstatSync(targetKey).mode & 0o777).toBe(0o600);
+      expect(sql("restored_relay", "SELECT username FROM ws_connect_users")).toBe("test-admin");
+      expect(sql("restored_relay", "SELECT count(*) FROM ws_connect_sessions")).toBe(
+        mode === "passphrase" ? "0" : "1",
+      );
+      expect(NodeFS.readFileSync(targetKey).equals(NodeFS.readFileSync(sourceKey))).toBe(true);
+    }),
+);

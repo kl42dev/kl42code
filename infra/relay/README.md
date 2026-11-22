@@ -121,6 +121,35 @@ Each shared host also needs an approved HTTPS origin reachable by its members, w
 upgrades forwarded to T3. Members exchange relay assertions directly on that host.
 [Share a server in WS Connect](../../docs/user/remote-access.md#share-a-server-in-ws-connect)
 
+### Backup and restore
+
+Run these commands from `infra/relay` as the relay OS user with `age` and compatible PostgreSQL
+client tools installed.
+For backup, load the relay's database URL, signing key path, issuer and listener configuration
+into the environment. The backup includes the whole database and the Team Host signing key.
+Keep the age identity off the backup host and use only archives you trust.
+
+```sh
+./scripts/ws-connect-backup.sh backup --recipient-file /path/to/recipients.txt --output-dir /path/to/backups
+./scripts/ws-connect-backup.sh verify /path/to/backup.tar.gz.age --identity-file /path/to/identity.txt
+./scripts/ws-connect-backup.sh restore /path/to/backup.tar.gz.age --identity-file /path/to/identity.txt --purge-sessions
+```
+
+Passphrase mode uses `--passphrase-file /path/to/passphrase` in place of the age key file flags.
+It requires `expect` and an owner-only file containing one passphrase line. Verification works
+offline. Before restoring, stop the relay and point `WS_CONNECT_DATABASE_URL` at an empty
+database and `WS_CONNECT_TEAM_HOST_SIGNING_KEY_FILE` at the destination. Use `--force` to replace
+an existing signing key. Use `--purge-sessions` after an incident or when restoring an older
+snapshot that could revive sessions. Apply the configuration printed on success, keeping the
+archived issuer, before restarting the relay.
+
+To recover a forgotten administrator password, pipe one new password line to the relay-host CLI.
+The command ends all sessions for that administrator.
+
+```sh
+vp run self-hosted:reset-admin-password -- admin-username --password-stdin < /path/to/private-password-file
+```
+
 ## Hosted Worker deployment
 
 The relay deploys with the Alchemy CLI (`vp run --filter t3code-relay deploy` is `alchemy deploy`
