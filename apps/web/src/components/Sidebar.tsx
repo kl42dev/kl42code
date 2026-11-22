@@ -286,13 +286,16 @@ import {
 import { SidebarContent, SidebarGroup, useSidebar } from "./ui/sidebar";
 import {
   buildModeOlderSettledScopes,
+  dateFromLocalCalendarDayKey,
   filterChatViewThreads,
   groupChatThreadsByDate,
   isCodeViewThread,
   isDraftInSidebarMode,
+  localCalendarDayKey,
   resolveSidebarModeForListedThread,
   resolveSidebarModeForThread,
   shouldHideScratchProjectInCodeView,
+  type ChatDateGroup,
   type ChatThreadClassificationContext,
 } from "@t3tools/client-runtime/state/chat-mode";
 import { useSidebarMode, useStartChat, useSyncSidebarModeForRoute } from "../hooks/useChatMode";
@@ -486,6 +489,7 @@ function routeThreadOnly(
 
 // Separate hooks cache maps independently of later Sidebar hooks and preserve dnd-kit inputs.
 function useSidebarThreads(input: {
+  readonly enabled: boolean;
   readonly projectScopeKey: string | null;
   readonly scopedProjectKeys: ReadonlySet<string> | null;
   readonly olderSettledScopes: ReadonlyArray<OlderSettledScope>;
@@ -503,19 +507,21 @@ function useSidebarThreads(input: {
   readonly sidebarGroups: SidebarGroupsState | null;
 }) {
   const {
+    enabled,
     projectScopeKey,
     scopedProjectKeys,
     olderSettledScopes: codeOlderSettledScopes,
     serverConfigs,
     connectedEnvironmentIds,
     optimisticDrop,
-    threads,
+    threads: rawThreads,
     delegatedUnderParent,
     routeRowThreadKey,
     folderGroups,
     keepEmptyFolders: keepEmpty,
     sidebarGroups,
   } = input;
+  const threads = enabled ? rawThreads : EMPTY_THREADS;
   // Folders already separate the work, so boring mode has no Working shelf.
   const workingShelfEnabled =
     useClientSettings((s) => s.sidebarWorkingShelfEnabled) && folderGroups === null;
@@ -586,14 +592,17 @@ function useSidebarThreads(input: {
   const workingThreads = grouping?.working.ungrouped ?? partition.workingThreads;
   // Older settled threads load in pages; the shelf lists them only as far as they are loaded.
   const olderSettledShelf = useOlderSettledShelf({
-    scopes: codeOlderSettledScopes,
-    expanded: settledShelfExpanded,
+    scopes: enabled ? codeOlderSettledScopes : EMPTY_OLDER_SETTLED_SCOPES,
+    expanded: enabled && settledShelfExpanded,
     visibleCount: settledVisibleCount,
   });
-  const listedSettledThreads = settledThreads.filter(olderSettledShelf.isListed);
+  const listedSettledThreads = enabled
+    ? settledThreads.filter(olderSettledShelf.isListed)
+    : EMPTY_THREADS;
   useOlderSettledShelfGrowth(olderSettledShelf, listedSettledThreads);
-  const settledCount =
-    settledThreads.length + olderSettledShelf.unloadedCount(partition.visibleThreads);
+  const settledCount = enabled
+    ? settledThreads.length + olderSettledShelf.unloadedCount(partition.visibleThreads)
+    : 0;
   const visibleSettledThreads = (() => {
     const visible = listedSettledThreads.slice(0, settledVisibleCount);
     if (
@@ -979,6 +988,10 @@ function isOptimisticDropReleased(input: {
 
 const CHAT_INITIAL_VISIBLE_COUNT = 50;
 const CHAT_PAGE_COUNT = 50;
+const EMPTY_OLDER_SETTLED_SCOPES: ReadonlyArray<OlderSettledScope> = [];
+const EMPTY_CHAT_DATE_GROUPS: ReadonlyArray<ChatDateGroup<EnvironmentThreadShell>> = [];
+const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
+const EMPTY_SECTION_MAP: ReadonlyMap<string, SidebarSection> = new Map();
 
 function useChatSidebarThreads(input: {
   readonly enabled: boolean;
@@ -998,33 +1011,43 @@ function useChatSidebarThreads(input: {
   const nowMinute = useNowMinute();
   const language = useClientSettings((s) => s.language);
   const [visibleCount, setVisibleCount] = useState(CHAT_INITIAL_VISIBLE_COUNT);
-  const chatThreads = filterChatViewThreads(threads, context, delegatedUnderParent);
+  const chatThreads = enabled
+    ? filterChatViewThreads(threads, context, delegatedUnderParent)
+    : EMPTY_THREADS;
   const snoozeWakeClock = useSnoozeWakeClock(chatThreads);
   const snoozeNow = snoozeWakeClock ?? `${nowMinute}:00.000Z`;
-  const loadedEnvironmentIds = new Set(context.serverConfigByEnvironmentId.keys());
-  const { settledThreadKeys, snoozedThreadKeys, sectionByThreadKey } = buildChatSidebarThreadStates(
-    {
-      threads: chatThreads,
-      loadedEnvironmentIds,
-      now: snoozeNow,
-    },
-  );
+  const loadedEnvironmentIds = enabled ? new Set(context.serverConfigByEnvironmentId.keys()) : null;
+  const chatThreadStates =
+    enabled && loadedEnvironmentIds !== null
+      ? buildChatSidebarThreadStates({
+          threads: chatThreads,
+          loadedEnvironmentIds,
+          now: snoozeNow,
+        })
+      : {
+          settledThreadKeys: EMPTY_STRING_SET,
+          snoozedThreadKeys: EMPTY_STRING_SET,
+          sectionByThreadKey: EMPTY_SECTION_MAP,
+        };
+  const { settledThreadKeys, snoozedThreadKeys, sectionByThreadKey } = chatThreadStates;
   const olderSettled = useOlderSettledShelf({
-    scopes: chatOlderSettledScopes,
+    scopes: enabled ? chatOlderSettledScopes : EMPTY_OLDER_SETTLED_SCOPES,
     expanded: enabled,
     visibleCount,
   });
   useOlderSettledShelfGrowth(olderSettled, chatThreads);
   const locale = language === "system" ? undefined : language;
-  const nowDate = new Date(Date.parse(`${nowMinute}:00.000Z`));
+  const localDayKey = enabled
+    ? localCalendarDayKey(new Date(Date.parse(`${nowMinute}:00.000Z`)))
+    : "";
   const dateGroups = enabled
-    ? groupChatThreadsByDate(chatThreads, nowDate, {
+    ? groupChatThreadsByDate(chatThreads, dateFromLocalCalendarDayKey(localDayKey), {
         ...(locale !== undefined ? { locale } : {}),
         resolve: messages,
       })
-    : [];
-  const orderedThreads = dateGroups.flatMap((group) => group.threads);
-  const unloadedCount = olderSettled.unloadedCount(chatThreads);
+    : EMPTY_CHAT_DATE_GROUPS;
+  const orderedThreads = enabled ? dateGroups.flatMap((group) => group.threads) : EMPTY_THREADS;
+  const unloadedCount = enabled ? olderSettled.unloadedCount(chatThreads) : 0;
   return {
     chatThreads,
     dateGroups,
@@ -1481,9 +1504,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const chatScratchProjectRefs = projects
     .filter((project) => shouldHideScratchProjectInCodeView(project, chatClassificationContext))
     .map((project) => scopeProjectRef(project.environmentId, project.id));
-  const codeListedThreads = listedThreads.filter((thread) =>
-    isCodeViewThread(thread, chatClassificationContext),
-  );
+  const codeListedThreads = isChatMode
+    ? EMPTY_THREADS
+    : listedThreads.filter((thread) => isCodeViewThread(thread, chatClassificationContext));
   const routeModeResolution =
     routeTarget?.kind === "server" && routeThreadRef !== null
       ? resolveSidebarModeForListedThread(routeThreadRef, threads, chatClassificationContext)
@@ -1715,19 +1738,23 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     }
   };
 
-  const codeOlderSettledScopes = buildModeOlderSettledScopes({
-    mode: "code",
-    environmentIds: [...serverConfigs.keys()],
-    projects,
-    selectedProjectKeys: scopedProjectKeys,
-    context: chatClassificationContext,
-  });
-  const chatOlderSettledScopes = buildModeOlderSettledScopes({
-    mode: "chat",
-    environmentIds: [...serverConfigs.keys()],
-    projects,
-    context: chatClassificationContext,
-  });
+  const codeOlderSettledScopes = isChatMode
+    ? EMPTY_OLDER_SETTLED_SCOPES
+    : buildModeOlderSettledScopes({
+        mode: "code",
+        environmentIds: [...serverConfigs.keys()],
+        projects,
+        selectedProjectKeys: scopedProjectKeys,
+        context: chatClassificationContext,
+      });
+  const chatOlderSettledScopes = !isChatMode
+    ? EMPTY_OLDER_SETTLED_SCOPES
+    : buildModeOlderSettledScopes({
+        mode: "chat",
+        environmentIds: [...serverConfigs.keys()],
+        projects,
+        context: chatClassificationContext,
+      });
 
   const {
     workingShelfEnabled,
@@ -1769,6 +1796,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     groupedThreadKeys,
     toggleGroup,
   } = useSidebarThreads({
+    enabled: !isChatMode,
     projectScopeKey,
     scopedProjectKeys,
     olderSettledScopes: codeOlderSettledScopes,

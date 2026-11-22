@@ -1,8 +1,12 @@
 import {
   buildModeOlderSettledScopes,
+  dateFromLocalCalendarDayKey,
   filterChatViewThreads,
+  groupChatThreadsByDate,
   isCodeViewThread,
   isDraftInSidebarMode,
+  localCalendarDayKey,
+  type ChatDateGroup,
   type ChatThreadClassificationContext,
 } from "@t3tools/client-runtime/state/chat-mode";
 import type {
@@ -30,6 +34,7 @@ const EMPTY_PENDING: ReadonlyArray<PendingNewTask> = [];
 const EMPTY_ITEMS: ReadonlyArray<ThreadListV2ListItem> = [];
 const EMPTY_KEY_SET: ReadonlySet<string> = new Set();
 const EMPTY_MATCHES: ReadonlyMap<string, unknown> = new Map();
+const EMPTY_DATE_GROUPS: ReadonlyArray<ChatDateGroup<EnvironmentThreadShell>> = [];
 
 export interface MobileThreadListFooter {
   readonly hiddenCount: number;
@@ -112,12 +117,25 @@ export function useMobileChatThreadList(input: {
       : Math.max(0, listedChatThreads.length - visibleChatThreads.length) +
         olderSettledShelf.unloadedCount(chatThreads);
 
+  const localDayKey = input.enabled ? localCalendarDayKey(new Date(input.now)) : "";
+  const preGrouped = useMemo(
+    () =>
+      input.enabled
+        ? groupChatThreadsByDate(visibleChatThreads, dateFromLocalCalendarDayKey(localDayKey), {
+            ...(input.locale !== undefined ? { locale: input.locale } : {}),
+            resolve: m,
+          })
+        : EMPTY_DATE_GROUPS,
+    [input.enabled, input.locale, localDayKey, m, visibleChatThreads],
+  );
+
   const built = useMemo(
     () =>
       input.enabled
         ? buildChatThreadListV2Items(
             {
               threads: visibleChatThreads,
+              preGrouped,
               now: input.now,
               ...(input.locale !== undefined ? { locale: input.locale } : {}),
               searchQuery: input.searchQuery,
@@ -139,6 +157,7 @@ export function useMobileChatThreadList(input: {
       input.settlementEnvironmentIds,
       input.snoozeEnvironmentIds,
       m,
+      preGrouped,
       visibleChatThreads,
     ],
   );

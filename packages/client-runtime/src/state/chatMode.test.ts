@@ -13,11 +13,13 @@ import {
   canStartChatOnEnvironment,
   classifyChatDateBucket,
   environmentOffersChatSetting,
+  filterChatDateGroups,
   filterChatViewThreads,
   groupChatThreadsByDate,
   isChatViewThread,
   isCodeViewThread,
   isDraftInSidebarMode,
+  localCalendarDayKey,
   nextSidebarRouteSyncDecision,
   resolvePrimaryChatEnvironment,
   resolveSidebarModeForListedThread,
@@ -668,6 +670,25 @@ describe("chatMode", () => {
         ["earlier-this-week", "Earlier this week", [ThreadId.make("earlier-week")]],
         ["month:2026-10", "October", [ThreadId.make("october")]],
         ["month:2025-12", "December 2025", [ThreadId.make("old-year")]],
+      ]);
+
+      // Local day key stays stable across minute ticks and changes at local midnight.
+      expect(localCalendarDayKey(localDate(2026, 10, 20, 12, 0))).toBe(
+        localCalendarDayKey(localDate(2026, 10, 20, 12, 1)),
+      );
+      expect(localCalendarDayKey(localDate(2026, 10, 20, 23, 59))).not.toBe(
+        localCalendarDayKey(localDate(2026, 10, 21, 0, 0)),
+      );
+
+      // Filtering pre-grouped chats preserves displayed order and drops empty buckets.
+      const filtered = filterChatDateGroups(
+        groups,
+        (thread) =>
+          thread.id === ThreadId.make("today-early") || thread.id === ThreadId.make("october"),
+      );
+      expect(filtered.map((group) => [group.key, group.threads.map((t) => t.id)])).toEqual([
+        ["today", [ThreadId.make("today-early")]],
+        ["month:2026-10", [ThreadId.make("october")]],
       ]);
     });
   });

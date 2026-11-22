@@ -581,6 +581,41 @@ function formatChatDateGroupLabel(
   }
 }
 
+export function localCalendarDayKey(date: Date): string {
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+}
+
+/** Local noon for a `YYYY-MM-DD` key, keeping calendar-day bucketing invariant to minute ticks. */
+export function dateFromLocalCalendarDayKey(dayKey: string): Date {
+  const [yearRaw, monthRaw, dayRaw] = dayKey.split("-");
+  const year = Number(yearRaw);
+  const month = Number(monthRaw);
+  const day = Number(dayRaw);
+  if (!Number.isFinite(year) || !Number.isFinite(month) || !Number.isFinite(day)) {
+    return DateTime.toDate(DateTime.makeUnsafe(0));
+  }
+  const iso = `${String(year).padStart(4, "0")}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}T12:00:00`;
+  return DateTime.toDate(DateTime.makeUnsafe(Date.parse(iso)));
+}
+
+export function filterChatDateGroups<TThread>(
+  groups: ReadonlyArray<ChatDateGroup<TThread>>,
+  predicate: (thread: TThread) => boolean,
+): ReadonlyArray<ChatDateGroup<TThread>> {
+  const filtered: ChatDateGroup<TThread>[] = [];
+  for (const group of groups) {
+    const threads = group.threads.filter(predicate);
+    if (threads.length > 0) {
+      filtered.push({
+        key: group.key,
+        label: group.label,
+        threads,
+      });
+    }
+  }
+  return filtered;
+}
+
 export function groupChatThreadsByDate<
   TThread extends Pick<
     EnvironmentThreadShell,

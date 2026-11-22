@@ -2116,4 +2116,36 @@ describe("buildChatThreadListV2Items settled and snoozed state", () => {
     expect(byId.get(snoozed.id)?.item).toMatchObject({ variant: "slim", snoozed: true });
     expect(byId.get(snoozed.id)?.snoozeWakeLabelText).toBeTruthy();
   });
+
+  it("reuses pre-grouped date buckets during search filtering without re-sorting", () => {
+    const first = makeThread({
+      id: ThreadId.make("chat-first"),
+      title: "Alpha notes",
+      createdAt: "2026-06-02T00:00:00.000Z",
+    });
+    const second = makeThread({
+      id: ThreadId.make("chat-second"),
+      title: "Other topic",
+      createdAt: "2026-06-01T00:00:00.000Z",
+    });
+    const preGrouped = [{ key: "today" as const, label: "Cached Today", threads: [first, second] }];
+    const secondMatchKey = threadSearchMatchKey({ environmentId, threadId: second.id });
+    const firstMatchKey = threadSearchMatchKey({ environmentId, threadId: first.id });
+
+    const built = buildChatThreadListV2Items({
+      threads: [first, second],
+      preGrouped,
+      now: NOW,
+      searchQuery: "alpha",
+      matchedThreadKeys: new Set([secondMatchKey]),
+    });
+
+    expect(built.items[0]).toMatchObject({ type: "v2-date-header", label: "Cached Today" });
+    const threadIds = built.items.flatMap((entry) =>
+      entry.type === "v2-thread" ? [entry.item.thread.id] : [],
+    );
+    expect(threadIds).toEqual([first.id, second.id]);
+    expect(built.contentOnlyThreadKeys.has(secondMatchKey)).toBe(true);
+    expect(built.contentOnlyThreadKeys.has(firstMatchKey)).toBe(false);
+  });
 });

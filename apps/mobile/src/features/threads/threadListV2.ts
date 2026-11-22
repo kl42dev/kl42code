@@ -13,7 +13,11 @@ import {
   hasUnseenRunFailure,
   type SnoozePreset,
 } from "@t3tools/client-runtime/state/thread-settled";
-import { groupChatThreadsByDate } from "@t3tools/client-runtime/state/chat-mode";
+import {
+  filterChatDateGroups,
+  groupChatThreadsByDate,
+  type ChatDateGroup,
+} from "@t3tools/client-runtime/state/chat-mode";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import { resolveThreadProviderStack } from "@t3tools/client-runtime/state/models";
 import {
@@ -1150,6 +1154,8 @@ export function buildThreadListV2Items(input: {
 export function buildChatThreadListV2Items(
   input: {
     readonly threads: ReadonlyArray<EnvironmentThreadShell>;
+    /** Pre-sorted date groups cached by local day so search edits filter in place without re-sorting. */
+    readonly preGrouped?: ReadonlyArray<ChatDateGroup<EnvironmentThreadShell>>;
     readonly now: string;
     readonly locale?: string;
     readonly searchQuery: string;
@@ -1167,38 +1173,31 @@ export function buildChatThreadListV2Items(
   const nowDate = new Date(input.now);
   const nowMs = Number.isNaN(nowDate.getTime()) ? 0 : nowDate.getTime();
   const contentOnlyThreadKeys = new Set<string>();
-  const matchingThreads =
+  const baseGroups =
+    input.preGrouped ??
+    groupChatThreadsByDate(input.threads, nowDate, {
+      ...(input.locale !== undefined ? { locale: input.locale } : {}),
+      resolve,
+    });
+  const groups =
     query.length > 0
-      ? (() => {
-          const ranked = rankSearchItems(input.threads, (thread, options) =>
+      ? filterChatDateGroups(baseGroups, (thread) => {
+          const titleMatched =
             scoreThreadSearch(query, threadSearchSubject(thread, null), nowMs, {
-              ...options,
               picks: false,
-            }),
-          ).map(({ item }) => item);
-          const rankedSet = new Set(ranked);
-          const threadByKey = new Map(
-            input.threads.map((thread) => [
-              threadSearchMatchKey({ environmentId: thread.environmentId, threadId: thread.id }),
-              thread,
-            ]),
-          );
-          const contentOnly: EnvironmentThreadShell[] = [];
-          for (const key of input.matchedThreadKeys ?? []) {
-            const thread = threadByKey.get(key);
-            if (thread && !rankedSet.has(thread)) {
-              contentOnlyThreadKeys.add(key);
-              contentOnly.push(thread);
-            }
+            }) !== null;
+          if (titleMatched) return true;
+          const matchKey = threadSearchMatchKey({
+            environmentId: thread.environmentId,
+            threadId: thread.id,
+          });
+          if (input.matchedThreadKeys?.has(matchKey)) {
+            contentOnlyThreadKeys.add(matchKey);
+            return true;
           }
-          return [...ranked, ...contentOnly];
-        })()
-      : input.threads;
-
-  const groups = groupChatThreadsByDate(matchingThreads, nowDate, {
-    ...(input.locale !== undefined ? { locale: input.locale } : {}),
-    resolve,
-  });
+          return false;
+        })
+      : baseGroups;
   const snoozePresetMinute = `${input.now.slice(0, 16)}:00.000Z`;
   const listItems: ThreadListV2ListItem[] = [];
   for (const group of groups) {
