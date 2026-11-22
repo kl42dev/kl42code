@@ -104,7 +104,7 @@ vi.mock(import("./chat/composerEventScope"), () => ({
   }),
 }));
 vi.mock(import("./chat/ThreadDetailsPrRows"), () => ({ ThreadDetailsThreadPrRows: () => <></> }));
-vi.mock(import("./chat/ThreadDetailsIssueRows"), () => ({ ThreadDetailsIssueRows: () => null }));
+vi.mock(import("./chat/ThreadDetailsIssueRows"), () => ({ ThreadDetailsIssueRows: () => <></> }));
 vi.mock(import("./ThreadStatusIndicators"), () => ({
   useThreadDisplayedPullRequest: (() => ({
     currentLink: null,
