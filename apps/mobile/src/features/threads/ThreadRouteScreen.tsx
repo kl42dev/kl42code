@@ -954,16 +954,17 @@ function ThreadRouteContent({
     );
   }
 
+  const canOpenAgentInspector = selectedThreadCreation === null;
   const inspectorMode = (() => {
     if (previewTarget) return "preview";
+    const chosenMode =
+      chosenInspectorMode === "agent" && !canOpenAgentInspector ? null : chosenInspectorMode;
     const mode =
-      renderInspector === undefined
-        ? chosenInspectorMode === "route"
+      chosenMode === "route" || chosenMode === null
+        ? renderInspector === undefined
           ? null
-          : chosenInspectorMode
-        : chosenInspectorMode === null || chosenInspectorMode === "route"
-          ? "route"
-          : chosenInspectorMode;
+          : "route"
+        : chosenMode;
     return mode === "files" && selectedThreadCwd === null ? null : mode;
   })();
   const serverConfig = routeEnvironmentRuntime?.serverConfig ?? null;
@@ -971,7 +972,7 @@ function ThreadRouteContent({
     sendUnavailable:
       !canOperateThread ||
       routeConnectionState !== "connected" ||
-      selectedThreadCreation !== null ||
+      !canOpenAgentInspector ||
       selectedThread.latestUserMessageAt == null ||
       selectedThread.archivedAt !== null ||
       isProviderNativeSubagentThread(selectedThread.source) ||
@@ -1013,9 +1014,7 @@ function ThreadRouteContent({
                 threadCwd={selectedThreadCwd}
                 inspectorMode={inspectorMode}
                 onOpenFilesInspector={handleOpenFilesInspector}
-                onOpenAgentInspector={
-                  selectedThreadCreation === null ? handleOpenAgentInspector : undefined
-                }
+                onOpenAgentInspector={canOpenAgentInspector ? handleOpenAgentInspector : undefined}
                 onReturnToThread={onReturnToThread}
               />
             )
