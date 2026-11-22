@@ -49,9 +49,6 @@ function teamHostDescriptor(
       teamHostAccess: TEAM_HOST_ACCESS_VERSION,
       connectionProbe: true,
       repositoryIdentity: environment.capabilities.repositoryIdentity,
-      ...(environment.capabilities.threadInstructionsRead === undefined
-        ? {}
-        : { threadInstructionsRead: environment.capabilities.threadInstructionsRead }),
       shellThreadFamilies: true,
       shellOlderSettled: true,
     },

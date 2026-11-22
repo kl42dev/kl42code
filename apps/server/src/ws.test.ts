@@ -1234,11 +1234,7 @@ it.effect.each(["expiry", "unlink", "standalone session revoke"] as const)(
       );
       const config = decodeSocketExit(yield* rpc("config", WS_METHODS.serverGetConfig)).exit;
       assert.nestedPropertyVal(config, "value.environment.capabilities.teamHostAccess", 1);
-      assert.nestedPropertyVal(
-        config,
-        "value.environment.capabilities.threadInstructionsRead",
-        true,
-      );
+      assert.notNestedProperty(config, "value.environment.capabilities.threadInstructionsRead");
       assert.notNestedProperty(config, "value.directEndpoints");
       assert.notNestedProperty(config, "value.settings.providerInstances.codex.env");
       assert.equal(

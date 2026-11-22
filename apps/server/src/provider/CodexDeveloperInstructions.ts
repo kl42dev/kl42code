@@ -1,5 +1,6 @@
 import type { V2TurnStartParams__AdditionalContextEntry } from "effect-codex-app-server/schema";
 import {
+  T3_INSTRUCTION_DRIVERS,
   t3InstructionSections,
   t3RuntimePrompt,
 } from "@t3tools/provider-core/server/orchestrationInstructions";
@@ -33,7 +34,7 @@ export function buildCodexAdditionalContext(
   hasT3Mcp = true,
 ): Record<string, V2TurnStartParams__AdditionalContextEntry> {
   const sections = t3InstructionSections({
-    driver: "codex",
+    driver: T3_INSTRUCTION_DRIVERS.codex,
     hasT3Mcp,
     ...normalizeAvailability(toolsAvailable),
     ...runtime,

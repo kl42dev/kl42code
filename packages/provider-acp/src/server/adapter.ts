@@ -116,6 +116,8 @@ import {
 } from "./sessionConfig.ts";
 import * as AcpSessionRuntime from "./AcpSessionRuntime.ts";
 import {
+  type T3InstructionDriver,
+  type T3InstructionOverrides,
   t3AcpPromptWithInstructions,
   t3InstructionSections,
   t3RuntimePrompt,
@@ -409,7 +411,7 @@ export interface AcpAdapterV2Flavor {
     text: string,
     turnInput: ProviderAdapter.ProviderAdapterV2TurnInput,
   ) => Effect.Effect<string, never, ChildProcessSpawner.ChildProcessSpawner>;
-  readonly driver: ProviderDriverKind;
+  readonly driver: T3InstructionDriver;
   readonly capabilities: OrchestrationV2ProviderCapabilities;
   readonly supportsNativeGoals?: Effect.Effect<boolean>;
   readonly clientCapabilitiesMeta?: NonNullable<
@@ -2014,6 +2016,48 @@ function shouldPersistToolUpdate(
     skipped + 1 >= TOOL_UPDATE_PERSIST_EVERY;
   context.toolUpdatesSkipped.set(key, persist ? 0 : skipped + 1);
   return persist;
+}
+
+export function buildAcpPromptInstructions(input: {
+  readonly driver: T3InstructionDriver;
+  readonly overrides: T3InstructionOverrides;
+  readonly prompt: string;
+  readonly isNativeSlashCommand: boolean;
+  readonly trimPrompt: boolean;
+  readonly state: T3AcpInstructionState;
+  readonly previousState: T3AcpInstructionState | undefined;
+  readonly previousRuntime: string | undefined;
+  readonly compacted: boolean;
+  readonly model: string;
+  readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
+}) {
+  const sections = t3InstructionSections({
+    driver: input.driver,
+    ...input.overrides,
+    ...input.state,
+    device: input.state.hasDeviceTools,
+    model: input.model,
+    runtimePolicy: input.runtimePolicy,
+  });
+  const text = t3AcpPromptWithInstructions(
+    {
+      prompt: input.prompt,
+      state: input.state,
+      ...(input.previousState === undefined || input.compacted
+        ? {}
+        : { previousState: input.previousState }),
+    },
+    sections,
+  );
+  const runtime = t3RuntimePrompt(sections);
+  // The agent retains its own history, so repeat the runtime block on compaction or when it changes.
+  const sendRuntime =
+    !input.isNativeSlashCommand && (input.compacted || input.previousRuntime !== runtime);
+  return {
+    promptText: input.trimPrompt ? text.trim() : text,
+    instructionState: text === input.prompt ? undefined : input.state,
+    runtimeInstructions: sendRuntime ? runtime : undefined,
+  };
 }
 
 export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
@@ -8992,31 +9036,27 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           // while the prompt is prepared still resends the notes in this prompt.
           const previousInstructionState = (yield* Ref.get(promptInstructionStates)).get(sessionId);
           const compactionMarker = (yield* Ref.get(compactionMarkers)).get(sessionId);
-          const sections = t3InstructionSections({
+          const overrides = yield* instructionOverrides;
+          const {
+            promptText,
+            instructionState: sentInstructionState,
+            runtimeInstructions,
+          } = buildAcpPromptInstructions({
             driver,
-            ...(yield* instructionOverrides),
-            ...instructionState,
-            device: instructionState.hasDeviceTools,
+            overrides,
+            prompt: messageText,
+            isNativeSlashCommand,
+            trimPrompt: flavor.buildAttachmentPrompt !== undefined,
+            state: instructionState,
+            previousState: previousInstructionState,
+            previousRuntime:
+              !isNativeSlashCommand && compactionMarker === undefined
+                ? (yield* Ref.get(promptRuntimeInstructions)).get(sessionId)
+                : undefined,
+            compacted: compactionMarker !== undefined,
             model: turnInput.modelSelection.model,
             runtimePolicy: turnInput.runtimePolicy,
           });
-          const text = t3AcpPromptWithInstructions(
-            {
-              prompt: messageText,
-              state: instructionState,
-              ...(previousInstructionState === undefined || compactionMarker !== undefined
-                ? {}
-                : { previousState: previousInstructionState }),
-            },
-            sections,
-          );
-          const runtimeInstructions = t3RuntimePrompt(sections);
-          // The agent keeps its own history, so resend only after compaction or when the text changes.
-          const sendRuntimeInstructions =
-            !isNativeSlashCommand &&
-            (compactionMarker !== undefined ||
-              (yield* Ref.get(promptRuntimeInstructions)).get(sessionId) !== runtimeInstructions);
-          const promptText = flavor.buildAttachmentPrompt ? text.trim() : text;
           const prompt: Array<EffectAcpSchema.ContentBlock> =
             promptText.length > 0 ? [{ type: "text", text: promptText }] : [];
           prompt.push(...attachmentBlocks);
@@ -9026,13 +9066,13 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               detail: "ACP turn requires non-empty text or attachments",
             });
           }
-          if (sendRuntimeInstructions) {
+          if (runtimeInstructions !== undefined) {
             prompt.push({ type: "text", text: runtimeInstructions });
           }
           return {
             prompt,
-            instructionState: text === messageText ? undefined : instructionState,
-            runtimeInstructions: sendRuntimeInstructions ? runtimeInstructions : undefined,
+            instructionState: sentInstructionState,
+            runtimeInstructions,
             compactionMarker,
           };
         });

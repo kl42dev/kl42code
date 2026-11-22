@@ -704,6 +704,30 @@ const CLEAR_PROMPT_REJECTIONS: ReadonlySet<string> = new Set([
   "SkillNotFoundError",
 ]);
 
+export function buildOpenCode2Instructions(input: {
+  readonly hasT3Mcp: boolean;
+  readonly device: boolean;
+  readonly linkedEnvironmentsEnabled: boolean | undefined;
+  readonly model: string;
+  readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
+  readonly activePrompts: string | undefined;
+}): string {
+  const { activePrompts, ...context } = input;
+  const sections = t3InstructionSections({
+    driver: OPENCODE_PROVIDER,
+    openCodeGeneration: "v2",
+    ...context,
+  });
+  return [
+    t3RuntimePrompt(sections),
+    t3OrchestrationSystemPrompt(sections),
+    sections.find(({ id }) => id === "opencode.background-wait")?.text,
+    activePrompts,
+  ]
+    .filter((part) => part !== undefined && part.length > 0)
+    .join("\n\n");
+}
+
 export const OPENCODE_2_STILL_STOPPING =
   "OpenCode is still stopping the previous turn. Send the message again in a moment.";
 const REQUEST_REPLY_TIMEOUT = "10 seconds";
@@ -4434,23 +4458,14 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         }
       }
       state.mcpRegistrationFailed = wanted !== undefined && !mcpAvailable;
-      const sections = t3InstructionSections({
-        driver: "opencode",
-        openCodeGeneration: "v2",
+      const instructions = buildOpenCode2Instructions({
         hasT3Mcp: mcpAvailable,
         device: mcpSession?.capabilities?.has("device") === true,
         linkedEnvironmentsEnabled: mcpSession?.linkedEnvironmentsEnabled,
         model: turnInput.modelSelection.model,
         runtimePolicy: turnInput.runtimePolicy,
+        activePrompts: turnInput.activePrompts,
       });
-      const instructions = [
-        t3RuntimePrompt(sections),
-        t3OrchestrationSystemPrompt(sections),
-        sections.find(({ id }) => id === "opencode.background-wait")?.text,
-        turnInput.activePrompts,
-      ]
-        .filter((part) => part !== undefined && part.length > 0)
-        .join("\n\n");
       if (instructions !== state.instructions) {
         yield* client.session.instructions.entry.put({
           sessionID: Session.ID.make(sessionId),

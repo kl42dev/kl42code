@@ -5,6 +5,7 @@ import {
   T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH,
   T3_CODE_ORCHESTRATION_INSTRUCTIONS,
   t3AcpPromptWithInstructions,
+  T3_INSTRUCTION_DRIVERS,
   t3InstructionSections,
   t3OrchestrationPrompt,
   t3OrchestrationSystemPrompt,
@@ -43,19 +44,31 @@ describe("T3 device instructions", () => {
   it("reach OpenCode and Cursor only when the session holds device access", () => {
     assert.include(
       t3OrchestrationSystemPrompt(
-        t3InstructionSections({ driver: "opencode", hasT3Mcp: true, device: true }),
+        t3InstructionSections({
+          driver: T3_INSTRUCTION_DRIVERS.opencode,
+          hasT3Mcp: true,
+          device: true,
+        }),
       ),
       T3_CODE_DEVICE_TOOL_INSTRUCTIONS,
     );
     assert.notInclude(
       t3OrchestrationSystemPrompt(
-        t3InstructionSections({ driver: "opencode", hasT3Mcp: true, device: false }),
+        t3InstructionSections({
+          driver: T3_INSTRUCTION_DRIVERS.opencode,
+          hasT3Mcp: true,
+          device: false,
+        }),
       ),
       "## T3 Code devices",
     );
     assert.isUndefined(
       t3OrchestrationSystemPrompt(
-        t3InstructionSections({ driver: "opencode", hasT3Mcp: false, device: true }),
+        t3InstructionSections({
+          driver: T3_INSTRUCTION_DRIVERS.opencode,
+          hasT3Mcp: false,
+          device: true,
+        }),
       ),
     );
 
@@ -63,7 +76,7 @@ describe("T3 device instructions", () => {
       t3OrchestrationPrompt({
         prompt: "Check the login screen.",
         sections: t3InstructionSections({
-          driver: "cursor",
+          driver: T3_INSTRUCTION_DRIVERS.cursor,
           hasT3Mcp: true,
           device: hasDeviceTools,
         }),
@@ -77,7 +90,11 @@ describe("T3 device instructions", () => {
     const laterRun = (deviceInstructionsDelivered: boolean) =>
       t3OrchestrationPrompt({
         prompt: "Check the login screen.",
-        sections: t3InstructionSections({ driver: "cursor", hasT3Mcp: true, device: true }),
+        sections: t3InstructionSections({
+          driver: T3_INSTRUCTION_DRIVERS.cursor,
+          hasT3Mcp: true,
+          device: true,
+        }),
         providerInstructionsDelivered: true,
         orchestrationDelivered: true,
         deviceInstructionsDelivered,
@@ -90,7 +107,7 @@ describe("T3 device instructions", () => {
     const providerRun = (providerInstructionsDelivered: boolean) =>
       t3OrchestrationPrompt({
         prompt: "Check the login screen.",
-        sections: t3InstructionSections({ driver: "cursor", hasT3Mcp: true }),
+        sections: t3InstructionSections({ driver: T3_INSTRUCTION_DRIVERS.cursor, hasT3Mcp: true }),
         orchestrationDelivered: true,
         deviceInstructionsDelivered: false,
         providerInstructionsDelivered,
@@ -130,7 +147,7 @@ it("only names linked environment tools when enabled", () => {
   for (const enabled of [false, true]) {
     const text = t3OrchestrationSystemPrompt(
       t3InstructionSections({
-        driver: "opencode",
+        driver: T3_INSTRUCTION_DRIVERS.opencode,
         hasT3Mcp: true,
         device: false,
         linkedEnvironmentsEnabled: enabled,

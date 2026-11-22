@@ -3,7 +3,10 @@ import {
   type ThreadId,
   type ThreadInstructionsReadResult,
 } from "@t3tools/contracts";
-import { t3InstructionSections } from "@t3tools/provider-core/server/orchestrationInstructions";
+import {
+  isT3InstructionDriver,
+  t3InstructionSections,
+} from "@t3tools/provider-core/server/orchestrationInstructions";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -68,6 +71,7 @@ const make = Effect.gen(function* () {
       providerSessionId,
     );
     const driver = adapter.driver;
+    if (!isT3InstructionDriver(driver)) return { driver, source, sections: [] };
     const providerOverrides =
       overrides ??
       (yield* adapter.readInstructionOverrides?.(modelSelection, threadId) ?? Effect.undefined);

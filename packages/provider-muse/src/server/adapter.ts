@@ -1,7 +1,6 @@
 import { MspError, type ProcessExit, type SendUserTurnOptions } from "@muse-code/sdk";
 import {
   MUSE_DEFAULT_MODEL,
-  ProviderDriverKind,
   type ModelSelection,
   type OrchestrationV2AppThread,
   type OrchestrationV2ConversationMessage,
@@ -43,6 +42,7 @@ import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import {
+  T3_INSTRUCTION_DRIVERS,
   t3InstructionSections,
   t3RuntimePrompt,
 } from "@t3tools/provider-core/server/orchestrationInstructions";
@@ -106,7 +106,7 @@ import {
 import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
 import { museItemStatus, museToolPresentation } from "./itemPresentation.ts";
 
-const MUSE_PROVIDER = ProviderDriverKind.make("muse");
+const MUSE_PROVIDER = T3_INSTRUCTION_DRIVERS.muse;
 const isOpenSessionError = Schema.is(ProviderAdapter.ProviderAdapterOpenSessionError);
 const isProtocolError = Schema.is(ProviderAdapter.ProviderAdapterProtocolError);
 
@@ -292,6 +292,14 @@ const TOOLS_WITH_NATIVE_ROWS = new Set(["write_todos", "request_user_input", "wo
 const MODEL_OUTPUT_KINDS = new Set(["agentMessage", "reasoning", "toolCall"]);
 const responseAnswerSchema = Schema.Union([Schema.String, Schema.Array(Schema.String)]);
 
+export function buildMuseRuntimePrompt(input: {
+  readonly model: string | undefined;
+  readonly reasoningEffort: string | undefined;
+  readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
+}): string {
+  return t3RuntimePrompt(t3InstructionSections({ driver: MUSE_PROVIDER, ...input }));
+}
+
 export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
   options: MuseAdapterV2Options,
 ) {
@@ -307,14 +315,13 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
       detail,
       ...(payload === undefined ? {} : { payload }),
     });
-  const resolveModel = Effect.fn("MuseAdapter.resolveModel")(function* (selection: ModelSelection) {
+  // The turn or instruction read already supplies a span for these catalog lookups.
+  const resolveModel = Effect.fnUntraced(function* (selection: ModelSelection) {
     if (selection.model !== MUSE_DEFAULT_MODEL) return selection.model;
     const catalog = options.modelCatalog ? yield* options.modelCatalog : [];
     return catalog.find((model) => model.isDefault && !model.isCustom)?.slug;
   });
-  const selectionEffort = Effect.fn("MuseAdapter.selectionEffort")(function* (
-    selection: ModelSelection,
-  ) {
+  const selectionEffort = Effect.fnUntraced(function* (selection: ModelSelection) {
     const catalog = options.modelCatalog ? yield* options.modelCatalog : [];
     const model = yield* resolveModel(selection);
     const selected = getModelSelectionStringOptionValue(selection, "reasoningEffort");
@@ -2209,14 +2216,11 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
                 input: [
                   {
                     type: "text",
-                    text: t3RuntimePrompt(
-                      t3InstructionSections({
-                        driver: "muse",
-                        model: session.model ?? undefined,
-                        reasoningEffort: effort,
-                        runtimePolicy: turnInput.runtimePolicy,
-                      }),
-                    ),
+                    text: buildMuseRuntimePrompt({
+                      model: session.model ?? undefined,
+                      reasoningEffort: effort,
+                      runtimePolicy: turnInput.runtimePolicy,
+                    }),
                   },
                   ...(sendActivePrompts === undefined
                     ? []

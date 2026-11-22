@@ -4,6 +4,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import {
+  defaultInstanceIdForDriver,
   EnvironmentId,
   MessageId,
   type ModelSelection,
@@ -22,6 +23,7 @@ import {
   type ProviderSessionId,
   RunId,
   ThreadId,
+  ThreadInstructionsReadError,
   TurnItemId,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
@@ -49,6 +51,7 @@ import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderS
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { CLAUDE_PROVIDER } from "./Adapters/ClaudeAdapterV2.ts";
 import {
   CodexProviderCapabilitiesV2,
   normalizeCodexThreadLoadModelSelection,
@@ -69,6 +72,7 @@ import * as RuntimePolicy from "./RuntimePolicy.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as CommandOutputHub from "./CommandOutputHub.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import { T3_INSTRUCTION_DRIVERS } from "@t3tools/provider-core/server/orchestrationInstructions";
 import {
   makeProviderFailure,
   makeProviderRetryTurnItem,
@@ -309,6 +313,8 @@ function makeThreadCreatedEvent(input: {
   readonly projectId?: ProjectId;
   readonly delegatedBy?: ThreadId;
   readonly worktreePath?: string;
+  readonly selection?: ModelSelection;
+  readonly driver?: ProviderDriverKind;
 }) {
   return Effect.gen(function* () {
     const projectId =
@@ -317,17 +323,18 @@ function makeThreadCreatedEvent(input: {
         fixtureName: "provider-session-manager",
       }));
     const providerThreadId = input.idAllocator.derive.providerThread({
-      driver: CODEX_DRIVER,
+      driver: input.driver ?? CODEX_DRIVER,
       nativeThreadId: "native-thread",
     });
+    const selection = input.selection ?? modelSelection;
     const thread: OrchestrationV2AppThread = {
       createdBy: "user",
       creationSource: "web",
       id: input.threadId,
       projectId,
       title: "Provider session manager",
-      providerInstanceId: modelSelection.instanceId,
-      modelSelection,
+      providerInstanceId: selection.instanceId,
+      modelSelection: selection,
       runtimeMode: "full-access",
       interactionMode: "default",
       branch: null,
@@ -502,6 +509,10 @@ function unimplemented(detail: string) {
 const makeProviderAdapter = Effect.fnUntraced(function* (
   state: Ref.Ref<TestProviderRuntimeState>,
   options: {
+    readonly driver?: ProviderDriverKind;
+    readonly instanceId?: ProviderInstanceId;
+    readonly adapterOverrides?: ProviderAdapter.ProviderAdapterV2["Service"]["readInstructionOverrides"];
+    readonly runtimeOverrides?: ProviderAdapter.ProviderAdapterV2SessionRuntime["readInstructionOverrides"];
     readonly failEventStream?: boolean;
     readonly normalizeThreadLoadModelSelection?: (selection: ModelSelection) => ModelSelection;
     readonly capabilities?: OrchestrationV2ProviderCapabilities;
@@ -544,9 +555,14 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
       : Deferred.succeed(options.scopeCloseReached, undefined)
     ).pipe(Effect.andThen(Effect.never)),
   );
+  const instanceId = options.instanceId ?? modelSelection.instanceId;
+  const driver = options.driver ?? CODEX_DRIVER;
   return ProviderAdapter.ProviderAdapterV2.of({
-    instanceId: ProviderInstanceId.make("codex"),
-    driver: CODEX_DRIVER,
+    instanceId,
+    driver,
+    ...(options.adapterOverrides === undefined
+      ? {}
+      : { readInstructionOverrides: options.adapterOverrides }),
     getCapabilities: () => Effect.succeed(options.capabilities ?? CodexCapabilities),
     planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
     openSession: (input) =>
@@ -575,6 +591,8 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
             now,
             ...(options.capabilities === undefined ? {} : { capabilities: options.capabilities }),
           }),
+          driver,
+          providerInstanceId: instanceId,
           ...(options.extensionStatuses === undefined
             ? {}
             : { extensionStatuses: options.extensionStatuses }),
@@ -594,8 +612,11 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
         }
 
         return {
-          instanceId: ProviderInstanceId.make("codex"),
-          driver: CODEX_DRIVER,
+          instanceId,
+          driver,
+          ...(options.runtimeOverrides === undefined
+            ? {}
+            : { readInstructionOverrides: options.runtimeOverrides }),
           providerSessionId: input.providerSessionId,
           ...(options.normalizeThreadLoadModelSelection === undefined
             ? {}
@@ -689,6 +710,11 @@ function layerTest(input: {
   readonly state: Ref.Ref<TestProviderRuntimeState>;
   readonly idleTimeoutMs: number;
   readonly maxIdlePinMs?: number;
+  readonly driver?: ProviderDriverKind;
+  readonly instanceId?: ProviderInstanceId;
+  readonly alternateInstanceId?: ProviderInstanceId;
+  readonly adapterOverrides?: ProviderAdapter.ProviderAdapterV2["Service"]["readInstructionOverrides"];
+  readonly runtimeOverrides?: ProviderAdapter.ProviderAdapterV2SessionRuntime["readInstructionOverrides"];
   readonly failEventStream?: boolean;
   readonly normalizeThreadLoadModelSelection?: (selection: ModelSelection) => ModelSelection;
   readonly capabilities?: OrchestrationV2ProviderCapabilities;
@@ -743,6 +769,10 @@ function layerTest(input: {
               : layerTestEventSink;
   const layerRegistry = Layer.unwrap(
     makeProviderAdapter(input.state, {
+      ...(input.driver === undefined ? {} : { driver: input.driver }),
+      ...(input.instanceId === undefined ? {} : { instanceId: input.instanceId }),
+      ...(input.adapterOverrides === undefined ? {} : { adapterOverrides: input.adapterOverrides }),
+      ...(input.runtimeOverrides === undefined ? {} : { runtimeOverrides: input.runtimeOverrides }),
       failEventStream: input.failEventStream ?? false,
       ...(input.normalizeThreadLoadModelSelection === undefined
         ? {}
@@ -777,7 +807,16 @@ function layerTest(input: {
       ...(input.eventStreamsEnded === undefined
         ? {}
         : { eventStreamsEnded: input.eventStreamsEnded }),
-    }).pipe(Effect.map(ProviderAdapterRegistry.layerSingle)),
+    }).pipe(
+      Effect.map((adapter) =>
+        input.alternateInstanceId === undefined
+          ? ProviderAdapterRegistry.layerSingle(adapter)
+          : ProviderAdapterRegistry.layerFromAdapters([
+              adapter,
+              { ...adapter, instanceId: input.alternateInstanceId },
+            ]),
+      ),
+    ),
   );
   const layerConfiguredMcpRegistry =
     input.pauseResolve === undefined
@@ -3058,6 +3097,276 @@ it.effect(
               enableAgentBrowserAccess: false,
             }).pipe(Layer.orDie),
           }),
+        ),
+      );
+    }),
+);
+
+const FUTURE_INSTRUCTION_DRIVER = ProviderDriverKind.make("future-driver");
+
+it.effect.each([
+  {
+    driver: CLAUDE_PROVIDER,
+    expectedIds: ["runtime-info", "claude.background-wait", "claude.send-to-user"],
+  },
+  { driver: FUTURE_INSTRUCTION_DRIVER, expectedIds: [] },
+])("reads built-in instructions for $driver threads", ({ driver, expectedIds }) =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    const selection = { instanceId: defaultInstanceIdForDriver(driver), model: "model" };
+    yield* Effect.gen(function* () {
+      const eventSink = yield* EventSink.EventSinkV2;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const instructions = yield* ThreadInstructions.ThreadInstructions;
+      const threadId = ThreadId.make("read-instructions");
+      yield* eventSink.write({
+        events: [
+          yield* makeThreadCreatedEvent({
+            idAllocator,
+            threadId,
+            now: yield* DateTime.now,
+            driver,
+            selection,
+          }),
+        ],
+      });
+
+      const result = yield* instructions.read(threadId);
+      assert.equal(result.driver, driver);
+      assert.includeMembers(
+        result.sections.map(({ id }) => id),
+        expectedIds,
+      );
+      if (driver === FUTURE_INSTRUCTION_DRIVER) assert.isEmpty(result.sections);
+    }).pipe(
+      Effect.provide(
+        ThreadInstructions.layer.pipe(
+          Layer.provideMerge(
+            Layer.merge(
+              RuntimePolicy.layer,
+              layerTest({ state, driver, instanceId: selection.instanceId, idleTimeoutMs: 1_000 }),
+            ),
+          ),
+        ),
+      ),
+    );
+  }),
+);
+
+it.effect("reports typed errors for unavailable thread instruction inputs", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    const policy = Layer.mock(RuntimePolicy.RuntimePolicyV2)({
+      resolveWorkspace: ({ thread }) =>
+        Effect.fail(
+          new RuntimePolicy.RuntimePolicyResolveError({
+            projectId: thread.projectId,
+            providerInstanceId: thread.providerInstanceId,
+          }),
+        ),
+    });
+    yield* Effect.gen(function* () {
+      const eventSink = yield* EventSink.EventSinkV2;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const instructions = yield* ThreadInstructions.ThreadInstructions;
+      const now = yield* DateTime.now;
+      const missing = ThreadId.make("missing");
+      const deleted = ThreadId.make("deleted");
+      const providerRemoved = ThreadId.make("removed-provider");
+      const workspaceUnavailable = ThreadId.make("unavailable-workspace");
+      const created = yield* makeThreadCreatedEvent({ idAllocator, threadId: deleted, now });
+      yield* eventSink.write({
+        events: [
+          created,
+          {
+            ...created,
+            id: yield* idAllocator.allocate.event({ threadId: deleted }),
+            type: "thread.deleted",
+            payload: { ...created.payload, deletedAt: now },
+          },
+          yield* makeThreadCreatedEvent({
+            idAllocator,
+            threadId: providerRemoved,
+            now,
+            selection: { ...modelSelection, instanceId: ProviderInstanceId.make("removed") },
+          }),
+          yield* makeThreadCreatedEvent({ idAllocator, threadId: workspaceUnavailable, now }),
+        ],
+      });
+
+      for (const [threadId, reason] of [
+        [missing, "thread"],
+        [deleted, "thread"],
+        [providerRemoved, "provider"],
+        [workspaceUnavailable, "workspace"],
+      ] as const) {
+        const error = yield* instructions.read(threadId).pipe(Effect.flip);
+        assert.instanceOf(error, ThreadInstructionsReadError);
+        assert.equal(error.threadId, threadId);
+        assert.equal(error.reason, reason);
+      }
+    }).pipe(
+      Effect.provide(
+        ThreadInstructions.layer.pipe(
+          Layer.provideMerge(Layer.merge(policy, layerTest({ state, idleTimeoutMs: 1_000 }))),
+        ),
+      ),
+    );
+  }),
+);
+
+it.effect.each([
+  {
+    driver: T3_INSTRUCTION_DRIVERS.opencode,
+    adapter: { openCodeGeneration: "v1" },
+    runtime: {
+      initial: { openCodeGeneration: "v2", mcpUnavailable: false },
+      changed: { openCodeGeneration: "v2", mcpUnavailable: true },
+    },
+    expected: {
+      initial: ["prompt-system", "orchestration.core"],
+      attached: ["session-instructions", "opencode.background-wait"],
+      changed: ["session-instructions"],
+    },
+  },
+  {
+    driver: T3_INSTRUCTION_DRIVERS.antigravity,
+    adapter: { acpHarness: "Antigravity", sessionPullRequestLinking: false },
+    runtime: {
+      initial: { acpHarness: "Antigravity", sessionPullRequestLinking: false },
+      changed: { acpHarness: "Antigravity", sessionPullRequestLinking: true },
+    },
+    expected: {
+      initial: ["prompt-text-block", "acp.interaction-mode"],
+      attached: ["prompt-text-block", "acp.interaction-mode"],
+      changed: ["session-system-prompt-append", "acp.interaction-mode", "orchestration.core"],
+    },
+  },
+] as const)(
+  "reads $driver overrides from the active runtime for the selected instance",
+  (scenario) =>
+    Effect.gen(function* () {
+      const { driver, adapter, runtime, expected } = scenario;
+      const state = yield* Ref.make(emptyState);
+      const runtimeChanged = yield* Ref.make(false);
+      const instanceId = defaultInstanceIdForDriver(driver);
+      const alternateInstanceId = ProviderInstanceId.make("alternate-instance");
+      const selection = { ...modelSelection, instanceId };
+      yield* Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const instructions = yield* ThreadInstructions.ThreadInstructions;
+        const threadId = ThreadId.make("instruction-overrides");
+        const now = yield* DateTime.now;
+        const providerSessionId = yield* idAllocator.allocate.providerSession({
+          providerInstanceId: instanceId,
+          threadId,
+        });
+        const created = yield* makeThreadCreatedEvent({
+          idAllocator,
+          threadId,
+          now,
+          selection,
+          driver,
+        });
+        const providerThread = makeProviderThread({
+          idAllocator,
+          threadId,
+          providerSessionId,
+          now,
+        });
+        yield* eventSink.write({
+          events: [
+            created,
+            {
+              id: yield* idAllocator.allocate.event({ threadId }),
+              type: "provider-thread.updated",
+              threadId,
+              occurredAt: now,
+              payload: {
+                ...providerThread,
+                id: created.payload.activeProviderThreadId!,
+                driver,
+                providerInstanceId: instanceId,
+                nativeThreadRef: { driver, nativeId: "native-thread", strength: "strong" },
+              },
+            },
+          ],
+        });
+        const read = instructions.read(threadId).pipe(
+          Effect.map(({ sections, source }) => ({
+            source,
+            channel: sections.find(({ id }) => id === "pull-request-linking")?.channel,
+            controls: sections
+              .filter(
+                ({ id }) =>
+                  id === "orchestration.core" ||
+                  id === "acp.interaction-mode" ||
+                  id === "opencode.background-wait",
+              )
+              .map(({ id }) => id),
+          })),
+        );
+        const initial = yield* read;
+        assert.equal(initial.source, "resolved-settings");
+        assert.equal(initial.channel, expected.initial[0]);
+        assert.include(initial.controls, expected.initial[1]);
+
+        yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection: selection,
+          runtimePolicy,
+        });
+        const attached = yield* read;
+        assert.equal(attached.source, "live-mcp-session");
+        assert.equal(attached.channel, expected.attached[0]);
+        assert.include(attached.controls, expected.attached[1]);
+
+        // The adapter records MCP registration failure or handshake capability on the runtime.
+        yield* Ref.set(runtimeChanged, true);
+        const changed = yield* read;
+        assert.equal(changed.source, "live-mcp-session");
+        assert.equal(changed.channel, expected.changed[0]);
+        assert.deepEqual(changed.controls, expected.changed.slice(1));
+
+        yield* eventSink.write({
+          events: [
+            {
+              ...created,
+              id: yield* idAllocator.allocate.event({ threadId }),
+              type: "thread.model-selection-updated",
+              payload: {
+                ...created.payload,
+                providerInstanceId: alternateInstanceId,
+                modelSelection: { ...selection, instanceId: alternateInstanceId },
+              },
+            },
+          ],
+        });
+        assert.deepEqual(yield* read, initial);
+      }).pipe(
+        Effect.provide(
+          ThreadInstructions.layer.pipe(
+            Layer.provideMerge(
+              Layer.merge(
+                RuntimePolicy.layer,
+                layerTest({
+                  state,
+                  driver,
+                  instanceId,
+                  alternateInstanceId,
+                  idleTimeoutMs: 1_000,
+                  adapterOverrides: () => Effect.succeed(adapter),
+                  runtimeOverrides: () =>
+                    Ref.get(runtimeChanged).pipe(
+                      Effect.map((changed) => (changed ? runtime.changed : runtime.initial)),
+                    ),
+                }),
+              ),
+            ),
+          ),
         ),
       );
     }),

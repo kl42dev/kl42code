@@ -1756,7 +1756,7 @@ const WsActivePromptsListSkillsRpc = Rpc.make(WS_METHODS.activePromptsListSkills
 const WsThreadInstructionsReadRpc = Rpc.make(WS_METHODS.threadInstructionsRead, {
   payload: ThreadInstructionsReadInput,
   success: ThreadInstructionsReadResult,
-  error: ThreadInstructionsReadError,
+  error: Schema.Union([ThreadInstructionsReadError, EnvironmentAuthorizationError]),
 });
 
 const WsActivePromptsReadSkillRpc = Rpc.make(WS_METHODS.activePromptsReadSkill, {

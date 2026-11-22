@@ -20,7 +20,7 @@ import {
   ThreadId,
   type OrchestrationV2TurnItem,
   type ProviderDriverKind,
-  type ThreadInstructionsReadResult,
+  type ThreadInstructionsSource,
   type ProviderThreadId,
   type ProviderTurnId,
 } from "@t3tools/contracts";
@@ -246,7 +246,7 @@ export const ProviderSessionManagerV2Error = Schema.Union([
 export type ProviderSessionManagerV2Error = typeof ProviderSessionManagerV2Error.Type;
 
 interface InstructionSessionContext {
-  readonly source: ThreadInstructionsReadResult["source"];
+  readonly source: ThreadInstructionsSource;
   readonly hasT3Mcp: boolean;
   readonly browser: boolean;
   readonly device: boolean;

@@ -1,6 +1,6 @@
+import { T3_INSTRUCTION_DRIVERS } from "@t3tools/provider-core/server/orchestrationInstructions";
 import {
   OmlxSettings,
-  ProviderDriverKind,
   type ResolvedProviderInstanceEnvironment,
   settingsSecretLiteral,
   TextGenerationError,
@@ -61,7 +61,7 @@ import {
 } from "../OmlxProvider.ts";
 
 const decodeOmlxSettings = Schema.decodeSync(OmlxSettings);
-const OMLX_DRIVER_KIND = ProviderDriverKind.make("omlx");
+const OMLX_DRIVER_KIND = T3_INSTRUCTION_DRIVERS.omlx;
 const EMPTY_CLAUDE_CATALOG = Effect.succeed({ models: [] });
 
 // Ambient Anthropic / cloud-backend credentials must never leak into an oMLX instance.
