@@ -6747,6 +6747,35 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         const runtimeContext = yield* Effect.context<never>();
         const runPromise = Effect.runPromiseWith(runtimeContext);
 
+        const recordResultCost = (query: ClaudeLiveQueryContext, result: SDKResultMessage) => {
+          const origin = result.origin?.kind;
+          if (
+            origin === "peer" ||
+            typeof Reflect.get(result, "parent_tool_use_id") === "string" ||
+            (result.session_id !== query.nativeThreadId &&
+              result.session_id !== clearedNativeSessions.get(query.nativeThreadId))
+          ) {
+            return;
+          }
+          const current =
+            origin === undefined || origin === "human" || origin === "task-notification"
+              ? providerReportedTurnCost(result.total_cost_usd)?.amount
+              : undefined;
+          const previous = query.cumulativeCostUsd;
+          const cleared =
+            result.subtype === "success" &&
+            !result.is_error &&
+            current === 0 &&
+            (query.costResetPending || result.local_command === "clear");
+          query.costResetPending = false;
+          if (current === undefined || (!cleared && previous !== undefined && current < previous)) {
+            query.cumulativeCostUsd = undefined;
+            return;
+          }
+          query.cumulativeCostUsd = current;
+          if (!cleared && previous !== undefined) resultCostsUsd.set(result, current - previous);
+        };
+
         // Overlays state the adapter owns per native session onto persisted provider metadata.
         const withAdapterNativeMetadata = (
           providerThread: OrchestrationV2ProviderThread,
@@ -12491,6 +12520,17 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           }
 
           if (message.type === "result") {
+            if (
+              context.promptUuid !== null &&
+              isClaudeResultForOtherTurn({
+                message,
+                promptUuid: context.promptUuid,
+                steerUuids: context.steerUuids,
+                promptEchoMode: liveQuery.promptEchoMode,
+              })
+            ) {
+              resultCostsUsd.delete(message);
+            }
             if (context === (yield* Ref.get(activeTurn))) {
               yield* announceMcpSignIns(liveQuery, context);
             }
@@ -12734,46 +12774,6 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           const message = input.message;
           const context = yield* Ref.get(activeTurn);
           const liveQuery = yield* Ref.get(queryContext);
-          if (liveQuery?.query === input.query) {
-            if (message.type === "conversation_reset" && message.trigger === "clear") {
-              liveQuery.costResetPending = true;
-            }
-            // Peer and subagent results can carry a different cost ledger on the same query.
-            if (
-              message.type === "result" &&
-              (message.origin === undefined || message.origin.kind === "human") &&
-              typeof Reflect.get(message, "parent_tool_use_id") !== "string" &&
-              (message.session_id === liveQuery.nativeThreadId ||
-                message.session_id === clearedNativeSessions.get(liveQuery.nativeThreadId))
-            ) {
-              const current = providerReportedTurnCost(message.total_cost_usd)?.amount;
-              const previous = liveQuery.cumulativeCostUsd;
-              const cleared =
-                message.subtype === "success" &&
-                !message.is_error &&
-                current === 0 &&
-                (liveQuery.costResetPending || message.local_command === "clear");
-              liveQuery.costResetPending = false;
-              if (
-                context?.promptUuid == null ||
-                isClaudeResultForOtherTurn({
-                  message,
-                  promptUuid: context.promptUuid,
-                  steerUuids: context.steerUuids,
-                  promptEchoMode: liveQuery.promptEchoMode,
-                }) ||
-                current === undefined ||
-                (!cleared && previous !== undefined && current < previous)
-              ) {
-                liveQuery.cumulativeCostUsd = undefined;
-              } else {
-                if (!cleared && previous !== undefined) {
-                  resultCostsUsd.set(message, current - previous);
-                }
-                liveQuery.cumulativeCostUsd = current;
-              }
-            }
-          }
           // The API answering again is recovery; a long text or tool input block emits nothing
           // else. Judged here, in arrival order: held and buffered frames are handled later.
           if (
@@ -13882,7 +13882,12 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   ) {
                     context.permissionMode = message.permissionMode;
                   }
+                  if (message.type === "conversation_reset" && message.trigger === "clear") {
+                    context.costResetPending = true;
+                  }
                   if (message.type === "result") {
+                    // A buffered wake can settle after newer results; account for it once on arrival.
+                    recordResultCost(context, message);
                     const ledger = claudeModelLedger(message.modelUsage);
                     const growth = claudeLedgerDelta(context.modelLedger, ledger);
                     if (growth !== undefined) resultLedgerUsage.set(message, growth);

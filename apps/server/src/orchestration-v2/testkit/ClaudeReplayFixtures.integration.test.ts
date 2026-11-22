@@ -17,8 +17,11 @@ import { ClaudeOrchestratorReplayHarness } from "../Adapters/ClaudeAdapterV2.tes
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as Orchestrator from "../Orchestrator.ts";
 import { userFacingDispatchErrorMessage } from "../UserFacingErrors.ts";
+import { ProviderTurnPricing } from "../../usage/ProviderTurnPricing.ts";
 import * as UsageLimitSources from "../../usage/UsageLimitSources.ts";
+import { createOverrideRateTable, priceProviderTurn } from "../../usage/usagePricing.ts";
 import { claudeUsageLimitFailure } from "./fixtures/usage_limit/claude_output.ts";
+import { assertClaudeMainSessionCost } from "./ClaudeReplayCosts.ts";
 import { provideDeterministicTestRuntime } from "./DeterministicRuntime.ts";
 import { subagentInput } from "./fixtures/subagent/input.ts";
 import { runOrchestratorV2Scenario } from "./OrchestratorScenario.ts";
@@ -49,8 +52,91 @@ function runClaudeReplayFixture(input: ReplayFixtureCase) {
   return runReplayFixture({ ...input, harness: ClaudeOrchestratorReplayHarness });
 }
 
+const reportedCostExceptions = new Map<string, string>([
+  [
+    "claude_compact_after_resume_wake",
+    "A synthetic wake splices in a different cumulative ledger.",
+  ],
+  ["claude_idle_resume", "The new CLI process starts with an unknown baseline."],
+  ["multi_turn_restart", "The new CLI process starts with an unknown baseline."],
+  ["thread_rollback", "Rollback removes turns and restarts the CLI with an unknown baseline."],
+  [
+    "turn_interrupt_restart",
+    "The first process exits without a result; the resume baseline is unknown.",
+  ],
+]);
+
+const wakeCostsByRun = new Map<string, readonly number[]>([
+  ["claude_background_subagent_after_root", [0.4032444, 0.2233761]],
+  ["claude_background_task_after_root", [0.001, 0]],
+  [
+    "claude_background_subagent_lifecycle",
+    [0.1147777, 0.0139878, 0.0668634, 0.0285501, 0.0303163, 0.0144522, 0.0126876],
+  ],
+  [
+    "claude_background_wake_before_queued_prompt",
+    [0.2907078, 0.1365306, 0.0389814, 0.0284187, 0.015231, 0.0144631],
+  ],
+  [
+    "claude_background_wake_before_queued_prompt_no_echo",
+    [0.1538859, 0.0139851, 0.0384789, 0.0139188, 0.0301547, 0.0144255],
+  ],
+  ["claude_background_monitor_wake", [0.2423052, 0.0131745]],
+  ["claude_background_task_wake", [0.1019085, 0.0131217, 0.0114081]],
+  ["claude_nested_background_subagent_wake", [0.103563, 0.1158234]],
+]);
+
+const wakeReplayRates = createOverrideRateTable({
+  "claude-sonnet-4-6": {
+    inputCostPerMillionTokens: 3,
+    outputCostPerMillionTokens: 15,
+    cacheReadCostPerMillionTokens: 0.3,
+    cacheWriteCostPerMillionTokens: 3.75,
+  },
+});
+
+function runClaudeCostReplayFixture(input: ReplayFixtureCase) {
+  const wakeCosts = wakeCostsByRun.get(input.fixtureName);
+  const replay = runClaudeReplayFixture({
+    ...input,
+    driver: {
+      ...input.driver,
+      assertOutput: (result, transcript) => {
+        input.driver.assertOutput(result, transcript);
+        if (reportedCostExceptions.has(input.fixtureName)) return;
+        const projection = projectionFor(result, input.fixtureName);
+        if (wakeCosts !== undefined) {
+          const costs = projection.runs.map(
+            (run) =>
+              projection.providerTurns.find((turn) => turn.runAttemptId === run.activeAttemptId)
+                ?.cost,
+          );
+          assert.lengthOf(costs, wakeCosts.length);
+          for (const [index, amount] of wakeCosts.entries()) {
+            assert.equal(costs[index]?.source, "providerReported", `run ${index + 1} cost source`);
+            assert.closeTo(costs[index]?.amount ?? NaN, amount, 1e-12, `run ${index + 1} cost`);
+          }
+          assert.isFalse(projection.usageTotals?.hasUnpricedTurns);
+          assert.deepEqual(
+            projection.usageTotals?.costs?.map((cost) => cost.source),
+            ["providerReported"],
+          );
+        }
+        assertClaudeMainSessionCost(projection, transcript);
+      },
+    },
+  });
+  return wakeCosts === undefined
+    ? replay
+    : replay.pipe(
+        Effect.provideService(ProviderTurnPricing, ({ turn, selection }) =>
+          Effect.succeed(priceProviderTurn(wakeReplayRates, turn, { model: selection?.model })),
+        ),
+      );
+}
+
 describe("Claude Agent SDK replay fixtures", () => {
-  itRunsReplayFixtures("claudeAgent", runClaudeReplayFixture);
+  itRunsReplayFixtures("claudeAgent", runClaudeCostReplayFixture);
 
   it.effect("refuses messages to a native subagent thread without touching it", () =>
     Effect.gen(function* () {
