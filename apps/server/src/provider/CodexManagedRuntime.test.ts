@@ -22,7 +22,8 @@ import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as CodexInstallation from "./CodexInstallation.ts";
 import { makeCodexManagedRuntime } from "./CodexManagedRuntime.ts";
 import * as ProviderCredentialStore from "./ProviderCredentialStore.ts";
-import { codexAppServerArgs } from "./codexLaunchArgs.ts";
+import { codexAppServerArgs, resolveCodexLaunchArgs } from "./codexLaunchArgs.ts";
+import { CODEX_ENDPOINT_CREDENTIAL_VARIABLE } from "./providerProcessEnvironment.ts";
 
 const encodeJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 const decodeSettings = Schema.decodeSync(CodexSettings);
@@ -213,6 +214,31 @@ it.live.each(
         }).pipe(Effect.scoped);
         assert.strictEqual(leases, 0);
         yield* runtime.auth.controller.logout(Effect.void);
+        if (source === "managed" && account === "primary") {
+          const credential = "relay-fixture";
+          const endpointRuntime = yield* makeCodexManagedRuntime({
+            instanceId,
+            enabled: true,
+            config: decodeSettings({
+              setupMode: "managed",
+              homePath: sharedHome,
+              endpointUrl: "https://relay.example.test/v1",
+              endpointCredentialKind: "token",
+              endpointCredential: credential,
+            }),
+            environment: ambient,
+          });
+          const effective = yield* endpointRuntime.resolve.pipe(Effect.scoped);
+          const args = resolveCodexLaunchArgs(
+            effective.config.launchArgs,
+            effective.environment,
+            effective.config,
+          );
+          assert.isTrue(effective.environment[CODEX_ENDPOINT_CREDENTIAL_VARIABLE] === credential);
+          assert.isFalse(args.includes(credential) || args.includes("__managed-chatgpt-token"));
+          assert.include(args, "t3_instance_endpoint");
+          assert.strictEqual(effective.config.homePath, sharedHome);
+        }
         assert.equal(
           yield* fs.readFileString(path.join(sharedHome, "auth.json")),
           "native-auth-unchanged",

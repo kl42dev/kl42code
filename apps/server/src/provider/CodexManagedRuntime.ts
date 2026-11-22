@@ -4,6 +4,7 @@ import {
   ProviderSetupError,
   type ProviderInstanceId,
   type ProviderInstanceEnvironment,
+  parseProviderEndpointUrl,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -71,39 +72,7 @@ export const makeCodexManagedRuntime = Effect.fn("makeCodexManagedRuntime")(func
     options.instanceEnvironment,
     options.environment,
   );
-  const resolve = Effect.gen(function* () {
-    // Establish renewal availability before auth.access can consume a refresh token.
-    const endpoint = yield* broker.endpoint.pipe(
-      Effect.mapError(
-        (cause) =>
-          new ProviderSetupError({
-            instanceId: options.instanceId,
-            operation: "runtime",
-            detail:
-              "Could not prepare the private managed Codex token listener. Restart T3 and retry.",
-            cause,
-          }),
-      ),
-    );
-    const executable = yield* installation.acquire().pipe(
-      Effect.mapError(
-        () =>
-          new ProviderSetupError({
-            instanceId: options.instanceId,
-            operation: "install",
-            detail: "Set up managed Codex before starting a session.",
-          }),
-      ),
-    );
-    const credentials = yield* auth.access;
-    const profileKey = yield* auth.profileKey(credentials);
-    const authArgs = selfInvocationArgs(invocation, [
-      "__managed-chatgpt-token",
-      endpoint,
-      options.instanceId,
-      environmentId,
-      profileKey,
-    ]);
+  const prepareHome = Effect.gen(function* () {
     yield* materializeCodexShadowHome(homeLayout).pipe(
       Effect.provideService(FileSystem.FileSystem, fs),
       Effect.provideService(Path.Path, path),
@@ -126,7 +95,60 @@ export const makeCodexManagedRuntime = Effect.fn("makeCodexManagedRuntime")(func
           }),
       ),
     );
+  });
+  const customEndpoint =
+    options.config.endpointUrl !== undefined &&
+    parseProviderEndpointUrl(options.config.endpointUrl) !== undefined;
+  const resolve = Effect.gen(function* () {
+    const executable = yield* installation.acquire().pipe(
+      Effect.mapError(
+        () =>
+          new ProviderSetupError({
+            instanceId: options.instanceId,
+            operation: "install",
+            detail: "Set up managed Codex before starting a session.",
+          }),
+      ),
+    );
     const environment: NodeJS.ProcessEnv = { ...processEnvironment, CODEX_HOME: homePath };
+    if (customEndpoint) {
+      yield* prepareHome;
+      return {
+        config: {
+          ...options.config,
+          enabled: options.enabled,
+          setupMode: "managed",
+          binaryPath: executable.executablePath,
+          homePath,
+          launchArgs: "",
+        },
+        environment,
+        revision: "endpoint",
+      } satisfies CodexEffectiveRuntime;
+    }
+    // Establish renewal availability before auth.access can consume a refresh token.
+    const endpoint = yield* broker.endpoint.pipe(
+      Effect.mapError(
+        (cause) =>
+          new ProviderSetupError({
+            instanceId: options.instanceId,
+            operation: "runtime",
+            detail:
+              "Could not prepare the private managed Codex token listener. Restart T3 and retry.",
+            cause,
+          }),
+      ),
+    );
+    const credentials = yield* auth.access;
+    const profileKey = yield* auth.profileKey(credentials);
+    const authArgs = selfInvocationArgs(invocation, [
+      "__managed-chatgpt-token",
+      endpoint,
+      options.instanceId,
+      environmentId,
+      profileKey,
+    ]);
+    yield* prepareHome;
     return {
       config: decodeSettings({
         enabled: options.enabled,
@@ -139,5 +161,5 @@ export const makeCodexManagedRuntime = Effect.fn("makeCodexManagedRuntime")(func
       revision: profileKey,
     } satisfies CodexEffectiveRuntime;
   });
-  return { auth, resolve, installation, homePath, homeLayout };
+  return { auth, resolve, installation, homePath, homeLayout, customEndpoint };
 });

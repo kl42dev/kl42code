@@ -39,6 +39,10 @@ import {
   formatCodexModelName,
 } from "@t3tools/shared/model";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
+import {
+  CODEX_ENDPOINT_CREDENTIAL_VARIABLE,
+  endpointDiagnosticRedactor,
+} from "./providerProcessEnvironment.ts";
 import { codexAppServerArgs, resolveCodexLaunchArgs } from "./codexLaunchArgs.ts";
 import {
   buildServerProvider,
@@ -632,10 +636,11 @@ const codexProcessEnvironment = Effect.fn("codexProcessEnvironment")(function* (
   const resolvedHomePath = input.homePath
     ? expandHomePath(input.homePath, yield* HostProcess.HomeDirectory)
     : undefined;
-  return {
+  const environment: NodeJS.ProcessEnv = {
     ...codexAppServerEnvironment(input.environment),
     ...(resolvedHomePath ? { CODEX_HOME: resolvedHomePath } : {}),
   };
+  return environment;
 });
 
 export const withCodexAppServerClient = Effect.fn("withCodexAppServerClient")(function* (input: {
@@ -671,7 +676,15 @@ export const withCodexAppServerClient = Effect.fn("withCodexAppServerClient")(fu
           }),
       ),
     );
-  const clientContext = yield* Layer.build(CodexClient.layerChildProcess(child));
+  const redactDiagnostics = endpointDiagnosticRedactor(
+    environment[CODEX_ENDPOINT_CREDENTIAL_VARIABLE],
+  );
+  const clientContext = yield* Layer.build(
+    CodexClient.layerChildProcess(
+      child,
+      redactDiagnostics === undefined ? {} : { redactDiagnostics },
+    ),
+  );
   const client = yield* Effect.service(CodexClient.CodexAppServerClient).pipe(
     Effect.provide(clientContext),
   );
@@ -1061,7 +1074,11 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
     probeTimeoutMs,
     binaryPath: codexSettings.binaryPath,
     homePath: codexSettings.homePath,
-    launchArgs: resolveCodexLaunchArgs(codexSettings.launchArgs, resolvedEnvironment),
+    launchArgs: resolveCodexLaunchArgs(
+      codexSettings.launchArgs,
+      resolvedEnvironment,
+      codexSettings,
+    ),
     cwd: process.cwd(),
     environment: resolvedEnvironment,
     ...(managedAuth ? { skipNativeUsage: true } : {}),

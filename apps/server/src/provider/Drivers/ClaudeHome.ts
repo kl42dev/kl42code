@@ -50,7 +50,10 @@ export const makeClaudeEnvironment = Effect.fn("makeClaudeEnvironment")(function
  * Claude Code reads its entrypoint from the process env, not its settings `env`, so T3 Code applies that override itself.
  */
 export const mergeClaudeProcessEnvironment = Effect.fn("mergeClaudeProcessEnvironment")(function* (
-  config: Pick<ClaudeSettings, "homePath" | "ignoreMachineProviderVariables">,
+  config: Pick<
+    ClaudeSettings,
+    "homePath" | "ignoreMachineProviderVariables" | "endpointUrl" | "endpointCredential"
+  >,
   instanceEnvironment: ProviderInstanceEnvironment | undefined,
   hostEnvironment: NodeJS.ProcessEnv,
 ) {

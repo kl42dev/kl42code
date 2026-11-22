@@ -1,7 +1,14 @@
-import type { ProviderInstanceEnvironment } from "@t3tools/contracts";
+import {
+  parseProviderEndpointUrl,
+  type ClaudeSettings,
+  type ProviderInstanceEnvironment,
+} from "@t3tools/contracts";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
+import * as Redacted from "effect/Redacted";
+
+export const CODEX_ENDPOINT_CREDENTIAL_VARIABLE = "T3CODE_CODEX_ENDPOINT_API_KEY";
 
 interface EnvironmentRules {
   readonly prefixes: ReadonlyArray<string>;
@@ -9,6 +16,7 @@ interface EnvironmentRules {
   readonly removeFromHost?: ReadonlyArray<string>;
   readonly defaults?: NodeJS.ProcessEnv;
   readonly managed?: ReadonlyArray<string>;
+  readonly endpoint: ReadonlyArray<string>;
 }
 
 const rules = {
@@ -20,8 +28,18 @@ const rules = {
       "CODEX_BASE_URL",
       "CODEX_CHATGPT_BASE_URL",
       "T3CODE_CODEX_LAUNCH_ARGS",
+      CODEX_ENDPOINT_CREDENTIAL_VARIABLE,
     ],
     managed: ["ACCESS_TOKEN", "OPENAI_API_KEY", "OPENAI_BASE_URL", "T3CODE_CODEX_LAUNCH_ARGS"],
+    endpoint: [
+      "ACCESS_TOKEN",
+      "CODEX_API_KEY",
+      "CODEX_BASE_URL",
+      "OPENAI_API_KEY",
+      "OPENAI_BASE_URL",
+      "T3CODE_CODEX_LAUNCH_ARGS",
+      CODEX_ENDPOINT_CREDENTIAL_VARIABLE,
+    ],
   },
   claudeAgent: {
     prefixes: ["ANTHROPIC_", "CLAUDE_CODE_USE_"],
@@ -50,13 +68,87 @@ const rules = {
       "ELECTRON_RUN_AS_NODE",
     ],
     defaults: { CLAUDE_CODE_ENTRYPOINT: "t3-code" },
+    endpoint: [
+      "ANTHROPIC_API_KEY",
+      "ANTHROPIC_AUTH_TOKEN",
+      "ANTHROPIC_CUSTOM_HEADERS",
+      "CLAUDE_CODE_OAUTH_TOKEN",
+      "CLAUDE_CODE_USE_BEDROCK",
+      "CLAUDE_CODE_USE_VERTEX",
+      "CLAUDE_CODE_USE_FOUNDRY",
+    ],
   },
 } satisfies Record<string, EnvironmentRules>;
+
+interface EndpointSettings {
+  readonly endpointUrl?: string;
+  readonly endpointCredential?: Redacted.Redacted<string>;
+}
+
+export function endpointCredentialValue(credential: Redacted.Redacted<string> | undefined) {
+  const value = credential === undefined ? undefined : Redacted.value(credential);
+  return value && value !== "••••••" ? value : undefined;
+}
+
+export function redactEndpointCredential(text: string, credential: string | undefined): string {
+  if (!credential) return text;
+  const encoded = JSON.stringify(credential).slice(1, -1);
+  return text.replaceAll(credential, "[REDACTED]").replaceAll(encoded, "[REDACTED]");
+}
+
+export function endpointDiagnosticRedactor(credential: string | undefined) {
+  if (!credential) return undefined;
+  const redact = <A>(value: A): A => {
+    if (typeof value === "string") return redactEndpointCredential(value, credential) as A;
+    if (Array.isArray(value)) return value.map(redact) as A;
+    if (value !== null && typeof value === "object") {
+      return Object.fromEntries(
+        Object.entries(value).map(([key, field]) => [key, redact(field)]),
+      ) as A;
+    }
+    return value;
+  };
+  return redact;
+}
+
+export function isolateEndpointEnvironment(
+  driver: keyof typeof rules,
+  config: EndpointSettings,
+  environment: NodeJS.ProcessEnv,
+): NodeJS.ProcessEnv {
+  if (!config.endpointUrl || !parseProviderEndpointUrl(config.endpointUrl)) return environment;
+  const next = { ...environment };
+  const selectors: ReadonlyArray<string> = rules[driver].endpoint;
+  for (const key of Object.keys(next)) {
+    if (selectors.includes(key.toUpperCase())) next[key] = undefined;
+  }
+  if (driver === "codex") {
+    next[CODEX_ENDPOINT_CREDENTIAL_VARIABLE] = endpointCredentialValue(config.endpointCredential);
+  }
+  return next;
+}
+
+export function claudeEndpointFlagSettings(
+  config: Pick<ClaudeSettings, "endpointUrl" | "endpointCredential" | "endpointCredentialKind">,
+) {
+  if (!config.endpointUrl || !parseProviderEndpointUrl(config.endpointUrl)) return undefined;
+  const value = endpointCredentialValue(config.endpointCredential);
+  const key =
+    config.endpointCredentialKind === "token" ? "ANTHROPIC_AUTH_TOKEN" : "ANTHROPIC_API_KEY";
+  return {
+    apiKeyHelper: "",
+    env: {
+      ...Object.fromEntries(rules.claudeAgent.endpoint.map((name) => [name, ""])),
+      ANTHROPIC_BASE_URL: config.endpointUrl,
+    },
+    ...(value === undefined ? {} : { secretEnv: { [key]: value } }),
+  };
+}
 
 export const mergeProviderProcessEnvironment = Effect.fn("mergeProviderProcessEnvironment")(
   function* (
     driver: keyof typeof rules,
-    config: {
+    config: EndpointSettings & {
       readonly ignoreMachineProviderVariables?: boolean;
       readonly setupMode?: "managed" | "existing";
     },
@@ -85,6 +177,6 @@ export const mergeProviderProcessEnvironment = Effect.fn("mergeProviderProcessEn
         if (rule.managed.includes(key.toUpperCase())) environment[key] = undefined;
       }
     }
-    return environment;
+    return isolateEndpointEnvironment(driver, config, environment);
   },
 );

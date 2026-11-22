@@ -38,7 +38,10 @@ import * as ModelCatalog from "@t3tools/provider-core/server/ModelCatalog";
 import { applyCodexModelCatalog } from "../codexModelCatalog.ts";
 import type { ProviderDriver, ProviderInstance } from "@t3tools/provider-core/server/driver";
 import { withInstanceIdentity } from "@t3tools/provider-core/server/instanceIdentity";
-import { mergeProviderProcessEnvironment } from "../providerProcessEnvironment.ts";
+import {
+  CODEX_ENDPOINT_CREDENTIAL_VARIABLE,
+  mergeProviderProcessEnvironment,
+} from "../providerProcessEnvironment.ts";
 import {
   enrichProviderSnapshotWithVersionAdvisory,
   makeCachedProviderMaintenanceResolution,
@@ -224,7 +227,7 @@ export const CodexDriver: ProviderDriver<
         makeCodexMaintenanceResolver(homeLayout.sharedHomePath),
         {
           binaryPath: effectiveConfig.binaryPath,
-          env: processEnv,
+          env: { ...processEnv, [CODEX_ENDPOINT_CREDENTIAL_VARIABLE]: undefined },
         },
       ).pipe(
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
@@ -336,7 +339,11 @@ export const CodexDriver: ProviderDriver<
             probeSkills({
               binaryPath: effectiveConfig.binaryPath,
               homePath: effectiveConfig.homePath,
-              launchArgs: resolveCodexLaunchArgs(effectiveConfig.launchArgs, processEnv),
+              launchArgs: resolveCodexLaunchArgs(
+                effectiveConfig.launchArgs,
+                processEnv,
+                effectiveConfig,
+              ),
               cwd,
               environment: processEnv,
             }).pipe(Effect.timeout(resolveProviderProbeTimeoutMs("codex", 20_000, processEnv))),
@@ -364,7 +371,11 @@ export const CodexDriver: ProviderDriver<
             const { client } = yield* withCodexAppServerClient({
               binaryPath: effectiveConfig.binaryPath,
               homePath: effectiveConfig.homePath,
-              launchArgs: resolveCodexLaunchArgs(effectiveConfig.launchArgs, processEnv),
+              launchArgs: resolveCodexLaunchArgs(
+                effectiveConfig.launchArgs,
+                processEnv,
+                effectiveConfig,
+              ),
               cwd: process.cwd(),
               environment: processEnv,
             });

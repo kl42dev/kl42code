@@ -1,11 +1,31 @@
+import { parseProviderEndpointUrl, type CodexSettings } from "@t3tools/contracts";
 import { tokenizeCliArgs } from "@t3tools/shared/cliArgs";
+import { CODEX_ENDPOINT_CREDENTIAL_VARIABLE } from "./providerProcessEnvironment.ts";
 
 const T3CODE_CODEX_LAUNCH_ARGS_ENV = "T3CODE_CODEX_LAUNCH_ARGS";
+export const CODEX_INSTANCE_ENDPOINT_PROVIDER = "t3_instance_endpoint";
 
 export const resolveCodexLaunchArgs = (
   launchArgs?: string,
   environment: NodeJS.ProcessEnv = process.env,
+  config?: Pick<CodexSettings, "endpointUrl" | "endpointCredentialKind">,
 ) => {
+  const endpoint = config?.endpointUrl && parseProviderEndpointUrl(config.endpointUrl);
+  if (endpoint) {
+    const provider = CODEX_INSTANCE_ENDPOINT_PROVIDER;
+    const auth = config.endpointCredentialKind
+      ? `,env_key="${CODEX_ENDPOINT_CREDENTIAL_VARIABLE}"`
+      : "";
+    return [
+      launchArgs?.trim(),
+      ...[
+        `model_provider="${provider}"`,
+        `model_providers.${provider}={name="T3 instance",base_url=${JSON.stringify(config.endpointUrl)},wire_api="responses",requires_openai_auth=false,supports_websockets=false${auth}}`,
+      ].map((value) => `-c ${JSON.stringify(value)}`),
+    ]
+      .filter(Boolean)
+      .join(" ");
+  }
   const override = environment[T3CODE_CODEX_LAUNCH_ARGS_ENV];
   return override?.trim() ? override : launchArgs?.trim() || "";
 };

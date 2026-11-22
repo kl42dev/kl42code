@@ -54,6 +54,10 @@ import {
   makeClaudeEnvironment,
 } from "./Drivers/ClaudeHome.ts";
 import {
+  claudeEndpointFlagSettings,
+  isolateEndpointEnvironment,
+} from "./providerProcessEnvironment.ts";
+import {
   customClaudeApiEndpointHost,
   discoverClaudeSkills,
   readClaudeSettingsEnv,
@@ -275,6 +279,10 @@ export function buildClaudeCapabilitiesProbeQueryOptions(input: {
   readonly cwd: string | undefined;
   readonly managedMcpConfig: boolean;
   readonly spawnVia: "env" | "launcher-thread" | undefined;
+  readonly endpointFlags?: Pick<
+    NonNullable<ReturnType<typeof claudeEndpointFlagSettings>>,
+    "env" | "apiKeyHelper"
+  >;
 }): ClaudeQueryOptions {
   return {
     ...(input.spawnVia === "env" ? { spawnClaudeCodeProcess: spawnClaudeProbeThroughEnv } : {}),
@@ -286,7 +294,7 @@ export function buildClaudeCapabilitiesProbeQueryOptions(input: {
     abortController: input.abortController,
     settingSources: [...CLAUDE_CAPABILITIES_PROBE_SETTING_SOURCES],
     // Keep settings for slash-command discovery, but disable hooks so health checks do not run SessionStart repeatedly.
-    settings: { disableAllHooks: true },
+    settings: { disableAllHooks: true, ...input.endpointFlags },
     allowedTools: [],
     // Exclude filesystem MCP servers; omit strict mode when managed-mcp.json already excludes them and forbids the flag.
     mcpServers: {},
@@ -497,7 +505,11 @@ const probeClaudeCapabilities = (
     if (!abort.signal.aborted) abort.abort();
   });
   return Effect.gen(function* () {
-    const claudeEnvironment = yield* makeClaudeEnvironment(claudeSettings, environment);
+    const claudeEnvironment = yield* makeClaudeEnvironment(
+      claudeSettings,
+      isolateEndpointEnvironment("claudeAgent", claudeSettings, environment ?? process.env),
+    );
+    const endpoint = claudeEndpointFlagSettings(claudeSettings);
     const executablePath = yield* resolveClaudeSdkExecutablePath(
       claudeSettings.binaryPath,
       claudeEnvironment,
@@ -508,6 +520,7 @@ const probeClaudeCapabilities = (
       ? claudeGatewayDiscoveryGraceMs({
           ...claudeEnvironment,
           ...(yield* readClaudeSettingsEnv(claudeSettings, cwd, claudeEnvironment)),
+          ...endpoint?.env,
         })
       : 0;
     const platform = yield* HostProcess.Platform;
@@ -531,9 +544,19 @@ const probeClaudeCapabilities = (
             cwd,
             managedMcpConfig,
             spawnVia,
+            ...(endpoint === undefined
+              ? {}
+              : { endpointFlags: { env: endpoint.env, apiKeyHelper: endpoint.apiKeyHelper } }),
           }),
         });
         const init = await q.initializationResult();
+        if (endpoint?.secretEnv !== undefined) {
+          try {
+            await q.applyFlagSettings({ env: { ...endpoint.env, ...endpoint.secretEnv } });
+          } catch {
+            throw new Error("Claude did not accept the provider connection settings.");
+          }
+        }
         return { q, init, graceMs };
       },
       catch: (cause) => new ClaudeCapabilitiesProbeSdkError({ operation: "initialize", cause }),
@@ -827,6 +850,7 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
 
   // First-party account fields cannot verify custom endpoint credentials.
   const baseUrl =
+    claudeEndpointFlagSettings(claudeSettings)?.env.ANTHROPIC_BASE_URL ??
     (yield* readClaudeSettingsEnv(claudeSettings, cwd, resolvedEnvironment)).ANTHROPIC_BASE_URL ??
     resolvedEnvironment.ANTHROPIC_BASE_URL;
   const customApiEndpoint = customClaudeApiEndpointHost(baseUrl) !== undefined;

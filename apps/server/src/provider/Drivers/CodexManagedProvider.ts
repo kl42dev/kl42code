@@ -1,3 +1,4 @@
+import { resolveCodexLaunchArgs } from "../codexLaunchArgs.ts";
 import {
   ProviderDriverKind,
   ProviderSetupError,
@@ -59,11 +60,15 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
     homePath: runtime.homeLayout.sharedHomePath,
     shadowHomePath: runtime.homeLayout.mode === "authOverlay" ? runtime.homePath : null,
   };
-  const pending = makePendingCodexProvider({ ...config, enabled, customModels: [] }).pipe(
+  const pending = makePendingCodexProvider({
+    ...config,
+    enabled,
+    customModels: runtime.customEndpoint ? config.customModels : [],
+  }).pipe(
     Effect.map((draft) =>
       stamp({
         ...draft,
-        models: [],
+        models: runtime.customEndpoint ? draft.models : [],
         setup,
         runtimePaths,
       }),
@@ -81,6 +86,21 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
         message: "Set up Codex to get started.",
         auth: { status: "unauthenticated" as const },
       };
+    if (runtime.customEndpoint) {
+      return yield* runtime.resolve.pipe(
+        Effect.flatMap((effective) =>
+          checkCodexProviderStatus(effective.config, undefined, effective.environment),
+        ),
+        Effect.map((draft) => stamp({ ...draft, setup, runtimePaths })),
+        Effect.orElseSucceed(() => ({
+          ...base,
+          installed: true,
+          version: executable.value.version,
+          message: "Could not check the Codex endpoint.",
+        })),
+        Effect.scoped,
+      );
+    }
     const saved = yield* runtime.auth.read.pipe(Effect.orElseSucceed(() => Option.none()));
     if (Option.isSome(saved) && !saved.value.scopes.includes("chatgpt.tokens.use.direct"))
       return {
@@ -238,7 +258,10 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
     Stream.runForEach(() => snapshot.refresh.pipe(Effect.ignoreCause({ log: true }))),
     Effect.forkScoped,
   );
-  const resolveRuntime = runtime.auth.controller.withAccess!(runtime.resolve);
+  const resolveRuntime = runtime.customEndpoint
+    ? runtime.resolve
+    : runtime.auth.controller.withAccess!(runtime.resolve);
+  const { withAccess: _withAccess, ...endpointAuth } = runtime.auth.controller;
   // Launch settings bind the refresh command to the signed-in profile. The registry
   // already wraps openSession in withAccess, so resolve without re-entering it.
   const models = snapshot.getSnapshot.pipe(Effect.map((value) => value.models));
@@ -269,7 +292,7 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
     resolveRuntime,
   );
   const protect = <A>(operation: string, effect: Effect.Effect<A, TextGenerationError>) =>
-    runtime.auth.controller.withAccess!(effect).pipe(
+    (runtime.customEndpoint ? effect : runtime.auth.controller.withAccess!(effect)).pipe(
       Effect.scoped,
       Effect.mapError(
         (cause) =>
@@ -307,7 +330,7 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
     capabilityInventoryForCwd: orchestrationAdapter.readCapabilityInventory!,
     orchestrationAdapter,
     textGeneration,
-    auth: runtime.auth.controller,
+    auth: runtime.customEndpoint ? endpointAuth : runtime.auth.controller,
     snapshotForCwd: (cwd: string) =>
       enabled
         ? resolveRuntime.pipe(
@@ -324,7 +347,11 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
                 probeCodexSkillsForCwd({
                   binaryPath: effective.config.binaryPath,
                   homePath: effective.config.homePath,
-                  launchArgs: effective.config.launchArgs,
+                  launchArgs: resolveCodexLaunchArgs(
+                    effective.config.launchArgs,
+                    effective.environment,
+                    effective.config,
+                  ),
                   cwd,
                   environment: effective.environment,
                 }).pipe(

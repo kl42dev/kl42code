@@ -64,6 +64,7 @@ import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
+import * as Redacted from "effect/Redacted";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Fiber from "effect/Fiber";
@@ -8543,16 +8544,19 @@ describe("ClaudeAdapterV2 background wake turns", () => {
 
   it.effect("applies provider secrets over the control channel before the first prompt", () =>
     Effect.gen(function* () {
-      const routing = {
-        ANTHROPIC_BASE_URL: "http://mac-studio.local:8000",
-        ANTHROPIC_AUTH_TOKEN: "omlx",
-      };
-      const secretEnv = { ANTHROPIC_AUTH_TOKEN: "secret-marker" };
+      const baseUrl = "https://relay.example.test";
+      const credential = "secret-marker";
       const promptsAtApply: Array<number> = [];
       let rejectApply = false;
       const harness = yield* makeWakeHarnessWithOptions({
         modelCatalog: Effect.succeed({ models: [] }),
-        providerFlagSettings: { env: routing, secretEnv },
+        settings: {
+          ...DEFAULT_CLAUDE_SETTINGS,
+          endpointUrl: baseUrl,
+          endpointCredentialKind: "apiKey",
+          endpointCredential: Redacted.make(credential),
+        },
+        environment: { ANTHROPIC_AUTH_TOKEN: "inherited-bearer-fixture" },
         pinTierModelsToSelected: true,
         applyFlagSettings: () =>
           Effect.suspend(() => {
@@ -8582,7 +8586,10 @@ describe("ClaudeAdapterV2 background wake turns", () => {
 
       yield* harness.runtime.startTurn(turn(1));
       const opened = harness.liveSelectionChanges[0] as { readonly env: Record<string, string> };
-      assert.deepInclude(opened.env, { ...routing, ...secretEnv });
+      assert.equal(opened.env.ANTHROPIC_BASE_URL, baseUrl);
+      assert.isTrue(opened.env.ANTHROPIC_API_KEY === credential);
+      assert.equal(opened.env.ANTHROPIC_AUTH_TOKEN, "");
+      assert.isUndefined(harness.getOpenedOptions()?.env?.ANTHROPIC_AUTH_TOKEN);
       assert.deepEqual(promptsAtApply, [0]);
       assert.notInclude(JSON.stringify(harness.getOpenedOptions()), "secret-marker");
       yield* harness.offerAndWait(turnOneResult);
