@@ -105,6 +105,10 @@ worktree. The installer uses the indexed gitlink and `.gitmodules` URL. T3
 dependency setup and standard CI checkouts can leave the submodule
 uninitialized.
 
+If automatic OMP checkout fails, run `vp run omp:install` from the affected
+worktree to finish the checkout. If Git reports a file conflict, preserve the
+affected local work and resolve the conflict before retrying.
+
 For existing WS clones, automatic worktree setup reads the shared submodule
 URL. After updating the main T3 checkout, inspect its cached URL.
 
@@ -137,9 +141,9 @@ git -C omp fetch --no-tags origin "$(git rev-parse :omp)"
 
 Keep custom mirror URLs and make the pinned commit available on the mirror
 for automatic worktree setup. `vp run omp:install` reuses local objects and
-fetches a missing pin through the tracked private URL. To use a mirror for
-that fetch, configure a Git `url.<mirror>.insteadOf` rule for the new private
-HTTPS URL or prefetch the pin from the mirror.
+fetches a missing pin through the tracked private HTTPS URL. To fetch over
+SSH or through a mirror, configure Git's `url.<ssh-or-mirror-url>.insteadOf`
+rule for that HTTPS URL or prefetch the pin through the desired remote.
 
 Use the Bun version required by `omp/packages/natives/package.json` and the
 Rust toolchain in `omp/rust-toolchain.toml`. The native build also requires the

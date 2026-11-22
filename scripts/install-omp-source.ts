@@ -20,8 +20,9 @@ const pin = /^160000 ([0-9a-f]+) 0\tomp$/.exec(gitOutput("ls-files", "--stage", 
 if (!pin) throw new Error("The Git index must contain an OMP submodule commit.");
 
 const cachedGitDir = gitOutput("rev-parse", "--path-format=absolute", "--git-path", "modules/omp");
+const existingCheckout = NodeFS.existsSync("omp/.git");
 // A deinitialized submodule can reuse a Git directory that still has an old origin.
-const existingRepo = NodeFS.existsSync("omp/.git")
+const existingRepo = existingCheckout
   ? ["-C", "omp"]
   : NodeFS.existsSync(cachedGitDir)
     ? ["--git-dir", cachedGitDir]
@@ -38,6 +39,20 @@ if (existingRepo) {
   if (check.error) throw check.error;
   if (check.status !== 0)
     git(...existingRepo, "fetch", "--no-tags", "--no-recurse-submodules", "--", source, pin);
+}
+
+if (existingCheckout) {
+  const head = NodeChildProcess.spawnSync(
+    "git",
+    ["-C", "omp", "rev-parse", "--quiet", "--verify", "HEAD"],
+    { stdio: "ignore" },
+  );
+  if (head.error) throw head.error;
+  if (head.status === 1) {
+    // Submodule update requires a current revision even after fetching the pin.
+    git("-C", "omp", "checkout", "--detach", "--no-overwrite-ignore", pin);
+    process.exit(0);
+  }
 }
 
 git(

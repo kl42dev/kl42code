@@ -8,6 +8,7 @@ import { expect, it } from "vite-plus/test";
 
 type SubmoduleState =
   | "uninitialized linked worktree"
+  | "linked worktree after failed automatic setup"
   | "initialized submodule"
   | "deinitialized submodule";
 
@@ -76,7 +77,10 @@ function fixture(state: SubmoduleState) {
     git(t3, "add", ".gitmodules");
     git(t3, "commit", "-m", "Record OMP source change");
     let checkout = t3;
-    if (state === "uninitialized linked worktree") {
+    if (
+      state === "uninitialized linked worktree" ||
+      state === "linked worktree after failed automatic setup"
+    ) {
       checkout = NodePath.join(temp, "linked");
       git(t3, "worktree", "add", "--detach", checkout, "HEAD");
     } else if (state === "deinitialized submodule") {
@@ -87,6 +91,14 @@ function fixture(state: SubmoduleState) {
     git(checkout, "config", "-f", ".gitmodules", "submodule.omp.url", publicUrl);
 
     const omp = NodePath.join(checkout, "omp");
+    if (state === "linked worktree after failed automatic setup") {
+      git(publicRepo, "symbolic-ref", "HEAD", "refs/heads/unpublished-default");
+      expect(() =>
+        git(checkout, "submodule", "update", "--init", "--checkout", "--", "omp"),
+      ).toThrow("not our ref");
+      expect(NodeFS.readdirSync(omp)).toEqual([".git"]);
+      expect(() => git(omp, "rev-parse", "--verify", "HEAD")).toThrow();
+    }
     const config = NodePath.join(t3, ".git", "config");
     return {
       omp,
@@ -118,6 +130,7 @@ function fixture(state: SubmoduleState) {
 
 it.each([
   "uninitialized linked worktree",
+  "linked worktree after failed automatic setup",
   "initialized submodule",
   "deinitialized submodule",
 ] as const)(
@@ -156,3 +169,42 @@ it("preserves OMP edits that conflict with the pinned checkout", () => {
   expect(project.ompGit("rev-parse", "HEAD")).toBe(project.oldPin);
   expect(project.indexPin()).toBe(project.pin);
 });
+
+it.each(["staged", "untracked", "ignored"] as const)(
+  "preserves %s local work when OMP has no current revision",
+  (kind) => {
+    using project = fixture("linked worktree after failed automatic setup");
+    const file = NodePath.join(project.omp, "revision.txt");
+    NodeFS.writeFileSync(file, "local work\n");
+    if (kind === "staged") {
+      project.ompGit("add", "revision.txt");
+      NodeFS.unlinkSync(file);
+    }
+    if (kind === "ignored") {
+      const excludes = project.ompGit(
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-path",
+        "info/exclude",
+      );
+      NodeFS.appendFileSync(excludes, "\nrevision.txt\n");
+    }
+    const files = project.ompGit("ls-files", "--stage", "--others");
+    const config = project.sharedConfig();
+
+    const result = project.installSource();
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("would be overwritten by checkout");
+    expect(project.ompGit("ls-files", "--stage", "--others")).toBe(files);
+    if (kind === "staged") {
+      expect(project.ompGit("show", ":revision.txt")).toBe("local work");
+      expect(NodeFS.existsSync(file)).toBe(false);
+    } else {
+      expect(NodeFS.readFileSync(file, "utf8")).toBe("local work\n");
+    }
+    expect(() => project.ompGit("rev-parse", "--verify", "HEAD")).toThrow();
+    expect(project.indexPin()).toBe(project.pin);
+    expect(project.sharedConfig()).toBe(config);
+    expect(project.ompGit("config", "--get", "remote.origin.url")).toBe(project.publicUrl);
+  },
+);
