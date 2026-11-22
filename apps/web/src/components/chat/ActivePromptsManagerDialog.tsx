@@ -25,6 +25,7 @@ import {
   activePromptCopyInstance,
   activePromptManagerChoices,
   activePromptSelectedCopy,
+  activePromptSkillFileActions,
   isActivePromptConflict,
   localActivePromptCatalog,
   resolveActivePromptsManagerProviders,
@@ -119,6 +120,10 @@ function skillFileHint(
 
 function formatScopeLabel(scope: string | undefined, gt: ReturnType<typeof useGT>): string | null {
   switch (scope) {
+    case "plugin":
+      return gt("Plugin", { $context: "active prompt skill managed by its provider" });
+    case "builtIn":
+      return gt("Built-in", { $context: "active prompt skill managed by its provider" });
     case "project":
     case "repo":
       return gt("Project");
@@ -426,6 +431,12 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
   const detailError =
     detailRequestKey !== null && loadedDetail?.key === detailRequestKey ? loadedDetail.error : null;
   const detailLoading = detailRequestKey !== null && loadedDetail?.key !== detailRequestKey;
+  const fileActions = activePromptSkillFileActions(selectedCopy, detail, canWriteFiles);
+  const management = detail?.managed ?? selectedCopy?.managed;
+  const detailScopeLabel = formatScopeLabel(
+    management ?? selectedCopy?.scope ?? selectedChoice?.scope,
+    gt,
+  );
 
   const canEditCurrentScope =
     activeScope === "thread" ? canOperate && props.threadId !== undefined : canWriteSettings;
@@ -497,7 +508,7 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
   };
 
   const handleSaveEdit = async () => {
-    if (!selectedChoice || !detailInstanceId || !detail?.editable) return;
+    if (!selectedChoice || !detailInstanceId || !detail || !fileActions.editable) return;
     setSavingEdit(true);
     const result = await writeSkill({
       environmentId: props.environmentId,
@@ -602,7 +613,7 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
   };
 
   const handleDeleteSkill = async () => {
-    if (!selectedChoice || !detailInstanceId) return;
+    if (!selectedChoice || !detailInstanceId || !fileActions.deletable) return;
     setDeleting(true);
     const result = await deleteSkill({
       environmentId: props.environmentId,
@@ -1292,9 +1303,9 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
                         {gt("Delivered by T3")}
                       </Badge>
                     ) : null}
-                    {formatScopeLabel(selectedChoice.scope, gt) ? (
+                    {detailScopeLabel ? (
                       <Badge size="sm" variant="outline">
-                        {formatScopeLabel(selectedChoice.scope, gt)}
+                        {detailScopeLabel}
                       </Badge>
                     ) : null}
                   </div>
@@ -1317,7 +1328,7 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
                       {gt("Open file")}
                     </Button>
                   ) : null}
-                  {detail?.editable && canWriteFiles ? (
+                  {detail !== null && fileActions.editable ? (
                     <div className="inline-flex items-center rounded-md border bg-muted/40 p-0.5">
                       <button
                         type="button"
@@ -1350,7 +1361,7 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
                       </button>
                     </div>
                   ) : null}
-                  {detail?.deletable && canWriteFiles ? (
+                  {fileActions.deletable ? (
                     <Button
                       size="icon-xs"
                       variant="ghost"
@@ -1400,7 +1411,7 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
                         <span className="truncate font-mono text-2xs">{copy.path}</span>
                         <span className="truncate text-muted-foreground">
                           {[
-                            formatScopeLabel(copy.scope, gt),
+                            formatScopeLabel(copy.managed ?? copy.scope, gt),
                             providersText(copy.instanceIds),
                             off.length === 0
                               ? null
@@ -1415,7 +1426,7 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
                 </div>
               ) : null}
 
-              {confirmingDelete && detail?.filePath ? (
+              {confirmingDelete && fileActions.deletable && detail?.filePath ? (
                 <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-destructive/8 px-5 py-2.5 text-xs">
                   <span className="min-w-0 flex-1 text-destructive-foreground">
                     {gt("Delete {path}?", { path: detail.filePath })}
@@ -1442,7 +1453,7 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
                 </div>
               ) : null}
 
-              {panelMode === "edit" && detail?.editable ? (
+              {panelMode === "edit" && detail !== null && fileActions.editable ? (
                 <div className="flex min-h-0 flex-1 flex-col">
                   <div className="min-h-0 flex-1 p-4">
                     <textarea
@@ -1562,7 +1573,7 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
                               "File exceeds the preview limit and is shown truncated (read-only).",
                             )}
                           </div>
-                        ) : !detail.editable && canWriteFiles ? (
+                        ) : !detail.editable && canWriteFiles && management === undefined ? (
                           <p className="text-xs text-muted-foreground">
                             {gt(
                               "Read-only here. T3 Code edits SKILL.md files in this project or your personal folders.",

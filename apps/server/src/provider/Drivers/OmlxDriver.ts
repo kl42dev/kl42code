@@ -47,6 +47,7 @@ import {
   mergeClaudeProcessEnvironment,
   resolveClaudeHomePath,
 } from "./ClaudeHome.ts";
+import { claudeManagedSkillRoots } from "./ClaudeSkills.ts";
 import {
   generateOmlxText,
   normalizeOmlxServerUrl,
@@ -406,6 +407,10 @@ export const OmlxDriver: ProviderDriver<OmlxSettings, OmlxDriverEnv> = {
       enabled,
       snapshot,
       workspaceRescans: Stream.fromQueue(workspaceRescans),
+      managedSkillRoots: (cwd) =>
+        claudeManagedSkillRoots(toClaudeSettingsView(effectiveConfig), cwd, claudeEnvironment).pipe(
+          Effect.provideService(Path.Path, path),
+        ),
       snapshotForCwd: (cwd: string) =>
         snapshot.getSnapshot.pipe(
           Effect.flatMap((machineSnapshot) =>

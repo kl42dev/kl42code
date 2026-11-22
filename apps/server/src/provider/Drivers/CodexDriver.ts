@@ -56,6 +56,7 @@ import {
   codexHomeLaunchArgs,
   materializeCodexShadowHome,
   resolveCodexHomeLayout,
+  codexManagedSkillRoots,
 } from "./CodexHomeLayout.ts";
 import { makeManagedCodexProvider } from "./CodexManagedProvider.ts";
 import { codexUsageReader } from "./codexUsage.ts";
@@ -429,6 +430,7 @@ export const CodexDriver: ProviderDriver<
       snapshot,
       snapshotForCwd,
       machineSkillsFromWorkspace: true,
+      managedSkillRoots: () => Effect.succeed(codexManagedSkillRoots(pathService, homeLayout)),
       consumeResetCredit,
       capabilityInventoryForCwd: orchestrationAdapter.readCapabilityInventory!,
       orchestrationAdapter,

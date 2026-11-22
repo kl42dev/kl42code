@@ -28,7 +28,7 @@ import {
   type ProviderDriverCreateInput,
   type ProviderInstance,
 } from "@t3tools/provider-core/server/driver";
-import { codexContinuationIdentity } from "./CodexHomeLayout.ts";
+import { codexContinuationIdentity, codexManagedSkillRoots } from "./CodexHomeLayout.ts";
 import { withInstanceIdentity } from "@t3tools/provider-core/server/instanceIdentity";
 import { HttpClient } from "effect/http";
 const DRIVER = ProviderDriverKind.make("codex");
@@ -311,6 +311,7 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
     textGeneration,
     auth: runtime.auth.controller,
     machineSkillsFromWorkspace: true,
+    managedSkillRoots: () => Effect.succeed(codexManagedSkillRoots(path, runtime.homeLayout)),
     snapshotForCwd: (cwd: string) =>
       enabled
         ? resolveRuntime.pipe(

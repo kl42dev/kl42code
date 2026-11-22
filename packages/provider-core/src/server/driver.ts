@@ -1,5 +1,6 @@
 // Context tags are runtime singletons; drivers need multiple instances.
 import type {
+  ActivePromptManagedSkillKind,
   ProviderConsumeResetCreditOutcome,
   AcpRegistryListSessionsResult,
   AcpRegistryListProvidersResult,
@@ -46,6 +47,11 @@ export type ProviderWorkspaceSnapshot = ServerProvider &
     readonly workspaceSkillsUnread?: true;
   };
 
+export interface ProviderManagedSkillRoot {
+  readonly directory: string;
+  readonly kind: ActivePromptManagedSkillKind;
+}
+
 export interface ProviderInstance {
   readonly instanceId: ProviderInstanceId;
   readonly driverKind: ProviderDriverKind;
@@ -72,6 +78,10 @@ export interface ProviderInstance {
    * T3 changes in one of them invalidates this instance's folder catalogs.
    */
   readonly personalSkillRoots?: Effect.Effect<ReadonlyArray<string>>;
+  /** Provider-owned plugin or built-in folders, including those reached through another driver. */
+  readonly managedSkillRoots?: (
+    cwd: string | null,
+  ) => Effect.Effect<ReadonlyArray<ProviderManagedSkillRoot>>;
   /** Moves a long-lived service onto a newly updated binary before its version is read back. */
   readonly afterUpdate?: Effect.Effect<void, ProviderDriverError>;
   readonly consumeResetCredit?: (

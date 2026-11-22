@@ -33,6 +33,7 @@ import {
   activePromptCopyMatchesFilePath,
   activePromptManagerChoices,
   activePromptSelectedCopy,
+  activePromptSkillFileActions,
   idleActivePromptCatalog,
   isActivePromptConflict,
   localActivePromptCatalog,
@@ -82,6 +83,10 @@ const IDLE_SCAN = Atom.make(null);
 
 function formatScopeLabel(scope: string | undefined, gt: ReturnType<typeof useGT>): string | null {
   switch (scope) {
+    case "plugin":
+      return gt("Plugin", { $context: "active prompt skill managed by its provider" });
+    case "builtIn":
+      return gt("Built-in", { $context: "active prompt skill managed by its provider" });
     case "project":
     case "repo":
       return gt("Project");
@@ -363,6 +368,9 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
       ? undefined
       : selectedChoice?.copies.find((copy) => copy.id === opened.copyId);
   const detailInstanceId = opened?.instanceId;
+  const fileActions = activePromptSkillFileActions(selectedCopy, detail, canWriteFiles);
+  const management = detail?.managed ?? selectedCopy?.managed;
+  const managementLabel = formatScopeLabel(management, gt);
 
   const backToList = () => {
     readRequestRef.current++;
@@ -529,7 +537,7 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
   };
 
   const handleSaveEdit = async () => {
-    if (!opened || !detailInstanceId || !detail?.editable) return;
+    if (!opened || !detailInstanceId || !detail || !fileActions.editable) return;
     setBusy(true);
     setActionError(null);
     const result = await writeSkill({
@@ -614,7 +622,8 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
   };
 
   const handleDelete = async () => {
-    if (!opened || !selectedChoice || !detailInstanceId || !detail?.deletable) return;
+    if (!opened || !selectedChoice || !detailInstanceId || !detail || !fileActions.deletable)
+      return;
     setBusy(true);
     setActionError(null);
     const result = await deleteSkill({
@@ -689,7 +698,9 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
         </View>
         {catalogCapability && choice.instanceIds.length > 0 ? (
           <Text className="text-xs text-foreground-muted" numberOfLines={1}>
-            {providersText(choice.instanceIds)}
+            {[formatScopeLabel(choice.copy?.managed, gt), providersText(choice.instanceIds)]
+              .filter(Boolean)
+              .join(" · ")}
           </Text>
         ) : null}
         {choice.description ? (
@@ -1141,6 +1152,9 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
                 {detail?.filePath ?? selectedCopy?.path}
               </Text>
             ) : null}
+            {managementLabel ? (
+              <Text className="text-xs text-foreground-muted">{managementLabel}</Text>
+            ) : null}
 
             {offForThread(selectedChoice) && props.instanceId !== undefined ? (
               <Text className="text-xs text-warning-foreground">
@@ -1186,7 +1200,7 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
                       </Text>
                       <Text className="text-xs text-foreground-muted" numberOfLines={1}>
                         {[
-                          formatScopeLabel(copy.scope, gt),
+                          formatScopeLabel(copy.managed ?? copy.scope, gt),
                           providersText(copy.instanceIds),
                           off.length === 0
                             ? null
@@ -1201,7 +1215,7 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
               </View>
             ) : null}
 
-            {detail?.editable && canWriteFiles ? (
+            {detail !== null && fileActions.editable ? (
               <View className="flex-row flex-wrap items-center gap-2">
                 {editing ? (
                   <>
@@ -1235,7 +1249,7 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
                         setEditing(true);
                       }}
                     />
-                    {detail.deletable ? (
+                    {fileActions.deletable ? (
                       <Button
                         size="compact"
                         tone="danger"
@@ -1248,7 +1262,7 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
               </View>
             ) : null}
 
-            {confirmDelete && detail?.filePath ? (
+            {confirmDelete && fileActions.deletable && detail?.filePath ? (
               <View className="gap-2 rounded-xl border border-destructive/40 bg-destructive/10 p-3">
                 <Text className="text-xs text-destructive-foreground">
                   {gt("Delete {path}?", { path: detail.filePath })}
@@ -1301,7 +1315,7 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
               </View>
             ) : detailError ? (
               <Text className="text-xs text-destructive-foreground">{detailError}</Text>
-            ) : editing && detail?.editable ? (
+            ) : editing && fileActions.editable ? (
               <TextInput
                 value={editDraft}
                 onChangeText={setEditDraft}
@@ -1331,7 +1345,7 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
                   <Text className="text-xs text-warning-foreground">
                     {gt("File exceeds the preview limit and is shown truncated (read-only).")}
                   </Text>
-                ) : !detail.editable && canWriteFiles ? (
+                ) : !detail.editable && canWriteFiles && management === undefined ? (
                   <Text className="text-xs text-foreground-muted">
                     {gt(
                       "Read-only here. T3 Code edits SKILL.md files in this project or your personal folders.",

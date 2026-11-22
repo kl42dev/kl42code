@@ -6,6 +6,7 @@ import {
   type ActivePromptDeleteSkillResult,
   type ActivePromptListSkillsInput,
   type ActivePromptListSkillsResult,
+  type ActivePromptReadSkillResult,
   ActivePromptSkillError,
   activePromptSkillKey,
   activePromptSkillsByName,
@@ -700,11 +701,25 @@ export interface ActivePromptCatalogChoice extends ActivePromptChoice {
 }
 
 function choiceScope(copy: ActivePromptCatalogCopy | undefined): string | undefined {
+  if (copy?.managed !== undefined) return copy.managed;
   return copy?.scope === "project" || copy?.scope === "system"
     ? copy.scope
     : copy?.scope === "personal"
       ? "personal"
       : undefined;
+}
+
+export function activePromptSkillFileActions(
+  copy: Pick<ActivePromptCatalogCopy, "managed"> | undefined,
+  detail: Pick<ActivePromptReadSkillResult, "managed" | "editable" | "deletable"> | null,
+  canWriteFiles: boolean,
+) {
+  const mayChangeFile =
+    canWriteFiles && copy?.managed === undefined && detail?.managed === undefined;
+  return {
+    editable: mayChangeFile && detail?.editable === true,
+    deletable: mayChangeFile && detail?.deletable === true,
+  };
 }
 
 /**

@@ -1,6 +1,7 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { AcpRegistryUrlAuthAction } from "./acpRegistry.ts";
+import { ActivePromptManagedSkillKind } from "./activePrompts.ts";
 import {
   type EnvironmentMachineKind,
   ExecutionEnvironmentDescriptor,
@@ -125,6 +126,7 @@ export const ServerProviderSkill = Schema.Struct({
   description: Schema.optional(TrimmedNonEmptyString),
   path: TrimmedNonEmptyString,
   scope: Schema.optional(TrimmedNonEmptyString),
+  managed: Schema.optionalKey(ActivePromptManagedSkillKind),
   enabled: Schema.Boolean,
   displayName: Schema.optional(TrimmedNonEmptyString),
   shortDescription: Schema.optional(TrimmedNonEmptyString),

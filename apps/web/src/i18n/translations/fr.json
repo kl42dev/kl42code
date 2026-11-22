@@ -3318,6 +3318,8 @@
   "3d9b52d96cafc8bb": "Hérite des valeurs par défaut de l'environnement. Activez ou désactivez un prompt pour personnaliser ce projet.",
   "2184bbdbb869d439": "Prompts actifs par défaut hérités par tous les fils de cet environnement sauf remplacement.",
   "4d2664cd6fb9a630": "{providers} +{count}",
+  "a964a534a0731026": "Plugin",
+  "ae1e4c9c96badc23": "Built-in",
   "acbf0b4710755dc1": "Personnel",
   "6ebd73c7bfb58bb7": "App",
   "178437893d853c73": "Désactivé",

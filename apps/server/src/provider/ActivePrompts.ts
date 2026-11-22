@@ -10,6 +10,7 @@ import {
   type ActivePromptCatalogInstanceList,
   type ActivePromptListSkillsInput,
   type ActivePromptListSkillsResult,
+  type ActivePromptManagedSkillKind,
   type ActivePromptReadSkillInput,
   type ActivePromptReadSkillResult,
   ActivePromptSkillError,
@@ -19,6 +20,7 @@ import {
   activePromptCatalogDeliveryOrder,
   activePromptCopyListing,
   activePromptLexicalCopyId,
+  activePromptManagedSkillKind,
   activePromptSkillCreationRoots,
   activePromptSkillKey,
   activePromptSkillSlug,
@@ -453,6 +455,37 @@ export const layer = Layer.effect(
       return identity;
     });
 
+    const managedSkillRoots = Effect.fn("ActivePrompts.managedSkillRoots")(function* (
+      cwd: string | null,
+    ) {
+      if (Option.isNone(instanceRegistry)) return [];
+      const roots = (yield* Effect.forEach(
+        yield* instanceRegistry.value.listInstances,
+        (instance) => instance.managedSkillRoots?.(cwd) ?? Effect.succeed([]),
+      )).flat();
+      return yield* Effect.forEach(
+        roots,
+        (root) =>
+          realPathThroughExisting(root.directory).pipe(Effect.map((real) => ({ ...root, real }))),
+        { concurrency: 8 },
+      );
+    });
+
+    const managedKindAtPath = (
+      roots: ReadonlyArray<{
+        readonly directory: string;
+        readonly real: string | null;
+        readonly kind: ActivePromptManagedSkillKind;
+      }>,
+      file: string,
+      real: string,
+    ) =>
+      roots.find(
+        (root) =>
+          isWithinRoot(path, file, root.directory) ||
+          (root.real !== null && isWithinRoot(path, real, root.real)),
+      )?.kind;
+
     /** Every enabled instance's list for the folder, read concurrently and merged by skill name. */
     const readCatalog = Effect.fn("ActivePrompts.readCatalog")(function* (input: {
       readonly cwd: string | null;
@@ -492,16 +525,44 @@ export const layer = Layer.effect(
         { concurrency: "unbounded" },
       );
       const identities = new Map<ServerProviderSkill, string>();
+      const managedCopies = new Map<string, ActivePromptManagedSkillKind>();
+      const managedRoots = yield* managedSkillRoots(scanCwd ?? cwd);
       yield* Effect.forEach(
         lists.flatMap((list) => list.skills),
-        (skill) => copyIdentity(skill).pipe(Effect.map((id) => void identities.set(skill, id))),
+        (skill) =>
+          copyIdentity(skill).pipe(
+            Effect.tap((id) =>
+              Effect.sync(() => {
+                identities.set(skill, id);
+                const managed =
+                  activePromptManagedSkillKind(skill) ??
+                  (path.isAbsolute(skill.path)
+                    ? managedKindAtPath(managedRoots, skill.path, id.slice("file:".length))
+                    : undefined);
+                if (managed === "plugin" || (managed !== undefined && !managedCopies.has(id))) {
+                  managedCopies.set(id, managed);
+                }
+              }),
+            ),
+          ),
         { concurrency: 16, discard: true },
       );
-      return mergeActivePromptCatalog(
+      const catalog = mergeActivePromptCatalog(
         lists,
         cwd,
         (skill) => identities.get(skill) ?? activePromptLexicalCopyId(skill.path),
       );
+      if (managedCopies.size === 0) return catalog;
+      return {
+        ...catalog,
+        skills: catalog.skills.map((skill) => ({
+          ...skill,
+          copies: skill.copies.map((copy) => {
+            const managed = managedCopies.get(copy.id);
+            return managed === undefined || copy.managed === managed ? copy : { ...copy, managed };
+          }),
+        })),
+      };
     });
 
     const listSkills = Effect.fn("ActivePrompts.listSkills")(
@@ -557,6 +618,37 @@ export const layer = Layer.effect(
         return yield* Effect.fail(`'${file}' is not a regular file.`);
       }
       return { file, real, fileId: skillFileId(real, realInfo), info: realInfo };
+    });
+
+    const managementOfSkillFile = Effect.fn("ActivePrompts.managementOfSkillFile")(function* (
+      skill: ServerProviderSkill,
+      file: { readonly file: string; readonly real: string },
+      cwd: string | null,
+    ) {
+      const kind =
+        activePromptManagedSkillKind(skill) ??
+        managedKindAtPath(yield* managedSkillRoots(cwd), file.file, file.real);
+      if (kind !== undefined || Option.isNone(providerRegistry)) return kind;
+      // Native ownership metadata also protects files outside the usual roots, across providers.
+      const candidates = new Map<string, ActivePromptManagedSkillKind>();
+      for (const provider of yield* providerRegistry.value.getProviders) {
+        for (const candidate of [
+          ...provider.skills,
+          ...(provider.workspaceSnapshots ?? []).flatMap((snapshot) => snapshot.skills),
+        ]) {
+          const managed = activePromptManagedSkillKind(candidate);
+          if (managed === undefined || !path.isAbsolute(candidate.path)) continue;
+          if (candidate.path === file.real) return managed;
+          candidates.set(candidate.path, managed);
+        }
+      }
+      const owner = yield* Effect.findFirst([...candidates], ([locator]) =>
+        locateSkillFile(locator).pipe(
+          Effect.map((candidate) => candidate.real === file.real),
+          Effect.orElseSucceed(() => false),
+        ),
+      );
+      return Option.isSome(owner) ? owner.value[1] : undefined;
     });
 
     const readBytesBounded = (file: string) =>
@@ -971,10 +1063,10 @@ export const layer = Layer.effect(
      */
     const changeRefusal = Effect.fn("ActivePrompts.changeRefusal")(function* (input: {
       readonly real: string;
-      readonly scope: string | undefined;
+      readonly managed: ActivePromptManagedSkillKind | undefined;
       readonly roots: ReadonlyArray<{ readonly real: string }>;
     }) {
-      if (input.scope === "system") return "is a system skill";
+      if (input.managed !== undefined) return "is managed by its provider";
       if (path.basename(input.real).toLowerCase() !== "skill.md") return "is not a SKILL.md file";
       if (!input.roots.some((root) => isWithinRoot(path, input.real, root.real))) {
         return "resolves outside this project and your personal folders";
@@ -1274,7 +1366,8 @@ export const layer = Layer.effect(
           cwd: input.cwd,
           workspace,
         });
-        const refusal = yield* changeRefusal({ real: located.real, scope: skill.scope, roots });
+        const managed = yield* managementOfSkillFile(skill, located, input.cwd);
+        const refusal = yield* changeRefusal({ real: located.real, managed, roots });
         if (refusal !== undefined) {
           if (input.expectedFileId !== undefined && located.fileId !== input.expectedFileId) {
             return yield* fileConflict(skill.name);
@@ -1321,7 +1414,8 @@ export const layer = Layer.effect(
         workspace,
       });
       // What a turn delivers is shown even when T3 may not change it.
-      const refusal = yield* changeRefusal({ real: file.real, scope: skill.scope, roots });
+      const managed = yield* managementOfSkillFile(skill, file, input.cwd);
+      const refusal = yield* changeRefusal({ real: file.real, managed, roots });
       const editable = refusal === undefined && file.revision !== undefined;
       return {
         found: true,
@@ -1330,6 +1424,7 @@ export const layer = Layer.effect(
         ...(skill.scope !== undefined ? { scope: skill.scope } : {}),
         path: skill.path,
         filePath: file.file,
+        ...(managed === undefined ? {} : { managed }),
         editable,
         deletable: editable && linkFreeWithinRoot(file, roots),
         rawContent: file.rawContent,
@@ -1353,15 +1448,11 @@ export const layer = Layer.effect(
       );
     };
 
-    /**
-     * Under the mutation lock: the file the name resolves to now is the one the caller read. Without
-     * an expected identity, an older client's request acts on the current file, as before.
-     */
+    // Recheck the named file after disk I/O, before mutating its open handle.
     const requireSameFile = Effect.fn("ActivePrompts.requireSameFile")(function* (
-      target: { readonly skill: ServerProviderSkill; readonly file: string },
-      expectedFileId: string | undefined,
+      target: { readonly skill: ServerProviderSkill },
+      expectedFileId: string,
     ) {
-      if (expectedFileId === undefined) return;
       const current = yield* locateSkillFile(target.skill.path).pipe(Effect.option);
       if (Option.isNone(current) || current.value.fileId !== expectedFileId) {
         return yield* fileConflict(target.skill.name);
@@ -1424,11 +1515,22 @@ export const layer = Layer.effect(
       }
       const target = yield* resolveSkillForChange(input);
       yield* Effect.gen(function* () {
-        yield* requireSameFile(target, input.expectedFileId);
+        yield* requireSameFile(target, input.expectedFileId ?? target.fileId);
+        const readError = ioError(`Could not read '${target.file}'`);
+        const writeError = ioError(`Failed to save '${target.file}'`);
+        const handle = yield* fileSystem
+          .open(target.real, { flag: "r+" })
+          .pipe(
+            Effect.mapError((cause) =>
+              cause.reason._tag === "NotFound"
+                ? fileConflict(target.skill.name)
+                : writeError(cause),
+            ),
+          );
+        const info = yield* handle.stat.pipe(Effect.mapError(readError));
+        if (!sameSkillFile(target.info, info)) return yield* fileConflict(target.skill.name);
         const current = decodeSkillBytes(
-          yield* readBytesBounded(target.real).pipe(
-            Effect.mapError(ioError(`Could not read '${target.file}'`)),
-          ),
+          yield* readOpenedSkillBytes(handle).pipe(Effect.mapError(readError)),
         );
         if (current.truncated) {
           return yield* new ActivePromptSkillError({
@@ -1442,10 +1544,11 @@ export const layer = Layer.effect(
             detail: `'${target.file}' changed since it was opened. Reload it before saving.`,
           });
         }
-        yield* fileSystem
-          .writeFile(target.real, bytes)
-          .pipe(Effect.mapError(ioError(`Failed to save '${target.file}'`)));
-      }).pipe(mutationLock.withPermits(1));
+        yield* requireSameFile(target, target.fileId);
+        yield* handle.seek(0n, "start").pipe(Effect.mapError(writeError));
+        yield* handle.writeAll(bytes).pipe(Effect.mapError(writeError));
+        yield* handle.truncate(bytes.length).pipe(Effect.mapError(writeError));
+      }).pipe(Effect.scoped, mutationLock.withPermits(1));
       yield* refreshAfterMutation({
         instanceId: input.instanceId,
         cwd: input.cwd,
@@ -1527,11 +1630,13 @@ export const layer = Layer.effect(
         });
       }
       // A linked folder on the way could place the skill elsewhere; check before and after creating it.
+      const managedRoots = yield* managedSkillRoots(input.cwd);
       const outsideRoot = Effect.fnUntraced(function* (directory: string) {
         const real = yield* realPathThroughExisting(directory);
         return (
           real === null ||
           !isWithinRoot(path, real, root.real) ||
+          managedKindAtPath(managedRoots, directory, real) !== undefined ||
           (stateDirectory !== null && isWithinRoot(path, real, stateDirectory)) ||
           (yield* isInternalPath(real))
         );

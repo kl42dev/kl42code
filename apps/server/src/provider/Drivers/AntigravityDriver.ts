@@ -78,7 +78,11 @@ import {
 } from "@t3tools/provider-core/server/driver";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import { withInstanceIdentity } from "@t3tools/provider-core/server/instanceIdentity";
-import { discoverAntigravitySkills, resolveAntigravityUserHome } from "./AntigravitySkills.ts";
+import {
+  antigravityPluginSkillRoot,
+  discoverAntigravitySkills,
+  resolveAntigravityUserHome,
+} from "./AntigravitySkills.ts";
 
 const DRIVER = ProviderDriverKind.make("antigravity");
 const decodeSettings = Schema.decodeSync(AntigravitySettings);
@@ -690,6 +694,7 @@ export const AntigravityDriver: ProviderDriver<
       enabled,
       snapshot: provider.snapshot,
       machineSkillsFromWorkspace: true,
+      managedSkillRoots: () => Effect.succeed([antigravityPluginSkillRoot(path, profileDirectory)]),
       snapshotForCwd: (cwd) =>
         !enabled
           ? provider.snapshot.getSnapshot

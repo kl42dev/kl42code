@@ -93,6 +93,9 @@ export const StoredActivePromptSkills = Schema.Array(Schema.String).pipe(
 export const ActivePromptSkillScope = Schema.Literals(["project", "user"]);
 export type ActivePromptSkillScope = typeof ActivePromptSkillScope.Type;
 
+export const ActivePromptManagedSkillKind = Schema.Literals(["plugin", "builtIn"]);
+export type ActivePromptManagedSkillKind = typeof ActivePromptManagedSkillKind.Type;
+
 export const ActivePromptReadSkillInput = Schema.Struct({
   instanceId: ProviderInstanceId,
   cwd: Schema.NullOr(TrimmedNonEmptyString),
@@ -107,6 +110,7 @@ export const ActivePromptReadSkillResult = Schema.Struct({
   scope: Schema.optionalKey(Schema.String),
   path: Schema.optionalKey(Schema.String),
   filePath: Schema.NullOr(Schema.String),
+  managed: Schema.optionalKey(ActivePromptManagedSkillKind),
   editable: Schema.Boolean,
   deletable: Schema.Boolean,
   rawContent: Schema.NullOr(Schema.String),
@@ -260,6 +264,7 @@ export const ActivePromptCatalogProviderCopy = Schema.Struct({
   id: TrimmedNonEmptyString,
   path: TrimmedNonEmptyString,
   scope: ActivePromptCatalogCopyScope,
+  managed: Schema.optionalKey(ActivePromptManagedSkillKind),
   /** Some instance lists it enabled. */
   enabled: Schema.Boolean,
   description: Schema.optionalKey(TrimmedNonEmptyString),
@@ -371,9 +376,25 @@ export interface ActivePromptCatalogListedSkill {
   readonly name: string;
   readonly path: string;
   readonly scope?: string | undefined;
+  readonly managed?: ActivePromptManagedSkillKind | undefined;
   readonly enabled: boolean;
   readonly description?: string | undefined;
   readonly shortDescription?: string | undefined;
+}
+
+export function activePromptManagedSkillKind(
+  skill: Pick<ActivePromptCatalogListedSkill, "scope" | "managed">,
+): ActivePromptManagedSkillKind | undefined {
+  if (skill.managed !== undefined) return skill.managed;
+  switch (skill.scope?.trim().toLowerCase()) {
+    case "plugin":
+      return "plugin";
+    case "system":
+    case "bundled":
+      return "builtIn";
+    default:
+      return undefined;
+  }
 }
 
 export interface ActivePromptCatalogInstanceList<
@@ -395,8 +416,12 @@ export function mergeActivePromptCatalog<Skill extends ActivePromptCatalogListed
   cwd: string | null,
   copyId: (skill: Skill) => string = (skill) => activePromptLexicalCopyId(skill.path),
 ): ActivePromptListSkillsResult {
-  type Draft = Omit<ActivePromptCatalogProviderCopy, "instanceIds" | "listings" | "enabled"> & {
+  type Draft = Omit<
+    ActivePromptCatalogProviderCopy,
+    "instanceIds" | "listings" | "enabled" | "managed"
+  > & {
     enabled: boolean;
+    managed?: ActivePromptManagedSkillKind;
     readonly instanceIds: Array<ProviderInstanceId>;
     readonly listings: Array<ActivePromptCatalogListing>;
     readonly rank: number;
@@ -412,6 +437,7 @@ export function mergeActivePromptCatalog<Skill extends ActivePromptCatalogListed
       const entry = entries.get(key) ?? { name: skill.name.trim(), copies: new Map() };
       entries.set(key, entry);
       const id = copyId(skill);
+      const managed = activePromptManagedSkillKind(skill);
       const listing = {
         instanceId: list.instanceId,
         name: skill.name.trim(),
@@ -423,6 +449,7 @@ export function mergeActivePromptCatalog<Skill extends ActivePromptCatalogListed
         existing.instanceIds.push(list.instanceId);
         existing.listings.push(listing);
         existing.enabled ||= skill.enabled;
+        if (managed !== undefined) existing.managed ??= managed;
         continue;
       }
       const description = (skill.shortDescription ?? skill.description)?.trim();
@@ -432,6 +459,7 @@ export function mergeActivePromptCatalog<Skill extends ActivePromptCatalogListed
         id,
         path: activePromptSkillFileLocator(skill.path),
         scope,
+        ...(managed === undefined ? {} : { managed }),
         enabled: skill.enabled,
         ...(description ? { description } : {}),
         instanceIds: [list.instanceId],

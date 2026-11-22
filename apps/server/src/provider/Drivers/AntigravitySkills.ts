@@ -1,4 +1,5 @@
 import type { ServerProviderSkill } from "@t3tools/contracts";
+import type { ProviderManagedSkillRoot } from "@t3tools/provider-core/server/driver";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -6,6 +7,14 @@ import type * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { parse as parseYamlDocument } from "yaml";
+
+export const antigravityPluginSkillRoot = (
+  path: Path.Path,
+  profileDirectory: string,
+): ProviderManagedSkillRoot => ({
+  directory: path.join(profileDirectory, "config", "plugins"),
+  kind: "plugin",
+});
 
 /** Match Python os.path.expanduser: USERPROFILE, then HOMEDRIVE+HOMEPATH on Windows; HOME elsewhere. */
 export function resolveAntigravityUserHome(
@@ -403,7 +412,7 @@ export const discoverAntigravitySkills = Effect.fn("discoverAntigravitySkills")(
     );
   }
 
-  const pluginsDirectory = path.join(input.profileDirectory, "config", "plugins");
+  const pluginsDirectory = antigravityPluginSkillRoot(path, input.profileDirectory).directory;
   const plugins = yield* readIfPresent(
     fileSystem.readDirectory(pluginsDirectory),
     pluginsDirectory,

@@ -1058,6 +1058,7 @@ it.layer(NodeServices.layer)("ActivePrompts.forThread", (it) => {
             Layer.succeed(HostProcess.Environment, { HOME: home }),
             Layer.mock(KnownWorkspaces)({ contains: () => Effect.succeed(true) }),
             Layer.mock(ProviderRegistry)({
+              getProviders: Effect.succeed([makeProvider({ skills })]),
               refreshWorkspaceSnapshot: ({ cwd }) =>
                 Effect.succeed([makeProvider({ workspace: { cwd, skills } })]),
             }),
@@ -1113,6 +1114,7 @@ it.layer(NodeServices.layer)("ActivePrompts.forThread", (it) => {
             Layer.succeed(HostProcess.Environment, { HOME: home }),
             Layer.mock(KnownWorkspaces)({ contains: () => Effect.succeed(true) }),
             Layer.mock(ProviderRegistry)({
+              getProviders: Effect.succeed([makeProvider({ skills })]),
               refreshWorkspaceSnapshot: ({ cwd }) =>
                 Effect.succeed([makeProvider({ workspace: { cwd, skills } })]),
             }),
@@ -1614,7 +1616,10 @@ const providerOf = (
 });
 
 // Instances whose driver scans folders; the rest discover no skills.
-const layerInstances = (discovering: ReadonlyArray<string>) =>
+const layerInstances = (
+  discovering: ReadonlyArray<string>,
+  managedSkillRoots?: ProviderInstance["managedSkillRoots"],
+) =>
   Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
     listInstances: Effect.succeed(
       discovering.map(
@@ -1622,6 +1627,7 @@ const layerInstances = (discovering: ReadonlyArray<string>) =>
           ({
             instanceId: ProviderInstanceId.make(id),
             snapshotForCwd: () => Effect.die("not scanned in tests"),
+            managedSkillRoots,
           }) as unknown as ProviderInstance,
       ),
     ),
@@ -1731,6 +1737,119 @@ const withSnapshot = (
 });
 
 it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
+  it.effect.each([
+    { driver: "codex", directory: ".codex/plugins/cache", managed: "plugin", linked: false },
+    { driver: "claudeAgent", directory: ".claude/plugins/synced", managed: "plugin", linked: true },
+    { driver: "cursor", directory: ".cursor/skills-cursor", managed: "builtIn", linked: false },
+  ] as const)(
+    "keeps provider-managed skills under $directory read-only",
+    ({ driver, directory, managed, linked }) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "t3-managed-skill-" }),
+        );
+        const home = path.join(root, "home");
+        const workspace = path.join(root, "repo");
+        yield* fs.makeDirectory(workspace);
+        const managedRoot = path.join(home, directory);
+        const skill = yield* writeSkill(
+          path.join(managedRoot, "bundle/skills"),
+          "rule",
+          "Managed.",
+        );
+        const alias = path.join(workspace, "rule");
+        if (linked) yield* fs.symlink(skill.directory, alias);
+        const locator = linked ? alias : skill.file;
+        // A second provider can list the same managed file through a project alias.
+        const provider = withSnapshot(providerOf(linked ? "fx" : driver, {}), workspace, [
+          { name: "rule", path: locator, enabled: true },
+        ]);
+        const instances = [driver, ...(linked ? ["fx"] : [])].map((id) => ({
+          instanceId: ProviderInstanceId.make(id),
+          snapshotForCwd: () => Effect.succeed(provider),
+          ...(id === driver
+            ? {
+                managedSkillRoots: () =>
+                  Effect.succeed([{ directory: managedRoot, kind: managed }]),
+              }
+            : {}),
+        })) as unknown as ReadonlyArray<ProviderInstance>;
+        const layer = ActivePrompts.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              ServerSettings.layerTest({ activePromptsEnabled: true }),
+              Layer.succeed(HostProcess.HomeDirectory, home),
+              Layer.succeed(HostProcess.Environment, { HOME: home }),
+              Layer.mock(KnownWorkspaces)({
+                contains: (real) => Effect.succeed(real === workspace),
+              }),
+              Layer.mock(ProviderRegistry)({
+                getProviders: Effect.succeed([provider]),
+                refreshInstance: () => Effect.succeed([provider]),
+                refreshWorkspaceSnapshot: () => Effect.succeed([provider]),
+                invalidateWorkspaceCatalogs: () => Effect.void,
+                personalSkillReaders: () => Effect.succeed(new Set()),
+                workspaceSkillInventory: () =>
+                  Effect.succeed({
+                    outcome: "current",
+                    snapshot: provider.workspaceSnapshots?.[0],
+                  }),
+              }),
+              Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+                listInstances: Effect.succeed(instances),
+              }),
+              layerUnusedStores,
+            ),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const service = yield* ActivePrompts.ActivePrompts;
+          const at = { instanceId: provider.instanceId, cwd: workspace, skillName: "rule" };
+          const catalog = yield* service.listSkills({ cwd: workspace });
+          const preview = yield* service.readSkill(at);
+          const save = yield* service
+            .writeSkill({
+              ...at,
+              expectedRevision: preview.revision!,
+              content: "Changed.",
+            })
+            .pipe(Effect.result);
+          const remove = yield* service.deleteSkill(at).pipe(Effect.result);
+          const mutation = (result: typeof save | typeof remove) =>
+            result._tag === "Failure" ? [result.failure.code, result.failure.detail] : "changed";
+          assert.deepEqual(
+            {
+              management: catalog.skills[0]?.copies[0]?.managed,
+              preview: [preview.body, preview.filePath, preview.editable, preview.deletable],
+              save: mutation(save),
+              remove: mutation(remove),
+              contents: yield* fs.readFileString(skill.file).pipe(Effect.orElseSucceed(() => null)),
+            },
+            {
+              management: managed,
+              preview: [
+                "Managed.",
+                linked ? path.join(alias, "SKILL.md") : skill.file,
+                false,
+                false,
+              ],
+              save: [
+                "not_editable",
+                "Skill 'rule' is managed by its provider, so it cannot be changed here.",
+              ],
+              remove: [
+                "not_editable",
+                "Skill 'rule' is managed by its provider, so it cannot be changed here.",
+              ],
+              contents: "Managed.",
+            },
+          );
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
   it.effect("merges every enabled instance by name and reports each list's inventory", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -2761,6 +2880,8 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
       const home = yield* fs.makeTempDirectoryScoped({ prefix: "t3-active-prompts-bind-home-" });
       const shown = yield* writeSkill(path.join(workspace, ".claude/skills"), "rule", "Shown.");
       const other = yield* writeSkill(path.join(home, ".claude/skills"), "rule", "Other.");
+      const managedRoot = path.join(home, ".claude/plugins/cache");
+      const plugin = yield* writeSkill(managedRoot, "rule", "Plugin.");
       const shownReal = yield* fs.realPath(shown.file);
       // The provider lists both under one name: the winner is the first it lists.
       let listed: ReadonlyArray<ServerProviderSkill> = [
@@ -2769,11 +2890,13 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
       ];
       let retainMissing = false;
       let replaceAfterRead = false;
+      let linkAfterRead = false;
       const replaceShown = Effect.gen(function* () {
         if (!replaceAfterRead) return;
         replaceAfterRead = false;
         yield* fs.rename(shown.file, path.join(workspace, "original.md"));
-        yield* fs.writeFileString(shown.file, "Shown.");
+        if (linkAfterRead) yield* fs.symlink(plugin.file, shown.file);
+        else yield* fs.writeFileString(shown.file, "Shown.");
       }).pipe(Effect.orDie);
       const racingFs = FileSystem.make({
         ...fs,
@@ -2835,7 +2958,9 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
                   })),
                 ),
             }),
-            layerInstances(["claudeAgent"]),
+            layerInstances(["claudeAgent"], () =>
+              Effect.succeed([{ directory: managedRoot, kind: "plugin" }]),
+            ),
             layerUnusedStores,
           ),
         ),
@@ -2929,6 +3054,28 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
           .pipe(Effect.flip);
         assert.equal(inPlaceRemove.code, "conflict");
         assert.equal(yield* fs.readFileString(shown.file), "Edited in place.");
+
+        const beforeLink = yield* service.readSkill(at);
+        replaceAfterRead = true;
+        linkAfterRead = true;
+        const redirected = yield* service
+          .writeSkill({
+            ...at,
+            expectedFileId: beforeLink.fileId!,
+            expectedRevision: beforeLink.revision!,
+            content: "Overwritten.",
+          })
+          .pipe(Effect.result);
+        assert.isFalse(replaceAfterRead);
+        assert.deepEqual(
+          [
+            redirected._tag === "Failure" ? redirected.failure.code : "saved",
+            yield* fs.readFileString(plugin.file),
+          ],
+          ["conflict", "Plugin."],
+        );
+        yield* fs.remove(shown.file);
+        yield* fs.rename(path.join(workspace, "original.md"), shown.file);
 
         // Deleting the file shown lets the same provider's other copy surface, so the pin stays.
         const reread = yield* service.readSkill(at);

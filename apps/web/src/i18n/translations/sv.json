@@ -3318,6 +3318,8 @@
   "3d9b52d96cafc8bb": "Ärver från miljöstandard. Slå på eller av en prompt för att anpassa det här projektet.",
   "2184bbdbb869d439": "Aktiva standardprompter som ärvs av alla trådar i den här miljön om de inte åsidosätts.",
   "4d2664cd6fb9a630": "{providers} +{count}",
+  "a964a534a0731026": "Plugin",
+  "ae1e4c9c96badc23": "Built-in",
   "acbf0b4710755dc1": "Personlig",
   "6ebd73c7bfb58bb7": "App",
   "178437893d853c73": "Av",

@@ -21,6 +21,7 @@ import {
   activePromptCopyMatchesFilePath,
   activePromptManagerChoices,
   activePromptSelectedCopy,
+  activePromptSkillFileActions,
   createActivePromptCatalogAtomFamily,
   createProviderWorkspaceSnapshotRefreshAtomFamily,
   getProviderSkillsForSlashMenu,
@@ -1076,6 +1077,22 @@ describe("environment skill catalog", () => {
       ["global", ["personal"]],
       ["project", ["project"]],
     ]);
+  });
+
+  it("hides file mutations for managed skills even when an older preview offers them", () => {
+    const oldPreview = { editable: true, deletable: true };
+    expect(activePromptSkillFileActions({ managed: "plugin" }, oldPreview, true)).toEqual({
+      editable: false,
+      deletable: false,
+    });
+    expect(
+      activePromptSkillFileActions(undefined, { ...oldPreview, managed: "builtIn" }, true),
+    ).toEqual({ editable: false, deletable: false });
+    expect(activePromptSkillFileActions(undefined, oldPreview, true)).toEqual(oldPreview);
+    expect(activePromptSkillFileActions(undefined, oldPreview, false)).toEqual({
+      editable: false,
+      deletable: false,
+    });
   });
 
   it("asks once more while lists are still being read, then settles", async () => {

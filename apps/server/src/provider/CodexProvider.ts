@@ -504,6 +504,9 @@ function parseCodexSkillsListResponse(
     if (skill.scope) {
       parsedSkill.scope = skill.scope;
     }
+    if (skill.pluginId) {
+      parsedSkill.managed = "plugin";
+    }
     if (skill.interface?.displayName) {
       parsedSkill.displayName = skill.interface.displayName;
     }
