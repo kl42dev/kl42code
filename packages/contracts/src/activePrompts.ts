@@ -66,6 +66,7 @@ export function activePromptSkillCreationRoots(
   switch (driver) {
     // Every driver that discovers skills with Claude's discovery belongs here.
     case "claudeAgent":
+    case "omlx":
       return { project: ".claude/skills", user: ".claude/skills", claudeConfig: true };
     case "antigravity":
       return { project: ".agents/skills", user: ".gemini/config/skills", claudeConfig: false };
