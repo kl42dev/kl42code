@@ -445,56 +445,56 @@ function checkKeyTarget(target: string, force: boolean) {
 }
 
 async function restore(directory: string, stagedKey: string, force: boolean, purge: boolean) {
-  const manifest = await verifyArchive(directory);
-  const dump = NodePath.join(directory, "database.pgdump");
-  verifyDumpMigrations(dump, manifest.migrationHashes);
   const targetKey = process.env[keyVariable] ?? "";
-  requireBackup(NodePath.isAbsolute(targetKey), `Set ${keyVariable} to an absolute path.`);
-  checkKeyTarget(targetKey, force);
-  NodeFS.writeFileSync(stagedKey, readSigningKey(NodePath.join(directory, "signing-key.pem")), {
-    mode: 0o600,
-  });
-
-  const env = databaseEnvironment();
-  const state = psql(
-    env,
-    String.raw`
-    SELECT EXISTS (
-      SELECT 1 FROM pg_catalog.pg_stat_activity
-      WHERE datname = pg_catalog.current_database() AND application_name = 'ws-connect'
-    ), EXISTS (SELECT 1 ${tables} AND c.relkind IN ('r', 'p', 'f', 'm'));
-  `,
-    "Could not check the restore target database.",
-  );
-  requireBackup(/^[tf]\|[tf]$/u.test(state), "Could not check the restore target database.");
-  requireBackup(
-    !state.startsWith("t"),
-    "The relay is connected to the target database. Stop it before restoring.",
-  );
-  requireBackup(
-    !state.endsWith("t"),
-    "The target database already contains tables. Restore into an empty database.",
-  );
-  run(
-    "pg_restore",
-    [
-      "--dbname=application_name=ws-connect-backup",
-      "--no-password",
-      "--single-transaction",
-      "--exit-on-error",
-      "--no-owner",
-      "--no-privileges",
-      dump,
-    ],
-    "pg_restore failed. Check the database permissions and PostgreSQL version.",
-    env,
-  );
-
+  const retry = "Keep the relay stopped and retry with an empty database.";
+  let databaseRestored = false;
+  let config: string;
   try {
+    const manifest = await verifyArchive(directory);
+    const dump = NodePath.join(directory, "database.pgdump");
+    verifyDumpMigrations(dump, manifest.migrationHashes);
+    requireBackup(NodePath.isAbsolute(targetKey), `Set ${keyVariable} to an absolute path.`);
     checkKeyTarget(targetKey, force);
-    if (force) NodeFS.renameSync(stagedKey, targetKey);
-    else NodeFS.linkSync(stagedKey, targetKey);
+    config = NodeFS.readFileSync(NodePath.join(directory, "config.env"), "utf8");
+    NodeFS.writeFileSync(stagedKey, readSigningKey(NodePath.join(directory, "signing-key.pem")), {
+      mode: 0o600,
+    });
 
+    const env = databaseEnvironment();
+    const state = psql(
+      env,
+      String.raw`
+      SELECT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_stat_activity
+        WHERE datname = pg_catalog.current_database() AND application_name = 'ws-connect'
+      ), EXISTS (SELECT 1 ${tables} AND c.relkind IN ('r', 'p', 'f', 'm'));
+    `,
+      "Could not check the restore target database.",
+    );
+    requireBackup(/^[tf]\|[tf]$/u.test(state), "Could not check the restore target database.");
+    requireBackup(
+      !state.startsWith("t"),
+      "The relay is connected to the target database. Stop it before restoring.",
+    );
+    requireBackup(
+      !state.endsWith("t"),
+      "The target database already contains tables. Restore into an empty database.",
+    );
+    run(
+      "pg_restore",
+      [
+        "--dbname=application_name=ws-connect-backup",
+        "--no-password",
+        "--single-transaction",
+        "--exit-on-error",
+        "--no-owner",
+        "--no-privileges",
+        dump,
+      ],
+      "pg_restore failed. Check the database permissions and PostgreSQL version.",
+      env,
+    );
+    databaseRestored = true;
     verifyCounts(env, manifest, false);
     run(
       process.execPath,
@@ -506,14 +506,23 @@ async function restore(directory: string, stagedKey: string, force: boolean, pur
       psql(env, "DELETE FROM public.ws_connect_sessions;", "Could not purge restored sessions.");
     }
   } catch (error) {
-    const detail =
-      error instanceof BackupError ? error.message : "Could not install the restored signing key.";
+    const detail = error instanceof BackupError ? error.message : "Could not restore the archive.";
+    const restored = databaseRestored ? ` The database was restored. ${retry}` : "";
+    throw new BackupError(`${detail} The target signing key was left untouched.${restored}`);
+  }
+
+  try {
+    checkKeyTarget(targetKey, force);
+    if (force) NodeFS.renameSync(stagedKey, targetKey);
+    else NodeFS.linkSync(stagedKey, targetKey);
+  } catch (error) {
+    const detail = error instanceof BackupError ? ` ${error.message}` : "";
     throw new BackupError(
-      `${detail} The target was populated. Keep the relay stopped and retry with an empty database.`,
+      `The database was restored and the signing key was not installed.${detail} ${retry}`,
     );
   }
   process.stdout.write("Restored WS Connect backup. Use the archived relay configuration below.\n");
-  process.stdout.write(NodeFS.readFileSync(NodePath.join(directory, "config.env"), "utf8"));
+  process.stdout.write(config);
 }
 
 if (import.meta.main) {

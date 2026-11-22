@@ -15,6 +15,7 @@ import * as Database from "../src/selfHosted/Database.ts";
 import { verifyBackupMembers } from "./ws-connect-backup.ts";
 
 const backupScript = NodeURL.fileURLToPath(new URL("./ws-connect-backup.sh", import.meta.url));
+const backupHelper = NodeURL.fileURLToPath(new URL("./ws-connect-backup.ts", import.meta.url));
 const relayCli = NodeURL.fileURLToPath(new URL("../src/selfHosted/main.ts", import.meta.url));
 
 function makeKey(path: string) {
@@ -25,7 +26,7 @@ function makeKey(path: string) {
   return key.publicKey.export({ format: "jwk" });
 }
 
-function makeBackupMembers(directory: string) {
+function makeBackupMembers(directory: string, migration = "a".repeat(64)) {
   const publicKey = makeKey(NodePath.join(directory, "signing-key.pem"));
   const config = "WS_CONNECT_TEAM_HOST_ISSUER='https://relay.example.test'\n";
   NodeFS.writeFileSync(NodePath.join(directory, "config.env"), config, { mode: 0o600 });
@@ -40,7 +41,6 @@ function makeBackupMembers(directory: string) {
         .digest("hex"),
     ]),
   );
-  const migration = "a".repeat(64);
   const signingKeyThumbprint = NodeCrypto.createHash("sha256")
     .update(`{"crv":"Ed25519","kty":"OKP","x":"${publicKey.x}"}`)
     .digest("base64url");
@@ -218,6 +218,70 @@ it.for([
       "pg_dump",
       "psql",
     ]);
+  } finally {
+    NodeFS.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+it.for([true, false])("leaves the target key untouched on count mismatch (force=%s)", (force) => {
+  const directory = NodeFS.mkdtempSync(NodePath.join("/tmp", "ws-connect-restore-order-"));
+  try {
+    const migration = NodeCrypto.createHash("sha256")
+      .update(
+        NodeFS.readFileSync(
+          new URL(
+            "../migrations/postgres/20261120120000_ws_connect_auth/migration.sql",
+            import.meta.url,
+          ),
+        ),
+      )
+      .digest("hex");
+    makeBackupMembers(directory, migration);
+    const key = NodePath.join(directory, "target.pem");
+    if (force) makeKey(key);
+    const originalKey = force ? NodeFS.readFileSync(key) : undefined;
+    NodeFS.writeFileSync(
+      NodePath.join(directory, "pg_restore"),
+      `#!/bin/sh
+case "$1" in
+  --list) exit 0 ;;
+  --data-only)
+    printf 'COPY drizzle.__drizzle_migrations (id, hash) FROM stdin;\\n1\\t%s\\n\\\\.\\n' "$FIXTURE_MIGRATION"
+    ;;
+  --dbname=*) : > "$FIXTURE_RESTORED" ;;
+  *) exit 1 ;;
+esac
+`,
+      { mode: 0o700 },
+    );
+    NodeFS.writeFileSync(
+      NodePath.join(directory, "psql"),
+      `#!/bin/sh
+if [ -f "$FIXTURE_RESTORED" ]; then
+  printf '["%s"]\\n["drizzle","__drizzle_migrations","2"]\\n' "$FIXTURE_MIGRATION"
+else
+  printf 'f|f\\n'
+fi
+`,
+      { mode: 0o700 },
+    );
+    const result = command(
+      process.execPath,
+      [backupHelper, "restore", directory, NodePath.join(directory, "staged.pem"), String(force)],
+      {
+        ...fixtureEnv,
+        PATH: `${directory}${NodePath.delimiter}${fixtureEnv.PATH}`,
+        FIXTURE_MIGRATION: migration,
+        FIXTURE_RESTORED: NodePath.join(directory, "restored"),
+        WS_CONNECT_DATABASE_URL: "postgresql://relay_fixture@127.0.0.1/fixture",
+        WS_CONNECT_TEAM_HOST_SIGNING_KEY_FILE: key,
+      },
+    );
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("Restored table row counts differ");
+    if (originalKey) expect(NodeFS.readFileSync(key).equals(originalKey)).toBe(true);
+    else expect(NodeFS.existsSync(key)).toBe(false);
+    expect(result.stderr).toContain("The target signing key was left untouched.");
   } finally {
     NodeFS.rmSync(directory, { recursive: true, force: true });
   }
