@@ -493,6 +493,8 @@ class ClaudeCapabilitiesProbeSdkError extends Schema.TaggedError<ClaudeCapabilit
   }
 }
 
+const encodeProbeSettings = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
+
 /** A never-yielding prompt allows local initialization IPC without sending an Anthropic request. */
 const probeClaudeCapabilities = (
   claudeSettings: ClaudeSettings,
@@ -529,11 +531,16 @@ const probeClaudeCapabilities = (
           const path = yield* Path.Path;
           const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-claude-probe-" });
           const settingsPath = path.join(directory, "settings.json");
-          yield* fs.writeFileString(settingsPath, JSON.stringify(flagSettings), { mode: 0o600 });
+          const settingsJson = yield* encodeProbeSettings(flagSettings);
+          yield* fs.writeFileString(settingsPath, settingsJson, { mode: 0o600 });
           return settingsPath;
         }).pipe(
           Effect.mapError(
-            (cause) => new ClaudeCapabilitiesProbeSdkError({ operation: "settings", cause }),
+            () =>
+              new ClaudeCapabilitiesProbeSdkError({
+                operation: "settings",
+                cause: "Could not prepare endpoint flag settings.",
+              }),
           ),
         )
       : flagSettings;
@@ -873,6 +880,8 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
   };
 
   if (usesInstanceEndpointCredential) {
+    const baseUrl = endpointFlags.env.ANTHROPIC_BASE_URL;
+    const origin = customClaudeApiEndpointHost(baseUrl) ? URL.parse(baseUrl)?.origin : undefined;
     return buildServerProvider({
       ...provider,
       probe: {
@@ -883,6 +892,7 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
           status: "authenticated",
           type: "instanceEndpoint",
           label: "Uses the instance's credential",
+          ...(origin ? { endpoint: origin } : {}),
         },
         usageLimits: makeUnavailableUsageLimits({ checkedAt, reason: "unsupported" }),
         ...(versionUpgradeMessage ? { message: versionUpgradeMessage } : {}),

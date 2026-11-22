@@ -135,7 +135,12 @@ it.effect("starts a Claude endpoint probe with private flag settings and skips O
     let usageRequested = false;
     const query = vi.spyOn(ClaudeSdk, "query").mockImplementation(({ options }) => {
       credentialInSpawn = JSON.stringify(options).includes(fixtureCredential);
-      return {
+      const probeQuery: Pick<
+        ClaudeSdk.Query,
+        | "initializationResult"
+        | "applyFlagSettings"
+        | "usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET"
+      > = {
         initializationResult: async () => {
           if (typeof options?.settings === "string") {
             settingsPath = options.settings;
@@ -156,14 +161,18 @@ it.effect("starts a Claude endpoint probe with private flag settings and skips O
             },
             commands: [{ name: "review", description: "", argumentHint: "" }],
             models: [{ value: "account-model", displayName: "Account model", description: "" }],
+            agents: [],
+            output_style: "default",
+            available_output_styles: ["default"],
           };
         },
         applyFlagSettings: async () => {},
         usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: async () => {
           usageRequested = true;
-          return { rate_limits_available: true, rate_limits: {} };
+          throw new Error("Instance probes should not request OAuth usage");
         },
-      } as ReturnType<typeof ClaudeSdk.query>;
+      };
+      return probeQuery as ClaudeSdk.Query;
     });
     yield* Effect.addFinalizer(() => Effect.sync(() => query.mockRestore()));
 

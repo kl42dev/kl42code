@@ -4839,10 +4839,12 @@ it.layer(
     it.effect.each([
       {
         login: "a clean home",
+        endpointUrl: "https://api.anthropic.com",
         account: { tokenSource: "none", apiKeySource: "none" },
       },
       {
         login: "an unrelated subscription",
+        endpointUrl: "https://api.anthropic.com",
         account: {
           tokenSource: "oauth",
           subscriptionType: "pro",
@@ -4852,7 +4854,13 @@ it.layer(
           usage: { rate_limits_available: true, rate_limits: {} },
         },
       },
-    ])("reports the first-party instance API key with $login", ({ account }) =>
+      {
+        login: "a gateway in front of an unrelated subscription",
+        endpointUrl: "https://gateway.example:8443/v1",
+        endpoint: "https://gateway.example:8443",
+        account: { tokenSource: "oauth", subscriptionType: "pro", email: "different@example.test" },
+      },
+    ])("reports the instance API key with $login", ({ account, endpointUrl, endpoint }) =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const configDir = yield* fs.makeTempDirectoryScoped();
@@ -4860,7 +4868,7 @@ it.layer(
           {
             ...defaultClaudeSettings,
             homePath: configDir,
-            endpointUrl: "https://api.anthropic.com",
+            endpointUrl,
             endpointCredentialKind: "apiKey",
             endpointCredential: Redacted.make("fake-instance-api-key"),
           },
@@ -4876,6 +4884,7 @@ it.layer(
           status: "authenticated",
           type: "instanceEndpoint",
           label: "Uses the instance's credential",
+          ...(endpoint === undefined ? {} : { endpoint }),
         });
         assert.strictEqual(status.usageLimits?.unavailable?.reason, "unsupported");
         assert.deepStrictEqual(status.usageLimits?.windows, []);
