@@ -12688,5 +12688,18 @@
   "27d76249d09eb69f": "Review guide ready",
   "faa3bb26abb39c93": "Review guide failed",
   "b7df38b7d8792d78": "Open guide",
-  "9e91e9a77b664e4e": "Could not start a review guide"
+  "9e91e9a77b664e4e": "Could not start a review guide",
+  "74392d8f1b025160": "Form",
+  "c87767f1683d87e4": "Leave blank",
+  "0da715eeeab3b7f7": "Empty value",
+  "664d0eee283040a8": "Selected by default",
+  "d6d1be94bc3fe7c8": "Number",
+  "bd3deac54c2c3113": "Email address",
+  "19d0e988baf4ac90": "Full URL",
+  "8f394dcbae658fe2": "Minimum {value}",
+  "2ad1a0d7e9e3bf8d": "Maximum {value}",
+  "b8a1d8674e96010b": "Minimum length {length}",
+  "ae7e9a12d7c3ab51": "Maximum length {length}",
+  "8bee8e20b85d2177": "Format {pattern}",
+  "29ea79cb3aeabe1a": "Answer"
 }

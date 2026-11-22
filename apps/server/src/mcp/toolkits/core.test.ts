@@ -226,15 +226,24 @@ it.effect("an answered question reports already answered instead of not found", 
   );
 });
 
-it.effect("a pending question read keeps option previews", () => {
+it.effect.each([
+  { name: "reads plain text and preserves previews", action: "read", dismissible: true },
+  {
+    name: "dismisses a question without submitting an answer",
+    action: "dismiss",
+    dismissible: true,
+  },
+  { name: "rejects dismissal without the capability", action: "dismiss", dismissible: false },
+] as const)("MCP $name", ({ action, dismissible }) => {
   const shell = McpToolAccessTestkit.liveThreadShell(threadId);
   const requestId = RuntimeRequestId.make("previewed-question");
   const projection = McpToolAccessTestkit.idleThreadProjection(shell);
+  const dispatched: OrchestrationV2ServerCommand[] = [];
   const questions = [
     {
       id: "post",
       header: "Review",
-      question: "Post it?",
+      question: "Post 1\\.2\\?",
       options: [{ label: "Post", description: "Publish the draft", preview: "Full proposed text" }],
       formField: { kind: "choice" as const, initialOptionValues: ["Post"] },
     },
@@ -242,12 +251,27 @@ it.effect("a pending question read keeps option previews", () => {
   return Effect.gen(function* () {
     const server = yield* McpServer.McpServer;
     const result = yield* server
-      .callTool({ name: "t3_pending_request", arguments: { action: "read", requestId } })
+      .callTool({ name: "t3_pending_request", arguments: { action, requestId } })
       .pipe(
         Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
         Effect.provideService(McpSchema.McpServerClient, client),
       );
-    expect(result.structuredContent).toEqual({ requestId, questions });
+    if (action === "read") {
+      expect(result.structuredContent).toEqual({
+        requestId,
+        dismissible: true,
+        questions: [{ ...questions[0], question: "Post 1.2?" }],
+      });
+      expect(dispatched).toHaveLength(0);
+    } else if (!dismissible) {
+      expect(result.isError).toBe(true);
+      expect(dispatched).toHaveLength(0);
+    } else {
+      expect(result.structuredContent).toEqual({ sequence: 7 });
+      expect(dispatched).toEqual([
+        expect.objectContaining({ type: "thread.user-input.dismiss", threadId, requestId }),
+      ]);
+    }
   }).pipe(
     Effect.provide(
       layerThreadToolkit.pipe(
@@ -256,6 +280,11 @@ it.effect("a pending question read keeps option previews", () => {
         Layer.provide(
           Layer.mock(ThreadManagement.ThreadManagementService)({
             getThreadShell: () => Effect.succeed(shell),
+            dispatch: (command) =>
+              Effect.sync(() => {
+                dispatched.push(command);
+                return { sequence: 7, replayed: false, storedEvents: [] };
+              }),
             getProjectThreadRecords: () =>
               Effect.succeed({
                 ...projection,
@@ -267,7 +296,9 @@ it.effect("a pending question read keeps option previews", () => {
                     nativeRequestRef: null,
                     kind: "user_input",
                     status: "pending",
-                    responseCapability: { type: "message" },
+                    responseCapability: dismissible
+                      ? { type: "message" }
+                      : { type: "not_resumable", reason: "The original runtime has closed." },
                     createdAt: shell.createdAt,
                     resolvedAt: null,
                   },

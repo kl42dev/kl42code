@@ -12679,5 +12679,18 @@
   "27d76249d09eb69f": "Review-Leitfaden bereit",
   "faa3bb26abb39c93": "Review-Leitfaden fehlgeschlagen",
   "b7df38b7d8792d78": "Leitfaden öffnen",
-  "9e91e9a77b664e4e": "Review-Leitfaden konnte nicht gestartet werden"
+  "9e91e9a77b664e4e": "Review-Leitfaden konnte nicht gestartet werden",
+  "74392d8f1b025160": "Formular",
+  "c87767f1683d87e4": "Leer lassen",
+  "0da715eeeab3b7f7": "Leerer Wert",
+  "664d0eee283040a8": "Standardmäßig ausgewählt",
+  "d6d1be94bc3fe7c8": "Zahl",
+  "bd3deac54c2c3113": "E-Mail-Adresse",
+  "19d0e988baf4ac90": "Vollständige URL",
+  "8f394dcbae658fe2": "Mindestens {value}",
+  "2ad1a0d7e9e3bf8d": "Höchstens {value}",
+  "b8a1d8674e96010b": "Mindestlänge {length}",
+  "ae7e9a12d7c3ab51": "Maximale Länge {length}",
+  "8bee8e20b85d2177": "Format {pattern}",
+  "29ea79cb3aeabe1a": "Antwort"
 }

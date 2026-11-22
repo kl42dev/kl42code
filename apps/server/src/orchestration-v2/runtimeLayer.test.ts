@@ -2400,15 +2400,14 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
   });
 
   it.effect.each(["submit", "dismiss"] as const)(
-    "validates live OMP form responses before dispatch and can %s them",
+    "validates provider-independent live form responses before dispatch and can %s them",
     (action) =>
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         const eventSink = yield* EventSink.EventSinkV2;
         const outbox = yield* EffectOutbox.EffectOutboxV2;
-        const threadId = ThreadId.make(`omp-form-${action}`);
+        const threadId = ThreadId.make(`native-form-${action}`);
         const providerSessionId = ProviderSessionId.make(`${threadId}-session`);
-        const driver = ProviderDriverKind.make("omp");
         const now = yield* DateTime.now;
         yield* orchestrator.dispatch({
           type: "thread.create",
@@ -2686,6 +2685,67 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
           ["provider-turn.start"],
         );
       }),
+  );
+
+  it.effect("answers a recovered form with readable text and leaves skipped fields out", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = ThreadId.make("recovered-form");
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("recovered-form-create"),
+        createdBy: "user",
+        creationSource: "web",
+        threadId,
+        projectId: ProjectId.make("recovered-form-project"),
+        title: "Recovered form",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: process.cwd(),
+      });
+      const { requestId, itemId } = yield* seedPendingQuestion(
+        threadId,
+        null,
+        { type: "message" },
+        [
+          {
+            id: "telemetry",
+            header: "Telemetry",
+            question: "Send telemetry\\?",
+            required: false,
+            options: [
+              { value: "yes", label: "Send it", description: "Send it" },
+              { value: "t3:omp:skip", label: "Leave blank", description: "Leave blank" },
+            ],
+            formField: { kind: "choice", skipOptionValue: "t3:omp:skip" },
+          },
+          {
+            id: "version",
+            header: "Version",
+            question: "Use 1\\.2\\?",
+            options: [{ value: "v1.2", label: "Version 1.2", description: "Version 1.2" }],
+            formField: { kind: "choice" },
+          },
+        ],
+      );
+      yield* orchestrator.dispatch({
+        type: "runtime-request.respond",
+        commandId: CommandId.make("recovered-form-answer"),
+        threadId,
+        requestId,
+        answers: { version: "v1.2", telemetry: "t3:omp:skip" },
+      });
+      const projection = yield* orchestrator.getThreadProjection(threadId);
+      assert.equal(projection.messages.at(-1)?.text, "Use 1.2?\nVersion 1.2");
+      const item = projection.turnItems.find((item) => item.id === itemId);
+      assert.isTrue(item?.type === "user_input_request");
+      if (item?.type === "user_input_request") {
+        assert.deepEqual(item.questionAnswer?.answers, { version: "Version 1.2" });
+        assert.equal(item.questionAnswer?.questionTextById?.version, "Use 1.2?");
+      }
+    }),
   );
 
   it.effect("answers an async question after its provider exits and commits the answer once", () =>

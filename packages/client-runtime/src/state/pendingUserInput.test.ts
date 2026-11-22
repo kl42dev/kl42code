@@ -46,7 +46,9 @@ it("combines selected OMP form options with Other and can clear the selection", 
     " first\t",
     "An alternative",
   ]);
+  expect(isPendingUserInputOptionSelected(question, withOther, " first\t")).toBe(true);
   const both = togglePendingUserInputOptionSelection(question, withOther, "second");
+  expect(isPendingUserInputOptionSelected(question, both, "second")).toBe(true);
   expect(resolvePendingUserInputAnswer(question, both)).toEqual([
     " first\t",
     "second",

@@ -6,7 +6,8 @@ import { ompTodoSteps } from "./todo.ts";
 import { ompSessionLease, ompSessionIdentityMatches, ompSessionHeaderId } from "./takeover.ts";
 import { ompAskQuestions, ompAskResponse, ompDialogQuestion } from "./questions.ts";
 import { readOmpForm, type OmpForm } from "./forms.ts";
-import { encodeOmpFormAnswers } from "./formAnswers.ts";
+import { validateUserInputForm } from "@t3tools/provider-core/server/validateUserInputForm";
+import { presentUserInputAnswers } from "@t3tools/shared/userInputForm";
 import { isOmpSessionSettled, ompPromptFailure, ompForkMessageParent } from "./lifecycle.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeUtil from "node:util";
@@ -1633,14 +1634,8 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
               : {
                   questionAnswer: {
                     requestId: pending.runtimeRequest.id,
-                    answers,
+                    ...presentUserInputAnswers(pending.turnItem.questions, answers),
                     attachmentsByQuestionId: {},
-                    questionTextById: Object.fromEntries(
-                      pending.turnItem.questions.map((question) => [
-                        question.id,
-                        question.question,
-                      ]),
-                    ),
                   },
                 }),
             status: itemStatus,
@@ -4235,11 +4230,20 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
             } else {
               if (requestInput.decision !== undefined)
                 return yield* protocolError("Submit answers or dismiss the OMP form");
-              const result = encodeOmpFormAnswers(form.questions, requestInput.answers);
+              const result = validateUserInputForm(form.questions, requestInput.answers);
               if ("error" in result) return yield* protocolError(result.error);
               response = {
                 data: Object.fromEntries(
-                  result.entries.map(([id, value]) => [form.namesById.get(id)!, value]),
+                  form.questions.flatMap((question) => {
+                    const value = result.answers[question.id];
+                    if (!Object.hasOwn(result.answers, question.id)) return [];
+                    const numeric =
+                      question.formField?.kind === "text" &&
+                      question.formField.inputType === "number" &&
+                      typeof value === "string" &&
+                      value.trim() !== "";
+                    return [[form.namesById.get(question.id)!, numeric ? Number(value) : value]];
+                  }),
                 ),
               };
               formAnswers = result.answers;

@@ -8,7 +8,8 @@ import {
   type TextDirection,
 } from "@t3tools/shared/textDirection";
 import { useNavigation } from "@react-navigation/native";
-import { Plural, T, useGT, Var } from "gt-react-native";
+import { Plural, T, useGT, useMessages, Var } from "gt-react-native";
+import { displayUserInputQuestion } from "@t3tools/client-runtime/state/thread-requests";
 import { useRef } from "react";
 import { Platform, Pressable, ScrollView, View, type LayoutChangeEvent } from "react-native";
 import Animated, {
@@ -128,6 +129,7 @@ function QuestionText(props: {
 
 export function PendingUserInputCard(props: PendingUserInputCardProps) {
   const gt = useGT();
+  const resolveMessage = useMessages();
   const questionCount = props.pendingUserInput.questions.length;
   const canRespond = props.pendingUserInput.responseCapability !== "not_resumable";
   const isResponding = props.respondingUserInputId === props.pendingUserInput.requestId;
@@ -290,24 +292,35 @@ export function PendingUserInputCard(props: PendingUserInputCardProps) {
         ) : null}
         {props.pendingUserInput.questions.map((question) => {
           const draft = props.drafts[question.id];
+          const displayed = displayUserInputQuestion(question, resolveMessage);
           return (
             <View key={question.id} className="gap-2 pt-1">
               <Text
                 className="font-t3-bold text-xs uppercase tracking-[1px] text-foreground-muted"
-                style={proseDirectionStyle(question.header, setDirection)}
+                style={proseDirectionStyle(displayed.header, setDirection)}
               >
-                {question.header}
+                {displayed.header}
               </Text>
-              <QuestionText
-                markdown={question.question}
-                environmentId={props.environmentId}
-                threadId={props.threadId}
-                workspaceRoot={props.workspaceRoot}
-                setDirection={setDirection}
-                preserveSoftBreaks
-              />
+              {question.formField ? (
+                <Text
+                  selectable
+                  className="font-sans text-sm text-foreground"
+                  style={proseDirectionStyle(displayed.question, setDirection)}
+                >
+                  {displayed.question}
+                </Text>
+              ) : (
+                <QuestionText
+                  markdown={displayed.question}
+                  environmentId={props.environmentId}
+                  threadId={props.threadId}
+                  workspaceRoot={props.workspaceRoot}
+                  setDirection={setDirection}
+                  preserveSoftBreaks
+                />
+              )}
               <View className="gap-2">
-                {question.options.map((option) => {
+                {displayed.options.map((option) => {
                   const optionValue = option.value ?? option.label.trim();
                   const selected = isPendingUserInputOptionSelected(question, draft, optionValue);
                   const description =

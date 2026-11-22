@@ -21,6 +21,11 @@ import type { ThreadStructure, ThreadStructureVisibleTurnItem } from "./models.t
 import { mFallback, msg } from "gt-i18n";
 import type { MFunctionType } from "gt-i18n/types";
 import type { PendingUserInputDraftAnswer } from "./pendingUserInput.ts";
+import {
+  canDismissUserInput,
+  presentUserInputAnswers,
+  userInputQuestionText,
+} from "@t3tools/shared/userInputForm";
 
 export type ApprovalResponder = (
   requestId: RuntimeRequestId,
@@ -89,6 +94,60 @@ export interface ThreadUserInputQuestion extends Omit<
   "multiSelect"
 > {
   readonly multiSelect: boolean;
+}
+
+export function displayUserInputQuestion(
+  question: OrchestrationV2UserInputQuestion,
+  resolve: MFunctionType,
+) {
+  const field = question.formField;
+  if (!field) return question;
+  const text = field.defaultPrompt ? resolve(msg("Answer")) : userInputQuestionText(question);
+  const header = field.defaultHeader ? resolve(msg("Form")) : question.header;
+  if (field.kind === "choice") {
+    return {
+      ...question,
+      header,
+      question: text,
+      options: question.options.map((option) => {
+        const value = option.value ?? option.label;
+        if (value === field.skipOptionValue) {
+          const label = resolve(msg("Leave blank"));
+          return { ...option, value, label, description: label };
+        }
+        const label = field.unlabelledOptionValues?.includes(value)
+          ? resolve(msg("Empty value"))
+          : option.label;
+        const description = field.initialOptionValues?.includes(value)
+          ? resolve(msg("Selected by default"))
+          : option.description === option.label
+            ? label
+            : option.description;
+        return { ...option, value, label, description };
+      }),
+    };
+  }
+  const hints = [
+    field.inputType === "number" ? resolve(msg("Number")) : undefined,
+    field.inputType === "email" ? resolve(msg("Email address")) : undefined,
+    field.inputType === "url" ? resolve(msg("Full URL")) : undefined,
+    field.min === undefined ? undefined : resolve(msg("Minimum {value}", { value: field.min })),
+    field.max === undefined ? undefined : resolve(msg("Maximum {value}", { value: field.max })),
+    field.minLength === undefined
+      ? undefined
+      : resolve(msg("Minimum length {length}", { length: field.minLength })),
+    field.maxLength === undefined
+      ? undefined
+      : resolve(msg("Maximum length {length}", { length: field.maxLength })),
+    field.pattern ? resolve(msg("Format {pattern}", { pattern: field.pattern })) : undefined,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  return {
+    ...question,
+    header,
+    question: hints && field.prompt !== undefined ? `${text}\n\n${hints}` : text,
+  };
 }
 
 export interface ThreadPendingUserInput {
@@ -273,11 +332,7 @@ export function derivePendingThreadRequests(
           multiSelect: question.multiSelect ?? false,
         })),
         responseCapability,
-        dismissible:
-          item.responseMode === "message" ||
-          request.responseCapability.type === "message" ||
-          (request.responseCapability.type === "live" &&
-            request.responseCapability.supportsDismissal === true),
+        dismissible: item.responseMode === "message" || canDismissUserInput(request),
         ...(item.responseMode === "message" || responseCapability === "message"
           ? { responseMode: "message" as const }
           : {}),
@@ -338,11 +393,8 @@ export function createQuestionHistoryProjector<
               ...item,
               questionAnswer: {
                 requestId: request.id,
-                answers: request.answers,
+                ...presentUserInputAnswers(item.questions, request.answers),
                 attachmentsByQuestionId: {},
-                questionTextById: Object.fromEntries(
-                  item.questions.map((question) => [question.id, question.question]),
-                ),
               },
             },
           };

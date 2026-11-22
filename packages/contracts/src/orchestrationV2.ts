@@ -1522,12 +1522,19 @@ export const OrchestrationV2UserInputQuestion = Schema.Struct({
     Schema.Union([
       Schema.Struct({
         kind: Schema.Literal("choice"),
+        prompt: Schema.optional(Schema.String),
+        defaultHeader: Schema.optional(Schema.Boolean),
+        defaultPrompt: Schema.optional(Schema.Boolean),
         initialOptionValues: Schema.optional(Schema.Array(Schema.String)),
         skipOptionValue: Schema.optional(Schema.String),
+        unlabelledOptionValues: Schema.optional(Schema.Array(Schema.String)),
         disabledOptionValues: Schema.optional(Schema.Array(Schema.String)),
       }),
       Schema.Struct({
         kind: Schema.Literal("text"),
+        prompt: Schema.optional(Schema.String),
+        defaultHeader: Schema.optional(Schema.Boolean),
+        defaultPrompt: Schema.optional(Schema.Boolean),
         inputType: Schema.optional(Schema.Literals(["number", "email", "url"])),
         min: Schema.optional(Schema.Finite),
         max: Schema.optional(Schema.Finite),

@@ -1351,6 +1351,25 @@ describe("OmpAdapterV2", () => {
           notes: "  Keep spaces\n",
         },
       });
+      const answered = yield* takeEvent(
+        (event) =>
+          event.type === "turn_item.updated" &&
+          event.turnItem.type === "user_input_request" &&
+          event.turnItem.requestId === requestId &&
+          event.turnItem.status === "completed",
+      );
+      assert.deepEqual(
+        answered.type === "turn_item.updated" && answered.turnItem.type === "user_input_request"
+          ? answered.turnItem.questionAnswer?.answers
+          : undefined,
+        {
+          db: "Postgres",
+          modules: ["Search", "Authentication"],
+          limit: "7",
+          code: "db",
+          notes: "  Keep spaces\n",
+        },
+      );
       yield* fake.emit({
         type: "prompt_result",
         id: prompt["id"],
@@ -1406,8 +1425,8 @@ describe("OmpAdapterV2", () => {
           <label><input name="modules" type="checkbox" value="auth" checked>Authentication</label>
           <label><input name="modules" type="checkbox" value="search">Search</label>
         </fieldset>
-        <label>Environment <select name="env" multiple>
-          <option>Web</option><option>Mobile</option>
+        <label>Environment (v1.2) <select name="env" multiple>
+          <option value="">No environment</option><option>Web</option><option>Mobile</option>
         </select></label>
         <label for="count">Count</label><input id="count" name=" count " type="range" value="3">
       </form>`,
@@ -1428,7 +1447,13 @@ describe("OmpAdapterV2", () => {
         ),
       );
       const skip = environment?.options.find((option) => option.label === "Leave blank");
-      assert.isDefined(skip?.value);
+      assert.equal(skip?.value, " ");
+      assert.include(environment?.question ?? "", "Environment (v1.2)");
+      assert.isTrue(
+        environment?.options.some(
+          (option) => option.label === "No environment" && option.value === "",
+        ),
+      );
       assert.equal(count?.initialAnswer, "3");
       yield* runtime.respondToRuntimeRequest({
         requestId: item.turnItem.requestId,
@@ -1592,6 +1617,80 @@ describe("OmpAdapterV2", () => {
         type: "extension_ui_response",
         id: "root-form",
         cancelled: true,
+      });
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect.each([
+    {
+      name: "disabled or read-only metadata",
+      html: `<form><fieldset disabled>
+        <label>Version <input name="version" value="1.2" disabled></label>
+        <label>Notes <input name="notes" value="Draft" readonly></label>
+        <label>Region <select name="region" disabled><optgroup disabled label="Region">
+          <option selected value="eu">Europe</option>
+        </optgroup></select></label>
+      </fieldset></form>`,
+      answers: { version: "1.2", notes: "Draft", region: "eu" },
+    },
+    {
+      name: "a table header labelled Other",
+      html: `<form><table>
+        <tr><th>Item</th><th>Mine</th><th>Other team</th></tr>
+        <tr><td>Owner</td><td><input type="radio" name="owner" value="me" checked></td>
+          <td><input type="radio" name="owner" value="them"></td></tr>
+      </table></form>`,
+      answers: { owner: "them" },
+      unavailableOther: { id: "owner", value: "Platform", label: "Other team" },
+    },
+    {
+      name: "a checkbox group with a same-name hidden value",
+      html: `<form><input type="hidden" name="modules" value="hidden-fallback">
+        <label>Search <input type="checkbox" name="modules" value="search" required></label>
+        <label>Auth <input type="checkbox" name="modules" value="auth"></label></form>`,
+      answers: { modules: ["search"] },
+      unavailableOther: { id: "modules", value: "hidden-fallback", label: "Search" },
+    },
+  ])("matches OMP 19 for $name", ({ html, answers, unavailableOther }) =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeOmp;
+      const { runtime, takeEvent } = yield* openRuntime(fake);
+      const thread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      yield* startTurn(runtime, thread);
+      yield* fake.emit(smallForm("provider-form", html));
+      yield* fake.emit({ type: "command_output", text: "form barrier" });
+      const event = yield* takeEvent(
+        (event) =>
+          event.type === "turn_item.updated" &&
+          (event.turnItem.type === "user_input_request" ||
+            (event.turnItem.type === "system_notice" && event.turnItem.message === "form barrier")),
+      );
+      if (event.type !== "turn_item.updated" || event.turnItem.type !== "user_input_request") {
+        throw new Error("A supported OMP frame was discarded");
+      }
+      const { questions, requestId } = event.turnItem;
+      if (unavailableOther) {
+        const { id, value, label } = unavailableOther;
+        const question = questions.find((question) => question.id === id);
+        assert.equal(question?.allowCustomAnswer, false);
+        assert.isTrue(question?.options.some((option) => option.label === label));
+        const invalid = yield* runtime
+          .respondToRuntimeRequest({
+            requestId,
+            answers: { [id]: question?.multiSelect ? [value] : value },
+          })
+          .pipe(Effect.flip);
+        assert.equal(invalid._tag, "ProviderAdapterRuntimeRequestResponseError");
+      }
+      yield* runtime.respondToRuntimeRequest({ requestId, answers });
+      assert.deepEqual(yield* fake.takeRequest("extension_ui_response"), {
+        type: "extension_ui_response",
+        id: "provider-form",
+        data: answers,
       });
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );

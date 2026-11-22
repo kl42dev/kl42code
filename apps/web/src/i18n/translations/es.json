@@ -12674,5 +12674,18 @@
   "27d76249d09eb69f": "Guía de revisión lista",
   "faa3bb26abb39c93": "Falló la guía de revisión",
   "b7df38b7d8792d78": "Abrir guía",
-  "9e91e9a77b664e4e": "No se pudo iniciar una guía de revisión"
+  "9e91e9a77b664e4e": "No se pudo iniciar una guía de revisión",
+  "74392d8f1b025160": "Formulario",
+  "c87767f1683d87e4": "Dejar en blanco",
+  "0da715eeeab3b7f7": "Valor vacío",
+  "664d0eee283040a8": "Seleccionado de forma predeterminada",
+  "d6d1be94bc3fe7c8": "Número",
+  "bd3deac54c2c3113": "Dirección de correo electrónico",
+  "19d0e988baf4ac90": "URL completa",
+  "8f394dcbae658fe2": "Mínimo {value}",
+  "2ad1a0d7e9e3bf8d": "Máximo {value}",
+  "b8a1d8674e96010b": "Longitud mínima {length}",
+  "ae7e9a12d7c3ab51": "Longitud máxima {length}",
+  "8bee8e20b85d2177": "Formato {pattern}",
+  "29ea79cb3aeabe1a": "Respuesta"
 }

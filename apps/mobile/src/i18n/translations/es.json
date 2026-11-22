@@ -5776,5 +5776,18 @@
   "ad208e3e32c85029": "Ocultar todo",
   "3328503592789bed": "Zen",
   "856812e7e1fc445e": "Llamadas a herramientas en el chat",
-  "8d545d54c0a9e950": "Oculta los comandos, ediciones y búsquedas que ejecutan los agentes. Ocultar las correctas mantiene los fallos. Zen solo muestra las respuestas finales. Las aprobaciones, preguntas y errores siempre se muestran."
+  "8d545d54c0a9e950": "Oculta los comandos, ediciones y búsquedas que ejecutan los agentes. Ocultar las correctas mantiene los fallos. Zen solo muestra las respuestas finales. Las aprobaciones, preguntas y errores siempre se muestran.",
+  "74392d8f1b025160": "Formulario",
+  "c87767f1683d87e4": "Dejar en blanco",
+  "0da715eeeab3b7f7": "Valor vacío",
+  "664d0eee283040a8": "Seleccionado de forma predeterminada",
+  "d6d1be94bc3fe7c8": "Número",
+  "bd3deac54c2c3113": "Dirección de correo electrónico",
+  "19d0e988baf4ac90": "URL completa",
+  "8f394dcbae658fe2": "Mínimo {value}",
+  "2ad1a0d7e9e3bf8d": "Máximo {value}",
+  "b8a1d8674e96010b": "Longitud mínima {length}",
+  "ae7e9a12d7c3ab51": "Longitud máxima {length}",
+  "8bee8e20b85d2177": "Formato {pattern}",
+  "29ea79cb3aeabe1a": "Respuesta"
 }
