@@ -15,9 +15,10 @@ const B = EnvironmentId.make("b");
 const SWAPPED: KeybindingRule[] = [{ key: "mod+n", command: "chat.newLocal" }];
 const STALE: KeybindingRule[] = [{ key: "mod+n", command: "chat.newWithoutProject" }];
 
-function config(rules: readonly KeybindingRule[]) {
+function config(rules: readonly KeybindingRule[], supportsDelivery = false) {
   return {
     keybindings: compileResolvedKeybindingsConfig(rules),
+    environment: { capabilities: { composerDeliveryKeybinding: supportsDelivery } },
     providers: [],
   } as unknown as ServerConfig;
 }
@@ -122,5 +123,16 @@ describe("createShortcutKeybindingsAtom", () => {
 
     harness.registry.set(harness.primaryEnvironmentIdAtom, null);
     expect(harness.cmdN()).toBe("chat.newLocal");
+  });
+
+  it("uses a connected supporting server's delivery binding with an older primary", () => {
+    const delivery = config([{ key: "f8", command: "composer.delivery" }], true);
+    const harness = makeHarness({
+      primaryEnvironmentId: PRIMARY,
+      primaryConfig: config(STALE),
+      environments: [[B, environment("connected", delivery)]],
+    });
+    expect(harness.cmdN()).toBe("chat.newWithoutProject");
+    expect(harness.keybindings()).toContainEqual(delivery.keybindings[0]);
   });
 });

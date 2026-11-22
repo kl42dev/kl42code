@@ -45,7 +45,7 @@ import { isElectron } from "../../env";
 import { useOpenInPreferredEditor } from "../../editorPreferences";
 import { formatShortcutLabel } from "../../keybindings";
 import { cn } from "../../lib/utils";
-import { serverEnvironment } from "../../state/server";
+import { keybindingsWithComposerDelivery, serverEnvironment } from "../../state/server";
 import { useSettingsScope } from "./SettingsScopeContext";
 import { useClientSettings } from "../../hooks/useSettings";
 import { Badge } from "../ui/badge";
@@ -1493,11 +1493,12 @@ function keybindingAnchorIds(rows: ReturnType<typeof buildKeybindingRows>) {
 function useKeybindingCatalog() {
   const sendShortcut = useClientSettings((settings) => settings.sendShortcut);
   const { environment, connectedEnvironments } = useSettingsScope();
-  const supportsComposerDelivery =
-    keybindingWriteTargets("composer.delivery", connectedEnvironments).length > 0;
-  const merged = mergeWithDefaultKeybindings(environment?.serverConfig?.keybindings ?? []).filter(
-    (binding) => binding.command !== "composer.delivery" || supportsComposerDelivery,
-  );
+  const deliveryConfig =
+    keybindingWriteTargets("composer.delivery", connectedEnvironments)[0]?.serverConfig ?? null;
+  const supportsComposerDelivery = deliveryConfig !== null;
+  const merged = mergeWithDefaultKeybindings(
+    keybindingsWithComposerDelivery(environment?.serverConfig ?? null, deliveryConfig),
+  ).filter((binding) => binding.command !== "composer.delivery" || supportsComposerDelivery);
   const m = useMessages();
   return {
     commandOptions: buildKeybindingCommandOptions(merged, m, supportsComposerDelivery),

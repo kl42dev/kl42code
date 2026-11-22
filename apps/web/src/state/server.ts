@@ -113,6 +113,21 @@ export const primaryServerProvidersAtom = Atom.make(
     get(primaryServerConfigAtom)?.providers ?? EMPTY_SERVER_PROVIDERS,
 ).pipe(Atom.withLabel("web-primary-server-providers"));
 
+export function keybindingsWithComposerDelivery(
+  config: Pick<ServerConfig, "environment" | "keybindings"> | null,
+  deliveryConfig: Pick<ServerConfig, "keybindings"> | null,
+): ServerConfig["keybindings"] {
+  if (
+    config?.environment.capabilities.composerDeliveryKeybinding === true ||
+    deliveryConfig === null
+  )
+    return config?.keybindings ?? [];
+  return [
+    ...deliveryConfig.keybindings.filter((binding) => binding.command === "composer.delivery"),
+    ...(config?.keybindings ?? []).filter((binding) => binding.command !== "composer.delivery"),
+  ];
+}
+
 /** Without a primary, global shortcuts follow unscoped Settings. */
 export function createShortcutKeybindingsAtom(input: {
   readonly primaryEnvironmentIdAtom: Atom.Atom<EnvironmentId | null>;
@@ -123,15 +138,24 @@ export function createShortcutKeybindingsAtom(input: {
 }) {
   // Selected before merging, so unrelated config updates keep the merged array.
   const customAtom = Atom.make((get) => {
-    if (get(input.primaryEnvironmentIdAtom) !== null) {
-      // A primary stays authoritative while its config loads.
-      return get(input.primaryConfigAtom)?.keybindings ?? null;
-    }
+    const hasPrimary = get(input.primaryEnvironmentIdAtom) !== null;
+    const primary = hasPrimary ? get(input.primaryConfigAtom) : null;
+    if (primary?.environment.capabilities.composerDeliveryKeybinding === true)
+      return primary.keybindings;
     const environments = [...get(input.environmentsAtom).values()];
-    return environments.find(isConnectedWithConfig)?.serverConfig?.keybindings ?? null;
+    const config = hasPrimary
+      ? primary
+      : (environments.find(isConnectedWithConfig)?.serverConfig ?? null);
+    const deliveryConfig =
+      environments.find(
+        (entry) =>
+          isConnectedWithConfig(entry) &&
+          entry.serverConfig?.environment.capabilities.composerDeliveryKeybinding === true,
+      )?.serverConfig ?? null;
+    return keybindingsWithComposerDelivery(config, deliveryConfig);
   });
   return Atom.make((get): ServerConfig["keybindings"] =>
-    mergeWithDefaultKeybindings(get(customAtom) ?? []),
+    mergeWithDefaultKeybindings(get(customAtom)),
   );
 }
 
