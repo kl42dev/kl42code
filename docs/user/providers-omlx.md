@@ -20,15 +20,19 @@ Because **Server URL** can point to any HTTP or HTTPS endpoint reachable from th
 
 Alternatively, run the T3 Code server on the Mac Studio with oMLX at `http://127.0.0.1:8000` and connect to that environment from other computers or mobile through [remote access](./remote-access.md).
 
-## Model discovery and Admin API
+## Model discovery
 
-On refresh, T3 Code lists chat models from `/v1/models` and also queries oMLX's Admin API (`/admin/api/server-info`, `/admin/api/models`, and `/admin/api/stats`) when available:
+On refresh, T3 Code lists the models oMLX serves from `/v1/models`, under the names oMLX advertises (an alias replaces the model's own name). Models you hide in oMLX stay hidden. It also reads `/v1/models/status` and `/api/status` with the same API key when they answer:
 
-- Models currently loaded in unified memory appear under **Loaded** in the model picker; unloaded models on disk appear under **Available**.
-- Embedding, reranker, and audio-only models reported by the Admin API are excluded from the chat picker.
-- The provider card displays the oMLX server version, loaded model count, RAM usage, and SSD KV cache size.
-- If the Admin API is disabled or requires separate access, T3 Code falls back to `/v1/models` automatically.
+- Models currently loaded in unified memory appear under **Loaded** in the model picker; unloaded models appear under **Available**.
+- Embedding, reranker, audio and document-conversion models are excluded from the chat picker.
+- The provider card displays the oMLX server version, loaded model count and model memory use.
+- If those endpoints are unavailable, T3 Code uses `/v1/models` alone.
+
+## Claude settings
+
+oMLX sessions keep your Claude Code settings, plugins, skills and `CLAUDE.md` files, but the oMLX **Server URL** and **API key** always decide where requests go. An Anthropic endpoint, API key, sign-in token, custom headers or Bedrock/Vertex/Foundry switch in a Claude settings file does not apply to oMLX instances.
 
 ## Subagent and tier models
 
-By default, T3 Code routes Claude Code's internal tier aliases (`ANTHROPIC_DEFAULT_OPUS_MODEL`, `ANTHROPIC_DEFAULT_SONNET_MODEL`, `ANTHROPIC_DEFAULT_HAIKU_MODEL`, and `CLAUDE_CODE_SUBAGENT_MODEL`) to whichever oMLX model you selected for the thread. To send faster helper or subagent calls to a smaller model on your oMLX server, set `ANTHROPIC_DEFAULT_HAIKU_MODEL` or `CLAUDE_CODE_SUBAGENT_MODEL` under **Environment** in the oMLX provider instance settings.
+By default, T3 Code routes Claude Code's internal tier aliases (`ANTHROPIC_DEFAULT_OPUS_MODEL`, `ANTHROPIC_DEFAULT_SONNET_MODEL`, `ANTHROPIC_DEFAULT_HAIKU_MODEL`, `ANTHROPIC_SMALL_FAST_MODEL`, and `CLAUDE_CODE_SUBAGENT_MODEL`) to whichever oMLX model you selected for the thread, and follows a model change in a running thread. To send faster helper or subagent calls to a smaller model on your oMLX server, set `ANTHROPIC_DEFAULT_HAIKU_MODEL` or `CLAUDE_CODE_SUBAGENT_MODEL` under **Environment** in the oMLX provider instance settings. Values set there take precedence over the selected model and over Claude settings files.

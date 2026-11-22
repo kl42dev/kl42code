@@ -3922,6 +3922,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     readonly offer?: (message: SDKUserMessage) => Effect.Effect<void>;
     readonly promptSuggestions?: boolean;
     readonly routeModelCatalog?: ClaudeAdapterV2.ClaudeAdapterV2Options["routeModelCatalog"];
+    readonly pinTierModelsToSelected?: boolean;
+    readonly providerFlagSettings?: ClaudeAdapterV2.ClaudeProviderFlagSettings;
   }) =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
@@ -3989,6 +3991,10 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         idAllocator,
         ...(options?.onSessionInit ? { onSessionInit: options.onSessionInit } : {}),
         ...(options?.routeModelCatalog ? { routeModelCatalog: options.routeModelCatalog } : {}),
+        ...(options?.pinTierModelsToSelected ? { pinTierModelsToSelected: true } : {}),
+        ...(options?.providerFlagSettings
+          ? { providerFlagSettings: options.providerFlagSettings }
+          : {}),
         continuationRequests: {
           offer: (request) =>
             Effect.sync(() => {
@@ -8448,6 +8454,81 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         { effortLevel: "high", fastMode: null, ultracode: null },
       ]);
       assert.lengthOf(harness.offeredMessages, 2);
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
+  it.effect("repins tier models when a live process switches models", () =>
+    Effect.gen(function* () {
+      const routing = { ANTHROPIC_BASE_URL: "http://mac-studio.local:8000" };
+      const harness = yield* makeWakeHarnessWithOptions({
+        modelCatalog: Effect.succeed({ models: [] }),
+        environment: { ANTHROPIC_DEFAULT_HAIKU_MODEL: "Qwen-small" },
+        pinTierModelsToSelected: true,
+        providerFlagSettings: { env: routing },
+      });
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const now = yield* DateTime.now;
+      const tiers = (model: string) => ({
+        ...routing,
+        ANTHROPIC_DEFAULT_OPUS_MODEL: model,
+        ANTHROPIC_DEFAULT_SONNET_MODEL: model,
+        ANTHROPIC_DEFAULT_HAIKU_MODEL: "Qwen-small",
+        ANTHROPIC_SMALL_FAST_MODEL: model,
+        CLAUDE_CODE_SUBAGENT_MODEL: model,
+      });
+      const turn = (ordinal: number, model: string) =>
+        makeClaudeTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now,
+          attemptId: RunAttemptId.make(`attempt-tier-repin-${ordinal}`),
+          providerTurnOrdinal: ordinal,
+          text: `Request ${ordinal}`,
+          attachments: [],
+          modelSelection: { instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID, model },
+        });
+      const first = turn(1, "Qwen-A");
+      yield* harness.runtime.startTurn(first);
+      const opened = harness.getOpenedOptions()?.settings;
+      assert.deepEqual(typeof opened === "object" ? opened.env : opened, tiers("Qwen-A"));
+
+      yield* harness.runtime.steerTurn({
+        threadId: harness.threadId,
+        runId: first.runId,
+        providerThread: harness.providerThread,
+        providerTurnId: idAllocator.derive.providerTurn({
+          driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
+          nativeTurnId: `turn:${first.attemptId}`,
+        }),
+        modelSelection: { instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID, model: "Qwen-B" },
+        message: {
+          createdBy: "user",
+          creationSource: "web",
+          messageId: MessageId.make("steer-tier-repin"),
+          text: "Switch models.",
+          attachments: [],
+        },
+      });
+      yield* harness.offerAndWait(turnOneResult);
+      yield* Queue.take(harness.terminalReceipts);
+      yield* harness.runtime.startTurn(turn(2, "Qwen-A"));
+
+      assert.lengthOf(harness.openedQueries, 1);
+      assert.deepEqual(harness.liveSelectionChanges, [
+        { model: "Qwen-B" },
+        { fastMode: null, ultracode: null, env: tiers("Qwen-B") },
+        { model: "Qwen-A" },
+        { fastMode: null, ultracode: null, env: tiers("Qwen-A") },
+      ]);
     }).pipe(
       Effect.provide(
         Layer.mergeAll(

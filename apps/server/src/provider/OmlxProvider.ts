@@ -29,7 +29,7 @@ import type { ProviderWorkspaceSnapshot } from "@t3tools/provider-core/server/dr
 import { discoverClaudeSkills } from "./Drivers/ClaudeSkills.ts";
 import {
   type NormalizedOmlxServerUrl,
-  type OmlxAdminModel,
+  type OmlxModelStatus,
   type OmlxServerProbeResult,
   normalizeOmlxServerUrl,
   probeOmlxServer,
@@ -45,33 +45,15 @@ const OMLX_PRESENTATION = {
   reportsContextWindow: true,
 } as const;
 
-const NON_CHAT_MODEL_TYPES = new Set([
-  "embedding",
-  "embeddings",
-  "reranker",
-  "rerank",
-  "audio",
-  "whisper",
-  "tts",
-  "stt",
-  "asr",
-  "ocr",
-]);
-
-function isNonChatModelType(type: string | undefined): boolean {
-  if (!type) return false;
-  return NON_CHAT_MODEL_TYPES.has(type.trim().toLowerCase());
+// oMLX's own chat check: embedding, reranker, audio and markitdown models cannot run a turn.
+function isChatModelType(type: string | undefined): boolean {
+  return type === undefined || type === "llm" || type === "vlm";
 }
 
 const LOADED_SUB_PROVIDER = "Loaded";
 const AVAILABLE_SUB_PROVIDER = "Available";
 
-interface MergedOmlxModel {
-  readonly slug: string;
-  readonly loaded: boolean | undefined;
-  readonly pinned: boolean;
-}
-
+/** `/v1/models` already omits hidden, helper and unservable models, so only it decides what to list. */
 export function buildOmlxModels(
   probe: OmlxServerProbeResult,
   customModels: OmlxSettings["customModels"],
@@ -81,44 +63,19 @@ export function buildOmlxModels(
   readonly loadedCount: number;
   readonly totalDiscovered: number;
 } {
-  const adminByKey = new Map<string, OmlxAdminModel>();
-  for (const adminModel of probe.adminModels ?? []) {
-    adminByKey.set(adminModel.id, adminModel);
-    if (adminModel.canonicalId) adminByKey.set(adminModel.canonicalId, adminModel);
-    if (adminModel.alias) adminByKey.set(adminModel.alias, adminModel);
+  // An aliased model is advertised and requested by its alias, never by its physical id.
+  const statusByAdvertisedId = new Map<string, OmlxModelStatus>();
+  for (const status of probe.statusModels ?? []) {
+    statusByAdvertisedId.set(status.alias ?? status.id, status);
   }
-
-  const seenAdmin = new Set<OmlxAdminModel>();
-  const seenSlugs = new Set<string>();
-  const merged: Array<MergedOmlxModel> = [];
-
-  for (const listed of probe.models) {
-    const admin = adminByKey.get(listed.id);
-    if (admin) seenAdmin.add(admin);
-    if (isNonChatModelType(admin?.type)) continue;
-    if (seenSlugs.has(listed.id)) continue;
-    seenSlugs.add(listed.id);
-    merged.push({
-      slug: listed.id,
-      loaded: admin?.loaded,
-      pinned: admin?.pinned === true,
-    });
-  }
-
-  for (const adminModel of probe.adminModels ?? []) {
-    if (seenAdmin.has(adminModel) || isNonChatModelType(adminModel.type)) continue;
-    const slug = adminModel.alias ?? adminModel.id;
-    if (seenSlugs.has(slug)) continue;
-    seenSlugs.add(slug);
-    merged.push({
-      slug,
-      loaded: adminModel.loaded,
-      pinned: adminModel.pinned === true,
-    });
-  }
+  const merged = probe.models.flatMap((listed) => {
+    const status = statusByAdvertisedId.get(listed.id);
+    if (!isChatModelType(listed.modelType ?? status?.modelType)) return [];
+    return [{ slug: listed.id, loaded: status?.loaded, pinned: status?.pinned === true }];
+  });
 
   const hasLoadedMetadata = merged.some((entry) => typeof entry.loaded === "boolean");
-  const sorted = [...merged].toSorted((left, right) => {
+  const sorted = merged.toSorted((left, right) => {
     const leftRank = left.loaded === true ? (left.pinned ? 0 : 1) : 2;
     const rightRank = right.loaded === true ? (right.pinned ? 0 : 1) : 2;
     return leftRank - rightRank || left.slug.localeCompare(right.slug);
@@ -157,7 +114,8 @@ export function buildOmlxModels(
   };
 }
 
-function formatGb(value: number): string {
+function formatGb(bytes: number): string {
+  const value = bytes / 1024 ** 3;
   return value >= 10 ? value.toFixed(1) : value.toFixed(2).replace(/\.?0+$/, "");
 }
 
@@ -171,19 +129,19 @@ export function formatOmlxStatusMessage(input: {
   if (!input.normalizedUrl.isLoopback) {
     parts.push(input.normalizedUrl.host);
   }
-  if (input.probe.adminModels !== undefined && input.totalDiscovered > 0) {
+  if (input.probe.statusModels !== undefined && input.totalDiscovered > 0) {
     parts.push(`${input.loadedCount}/${input.totalDiscovered} loaded`);
   } else if (input.totalDiscovered > 0) {
     parts.push(`${input.totalDiscovered} ${input.totalDiscovered === 1 ? "model" : "models"}`);
   }
-  const stats = input.probe.stats;
-  if (stats?.processRssGb !== undefined && stats.systemTotalGb !== undefined) {
-    parts.push(`${formatGb(stats.processRssGb)} / ${formatGb(stats.systemTotalGb)} GB RAM`);
-  } else if (stats?.processRssGb !== undefined) {
-    parts.push(`${formatGb(stats.processRssGb)} GB RAM`);
-  }
-  if (stats?.ssdCacheUsedGb !== undefined && stats.ssdCacheUsedGb > 0) {
-    parts.push(`SSD cache ${formatGb(stats.ssdCacheUsedGb)} GB`);
+  const used = input.probe.status?.modelMemoryUsed;
+  const max = input.probe.status?.modelMemoryMax;
+  if (used !== undefined && used > 0) {
+    parts.push(
+      max !== undefined && max > 0
+        ? `${formatGb(used)} / ${formatGb(max)} GB model memory`
+        : `${formatGb(used)} GB model memory`,
+    );
   }
   return parts.length > 0 ? parts.join(" · ") : undefined;
 }
@@ -400,7 +358,7 @@ export const checkOmlxProviderStatus = Effect.fn("OmlxProvider.checkOmlxProvider
       skills,
       probe: {
         installed: true,
-        version: probe.serverInfo?.version ?? null,
+        version: probe.status?.version ?? null,
         status: catalog.models.length > 0 ? "ready" : "warning",
         auth: {
           status: "authenticated",

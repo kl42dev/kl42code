@@ -1218,7 +1218,9 @@ export type ClaudeAgentSdkProtocolLogEvent =
       readonly stage: "decoded";
       readonly payload: {
         readonly type: "query.apply_flag_settings";
-        readonly settings: ClaudeFlagSettings;
+        readonly settings: Omit<ClaudeFlagSettings, "env"> & {
+          readonly envKeys?: ReadonlyArray<string>;
+        };
       };
     }
   | {
@@ -1947,7 +1949,9 @@ export const layerQueryRunner: Layer.Layer<
                 stage: "decoded",
                 payload: {
                   type: "query.apply_flag_settings",
-                  settings,
+                  // The flag env can carry the user's --settings values, such as credentials.
+                  settings: (({ env, ...rest }) =>
+                    env == null ? rest : { ...rest, envKeys: Object.keys(env) })(settings),
                 },
               }),
             ),
@@ -2294,6 +2298,35 @@ function canApplyClaudeSelectionLive(
   );
 }
 
+/** Flag-layer settings a driver needs to outrank the user's own Claude settings. */
+export interface ClaudeProviderFlagSettings {
+  readonly apiKeyHelper?: string;
+  readonly env: Readonly<Record<string, string>>;
+}
+
+const CLAUDE_TIER_MODEL_VARIABLES = [
+  "ANTHROPIC_DEFAULT_OPUS_MODEL",
+  "ANTHROPIC_DEFAULT_SONNET_MODEL",
+  "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+  "ANTHROPIC_SMALL_FAST_MODEL",
+  "CLAUDE_CODE_SUBAGENT_MODEL",
+] as const;
+
+/**
+ * Local backends (such as oMLX) do not serve Anthropic's tier ids, so every tier follows the
+ * selected model unless the instance environment names one. Both go in the flag layer, which
+ * outranks tiers from the user's Claude settings.
+ */
+function claudeTierPinEnvironment(
+  apiModelId: string,
+  environment: NodeJS.ProcessEnv | undefined,
+): Record<string, string> | undefined {
+  if (apiModelId.length === 0 || apiModelId === "default") return undefined;
+  return Object.fromEntries(
+    CLAUDE_TIER_MODEL_VARIABLES.map((key) => [key, environment?.[key]?.trim() || apiModelId]),
+  );
+}
+
 function claudeLiveSelectionFlagSettings(
   selection: CompiledClaudeModelSelection,
 ): ClaudeFlagSettings {
@@ -2454,6 +2487,7 @@ export function makeClaudeQueryOptions(input: {
   readonly toolSearchOverride?: "true";
   /** Route Claude Code's internal tier aliases (haiku/sonnet/opus/subagent) to the selected model. */
   readonly pinTierModelsToSelected?: boolean;
+  readonly providerFlagSettings?: ClaudeProviderFlagSettings;
 }): ClaudeAgentSdkQueryOptions {
   const compiledSelection = compileClaudeModelSelection(input.modelSelection, input.modelCatalog);
   const {
@@ -2531,41 +2565,28 @@ export function makeClaudeQueryOptions(input: {
           [`ANTHROPIC_DEFAULT_${compiledSelection.pinnedAlias.toUpperCase()}_MODEL`]:
             compiledSelection.pinnedAlias,
         };
-  // Local/custom backends (such as oMLX) do not serve Anthropic's default haiku/sonnet/opus ids,
-  // so pin any tier variable the user did not explicitly override to the selected model.
-  const tierOverrideEnv = (() => {
-    if (
-      input.pinTierModelsToSelected !== true ||
-      compiledSelection.apiModelId.length === 0 ||
-      compiledSelection.apiModelId === "default"
-    ) {
-      return undefined;
-    }
-    const env: Record<string, string> = {};
-    for (const key of [
-      "ANTHROPIC_DEFAULT_OPUS_MODEL",
-      "ANTHROPIC_DEFAULT_SONNET_MODEL",
-      "ANTHROPIC_DEFAULT_HAIKU_MODEL",
-      "CLAUDE_CODE_SUBAGENT_MODEL",
-    ] as const) {
-      if (!input.environment?.[key]?.trim()) {
-        env[key] = compiledSelection.apiModelId;
-      }
-    }
-    return Object.keys(env).length === 0 ? undefined : env;
-  })();
+  const tierOverrideEnv =
+    input.pinTierModelsToSelected === true
+      ? claudeTierPinEnvironment(compiledSelection.apiModelId, input.environment)
+      : undefined;
+  const providerFlagSettings = input.providerFlagSettings;
   // A settings file path cannot take extra keys, so it goes through unchanged.
   const effectiveQuerySettings =
     (input.toolSearchOverride === undefined &&
       aliasOverrideEnv === undefined &&
       tierOverrideEnv === undefined &&
+      providerFlagSettings === undefined &&
       autoCompactWindow === undefined) ||
     typeof compactQuerySettings === "string"
       ? compactQuerySettings
       : ({
           ...compactQuerySettings,
+          ...(providerFlagSettings?.apiKeyHelper === undefined
+            ? {}
+            : { apiKeyHelper: providerFlagSettings.apiKeyHelper }),
           env: {
             ...compactQuerySettings?.env,
+            ...providerFlagSettings?.env,
             ...tierOverrideEnv,
             ...aliasOverrideEnv,
             // Claude Code ranks this env var above the autoCompactWindow setting.
@@ -5513,6 +5534,8 @@ interface ClaudeLiveQueryContext {
   readonly query: ClaudeAgentSdkQuerySession;
   readonly queryPolicyKey: string;
   selection: CompiledClaudeModelSelection;
+  // The flag layer's env as this process last received it.
+  flagEnvironment: Readonly<Record<string, string>> | undefined;
   readonly closed: Deferred.Deferred<void, never>;
   lastTurn: ActiveClaudeTurnContext | null;
   // "early" echoes on the first frame; "acknowledged" confirms uuid acceptance, but resume turns can still precede the prompt.
@@ -5938,6 +5961,7 @@ export interface ClaudeAdapterV2Options {
   readonly libraryCliVersion?: Effect.Effect<string | null>;
   readonly environment: NodeJS.ProcessEnv;
   readonly pinTierModelsToSelected?: boolean;
+  readonly providerFlagSettings?: ClaudeProviderFlagSettings;
   readonly attachmentsDir: string;
   readonly fileSystem: FileSystem.FileSystem;
   readonly path: Path.Path;
@@ -13331,14 +13355,22 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           selection: CompiledClaudeModelSelection,
         ) {
           // Preserve launcher-selected models unless the model changed or a failed update left it unknown.
-          yield* (
+          const modelChanged =
             live.selection.queryIdentity === "" ||
-            live.selection.apiModelId !== selection.apiModelId
-              ? live.query.setModel(selection.apiModelId)
-              : Effect.void
-          ).pipe(
+            live.selection.apiModelId !== selection.apiModelId;
+          // The flag layer's env is replaced as a whole, so repinned tiers carry the rest of it.
+          const tierEnv =
+            modelChanged && adapterOptions.pinTierModelsToSelected === true
+              ? claudeTierPinEnvironment(selection.apiModelId, adapterOptions.environment)
+              : undefined;
+          const flagEnvironment =
+            tierEnv === undefined ? undefined : { ...live.flagEnvironment, ...tierEnv };
+          yield* (modelChanged ? live.query.setModel(selection.apiModelId) : Effect.void).pipe(
             Effect.andThen(
-              live.query.applyFlagSettings(claudeLiveSelectionFlagSettings(selection)),
+              live.query.applyFlagSettings({
+                ...claudeLiveSelectionFlagSettings(selection),
+                ...(flagEnvironment === undefined ? {} : { env: flagEnvironment }),
+              }),
             ),
             Effect.tapError(() =>
               Effect.sync(() => {
@@ -13347,6 +13379,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             ),
           );
           live.selection = selection;
+          live.flagEnvironment = flagEnvironment ?? live.flagEnvironment;
         });
 
         const openQuery = Effect.fnUntraced(function* (
@@ -13572,6 +13605,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             ...(adapterOptions.pinTierModelsToSelected === true
               ? { pinTierModelsToSelected: true }
               : {}),
+            ...(adapterOptions.providerFlagSettings === undefined
+              ? {}
+              : { providerFlagSettings: adapterOptions.providerFlagSettings }),
           });
           const resolvedTurnCwd = yield* fileSystem
             .realPath(turnInput.runtimePolicy.cwd ?? ".")
@@ -13641,6 +13677,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             query: querySession,
             queryPolicyKey,
             selection: compiledSelection,
+            flagEnvironment:
+              typeof queryOptions.settings === "object" ? queryOptions.settings.env : undefined,
             closed,
             lastTurn: null,
             promptEchoMode: "unknown",
@@ -15418,6 +15456,7 @@ export const createClaudeAdapterV2 = Effect.fn("ClaudeAdapterV2Driver.create")(
       | "libraryCliVersion"
       | "inventoryIdentity"
       | "pinTierModelsToSelected"
+      | "providerFlagSettings"
     > & {
       readonly resolvedEnvironment?: NodeJS.ProcessEnv;
     } = {},

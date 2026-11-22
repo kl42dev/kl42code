@@ -39,6 +39,7 @@ import * as ServerConfig from "../../config.ts";
 import {
   createClaudeAdapterV2,
   type ClaudeAdapterV2DriverEnv,
+  type ClaudeProviderFlagSettings,
 } from "../../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
 import { ProviderDriverError } from "../Errors.ts";
 import {
@@ -85,7 +86,17 @@ function withoutAmbientCloudCredentials(hostEnvironment: NodeJS.ProcessEnv): Nod
   return sanitized;
 }
 
-export const buildOmlxClaudeEnvironment = Effect.fn("OmlxDriver.buildOmlxClaudeEnvironment")(
+/** Process-env name the Claude CLI's apiKeyHelper reads the oMLX credential from. */
+export const OMLX_CLAUDE_CREDENTIAL_VARIABLE = "T3CODE_OMLX_AUTH_TOKEN";
+// `.invalid` never resolves, so an unusable Server URL fails closed instead of reaching a default.
+const UNROUTABLE_BASE_URL = "http://omlx-server-url.invalid";
+
+/**
+ * Claude Code applies settings `env` over the process env, and user, project and local settings
+ * may route to a cloud backend. Only the flag layer outranks them, and the SDK passes it in argv,
+ * so it carries routing but never the credential: apiKeyHelper reads that from the process env.
+ */
+export const buildOmlxClaudeLaunch = Effect.fn("OmlxDriver.buildOmlxClaudeLaunch")(
   function* (input: {
     readonly config: OmlxSettings;
     readonly instanceEnvironment: ResolvedProviderInstanceEnvironment | undefined;
@@ -98,23 +109,44 @@ export const buildOmlxClaudeEnvironment = Effect.fn("OmlxDriver.buildOmlxClaudeE
       input.instanceEnvironment,
       withoutAmbientCloudCredentials(input.hostEnvironment),
     );
-    const withHome = yield* makeClaudeEnvironment(claudeView, merged);
-    const explicitNames = new Set(
-      (input.instanceEnvironment ?? []).map((variable) => variable.name),
+    const environment: NodeJS.ProcessEnv = {
+      ...(yield* makeClaudeEnvironment(claudeView, merged)),
+    };
+    const explicit = new Map(
+      (input.instanceEnvironment ?? []).map((variable) => [variable.name, variable.value.trim()]),
     );
-    const normalizedUrl = normalizeOmlxServerUrl(input.config.serverUrl);
-    const next: NodeJS.ProcessEnv = { ...withHome };
-
-    if (!explicitNames.has("ANTHROPIC_BASE_URL") && normalizedUrl !== null) {
-      next.ANTHROPIC_BASE_URL = normalizedUrl.baseUrl;
+    const baseUrl =
+      explicit.get("ANTHROPIC_BASE_URL") ||
+      normalizeOmlxServerUrl(input.config.serverUrl)?.baseUrl ||
+      UNROUTABLE_BASE_URL;
+    const credential =
+      explicit.get("ANTHROPIC_AUTH_TOKEN") ||
+      explicit.get("ANTHROPIC_API_KEY") ||
+      input.resolvedApiKey.trim() ||
+      "omlx";
+    delete environment.ANTHROPIC_AUTH_TOKEN;
+    delete environment.ANTHROPIC_API_KEY;
+    environment.ANTHROPIC_BASE_URL = baseUrl;
+    environment[OMLX_CLAUDE_CREDENTIAL_VARIABLE] = credential;
+    if (!explicit.has("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC")) {
+      environment.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1";
     }
-    if (!explicitNames.has("ANTHROPIC_AUTH_TOKEN") && !explicitNames.has("ANTHROPIC_API_KEY")) {
-      next.ANTHROPIC_AUTH_TOKEN = input.resolvedApiKey.trim() || "omlx";
-    }
-    if (!explicitNames.has("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC")) {
-      next.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1";
-    }
-    return next;
+    const flagSettings: ClaudeProviderFlagSettings = {
+      apiKeyHelper: `printenv ${OMLX_CLAUDE_CREDENTIAL_VARIABLE}`,
+      env: {
+        ANTHROPIC_BASE_URL: baseUrl,
+        // Empty values count as unset, so these cannot outrank apiKeyHelper or add cloud headers.
+        ANTHROPIC_AUTH_TOKEN: "",
+        ANTHROPIC_API_KEY: "",
+        CLAUDE_CODE_OAUTH_TOKEN: "",
+        // Instance headers may hold secrets, so they stay in the process env, out of argv.
+        ...(explicit.has("ANTHROPIC_CUSTOM_HEADERS") ? {} : { ANTHROPIC_CUSTOM_HEADERS: "" }),
+        CLAUDE_CODE_USE_BEDROCK: "0",
+        CLAUDE_CODE_USE_VERTEX: "0",
+        CLAUDE_CODE_USE_FOUNDRY: "0",
+      },
+    };
+    return { environment, flagSettings };
   },
 );
 
@@ -159,7 +191,7 @@ export const OmlxDriver: ProviderDriver<OmlxSettings, OmlxDriverEnv> = {
       enabled,
       binaryPath: expandHomePath(config.binaryPath, homeDir),
     };
-    const claudeEnvironment = yield* buildOmlxClaudeEnvironment({
+    const { environment: claudeEnvironment, flagSettings } = yield* buildOmlxClaudeLaunch({
       config: effectiveConfig,
       instanceEnvironment: environment,
       hostEnvironment,
@@ -200,6 +232,7 @@ export const OmlxDriver: ProviderDriver<OmlxSettings, OmlxDriverEnv> = {
         driver: OMLX_DRIVER_KIND,
         resolvedEnvironment: claudeEnvironment,
         modelCatalog: EMPTY_CLAUDE_CATALOG,
+        providerFlagSettings: flagSettings,
         pinTierModelsToSelected: true,
         onSessionInit: (cwd) => Queue.offer(workspaceRescans, cwd).pipe(Effect.asVoid),
       },
