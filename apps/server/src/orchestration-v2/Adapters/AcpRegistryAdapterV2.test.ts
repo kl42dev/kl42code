@@ -3984,7 +3984,7 @@ describe("AcpRegistryAdapterV2", () => {
       const reportedCost = (amount: number) => ({
         amount,
         currency: "USD",
-        source: "providerReported",
+        source: "providerReported" as const,
       });
       assert.deepEqual(yield* runTurn(1), { status: "failed", cost: reportedCost(0.25) });
       assert.deepEqual(yield* runTurn(2), {
