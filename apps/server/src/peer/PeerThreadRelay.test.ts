@@ -89,7 +89,7 @@ const serveBox = Effect.gen(function* () {
 /** A, holding the link and relaying B's threads to its own clients. */
 const makeLaptop = Effect.gen(function* () {
   const linking = yield* layerLinkingEnvironment(laptop).pipe(Layer.build);
-  const answered = yield* Queue.unbounded<number>();
+  const readingJson = yield* Queue.unbounded<number>();
   const relay = yield* PeerThreadRelay.layer.pipe(
     Layer.provide(Layer.succeedContext(linking)),
     Layer.provide(
@@ -97,7 +97,14 @@ const makeLaptop = Effect.gen(function* () {
         HttpClient.HttpClient,
         Effect.map(
           HttpClient.HttpClient,
-          HttpClient.tap((response) => Queue.offer(answered, response.status)),
+          HttpClient.tap((response) =>
+            Effect.sync(() => {
+              const json = response.json;
+              Object.defineProperty(response, "json", {
+                value: Queue.offer(readingJson, response.status).pipe(Effect.andThen(json)),
+              });
+            }),
+          ),
         ),
       ).pipe(Layer.provide(FetchHttpClient.layer)),
     ),
@@ -107,8 +114,8 @@ const makeLaptop = Effect.gen(function* () {
     links: Context.get(linking, PeerLinks.PeerLinks),
     settings: Context.get(linking, ServerSettings.ServerSettingsService),
     relay: Context.get(relay, PeerThreadRelay.PeerThreadRelay),
-    /** The status of each answer the relay got, once its headers arrived. */
-    answered,
+    /** The status when the relay starts the JSON read covered by the body deadline. */
+    readingJson,
   };
 });
 
@@ -314,7 +321,7 @@ it.effect("gives up on an answer whose body never arrives", () =>
       const item = yield* a.relay
         .item({ ...input, itemId: boxItem })
         .pipe(Effect.flip, Effect.forkScoped);
-      expect(yield* Queue.take(a.answered)).toBe(200);
+      expect(yield* Queue.take(a.readingJson)).toBe(200);
       yield* TestClock.adjust(Duration.seconds(10));
       expect(yield* Fiber.join(item)).toMatchObject({ reason: "unreachable", label: "Box" });
 
@@ -322,7 +329,7 @@ it.effect("gives up on an answer whose body never arrives", () =>
       const page = yield* a.relay
         .historyPage({ ...input, cursor: "cursor-1" })
         .pipe(Effect.flip, Effect.forkScoped);
-      expect(yield* Queue.take(a.answered)).toBe(403);
+      expect(yield* Queue.take(a.readingJson)).toBe(403);
       yield* TestClock.adjust(Duration.seconds(10));
       expect(yield* Fiber.join(page)).toMatchObject({ reason: "rejected", label: "Box" });
     }),

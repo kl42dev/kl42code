@@ -1590,9 +1590,11 @@ process.disconnect();
       expect(updatedPlan.program[0]).toBe(launcher.entryPath);
       expect((yield* fs.readFileString(launcher.versionPath)).trim()).toBe("1.2.4");
       expect((yield* updated.status).current).toBe(true);
+      expect(markersAtStop).toEqual([true, true]);
+      expect(yield* fs.exists(relayMarker)).toBe(false);
 
       expect(yield* service.uninstall).toBe(true);
-      expect(markersAtStop).toEqual([true, false]);
+      expect(markersAtStop).toEqual([true, true, false]);
       expect(yield* fs.exists(relayMarker)).toBe(false);
       expect((yield* service.status).installed).toBe(false);
       expect(yield* fs.exists(launcher.directory)).toBe(false);

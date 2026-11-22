@@ -116,6 +116,7 @@ const browserTestProject = {
       "@base-ui/react/combobox",
       "@dnd-kit/core",
       "@dnd-kit/modifiers",
+      "@pierre/diffs/worker",
       "@tiptap/pm/history",
       "@tiptap/pm/state",
       "saxes",
