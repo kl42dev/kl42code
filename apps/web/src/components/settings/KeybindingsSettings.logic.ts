@@ -1,6 +1,7 @@
 import {
   STATIC_KEYBINDING_COMMANDS,
   type ClientSettings,
+  type ExecutionEnvironmentCapabilities,
   type KeybindingCommand,
   type KeybindingShortcut,
   type KeybindingWhenNode,
@@ -423,14 +424,33 @@ export function buildWhenVariableOptions(): ReadonlyArray<WhenVariableOption> {
 export function buildKeybindingCommandOptions(
   keybindings: ResolvedKeybindingsConfig,
   resolve: MessageResolver = m,
+  supportsComposerDelivery = false,
 ): ReadonlyArray<KeybindingCommandOption> {
   const commands = new Set<KeybindingCommand>(STATIC_KEYBINDING_COMMANDS);
   for (const binding of keybindings) {
     commands.add(binding.command);
   }
+  if (!supportsComposerDelivery) commands.delete("composer.delivery");
   return [...commands].toSorted((left, right) =>
     compareCommands(left, right, (command) => commandLabel(command, resolve)),
   );
+}
+
+export function keybindingWriteTargets<
+  T extends {
+    readonly serverConfig: {
+      readonly environment: {
+        readonly capabilities: Pick<ExecutionEnvironmentCapabilities, "composerDeliveryKeybinding">;
+      };
+    } | null;
+  },
+>(command: KeybindingCommand, targets: ReadonlyArray<T>): ReadonlyArray<T> {
+  return command === "composer.delivery"
+    ? targets.filter(
+        (target) =>
+          target.serverConfig?.environment.capabilities.composerDeliveryKeybinding === true,
+      )
+    : targets;
 }
 
 const COMMAND_LABELS: Partial<Record<KeybindingCommand, string>> = {

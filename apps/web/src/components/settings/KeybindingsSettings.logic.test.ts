@@ -8,10 +8,12 @@ import {
 import { resolveShortcutCommand } from "../../keybindings";
 
 import {
+  buildKeybindingCommandOptions,
   buildKeybindingRows,
   buildWhenVariableOptions,
   keybindingConflictLabels,
   keybindingFromKeyboardEvent,
+  keybindingWriteTargets,
   parseWhenExpressionDraft,
   shortcutToKeybindingInput,
   unknownWhenVariables,
@@ -19,6 +21,19 @@ import {
 } from "./KeybindingsSettings.logic";
 
 describe("KeybindingsSettings.logic", () => {
+  it("offers delivery binding only when a write target advertises the command", () => {
+    const base = { serverConfig: { environment: { capabilities: {} } } };
+    const current = {
+      serverConfig: { environment: { capabilities: { composerDeliveryKeybinding: true } } },
+    };
+    const fleet = [base, current];
+    expect(keybindingWriteTargets("composer.delivery", fleet)).toEqual([current]);
+    expect(keybindingWriteTargets("chat.new", fleet)).toEqual(fleet);
+    const binding = compileResolvedKeybindingsConfig([{ command: "composer.delivery", key: "f6" }]);
+    expect(buildKeybindingCommandOptions(binding)).not.toContain("composer.delivery");
+    expect(buildKeybindingCommandOptions(binding, undefined, true)).toContain("composer.delivery");
+  });
+
   it("keeps sibling row identities when a saved binding moves to the end", () => {
     const bindings = compileResolvedKeybindingsConfig([
       { command: "chat.new", key: "mod+n" },
