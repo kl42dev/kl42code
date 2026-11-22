@@ -104,6 +104,7 @@ import {
 } from "@t3tools/client-runtime/state/subagentRuntime";
 import {
   getUserQueuedThreadRuns,
+  resolveThreadTurnCapabilities,
   threadSteersDuringCompaction,
   threadSupportsProviderHandoff,
 } from "@t3tools/client-runtime/state/thread-workflows";
@@ -3820,6 +3821,11 @@ export default function ChatView(props: ChatViewProps) {
                                 }
                                 phase={phase}
                                 canSteer={!compactionBlocksSteer}
+                                turnCapabilities={
+                                  resolveThreadTurnCapabilities(serverProjection) ?? null
+                                }
+                                activeRunIsMaintenance={compactCommandIsActive}
+                                activeRunStatus={activeActivityRun?.status ?? null}
                                 canInterrupt={canInterruptRunningThread}
                                 isSendBusy={
                                   (isSendBusy && !sendQueuesBehindSetup) ||

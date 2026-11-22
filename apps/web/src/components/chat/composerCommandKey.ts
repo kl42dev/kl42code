@@ -1,6 +1,8 @@
 import type { ChatComposerProps } from "./ChatComposer";
 import { type ComposerCommandItem } from "./ComposerCommandMenu";
 import {
+  type ActiveTurnComposerAction,
+  type ComposerDeliveryTurnCapabilities,
   type ComposerDispatchMode,
   resolveComposerDispatchMode,
 } from "@t3tools/client-runtime/state/composer-dispatch";
@@ -55,7 +57,12 @@ export function composerCommandKeyHandler(input: {
   readonly routeKind: ChatComposerProps["routeKind"];
   readonly phase: ChatComposerProps["phase"];
   readonly canSteer: boolean;
+  readonly canInterrupt: boolean;
+  readonly turnCapabilities: ComposerDeliveryTurnCapabilities | null;
+  readonly activeRunIsMaintenance: boolean;
+  readonly activeRunStatus: string | null;
   readonly followUpBehavior: ChatComposerProps["settings"]["followUpBehavior"];
+  readonly deliveryModeOverride: ActiveTurnComposerAction | null;
   readonly isSoftwareKeyboardOpen: boolean;
   readonly planModeUiEnabled: boolean;
   readonly isLiteralPendingAnswer: boolean;
@@ -118,7 +125,12 @@ export function composerCommandKeyHandler(input: {
     routeKind,
     phase,
     canSteer,
+    canInterrupt,
+    turnCapabilities,
+    activeRunIsMaintenance,
+    activeRunStatus,
     followUpBehavior,
+    deliveryModeOverride,
     isSoftwareKeyboardOpen,
     planModeUiEnabled,
     isLiteralPendingAnswer,
@@ -314,7 +326,12 @@ export function composerCommandKeyHandler(input: {
           running: phase === "running" || phase === "connecting",
           alternateModifier: submissionIntent === "alternate",
           activeTurnDefault: followUpBehavior,
+          threadOverride: deliveryModeOverride,
+          turnCapabilities,
           canSteer,
+          canInterrupt,
+          activeRunIsMaintenance,
+          activeRunStatus,
         }),
         submissionIntent,
       );

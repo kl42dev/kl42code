@@ -1,4 +1,9 @@
 import type {
+  ActiveTurnComposerAction,
+  ComposerDeliveryTurnCapabilities,
+  FollowUpBehavior,
+} from "@t3tools/client-runtime/state/composer-dispatch";
+import type {
   ModelSelection,
   ProviderInstanceId,
   ProviderInteractionMode,
@@ -297,9 +302,15 @@ export const ComposerFooterPrimaryActions = memo(function ComposerFooterPrimaryA
   isRunning: boolean;
   canInterrupt: boolean;
   runId: string | null;
-  followUpBehavior: "queue" | "steer";
+  followUpBehavior: FollowUpBehavior;
+  deliveryModeOverride: ActiveTurnComposerAction | null;
+  turnCapabilities: ComposerDeliveryTurnCapabilities | null;
   canSteer: boolean;
+  activeRunIsMaintenance: boolean;
+  activeRunStatus: string | null;
   alternateShortcutLabel: string | null;
+  deliveryShortcutLabel: string | null;
+  onSelectDeliveryMode: (mode: ActiveTurnComposerAction) => void;
   voiceInputActive?: boolean;
   isSendBusy: boolean;
   sendDisabledReason: string | null;
@@ -327,8 +338,14 @@ export const ComposerFooterPrimaryActions = memo(function ComposerFooterPrimaryA
         canInterrupt={props.canInterrupt}
         runId={props.runId}
         followUpBehavior={props.followUpBehavior}
+        deliveryModeOverride={props.deliveryModeOverride}
+        turnCapabilities={props.turnCapabilities}
         canSteer={props.canSteer}
+        activeRunIsMaintenance={props.activeRunIsMaintenance}
+        activeRunStatus={props.activeRunStatus}
         alternateShortcutLabel={props.alternateShortcutLabel}
+        deliveryShortcutLabel={props.deliveryShortcutLabel}
+        onSelectDeliveryMode={props.onSelectDeliveryMode}
         voiceInputActive={props.voiceInputActive ?? false}
         isSendBusy={props.isSendBusy}
         sendDisabledReason={props.sendDisabledReason}

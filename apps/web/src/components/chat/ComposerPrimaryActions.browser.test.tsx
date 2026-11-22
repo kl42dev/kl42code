@@ -194,3 +194,81 @@ it("swaps the collapsed composer's send button for Stop while a turn can be stop
   await screen.rerender(collapsed({ canInterrupt: false }));
   await expect.element(screen.getByRole("button", { name: "Send message" })).toBeVisible();
 });
+
+it("keeps Stop beside Send while running and filters the delivery menu by provider capabilities", async () => {
+  const onSelectDeliveryMode = vi.fn();
+  const base = {
+    ...setup(),
+    hasSendableContent: true,
+    followUpBehavior: "steer" as const,
+    activeRunStatus: "running",
+    onSelectDeliveryMode,
+  };
+  const nativeSteeringCaps = {
+    supportsActiveSteering: true,
+    supportsInterrupt: true,
+    supportsSteeringByInterruptRestart: true,
+    supportsQueuedMessages: true,
+  };
+  const noNativeSteeringCaps = {
+    supportsActiveSteering: false,
+    supportsInterrupt: true,
+    supportsSteeringByInterruptRestart: true,
+    supportsQueuedMessages: true,
+  };
+
+  await using screen = await render(
+    <ComposerPrimaryActions {...base} turnCapabilities={nativeSteeringCaps} />,
+  );
+
+  // Stop stays visible beside Send while a run is active and the composer has content.
+  await expect.element(screen.getByRole("button", { name: "Stop generation" })).toBeVisible();
+  await expect.element(screen.getByRole("button", { name: "Steer message" })).toBeVisible();
+
+  // Open the delivery menu: all three options appear for a steering-capable provider.
+  await act(() =>
+    (
+      screen.getByRole("button", { name: "Delivery mode: Steer" }).element() as HTMLButtonElement
+    ).click(),
+  );
+  await expect.element(screen.getByRole("menuitemradio", { name: /Queue/ })).toBeVisible();
+  await expect.element(screen.getByRole("menuitemradio", { name: /Steer/ })).toBeVisible();
+  await expect
+    .element(screen.getByRole("menuitemradio", { name: /Interrupt and send/ }))
+    .toBeVisible();
+
+  // Selecting "Interrupt and send" invokes the per-thread override callback.
+  await act(() =>
+    (
+      screen.getByRole("menuitemradio", { name: /Interrupt and send/ }).element() as HTMLElement
+    ).click(),
+  );
+  expect(onSelectDeliveryMode).toHaveBeenCalledWith("restart");
+
+  // Applying the override updates the send button to Interrupt and send while Stop stays visible.
+  await screen.rerender(
+    <ComposerPrimaryActions
+      {...base}
+      turnCapabilities={nativeSteeringCaps}
+      deliveryModeOverride="restart"
+    />,
+  );
+  await expect.element(screen.getByRole("button", { name: "Interrupt and send" })).toBeVisible();
+  await expect.element(screen.getByRole("button", { name: "Stop generation" })).toBeVisible();
+
+  // Without native steering (e.g. fx / ACP Registry), Steer is omitted and default falls back to Queue.
+  await screen.rerender(
+    <ComposerPrimaryActions {...base} turnCapabilities={noNativeSteeringCaps} />,
+  );
+  await expect.element(screen.getByRole("button", { name: "Queue message" })).toBeVisible();
+  await act(() =>
+    (
+      screen.getByRole("button", { name: "Delivery mode: Queue" }).element() as HTMLButtonElement
+    ).click(),
+  );
+  await expect.element(screen.getByRole("menuitemradio", { name: /Queue/ })).toBeVisible();
+  await expect
+    .element(screen.getByRole("menuitemradio", { name: /Interrupt and send/ }))
+    .toBeVisible();
+  expect(screen.getByRole("menuitemradio", { name: /Steer/ }).query()).toBeNull();
+});

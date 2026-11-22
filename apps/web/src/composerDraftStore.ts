@@ -103,7 +103,11 @@ import {
   toComposerContextId,
   toKindScopedComposerContextId,
 } from "@t3tools/shared/composerContextReferences";
-import { UnifiedSettings } from "@t3tools/contracts/settings";
+import { FollowUpBehavior, UnifiedSettings } from "@t3tools/contracts/settings";
+import {
+  isActiveTurnComposerAction,
+  type ActiveTurnComposerAction,
+} from "@t3tools/client-runtime/state/composer-dispatch";
 
 const isElementContextDetails = Schema.is(ElementContextDetails);
 import { ReviewCommentContextSchema, type ReviewCommentContext } from "./reviewCommentContext";
@@ -351,6 +355,7 @@ const PersistedComposerThreadDraftState = Schema.Struct({
   modelSelectionExplicit: Schema.optionalKey(Schema.Boolean),
   runtimeMode: Schema.optionalKey(RuntimeMode),
   interactionMode: Schema.optionalKey(ProviderInteractionMode),
+  deliveryMode: Schema.optionalKey(FollowUpBehavior),
 });
 type PersistedComposerThreadDraftState = typeof PersistedComposerThreadDraftState.Type;
 
@@ -481,6 +486,7 @@ export interface ComposerThreadDraftState {
   modelSelectionExplicit?: boolean;
   runtimeMode: RuntimeMode | null;
   interactionMode: ProviderInteractionMode | null;
+  deliveryMode: ActiveTurnComposerAction | null;
 }
 
 export function composerDraftHasUserContent(
@@ -678,6 +684,10 @@ interface ComposerDraftStoreState {
   releaseInteractionMode: (
     threadRef: ComposerThreadTarget,
     interactionMode: ProviderInteractionMode,
+  ) => void;
+  setDeliveryMode: (
+    threadRef: ComposerThreadTarget,
+    deliveryMode: ActiveTurnComposerAction | null | undefined,
   ) => void;
   addImage: (threadRef: ComposerThreadTarget, image: ComposerImageAttachment) => boolean;
   addImages: (
@@ -913,6 +923,7 @@ const EMPTY_THREAD_DRAFT = Object.freeze<ComposerThreadDraftState>({
   activeProvider: null,
   runtimeMode: null,
   interactionMode: null,
+  deliveryMode: null,
 });
 
 function createEmptyThreadDraft(): ComposerThreadDraftState {
@@ -932,6 +943,7 @@ function createEmptyThreadDraft(): ComposerThreadDraftState {
     activeProvider: null,
     runtimeMode: null,
     interactionMode: null,
+    deliveryMode: null,
   };
 }
 
@@ -942,6 +954,7 @@ function composerDraftContent({
   modelSelectionExplicit: _modelSelectionExplicit,
   runtimeMode: _runtimeMode,
   interactionMode: _interactionMode,
+  deliveryMode: _deliveryMode,
   ...content
 }: ComposerThreadDraftState) {
   return content;
@@ -1045,7 +1058,8 @@ function shouldRemoveDraft(draft: ComposerThreadDraftState): boolean {
     Object.keys(draft.modelSelectionByProvider).length === 0 &&
     draft.activeProvider === null &&
     draft.runtimeMode === null &&
-    draft.interactionMode === null
+    draft.interactionMode === null &&
+    draft.deliveryMode === null
   );
 }
 
@@ -2211,6 +2225,9 @@ function normalizePersistedDraftsByThreadId(
       draftCandidate.interactionMode === "plan" || draftCandidate.interactionMode === "default"
         ? draftCandidate.interactionMode
         : null;
+    const deliveryMode = isActiveTurnComposerAction(draftCandidate.deliveryMode)
+      ? draftCandidate.deliveryMode
+      : null;
     const contextIds = new Map<string, string>();
     for (const [kind, entries] of [
       ["image", attachments],
@@ -2302,7 +2319,8 @@ function normalizePersistedDraftsByThreadId(
       replyTo === null &&
       !hasModelData &&
       !runtimeMode &&
-      !interactionMode
+      !interactionMode &&
+      !deliveryMode
     ) {
       continue;
     }
@@ -2337,6 +2355,7 @@ function normalizePersistedDraftsByThreadId(
         : {}),
       ...(runtimeMode ? { runtimeMode } : {}),
       ...(interactionMode ? { interactionMode } : {}),
+      ...(deliveryMode ? { deliveryMode } : {}),
     };
   }
 
@@ -2377,7 +2396,9 @@ function stripLegacyModelSeedsFromEmptyDraftSessions(
         modelSelectionExplicit: _modelSelectionExplicit,
         ...retained
       } = draft;
-      return retained.runtimeMode || retained.interactionMode ? [[threadKey, retained]] : [];
+      return retained.runtimeMode || retained.interactionMode || retained.deliveryMode
+        ? [[threadKey, retained]]
+        : [];
     }),
   );
 }
@@ -2504,6 +2525,7 @@ export function partializeComposerDraftStoreState(
           }
         : {}),
       ...(draft.runtimeMode ? { runtimeMode: draft.runtimeMode } : {}),
+      ...(draft.deliveryMode ? { deliveryMode: draft.deliveryMode } : {}),
     };
     persistedDraftsByThreadKey[threadKey] = persistedDraft;
   }
@@ -2783,6 +2805,9 @@ function toHydratedThreadDraft(
     runtimeMode: persistedDraft.runtimeMode ?? null,
     // A Build/Plan pick waits in memory for its send; after a reload the thread's saved mode wins.
     interactionMode: null,
+    deliveryMode: isActiveTurnComposerAction(persistedDraft.deliveryMode)
+      ? persistedDraft.deliveryMode
+      : null,
   };
 }
 
@@ -3605,6 +3630,34 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
         releaseInteractionMode: (threadRef, interactionMode) => {
           if (get().getComposerDraft(threadRef)?.interactionMode !== interactionMode) return;
           get().setInteractionMode(threadRef, null);
+        },
+        setDeliveryMode: (threadRef, deliveryMode) => {
+          const threadKey = resolveComposerDraftKey(get(), threadRef) ?? "";
+          if (threadKey.length === 0) {
+            return;
+          }
+          const nextDeliveryMode = isActiveTurnComposerAction(deliveryMode) ? deliveryMode : null;
+          set((state) => {
+            const existing = state.draftsByThreadKey[threadKey];
+            if (!existing && nextDeliveryMode === null) {
+              return state;
+            }
+            const base = existing ?? createEmptyThreadDraft();
+            if (base.deliveryMode === nextDeliveryMode) {
+              return state;
+            }
+            const nextDraft: ComposerThreadDraftState = {
+              ...base,
+              deliveryMode: nextDeliveryMode,
+            };
+            const nextDraftsByThreadKey = { ...state.draftsByThreadKey };
+            if (shouldRemoveDraft(nextDraft)) {
+              delete nextDraftsByThreadKey[threadKey];
+            } else {
+              nextDraftsByThreadKey[threadKey] = nextDraft;
+            }
+            return { draftsByThreadKey: nextDraftsByThreadKey };
+          });
         },
         addImage: (threadRef, image) => {
           const threadKey = resolveComposerDraftKey(get(), threadRef);
@@ -4752,6 +4805,14 @@ export function useComposerThreadDraft(threadRef: ComposerThreadTarget): Compose
   return useComposerDraftStore((state) => {
     return getComposerDraftState(state, threadRef) ?? EMPTY_THREAD_DRAFT;
   });
+}
+
+export function useComposerDeliveryMode(
+  threadRef: ComposerThreadTarget | null,
+): ActiveTurnComposerAction | null {
+  return useComposerDraftStore((state) =>
+    threadRef === null ? null : (getComposerDraftState(state, threadRef)?.deliveryMode ?? null),
+  );
 }
 
 export function useThreadHasUnsentDraft(threadRef: ScopedThreadRef): boolean {

@@ -116,6 +116,7 @@ import {
   composerTargetKey,
   readComposerDraftPrompt,
   resolveLiveComposerDraftTarget,
+  useComposerDeliveryMode,
   useComposerDraftStore,
   useComposerThreadDraft,
 } from "../../composerDraftStore";
@@ -267,7 +268,10 @@ import { usePendingUserInputDraft } from "./usePendingThreadRequests";
 import type { PendingApproval, PendingUserInput, TimelineEntry } from "../../session-logic";
 import {
   composerRunsDraftLocally,
+  resolveComposerDeliveryOverride,
   resolveComposerDispatchMode,
+  type ActiveTurnComposerAction,
+  type ComposerDeliveryTurnCapabilities,
   type ComposerDispatchMode,
 } from "@t3tools/client-runtime/state/composer-dispatch";
 import {
@@ -402,6 +406,9 @@ export interface ChatComposerProps {
   sendDisabledReason: string | null;
   isPreparingWorktree: boolean;
   canSteer: boolean;
+  turnCapabilities?: ComposerDeliveryTurnCapabilities | null;
+  activeRunIsMaintenance?: boolean;
+  activeRunStatus?: string | null;
   bannerItems: readonly ComposerBannerStackItem[];
   resumeCompactionTokens: number | null;
   keepFullHistory: boolean;
@@ -539,6 +546,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     sendDisabledReason: externalSendDisabledReason,
     isPreparingWorktree,
     canSteer,
+    turnCapabilities = null,
+    activeRunIsMaintenance = false,
+    activeRunStatus = null,
     environmentUnavailable,
     activePendingApproval: incomingPendingApproval,
     pendingApprovals,
@@ -1245,11 +1255,20 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const isComposerApprovalState = activePendingApproval !== null;
   // A send declines the approvals shown here to redirect the agent, so it steers the waiting
   // turn instead of queueing behind it. Approvals the typing guard holds stay unseen and pending.
-  const followUpBehavior = pendingApprovals.some(
+  const hasVisiblePendingApproval = pendingApprovals.some(
     (approval) => !heldRequestIds.has(approval.requestId),
-  )
-    ? "steer"
-    : settings.followUpBehavior;
+  );
+  const followUpBehavior = hasVisiblePendingApproval ? "steer" : settings.followUpBehavior;
+  const storedDeliveryModeOverride = useComposerDeliveryMode(composerDraftTarget);
+  const deliveryModeOverride = hasVisiblePendingApproval ? null : storedDeliveryModeOverride;
+  const setComposerDeliveryMode = useComposerDraftStore((store) => store.setDeliveryMode);
+  const handleSelectDeliveryMode = (mode: ActiveTurnComposerAction) => {
+    setComposerDeliveryMode(
+      composerDraftTarget,
+      resolveComposerDeliveryOverride(mode, settings.followUpBehavior),
+    );
+  };
+  const handleSelectDeliveryModeStable = useStableCallback(handleSelectDeliveryMode);
   const composerSuggestionsVisible = composerMenuOpen;
   const composerSuggestionListVisible = composerSuggestionsVisible && composerMenuItems.length > 0;
   const activePendingUserInput = pendingUserInputs[0] ?? null;
@@ -2309,7 +2328,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
               running: phase === "running" || phase === "connecting",
               alternateModifier: false,
               activeTurnDefault: followUpBehavior,
+              threadOverride: deliveryModeOverride,
+              turnCapabilities,
               canSteer,
+              canInterrupt,
+              activeRunIsMaintenance,
+              activeRunStatus,
             }),
           submissionIntent,
         );
@@ -2351,8 +2375,13 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         resolveComposerDispatchMode({
           running: phase === "running" || phase === "connecting",
           alternateModifier: intent === "alternate",
-          canSteer,
           activeTurnDefault: followUpBehavior,
+          threadOverride: deliveryModeOverride,
+          turnCapabilities,
+          canSteer,
+          canInterrupt,
+          activeRunIsMaintenance,
+          activeRunStatus,
         }),
         intent,
       );
@@ -2368,7 +2397,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         running,
         alternateModifier,
         activeTurnDefault: followUpBehavior,
+        threadOverride: deliveryModeOverride,
+        turnCapabilities,
         canSteer,
+        canInterrupt,
+        activeRunIsMaintenance,
+        activeRunStatus,
       }),
       running && alternateModifier ? "alternate" : undefined,
     );
@@ -2381,7 +2415,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         running: phase === "running" || phase === "connecting",
         alternateModifier: false,
         activeTurnDefault: followUpBehavior,
+        threadOverride: deliveryModeOverride,
+        turnCapabilities,
         canSteer,
+        canInterrupt,
+        activeRunIsMaintenance,
+        activeRunStatus,
       }),
     );
   };
@@ -2464,7 +2503,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       routeKind,
       phase,
       canSteer,
+      canInterrupt,
+      turnCapabilities,
+      activeRunIsMaintenance,
+      activeRunStatus,
       followUpBehavior,
+      deliveryModeOverride,
       isSoftwareKeyboardOpen,
       planModeUiEnabled: interactionModeChangeable,
       isLiteralPendingAnswer,
@@ -3934,7 +3978,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     canInterrupt={canInterrupt}
                     runId={activeThread?.runtime?.activeRunId ?? null}
                     followUpBehavior={followUpBehavior}
+                    deliveryModeOverride={deliveryModeOverride}
+                    turnCapabilities={turnCapabilities}
                     canSteer={canSteer}
+                    activeRunIsMaintenance={activeRunIsMaintenance}
+                    activeRunStatus={activeRunStatus}
                     alternateShortcutLabel={shortcutLabelForCommand(
                       keybindings,
                       "composer.sendAlternate",
@@ -3950,6 +3998,14 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                         },
                       },
                     )}
+                    deliveryShortcutLabel={shortcutLabelForCommand(
+                      keybindings,
+                      "composer.delivery",
+                      {
+                        context: { terminalFocus: false },
+                      },
+                    )}
+                    onSelectDeliveryMode={handleSelectDeliveryModeStable}
                     voiceInputActive={voiceInputActive}
                     isSendBusy={isSendBusy}
                     sendDisabledReason={primaryActionSendDisabledReason}

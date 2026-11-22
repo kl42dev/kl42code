@@ -67,10 +67,12 @@ import {
   CheckIcon,
   ChevronRightIcon,
   CornerLeftUpIcon,
+  CornerUpRightIcon,
   FileSearchIcon,
   FolderGit2Icon,
   FolderIcon,
   FolderPlusIcon,
+  ListPlusIcon,
   MessageSquareDashedIcon,
   LinkIcon,
   MessageSquareIcon,
@@ -148,10 +150,22 @@ import {
   useHiddenThreadKeys,
   useEnvironmentThreadRefs,
   useProjects,
+  useQuietThreadProjection,
   useServerConfigs,
   useVisibleThreadShells,
   waitForProject,
 } from "../state/entities";
+import {
+  useComposerDeliveryMode,
+  useComposerDraftStore,
+  type ComposerThreadTarget,
+} from "../composerDraftStore";
+import {
+  resolveComposerDeliveryOverride,
+  resolveComposerDeliveryState,
+  type ActiveTurnComposerAction,
+} from "@t3tools/client-runtime/state/composer-dispatch";
+import { resolveThreadTurnCapabilities } from "@t3tools/client-runtime/state/thread-workflows";
 import { isShownUnderParent, visibleLinkedThreads } from "@t3tools/client-runtime/state/threads";
 import {
   resolveThreadActionProjectRef,
@@ -519,6 +533,16 @@ function OpenCommandPaletteDialog(props: {
   const activeThreadServerConfig = useServerConfigs().get(
     activeThread?.environmentId ?? ("" as EnvironmentId),
   );
+  const activeDeliveryTarget: ComposerThreadTarget | null =
+    activeThread !== null
+      ? scopeThreadRef(activeThread.environmentId, activeThread.id)
+      : paletteRouteTarget?.kind === "draft"
+        ? paletteRouteTarget.draftId
+        : null;
+  const activeThreadProjection = useQuietThreadProjection(
+    activeThread !== null ? scopeThreadRef(activeThread.environmentId, activeThread.id) : null,
+  );
+  const activeDeliveryOverride = useComposerDeliveryMode(activeDeliveryTarget);
   const canShareActiveThreadWithGuest = useAtomValue(
     canShareWithGuestAtom(activeThread?.environmentId ?? ("" as EnvironmentId)),
   );
@@ -1554,6 +1578,60 @@ function OpenCommandPaletteDialog(props: {
         openGuestShareDialog(threadRef);
       },
     });
+  }
+
+  if (activeDeliveryTarget !== null) {
+    const target = activeDeliveryTarget;
+    const deliveryState = resolveComposerDeliveryState({
+      activeTurnDefault: clientSettings.followUpBehavior,
+      threadOverride: activeDeliveryOverride,
+      turnCapabilities: resolveThreadTurnCapabilities(activeThreadProjection?.projection) ?? null,
+    });
+    const deliveryItemCopy: Record<
+      ActiveTurnComposerAction,
+      {
+        readonly title: string;
+        readonly searchTerms: ReadonlyArray<string>;
+        readonly icon: ReactNode;
+      }
+    > = {
+      queue: {
+        title: gt("Delivery mode: Queue"),
+        searchTerms: ["delivery", "follow-up", "queue", "composer", "send", "after"],
+        icon: <ListPlusIcon className={ITEM_ICON_CLASS} />,
+      },
+      steer: {
+        title: gt("Delivery mode: Steer"),
+        searchTerms: ["delivery", "follow-up", "steer", "composer", "send", "guide"],
+        icon: <CornerUpRightIcon className={ITEM_ICON_CLASS} />,
+      },
+      restart: {
+        title: gt("Delivery mode: Interrupt and send"),
+        searchTerms: ["delivery", "follow-up", "interrupt", "restart", "composer", "send"],
+        icon: <RotateCcwIcon className={ITEM_ICON_CLASS} />,
+      },
+    };
+    for (const mode of deliveryState.availableOptions) {
+      const entry = deliveryItemCopy[mode];
+      actionItems.push({
+        kind: "action",
+        value: `action:composer-delivery:${mode}`,
+        searchTerms: entry.searchTerms,
+        title: entry.title,
+        ...(deliveryState.primaryAction === mode
+          ? { description: gt("Active for this thread") }
+          : {}),
+        icon: entry.icon,
+        run: async () => {
+          useComposerDraftStore
+            .getState()
+            .setDeliveryMode(
+              target,
+              resolveComposerDeliveryOverride(mode, clientSettings.followUpBehavior),
+            );
+        },
+      });
+    }
   }
 
   if (activeThread !== null) {
