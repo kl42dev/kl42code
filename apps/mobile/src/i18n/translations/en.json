@@ -5929,5 +5929,21 @@
   "b8a1d8674e96010b": "Minimum length {length}",
   "ae7e9a12d7c3ab51": "Maximum length {length}",
   "8bee8e20b85d2177": "Format {pattern}",
-  "29ea79cb3aeabe1a": "Answer"
+  "29ea79cb3aeabe1a": "Answer",
+  "569571a2b12ca3fe": "Library",
+  "b853b52965361081": "Project Library",
+  "f816d920b334a020": "Each project checkout keeps its own imports, selections and pins under Projects → Agent capabilities. Packages published to your Private Library or Team Library are listed under Connect registry.",
+  "f554e71872ac5c23": "Each project checkout keeps its own imports, selections and pins under Projects → Agent capabilities.",
+  "0b6150626ecc26d4": "password",
+  "d0151fc76afe11af": "users",
+  "18a3fecbcbc0a4ec": "team hosts",
+  "ebf1a6d73087381e": "private library",
+  "bc0fb7917bd251cb": "team library",
+  "1662e15a6cb1e0cd": "published packages",
+  "052ff59d36f9ad69": "publish package",
+  "c6433dd61b7194f7": "pull revision",
+  "47a10dc497025da7": "registered projects",
+  "32ae7332b79a0788": "local library",
+  "3bca360a3da81777": "import package",
+  "d10d01458520c295": "checkout pin"
 }

@@ -90,8 +90,8 @@ cannot add more until you are under the limit again.
 
 ## Share a server in WS Connect
 
-Sign in to your team's WS Connect relay under **Settings → Connections** or
-**Settings → Environments** on mobile. Open a server listed under **Team servers**.
+Sign in to your team's WS Connect relay under **Settings → Connections → WS Connect** on web,
+desktop or mobile. Open a server listed under **Team servers**.
 A grant gives you direct access over one of the host's approved HTTPS addresses,
 including a reachable address on a private network.
 

@@ -324,8 +324,9 @@ Missing evidence and unsupported inventory are shown separately from a verified 
 
 ## Local Library selections
 
-Select a project in **Settings → Project → Agent capabilities → Local Library**. Each checkout
-shows its destination environment and project. Refresh the Library, inspect an absolute package
+Select a project in **Settings → Project → Agent capabilities → Local Library**, or open
+**Settings → Connections → Library** and choose **Open project Library**, which keeps the selected
+project and checkout. Each checkout shows its destination environment and project. Refresh the Library, inspect an absolute package
 directory on that environment, then confirm its exact revision to import it. The directory must
 contain a valid `t3-package.json`. Re-importing the same revision checks and repairs stored files.
 
@@ -391,8 +392,8 @@ Remove the `library` key to use the saved project selection again. Generating a 
 
 ## Connect registry
 
-Use **Settings → Connections → Connect registry** or **Settings → Environments** on mobile.
-Select **Check registry** to see whether your T3 Connect account can reach the registry. The
+Open **Settings → Connections → Library** on web, desktop or mobile. Connect registry lists the
+packages published to your Private Library or Team Library. Select **Check registry** to see whether your T3 Connect account can reach the registry. The
 local Library works independently of that connection.
 
 **Private Library** belongs to your account and is selected when you sign in. If your Connect

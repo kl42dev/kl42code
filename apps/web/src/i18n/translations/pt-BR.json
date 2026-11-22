@@ -12956,5 +12956,12 @@
   "b8a1d8674e96010b": "Comprimento mínimo {length}",
   "ae7e9a12d7c3ab51": "Comprimento máximo {length}",
   "8bee8e20b85d2177": "Formato {pattern}",
-  "29ea79cb3aeabe1a": "Resposta"
+  "29ea79cb3aeabe1a": "Resposta",
+  "f554e71872ac5c23": "Cada checkout do projeto mantém suas próprias importações, seleções e fixações em Projetos → Recursos do agente.",
+  "9e9b9fed98451626": "Os pacotes publicados na sua Biblioteca privada ou Biblioteca da equipe aparecem em Registro do Connect.",
+  "6b82a59fb04d2c5a": "Entre para usar o Registro do Connect e a Biblioteca da equipe.",
+  "0b6fe0d5ed0e5ce1": "Abrir biblioteca do projeto",
+  "f8a4356455c55664": "Abrir WS Connect",
+  "569571a2b12ca3fe": "Biblioteca",
+  "b853b52965361081": "Biblioteca do projeto"
 }

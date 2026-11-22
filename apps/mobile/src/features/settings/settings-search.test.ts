@@ -9,6 +9,8 @@ const SECTIONS = [
     rows: [
       { id: "account", label: "T3 Account" },
       { id: "SettingsEnvironments", label: "Environments" },
+      { id: "SettingsWsConnect", label: "WS Connect" },
+      { id: "SettingsLibrary", label: "Library" },
     ],
   },
   {
@@ -59,6 +61,10 @@ describe("filterSettingsSections", () => {
       expected: [["Server settings", ["Provider accounts"]]],
     },
     { query: "usage", expected: [[null, ["Usage"]]] },
+    { query: "team hosts", expected: [["Connections", ["WS Connect"]]] },
+    { query: "connect registry", expected: [["Connections", ["Library"]]] },
+    { query: "team library", expected: [["Connections", ["Library"]]] },
+    { query: "checkout pin", expected: [["Connections", ["Library"]]] },
     { query: "zzzz", expected: [] },
   ])("$query", ({ query, expected }) => {
     expect(visible(query)).toEqual(expected);

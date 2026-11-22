@@ -12956,5 +12956,12 @@
   "b8a1d8674e96010b": "Mindestlänge {length}",
   "ae7e9a12d7c3ab51": "Maximale Länge {length}",
   "8bee8e20b85d2177": "Format {pattern}",
-  "29ea79cb3aeabe1a": "Antwort"
+  "29ea79cb3aeabe1a": "Antwort",
+  "f554e71872ac5c23": "Jeder Projekt-Checkout verwaltet seine eigenen Importe, Auswahlen und Pins unter Projekte → Agent-Funktionen.",
+  "9e9b9fed98451626": "Pakete, die in deiner privaten Bibliothek oder Team-Bibliothek veröffentlicht sind, findest du unter Connect-Registry.",
+  "6b82a59fb04d2c5a": "Melde dich an, um die Connect-Registry und die Team-Bibliothek zu nutzen.",
+  "0b6fe0d5ed0e5ce1": "Projektbibliothek öffnen",
+  "f8a4356455c55664": "WS Connect öffnen",
+  "569571a2b12ca3fe": "Bibliothek",
+  "b853b52965361081": "Projektbibliothek"
 }

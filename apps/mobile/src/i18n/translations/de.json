@@ -5927,5 +5927,21 @@
   "b8a1d8674e96010b": "Mindestlänge {length}",
   "ae7e9a12d7c3ab51": "Maximale Länge {length}",
   "8bee8e20b85d2177": "Format {pattern}",
-  "29ea79cb3aeabe1a": "Antwort"
+  "29ea79cb3aeabe1a": "Antwort",
+  "569571a2b12ca3fe": "Bibliothek",
+  "b853b52965361081": "Projektbibliothek",
+  "f816d920b334a020": "Jeder Projekt-Checkout verwaltet seine eigenen Importe, Auswahlen und Pins unter Projekte → Agent-Funktionen. Pakete, die in deiner privaten Bibliothek oder Team-Bibliothek veröffentlicht sind, findest du unter Connect-Registry.",
+  "f554e71872ac5c23": "Jeder Projekt-Checkout verwaltet seine eigenen Importe, Auswahlen und Pins unter Projekte → Agent-Funktionen.",
+  "0b6150626ecc26d4": "Passwort",
+  "d0151fc76afe11af": "Benutzer",
+  "18a3fecbcbc0a4ec": "Team-Hosts",
+  "ebf1a6d73087381e": "private Bibliothek",
+  "bc0fb7917bd251cb": "Team-Bibliothek",
+  "1662e15a6cb1e0cd": "veröffentlichte Pakete",
+  "052ff59d36f9ad69": "Paket veröffentlichen",
+  "c6433dd61b7194f7": "Revision abrufen",
+  "47a10dc497025da7": "registrierte Projekte",
+  "32ae7332b79a0788": "lokale Bibliothek",
+  "3bca360a3da81777": "Paket importieren",
+  "d10d01458520c295": "Checkout-Pin"
 }

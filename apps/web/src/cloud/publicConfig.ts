@@ -135,6 +135,10 @@ export function resolveRelayClerkTokenOptions() {
   return relayClerkTokenOptions(clerkJwtTemplate);
 }
 
+export function hasWsConnectPublicConfig(): boolean {
+  return resolveCloudPublicConfig().wsConnect !== null;
+}
+
 export function hasConnectRegistryPublicConfig(): boolean {
   return Boolean(resolveCloudPublicConfig().wsConnect?.url) || hasCloudPublicConfig();
 }

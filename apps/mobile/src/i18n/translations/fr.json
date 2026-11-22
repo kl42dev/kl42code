@@ -5921,5 +5921,21 @@
   "b8a1d8674e96010b": "Longueur minimale {length}",
   "ae7e9a12d7c3ab51": "Longueur maximale {length}",
   "8bee8e20b85d2177": "Format {pattern}",
-  "29ea79cb3aeabe1a": "Réponse"
+  "29ea79cb3aeabe1a": "Réponse",
+  "569571a2b12ca3fe": "Bibliothèque",
+  "b853b52965361081": "Bibliothèque du projet",
+  "f816d920b334a020": "Chaque copie de travail du projet conserve ses propres imports, sélections et épinglages dans Projets → Capacités de l’agent. Les paquets publiés dans votre Bibliothèque privée ou Bibliothèque d’équipe figurent dans Registre Connect.",
+  "f554e71872ac5c23": "Chaque copie de travail du projet conserve ses propres imports, sélections et épinglages dans Projets → Capacités de l’agent.",
+  "0b6150626ecc26d4": "mot de passe",
+  "d0151fc76afe11af": "utilisateurs",
+  "18a3fecbcbc0a4ec": "hôtes d’équipe",
+  "ebf1a6d73087381e": "bibliothèque privée",
+  "bc0fb7917bd251cb": "bibliothèque d’équipe",
+  "1662e15a6cb1e0cd": "paquets publiés",
+  "052ff59d36f9ad69": "publier un paquet",
+  "c6433dd61b7194f7": "récupérer une révision",
+  "47a10dc497025da7": "projets enregistrés",
+  "32ae7332b79a0788": "bibliothèque locale",
+  "3bca360a3da81777": "importer un paquet",
+  "d10d01458520c295": "épinglage de la copie de travail"
 }

@@ -141,6 +141,8 @@ import { SettingsProjectOverviewRouteScreen } from "./features/settings/Settings
 import { UsageLimitAccountScreen } from "./features/usage/UsageLimitsPooled";
 import { UsageRouteScreen } from "./features/usage/UsageRouteScreen";
 import { SettingsAboutRouteScreen } from "./features/settings/SettingsAboutRouteScreen";
+import { SettingsLibraryRouteScreen } from "./features/settings/SettingsLibraryRouteScreen";
+import { SettingsWsConnectRouteScreen } from "./features/settings/SettingsWsConnectRouteScreen";
 import { SettingsNotificationsRouteScreen } from "./features/settings/SettingsNotificationsRouteScreen";
 import { SettingsRouteScreen } from "./features/settings/SettingsRouteScreen";
 import { SettingsLabsRouteScreen } from "./features/settings/ThreadSettingsSections";
@@ -167,6 +169,8 @@ const { title: _compactBrandTitle, ...compactBrandHeaderOptions } = getCompactBr
 const ROUTE_TITLES: Readonly<Record<string, string>> = {
   Settings: msg("Settings"),
   SettingsEnvironments: msg("Environments"),
+  SettingsWsConnect: msg("WS Connect"),
+  SettingsLibrary: msg("Library"),
   SettingsEnvironmentDetail: msg("Environment"),
   SettingsEnvironmentNewThreads: msg("Threads"),
   SettingsEnvironmentSourceControl: msg("Source control & issues"),
@@ -243,6 +247,16 @@ const SETTINGS_SCREENS = {
   SettingsEnvironments: createNativeStackScreen({
     screen: SettingsEnvironmentsRouteScreen,
     linking: "settings/environments",
+    options: settingsPage(),
+  }),
+  SettingsWsConnect: createNativeStackScreen({
+    screen: SettingsWsConnectRouteScreen,
+    linking: "settings/ws-connect",
+    options: settingsPage(),
+  }),
+  SettingsLibrary: createNativeStackScreen({
+    screen: SettingsLibraryRouteScreen,
+    linking: "settings/library",
     options: settingsPage(),
   }),
   SettingsEnvironmentDetail: createNativeStackScreen({
