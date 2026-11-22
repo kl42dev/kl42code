@@ -51,6 +51,7 @@ import {
 } from "./preview.ts";
 import {
   ProviderInstanceConfig,
+  ProviderEndpointCredentialKind,
   ProviderInstanceId,
   ProviderDriverKind,
 } from "./providerInstance.ts";
@@ -728,8 +729,24 @@ export function makeProviderSettingsSchema<const Fields extends Schema.Struct.Fi
   );
 }
 
+const providerEndpointFields = {
+  endpointUrl: Schema.optionalKey(Schema.String).annotateKey({
+    providerSettingsForm: { hidden: true },
+  }),
+  endpointCredentialKind: Schema.optionalKey(ProviderEndpointCredentialKind).annotateKey({
+    providerSettingsForm: { hidden: true },
+  }),
+  endpointCredential: secretSetting(
+    Schema.optionalKey(Schema.RedactedFromValue(Schema.String)),
+  ).annotateKey({ providerSettingsForm: { hidden: true } }),
+  ignoreMachineProviderVariables: Schema.optionalKey(Schema.Boolean).annotateKey({
+    providerSettingsForm: { hidden: true },
+  }),
+};
+
 export const CodexSettings = makeProviderSettingsSchema(
   {
+    ...providerEndpointFields,
     setupMode: Schema.optionalKey(Schema.Literals(["managed", "existing"])).pipe(
       Schema.annotateKey({ providerSettingsForm: { hidden: true } }),
     ),
@@ -809,6 +826,7 @@ const InstanceIdleCompaction = Schema.Literals(
 
 export const ClaudeSettings = makeProviderSettingsSchema(
   {
+    ...providerEndpointFields,
     enabled: Schema.Boolean.pipe(
       Schema.withDecodingDefault(Effect.succeed(true)),
       Schema.annotateKey({ providerSettingsForm: { hidden: true } }),
@@ -1842,6 +1860,7 @@ export const ServerSettingsOperation = Schema.Literals([
   "normalize",
   "check-exists",
   "create-provider-instance",
+  "write-provider-endpoint",
   "read-file",
   "read-provider-history",
   "read-project-settings",
@@ -1877,6 +1896,9 @@ export class ServerSettingsError extends Schema.TaggedError<ServerSettingsError>
   },
 ) {
   override get message(): string {
+    if (this.operation === "write-provider-endpoint") {
+      return "Set an HTTP or HTTPS base URL without credentials, a query, or a fragment, and enter a valid endpoint credential if one is needed.";
+    }
     if (this.operation === "write-managed-setting") {
       return `${this.managedSetting ?? "This setting"} is managed by ${this.managedBy ?? "your organization"} and cannot be changed.`;
     }

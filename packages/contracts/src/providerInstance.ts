@@ -82,16 +82,44 @@ export const ProviderInstanceConfig = Schema.Struct({
 });
 export type ProviderInstanceConfig = typeof ProviderInstanceConfig.Type;
 
+export const ProviderEndpointCredentialKind = Schema.Literals(["apiKey", "token"]);
+export type ProviderEndpointCredentialKind = typeof ProviderEndpointCredentialKind.Type;
+
+export const ProviderEndpointUpdate = Schema.NullOr(
+  Schema.Struct({
+    baseUrl: Schema.String,
+    credential: Schema.optionalKey(
+      Schema.NullOr(
+        Schema.Struct({
+          kind: ProviderEndpointCredentialKind,
+          value: Schema.RedactedFromValue(Schema.String),
+        }),
+      ),
+    ),
+  }),
+);
+export type ProviderEndpointUpdate = typeof ProviderEndpointUpdate.Type;
+
+export function parseProviderEndpointUrl(value: string): URL | undefined {
+  if (!URL.canParse(value) || /[?#]/u.test(value)) return undefined;
+  const url = new URL(value);
+  return (url.protocol === "https:" || url.protocol === "http:") && !url.username && !url.password
+    ? url
+    : undefined;
+}
+
 export const ProviderInstanceMutation = Schema.Union([
   Schema.Struct({
     operation: Schema.Literal("create"),
     instanceId: ProviderInstanceId,
     instance: ProviderInstanceConfig,
+    endpointUpdate: Schema.optionalKey(ProviderEndpointUpdate),
   }),
   Schema.Struct({
     operation: Schema.Literal("upsert"),
     instanceId: ProviderInstanceId,
     instance: ProviderInstanceConfig,
+    endpointUpdate: Schema.optionalKey(ProviderEndpointUpdate),
   }),
   Schema.Struct({
     operation: Schema.Literal("remove"),

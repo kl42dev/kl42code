@@ -14,6 +14,7 @@ import {
   resolveProviderInstanceEnabled,
   SecretProviderId,
   ServerSettings,
+  ServerSettingsError,
   ServerSettingsPatch,
   UsageLimitSourceId,
   type SimlockDeviceHostConfig,
@@ -26,6 +27,7 @@ import * as Equal from "effect/Equal";
 import * as FileSystem from "effect/FileSystem";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Redacted from "effect/Redacted";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
@@ -47,6 +49,8 @@ import { resolveProviderInstanceTerminalEnvironment } from "./terminal/Manager.t
 const decodeServerSettings = Schema.decodeUnknownEffect(ServerSettings);
 const decodeServerSettingsJson = Schema.decodeUnknownEffect(Schema.fromJsonString(ServerSettings));
 const decodeServerSettingsPatch = Schema.decodeUnknownEffect(ServerSettingsPatch);
+const encodeServerSettingsJson = Schema.encodeEffect(Schema.fromJsonString(ServerSettings));
+const encodeServerSettingsError = Schema.encodeEffect(Schema.fromJsonString(ServerSettingsError));
 
 const layerServerSettings = (policy?: ManagedPolicyDocument) =>
   ServerSettingsModule.layer.pipe(
@@ -1467,6 +1471,75 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
           next.providerInstances[instanceId]?.environment?.find((v) => v.sensitive)?.value,
           sensitiveLast ? "secret-last" : "",
         );
+      }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect(
+    "persists an instance endpoint credential outside settings and only returns its presence",
+    () =>
+      Effect.gen(function* () {
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        const { settingsPath } = yield* ServerConfig.ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        const instanceId = ProviderInstanceId.make("codex_endpoint");
+        const instance = { driver: ProviderDriverKind.make("codex"), config: {} };
+        const baseUrl = "https://relay.example.test/v1";
+        const credential = "fixture-endpoint-credential";
+        const saved = yield* service.updateProviderInstance({
+          operation: "create",
+          instanceId,
+          instance,
+          endpointUpdate: {
+            baseUrl,
+            credential: { kind: "apiKey", value: Redacted.make(credential) },
+          },
+        });
+        const config = saved.providerInstances[instanceId]?.config as Record<string, unknown>;
+        assert.equal(config.endpointUrl, baseUrl);
+        assert.equal(config.endpointCredentialKind, "apiKey");
+        assert.isTrue(config.endpointCredential === credential);
+        const client = ServerSettingsModule.redactServerSettingsForClient(saved, {
+          secretReferences: true,
+        });
+        const wire = yield* encodeServerSettingsJson(client);
+        assert.notInclude(wire, credential);
+        assert.propertyVal(
+          client.providerInstances[instanceId]?.config,
+          "endpointCredential",
+          SECRET_REDACTED,
+        );
+        assert.notInclude(yield* fs.readFileString(settingsPath), credential);
+
+        const update = (endpointUpdate: { baseUrl: string } | null) =>
+          service.updateProviderInstance({
+            operation: "upsert",
+            instanceId,
+            instance: client.providerInstances[instanceId]!,
+            endpointUpdate,
+          });
+        const kept = yield* update({ baseUrl: "https://relay.example.test/v2" });
+        assert.isTrue(
+          (kept.providerInstances[instanceId]?.config as Record<string, unknown> | undefined)
+            ?.endpointCredential === credential,
+        );
+        const rejected = yield* service
+          .updateProviderInstance({
+            operation: "upsert",
+            instanceId,
+            instance,
+            endpointUpdate: {
+              baseUrl: "https://relay.example.test/?private=value",
+              credential: { kind: "token", value: Redacted.make(credential) },
+            },
+          })
+          .pipe(Effect.flip);
+        const error = yield* encodeServerSettingsError(rejected);
+        assert.equal(rejected.operation, "write-provider-endpoint");
+        assert.isFalse(error.includes(credential) || error.includes("private=value"));
+        const redirected = yield* update({ baseUrl: "https://other.example.test/v1" });
+        assert.notProperty(redirected.providerInstances[instanceId]?.config, "endpointCredential");
+        const cleared = yield* update(null);
+        assert.notProperty(cleared.providerInstances[instanceId]?.config, "endpointUrl");
       }).pipe(Effect.provide(layerServerSettings())),
   );
 

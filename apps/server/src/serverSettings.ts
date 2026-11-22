@@ -11,6 +11,7 @@ import {
   isProviderDriverKind,
   ProviderDriverKind,
   ProviderInstanceId,
+  parseProviderEndpointUrl,
   resolveProviderInstanceEnabled,
   ResponseStreamingMode,
   ServerSettings,
@@ -37,6 +38,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PubSub from "effect/PubSub";
 import * as Ref from "effect/Ref";
+import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as SchemaTransformation from "effect/SchemaTransformation";
 import * as Semaphore from "effect/Semaphore";
@@ -198,6 +200,73 @@ export function applyProviderInstanceMutation(
   return { ...settings, providerInstances };
 }
 
+const updateProviderEndpoint = Effect.fn("serverSettings.updateProviderEndpoint")(function* (
+  mutation: ProviderInstanceMutation,
+  current: ServerSettings,
+  settingsPath: string,
+): Effect.fn.Return<ProviderInstanceMutation, ServerSettingsError> {
+  if (mutation.operation === "remove" || mutation.endpointUpdate === undefined) return mutation;
+  const { instance, instanceId, endpointUpdate } = mutation;
+  const baseUrl =
+    endpointUpdate === null ? undefined : parseProviderEndpointUrl(endpointUpdate.baseUrl);
+  const credential = endpointUpdate?.credential;
+  const value = credential == null ? undefined : Redacted.value(credential.value).trim();
+  if (
+    (instance.driver !== "codex" && instance.driver !== "claudeAgent") ||
+    (endpointUpdate !== null && baseUrl === undefined) ||
+    (value !== undefined && (!value || value === SECRET_REDACTED || /[\r\n\0]/u.test(value)))
+  ) {
+    return yield* new ServerSettingsError({
+      settingsPath,
+      providerInstanceId: instanceId,
+      operation: "write-provider-endpoint",
+    });
+  }
+  const {
+    endpointUrl: _url,
+    endpointCredential: _credential,
+    endpointCredentialKind: _kind,
+    ...config
+  } = providerConfigRecord(instance.config);
+  const previous = current.providerInstances[instanceId];
+  const stored = providerConfigRecord(previous?.config);
+  const storedUrl =
+    typeof stored.endpointUrl === "string"
+      ? parseProviderEndpointUrl(stored.endpointUrl)
+      : undefined;
+  const keepCredential =
+    baseUrl !== undefined &&
+    previous?.driver === instance.driver &&
+    baseUrl.origin === storedUrl?.origin &&
+    credential === undefined &&
+    typeof stored.endpointCredential === "string" &&
+    stored.endpointCredential.length > 0;
+  return {
+    ...mutation,
+    instance: {
+      ...instance,
+      config: {
+        ...config,
+        ...(baseUrl === undefined ? {} : { endpointUrl: endpointUpdate?.baseUrl.trim() }),
+        ...(credential != null
+          ? { endpointCredentialKind: credential.kind, endpointCredential: value }
+          : keepCredential
+            ? {
+                endpointCredentialKind: stored.endpointCredentialKind,
+                endpointCredential: stored.endpointCredential,
+              }
+            : {}),
+      },
+    },
+  };
+});
+
+function providerConfigRecord(config: unknown): Readonly<Record<string, unknown>> {
+  return config !== null && typeof config === "object" && !Array.isArray(config)
+    ? (config as Readonly<Record<string, unknown>>)
+    : {};
+}
+
 const secretProviderConfigGuards = new Map(
   secretProviderDefinitions.definitions.map((definition) => [
     definition.kind as string,
@@ -341,7 +410,10 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
         Effect.gen(function* () {
           yield* ensureProviderInstanceMutationAllowed(currentSettings, mutation, "test settings");
           const patched = applyServerSettingsPatch(currentSettings, patch);
-          return applyProviderInstanceMutation(patched, mutation);
+          return applyProviderInstanceMutation(
+            patched,
+            yield* updateProviderEndpoint(mutation, currentSettings, "<memory>"),
+          );
         }),
       ),
     withSettingsSnapshot: (use) =>
@@ -1443,7 +1515,10 @@ const make = Effect.gen(function* () {
           yield* ensureSecretProviderWritesAllowed(patch, settingsPath);
           yield* ensureProviderInstanceMutationAllowed(current, mutation, settingsPath);
           const patched = applyServerSettingsPatch(current, patch);
-          return applyProviderInstanceMutation(patched, mutation);
+          return applyProviderInstanceMutation(
+            patched,
+            yield* updateProviderEndpoint(mutation, current, settingsPath),
+          );
         }),
       ),
     withSettingsSnapshot,
