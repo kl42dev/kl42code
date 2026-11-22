@@ -9,7 +9,7 @@ import {
 import type { MessageId, ScopedThreadRef } from "@t3tools/contracts";
 import { useGT, useLocale, useMessages } from "gt-react-native";
 import { useState, type ReactNode } from "react";
-import { View } from "react-native";
+import { View, useWindowDimensions } from "react-native";
 
 import { AppBar } from "../../components/ui/AppBar";
 import { AppText as Text } from "../../components/ui/AppText";
@@ -79,6 +79,75 @@ function InspectorRows(props: {
             </Text>
             {row.copyable ? <CopySessionId key={row.value} value={row.value} /> : null}
           </View>
+        </View>
+      ))}
+    </View>
+  );
+}
+
+const STATS_TABLE_MIN_WIDTH = 352;
+
+function InspectorStats({
+  rows,
+}: {
+  readonly rows: ReturnType<typeof presentAgentPanel>["statsRows"];
+}) {
+  const gt = useGT();
+  const { fontScale } = useWindowDimensions();
+  const [width, setWidth] = useState(0);
+  const columns = width >= STATS_TABLE_MIN_WIDTH * Math.max(1, fontScale);
+  const totalsLabel = gt("Recorded totals");
+  const lastTurnLabel = gt("Last turn");
+  return (
+    <View
+      className={columns ? "gap-2" : "gap-3"}
+      onLayout={(event) => setWidth(event.nativeEvent.layout.width)}
+    >
+      {columns ? (
+        <View
+          accessibilityElementsHidden
+          importantForAccessibility="no-hide-descendants"
+          className="flex-row gap-2"
+        >
+          <View className="flex-[1.1]" />
+          <Text className="min-w-0 flex-1 font-t3-medium text-xs text-foreground-muted">
+            {totalsLabel}
+          </Text>
+          <Text className="min-w-0 flex-1 font-t3-medium text-xs text-foreground-muted">
+            {lastTurnLabel}
+          </Text>
+        </View>
+      ) : null}
+      {rows.map(({ id, label, total, last }) => (
+        <View
+          key={id}
+          accessible
+          accessibilityLabel={gt("{label}. Recorded totals {total}. Last turn {last}.", {
+            label,
+            total,
+            last,
+          })}
+          className={columns ? "flex-row items-start gap-2" : "gap-2 border-b border-border pb-3"}
+        >
+          {columns ? (
+            <>
+              <Text className="min-w-0 flex-[1.1] text-xs text-foreground-muted">{label}</Text>
+              <Text className="min-w-0 flex-1 text-xs tabular-nums">{total}</Text>
+              <Text className="min-w-0 flex-1 text-xs tabular-nums">{last}</Text>
+            </>
+          ) : (
+            <>
+              <Text className="font-t3-medium text-sm">{label}</Text>
+              <View>
+                <Text className="text-xs text-foreground-muted">{totalsLabel}</Text>
+                <Text className="text-sm tabular-nums">{total}</Text>
+              </View>
+              <View>
+                <Text className="text-xs text-foreground-muted">{lastTurnLabel}</Text>
+                <Text className="text-sm tabular-nums">{last}</Text>
+              </View>
+            </>
+          )}
         </View>
       ))}
     </View>
@@ -201,37 +270,7 @@ function AgentInspectorDetails({
             <InspectorRows rows={rows.contextRows} />
           </InspectorSection>
           <InspectorSection title={gt("Stats")}>
-            <View className="gap-2">
-              <View
-                accessibilityElementsHidden
-                importantForAccessibility="no-hide-descendants"
-                className="flex-row gap-2"
-              >
-                <View className="flex-[1.1]" />
-                <Text className="min-w-0 flex-1 font-t3-medium text-xs text-foreground-muted">
-                  {gt("Recorded totals")}
-                </Text>
-                <Text className="min-w-0 flex-1 font-t3-medium text-xs text-foreground-muted">
-                  {gt("Last turn")}
-                </Text>
-              </View>
-              {rows.statsRows.map(({ id, label, total, last }) => (
-                <View
-                  key={id}
-                  accessible
-                  accessibilityLabel={gt("{label}. Recorded totals {total}. Last turn {last}.", {
-                    label,
-                    total,
-                    last,
-                  })}
-                  className="flex-row items-start gap-2"
-                >
-                  <Text className="min-w-0 flex-[1.1] text-xs text-foreground-muted">{label}</Text>
-                  <Text className="min-w-0 flex-1 text-xs tabular-nums">{total}</Text>
-                  <Text className="min-w-0 flex-1 text-xs tabular-nums">{last}</Text>
-                </View>
-              ))}
-            </View>
+            <InspectorStats rows={rows.statsRows} />
             {rows.statsNotes.map((note) => (
               <Text key={note} className="text-xs text-foreground-muted">
                 {note}
