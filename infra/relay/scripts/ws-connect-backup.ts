@@ -27,6 +27,11 @@ interface DatabaseMetadata {
   readonly rowCounts: ReadonlyArray<RowCount>;
 }
 
+interface ArchivePostgresVersions {
+  readonly serverMajor: number;
+  readonly pgDumpMajor: number;
+}
+
 // @effect-diagnostics-next-line extendsNativeError:off -- The standalone CLI has no Effect dependency.
 class BackupError extends Error {}
 
@@ -40,6 +45,19 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function isHash(value: unknown): value is string {
   return typeof value === "string" && hashPattern.test(value);
+}
+
+function isPostgresMajor(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 10;
+}
+
+function archivePostgresVersions(value: unknown): ArchivePostgresVersions | undefined {
+  if (value === undefined) return undefined;
+  requireBackup(
+    isRecord(value) && isPostgresMajor(value.serverMajor) && isPostgresMajor(value.pgDumpMajor),
+    "Invalid PostgreSQL versions in the backup manifest.",
+  );
+  return { serverMajor: value.serverMajor, pgDumpMajor: value.pgDumpMajor };
 }
 
 function isIssuer(value: unknown): value is string {
@@ -181,6 +199,7 @@ export async function verifyBackupMembers(directory: string) {
     manifest.migrationHashes,
     manifest.rowCounts,
   );
+  const postgres = archivePostgresVersions(manifest.postgres);
   requireBackup(
     manifest.latestMigrationHash === migrationHashes.at(-1),
     "The latest migration hash does not match the ledger.",
@@ -216,16 +235,31 @@ export async function verifyBackupMembers(directory: string) {
     migrationHashes,
     rowCounts,
     sha256: checksums,
+    ...(postgres === undefined ? {} : { postgres }),
   };
 }
 
-async function verifyArchive(directory: string) {
+async function verifyArchive(directory: string, reportVersions = false) {
   const manifest = await verifyBackupMembers(directory);
-  await run(
+  const listing = await run(
     "pg_restore",
     ["--list", NodePath.join(directory, "database.pgdump")],
     "Could not list the PostgreSQL dump.",
+    { ...process.env, LC_ALL: "C" },
   );
+  if (reportVersions) {
+    const serverVersion =
+      /^;[ \t]+Dumped from database version: (\d+(?:\.\d+)*)/mu.exec(listing)?.[1] ??
+      manifest.postgres?.serverMajor;
+    const dumpVersion =
+      /^;[ \t]+Dumped by pg_dump version: (\d+(?:\.\d+)*)/mu.exec(listing)?.[1] ??
+      manifest.postgres?.pgDumpMajor;
+    process.stdout.write(
+      serverVersion !== undefined && dumpVersion !== undefined
+        ? `Archive created from PostgreSQL ${serverVersion} with pg_dump ${dumpVersion}.\n`
+        : "Archive PostgreSQL version information is unavailable.\n",
+    );
+  }
   return manifest;
 }
 
@@ -330,6 +364,33 @@ function psql(env: NodeJS.ProcessEnv, sql: string, failure: string) {
   return run("psql", psqlArgs, failure, env, sql);
 }
 
+async function requireMatchingClient(tool: "psql" | "pg_dump" | "pg_restore", serverMajor: number) {
+  const failure = `Could not determine the ${tool} major version.`;
+  const version = await run(tool, ["--version"], failure, { ...process.env, LC_ALL: "C" });
+  const major = Number(/^[a-z_]+ \(PostgreSQL\) (\d+)/u.exec(version)?.[1]);
+  requireBackup(isPostgresMajor(major), failure);
+  requireBackup(
+    major === serverMajor,
+    `PostgreSQL server major version ${serverMajor} does not match ${tool} major version ${major}. Use PostgreSQL client tools matching the server's major version.`,
+  );
+  return major;
+}
+
+async function checkPostgres(tool: "pg_dump" | "pg_restore", env: NodeJS.ProcessEnv) {
+  const failure =
+    "Could not read the PostgreSQL server major version. Check database connectivity.";
+  const version = await psql(
+    env,
+    "SELECT pg_catalog.current_setting('server_version_num')::integer / 10000;\n",
+    failure,
+  );
+  const serverMajor = Number(version);
+  requireBackup(isPostgresMajor(serverMajor), failure);
+  const toolMajor = await requireMatchingClient(tool, serverMajor);
+  await requireMatchingClient("psql", serverMajor);
+  return { serverMajor, toolMajor };
+}
+
 const tables = String.raw`
   FROM pg_catalog.pg_class AS c
   JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
@@ -409,11 +470,13 @@ async function backup(directory: string) {
   requireBackup(isIssuer(issuer), `Set ${issuerVariable} to the relay's canonical HTTPS origin.`);
   const key = readSigningKey(process.env[keyVariable] ?? "");
   const signingKeyThumbprint = thumbprint(key);
+  const env = databaseEnvironment();
+  const { serverMajor, toolMajor: pgDumpMajor } = await checkPostgres("pg_dump", env);
   NodeFS.writeFileSync(NodePath.join(directory, "signing-key.pem"), key, { mode: 0o600 });
   NodeFS.writeFileSync(NodePath.join(directory, "config.env"), configFile(process.env), {
     mode: 0o600,
   });
-  const metadata = await dumpSnapshot(directory, databaseEnvironment());
+  const metadata = await dumpSnapshot(directory, env);
   const sha = await Promise.all(
     members.map(async (name) => [name, await sha256(NodePath.join(directory, name))]),
   );
@@ -424,6 +487,7 @@ async function backup(directory: string) {
     latestMigrationHash: metadata.migrationHashes.at(-1),
     ...metadata,
     sha256: Object.fromEntries(sha),
+    postgres: { serverMajor, pgDumpMajor },
   };
   NodeFS.writeFileSync(
     NodePath.join(directory, "manifest.json"),
@@ -515,12 +579,13 @@ async function restore(directory: string, stagedKey: string, force: boolean, pur
     await verifyDumpMigrations(dump, manifest.migrationHashes);
     requireBackup(NodePath.isAbsolute(targetKey), `Set ${keyVariable} to an absolute path.`);
     checkKeyTarget(targetKey, force);
+    const env = databaseEnvironment();
+    await checkPostgres("pg_restore", env);
     config = NodeFS.readFileSync(NodePath.join(directory, "config.env"), "utf8");
     NodeFS.writeFileSync(stagedKey, readSigningKey(NodePath.join(directory, "signing-key.pem")), {
       mode: 0o600,
     });
 
-    const env = databaseEnvironment();
     const state = await psql(
       env,
       String.raw`
@@ -602,8 +667,18 @@ if (import.meta.main) {
       case "backup":
         await backup(directory);
         break;
+      case "check-postgres":
+        requireBackup(
+          directory === "backup" || directory === "restore",
+          "Unknown database operation.",
+        );
+        await checkPostgres(
+          directory === "backup" ? "pg_dump" : "pg_restore",
+          databaseEnvironment(),
+        );
+        break;
       case "verify":
-        await verifyArchive(directory);
+        await verifyArchive(directory, true);
         break;
       case "restore":
         requireBackup(path, "Missing restore staging path.");
@@ -633,6 +708,9 @@ if (import.meta.main) {
       error instanceof BackupError ? error.message : "Could not read or write the backup files.";
     if (!interrupted) {
       process.stderr.write(message + "\n");
+      if (action === "check-postgres" && directory === "restore") {
+        process.stderr.write("The target signing key was left untouched.\n");
+      }
       process.exitCode = 1;
     }
   }

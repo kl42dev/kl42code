@@ -11,6 +11,8 @@ Usage:
 
 Backup and restore use WS_CONNECT_DATABASE_URL and WS_CONNECT_TEAM_HOST_SIGNING_KEY_FILE.
 Backup also requires WS_CONNECT_TEAM_HOST_ISSUER. Verify works without database settings.
+Use psql and pg_dump for backup, or psql and pg_restore for restore, with the same
+PostgreSQL major version as the server. Verify reports the archive's PostgreSQL versions.
 Use an age recipient file for unattended backups and the matching identity file for recovery.
 Passphrase mode requires expect and an owner-only regular file containing one passphrase line
 of up to 512 bytes.
@@ -166,6 +168,16 @@ elif [[ "$operation" == backup ]]; then
   run_child age --recipients-file "$recipient_file" </dev/null >/dev/null 2>&1 ||
     die "Invalid age recipient file."
 fi
+if [[ "$operation" == restore ]]; then
+  key_file=${WS_CONNECT_TEAM_HOST_SIGNING_KEY_FILE:-}
+  [[ "$key_file" == /* ]] || die "Set WS_CONNECT_TEAM_HOST_SIGNING_KEY_FILE to an absolute path."
+  key_parent=$(dirname -- "$key_file")
+  [[ -d "$key_parent" && -w "$key_parent" && -x "$key_parent" ]] ||
+    die "The signing key directory must exist and be writable."
+fi
+if [[ "$operation" != verify ]]; then
+  backup_helper check-postgres "$operation"
+fi
 work=$(mktemp -d "$tmp_root/ws-connect-backup.XXXXXXXX")
 
 age_with_passphrase() {
@@ -268,11 +280,6 @@ case "$operation" in
     printf '%s\n' "Verified WS Connect backup."
     ;;
   restore)
-    key_file=${WS_CONNECT_TEAM_HOST_SIGNING_KEY_FILE:-}
-    [[ "$key_file" == /* ]] || die "Set WS_CONNECT_TEAM_HOST_SIGNING_KEY_FILE to an absolute path."
-    key_parent=$(dirname -- "$key_file")
-    [[ -d "$key_parent" && -w "$key_parent" && -x "$key_parent" ]] ||
-      die "The signing key directory must exist and be writable."
     stage=$(mktemp -d "$key_parent/.ws-connect-key.XXXXXXXX") ||
       die "Could not create a private signing key staging directory."
     decrypt_and_check_members
