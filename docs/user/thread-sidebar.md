@@ -52,24 +52,31 @@ get branch and diff controls.
 
 Switch the sidebar between **Code** and **Chat** when you want a dedicated view for
 project-less conversations without project lists or repository filters. On web and desktop,
-use the **Code / Chat** switch in the sidebar header, press `mod+alt+m`, or run **Switch to Chat**
-/ **Switch to Code** / **New chat** from the command palette. On mobile, use the **Code / Chat**
-switch at the top of the thread list. Each client remembers the last mode you selected, and opening
-a thread directly from a link, notification, or search switches to the matching view.
+use the **Code / Chat** switch in the sidebar header, run **Switch to Chat** / **Switch to
+Code** / **New chat** from the command palette, or bind a shortcut for switching modes in
+**Settings → Keybindings**. On mobile, use the **Code / Chat** switch at the top of the
+thread list in compact or split layouts. Each window keeps its own view: toggling the switch
+remembers your default for the next window or launch, while opening a thread directly from a
+link, notification, or search follows that thread in the current window without changing your
+saved default or other windows.
 
 **Chat** lists project-less threads from every connected environment that offers Chat, newest
-first and grouped by date (**Today**, **Yesterday**, **Earlier this week**, and older months).
-When more than one connected environment offers Chat, each chat shows which environment it runs
-on. **New chat** starts a thread without a project on your primary chat environment and remembers
-its own default model separately from Code threads. Promoting a chat with **Turn into project**
-moves it to **Code**.
+first and grouped by date (**Today**, **Yesterday**, **Earlier this week** within your locale's
+calendar week, and older months), with older chats loading on demand. When more than one
+connected environment offers Chat, each chat shows which environment it runs on. **New chat**
+(and the default new-thread shortcuts while **Chat** is shown) starts a thread without a
+project on your primary chat environment and remembers its own default model and model options
+separately from Code threads. Promoting a chat with **Turn into project** moves it to **Code**.
 
 Choose where new chats start under **Settings → Chat → Primary chat environment** (or from the
-environment menu at the top of the **Chat** view). If your primary chat environment is offline,
-**New chat** tells you and lets you pick another connected environment instead of silently
-starting elsewhere. To keep a machine development-only, turn off **Offer Chat on this
-environment** in **Settings → Chat** (or in that environment's settings on mobile): its
-project-less threads stay reachable in **Code**, and no new chats start there.
+environment menu at the top of the **Chat** view). With **Automatic**, T3 Code keeps the first
+chat-offering environment in order as your primary regardless of connection timing. If your
+primary chat environment is offline or no longer offers Chat, **New chat** tells you and lets
+you pick another connected environment instead of silently starting elsewhere. To keep a
+machine development-only, turn off **Offer Chat on this environment** in **Settings → Chat**
+(or in that environment's settings on mobile): its project-less threads stay reachable in
+**Code**, and no new chats start there. Older servers that do not support the **Offer Chat**
+setting are treated as offering Chat until updated.
 
 ### Start in the background
 
