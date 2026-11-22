@@ -89,10 +89,9 @@ const serveBox = Effect.gen(function* () {
 /** A, holding the link and relaying B's threads to its own clients. */
 const makeLaptop = Effect.gen(function* () {
   const linking = yield* layerLinkingEnvironment(laptop).pipe(Layer.build);
-  const links = Context.get(linking, PeerLinks.PeerLinks);
   const answered = yield* Queue.unbounded<number>();
   const relay = yield* PeerThreadRelay.layer.pipe(
-    Layer.provide(Layer.succeed(PeerLinks.PeerLinks, links)),
+    Layer.provide(Layer.succeedContext(linking)),
     Layer.provide(
       Layer.effect(
         HttpClient.HttpClient,
@@ -105,7 +104,7 @@ const makeLaptop = Effect.gen(function* () {
     Layer.build,
   );
   return {
-    links,
+    links: Context.get(linking, PeerLinks.PeerLinks),
     settings: Context.get(linking, ServerSettings.ServerSettingsService),
     relay: Context.get(relay, PeerThreadRelay.PeerThreadRelay),
     /** The status of each answer the relay got, once its headers arrived. */
