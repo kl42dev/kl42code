@@ -496,7 +496,40 @@ interface ClassifiedChatDateBucket {
   readonly month: number;
 }
 
-export function classifyChatDateBucket(timestampMs: number, now: Date): ClassifiedChatDateBucket {
+type LocaleWithWeekInfo = Intl.Locale & {
+  readonly weekInfo?: { readonly firstDay: number };
+  getWeekInfo?: () => { readonly firstDay: number };
+};
+
+/**
+ * First weekday of a locale as a `Date#getDay` index (0 = Sunday, 1 = Monday, ..., 6 = Saturday).
+ * Falls back to Monday (ISO 8601) when the runtime lacks week info.
+ */
+function resolveLocaleWeekStartsOn(locale: string | undefined): number {
+  try {
+    const resolved: LocaleWithWeekInfo = new Intl.Locale(
+      locale ?? Intl.DateTimeFormat().resolvedOptions().locale,
+    );
+    const firstDay = resolved.getWeekInfo?.().firstDay ?? resolved.weekInfo?.firstDay;
+    if (
+      typeof firstDay === "number" &&
+      Number.isInteger(firstDay) &&
+      firstDay >= 1 &&
+      firstDay <= 7
+    ) {
+      return firstDay % 7;
+    }
+  } catch {
+    // Fall through to ISO Monday default.
+  }
+  return 1;
+}
+
+export function classifyChatDateBucket(
+  timestampMs: number,
+  now: Date,
+  options?: { readonly locale?: string; readonly weekStartsOn?: number },
+): ClassifiedChatDateBucket {
   const date = DateTime.toDate(DateTime.makeUnsafe(timestampMs));
   const todayUtc = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
   const dateUtc = Date.UTC(date.getFullYear(), date.getMonth(), date.getDate());
@@ -509,7 +542,9 @@ export function classifyChatDateBucket(timestampMs: number, now: Date): Classifi
   if (diffDays === 1) {
     return { key: "yesterday", year, month };
   }
-  if (diffDays < 7) {
+  const weekStartsOn = options?.weekStartsOn ?? resolveLocaleWeekStartsOn(options?.locale);
+  const daysSinceWeekStart = (now.getDay() - weekStartsOn + 7) % 7;
+  if (diffDays <= daysSinceWeekStart) {
     return { key: "earlier-this-week", year, month };
   }
   return {
@@ -567,6 +602,7 @@ export function groupChatThreadsByDate<
       left.thread.environmentId.localeCompare(right.thread.environmentId) ||
       left.thread.id.localeCompare(right.thread.id),
   );
+  const weekStartsOn = resolveLocaleWeekStartsOn(options?.locale);
   const groups: Array<{
     readonly key: ChatDateBucketKey;
     readonly label: string;
@@ -574,7 +610,7 @@ export function groupChatThreadsByDate<
   }> = [];
   const byKey = new Map<ChatDateBucketKey, (typeof groups)[number]>();
   for (const { thread, timestampMs } of stamped) {
-    const bucket = classifyChatDateBucket(timestampMs, now);
+    const bucket = classifyChatDateBucket(timestampMs, now, { weekStartsOn });
     let group = byKey.get(bucket.key);
     if (!group) {
       group = {

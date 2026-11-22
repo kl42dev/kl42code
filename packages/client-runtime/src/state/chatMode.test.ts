@@ -560,27 +560,66 @@ describe("chatMode", () => {
 
   describe("groupChatThreadsByDate", () => {
     const projectId = ProjectId.make("scratch");
-    const now = localDate(2026, 10, 22, 15, 0);
 
     it("classifies Today, Yesterday, Earlier this week, and older months", () => {
-      expect(classifyChatDateBucket(localDate(2026, 10, 22, 9, 0).getTime(), now).key).toBe(
-        "today",
-      );
-      expect(classifyChatDateBucket(localDate(2026, 10, 21, 23, 55).getTime(), now).key).toBe(
-        "yesterday",
-      );
-      expect(classifyChatDateBucket(localDate(2026, 10, 17, 12, 0).getTime(), now).key).toBe(
-        "earlier-this-week",
-      );
-      expect(classifyChatDateBucket(localDate(2026, 10, 10, 12, 0).getTime(), now).key).toBe(
+      // Friday 2026-11-20: Monday Nov 16 is in the current week in both hr-HR and en-US.
+      const friday = localDate(2026, 10, 20, 15, 0);
+      expect(
+        classifyChatDateBucket(localDate(2026, 10, 20, 9, 0).getTime(), friday, { locale: "en-US" })
+          .key,
+      ).toBe("today");
+      expect(
+        classifyChatDateBucket(localDate(2026, 10, 19, 23, 55).getTime(), friday, {
+          locale: "en-US",
+        }).key,
+      ).toBe("yesterday");
+      expect(
+        classifyChatDateBucket(localDate(2026, 10, 16, 12, 0).getTime(), friday, {
+          locale: "en-US",
+        }).key,
+      ).toBe("earlier-this-week");
+      expect(
+        classifyChatDateBucket(localDate(2026, 10, 10, 12, 0).getTime(), friday, {
+          locale: "en-US",
+        }).key,
+      ).toBe("month:2026-11");
+      expect(
+        classifyChatDateBucket(localDate(2025, 11, 5, 12, 0).getTime(), friday, {
+          locale: "en-US",
+        }).key,
+      ).toBe("month:2025-12");
+    });
+
+    it("bounds Earlier this week to the current calendar week in the user's locale", () => {
+      // Monday 2026-11-23: prior Saturday 2026-11-21 is in the previous week in both hr-HR (Mon start) and en-US (Sun start).
+      const monday = localDate(2026, 10, 23, 15, 0);
+      const priorSaturday = localDate(2026, 10, 21, 12, 0).getTime();
+      expect(classifyChatDateBucket(priorSaturday, monday, { locale: "hr-HR" }).key).toBe(
         "month:2026-11",
       );
-      expect(classifyChatDateBucket(localDate(2025, 11, 5, 12, 0).getTime(), now).key).toBe(
-        "month:2025-12",
+      expect(classifyChatDateBucket(priorSaturday, monday, { locale: "en-US" }).key).toBe(
+        "month:2026-11",
+      );
+
+      // Wednesday 2026-11-25: Sunday 2026-11-22 is Earlier this week in en-US (Sun start)
+      // but belongs to the previous week in hr-HR (Mon start).
+      const wednesday = localDate(2026, 10, 25, 15, 0);
+      const priorSunday = localDate(2026, 10, 22, 12, 0).getTime();
+      const thisMonday = localDate(2026, 10, 23, 12, 0).getTime();
+      expect(classifyChatDateBucket(priorSunday, wednesday, { locale: "en-US" }).key).toBe(
+        "earlier-this-week",
+      );
+      expect(classifyChatDateBucket(priorSunday, wednesday, { locale: "hr-HR" }).key).toBe(
+        "month:2026-11",
+      );
+      expect(classifyChatDateBucket(thisMonday, wednesday, { locale: "hr-HR" }).key).toBe(
+        "earlier-this-week",
       );
     });
 
     it("sorts newest first across environments and groups by date bucket", () => {
+      // Use Friday 2026-11-20 so Tuesday 2026-11-17 is Earlier this week in en-US.
+      const friday = localDate(2026, 10, 20, 15, 0);
       const threads = [
         makeThread({
           id: "old-year",
@@ -592,19 +631,19 @@ describe("chatMode", () => {
           id: "today-early",
           environmentId: ENV_B,
           projectId,
-          createdAt: localDate(2026, 10, 22, 8, 0).toISOString(),
+          createdAt: localDate(2026, 10, 20, 8, 0).toISOString(),
         }),
         makeThread({
           id: "earlier-week",
           environmentId: ENV_A,
           projectId,
-          createdAt: localDate(2026, 10, 18, 12, 0).toISOString(),
+          createdAt: localDate(2026, 10, 17, 12, 0).toISOString(),
         }),
         makeThread({
           id: "today-late",
           environmentId: ENV_A,
           projectId,
-          createdAt: localDate(2026, 10, 22, 14, 0).toISOString(),
+          createdAt: localDate(2026, 10, 20, 14, 0).toISOString(),
         }),
         makeThread({
           id: "october",
@@ -616,11 +655,11 @@ describe("chatMode", () => {
           id: "yesterday",
           environmentId: ENV_B,
           projectId,
-          createdAt: localDate(2026, 10, 21, 18, 0).toISOString(),
+          createdAt: localDate(2026, 10, 19, 18, 0).toISOString(),
         }),
       ];
 
-      const groups = groupChatThreadsByDate(threads, now, { locale: "en-US" });
+      const groups = groupChatThreadsByDate(threads, friday, { locale: "en-US" });
       expect(
         groups.map((group) => [group.key, group.label, group.threads.map((t) => t.id)]),
       ).toEqual([
