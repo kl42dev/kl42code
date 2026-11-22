@@ -69,6 +69,7 @@ import {
 } from "./ClaudeHome.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { makeClaudeMaintenanceResolution } from "./ClaudeMaintenance.ts";
+import { endpointCredentialValue } from "../providerProcessEnvironment.ts";
 const decodeClaudeSettings = Schema.decodeSync(ClaudeSettings);
 
 const DRIVER_KIND = ProviderDriverKind.make("claudeAgent");
@@ -233,7 +234,10 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       () =>
         probeClaudeCapabilities(effectiveConfig, processEnv, stateDir).pipe(
           Effect.flatMap((capabilities) =>
-            ClaudeResetCredits.readClaudeOrganizationId(accountConfigPath).pipe(
+            (capabilities.usesInstanceEndpointCredential
+              ? Effect.undefined
+              : ClaudeResetCredits.readClaudeOrganizationId(accountConfigPath)
+            ).pipe(
               Effect.map((workspaceId) => ({
                 _tag: "fresh" as const,
                 capabilities:
@@ -250,7 +254,8 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
           Effect.catch((error) =>
             Ref.getAndSet(lastGoodCapabilities, undefined).pipe(
               Effect.flatMap((capabilities) =>
-                capabilities === undefined
+                capabilities === undefined ||
+                endpointCredentialValue(effectiveConfig.endpointCredential) !== undefined
                   ? Effect.fail(error)
                   : ClaudeResetCredits.readClaudeOrganizationId(accountConfigPath).pipe(
                       Effect.flatMap((workspaceId) =>

@@ -11138,7 +11138,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               : { overageIncluded: undefined };
             const update = claudeRateLimitEventToUpdate(rateLimitInfo, names);
             const now = yield* DateTime.now;
-            if (update && adapterOptions.onUsageLimits) {
+            if (update && !endpointFlags?.secretEnv && adapterOptions.onUsageLimits) {
               yield* adapterOptions.onUsageLimits({
                 ...update,
                 checkedAt: DateTime.formatIso(now),

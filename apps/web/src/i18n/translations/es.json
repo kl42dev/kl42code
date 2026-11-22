@@ -12243,6 +12243,7 @@
   "e3ec7b94218b8fe7": "Simuladores de Expo",
   "608db1513cc8c165": "Hasta {sessions, plural, one {{sessions} sesión} other {{sessions} sesiones}} a la vez, cada una detenida tras {maxMinutes} min o {idleMinutes} min de inactividad",
   "28a4cd11ce51865e": "Endpoint de API personalizado",
+  "a335aee134f03ed5": "Usa la credencial de la instancia",
   "49c009661b1e91d6": "Comprobando el estado del proveedor",
   "9c52dc73cc75980f": "Esperando a que el servidor informe de los detalles de instalación y autenticación.",
   "7b4990ffdca7c727": "Este proveedor está instalado, pero desactivado para las nuevas sesiones de T3 Code.",

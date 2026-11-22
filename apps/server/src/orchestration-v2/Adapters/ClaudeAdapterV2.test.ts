@@ -3897,6 +3897,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Partial<Pick<ClaudeAdapterV2.ClaudeAgentSdkQuerySession, "listPermissionRules">>;
     readonly environment?: NodeJS.ProcessEnv;
     readonly onSessionInit?: (cwd: string) => Effect.Effect<void>;
+    readonly onUsageLimits?: ClaudeAdapterV2.ClaudeAdapterV2Options["onUsageLimits"];
     readonly subagentLaunchToolUseId?: string;
     readonly subagentModel?: string;
     readonly nativeSessionId?: string;
@@ -3991,6 +3992,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         random: yield* SecureRandom.SecureRandom,
         idAllocator,
         ...(options?.onSessionInit ? { onSessionInit: options.onSessionInit } : {}),
+        ...(options?.onUsageLimits ? { onUsageLimits: options.onUsageLimits } : {}),
         ...(options?.routeModelCatalog ? { routeModelCatalog: options.routeModelCatalog } : {}),
         ...(options?.pinTierModelsToSelected ? { pinTierModelsToSelected: true } : {}),
         ...(options?.providerFlagSettings
@@ -8547,6 +8549,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       const baseUrl = "https://relay.example.test";
       const credential = "secret-marker";
       const promptsAtApply: Array<number> = [];
+      const usageUpdates = yield* Ref.make(0);
       let rejectApply = false;
       const harness = yield* makeWakeHarnessWithOptions({
         modelCatalog: Effect.succeed({ models: [] }),
@@ -8558,6 +8561,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         },
         environment: { ANTHROPIC_AUTH_TOKEN: "inherited-bearer-fixture" },
         pinTierModelsToSelected: true,
+        onUsageLimits: () => Ref.update(usageUpdates, (count) => count + 1),
         applyFlagSettings: () =>
           Effect.suspend(() => {
             promptsAtApply.push(harness.offeredMessages.length);
@@ -8592,6 +8596,15 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       assert.isUndefined(harness.getOpenedOptions()?.env?.ANTHROPIC_AUTH_TOKEN);
       assert.deepEqual(promptsAtApply, [0]);
       assert.notInclude(JSON.stringify(harness.getOpenedOptions()), "secret-marker");
+      yield* harness.offerAndWait(
+        claudeSdkFrame({
+          type: "rate_limit_event",
+          rate_limit_info: { status: "allowed", rateLimitType: "five_hour", utilization: 0.5 },
+          uuid: "00000000-0000-4000-8000-000000000629",
+          session_id: WAKE_NATIVE_SESSION,
+        }),
+      );
+      assert.equal(yield* Ref.get(usageUpdates), 0);
       yield* harness.offerAndWait(turnOneResult);
       yield* Queue.take(harness.terminalReceipts);
 

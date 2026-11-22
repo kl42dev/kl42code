@@ -80,7 +80,9 @@ export function ClaudeAccount({
   const status = !provider.enabled
     ? gt("Turned off")
     : provider.auth.status === "authenticated"
-      ? gt("Signed in")
+      ? provider.auth.type === "instanceEndpoint"
+        ? gt("Uses the instance's credential")
+        : gt("Signed in")
       : provider.auth.status === "unauthenticated"
         ? gt("Not signed in")
         : !provider.installed

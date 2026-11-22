@@ -12256,6 +12256,7 @@
   "e3ec7b94218b8fe7": "Expo-simulatorer",
   "608db1513cc8c165": "Upp till {sessions, plural, one {{sessions} session} other {{sessions} sessioner}} samtidigt, var och en stoppas efter {maxMinutes} min eller {idleMinutes} inaktiva min",
   "28a4cd11ce51865e": "Anpassad API-slutpunkt",
+  "a335aee134f03ed5": "Använder instansens autentiseringsuppgifter",
   "49c009661b1e91d6": "Kontrollerar leverantörsstatus",
   "9c52dc73cc75980f": "Väntar på att servern rapporterar detaljer om installation och autentisering.",
   "7b4990ffdca7c727": "Leverantören är installerad men inaktiverad för nya sessioner i T3 Code.",

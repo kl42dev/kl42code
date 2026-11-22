@@ -18,6 +18,7 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
+import * as Redacted from "effect/Redacted";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
@@ -4828,6 +4829,61 @@ it.layer(
             const joined = args.join(" ");
             if (joined === "--version") return { stdout: "1.0.0\n", stderr: "", code: 0 };
             throw new Error(`Unexpected args: ${joined}`);
+          }),
+        ),
+      ),
+    );
+
+    it.effect.each([
+      {
+        login: "a clean home",
+        account: { tokenSource: "none", apiKeySource: "none" },
+      },
+      {
+        login: "an unrelated subscription",
+        account: {
+          tokenSource: "oauth",
+          subscriptionType: "pro",
+          email: "different@example.test",
+          workspaceId: "other-workspace",
+          models: [{ value: "account-model", displayName: "Account Model", description: "" }],
+          usage: { rate_limits_available: true, rate_limits: {} },
+        },
+      },
+    ])("reports the first-party instance API key with $login", ({ account }) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const configDir = yield* fs.makeTempDirectoryScoped();
+        const status = yield* checkClaudeProviderStatus(
+          {
+            ...defaultClaudeSettings,
+            homePath: configDir,
+            endpointUrl: "https://api.anthropic.com",
+            endpointCredentialKind: "apiKey",
+            endpointCredential: Redacted.make("fake-instance-api-key"),
+          },
+          claudeCapabilities({ apiProvider: "firstParty", ...account }),
+          { HOME: configDir },
+          configDir,
+          undefined,
+          undefined,
+          () => Effect.die("Should not look up subscription reset credits"),
+        );
+        assert.strictEqual(status.status, "ready");
+        assert.deepStrictEqual(status.auth, {
+          status: "authenticated",
+          type: "instanceEndpoint",
+          label: "Uses the instance's credential",
+        });
+        assert.strictEqual(status.usageLimits?.unavailable?.reason, "unsupported");
+        assert.deepStrictEqual(status.usageLimits?.windows, []);
+        assert.isUndefined(status.usageLimits?.resetCredits);
+        assert.isFalse(status.models.some(({ slug }) => slug === "account-model"));
+      }).pipe(
+        Effect.provide(
+          layerMockSpawner((args) => {
+            if (args.join(" ") === "--version") return { stdout: "1.0.0\n", stderr: "", code: 0 };
+            throw new Error("Unexpected Claude probe");
           }),
         ),
       ),
