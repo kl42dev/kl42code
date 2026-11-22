@@ -16,7 +16,11 @@ export type ProviderUsageLimitsReport = ProviderUsageLimitsUpdate & {
 };
 
 /** Driver-only status that distinguishes a failed read from a successfully empty skill list. */
-export type ProviderSnapshot = ServerProvider & { readonly skillsUnread?: true };
+export type ProviderSnapshot = ServerProvider & {
+  readonly skillsUnread?: true;
+  /** A readiness check published before its background skill discovery finished. */
+  readonly skillsPending?: true;
+};
 
 export interface ManagedServerProvider {
   /** Cached; pass { fresh: true } before executing updates. */
@@ -26,6 +30,7 @@ export interface ManagedServerProvider {
   readonly getSnapshot: Effect.Effect<ProviderSnapshot>;
   /** True while getSnapshot still returns the placeholder from before the first completed check. */
   readonly isAwaitingFirstCheck?: Effect.Effect<boolean>;
+  readonly ensureFirstCheck?: Effect.Effect<ProviderSnapshot, ServerSettingsError>;
   readonly refresh: Effect.Effect<ProviderSnapshot>;
   readonly refreshUsage?: Effect.Effect<void, ServerSettingsError>;
   readonly streamChanges: Stream.Stream<ProviderSnapshot>;

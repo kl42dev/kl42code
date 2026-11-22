@@ -4,6 +4,7 @@ import {
   activePromptCopyListing,
   activePromptLexicalCopyId,
   type ActivePromptDeleteSkillResult,
+  type ActivePromptListSkillsInput,
   type ActivePromptListSkillsResult,
   ActivePromptSkillError,
   activePromptSkillKey,
@@ -927,7 +928,7 @@ export function createActivePromptCatalogAtomFamily(input: {
   readonly listSkills: AtomCommand<
     {
       readonly environmentId: EnvironmentId;
-      readonly input: { readonly cwd: string | null; readonly refresh?: boolean };
+      readonly input: ActivePromptListSkillsInput;
     },
     ActivePromptListSkillsResult,
     unknown
@@ -953,7 +954,14 @@ export function createActivePromptCatalogAtomFamily(input: {
           void runAtomCommand(
             registry,
             input.listSkills,
-            { environmentId, input: { cwd, ...(refresh && !followUp ? { refresh: true } : {}) } },
+            {
+              environmentId,
+              input: followUp
+                ? { cwd, waitForPending: true }
+                : refresh
+                  ? { cwd, refresh }
+                  : { cwd },
+            },
             { reportFailure: false },
           ).then((result) => {
             const node = registry.getNodes().get(atom);

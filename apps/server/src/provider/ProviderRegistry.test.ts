@@ -3254,15 +3254,33 @@ it.layer(
             assert.equal((yield* registry.workspaceSkillInventory(cursorAt)).outcome, "missing");
 
             // A scan its waiter abandons keeps running in the registry and still publishes.
-            mode = "hang";
             const other = { instanceId: codex.instanceId, cwd: "/other" };
-            const waiter = yield* Effect.forkChild(registry.refreshWorkspaceSnapshot(other));
+            yield* registry.refreshWorkspaceSnapshot(other);
+            mode = "hang";
+            const waiter = yield* Effect.forkChild(
+              registry.refreshWorkspaceSnapshot({
+                ...other,
+                fresh: true,
+                keepOtherInstances: true,
+              }),
+            );
             yield* Deferred.await(scanStarted);
             yield* Fiber.interrupt(waiter);
             assert.equal((yield* registry.workspaceSkillInventory(other)).outcome, "scanning");
+            const follower = yield* Effect.forkChild(
+              registry.refreshWorkspaceSnapshot({ ...other, skillsOnly: true }),
+              { startImmediately: true },
+            );
             yield* Deferred.succeed(release, undefined);
-            // Joins the scan still claimed instead of starting another.
-            yield* registry.refreshWorkspaceSnapshot(other);
+            // A catalog request joins the scan even when it has a recent list to show.
+            const followed = yield* Fiber.join(follower);
+            assert.deepEqual(
+              followed
+                .find((provider) => provider.instanceId === codex.instanceId)
+                ?.workspaceSnapshots?.find((snapshot) => snapshot.cwd === other.cwd)
+                ?.skills.map((skill) => skill.name),
+              ["late"],
+            );
             const published = yield* registry.workspaceSkillInventory(other);
             assert.equal(published.outcome, "current");
             assert.deepEqual(skillsOf(published), ["late"]);

@@ -428,6 +428,7 @@ export const CodexDriver: ProviderDriver<
       enabled,
       snapshot,
       snapshotForCwd,
+      machineSkillsFromWorkspace: true,
       consumeResetCredit,
       capabilityInventoryForCwd: orchestrationAdapter.readCapabilityInventory!,
       orchestrationAdapter,

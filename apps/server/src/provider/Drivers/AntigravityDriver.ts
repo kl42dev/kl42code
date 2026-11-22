@@ -689,6 +689,7 @@ export const AntigravityDriver: ProviderDriver<
       accentColor,
       enabled,
       snapshot: provider.snapshot,
+      machineSkillsFromWorkspace: true,
       snapshotForCwd: (cwd) =>
         !enabled
           ? provider.snapshot.getSnapshot

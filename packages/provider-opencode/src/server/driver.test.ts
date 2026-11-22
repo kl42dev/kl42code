@@ -864,6 +864,10 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
         );
         assert.strictEqual(projectSnapshot.workspaceModels, undefined);
         assert.strictEqual(projectSnapshot.workspaceModelsPending, true);
+        assert.strictEqual(
+          projectSnapshot.workspaceSkillsUnread,
+          projectCatalog === "providers-unavailable" ? true : undefined,
+        );
       }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
   );
 

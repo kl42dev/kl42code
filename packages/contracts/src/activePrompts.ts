@@ -305,6 +305,8 @@ export const ActivePromptListSkillsInput = Schema.Struct({
   cwd: Schema.NullOr(TrimmedNonEmptyString),
   /** Reads every enabled instance's list again, once, instead of the lists held. */
   refresh: Schema.optionalKey(Schema.Boolean),
+  /** Gives discoveries returned as pending by the first request time to finish. */
+  waitForPending: Schema.optionalKey(Schema.Boolean),
 });
 export type ActivePromptListSkillsInput = typeof ActivePromptListSkillsInput.Type;
 
@@ -345,7 +347,7 @@ export function activePromptLexicalCopyId(locator: string): string {
     : `locator:${locator}`;
 }
 
-function activePromptCatalogCopyScope(
+export function activePromptCatalogCopyScope(
   skill: { readonly path: string; readonly scope?: string | undefined },
   cwd: string | null,
 ): ActivePromptCatalogCopyScope {

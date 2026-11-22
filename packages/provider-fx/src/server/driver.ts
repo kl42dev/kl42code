@@ -196,6 +196,7 @@ export const FxDriver: ProviderDriver<FxSettings, FxDriverEnv> = {
       accentColor,
       enabled,
       snapshot,
+      machineSkillsFromWorkspace: true,
       snapshotForCwd: (cwd) =>
         !effectiveConfig.enabled
           ? snapshot.getSnapshot

@@ -302,6 +302,7 @@ export const CursorDriver: ProviderDriver<
       enabled,
       auth: auth.controller,
       snapshot,
+      machineSkillsFromWorkspace: true,
       snapshotForCwd: (cwd) =>
         !effectiveConfig.enabled
           ? snapshot.getSnapshot

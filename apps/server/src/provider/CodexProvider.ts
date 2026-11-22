@@ -695,9 +695,13 @@ const codexProcessGroupIsBusy = Effect.fn("codexProcessGroupIsBusy")(
   Effect.orElseSucceed(() => false),
 );
 
-const stopCodexAfterStartupWork = (pid: number, processScope: Scope.Closeable) =>
+const waitForCodexStartupWork = (pid: number) =>
   codexProcessGroupIsBusy(pid).pipe(
     Effect.repeat({ schedule: Schedule.spaced("500 millis"), while: (busy) => busy }),
+  );
+
+const stopCodexAfterStartupWork = (pid: number, processScope: Scope.Closeable) =>
+  waitForCodexStartupWork(pid).pipe(
     Effect.timeoutOption(CODEX_STARTUP_WORK_GRACE),
     Effect.ensuring(Scope.close(processScope, Exit.void)),
   );
@@ -871,11 +875,15 @@ export const probeCodexSkillsForCwd = Effect.fn("probeCodexSkillsForCwd")(functi
   readonly cwd: string;
   readonly environment?: NodeJS.ProcessEnv;
 }) {
-  const { client } = yield* withCodexAppServerClient({
+  const { client, pid } = yield* withCodexAppServerClient({
     ...input,
     environment: providerProbeEnvironment(input.environment ?? process.env),
   });
-  const skillsResponse = yield* client.request("skills/list", { cwds: [input.cwd] });
+  yield* waitForCodexStartupWork(pid);
+  const skillsResponse = yield* client.request("skills/list", {
+    cwds: [input.cwd],
+    forceReload: true,
+  });
   return parseCodexSkillsListResponse(skillsResponse, input.cwd);
 });
 
@@ -893,7 +901,8 @@ export const makeCodexSkillsProbe = Effect.fn("makeCodexSkillsProbe")(function* 
       readonly environment: NodeJS.ProcessEnv;
     }) =>
       withCodexAppServerClient({ ...launch, cwd: process.cwd() }).pipe(
-        Effect.map(({ client }) => client),
+        // Initialization can finish before the marketplace fetches that supply plugin skills.
+        Effect.flatMap(({ client, pid }) => waitForCodexStartupWork(pid).pipe(Effect.as(client))),
       ),
     idleTimeToLive: CODEX_SKILLS_HELPER_IDLE_TTL,
   });

@@ -1081,7 +1081,10 @@ describe("environment skill catalog", () => {
   it("asks once more while lists are still being read, then settles", async () => {
     vi.useFakeTimers();
     const answers = [catalog(true), catalog(true), catalog(false)];
-    const run = vi.fn(() => Effect.succeed(answers.shift()!));
+    const run = vi.fn(
+      (_registry: unknown, _call: { readonly input: { readonly cwd: string | null } }) =>
+        Effect.succeed(answers.shift()!),
+    );
     const family = createActivePromptCatalogAtomFamily({ listSkills: { label: "list", run } });
     const registry = AtomRegistry.make();
     const atom = family({ environmentId: EnvironmentId.make("env"), cwd: "/repo" });
@@ -1091,6 +1094,10 @@ describe("environment skill catalog", () => {
       await vi.advanceTimersByTimeAsync(0);
       // The follow-up answered pending too; nothing asks a third time on its own.
       expect(run).toHaveBeenCalledTimes(2);
+      expect(run.mock.calls.map(([, call]) => call.input)).toEqual([
+        { cwd: "/repo" },
+        { cwd: "/repo", waitForPending: true },
+      ]);
       expect(registry.get(atom)).toEqual({ catalog: catalog(true), loading: false, failed: false });
       registry.refresh(atom);
       // A refresh keeps showing the last answer until the new one arrives.

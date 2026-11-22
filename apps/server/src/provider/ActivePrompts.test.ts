@@ -1914,8 +1914,8 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
         assert.deepEqual(
           fixture.scans.map(({ instanceId: id, cwd, input }) => [id, cwd, input]),
           [
-            ["claudeAgent", "/worktrees/gone", { scanCwd: "/projects/app" }],
-            ["cursor", "/worktrees/gone", { scanCwd: "/projects/app" }],
+            ["claudeAgent", "/worktrees/gone", { scanCwd: "/projects/app", skillsOnly: true }],
+            ["cursor", "/worktrees/gone", { scanCwd: "/projects/app", skillsOnly: true }],
           ],
         );
         fixture.scans.length = 0;
@@ -1924,8 +1924,16 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
         assert.deepEqual(
           fixture.scans.map(({ instanceId: id, cwd, input }) => [id, cwd, input]),
           [
-            ["claudeAgent", "/projects/app", { fresh: true, keepOtherInstances: true }],
-            ["cursor", "/projects/app", { fresh: true, keepOtherInstances: true }],
+            [
+              "claudeAgent",
+              "/projects/app",
+              { fresh: true, keepOtherInstances: true, skillsOnly: true },
+            ],
+            [
+              "cursor",
+              "/projects/app",
+              { fresh: true, keepOtherInstances: true, skillsOnly: true },
+            ],
           ],
         );
         fixture.scans.length = 0;
@@ -1934,6 +1942,151 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
         assert.deepEqual(fixture.machineRefreshes, ["claudeAgent", "cursor", "kiro"]);
       }).pipe(Effect.provide(layerFixture(fixture, projectService)));
     }),
+  );
+
+  it.effect.each(["machine", "folder", "enrichment"] as const)(
+    "completes a cold %s catalog automatically and reuses the finished skill list",
+    (kind) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-cold-skill-catalog-" });
+        const folder = path.join(root, "repo");
+        const early = { name: "early", path: path.join(root, "early.md"), enabled: true };
+        const plugin = yield* writeSkill(root, "plugin", "Plugin skill.");
+        const late = { name: "plugin", path: plugin.file, enabled: true };
+        const driver =
+          kind === "folder" ? "antigravity" : kind === "machine" ? "codex" : "acpRegistry";
+        const base = providerOf(driver, { skills: [early] });
+        const provisional = {
+          cwd: folder,
+          checkedAt: CURRENT,
+          slashCommands: [],
+          skills: [early],
+          skillsPending: true as const,
+        };
+        const providers = yield* PubSub.unbounded<ServerProvider>();
+        let published =
+          kind === "folder"
+            ? { ...base, workspaceSnapshots: [provisional] }
+            : { ...base, ...(kind === "enrichment" ? { skillsPending: true as const } : {}) };
+        const started = yield* Deferred.make<string>();
+        const release = yield* Deferred.make<void>();
+        let scans = 0;
+        const instance: ProviderInstance = {
+          instanceId: base.instanceId,
+          driverKind: base.driver,
+          continuationIdentity: {
+            driverKind: base.driver,
+            continuationKey: base.instanceId,
+          },
+          displayName: undefined,
+          enabled: true,
+          ...(kind === "machine" ? { machineSkillsFromWorkspace: true as const } : {}),
+          snapshot: {
+            resolveMaintenance: () =>
+              Effect.succeed(
+                makeManualOnlyProviderMaintenanceCapabilities({
+                  provider: base.driver,
+                  packageName: null,
+                }),
+              ),
+            getSnapshot: Effect.sync(() => published),
+            refresh: Effect.die("a plain catalog read must not refresh health"),
+            streamChanges: Stream.fromPubSub(providers),
+            applyUsageLimits: () => Effect.void,
+          },
+          ...(kind === "enrichment"
+            ? {}
+            : {
+                snapshotForCwd: (directory: string) =>
+                  Effect.gen(function* () {
+                    scans++;
+                    yield* Deferred.succeed(started, directory);
+                    yield* Deferred.await(release);
+                    return {
+                      ...base,
+                      skills: [early, late],
+                      slashCommandsPending: kind === "folder",
+                    };
+                  }),
+              }),
+          orchestrationAdapter: {} as ProviderInstance["orchestrationAdapter"],
+          textGeneration: {} as ProviderInstance["textGeneration"],
+        };
+        const registryLayer = layerProviderRegistry.pipe(
+          Layer.provideMerge(
+            Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+              getInstance: () => Effect.succeed(instance),
+              listInstances: Effect.succeed([instance]),
+              listUnavailable: Effect.succeed([]),
+              subscribeChanges: Effect.flatMap(PubSub.unbounded<void>(), PubSub.subscribe),
+            }),
+          ),
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ProviderInstanceRegistryMutator.ProviderInstanceRegistryMutator)({}),
+              ServerConfig.layerTest(folder, path.join(root, "t3-home")),
+              ModelManifest.layerTest,
+              ProviderLatestVersions.layer,
+              NodeCrypto.layer,
+            ),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const service = yield* ActivePrompts.ActivePrompts;
+          const cwd = kind === "folder" ? folder : null;
+          const first = yield* Effect.forkChild(service.listSkills({ cwd }));
+          yield* TestClock.adjust("4 seconds");
+          const pending = yield* Fiber.join(first);
+          assert.equal(pending.instances[0]?.status, "pending");
+          assert.deepEqual(
+            pending.skills.map((skill) => skill.name),
+            ["early"],
+          );
+          if (kind !== "enrichment") assert.equal(yield* Deferred.await(started), folder);
+
+          const followUp = yield* Effect.forkChild(
+            service.listSkills({ cwd, waitForPending: true }),
+            { startImmediately: true },
+          );
+          yield* TestClock.adjust("5 seconds");
+          if (kind === "enrichment") {
+            published = { ...base, skills: [early, late] };
+            yield* PubSub.publish(providers, published);
+          } else {
+            yield* Deferred.succeed(release, undefined);
+          }
+          const completed = yield* Fiber.join(followUp);
+          assert.equal(completed.instances[0]?.status, "ready");
+          assert.deepEqual(
+            completed.skills.map((skill) => skill.name),
+            ["early", "plugin"],
+          );
+          assert.deepEqual(yield* service.listSkills({ cwd }), completed);
+          assert.equal(scans, kind === "enrichment" ? 0 : 1);
+          if (kind === "machine") {
+            const preview = yield* service.readSkill({
+              instanceId: base.instanceId,
+              cwd: null,
+              skillName: late.name,
+            });
+            assert.equal(preview.body, "Plugin skill.");
+          }
+        }).pipe(
+          Effect.provide(
+            ActivePrompts.layer.pipe(
+              Layer.provide(registryLayer),
+              Layer.provide(
+                Layer.mergeAll(
+                  ServerSettings.layerTest({ activePromptsEnabled: true }),
+                  layerUnusedStores,
+                ),
+              ),
+            ),
+          ),
+        );
+      }),
   );
 
   it.effect("reports failed and timed-out machine refreshes as stale, failed, or pending", () =>

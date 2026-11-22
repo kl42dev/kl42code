@@ -69,6 +69,7 @@ import { ProviderRegistry, workspaceSnapshotScanDirectory } from "./ProviderRegi
 
 /** How long the manager's catalog waits for an instance's folder scan before answering without it. */
 const CATALOG_SCAN_WAIT = Duration.seconds(4);
+const CATALOG_FOLLOW_UP_WAIT = Duration.minutes(1);
 /**
  * All a turn or an extension pull spends on pins its provider does not list, discovery and file
  * reads together. The extension's whole pull gives up after 2 s, its own names included.
@@ -367,8 +368,13 @@ export const layer = Layer.effect(
       const { provider, cwd } = input;
       const machine = (skills: ReadonlyArray<ServerProviderSkill>) =>
         skills.length === 0 && input.discovers === false ? "unsupported" : "ready";
-      if (cwd === null) {
+      if (cwd === null || input.discovers === false || Option.isNone(providerRegistry)) {
         if (Option.isSome(providerRegistry)) {
+          if (cwd !== null) {
+            yield* providerRegistry.value
+              .refreshMachineSkills(provider.instanceId, false)
+              .pipe(Effect.timeoutOption(input.wait));
+          }
           const inventory = yield* providerRegistry.value.workspaceSkillInventory({
             instanceId: provider.instanceId,
             cwd: null,
@@ -376,7 +382,7 @@ export const layer = Layer.effect(
           if (inventory.outcome !== "unsupported") {
             const skills = inventory.machineSkills ?? provider.skills;
             const status =
-              inventory.outcome === "scanning"
+              inventory.outcome === "scanning" || inventory.outcome === "missing"
                 ? "pending"
                 : inventory.outcome === "stale" || inventory.outcome === "failed"
                   ? inventory.outcome
@@ -394,18 +400,12 @@ export const layer = Layer.effect(
           skills: provider.skills,
         };
       }
-      if (input.discovers === false || Option.isNone(providerRegistry)) {
-        return {
-          instanceId: provider.instanceId,
-          status: machine(provider.skills),
-          skills: provider.skills,
-        };
-      }
       const registry = providerRegistry.value;
-      const scanned = yield* registry
+      yield* registry
         .refreshWorkspaceSnapshot({
           instanceId: provider.instanceId,
           cwd,
+          skillsOnly: true,
           ...(input.scanCwd === undefined || input.scanCwd === cwd
             ? {}
             : { scanCwd: input.scanCwd }),
@@ -433,11 +433,10 @@ export const layer = Layer.effect(
         case "stale":
           return list("stale", inventory.snapshot?.skills ?? held);
         case "scanning":
+        case "missing":
           return list("pending", inventory.snapshot?.skills ?? held);
         case "failed":
-          return list("failed", held);
-        case "missing":
-          return list(Option.isNone(scanned) ? "pending" : "failed", held);
+          return list("failed", inventory.snapshot?.skills ?? held);
       }
     });
 
@@ -473,7 +472,7 @@ export const layer = Layer.effect(
             registry
               .refreshMachineSkills(provider.instanceId, refresh)
               .pipe(Effect.timeoutOption(input.wait)),
-          { concurrency: 4, discard: true },
+          { concurrency: "unbounded", discard: true },
         );
       }
       const providers = enabled(yield* registry.getProviders);
@@ -509,7 +508,7 @@ export const layer = Layer.effect(
       function* (input: ActivePromptListSkillsInput) {
         return yield* readCatalog({
           cwd: input.cwd,
-          wait: CATALOG_SCAN_WAIT,
+          wait: input.waitForPending ? CATALOG_FOLLOW_UP_WAIT : CATALOG_SCAN_WAIT,
           refresh: input.refresh === true,
         });
       },
@@ -1185,6 +1184,27 @@ export const layer = Layer.effect(
       readonly cwd: string | null;
       readonly skillName: string;
     }) {
+      const machineRegistry =
+        input.cwd === null && Option.isSome(providerRegistry) ? providerRegistry.value : undefined;
+      const usesFolderDiscovery =
+        machineRegistry !== undefined &&
+        Option.isSome(instanceRegistry) &&
+        (yield* instanceRegistry.value.listInstances).some(
+          (instance) =>
+            instance.instanceId === input.instanceId && instance.machineSkillsFromWorkspace,
+        );
+      if (machineRegistry !== undefined && usesFolderDiscovery) {
+        yield* machineRegistry.refreshMachineSkills(input.instanceId, false);
+        const inventory = yield* machineRegistry.workspaceSkillInventory({
+          instanceId: input.instanceId,
+          cwd: null,
+        });
+        if (inventory.outcome !== "unsupported") {
+          return activePromptSkillsByName(inventory.machineSkills ?? []).get(
+            activePromptSkillKey(input.skillName),
+          );
+        }
+      }
       const skills = activePromptSkillsByName(yield* skillsFor(input.instanceId, input.cwd));
       return skills.get(activePromptSkillKey(input.skillName));
     });
@@ -1359,9 +1379,28 @@ export const layer = Layer.effect(
       if (Option.isNone(providerRegistry)) return "unknown" as const;
       const registry = providerRegistry.value;
       const key = activePromptSkillKey(name);
+      const machineFolderInstances =
+        cwd === null && Option.isSome(instanceRegistry)
+          ? new Set(
+              (yield* instanceRegistry.value.listInstances)
+                .filter((instance) => instance.machineSkillsFromWorkspace)
+                .map((instance) => instance.instanceId),
+            )
+          : undefined;
       let settled = true;
       for (const provider of yield* registry.getProviders) {
         if (!provider.enabled) continue;
+        if (machineFolderInstances?.has(provider.instanceId)) {
+          const inventory = yield* registry.workspaceSkillInventory({
+            instanceId: provider.instanceId,
+            cwd: null,
+          });
+          if (inventory.outcome === "unsupported") continue;
+          if (activePromptSkillsByName(inventory.machineSkills ?? []).has(key))
+            return "some" as const;
+          if (inventory.outcome !== "current") settled = false;
+          continue;
+        }
         if (activePromptSkillsByName(heldSkills(provider, cwd)).has(key)) return "some" as const;
         if (cwd === null) continue;
         const inventory = yield* registry.workspaceSkillInventory({

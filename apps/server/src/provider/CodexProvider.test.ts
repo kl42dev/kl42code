@@ -3,6 +3,7 @@ import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Queue from "effect/Queue";
 import * as Scope from "effect/Scope";
 import * as Sink from "effect/Sink";
@@ -19,7 +20,15 @@ import {
   mapCodexModelCapabilities,
 } from "./CodexProvider.ts";
 
-function makeFakeCodexAppServers() {
+function makeFakeCodexAppServers(
+  startup: {
+    readonly processGroup: Effect.Effect<string>;
+    readonly ready: Effect.Effect<boolean>;
+  } = {
+    processGroup: Effect.succeed(""),
+    ready: Effect.succeed(true),
+  },
+) {
   const helpers: Array<{
     readonly codexHome: unknown;
     readonly crash: Effect.Effect<void>;
@@ -28,6 +37,22 @@ function makeFakeCodexAppServers() {
   }> = [];
   const spawner = ChildProcessSpawner.make((command) =>
     Effect.gen(function* () {
+      if (command._tag === "StandardCommand" && command.command === "pgrep") {
+        const stdout = yield* startup.processGroup;
+        return ChildProcessSpawner.makeHandle({
+          pid: ChildProcessSpawner.ProcessId(950_000_000),
+          exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+          isRunning: Effect.succeed(false),
+          kill: () => Effect.void,
+          unref: Effect.succeed(Effect.void),
+          stdin: Sink.drain,
+          stdout: Stream.make(new TextEncoder().encode(stdout)),
+          stderr: Stream.empty,
+          all: Stream.empty,
+          getInputFd: () => Sink.drain,
+          getOutputFd: () => Stream.empty,
+        });
+      }
       const output = yield* Queue.unbounded<Uint8Array, Cause.Done>();
       const exited = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
       const crash = Deferred.succeed(exited, ChildProcessSpawner.ExitCode(1)).pipe(
@@ -71,21 +96,25 @@ function makeFakeCodexAppServers() {
                 });
               }
               helper.requests.push(frame.params);
-              return respond(frame.id, {
-                data: (frame.params?.cwds ?? []).map((cwd) => ({
-                  cwd,
-                  errors: [],
-                  skills: [
-                    {
-                      name: `skill-in-${cwd}`,
-                      path: `${cwd}/SKILL.md`,
-                      enabled: true,
-                      description: "",
-                      scope: "repo",
-                    },
-                  ],
-                })),
-              });
+              return startup.ready.pipe(
+                Effect.flatMap((ready) =>
+                  respond(frame.id, {
+                    data: (frame.params?.cwds ?? []).map((cwd) => ({
+                      cwd,
+                      errors: [],
+                      skills: [
+                        {
+                          name: ready ? `skill-in-${cwd}` : "early-skill",
+                          path: `${cwd}/SKILL.md`,
+                          enabled: true,
+                          description: "",
+                          scope: "repo",
+                        },
+                      ],
+                    })),
+                  }),
+                ),
+              );
             },
             { discard: true },
           ),
@@ -100,6 +129,38 @@ function makeFakeCodexAppServers() {
   );
   return { helpers, spawner };
 }
+
+it.effect("waits for a cold Codex helper's plugin startup before reading workspace skills", () =>
+  Effect.gen(function* () {
+    const checking = yield* Deferred.make<void>();
+    const ready = yield* Deferred.make<void>();
+    const { helpers, spawner } = makeFakeCodexAppServers({
+      ready: Deferred.isDone(ready),
+      processGroup: Deferred.succeed(checking, undefined).pipe(
+        Effect.andThen(Deferred.isDone(ready)),
+        Effect.map((done) => (done ? "" : "900000002\n")),
+      ),
+    });
+    const probe = yield* makeCodexSkillsProbe().pipe(
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+    );
+    const read = yield* Effect.forkChild(
+      probe({ binaryPath: "codex", homePath: "/fixture-home", cwd: "/repo", environment: {} }),
+    );
+    const first = yield* Effect.raceFirst(
+      Deferred.await(checking).pipe(Effect.as("checking startup")),
+      Fiber.join(read).pipe(Effect.map((skills) => skills.map((skill) => skill.name).join(", "))),
+    );
+    assert.equal(first, "checking startup");
+    assert.deepEqual(helpers[0]?.requests, []);
+    yield* Deferred.succeed(ready, undefined);
+    yield* TestClock.adjust("500 millis");
+    assert.deepEqual(
+      (yield* Fiber.join(read)).map((skill) => skill.name),
+      ["skill-in-/repo"],
+    );
+  }),
+);
 
 it.effect("reuses one Codex skills helper per launch until it idles out", () =>
   Effect.gen(function* () {

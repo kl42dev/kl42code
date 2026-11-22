@@ -750,6 +750,9 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
         ),
       ),
       Effect.flatMap(withLiveRuntimeState),
+      Effect.map((provider) =>
+        provider.installed ? { ...provider, skillsPending: true as const } : provider,
+      ),
     );
     const enrichProvider = checkAcpRegistryProviderStatus(
       {
@@ -848,7 +851,15 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
                   Ref.get(enrichmentCache).pipe(
                     Effect.flatMap((current) =>
                       current.generation === generation
-                        ? withLiveRuntimeState(provider).pipe(Effect.flatMap(publishSnapshot))
+                        ? withLiveRuntimeState(provider).pipe(
+                            Effect.flatMap((snapshot) =>
+                              publishSnapshot(
+                                snapshot.installed && snapshot.nativeSessions === undefined
+                                  ? { ...snapshot, skillsUnread: true }
+                                  : snapshot,
+                              ),
+                            ),
+                          )
                         : Effect.void,
                     ),
                   ),
@@ -863,12 +874,13 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
           ({ slashCommands, skills }) =>
             liveSnapshotSemaphore.withPermit(
               getSnapshot.pipe(
-                Effect.flatMap((current) =>
-                  publishSnapshot({
-                    ...current,
-                    slashCommands,
-                    skills,
-                  }),
+                Effect.flatMap(
+                  ({ skillsPending: _skillsPending, skillsUnread: _skillsUnread, ...current }) =>
+                    publishSnapshot({
+                      ...current,
+                      slashCommands,
+                      skills,
+                    }),
                 ),
               ),
             ),

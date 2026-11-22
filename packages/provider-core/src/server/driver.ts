@@ -42,6 +42,8 @@ export type ProviderWorkspaceSnapshot = ServerProvider &
     readonly workspaceModels?: ServerProviderWorkspaceSnapshot["models"];
     /** The directory's catalog could not be read, so keep the models found before. */
     readonly workspaceModelsPending?: boolean;
+    /** A skill list was available, but there was no confirmation that discovery completed. */
+    readonly workspaceSkillsUnread?: true;
   };
 
 export interface ProviderInstance {
@@ -55,6 +57,8 @@ export interface ProviderInstance {
   readonly snapshotForCwd?: (
     cwd: string,
   ) => Effect.Effect<ProviderWorkspaceSnapshot, ProviderDriverError>;
+  /** The health snapshot lacks a complete skill list. Use folder discovery for the machine catalog too. */
+  readonly machineSkillsFromWorkspace?: true;
   readonly capabilityInventoryForCwd?: (cwd: string) => Effect.Effect<ProviderCapabilityInventory>;
   /**
    * Cwds whose workspace skills may have changed. The registry rescans only cwds already

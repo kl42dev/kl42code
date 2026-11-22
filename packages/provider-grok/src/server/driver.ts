@@ -296,6 +296,7 @@ export const GrokDriver: ProviderDriver<GrokSettings, GrokDriverEnv, Path.Path> 
       enabled,
       snapshot,
       snapshotForCwd,
+      machineSkillsFromWorkspace: true,
       orchestrationAdapter,
       textGeneration,
     } satisfies ProviderInstance;

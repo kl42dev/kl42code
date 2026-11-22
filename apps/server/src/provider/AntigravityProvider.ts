@@ -410,6 +410,9 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
       const { message: _previousMessage, ...draft } = state.draft;
       const workspaces = draft.workspaceSnapshots ?? [];
       const workspace = cwd ? workspaces.find((entry) => entry.cwd === cwd) : undefined;
+      const skills =
+        (workspace?.skillsPending ? undefined : workspace?.skills) ??
+        (cwd ? discoveredSkills.get(cwd) : undefined);
       return {
         authRevision: state.authRevision + 1,
         draft: {
@@ -434,7 +437,8 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
                     cwd,
                     checkedAt: updatedAt,
                     slashCommands: workspace?.slashCommands ?? draft.slashCommands,
-                    skills: workspace?.skills ?? discoveredSkills.get(cwd) ?? [],
+                    skills: skills ?? [],
+                    ...(skills === undefined ? { skillsPending: true as const } : {}),
                   },
                 ].slice(-MAX_WORKSPACE_SNAPSHOTS),
               }
@@ -465,6 +469,10 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
     const updatedAt = DateTime.formatIso(yield* DateTime.now);
     yield* SubscriptionRef.update(metadata, (state) => {
       if (state.draft.auth.status === "unauthenticated") return state;
+      const workspace = state.draft.workspaceSnapshots?.find((entry) => entry.cwd === cwd);
+      const skills =
+        (workspace?.skillsPending ? undefined : workspace?.skills) ??
+        (cwd ? discoveredSkills.get(cwd) : undefined);
       return {
         ...state,
         draft: {
@@ -478,10 +486,8 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
                     cwd,
                     checkedAt: updatedAt,
                     slashCommands,
-                    skills:
-                      state.draft.workspaceSnapshots?.find((entry) => entry.cwd === cwd)?.skills ??
-                      discoveredSkills.get(cwd) ??
-                      [],
+                    skills: skills ?? [],
+                    ...(skills === undefined ? { skillsPending: true as const } : {}),
                   },
                 ].slice(-MAX_WORKSPACE_SNAPSHOTS),
               }
@@ -536,7 +542,7 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
               draft: {
                 ...state.draft,
                 workspaceSnapshots: state.draft.workspaceSnapshots.map((entry) =>
-                  entry.cwd === cwd ? { ...entry, skills } : entry,
+                  entry.cwd === cwd ? { ...entry, skills, skillsPending: undefined } : entry,
                 ),
               },
             }
