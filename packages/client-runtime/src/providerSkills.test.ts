@@ -532,12 +532,20 @@ describe("provider workspace snapshot refresh atom", () => {
     unmount();
   });
 
-  it("stops reporting skills loading once a pending snapshot exhausts its retries", async () => {
+  it("stops retrying a pending snapshot until the server drops its catalog", async () => {
     vi.useFakeTimers({ now: Date.parse("2026-01-01T00:00:00.000Z") });
-    const { registry, atom, run, unmount } = setup(withSnapshot("2026-01-01T00:00:00.000Z", true));
+    const { registry, atom, providersAtom, responses, run, unmount } = setup(
+      withSnapshot("2026-01-01T00:00:00.000Z", true),
+    );
     await vi.advanceTimersByTimeAsync(60_000);
     expect(run).toHaveBeenCalledTimes(3);
     expect(isProviderWorkspaceSnapshotScanning(registry.get(atom))).toBe(false);
+    const updated = withSnapshot("2026-01-01T00:01:00.000Z");
+    responses.push(() => updated);
+    registry.set(providersAtom, noSnapshot);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(registry.get(providersAtom)).toEqual(updated);
+    expect(run).toHaveBeenCalledTimes(4);
     unmount();
   });
 
