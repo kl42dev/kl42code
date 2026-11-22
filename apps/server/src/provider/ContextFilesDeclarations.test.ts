@@ -144,7 +144,7 @@ describe("built-in driver contextFiles declarations", () => {
               ]);
             const result = yield* list;
             expect(scopedPaths(result)).toEqual(expectedFiles);
-            expect(result.ruleUnknown).toBe(status !== "known");
+            expect(result.ruleUnknown).toBe(true);
             expect(driver?.contextFiles?.status).toBe(status);
 
             if (driverKind === "omp") {
