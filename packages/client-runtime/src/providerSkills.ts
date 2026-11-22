@@ -22,15 +22,23 @@ import { type AtomCommand, runAtomCommand } from "./state/runtime.ts";
 
 export type ProviderSkillSourceKind = "app" | "repo" | "project" | "personal" | "system" | "other";
 
-const PROJECT_CAPABILITY_DRIVERS = ["codex", "claudeAgent", "omp"] as const;
+// oMLX runs Claude Code; it is opt-in, so it has no placeholder when unconfigured.
+const PROJECT_CAPABILITY_DRIVERS = ["codex", "claudeAgent", "omlx", "omp"] as const;
+const PROJECT_CAPABILITY_LABELS = {
+  codex: "Codex",
+  claudeAgent: "Claude Code",
+  omlx: "oMLX",
+  omp: "OMP",
+} as const;
 
 export function projectCapabilityProviders(providers: ReadonlyArray<ServerProvider> | null) {
   if (providers === null) return [];
 
   return PROJECT_CAPABILITY_DRIVERS.flatMap((driver) => {
     const matches = providers.filter((provider) => provider.driver === driver);
-    const label = driver === "claudeAgent" ? "Claude Code" : driver === "codex" ? "Codex" : "OMP";
-    return (matches.length > 0 ? matches : [undefined]).map((provider) => ({
+    const label = PROJECT_CAPABILITY_LABELS[driver];
+    const shown = matches.length > 0 || driver === "omlx" ? matches : [undefined];
+    return shown.map((provider) => ({
       key: provider?.instanceId ?? `missing:${driver}`,
       label: provider?.displayName ?? label,
       provider,

@@ -53,7 +53,7 @@ export function cancelledTurnItemWork(
           "subagent",
           nativeId == null
             ? ""
-            : item.nativeItemRef?.driver === "claudeAgent"
+            : item.nativeItemRef?.driver === "claudeAgent" || item.nativeItemRef?.driver === "omlx"
               ? ` (id ${nativeId}; resume it with SendMessage to '${nativeId}')`
               : ` (id ${nativeId})`,
         ),
