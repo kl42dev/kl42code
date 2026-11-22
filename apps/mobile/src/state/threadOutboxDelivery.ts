@@ -103,6 +103,7 @@ import {
   threadOutboxShellStatusesAtom,
 } from "./use-thread-outbox";
 import { clearThreadComposerError, setThreadComposerError } from "./thread-composer-error";
+import { APPROVAL_WAITING_QUEUE_NOTICE } from "@t3tools/client-runtime/state/thread-requests";
 import { workspaceConnections } from "./workspace";
 
 const threadOutboxDebug = createDebugLogger("thread-outbox");
@@ -1020,6 +1021,15 @@ export function createThreadOutboxDelivery(): {
         ...(queuedMessage.activeRunTarget === undefined
           ? {}
           : { activeRunTarget: queuedMessage.activeRunTarget }),
+        ...(queuedMessage.restoreToDraft === false
+          ? {}
+          : {
+              onApprovalWaiting: () =>
+                setThreadComposerError(
+                  scopedThreadKey(queuedMessage.environmentId, queuedMessage.threadId),
+                  m(APPROVAL_WAITING_QUEUE_NOTICE),
+                ),
+            }),
         ...(queuedMessage.freshContext ? { freshContext: true } : {}),
         resendAfterSocketLoss: false,
       },

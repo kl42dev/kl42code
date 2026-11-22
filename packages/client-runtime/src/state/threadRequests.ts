@@ -33,6 +33,24 @@ export type ApprovalResponder = (
   feedback?: string,
 ) => Promise<AtomCommandResult<unknown, unknown> | undefined>;
 
+export const APPROVAL_CHANGED_DRAFT_NOTICE = msg(
+  "The pending approval changed. Your message is still in the draft.",
+);
+
+export const APPROVAL_WAITING_QUEUE_NOTICE = msg(
+  "An approval is pending. Check the message queue.",
+);
+
+export function composerApprovalIdsMatch(
+  shownIds: ReadonlyArray<RuntimeRequestId>,
+  submittedIds: ReadonlyArray<RuntimeRequestId>,
+): boolean {
+  return (
+    shownIds.length === submittedIds.length &&
+    shownIds.every((id, index) => submittedIds[index] === id)
+  );
+}
+
 /** Feedback belongs to the displayed request, which may be a native child's tool call. */
 export async function sendApprovalFeedback(
   approval: ThreadPendingApproval,

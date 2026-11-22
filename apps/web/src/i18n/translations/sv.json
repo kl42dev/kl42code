@@ -819,6 +819,8 @@
   "05b16c85cb1e18bd": "Inga repon",
   "04ea9e0e663983fd": "Alla repon",
   "c07bd24ff49e85d9": "{count, plural, one {{count} repo} other {{count} repon}}",
+  "06bcd666f431002a": "Den väntande begäran om godkännande har ändrats. Ditt meddelande finns kvar i utkastet.",
+  "d4b6f30fbe637d0a": "En begäran väntar på godkännande. Kontrollera meddelandekön.",
   "e94aa66471dae6aa": "Varför får jag den här frågan?",
   "228a325b5708e675": "Full åtkomst hoppar över godkännanden, men en fråga-regel i agentens egna inställningar matchar den här åtgärden, så den frågar ändå. Ta bort eller begränsa regeln för att slippa de här frågorna.",
   "3f9101f696c738a8": "Full åtkomst hoppar över godkännanden, men agenten stannar ändå för några egna säkerhetskontroller som ingen inställning kan hoppa över, till exempel en radering vars sökväg den inte kan verifiera. T3 Code kan inte stänga av dem, så kontrollera begäran och godkänn den om den är vad du väntar dig.",

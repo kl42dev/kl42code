@@ -4,6 +4,7 @@ import type {
   ProviderInteractionMode,
   RunAttemptId,
   RunId,
+  RuntimeRequestId,
 } from "@t3tools/contracts";
 import {
   isClearComposerCommand,
@@ -28,9 +29,10 @@ export interface ComposerRunTarget {
   readonly attemptId: RunAttemptId | null;
 }
 
-export interface ComposerTargetedDelivery {
-  readonly mode: "steer" | "restart";
-  readonly runTarget: ComposerRunTarget;
+export interface ComposerDeliverySubmission {
+  readonly mode: ComposerDispatchMode;
+  readonly activeRunTarget: ComposerRunTarget | null;
+  readonly approvalIds: ReadonlyArray<RuntimeRequestId>;
 }
 
 function captureComposerRunTarget(

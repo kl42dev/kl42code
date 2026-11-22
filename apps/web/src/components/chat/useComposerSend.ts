@@ -36,6 +36,9 @@ import {
 import { deriveThreadTitleSeed } from "@t3tools/client-runtime/operations";
 import { wasBootstrapThreadDeleted } from "@t3tools/client-runtime/errors";
 import {
+  APPROVAL_CHANGED_DRAFT_NOTICE,
+  APPROVAL_WAITING_QUEUE_NOTICE,
+  composerApprovalIdsMatch,
   declinePendingApprovals,
   sendApprovalFeedback,
 } from "@t3tools/client-runtime/state/thread-requests";
@@ -443,14 +446,17 @@ export function useComposerSend(input: ComposerSendInput) {
     }
 
     const sendCtx = composerRef.current?.getSendContext(directAnnotation?.image ? 1 : 0);
+    const notifyApprovalChanged = () =>
+      toastManager.add(
+        stackedThreadToast({ type: "info", title: m(APPROVAL_CHANGED_DRAFT_NOTICE) }),
+      );
     if (submittedDelivery !== undefined) {
       const shownApprovalIds = sendCtx?.shownPendingApprovalIds ?? [];
-      if (
-        submittedDelivery.pendingQuestionId !== (sendCtx?.pendingQuestionId ?? null) ||
-        shownApprovalIds.length !== submittedDelivery.approvalIds.length ||
-        shownApprovalIds.some((id, index) => submittedDelivery.approvalIds[index] !== id)
-      )
+      if (!composerApprovalIdsMatch(shownApprovalIds, submittedDelivery.approvalIds)) {
+        notifyApprovalChanged();
         return;
+      }
+      if (submittedDelivery.pendingQuestionId !== (sendCtx?.pendingQuestionId ?? null)) return;
     }
     const dispatchMode = submittedDelivery?.mode ?? sendCtx?.deliveryMode ?? "auto";
     const target =
@@ -1175,14 +1181,27 @@ export function useComposerSend(input: ComposerSendInput) {
         return;
       }
     }
-    // A message sent while approvals are pending redirects the agent. They are declined only
-    // here, after everything above has accepted the send, so local commands and rejected
-    // drafts leave them alone. After navigating away during an upload, the shown approvals
-    // are another thread's, so this send leaves them alone too.
+    // A redirect may only respond to the requests the user saw when submitting.
+    const approvalsAtSubmit = sendCtx.shownPendingApprovalIds;
+    if (
+      approvalsAtSubmit.length > 0 &&
+      (currentRouteThreadKeyRef.current !== routeThreadKey ||
+        !composerApprovalIdsMatch(
+          composerRef.current?.getSendContext().shownPendingApprovalIds ?? [],
+          approvalsAtSubmit,
+        ))
+    ) {
+      sendInFlightRef.current = false;
+      setDockedDraftHeroThreadKey((currentThreadKey) =>
+        currentThreadKey === activeThreadKey ? null : currentThreadKey,
+      );
+      notifyApprovalChanged();
+      return;
+    }
     const approvalsToDecline =
       currentRouteThreadKeyRef.current === routeThreadKey
         ? pendingApprovalsRef.current.filter((approval) =>
-            sendCtx?.shownPendingApprovalIds.includes(approval.requestId),
+            approvalsAtSubmit.includes(approval.requestId),
           )
         : [];
     if (approvalsToDecline.length > 0 || approvalFeedbackTarget !== undefined) {
@@ -1457,6 +1476,7 @@ export function useComposerSend(input: ComposerSendInput) {
           modelSelection: ctxSelectedModelSelection,
           runtimeMode,
           interactionMode: sendInteractionMode,
+          dispatchMode: "queue",
         },
       });
       if (compactResult._tag === "Failure") {
@@ -1529,6 +1549,10 @@ export function useComposerSend(input: ComposerSendInput) {
           runtimeMode,
           interactionMode: sendInteractionMode,
           dispatchMode: turnDispatchMode,
+          onApprovalWaiting: () =>
+            toastManager.add(
+              stackedThreadToast({ type: "info", title: m(APPROVAL_WAITING_QUEUE_NOTICE) }),
+            ),
           ...((turnDispatchMode === "restart" ||
             (turnDispatchMode === "steer" && sendCtx.shownPendingApprovalIds.length === 0)) &&
           target != null

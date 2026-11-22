@@ -29,7 +29,12 @@ import { AppRoot } from "~/AppRoot";
 import "~/components/ChatView";
 import { openCommandPalette } from "~/commandPaletteBus";
 import { publishComposerDeliveryControl } from "~/components/chat/composerDeliveryControl";
-import { DraftId, useComposerDraftStore } from "~/composerDraftStore";
+import {
+  addPreparingComposerImages,
+  cancelPreparingComposerImages,
+  removePreparingComposerImages,
+} from "~/components/chat/preparingComposerImages";
+import { composerTargetKey, DraftId, useComposerDraftStore } from "~/composerDraftStore";
 import { selectThreadDiffPanelSelection, useDiffPanelStore } from "~/diffPanelStore";
 import { __setClientSettingsForTests } from "~/hooks/useSettings";
 import stylesheet from "~/index.css?inline";
@@ -702,11 +707,9 @@ it("selects the active composer's delivery mode from the palette and follows dra
   );
 });
 
-it("keeps a delivery override and ignores the alternate chord while an approval owns Send", async () => {
-  const baseline = withRunningProviderTurn(
-    threadWithQuestion("delivery-approval", "Allow command?"),
-  );
-  const thread = {
+function withCommandApproval(name: string) {
+  const baseline = withRunningProviderTurn(threadWithQuestion(name, "Allow command?"));
+  return {
     ...baseline,
     items: baseline.items.map((item) =>
       item.type === "user_input_request"
@@ -729,6 +732,10 @@ it("keeps a delivery override and ignores the alternate chord while an approval 
         },
       })) ?? [],
   };
+}
+
+it("keeps a delivery override and ignores the alternate chord while an approval owns Send", async () => {
+  const thread = withCommandApproval("delivery-approval");
   using _environment = installFakeEnvironment([thread], { acceptCommands: true });
   __setClientSettingsForTests({
     ...DEFAULT_CLIENT_SETTINGS,
@@ -765,6 +772,79 @@ it("keeps a delivery override and ignores the alternate chord while an approval 
     .element(screen.getByRole("button", { name: "Delivery mode: Interrupt and send" }))
     .toBeVisible();
 });
+
+it.each(["visible", "held"] as const)(
+  "keeps the draft when a %s approval arrives during web image preparation",
+  async (visibility) => {
+    const style = document.createElement("style");
+    style.textContent = stylesheet;
+    document.head.append(style);
+    using _style = { [Symbol.dispose]: () => style.remove() };
+    const fixture = withCommandApproval(`image-approval-${visibility}`);
+    const approval = fixture.runtimeRequests[0]!;
+    const thread = {
+      ...fixture,
+      runtimeRequests: [{ ...approval, status: "resolved" as const }],
+    };
+    using _environment = installFakeEnvironment([thread], { acceptCommands: true });
+    __setClientSettingsForTests({
+      ...DEFAULT_CLIENT_SETTINGS,
+      followUpBehavior: "queue",
+      onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+    });
+    await page.viewport(1200, 800);
+    const router = getRouter(
+      createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+    );
+    await router.load();
+    // AppRoot brings its own router.
+    await using screen = await render(<AppRoot router={router} />, { router: false });
+    const editor = screen.getByTestId("composer-editor");
+    using _timers = fakeTimers();
+    await userEvent.click(editor);
+    await insertText("Keep this next message");
+    const queue = screen.getByRole("button", { name: "Queue message" });
+    await expect.element(queue).toBeEnabled();
+    const key = composerTargetKey(scopeThreadRef(ENVIRONMENT_ID, thread.id));
+    using _images = { [Symbol.dispose]: () => cancelPreparingComposerImages(key) };
+    await act(() =>
+      addPreparingComposerImages(key, [
+        {
+          id: "preparing",
+          name: "image.png",
+          file: new File([PNG], "image.png", { type: "image/png" }),
+          hidden: true,
+        },
+      ]),
+    );
+    if (visibility === "visible") await userEvent.click(queue);
+    else await userEvent.keyboard("{ControlOrMeta>}{Enter}{/ControlOrMeta}");
+    await act(() =>
+      emitThreadEvent(thread.id, { type: "runtime-request.updated", payload: approval }),
+    );
+    const redirect = screen.getByRole("button", { name: "Decline and redirect" });
+    if (visibility === "visible") {
+      await expect.element(redirect).toBeVisible();
+    } else {
+      await expect
+        .element(screen.getByRole("button", { name: /^Delivery mode:/ }))
+        .not.toBeInTheDocument();
+      expect(redirect.query()).toBeNull();
+    }
+    await act(() => removePreparingComposerImages(key, new Set(["preparing"])));
+
+    expect(editor.element().textContent).toContain("Keep this next message");
+    expect(
+      dispatchedCommands().filter(
+        (command) =>
+          command.type === "message.dispatch" || command.type === "runtime-request.respond",
+      ),
+    ).toEqual([]);
+    expect(
+      page.getByText("The pending approval changed. Your message is still in the draft.").query(),
+    ).not.toBeNull();
+  },
+);
 
 it.each(["button", "shortcut"] as const)("keeps the draft after Stop from the %s", async (stop) => {
   const thread = withRunningProviderTurn(threadWithHistory(`stop-and-queue-${stop}`, 1));

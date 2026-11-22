@@ -222,6 +222,8 @@ export interface StartThreadTurnInput extends ThreadCommandInput {
   readonly sourceProposedPlan?: { readonly threadId: ThreadId; readonly planId: PlanId };
   readonly dispatchMode?: "auto" | "queue" | "steer" | "restart" | "start";
   readonly activeRunTarget?: ComposerRunTarget;
+  /** Composer sends with this callback queue if an approval is live at dispatch. */
+  readonly onApprovalWaiting?: () => void;
   /** Start a new provider session; needs the server's `freshContext` capability. */
   readonly freshContext?: boolean;
   /** Defaults to true. Callers with their own retry queue opt out so a dead socket fails fast. */
@@ -334,23 +336,36 @@ const dispatchMessage = Effect.fn("EnvironmentCommands.dispatchMessage")(functio
   command: Extract<OrchestrationV2Command, { type: "message.dispatch" }>,
   resendAfterSocketLoss: boolean,
   activeRunTarget?: ComposerRunTarget,
+  onApprovalWaiting?: () => void,
 ) {
   const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
   const attempt = Effect.gen(function* () {
-    if (activeRunTarget === undefined) return yield* dispatch(command);
+    if (activeRunTarget === undefined && onApprovalWaiting === undefined) {
+      return yield* dispatch(command);
+    }
     const projection = yield* getProjection(command.threadId);
-    const current = resolveActiveThreadRun(projection);
-    const sameAttempt =
-      current?.status === "running" &&
-      current.id === activeRunTarget.runId &&
-      current.activeAttemptId === activeRunTarget.attemptId;
-    const requestPending = projection.runtimeRequests.some(
+    const pendingRequests = projection.runtimeRequests.filter(
       (request) =>
         request.status === "pending" &&
         request.kind !== "auth_refresh" &&
         request.kind !== "dynamic_tool_call",
     );
-    let canJoin = sameAttempt && !requestPending;
+    if (
+      onApprovalWaiting !== undefined &&
+      pendingRequests.some((request) => request.kind !== "user_input")
+    ) {
+      const { deliveryIntent: _deliveryIntent, ...queued } = command;
+      const result = yield* dispatch({ ...queued, dispatchMode: { type: "queue_after_active" } });
+      onApprovalWaiting();
+      return result;
+    }
+    if (activeRunTarget === undefined) return yield* dispatch(command);
+    const current = resolveActiveThreadRun(projection);
+    const sameAttempt =
+      current?.status === "running" &&
+      current.id === activeRunTarget.runId &&
+      current.activeAttemptId === activeRunTarget.attemptId;
+    let canJoin = sameAttempt && pendingRequests.length === 0;
     if (canJoin && command.dispatchMode.type === "steer_active") {
       const run = resolveComposerDeliveryRun(projection);
       const delivery = resolveComposerDeliveryState({
@@ -960,6 +975,8 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
         dispatchMode: { type: "start_immediately" },
       },
       resendAfterSocketLoss,
+      undefined,
+      input.onApprovalWaiting,
     );
   }
 
@@ -1002,6 +1019,7 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
     },
     resendAfterSocketLoss,
     activeRunTarget,
+    input.onApprovalWaiting,
   );
 });
 

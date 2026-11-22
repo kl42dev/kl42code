@@ -276,9 +276,14 @@ import {
   type ComposerDeliveryDraft,
   type ComposerDeliveryRun,
   type ComposerDeliveryStateInput,
+  type ComposerDeliverySubmission,
   type ComposerDispatchMode,
   type ComposerRunTarget,
 } from "@t3tools/client-runtime/state/composer-dispatch";
+import {
+  APPROVAL_CHANGED_DRAFT_NOTICE,
+  composerApprovalIdsMatch,
+} from "@t3tools/client-runtime/state/thread-requests";
 import {
   resolveProviderSkillsForCwd,
   resolveProviderSlashCommandsForCwd,
@@ -385,10 +390,7 @@ export interface ChatComposerHandle {
   setMultipleModelSelections: (selections: ReadonlyArray<ModelSelection>) => void;
 }
 
-export interface ComposerSubmissionDelivery {
-  readonly mode: ComposerDispatchMode;
-  readonly activeRunTarget: ComposerRunTarget | null;
-  readonly approvalIds: readonly RuntimeRequestId[];
+export interface ComposerSubmissionDelivery extends ComposerDeliverySubmission {
   readonly pendingQuestionId: RuntimeRequestId | null;
 }
 
@@ -2381,6 +2383,20 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     submissionIntent?: ComposerSubmissionIntent,
     deferredDelivery?: ComposerSubmissionDelivery,
   ) => {
+    if (deferredDelivery !== undefined) {
+      if (
+        !composerApprovalIdsMatch(visiblePendingApprovalIds, deferredDelivery.approvalIds) ||
+        (submissionIntent === "alternate" && pendingApproval === "held")
+      ) {
+        event?.preventDefault();
+        toastManager.add({ type: "info", title: m(APPROVAL_CHANGED_DRAFT_NOTICE) });
+        return false;
+      }
+      if (pendingQuestionId !== deferredDelivery.pendingQuestionId) {
+        event?.preventDefault();
+        return false;
+      }
+    }
     if (
       stopPhase === "pending" ||
       (stopPhase === "timedOut" && pendingApproval === "redirect") ||
@@ -2404,15 +2420,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       approvalIds: visiblePendingApprovalIds,
       pendingQuestionId,
     };
-    if (
-      deferredDelivery !== undefined &&
-      (pendingQuestionId !== delivery.pendingQuestionId ||
-        visiblePendingApprovalIds.length !== delivery.approvalIds.length ||
-        visiblePendingApprovalIds.some((id, index) => delivery.approvalIds[index] !== id))
-    ) {
-      event?.preventDefault();
-      return false;
-    }
     const resumeSubmission = () => submitComposerRef.current(submissionIntent, delivery);
     if (voiceInputActive) {
       event?.preventDefault();

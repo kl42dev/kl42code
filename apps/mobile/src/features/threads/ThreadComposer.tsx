@@ -17,6 +17,7 @@ import {
   type MessageId,
   type ModelSelection,
   type ProviderInteractionMode,
+  type RuntimeRequestId,
   type ServerConfig as T3ServerConfig,
   type UsageLimitsReport,
 } from "@t3tools/contracts";
@@ -103,8 +104,8 @@ import {
   resolveComposerDeliveryState,
   type ComposerDeliveryDraft,
   type ComposerDeliveryState,
+  type ComposerDeliverySubmission,
   type ComposerRunTarget,
-  type ComposerTargetedDelivery,
 } from "@t3tools/client-runtime/state/composer-dispatch";
 import {
   resolveComposerSendPresentation,
@@ -162,8 +163,9 @@ export interface ThreadComposerProps {
   readonly offersSideChat?: boolean;
   readonly serverConfig: T3ServerConfig | null;
   readonly queueCount: number;
-  /** Sending declines a pending approval and redirects the agent, so `/side` is plain text. */
-  readonly redirectsApproval: boolean;
+  readonly pendingApprovalIds: ReadonlyArray<RuntimeRequestId>;
+  readonly readPendingApprovalIds: () => ReadonlyArray<RuntimeRequestId>;
+  readonly onApprovalChanged: () => void;
   readonly canStopThread: boolean;
   readonly environmentId: EnvironmentId;
   readonly projectCwd: string | null;
@@ -195,9 +197,8 @@ export interface ThreadComposerProps {
   readonly onResumeQueue: (() => Promise<void>) | null;
   /** `stillSendable` reports whether the draft is unchanged after any wait before sending. */
   readonly onSendMessage: (
-    oneShotDelivery?: ActiveTurnComposerAction,
-    stillSendable?: () => boolean,
-    submittedDelivery?: ComposerTargetedDelivery | null,
+    submission: ComposerDeliverySubmission,
+    stillSendable: () => boolean,
   ) => Promise<MessageId | null>;
   readonly onShowUsageLimits: (report: UsageLimitsReport | null) => void;
   readonly canSwitchProvider: boolean;
@@ -391,7 +392,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     text: draftMessage,
     holdsOnlyText: !hasAttachments,
     // A redirect's text answers its approval, so `/side` there is that text.
-    sideChat: !props.redirectsApproval,
+    sideChat: props.pendingApprovalIds.length === 0,
     usageLimits: usageLimitsOffered,
     codexFeedback: selectedProviderStatus?.driver === "codex",
     freshSession: props.onFreshSession !== undefined && draftContext === undefined,
@@ -593,24 +594,25 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
   };
   const handleSend = async (
     oneShotDelivery?: ActiveTurnComposerAction,
-    heldDelivery?: ComposerTargetedDelivery | null,
+    heldSubmission?: ComposerDeliverySubmission,
   ) => {
     if (isSubmissionLocked || sendBlockedReason !== null) return;
     if (
-      heldDelivery === undefined &&
+      heldSubmission === undefined &&
       oneShotDelivery !== undefined &&
       !sendPresentation.availableActions.includes(oneShotDelivery)
     )
       return;
-    const mode = oneShotDelivery ?? sendPresentation.action;
-    const submittedDelivery =
-      heldDelivery !== undefined
-        ? heldDelivery
-        : props.activeRunTarget != null && (mode === "steer" || mode === "restart")
-          ? ({ mode, runTarget: props.activeRunTarget } as const)
-          : null;
-    // Let native image conversion join the draft before resolving its final delivery.
-    if (nativeImageSubmit.deferSend(oneShotDelivery, submittedDelivery)) return;
+    const mode = oneShotDelivery ?? sendPresentation.action ?? "auto";
+    const submission = heldSubmission ?? {
+      mode,
+      activeRunTarget:
+        props.pendingApprovalIds.length === 0 && (mode === "steer" || mode === "restart")
+          ? (props.activeRunTarget ?? null)
+          : null,
+      approvalIds: props.pendingApprovalIds,
+    };
+    if (nativeImageSubmit.deferSend(submission)) return;
     if (pendingPastedTextAttachmentCountRef.current > 0) return;
     if (usageLimitsOffered && isUsageLimitsCommand(draftMessage) && draftAttachments.length === 0) {
       if (openUsageLimits()) onChangeDraftMessage("");
@@ -633,9 +635,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
         )
       );
     };
-    const sent = await settlePromise(() =>
-      onSendMessage(oneShotDelivery, stillSendable, submittedDelivery),
-    );
+    const sent = await settlePromise(() => onSendMessage(submission, stillSendable));
     inFlightThreadIdsRef.current.delete(threadKey);
     if (AsyncResult.isFailure(sent)) {
       console.error("[composer] send failed", squashAtomCommandFailure(sent));
@@ -654,9 +654,10 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     draftKey: composerDraftKey,
     readResetGeneration,
     blocked: isSubmissionLocked || sendBlockedReason !== null,
+    readPendingApprovalIds: props.readPendingApprovalIds,
+    onApprovalChanged: props.onApprovalChanged,
     onPasteImages: props.onNativePasteImages,
-    onSubmit: (oneShotDelivery, submittedDelivery) =>
-      void handleSend(oneShotDelivery, submittedDelivery),
+    onSubmit: (submission) => void handleSend(undefined, submission),
   });
 
   const lockedProviderInstanceId = props.canSwitchProvider

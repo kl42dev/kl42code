@@ -57,6 +57,8 @@ import {
   type CodexArtifactTemplate,
 } from "@t3tools/shared/codexArtifactTemplates";
 import {
+  APPROVAL_CHANGED_DRAFT_NOTICE,
+  composerApprovalIdsMatch,
   declinePendingApprovals,
   sendApprovalFeedback,
   type ApprovalResponder,
@@ -80,9 +82,8 @@ import { formatModelSlugName, resolveSelectableModel } from "@t3tools/shared/mod
 import { isProviderNativeSubagentThread } from "@t3tools/contracts";
 import type { QueuedRunEdit } from "../../state/queued-run-edit";
 import type {
-  ActiveTurnComposerAction,
+  ComposerDeliverySubmission,
   ComposerRunTarget,
-  ComposerTargetedDelivery,
 } from "@t3tools/client-runtime/state/composer-dispatch";
 import * as Haptics from "expo-haptics";
 import {
@@ -165,6 +166,7 @@ import {
 } from "./threadMessageJump";
 import {
   clearThreadComposerError,
+  setThreadComposerError,
   threadComposerErrorsAtom,
 } from "../../state/thread-composer-error";
 import {
@@ -313,13 +315,12 @@ export interface ThreadDetailScreenProps {
   readonly onResumeQueue: (() => Promise<void>) | null;
   readonly offersSideChat: boolean;
   readonly onSendMessage: (
-    oneShotDelivery?: ActiveTurnComposerAction,
+    submission: ComposerDeliverySubmission,
     beforeDispatch?: (
       text: string,
       hasAttachmentsOrContext: boolean,
     ) => Promise<boolean | "responded">,
     onWillEnqueue?: () => void,
-    submittedDelivery?: ComposerTargetedDelivery | null,
   ) => Promise<MessageId | null>;
   /** Queues a standalone text command, such as `/goal clear`, without touching the draft. */
   readonly onSendCommand: (text: string) => Promise<MessageId | null>;
@@ -1296,24 +1297,28 @@ function ThreadDetailBody(
       : [];
   })();
 
-  const currentPendingApprovals = () =>
+  const pendingApprovalIds = props.activePendingApprovals.map((approval) => approval.requestId);
+  const readPendingApprovalIds = () =>
     props.selectedThreadDetailRef === null
       ? []
-      : (appAtomRegistry.get(
-          environmentThreadDetails.pendingRequestsAtom(props.selectedThreadDetailRef),
-        )?.approvals ?? []);
+      : (appAtomRegistry
+          .get(environmentThreadDetails.pendingRequestsAtom(props.selectedThreadDetailRef))
+          ?.approvals.map((approval) => approval.requestId) ?? []);
+  const showApprovalChanged = () =>
+    setThreadComposerError(selectedThreadKey, messages(APPROVAL_CHANGED_DRAFT_NOTICE));
   const handleSendMessage = async (
-    oneShotDelivery?: ActiveTurnComposerAction,
-    stillSendable?: () => boolean,
-    submittedDelivery?: ComposerTargetedDelivery | null,
+    submission: ComposerDeliverySubmission,
+    stillSendable: () => boolean,
   ) => {
-    if (props.stopPending || props.activePendingUserInput !== null) return null;
-    if (
-      (oneShotDelivery !== undefined || submittedDelivery != null) &&
-      (props.activePendingApprovals.length > 0 || currentPendingApprovals().length > 0)
-    )
-      return null;
     const scope = threadScope.current.signal;
+    if (scope.aborted || props.stopPending || props.activePendingUserInput !== null) return null;
+    if (
+      !composerApprovalIdsMatch(pendingApprovalIds, submission.approvalIds) ||
+      !composerApprovalIdsMatch(readPendingApprovalIds(), submission.approvalIds)
+    ) {
+      showApprovalChanged();
+      return null;
+    }
     const targetThreadKey = selectedThreadKey;
     const hasUserMessage = selectedThreadFeed.some(
       (entry) => entry.type === "message" && entry.message.role === "user",
@@ -1322,10 +1327,14 @@ function ThreadDetailBody(
     // empty submit, a queued-message edit, or `/feedback` leaves approvals alone.
     const approvalsToDecline = props.activePendingApprovals;
     const declineBeforeDispatch =
-      approvalsToDecline.length > 0 && props.activePendingUserInput === null
+      submission.approvalIds.length > 0
         ? async (text: string, hasAttachmentsOrContext: boolean) => {
-            if (scope.aborted || stillSendable?.() === false || props.respondingApprovalId !== null)
+            if (scope.aborted || !stillSendable() || props.respondingApprovalId !== null)
               return false;
+            if (!composerApprovalIdsMatch(readPendingApprovalIds(), submission.approvalIds)) {
+              showApprovalChanged();
+              return false;
+            }
             const feedbackTarget = approvalsToDecline[0];
             if (feedbackTarget?.supportsFeedback) {
               if (hasAttachmentsOrContext) {
@@ -1339,38 +1348,30 @@ function ThreadDetailBody(
                 ? ("responded" as const)
                 : false;
             }
-            return (
-              props.respondingApprovalId === null &&
-              (await declinePendingApprovals(approvalsToDecline, props.onRespondToApproval)) &&
-              !scope.aborted &&
-              // A draft edited or pasted into during the decline isn't what the user sent.
-              stillSendable?.() !== false &&
-              // An approval that arrived during the decline would block the redirect; the draft
-              // stays so the next send declines it too.
-              !currentPendingApprovals().some(
-                (approval) =>
-                  !approvalsToDecline.some((declined) => declined.requestId === approval.requestId),
-              )
+            const declined = await declinePendingApprovals(
+              approvalsToDecline,
+              props.onRespondToApproval,
             );
+            if (!declined || scope.aborted || !stillSendable()) return false;
+            if (readPendingApprovalIds().some((id) => !submission.approvalIds.includes(id))) {
+              showApprovalChanged();
+              return false;
+            }
+            return true;
           }
         : undefined;
     let dismissingKeyboard = false;
-    const messageId = await props.onSendMessage(
-      oneShotDelivery,
-      declineBeforeDispatch,
-      () => {
-        if (
-          scope.aborted ||
-          Platform.OS !== "ios" ||
-          !hasUserMessage ||
-          !KeyboardController.isVisible()
-        )
-          return;
-        setSendingWithKeyboard(true);
-        dismissingKeyboard = true;
-      },
-      submittedDelivery,
-    );
+    const messageId = await props.onSendMessage(submission, declineBeforeDispatch, () => {
+      if (
+        scope.aborted ||
+        Platform.OS !== "ios" ||
+        !hasUserMessage ||
+        !KeyboardController.isVisible()
+      )
+        return;
+      setSendingWithKeyboard(true);
+      dismissingKeyboard = true;
+    });
     if (messageId === null || scope.aborted) {
       return messageId;
     }
@@ -1969,10 +1970,9 @@ function ThreadDetailBody(
                         }
                         serverConfig={props.serverConfig}
                         queueCount={props.selectedThreadQueueCount}
-                        redirectsApproval={
-                          props.activePendingApprovals.length > 0 &&
-                          props.activePendingUserInput === null
-                        }
+                        pendingApprovalIds={pendingApprovalIds}
+                        readPendingApprovalIds={readPendingApprovalIds}
+                        onApprovalChanged={showApprovalChanged}
                         canStopThread={props.canStopThread}
                         environmentId={props.environmentId}
                         projectCwd={props.threadCwd ?? props.projectWorkspaceRoot}

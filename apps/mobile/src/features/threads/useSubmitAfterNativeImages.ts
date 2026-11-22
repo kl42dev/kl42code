@@ -1,24 +1,21 @@
 import { useEffect, useEffectEvent, useRef, useState } from "react";
-import type {
-  ActiveTurnComposerAction,
-  ComposerTargetedDelivery,
-} from "@t3tools/client-runtime/state/composer-dispatch";
+import type { RuntimeRequestId } from "@t3tools/contracts";
+import type { ComposerDeliverySubmission } from "@t3tools/client-runtime/state/composer-dispatch";
+import { composerApprovalIdsMatch } from "@t3tools/client-runtime/state/thread-requests";
 
 export function useSubmitAfterNativeImages(props: {
   readonly draftKey: string;
   readonly readResetGeneration: () => number;
   readonly blocked: boolean;
+  readonly readPendingApprovalIds: () => ReadonlyArray<RuntimeRequestId>;
+  readonly onApprovalChanged: () => void;
   readonly onPasteImages: (uris: ReadonlyArray<string>) => Promise<boolean>;
-  readonly onSubmit: (
-    oneShotDelivery?: ActiveTurnComposerAction,
-    submittedDelivery?: ComposerTargetedDelivery | null,
-  ) => void;
+  readonly onSubmit: (submission: ComposerDeliverySubmission) => void;
 }) {
   type HeldSend = {
     readonly draftKey: string;
     readonly generation: number;
-    readonly oneShotDelivery: ActiveTurnComposerAction | undefined;
-    readonly submittedDelivery: ComposerTargetedDelivery | null | undefined;
+    readonly submission: ComposerDeliverySubmission;
   };
   const pendingCount = useRef(0);
   const failed = useRef(false);
@@ -26,9 +23,12 @@ export function useSubmitAfterNativeImages(props: {
   const [releasedSend, setReleasedSend] = useState<HeldSend | null>(null);
   const consumedSend = useRef<HeldSend | null>(null);
   const sendReleased = useEffectEvent((held: HeldSend) => {
-    if (held.draftKey === props.draftKey && held.generation === props.readResetGeneration()) {
-      props.onSubmit(held.oneShotDelivery, held.submittedDelivery);
+    if (held.draftKey !== props.draftKey || held.generation !== props.readResetGeneration()) return;
+    if (!composerApprovalIdsMatch(props.readPendingApprovalIds(), held.submission.approvalIds)) {
+      props.onApprovalChanged();
+      return;
     }
+    props.onSubmit(held.submission);
   });
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- submits from the render where the native images joined the draft
   useEffect(() => {
@@ -37,16 +37,12 @@ export function useSubmitAfterNativeImages(props: {
     sendReleased(releasedSend);
   }, [releasedSend, props.blocked]);
   return {
-    deferSend: (
-      oneShotDelivery?: ActiveTurnComposerAction,
-      submittedDelivery?: ComposerTargetedDelivery | null,
-    ) => {
+    deferSend: (submission: ComposerDeliverySubmission) => {
       if (pendingCount.current === 0) return false;
       heldSend.current = {
         draftKey: props.draftKey,
         generation: props.readResetGeneration(),
-        oneShotDelivery,
-        submittedDelivery,
+        submission,
       };
       return true;
     },

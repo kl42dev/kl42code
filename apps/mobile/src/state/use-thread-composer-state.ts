@@ -115,10 +115,8 @@ import {
   compactionBlocksSteering,
   resolveComposerDeliveryRun,
   resolveComposerDeliveryState,
-  selectComposerDispatchMode,
-  type ActiveTurnComposerAction,
   type ComposerDeliveryDraft,
-  type ComposerTargetedDelivery,
+  type ComposerDeliverySubmission,
 } from "@t3tools/client-runtime/state/composer-dispatch";
 import { Atom } from "effect/reactivity";
 import { AsyncResult } from "effect/reactivity";
@@ -686,18 +684,17 @@ export function useThreadComposerState(input: {
   };
 
   const onSendMessage = async (
-    oneShotDelivery?: ActiveTurnComposerAction,
+    submission?: ComposerDeliverySubmission,
     beforeDispatch?: (
       text: string,
       hasAttachmentsOrContext: boolean,
     ) => Promise<boolean | "responded">,
     onWillEnqueue?: () => void,
-    submittedDelivery?: ComposerTargetedDelivery | null,
   ) => {
     if (stopPending || input.hasPendingQuestion) return null;
     if (
-      (oneShotDelivery !== undefined || submittedDelivery != null) &&
-      (beforeDispatch !== undefined || input.hasPendingApproval)
+      submission !== undefined &&
+      submission.approvalIds.length > 0 !== (beforeDispatch !== undefined)
     )
       return null;
     if (
@@ -938,12 +935,9 @@ export function useThreadComposerState(input: {
       beforeDispatch !== undefined || input.hasPendingApproval === true,
     );
     const followUpAction =
-      submittedDelivery != null
-        ? deliveryState.availableOptions.includes(submittedDelivery.mode)
-          ? submittedDelivery.mode
-          : "queue"
-        : selectComposerDispatchMode(deliveryState, oneShotDelivery);
-    if (followUpAction === null) return null;
+      beforeDispatch === undefined
+        ? (submission?.mode ?? deliveryState.primaryAction)
+        : deliveryState.primaryAction;
     if (beforeDispatch !== undefined) {
       const response = await beforeDispatch(
         text,
@@ -973,15 +967,17 @@ export function useThreadComposerState(input: {
     const activeRunTarget =
       (followUpAction === "restart" || followUpAction === "steer") &&
       beforeDispatch === undefined &&
-      !input.hasPendingApproval
-        ? submittedDelivery === undefined
+      deliveryState.availableOptions.includes(followUpAction)
+        ? submission === undefined
           ? (deliveryRun?.activeRunTarget ?? null)
-          : (submittedDelivery?.runTarget ?? null)
+          : submission.activeRunTarget
         : null;
     const followUpDispatchMode =
       followUpAction === "auto"
         ? null
-        : beforeDispatch === undefined && activeRunTarget === null && followUpAction === "steer"
+        : beforeDispatch === undefined &&
+            activeRunTarget === null &&
+            (followUpAction === "steer" || followUpAction === "restart")
           ? "queue"
           : followUpAction;
     const metadata = makeQueuedMessageMetadata();
