@@ -18,6 +18,7 @@ import {
   activePromptCatalogChoices,
   activePromptChoices,
   activePromptCopyInstance,
+  activePromptCopyMatchesFilePath,
   activePromptManagerChoices,
   activePromptSelectedCopy,
   createActivePromptCatalogAtomFamily,
@@ -930,6 +931,68 @@ describe("environment skill catalog", () => {
     // Codex lists it first but turned it off, so Claude reads it even on a Codex thread.
     expect(activePromptCopyInstance(copy, codex)).toBe(claude);
     expect(activePromptCopyInstance(copy, null)).toBe(claude);
+
+    // Copy identity matching handles folder locators, symlinked paths, and resolved SKILL.md paths.
+    const symlinkAndFolderCopy: ActivePromptCatalogCopy = {
+      origin: "provider",
+      id: "file:/repo/.agents/skills/review/SKILL.md",
+      path: "/repo/.claude/skills/review/SKILL.md",
+      scope: "project",
+      enabled: true,
+      instanceIds: [claude, codex],
+      listings: [
+        {
+          instanceId: claude,
+          name: "review",
+          path: "/repo/.claude/skills/review/SKILL.md",
+          enabled: false,
+        },
+        {
+          instanceId: codex,
+          name: "review",
+          path: "/repo/.agents/skills/review",
+          enabled: true,
+        },
+      ],
+    };
+    expect(
+      activePromptCopyMatchesFilePath(symlinkAndFolderCopy, "/repo/.agents/skills/review/SKILL.md"),
+    ).toBe(true);
+    expect(
+      activePromptCopyMatchesFilePath(symlinkAndFolderCopy, "/repo/.agents/skills/review"),
+    ).toBe(true);
+    expect(
+      activePromptCopyMatchesFilePath(symlinkAndFolderCopy, "/repo/.claude/skills/review/SKILL.md"),
+    ).toBe(true);
+    expect(
+      activePromptCopyMatchesFilePath(symlinkAndFolderCopy, "/repo/.claude/skills/review"),
+    ).toBe(true);
+    expect(
+      activePromptCopyMatchesFilePath(
+        symlinkAndFolderCopy,
+        "/home/me/.agents/skills/review/SKILL.md",
+      ),
+    ).toBe(false);
+    // Windows backslashes match forward-slash lexical ids.
+    const winCopy: ActivePromptCatalogCopy = {
+      origin: "provider",
+      id: "file:C:\\repo\\.agents\\skills\\review\\SKILL.md",
+      path: "C:\\repo\\.agents\\skills\\review/SKILL.md",
+      scope: "project",
+      enabled: true,
+      instanceIds: [codex],
+      listings: [
+        {
+          instanceId: codex,
+          name: "review",
+          path: "C:\\repo\\.agents\\skills\\review",
+          enabled: true,
+        },
+      ],
+    };
+    expect(
+      activePromptCopyMatchesFilePath(winCopy, "C:\\repo\\.agents\\skills\\review\\SKILL.md"),
+    ).toBe(true);
   });
 
   it("keeps an older server's single-provider rows, and unpins after a delete as before", () => {

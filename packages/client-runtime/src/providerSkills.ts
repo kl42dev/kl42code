@@ -2,6 +2,7 @@ import {
   type ActivePromptCatalogCopy,
   activePromptCatalogDeliveryOrder,
   activePromptCopyListing,
+  activePromptLexicalCopyId,
   type ActivePromptDeleteSkillResult,
   type ActivePromptListSkillsResult,
   ActivePromptSkillError,
@@ -825,6 +826,26 @@ export function activePromptCopyInstance(
   preferred: ProviderInstanceId | null | undefined,
 ): ProviderInstanceId | undefined {
   return copy === undefined ? undefined : activePromptCopyListing(copy, preferred)?.instanceId;
+}
+
+const normalizedCopyIdentity = (value: string) => value.replaceAll("\\", "/");
+
+/**
+ * Whether a catalog copy represents the file path returned by `readSkill`, matching copy
+ * identities across folder locators, symlinked paths, and resolved `SKILL.md` paths.
+ */
+export function activePromptCopyMatchesFilePath(
+  copy: Pick<ActivePromptCatalogCopy, "id" | "path" | "listings">,
+  filePath: string,
+): boolean {
+  const readId = normalizedCopyIdentity(activePromptLexicalCopyId(filePath));
+  return (
+    normalizedCopyIdentity(copy.id) === readId ||
+    normalizedCopyIdentity(activePromptLexicalCopyId(copy.path)) === readId ||
+    copy.listings.some(
+      (listing) => normalizedCopyIdentity(activePromptLexicalCopyId(listing.path)) === readId,
+    )
+  );
 }
 
 /**
