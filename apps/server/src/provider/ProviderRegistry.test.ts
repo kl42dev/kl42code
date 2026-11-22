@@ -3083,6 +3083,164 @@ it.layer(
       }),
     );
 
+    it.effect(
+      "tells current, stale, failed and running skill lists apart and rereads one instance alone",
+      () =>
+        Effect.gen(function* () {
+          const makeInstance = (id: string, scan: (cwd: string) => Effect.Effect<string>) => {
+            const driver = ProviderDriverKind.make(id);
+            const instanceId = ProviderInstanceId.make(id);
+            const provider = {
+              instanceId,
+              driver,
+              status: "ready",
+              enabled: true,
+              installed: true,
+              auth: { status: "authenticated" },
+              checkedAt: "1970-01-01T00:00:00.000Z",
+              version: "1.0.0",
+              models: [],
+              slashCommands: [],
+              skills: [],
+            } as const satisfies ServerProvider;
+            const instance: ProviderInstance = {
+              instanceId,
+              driverKind: driver,
+              continuationIdentity: { driverKind: driver, continuationKey: `${id}:instance` },
+              displayName: undefined,
+              enabled: true,
+              snapshot: {
+                resolveMaintenance: () =>
+                  Effect.succeed(
+                    makeManualOnlyProviderMaintenanceCapabilities({
+                      provider: driver,
+                      packageName: null,
+                    }),
+                  ),
+                getSnapshot: Effect.succeed(provider),
+                refresh: Effect.succeed(provider),
+                streamChanges: Stream.empty,
+                applyUsageLimits: () => Effect.void,
+              },
+              snapshotForCwd: (directory) =>
+                scan(directory).pipe(
+                  Effect.map((name) => ({
+                    ...provider,
+                    skills: [{ name, path: `${directory}/${name}`, enabled: true }],
+                  })),
+                ),
+              orchestrationAdapter: {} as ProviderInstance["orchestrationAdapter"],
+              textGeneration: {} as ProviderInstance["textGeneration"],
+            };
+            return instance;
+          };
+          let mode: "ok" | "fail" | "hang" = "fail";
+          let codexScans = 0;
+          const scanStarted = yield* Deferred.make<void>();
+          const release = yield* Deferred.make<void>();
+          const codex = makeInstance("codex", () =>
+            Effect.suspend(() => {
+              codexScans++;
+              if (mode === "fail") return Effect.die("scan failed");
+              if (mode === "hang") {
+                return Deferred.succeed(scanStarted, undefined).pipe(
+                  Effect.andThen(Deferred.await(release)),
+                  Effect.as("late"),
+                );
+              }
+              return Effect.succeed(`skill-${codexScans}`);
+            }),
+          );
+          const cursor = makeInstance("cursor", () => Effect.succeed("cursor-skill"));
+          const instances = [codex, cursor];
+          const layerInstanceRegistry = Layer.succeed(
+            ProviderInstanceRegistry.ProviderInstanceRegistry,
+            {
+              getInstance: (requestedId) =>
+                Effect.succeed(instances.find((instance) => instance.instanceId === requestedId)),
+              listInstances: Effect.succeed(instances),
+              listUnavailable: Effect.succeed([]),
+              streamChanges: Stream.empty,
+              subscribeChanges: Effect.flatMap(PubSub.unbounded<void>(), PubSub.subscribe),
+            },
+          );
+          const scope = yield* Scope.make();
+          yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void));
+          const runtimeServices = yield* Layer.build(
+            ProviderRegistry.layer.pipe(
+              Layer.provide(layerUnusedMutator),
+              Layer.provideMerge(layerInstanceRegistry),
+              Layer.provideMerge(
+                ServerConfig.layerTest(process.cwd(), {
+                  prefix: "t3-provider-registry-inventory-",
+                }),
+              ),
+              Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+            ),
+          ).pipe(Scope.provide(scope));
+
+          yield* Effect.gen(function* () {
+            const registry = yield* ProviderRegistry.ProviderRegistry;
+            const at = { instanceId: codex.instanceId, cwd: "/workspace" };
+            const skillsOf = (
+              inventory: ProviderRegistry.WorkspaceSkillInventory,
+            ): ReadonlyArray<string> | undefined =>
+              inventory.outcome === "unsupported"
+                ? undefined
+                : inventory.snapshot?.skills.map((skill) => skill.name);
+
+            // A first scan that fails holds nothing.
+            yield* registry.refreshWorkspaceSnapshot(at);
+            assert.equal((yield* registry.workspaceSkillInventory(at)).outcome, "failed");
+            mode = "ok";
+            yield* registry.refreshWorkspaceSnapshot(at);
+            const current = yield* registry.workspaceSkillInventory(at);
+            assert.equal(current.outcome, "current");
+            assert.deepEqual(skillsOf(current), ["skill-2"]);
+            // Within its TTL the held list is reused without a scan.
+            yield* registry.refreshWorkspaceSnapshot(at);
+            assert.equal(codexScans, 2);
+            // A refresh that fails keeps the older list, marked stale.
+            mode = "fail";
+            yield* registry.refreshWorkspaceSnapshot({ ...at, fresh: true });
+            const stale = yield* registry.workspaceSkillInventory(at);
+            assert.equal(stale.outcome, "stale");
+            assert.deepEqual(skillsOf(stale), ["skill-2"]);
+
+            // Rereading one instance on its own leaves the others' lists for the folder alone.
+            const cursorAt = { instanceId: cursor.instanceId, cwd: "/workspace" };
+            yield* registry.refreshWorkspaceSnapshot(cursorAt);
+            mode = "ok";
+            yield* registry.refreshWorkspaceSnapshot({
+              ...at,
+              fresh: true,
+              keepOtherInstances: true,
+            });
+            assert.equal((yield* registry.workspaceSkillInventory(at)).outcome, "current");
+            assert.deepEqual(skillsOf(yield* registry.workspaceSkillInventory(cursorAt)), [
+              "cursor-skill",
+            ]);
+            // A change to the folder's files drops them.
+            yield* registry.refreshWorkspaceSnapshot({ ...at, fresh: true });
+            assert.equal((yield* registry.workspaceSkillInventory(cursorAt)).outcome, "missing");
+
+            // A scan its waiter abandons keeps running in the registry and still publishes.
+            mode = "hang";
+            const other = { instanceId: codex.instanceId, cwd: "/other" };
+            const waiter = yield* Effect.forkChild(registry.refreshWorkspaceSnapshot(other));
+            yield* Deferred.await(scanStarted);
+            yield* Fiber.interrupt(waiter);
+            assert.equal((yield* registry.workspaceSkillInventory(other)).outcome, "scanning");
+            yield* Deferred.succeed(release, undefined);
+            // Joins the scan still claimed instead of starting another.
+            yield* registry.refreshWorkspaceSnapshot(other);
+            const published = yield* registry.workspaceSkillInventory(other);
+            assert.equal(published.outcome, "current");
+            assert.deepEqual(skillsOf(published), ["late"]);
+          }).pipe(Effect.provide(runtimeServices));
+        }),
+    );
+
     it.effect("scans scanCwd and keys the workspace snapshot by cwd", () =>
       Effect.gen(function* () {
         const driver = ProviderDriverKind.make("codex");

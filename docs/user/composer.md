@@ -335,13 +335,19 @@ thread instead of adding it to one message. On web and desktop, open **Active pr
 thread details panel; on mobile, tap the pin button in the thread's top bar. The manager lists the
 skills of every enabled provider on the environment, with the providers that list each one. Flip a
 skill's switch to turn it on or off for the thread; that never deletes the skill. A skill the
-thread's provider does not list still applies: T3 Code reads another provider's copy, preferring a
-project copy over a personal one, and marks it **Delivered by T3**. A skill no provider lists, or
-one the thread's provider has turned off, is skipped until it is available again. Select a skill to
-read the instructions a turn receives; when several providers list different files under the same
-name, pick the copy to read or change. You can edit or delete a `SKILL.md` in the selected project
-or your personal folders; built-in, system, Library and linked skills from elsewhere are read-only,
-and a file over 128 KB is shown cut and read-only. **New** asks for the provider and the location,
+thread's provider does not list still applies when another enabled provider lists it with a
+readable file: T3 Code reads that copy, preferring a personal copy over a project one so a
+repository cannot replace a skill you keep yourself, and marks it **Delivered by T3**. Skills a
+provider provides without a file, such as OMP's or an ACP agent's own, do not transfer. A skill no
+provider lists, or one the thread's provider has turned off (shown as **Off**), is skipped until it
+is available again. Select a skill to read the instructions a turn receives; when providers list
+different files under the same name, pick the copy to read or change. Viewing another copy does not
+change which one a turn receives. If a provider's list could not be read in time or is out of date,
+the manager says so; **Refresh** rereads every provider's list. You can edit or delete a
+`SKILL.md` in the selected project or your personal folders; built-in, system, Library and linked
+skills from elsewhere are read-only, and a file over 128 KB is shown cut and read-only. If the file
+changed or the name now leads to another file since you opened it, the save or delete is refused
+and the manager shows the current file. **New** asks for the provider and the location,
 creates a project or personal skill for Claude, Codex, Cursor, fx, Antigravity or OpenCode under the
 name that provider lists, and turns it on once it lists it. Other providers' skills can be listed
 and turned on but not created here.

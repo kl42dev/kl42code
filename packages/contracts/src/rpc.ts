@@ -1750,7 +1750,7 @@ const WsProjectsReadFileRpc = Rpc.make(WS_METHODS.projectsReadFile, {
 const WsActivePromptsListSkillsRpc = Rpc.make(WS_METHODS.activePromptsListSkills, {
   payload: ActivePromptListSkillsInput,
   success: ActivePromptListSkillsResult,
-  error: EnvironmentAuthorizationError,
+  error: Schema.Union([ActivePromptSkillError, EnvironmentAuthorizationError]),
 });
 
 const WsThreadInstructionsReadRpc = Rpc.make(WS_METHODS.threadInstructionsRead, {

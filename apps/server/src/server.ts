@@ -926,10 +926,17 @@ const layerMakeRoutes = Layer.mergeAll(
     RemoteDelegation.RemoteDelegation.pipe(Effect.flatMap((remote) => remote.start())),
   ),
 ).pipe(
-  // File management checks project folders against the shared KnownWorkspaces instance.
+  // File management checks project folders against the shared KnownWorkspaces instance; the
+  // project service reads a cleaned-up worktree's skills through its project.
   Layer.provide(
     ActivePrompts.layer.pipe(
-      Layer.provide(Layer.merge(ProjectionStoreV2.layer, layerKnownWorkspaces)),
+      Layer.provide(
+        Layer.mergeAll(
+          ProjectionStoreV2.layer,
+          layerKnownWorkspaces,
+          RuntimeLayer.layerProjectService,
+        ),
+      ),
     ),
   ),
   Layer.provide(

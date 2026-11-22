@@ -17,11 +17,15 @@ import {
   type ActivePromptWriteSkillResult,
   DEFAULT_SERVER_SETTINGS,
   activePromptCatalogDeliveryOrder,
+  activePromptCopyListing,
+  activePromptLexicalCopyId,
   activePromptSkillCreationRoots,
   activePromptSkillKey,
   activePromptSkillSlug,
   activePromptSkillsByName,
+  isProviderWorkspaceSnapshotCurrent,
   type OrchestrationV2AppThread,
+  PROVIDER_WORKSPACE_SNAPSHOT_TTL_MS,
   type ProjectId,
   type ProviderInstanceId,
   mergeActivePromptCatalog,
@@ -38,6 +42,7 @@ import {
 } from "@t3tools/provider-core/server/activePrompts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -52,6 +57,7 @@ import { makeIsServerInternalPath } from "../auth/serverInternalPaths.ts";
 import * as ServerConfig from "../config.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
+import { ProjectService } from "../project/ProjectService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { isWithinRoot, KnownWorkspaces } from "../workspace/KnownWorkspaces.ts";
 import { resolveClaudeConfigDirPath } from "./Drivers/ClaudeSkills.ts";
@@ -61,10 +67,14 @@ import { ProviderRegistry } from "./ProviderRegistry.ts";
 /** How long the manager's catalog waits for an instance's folder scan before answering without it. */
 const CATALOG_SCAN_WAIT = Duration.seconds(4);
 /**
- * How long a turn or an extension pull waits for another instance's scan when a pin is missing
- * from its own provider's list; the extension's pull gives up after 2 s.
+ * All a turn or an extension pull spends on pins its provider does not list, discovery and file
+ * reads together. The extension's whole pull gives up after 2 s, its own names included.
  */
-const RESOLUTION_SCAN_WAIT = Duration.seconds(1);
+const FOREIGN_RESOLUTION_BUDGET = Duration.millis(600);
+/** The part of that budget spent waiting for an instance's first list of the folder. */
+const FIRST_LIST_WAIT = Duration.millis(300);
+/** Drivers whose extensions pull active prompts themselves and ignore the turn's block. */
+const PULL_ONLY_DRIVERS = new Set(["omp", "pi"]);
 
 interface ActivePromptsTurnInput {
   readonly appThread: Pick<
@@ -152,10 +162,10 @@ export class ActivePrompts extends Context.Service<
       readonly threadId: ThreadId;
       readonly instanceId: ProviderInstanceId;
     }) => Effect.Effect<ReadonlyArray<string | ResolvedActivePrompt> | undefined>;
-    /** Every enabled instance's skills for a folder, merged by name. Never fails. */
+    /** Every enabled instance's skills for a folder, merged by name. */
     readonly listSkills: (
       input: ActivePromptListSkillsInput,
-    ) => Effect.Effect<ActivePromptListSkillsResult>;
+    ) => Effect.Effect<ActivePromptListSkillsResult, ActivePromptSkillError>;
     readonly readSkill: (
       input: ActivePromptReadSkillInput,
     ) => Effect.Effect<ActivePromptReadSkillResult, ActivePromptSkillError>;
@@ -189,6 +199,9 @@ export const layer = Layer.effect(
     const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
     // Without it no folder counts as a project, so file management only reaches personal skills.
     const knownWorkspaces = yield* Effect.serviceOption(KnownWorkspaces);
+    // Without it a cleaned-up managed worktree is scanned as it is, which may list nothing.
+    const projectService = yield* Effect.serviceOption(ProjectService);
+    const serviceScope = yield* Effect.scope;
     const isInternalPath = Option.isSome(serverConfig)
       ? yield* makeIsServerInternalPath.pipe(
           Effect.provideService(ServerConfig.ServerConfig, serverConfig.value),
@@ -198,6 +211,14 @@ export const layer = Layer.effect(
     const reportedUnavailable = new Map<OrchestrationV2AppThread["id"], string>();
     // One mutation at a time, so a revision check and its write cannot interleave with another save.
     const mutationLock = yield* Semaphore.make(1);
+    // A pin nothing listed, by folder and name, until the held lists change or the entry expires.
+    const missingPins = new Map<string, { readonly inventory: string; readonly until: number }>();
+    // When a pin lookup last started a background refresh, by instance and folder.
+    const backgroundRefreshes = new Map<string, number>();
+    // The rescan marker an instance had when a pin lookup last waited for its first list there.
+    const coldWaits = new Map<string, string>();
+    // Copy identities of the skill objects a registry snapshot holds, reused while it lasts.
+    const copyIdentities = new WeakMap<ServerProviderSkill, string>();
 
     const currentSettings = settings.getSettings.pipe(
       Effect.orElseSucceed(() => DEFAULT_SERVER_SETTINGS),
@@ -277,11 +298,27 @@ export const layer = Layer.effect(
     ) {
       const provider = yield* providerFor(instanceId, cwd);
       if (provider === undefined) return [] as ReadonlyArray<ServerProviderSkill>;
-      return (
-        (cwd === null
-          ? undefined
-          : provider.workspaceSnapshots?.find((snapshot) => snapshot.cwd === cwd)?.skills) ??
-        provider.skills
+      return heldSkills(provider, cwd);
+    });
+
+    const heldSkills = (provider: ServerProvider, cwd: string | null) =>
+      (cwd === null
+        ? undefined
+        : provider.workspaceSnapshots?.find((snapshot) => snapshot.cwd === cwd)?.skills) ??
+      provider.skills;
+
+    // The folder a driver scans: a cleaned-up T3 worktree is read through its project.
+    const scanDirectory = (cwd: string) =>
+      Option.isSome(projectService)
+        ? projectService.value.workspaceScanDirectory(cwd)
+        : Effect.succeed(cwd);
+
+    const discoveringInstances = Effect.fn("ActivePrompts.discoveringInstances")(function* () {
+      if (Option.isNone(instanceRegistry)) return undefined;
+      return new Set(
+        (yield* instanceRegistry.value.listInstances)
+          .filter((instance) => instance.snapshotForCwd !== undefined)
+          .map((instance) => instance.instanceId),
       );
     });
 
@@ -292,8 +329,10 @@ export const layer = Layer.effect(
     const catalogListFor = Effect.fn("ActivePrompts.catalogListFor")(function* (input: {
       readonly provider: ServerProvider;
       readonly cwd: string | null;
+      readonly scanCwd: string | undefined;
       readonly discovers: boolean | undefined;
       readonly wait: Duration.Input;
+      readonly refresh: boolean;
     }): Effect.fn.Return<ActivePromptCatalogInstanceList<ServerProviderSkill>> {
       const { provider, cwd } = input;
       const machine = (skills: ReadonlyArray<ServerProviderSkill>) =>
@@ -305,77 +344,128 @@ export const layer = Layer.effect(
           skills: provider.skills,
         };
       }
-      const snapshotIn = (providers: ReadonlyArray<ServerProvider>) => {
-        const current = providers.find((candidate) => candidate.instanceId === provider.instanceId);
-        return {
-          snapshot: current?.workspaceSnapshots?.find((candidate) => candidate.cwd === cwd),
-          machine: current?.skills ?? provider.skills,
-        };
-      };
       const registry = providerRegistry.value;
       const scanned = yield* registry
-        .refreshWorkspaceSnapshot({ instanceId: provider.instanceId, cwd })
-        .pipe(Effect.timeoutOption(input.wait), Effect.orElseSucceed(Option.none));
-      if (Option.isNone(scanned)) {
-        const held = snapshotIn(yield* registry.getProviders);
-        return {
+        .refreshWorkspaceSnapshot({
           instanceId: provider.instanceId,
-          status: "pending",
-          skills: held.snapshot?.skills ?? held.machine,
-        };
+          cwd,
+          ...(input.scanCwd === undefined || input.scanCwd === cwd
+            ? {}
+            : { scanCwd: input.scanCwd }),
+          ...(input.refresh ? { fresh: true, keepOtherInstances: true } : {}),
+        })
+        .pipe(Effect.timeoutOption(input.wait), Effect.orElseSucceed(Option.none));
+      const inventory = yield* registry.workspaceSkillInventory({
+        instanceId: provider.instanceId,
+        cwd,
+      });
+      const held =
+        (yield* registry.getProviders).find(
+          (candidate) => candidate.instanceId === provider.instanceId,
+        )?.skills ?? provider.skills;
+      const list = (
+        status: ActivePromptCatalogInstanceList["status"],
+        skills: ReadonlyArray<ServerProviderSkill>,
+      ) => ({ instanceId: provider.instanceId, status, skills });
+      switch (inventory.outcome) {
+        case "unsupported":
+          return list(held.length === 0 ? "unsupported" : "ready", held);
+        case "current":
+          return list("ready", inventory.snapshot?.skills ?? held);
+        case "stale":
+          return list("stale", inventory.snapshot?.skills ?? held);
+        case "scanning":
+          return list("pending", inventory.snapshot?.skills ?? held);
+        case "failed":
+          return list("failed", held);
+        case "missing":
+          return list(Option.isNone(scanned) ? "pending" : "failed", held);
       }
-      const read = snapshotIn(scanned.value);
-      return read.snapshot === undefined
-        ? { instanceId: provider.instanceId, status: "failed", skills: read.machine }
-        : { instanceId: provider.instanceId, status: "ready", skills: read.snapshot.skills };
     });
 
-    /**
-     * Every enabled instance's list for the folder, read concurrently and merged by skill name.
-     * `held` is a list the caller already read, so that instance is not asked again.
-     */
-    const readCatalog = Effect.fn("ActivePrompts.readCatalog")(function* (
-      cwd: string | null,
-      wait: Duration.Input,
-      held?: {
-        readonly instanceId: ProviderInstanceId;
-        readonly skills: ReadonlyArray<ServerProviderSkill>;
-      },
-    ) {
+    // One physical file is one copy: a folder locator and links resolve to the file they reach.
+    const copyIdentity = Effect.fnUntraced(function* (skill: ServerProviderSkill) {
+      if (!path.isAbsolute(skill.path)) return activePromptLexicalCopyId(skill.path);
+      const cached = copyIdentities.get(skill);
+      if (cached !== undefined) return cached;
+      const located = yield* locateSkillFile(skill.path).pipe(Effect.option);
+      const identity = Option.isSome(located)
+        ? `file:${located.value.real}`
+        : activePromptLexicalCopyId(skill.path);
+      copyIdentities.set(skill, identity);
+      return identity;
+    });
+
+    /** Every enabled instance's list for the folder, read concurrently and merged by skill name. */
+    const readCatalog = Effect.fn("ActivePrompts.readCatalog")(function* (input: {
+      readonly cwd: string | null;
+      readonly wait: Duration.Input;
+      readonly refresh?: boolean;
+    }) {
+      const { cwd } = input;
       if (Option.isNone(providerRegistry)) return mergeActivePromptCatalog([], cwd);
-      const providers = (yield* providerRegistry.value.getProviders).filter(
-        (provider) => provider.enabled,
-      );
-      const discovering = Option.isSome(instanceRegistry)
-        ? new Set(
-            (yield* instanceRegistry.value.listInstances)
-              .filter((instance) => instance.snapshotForCwd !== undefined)
-              .map((instance) => instance.instanceId),
-          )
-        : undefined;
+      const registry = providerRegistry.value;
+      const refresh = input.refresh === true;
+      const enabled = (providers: ReadonlyArray<ServerProvider>) =>
+        providers.filter((provider) => provider.enabled);
+      if (refresh && cwd === null) {
+        // Each machine list once; a slow one keeps refreshing in the registry.
+        yield* Effect.forEach(
+          enabled(yield* registry.getProviders),
+          (provider) =>
+            registry
+              .refreshInstance(provider.instanceId)
+              .pipe(Effect.timeoutOption(input.wait), Effect.ignore),
+          { concurrency: 4, discard: true },
+        );
+      }
+      const providers = enabled(yield* registry.getProviders);
+      const discovering = yield* discoveringInstances();
+      const scanCwd = cwd === null ? undefined : yield* scanDirectory(cwd);
       const lists = yield* Effect.forEach(
         providers,
         (provider) =>
-          provider.instanceId === held?.instanceId
-            ? Effect.succeed({ ...held, status: "ready" as const })
-            : catalogListFor({
-                provider,
-                cwd,
-                discovers: discovering?.has(provider.instanceId),
-                wait,
-              }),
+          catalogListFor({
+            provider,
+            cwd,
+            scanCwd,
+            discovers: discovering?.has(provider.instanceId),
+            wait: input.wait,
+            refresh,
+          }),
         { concurrency: "unbounded" },
       );
-      return mergeActivePromptCatalog(lists, cwd);
+      const identities = new Map<ServerProviderSkill, string>();
+      yield* Effect.forEach(
+        lists.flatMap((list) => list.skills),
+        (skill) => copyIdentity(skill).pipe(Effect.map((id) => void identities.set(skill, id))),
+        { concurrency: 16, discard: true },
+      );
+      return mergeActivePromptCatalog(
+        lists,
+        cwd,
+        (skill) => identities.get(skill) ?? activePromptLexicalCopyId(skill.path),
+      );
     });
 
     const listSkills = Effect.fn("ActivePrompts.listSkills")(
       function* (input: ActivePromptListSkillsInput) {
-        return yield* readCatalog(input.cwd, CATALOG_SCAN_WAIT);
+        return yield* readCatalog({
+          cwd: input.cwd,
+          wait: CATALOG_SCAN_WAIT,
+          refresh: input.refresh === true,
+        });
       },
       Effect.catchCause((cause) =>
         Effect.logWarning("Active prompt skills could not be listed.", { cause }).pipe(
-          Effect.as(mergeActivePromptCatalog([], null)),
+          Effect.andThen(
+            Effect.fail(
+              new ActivePromptSkillError({
+                code: "io_error",
+                detail: "The skills on this environment could not be listed.",
+              }),
+            ),
+          ),
         ),
       ),
     );
@@ -410,7 +500,12 @@ export const layer = Layer.effect(
       if (realInfo.type !== "File") {
         return yield* Effect.fail(`'${file}' is not a regular file.`);
       }
-      return { file, real };
+      // Opaque to clients: the resolved file, and the inode a replacement under its name changes.
+      const fileId = NodeCrypto.createHash("sha256")
+        .update(`${real}\0${Option.getOrElse(realInfo.ino, () => "")}`)
+        .digest("hex")
+        .slice(0, 32);
+      return { file, real, fileId };
     });
 
     const readBytesBounded = (file: string) =>
@@ -434,30 +529,187 @@ export const layer = Layer.effect(
     });
 
     /**
-     * A pin the turn's provider does not list, read from another instance's copy in delivery order.
-     * Only files the registry discovered are opened, never a synthetic skill locator.
+     * The first copy of a catalog entry a turn of `instanceId` can deliver, in delivery order, under
+     * the name its provider lists it as. Only files the registry discovered are opened, never a
+     * synthetic locator nor a file T3 manages; an empty file falls through to the next copy.
      */
-    const resolveElsewhere = Effect.fn("ActivePrompts.resolveElsewhere")(function* (input: {
-      readonly catalog: ActivePromptListSkillsResult;
-      readonly name: string;
-      readonly instanceId: ProviderInstanceId;
-    }) {
-      const key = activePromptSkillKey(input.name);
-      const entry = input.catalog.skills.find((skill) => activePromptSkillKey(skill.name) === key);
-      if (entry === undefined) return { reason: "missing or disabled" } as const;
-      let reason = "missing or disabled";
-      for (const copy of activePromptCatalogDeliveryOrder(entry, input.instanceId)) {
-        if (!path.isAbsolute(copy.path)) continue;
-        const read = yield* readSkillFile(copy.path).pipe(Effect.result);
+    const readForeignCopy = Effect.fn("ActivePrompts.readForeignCopy")(function* (
+      entry: ActivePromptListSkillsResult["skills"][number],
+      instanceId: ProviderInstanceId,
+    ) {
+      let reason: string | undefined;
+      for (const copy of activePromptCatalogDeliveryOrder(entry, instanceId)) {
+        const listing = activePromptCopyListing(copy, instanceId);
+        if (listing === undefined || !path.isAbsolute(listing.path)) continue;
+        const read = yield* readSkillFile(listing.path).pipe(Effect.result);
         if (read._tag === "Failure") {
           reason = String(read.failure);
           continue;
         }
+        if (yield* isInternalPath(read.success.real)) {
+          reason = "is managed by T3 Code";
+          continue;
+        }
+        if (read.success.body === "") {
+          reason ??= "empty";
+          continue;
+        }
         return {
-          prompt: { name: entry.name, path: read.success.file, body: read.success.body },
+          prompt: { name: listing.name, path: read.success.file, body: read.success.body },
         } as const;
       }
-      return { reason } as const;
+      return { reason: reason ?? "missing or disabled" } as const;
+    });
+
+    // Changes when any enabled instance's held list for the folder may have.
+    const inventoryOf = (providers: ReadonlyArray<ServerProvider>, cwd: string | null) =>
+      providers
+        .filter((provider) => provider.enabled)
+        .map((provider) => {
+          const snapshot =
+            cwd === null
+              ? undefined
+              : provider.workspaceSnapshots?.find((candidate) => candidate.cwd === cwd);
+          return [
+            provider.instanceId,
+            provider.checkedAt,
+            snapshot?.checkedAt ?? "",
+            provider.workspaceRescannedAt ?? "",
+          ].join("\0");
+        })
+        .join("\n");
+
+    /**
+     * Pins the turn's provider does not list at all, resolved from the lists other instances hold.
+     * Old lists are used as they are and refreshed by the registry in the background; only an
+     * instance holding no list for the folder is waited for, once until its lists change. Discovery
+     * and reads share one budget, and what resolved before it ran out is kept.
+     */
+    const resolveForeign = Effect.fn("ActivePrompts.resolveForeign")(function* (input: {
+      readonly instanceId: ProviderInstanceId;
+      readonly cwd: string | null;
+      readonly names: ReadonlyArray<string>;
+    }) {
+      const resolved = new Map<string, ResolvedActivePrompt>();
+      const reasons = new Map<string, string>();
+      if (input.names.length === 0 || Option.isNone(providerRegistry)) {
+        for (const name of input.names) {
+          reasons.set(activePromptSkillKey(name), "missing or disabled");
+        }
+        return { resolved, reasons };
+      }
+      const registry = providerRegistry.value;
+      const { cwd } = input;
+      const now = yield* Clock.currentTimeMillis;
+      const held = yield* registry.getProviders;
+      const heldInventory = inventoryOf(held, cwd);
+      const missingKey = (key: string) => JSON.stringify([cwd, key]);
+      const lookup = new Set<string>();
+      for (const name of input.names) {
+        const key = activePromptSkillKey(name);
+        const known = missingPins.get(missingKey(key));
+        if (known !== undefined && known.inventory === heldInventory && known.until > now) {
+          reasons.set(key, "missing or disabled");
+        } else {
+          lookup.add(key);
+        }
+      }
+      if (lookup.size === 0) return { resolved, reasons };
+
+      const instanceKey = (instanceId: ProviderInstanceId) => JSON.stringify([instanceId, cwd]);
+      let providers = held;
+      const discover = Effect.gen(function* () {
+        if (cwd === null) return;
+        const scanCwd = yield* scanDirectory(cwd);
+        const scan = (instanceId: ProviderInstanceId) =>
+          registry.refreshWorkspaceSnapshot({
+            instanceId,
+            cwd,
+            ...(scanCwd === cwd ? {} : { scanCwd }),
+          });
+        const discovering = yield* discoveringInstances();
+        const cold: Array<ServerProvider> = [];
+        for (const provider of held) {
+          if (!provider.enabled || provider.instanceId === input.instanceId) continue;
+          if (discovering !== undefined && !discovering.has(provider.instanceId)) continue;
+          const snapshot = provider.workspaceSnapshots?.find((candidate) => candidate.cwd === cwd);
+          const marker = provider.workspaceRescannedAt ?? "";
+          if (
+            snapshot === undefined &&
+            coldWaits.get(instanceKey(provider.instanceId)) !== marker
+          ) {
+            coldWaits.set(instanceKey(provider.instanceId), marker);
+            backgroundRefreshes.set(instanceKey(provider.instanceId), now);
+            cold.push(provider);
+            continue;
+          }
+          if (snapshot !== undefined && isProviderWorkspaceSnapshotCurrent(snapshot, now)) continue;
+          const last = backgroundRefreshes.get(instanceKey(provider.instanceId));
+          if (last !== undefined && now - last < PROVIDER_WORKSPACE_SNAPSHOT_TTL_MS) continue;
+          backgroundRefreshes.set(instanceKey(provider.instanceId), now);
+          yield* scan(provider.instanceId).pipe(Effect.ignore, Effect.forkIn(serviceScope));
+        }
+        if (cold.length === 0) return;
+        // Claimed by the registry, so a scan outliving this wait still publishes its list.
+        yield* Effect.forEach(cold, (provider) => scan(provider.instanceId).pipe(Effect.ignore), {
+          concurrency: "unbounded",
+          discard: true,
+        }).pipe(Effect.timeoutOption(FIRST_LIST_WAIT));
+        providers = yield* registry.getProviders;
+      });
+      const resolveAll = Effect.gen(function* () {
+        yield* discover;
+        const catalog = mergeActivePromptCatalog(
+          providers
+            .filter((provider) => provider.enabled && provider.instanceId !== input.instanceId)
+            .map((provider) => ({
+              instanceId: provider.instanceId,
+              status: "ready" as const,
+              skills: heldSkills(provider, cwd).filter((skill) =>
+                lookup.has(activePromptSkillKey(skill.name)),
+              ),
+            })),
+          cwd,
+        );
+        for (const key of lookup) {
+          const entry = catalog.skills.find((skill) => activePromptSkillKey(skill.name) === key);
+          if (entry === undefined) {
+            reasons.set(key, "missing or disabled");
+            continue;
+          }
+          const read = yield* readForeignCopy(entry, input.instanceId);
+          if ("prompt" in read) resolved.set(key, read.prompt);
+          else reasons.set(key, read.reason);
+        }
+      });
+      const finished = yield* resolveAll.pipe(Effect.timeoutOption(FOREIGN_RESOLUTION_BUDGET));
+      const inventory = inventoryOf(providers, cwd);
+      for (const key of lookup) {
+        const reason = reasons.get(key);
+        if (reason === "missing or disabled") {
+          missingPins.set(missingKey(key), {
+            inventory,
+            until: now + PROVIDER_WORKSPACE_SNAPSHOT_TTL_MS,
+          });
+        } else if (reason === undefined && !resolved.has(key) && Option.isNone(finished)) {
+          reasons.set(key, "not resolved in time");
+        }
+      }
+      return { resolved, reasons };
+    });
+
+    // The turn's provider and what it lists for the folder, split by how each pin resolves.
+    const ownListing = Effect.fn("ActivePrompts.ownListing")(function* (
+      instanceId: ProviderInstanceId,
+      cwd: string | null,
+      pinned: ReadonlyArray<string>,
+    ) {
+      const listed = yield* skillsFor(instanceId, cwd);
+      const enabled = activePromptSkillsByName(listed);
+      const listedKeys = new Set(listed.map((skill) => activePromptSkillKey(skill.name)));
+      // A name the provider lists only disabled stays off, so it is never looked up elsewhere.
+      const absent = pinned.filter((name) => !listedKeys.has(activePromptSkillKey(name)));
+      return { enabled, absent };
     });
 
     const registeredWorkspace = Effect.fn("ActivePrompts.registeredWorkspace")(function* (
@@ -661,6 +913,16 @@ export const layer = Layer.effect(
       }
     });
 
+    const pullsItself = Effect.fn("ActivePrompts.pullsItself")(function* (
+      instanceId: ProviderInstanceId,
+    ) {
+      if (Option.isNone(providerRegistry)) return false;
+      const provider = (yield* providerRegistry.value.getProviders).find(
+        (candidate) => candidate.instanceId === instanceId,
+      );
+      return provider !== undefined && PULL_ONLY_DRIVERS.has(provider.driver);
+    });
+
     const forTurn = Effect.fn("ActivePrompts.forTurn")(function* (input: ActivePromptsTurnInput) {
       const state = yield* resolveEffectivePins({
         projectId: input.appThread.projectId,
@@ -669,29 +931,27 @@ export const layer = Layer.effect(
         conversationHasEarlierTurns: input.conversationHasEarlierTurns,
       });
       if (state.kind === "none") return undefined;
+      // Their extensions pull the full picture at each agent start; a block here would go unread.
+      if (yield* pullsItself(input.instanceId)) return undefined;
       if (state.kind === "revoke") return renderActivePromptsBlock([]);
-      const listed = yield* skillsFor(input.instanceId, input.cwd);
-      const skills = activePromptSkillsByName(listed);
+      const own = yield* ownListing(input.instanceId, input.cwd, state.pinned);
+      const foreign = yield* resolveForeign({
+        instanceId: input.instanceId,
+        cwd: input.cwd,
+        names: own.absent,
+      });
       const prompts: Array<ResolvedActivePrompt> = [];
       const unavailable: Array<{ readonly skill: string; readonly reason: string }> = [];
       // A skill discovered without a file: only the agent can read it, at its own pull.
       let leftToAgent = false;
-      // Read once, and only when a pin is missing from the turn provider's own list.
-      let catalog: ActivePromptListSkillsResult | undefined;
       for (const name of state.pinned) {
-        const skill = skills.get(activePromptSkillKey(name));
+        const key = activePromptSkillKey(name);
+        const skill = own.enabled.get(key);
         if (skill === undefined) {
-          catalog ??= yield* readCatalog(input.cwd, RESOLUTION_SCAN_WAIT, {
-            instanceId: input.instanceId,
-            skills: listed,
-          });
-          const elsewhere = yield* resolveElsewhere({
-            catalog,
-            name,
-            instanceId: input.instanceId,
-          });
-          if ("reason" in elsewhere) unavailable.push({ skill: name, reason: elsewhere.reason });
-          else if (elsewhere.prompt.body !== "") prompts.push(elsewhere.prompt);
+          const prompt = foreign.resolved.get(key);
+          const reason = foreign.reasons.get(key) ?? "missing or disabled";
+          if (prompt !== undefined) prompts.push(prompt);
+          else if (reason !== "empty") unavailable.push({ skill: name, reason });
           continue;
         }
         if (!path.isAbsolute(skill.path)) {
@@ -728,34 +988,31 @@ export const layer = Layer.effect(
           appThread.worktreePath ??
           Option.getOrUndefined(yield* projects.get(appThread.projectId))?.workspaceRoot ??
           null;
-        const listed = yield* skillsFor(input.instanceId, cwd);
-        const skills = activePromptSkillsByName(listed);
+        const own = yield* ownListing(input.instanceId, cwd, state.pinned);
+        const foreign = yield* resolveForeign({
+          instanceId: input.instanceId,
+          cwd,
+          names: own.absent,
+        });
         const entries: Array<string | ResolvedActivePrompt> = [];
         const unavailable: Array<{ readonly skill: string; readonly reason: string }> = [];
-        let catalog: ActivePromptListSkillsResult | undefined;
         for (const name of state.pinned) {
-          const skill = skills.get(activePromptSkillKey(name));
+          const key = activePromptSkillKey(name);
+          const skill = own.enabled.get(key);
           if (skill !== undefined) {
             entries.push(skill.name);
             continue;
           }
-          catalog ??= yield* readCatalog(cwd, RESOLUTION_SCAN_WAIT, {
-            instanceId: input.instanceId,
-            skills: listed,
-          });
-          const elsewhere = yield* resolveElsewhere({
-            catalog,
-            name,
-            instanceId: input.instanceId,
-          });
-          if ("reason" in elsewhere) {
-            unavailable.push({ skill: name, reason: elsewhere.reason });
-          } else if (elsewhere.prompt.body !== "") {
+          const prompt = foreign.resolved.get(key);
+          const reason = foreign.reasons.get(key) ?? "missing or disabled";
+          if (prompt !== undefined) {
             // Past this the renderer cuts the body anyway, with the same note.
             entries.push({
-              ...elsewhere.prompt,
-              body: elsewhere.prompt.body.slice(0, ACTIVE_PROMPT_SKILL_MAX_CHARS + 1),
+              ...prompt,
+              body: prompt.body.slice(0, ACTIVE_PROMPT_SKILL_MAX_CHARS + 1),
             });
+          } else if (reason !== "empty") {
+            unavailable.push({ skill: name, reason });
           }
         }
         yield* reportUnavailable(input.threadId, input.instanceId, unavailable);
@@ -878,6 +1135,7 @@ export const layer = Layer.effect(
         body: file.body,
         truncated: file.truncated,
         ...(file.revision !== undefined ? { revision: file.revision } : {}),
+        fileId: file.fileId,
       } satisfies ActivePromptReadSkillResult;
     });
 
@@ -894,6 +1152,49 @@ export const layer = Layer.effect(
       );
     };
 
+    /**
+     * Under the mutation lock: the file the name resolves to now is the one the caller read. Without
+     * an expected identity, an older client's request acts on the current file, as before.
+     */
+    const requireSameFile = Effect.fn("ActivePrompts.requireSameFile")(function* (
+      target: { readonly skill: ServerProviderSkill; readonly file: string },
+      expectedFileId: string | undefined,
+    ) {
+      if (expectedFileId === undefined) return;
+      const current = yield* locateSkillFile(target.skill.path).pipe(Effect.option);
+      if (Option.isNone(current) || current.value.fileId !== expectedFileId) {
+        return yield* new ActivePromptSkillError({
+          code: "conflict",
+          detail: `Skill '${target.skill.name}' now resolves to a different file than the one shown. Reload it first.`,
+        });
+      }
+    });
+
+    /**
+     * Whether an enabled provider still lists the name after a delete, from the lists held now
+     * and without scanning. Any list not current leaves it unknown, so a client keeps the pin.
+     */
+    const remainingAfterDelete = Effect.fn("ActivePrompts.remainingAfterDelete")(function* (
+      cwd: string | null,
+      name: string,
+    ) {
+      if (Option.isNone(providerRegistry)) return "unknown" as const;
+      const registry = providerRegistry.value;
+      const key = activePromptSkillKey(name);
+      let settled = true;
+      for (const provider of yield* registry.getProviders) {
+        if (!provider.enabled) continue;
+        if (activePromptSkillsByName(heldSkills(provider, cwd)).has(key)) return "some" as const;
+        if (cwd === null) continue;
+        const inventory = yield* registry.workspaceSkillInventory({
+          instanceId: provider.instanceId,
+          cwd,
+        });
+        if (inventory.outcome !== "current" && inventory.outcome !== "unsupported") settled = false;
+      }
+      return settled ? ("none" as const) : ("unknown" as const);
+    });
+
     const writeSkill = Effect.fn("ActivePrompts.writeSkill")(function* (
       input: ActivePromptWriteSkillInput,
     ) {
@@ -906,6 +1207,7 @@ export const layer = Layer.effect(
       }
       const target = yield* resolveSkillForChange(input);
       yield* Effect.gen(function* () {
+        yield* requireSameFile(target, input.expectedFileId);
         const current = decodeSkillBytes(
           yield* readBytesBounded(target.real).pipe(
             Effect.mapError(ioError(`Could not read '${target.file}'`)),
@@ -1068,6 +1370,7 @@ export const layer = Layer.effect(
         });
       }
       yield* Effect.gen(function* () {
+        yield* requireSameFile(target, input.expectedFileId);
         yield* fileSystem
           .remove(target.real)
           .pipe(Effect.mapError(ioError(`Failed to delete '${target.file}'`)));
@@ -1087,7 +1390,18 @@ export const layer = Layer.effect(
         changedFile: target.real,
         workspace: target.workspace,
       });
-      return { deleted: true, filePath: target.file } satisfies ActivePromptDeleteSkillResult;
+      const remaining = yield* remainingAfterDelete(input.cwd, target.skill.name).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("Could not tell what still lists a deleted skill.", { cause }).pipe(
+            Effect.as("unknown" as const),
+          ),
+        ),
+      );
+      return {
+        deleted: true,
+        filePath: target.file,
+        remaining,
+      } satisfies ActivePromptDeleteSkillResult;
     });
 
     return ActivePrompts.of({

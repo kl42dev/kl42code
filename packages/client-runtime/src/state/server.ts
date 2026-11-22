@@ -2073,7 +2073,9 @@ export function createServerEnvironmentAtoms<R, E>(
       tag: WS_METHODS.activePromptsListSkills,
       concurrency: {
         mode: "singleFlight",
-        key: ({ environmentId, input }) => JSON.stringify([environmentId, input.cwd]),
+        // A refresh rereads the lists, so it never joins a plain read already running.
+        key: ({ environmentId, input }) =>
+          JSON.stringify([environmentId, input.cwd, input.refresh === true]),
       },
     }),
     readThreadInstructions: createEnvironmentRpcCommand(runtime, {

@@ -1,5 +1,6 @@
 import "~/index.css";
 import {
+  type ActivePromptListSkillsResult,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
   ProjectId,
@@ -26,6 +27,12 @@ const state = vi.hoisted(() => ({
   updateSettingsCalls: [] as Array<unknown>,
   writeSkillCalls: [] as Array<{ skillName: string; expectedRevision: string; content: string }>,
   createSkillCalls: [] as Array<{ name: string; scope: string; body: string }>,
+  catalogCapability: false,
+  extraProviders: [] as Array<Record<string, unknown>>,
+  readSkillCalls: [] as Array<{ instanceId: string; skillName: string }>,
+  catalogAnswer: undefined as
+    | { promise: Promise<unknown>; resolve: (value: unknown) => void }
+    | undefined,
 }));
 
 function setup(overrides?: {
@@ -68,6 +75,10 @@ function setup(overrides?: {
   state.updateSettingsCalls = [];
   state.writeSkillCalls = [];
   state.createSkillCalls = [];
+  state.catalogCapability = false;
+  state.extraProviders = [];
+  state.readSkillCalls = [];
+  state.catalogAnswer = undefined;
 }
 
 vi.mock(import("~/state/entities"), () => ({
@@ -84,7 +95,11 @@ vi.mock(import("~/state/entities"), () => ({
         environmentId,
         {
           environment: {
-            capabilities: { activePrompts: true, activePromptsManage: true },
+            capabilities: {
+              activePrompts: true,
+              activePromptsManage: true,
+              activePromptsCatalog: state.catalogCapability,
+            },
           },
           settings: {
             ...DEFAULT_SERVER_SETTINGS,
@@ -118,6 +133,7 @@ vi.mock(import("~/state/environments"), () => ({
             slashCommands: [],
             skills: state.skills,
           },
+          ...state.extraProviders,
         ],
       ],
     ])) as never,
@@ -139,15 +155,27 @@ vi.mock(import("~/state/threads"), (() => ({
   threadEnvironment: { setActivePrompts: "setActivePrompts" },
 })) as never);
 
-vi.mock(import("~/state/server"), (() => ({
-  serverEnvironment: {
-    updateSettings: "updateSettings",
-    readActivePromptSkill: "readActivePromptSkill",
-    writeActivePromptSkill: "writeActivePromptSkill",
-    createActivePromptSkill: "createActivePromptSkill",
-    deleteActivePromptSkill: "deleteActivePromptSkill",
-  },
-})) as never);
+vi.mock(import("~/state/server"), (async () => {
+  const Effect = await import("effect/Effect");
+  return {
+    serverEnvironment: {
+      // A real command, so the catalog flows through the shared atom as in the app.
+      listActivePromptSkills: {
+        label: "list",
+        run: () =>
+          Effect.promise(() => {
+            state.catalogAnswer ??= Promise.withResolvers<unknown>();
+            return state.catalogAnswer.promise;
+          }),
+      },
+      updateSettings: "updateSettings",
+      readActivePromptSkill: "readActivePromptSkill",
+      writeActivePromptSkill: "writeActivePromptSkill",
+      createActivePromptSkill: "createActivePromptSkill",
+      deleteActivePromptSkill: "deleteActivePromptSkill",
+    },
+  };
+}) as never);
 
 vi.mock(import("~/state/use-atom-command"), () => ({
   useAtomCommand: ((command: unknown) => async (target: { input: Record<string, unknown> }) => {
@@ -161,7 +189,9 @@ vi.mock(import("~/state/use-atom-command"), () => ({
     }
     if (command === "readActivePromptSkill") {
       const name = String(target.input.skillName);
-      const entry = state.skillBodies[name];
+      state.readSkillCalls.push({ instanceId: String(target.input.instanceId), skillName: name });
+      const entry =
+        state.skillBodies[`${String(target.input.instanceId)}:${name}`] ?? state.skillBodies[name];
       if (!entry) {
         return {
           _tag: "Success",
@@ -308,4 +338,113 @@ it("shows clear Off/On status, previews and edits content, and manages defaults 
       },
     },
   ]);
+});
+
+it("lists every provider's skills on all tabs once the server answers, and reads the copy picked", async () => {
+  await page.viewport(1200, 800);
+  setup({ threadPins: ["review"] });
+  const codex = ProviderInstanceId.make("codex");
+  state.catalogCapability = true;
+  state.extraProviders = [
+    {
+      instanceId: codex,
+      driver: ProviderDriverKind.make("codex"),
+      enabled: true,
+      installed: true,
+      status: "ready",
+      auth: { status: "authenticated" },
+      checkedAt: "2026-11-22T00:00:00.000Z",
+      models: [],
+      slashCommands: [],
+      skills: [],
+    },
+  ];
+  state.skillBodies = {
+    ...state.skillBodies,
+    "codex:review": {
+      raw: "Personal review.",
+      body: "Personal review.",
+      filePath: "/home/.agents/skills/review/SKILL.md",
+    },
+  };
+  const listing = (id: ProviderInstanceId, name: string, path: string) => ({
+    instanceId: id,
+    name,
+    path,
+    enabled: true,
+  });
+  const copy = (
+    id: ProviderInstanceId,
+    name: string,
+    path: string,
+    scope: "project" | "personal",
+  ) => ({
+    origin: "provider" as const,
+    id: `file:${path}`,
+    path,
+    scope,
+    enabled: true,
+    instanceIds: [id],
+    listings: [listing(id, name, path)],
+  });
+  const answer: ActivePromptListSkillsResult = {
+    skills: [
+      {
+        name: "personal-only",
+        copies: [
+          copy(codex, "personal-only", "/home/.agents/skills/personal-only/SKILL.md", "personal"),
+        ],
+      },
+      {
+        name: "review",
+        copies: [
+          copy(codex, "review", "/home/.agents/skills/review/SKILL.md", "personal"),
+          copy(instanceId, "review", "/repo/.claude/skills/review/SKILL.md", "project"),
+        ],
+      },
+    ],
+    instances: [
+      { instanceId, status: "ready" },
+      { instanceId: codex, status: "ready" },
+    ],
+  };
+  await using screen = await render(
+    <ActivePromptsControl
+      environmentId={environmentId}
+      threadId={threadId}
+      projectId={projectId}
+      projectName="Demo"
+      gitCwd="/repo"
+    />,
+    { router: false },
+  );
+  await userEvent.click(screen.getByRole("button", { name: "Active prompts" }));
+  // Before the answer the client's own lists stand in, still loading.
+  await expect.element(page.getByText(/still loading/)).toBeVisible();
+  expect(page.getByText("personal-only").elements()).toHaveLength(0);
+
+  await act(async () => {
+    state.catalogAnswer?.resolve(answer);
+  });
+  await expect.element(page.getByText("Skills from 2 providers")).toBeVisible();
+  // A skill only Codex lists reaches this Claude thread through T3.
+  await expect.element(page.getByText("personal-only")).toBeVisible();
+  // The thread's own copy is shown first, read through its own provider.
+  await expect.element(page.getByText("Copies (2)")).toBeVisible();
+  await vi.waitFor(() =>
+    expect(state.readSkillCalls.at(-1)).toEqual({ instanceId, skillName: "review" }),
+  );
+
+  // Picking the other copy reads that file through the provider listing it.
+  await userEvent.click(page.getByRole("button", { name: /\/home\/\.agents\/skills\/review/ }));
+  await vi.waitFor(() =>
+    expect(state.readSkillCalls.at(-1)).toEqual({ instanceId: codex, skillName: "review" }),
+  );
+  await expect.element(page.getByTestId("markdown-preview")).toHaveTextContent("Personal review.");
+
+  // Defaults tabs list the same environment catalog.
+  for (const tab of [/Project defaults/, /Environment defaults/]) {
+    await userEvent.click(page.getByRole("tab", { name: tab }));
+    await expect.element(page.getByRole("option", { name: /personal-only/ })).toBeVisible();
+  }
 });
