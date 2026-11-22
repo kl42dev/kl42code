@@ -76,19 +76,31 @@ WS OMP installation and update use the existing provider's Update action. The
 destination host needs Python 3.12+ and GitHub CLI authenticated for the private
 artifact repository. First adoption changes only that instance's binary path;
 open OMP sessions defer this step. Existing configuration, environment variables,
-credentials and session directories are retained. Subsequent updates keep a
-stable launcher under `<T3 home>/runtime/ws-omp/omp`. Its `update`, `check` and
-`rollback` commands use only the private channel; there is no upstream fallback.
+credentials and session directories are retained.
 
-Publish `ws-omp-channel.json` on the `ws-channel` release with `schemaVersion: 1`,
-the fork `version` (for example `18.18.3-ws.900003.1`), immutable `releaseTag`,
+Keep the OMP 18 pointer at `ws-omp-channel.json` on the private `ws-channel`
+release. T3 servers with OMP form support look for `ws-omp-channel-19.json` on
+that same release and use `<T3 home>/runtime/ws-omp/omp-bridge`. Legacy servers
+continue to use `<T3 home>/runtime/ws-omp/omp`. Each channel accepts its own OMP
+major. An unpublished 19 pointer leaves the current provider selection available.
+
+Both pointers use `schemaVersion: 1`, the fork `version` (for example
+`19.1.0-ws.900010.1`), immutable `releaseTag`,
 `ompCommit`, `t3Commit`, and `archives`. Each archive specifies `platform`
 (`darwin-arm64` or `linux-x64`), `file`, `sha256`, and `bytes`. Archives contain the
 dist files at their root, including executable `omp`; symlinks and special files
 are rejected. Retain companion files and executable permissions. Apply
 `scripts/ws-omp-build-overlay.py` only to a disposable exact-pin build checkout
-before compilation; record its before/after hashes. The overlay disables the
-raw executable's public startup checks and interactive/background self-update.
+before compilation and record its output. The overlay disables the raw
+executable's public update paths and makes Linux OMP 19 reserve the legacy
+socket for the lifetime of its OFD lock.
+
+Wait for OMP sessions and the daemon to exit before a major switch. A verified
+archive can be staged while activation is deferred. To revert a bridge provider
+to 18, run `<T3 home>/runtime/ws-omp/omp-bridge rollback --legacy` on the server
+host. It uses the installed OMP 18 receipt, even after a second 19 update makes
+the previous bridge receipt another 19 version. The plain `rollback` command
+uses the previous bridge receipt. Verify OMP 18 before reverting the T3 server.
 
 For Linux native builds hosted on macOS, also apply
 `scripts/ws-omp-linux-overlay.py` before Bazel runs. It verifies the OMP pin and
