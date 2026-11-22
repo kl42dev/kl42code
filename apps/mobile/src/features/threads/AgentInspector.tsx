@@ -1,3 +1,4 @@
+import { deadlineAfter } from "@t3tools/client-runtime/clock";
 import type { LinkedThreadTarget } from "@t3tools/client-runtime/linked-thread";
 import {
   linkedAgentPanelNote,
@@ -16,6 +17,7 @@ import { Button } from "../../components/ui/Button";
 import * as Dialog from "../../components/ui/Dialog";
 import { IconButton } from "../../components/ui/IconButton";
 import { ScreenScrollView } from "../../components/ui/ScreenScrollView";
+import { useDeadlinePassed } from "../../lib/clock";
 import { tryCopyTextWithHaptic } from "../../lib/copyTextWithHaptic";
 import { useLinkedAgentPanel, useMobileAgentPanel } from "./agentPanel.logic";
 
@@ -39,10 +41,15 @@ function InspectorSection(props: {
 
 function CopySessionId({ value }: { readonly value: string }) {
   const gt = useGT();
-  const [copied, setCopied] = useState(false);
+  const [copiedUntil, setCopiedUntil] = useState<number | null>(null);
+  const expired = useDeadlinePassed(copiedUntil);
+  const copied = copiedUntil !== null && !expired;
   const copy = async () => {
-    if (await tryCopyTextWithHaptic(value, { target: "native session ID" })) setCopied(true);
-    else Dialog.alert(gt("Could not copy session ID"));
+    if (await tryCopyTextWithHaptic(value, { target: "native session ID" })) {
+      setCopiedUntil(deadlineAfter(1_200));
+    } else {
+      Dialog.alert(gt("Could not copy session ID"));
+    }
   };
   return (
     <IconButton
