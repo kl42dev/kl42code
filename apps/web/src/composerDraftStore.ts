@@ -2456,7 +2456,8 @@ export function partializeComposerDraftStoreState(
       draft.environmentContexts.length === 0 &&
       draft.replyTo === null &&
       !hasModelData &&
-      draft.runtimeMode === null
+      draft.runtimeMode === null &&
+      draft.deliveryMode === null
     ) {
       continue;
     }

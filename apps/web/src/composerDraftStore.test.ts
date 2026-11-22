@@ -699,6 +699,25 @@ describe("composerDraftStore context persistence", () => {
 
   beforeEach(resetComposerDraftStore);
 
+  it("restores an empty delivery override after clearing the content and switching threads", () => {
+    const other = scopeThreadRef(OTHER_TEST_ENVIRONMENT_ID, threadRef.threadId);
+    const store = useComposerDraftStore.getState();
+    store.setDeliveryMode(threadRef, "restart");
+    store.setPrompt(threadRef, "an unsent follow-up");
+    store.clearComposerContent(threadRef);
+    store.setPrompt(other, "a different draft");
+    expect(store.getComposerDraft(threadRef)?.deliveryMode).toBe("restart");
+    expect(store.getComposerDraft(other)?.deliveryMode).toBeNull();
+
+    const persisted = partializeComposerDraftStoreState(useComposerDraftStore.getState());
+    const reloaded = useComposerDraftStore.persist.getOptions().merge!(
+      JSON.parse(JSON.stringify(persisted)),
+      useComposerDraftStore.getInitialState(),
+    );
+    expect(reloaded.draftsByThreadKey[scopedThreadKey(threadRef)]?.deliveryMode).toBe("restart");
+    expect(reloaded.draftsByThreadKey[scopedThreadKey(other)]?.deliveryMode).toBeNull();
+  });
+
   it("preserves snapshots and inline positions through repeated persistence and hydration", () => {
     const terminal = {
       ...makeTerminalContext({ id: "checkout-console" }),
