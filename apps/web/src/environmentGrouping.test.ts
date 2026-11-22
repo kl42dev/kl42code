@@ -10,7 +10,9 @@ import {
   buildSidebarProjectSnapshots,
   resolveSidebarProjectScopeKey,
   getSidebarProjectSettingsKey,
+  getSidebarProjectSettingsSearch,
 } from "./sidebarProjectGrouping";
+import { resolveSettingsScope } from "./components/settings/settingsScope";
 import type { Project } from "./types";
 
 const primaryEnvironmentId = EnvironmentId.make("env-primary");
@@ -83,6 +85,58 @@ describe("environment grouping", () => {
         projectId: remote.id,
       }),
     ).toBe(settingsGroups[1]?.projectKey);
+  });
+
+  it.each([
+    { name: "a checkout beside a sibling on its machine", target: 1 },
+    { name: "a No project thread on another machine", target: 3 },
+  ])("opens a thread's Project settings on exactly its checkout: $name", ({ target }) => {
+    const projects = [
+      makeProject({ repositoryIdentity, workspaceRoot: "/work/shared-repo" }),
+      makeProject({
+        id: ProjectId.make("project-2"),
+        repositoryIdentity,
+        workspaceRoot: "/work/shared-repo-2",
+      }),
+      makeProject({ title: "No project", id: ProjectId.make("scratch"), isScratch: true }),
+      makeProject({
+        title: "No project",
+        id: ProjectId.make("remote-scratch"),
+        environmentId: remoteEnvironmentId,
+        workspaceRoot: "/remote/scratch",
+        isScratch: true,
+      }),
+    ];
+    const input = {
+      projects,
+      settings: defaultGroupingSettings,
+      primaryEnvironmentId,
+      resolveEnvironmentLabel: () => null,
+    };
+    const thread = projects[target]!;
+    const ref = { environmentId: thread.environmentId, projectId: thread.id };
+    const sidebarGroup = buildSidebarProjectSnapshots({
+      ...input,
+      groupScratchProjects: true,
+    }).find((group) => group.memberProjects.some((member) => member.id === thread.id))!;
+    expect(sidebarGroup.memberProjects).toHaveLength(2);
+    const search = getSidebarProjectSettingsSearch(
+      sidebarGroup,
+      defaultGroupingSettings,
+      projects,
+      ref,
+    );
+    const environments = [
+      { environmentId: primaryEnvironmentId, label: "Primary" },
+      { environmentId: remoteEnvironmentId, label: "Remote" },
+    ];
+    expect(
+      resolveSettingsScope(search, buildSidebarProjectSnapshots(input), environments),
+    ).toMatchObject({
+      kind: "checkout",
+      checkout: { id: thread.id },
+      members: [{ id: thread.id }],
+    });
   });
 
   it.each(["repository", "repository_path"] as const)(

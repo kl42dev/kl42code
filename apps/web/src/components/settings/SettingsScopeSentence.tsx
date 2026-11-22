@@ -57,6 +57,9 @@ export const SETTINGS_DEVICE_ONLY_PATHS: ReadonlySet<string> = new Set([
   "/settings/connections",
   // Access picks its environment on the page itself.
   "/settings/access",
+  "/settings/ws-connect",
+  // Library is account-wide; its link to a project's Library keeps the scope in the URL.
+  "/settings/library",
   "/settings/about",
 ]);
 

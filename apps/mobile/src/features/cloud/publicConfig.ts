@@ -83,6 +83,10 @@ export function hasCloudPublicConfig(): boolean {
   return Boolean(config.clerk.publishableKey && config.clerk.jwtTemplate && config.relay.url);
 }
 
+export function hasWsConnectPublicConfig(): boolean {
+  return resolveCloudPublicConfig().wsConnect !== null;
+}
+
 export function hasConnectRegistryPublicConfig(): boolean {
   return Boolean(resolveCloudPublicConfig().wsConnect?.url) || hasCloudPublicConfig();
 }

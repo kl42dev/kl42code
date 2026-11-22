@@ -5,7 +5,11 @@ import type {
   SidebarProjectGroupMember,
   SidebarProjectSnapshot,
 } from "../../sidebarProjectGrouping";
-import { resolveSettingsScope, validateSettingsScopeSearch } from "./settingsScope";
+import {
+  projectSettingsSearchFor,
+  resolveSettingsScope,
+  validateSettingsScopeSearch,
+} from "./settingsScope";
 
 const laptopId = EnvironmentId.make("laptop");
 const serverId = EnvironmentId.make("server");
@@ -71,6 +75,39 @@ describe("settings scope search", () => {
       members: [],
       environmentIds: [],
     });
+  });
+});
+
+describe("project settings search for a thread's project", () => {
+  it.each([
+    {
+      name: "a checkout sharing its environment with a grouped sibling",
+      project: second,
+      key: "t3code",
+    },
+    { name: "a same-named project on another environment", project: other, key: "other" },
+    { name: "a grouped checkout on another environment", project: third, key: "t3code" },
+  ])("opens exactly the owning checkout: $name", ({ project, key }) => {
+    const search = projectSettingsSearchFor(groups, {
+      environmentId: project.environmentId,
+      projectId: project.id,
+    });
+    expect(search).toEqual({
+      project: key,
+      machine: project.environmentId,
+      checkout: project.physicalProjectKey,
+    });
+    expect(resolveSettingsScope(search!, groups, environments)).toMatchObject({
+      kind: "checkout",
+      checkout: project,
+      members: [project],
+    });
+  });
+
+  it("offers no target for a project this client does not know", () => {
+    expect(
+      projectSettingsSearchFor(groups, { environmentId: laptopId, projectId: other.id }),
+    ).toBeNull();
   });
 });
 

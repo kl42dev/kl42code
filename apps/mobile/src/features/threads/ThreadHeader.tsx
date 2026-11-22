@@ -1,4 +1,5 @@
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+import type { ScopedProjectRef } from "@t3tools/contracts";
 
 import { useGT, useMessages } from "gt-react-native";
 
@@ -17,6 +18,7 @@ import {
 } from "./ThreadGitControls";
 import { useThreadHeaderTitle } from "./ThreadHeaderTitle";
 import { useThreadActivePromptsMenu } from "./useThreadActivePromptsMenu";
+import { useThreadProjectHeaderItems } from "./useThreadProjectHeaderItems";
 
 export function ThreadHeader(props: {
   readonly title: string;
@@ -26,6 +28,8 @@ export function ThreadHeader(props: {
   readonly gitControls: ThreadGitControlsProps;
   readonly onReturnToThread?: () => void;
   readonly draft?: boolean;
+  /** The project the thread or draft belongs to; null for one this client can't place. */
+  readonly projectRef: ScopedProjectRef | null;
   readonly hasThreadCwd: boolean;
   /** A saved thread's folder; drafts have no pins. */
   readonly threadCwd?: string | null;
@@ -43,20 +47,24 @@ export function ThreadHeader(props: {
     thread: props.thread,
     cwd: props.threadCwd ?? null,
   });
+  const project = useThreadProjectHeaderItems(props.projectRef);
   const filesVisible = props.inspectorMode === "files" && panes.auxiliaryPaneVisible;
-  const actions: AppBarAction[] = props.hasThreadCwd
-    ? [
-        {
-          accessibilityLabel: filesVisible ? gt("Close files") : gt("Open files"),
-          icon: "folder",
-          selected: filesVisible,
-          disabled: !props.gitControls.canOpenFiles,
-          separateBackground: false,
-          onPress: filesVisible ? toggleAuxiliaryPane : props.onOpenFilesInspector,
-        },
-      ]
-    : [];
-  const menus = [gitMenu, terminalMenu, activePromptsMenu].filter(
+  const actions: AppBarAction[] = [
+    ...(props.hasThreadCwd
+      ? [
+          {
+            accessibilityLabel: filesVisible ? gt("Close files") : gt("Open files"),
+            icon: "folder" as const,
+            selected: filesVisible,
+            disabled: !props.gitControls.canOpenFiles,
+            separateBackground: false,
+            onPress: filesVisible ? toggleAuxiliaryPane : props.onOpenFilesInspector,
+          },
+        ]
+      : []),
+    ...(project.action ? [project.action] : []),
+  ];
+  const menus = [gitMenu, terminalMenu, activePromptsMenu, project.menu].filter(
     (menu): menu is AppBarMenu => menu !== null,
   );
   const { titleContent, customSnoozeSheet } = useThreadHeaderTitle(props);

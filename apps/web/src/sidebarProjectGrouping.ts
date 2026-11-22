@@ -94,6 +94,24 @@ export function getSidebarProjectSettingsKey(
   );
 }
 
+/** A thread's Project settings: its own checkout on its machine, not every checkout of the project. */
+export function getSidebarProjectSettingsSearch(
+  group: SidebarProjectSnapshot,
+  settings: ProjectGroupingSettings,
+  projects: ReadonlyArray<Project>,
+  projectRef: ScopedProjectRef,
+) {
+  const member = group.memberProjects.find(
+    (candidate) =>
+      candidate.environmentId === projectRef.environmentId && candidate.id === projectRef.projectId,
+  );
+  return {
+    project: getSidebarProjectSettingsKey(group, settings, projects, projectRef),
+    machine: projectRef.environmentId,
+    checkout: member?.physicalProjectKey,
+  };
+}
+
 export function resolveSidebarProjectScopeKey(input: {
   readonly groups: ReadonlyArray<SidebarProjectSnapshot>;
   readonly key: string | null;

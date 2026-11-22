@@ -12963,5 +12963,13 @@
   "b8a1d8674e96010b": "Minsta längd {length}",
   "ae7e9a12d7c3ab51": "Största längd {length}",
   "8bee8e20b85d2177": "Format {pattern}",
-  "29ea79cb3aeabe1a": "Svar"
+  "29ea79cb3aeabe1a": "Svar",
+  "9e9b9fed98451626": "Paket som publicerats i ditt privata bibliotek eller teambibliotek visas under Connect-registret.",
+  "6b82a59fb04d2c5a": "Logga in för att använda Connect-registret och teambiblioteket.",
+  "0b6fe0d5ed0e5ce1": "Öppna projektbibliotek",
+  "f8a4356455c55664": "Öppna WS Connect",
+  "569571a2b12ca3fe": "Bibliotek",
+  "b853b52965361081": "Projektbibliotek",
+  "dde9696b17d4af57": "Projekt",
+  "15a6942a08f2a3d8": "Importerade revisioner lagras i varje miljös bibliotek. Välj ett projekts revisioner under Projekt → Agentfunktioner; en arbetskopias t3.json kan fästa egna."
 }

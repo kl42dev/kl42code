@@ -18,6 +18,7 @@ import { rootStackState, type RootStackNavigation } from "../../../lib/root-stac
 import { workspaceRoutesOf } from "../workspace-overlay-routes";
 import type { WorkspaceSelections } from "../../../persistence/mobile-preferences";
 import { appAtomRegistry } from "../../../state/atom-registry";
+import { hasWsConnectPublicConfig } from "../../cloud/publicConfig";
 import { environmentPresentations } from "../../../state/presentation";
 import {
   environmentThreadShells,
@@ -114,6 +115,9 @@ function environmentRemoved(environmentId: string) {
  * snapshot has loaded without it. Before it loads there is nothing to contradict it.
  */
 export const workspaceSelectionCheck: WorkspaceSelectionCheck = {
+  get wsConnectConfigured() {
+    return hasWsConnectPublicConfig();
+  },
   thread: (selection) => {
     if (environmentRemoved(selection.environmentId)) return false;
     const environmentId = selection.environmentId as EnvironmentId;
@@ -140,7 +144,9 @@ export function workspaceHasColumns() {
 
 /** The Settings page a bare `settings` link opens beside the list when there are columns. */
 export function settingsLinkPage() {
-  return REMEMBERS && workspaceHasColumns() ? rememberedSettingsPage(selections) : undefined;
+  return REMEMBERS && workspaceHasColumns()
+    ? rememberedSettingsPage(selections, workspaceSelectionCheck.wsConnectConfigured)
+    : undefined;
 }
 
 /**

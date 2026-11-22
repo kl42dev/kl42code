@@ -1043,6 +1043,10 @@ function ThreadRouteContent(
             props.inspectorPresentation ? null : (
               <ThreadHeader
                 thread={selectedThread}
+                projectRef={{
+                  environmentId: selectedThread.environmentId,
+                  projectId: selectedThread.projectId,
+                }}
                 title={selectedThread.title}
                 subtitle={threadStatusLabel ?? headerSubtitle}
                 gitControls={threadGitControlProps}

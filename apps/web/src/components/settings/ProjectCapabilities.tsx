@@ -17,6 +17,7 @@ import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { SettingsSection } from "./settingsLayout";
+import { useSearchableSetting } from "./settingsSearch";
 
 export function ProjectCapabilities({
   members,
@@ -28,9 +29,10 @@ export function ProjectCapabilities({
   }>;
 }) {
   const gt = useGT();
+  const searchableSetting = useSearchableSetting();
   const { environments } = useEnvironments();
   return (
-    <SettingsSection title={gt("Agent capabilities")}>
+    <SettingsSection id={searchableSetting("project-library").id} title={gt("Agent capabilities")}>
       <p className="px-4 py-3 text-sm text-muted-foreground">
         {gt(
           "Inspect skills already exposed to this project. Discovery does not prove that a running session has loaded them.",

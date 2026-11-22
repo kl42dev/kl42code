@@ -12,14 +12,14 @@ import { View } from "react-native";
 import { AppText as Text, AppTextInput } from "../../../components/ui/AppText";
 import { Button } from "../../../components/ui/Button";
 import { I18nProvider } from "../../../i18n/I18nProvider";
-import { resolveCloudPublicConfig } from "../../cloud/publicConfig";
+import { hasWsConnectPublicConfig } from "../../cloud/publicConfig";
 import { wsConnectController } from "../../cloud/wsConnect";
 import { SettingsSection } from "./SettingsSection";
 import { TeamHostManagement } from "./TeamHostManagement";
 import { TeamHostMemberPanel } from "./TeamHostMemberPanel";
 
 export function WsConnectAccountSettings() {
-  if (!resolveCloudPublicConfig().wsConnect) return null;
+  if (!hasWsConnectPublicConfig()) return null;
   return (
     <I18nProvider>
       <AccountSection />

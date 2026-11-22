@@ -1,4 +1,4 @@
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId, ScopedProjectRef } from "@t3tools/contracts";
 import { msg } from "gt-react";
 
 import type {
@@ -54,6 +54,26 @@ export function validateSettingsScopeSearch(raw: Record<string, unknown>): Setti
     ...(machine === undefined ? {} : { machine }),
     ...(checkout === undefined ? {} : { checkout }),
   };
+}
+
+/** Matched by ref, never by name: same-named projects and grouped checkouts stay apart. */
+export function projectSettingsSearchFor(
+  groups: readonly SidebarProjectSnapshot[],
+  ref: ScopedProjectRef,
+): Required<SettingsScopeSearch> | null {
+  for (const group of groups) {
+    const member = group.memberProjects.find(
+      (candidate) =>
+        candidate.environmentId === ref.environmentId && candidate.id === ref.projectId,
+    );
+    if (member)
+      return {
+        project: group.projectKey,
+        machine: member.environmentId,
+        checkout: member.physicalProjectKey,
+      };
+  }
+  return null;
 }
 
 /** An unavailable selection never broadens a subsequent write. */
