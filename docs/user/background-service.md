@@ -77,6 +77,9 @@ Sign in again if the destination uses a different provider home. Copy project
 folders and their Git history separately. Keep backups somewhere you can
 reach if the source disk fails.
 
+For backup size limits and a scratch restore drill, see the
+[backup and restore runbook](../operations/backup-restore.md#one-t3-environment).
+
 ## Local network access
 
 A new service answers only on this machine. Other devices reach it through

@@ -1,0 +1,221 @@
+# WS backup and restore runbook
+
+Use this runbook for the self-hosted WS Connect relay and for individual T3 Code
+environments. Keep encrypted copies off the source host. Store the decryption
+credentials separately, where a maintainer can retrieve them if that host is lost.
+
+## WS Connect relay
+
+The archive contains the entire dedicated PostgreSQL database, including accounts,
+password hashes, sessions, Library registry data, Team Host enrollments and grants,
+and the migration ledger. It also contains the Ed25519 Team Host signing key,
+the configured issuer, listener, and trusted proxy settings, and a manifest
+with table counts and checksums. Provision database
+roles and credentials, TLS and proxy configuration, DNS, and filesystem paths
+separately. Back up each T3 environment separately.
+
+Keep the original signing key and HTTPS issuer when replacing a relay. Team Hosts
+pin that key and issuer. If you lose the key, the database can still contain accounts
+and Library data, but Team Host access has to be rebuilt. Disable the old
+enrollments, unenroll the hosts locally, enroll them again, and recreate grants.
+
+### Schedule backups
+
+Run relay commands from `infra/relay` in a checkout with the relay migrations and
+installed dependencies. The backup script uses Bash, Node, tar, age, and PostgreSQL
+client tools. Use a relay checkout with the PostgreSQL version check. For backup,
+`psql` and `pg_dump` must match the server's PostgreSQL major version. For
+restore, `psql` and `pg_restore` must match the target server's major version.
+The script refuses a mismatch and reports both versions. New manifests record the
+source server and dump tool majors. Use the archive's source major for recovery,
+then handle any major upgrade separately.
+
+Choose one encryption method.
+
+- **Age recipient (preferred for unattended backups).** Keep the private age
+  identity on the recovery side. Give the backup account only the public recipient
+  file, whose path is `relay_recipients` below.
+- **Passphrase.** Use `--passphrase-file` in place of the recipient or identity file
+  option in all three operations. Install `expect` and supply a private regular
+  file with one printable UTF-8 passphrase line of up to 512 bytes. The backup
+  process needs that file during each run. Keep the recovery copy of the
+  passphrase in a separate secret store and restrict access to the local file.
+
+As the relay OS user, load `WS_CONNECT_DATABASE_URL`,
+`WS_CONNECT_TEAM_HOST_SIGNING_KEY_FILE`, and `WS_CONNECT_TEAM_HOST_ISSUER` from
+the service configuration. The database URL needs an explicit host, database and
+user. Use the absolute path to the owner-only Ed25519 PKCS#8 PEM and the canonical
+HTTPS origin without a trailing slash. Load any configured `WS_CONNECT_HOST`,
+`WS_CONNECT_PORT`, and `WS_CONNECT_TRUSTED_PROXY_IP` overrides too. Set
+`relay_backups` to an existing private output directory.
+
+```sh
+./scripts/ws-connect-backup.sh backup --recipient-file "$relay_recipients" --output-dir "$relay_backups"
+```
+
+Run it once, then schedule it nightly under the same OS user with the same
+working directory, environment, and tool paths. Alert on a nonzero exit and
+copy the printed `ws-connect-*.tar.gz.age` archive to off-host storage after a
+successful run. Backup can run while the relay serves traffic. The script uses
+private plaintext scratch files under `TMPDIR` for the dump and signing key and
+publishes a mode-`0600` encrypted archive.
+
+### Verify offline
+
+Set `relay_archive` to the archive path and `relay_identity` to the matching
+private age identity file. Verify on a trusted machine with space for the
+decrypted archive and its contents. The script needs `pg_restore` to list the
+dump, without a database connection. It checks the members, SHA-256 digests and
+signing-key thumbprint, and reports the source server and dump tool versions when
+available. Older manifests can lack the version fields. If the versions are
+unavailable, use the backup host's version records to choose the PostgreSQL major.
+
+```sh
+./scripts/ws-connect-backup.sh verify "$relay_archive" --identity-file "$relay_identity"
+```
+
+### Restore on the same or a replacement host
+
+1. Verify a trusted archive offline. Stop the relay and keep traffic away from the
+   destination while you restore and reconcile access. On a replacement host,
+   keep the original relay offline before taking over its issuer.
+2. Provision an empty, dedicated database. Point `WS_CONNECT_DATABASE_URL` at it
+   with a role allowed to restore the dump and apply migrations. Point
+   `WS_CONNECT_TEAM_HOST_SIGNING_KEY_FILE` at the absolute destination key path
+   in an existing writable private directory. Preserve any existing key
+   separately before using `--force`.
+3. Restore with `--purge-sessions` after an incident or when using an older
+   snapshot. It deletes all restored relay sessions, so users must sign in
+   again. Omit the flag only when you intend to keep the snapshot's sessions.
+
+   ```sh
+   ./scripts/ws-connect-backup.sh restore "$relay_archive" --identity-file "$relay_identity" --purge-sessions
+   ```
+
+   Add `--force` to replace an existing regular signing-key file. The database
+   must still be empty. Restore imports the dump in one transaction, checks
+   table counts, applies known pending migrations, checks counts again,
+   optionally purges sessions, and installs the archived key last.
+
+4. Apply the settings printed on success. Preserve the archived issuer and
+   configure the listener and trusted proxy for the destination host. Check
+   which accounts, passwords, enrollments and grants were current at the
+   snapshot time. A stale restore can re-enable disabled accounts, restore old
+   passwords and sessions, revive revoked grants, and rewind Library revisions.
+   Restrict access while you reapply later account and grant changes and reset
+   passwords as needed.
+5. Start the relay with its usual service configuration. Check `/health` through
+   the proxy, sign in, open an expected Library revision, and obtain a Team Host
+   assertion for a known enrollment before reopening access.
+
+| Refusal or failure                                                                     | What to do                                                                                                                                                            |
+| -------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Missing tool, flag value, unreadable encryption input or unwritable output directory   | Check the tool paths, supply exactly one encryption method, and use readable inputs and an existing writable directory. A pre-existing archive is kept.               |
+| Invalid issuer, database URL, signing key or key path                                  | Use the relay's canonical HTTPS origin and explicit PostgreSQL URL. Use an absolute key path in a writable directory and an owner-only Ed25519 PKCS#8 PEM for backup. |
+| Decryption, archive layout, checksum, signing-key or dump listing failure              | Confirm the decryption credential and compatible `pg_restore`. Retrieve another trusted copy if verification still fails.                                             |
+| PostgreSQL version mismatch                                                            | Select client tools with the server's major version on `PATH` and retry. Confirm the restore database uses the archive's source major.                                |
+| Snapshot, connection or permission failure                                             | Confirm the exact database and role and check that the source is migrated. On restore, confirm the role can create the archived objects and apply migrations.         |
+| Active `ws-connect` connection                                                         | Stop the relay and wait for its connections to close. Keep other writers away too.                                                                                    |
+| Target database already contains tables                                                | Point at a fresh empty database.                                                                                                                                      |
+| Unknown migration or a ledger that disagrees with the manifest                         | For an unknown migration, use the checkout that made the archive or a newer compatible checkout. For a missing or inconsistent ledger, use another verified archive.  |
+| Target signing key exists or is an unsafe file type                                    | Use a new path, or preserve the existing regular file and opt in with `--force`. Choose a regular file path in place of a symlink or directory.                       |
+| Import finished, but a count, migration, session purge or key installation step failed | Keep the relay stopped. Preserve the error output and inspect the target. Correct the reported problem and retry into a fresh empty database.                         |
+
+### Recover a forgotten administrator password
+
+On the relay host, point `WS_CONNECT_DATABASE_URL` at the existing migrated
+relay database. Set `admin_username` to the administrator's username and use
+`admin_password_file` for a private file containing one new UTF-8 password line
+of at least 12 Unicode characters and at most 256 bytes.
+
+```sh
+vp run self-hosted:reset-admin-password -- "$admin_username" --password-stdin < "$admin_password_file"
+```
+
+The command changes that admin's password and revokes their sessions in one
+transaction. It refuses unknown usernames and member accounts. Remove the temporary
+password file after use and sign in again with the new password.
+
+## One T3 environment
+
+For interactive commands and service control on an installed server, use
+[Running T3 Code in the background](../user/background-service.md#back-up-and-restore-an-environment).
+For scheduled backups, use the create and verify commands in the [drill](#restore-drill)
+with the intended source home. Keep the archive and passphrase in separate stores.
+
+- **Move or recover the original.** Restore without `--new-identity` to keep the
+  environment ID, link keys, and access state. The restored copy is the original
+  environment. Keep the old copy stopped from cutover onward. Start at most one
+  copy, including during a rollback.
+- **Clone alongside the original.** Restore with `--new-identity`. The clone
+  gets a fresh environment ID and link key and starts unlinked and unenrolled.
+  Pair clients and approve devices again. Set up its own T3 Connect or tunnel
+  access, enroll it separately as a Team Host and recreate its grants, and
+  reconnect any peers. Reauthorize MCP clients, reissue guest links, and use the
+  clone's new scheduled-task webhook URLs. Review restored schedules and queued
+  tasks before putting a clone into service.
+
+The archive holds a committed SQLite snapshot, settings, identity files,
+`service.env`, T3-managed secrets, Library data, and attachments unless you
+pass `--no-attachments`. The database and files are read separately, so avoid
+changing settings, secrets, or uploads during a backup. Keep project directories,
+worktrees and Git history separately and restore the expected workspace paths
+before running tasks. Provider sign-ins in provider homes and keychains stay
+where they are. A clone under the same OS account can still use
+those sign-ins, and the archive carries T3-managed provider and integration
+credentials to the destination. On a shared machine, use a separate OS account
+and provider homes for a separate operator. Review restored credentials and
+service environment overrides before starting the clone.
+
+Archives have a 64 GiB total limit on decompressed file contents. Individual
+database, Library and attachment files can be up to 32 GiB each. Configuration,
+themes and secrets can be up to 16 MiB per file, and identity files up to 4 KiB
+each. The manifest has a separate 32 MiB limit. Allow disk space for temporary
+compressed and extracted data and any previous state kept during restore.
+
+## Restore drill
+
+1. **Relay.** Verify a recent archive offline, then restore it against a scratch
+   PostgreSQL database and a separate signing-key path using the steps above.
+   Keep it isolated from real relay traffic. Compare the issuer and signing-key
+   thumbprint with the source and check accounts, Library revisions, enrollments
+   and grants against the snapshot. Compare session counts with the selected
+   purge policy. Record the archive, tool versions and result.
+2. **Environment.** Use a disposable source home and a scratch destination. Set
+   `source_t3_home`, `target_t3_home`, and `environment_archive` to absolute
+   paths. Set `environment_passphrase` to a private file holding the backup
+   passphrase. Stop any service or desktop backend that owns the destination
+   before restoring. For a drill with an existing archive, start with verification.
+
+   ```sh
+   t3 backup create "$environment_archive" --base-dir "$source_t3_home" --passphrase-file "$environment_passphrase"
+   t3 backup verify "$environment_archive" --passphrase-file "$environment_passphrase"
+   t3 backup restore "$environment_archive" --base-dir "$target_t3_home" --passphrase-file "$environment_passphrase" --new-identity
+   ```
+
+   Add `--replace` only to replace an occupied home. T3 moves its previous managed
+   state to a private `backup-rollback-*` folder and prints the path. Keep that
+   folder protected and available until validation is complete.
+
+3. **Compare the environment.** Check a known thread and search result, a Library
+   revision and selection, settings and an attachment if one was included.
+   For a clone, confirm a different environment ID and no inherited client
+   sessions, links or Team Host enrollment before enabling connections. For a
+   move, confirm the original ID with only one copy online. For a replacement,
+   also check that the old state is available in the reported rollback folder.
+
+Environment verification authenticates the archive and checks member paths,
+checksums, identity and SQLite integrity using scratch space. An intact archive
+can verify even if the restore build cannot read its migration history. Use a
+compatible build for that archive. If a restore reports a live owner, stop it
+before retrying. If restore
+cannot publish or undo every change, keep the home offline and inspect the
+reported rollback location before starting T3.
+
+## Verification limits
+
+The environment procedure was checked with the source CLI on macOS. Windows,
+the packaged single-file executable, and restores across volumes remain
+unverified. Use a scratch location and destination on the same filesystem for
+the drill. Relay archives cover the current database and signing key. Vault
+escrow-key backup and recovery will need a separate procedure when the vault ships.
