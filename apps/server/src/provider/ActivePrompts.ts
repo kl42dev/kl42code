@@ -7,12 +7,16 @@ import {
   type ActivePromptCreateSkillResult,
   type ActivePromptDeleteSkillInput,
   type ActivePromptDeleteSkillResult,
+  type ActivePromptCatalogInstanceList,
+  type ActivePromptListSkillsInput,
+  type ActivePromptListSkillsResult,
   type ActivePromptReadSkillInput,
   type ActivePromptReadSkillResult,
   ActivePromptSkillError,
   type ActivePromptWriteSkillInput,
   type ActivePromptWriteSkillResult,
   DEFAULT_SERVER_SETTINGS,
+  activePromptCatalogDeliveryOrder,
   activePromptSkillCreationRoots,
   activePromptSkillKey,
   activePromptSkillSlug,
@@ -20,11 +24,14 @@ import {
   type OrchestrationV2AppThread,
   type ProjectId,
   type ProviderInstanceId,
+  mergeActivePromptCatalog,
+  type ServerProvider,
   type ServerProviderSkill,
   type ThreadId,
 } from "@t3tools/contracts";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import {
+  ACTIVE_PROMPT_SKILL_MAX_CHARS,
   renderActivePromptsBlock,
   type ResolvedActivePrompt,
   stripSkillFrontmatter,
@@ -32,6 +39,7 @@ import {
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -47,7 +55,16 @@ import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { isWithinRoot, KnownWorkspaces } from "../workspace/KnownWorkspaces.ts";
 import { resolveClaudeConfigDirPath } from "./Drivers/ClaudeSkills.ts";
+import { ProviderInstanceRegistry } from "./ProviderInstanceRegistry.ts";
 import { ProviderRegistry } from "./ProviderRegistry.ts";
+
+/** How long the manager's catalog waits for an instance's folder scan before answering without it. */
+const CATALOG_SCAN_WAIT = Duration.seconds(4);
+/**
+ * How long a turn or an extension pull waits for another instance's scan when a pin is missing
+ * from its own provider's list; the extension's pull gives up after 2 s.
+ */
+const RESOLUTION_SCAN_WAIT = Duration.seconds(1);
 
 interface ActivePromptsTurnInput {
   readonly appThread: Pick<
@@ -126,14 +143,19 @@ export class ActivePrompts extends Context.Service<
      */
     readonly forTurn: (input: ActivePromptsTurnInput) => Effect.Effect<string | undefined>;
     /**
-     * The pinned skill names that apply to a thread now, by the names T3 discovered, for the OMP
-     * and Pi extensions to read from their own skill files at each agent start. Undefined for a
+     * The pinned skills that apply to a thread now, for the OMP and Pi extensions at each agent
+     * start: a name the agent lists, by the name T3 discovered, for it to read from its own skill
+     * files, or the text T3 read from another provider's copy when it lists none. Undefined for a
      * thread with no pins or defaults; empty with the Labs setting off or explicit off. Never fails.
      */
     readonly forThread: (input: {
       readonly threadId: ThreadId;
       readonly instanceId: ProviderInstanceId;
-    }) => Effect.Effect<ReadonlyArray<string> | undefined>;
+    }) => Effect.Effect<ReadonlyArray<string | ResolvedActivePrompt> | undefined>;
+    /** Every enabled instance's skills for a folder, merged by name. Never fails. */
+    readonly listSkills: (
+      input: ActivePromptListSkillsInput,
+    ) => Effect.Effect<ActivePromptListSkillsResult>;
     readonly readSkill: (
       input: ActivePromptReadSkillInput,
     ) => Effect.Effect<ActivePromptReadSkillResult, ActivePromptSkillError>;
@@ -155,6 +177,8 @@ export const layer = Layer.effect(
     const settings = yield* ServerSettings.ServerSettingsService;
     // Optional so orchestration test runtimes without providers still build; none means no prompts.
     const providerRegistry = yield* Effect.serviceOption(ProviderRegistry);
+    // Tells a driver without skill discovery from a failed scan; without it, scans decide alone.
+    const instanceRegistry = yield* Effect.serviceOption(ProviderInstanceRegistry);
     const projections = yield* ProjectionStore.ProjectionStoreV2;
     const projects = yield* ProjectStore.ProjectStoreV2;
     const fileSystem = yield* FileSystem.FileSystem;
@@ -261,6 +285,101 @@ export const layer = Layer.effect(
       );
     });
 
+    /**
+     * One instance's list for the catalog. A scan still running after `wait` answers with what the
+     * instance listed before and keeps running in the registry, which caches its result.
+     */
+    const catalogListFor = Effect.fn("ActivePrompts.catalogListFor")(function* (input: {
+      readonly provider: ServerProvider;
+      readonly cwd: string | null;
+      readonly discovers: boolean | undefined;
+      readonly wait: Duration.Input;
+    }): Effect.fn.Return<ActivePromptCatalogInstanceList<ServerProviderSkill>> {
+      const { provider, cwd } = input;
+      const machine = (skills: ReadonlyArray<ServerProviderSkill>) =>
+        skills.length === 0 && input.discovers === false ? "unsupported" : "ready";
+      if (cwd === null || input.discovers === false || Option.isNone(providerRegistry)) {
+        return {
+          instanceId: provider.instanceId,
+          status: machine(provider.skills),
+          skills: provider.skills,
+        };
+      }
+      const snapshotIn = (providers: ReadonlyArray<ServerProvider>) => {
+        const current = providers.find((candidate) => candidate.instanceId === provider.instanceId);
+        return {
+          snapshot: current?.workspaceSnapshots?.find((candidate) => candidate.cwd === cwd),
+          machine: current?.skills ?? provider.skills,
+        };
+      };
+      const registry = providerRegistry.value;
+      const scanned = yield* registry
+        .refreshWorkspaceSnapshot({ instanceId: provider.instanceId, cwd })
+        .pipe(Effect.timeoutOption(input.wait), Effect.orElseSucceed(Option.none));
+      if (Option.isNone(scanned)) {
+        const held = snapshotIn(yield* registry.getProviders);
+        return {
+          instanceId: provider.instanceId,
+          status: "pending",
+          skills: held.snapshot?.skills ?? held.machine,
+        };
+      }
+      const read = snapshotIn(scanned.value);
+      return read.snapshot === undefined
+        ? { instanceId: provider.instanceId, status: "failed", skills: read.machine }
+        : { instanceId: provider.instanceId, status: "ready", skills: read.snapshot.skills };
+    });
+
+    /**
+     * Every enabled instance's list for the folder, read concurrently and merged by skill name.
+     * `held` is a list the caller already read, so that instance is not asked again.
+     */
+    const readCatalog = Effect.fn("ActivePrompts.readCatalog")(function* (
+      cwd: string | null,
+      wait: Duration.Input,
+      held?: {
+        readonly instanceId: ProviderInstanceId;
+        readonly skills: ReadonlyArray<ServerProviderSkill>;
+      },
+    ) {
+      if (Option.isNone(providerRegistry)) return mergeActivePromptCatalog([], cwd);
+      const providers = (yield* providerRegistry.value.getProviders).filter(
+        (provider) => provider.enabled,
+      );
+      const discovering = Option.isSome(instanceRegistry)
+        ? new Set(
+            (yield* instanceRegistry.value.listInstances)
+              .filter((instance) => instance.snapshotForCwd !== undefined)
+              .map((instance) => instance.instanceId),
+          )
+        : undefined;
+      const lists = yield* Effect.forEach(
+        providers,
+        (provider) =>
+          provider.instanceId === held?.instanceId
+            ? Effect.succeed({ ...held, status: "ready" as const })
+            : catalogListFor({
+                provider,
+                cwd,
+                discovers: discovering?.has(provider.instanceId),
+                wait,
+              }),
+        { concurrency: "unbounded" },
+      );
+      return mergeActivePromptCatalog(lists, cwd);
+    });
+
+    const listSkills = Effect.fn("ActivePrompts.listSkills")(
+      function* (input: ActivePromptListSkillsInput) {
+        return yield* readCatalog(input.cwd, CATALOG_SCAN_WAIT);
+      },
+      Effect.catchCause((cause) =>
+        Effect.logWarning("Active prompt skills could not be listed.", { cause }).pipe(
+          Effect.as(mergeActivePromptCatalog([], null)),
+        ),
+      ),
+    );
+
     const realPathOrNull = (value: string) =>
       fileSystem.realPath(value).pipe(Effect.orElseSucceed(() => null));
 
@@ -312,6 +431,33 @@ export const layer = Layer.effect(
       const located = yield* locateSkillFile(skillPath);
       const decoded = decodeSkillBytes(yield* readBytesBounded(located.real));
       return { ...located, ...decoded, body: stripSkillFrontmatter(decoded.rawContent) };
+    });
+
+    /**
+     * A pin the turn's provider does not list, read from another instance's copy in delivery order.
+     * Only files the registry discovered are opened, never a synthetic skill locator.
+     */
+    const resolveElsewhere = Effect.fn("ActivePrompts.resolveElsewhere")(function* (input: {
+      readonly catalog: ActivePromptListSkillsResult;
+      readonly name: string;
+      readonly instanceId: ProviderInstanceId;
+    }) {
+      const key = activePromptSkillKey(input.name);
+      const entry = input.catalog.skills.find((skill) => activePromptSkillKey(skill.name) === key);
+      if (entry === undefined) return { reason: "missing or disabled" } as const;
+      let reason = "missing or disabled";
+      for (const copy of activePromptCatalogDeliveryOrder(entry, input.instanceId)) {
+        if (!path.isAbsolute(copy.path)) continue;
+        const read = yield* readSkillFile(copy.path).pipe(Effect.result);
+        if (read._tag === "Failure") {
+          reason = String(read.failure);
+          continue;
+        }
+        return {
+          prompt: { name: entry.name, path: read.success.file, body: read.success.body },
+        } as const;
+      }
+      return { reason } as const;
     });
 
     const registeredWorkspace = Effect.fn("ActivePrompts.registeredWorkspace")(function* (
@@ -524,15 +670,28 @@ export const layer = Layer.effect(
       });
       if (state.kind === "none") return undefined;
       if (state.kind === "revoke") return renderActivePromptsBlock([]);
-      const skills = activePromptSkillsByName(yield* skillsFor(input.instanceId, input.cwd));
+      const listed = yield* skillsFor(input.instanceId, input.cwd);
+      const skills = activePromptSkillsByName(listed);
       const prompts: Array<ResolvedActivePrompt> = [];
       const unavailable: Array<{ readonly skill: string; readonly reason: string }> = [];
       // A skill discovered without a file: only the agent can read it, at its own pull.
       let leftToAgent = false;
+      // Read once, and only when a pin is missing from the turn provider's own list.
+      let catalog: ActivePromptListSkillsResult | undefined;
       for (const name of state.pinned) {
         const skill = skills.get(activePromptSkillKey(name));
         if (skill === undefined) {
-          unavailable.push({ skill: name, reason: "missing or disabled" });
+          catalog ??= yield* readCatalog(input.cwd, RESOLUTION_SCAN_WAIT, {
+            instanceId: input.instanceId,
+            skills: listed,
+          });
+          const elsewhere = yield* resolveElsewhere({
+            catalog,
+            name,
+            instanceId: input.instanceId,
+          });
+          if ("reason" in elsewhere) unavailable.push({ skill: name, reason: elsewhere.reason });
+          else if (elsewhere.prompt.body !== "") prompts.push(elsewhere.prompt);
           continue;
         }
         if (!path.isAbsolute(skill.path)) {
@@ -569,16 +728,38 @@ export const layer = Layer.effect(
           appThread.worktreePath ??
           Option.getOrUndefined(yield* projects.get(appThread.projectId))?.workspaceRoot ??
           null;
-        const skills = activePromptSkillsByName(yield* skillsFor(input.instanceId, cwd));
-        const names: Array<string> = [];
+        const listed = yield* skillsFor(input.instanceId, cwd);
+        const skills = activePromptSkillsByName(listed);
+        const entries: Array<string | ResolvedActivePrompt> = [];
         const unavailable: Array<{ readonly skill: string; readonly reason: string }> = [];
+        let catalog: ActivePromptListSkillsResult | undefined;
         for (const name of state.pinned) {
           const skill = skills.get(activePromptSkillKey(name));
-          if (skill === undefined) unavailable.push({ skill: name, reason: "missing or disabled" });
-          else names.push(skill.name);
+          if (skill !== undefined) {
+            entries.push(skill.name);
+            continue;
+          }
+          catalog ??= yield* readCatalog(cwd, RESOLUTION_SCAN_WAIT, {
+            instanceId: input.instanceId,
+            skills: listed,
+          });
+          const elsewhere = yield* resolveElsewhere({
+            catalog,
+            name,
+            instanceId: input.instanceId,
+          });
+          if ("reason" in elsewhere) {
+            unavailable.push({ skill: name, reason: elsewhere.reason });
+          } else if (elsewhere.prompt.body !== "") {
+            // Past this the renderer cuts the body anyway, with the same note.
+            entries.push({
+              ...elsewhere.prompt,
+              body: elsewhere.prompt.body.slice(0, ACTIVE_PROMPT_SKILL_MAX_CHARS + 1),
+            });
+          }
         }
         yield* reportUnavailable(input.threadId, input.instanceId, unavailable);
-        return names;
+        return entries;
       },
       Effect.catchCause((cause) =>
         Effect.logWarning("Active prompts could not be read for the thread.", { cause }).pipe(
@@ -912,6 +1093,7 @@ export const layer = Layer.effect(
     return ActivePrompts.of({
       forTurn,
       forThread,
+      listSkills,
       readSkill,
       writeSkill,
       createSkill,
@@ -928,6 +1110,9 @@ export const layerEmpty = Layer.succeed(
     }),
     forThread: Effect.fn("ActivePrompts.forThread")(function () {
       return Effect.undefined;
+    }),
+    listSkills: Effect.fn("ActivePrompts.listSkills")(function (input) {
+      return Effect.succeed(mergeActivePromptCatalog([], input.cwd));
     }),
     readSkill: Effect.fn("ActivePrompts.readSkill")(function (input) {
       return Effect.succeed({

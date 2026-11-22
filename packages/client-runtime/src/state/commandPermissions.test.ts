@@ -327,6 +327,7 @@ describe("command permissions", () => {
 });
 
 it.effect.each([
+  { method: WS_METHODS.activePromptsListSkills, scope: AuthOrchestrationReadScope },
   { method: WS_METHODS.activePromptsReadSkill, scope: AuthFilesystemReadScope },
   { method: WS_METHODS.activePromptsWriteSkill, scope: AuthFilesystemWriteScope },
   { method: WS_METHODS.activePromptsCreateSkill, scope: AuthFilesystemWriteScope },

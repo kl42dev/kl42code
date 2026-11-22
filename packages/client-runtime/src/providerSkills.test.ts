@@ -1,4 +1,5 @@
 import {
+  type ActivePromptListSkillsResult,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
   ProjectId,
@@ -12,11 +13,14 @@ import { Atom, AtomRegistry } from "effect/reactivity";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import {
+  activePromptCatalogChoices,
   activePromptChoices,
+  createActivePromptCatalogAtomFamily,
   createProviderWorkspaceSnapshotRefreshAtomFamily,
   getProviderSkillsForSlashMenu,
   hasCompleteProviderWorkspaceSnapshot,
   isProviderWorkspaceSnapshotScanning,
+  localActivePromptCatalog,
   observedProjectSkills,
   observedProjectCapabilities,
   projectCapabilityProviders,
@@ -791,5 +795,173 @@ describe("resolveEffectiveActivePrompts", () => {
         available: true,
       },
     ]);
+  });
+});
+
+describe("environment skill catalog", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const claude = ProviderInstanceId.make("claudeAgent");
+  const codex = ProviderInstanceId.make("codex");
+  const omp = ProviderInstanceId.make("omp");
+  const catalog = (pending: boolean): ActivePromptListSkillsResult => ({
+    skills: [
+      {
+        name: "personal",
+        copies: [
+          {
+            origin: "provider",
+            path: "/home/me/.claude/skills/personal/SKILL.md",
+            scope: "personal",
+            enabled: true,
+            description: "Mine",
+            instanceIds: [claude],
+          },
+        ],
+      },
+      {
+        name: "agent-only",
+        copies: [
+          {
+            origin: "provider",
+            path: "omp:skill:agent-only",
+            scope: "other",
+            enabled: true,
+            instanceIds: [omp],
+          },
+        ],
+      },
+      {
+        name: "off",
+        copies: [
+          {
+            origin: "provider",
+            path: "/x/off",
+            scope: "personal",
+            enabled: false,
+            instanceIds: [codex],
+          },
+        ],
+      },
+    ],
+    instances: [
+      { instanceId: claude, status: "ready" },
+      { instanceId: codex, status: "ready" },
+      { instanceId: omp, status: pending ? "pending" : "ready" },
+    ],
+  });
+
+  it("marks how each pin reaches the thread's provider and lists every enabled skill", () => {
+    const choices = activePromptCatalogChoices({
+      pinned: ["Personal", "agent-only", "nowhere"],
+      catalog: catalog(false),
+      instanceId: codex,
+    });
+    expect(choices.map((choice) => [choice.name, choice.pinned, choice.delivery])).toEqual([
+      // T3 reads Claude's file for a Codex turn.
+      ["personal", true, "elsewhere"],
+      // Only OMP can read it; nothing else is tried for a Codex turn.
+      ["agent-only", true, "missing"],
+      ["nowhere", true, "missing"],
+    ]);
+    expect(choices[0]).toMatchObject({
+      description: "Mine",
+      scope: "personal",
+      instanceIds: [claude],
+      available: true,
+    });
+    // On its own provider the same pin is its own; defaults count any provider listing it.
+    expect(
+      activePromptCatalogChoices({
+        pinned: ["agent-only"],
+        catalog: catalog(false),
+        instanceId: omp,
+      })[0]?.delivery,
+    ).toBe("own");
+    expect(
+      activePromptCatalogChoices({ pinned: [], catalog: catalog(false), instanceId: null }).map(
+        (choice) => [choice.name, choice.delivery],
+      ),
+    ).toEqual([
+      ["personal", "own"],
+      ["agent-only", "own"],
+    ]);
+  });
+
+  it("does not call a pin missing while a list that may hold it is still being read", () => {
+    const [nowhere] = activePromptCatalogChoices({
+      pinned: ["nowhere"],
+      catalog: catalog(true),
+      instanceId: codex,
+    });
+    expect(nowhere).toMatchObject({ delivery: "unknown", available: true });
+  });
+
+  it("builds the same catalog from a client's own lists, for an older server", () => {
+    const local = localActivePromptCatalog(
+      [provider, { ...provider, instanceId: claude, workspaceSnapshots: [] }],
+      "/workspace/project-a",
+    );
+    expect(local.instances).toEqual([
+      { instanceId: codex, status: "ready" },
+      { instanceId: claude, status: "pending" },
+    ]);
+    expect(
+      local.skills.map((skill) => [skill.name, skill.copies.map((copy) => copy.scope)]),
+    ).toEqual([
+      ["global", ["personal"]],
+      ["project", ["project"]],
+    ]);
+  });
+
+  it("asks once more while lists are still being read, then settles", async () => {
+    vi.useFakeTimers();
+    const answers = [catalog(true), catalog(true), catalog(false)];
+    const run = vi.fn(() => Effect.succeed(answers.shift()!));
+    const family = createActivePromptCatalogAtomFamily({ listSkills: { label: "list", run } });
+    const registry = AtomRegistry.make();
+    const atom = family({ environmentId: EnvironmentId.make("env"), cwd: "/repo" });
+    const unmount = registry.mount(atom);
+    try {
+      expect(registry.get(atom)).toEqual({ catalog: null, loading: true, failed: false });
+      await vi.advanceTimersByTimeAsync(0);
+      // The follow-up answered pending too; nothing asks a third time on its own.
+      expect(run).toHaveBeenCalledTimes(2);
+      expect(registry.get(atom)).toEqual({ catalog: catalog(true), loading: false, failed: false });
+      registry.refresh(atom);
+      // A refresh keeps showing the last answer until the new one arrives.
+      expect(registry.get(atom)).toEqual({ catalog: catalog(true), loading: true, failed: false });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(registry.get(atom).catalog).toEqual(catalog(false));
+      expect(run).toHaveBeenCalledTimes(3);
+    } finally {
+      unmount();
+      registry.dispose();
+    }
+  });
+
+  it("keeps the last catalog when a refresh fails", async () => {
+    vi.useFakeTimers();
+    const answers: Array<ActivePromptListSkillsResult | null> = [catalog(false), null];
+    const run = vi.fn(() => {
+      const answer = answers.shift();
+      return answer ? Effect.succeed(answer) : Effect.fail("offline");
+    });
+    const family = createActivePromptCatalogAtomFamily({ listSkills: { label: "list", run } });
+    const registry = AtomRegistry.make();
+    const atom = family({ environmentId: EnvironmentId.make("env"), cwd: null });
+    const unmount = registry.mount(atom);
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(registry.get(atom).catalog).toEqual(catalog(false));
+      registry.refresh(atom);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(registry.get(atom)).toEqual({ catalog: catalog(false), loading: false, failed: true });
+    } finally {
+      unmount();
+      registry.dispose();
+    }
   });
 });

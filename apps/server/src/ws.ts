@@ -3096,6 +3096,7 @@ export const layerWsRpc = (
         [WS_METHODS.projectSetupPreview]: (input) => projectSetup.preview(input),
         [WS_METHODS.projectSetupApply]: (input) => projectSetup.apply(input),
         [WS_METHODS.projectSetupAdvise]: (input) => projectSetup.advise(input),
+        [WS_METHODS.activePromptsListSkills]: (input) => activePrompts.listSkills(input),
         [WS_METHODS.activePromptsReadSkill]: (input) => activePrompts.readSkill(input),
         [WS_METHODS.activePromptsWriteSkill]: (input) => activePrompts.writeSkill(input),
         [WS_METHODS.activePromptsCreateSkill]: (input) => activePrompts.createSkill(input),

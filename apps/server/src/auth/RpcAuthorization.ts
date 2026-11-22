@@ -178,6 +178,7 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.projectSetupPreview]: AuthFilesystemReadScope,
   [WS_METHODS.projectSetupApply]: AuthFilesystemWriteScope,
   [WS_METHODS.projectSetupAdvise]: AuthSettingsWriteScope,
+  [WS_METHODS.activePromptsListSkills]: AuthOrchestrationReadScope,
   [WS_METHODS.activePromptsReadSkill]: AuthFilesystemReadScope,
   [WS_METHODS.activePromptsWriteSkill]: AuthFilesystemWriteScope,
   [WS_METHODS.activePromptsCreateSkill]: AuthFilesystemWriteScope,

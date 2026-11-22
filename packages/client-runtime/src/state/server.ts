@@ -2068,6 +2068,14 @@ export function createServerEnvironmentAtoms<R, E>(
         key: ({ environmentId }) => environmentId,
       },
     }),
+    listActivePromptSkills: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:active-prompts:list-skills",
+      tag: WS_METHODS.activePromptsListSkills,
+      concurrency: {
+        mode: "singleFlight",
+        key: ({ environmentId, input }) => JSON.stringify([environmentId, input.cwd]),
+      },
+    }),
     readActivePromptSkill: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:active-prompts:read-skill",
       tag: WS_METHODS.activePromptsReadSkill,

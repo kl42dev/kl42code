@@ -1,4 +1,4 @@
-import { useAtomMount } from "@effect/atom-react";
+import { useAtomMount, useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import {
   type ActivePromptReadSkillResult,
   type ActivePromptSkillScope,
@@ -7,6 +7,7 @@ import {
   AuthFilesystemReadScope,
   AuthFilesystemWriteScope,
   AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
   AuthSettingsWriteScope,
   type EnvironmentId,
   MAX_ACTIVE_PROMPT_SKILLS,
@@ -17,12 +18,14 @@ import {
 } from "@t3tools/contracts";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import {
-  activePromptChoices,
+  activePromptCatalogChoices,
+  activePromptCopyInstance,
+  localActivePromptCatalog,
   resolveActivePromptsManagerProviders,
   resolveEffectiveActivePrompts,
-  resolveProviderSkillsForCwd,
+  summarizeActivePromptProviders,
   toggleActivePrompt,
-  type ActivePromptChoice,
+  type ActivePromptCatalogChoice,
 } from "@t3tools/client-runtime/providerSkills";
 import { clearProjectSettingsOverrides } from "@t3tools/shared/projectSettings";
 import type { MenuAction } from "@react-native-menu/menu";
@@ -38,6 +41,7 @@ import { Menu } from "../../components/ui/Menu";
 import { SegmentedControl } from "../../components/ui/SegmentedControl";
 import { Sheet } from "../../components/ui/Sheet";
 import { ThemedSwitch } from "../../components/ui/ThemedSwitch";
+import { activePromptCatalog, idleActivePromptCatalog } from "../../state/active-prompt-catalog";
 import { useServerConfigs } from "../../state/entities";
 import { providerWorkspaceSnapshotRefresh } from "../../state/provider-workspace-snapshot-refresh";
 import { serverEnvironment } from "../../state/server";
@@ -72,6 +76,8 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
   const config = useServerConfigs().get(props.environmentId);
   const serverSettings = config?.settings;
   const canManageCapability = config?.environment.capabilities.activePromptsManage === true;
+  // Older servers list and resolve one provider's skills; the sheet then shows that provider.
+  const catalogCapability = config?.environment.capabilities.activePromptsCatalog === true;
   const providers = config?.providers ?? [];
   const [chosenInstanceId, setChosenInstanceId] = useState<ProviderInstanceId | undefined>(
     props.defaultInstanceId,
@@ -86,10 +92,41 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
   const resolvedInstanceId = provider?.instanceId;
   const providerLabel = (candidate: (typeof providers)[number]) =>
     candidate.displayName ?? candidate.instanceId;
-  const creationRoots = activePromptSkillCreationRoots(provider?.driver);
+  const labelOf = (instanceId: ProviderInstanceId) => {
+    const candidate = providers.find((entry) => entry.instanceId === instanceId);
+    return candidate ? providerLabel(candidate) : instanceId;
+  };
+  const providersText = (instanceIds: ReadonlyArray<ProviderInstanceId>) => {
+    const { shown, more } = summarizeActivePromptProviders(instanceIds, labelOf);
+    return more > 0
+      ? gt("{providers} +{count}", { providers: shown.join(", "), count: more })
+      : shown.join(", ");
+  };
+  const creatableProviders = availableProviders.filter(
+    (candidate) => activePromptSkillCreationRoots(candidate.driver) !== null,
+  );
+  const [chosenCreateInstanceId, setChosenCreateInstanceId] = useState<
+    ProviderInstanceId | undefined
+  >(undefined);
+  // New still asks where: with the catalog, any provider T3 can create skills for.
+  const createProvider = catalogCapability
+    ? (creatableProviders.find((candidate) => candidate.instanceId === chosenCreateInstanceId) ??
+      creatableProviders.find((candidate) => candidate.instanceId === resolvedInstanceId) ??
+      creatableProviders[0])
+    : provider;
+  const createInstanceId = createProvider?.instanceId;
+  const creationRoots = activePromptSkillCreationRoots(createProvider?.driver);
+
+  const canListSkills = useEnvironmentScope(props.environmentId, AuthOrchestrationReadScope);
+  const catalogAtom =
+    catalogCapability && canListSkills
+      ? activePromptCatalog({ environmentId: props.environmentId, cwd: props.cwd })
+      : idleActivePromptCatalog;
+  const catalogState = useAtomValue(catalogAtom);
+  const reloadCatalog = useAtomRefresh(catalogAtom);
 
   useAtomMount(
-    props.cwd !== null && resolvedInstanceId !== undefined
+    !catalogCapability && props.cwd !== null && resolvedInstanceId !== undefined
       ? providerWorkspaceSnapshotRefresh({
           environmentId: props.environmentId,
           instanceId: resolvedInstanceId,
@@ -143,6 +180,10 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
   const [view, setView] = useState<"list" | "detail" | "create">("list");
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedName, setSelectedName] = useState<string | null>(null);
+  const [selectedCopyPath, setSelectedCopyPath] = useState<string | null>(null);
+  const [detailInstanceId, setDetailInstanceId] = useState<ProviderInstanceId | undefined>(
+    undefined,
+  );
   const [detail, setDetail] = useState<ActivePromptReadSkillResult | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
@@ -168,7 +209,13 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
     projectId: props.projectId ?? null,
   });
 
-  const providerSkills = provider ? resolveProviderSkillsForCwd(provider, props.cwd) : [];
+  // Until the server answers, the lists this client holds stand in.
+  const catalog = catalogCapability
+    ? (catalogState.catalog ?? localActivePromptCatalog(availableProviders, props.cwd))
+    : localActivePromptCatalog(provider ? [provider] : [], props.cwd);
+  const catalogInstances = catalogCapability ? (catalogState.catalog?.instances ?? []) : [];
+  const pendingCount = catalogInstances.filter((entry) => entry.status === "pending").length;
+  const failedCount = catalogInstances.filter((entry) => entry.status === "failed").length;
 
   const currentScopePins =
     activeScope === "thread"
@@ -177,7 +224,14 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
         ? effectiveState.inheritedDefaults
         : effectiveState.environmentDefaults;
 
-  const choices = activePromptChoices(currentScopePins, providerSkills);
+  const choices = activePromptCatalogChoices({
+    pinned: currentScopePins,
+    catalog,
+    instanceId: activeScope === "thread" ? (props.instanceId ?? null) : null,
+  });
+  // Marked on a thread only: defaults apply to threads of every provider.
+  const deliveredByT3 = (choice: ActivePromptCatalogChoice) =>
+    catalogCapability && activeScope === "thread" && choice.delivery === "elsewhere";
 
   const normalizedSearchQuery = searchQuery.trim().toLowerCase();
   const filteredChoices = normalizedSearchQuery
@@ -191,17 +245,32 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
   const activeChoices = filteredChoices.filter((c) => c.pinned);
   const inactiveChoices = filteredChoices.filter((c) => !c.pinned);
 
-  const selectedChoice: ActivePromptChoice | null =
+  const selectedChoice: ActivePromptCatalogChoice | null =
     choices.find((c) => c.name === selectedName) ?? null;
+  const selectedCopy =
+    selectedChoice?.copies.find((copy) => copy.path === selectedCopyPath) ?? selectedChoice?.copy;
 
-  const openDetail = (skillName: string) => {
+  /** `copyPath` picks one copy; without it, the one a turn would use. */
+  const openDetail = (
+    skillName: string,
+    copyPath?: string,
+    instanceOverride?: ProviderInstanceId,
+  ) => {
+    const choice = choices.find((candidate) => candidate.name === skillName);
+    const copy = choice?.copies.find((candidate) => candidate.path === copyPath) ?? choice?.copy;
+    // A file is read, edited and deleted through an instance that lists that copy.
+    const instanceId =
+      instanceOverride ??
+      (catalogCapability ? activePromptCopyInstance(copy, props.instanceId) : resolvedInstanceId);
     setSelectedName(skillName);
+    setSelectedCopyPath(copyPath ?? null);
+    setDetailInstanceId(instanceId);
     setView("detail");
     setActionError(null);
     setConfirmDelete(false);
     setEditing(false);
     setDetailError(null);
-    if (!canManageCapability || !canReadFiles || !resolvedInstanceId) {
+    if (!canManageCapability || !canReadFiles || !instanceId) {
       setDetail(null);
       setDetailLoading(false);
       return;
@@ -212,7 +281,7 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
     void readSkill({
       environmentId: props.environmentId,
       input: {
-        instanceId: resolvedInstanceId,
+        instanceId,
         cwd: props.cwd,
         skillName,
       },
@@ -287,13 +356,13 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
   };
 
   const handleSaveEdit = async () => {
-    if (!selectedChoice || !resolvedInstanceId || !detail?.editable) return;
+    if (!selectedChoice || !detailInstanceId || !detail?.editable) return;
     setBusy(true);
     setActionError(null);
     const result = await writeSkill({
       environmentId: props.environmentId,
       input: {
-        instanceId: resolvedInstanceId,
+        instanceId: detailInstanceId,
         cwd: props.cwd,
         skillName: selectedChoice.name,
         expectedRevision: detail.revision ?? "",
@@ -314,6 +383,7 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
           : prev,
       );
       setEditing(false);
+      if (catalogCapability) reloadCatalog();
     } else {
       setActionError(thrownErrorMessage(result.cause));
     }
@@ -321,13 +391,13 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
 
   const handleCreate = async () => {
     const trimmedName = newName.trim();
-    if (!trimmedName || !resolvedInstanceId) return;
+    if (!trimmedName || !createInstanceId) return;
     setBusy(true);
     setActionError(null);
     const result = await createSkill({
       environmentId: props.environmentId,
       input: {
-        instanceId: resolvedInstanceId,
+        instanceId: createInstanceId,
         cwd: props.cwd,
         scope: newScope,
         name: trimmedName,
@@ -355,33 +425,36 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
       setNewName("");
       setNewDescription("");
       setNewBody("");
-      openDetail(result.value.name);
+      if (catalogCapability) reloadCatalog();
+      openDetail(result.value.name, undefined, createInstanceId);
     } else {
       setActionError(thrownErrorMessage(result.cause));
     }
   };
 
   const handleDelete = async () => {
-    if (!selectedChoice || !resolvedInstanceId) return;
+    if (!selectedChoice || !detailInstanceId) return;
     setBusy(true);
     setActionError(null);
     const result = await deleteSkill({
       environmentId: props.environmentId,
       input: {
-        instanceId: resolvedInstanceId,
+        instanceId: detailInstanceId,
         cwd: props.cwd,
         skillName: selectedChoice.name,
       },
     });
     setBusy(false);
     if (result._tag === "Success") {
-      if (selectedChoice.pinned && canEditCurrentScope) {
+      // Another provider's copy may still deliver the pin, so only the last copy unpins it.
+      if (selectedChoice.pinned && canEditCurrentScope && selectedChoice.copies.length <= 1) {
         saveScopePins(toggleActivePrompt(currentScopePins, selectedChoice.name));
       }
       setConfirmDelete(false);
       setSelectedName(null);
       setDetail(null);
       setView("list");
+      if (catalogCapability) reloadCatalog();
     } else {
       setActionError(thrownErrorMessage(result.cause));
     }
@@ -400,7 +473,7 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
         ? selectedChoice.name
         : gt("Active prompts");
 
-  const renderRow = (choice: ActivePromptChoice) => (
+  const renderRow = (choice: ActivePromptCatalogChoice) => (
     <View
       key={choice.name}
       className="flex-row items-center gap-3 rounded-xl border border-border bg-card px-3.5 py-2.5"
@@ -416,8 +489,15 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
           </Text>
           {!choice.available ? (
             <Text className="text-xs font-medium text-warning-foreground">{gt("Missing")}</Text>
+          ) : deliveredByT3(choice) ? (
+            <Text className="text-xs font-medium text-primary-text">{gt("Delivered by T3")}</Text>
           ) : null}
         </View>
+        {catalogCapability && choice.instanceIds.length > 0 ? (
+          <Text className="text-xs text-foreground-muted" numberOfLines={1}>
+            {providersText(choice.instanceIds)}
+          </Text>
+        ) : null}
         {choice.description ? (
           <Text className="text-xs text-foreground-muted" numberOfLines={1}>
             {choice.description}
@@ -475,7 +555,19 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
             ) : null}
 
             <View className="gap-1 px-1">
-              {props.instanceId === undefined && availableProviders.length > 1 && provider ? (
+              {catalogCapability ? (
+                <Text className="text-sm font-medium text-foreground">
+                  {[
+                    gt("Skills from {count} providers", { count: catalog.instances.length }),
+                    pendingCount > 0 ? gt("{count} still loading", { count: pendingCount }) : null,
+                    failedCount > 0
+                      ? gt("{count} could not be read", { count: failedCount })
+                      : null,
+                  ]
+                    .filter((part) => part !== null)
+                    .join(" · ")}
+                </Text>
+              ) : props.instanceId === undefined && availableProviders.length > 1 && provider ? (
                 <Menu
                   accessible
                   accessibilityRole="button"
@@ -513,7 +605,11 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
                     .join(" · ")}
                 </Text>
               ) : null}
-              {canManageCapability && canWriteFiles && provider && creationRoots === null ? (
+              {!catalogCapability &&
+              canManageCapability &&
+              canWriteFiles &&
+              provider &&
+              creationRoots === null ? (
                 <Text className="text-xs text-foreground-muted">
                   {gt(
                     "T3 Code can list and enable this provider's skills, but cannot create new ones for it.",
@@ -608,7 +704,11 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
               {inactiveChoices.length === 0 ? (
                 <Text className="px-1 text-xs text-foreground-muted">
                   {choices.length === 0
-                    ? gt("This provider lists no skills here yet.")
+                    ? catalogCapability
+                      ? catalogState.loading
+                        ? gt("Looking for skills…")
+                        : gt("No provider lists skills here yet.")
+                      : gt("This provider lists no skills here yet.")
                     : gt("All available skills are enabled.")}
                 </Text>
               ) : (
@@ -624,6 +724,34 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
               label={gt("Back to list")}
               onPress={() => setView("list")}
             />
+
+            {catalogCapability && creatableProviders.length > 1 && createProvider ? (
+              <Menu
+                accessible
+                accessibilityRole="button"
+                accessibilityLabel={gt("Provider: {provider}", {
+                  provider: providerLabel(createProvider),
+                })}
+                title={gt("Provider")}
+                actions={creatableProviders.map((candidate): MenuAction => ({
+                  id: candidate.instanceId,
+                  title: providerLabel(candidate),
+                  state: candidate.instanceId === createInstanceId ? "on" : undefined,
+                }))}
+                onPressAction={({ nativeEvent }) => {
+                  const next = creatableProviders.find(
+                    (candidate) => candidate.instanceId === nativeEvent.event,
+                  );
+                  if (next !== undefined) setChosenCreateInstanceId(next.instanceId);
+                }}
+              >
+                <Pressable className="active:opacity-70">
+                  <Text className="text-sm font-medium text-foreground">
+                    {gt("Provider: {provider}", { provider: providerLabel(createProvider) })}
+                  </Text>
+                </Pressable>
+              </Menu>
+            ) : null}
 
             <View className="gap-1.5">
               <Text className="text-xs font-medium text-foreground-muted">{gt("Name")}</Text>
@@ -725,10 +853,54 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
               </View>
             </View>
 
-            {detail?.filePath || selectedChoice.path ? (
+            {detail?.filePath || selectedCopy?.path ? (
               <Text className="font-mono text-xs text-foreground-muted" selectable>
-                {detail?.filePath ?? selectedChoice.path}
+                {detail?.filePath ?? selectedCopy?.path}
               </Text>
+            ) : null}
+
+            {deliveredByT3(selectedChoice) && props.instanceId !== undefined ? (
+              <Text className="text-xs text-foreground-muted">
+                {gt(
+                  "{provider} does not list this skill, so T3 Code reads another provider's copy and adds it to every turn.",
+                  { provider: labelOf(props.instanceId) },
+                )}
+              </Text>
+            ) : null}
+
+            {catalogCapability && selectedChoice.copies.length > 1 ? (
+              <View className="gap-1.5">
+                <Text className="text-xs font-semibold uppercase text-foreground-muted">
+                  {gt("Copies ({count})", { count: selectedChoice.copies.length })}
+                </Text>
+                {selectedChoice.copies.map((copy) => (
+                  <Pressable
+                    key={`${copy.enabled}:${copy.path}`}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: copy === selectedCopy }}
+                    className={
+                      copy === selectedCopy
+                        ? "gap-0.5 rounded-xl border border-border bg-card px-3 py-2"
+                        : "gap-0.5 rounded-xl border border-transparent px-3 py-2 active:opacity-70"
+                    }
+                    onPress={() => openDetail(selectedChoice.name, copy.path)}
+                  >
+                    <Text className="font-mono text-xs text-foreground" numberOfLines={2}>
+                      {copy.path}
+                    </Text>
+                    <Text className="text-xs text-foreground-muted" numberOfLines={1}>
+                      {[
+                        providersText(copy.instanceIds),
+                        copy.enabled
+                          ? null
+                          : gt("Disabled", { $context: "a skill file a provider turned off" }),
+                      ]
+                        .filter((part) => part !== null && part !== "")
+                        .join(" · ")}
+                    </Text>
+                  </Pressable>
+                ))}
+              </View>
             ) : null}
 
             {detail?.editable && canWriteFiles ? (
@@ -803,7 +975,17 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
               </View>
             ) : null}
 
-            {detailLoading ? (
+            {catalogCapability && selectedCopy === undefined ? (
+              selectedChoice.delivery === "unknown" ? (
+                <Text className="text-sm text-foreground-muted">{gt("Looking for skills…")}</Text>
+              ) : (
+                <Text className="text-sm text-warning-foreground">
+                  {gt(
+                    "No provider on this environment lists this skill, so it is skipped until one does.",
+                  )}
+                </Text>
+              )
+            ) : detailLoading ? (
               <View className="items-center py-8">
                 <ActivityIndicator />
               </View>
