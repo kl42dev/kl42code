@@ -2,6 +2,7 @@ import {
   WsConnectAccessToken,
   type WsConnectSessionLoadResult,
   type WsConnectSessionSaveResult,
+  type WsConnectSessionStorageUpdate,
 } from "@t3tools/contracts/wsConnectAuth";
 import { fromLenientJson } from "@t3tools/shared/schemaJson";
 import * as Context from "effect/Context";
@@ -13,9 +14,11 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 
 import * as ElectronSafeStorage from "../electron/ElectronSafeStorage.ts";
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
+import * as DesktopUserData from "./DesktopUserData.ts";
 
 const EncryptedWsConnectSessionDocument = Schema.Struct({
   version: Schema.Literal(1),
@@ -47,6 +50,7 @@ const isAccessToken = Schema.is(WsConnectAccessToken);
 
 const DesktopWsConnectSessionStoreOperation = Schema.Literals([
   "validate-token",
+  "resolve-profile",
   "read-document",
   "decode-document",
   "decode-secret",
@@ -54,7 +58,6 @@ const DesktopWsConnectSessionStoreOperation = Schema.Literals([
   "create-directory",
   "write-temporary-file",
   "replace-session-file",
-  "remove-session-file",
 ]);
 
 /** Error without secret or raw payload fields so IPC/log serialization can never leak a token. */
@@ -75,10 +78,9 @@ export class DesktopWsConnectSessionStore extends Context.Service<
     readonly get: (
       origin: string,
     ) => Effect.Effect<WsConnectSessionLoadResult, DesktopWsConnectSessionStoreError>;
-    readonly set: (input: {
-      readonly origin: string;
-      readonly token: string | null;
-    }) => Effect.Effect<WsConnectSessionSaveResult, DesktopWsConnectSessionStoreError>;
+    readonly set: (
+      input: WsConnectSessionStorageUpdate,
+    ) => Effect.Effect<WsConnectSessionSaveResult, DesktopWsConnectSessionStoreError>;
   }
 >()("@t3tools/desktop/app/DesktopWsConnectSessionStore") {}
 
@@ -158,82 +160,103 @@ export const make = Effect.gen(function* () {
   const path = yield* Path.Path;
   const safeStorage = yield* ElectronSafeStorage.ElectronSafeStorage;
   const random = yield* SecureRandom.SecureRandom;
-  const sessionPath = path.join(environment.stateDir, "ws-connect-session.json");
-
-  const removeSessionFile = fileSystem
-    .remove(sessionPath, { force: true })
-    .pipe(
-      Effect.mapError(
-        () => new DesktopWsConnectSessionStoreError({ operation: "remove-session-file" }),
-      ),
-    );
-
-  const removeStaleSession = removeSessionFile.pipe(
-    Effect.as("launchOnly" as const),
-    Effect.orElseSucceed(() => "clearFailed" as const),
+  const lock = yield* Semaphore.make(1);
+  const sessionFileName = "ws-connect-session.json";
+  const profileContext = yield* Effect.context<FileSystem.FileSystem | Path.Path>();
+  const sessionPath = DesktopUserData.resolveUserDataPath(environment).pipe(
+    Effect.provide(profileContext),
+    Effect.map((directory) => path.join(directory, sessionFileName)),
+    Effect.mapError(() => new DesktopWsConnectSessionStoreError({ operation: "resolve-profile" })),
   );
-  const checkStorage = Effect.fn("desktop.wsConnectSessionStore.checkStorage")(function* () {
+
+  const removeSession = (file: string) =>
+    fileSystem.remove(file, { force: true }).pipe(
+      Effect.as("saved" as const),
+      Effect.orElseSucceed(() => "clearFailed" as const),
+    );
+  const removeStaleSessions = Effect.fn("desktop.wsConnectSessionStore.removeStaleSessions")(
+    function* (file: string) {
+      const result = yield* removeSession(file);
+      // Earlier builds used a shared file with no profile identity.
+      const legacy = yield* removeSession(path.join(environment.stateDir, sessionFileName));
+      return result === "clearFailed" || legacy === "clearFailed" ? "clearFailed" : "launchOnly";
+    },
+  );
+  const storageProtection = Effect.fn("desktop.wsConnectSessionStore.checkStorage")(function* () {
     const { platform } = environment;
     if (platform === "linux") {
       const backend = Option.getOrNull(yield* safeStorage.selectedStorageBackend);
-      if (backend === "basic_text") return yield* removeStaleSession;
+      if (backend === "basic_text") return "unprotected";
       if (
         backend !== "gnome_libsecret" &&
         backend !== "kwallet" &&
         backend !== "kwallet5" &&
         backend !== "kwallet6"
       ) {
-        return "launchOnly" as const;
+        return "locked";
       }
     } else if (platform !== "darwin" && platform !== "win32") {
-      return yield* removeStaleSession;
+      return "unprotected";
     }
     const available = yield* safeStorage.isEncryptionAvailable.pipe(
       Effect.orElseSucceed(() => false),
     );
-    return available ? null : ("launchOnly" as const);
+    return available ? "ready" : "locked";
+  });
+
+  const loadToken = Effect.fn("desktop.wsConnectSessionStore.loadToken")(function* (
+    file: string,
+    origin: string,
+  ): Effect.fn.Return<WsConnectSessionLoadResult, DesktopWsConnectSessionStoreError> {
+    const document = yield* readDocument(fileSystem, file);
+    if (Option.isNone(document)) return { status: "ready", token: null };
+
+    const encryptedBytes = yield* Effect.fromResult(
+      Base64.decode(document.value.encryptedSession),
+    ).pipe(
+      Effect.mapError(() => new DesktopWsConnectSessionStoreError({ operation: "decode-secret" })),
+    );
+    // The platform exception can include the crypto argument before it is redacted here.
+    const decrypted = yield* safeStorage
+      .decryptString(encryptedBytes)
+      .pipe(Effect.withTracerEnabled(false), Effect.option);
+    if (Option.isNone(decrypted)) return { status: "launchOnly" };
+    return {
+      status: "ready",
+      token: Option.getOrNull(parseDecryptedSession(decrypted.value, origin)),
+    };
   });
 
   return DesktopWsConnectSessionStore.of({
     get: Effect.fn("desktop.wsConnectSessionStore.get")(function* (
       origin: string,
     ): Effect.fn.Return<WsConnectSessionLoadResult, DesktopWsConnectSessionStoreError> {
-      const status = yield* checkStorage();
-      if (status) return { status };
-      const document = yield* readDocument(fileSystem, sessionPath);
-      if (Option.isNone(document)) {
-        return { status: "ready", token: null };
-      }
-      const encryptedBytes = yield* Effect.fromResult(
-        Base64.decode(document.value.encryptedSession),
-      ).pipe(
-        Effect.mapError(
-          () => new DesktopWsConnectSessionStoreError({ operation: "decode-secret" }),
-        ),
-      );
-      const decrypted = yield* safeStorage.decryptString(encryptedBytes).pipe(Effect.option);
-      if (Option.isNone(decrypted)) return { status: "launchOnly" };
-      return {
-        status: "ready",
-        token: Option.getOrNull(parseDecryptedSession(decrypted.value, origin)),
-      };
-    }),
+      const file = yield* sessionPath;
+      const protection = yield* storageProtection();
+      if (protection === "unprotected") return { status: yield* removeStaleSessions(file) };
+      if (protection === "locked") return { status: "launchOnly" };
+      return yield* loadToken(file, origin);
+    }, lock.withPermit),
 
-    set: Effect.fn("desktop.wsConnectSessionStore.set")(function* (input: {
-      readonly origin: string;
-      readonly token: string | null;
-    }): Effect.fn.Return<WsConnectSessionSaveResult, DesktopWsConnectSessionStoreError> {
-      if (input.token === null) {
-        return yield* removeSessionFile.pipe(
-          Effect.as("saved" as const),
-          Effect.orElseSucceed(() => "clearFailed" as const),
-        );
-      }
+    set: Effect.fn("desktop.wsConnectSessionStore.set")(function* (
+      input: WsConnectSessionStorageUpdate,
+    ): Effect.fn.Return<WsConnectSessionSaveResult, DesktopWsConnectSessionStoreError> {
       if (!isAccessToken(input.token)) {
         return yield* new DesktopWsConnectSessionStoreError({ operation: "validate-token" });
       }
-      const status = yield* checkStorage();
-      if (status) return status;
+      const file = yield* sessionPath;
+      const protection = yield* storageProtection();
+      if (input.operation === "clear") {
+        if (protection !== "ready") {
+          const exists = yield* fileSystem.exists(file).pipe(Effect.orElseSucceed(() => true));
+          return exists ? "clearFailed" : "saved";
+        }
+        const current = yield* loadToken(file, input.origin);
+        if (current.status !== "ready") return "clearFailed";
+        return current.token === input.token ? yield* removeSession(file) : "saved";
+      }
+      if (protection === "unprotected") return yield* removeStaleSessions(file);
+      if (protection === "locked") return "launchOnly";
       const payload = yield* encodeStoredWsConnectSessionPayloadJson({
         origin: input.origin,
         token: input.token,
@@ -242,18 +265,20 @@ export const make = Effect.gen(function* () {
           () => new DesktopWsConnectSessionStoreError({ operation: "encode-document" }),
         ),
       );
-      const encrypted = yield* safeStorage.encryptString(payload).pipe(Effect.option);
+      const encrypted = yield* safeStorage
+        .encryptString(payload)
+        .pipe(Effect.withTracerEnabled(false), Effect.option);
       if (Option.isNone(encrypted)) return "launchOnly";
       const suffix = (yield* random.uuidV4()).replace(/-/g, "");
       yield* writeDocument({
         fileSystem,
         path,
-        sessionPath,
+        sessionPath: file,
         document: { version: 1, encryptedSession: Base64.encode(encrypted.value) },
         suffix,
       });
       return "saved";
-    }),
+    }, lock.withPermit),
   });
 });
 

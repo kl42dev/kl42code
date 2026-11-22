@@ -15,33 +15,34 @@ const storageOptions = { keychainAccessible: SecureStore.WHEN_UNLOCKED_THIS_DEVI
 const isAccessToken = Schema.is(WsConnectAccessToken);
 
 function sessionStorage(origin: string): WsConnectSessionStorage {
+  const load = async () => {
+    const stored = await SecureStore.getItemAsync(STORAGE_KEY, storageOptions);
+    if (stored === null) return null;
+    const record: unknown = JSON.parse(stored);
+    if (
+      record === null ||
+      typeof record !== "object" ||
+      !("origin" in record) ||
+      record.origin !== origin ||
+      !("token" in record) ||
+      !isAccessToken(record.token)
+    ) {
+      return null;
+    }
+    return record.token;
+  };
   return {
-    load: async () => {
-      const stored = await SecureStore.getItemAsync(STORAGE_KEY, storageOptions);
-      if (stored === null) return { status: "ready", token: null };
-      const record: unknown = JSON.parse(stored);
-      if (
-        record === null ||
-        typeof record !== "object" ||
-        !("origin" in record) ||
-        record.origin !== origin ||
-        !("token" in record) ||
-        !isAccessToken(record.token)
-      ) {
-        return { status: "ready", token: null };
-      }
-      return { status: "ready", token: record.token };
-    },
+    load: async () => ({ status: "ready", token: await load() }),
     save: async (token) => {
-      if (token === null) {
-        await SecureStore.deleteItemAsync(STORAGE_KEY, storageOptions);
-      } else {
-        await SecureStore.setItemAsync(
-          STORAGE_KEY,
-          JSON.stringify({ origin, token }),
-          storageOptions,
-        );
-      }
+      await SecureStore.setItemAsync(
+        STORAGE_KEY,
+        JSON.stringify({ origin, token }),
+        storageOptions,
+      );
+      return "saved";
+    },
+    clear: async (token) => {
+      if ((await load()) === token) await SecureStore.deleteItemAsync(STORAGE_KEY, storageOptions);
       return "saved";
     },
   };

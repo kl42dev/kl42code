@@ -41,12 +41,24 @@ describe("createDesktopWsConnectSessionStorage", () => {
 
     await expect(storage!.save(validToken)).resolves.toBe("saved");
     await expect(storage!.save(validToken)).resolves.toBe("launchOnly");
-    await expect(storage!.save(null)).resolves.toBe("clearFailed");
+    await expect(storage!.clear(validToken)).resolves.toBe("clearFailed");
 
     expect(getWsConnectSession).toHaveBeenCalledWith(origin);
-    expect(setWsConnectSession).toHaveBeenNthCalledWith(1, { origin, token: validToken });
-    expect(setWsConnectSession).toHaveBeenNthCalledWith(2, { origin, token: validToken });
-    expect(setWsConnectSession).toHaveBeenNthCalledWith(3, { origin, token: null });
+    expect(setWsConnectSession).toHaveBeenNthCalledWith(1, {
+      operation: "save",
+      origin,
+      token: validToken,
+    });
+    expect(setWsConnectSession).toHaveBeenNthCalledWith(2, {
+      operation: "save",
+      origin,
+      token: validToken,
+    });
+    expect(setWsConnectSession).toHaveBeenNthCalledWith(3, {
+      operation: "clear",
+      origin,
+      token: validToken,
+    });
   });
 
   it("keeps a sign-in for this launch when the desktop bridge refuses the save", async () => {

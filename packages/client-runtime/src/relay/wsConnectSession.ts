@@ -60,7 +60,8 @@ export interface WsConnectAccountState {
 
 export interface WsConnectSessionStorage {
   readonly load: () => Promise<WsConnectSessionLoadResult>;
-  readonly save: (token: string | null) => Promise<WsConnectSessionSaveResult>;
+  readonly save: (token: string) => Promise<WsConnectSessionSaveResult>;
+  readonly clear: (token: string) => Promise<WsConnectSessionSaveResult>;
 }
 
 const emptyState: WsConnectAccountState = {
@@ -124,6 +125,7 @@ export function createWsConnectSessionController({
   let expiry: Fiber.Fiber<void> | undefined;
   let canRestore = storage !== undefined;
   let storageQueue = Promise.resolve();
+  let savedSession: { readonly revision: number; readonly token: string } | null = null;
   let refreshing:
     | {
         readonly revision: number;
@@ -139,24 +141,31 @@ export function createWsConnectSessionController({
     if (state().storageIssue !== issue) update({ storageIssue: issue });
   };
 
-  const persist = (token: string | null) => {
+  const enqueueStorage = <A>(operation: () => Promise<A>) => {
+    const result = storageQueue.then(operation);
+    storageQueue = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    return result;
+  };
+
+  const persist = (token: string) => {
     if (!storage) return Promise.resolve();
     const started = revision;
-    storageQueue = storageQueue
-      .then(() => storage.save(token))
-      .then(
-        (status) => {
-          if (revision === started) setStorageIssue(status === "saved" ? null : status);
-        },
-        () => {
-          if (revision === started) setStorageIssue(token === null ? "clearFailed" : "launchOnly");
-        },
-      );
-    return storageQueue;
+    return enqueueStorage(async () => {
+      const status = await Promise.resolve()
+        .then(() => storage.save(token))
+        .catch(() => "launchOnly" as const);
+      if (status === "saved") savedSession = { revision: started, token };
+      if (revision === started) setStorageIssue(status === "saved" ? null : status);
+    });
   };
 
   const clear = (next: Partial<WsConnectAccountState>) => {
-    revision += 1;
+    const previous = revision;
+    const token = active?.token;
+    const started = ++revision;
     active = null;
     canRestore = false;
     rejectedDuringChange = false;
@@ -164,7 +173,18 @@ export function createWsConnectSessionController({
     expiry = undefined;
     registry.set(managedRelaySessionAtom, null);
     registry.set(wsConnectAccountAtom, { ...emptyState, ...next });
-    return persist(null);
+    if (!storage) return Promise.resolve();
+    return enqueueStorage(async () => {
+      // Rotation can leave the prior token on disk if secure storage is temporarily locked.
+      const saved = savedSession?.revision === previous ? savedSession : null;
+      const expected = saved?.token ?? token;
+      if (expected === undefined) return;
+      const status = await Promise.resolve()
+        .then(() => storage.clear(expected))
+        .catch(() => "clearFailed" as const);
+      if (saved) savedSession = null;
+      if (revision === started) setStorageIssue(status === "saved" ? null : status);
+    });
   };
 
   const expire = () => clear({ error: "sessionExpired" });
@@ -288,10 +308,17 @@ export function createWsConnectSessionController({
     );
   };
 
-  async function verifySession(token: string | undefined, current: () => boolean) {
+  async function verifySession(token: string | undefined, started: number, current: () => boolean) {
     if (token === undefined && storage) {
       try {
-        const loaded = await storage.load();
+        const loaded = await enqueueStorage(async () => {
+          const result = await storage.load();
+          if (result.status === "ready") {
+            savedSession =
+              result.token === null ? null : { revision: started, token: result.token };
+          }
+          return result;
+        });
         if (!current()) return;
         setStorageIssue(loaded.status === "ready" ? null : loaded.status);
         if (loaded.status !== "ready") return;
@@ -323,7 +350,7 @@ export function createWsConnectSessionController({
       const started = revision;
       if (refreshing?.revision === started && refreshing.token === token) return refreshing.request;
       const current = () => started === revision && active?.token === token;
-      const request = verifySession(token, current).finally(() => {
+      const request = verifySession(token, started, current).finally(() => {
         if (refreshing?.revision === started && refreshing.token === token) {
           refreshing = undefined;
         }

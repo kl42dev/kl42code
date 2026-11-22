@@ -64,6 +64,14 @@ export const WsConnectSessionSaveResult = Schema.Union([
 ]);
 export type WsConnectSessionSaveResult = typeof WsConnectSessionSaveResult.Type;
 
+export const WsConnectSessionStorageUpdate = Schema.Struct({
+  origin: Schema.String,
+  operation: Schema.Literals(["save", "clear"]),
+  // The store validates the bearer without including it in schema errors.
+  token: Schema.String,
+});
+export type WsConnectSessionStorageUpdate = typeof WsConnectSessionStorageUpdate.Type;
+
 export const WsConnectAccount = Schema.Struct({
   userId: WsConnectUserId,
   username: WsConnectUsername,

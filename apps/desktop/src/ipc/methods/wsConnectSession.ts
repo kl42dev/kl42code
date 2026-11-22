@@ -1,6 +1,7 @@
 import {
   WsConnectSessionLoadResult,
   WsConnectSessionSaveResult,
+  WsConnectSessionStorageUpdate,
 } from "@t3tools/contracts/wsConnectAuth";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -8,12 +9,6 @@ import * as Schema from "effect/Schema";
 import * as DesktopWsConnectSessionStore from "../../app/DesktopWsConnectSessionStore.ts";
 import * as IpcChannels from "../channels.ts";
 import * as DesktopIpc from "../DesktopIpc.ts";
-
-// Keep token validation inside the store so a schema failure can never echo a token value.
-const SetWsConnectSessionInputSchema = Schema.Struct({
-  origin: Schema.String,
-  token: Schema.NullOr(Schema.String),
-});
 
 export const getWsConnectSession = DesktopIpc.makeIpcMethod({
   channel: IpcChannels.GET_WS_CONNECT_SESSION_CHANNEL,
@@ -27,7 +22,7 @@ export const getWsConnectSession = DesktopIpc.makeIpcMethod({
 
 export const setWsConnectSession = DesktopIpc.makeIpcMethod({
   channel: IpcChannels.SET_WS_CONNECT_SESSION_CHANNEL,
-  payload: SetWsConnectSessionInputSchema,
+  payload: WsConnectSessionStorageUpdate,
   result: WsConnectSessionSaveResult,
   handler: Effect.fn("desktop.ipc.wsConnectSession.set")(function* (input) {
     const store = yield* DesktopWsConnectSessionStore.DesktopWsConnectSessionStore;

@@ -24,7 +24,8 @@ export function createDesktopWsConnectSessionStorage(
       if (result.status !== "ready") return result;
       return { status: "ready", token: isAccessToken(result.token) ? result.token : null };
     },
-    save: (token) => setSession({ origin, token }),
+    save: (token) => setSession({ operation: "save", origin, token }),
+    clear: (token) => setSession({ operation: "clear", origin, token }),
   };
 }
 
