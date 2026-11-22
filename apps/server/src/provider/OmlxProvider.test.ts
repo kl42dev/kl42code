@@ -16,6 +16,7 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import { ChildProcessSpawner } from "effect/process";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import {
   makeClaudeQueryOptions,
@@ -271,33 +272,47 @@ describe("probeOmlxServer & buildOmlxModels", () => {
 
   it.effect("generates text directly over /v1/chat/completions", () =>
     Effect.gen(function* () {
-      const httpLayer = makeMockHttpLayer(async () =>
-        jsonResponse(200, {
+      const gateways: Array<string | null> = [];
+      const httpLayer = makeMockHttpLayer(async (_url, init) => {
+        gateways.push(new Headers(init?.headers).get("x-gateway"));
+        return jsonResponse(200, {
           choices: [
             {
               finish_reason: "stop",
               message: { content: '{"title":"Add oMLX support"}' },
             },
           ],
-        }),
-      );
+        });
+      });
 
       const text = yield* generateOmlxText({
-        connection: { baseUrl: "http://mac-studio.local:8000", apiKey: "" },
+        connection: {
+          baseUrl: "http://mac-studio.local:8000",
+          apiKey: "",
+          headers: [["X-Gateway", "gateway-pass"]],
+        },
         model: "Qwen3.6-35B-A3B-4bit",
         prompt: "Write a title",
       }).pipe(Effect.provide(httpLayer));
 
       expect(text).toBe('{"title":"Add oMLX support"}');
+      expect(gateways).toEqual(["gateway-pass"]);
     }),
   );
 });
 
 describe("checkOmlxProviderStatus", () => {
-  it.effect("returns ready snapshot with oMLX version and Claude CLI version", () =>
+  it.effect("checks the endpoint, credential and headers the instance resolves", () =>
     Effect.gen(function* () {
-      const httpLayer = makeMockHttpLayer(async (url) => {
-        const pathname = new URL(String(url)).pathname;
+      const seen: Array<{ url: string; auth: string | null; gateway: string | null }> = [];
+      const httpLayer = makeMockHttpLayer(async (url, init) => {
+        const headers = new Headers(init?.headers);
+        seen.push({
+          url: String(url),
+          auth: headers.get("authorization"),
+          gateway: headers.get("x-gateway"),
+        });
+        const pathname = new URL(String(url)).pathname.replace(/^\/omlx/, "");
         if (pathname === "/v1/models") {
           return jsonResponse(200, { data: [{ id: "Qwen3.6-35B" }] });
         }
@@ -307,10 +322,28 @@ describe("checkOmlxProviderStatus", () => {
         return jsonResponse(404, {});
       });
 
+      const settings = decodeOmlxSettings({
+        enabled: true,
+        serverUrl: "http://mac-studio.local:8000",
+      });
+      const launch = yield* buildOmlxClaudeLaunch({
+        config: settings,
+        instanceEnvironment: [
+          {
+            name: "ANTHROPIC_BASE_URL",
+            value: "https://omlx-gateway.example/omlx/v1",
+            sensitive: false,
+          },
+          { name: "ANTHROPIC_API_KEY", value: "instance-key", sensitive: true },
+          { name: "ANTHROPIC_CUSTOM_HEADERS", value: "X-Gateway: gateway-pass", sensitive: true },
+        ],
+        hostEnvironment: { PATH: "/usr/bin" },
+        resolvedApiKey: "settings-key",
+      }).pipe(Effect.provide(NodeServices.layer));
       const snapshot = yield* checkOmlxProviderStatus(
-        decodeOmlxSettings({ enabled: true, serverUrl: "http://mac-studio.local:8000" }),
-        "",
-        process.env,
+        settings,
+        launch.connection,
+        launch.environment,
       ).pipe(
         Effect.provide(
           Layer.mergeAll(
@@ -328,10 +361,20 @@ describe("checkOmlxProviderStatus", () => {
       expect(snapshot.auth).toEqual({
         status: "authenticated",
         type: "omlx",
-        label: "oMLX (mac-studio.local:8000)",
-        endpoint: "http://mac-studio.local:8000",
+        label: "oMLX (omlx-gateway.example)",
+        endpoint: "https://omlx-gateway.example",
       });
       expect(snapshot.models.map((model) => model.slug)).toEqual(["Qwen3.6-35B"]);
+      expect(seen.map((request) => new URL(request.url).pathname).toSorted()).toEqual([
+        "/omlx/api/status",
+        "/omlx/v1/models",
+        "/omlx/v1/models/status",
+      ]);
+      for (const request of seen) {
+        expect(new URL(request.url).host).toBe("omlx-gateway.example");
+        expect(request.auth).toBe("Bearer instance-key");
+        expect(request.gateway).toBe("gateway-pass");
+      }
     }),
   );
 });
@@ -458,7 +501,7 @@ describe("buildOmlxClaudeLaunch & tier model pinning", () => {
         instanceEnvironment: [
           {
             name: "ANTHROPIC_BASE_URL",
-            value: "https://proxy.example/omlx?route=endpoint-marker",
+            value: "https://proxy.example/endpoint-marker/v1",
             sensitive: false,
           },
           { name: "ANTHROPIC_API_KEY", value: "instance-key-marker", sensitive: true },
@@ -481,7 +524,10 @@ describe("buildOmlxClaudeLaunch & tier model pinning", () => {
         secretEnv: launch.flagSettings.secretEnv,
       });
 
-      expect(env.ANTHROPIC_BASE_URL).toBe("https://proxy.example/omlx?route=endpoint-marker");
+      expect(env.ANTHROPIC_BASE_URL).toBe("https://proxy.example/endpoint-marker");
+      expect(launch.connection.url?.baseUrl).toBe("https://proxy.example/endpoint-marker");
+      expect(launch.connection.apiKey).toBe("instance-key-marker");
+      expect(launch.connection.headers).toEqual([["X-Gateway", "instance-header-marker"]]);
       expect(env.ANTHROPIC_AUTH_TOKEN).toBe("instance-key-marker");
       expect(env.ANTHROPIC_API_KEY).toBe("");
       expect(env.ANTHROPIC_CUSTOM_HEADERS).toBe("X-Gateway: instance-header-marker");
@@ -506,6 +552,43 @@ describe("buildOmlxClaudeLaunch & tier model pinning", () => {
         /\.invalid$/,
       );
     }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.effect("matches instance variable names the way the host platform does", () =>
+    Effect.gen(function* () {
+      const instanceEnvironment = [
+        { name: "ANTHROPIC_API_KEY", value: "earlier-key", sensitive: true },
+        { name: "anthropic_api_key", value: "later-key", sensitive: true },
+        { name: "Anthropic_Base_Url", value: "https://proxy.example/omlx", sensitive: false },
+        { name: "anthropic_custom_headers", value: "X-Gateway: gateway-pass", sensitive: true },
+        { name: "claude_code_use_vertex", value: "1", sensitive: false },
+      ];
+      const build = (platform: NodeJS.Platform) =>
+        buildOmlxClaudeLaunch({
+          config: decodeOmlxSettings({ enabled: true }),
+          instanceEnvironment,
+          hostEnvironment: { PATH: "/usr/bin", anthropic_auth_token: "ambient-token" },
+          resolvedApiKey: "",
+        }).pipe(Effect.provideService(HostProcess.Platform, platform));
+
+      const windows = yield* build("win32");
+      expect(windows.flagSettings.secretEnv).toEqual({
+        ANTHROPIC_BASE_URL: "https://proxy.example/omlx",
+        ANTHROPIC_AUTH_TOKEN: "later-key",
+        ANTHROPIC_CUSTOM_HEADERS: "X-Gateway: gateway-pass",
+      });
+      expect(windows.connection.url?.host).toBe("proxy.example");
+      expect(windows.ignoredInstanceVariables).toEqual(["CLAUDE_CODE_USE_VERTEX"]);
+      const leftover = Object.keys(windows.environment).filter((name) =>
+        /^(anthropic_(api_key|auth_token|custom_headers)|claude_code_use_vertex)$/i.test(name),
+      );
+      expect(leftover).toEqual([]);
+
+      // POSIX names are case-sensitive: lower-case spellings are other variables.
+      const posix = yield* build("linux");
+      expect(posix.flagSettings.secretEnv).toEqual({ ANTHROPIC_AUTH_TOKEN: "earlier-key" });
+      expect(posix.ignoredInstanceVariables).toEqual([]);
+    }).pipe(Effect.provide(NodeServices.layer)),
   );
 
   it("keeps OmlxSettings disabled by default", () => {

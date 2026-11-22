@@ -31,9 +31,9 @@ On refresh, T3 Code lists the models oMLX serves from `/v1/models`, under the na
 
 ## Claude settings
 
-oMLX sessions keep your Claude Code settings, plugins, skills and `CLAUDE.md` files, but the oMLX **Server URL** and **API key** always decide where requests go. An Anthropic endpoint, API key, sign-in token, API key helper, custom headers or Bedrock/Vertex/Foundry switch in a Claude settings file or a `--settings` launch argument does not apply to oMLX instances.
+oMLX sessions keep your Claude Code settings, plugins, skills and `CLAUDE.md` files, and receive the project's Library selection as Claude Code sessions do, but the oMLX connection settings below always decide where requests go. An Anthropic endpoint, API key, sign-in token, API key helper, custom headers or Bedrock/Vertex/Foundry switch in a Claude settings file or a `--settings` launch argument does not apply to oMLX instances.
 
-To reach oMLX through a proxy, set `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN` or `ANTHROPIC_API_KEY`, and `ANTHROPIC_CUSTOM_HEADERS` under **Environment** in the oMLX provider instance settings; these take precedence over **Server URL**, **API key** and Claude settings files. `CLAUDE_CODE_OAUTH_TOKEN` and the Bedrock, Vertex and Foundry switches are ignored there, and the server log names any that are set.
+To reach oMLX through a proxy, set `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN` or `ANTHROPIC_API_KEY`, and `ANTHROPIC_CUSTOM_HEADERS` under **Environment** in the oMLX provider instance settings; these take precedence over **Server URL**, **API key** and Claude settings files for model discovery, text generation and coding sessions alike. On Windows, variable names match in any letter case. `CLAUDE_CODE_OAUTH_TOKEN` and the Bedrock, Vertex and Foundry switches are ignored there, and the server log names any that are set.
 
 ## Subagent and tier models
 

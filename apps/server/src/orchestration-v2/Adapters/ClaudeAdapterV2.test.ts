@@ -8553,6 +8553,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       const harness = yield* makeWakeHarnessWithOptions({
         modelCatalog: Effect.succeed({ models: [] }),
         providerFlagSettings: { env: routing, secretEnv },
+        pinTierModelsToSelected: true,
         applyFlagSettings: () =>
           Effect.suspend(() => {
             promptsAtApply.push(harness.offeredMessages.length);
@@ -8567,7 +8568,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           }),
       });
       const now = yield* DateTime.now;
-      const turn = (ordinal: number) =>
+      const turn = (ordinal: number, model = "Qwen-A") =>
         makeClaudeTestTurnInput({
           threadId: harness.threadId,
           providerThread: harness.providerThread,
@@ -8576,26 +8577,34 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           providerTurnOrdinal: ordinal,
           text: `Request ${ordinal}`,
           attachments: [],
-          modelSelection: {
-            instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
-            model: "Qwen-A",
-          },
+          modelSelection: { instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID, model },
         });
 
       yield* harness.runtime.startTurn(turn(1));
-      assert.deepEqual(harness.liveSelectionChanges, [{ env: { ...routing, ...secretEnv } }]);
+      const opened = harness.liveSelectionChanges[0] as { readonly env: Record<string, string> };
+      assert.deepInclude(opened.env, { ...routing, ...secretEnv });
       assert.deepEqual(promptsAtApply, [0]);
       assert.notInclude(JSON.stringify(harness.getOpenedOptions()), "secret-marker");
-
-      // A process that cannot take the secrets never receives a prompt or reveals them.
       yield* harness.offerAndWait(turnOneResult);
       yield* Queue.take(harness.terminalReceipts);
+
+      // A rejected live repin carries the secrets too, so its error is the fixed one.
       rejectApply = true;
+      const liveFailure = yield* harness.runtime.startTurn(turn(2, "Qwen-B")).pipe(Effect.exit);
+      assert.isTrue(Exit.isFailure(liveFailure));
+      if (Exit.isFailure(liveFailure)) {
+        assert.include(Cause.pretty(liveFailure.cause), "provider connection settings");
+        assert.notInclude(Cause.pretty(liveFailure.cause), "secret-marker");
+      }
+
+      // A process that cannot take the secrets never receives a prompt or reveals them.
+      const offeredBefore = harness.offeredMessages.length;
+      const appliesBefore = promptsAtApply.length;
       const failure = yield* harness.runtime
-        .startTurn({ ...turn(2), resume: true })
+        .startTurn({ ...turn(3), resume: true })
         .pipe(Effect.flip);
-      assert.lengthOf(harness.offeredMessages, 1);
-      assert.lengthOf(promptsAtApply, 2);
+      assert.lengthOf(harness.offeredMessages, offeredBefore);
+      assert.lengthOf(promptsAtApply, appliesBefore + 1);
       assert.include(JSON.stringify(failure), "did not accept the provider connection settings");
       assert.notInclude(JSON.stringify(failure), "secret-marker");
       assert.notInclude(String(failure), "secret-marker");

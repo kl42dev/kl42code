@@ -79,6 +79,8 @@ export class LibrarySessionPreparation extends Context.Service<
 const HARNESS_BY_DRIVER: Readonly<Record<string, LibraryProjectionHarness>> = {
   codex: "codex",
   claudeAgent: "claudeAgent",
+  // oMLX sessions run Claude Code, so they load the Claude projection.
+  omlx: "claudeAgent",
   omp: "omp",
 };
 

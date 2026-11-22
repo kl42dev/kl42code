@@ -70,6 +70,29 @@ export function normalizeOmlxServerUrl(raw: string | undefined): NormalizedOmlxS
 export interface OmlxConnection {
   readonly baseUrl: string;
   readonly apiKey: string;
+  readonly headers?: ReadonlyArray<readonly [string, string]>;
+}
+
+/** The one endpoint, credential and header set an oMLX instance uses for every request. */
+export interface ResolvedOmlxConnection {
+  /** `null` when the configured URL is unusable. */
+  readonly url: NormalizedOmlxServerUrl | null;
+  readonly apiKey: string;
+  readonly headers: ReadonlyArray<readonly [string, string]>;
+}
+
+/** `ANTHROPIC_CUSTOM_HEADERS` format: one `Name: value` per line, as Claude Code reads it. */
+export function parseOmlxCustomHeaders(raw: string | undefined): Array<readonly [string, string]> {
+  const headers: Array<readonly [string, string]> = [];
+  for (const line of (raw ?? "").split(/\r?\n/)) {
+    const separator = line.indexOf(":");
+    if (separator <= 0) continue;
+    const name = line.slice(0, separator).trim();
+    if (/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(name)) {
+      headers.push([name, line.slice(separator + 1).trim()]);
+    }
+  }
+  return headers;
 }
 
 export interface OmlxListedModel {
@@ -236,6 +259,9 @@ function buildRequest(
   if (connection.apiKey.trim().length > 0) {
     request = HttpClientRequest.bearerToken(request, connection.apiKey.trim());
   }
+  for (const [name, value] of connection.headers ?? []) {
+    request = HttpClientRequest.setHeader(request, name, value);
+  }
   return request;
 }
 
@@ -260,7 +286,8 @@ const executeJsonRequest = Effect.fn("OmlxClient.executeJsonRequest")(
           new OmlxRequestError({
             kind: "unreachable",
             detail: `Could not reach oMLX server at ${connection.baseUrl}. Verify oMLX is running and accessible from this environment.`,
-            cause,
+            // The request object would carry custom header values, which are not redacted.
+            cause: cause.message,
           }),
       ),
     );

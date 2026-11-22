@@ -31,7 +31,7 @@ import {
   type NormalizedOmlxServerUrl,
   type OmlxModelStatus,
   type OmlxServerProbeResult,
-  normalizeOmlxServerUrl,
+  type ResolvedOmlxConnection,
   probeOmlxServer,
 } from "./OmlxClient.ts";
 
@@ -176,7 +176,7 @@ export function toClaudeSettingsView(settings: OmlxSettings): ClaudeSettings {
 
 export const checkOmlxProviderStatus = Effect.fn("OmlxProvider.checkOmlxProviderStatus")(function* (
   settings: OmlxSettings,
-  resolvedApiKey: string,
+  connection: ResolvedOmlxConnection,
   claudeEnvironment: NodeJS.ProcessEnv,
   cwd?: string,
 ): Effect.fn.Return<
@@ -210,7 +210,7 @@ export const checkOmlxProviderStatus = Effect.fn("OmlxProvider.checkOmlxProvider
     });
   }
 
-  const normalizedUrl = normalizeOmlxServerUrl(settings.serverUrl);
+  const normalizedUrl = connection.url;
   if (normalizedUrl === null) {
     return buildServerProvider({
       presentation: OMLX_PRESENTATION,
@@ -223,7 +223,7 @@ export const checkOmlxProviderStatus = Effect.fn("OmlxProvider.checkOmlxProvider
         status: "error",
         auth: { status: "unknown" },
         message:
-          "Invalid oMLX Server URL. Use an http:// or https:// address such as http://127.0.0.1:8000 or http://mac-studio.local:8000.",
+          "Invalid oMLX Server URL or instance ANTHROPIC_BASE_URL. Use an http:// or https:// address such as http://127.0.0.1:8000 or http://mac-studio.local:8000.",
       },
     });
   }
@@ -234,9 +234,11 @@ export const checkOmlxProviderStatus = Effect.fn("OmlxProvider.checkOmlxProvider
         Effect.timeoutOption("4 seconds"),
         Effect.result,
       ),
-      probeOmlxServer({ baseUrl: normalizedUrl.baseUrl, apiKey: resolvedApiKey }).pipe(
-        Effect.result,
-      ),
+      probeOmlxServer({
+        baseUrl: normalizedUrl.baseUrl,
+        apiKey: connection.apiKey,
+        headers: connection.headers,
+      }).pipe(Effect.result),
       discoverClaudeSkills(toClaudeSettingsView(settings), cwd, claudeEnvironment),
     ],
     { concurrency: "unbounded" },

@@ -47,7 +47,12 @@ import {
   mergeClaudeProcessEnvironment,
   resolveClaudeHomePath,
 } from "./ClaudeHome.ts";
-import { generateOmlxText, normalizeOmlxServerUrl } from "../OmlxClient.ts";
+import {
+  generateOmlxText,
+  normalizeOmlxServerUrl,
+  parseOmlxCustomHeaders,
+  type ResolvedOmlxConnection,
+} from "../OmlxClient.ts";
 import {
   checkOmlxProviderStatus,
   makePendingOmlxProvider,
@@ -78,12 +83,11 @@ const AMBIENT_CLOUD_VARIABLES: ReadonlyArray<string> = [
   "AWS_BEARER_TOKEN_BEDROCK",
 ];
 
-function withoutAmbientCloudCredentials(hostEnvironment: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  const sanitized = { ...hostEnvironment };
-  for (const name of AMBIENT_CLOUD_VARIABLES) {
-    delete sanitized[name];
+/** Windows reads names without regard to case, as the shared instance-environment merge does. */
+function deleteVariable(environment: NodeJS.ProcessEnv, name: string, windows: boolean) {
+  for (const key of Object.keys(environment)) {
+    if (windows ? key.toUpperCase() === name : key === name) delete environment[key];
   }
-  return sanitized;
 }
 
 // `.invalid` never resolves, so an unusable Server URL fails closed instead of reaching a default.
@@ -108,41 +112,52 @@ export const buildOmlxClaudeLaunch = Effect.fn("OmlxDriver.buildOmlxClaudeLaunch
     readonly hostEnvironment: NodeJS.ProcessEnv;
     readonly resolvedApiKey: string;
   }) {
+    const windows = (yield* HostProcess.Platform) === "win32";
+    const hostEnvironment = { ...input.hostEnvironment };
+    for (const name of AMBIENT_CLOUD_VARIABLES) deleteVariable(hostEnvironment, name, windows);
     const claudeView = toClaudeSettingsView(input.config);
     const merged = yield* mergeClaudeProcessEnvironment(
       claudeView,
       input.instanceEnvironment,
-      withoutAmbientCloudCredentials(input.hostEnvironment),
+      hostEnvironment,
     );
     const environment: NodeJS.ProcessEnv = {
       ...(yield* makeClaudeEnvironment(claudeView, merged)),
     };
-    const explicit = new Map(
-      (input.instanceEnvironment ?? []).map((variable) => [variable.name, variable.value.trim()]),
-    );
-    // Instance values may be secret, so all of them travel in secretEnv.
+    // Later entries win, and Windows names match in any case, as in the shared merge.
+    const explicit = new Map<string, string>();
+    for (const variable of input.instanceEnvironment ?? []) {
+      if (typeof variable.value !== "string") continue;
+      explicit.set(windows ? variable.name.toUpperCase() : variable.name, variable.value.trim());
+    }
     const explicitBaseUrl = explicit.get("ANTHROPIC_BASE_URL") || undefined;
-    const baseUrl = explicitBaseUrl
-      ? UNROUTABLE_BASE_URL
-      : (normalizeOmlxServerUrl(input.config.serverUrl)?.baseUrl ?? UNROUTABLE_BASE_URL);
-    const credential =
-      explicit.get("ANTHROPIC_AUTH_TOKEN") ||
-      explicit.get("ANTHROPIC_API_KEY") ||
-      input.resolvedApiKey.trim() ||
-      undefined;
     const customHeaders = explicit.get("ANTHROPIC_CUSTOM_HEADERS") || undefined;
+    const connection: ResolvedOmlxConnection = {
+      url: normalizeOmlxServerUrl(explicitBaseUrl ?? input.config.serverUrl),
+      apiKey:
+        explicit.get("ANTHROPIC_AUTH_TOKEN") ||
+        explicit.get("ANTHROPIC_API_KEY") ||
+        input.resolvedApiKey.trim(),
+      headers: parseOmlxCustomHeaders(customHeaders),
+    };
     const ignoredInstanceVariables = OMLX_UNSUPPORTED_INSTANCE_VARIABLES.filter((name) =>
       explicit.has(name),
     );
     for (const name of [
+      "ANTHROPIC_BASE_URL",
       "ANTHROPIC_AUTH_TOKEN",
       "ANTHROPIC_API_KEY",
       "ANTHROPIC_CUSTOM_HEADERS",
       ...OMLX_UNSUPPORTED_INSTANCE_VARIABLES,
     ]) {
-      delete environment[name];
+      deleteVariable(environment, name, windows);
     }
-    environment.ANTHROPIC_BASE_URL = baseUrl;
+    // Instance values may be secret, so they travel only in secretEnv, never in argv.
+    const argvBaseUrl =
+      explicitBaseUrl === undefined && connection.url !== null
+        ? connection.url.baseUrl
+        : UNROUTABLE_BASE_URL;
+    environment.ANTHROPIC_BASE_URL = argvBaseUrl;
     if (!explicit.has("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC")) {
       environment.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1";
     }
@@ -150,7 +165,7 @@ export const buildOmlxClaudeLaunch = Effect.fn("OmlxDriver.buildOmlxClaudeLaunch
       // Empty disables a helper from the user's settings; empty env values count as unset.
       apiKeyHelper: "",
       env: {
-        ANTHROPIC_BASE_URL: baseUrl,
+        ANTHROPIC_BASE_URL: argvBaseUrl,
         // oMLX without an API key accepts any token; it also outranks a claude.ai sign-in.
         ANTHROPIC_AUTH_TOKEN: "omlx",
         ANTHROPIC_API_KEY: "",
@@ -161,12 +176,14 @@ export const buildOmlxClaudeLaunch = Effect.fn("OmlxDriver.buildOmlxClaudeLaunch
         CLAUDE_CODE_USE_FOUNDRY: "0",
       },
       secretEnv: {
-        ...(explicitBaseUrl === undefined ? {} : { ANTHROPIC_BASE_URL: explicitBaseUrl }),
-        ...(credential === undefined ? {} : { ANTHROPIC_AUTH_TOKEN: credential }),
+        ...(explicitBaseUrl === undefined || connection.url === null
+          ? {}
+          : { ANTHROPIC_BASE_URL: connection.url.baseUrl }),
+        ...(connection.apiKey === "" ? {} : { ANTHROPIC_AUTH_TOKEN: connection.apiKey }),
         ...(customHeaders === undefined ? {} : { ANTHROPIC_CUSTOM_HEADERS: customHeaders }),
       },
     };
-    return { environment, flagSettings, ignoredInstanceVariables };
+    return { environment, flagSettings, ignoredInstanceVariables, connection };
   },
 );
 
@@ -215,6 +232,7 @@ export const OmlxDriver: ProviderDriver<OmlxSettings, OmlxDriverEnv> = {
       environment: claudeEnvironment,
       flagSettings,
       ignoredInstanceVariables,
+      connection,
     } = yield* buildOmlxClaudeLaunch({
       config: effectiveConfig,
       instanceEnvironment: environment,
@@ -228,7 +246,7 @@ export const OmlxDriver: ProviderDriver<OmlxSettings, OmlxDriverEnv> = {
       });
     }
 
-    const normalizedUrl = normalizeOmlxServerUrl(effectiveConfig.serverUrl);
+    const normalizedUrl = connection.url;
     const configDir = yield* resolveClaudeHomePath(
       toClaudeSettingsView(effectiveConfig),
       claudeEnvironment,
@@ -264,6 +282,15 @@ export const OmlxDriver: ProviderDriver<OmlxSettings, OmlxDriverEnv> = {
         modelCatalog: EMPTY_CLAUDE_CATALOG,
         providerFlagSettings: flagSettings,
         pinTierModelsToSelected: true,
+        // As for Claude: the CLI version picks Library plugin delivery.
+        inventoryIdentity: Effect.suspend(() => snapshot.getSnapshot).pipe(
+          Effect.map((provider) =>
+            JSON.stringify([provider.auth, provider.runtimePaths, provider.continuation]),
+          ),
+        ),
+        libraryCliVersion: Effect.suspend(() => snapshot.getSnapshot).pipe(
+          Effect.map((provider) => provider.installedVersion ?? null),
+        ),
         onSessionInit: (cwd) => Queue.offer(workspaceRescans, cwd).pipe(Effect.asVoid),
       },
     ).pipe(
@@ -280,7 +307,7 @@ export const OmlxDriver: ProviderDriver<OmlxSettings, OmlxDriverEnv> = {
 
     const checkProvider = checkOmlxProviderStatus(
       effectiveConfig,
-      resolvedApiKey,
+      connection,
       claudeEnvironment,
       stateDir,
     ).pipe(
@@ -322,7 +349,8 @@ export const OmlxDriver: ProviderDriver<OmlxSettings, OmlxDriverEnv> = {
       if (normalizedUrl === null) {
         return yield* new TextGenerationError({
           operation: request.operation,
-          detail: "Invalid oMLX Server URL. Check Settings → Providers → oMLX.",
+          detail:
+            "Invalid oMLX Server URL or instance ANTHROPIC_BASE_URL. Check Settings → Providers → oMLX.",
         });
       }
       let model = request.modelSelection.model.trim();
@@ -340,7 +368,11 @@ export const OmlxDriver: ProviderDriver<OmlxSettings, OmlxDriverEnv> = {
         });
       }
       const text = yield* generateOmlxText({
-        connection: { baseUrl: normalizedUrl.baseUrl, apiKey: resolvedApiKey },
+        connection: {
+          baseUrl: normalizedUrl.baseUrl,
+          apiKey: connection.apiKey,
+          headers: connection.headers,
+        },
         model,
         prompt: request.prompt,
       }).pipe(

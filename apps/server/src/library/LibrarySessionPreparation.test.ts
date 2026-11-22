@@ -211,6 +211,14 @@ describe("LibrarySessionPreparation", () => {
         ],
         mcpServers: [],
       });
+      // oMLX runs Claude Code, so it receives the same Claude projection of the same revision.
+      expect(
+        yield* preparation.prepare({
+          projectId: projectA,
+          cwd: null,
+          driver: ProviderDriverKind.make("omlx"),
+        }),
+      ).toEqual(claude);
       const omp = yield* preparation.prepare({
         projectId: projectA,
         cwd: null,

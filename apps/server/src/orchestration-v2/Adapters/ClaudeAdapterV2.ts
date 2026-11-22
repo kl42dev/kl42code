@@ -13353,6 +13353,15 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         const routedCatalogFor = (live: ClaudeLiveQueryContext) =>
           routeModelCatalog(modelCatalog, live.settingsCwd, live.launchArgSettings);
 
+        const hasProviderSecretEnv =
+          Object.keys(adapterOptions.providerFlagSettings?.secretEnv ?? {}).length > 0;
+        // The CLI's own error text could quote secret flag values.
+        const providerSettingsRejected = () =>
+          new ClaudeAgentSdkQueryRunnerError({
+            method: "applyFlagSettings",
+            cause: "Claude Code did not accept the provider connection settings.",
+          });
+
         const applySelectionLive = Effect.fnUntraced(function* (
           live: ClaudeLiveQueryContext,
           selection: CompiledClaudeModelSelection,
@@ -13370,10 +13379,18 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             tierEnv === undefined ? undefined : { ...live.flagEnvironment, ...tierEnv };
           yield* (modelChanged ? live.query.setModel(selection.apiModelId) : Effect.void).pipe(
             Effect.andThen(
-              live.query.applyFlagSettings({
-                ...claudeLiveSelectionFlagSettings(selection),
-                ...(flagEnvironment === undefined ? {} : { env: flagEnvironment }),
-              }),
+              live.query
+                .applyFlagSettings({
+                  ...claudeLiveSelectionFlagSettings(selection),
+                  ...(flagEnvironment === undefined ? {} : { env: flagEnvironment }),
+                })
+                .pipe(
+                  Effect.mapError((error) =>
+                    flagEnvironment === undefined || !hasProviderSecretEnv
+                      ? error
+                      : providerSettingsRejected(),
+                  ),
+                ),
             ),
             Effect.tapError(() =>
               Effect.sync(() => {
@@ -13664,14 +13681,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           const flagEnvironment = secretFlagEnvironment ?? openedFlagEnvironment;
           if (secretFlagEnvironment !== undefined) {
             yield* querySession.applyFlagSettings({ env: secretFlagEnvironment }).pipe(
-              // The CLI's own error text could quote the values.
-              Effect.mapError(
-                () =>
-                  new ClaudeAgentSdkQueryRunnerError({
-                    method: "applyFlagSettings",
-                    cause: "Claude Code did not accept the provider connection settings.",
-                  }),
-              ),
+              Effect.mapError(providerSettingsRejected),
               Effect.tapError(() => querySession.close.pipe(Effect.ignore)),
             );
           }
