@@ -32,7 +32,6 @@ import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import { formatMalformedUsageWarning } from "@t3tools/shared/usageFormat";
 import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import { getCodexServiceTierOptionValue } from "../codexModelOptions.ts";
 import { BUILT_IN_USAGE_DRIVERS, type BuiltInUsageReadersEnv } from "../provider/builtInDrivers.ts";
 import type { ProviderDriver } from "@t3tools/provider-core/server/driver";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
@@ -383,14 +382,14 @@ export const make = Effect.gen(function* () {
     driver,
     turn,
     selection,
+    usageSpeed,
   }: ProviderTurnPricingInput) {
     if (turn.cost !== undefined) return turn.cost;
-    const usage = turn.turnTokenUsage;
-    if (usage?.inputTokens === undefined || usage.outputTokens === undefined) return undefined;
+    const speed = usageSpeed === undefined && driver !== "codex" ? "standard" : usageSpeed;
+    if (turn.turnTokenUsage?.usageStatus !== "complete" || speed == null) return undefined;
     yield* loadSavedRates;
     yield* maintainTurnRates();
     const settings = yield* settingsService.getSettings.pipe(Effect.orElseSucceed(() => undefined));
-    const tier = driver === "codex" ? getCodexServiceTierOptionValue(selection) : undefined;
     return priceProviderTurn(rates, turn, {
       model: selection?.model,
       rateModel:
@@ -401,8 +400,7 @@ export const make = Effect.gen(function* () {
             ? model.slice(model.lastIndexOf("/") + 1)
             : model;
         }),
-      speed:
-        tier === "ultrafast" ? tier : tier === "fast" || tier === "priority" ? "fast" : "standard",
+      speed,
       ...(settings === undefined
         ? {}
         : {

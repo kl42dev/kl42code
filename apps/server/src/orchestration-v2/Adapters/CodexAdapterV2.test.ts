@@ -1114,6 +1114,68 @@ function makeCodexReplayTurn(input: {
   };
 }
 
+function codexUsageUpdate(
+  threadId: string,
+  turnId: string,
+  requests: number,
+): CodexReplay.CodexAppServerReplayEntry {
+  const last = {
+    totalTokens: 15,
+    inputTokens: 10,
+    cachedInputTokens: 2,
+    outputTokens: 5,
+    reasoningOutputTokens: 1,
+  };
+  return {
+    type: "emit_inbound",
+    frame: {
+      method: "thread/tokenUsage/updated",
+      params: {
+        threadId,
+        turnId,
+        tokenUsage: {
+          total: {
+            totalTokens: last.totalTokens * requests,
+            inputTokens: last.inputTokens * requests,
+            cachedInputTokens: last.cachedInputTokens * requests,
+            outputTokens: last.outputTokens * requests,
+            reasoningOutputTokens: last.reasoningOutputTokens * requests,
+          },
+          last,
+          modelContextWindow: 200_000,
+        },
+      },
+    },
+  };
+}
+
+function codexSettingsUpdate(
+  threadId: string,
+  model: string,
+  serviceTier: string,
+): CodexReplay.CodexAppServerReplayEntry {
+  return {
+    type: "emit_inbound",
+    frame: {
+      method: "thread/settings/updated",
+      params: {
+        threadId,
+        threadSettings: {
+          model,
+          effort: "low",
+          serviceTier,
+          modelProvider: "openai",
+          cwd: "/workspace",
+          approvalPolicy: "never",
+          approvalsReviewer: "auto_review",
+          collaborationMode: { mode: "default", settings: { model } },
+          sandboxPolicy: { type: "dangerFullAccess" },
+        },
+      },
+    },
+  };
+}
+
 function codexReplayPreamble(input: {
   readonly nativeThreadId: string;
   readonly nativeTurnId: string;
@@ -2334,11 +2396,17 @@ describe("CodexAdapterV2 post-settle continuation", () => {
   );
 
   it.effect.each([
-    { codex: "accepts", reply: { result: {} } },
-    { codex: "rejects", reply: { error: { code: -32601, message: "Method not found" } } },
+    { codex: "accepts", reply: { result: {} }, expectedSpeed: "fast" },
+    {
+      codex: "rejects",
+      reply: { error: { code: -32601, message: "Method not found" } },
+      expectedSpeed: "standard",
+    },
+    { codex: "reports another tier for", reply: { result: {} }, expectedSpeed: "ultrafast" },
+    { codex: "accepts after earlier work for", reply: { result: {} }, expectedSpeed: null },
   ] as const)(
     "a steer that changes the service tier still steers when Codex $codex the settings update",
-    ({ codex, reply }) =>
+    ({ codex, reply, expectedSpeed }) =>
       Effect.gen(function* () {
         const nativeThreadId = `steer-tier-thread-${codex}`;
         const nativeTurnId = `steer-tier-turn-${codex}`;
@@ -2347,6 +2415,9 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             scenario: `steer-service-tier-${codex}`,
             entries: [
               ...codexReplayPreamble({ nativeThreadId, nativeTurnId, prompt: "Work." }),
+              ...(expectedSpeed === null
+                ? [codexUsageUpdate(nativeThreadId, nativeTurnId, 1)]
+                : []),
               {
                 type: "expect_outbound",
                 label: "thread/settings/update",
@@ -2356,6 +2427,15 @@ describe("CodexAdapterV2 post-settle continuation", () => {
                   params: { threadId: nativeThreadId, serviceTier: "fast" },
                 },
               },
+              ...(expectedSpeed === "ultrafast"
+                ? [
+                    codexSettingsUpdate(
+                      nativeThreadId,
+                      CODEX_TEST_MODEL_SELECTION.model,
+                      "ultrafast",
+                    ),
+                  ]
+                : []),
               { type: "emit_inbound", frame: { id: 4, ...reply } },
               {
                 type: "expect_outbound",
@@ -2371,6 +2451,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
                 },
               },
               { type: "emit_inbound", frame: { id: 5, result: { turnId: nativeTurnId } } },
+              codexUsageUpdate(nativeThreadId, nativeTurnId, expectedSpeed === null ? 2 : 1),
               {
                 type: "emit_inbound",
                 frame: {
@@ -2415,6 +2496,14 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         });
         yield* harness.firstTerminal;
         assert.equal(harness.terminalEvents()[0]?.status, "completed");
+        const billed = harness.events.findLast(
+          (event) =>
+            event.type === "provider_turn.updated" && event.providerTurn.status === "completed",
+        );
+        assert.strictEqual(
+          billed?.type === "provider_turn.updated" ? billed.usageSpeed : undefined,
+          expectedSpeed,
+        );
       }).pipe(
         Effect.scoped,
         Effect.provide(
@@ -10639,34 +10728,20 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             },
           },
         };
-        const initialSettings: CodexReplay.CodexAppServerReplayEntry = {
-          type: "emit_inbound",
-          frame: {
-            method: "thread/settings/updated",
-            params: {
-              threadId: RESUME_CHILD_THREAD,
-              threadSettings: {
-                model: "gpt-6-astra",
-                effort: "low",
-                serviceTier: "ultrafast",
-                modelProvider: "openai",
-                cwd: "/workspace",
-                approvalPolicy: "never",
-                approvalsReviewer: "auto_review",
-                collaborationMode: { mode: "default", settings: { model: "gpt-6-astra" } },
-                sandboxPolicy: { type: "dangerFullAccess" },
-              },
-            },
-          },
-        };
         const harness = yield* makeCodexReplayHarness(
           {
             ...resumeSubagentTranscript,
-            entries: resumeSubagentTranscript.entries.flatMap((entry) =>
-              entry.type === "emit_inbound" && entry.label === "turn/completed/root"
-                ? [entry, initialSettings, notification]
-                : [entry],
-            ),
+            entries: resumeSubagentTranscript.entries.flatMap((entry) => {
+              if (entry.type !== "emit_inbound") return [entry];
+              if (entry.label === `turn/completed/${RESUME_CHILD_TURN_1}`) {
+                return [
+                  codexSettingsUpdate(RESUME_CHILD_THREAD, "gpt-6-astra", "ultrafast"),
+                  codexUsageUpdate(RESUME_CHILD_THREAD, RESUME_CHILD_TURN_1, 1),
+                  entry,
+                ];
+              }
+              return entry.label === "turn/completed/root" ? [entry, notification] : [entry];
+            }),
           },
           (event) =>
             event.type === "subagent.updated" && event.subagent.model === model
@@ -10697,6 +10772,16 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           { id: "reasoningEffort", value: "low" },
           { id: "serviceTier", value: "ultrafast" },
         ]);
+        const billed = harness.events.find(
+          (event) =>
+            event.type === "provider_turn.updated" &&
+            event.providerTurn.nativeTurnRef?.nativeId === RESUME_CHILD_TURN_1 &&
+            event.providerTurn.status === "completed",
+        );
+        assert.strictEqual(
+          billed?.type === "provider_turn.updated" ? billed.usageSpeed : undefined,
+          "ultrafast",
+        );
       }).pipe(
         Effect.provide(
           Layer.mergeAll(

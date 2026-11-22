@@ -538,6 +538,9 @@ export const layer: Layer.Layer<
                         input.analyticsContext?.segment === "native_child"
                           ? undefined
                           : input.analyticsContext?.modelSelection,
+                      ...(input.event.usageSpeed === undefined
+                        ? {}
+                        : { usageSpeed: input.event.usageSpeed }),
                     });
               return [
                 ...(terminal

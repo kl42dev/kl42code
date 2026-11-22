@@ -179,6 +179,10 @@ export const ProviderAdapterV2Event = Schema.Union([
     driver: ProviderDriverKind,
     threadId: Schema.optional(ThreadId),
     providerTurn: OrchestrationV2ProviderTurn,
+    /** Effective speed for this turn's usage, or null when it cannot be attributed to one tier. */
+    usageSpeed: Schema.optionalKey(
+      Schema.NullOr(Schema.Literals(["standard", "fast", "ultrafast"])),
+    ),
     /** Questions the adapter keeps open after this turn ends; the rest of the turn's are dismissed. */
     retainedRuntimeRequestIds: Schema.optional(Schema.Array(RuntimeRequestId)),
   }),

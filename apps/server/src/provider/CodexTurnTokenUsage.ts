@@ -1,4 +1,5 @@
 import type { TurnTokenUsage } from "@t3tools/contracts";
+import type { UsageSpeed } from "@t3tools/provider-core/server/usage";
 import type * as EffectCodexSchema from "effect-codex-app-server/schema";
 
 type CodexCumulativeTokenUsage = {
@@ -16,12 +17,14 @@ interface CodexTurnTokenUsageAccumulator {
   outputTokens: number;
   reasoningTokens: number;
   observed: boolean;
+  usageSpeed?: UsageSpeed | null;
   hasSubagents: boolean;
 }
 
 export interface CodexTurnTokenUsageState {
   baseline: CodexCumulativeTokenUsage | undefined;
   activeTurnId: string | undefined;
+  pricing: { readonly speed: UsageSpeed | null } | undefined;
   readonly byTurnId: Map<string, CodexTurnTokenUsageAccumulator>;
 }
 
@@ -43,6 +46,7 @@ export function makeCodexTurnTokenUsageState(): CodexTurnTokenUsageState {
   return {
     baseline: undefined,
     activeTurnId: undefined,
+    pricing: undefined,
     byTurnId: new Map(),
   };
 }
@@ -121,6 +125,9 @@ export function accumulateCodexTurnTokenUsage(
     delta.reasoningTokens > 0
   ) {
     accumulator.observed = true;
+    const speed = state.pricing?.speed ?? null;
+    accumulator.usageSpeed =
+      accumulator.usageSpeed === undefined || accumulator.usageSpeed === speed ? speed : null;
   }
   accumulator.inputTokens += delta.inputTokens;
   accumulator.cachedInputTokens += delta.cachedInputTokens;

@@ -368,10 +368,14 @@ it.effect("records accepted billed turn usage once without billing the context w
       input_cost_per_token: 0.125,
       cache_read_input_token_cost: 0.0625,
       output_cost_per_token: 0.25,
+      input_cost_per_token_priority: 0.25,
+      output_cost_per_token_priority: 0.5,
     },
   });
-  const layerPricing = Layer.succeed(ProviderTurnPricing, ({ turn, selection }) =>
-    Effect.succeed(priceProviderTurn(rates, turn, { model: selection?.model })),
+  const layerPricing = Layer.succeed(ProviderTurnPricing, ({ turn, selection, usageSpeed }) =>
+    Effect.succeed(
+      priceProviderTurn(rates, turn, { model: selection?.model, speed: usageSpeed ?? "standard" }),
+    ),
   );
   return Effect.gen(function* () {
     const now = yield* DateTime.now;
@@ -398,6 +402,7 @@ it.effect("records accepted billed turn usage once without billing the context w
       status: "completed" as const,
       startedAt: now,
       completedAt: DateTime.makeUnsafe(DateTime.toEpochMillis(now) + 120),
+      model: modelSelection.model,
       tokenUsage: {
         inputTokens: 4000,
         cachedInputTokens: 3000,
@@ -420,6 +425,7 @@ it.effect("records accepted billed turn usage once without billing the context w
       threadId: threadEvent.threadId,
       analyticsContext: {
         modelSelection,
+        segment: "native_child" as const,
         runtimeMode: "full-access" as const,
         interactionMode: "default" as const,
         origin: {
@@ -429,10 +435,15 @@ it.effect("records accepted billed turn usage once without billing the context w
           subagent: true,
         },
       },
-      event: { type: "provider_turn.updated" as const, driver: CODEX_DRIVER, providerTurn },
+      event: {
+        type: "provider_turn.updated" as const,
+        driver: CODEX_DRIVER,
+        providerTurn,
+        usageSpeed: "fast" as const,
+      },
     };
     const persisted = yield* ingestor.ingestNormalized(input);
-    const cost = { amount: 5.625, currency: "USD", source: "modelPriced" } as const;
+    const cost = { amount: 11.25, currency: "USD", source: "modelPriced" } as const;
     assert.deepInclude(persisted[0]?.event, {
       type: "provider-turn.updated",
       usageTotals: { inputTokens: 40, cachedInputTokens: 30, outputTokens: 10, costs: [cost] },
