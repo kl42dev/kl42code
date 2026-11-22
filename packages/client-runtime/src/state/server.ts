@@ -2082,6 +2082,10 @@ export function createServerEnvironmentAtoms<R, E>(
       label: "environment-data:thread:read-instructions",
       tag: WS_METHODS.threadInstructionsRead,
     }),
+    listThreadContextFiles: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:thread:list-context-files",
+      tag: WS_METHODS.threadContextFilesList,
+    }),
     readActivePromptSkill: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:active-prompts:read-skill",
       tag: WS_METHODS.activePromptsReadSkill,
