@@ -102,12 +102,16 @@ const make = Effect.gen(function* () {
 
   const requireTeamAdmin = Effect.fn("wsConnect.teams.requireTeamAdmin")(function* (
     teamId: string,
-    userId: string,
+    actor: TeamActor,
     lock: "share" | "update",
   ) {
     const team = yield* lockTeam(teamId, lock);
     if (team.archivedAt) return yield* new LocalAuthError({ code: "team_not_found" });
-    if ((yield* membership(teamId, userId))?.role !== "admin") {
+    const caller = yield* membership(teamId, actor.userId);
+    if (!caller && actor.role !== "admin") {
+      return yield* new LocalAuthError({ code: "team_not_found" });
+    }
+    if (caller?.role !== "admin") {
       return yield* new LocalAuthError({ code: "team_admin_required" });
     }
     return team;
@@ -119,7 +123,7 @@ const make = Effect.gen(function* () {
       if (operation === "roster" && actor.role === "admin") {
         yield* lockTeam(teamId, "share");
       } else {
-        yield* requireTeamAdmin(teamId, actor.userId, "share");
+        yield* requireTeamAdmin(teamId, actor, "share");
       }
     },
     db.$client.withTransaction,
@@ -240,7 +244,7 @@ const make = Effect.gen(function* () {
   ) {
     return yield* auth.withAccountSession(token, { lock: "update" }, ({ actor }) =>
       Effect.gen(function* () {
-        const team = yield* requireTeamAdmin(teamId, actor.userId, "update");
+        const team = yield* requireTeamAdmin(teamId, actor, "update");
         if (team.name === name) return teamView(team);
         yield* db.update(teams).set({ name }).where(eq(teams.id, teamId));
         yield* appendAuditEvent(db, {
@@ -262,7 +266,7 @@ const make = Effect.gen(function* () {
   ) {
     return yield* auth.withAccountSession(token, { lock: "share" }, ({ actor }) =>
       Effect.gen(function* () {
-        yield* requireTeamAdmin(teamId, actor.userId, "share");
+        yield* requireTeamAdmin(teamId, actor, "share");
         return yield* db
           .select({
             userId: users.userId,
@@ -292,7 +296,7 @@ const make = Effect.gen(function* () {
           if (input.recovery) yield* requireInstallationAdmin(actor);
           const team = input.recovery
             ? yield* lockTeam(teamId, "update")
-            : yield* requireTeamAdmin(teamId, actor.userId, "update");
+            : yield* requireTeamAdmin(teamId, actor, "update");
           if (!subject) return yield* new LocalAuthError({ code: "user_not_found" });
           if (input.recovery && !subject.enabled)
             return yield* new LocalAuthError({ code: "user_disabled" });
@@ -340,7 +344,7 @@ const make = Effect.gen(function* () {
       { lock: "update", subjectId: userId },
       ({ actor, subject }) =>
         Effect.gen(function* () {
-          const team = yield* requireTeamAdmin(teamId, actor.userId, "update");
+          const team = yield* requireTeamAdmin(teamId, actor, "update");
           if (!subject) return;
           const current = yield* membership(team.id, subject.userId);
           if (!current) return;

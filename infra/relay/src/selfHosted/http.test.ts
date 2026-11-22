@@ -147,6 +147,28 @@ describe("self-hosted HTTP routes", () => {
       const adminTeamPath = `${adminTeams}/${team.id}`;
       const membersPath = `${teamPath}/members`;
       const memberPath = `${membersPath}/${member.userId}`;
+      const hidesTeamFromNonMember = Effect.fnUntraced(function* (teamId: string) {
+        const path = `${teams}/${teamId}`;
+        const rosterEntry = `${path}/members/${member.userId}`;
+        const requests = [
+          ["GET", `${path}/members`, undefined],
+          ["PATCH", path, { name: "Hidden" }],
+          ["PUT", rosterEntry, { role: "member" }],
+          ["DELETE", rosterEntry, undefined],
+        ] as const;
+        for (const [method, url, body] of requests) {
+          const response = yield* send(url, {
+            ...(body ? json(body, actors.member) : { headers: actors.member }),
+            method,
+          });
+          expect
+            .soft([response.status, yield* read(response)], `${method} ${url}`)
+            .toEqual([404, { code: "team_not_found" }]);
+        }
+      });
+      yield* hidesTeamFromNonMember(team.id);
+      yield* hidesTeamFromNonMember("00000000-0000-4000-a000-000000000000");
+
       const putMember = (headers: Record<string, string>, role = "member", recovery = false) =>
         send(memberPath, { ...json({ role, recovery }, headers), method: "PUT" });
       expect((yield* putMember(actors.teamAdmin)).status).toBe(200);
@@ -173,7 +195,7 @@ describe("self-hosted HTTP routes", () => {
         },
         { operation: "rename", run: rename, status: [403, 200, 403] },
         { operation: "change roster", run: putMember, status: [403, 200, 403] },
-        { operation: "remove member", run: removeMember, status: [403, 204, 403] },
+        { operation: "remove member", run: removeMember, status: [403, 204, 404] },
         {
           operation: "archive",
           run: (headers: Record<string, string>) => archive(headers, true),
@@ -183,8 +205,9 @@ describe("self-hosted HTTP routes", () => {
       for (const { operation, run, status } of matrix) {
         const results = [];
         for (const headers of Object.values(actors)) results.push((yield* run(headers)).status);
-        expect(results, operation).toEqual(status);
+        expect.soft(results, operation).toEqual(status);
       }
+      yield* hidesTeamFromNonMember(team.id);
 
       expect(yield* read(yield* list(actors.teamAdmin, teams))).toEqual({
         teams: [
