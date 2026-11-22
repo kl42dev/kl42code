@@ -14551,24 +14551,22 @@ it.layer(NodeServices.layer)("RuntimeLayer shared ActivePrompts service", (it) =
                   if (id === cursorInstanceId && scanCwd === projectRoot) {
                     providers = providers.map((provider) =>
                       provider.instanceId === cursorInstanceId
-                        ? {
-                            ...provider,
-                            workspaceSnapshots: [
-                              {
-                                cwd,
-                                checkedAt: "1970-01-01T00:00:00.000Z",
-                                slashCommands: [],
-                                skills: [
-                                  {
-                                    name: "worktree-rule",
-                                    path: skillFile,
-                                    scope: "project",
-                                    enabled: true,
-                                  },
-                                ],
-                              },
-                            ],
-                          }
+                        ? ProviderRegistry.upsertProviderWorkspaceSnapshot(
+                            provider,
+                            cwd,
+                            {
+                              ...provider,
+                              skills: [
+                                {
+                                  name: "worktree-rule",
+                                  path: skillFile,
+                                  scope: "project",
+                                  enabled: true,
+                                },
+                              ],
+                            },
+                            scanCwd,
+                          )
                         : provider,
                     );
                   }

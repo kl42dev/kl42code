@@ -24,6 +24,7 @@ import {
   activePromptSkillSlug,
   activePromptSkillsByName,
   isProviderWorkspaceSnapshotCurrent,
+  isProviderWorkspaceSnapshotPending,
   type OrchestrationV2AppThread,
   PROVIDER_WORKSPACE_SNAPSHOT_TTL_MS,
   type ProjectId,
@@ -64,7 +65,7 @@ import { removeEmptyDirectory } from "../vcs/removeEmptyDirectory.ts";
 import { isWithinRoot, KnownWorkspaces } from "../workspace/KnownWorkspaces.ts";
 import { resolveClaudeConfigDirPath } from "./Drivers/ClaudeSkills.ts";
 import { ProviderInstanceRegistry } from "./ProviderInstanceRegistry.ts";
-import { ProviderRegistry } from "./ProviderRegistry.ts";
+import { ProviderRegistry, workspaceSnapshotScanDirectory } from "./ProviderRegistry.ts";
 
 /** How long the manager's catalog waits for an instance's folder scan before answering without it. */
 const CATALOG_SCAN_WAIT = Duration.seconds(4);
@@ -295,19 +296,18 @@ export const layer = Layer.effect(
     const providerFor = Effect.fn("ActivePrompts.providerFor")(function* (
       instanceId: ProviderInstanceId,
       cwd: string | null,
-      fresh = false,
+      directory?: string,
     ) {
       if (Option.isNone(providerRegistry)) return undefined;
       const registry = providerRegistry.value;
-      const scanCwd = cwd === null ? undefined : yield* scanDirectory(cwd);
+      const scanCwd = cwd === null ? undefined : (directory ?? (yield* scanDirectory(cwd)));
       const providers =
         cwd === null
-          ? yield* fresh ? registry.refreshInstance(instanceId) : registry.getProviders
+          ? yield* registry.getProviders
           : yield* registry.refreshWorkspaceSnapshot({
               instanceId,
               cwd,
               ...(scanCwd === undefined || scanCwd === cwd ? {} : { scanCwd }),
-              ...(fresh ? { fresh: true } : {}),
             });
       return providers.find((candidate) => candidate.instanceId === instanceId);
     });
@@ -315,17 +315,27 @@ export const layer = Layer.effect(
     const skillsFor = Effect.fn("ActivePrompts.skillsFor")(function* (
       instanceId: ProviderInstanceId,
       cwd: string | null,
+      directory?: string,
     ) {
-      const provider = yield* providerFor(instanceId, cwd);
+      if (Option.isNone(providerRegistry)) return [];
+      const scanCwd = cwd === null ? undefined : (directory ?? (yield* scanDirectory(cwd)));
+      const provider = yield* providerFor(instanceId, cwd, scanCwd);
       if (provider === undefined) return [] as ReadonlyArray<ServerProviderSkill>;
-      return heldSkills(provider, cwd);
+      return heldSkills(provider, cwd, scanCwd);
     });
 
-    const heldSkills = (provider: ServerProvider, cwd: string | null) =>
-      (cwd === null
-        ? undefined
-        : provider.workspaceSnapshots?.find((snapshot) => snapshot.cwd === cwd)?.skills) ??
-      provider.skills;
+    const heldSnapshot = (
+      provider: ServerProvider | undefined,
+      cwd: string | null,
+      scanCwd?: string,
+    ) =>
+      provider?.workspaceSnapshots?.find(
+        (snapshot) =>
+          snapshot.cwd === cwd &&
+          (scanCwd === undefined || workspaceSnapshotScanDirectory(snapshot) === scanCwd),
+      );
+    const heldSkills = (provider: ServerProvider, cwd: string | null, scanCwd?: string) =>
+      heldSnapshot(provider, cwd, scanCwd)?.skills ?? provider.skills;
 
     // The folder a driver scans: a cleaned-up T3 worktree is read through its project.
     const scanDirectory = (cwd: string) =>
@@ -405,6 +415,7 @@ export const layer = Layer.effect(
       const inventory = yield* registry.workspaceSkillInventory({
         instanceId: provider.instanceId,
         cwd,
+        scanCwd: input.scanCwd ?? cwd,
       });
       const held =
         (yield* registry.getProviders).find(
@@ -642,6 +653,7 @@ export const layer = Layer.effect(
     const resolveForeign = Effect.fn("ActivePrompts.resolveForeign")(function* (input: {
       readonly instanceId: ProviderInstanceId;
       readonly cwd: string | null;
+      readonly scanCwd: string | null;
       readonly names: ReadonlyArray<string>;
       readonly budget?: Duration.Duration;
     }) {
@@ -661,11 +673,11 @@ export const layer = Layer.effect(
         return { resolved, reasons };
       }
       const registry = providerRegistry.value;
-      const { cwd } = input;
+      const { cwd, scanCwd } = input;
       const now = yield* Clock.currentTimeMillis;
       const held = yield* registry.getProviders;
       const heldInventory = inventoryOf(held, cwd);
-      const missingKey = (key: string) => JSON.stringify([cwd, key]);
+      const missingKey = (key: string) => JSON.stringify([cwd, scanCwd, key]);
       const lookup = new Set<string>();
       for (const name of input.names) {
         const key = activePromptSkillKey(name);
@@ -678,11 +690,11 @@ export const layer = Layer.effect(
       }
       if (lookup.size === 0) return { resolved, reasons };
 
-      const instanceKey = (instanceId: ProviderInstanceId) => JSON.stringify([instanceId, cwd]);
+      const instanceKey = (instanceId: ProviderInstanceId) =>
+        JSON.stringify([instanceId, cwd, scanCwd]);
       let providers = held;
       const discover = Effect.gen(function* () {
-        if (cwd === null) return;
-        const scanCwd = yield* scanDirectory(cwd);
+        if (cwd === null || scanCwd === null) return;
         const scan = (instanceId: ProviderInstanceId) =>
           registry.refreshWorkspaceSnapshot({
             instanceId,
@@ -694,7 +706,7 @@ export const layer = Layer.effect(
         for (const provider of held) {
           if (!provider.enabled || provider.instanceId === input.instanceId) continue;
           if (discovering !== undefined && !discovering.has(provider.instanceId)) continue;
-          const snapshot = provider.workspaceSnapshots?.find((candidate) => candidate.cwd === cwd);
+          const snapshot = heldSnapshot(provider, cwd, scanCwd);
           const marker = provider.workspaceRescannedAt ?? "";
           if (
             snapshot === undefined &&
@@ -727,7 +739,7 @@ export const layer = Layer.effect(
             .map((provider) => ({
               instanceId: provider.instanceId,
               status: "ready" as const,
-              skills: heldSkills(provider, cwd).filter((skill) =>
+              skills: heldSkills(provider, cwd, scanCwd ?? undefined).filter((skill) =>
                 lookup.has(activePromptSkillKey(skill.name)),
               ),
             })),
@@ -765,13 +777,32 @@ export const layer = Layer.effect(
       instanceId: ProviderInstanceId,
       cwd: string | null,
       pinned: ReadonlyArray<string>,
+      useWarmTurnSnapshot = false,
     ) {
-      const listed = yield* skillsFor(instanceId, cwd);
+      let snapshot: ReturnType<typeof heldSnapshot>;
+      if (useWarmTurnSnapshot && cwd !== null && Option.isSome(providerRegistry)) {
+        const provider = (yield* providerRegistry.value.getProviders).find(
+          (candidate) => candidate.enabled && candidate.instanceId === instanceId,
+        );
+        // Turn start has already restored its workspace; only a held checkout scan can bypass resolution.
+        snapshot = heldSnapshot(provider, cwd, cwd);
+      }
+      const warm =
+        snapshot !== undefined &&
+        !isProviderWorkspaceSnapshotPending(snapshot) &&
+        isProviderWorkspaceSnapshotCurrent(snapshot, yield* Clock.currentTimeMillis)
+          ? snapshot
+          : undefined;
+      const scanCwd =
+        warm !== undefined || cwd === null || Option.isNone(providerRegistry)
+          ? cwd
+          : yield* scanDirectory(cwd);
+      const listed = warm?.skills ?? (yield* skillsFor(instanceId, cwd, scanCwd ?? undefined));
       const enabled = activePromptSkillsByName(listed);
       const listedKeys = new Set(listed.map((skill) => activePromptSkillKey(skill.name)));
       // A name the provider lists only disabled stays off, so it is never looked up elsewhere.
       const absent = pinned.filter((name) => !listedKeys.has(activePromptSkillKey(name)));
-      return { enabled, absent };
+      return { enabled, absent, scanCwd };
     });
 
     const registeredWorkspace = Effect.fn("ActivePrompts.registeredWorkspace")(function* (
@@ -1049,10 +1080,11 @@ export const layer = Layer.effect(
         return undefined;
       }
       if (state.kind === "revoke") return renderActivePromptsBlock([]);
-      const own = yield* ownListing(input.instanceId, input.cwd, state.pinned);
+      const own = yield* ownListing(input.instanceId, input.cwd, state.pinned, true);
       const foreign = yield* resolveForeign({
         instanceId: input.instanceId,
         cwd: input.cwd,
+        scanCwd: own.scanCwd,
         names: own.absent,
       });
       const prompts: Array<ResolvedActivePrompt> = [];
@@ -1113,6 +1145,7 @@ export const layer = Layer.effect(
         const foreign = yield* resolveForeign({
           instanceId: input.instanceId,
           cwd,
+          scanCwd: own.scanCwd,
           names: own.absent,
           budget: Duration.millis(foreignBudgetMs),
         });

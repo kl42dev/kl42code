@@ -126,6 +126,7 @@ export class ProviderRegistry extends Context.Service<
     readonly workspaceSkillInventory: (input: {
       readonly instanceId: ProviderInstanceId;
       readonly cwd: string | null;
+      readonly scanCwd?: string;
     }) => Effect.Effect<WorkspaceSkillInventory>;
 
     /**
@@ -205,6 +206,20 @@ const hasModelCapabilities = (model: ServerProvider["models"][number]): boolean 
 
 const MAX_WORKSPACE_SNAPSHOTS_PER_PROVIDER = 16;
 
+const workspaceScanSource = Symbol("workspaceScanSource");
+type WorkspaceSnapshotWithSource = ServerProviderWorkspaceSnapshot & {
+  readonly [workspaceScanSource]?: string;
+};
+
+export function workspaceSnapshotScanDirectory(snapshot: WorkspaceSnapshotWithSource): string {
+  return snapshot[workspaceScanSource] ?? snapshot.cwd;
+}
+
+interface WorkspaceRefresh {
+  readonly scanCwd: string;
+  readonly completion: Deferred.Deferred<void>;
+}
+
 /**
  * Clients compare this marker for equality, so each stamp must differ from the last, even within
  * one clock millisecond.
@@ -235,6 +250,7 @@ export function upsertProviderWorkspaceSnapshot(
   provider: ServerProvider,
   cwd: string,
   scopedSnapshot: ProviderWorkspaceSnapshot,
+  scanCwd = cwd,
 ): ServerProvider {
   const previousSnapshot = provider.workspaceSnapshots?.find((snapshot) => snapshot.cwd === cwd);
   const optionDescriptors = scopedSnapshot.optionDescriptors ?? previousSnapshot?.optionDescriptors;
@@ -243,6 +259,7 @@ export function upsertProviderWorkspaceSnapshot(
     : scopedSnapshot.workspaceModels;
   const workspaceSnapshot = {
     cwd,
+    ...(scanCwd === cwd ? {} : { [workspaceScanSource]: scanCwd }),
     checkedAt: scopedSnapshot.checkedAt,
     slashCommands: scopedSnapshot.slashCommandsPending
       ? (previousSnapshot?.slashCommands ?? scopedSnapshot.slashCommands)
@@ -252,7 +269,7 @@ export function upsertProviderWorkspaceSnapshot(
     ...(optionDescriptors === undefined ? {} : { optionDescriptors }),
     ...(models === undefined ? {} : { models }),
     ...(scopedSnapshot.workspaceModelsPending ? { modelsPending: true } : {}),
-  } satisfies NonNullable<ServerProvider["workspaceSnapshots"]>[number];
+  } satisfies WorkspaceSnapshotWithSource;
   return {
     ...provider,
     workspaceSnapshots: [
@@ -610,7 +627,7 @@ export const layer = Layer.effect(
       bootProviders.map((provider) => classifyCompatibility(provider, initialManifest)),
     );
     const workspaceRefreshesRef = yield* Ref.make<
-      ReadonlyMap<ProviderInstance, ReadonlyMap<string, Deferred.Deferred<void>>>
+      ReadonlyMap<ProviderInstance, ReadonlyMap<string, WorkspaceRefresh>>
     >(new Map());
     // Machine refreshes and their failures belong to the current driver object, even across a rebuild.
     const machineRefreshes = new WeakMap<ProviderInstance, Deferred.Deferred<void>>();
@@ -618,8 +635,14 @@ export const layer = Layer.effect(
     const workspaceScanFailuresRef = yield* Ref.make<ReadonlySet<string>>(new Set());
     const scanFailureKey = (instanceId: ProviderInstanceId, cwd: string) =>
       JSON.stringify([instanceId, cwd]);
-    const setScanFailure = (instanceId: ProviderInstanceId, cwd: string, failed: boolean) =>
+    const setScanFailure = (
+      instanceId: ProviderInstanceId,
+      cwd: string,
+      failed: boolean,
+      ownsScan: () => boolean,
+    ) =>
       Ref.update(workspaceScanFailuresRef, (failures) => {
+        if (!ownsScan()) return failures;
         const key = scanFailureKey(instanceId, cwd);
         if (failures.has(key) === failed) return failures;
         const next = new Set(failures);
@@ -1314,7 +1337,7 @@ export const layer = Layer.effect(
       const runningScan = input.rescan
         ? (yield* Ref.get(workspaceRefreshesRef)).get(input.rescan)?.get(input.cwd)
         : undefined;
-      if (runningScan) yield* Deferred.await(runningScan);
+      if (runningScan) yield* Deferred.await(runningScan.completion);
       if (input.fresh && !input.keepOtherInstances) {
         // Other instances reading this checkout hold, or are scanning, a list from before the
         // change: their scans may not publish, and their clients must fetch again.
@@ -1347,29 +1370,34 @@ export const layer = Layer.effect(
       }
       const providers = yield* Ref.get(providersRef);
       const provider = providers.find((candidate) => candidate.instanceId === input.instanceId);
-      const scannedFrom = workspaceSnapshotOf(provider);
+      if (!provider?.enabled) return providers;
+      const instance = yield* instanceRegistry.getInstance(input.instanceId);
+      const snapshotForCwd = instance?.snapshotForCwd;
+      if (!instance || !snapshotForCwd) return providers;
+      const heldSnapshot = workspaceSnapshotOf(provider);
+      const scanCwd = input.scanCwd ?? input.cwd;
+      const inFlight = Ref.getUnsafe(workspaceRefreshesRef).get(instance)?.get(input.cwd);
       const now = yield* DateTime.now;
       if (
-        !provider ||
-        !provider.enabled ||
-        (!input.fresh &&
-          !input.rescan &&
-          scannedFrom &&
-          !isProviderWorkspaceSnapshotPending(scannedFrom) &&
-          isProviderWorkspaceSnapshotCurrent(scannedFrom, DateTime.toEpochMillis(now)))
+        !input.fresh &&
+        !input.rescan &&
+        (inFlight === undefined || inFlight.scanCwd === scanCwd) &&
+        heldSnapshot &&
+        workspaceSnapshotScanDirectory(heldSnapshot) === scanCwd &&
+        !isProviderWorkspaceSnapshotPending(heldSnapshot) &&
+        isProviderWorkspaceSnapshotCurrent(heldSnapshot, DateTime.toEpochMillis(now))
       ) {
         return providers;
       }
       // Use scan start for TTL, not checkedAt inherited from the machine health check.
       const scannedAt = DateTime.formatIso(now);
-      const instance = yield* instanceRegistry.getInstance(input.instanceId);
-      const snapshotForCwd = instance?.snapshotForCwd;
-      if (!instance || !snapshotForCwd) return providers;
       // A report never enrolls a cwd nobody requested, nor outlives the instance that made it.
-      if (input.rescan && (input.rescan !== instance || (!runningScan && !scannedFrom))) {
+      if (input.rescan && (input.rescan !== instance || (!runningScan && !heldSnapshot))) {
         return providers;
       }
-      const token = yield* Deferred.make<void>();
+      const token: WorkspaceRefresh = { scanCwd, completion: yield* Deferred.make<void>() };
+      const ownsScan = () =>
+        Ref.getUnsafe(workspaceRefreshesRef).get(instance)?.get(input.cwd) === token;
       // A machine refresh can change this cwd's snapshot, so the scan publishes against the result.
       const refreshMachineSnapshot = input.fresh
         ? (instance.invalidateCaches ?? Effect.void).pipe(
@@ -1381,20 +1409,20 @@ export const layer = Layer.effect(
               ),
             ),
           )
-        : Effect.succeed(scannedFrom);
+        : Effect.succeed(heldSnapshot);
       const runScan = refreshMachineSnapshot.pipe(
         Effect.flatMap((scanBase) =>
-          Effect.map(snapshotForCwd(input.scanCwd ?? input.cwd), (scopedSnapshot) => ({
+          Effect.map(snapshotForCwd(scanCwd), (scopedSnapshot) => ({
             scanBase,
             scopedSnapshot,
           })),
         ),
         // Scans fail on error; returned inventory remains valid even when provider health reports an error.
-        Effect.tap(() => setScanFailure(input.instanceId, input.cwd, false)),
+        Effect.tap(() => setScanFailure(input.instanceId, input.cwd, false, ownsScan)),
         Effect.tapCause((cause) =>
           Cause.hasInterruptsOnly(cause)
             ? Effect.void
-            : setScanFailure(input.instanceId, input.cwd, true),
+            : setScanFailure(input.instanceId, input.cwd, true, ownsScan),
         ),
         Effect.flatMap(({ scanBase, scopedSnapshot }) =>
           instanceRegistry.getInstance(input.instanceId).pipe(
@@ -1402,9 +1430,7 @@ export const layer = Layer.effect(
               if (currentInstance !== instance) return Ref.get(providersRef);
               return updateProviders((currentProviders) => {
                 // Read ownership inside the update so a newer claim cannot race publication.
-                if (Ref.getUnsafe(workspaceRefreshesRef).get(instance)?.get(input.cwd) !== token) {
-                  return currentProviders;
-                }
+                if (!ownsScan()) return currentProviders;
                 return currentProviders.map((candidate) => {
                   if (
                     candidate.instanceId !== input.instanceId ||
@@ -1412,22 +1438,28 @@ export const layer = Layer.effect(
                   ) {
                     return candidate;
                   }
-                  const scanned = upsertProviderWorkspaceSnapshot(candidate, input.cwd, {
-                    ...scopedSnapshot,
-                    checkedAt: scannedAt,
-                    // Without driver command discovery, retain previous commands after failed health checks and retry.
-                    slashCommandsPending:
-                      scopedSnapshot.slashCommandsPending ?? scopedSnapshot.status === "error",
-                  });
+                  const scanned = upsertProviderWorkspaceSnapshot(
+                    candidate,
+                    input.cwd,
+                    {
+                      ...scopedSnapshot,
+                      checkedAt: scannedAt,
+                      // Without driver command discovery, retain previous commands after failed health checks and retry.
+                      slashCommandsPending:
+                        scopedSnapshot.slashCommandsPending ?? scopedSnapshot.status === "error",
+                    },
+                    scanCwd,
+                  );
                   // Clients keep fetched snapshots, so a changed rescan, or a fresh scan after a
                   // skill was created, edited or deleted, must tell them to fetch again.
                   const rescanned = workspaceSnapshotOf(scanned);
-                  const held = heldBeforeWait ?? (input.fresh ? scannedFrom : scanBase);
-                  return (input.rescan || input.fresh) &&
-                    !(
-                      Equal.equals(rescanned?.skills, held?.skills) &&
-                      Equal.equals(rescanned?.slashCommands, held?.slashCommands)
-                    )
+                  const held = heldBeforeWait ?? (input.fresh ? heldSnapshot : scanBase);
+                  const sourceChanged =
+                    held !== undefined && workspaceSnapshotScanDirectory(held) !== scanCwd;
+                  const contentsChanged =
+                    !Equal.equals(rescanned?.skills, held?.skills) ||
+                    !Equal.equals(rescanned?.slashCommands, held?.slashCommands);
+                  return sourceChanged || ((input.rescan || input.fresh) && contentsChanged)
                     ? stampWorkspaceRescan(scanned, scannedAt)
                     : scanned;
                 });
@@ -1445,7 +1477,7 @@ export const layer = Layer.effect(
             if (nextCwds.size) next.set(instance, nextCwds);
             else next.delete(instance);
             return next;
-          }).pipe(Effect.andThen(Deferred.succeed(token, undefined))),
+          }).pipe(Effect.andThen(Deferred.succeed(token.completion, undefined))),
         ),
       );
       // The claim and the fork happen together, so the token is always completed. The scan is
@@ -1455,7 +1487,8 @@ export const layer = Layer.effect(
           const inFlight = yield* Ref.modify(workspaceRefreshesRef, (refreshes) => {
             const current = refreshes.get(instance);
             const running = current?.get(input.cwd);
-            if (!input.fresh && running) return [running, refreshes] as const;
+            if (!input.fresh && running?.scanCwd === scanCwd)
+              return [running.completion, refreshes] as const;
             const next = new Map(refreshes);
             next.set(instance, new Map(current).set(input.cwd, token));
             return [undefined, next] as const;
@@ -1477,6 +1510,7 @@ export const layer = Layer.effect(
       function* (input: {
         readonly instanceId: ProviderInstanceId;
         readonly cwd: string | null;
+        readonly scanCwd?: string;
       }): Effect.fn.Return<WorkspaceSkillInventory> {
         const instance = yield* instanceRegistry.getInstance(input.instanceId);
         if (input.cwd === null) {
@@ -1511,7 +1545,9 @@ export const layer = Layer.effect(
             ? failed
               ? "failed"
               : "missing"
-            : failed
+            : failed ||
+                (input.scanCwd !== undefined &&
+                  workspaceSnapshotScanDirectory(snapshot) !== input.scanCwd)
               ? "stale"
               : "current";
         return { outcome, snapshot };

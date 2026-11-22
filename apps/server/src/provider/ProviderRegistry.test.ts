@@ -3348,8 +3348,15 @@ it.layer(
         }),
     );
 
-    it.effect("scans scanCwd and keys the workspace snapshot by cwd", () =>
+    it.effect("rescans the logical worktree when it stops using the project fallback", () =>
       Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-scan-source-" });
+        const project = path.join(root, "project");
+        const worktree = path.join(root, "worktree");
+        yield* fs.makeDirectory(project);
+        yield* fs.writeFileString(path.join(project, "finalize.md"), "Project skill");
         const driver = ProviderDriverKind.make("codex");
         const instanceId = ProviderInstanceId.make("codex");
         const provider = {
@@ -3366,6 +3373,9 @@ it.layer(
           skills: [],
         } as const satisfies ServerProvider;
         const scannedDirectories = yield* Ref.make<ReadonlyArray<string>>([]);
+        const fallbackStarted = yield* Deferred.make<void>();
+        const releaseFallback = yield* Deferred.make<void>();
+        let holdFallback = false;
         const instance: ProviderInstance = {
           instanceId,
           driverKind: driver,
@@ -3387,9 +3397,20 @@ it.layer(
           },
           snapshotForCwd: (directory) =>
             Ref.update(scannedDirectories, (directories) => [...directories, directory]).pipe(
+              Effect.andThen(
+                Effect.suspend(() =>
+                  holdFallback && directory === project
+                    ? Deferred.succeed(fallbackStarted, undefined).pipe(
+                        Effect.andThen(Deferred.await(releaseFallback)),
+                      )
+                    : Effect.void,
+                ),
+              ),
               Effect.as({
                 ...provider,
-                skills: [{ name: "finalize", path: `${directory}/finalize`, enabled: true }],
+                skills: [
+                  { name: "finalize", path: path.join(directory, "finalize.md"), enabled: true },
+                ],
               }),
             ),
           orchestrationAdapter: {} as ProviderInstance["orchestrationAdapter"],
@@ -3423,20 +3444,50 @@ it.layer(
 
         yield* Effect.gen(function* () {
           const registry = yield* ProviderRegistry.ProviderRegistry;
-          const providers = yield* registry.refreshWorkspaceSnapshot({
-            instanceId,
-            cwd: "/worktree",
-            scanCwd: "/project",
+          const refresh = Effect.gen(function* () {
+            const scanCwd = (yield* fs.exists(worktree)) ? worktree : project;
+            return yield* registry.refreshWorkspaceSnapshot({ instanceId, cwd: worktree, scanCwd });
           });
-          assert.deepStrictEqual(yield* Ref.get(scannedDirectories), ["/project"]);
-          assert.deepStrictEqual(
+          const skillsAtWorktree = (providers: ReadonlyArray<ServerProvider>) =>
             providers[0]?.workspaceSnapshots
-              ?.find((snapshot) => snapshot.cwd === "/worktree")
-              ?.skills?.map((skill) => skill.path),
-            ["/project/finalize"],
-          );
+              ?.find((snapshot) => snapshot.cwd === worktree)
+              ?.skills.map((skill) => skill.path);
+          assert.deepStrictEqual(skillsAtWorktree(yield* refresh), [
+            path.join(project, "finalize.md"),
+          ]);
+          assert.deepStrictEqual(yield* Ref.get(scannedDirectories), [project]);
+
+          yield* fs.makeDirectory(worktree);
+          yield* fs.writeFileString(path.join(worktree, "finalize.md"), "Worktree skill");
+          assert.deepStrictEqual(skillsAtWorktree(yield* refresh), [
+            path.join(worktree, "finalize.md"),
+          ]);
+          yield* refresh;
+          assert.deepStrictEqual(yield* Ref.get(scannedDirectories), [project, worktree]);
+
+          yield* fs.remove(path.join(worktree, "finalize.md"));
+          yield* fs.remove(worktree, { recursive: true });
+          holdFallback = true;
+          const fallback = yield* Effect.forkChild(refresh);
+          yield* Deferred.await(fallbackStarted);
+          yield* fs.makeDirectory(worktree);
+          yield* fs.writeFileString(path.join(worktree, "finalize.md"), "Restored again");
+          assert.deepStrictEqual(skillsAtWorktree(yield* refresh), [
+            path.join(worktree, "finalize.md"),
+          ]);
+          yield* Deferred.succeed(releaseFallback, undefined);
+          yield* Fiber.join(fallback);
+          assert.deepStrictEqual(skillsAtWorktree(yield* registry.getProviders), [
+            path.join(worktree, "finalize.md"),
+          ]);
+          assert.deepStrictEqual(yield* Ref.get(scannedDirectories), [
+            project,
+            worktree,
+            project,
+            worktree,
+          ]);
         }).pipe(Effect.provide(runtimeServices));
-      }),
+      }).pipe(Effect.provide(NodeServices.layer)),
     );
 
     it.effect("publishes workspace skills while machine health is in error", () =>

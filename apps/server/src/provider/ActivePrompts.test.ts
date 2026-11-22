@@ -46,6 +46,7 @@ import {
   layer as layerProviderRegistry,
   ProviderRegistry,
   type WorkspaceSkillInventory,
+  upsertProviderWorkspaceSnapshot,
 } from "./ProviderRegistry.ts";
 import { ProjectService } from "../project/ProjectService.ts";
 
@@ -240,7 +241,7 @@ it.layer(NodeServices.layer)("ActivePrompts.forTurn", (it) => {
 
   it.effect.each([
     { case: "no snapshot", snapshot: undefined },
-    { case: "expired snapshot", snapshot: { checkedAt: "2000-01-01T00:00:00.000Z" } },
+    { case: "expired snapshot", snapshot: { checkedAt: "1969-12-31T23:50:00.000Z" } },
     {
       case: "pending snapshot",
       snapshot: { checkedAt: "2026-11-17T00:00:00.000Z", slashCommandsPending: true },
@@ -1971,7 +1972,7 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
             getSnapshot: Effect.sync(() => snapshot),
             refresh: Effect.gen(function* () {
               if (instanceId === "codex" || instanceId === "cursor")
-                yield* Effect.die("probe failed");
+                return yield* Effect.die("probe failed");
               if (instanceId === "opencode") {
                 slowRefreshes++;
                 yield* Deferred.succeed(started, undefined);
@@ -2076,22 +2077,34 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
           "worktree-rule",
           "Rule from project.",
         );
+        const restoredSkillPath = path.join(goneWorktree, ".agents/skills/worktree-rule/SKILL.md");
         const fixture = registryFixture({
           discovering: ["claudeAgent", "cursor"],
           providers: [providerOf("claudeAgent", {}), providerOf("cursor", {})],
           onScan: (id, scan) =>
-            id === "cursor" && scan.scanCwd === projectRoot
+            id === "cursor"
               ? Effect.sync(() => {
+                  const scanCwd = scan.scanCwd ?? scan.cwd;
                   fixture.providers = fixture.providers.map((provider) =>
                     provider.instanceId === ProviderInstanceId.make("cursor")
-                      ? withSnapshot(provider, scan.cwd, [
+                      ? upsertProviderWorkspaceSnapshot(
+                          provider,
+                          scan.cwd,
                           {
-                            name: "worktree-rule",
-                            path: foreignSkill.file,
-                            scope: "project",
-                            enabled: true,
+                            ...provider,
+                            checkedAt: CURRENT,
+                            skills: [
+                              {
+                                name: "worktree-rule",
+                                path:
+                                  scanCwd === projectRoot ? foreignSkill.file : restoredSkillPath,
+                                scope: "project",
+                                enabled: true,
+                              },
+                            ],
                           },
-                        ])
+                          scanCwd,
+                        )
                       : provider,
                   );
                 })
@@ -2104,18 +2117,22 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
           },
         });
         const projectService = Layer.mock(ProjectService)({
-          workspaceScanDirectory: (cwd) => Effect.succeed(cwd === goneWorktree ? projectRoot : cwd),
+          workspaceScanDirectory: (cwd) =>
+            fs.exists(cwd).pipe(
+              Effect.map((exists) => (exists ? cwd : projectRoot)),
+              Effect.orDie,
+            ),
         });
         yield* Effect.gen(function* () {
           const service = yield* ActivePrompts.ActivePrompts;
-          const block = yield* service.forTurn({
+          const turn = service.forTurn({
             appThread: { id: threadId, activePromptSkills: ["worktree-rule"] },
             instanceId,
             cwd: goneWorktree,
             conversationHasEarlierTurns: false,
           });
           assert.equal(
-            block,
+            yield* turn,
             renderActivePromptsBlock([
               { name: "worktree-rule", path: foreignSkill.file, body: "Rule from project." },
             ]),
@@ -2133,6 +2150,21 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
           assert.deepEqual(pull, [
             { name: "worktree-rule", path: foreignSkill.file, body: "Rule from project." },
           ]);
+          yield* writeSkill(
+            path.join(goneWorktree, ".agents/skills"),
+            "worktree-rule",
+            "Rule from restored worktree.",
+          );
+          assert.equal(
+            yield* turn,
+            renderActivePromptsBlock([
+              {
+                name: "worktree-rule",
+                path: restoredSkillPath,
+                body: "Rule from restored worktree.",
+              },
+            ]),
+          );
         }).pipe(Effect.provide(layerFixture(fixture, projectService)));
       }),
   );
@@ -2509,6 +2541,14 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
                 : undefined,
         });
         const foreignScans = () => fixture.scans.filter((scan) => scan.instanceId !== instanceId);
+        let scanDirectoryCalls = 0;
+        const projectService = Layer.mock(ProjectService)({
+          workspaceScanDirectory: (cwd) =>
+            Effect.sync(() => {
+              scanDirectoryCalls++;
+              return cwd;
+            }),
+        });
         yield* Effect.gen(function* () {
           const service = yield* ActivePrompts.ActivePrompts;
           const turn = (pins: ReadonlyArray<string> | undefined) =>
@@ -2530,6 +2570,7 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
           assert.notInclude(yield* turn(["off"]), "Warm.");
           assert.lengthOf(foreignScans(), 0);
           assert.equal(fixture.instanceLists, 0);
+          assert.equal(scanDirectoryCalls, 0);
 
           // The first absent pin waits once for the instance holding nothing, briefly.
           const first = yield* Effect.forkChild(turn(["warm", "old"]));
@@ -2554,7 +2595,8 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
           assert.notInclude(yield* turn(["nowhere"]), 'nowhere"');
           assert.equal(fixture.instanceLists, listsAfterLookup);
           assert.lengthOf(foreignScans(), 2);
-        }).pipe(Effect.provide(layerFixture(fixture)));
+          assert.equal(scanDirectoryCalls, 0);
+        }).pipe(Effect.provide(layerFixture(fixture, projectService)));
       }),
   );
 
