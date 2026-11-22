@@ -118,8 +118,20 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
   const mixedMergeMethod = useScopedSettingsMixed(["pullRequestMergeMethod"]);
   const mixedActivePrompts = useScopedSettingsMixed(["defaultActivePromptSkills"]);
   const [activePromptsDialogOpen, setActivePromptsDialogOpen] = useState(false);
+  // The manager changes one environment and edits one checkout's files, so it needs one target.
+  const activePromptsTarget = targets.length === 1 ? (targets[0] ?? null) : null;
+  const activePromptsEnvironment = activePromptsTarget
+    ? environments.find(
+        (environment) => environment.environmentId === activePromptsTarget.environmentId,
+      )
+    : undefined;
   const scopedProject = useProject(
-    target?.projectId ? { environmentId: target.environmentId, projectId: target.projectId } : null,
+    activePromptsTarget?.projectId
+      ? {
+          environmentId: activePromptsTarget.environmentId,
+          projectId: activePromptsTarget.projectId,
+        }
+      : null,
   );
   const showActivePromptsDefaults =
     representative?.serverConfig?.environment.capabilities.activePromptsManage === true &&
@@ -372,11 +384,15 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
           mixed={mixedActivePrompts}
           {...searchableSetting("default-active-prompts")}
           description={
-            isProjectScope
-              ? gt("Skills applied by default to threads in this project.")
-              : gt(
-                  "Skills applied by default to threads on this environment. Projects and individual threads can override this.",
+            activePromptsTarget === null
+              ? gt(
+                  "Select one environment or project checkout to manage its default active prompts.",
                 )
+              : isProjectScope
+                ? gt("Skills applied by default to threads in this project.")
+                : gt(
+                    "Skills applied by default to threads on this environment. Projects and individual threads can override this.",
+                  )
           }
           resetAction={
             settings.defaultActivePromptSkills.length > 0 ? (
@@ -402,21 +418,32 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
                   {gt("Off")}
                 </Badge>
               )}
-              <Button size="sm" variant="outline" onClick={() => setActivePromptsDialogOpen(true)}>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={activePromptsTarget === null}
+                onClick={() => setActivePromptsDialogOpen(true)}
+              >
                 {gt("Manage")}
               </Button>
             </div>
           }
         />
-        <ActivePromptsManagerDialog
-          open={activePromptsDialogOpen}
-          onOpenChange={setActivePromptsDialogOpen}
-          environmentId={representative.environmentId}
-          projectId={target?.projectId ?? null}
-          projectName={scopedProject?.title}
-          gitCwd={scopedProject?.workspaceRoot ?? null}
-          initialScope={isProjectScope && target?.projectId ? "project" : "environment"}
-        />
+        {activePromptsTarget !== null ? (
+          <ActivePromptsManagerDialog
+            open={activePromptsDialogOpen}
+            onOpenChange={setActivePromptsDialogOpen}
+            environmentId={activePromptsTarget.environmentId}
+            environmentLabel={activePromptsEnvironment?.label ?? activePromptsTarget.label}
+            projectId={activePromptsTarget.projectId}
+            projectName={scopedProject?.title}
+            gitCwd={scopedProject?.workspaceRoot ?? null}
+            defaultInstanceId={selection?.instanceId}
+            initialScope={
+              isProjectScope && activePromptsTarget.projectId ? "project" : "environment"
+            }
+          />
+        ) : null}
       </>
     ) : null;
 

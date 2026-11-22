@@ -12,6 +12,7 @@ import {
   type ServerProviderSkill,
   type ServerProviderSlashCommand,
   type ServerSettings,
+  resolveProjectProviderInstanceEnabled,
 } from "@t3tools/contracts";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { Atom } from "effect/reactivity";
@@ -514,6 +515,53 @@ export function resolveEffectiveActivePrompts(input: {
     defaultSource,
     projectOverride,
     environmentDefaults,
+  };
+}
+
+/**
+ * The providers an active prompts manager can list skills for, and the one it opens on: a
+ * thread's own provider, else the provider new threads in the project start with, as launch picks it.
+ */
+export function resolveActivePromptsManagerProviders(input: {
+  readonly threadInstanceId: ProviderInstanceId | undefined;
+  readonly chosenInstanceId: ProviderInstanceId | undefined;
+  readonly providers: ReadonlyArray<ServerProvider>;
+  readonly serverSettings: ServerSettings | undefined;
+  readonly projectId: ProjectId | null;
+}): {
+  readonly available: ReadonlyArray<ServerProvider>;
+  readonly provider: ServerProvider | undefined;
+} {
+  const available = input.providers.filter(
+    (candidate) =>
+      candidate.enabled &&
+      (input.serverSettings === undefined ||
+        resolveProjectProviderInstanceEnabled(
+          input.serverSettings,
+          input.projectId,
+          candidate.instanceId,
+        )),
+  );
+  if (input.threadInstanceId !== undefined) {
+    return {
+      available,
+      provider: input.providers.find(
+        (candidate) => candidate.instanceId === input.threadInstanceId,
+      ),
+    };
+  }
+  const projectDefault =
+    input.serverSettings === undefined
+      ? undefined
+      : resolveProjectSettings(input.serverSettings, input.projectId).settings.defaultModelSelection
+          ?.instanceId;
+  const find = (instanceId: ProviderInstanceId | undefined) =>
+    instanceId === undefined
+      ? undefined
+      : available.find((candidate) => candidate.instanceId === instanceId);
+  return {
+    available,
+    provider: find(input.chosenInstanceId) ?? find(projectDefault) ?? available[0],
   };
 }
 

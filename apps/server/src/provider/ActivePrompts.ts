@@ -1,5 +1,8 @@
+// @effect-diagnostics nodeBuiltinImport:off - A synchronous digest of bytes already in memory.
+import * as NodeCrypto from "node:crypto";
+
 import {
-  ACTIVE_PROMPT_SKILL_CONTENT_MAX_CHARS,
+  ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES,
   type ActivePromptCreateSkillInput,
   type ActivePromptCreateSkillResult,
   type ActivePromptDeleteSkillInput,
@@ -10,18 +13,18 @@ import {
   type ActivePromptWriteSkillInput,
   type ActivePromptWriteSkillResult,
   DEFAULT_SERVER_SETTINGS,
+  activePromptSkillCreationRoots,
   activePromptSkillKey,
+  activePromptSkillSlug,
   activePromptSkillsByName,
   type OrchestrationV2AppThread,
   type ProjectId,
-  type ProviderDriverKind,
   type ProviderInstanceId,
   type ServerProviderSkill,
   type ThreadId,
 } from "@t3tools/contracts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import {
-  ACTIVE_PROMPT_SKILL_MAX_READ_BYTES,
   renderActivePromptsBlock,
   type ResolvedActivePrompt,
   stripSkillFrontmatter,
@@ -34,6 +37,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
 import { makeIsServerInternalPath } from "../auth/serverInternalPaths.ts";
@@ -41,6 +45,7 @@ import * as ServerConfig from "../config.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { isWithinRoot, KnownWorkspaces } from "../workspace/KnownWorkspaces.ts";
 import { ProviderRegistry } from "./ProviderRegistry.ts";
 
 interface ActivePromptsTurnInput {
@@ -49,23 +54,11 @@ interface ActivePromptsTurnInput {
   };
   readonly instanceId: ProviderInstanceId;
   readonly cwd: string | null;
+  /** The provider conversation already holds earlier turns, which may carry earlier active prompts. */
+  readonly conversationHasEarlierTurns: boolean;
 }
 
-const SLUG_DISALLOWED = /[^a-z0-9._-]+/g;
-const LEADING_TRAILING_PUNCT = /^[-._]+|[-._]+$/g;
-
-function slugifyActivePromptSkillName(name: string): string | null {
-  const slug = name
-    .trim()
-    .toLowerCase()
-    .replace(SLUG_DISALLOWED, "-")
-    .replace(/-{2,}/g, "-")
-    .replace(LEADING_TRAILING_PUNCT, "");
-  if (slug.length === 0 || slug === "." || slug === ".." || slug.includes("..")) {
-    return null;
-  }
-  return slug;
-}
+const utf8 = new TextEncoder();
 
 function formatYamlScalar(value: string): string {
   if (
@@ -84,7 +77,7 @@ function formatNewActivePromptSkillMarkdown(input: {
   readonly description?: string | undefined;
   readonly body: string;
 }): string {
-  const lines = ["---", `name: ${formatYamlScalar(input.name.trim())}`];
+  const lines = ["---", `name: ${formatYamlScalar(input.name)}`];
   const description = input.description?.trim();
   if (description) {
     lines.push(`description: ${formatYamlScalar(description)}`);
@@ -94,19 +87,44 @@ function formatNewActivePromptSkillMarkdown(input: {
   return body.length > 0 ? `${lines.join("\n")}\n\n${body}\n` : `${lines.join("\n")}\n`;
 }
 
+const revisionOf = (bytes: Uint8Array) =>
+  NodeCrypto.createHash("sha256").update(bytes).digest("hex");
+
+/**
+ * Decodes at most the content cap without splitting a character. Partial or invalid UTF-8 reads
+ * stay read-only, since saving them would drop or rewrite bytes the editor never saw.
+ */
+function decodeSkillBytes(bytes: Uint8Array) {
+  const truncated = bytes.length > ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES;
+  if (truncated) {
+    const text = new TextDecoder("utf-8", { ignoreBOM: true }).decode(
+      bytes.subarray(0, ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES),
+      { stream: true },
+    );
+    return { rawContent: text, truncated, validUtf8: false, revision: undefined };
+  }
+  try {
+    const text = new TextDecoder("utf-8", { ignoreBOM: true, fatal: true }).decode(bytes);
+    return { rawContent: text, truncated, validUtf8: true, revision: revisionOf(bytes) };
+  } catch {
+    const text = new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes);
+    return { rawContent: text, truncated, validUtf8: false, revision: undefined };
+  }
+}
+
 export class ActivePrompts extends Context.Service<
   ActivePrompts,
   {
     /**
-     * The standing-instruction block for the thread's next model execution. Undefined only for a
-     * thread that never pinned a skill and has no active defaults; with the Labs setting off or
-     * nothing resolving after earlier delivery, it is the short revocation block. Never fails.
+     * The standing-instruction block for the thread's next model execution. Undefined when
+     * nothing applies and the conversation cannot hold earlier prompts; with the Labs setting off
+     * or nothing resolving, it is otherwise the short revocation block. Never fails.
      */
     readonly forTurn: (input: ActivePromptsTurnInput) => Effect.Effect<string | undefined>;
     /**
      * The pinned skill names that apply to a thread now, by the names T3 discovered, for the OMP
      * and Pi extensions to read from their own skill files at each agent start. Undefined for a
-     * thread that never pinned a skill and has no defaults; empty with the Labs setting off. Never fails.
+     * thread with no pins or defaults; empty with the Labs setting off or explicit off. Never fails.
      */
     readonly forThread: (input: {
       readonly threadId: ThreadId;
@@ -139,6 +157,8 @@ export const layer = Layer.effect(
     const path = yield* Path.Path;
     const homeDirectory = yield* Effect.serviceOption(HostProcess.HomeDirectory);
     const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+    // Without it no folder counts as a project, so file management only reaches personal skills.
+    const knownWorkspaces = yield* Effect.serviceOption(KnownWorkspaces);
     const isInternalPath = Option.isSome(serverConfig)
       ? yield* makeIsServerInternalPath.pipe(
           Effect.provideService(ServerConfig.ServerConfig, serverConfig.value),
@@ -146,32 +166,37 @@ export const layer = Layer.effect(
       : (_filePath: string) => Effect.succeed(false);
     // Unavailable pins per thread, so a missing skill is logged once per change, not every turn.
     const reportedUnavailable = new Map<OrchestrationV2AppThread["id"], string>();
-    // Threads that already received active prompts (via defaults or pins), so clearing defaults revokes them.
-    const deliveredThreads = new Set<ThreadId>();
+    // One mutation at a time, so a revision check and its write cannot interleave with another save.
+    const mutationLock = yield* Semaphore.make(1);
 
     const currentSettings = settings.getSettings.pipe(
       Effect.orElseSucceed(() => DEFAULT_SERVER_SETTINGS),
     );
 
+    /**
+     * What applies to the thread now. With nothing to apply, a thread that pinned (explicit
+     * override) or whose conversation may hold inherited defaults is told earlier prompts no
+     * longer apply; that is derived from durable state so it survives restarts.
+     */
     const resolveEffectivePins = Effect.fn("ActivePrompts.resolveEffectivePins")(function* (input: {
-      readonly threadId: ThreadId;
       readonly projectId?: ProjectId | undefined;
       readonly explicit: ReadonlyArray<string> | undefined;
+      readonly conversationHasEarlierTurns: boolean;
     }) {
       const resolvedSettings = yield* currentSettings;
       const defaults = resolveProjectSettings(resolvedSettings, input.projectId ?? null).settings
         .defaultActivePromptSkills;
-      const effective = input.explicit ?? defaults;
-      const previouslyDelivered = deliveredThreads.has(input.threadId);
-      if (input.explicit === undefined && defaults.length === 0 && !previouslyDelivered) {
-        return { kind: "none" as const };
+      if (!resolvedSettings.activePromptsEnabled) {
+        return input.explicit !== undefined || defaults.length > 0
+          ? { kind: "revoke" as const }
+          : { kind: "none" as const };
       }
-      if (!resolvedSettings.activePromptsEnabled || effective.length === 0) {
-        deliveredThreads.delete(input.threadId);
+      const effective = input.explicit ?? defaults;
+      if (effective.length > 0) return { kind: "active" as const, pinned: effective };
+      if (input.explicit !== undefined || input.conversationHasEarlierTurns) {
         return { kind: "revoke" as const };
       }
-      deliveredThreads.add(input.threadId);
-      return { kind: "active" as const, pinned: effective };
+      return { kind: "none" as const };
     });
 
     const providerFor = Effect.fn("ActivePrompts.providerFor")(function* (
@@ -223,24 +248,121 @@ export const layer = Layer.effect(
       }
     });
 
-    const resolveSkillFile = Effect.fn("ActivePrompts.resolveSkillFile")(function* (
+    const realPathOrNull = (value: string) =>
+      fileSystem.realPath(value).pipe(Effect.orElseSucceed(() => null));
+
+    // The skill's own file, resolved through any links, and only when it is a regular file.
+    const locateSkillFile = Effect.fn("ActivePrompts.locateSkillFile")(function* (
       skillPath: string,
     ) {
       const info = yield* fileSystem.stat(skillPath);
-      return info.type === "Directory" ? path.join(skillPath, "SKILL.md") : skillPath;
+      const file = info.type === "Directory" ? path.join(skillPath, "SKILL.md") : skillPath;
+      const real = yield* fileSystem.realPath(file);
+      const realInfo = yield* fileSystem.stat(real);
+      if (realInfo.type !== "File") {
+        return yield* Effect.fail(`'${file}' is not a regular file.`);
+      }
+      return { file, real };
     });
 
-    const readSkillFileRaw = Effect.fn("ActivePrompts.readSkillFileRaw")(function* (
-      skillPath: string,
+    const readBytesBounded = (file: string) =>
+      fileSystem.stream(file, { bytesToRead: ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES + 1 }).pipe(
+        Stream.runCollect,
+        Effect.map((parts) => {
+          const bytes = new Uint8Array(parts.reduce((total, part) => total + part.length, 0));
+          let offset = 0;
+          for (const part of parts) {
+            bytes.set(part, offset);
+            offset += part.length;
+          }
+          return bytes;
+        }),
+      );
+
+    const readSkillFile = Effect.fn("ActivePrompts.readSkillFile")(function* (skillPath: string) {
+      const located = yield* locateSkillFile(skillPath);
+      const decoded = decodeSkillBytes(yield* readBytesBounded(located.real));
+      return { ...located, ...decoded, body: stripSkillFrontmatter(decoded.rawContent) };
+    });
+
+    const registeredWorkspace = Effect.fn("ActivePrompts.registeredWorkspace")(function* (
+      cwd: string,
     ) {
-      const file = yield* resolveSkillFile(skillPath);
-      // Read one extra byte to detect whether the file exceeds the transfer/read cap.
-      const chunk = yield* fileSystem
-        .stream(file, { bytesToRead: ACTIVE_PROMPT_SKILL_MAX_READ_BYTES + 1 })
-        .pipe(Stream.decodeText, Stream.mkString);
-      const truncated = chunk.length > ACTIVE_PROMPT_SKILL_CONTENT_MAX_CHARS;
-      const rawContent = truncated ? chunk.slice(0, ACTIVE_PROMPT_SKILL_CONTENT_MAX_CHARS) : chunk;
-      return { file, rawContent, body: stripSkillFrontmatter(rawContent), truncated };
+      const real = yield* realPathOrNull(cwd);
+      if (real === null || Option.isNone(knownWorkspaces)) return null;
+      return (yield* knownWorkspaces.value.contains(real))
+        ? { lexical: path.resolve(cwd), real }
+        : null;
+    });
+
+    const requireRegisteredWorkspace = Effect.fn("ActivePrompts.requireRegisteredWorkspace")(
+      function* (cwd: string | null) {
+        if (cwd === null) return null;
+        const workspace = yield* registeredWorkspace(cwd);
+        if (workspace === null) {
+          return yield* new ActivePromptSkillError({
+            code: "missing_workspace",
+            detail: `'${cwd}' is not a registered project folder on this server.`,
+          });
+        }
+        return workspace;
+      },
+    );
+
+    const claudeConfigDirectory = Effect.fn("ActivePrompts.claudeConfigDirectory")(function* (
+      instanceId: ProviderInstanceId,
+      home: string,
+    ) {
+      const resolvedSettings = yield* currentSettings;
+      const instanceConfig = resolvedSettings.providerInstances[instanceId]?.config as
+        | { readonly configDir?: string }
+        | undefined;
+      return typeof instanceConfig?.configDir === "string" && instanceConfig.configDir.trim() !== ""
+        ? expandHomePath(instanceConfig.configDir.trim(), home)
+        : path.join(home, ".claude");
+    });
+
+    // Folders whose skill files T3 may change: the selected registered project and personal ones.
+    const trustedRoots = Effect.fn("ActivePrompts.trustedRoots")(function* (input: {
+      readonly instanceId: ProviderInstanceId;
+      readonly workspace: { readonly lexical: string; readonly real: string } | null;
+    }) {
+      const roots: Array<{ readonly lexical: string; readonly real: string }> = [];
+      if (input.workspace !== null) roots.push(input.workspace);
+      if (Option.isSome(homeDirectory)) {
+        const home = homeDirectory.value;
+        for (const candidate of [home, yield* claudeConfigDirectory(input.instanceId, home)]) {
+          const real = yield* realPathOrNull(candidate);
+          if (real !== null) roots.push({ lexical: path.resolve(candidate), real });
+        }
+      }
+      return roots;
+    });
+
+    const stateDirectory = Option.isSome(serverConfig)
+      ? yield* realPathOrNull(serverConfig.value.stateDir)
+      : null;
+
+    /**
+     * Why T3 may not change this skill file, or undefined when it may: the provider reported the
+     * path, so a project skill must still resolve to a SKILL.md inside a trusted root. Server state,
+     * including Library revisions, is changed through its own surfaces.
+     */
+    const changeRefusal = Effect.fn("ActivePrompts.changeRefusal")(function* (input: {
+      readonly real: string;
+      readonly scope: string | undefined;
+      readonly roots: ReadonlyArray<{ readonly real: string }>;
+    }) {
+      if (input.scope === "system") return "is a system skill";
+      if (path.basename(input.real).toLowerCase() !== "skill.md") return "is not a SKILL.md file";
+      if (!input.roots.some((root) => isWithinRoot(path, input.real, root.real))) {
+        return "resolves outside this project and your personal folders";
+      }
+      if (stateDirectory !== null && isWithinRoot(path, input.real, stateDirectory)) {
+        return "is managed by T3 Code";
+      }
+      if (yield* isInternalPath(input.real)) return "is managed by T3 Code";
+      return undefined;
     });
 
     // Logs a thread's unavailable pins once per change, not at every turn or pull.
@@ -264,9 +386,9 @@ export const layer = Layer.effect(
 
     const forTurn = Effect.fn("ActivePrompts.forTurn")(function* (input: ActivePromptsTurnInput) {
       const state = yield* resolveEffectivePins({
-        threadId: input.appThread.id,
         projectId: input.appThread.projectId,
         explicit: input.appThread.activePromptSkills,
+        conversationHasEarlierTurns: input.conversationHasEarlierTurns,
       });
       if (state.kind === "none") return undefined;
       if (state.kind === "revoke") return renderActivePromptsBlock([]);
@@ -285,7 +407,7 @@ export const layer = Layer.effect(
           leftToAgent = true;
           continue;
         }
-        const read = yield* readSkillFileRaw(skill.path).pipe(Effect.result);
+        const read = yield* readSkillFile(skill.path).pipe(Effect.result);
         if (read._tag === "Failure") {
           unavailable.push({ skill: name, reason: String(read.failure) });
           continue;
@@ -301,10 +423,11 @@ export const layer = Layer.effect(
     const forThread = Effect.fn("ActivePrompts.forThread")(
       function* (input: { readonly threadId: ThreadId; readonly instanceId: ProviderInstanceId }) {
         const appThread = yield* projections.getThread(input.threadId);
+        // The extensions rebuild the system prompt at each agent start, so nothing stale remains.
         const state = yield* resolveEffectivePins({
-          threadId: input.threadId,
           projectId: appThread.projectId,
           explicit: appThread.activePromptSkills,
+          conversationHasEarlierTurns: false,
         });
         if (state.kind === "none") return undefined;
         if (state.kind === "revoke") return [];
@@ -340,153 +463,202 @@ export const layer = Layer.effect(
       return skills.get(activePromptSkillKey(input.skillName));
     });
 
+    const unavailableRead = (
+      skill: ServerProviderSkill | undefined,
+      name: string,
+      reason: "missing" | "virtual" | "unreadable",
+    ): ActivePromptReadSkillResult => ({
+      found: skill !== undefined,
+      name: skill?.name ?? name,
+      ...(skill?.description !== undefined ? { description: skill.description } : {}),
+      ...(skill?.scope !== undefined ? { scope: skill.scope } : {}),
+      ...(skill !== undefined ? { path: skill.path } : {}),
+      filePath: null,
+      editable: false,
+      deletable: false,
+      rawContent: null,
+      body: null,
+      truncated: false,
+      unavailableReason: reason,
+    });
+
+    // The skill a file RPC names, with its file located and checked against trusted roots.
+    const resolveSkillForChange = Effect.fn("ActivePrompts.resolveSkillForChange")(
+      function* (input: {
+        readonly instanceId: ProviderInstanceId;
+        readonly cwd: string | null;
+        readonly skillName: string;
+      }) {
+        const workspace = yield* requireRegisteredWorkspace(input.cwd);
+        const skill = yield* resolveExistingSkill(input);
+        if (skill === undefined) {
+          return yield* new ActivePromptSkillError({
+            code: "not_found",
+            detail: `Skill '${input.skillName}' was not found for this provider.`,
+          });
+        }
+        if (!path.isAbsolute(skill.path)) {
+          return yield* new ActivePromptSkillError({
+            code: "not_editable",
+            detail: `Skill '${skill.name}' has no local file to change.`,
+          });
+        }
+        const located = yield* locateSkillFile(skill.path).pipe(
+          Effect.mapError(
+            (cause) =>
+              new ActivePromptSkillError({
+                code: "io_error",
+                detail: `Could not locate file for skill '${skill.name}': ${String(cause)}`,
+              }),
+          ),
+        );
+        const roots = yield* trustedRoots({ instanceId: input.instanceId, workspace });
+        const refusal = yield* changeRefusal({ real: located.real, scope: skill.scope, roots });
+        if (refusal !== undefined) {
+          return yield* new ActivePromptSkillError({
+            code: "not_editable",
+            detail: `Skill '${skill.name}' ${refusal}, so it cannot be changed here.`,
+          });
+        }
+        return { skill, ...located, roots };
+      },
+    );
+
+    const ioError = (detail: string) => (cause: unknown) =>
+      new ActivePromptSkillError({ code: "io_error", detail: `${detail}: ${String(cause)}` });
+
     const readSkill = Effect.fn("ActivePrompts.readSkill")(function* (
       input: ActivePromptReadSkillInput,
     ) {
+      const workspace = yield* requireRegisteredWorkspace(input.cwd);
       const skill = yield* resolveExistingSkill(input);
-      if (skill === undefined) {
-        return {
-          found: false,
-          name: input.skillName,
-          filePath: null,
-          editable: false,
-          deletable: false,
-          rawContent: null,
-          body: null,
-          truncated: false,
-          unavailableReason: "missing" as const,
-        } satisfies ActivePromptReadSkillResult;
+      if (skill === undefined) return unavailableRead(undefined, input.skillName, "missing");
+      if (!path.isAbsolute(skill.path)) return unavailableRead(skill, skill.name, "virtual");
+      const read = yield* readSkillFile(skill.path).pipe(Effect.result);
+      if (read._tag === "Failure" || (yield* isInternalPath(read.success.real))) {
+        return unavailableRead(skill, skill.name, "unreadable");
       }
-      const meta = {
-        ...(skill.description !== undefined ? { description: skill.description } : {}),
-        ...(skill.scope !== undefined ? { scope: skill.scope } : {}),
-        path: skill.path,
-      };
-      if (!path.isAbsolute(skill.path)) {
-        return {
-          found: true,
-          name: skill.name,
-          ...meta,
-          filePath: null,
-          editable: false,
-          deletable: false,
-          rawContent: null,
-          body: null,
-          truncated: false,
-          unavailableReason: "virtual" as const,
-        } satisfies ActivePromptReadSkillResult;
-      }
-      const read = yield* readSkillFileRaw(skill.path).pipe(Effect.result);
-      if (read._tag === "Failure") {
-        return {
-          found: true,
-          name: skill.name,
-          ...meta,
-          filePath: null,
-          editable: false,
-          deletable: false,
-          rawContent: null,
-          body: null,
-          truncated: false,
-          unavailableReason: "unreadable" as const,
-        } satisfies ActivePromptReadSkillResult;
-      }
-      const internal = yield* isInternalPath(read.success.file);
-      if (internal) {
-        return {
-          found: true,
-          name: skill.name,
-          ...meta,
-          filePath: null,
-          editable: false,
-          deletable: false,
-          rawContent: null,
-          body: null,
-          truncated: false,
-          unavailableReason: "unreadable" as const,
-        } satisfies ActivePromptReadSkillResult;
-      }
-      const editable = skill.scope !== "system" && !read.success.truncated;
-      const deletable = editable && path.basename(read.success.file).toLowerCase() === "skill.md";
+      const file = read.success;
+      // What a turn delivers is shown even when T3 may not change it.
+      const refusal = yield* changeRefusal({
+        real: file.real,
+        scope: skill.scope,
+        roots: yield* trustedRoots({ instanceId: input.instanceId, workspace }),
+      });
+      const editable = refusal === undefined && file.revision !== undefined;
       return {
         found: true,
         name: skill.name,
-        ...meta,
-        filePath: read.success.file,
+        ...(skill.description !== undefined ? { description: skill.description } : {}),
+        ...(skill.scope !== undefined ? { scope: skill.scope } : {}),
+        path: skill.path,
+        filePath: file.file,
         editable,
-        deletable,
-        rawContent: read.success.rawContent,
-        body: read.success.body,
-        truncated: read.success.truncated,
+        deletable: editable && (yield* linkFreeWithinRoot(file, workspace)),
+        rawContent: file.rawContent,
+        body: file.body,
+        truncated: file.truncated,
+        ...(file.revision !== undefined ? { revision: file.revision } : {}),
       } satisfies ActivePromptReadSkillResult;
+    });
+
+    // Deleting through a link would remove a shared skill's source, so only a file reached without one.
+    const linkFreeWithinRoot = Effect.fn("ActivePrompts.linkFreeWithinRoot")(function* (
+      file: { readonly file: string; readonly real: string },
+      workspace: { readonly lexical: string; readonly real: string } | null,
+    ) {
+      const roots = [
+        ...(workspace === null ? [] : [workspace]),
+        ...(Option.isSome(homeDirectory)
+          ? [
+              {
+                lexical: path.resolve(homeDirectory.value),
+                real: yield* realPathOrNull(homeDirectory.value),
+              },
+            ]
+          : []),
+      ];
+      const lexical = path.resolve(file.file);
+      return roots.some(
+        (root) =>
+          root.real !== null &&
+          isWithinRoot(path, lexical, root.lexical) &&
+          path.relative(root.lexical, lexical) === path.relative(root.real, file.real),
+      );
     });
 
     const writeSkill = Effect.fn("ActivePrompts.writeSkill")(function* (
       input: ActivePromptWriteSkillInput,
     ) {
-      const skill = yield* resolveExistingSkill(input);
-      if (skill === undefined) {
+      const bytes = utf8.encode(input.content);
+      if (bytes.length > ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES) {
         return yield* new ActivePromptSkillError({
-          code: "not_found",
-          detail: `Skill '${input.skillName}' was not found for this provider.`,
+          code: "too_large",
+          detail: `Skill files edited here are limited to ${ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES} bytes.`,
         });
       }
-      if (!path.isAbsolute(skill.path) || skill.scope === "system") {
-        return yield* new ActivePromptSkillError({
-          code: "not_editable",
-          detail: `Skill '${skill.name}' is read-only and cannot be edited here.`,
-        });
-      }
-      const file = yield* resolveSkillFile(skill.path).pipe(
-        Effect.mapError(
-          (cause) =>
-            new ActivePromptSkillError({
-              code: "io_error",
-              detail: `Could not locate file for skill '${skill.name}': ${String(cause)}`,
-            }),
-        ),
-      );
-      if (yield* isInternalPath(file)) {
-        return yield* new ActivePromptSkillError({
-          code: "not_editable",
-          detail: `Skill '${skill.name}' cannot be modified.`,
-        });
-      }
-      yield* fileSystem.writeFileString(file, input.content).pipe(
-        Effect.mapError(
-          (cause) =>
-            new ActivePromptSkillError({
-              code: "io_error",
-              detail: `Failed to save '${file}': ${String(cause)}`,
-            }),
-        ),
-      );
-      yield* refreshAfterMutation(input.instanceId, input.cwd, skill.scope);
+      const target = yield* resolveSkillForChange(input);
+      yield* Effect.gen(function* () {
+        const current = decodeSkillBytes(
+          yield* readBytesBounded(target.real).pipe(
+            Effect.mapError(ioError(`Could not read '${target.file}'`)),
+          ),
+        );
+        if (current.truncated) {
+          return yield* new ActivePromptSkillError({
+            code: "too_large",
+            detail: `'${target.file}' is larger than ${ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES} bytes; edit it in an editor.`,
+          });
+        }
+        if (current.revision !== input.expectedRevision) {
+          return yield* new ActivePromptSkillError({
+            code: "conflict",
+            detail: `'${target.file}' changed since it was opened. Reload it before saving.`,
+          });
+        }
+        yield* fileSystem
+          .writeFile(target.real, bytes)
+          .pipe(Effect.mapError(ioError(`Failed to save '${target.file}'`)));
+      }).pipe(mutationLock.withPermits(1));
+      yield* refreshAfterMutation(input.instanceId, input.cwd, target.skill.scope);
       return {
-        filePath: file,
+        filePath: target.file,
         body: stripSkillFrontmatter(input.content),
+        revision: revisionOf(bytes),
       } satisfies ActivePromptWriteSkillResult;
     });
 
-    const resolveCanonicalSkillRoot = Effect.fn("ActivePrompts.resolveCanonicalSkillRoot")(
-      function* (input: {
-        readonly driver: ProviderDriverKind | undefined;
-        readonly instanceId: ProviderInstanceId;
-        readonly scope: "project" | "user";
-        readonly cwd: string | null;
-      }) {
-        if (input.scope === "project") {
-          if (input.cwd === null) {
-            return yield* new ActivePromptSkillError({
-              code: "missing_workspace",
-              detail: "A project folder is required to create a project skill.",
-            });
-          }
-          if (input.driver === "claudeAgent") {
-            return path.join(input.cwd, ".claude", "skills");
-          }
-          return path.join(input.cwd, ".agents", "skills");
+    const createSkill = Effect.fn("ActivePrompts.createSkill")(function* (
+      input: ActivePromptCreateSkillInput,
+    ) {
+      const name = activePromptSkillSlug(input.name);
+      if (name === null) {
+        return yield* new ActivePromptSkillError({
+          code: "invalid_name",
+          detail: "Use letters or numbers in the prompt name.",
+        });
+      }
+      const workspace = yield* requireRegisteredWorkspace(input.cwd);
+      const provider = yield* providerFor(input.instanceId, input.cwd);
+      const creationRoots = activePromptSkillCreationRoots(provider?.driver);
+      if (creationRoots === null) {
+        return yield* new ActivePromptSkillError({
+          code: "unsupported",
+          detail: "T3 Code cannot create skills this provider discovers.",
+        });
+      }
+      let root: { readonly lexical: string; readonly real: string };
+      let skillsDirectory: string;
+      if (input.scope === "project") {
+        if (workspace === null) {
+          return yield* new ActivePromptSkillError({
+            code: "missing_workspace",
+            detail: "A project folder is required to create a project skill.",
+          });
         }
+        root = workspace;
+        skillsDirectory = path.join(workspace.lexical, creationRoots.project);
+      } else {
         if (Option.isNone(homeDirectory)) {
           return yield* new ActivePromptSkillError({
             code: "io_error",
@@ -494,136 +666,115 @@ export const layer = Layer.effect(
           });
         }
         const home = homeDirectory.value;
-        if (input.driver === "claudeAgent") {
-          const resolvedSettings = yield* currentSettings;
-          const instanceConfig = resolvedSettings.providerInstances[input.instanceId]?.config as
-            | { readonly configDir?: string }
-            | undefined;
-          const configDir =
-            typeof instanceConfig?.configDir === "string" && instanceConfig.configDir.trim() !== ""
-              ? expandHomePath(instanceConfig.configDir.trim(), home)
-              : path.join(home, ".claude");
-          return path.join(configDir, "skills");
+        const base =
+          provider?.driver === "claudeAgent"
+            ? yield* claudeConfigDirectory(input.instanceId, home)
+            : home;
+        const realBase = yield* realPathOrNull(base);
+        if (realBase === null) {
+          return yield* new ActivePromptSkillError({
+            code: "io_error",
+            detail: `'${base}' is unavailable on this server.`,
+          });
         }
-        if (input.driver === "antigravity") {
-          return path.join(home, ".gemini", "config", "skills");
-        }
-        return path.join(home, ".agents", "skills");
-      },
-    );
-
-    const createSkill = Effect.fn("ActivePrompts.createSkill")(function* (
-      input: ActivePromptCreateSkillInput,
-    ) {
-      const slug = slugifyActivePromptSkillName(input.name);
-      if (slug === null) {
-        return yield* new ActivePromptSkillError({
-          code: "invalid_name",
-          detail: "Use letters or numbers in the prompt name.",
-        });
+        root = { lexical: path.resolve(base), real: realBase };
+        skillsDirectory =
+          provider?.driver === "claudeAgent"
+            ? path.join(base, "skills")
+            : path.join(home, creationRoots.user);
       }
-      const provider = yield* providerFor(input.instanceId, input.cwd);
-      const rootDir = yield* resolveCanonicalSkillRoot({
-        driver: provider?.driver,
-        instanceId: input.instanceId,
-        scope: input.scope,
-        cwd: input.cwd,
-      });
-      const targetDir = path.join(rootDir, slug);
-      const targetFile = path.join(targetDir, "SKILL.md");
-      if (yield* isInternalPath(targetFile)) {
-        return yield* new ActivePromptSkillError({
-          code: "not_editable",
-          detail: "Cannot create a skill in this location.",
-        });
-      }
-      const alreadyExists = yield* fileSystem.exists(targetFile).pipe(
-        Effect.mapError(
-          (cause) =>
-            new ActivePromptSkillError({
-              code: "io_error",
-              detail: `Could not check existing skill file: ${String(cause)}`,
-            }),
-        ),
-      );
-      if (alreadyExists) {
-        return yield* new ActivePromptSkillError({
-          code: "already_exists",
-          detail: `A skill already exists at '${targetFile}'.`,
-        });
-      }
+      const targetDirectory = path.join(skillsDirectory, name);
+      const targetFile = path.join(targetDirectory, "SKILL.md");
       const markdown = formatNewActivePromptSkillMarkdown({
-        name: input.name,
+        name,
         description: input.description,
         body: input.body,
       });
-      yield* fileSystem.makeDirectory(targetDir, { recursive: true }).pipe(
-        Effect.andThen(fileSystem.writeFileString(targetFile, markdown)),
-        Effect.mapError(
-          (cause) =>
-            new ActivePromptSkillError({
-              code: "io_error",
-              detail: `Failed to create '${targetFile}': ${String(cause)}`,
-            }),
-        ),
-      );
+      const bytes = utf8.encode(markdown);
+      if (bytes.length > ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES) {
+        return yield* new ActivePromptSkillError({
+          code: "too_large",
+          detail: `Skill files created here are limited to ${ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES} bytes.`,
+        });
+      }
+      // A linked folder on the way could place the skill elsewhere; check before and after creating it.
+      const outsideRoot = Effect.fnUntraced(function* (directory: string) {
+        let existing = directory;
+        while (!(yield* fileSystem.exists(existing).pipe(Effect.orElseSucceed(() => false)))) {
+          const parent = path.dirname(existing);
+          if (parent === existing) return true;
+          existing = parent;
+        }
+        const real = yield* realPathOrNull(existing);
+        return (
+          real === null ||
+          !isWithinRoot(path, real, root.real) ||
+          (stateDirectory !== null && isWithinRoot(path, real, stateDirectory)) ||
+          (yield* isInternalPath(real))
+        );
+      });
+      const refuseLocation = new ActivePromptSkillError({
+        code: "not_editable",
+        detail: `Cannot create a skill at '${targetFile}'.`,
+      });
+      yield* Effect.gen(function* () {
+        if (yield* outsideRoot(targetDirectory)) return yield* refuseLocation;
+        yield* fileSystem
+          .makeDirectory(targetDirectory, { recursive: true })
+          .pipe(Effect.mapError(ioError(`Failed to create '${targetDirectory}'`)));
+        if (yield* outsideRoot(targetDirectory)) return yield* refuseLocation;
+        yield* fileSystem.writeFile(targetFile, bytes, { flag: "wx" }).pipe(
+          Effect.mapError((cause) =>
+            cause.reason._tag === "AlreadyExists"
+              ? new ActivePromptSkillError({
+                  code: "already_exists",
+                  detail: `A skill already exists at '${targetFile}'.`,
+                })
+              : ioError(`Failed to create '${targetFile}'`)(cause),
+          ),
+        );
+      }).pipe(mutationLock.withPermits(1));
       yield* refreshAfterMutation(input.instanceId, input.cwd, input.scope);
+      const discovered = yield* resolveExistingSkill({
+        instanceId: input.instanceId,
+        cwd: input.cwd,
+        skillName: name,
+      });
       return {
-        name: input.name,
+        name,
         filePath: targetFile,
         scope: input.scope,
+        discovered: discovered !== undefined,
       } satisfies ActivePromptCreateSkillResult;
     });
 
     const deleteSkill = Effect.fn("ActivePrompts.deleteSkill")(function* (
       input: ActivePromptDeleteSkillInput,
     ) {
-      const skill = yield* resolveExistingSkill(input);
-      if (skill === undefined) {
-        return yield* new ActivePromptSkillError({
-          code: "not_found",
-          detail: `Skill '${input.skillName}' was not found for this provider.`,
-        });
-      }
-      if (!path.isAbsolute(skill.path) || skill.scope === "system") {
+      const workspace = yield* requireRegisteredWorkspace(input.cwd);
+      const target = yield* resolveSkillForChange(input);
+      if (!(yield* linkFreeWithinRoot(target, workspace))) {
         return yield* new ActivePromptSkillError({
           code: "not_editable",
-          detail: `Skill '${skill.name}' cannot be deleted here.`,
+          detail: `Skill '${target.skill.name}' is linked from elsewhere; remove the link or delete its source directly.`,
         });
       }
-      const file = yield* resolveSkillFile(skill.path).pipe(
-        Effect.mapError(
-          (cause) =>
-            new ActivePromptSkillError({
-              code: "io_error",
-              detail: `Could not locate file for skill '${skill.name}': ${String(cause)}`,
-            }),
-        ),
-      );
-      if ((yield* isInternalPath(file)) || path.basename(file).toLowerCase() !== "skill.md") {
-        return yield* new ActivePromptSkillError({
-          code: "not_editable",
-          detail: `Only standalone SKILL.md files can be deleted here.`,
-        });
-      }
-      yield* fileSystem.remove(file).pipe(
-        Effect.mapError(
-          (cause) =>
-            new ActivePromptSkillError({
-              code: "io_error",
-              detail: `Failed to delete '${file}': ${String(cause)}`,
-            }),
-        ),
-      );
-      const parentDir = path.dirname(file);
-      const remaining = yield* fileSystem
-        .readDirectory(parentDir)
-        .pipe(Effect.orElseSucceed(() => ["keep"]));
-      if (remaining.length === 0) {
-        yield* fileSystem.remove(parentDir, { recursive: true }).pipe(Effect.ignore);
-      }
-      yield* refreshAfterMutation(input.instanceId, input.cwd, skill.scope);
-      return { deleted: true, filePath: file } satisfies ActivePromptDeleteSkillResult;
+      yield* Effect.gen(function* () {
+        yield* fileSystem
+          .remove(target.real)
+          .pipe(Effect.mapError(ioError(`Failed to delete '${target.file}'`)));
+        const parentDirectory = path.dirname(target.real);
+        // Only the `<skills>/<name>/` folder a skill owns, never a skills root itself.
+        if (path.basename(path.dirname(parentDirectory)) !== "skills") return;
+        const remaining = yield* fileSystem
+          .readDirectory(parentDirectory)
+          .pipe(Effect.orElseSucceed(() => ["keep"]));
+        if (remaining.length === 0) {
+          yield* fileSystem.remove(parentDirectory, { recursive: true }).pipe(Effect.ignore);
+        }
+      }).pipe(mutationLock.withPermits(1));
+      yield* refreshAfterMutation(input.instanceId, input.cwd, target.skill.scope);
+      return { deleted: true, filePath: target.file } satisfies ActivePromptDeleteSkillResult;
     });
 
     return ActivePrompts.of({

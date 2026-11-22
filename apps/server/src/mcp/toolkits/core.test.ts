@@ -973,7 +973,11 @@ it.effect("a read-only client reads threads and is refused every write before it
       threadId: "other-project-thread",
     });
     expect(configuration.isError).toBe(false);
-    expect(configuration.structuredContent).toMatchObject({ runtimeMode: "auto" });
+    // Explicit off reads back as [], not as inheriting defaults.
+    expect(configuration.structuredContent).toMatchObject({
+      runtimeMode: "auto",
+      activePromptSkills: [],
+    });
 
     const pinned = yield* call("t3_thread_organize", {
       action: "pin",
@@ -1014,6 +1018,7 @@ it.effect("a read-only client reads threads and is refused every write before it
                   modelSelection: { instanceId: "codex", model: "gpt-5" },
                   runtimeMode: "auto",
                   interactionMode: "default",
+                  activePromptSkills: [],
                   deletedAt: null,
                 },
               } as never),

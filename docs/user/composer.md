@@ -333,18 +333,26 @@ Claude instances can also compact idle threads for you. See
 Turn on **Active prompts** in Settings > Labs to keep a skill's instructions in force for a whole
 thread instead of adding it to one message. On web and desktop, open **Active prompts** in the
 thread details panel; on mobile, tap the pin button in the thread's top bar. Flip a skill's switch
-to turn it on or off, select any skill to inspect or edit its `SKILL.md` instructions, or create a
-new project or personal skill directly from the manager. You can also configure default active
-prompts for a project or the whole environment (from the manager's scope tabs or Settings); threads
-inherit those defaults until customized and can be reset to defaults at any time. A change applies
-from the thread's next turn; a message you send to steer a turn that is still running does not pick
-it up. Work the agent continues on its own, for example after a background task, picks up a change
-only from your next message: Claude, Grok, Kiro, fx, Antigravity, ACP Registry agents and Muse Code
-keep the earlier active prompts, and OMP and Pi may continue without them. Pins belong to the
-thread, so switching provider keeps them, but a skill the new provider doesn't list is skipped
-until it is available again. A fork keeps the pins of the thread it came from. Turning the setting
-off keeps each thread's pins and tells the agent that earlier active prompts no longer apply.
-Agents can also read and set pins with `t3_thread_configure`.
+to turn it on or off for the thread; that never deletes the skill. Select a skill to read the
+instructions a turn receives. You can edit or delete a `SKILL.md` in the selected project or your
+personal folders; built-in, system, Library and linked skills from elsewhere are read-only, and a
+file over 128 KB is shown cut and read-only. **New** creates a project or personal skill for Claude,
+Codex, Cursor, fx, Antigravity and OpenCode, under the name the provider lists, and turns it on
+once the provider lists it. Other providers' skills can be listed and turned on but not created
+here.
+
+You can also set default active prompts for a project or the whole environment from the manager's
+scope tabs or from Settings, which needs one environment or project checkout selected and opens on
+the provider new threads there start with. Threads inherit those defaults until you customize them,
+and **Reset to defaults** returns a thread to them. A change applies from the thread's next turn; a
+message you send to steer a turn that is still running does not pick it up. Work the agent continues
+on its own, for example after a background task, picks up a change only from your next message:
+Claude, Grok, Kiro, fx, Antigravity, ACP Registry agents and Muse Code keep the earlier active
+prompts, and OMP and Pi may continue without them. Pins belong to the thread, so switching provider
+keeps them, but a skill the new provider doesn't list is skipped until it is available again. A
+fork keeps the pins of the thread it came from. Turning the setting off keeps each thread's pins and
+tells the agent that earlier active prompts no longer apply. Agents can read and set a thread's pins
+with `t3_thread_configure`.
 
 ## Plan mode
 

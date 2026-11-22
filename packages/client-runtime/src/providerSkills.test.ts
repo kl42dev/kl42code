@@ -5,6 +5,7 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   type ServerProvider,
+  type ServerSettings,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import { Atom, AtomRegistry } from "effect/reactivity";
@@ -19,6 +20,7 @@ import {
   observedProjectSkills,
   observedProjectCapabilities,
   projectCapabilityProviders,
+  resolveActivePromptsManagerProviders,
   resolveEffectiveActivePrompts,
   resolveProviderSkillsForCwd,
   resolveProviderSlashCommandsForCwd,
@@ -679,6 +681,52 @@ describe("resolveEffectiveActivePrompts", () => {
       hasThreadOverride: true,
       source: "thread",
     });
+  });
+
+  it("opens Settings managers on the project's default provider, never a disabled one", () => {
+    const provider = (instanceId: string, enabled = true) =>
+      ({ instanceId: ProviderInstanceId.make(instanceId), enabled }) as ServerProvider;
+    const providers = [provider("codex"), provider("claudeAgent"), provider("cursor", false)];
+    const settings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      defaultModelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt" },
+      projectSettingsOverrides: {
+        [projectA]: {
+          defaultModelSelection: {
+            instanceId: ProviderInstanceId.make("claudeAgent"),
+            model: "sonnet",
+          },
+        },
+        [projectB]: {
+          providerInstances: { [ProviderInstanceId.make("codex")]: { enabled: false } },
+        },
+      },
+    } as ServerSettings;
+    const resolve = (input: {
+      readonly projectId: ProjectId | null;
+      readonly chosen?: string;
+      readonly thread?: string;
+    }) =>
+      resolveActivePromptsManagerProviders({
+        threadInstanceId:
+          input.thread === undefined ? undefined : ProviderInstanceId.make(input.thread),
+        chosenInstanceId:
+          input.chosen === undefined ? undefined : ProviderInstanceId.make(input.chosen),
+        providers,
+        serverSettings: settings,
+        projectId: input.projectId,
+      });
+    expect(resolve({ projectId: projectA }).provider?.instanceId).toBe("claudeAgent");
+    expect(resolve({ projectId: null }).provider?.instanceId).toBe("codex");
+    // Disabled for this project: the environment default is skipped, not offered.
+    const disabledHere = resolve({ projectId: projectB });
+    expect(disabledHere.provider?.instanceId).toBe("claudeAgent");
+    expect(disabledHere.available.map((entry) => entry.instanceId)).toEqual(["claudeAgent"]);
+    expect(resolve({ projectId: projectA, chosen: "codex" }).provider?.instanceId).toBe("codex");
+    expect(resolve({ projectId: projectA, chosen: "cursor" }).provider?.instanceId).toBe(
+      "claudeAgent",
+    );
+    expect(resolve({ projectId: projectA, thread: "cursor" }).provider?.instanceId).toBe("cursor");
   });
 
   it("includes path and scope on activePromptChoices", () => {

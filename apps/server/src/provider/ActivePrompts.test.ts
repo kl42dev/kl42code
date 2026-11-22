@@ -24,6 +24,7 @@ import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ActivePrompts from "./ActivePrompts.ts";
+import { KnownWorkspaces } from "../workspace/KnownWorkspaces.ts";
 import { ProviderRegistry } from "./ProviderRegistry.ts";
 
 const instanceId = ProviderInstanceId.make("claudeAgent");
@@ -84,6 +85,7 @@ const forTurn = (input: {
   readonly onRefresh?: (cwd: string) => void;
   readonly pins: ReadonlyArray<string> | undefined;
   readonly cwd: string | null;
+  readonly conversationHasEarlierTurns?: boolean;
 }) =>
   Effect.gen(function* () {
     const service = yield* ActivePrompts.ActivePrompts;
@@ -94,6 +96,7 @@ const forTurn = (input: {
       },
       instanceId,
       cwd: input.cwd,
+      conversationHasEarlierTurns: input.conversationHasEarlierTurns ?? false,
     });
   }).pipe(
     Effect.provide(
@@ -150,6 +153,17 @@ it.layer(NodeServices.layer)("ActivePrompts.forTurn", (it) => {
       );
       assert.isUndefined(
         yield* forTurn({ enabled: false, providers, pins: undefined, cwd: "/repo" }),
+      );
+      // With Labs on, a resumed conversation without pins is told none apply; it may hold some.
+      assert.include(
+        yield* forTurn({
+          enabled: true,
+          providers,
+          pins: undefined,
+          cwd: "/repo",
+          conversationHasEarlierTurns: true,
+        }),
+        "Earlier active prompts no longer apply.",
       );
 
       const block = yield* forTurn({ enabled: true, providers, pins, cwd: "/repo" });
@@ -269,6 +283,7 @@ it.layer(NodeServices.layer)("ActivePrompts.forTurn", (it) => {
           appThread: { id: threadId, activePromptSkills: pins },
           instanceId,
           cwd: null,
+          conversationHasEarlierTurns: true,
         });
       yield* turn(["missing"]);
       yield* turn(["missing"]);
@@ -426,6 +441,7 @@ it.layer(NodeServices.layer)("ActivePrompts.forThread", (it) => {
           appThread: { ...stored, activePromptSkills: ["canary-signoff"] },
           instanceId,
           cwd: "/repo",
+          conversationHasEarlierTurns: true,
         });
         assert.deepEqual(warnings, []);
 
@@ -441,7 +457,7 @@ it.layer(NodeServices.layer)("ActivePrompts.forThread", (it) => {
   });
 
   it.effect(
-    "inherits environment and project default active prompts and revokes when defaults clear",
+    "inherits environment and project defaults, and revokes them after a reset or clear, across restarts",
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
@@ -461,213 +477,364 @@ it.layer(NodeServices.layer)("ActivePrompts.forThread", (it) => {
           },
         };
         const otherProject = ProjectId.make("project:other-defaults");
-        const layer = ActivePrompts.layer.pipe(
-          Layer.provide(
-            Layer.mergeAll(
-              Layer.mock(ServerSettings.ServerSettingsService)({
-                getSettings: Effect.sync(() => currentSettings),
-              }),
-              Layer.mock(ProviderRegistry)({
-                refreshWorkspaceSnapshot: ({ cwd }) =>
-                  Effect.succeed([makeProvider({ workspace: { cwd, skills } })]),
-              }),
-              layerUnusedStores,
+        const otherThread = ThreadId.make("thread:other-project-defaults");
+        // Each provide builds a fresh service, as a server restart does: nothing kept in memory.
+        const layer = () =>
+          ActivePrompts.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                Layer.mock(ServerSettings.ServerSettingsService)({
+                  getSettings: Effect.sync(() => currentSettings),
+                }),
+                Layer.mock(ProviderRegistry)({
+                  refreshWorkspaceSnapshot: ({ cwd }) =>
+                    Effect.succeed([makeProvider({ workspace: { cwd, skills } })]),
+                }),
+                layerUnusedStores,
+              ),
             ),
-          ),
-        );
-        yield* Effect.gen(function* () {
-          const service = yield* ActivePrompts.ActivePrompts;
-          // Project override wins over environment default when thread has no explicit override.
-          const projectBlock = yield* service.forTurn({
-            appThread: { id: threadId, projectId },
-            instanceId,
-            cwd: "/repo",
-          });
-          assert.include(projectBlock!, "Project rule.");
-          assert.notInclude(projectBlock!, "Environment rule.");
-
-          // Thread in another project inherits environment default.
-          const otherThread = ThreadId.make("thread:other-project-defaults");
-          const envBlock = yield* service.forTurn({
-            appThread: { id: otherThread, projectId: otherProject },
-            instanceId,
-            cwd: "/repo",
-          });
-          assert.include(envBlock!, "Environment rule.");
-
-          // Explicit empty override on the thread turns off inherited defaults.
-          const disabledBlock = yield* service.forTurn({
-            appThread: { id: threadId, projectId, activePromptSkills: [] },
-            instanceId,
-            cwd: "/repo",
-          });
-          assert.include(disabledBlock!, "Earlier active prompts no longer apply.");
-
-          // Clearing defaults revokes previously-delivered defaults once, then returns undefined.
-          currentSettings = {
-            ...DEFAULT_SERVER_SETTINGS,
-            activePromptsEnabled: true,
-            defaultActivePromptSkills: [],
-            projectSettingsOverrides: {},
-          };
-          const revoked = yield* service.forTurn({
-            appThread: { id: otherThread, projectId: otherProject },
-            instanceId,
-            cwd: "/repo",
-          });
-          assert.include(revoked!, "Earlier active prompts no longer apply.");
-          assert.isUndefined(
-            yield* service.forTurn({
-              appThread: { id: otherThread, projectId: otherProject },
+          );
+        const turn = (
+          appThread: { readonly id: ThreadId; readonly projectId: ProjectId } & {
+            readonly activePromptSkills?: ReadonlyArray<string>;
+          },
+          conversationHasEarlierTurns: boolean,
+        ) =>
+          Effect.gen(function* () {
+            const service = yield* ActivePrompts.ActivePrompts;
+            return yield* service.forTurn({
+              appThread,
               instanceId,
               cwd: "/repo",
-            }),
-          );
-        }).pipe(Effect.provide(layer));
+              conversationHasEarlierTurns,
+            });
+          }).pipe(Effect.provide(layer()));
+
+        // Project override wins over environment default when thread has no explicit override.
+        const projectBlock = yield* turn({ id: threadId, projectId }, false);
+        assert.include(projectBlock!, "Project rule.");
+        assert.notInclude(projectBlock!, "Environment rule.");
+        // Thread in another project inherits environment default.
+        const envBlock = yield* turn({ id: otherThread, projectId: otherProject }, true);
+        assert.include(envBlock!, "Environment rule.");
+        // Explicit empty override on the thread turns off inherited defaults.
+        const disabledBlock = yield* turn(
+          { id: threadId, projectId, activePromptSkills: [] },
+          true,
+        );
+        assert.include(disabledBlock!, "Earlier active prompts no longer apply.");
+
+        // After restart, a thread pinned before and reset to inherit nothing still revokes.
+        currentSettings = {
+          ...DEFAULT_SERVER_SETTINGS,
+          activePromptsEnabled: true,
+          defaultActivePromptSkills: [],
+          projectSettingsOverrides: {},
+        };
+        const reset = yield* turn({ id: threadId, projectId }, true);
+        assert.include(reset!, "Earlier active prompts no longer apply.");
+        // Cleared defaults after a restart: the resumed conversation is told, at every turn, so
+        // a retried or resumed delivery cannot be lost; providers skip an unchanged block.
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const cleared = yield* turn({ id: otherThread, projectId: otherProject }, true);
+          assert.include(cleared!, "Earlier active prompts no longer apply.");
+        }
+        // A conversation with no earlier turns has nothing to revoke.
+        assert.isUndefined(yield* turn({ id: otherThread, projectId: otherProject }, false));
       }),
   );
 
-  it.effect("reads, edits, creates, and deletes active prompt skill files safely", () =>
+  it.effect("reads, edits, creates, and deletes skill files inside trusted folders", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const workspace = yield* fs.makeTempDirectoryScoped({ prefix: "t3-active-prompts-ws-" });
       const home = yield* fs.makeTempDirectoryScoped({ prefix: "t3-active-prompts-home-" });
       const review = yield* writeSkill(
-        workspace,
+        path.join(workspace, ".claude", "skills"),
         "review",
         "---\nname: review\ndescription: Review code\n---\n\nCheck edge cases.\n",
       );
       const systemSkill = yield* writeSkill(workspace, "sys", "System prompt.");
+      // A genuine personal skill shared into the project through a folder link.
+      const shared = yield* writeSkill(path.join(home, "shared-skills"), "shared", "Shared rule.");
+      yield* fs.symlink(shared.directory, path.join(workspace, ".claude", "skills", "shared"));
 
-      let skills: ReadonlyArray<ServerProviderSkill> = [
+      const skills: ReadonlyArray<ServerProviderSkill> = [
         { name: "review", path: review.file, scope: "project", enabled: true },
         { name: "sys", path: systemSkill.file, scope: "system", enabled: true },
         { name: "virtual", path: "omp:skill:virtual", scope: "app", enabled: true },
+        {
+          name: "shared",
+          path: path.join(workspace, ".claude", "skills", "shared"),
+          scope: "project",
+          enabled: true,
+        },
       ];
+      // Discovery names a skill after its folder, as Cursor and Codex do, not its frontmatter.
+      const createdFile = path.join(workspace, ".claude", "skills", "strict-review", "SKILL.md");
+      const discovered = fs.exists(createdFile).pipe(
+        Effect.orElseSucceed(() => false),
+        Effect.map((exists) =>
+          exists
+            ? [
+                ...skills,
+                { name: "strict-review", path: createdFile, scope: "project", enabled: true },
+              ]
+            : skills,
+        ),
+      );
       let refreshedCount = 0;
 
-      const makeLayer = (driver: ProviderDriverKind) =>
-        ActivePrompts.layer.pipe(
-          Layer.provide(
-            Layer.mergeAll(
-              ServerSettings.layerTest({ activePromptsEnabled: true }),
-              Layer.succeed(HostProcess.HomeDirectory, home),
-              Layer.mock(ProviderRegistry)({
-                getProviders: Effect.sync(() => [{ ...makeProvider({ skills }), driver }]),
-                refreshInstance: () =>
-                  Effect.sync(() => {
+      const layer = ActivePrompts.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            ServerSettings.layerTest({ activePromptsEnabled: true }),
+            Layer.succeed(HostProcess.HomeDirectory, home),
+            Layer.mock(KnownWorkspaces)({
+              contains: (realPath) =>
+                fs.realPath(workspace).pipe(
+                  Effect.map((root) => realPath === root),
+                  Effect.orElseSucceed(() => false),
+                ),
+            }),
+            Layer.mock(ProviderRegistry)({
+              getProviders: discovered.pipe(Effect.map((all) => [makeProvider({ skills: all })])),
+              refreshInstance: () =>
+                discovered.pipe(
+                  Effect.map((all) => {
                     refreshedCount += 1;
-                    return [{ ...makeProvider({ skills }), driver }];
+                    return [makeProvider({ skills: all })];
                   }),
-                refreshWorkspaceSnapshot: ({ cwd }) =>
-                  Effect.sync(() => {
+                ),
+              refreshWorkspaceSnapshot: ({ cwd }) =>
+                discovered.pipe(
+                  Effect.map((all) => {
                     refreshedCount += 1;
-                    return [{ ...makeProvider({ workspace: { cwd, skills } }), driver }];
+                    return [makeProvider({ workspace: { cwd, skills: all } })];
                   }),
-              }),
-              layerUnusedStores,
-            ),
+                ),
+            }),
+            layerUnusedStores,
           ),
-        );
+        ),
+      );
 
       yield* Effect.gen(function* () {
         const service = yield* ActivePrompts.ActivePrompts;
+        const at = { instanceId, cwd: workspace };
 
-        const read = yield* service.readSkill({
-          instanceId,
-          cwd: workspace,
-          skillName: "review",
-        });
+        const read = yield* service.readSkill({ ...at, skillName: "review" });
         assert.isTrue(read.found);
         assert.isTrue(read.editable);
         assert.isTrue(read.deletable);
         assert.equal(read.body, "Check edge cases.");
         assert.include(read.rawContent!, "description: Review code");
+        assert.isString(read.revision);
 
-        const readVirtual = yield* service.readSkill({
-          instanceId,
-          cwd: workspace,
-          skillName: "virtual",
-        });
-        assert.isTrue(readVirtual.found);
+        const readVirtual = yield* service.readSkill({ ...at, skillName: "virtual" });
         assert.isFalse(readVirtual.editable);
         assert.equal(readVirtual.unavailableReason, "virtual");
 
-        const readSystem = yield* service.readSkill({
-          instanceId,
-          cwd: workspace,
-          skillName: "sys",
-        });
-        assert.isTrue(readSystem.found);
+        const readSystem = yield* service.readSkill({ ...at, skillName: "sys" });
         assert.isFalse(readSystem.editable);
         assert.isFalse(readSystem.deletable);
 
+        // A shared personal skill stays editable through its link, but deleting would hit its source.
+        const readShared = yield* service.readSkill({ ...at, skillName: "shared" });
+        assert.isTrue(readShared.editable);
+        assert.isFalse(readShared.deletable);
+        yield* service.writeSkill({
+          ...at,
+          skillName: "shared",
+          expectedRevision: readShared.revision!,
+          content: "Shared rule, edited.",
+        });
+        assert.equal(yield* fs.readFileString(shared.file), "Shared rule, edited.");
+        assert.equal(
+          (yield* service.deleteSkill({ ...at, skillName: "shared" }).pipe(Effect.flip)).code,
+          "not_editable",
+        );
+
         // Editing updates disk and refreshes provider snapshot.
         const saved = yield* service.writeSkill({
-          instanceId,
-          cwd: workspace,
+          ...at,
           skillName: "review",
+          expectedRevision: read.revision!,
           content: "---\nname: review\n---\n\nAlways verify types.\n",
         });
         assert.equal(saved.body, "Always verify types.");
         assert.include(yield* fs.readFileString(review.file), "Always verify types.");
         assert.isAbove(refreshedCount, 0);
+        // A save from the earlier read would overwrite that edit.
+        const stale = yield* service
+          .writeSkill({
+            ...at,
+            skillName: "review",
+            expectedRevision: read.revision!,
+            content: "x",
+          })
+          .pipe(Effect.flip);
+        assert.equal(stale.code, "conflict");
+        assert.include(yield* fs.readFileString(review.file), "Always verify types.");
 
-        // System skill cannot be edited or deleted.
         const editSys = yield* service
           .writeSkill({
-            instanceId,
-            cwd: workspace,
+            ...at,
             skillName: "sys",
+            expectedRevision: readSystem.revision ?? "",
             content: "hijack",
           })
           .pipe(Effect.flip);
         assert.equal(editSys.code, "not_editable");
 
-        // Creating a project skill for claudeAgent writes to .claude/skills/<slug>/SKILL.md.
+        // Creating uses one provider name for folder, frontmatter, result and pin.
         const created = yield* service.createSkill({
-          instanceId,
-          cwd: workspace,
+          ...at,
           scope: "project",
           name: "Strict Review",
           description: "Rule: check everything",
           body: "Be thorough.",
         });
+        assert.equal(created.name, "strict-review");
+        assert.isTrue(created.discovered);
         assert.equal(
           created.filePath,
           path.join(workspace, ".claude", "skills", "strict-review", "SKILL.md"),
         );
         const createdContents = yield* fs.readFileString(created.filePath);
+        assert.include(createdContents, "name: strict-review\n");
         assert.include(createdContents, 'description: "Rule: check everything"');
         assert.include(createdContents, "Be thorough.");
 
-        // Duplicate creation fails cleanly.
         const duplicate = yield* service
-          .createSkill({
-            instanceId,
-            cwd: workspace,
-            scope: "project",
-            name: "Strict Review",
-            body: "Again.",
-          })
+          .createSkill({ ...at, scope: "project", name: "Strict Review", body: "Again." })
           .pipe(Effect.flip);
         assert.equal(duplicate.code, "already_exists");
 
+        // A folder no project registers cannot receive files.
+        const outside = yield* fs.makeTempDirectoryScoped({ prefix: "t3-active-prompts-out-" });
+        const unregistered = yield* service
+          .createSkill({ instanceId, cwd: outside, scope: "project", name: "x", body: "" })
+          .pipe(Effect.flip);
+        assert.equal(unregistered.code, "missing_workspace");
+        assert.isFalse(yield* fs.exists(path.join(outside, ".claude")));
+
         // Deleting removes SKILL.md and its empty directory.
-        skills = [
-          ...skills,
-          { name: "Strict Review", path: created.filePath, scope: "project", enabled: true },
-        ];
-        const removed = yield* service.deleteSkill({
-          instanceId,
-          cwd: workspace,
-          skillName: "Strict Review",
-        });
+        const removed = yield* service.deleteSkill({ ...at, skillName: "strict-review" });
         assert.isTrue(removed.deleted);
         assert.isFalse(yield* fs.exists(created.filePath));
         assert.isFalse(yield* fs.exists(path.dirname(created.filePath)));
-      }).pipe(Effect.provide(makeLayer(ProviderDriverKind.make("claudeAgent"))));
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect("never changes an unrelated file a project skill links to", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const workspace = yield* fs.makeTempDirectoryScoped({ prefix: "t3-active-prompts-ws-" });
+      const elsewhere = yield* fs.makeTempDirectoryScoped({ prefix: "t3-active-prompts-other-" });
+      const home = yield* fs.makeTempDirectoryScoped({ prefix: "t3-active-prompts-home-" });
+      const ordinary = path.join(elsewhere, "ordinary.txt");
+      yield* fs.writeFileString(ordinary, "HARMLESS FIXTURE TEXT");
+      const linkedDirectory = path.join(workspace, ".agents", "skills", "linked");
+      yield* fs.makeDirectory(linkedDirectory, { recursive: true });
+      yield* fs.symlink(ordinary, path.join(linkedDirectory, "SKILL.md"));
+      // The same file named SKILL.md, but outside this project and the personal folders.
+      const outsideSkill = yield* writeSkill(elsewhere, "foreign", "Foreign rule.");
+      const foreignLink = path.join(workspace, ".agents", "skills", "foreign");
+      yield* fs.symlink(outsideSkill.directory, foreignLink);
+
+      const skills: ReadonlyArray<ServerProviderSkill> = [
+        { name: "linked", path: path.join(linkedDirectory, "SKILL.md"), enabled: true },
+        { name: "foreign", path: foreignLink, enabled: true },
+      ];
+      const layer = ActivePrompts.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            ServerSettings.layerTest({ activePromptsEnabled: true }),
+            Layer.succeed(HostProcess.HomeDirectory, home),
+            Layer.mock(KnownWorkspaces)({ contains: () => Effect.succeed(true) }),
+            Layer.mock(ProviderRegistry)({
+              refreshWorkspaceSnapshot: ({ cwd }) =>
+                Effect.succeed([makeProvider({ workspace: { cwd, skills } })]),
+            }),
+            layerUnusedStores,
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* ActivePrompts.ActivePrompts;
+        for (const skillName of ["linked", "foreign"]) {
+          // What a turn would deliver stays visible, read-only.
+          const read = yield* service.readSkill({ instanceId, cwd: workspace, skillName });
+          assert.isFalse(read.editable);
+          assert.isFalse(read.deletable);
+          const write = yield* service
+            .writeSkill({
+              instanceId,
+              cwd: workspace,
+              skillName,
+              expectedRevision: read.revision ?? "",
+              content: "HARMLESS FIXTURE EDIT",
+            })
+            .pipe(Effect.flip);
+          assert.equal(write.code, "not_editable");
+          const remove = yield* service
+            .deleteSkill({ instanceId, cwd: workspace, skillName })
+            .pipe(Effect.flip);
+          assert.equal(remove.code, "not_editable");
+        }
+        assert.equal(yield* fs.readFileString(ordinary), "HARMLESS FIXTURE TEXT");
+        assert.equal(yield* fs.readFileString(outsideSkill.file), "Foreign rule.");
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect("bounds previews by bytes and keeps a cut multibyte file read-only", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const workspace = yield* fs.makeTempDirectoryScoped({ prefix: "t3-active-prompts-ws-" });
+      const home = yield* fs.makeTempDirectoryScoped({ prefix: "t3-active-prompts-home-" });
+      // 70,000 two-byte characters: 140,000 bytes, past the cap at well under its length in characters.
+      const large = yield* writeSkill(workspace, "large", "é".repeat(70_000));
+      const skills: ReadonlyArray<ServerProviderSkill> = [
+        { name: "large", path: large.file, scope: "project", enabled: true },
+      ];
+      const layer = ActivePrompts.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            ServerSettings.layerTest({ activePromptsEnabled: true }),
+            Layer.succeed(HostProcess.HomeDirectory, home),
+            Layer.mock(KnownWorkspaces)({ contains: () => Effect.succeed(true) }),
+            Layer.mock(ProviderRegistry)({
+              refreshWorkspaceSnapshot: ({ cwd }) =>
+                Effect.succeed([makeProvider({ workspace: { cwd, skills } })]),
+            }),
+            layerUnusedStores,
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* ActivePrompts.ActivePrompts;
+        const read = yield* service.readSkill({ instanceId, cwd: workspace, skillName: "large" });
+        assert.isTrue(read.truncated);
+        assert.isFalse(read.editable);
+        assert.isUndefined(read.revision);
+        assert.equal(read.rawContent, "é".repeat(65_536));
+        const save = yield* service
+          .writeSkill({
+            instanceId,
+            cwd: workspace,
+            skillName: "large",
+            expectedRevision: "",
+            content: "A short edit that would drop the unread tail.",
+          })
+          .pipe(Effect.flip);
+        assert.equal(save.code, "too_large");
+        assert.equal((yield* fs.readFileString(large.file)).length, 70_000);
+      }).pipe(Effect.provide(layer));
     }),
   );
 });

@@ -1,6 +1,9 @@
 import {
   type ActivePromptReadSkillResult,
+  type ActivePromptSkillCreationRoots,
   type ActivePromptSkillScope,
+  activePromptSkillCreationRoots,
+  activePromptSkillSlug,
   AuthFilesystemReadScope,
   AuthFilesystemWriteScope,
   AuthOrchestrationOperateScope,
@@ -8,7 +11,6 @@ import {
   type EnvironmentId,
   MAX_ACTIVE_PROMPT_SKILLS,
   type ProjectId,
-  type ProviderDriverKind,
   type ProviderInstanceId,
   type ServerSettingsPatch,
   type ThreadId,
@@ -17,6 +19,7 @@ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import {
   activePromptChoices,
+  resolveActivePromptsManagerProviders,
   resolveEffectiveActivePrompts,
   resolveProviderSkillsForCwd,
   toggleActivePrompt,
@@ -56,6 +59,7 @@ import { Dialog, DialogDescription, DialogHeader, DialogPopup, DialogTitle } fro
 import { Input } from "../ui/input";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "../ui/input-group";
 import { ScrollArea } from "../ui/scroll-area";
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Spinner } from "../ui/spinner";
 import { Switch } from "../ui/switch";
 import { toastManager } from "../ui/toast";
@@ -70,8 +74,13 @@ export interface ActivePromptsManagerDialogProps {
   readonly threadId?: ThreadId | undefined;
   readonly projectId?: ProjectId | null | undefined;
   readonly projectName?: string | undefined;
+  /** Names the one environment a Settings manager changes; threads show their own. */
+  readonly environmentLabel?: string | undefined;
   readonly gitCwd: string | null;
+  /** A thread's provider. Without one, the manager opens on the project's default provider. */
   readonly instanceId?: ProviderInstanceId | undefined;
+  /** The provider new threads in this scope start with, as Settings resolves it. */
+  readonly defaultInstanceId?: ProviderInstanceId | undefined;
   readonly initialScope?: ActivePromptsManagerScope | undefined;
 }
 
@@ -81,18 +90,14 @@ interface LoadedSkillDetail {
   readonly error: string | null;
 }
 
-function canonicalSkillDirectoryHint(
-  driver: ProviderDriverKind | undefined,
+function skillFileHint(
+  roots: ActivePromptSkillCreationRoots,
   scope: ActivePromptSkillScope,
+  name: string,
 ): string {
-  if (scope === "project") {
-    return driver === "claudeAgent"
-      ? ".claude/skills/<name>/SKILL.md"
-      : ".agents/skills/<name>/SKILL.md";
-  }
-  if (driver === "claudeAgent") return "~/.claude/skills/<name>/SKILL.md";
-  if (driver === "antigravity") return "~/.gemini/config/skills/<name>/SKILL.md";
-  return "~/.agents/skills/<name>/SKILL.md";
+  return scope === "project"
+    ? `${roots.project}/${name}/SKILL.md`
+    : `~/${roots.user}/${name}/SKILL.md`;
 }
 
 function formatScopeLabel(scope: string | undefined, gt: ReturnType<typeof useGT>): string | null {
@@ -132,13 +137,21 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
   );
   const providers = useEnvironmentProviders().get(props.environmentId) ?? [];
   const effectiveProjectId = props.projectId ?? shell?.projectId ?? null;
-  const resolvedInstanceId =
-    props.instanceId ??
-    shell?.providerInstanceId ??
-    serverSettings?.defaultModelSelection?.instanceId ??
-    providers.find((candidate) => candidate.enabled)?.instanceId ??
-    providers[0]?.instanceId;
-  const provider = providers.find((candidate) => candidate.instanceId === resolvedInstanceId);
+  const threadInstanceId = props.instanceId ?? shell?.providerInstanceId;
+  const [chosenInstanceId, setChosenInstanceId] = useState<ProviderInstanceId | undefined>(
+    props.defaultInstanceId,
+  );
+  const { available: availableProviders, provider } = resolveActivePromptsManagerProviders({
+    threadInstanceId,
+    chosenInstanceId,
+    providers,
+    serverSettings,
+    projectId: effectiveProjectId,
+  });
+  const resolvedInstanceId = provider?.instanceId;
+  const providerLabel = (candidate: (typeof providers)[number]) =>
+    candidate.displayName ?? candidate.instanceId;
+  const creationRoots = activePromptSkillCreationRoots(provider?.driver);
 
   const { refresh, scanning } = useProviderWorkspaceSnapshotRefresh({
     environmentId: props.environmentId,
@@ -369,6 +382,7 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
         instanceId: resolvedInstanceId,
         cwd: props.gitCwd,
         skillName: selectedChoice.name,
+        expectedRevision: detail.revision ?? "",
         content: editDraft,
       },
     });
@@ -385,7 +399,13 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
     if (detailRequestKey !== null) {
       setLoadedDetail({
         key: detailRequestKey,
-        detail: { ...detail, filePath: saved.filePath, rawContent: editDraft, body: saved.body },
+        detail: {
+          ...detail,
+          filePath: saved.filePath,
+          rawContent: editDraft,
+          body: saved.body,
+          revision: saved.revision,
+        },
         error: null,
       });
     }
@@ -422,7 +442,8 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
       return;
     }
     const created = result.value;
-    if (activateOnCreate && canEditCurrentScope) {
+    // A pin applies only to a name the provider lists, so enable only what it found.
+    if (activateOnCreate && canEditCurrentScope && created.discovered) {
       const next = currentScopePins.includes(created.name)
         ? currentScopePins
         : [...currentScopePins, created.name];
@@ -434,11 +455,18 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
     setNewBody("");
     setPanelMode("preview");
     setReloadNonce((n) => n + 1);
-    toastManager.add({
-      type: "success",
-      title: gt("Prompt created"),
-      description: created.filePath,
-    });
+    toastManager.add(
+      created.discovered
+        ? { type: "success", title: gt("Prompt created"), description: created.filePath }
+        : {
+            type: "warning",
+            title: gt("Prompt created but not listed yet"),
+            description: gt(
+              "The provider does not list {name} yet, so it was not enabled. Refresh, then turn it on.",
+              { name: created.name },
+            ),
+          },
+    );
   };
 
   const handleDeleteSkill = async () => {
@@ -643,6 +671,39 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
               </div>
             ) : null}
           </div>
+          <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+            {threadInstanceId === undefined && availableProviders.length > 1 ? (
+              <Select
+                value={resolvedInstanceId ?? null}
+                onValueChange={(value) => {
+                  if (value === null) return;
+                  setChosenInstanceId(value as ProviderInstanceId);
+                  setSelectedName(null);
+                  setPanelMode("preview");
+                }}
+              >
+                <SelectTrigger size="sm" aria-label={gt("Provider")}>
+                  <SelectValue>
+                    {() => (provider ? providerLabel(provider) : gt("Provider"))}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectPopup align="start" alignItemWithTrigger={false}>
+                  {availableProviders.map((candidate) => (
+                    <SelectItem key={candidate.instanceId} value={candidate.instanceId}>
+                      {providerLabel(candidate)}
+                    </SelectItem>
+                  ))}
+                </SelectPopup>
+              </Select>
+            ) : provider ? (
+              <span className="font-medium text-foreground">{providerLabel(provider)}</span>
+            ) : null}
+            <span className="min-w-0 truncate">
+              {[props.environmentLabel, props.projectName, props.gitCwd]
+                .filter((part) => part !== undefined && part !== null && part !== "")
+                .join(" · ")}
+            </span>
+          </div>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <DialogDescription>{statusDescription}</DialogDescription>
             {hasScopeOverride && canEditCurrentScope ? (
@@ -683,7 +744,7 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
             >
               <RefreshCwIcon className={cn("size-3.5", scanning && "animate-spin")} />
             </Button>
-            {canManageCapability && canWriteFiles && resolvedInstanceId ? (
+            {canManageCapability && canWriteFiles && creationRoots !== null ? (
               <Button
                 size="sm"
                 variant={panelMode === "create" ? "default" : "outline"}
@@ -699,6 +760,13 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
             ) : null}
           </div>
 
+          {canManageCapability && canWriteFiles && provider && creationRoots === null ? (
+            <p className="border-b px-3 py-2 text-xs text-muted-foreground">
+              {gt(
+                "T3 Code can list and enable this provider's skills, but cannot create new ones for it.",
+              )}
+            </p>
+          ) : null}
           <ScrollArea className="min-h-0 flex-1">
             <div
               role="listbox"
@@ -764,9 +832,15 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
               <div className="flex items-center justify-between border-b px-5 py-3">
                 <div>
                   <h3 className="font-medium text-sm">{gt("Create new prompt skill")}</h3>
-                  <p className="font-mono text-xs text-muted-foreground">
-                    {canonicalSkillDirectoryHint(provider?.driver, newScope)}
-                  </p>
+                  {creationRoots !== null ? (
+                    <p className="font-mono text-xs text-muted-foreground">
+                      {skillFileHint(
+                        creationRoots,
+                        newScope,
+                        activePromptSkillSlug(newName) ?? "<name>",
+                      )}
+                    </p>
+                  ) : null}
                 </div>
                 <Button size="sm" variant="ghost" onClick={() => setPanelMode("preview")}>
                   {gt("Cancel")}
@@ -1095,7 +1169,7 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
                         ) : null}
                         <p>
                           {gt(
-                            "This is a built-in provider skill without a local SKILL.md file. The agent loads its instructions directly.",
+                            "This skill has no local file T3 Code can read. The provider loads its instructions itself.",
                           )}
                         </p>
                       </div>
@@ -1111,6 +1185,12 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
                               "File exceeds the preview limit and is shown truncated (read-only).",
                             )}
                           </div>
+                        ) : !detail.editable && canWriteFiles ? (
+                          <p className="text-xs text-muted-foreground">
+                            {gt(
+                              "Read-only here. T3 Code edits SKILL.md files in this project or your personal folders.",
+                            )}
+                          </p>
                         ) : null}
                         {detail.rawContent !== null && detail.body !== detail.rawContent ? (
                           <div className="flex justify-end">
@@ -1150,7 +1230,7 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
             <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center text-sm text-muted-foreground">
               <PinIcon className="size-6 opacity-50" />
               <p>{gt("Select a prompt to inspect its content, or create a new one.")}</p>
-              {canManageCapability && canWriteFiles && resolvedInstanceId ? (
+              {canManageCapability && canWriteFiles && creationRoots !== null ? (
                 <Button
                   size="sm"
                   variant="outline"

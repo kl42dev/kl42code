@@ -2,6 +2,8 @@ import { useAtomMount } from "@effect/atom-react";
 import {
   type ActivePromptReadSkillResult,
   type ActivePromptSkillScope,
+  activePromptSkillCreationRoots,
+  activePromptSkillSlug,
   AuthFilesystemReadScope,
   AuthFilesystemWriteScope,
   AuthOrchestrationOperateScope,
@@ -16,12 +18,14 @@ import {
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import {
   activePromptChoices,
+  resolveActivePromptsManagerProviders,
   resolveEffectiveActivePrompts,
   resolveProviderSkillsForCwd,
   toggleActivePrompt,
   type ActivePromptChoice,
 } from "@t3tools/client-runtime/providerSkills";
 import { clearProjectSettingsOverrides } from "@t3tools/shared/projectSettings";
+import type { MenuAction } from "@react-native-menu/menu";
 import { Atom } from "effect/reactivity";
 import { useGT } from "gt-react-native";
 import { useRef, useState } from "react";
@@ -30,6 +34,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { AppText as Text, AppTextInput as TextInput } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
+import { Menu } from "../../components/ui/Menu";
 import { SegmentedControl } from "../../components/ui/SegmentedControl";
 import { Sheet } from "../../components/ui/Sheet";
 import { ThemedSwitch } from "../../components/ui/ThemedSwitch";
@@ -50,8 +55,13 @@ export interface ThreadActivePromptsSheetProps {
   readonly threadPins?: ReadonlyArray<string> | undefined;
   readonly projectId?: ProjectId | null | undefined;
   readonly projectName?: string | undefined;
+  /** Names the one environment a Settings manager changes. */
+  readonly environmentLabel?: string | undefined;
   readonly cwd: string | null;
+  /** A thread's provider. Without one, the sheet opens on the project's default provider. */
   readonly instanceId?: ProviderInstanceId | undefined;
+  /** The provider new threads in this scope start with, as Settings resolves it. */
+  readonly defaultInstanceId?: ProviderInstanceId | undefined;
   readonly initialScope?: MobileActivePromptsScope | undefined;
   readonly onClose: () => void;
 }
@@ -63,12 +73,20 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
   const serverSettings = config?.settings;
   const canManageCapability = config?.environment.capabilities.activePromptsManage === true;
   const providers = config?.providers ?? [];
-  const resolvedInstanceId =
-    props.instanceId ??
-    serverSettings?.defaultModelSelection?.instanceId ??
-    providers.find((candidate) => candidate.enabled)?.instanceId ??
-    providers[0]?.instanceId;
-  const provider = providers.find((candidate) => candidate.instanceId === resolvedInstanceId);
+  const [chosenInstanceId, setChosenInstanceId] = useState<ProviderInstanceId | undefined>(
+    props.defaultInstanceId,
+  );
+  const { available: availableProviders, provider } = resolveActivePromptsManagerProviders({
+    threadInstanceId: props.instanceId,
+    chosenInstanceId,
+    providers,
+    serverSettings,
+    projectId: props.projectId ?? null,
+  });
+  const resolvedInstanceId = provider?.instanceId;
+  const providerLabel = (candidate: (typeof providers)[number]) =>
+    candidate.displayName ?? candidate.instanceId;
+  const creationRoots = activePromptSkillCreationRoots(provider?.driver);
 
   useAtomMount(
     props.cwd !== null && resolvedInstanceId !== undefined
@@ -133,6 +151,7 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
   const [editDraft, setEditDraft] = useState("");
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
 
   const [newName, setNewName] = useState("");
@@ -277,6 +296,7 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
         instanceId: resolvedInstanceId,
         cwd: props.cwd,
         skillName: selectedChoice.name,
+        expectedRevision: detail.revision ?? "",
         content: editDraft,
       },
     });
@@ -289,6 +309,7 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
               filePath: result.value.filePath,
               rawContent: editDraft,
               body: result.value.body,
+              revision: result.value.revision,
             }
           : prev,
       );
@@ -316,12 +337,21 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
     });
     setBusy(false);
     if (result._tag === "Success") {
-      if (activateOnCreate && canEditCurrentScope) {
+      // A pin applies only to a name the provider lists, so enable only what it found.
+      if (activateOnCreate && canEditCurrentScope && result.value.discovered) {
         const next = currentScopePins.includes(result.value.name)
           ? currentScopePins
           : [...currentScopePins, result.value.name];
         saveScopePins(next);
       }
+      setNotice(
+        result.value.discovered
+          ? null
+          : gt(
+              "The provider does not list {name} yet, so it was not enabled. Refresh, then turn it on.",
+              { name: result.value.name },
+            ),
+      );
       setNewName("");
       setNewDescription("");
       setNewBody("");
@@ -417,6 +447,11 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
             <Text className="text-xs text-destructive-foreground">{actionError}</Text>
           </View>
         ) : null}
+        {notice ? (
+          <View className="rounded-xl border border-border bg-card p-3">
+            <Text className="text-xs text-foreground-muted">{notice}</Text>
+          </View>
+        ) : null}
 
         {view === "list" ? (
           <>
@@ -439,6 +474,54 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
               />
             ) : null}
 
+            <View className="gap-1 px-1">
+              {props.instanceId === undefined && availableProviders.length > 1 && provider ? (
+                <Menu
+                  accessible
+                  accessibilityRole="button"
+                  accessibilityLabel={gt("Provider: {provider}", {
+                    provider: providerLabel(provider),
+                  })}
+                  title={gt("Provider")}
+                  actions={availableProviders.map((candidate): MenuAction => ({
+                    id: candidate.instanceId,
+                    title: providerLabel(candidate),
+                    state: candidate.instanceId === provider.instanceId ? "on" : undefined,
+                  }))}
+                  onPressAction={({ nativeEvent }) => {
+                    const next = availableProviders.find(
+                      (candidate) => candidate.instanceId === nativeEvent.event,
+                    );
+                    if (next !== undefined) setChosenInstanceId(next.instanceId);
+                  }}
+                >
+                  <Pressable className="active:opacity-70">
+                    <Text className="text-sm font-medium text-foreground">
+                      {gt("Provider: {provider}", { provider: providerLabel(provider) })}
+                    </Text>
+                  </Pressable>
+                </Menu>
+              ) : provider ? (
+                <Text className="text-sm font-medium text-foreground">
+                  {gt("Provider: {provider}", { provider: providerLabel(provider) })}
+                </Text>
+              ) : null}
+              {[props.environmentLabel, props.projectName, props.cwd].some(Boolean) ? (
+                <Text className="text-xs text-foreground-muted" numberOfLines={2}>
+                  {[props.environmentLabel, props.projectName, props.cwd]
+                    .filter((part) => part !== undefined && part !== null && part !== "")
+                    .join(" · ")}
+                </Text>
+              ) : null}
+              {canManageCapability && canWriteFiles && provider && creationRoots === null ? (
+                <Text className="text-xs text-foreground-muted">
+                  {gt(
+                    "T3 Code can list and enable this provider's skills, but cannot create new ones for it.",
+                  )}
+                </Text>
+              ) : null}
+            </View>
+
             <View className="gap-2 rounded-xl border border-border bg-card p-3.5">
               <View className="flex-row items-center justify-between gap-2">
                 <Text className="text-sm font-semibold text-foreground">
@@ -453,7 +536,7 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
                       onPress={resetCurrentScope}
                     />
                   ) : null}
-                  {canManageCapability && canWriteFiles && resolvedInstanceId ? (
+                  {canManageCapability && canWriteFiles && creationRoots !== null ? (
                     <Button
                       size="compact"
                       tone="secondary"
@@ -461,6 +544,7 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
                       onPress={() => {
                         setNewScope(props.cwd ? "project" : "user");
                         setActionError(null);
+                        setNotice(null);
                         setView("create");
                       }}
                     />
@@ -549,6 +633,13 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
                 placeholder={gt("e.g. code-review")}
                 className="rounded-xl border border-border bg-card px-3.5 py-2.5 text-sm text-foreground"
               />
+              {creationRoots !== null && activePromptSkillSlug(newName) !== null ? (
+                <Text className="font-mono text-xs text-foreground-muted">
+                  {newScope === "project"
+                    ? `${creationRoots.project}/${activePromptSkillSlug(newName)}/SKILL.md`
+                    : `~/${creationRoots.user}/${activePromptSkillSlug(newName)}/SKILL.md`}
+                </Text>
+              ) : null}
             </View>
 
             <View className="gap-1.5">
@@ -674,14 +765,6 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
                         setEditing(true);
                       }}
                     />
-                    {detail.rawContent !== detail.body ? (
-                      <Button
-                        size="compact"
-                        tone="text"
-                        label={showRaw ? gt("Show instructions") : gt("Show raw SKILL.md")}
-                        onPress={() => setShowRaw((prev) => !prev)}
-                      />
-                    ) : null}
                     {detail.deletable ? (
                       <Button
                         size="compact"
@@ -742,18 +825,41 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
               </Text>
             ) : detail?.unavailableReason === "virtual" ? (
               <Text className="text-sm text-foreground-muted">
-                {gt("Built-in provider skill without a local SKILL.md file.")}
+                {gt(
+                  "This skill has no local file T3 Code can read. The provider loads its instructions itself.",
+                )}
               </Text>
             ) : detail?.unavailableReason === "unreadable" ? (
               <Text className="text-sm text-destructive-foreground">
                 {gt("Could not read this skill's file on disk.")}
               </Text>
             ) : detail ? (
-              <View className="rounded-xl border border-border bg-card p-3.5">
-                <Text className="font-mono text-xs text-foreground" selectable>
-                  {(showRaw ? detail.rawContent : detail.body) ||
-                    gt("This prompt file has no instructions body yet.")}
-                </Text>
+              <View className="gap-2">
+                {detail.truncated ? (
+                  <Text className="text-xs text-warning-foreground">
+                    {gt("File exceeds the preview limit and is shown truncated (read-only).")}
+                  </Text>
+                ) : !detail.editable && canWriteFiles ? (
+                  <Text className="text-xs text-foreground-muted">
+                    {gt(
+                      "Read-only here. T3 Code edits SKILL.md files in this project or your personal folders.",
+                    )}
+                  </Text>
+                ) : null}
+                {detail.rawContent !== null && detail.rawContent !== detail.body ? (
+                  <Button
+                    size="compact"
+                    tone="text"
+                    label={showRaw ? gt("Show instructions") : gt("Show raw SKILL.md")}
+                    onPress={() => setShowRaw((prev) => !prev)}
+                  />
+                ) : null}
+                <View className="rounded-xl border border-border bg-card p-3.5">
+                  <Text className="font-mono text-xs text-foreground" selectable>
+                    {(showRaw ? detail.rawContent : detail.body) ||
+                      gt("This prompt file has no instructions body yet.")}
+                  </Text>
+                </View>
               </View>
             ) : selectedChoice.description ? (
               <Text className="text-sm text-foreground-muted">{selectedChoice.description}</Text>

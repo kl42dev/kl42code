@@ -1,8 +1,4 @@
-import {
-  ActivePromptSkillName,
-  MAX_ACTIVE_PROMPT_SKILLS,
-  StoredActivePromptSkills,
-} from "./activePrompts.ts";
+import { ActivePromptSkillNames, StoredActivePromptSkills } from "./activePrompts.ts";
 import { EasDeviceHostConfigs, SimlockDeviceHostConfigs, SshDeviceHostConfigs } from "./device.ts";
 import {
   AuthOrchestrationOperateScope,
@@ -1936,6 +1932,8 @@ export const ServerSettingsPatch = Schema.Struct({
           Schema.Struct({
             ...ProjectSettingsOverrides.fields,
             sourceControlWritingStyle: Schema.optionalKey(SourceControlWritingStyleSettings),
+            // Stored lists decode leniently; a write is held to the same rules as the environment's.
+            defaultActivePromptSkills: Schema.optionalKey(ActivePromptSkillNames),
           }),
         ),
       ),
@@ -1962,9 +1960,7 @@ export const ServerSettingsPatch = Schema.Struct({
   linkedEnvironmentsEnabled: Schema.optionalKey(Schema.Boolean),
   promptSuggestionsEnabled: Schema.optionalKey(Schema.Boolean),
   activePromptsEnabled: Schema.optionalKey(Schema.Boolean),
-  defaultActivePromptSkills: Schema.optionalKey(
-    Schema.Array(ActivePromptSkillName).check(Schema.isMaxLength(MAX_ACTIVE_PROMPT_SKILLS)),
-  ),
+  defaultActivePromptSkills: Schema.optionalKey(ActivePromptSkillNames),
   backgroundActivity: Schema.optionalKey(
     Schema.Struct({
       schemaVersion: Schema.optionalKey(Schema.Literal(1)),

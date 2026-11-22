@@ -228,7 +228,8 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
           modelSelection: thread.modelSelection,
           runtimeMode: thread.runtimeMode,
           interactionMode: thread.interactionMode,
-          ...(thread.activePromptSkills?.length
+          // [] is an explicit off, distinct from an absent override that inherits defaults.
+          ...(thread.activePromptSkills !== undefined
             ? { activePromptSkills: thread.activePromptSkills }
             : {}),
         };

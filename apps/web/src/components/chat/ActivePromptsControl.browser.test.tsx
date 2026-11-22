@@ -24,7 +24,7 @@ const state = vi.hoisted(() => ({
   skillBodies: {} as Record<string, { raw: string; body: string; filePath: string }>,
   setActivePromptsCalls: [] as Array<ReadonlyArray<string> | null>,
   updateSettingsCalls: [] as Array<unknown>,
-  writeSkillCalls: [] as Array<{ skillName: string; content: string }>,
+  writeSkillCalls: [] as Array<{ skillName: string; expectedRevision: string; content: string }>,
   createSkillCalls: [] as Array<{ name: string; scope: string; body: string }>,
 }));
 
@@ -189,16 +189,22 @@ vi.mock(import("~/state/use-atom-command"), () => ({
           rawContent: entry.raw,
           body: entry.body,
           truncated: false,
+          revision: `rev:${name}`,
         },
       };
     }
     if (command === "writeActivePromptSkill") {
       const skillName = String(target.input.skillName);
       const content = String(target.input.content);
-      state.writeSkillCalls.push({ skillName, content });
+      const expectedRevision = String(target.input.expectedRevision);
+      state.writeSkillCalls.push({ skillName, expectedRevision, content });
       return {
         _tag: "Success",
-        value: { filePath: state.skillBodies[skillName]?.filePath ?? "", body: content },
+        value: {
+          filePath: state.skillBodies[skillName]?.filePath ?? "",
+          body: content,
+          revision: "rev:saved",
+        },
       };
     }
     if (command === "createActivePromptSkill") {
@@ -206,9 +212,16 @@ vi.mock(import("~/state/use-atom-command"), () => ({
       const scope = String(target.input.scope);
       const body = String(target.input.body);
       state.createSkillCalls.push({ name, scope, body });
+      // The server creates the skill under the provider's name for it.
+      const created = name.toLowerCase().replaceAll(" ", "-");
       return {
         _tag: "Success",
-        value: { name, filePath: `/repo/.claude/skills/${name}/SKILL.md`, scope },
+        value: {
+          name: created,
+          filePath: `/repo/.claude/skills/${created}/SKILL.md`,
+          scope,
+          discovered: true,
+        },
       };
     }
     return { _tag: "Success", value: { deleted: true, filePath: "" } };
@@ -263,18 +276,25 @@ it("shows clear Off/On status, previews and edits content, and manages defaults 
   await userEvent.clear(editor);
   await userEvent.type(editor, "Updated standing instructions.");
   await userEvent.click(page.getByRole("button", { name: "Save" }));
+  // The save names the revision it was read at, so the server refuses a file changed since.
   expect(state.writeSkillCalls).toEqual([
-    { skillName: "review", content: "Updated standing instructions." },
+    {
+      skillName: "review",
+      expectedRevision: "rev:review",
+      content: "Updated standing instructions.",
+    },
   ]);
 
-  // Creating a new prompt writes via createSkill and activates it.
+  // Creating a new prompt writes via createSkill and enables it under the name the server returned.
   await userEvent.click(page.getByRole("button", { name: "New" }));
-  await userEvent.type(page.getByLabelText("Name"), "security-audit");
+  await userEvent.type(page.getByLabelText("Name"), "Security Audit");
+  await expect.element(page.getByText(".claude/skills/security-audit/SKILL.md")).toBeVisible();
   await userEvent.type(page.getByLabelText("Instructions (Markdown)"), "Check auth boundaries.");
   await userEvent.click(page.getByRole("button", { name: "Create prompt" }));
   expect(state.createSkillCalls).toEqual([
-    { name: "security-audit", scope: "project", body: "Check auth boundaries." },
+    { name: "Security Audit", scope: "project", body: "Check auth boundaries." },
   ]);
+  expect(state.setActivePromptsCalls.at(-1)).toEqual(["review", "security-audit"]);
 
   // Switching to Project defaults tab lets the user save project-level defaults.
   await userEvent.click(page.getByRole("tab", { name: /Project defaults/ }));

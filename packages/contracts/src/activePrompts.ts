@@ -15,8 +15,64 @@ export type ActivePromptSkillName = typeof ActivePromptSkillName.Type;
 
 export const MAX_ACTIVE_PROMPT_SKILLS = 16;
 
-/** Upper bound on skill file size transferred over RPC for viewing/editing. */
-export const ACTIVE_PROMPT_SKILL_CONTENT_MAX_CHARS = 128 * 1024;
+/** A full pin list as clients write it: thread pins and project or environment defaults. */
+export const ActivePromptSkillNames = Schema.Array(ActivePromptSkillName).check(
+  Schema.isMaxLength(MAX_ACTIVE_PROMPT_SKILLS),
+);
+
+/**
+ * Upper bound, in UTF-8 bytes, on a skill file served for viewing or editing. A larger file is
+ * shown cut and read-only, and saved content may not exceed it.
+ */
+export const ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES = 128 * 1024;
+/** A new skill's description, the longest Claude and Codex accept in SKILL.md frontmatter. */
+const ACTIVE_PROMPT_SKILL_DESCRIPTION_MAX_CHARS = 1024;
+/** Provider skill names are lowercase letters, digits and hyphens, at most 64 characters. */
+const ACTIVE_PROMPT_SKILL_SLUG_MAX_CHARS = 64;
+
+/**
+ * The name a new skill is created and discovered under, which is also its directory: what a
+ * provider invokes and what a pin must match. Null when nothing usable remains.
+ */
+export function activePromptSkillSlug(name: string): string | null {
+  const slug = name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .slice(0, ACTIVE_PROMPT_SKILL_SLUG_MAX_CHARS)
+    .replace(/^-+|-+$/g, "");
+  return slug.length === 0 ? null : slug;
+}
+
+/** Where T3 creates a new skill that the provider then discovers, relative to the project or home. */
+export interface ActivePromptSkillCreationRoots {
+  readonly project: string;
+  /** Under the home folder; Claude's follows a configured config directory instead. */
+  readonly user: string;
+}
+
+/**
+ * Creation roots for drivers whose own discovery is known to read them. Other drivers can list
+ * and pin skills they report but T3 does not create skills for them.
+ */
+export function activePromptSkillCreationRoots(
+  driver: string | undefined,
+): ActivePromptSkillCreationRoots | null {
+  switch (driver) {
+    case "claudeAgent":
+      return { project: ".claude/skills", user: ".claude/skills" };
+    case "antigravity":
+      return { project: ".agents/skills", user: ".gemini/config/skills" };
+    case "opencode":
+      return { project: ".opencode/skills", user: ".config/opencode/skills" };
+    case "codex":
+    case "cursor":
+    case "fx":
+      return { project: ".agents/skills", user: ".agents/skills" };
+    default:
+      return null;
+  }
+}
 
 /** Pins read back from storage or a peer. Lenient so a later name rule never fails a whole thread. */
 export const StoredActivePromptSkills = Schema.Array(Schema.String).pipe(
@@ -45,6 +101,8 @@ export const ActivePromptReadSkillResult = Schema.Struct({
   rawContent: Schema.NullOr(Schema.String),
   body: Schema.NullOr(Schema.String),
   truncated: Schema.Boolean,
+  /** Identifies the bytes read; a save must name it so a file changed since is not overwritten. */
+  revision: Schema.optionalKey(Schema.String),
   unavailableReason: Schema.optionalKey(Schema.Literals(["missing", "virtual", "unreadable"])),
 });
 export type ActivePromptReadSkillResult = typeof ActivePromptReadSkillResult.Type;
@@ -53,13 +111,16 @@ export const ActivePromptWriteSkillInput = Schema.Struct({
   instanceId: ProviderInstanceId,
   cwd: Schema.NullOr(TrimmedNonEmptyString),
   skillName: ActivePromptSkillName,
-  content: Schema.String.check(Schema.isMaxLength(ACTIVE_PROMPT_SKILL_CONTENT_MAX_CHARS)),
+  /** The `revision` the content was read at. */
+  expectedRevision: Schema.String,
+  content: Schema.String.check(Schema.isMaxLength(ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES)),
 });
 export type ActivePromptWriteSkillInput = typeof ActivePromptWriteSkillInput.Type;
 
 export const ActivePromptWriteSkillResult = Schema.Struct({
   filePath: Schema.String,
   body: Schema.String,
+  revision: Schema.String,
 });
 export type ActivePromptWriteSkillResult = typeof ActivePromptWriteSkillResult.Type;
 
@@ -67,16 +128,22 @@ export const ActivePromptCreateSkillInput = Schema.Struct({
   instanceId: ProviderInstanceId,
   cwd: Schema.NullOr(TrimmedNonEmptyString),
   scope: ActivePromptSkillScope,
+  /** Created under `activePromptSkillSlug(name)`. */
   name: ActivePromptSkillName,
-  description: Schema.optionalKey(TrimmedString),
-  body: Schema.String.check(Schema.isMaxLength(ACTIVE_PROMPT_SKILL_CONTENT_MAX_CHARS)),
+  description: Schema.optionalKey(
+    TrimmedString.check(Schema.isMaxLength(ACTIVE_PROMPT_SKILL_DESCRIPTION_MAX_CHARS)),
+  ),
+  body: Schema.String.check(Schema.isMaxLength(ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES)),
 });
 export type ActivePromptCreateSkillInput = typeof ActivePromptCreateSkillInput.Type;
 
 export const ActivePromptCreateSkillResult = Schema.Struct({
+  /** The name the skill was created and is discovered under; pin this one. */
   name: Schema.String,
   filePath: Schema.String,
   scope: ActivePromptSkillScope,
+  /** False when the provider did not list the new skill on a fresh scan, so a pin would not apply yet. */
+  discovered: Schema.Boolean,
 });
 export type ActivePromptCreateSkillResult = typeof ActivePromptCreateSkillResult.Type;
 
@@ -102,6 +169,9 @@ export class ActivePromptSkillError extends Schema.TaggedError<ActivePromptSkill
       "already_exists",
       "invalid_name",
       "missing_workspace",
+      "unsupported",
+      "conflict",
+      "too_large",
       "io_error",
     ]),
     detail: Schema.String,

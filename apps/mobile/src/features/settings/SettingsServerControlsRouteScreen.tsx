@@ -419,13 +419,17 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
                   true &&
                 reference.environment.serverConfig.settings.activePromptsEnabled === true ? (
                   <SettingsSection title={gt("Active prompts")}>
+                    {/* Edits one environment and one checkout's files, so it needs one target. */}
                     <SettingsRow
                       icon="pin"
                       label={gt("Default active prompts")}
+                      disabled={displayTargets.length !== 1}
                       value={
-                        reference.settings.defaultActivePromptSkills.length > 0
-                          ? reference.settings.defaultActivePromptSkills.join(", ")
-                          : gt("Off")
+                        displayTargets.length !== 1
+                          ? gt("Select one environment or project checkout to manage.")
+                          : reference.settings.defaultActivePromptSkills.length > 0
+                            ? reference.settings.defaultActivePromptSkills.join(", ")
+                            : gt("Off")
                       }
                       onPress={() => setActivePromptsSheetOpen(true)}
                     />
@@ -624,11 +628,13 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
           </>
         )}
       </ScrollView>
-      {activePromptsSheetOpen && reference !== null ? (
+      {activePromptsSheetOpen && reference !== null && displayTargets.length === 1 ? (
         <ThreadActivePromptsSheet
           environmentId={reference.environment.environmentId}
+          environmentLabel={reference.environment.label}
           projectId={reference.projectId}
           projectName={selectedProjectGroup?.label}
+          defaultInstanceId={reference.settings.defaultModelSelection?.instanceId}
           cwd={
             selectedProjectMembers.find((project) => project.id === reference.projectId)
               ?.workspaceRoot ?? null
