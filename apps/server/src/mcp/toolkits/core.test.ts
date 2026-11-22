@@ -283,7 +283,7 @@ it.effect.each([
             dispatch: (command) =>
               Effect.sync(() => {
                 dispatched.push(command);
-                return { sequence: 7, replayed: false, storedEvents: [] };
+                return { sequence: 7, storedEvents: [] };
               }),
             getProjectThreadRecords: () =>
               Effect.succeed({
