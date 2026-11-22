@@ -533,15 +533,12 @@ function OpenCommandPaletteDialog(props: {
   const activeThreadServerConfig = useServerConfigs().get(
     activeThread?.environmentId ?? ("" as EnvironmentId),
   );
+  const activeThreadRef = activeThread
+    ? scopeThreadRef(activeThread.environmentId, activeThread.id)
+    : null;
   const activeDeliveryTarget: ComposerThreadTarget | null =
-    activeThread !== null
-      ? scopeThreadRef(activeThread.environmentId, activeThread.id)
-      : paletteRouteTarget?.kind === "draft"
-        ? paletteRouteTarget.draftId
-        : null;
-  const activeThreadProjection = useQuietThreadProjection(
-    activeThread !== null ? scopeThreadRef(activeThread.environmentId, activeThread.id) : null,
-  );
+    activeThreadRef ?? (paletteRouteTarget?.kind === "draft" ? paletteRouteTarget.draftId : null);
+  const activeThreadProjection = useQuietThreadProjection(activeThreadRef);
   const activeDeliveryOverride = useComposerDeliveryMode(activeDeliveryTarget);
   const canShareActiveThreadWithGuest = useAtomValue(
     canShareWithGuestAtom(activeThread?.environmentId ?? ("" as EnvironmentId)),
