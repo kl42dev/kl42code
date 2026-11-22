@@ -909,7 +909,7 @@ export const AcpProviderCapabilitiesV2 = {
 export function makeAcpStaticProviderCapabilities(
   sessionPolicy: OrchestrationV2ProviderCapabilities,
   details: Parameters<typeof ProviderAdapter.makeStaticProviderCapabilities>[1] & {
-    readonly reportsPerTurnPromptUsage?: boolean;
+    readonly reportsPerTurnPromptUsage?: boolean | null;
   },
 ) {
   const { reportsPerTurnPromptUsage = false, ...snapshot } = details;
@@ -918,13 +918,17 @@ export function makeAcpStaticProviderCapabilities(
     context: { usageReporting: "conditional", ...snapshot.context },
     instructions: { channel: "prompt-prefix", ...snapshot.instructions },
     usage: {
-      tokens: {
-        input: reportsPerTurnPromptUsage,
-        output: reportsPerTurnPromptUsage,
-        cacheRead: reportsPerTurnPromptUsage,
-        cacheWrite: reportsPerTurnPromptUsage,
-        reasoning: reportsPerTurnPromptUsage,
-      },
+      ...(reportsPerTurnPromptUsage === null
+        ? {}
+        : {
+            tokens: {
+              input: reportsPerTurnPromptUsage,
+              output: reportsPerTurnPromptUsage,
+              cacheRead: reportsPerTurnPromptUsage,
+              cacheWrite: reportsPerTurnPromptUsage,
+              reasoning: reportsPerTurnPromptUsage,
+            },
+          }),
       costSource: "provider-reported",
       ...snapshot.usage,
     },

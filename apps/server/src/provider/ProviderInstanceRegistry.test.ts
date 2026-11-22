@@ -410,6 +410,21 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
     }).pipe(Effect.provide(Layer.mock(SecretResolver.SecretResolver)({}))),
   );
 
+  it("leaves per-agent ACP capabilities unknown until an agent is configured", () => {
+    const acpRegistry = BUILT_IN_DRIVERS.find((driver) => driver.driverKind === "acpRegistry")!;
+    const decodeAcpRegistry = Schema.decodeSync(acpRegistry.configSchema);
+    for (const settings of [
+      acpRegistry.defaultConfig(),
+      decodeAcpRegistry({ source: "registry", commandPath: "/tools/copilot" }),
+      decodeAcpRegistry({ source: "local", agentId: "glm-acp-agent" }),
+      undefined,
+    ]) {
+      const capabilities = acpRegistry.getStaticCapabilities?.(settings);
+      expect(capabilities?.delivery).not.toHaveProperty("restart");
+      expect(capabilities?.usage).not.toHaveProperty("tokens");
+    }
+  });
+
   it.effect("treats an explicit in-config enabled:false as disabling despite the envelope", () =>
     Effect.gen(function* () {
       const staleId = ProviderInstanceId.make("codex_stale");

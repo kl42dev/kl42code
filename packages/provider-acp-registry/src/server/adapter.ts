@@ -210,19 +210,20 @@ function acpRegistrySessionCapabilities(isCopilot: boolean) {
 }
 
 export function getAcpRegistryStaticCapabilities(settings: AcpRegistrySettings | undefined) {
-  const sessionPolicy = acpRegistrySessionCapabilities(
-    settings !== undefined && isCopilotAgent(settings),
-  );
+  const configured =
+    settings !== undefined &&
+    (settings.source === "registry" ? settings.agentId !== "" : settings.commandPath !== "");
+  const sessionPolicy = acpRegistrySessionCapabilities(configured && isCopilotAgent(settings));
   return makeAcpStaticProviderCapabilities(sessionPolicy, {
-    ...(settings === undefined
-      ? {
+    reportsPerTurnPromptUsage: configured ? isGlmAgent(settings) : null,
+    ...(configured
+      ? {}
+      : {
           delivery: {
             steer: sessionPolicy.turns.supportsActiveSteering,
             queue: sessionPolicy.turns.supportsQueuedMessages,
           },
-          usage: { tokens: {} },
-        }
-      : { reportsPerTurnPromptUsage: isGlmAgent(settings) }),
+        }),
     skills: {
       projectRoots: "agent-defined",
       personalRoots: "agent-defined",
