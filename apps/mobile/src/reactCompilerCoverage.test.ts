@@ -116,13 +116,17 @@ function walkAst(
 
 // For each call to `callee`, whether it runs only on the cache-miss branch of
 // an `if ($[n] !== dep)` block rather than on every render.
-function compilerCachedCalls(file: string, callee: string): boolean[] {
+function compilerCachedCalls(file: string, callee: string, jsxComponent?: string): boolean[] {
   const result = compileLikeMetro(file, [], { ast: true });
   const cached: boolean[] = [];
   if (typeof result !== "object" || result === null || !("ast" in result)) return cached;
   walkAst(result.ast, (node, ancestors) => {
     if (node.type !== "CallExpression" || !isAstNode(node.callee)) return;
     if (node.callee.type !== "Identifier" || node.callee.name !== callee) return;
+    if (jsxComponent !== undefined) {
+      const first = Array.isArray(node.arguments) ? node.arguments[0] : undefined;
+      if (!isAstNode(first) || first.type !== "Identifier" || first.name !== jsxComponent) return;
+    }
     cached.push(
       ancestors.some(
         (ancestor, index) =>
@@ -197,6 +201,12 @@ describe("React Compiler coverage", () => {
         "src/features/layout/AdaptiveWorkspaceLayout.tsx",
         "registerWorkspaceInspector",
       ),
+    ).toEqual([true]);
+  });
+
+  it("caches the thread route's workspace inspector element", () => {
+    expect(
+      compilerCachedCalls("src/features/threads/ThreadRouteScreen.tsx", "_jsx", "Inspector"),
     ).toEqual([true]);
   });
 

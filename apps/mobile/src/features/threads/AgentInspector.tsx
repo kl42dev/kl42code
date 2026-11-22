@@ -75,7 +75,12 @@ function InspectorRows(props: {
   );
 }
 
-export function AgentInspector(props: {
+export function AgentInspector({
+  threadRef,
+  projectPath,
+  compactDisabled,
+  onSendCommand,
+}: {
   readonly threadRef: ScopedThreadRef;
   readonly projectPath: string | null;
   readonly compactDisabled: boolean;
@@ -84,25 +89,25 @@ export function AgentInspector(props: {
   const gt = useGT();
   const resolve = useMessages();
   const locale = useLocale();
-  const { panel, compactTarget } = useMobileAgentPanel(props.threadRef, props.projectPath);
+  const { panel, compactTarget } = useMobileAgentPanel(threadRef, projectPath);
   const [submitting, setSubmitting] = useState(false);
+  const rows = panel === null ? null : presentAgentPanel(panel, locale, resolve);
   const canCompact =
     panel?.context.manualCompaction === true &&
-    !props.compactDisabled &&
+    !compactDisabled &&
     !submitting &&
     agentPanelMatchesSelection(panel.session.selection, compactTarget);
   const compact = async () => {
     if (!canCompact) return;
     setSubmitting(true);
     try {
-      await props.onSendCommand("/compact");
+      await onSendCommand("/compact");
     } catch {
       Dialog.alert(gt("Failed to compact context."));
     }
     setSubmitting(false);
   };
 
-  const rows = panel === null ? null : presentAgentPanel(panel, locale, resolve);
   return (
     <>
       <AppBar title={gt("Agent")} />

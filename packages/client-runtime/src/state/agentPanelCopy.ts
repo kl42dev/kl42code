@@ -42,6 +42,28 @@ const COST_SOURCES: Record<Cost["source"], string> = {
   mixed: msg("Includes T3 estimates"),
 };
 
+function createFormatters(locale: string) {
+  return {
+    date: new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" }),
+    cost: new Intl.NumberFormat(locale, { maximumSignificantDigits: 6 }),
+    costFloor: new Intl.NumberFormat(locale, {
+      maximumSignificantDigits: 6,
+      roundingMode: "floor",
+    }),
+  };
+}
+
+const formattersByLocale = new Map<string, ReturnType<typeof createFormatters>>();
+
+function formattersFor(locale: string) {
+  let formatters = formattersByLocale.get(locale);
+  if (formatters === undefined) {
+    formatters = createFormatters(locale);
+    formattersByLocale.set(locale, formatters);
+  }
+  return formatters;
+}
+
 function formatReading<Value>(
   measurement: Reading<Value>,
   format: (value: Value) => string,
@@ -63,15 +85,14 @@ export function formatAgentPanelCosts(
   resolve: MFunctionType,
 ) {
   const hasUnpricedTurns = costs.hasUnpricedTurns;
+  const formatters = formattersFor(locale);
+  const amountFormat = hasUnpricedTurns === true ? formatters.costFloor : formatters.cost;
   const value = formatReading(
     costs,
     (values) =>
       values
         .map(({ amount, currency, source }) => {
-          const value = amount.toLocaleString(locale, {
-            maximumSignificantDigits: 6,
-            roundingMode: hasUnpricedTurns === true ? "floor" : "halfExpand",
-          });
+          const value = amountFormat.format(amount);
           const cost = resolve(
             msg("{value} {currency} · {source}", {
               value,
@@ -99,7 +120,7 @@ export function presentAgentPanel(panel: AgentPanel, locale: string, resolve: MF
   const { session, context, stats } = panel;
   const formatNumber = (value: number) => formatCount(value, locale);
   const formatText = (value: string) => value;
-  const dateFormat = new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" });
+  const dateFormat = formattersFor(locale).date;
   const formatDate = (iso: string) => dateFormat.format(Date.parse(iso));
   const formatLimit = (limit: NonNullable<ServerProvider["usageLimits"]>["windows"][number]) => {
     const left = remainingPercent(limit);

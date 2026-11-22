@@ -90,11 +90,19 @@ function AgentPanelRows(props: {
   );
 }
 
-export function AgentPanel(props: AgentPanelProps) {
+export function AgentPanel({
+  threadRef,
+  config,
+  projectPath,
+  environmentLabel,
+  compactDisabled,
+  compactTarget,
+  onCompact,
+}: AgentPanelProps) {
   const gt = useGT();
   const resolve = useMessages();
   const locale = useLocale();
-  const panel = useWebAgentPanel(props);
+  const panel = useWebAgentPanel({ threadRef, config, projectPath, environmentLabel });
   if (panel === null) {
     return (
       <p className="p-4 text-sm text-muted-foreground">{gt("Agent details are unavailable.")}</p>
@@ -103,8 +111,7 @@ export function AgentPanel(props: AgentPanelProps) {
 
   const rows = presentAgentPanel(panel, locale, resolve);
   const selection = panel.session.selection;
-  const canCompact =
-    !props.compactDisabled && agentPanelMatchesSelection(selection, props.compactTarget);
+  const canCompact = !compactDisabled && agentPanelMatchesSelection(selection, compactTarget);
 
   return (
     <ScrollArea viewportTabIndex={0} aria-label={resolve(msg("Agent"))}>
@@ -121,7 +128,7 @@ export function AgentPanel(props: AgentPanelProps) {
               size="xs"
               disabled={!canCompact}
               onClick={() => {
-                if (selection) props.onCompact(selection);
+                if (selection) onCompact(selection);
               }}
             >
               {gt("Compact now")}
