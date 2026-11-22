@@ -1,4 +1,5 @@
 import {
+  type ActivePromptCatalogCopy,
   type ActivePromptListSkillsResult,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
@@ -13,8 +14,12 @@ import { Atom, AtomRegistry } from "effect/reactivity";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import {
+  ACTIVE_PROMPT_CATALOG_REFRESH,
   activePromptCatalogChoices,
   activePromptChoices,
+  activePromptCopyInstance,
+  activePromptManagerChoices,
+  activePromptSelectedCopy,
   createActivePromptCatalogAtomFamily,
   createProviderWorkspaceSnapshotRefreshAtomFamily,
   getProviderSkillsForSlashMenu,
@@ -29,6 +34,7 @@ import {
   resolveProviderSkillsForCwd,
   resolveProviderSlashCommandsForCwd,
   resolveProvidersForCwd,
+  unpinsAfterActivePromptDelete,
 } from "./providerSkills.ts";
 
 const provider = {
@@ -806,43 +812,50 @@ describe("environment skill catalog", () => {
   const claude = ProviderInstanceId.make("claudeAgent");
   const codex = ProviderInstanceId.make("codex");
   const omp = ProviderInstanceId.make("omp");
+  const copyOf = (
+    path: string,
+    scope: ActivePromptCatalogCopy["scope"],
+    listings: ReadonlyArray<readonly [ProviderInstanceId, string, boolean]>,
+    description?: string,
+  ): ActivePromptCatalogCopy => ({
+    origin: "provider",
+    id: `file:${path}`,
+    path,
+    scope,
+    enabled: listings.some(([, , enabled]) => enabled),
+    ...(description === undefined ? {} : { description }),
+    instanceIds: listings.map(([instanceId]) => instanceId),
+    listings: listings.map(([instanceId, name, enabled]) => ({ instanceId, name, path, enabled })),
+  });
   const catalog = (pending: boolean): ActivePromptListSkillsResult => ({
     skills: [
       {
         name: "personal",
         copies: [
-          {
-            origin: "provider",
-            path: "/home/me/.claude/skills/personal/SKILL.md",
-            scope: "personal",
-            enabled: true,
-            description: "Mine",
-            instanceIds: [claude],
-          },
+          copyOf(
+            "/home/me/.claude/skills/personal/SKILL.md",
+            "personal",
+            [[claude, "personal", true]],
+            "Mine",
+          ),
         ],
       },
       {
         name: "agent-only",
-        copies: [
-          {
-            origin: "provider",
-            path: "omp:skill:agent-only",
-            scope: "other",
-            enabled: true,
-            instanceIds: [omp],
-          },
-        ],
+        copies: [copyOf("omp:skill:agent-only", "other", [[omp, "agent-only", true]])],
       },
       {
         name: "off",
+        copies: [copyOf("/x/off", "personal", [[codex, "off", false]])],
+      },
+      // One file Claude lists enabled and Codex turned off.
+      {
+        name: "mixed",
         copies: [
-          {
-            origin: "provider",
-            path: "/x/off",
-            scope: "personal",
-            enabled: false,
-            instanceIds: [codex],
-          },
+          copyOf("/home/me/.agents/skills/mixed/SKILL.md", "personal", [
+            [codex, "mixed", false],
+            [claude, "mixed", true],
+          ]),
         ],
       },
     ],
@@ -865,6 +878,20 @@ describe("environment skill catalog", () => {
       // Only OMP can read it; nothing else is tried for a Codex turn.
       ["agent-only", true, "missing"],
       ["nowhere", true, "missing"],
+      ["mixed", false, "disabled"],
+    ]);
+    // Codex turned these off: not delivered, and shown apart from missing.
+    expect(
+      activePromptCatalogChoices({
+        pinned: ["off", "mixed"],
+        catalog: catalog(false),
+        instanceId: codex,
+      })
+        .slice(0, 2)
+        .map((choice) => [choice.delivery, choice.available]),
+    ).toEqual([
+      ["disabled", false],
+      ["disabled", false],
     ]);
     expect(choices[0]).toMatchObject({
       description: "Mine",
@@ -887,7 +914,79 @@ describe("environment skill catalog", () => {
     ).toEqual([
       ["personal", "own"],
       ["agent-only", "own"],
+      ["mixed", "own"],
     ]);
+  });
+
+  it("selects a copy by its id and reads it through an instance that lists it enabled", () => {
+    const [mixed] = activePromptCatalogChoices({
+      pinned: ["mixed"],
+      catalog: catalog(false),
+      instanceId: null,
+    });
+    const copy = activePromptSelectedCopy(mixed, "file:/home/me/.agents/skills/mixed/SKILL.md");
+    expect(copy?.id).toBe("file:/home/me/.agents/skills/mixed/SKILL.md");
+    expect(activePromptSelectedCopy(mixed, "file:/gone")).toBe(mixed?.copy);
+    // Codex lists it first but turned it off, so Claude reads it even on a Codex thread.
+    expect(activePromptCopyInstance(copy, codex)).toBe(claude);
+    expect(activePromptCopyInstance(copy, null)).toBe(claude);
+  });
+
+  it("keeps an older server's single-provider rows, and unpins after a delete as before", () => {
+    const partial: ServerProvider = {
+      ...provider,
+      instanceId: codex,
+      skills: [{ name: "global", path: "/home/me/.agents/skills/global", enabled: true }],
+      workspaceSnapshots: [
+        {
+          cwd: "/repo",
+          checkedAt: "2026-06-11T00:00:00.000Z",
+          slashCommands: [],
+          slashCommandsPending: true,
+          skills: [
+            { name: "zeta", path: "/repo/.agents/skills/zeta", enabled: true },
+            { name: "alpha", path: "/repo/.agents/skills/alpha", enabled: true },
+          ],
+        },
+      ],
+    };
+    const input = {
+      pinned: ["gone"],
+      catalog: null,
+      providers: [partial],
+      provider: partial,
+      cwd: "/repo",
+      instanceId: codex,
+    };
+    // Without the capability, a pin the provider does not list is missing even mid-scan, and
+    // rows keep the provider's own order.
+    expect(
+      activePromptManagerChoices({ ...input, catalogCapability: false }).map((choice) => [
+        choice.name,
+        choice.delivery,
+        choice.available,
+      ]),
+    ).toEqual([
+      ["gone", "missing", false],
+      ["zeta", "own", true],
+      ["alpha", "own", true],
+    ]);
+    // With it, the same partial list cannot rule the pin out yet.
+    expect(
+      activePromptManagerChoices({ ...input, catalogCapability: true }).map((choice) => [
+        choice.name,
+        choice.delivery,
+      ]),
+    ).toEqual([
+      ["gone", "unknown"],
+      ["alpha", "own"],
+      ["zeta", "own"],
+    ]);
+    expect(unpinsAfterActivePromptDelete(false, {})).toBe(true);
+    expect(unpinsAfterActivePromptDelete(true, { remaining: "none" })).toBe(true);
+    expect(unpinsAfterActivePromptDelete(true, { remaining: "some" })).toBe(false);
+    expect(unpinsAfterActivePromptDelete(true, { remaining: "unknown" })).toBe(false);
+    expect(unpinsAfterActivePromptDelete(true, {})).toBe(false);
   });
 
   it("does not call a pin missing while a list that may hold it is still being read", () => {
@@ -936,6 +1035,35 @@ describe("environment skill catalog", () => {
       await vi.advanceTimersByTimeAsync(0);
       expect(registry.get(atom).catalog).toEqual(catalog(false));
       expect(run).toHaveBeenCalledTimes(3);
+    } finally {
+      unmount();
+      registry.dispose();
+    }
+  });
+
+  it("rereads every list once when asked to refresh, then reads as usual", async () => {
+    vi.useFakeTimers();
+    const run = vi.fn(
+      (
+        _registry: unknown,
+        _call: { readonly input: { readonly cwd: string | null; readonly refresh?: boolean } },
+      ) => Effect.succeed(catalog(false)),
+    );
+    const family = createActivePromptCatalogAtomFamily({ listSkills: { label: "list", run } });
+    const registry = AtomRegistry.make();
+    const atom = family({ environmentId: EnvironmentId.make("env"), cwd: "/repo" });
+    const unmount = registry.mount(atom);
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      registry.set(atom, ACTIVE_PROMPT_CATALOG_REFRESH);
+      await vi.advanceTimersByTimeAsync(0);
+      registry.refresh(atom);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(run.mock.calls.map(([, call]) => call.input)).toEqual([
+        { cwd: "/repo" },
+        { cwd: "/repo", refresh: true },
+        { cwd: "/repo" },
+      ]);
     } finally {
       unmount();
       registry.dispose();

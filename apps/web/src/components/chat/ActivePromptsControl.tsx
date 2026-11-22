@@ -1,7 +1,6 @@
 import { type EnvironmentId, type ProjectId, type ThreadId } from "@t3tools/contracts";
 import {
-  activePromptCatalogChoices,
-  localActivePromptCatalog,
+  activePromptManagerChoices,
   resolveEffectiveActivePrompts,
 } from "@t3tools/client-runtime/providerSkills";
 import { useGT } from "gt-react";
@@ -47,13 +46,13 @@ export function ActivePromptsControl(props: {
     projectId,
   });
   // Only lists this client holds: a pin counts as missing once none could still list it.
-  const listing =
-    serverConfig?.environment.capabilities.activePromptsCatalog === true
-      ? providers
-      : providers.filter((candidate) => candidate.instanceId === shell.providerInstanceId);
-  const choices = activePromptCatalogChoices({
+  const choices = activePromptManagerChoices({
+    catalogCapability: serverConfig?.environment.capabilities.activePromptsCatalog === true,
     pinned: effectiveState.effective,
-    catalog: localActivePromptCatalog(listing, props.gitCwd),
+    catalog: null,
+    providers,
+    provider: providers.find((candidate) => candidate.instanceId === shell.providerInstanceId),
+    cwd: props.gitCwd,
     instanceId: shell.providerInstanceId,
   });
   const activeCount = effectiveState.effective.length;

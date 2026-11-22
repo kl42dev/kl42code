@@ -1,7 +1,10 @@
 import {
   type ActivePromptCatalogCopy,
   activePromptCatalogDeliveryOrder,
+  activePromptCopyListing,
+  type ActivePromptDeleteSkillResult,
   type ActivePromptListSkillsResult,
+  ActivePromptSkillError,
   activePromptSkillKey,
   activePromptSkillsByName,
   type EnvironmentId,
@@ -19,6 +22,7 @@ import {
   resolveProjectProviderInstanceEnabled,
 } from "@t3tools/contracts";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
+import * as Schema from "effect/Schema";
 import { Atom } from "effect/reactivity";
 
 import { deadlineStore } from "./clock.ts";
@@ -677,10 +681,11 @@ export function localActivePromptCatalog(
 
 /**
  * How a pin reaches a turn of the thread's provider: `own` from its own list, `elsewhere` from
- * another provider's file that T3 reads for it, `missing` nowhere, and `unknown` while lists that
- * could still hold it are being read. Without a thread provider, `own` means some provider lists it.
+ * another provider's file that T3 reads for it, `disabled` not at all because the thread's provider
+ * turned it off, `missing` nowhere, and `unknown` while lists that could still hold it are being
+ * read. Without a thread provider, `own` means some provider lists it.
  */
-export type ActivePromptDelivery = "own" | "elsewhere" | "missing" | "unknown";
+export type ActivePromptDelivery = "own" | "elsewhere" | "disabled" | "missing" | "unknown";
 
 export interface ActivePromptCatalogChoice extends ActivePromptChoice {
   readonly delivery: ActivePromptDelivery;
@@ -714,6 +719,8 @@ export function activePromptCatalogChoices(input: {
     input.catalog.skills.map((skill) => [activePromptSkillKey(skill.name), skill] as const),
   );
   const settled = input.catalog.instances.every((instance) => instance.status !== "pending");
+  const ownEnabled = (copy: ActivePromptCatalogCopy) =>
+    copy.listings.some((listing) => listing.instanceId === input.instanceId && listing.enabled);
   const choose = (name: string, pinned: boolean): ActivePromptCatalogChoice => {
     const skill = byName.get(activePromptSkillKey(name));
     const copies = skill?.copies ?? [];
@@ -724,14 +731,21 @@ export function activePromptCatalogChoices(input: {
           ? copies.filter((copy) => copy.enabled)
           : activePromptCatalogDeliveryOrder(skill, input.instanceId);
     const used = order[0];
+    const turnedOff =
+      input.instanceId !== null &&
+      copies.some((copy) =>
+        copy.listings.some((listing) => listing.instanceId === input.instanceId),
+      );
     const delivery: ActivePromptDelivery =
-      used === undefined
-        ? settled
-          ? "missing"
-          : "unknown"
-        : input.instanceId === null || used.instanceIds.includes(input.instanceId)
+      used !== undefined
+        ? input.instanceId === null || ownEnabled(used)
           ? "own"
-          : "elsewhere";
+          : "elsewhere"
+        : turnedOff
+          ? "disabled"
+          : settled
+            ? "missing"
+            : "unknown";
     const copy = used ?? copies[0];
     return {
       name: skill?.name ?? name,
@@ -740,7 +754,7 @@ export function activePromptCatalogChoices(input: {
       path: copy?.path,
       scope: choiceScope(copy),
       pinned,
-      available: delivery !== "missing",
+      available: delivery === "own" || delivery === "elsewhere" || delivery === "unknown",
       delivery,
       copies,
       copy,
@@ -760,15 +774,75 @@ export function activePromptCatalogChoices(input: {
   ];
 }
 
-/** The instance to read, edit or delete a copy through: the thread's provider when it lists it. */
+/**
+ * The manager's rows. With the catalog, every provider's skills; on an older server, exactly what
+ * it showed before: the one provider's list for the folder, in its order, and a pin it does not
+ * list counts as missing even while its folder list is incomplete.
+ */
+export function activePromptManagerChoices(input: {
+  readonly catalogCapability: boolean;
+  readonly pinned: ReadonlyArray<string>;
+  /** The server's catalog, else the lists this client holds stand in. */
+  readonly catalog: ActivePromptListSkillsResult | null;
+  readonly providers: ReadonlyArray<ServerProvider>;
+  /** The one provider an older server lists. */
+  readonly provider: ServerProvider | undefined;
+  readonly cwd: string | null;
+  /** The thread's provider; null for project and environment defaults. */
+  readonly instanceId: ProviderInstanceId | null;
+}): ReadonlyArray<ActivePromptCatalogChoice> {
+  if (!input.catalogCapability) {
+    const skills = input.provider ? resolveProviderSkillsForCwd(input.provider, input.cwd) : [];
+    return activePromptChoices(input.pinned, skills).map((choice) => ({
+      ...choice,
+      delivery: choice.available ? "own" : "missing",
+      copies: [],
+      copy: undefined,
+      instanceIds: [],
+    }));
+  }
+  return activePromptCatalogChoices({
+    pinned: input.pinned,
+    catalog: input.catalog ?? localActivePromptCatalog(input.providers, input.cwd),
+    instanceId: input.instanceId,
+  });
+}
+
+/** The copy a manager shows: the one picked by its id, else the one a turn would use. */
+export function activePromptSelectedCopy(
+  choice: Pick<ActivePromptCatalogChoice, "copies" | "copy"> | null | undefined,
+  copyId: string | null,
+): ActivePromptCatalogCopy | undefined {
+  if (choice == null) return undefined;
+  return (
+    (copyId === null ? undefined : choice.copies.find((copy) => copy.id === copyId)) ?? choice.copy
+  );
+}
+
+/** The instance to read, edit or delete a copy through: the thread's provider when it lists it enabled. */
 export function activePromptCopyInstance(
   copy: ActivePromptCatalogCopy | undefined,
   preferred: ProviderInstanceId | null | undefined,
 ): ProviderInstanceId | undefined {
-  if (copy === undefined) return undefined;
-  return preferred != null && copy.instanceIds.includes(preferred)
-    ? preferred
-    : copy.instanceIds[0];
+  return copy === undefined ? undefined : activePromptCopyListing(copy, preferred)?.instanceId;
+}
+
+/**
+ * Whether deleting a pinned skill's file should also unpin it. With the catalog, only when the
+ * server saw no other enabled copy anywhere; an older server's single list unpinned as before.
+ */
+export function unpinsAfterActivePromptDelete(
+  catalogCapability: boolean,
+  result: Pick<ActivePromptDeleteSkillResult, "remaining">,
+): boolean {
+  return catalogCapability ? result.remaining === "none" : true;
+}
+
+const isActivePromptSkillError = Schema.is(ActivePromptSkillError);
+
+/** A save or delete refused because the file changed or the name now resolves to another one. */
+export function isActivePromptConflict(error: unknown): boolean {
+  return isActivePromptSkillError(error) && error.code === "conflict";
 }
 
 /** Up to `max` provider names, the rest as a count, for a compact "listed by" line. */
@@ -783,22 +857,56 @@ export function summarizeActivePromptProviders(
   };
 }
 
+/** The providers a catalog could not read in full, by what the manager says about them. */
+export function activePromptCatalogProblems(catalog: ActivePromptListSkillsResult | null): {
+  readonly pending: ReadonlyArray<ProviderInstanceId>;
+  readonly stale: ReadonlyArray<ProviderInstanceId>;
+  readonly failed: ReadonlyArray<ProviderInstanceId>;
+  readonly unsupported: ReadonlyArray<ProviderInstanceId>;
+} {
+  const instances = catalog?.instances ?? [];
+  const withStatus = (status: ActivePromptListSkillsResult["instances"][number]["status"]) =>
+    instances.filter((instance) => instance.status === status).map((entry) => entry.instanceId);
+  return {
+    pending: withStatus("pending"),
+    stale: withStatus("stale"),
+    failed: withStatus("failed"),
+    unsupported: withStatus("unsupported"),
+  };
+}
+
 export interface ActivePromptCatalogState {
   /** The last answer; null before the first arrives. */
   readonly catalog: ActivePromptListSkillsResult | null;
   readonly loading: boolean;
+  /** The last request failed; `catalog` is the answer before it, if any. */
   readonly failed: boolean;
 }
 
+/** Written to a catalog atom: reread every provider's list once, then answer. */
+export const ACTIVE_PROMPT_CATALOG_REFRESH = "refresh" as const;
+export type ActivePromptCatalogAtom = Atom.Writable<
+  ActivePromptCatalogState,
+  typeof ACTIVE_PROMPT_CATALOG_REFRESH
+>;
+
+/** For servers without the catalog, or a connection that may not list skills. */
+export const idleActivePromptCatalog: ActivePromptCatalogAtom = Atom.writable(
+  (): ActivePromptCatalogState => ({ catalog: null, loading: false, failed: false }),
+  () => {},
+).pipe(Atom.withLabel("active-prompt-catalog:idle"));
+
 /**
- * The environment catalog for one folder while mounted. A refresh asks again; an answer with lists
- * still being read is followed by one more request, which waits for those scans on the server.
+ * The environment catalog for one folder while mounted. Refreshing the atom asks again; writing
+ * `ACTIVE_PROMPT_CATALOG_REFRESH` asks the server to reread every list first. An answer with lists
+ * still being read is followed by one more request, which waits for those scans on the server;
+ * whatever is still unread after it stays shown as such, with a retry left to the user.
  */
 export function createActivePromptCatalogAtomFamily(input: {
   readonly listSkills: AtomCommand<
     {
       readonly environmentId: EnvironmentId;
-      readonly input: { readonly cwd: string | null };
+      readonly input: { readonly cwd: string | null; readonly refresh?: boolean };
     },
     ActivePromptListSkillsResult,
     unknown
@@ -807,18 +915,24 @@ export function createActivePromptCatalogAtomFamily(input: {
   const family = Atom.family((key: string) => {
     const [environmentId, cwd] = JSON.parse(key) as [EnvironmentId, string | null];
     let latest = 0;
+    let refreshNext = false;
     type Answer = { readonly request: number; readonly state: ActivePromptCatalogState };
-    const atom: Atom.Writable<ActivePromptCatalogState, Answer> = Atom.writable(
+    const atom: Atom.Writable<
+      ActivePromptCatalogState,
+      Answer | typeof ACTIVE_PROMPT_CATALOG_REFRESH
+    > = Atom.writable(
       (get): ActivePromptCatalogState => {
         const previous = get.self<ActivePromptCatalogState>();
         const held = previous._tag === "Some" ? previous.value.catalog : null;
         const registry = get.registry;
         const request = ++latest;
+        const refresh = refreshNext;
+        refreshNext = false;
         const ask = (followUp: boolean) =>
           void runAtomCommand(
             registry,
             input.listSkills,
-            { environmentId, input: { cwd } },
+            { environmentId, input: { cwd, ...(refresh && !followUp ? { refresh: true } : {}) } },
             { reportFailure: false },
           ).then((result) => {
             const node = registry.getNodes().get(atom);
@@ -841,7 +955,12 @@ export function createActivePromptCatalogAtomFamily(input: {
         ask(false);
         return { catalog: held, loading: true, failed: false };
       },
-      (ctx, answer: Answer) => {
+      (ctx, answer: Answer | typeof ACTIVE_PROMPT_CATALOG_REFRESH) => {
+        if (answer === ACTIVE_PROMPT_CATALOG_REFRESH) {
+          refreshNext = true;
+          ctx.refreshSelf();
+          return;
+        }
         if (answer.request === latest) ctx.setSelf(answer.state);
       },
     ).pipe(Atom.withLabel(`active-prompt-catalog:${key}`));
@@ -850,6 +969,5 @@ export function createActivePromptCatalogAtomFamily(input: {
   return (target: {
     readonly environmentId: EnvironmentId;
     readonly cwd: string | null;
-  }): Atom.Atom<ActivePromptCatalogState> =>
-    family(JSON.stringify([target.environmentId, target.cwd]));
+  }): ActivePromptCatalogAtom => family(JSON.stringify([target.environmentId, target.cwd]));
 }
