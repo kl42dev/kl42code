@@ -1,19 +1,28 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useSyncExternalStore } from "react";
 import {
   canStartChatOnEnvironment,
+  nextSidebarRouteSyncDecision,
   resolvePrimaryChatEnvironment,
   selectablePrimaryChatEnvironments,
   serverConfigOffersChat,
   shouldShowChatEnvironmentBadge,
   type ChatEnvironmentCandidate,
   type PrimaryChatEnvironmentResolution,
+  type SidebarRouteSyncState,
 } from "@t3tools/client-runtime/state/chat-mode";
 import type { EnvironmentId, SidebarMode } from "@t3tools/contracts";
 import { msg } from "gt-react";
 
 import { stackedThreadToast, toastManager } from "~/components/ui/toast";
 import { m } from "~/i18n/messages";
-import { getClientSettings, persistClientSettingsPatch, useClientSettings } from "./useSettings";
+import {
+  getClientSettings,
+  isClientSettingsHydrated,
+  persistClientSettingsPatch,
+  subscribeClientSettings,
+  subscribeClientSettingsHydration,
+  useClientSettings,
+} from "./useSettings";
 import { useScratchProject } from "./useScratchProject";
 import {
   type EnvironmentPresentation,
@@ -28,37 +37,97 @@ export interface WebChatEnvironmentCandidate extends ChatEnvironmentCandidate {
   readonly presentation: EnvironmentPresentation;
 }
 
+const windowSidebarModeListeners = new Set<() => void>();
+let windowSidebarMode: SidebarMode | null = null;
+
+function emitWindowSidebarModeChange(): void {
+  for (const listener of windowSidebarModeListeners) {
+    listener();
+  }
+}
+
+export function latchWindowSidebarModeFromSettings(): void {
+  if (windowSidebarMode !== null || !isClientSettingsHydrated()) return;
+  windowSidebarMode = getClientSettings().sidebarMode;
+  emitWindowSidebarModeChange();
+}
+
+export function getSidebarMode(): SidebarMode {
+  return windowSidebarMode ?? getClientSettings().sidebarMode;
+}
+
+/** Switches this window's sidebar view without changing the saved manual default or other tabs. */
+export function setWindowSidebarMode(mode: SidebarMode): void {
+  if (windowSidebarMode === mode) return;
+  windowSidebarMode = mode;
+  emitWindowSidebarModeChange();
+}
+
+/** Manual switch: updates this window and saves the default for the next window or launch. */
 export function setSidebarMode(mode: SidebarMode): void {
+  const changedWindow = windowSidebarMode !== mode;
+  windowSidebarMode = mode;
+  if (changedWindow) {
+    emitWindowSidebarModeChange();
+  }
   if (getClientSettings().sidebarMode === mode) return;
   void persistClientSettingsPatch({ sidebarMode: mode });
 }
 
 export function toggleSidebarMode(): SidebarMode {
-  const next: SidebarMode = getClientSettings().sidebarMode === "chat" ? "code" : "chat";
-  void persistClientSettingsPatch({ sidebarMode: next });
+  const next: SidebarMode = getSidebarMode() === "chat" ? "code" : "chat";
+  setSidebarMode(next);
   return next;
 }
 
+function subscribeWindowSidebarMode(listener: () => void): () => void {
+  windowSidebarModeListeners.add(listener);
+  latchWindowSidebarModeFromSettings();
+  const unsubHydration = subscribeClientSettingsHydration(() => {
+    latchWindowSidebarModeFromSettings();
+  });
+  const unsubSettings = subscribeClientSettings(() => {
+    // Only propagate settings updates before this window has latched its own mode.
+    if (windowSidebarMode === null) {
+      listener();
+    }
+  });
+  return () => {
+    windowSidebarModeListeners.delete(listener);
+    unsubHydration();
+    unsubSettings();
+  };
+}
+
 export function useSidebarMode(): readonly [SidebarMode, (mode: SidebarMode) => void] {
-  const mode = useClientSettings((settings) => settings.sidebarMode);
+  const mode = useSyncExternalStore(
+    subscribeWindowSidebarMode,
+    getSidebarMode,
+    () => "code" as SidebarMode,
+  );
   return [mode, setSidebarMode] as const;
 }
 
+export function __resetWindowSidebarModeForTests(): void {
+  windowSidebarMode = null;
+}
+
 export function useSyncSidebarModeForRoute(
-  syncKey: string | null,
+  routeKey: string | null,
   expectedMode: SidebarMode | null,
 ): void {
-  const lastSyncedKeyRef = useRef<string | null>(null);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- syncs persisted sidebar mode when route navigation opens a thread or Turn into project promotes a chat
+  const lastSyncedRef = useRef<SidebarRouteSyncState | null>(null);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- switches this window's sidebar view when opening a thread or when an open thread's Code/Chat partition changes, without writing to persisted settings
   useEffect(() => {
-    if (syncKey === null || expectedMode === null) {
-      lastSyncedKeyRef.current = null;
-      return;
+    const decision = nextSidebarRouteSyncDecision(lastSyncedRef.current, {
+      routeKey,
+      expectedMode,
+    });
+    lastSyncedRef.current = decision.nextSynced;
+    if (decision.action === "switch-window") {
+      setWindowSidebarMode(decision.mode);
     }
-    if (lastSyncedKeyRef.current === syncKey) return;
-    lastSyncedKeyRef.current = syncKey;
-    setSidebarMode(expectedMode);
-  }, [syncKey, expectedMode]);
+  }, [routeKey, expectedMode]);
 }
 
 function buildChatEnvironmentCandidates(
@@ -161,7 +230,7 @@ export function useStartChat() {
       }
       return;
     }
-    setSidebarMode("chat");
+    setWindowSidebarMode("chat");
     await startScratchThread(environmentId);
   };
 

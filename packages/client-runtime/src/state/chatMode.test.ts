@@ -18,7 +18,9 @@ import {
   isChatViewThread,
   isCodeViewThread,
   isDraftInSidebarMode,
+  nextSidebarRouteSyncDecision,
   resolvePrimaryChatEnvironment,
+  resolveSidebarModeForListedThread,
   resolveSidebarModeForThread,
   selectablePrimaryChatEnvironments,
   serverConfigOffersChat,
@@ -29,7 +31,7 @@ import {
   type ChatThreadClassificationContext,
 } from "./chatMode.ts";
 import { unloadedOlderSettledCount } from "./olderSettledThreads.ts";
-import { scopedProjectKey, scopeProjectRef } from "../environment/scoped.ts";
+import { scopedProjectKey, scopeProjectRef, scopeThreadRef } from "../environment/scoped.ts";
 
 const ENV_A = EnvironmentId.make("env-a");
 const ENV_B = EnvironmentId.make("env-b");
@@ -92,6 +94,7 @@ function makeThread(input: {
     latestUserMessageAt: input.latestUserMessageAt ?? null,
     latestRun: null,
     archivedAt: input.archivedAt ?? null,
+    delegatedFrom: null,
     lineage: {
       parentThreadId: input.parentThreadId ?? null,
       relationshipToParent: null,
@@ -363,6 +366,68 @@ describe("chatMode", () => {
           context,
         ).map((t) => t.id),
       ).toEqual([chatThread.id]);
+    });
+
+    it("classifies a hidden delegated scratch child by its listed Code ancestor and follows partition changes", () => {
+      const codeParent = makeThread({
+        id: "t-code-parent",
+        environmentId: ENV_A,
+        projectId: codeA,
+      });
+      const delegatedScratchChild = {
+        ...makeThread({ id: "t-scratch-child", environmentId: ENV_A, projectId: scratchA }),
+        delegatedFrom: {
+          environmentId: ENV_A,
+          threadId: codeParent.id,
+          title: "Code parent",
+        },
+      };
+
+      // The scratch child is hidden under the listed Code parent, so its listed mode is Code.
+      expect(
+        resolveSidebarModeForListedThread(
+          scopeThreadRef(ENV_A, delegatedScratchChild.id),
+          [codeParent, delegatedScratchChild],
+          context,
+        ),
+      ).toEqual({
+        listedThreadKey: `${ENV_A}:${codeParent.id}`,
+        expectedMode: "code",
+      });
+
+      // Route sync keeps manual overrides while target & expectedMode are unchanged,
+      // and follows the open thread whenever its partition changes (e.g. host reconnects or Turn into project).
+      const onOpenOffline = nextSidebarRouteSyncDecision(null, {
+        routeKey: `${ENV_C}:t-off`,
+        expectedMode: "code",
+      });
+      expect(onOpenOffline).toEqual({
+        action: "switch-window",
+        mode: "code",
+        nextSynced: { routeKey: `${ENV_C}:t-off`, expectedMode: "code" },
+      });
+
+      // Same thread & same expectedMode -> does not fight a manual toggle.
+      expect(
+        nextSidebarRouteSyncDecision(onOpenOffline.nextSynced, {
+          routeKey: `${ENV_C}:t-off`,
+          expectedMode: "code",
+        }),
+      ).toEqual({
+        action: "keep",
+        nextSynced: onOpenOffline.nextSynced,
+      });
+
+      // Host connects -> expectedMode flips from code to chat -> follows the row into Chat.
+      const onHostConnect = nextSidebarRouteSyncDecision(onOpenOffline.nextSynced, {
+        routeKey: `${ENV_C}:t-off`,
+        expectedMode: "chat",
+      });
+      expect(onHostConnect).toEqual({
+        action: "switch-window",
+        mode: "chat",
+        nextSynced: { routeKey: `${ENV_C}:t-off`, expectedMode: "chat" },
+      });
     });
 
     it("partitions drafts and older-settled scopes between Code and Chat without double counting", () => {

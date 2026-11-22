@@ -50,6 +50,7 @@ type ComposerTraitsTarget = {
   threadRef?: ScopedThreadRef | undefined;
   draftId?: DraftId | undefined;
   isChatThread?: boolean | undefined;
+  onChatDefaultModelSelectionChange?: (selection: ModelSelection) => void;
   onDraftModelOptionsChange?: () => void;
   model: string;
   models: ReadonlyArray<ServerProviderModel>;

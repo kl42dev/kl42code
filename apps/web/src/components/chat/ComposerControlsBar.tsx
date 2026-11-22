@@ -24,6 +24,7 @@ import type { EffortDisplay } from "@t3tools/contracts/settings";
 import { cn } from "~/lib/utils";
 import { resolveComposerTraitsInput } from "./composerProviderState";
 import { useApplyThreadModelPick } from "./useApplyThreadModelPick";
+import { persistClientSettingsPatch } from "../../hooks/useSettings";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import {
   ComposerEffortColumn,
@@ -167,7 +168,14 @@ export function ComposerControlsBar(props: {
       ? { threadRef: routeThreadRef, onDraftModelOptionsChange: applyRouteThreadModelPick }
       : {}),
     ...(routeKind === "draft" && draftId ? { draftId } : {}),
-    ...(props.isScratchProject ? { isChatThread: true } : {}),
+    ...(props.isScratchProject
+      ? {
+          isChatThread: true,
+          onChatDefaultModelSelectionChange: (selection: ModelSelection) => {
+            void persistClientSettingsPatch({ chatDefaultModelSelection: selection });
+          },
+        }
+      : {}),
     model: selectedModel,
     models: selectedProviderModels,
     modelOptions: composerModelOptions?.[selectedInstanceId],

@@ -18,7 +18,7 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import type { EnvironmentId, ServerConfig, SidebarMode } from "@t3tools/contracts";
-import { AsyncResult } from "effect/reactivity";
+import { AsyncResult, Atom } from "effect/reactivity";
 import { msg } from "gt-react-native";
 
 import * as Dialog from "../../components/ui/Dialog";
@@ -59,14 +59,37 @@ function buildMobileChatEnvironmentCandidates(
   }));
 }
 
-export function useMobileSidebarMode(): readonly [SidebarMode, (mode: SidebarMode) => void] {
-  const preferencesResult = useAtomValue(mobilePreferencesAtom);
-  const savePreferences = useAtomCommand(saveMobilePreferences, { reportFailure: false });
-  const mode: SidebarMode = AsyncResult.isSuccess(preferencesResult)
+export const mobileSessionSidebarModeAtom = Atom.make<SidebarMode | null>(null).pipe(
+  Atom.keepAlive,
+  Atom.withLabel("mobile:session-sidebar-mode"),
+);
+
+export function getMobileSidebarMode(): SidebarMode {
+  const sessionMode = appAtomRegistry.get(mobileSessionSidebarModeAtom);
+  if (sessionMode !== null) return sessionMode;
+  const preferencesResult = appAtomRegistry.get(mobilePreferencesAtom);
+  return AsyncResult.isSuccess(preferencesResult)
     ? (preferencesResult.value.sidebarMode ?? "code")
     : "code";
+}
+
+/** Switches the active mobile view without overwriting the saved manual default. */
+export function setMobileSessionSidebarMode(mode: SidebarMode): void {
+  if (appAtomRegistry.get(mobileSessionSidebarModeAtom) === mode) return;
+  appAtomRegistry.set(mobileSessionSidebarModeAtom, mode);
+}
+
+export function useMobileSidebarMode(): readonly [SidebarMode, (mode: SidebarMode) => void] {
+  const sessionMode = useAtomValue(mobileSessionSidebarModeAtom);
+  const preferencesResult = useAtomValue(mobilePreferencesAtom);
+  const savePreferences = useAtomCommand(saveMobilePreferences, { reportFailure: false });
+  const savedMode: SidebarMode = AsyncResult.isSuccess(preferencesResult)
+    ? (preferencesResult.value.sidebarMode ?? "code")
+    : "code";
+  const mode: SidebarMode = sessionMode ?? savedMode;
   const setMode = (nextMode: SidebarMode) => {
-    if (nextMode === mode) return;
+    setMobileSessionSidebarMode(nextMode);
+    if (savedMode === nextMode) return;
     void savePreferences({ sidebarMode: nextMode });
   };
   return [mode, setMode] as const;

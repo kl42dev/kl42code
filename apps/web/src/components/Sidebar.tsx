@@ -290,6 +290,7 @@ import {
   groupChatThreadsByDate,
   isCodeViewThread,
   isDraftInSidebarMode,
+  resolveSidebarModeForListedThread,
   resolveSidebarModeForThread,
   shouldHideScratchProjectInCodeView,
   type ChatThreadClassificationContext,
@@ -1483,29 +1484,26 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const codeListedThreads = listedThreads.filter((thread) =>
     isCodeViewThread(thread, chatClassificationContext),
   );
-  const activeRouteThreadForMode =
-    routeTarget?.kind === "server"
-      ? (threads.find((candidate) => threadShellKey(candidate) === routeThreadKey) ?? null)
-      : routeDraftThread !== null
+  const routeModeResolution =
+    routeTarget?.kind === "server" && routeThreadRef !== null
+      ? resolveSidebarModeForListedThread(routeThreadRef, threads, chatClassificationContext)
+      : routeDraftThread !== null &&
+          projectByKey.has(`${routeDraftThread.environmentId}:${routeDraftThread.projectId}`)
         ? {
-            environmentId: routeDraftThread.environmentId,
-            projectId: routeDraftThread.projectId,
+            listedThreadKey: `draft:${routeDraftIdForRows ?? ""}`,
+            expectedMode: resolveSidebarModeForThread(
+              {
+                environmentId: routeDraftThread.environmentId,
+                projectId: routeDraftThread.projectId,
+              },
+              chatClassificationContext,
+            ),
           }
         : null;
-  const activeRouteProjectLoaded =
-    activeRouteThreadForMode !== null &&
-    projectByKey.has(
-      `${activeRouteThreadForMode.environmentId}:${activeRouteThreadForMode.projectId}`,
-    );
-  const activeRouteModeSyncKey =
-    activeRouteThreadForMode !== null && activeRouteProjectLoaded
-      ? `${routeThreadKey ?? routeDraftIdForRows ?? ""}:${activeRouteThreadForMode.environmentId}:${activeRouteThreadForMode.projectId}`
-      : null;
-  const expectedRouteSidebarMode =
-    activeRouteThreadForMode !== null && activeRouteProjectLoaded
-      ? resolveSidebarModeForThread(activeRouteThreadForMode, chatClassificationContext)
-      : null;
-  useSyncSidebarModeForRoute(activeRouteModeSyncKey, expectedRouteSidebarMode);
+  useSyncSidebarModeForRoute(
+    routeModeResolution?.listedThreadKey ?? null,
+    routeModeResolution?.expectedMode ?? null,
+  );
 
   const scopedProjectGroups = revealWidensScope ? [] : chosenProjectGroups;
   const scopedProjectRefs = scopedProjectGroups.flatMap((project) => project.memberProjectRefs);

@@ -16,7 +16,7 @@ import {
   readLastUsedProjectKey,
   resolveDefaultProjectRef,
 } from "../hooks/useHandleNewThread";
-import { resolveCurrentWebChatEnvironment } from "../hooks/useChatMode";
+import { getSidebarMode, resolveCurrentWebChatEnvironment } from "../hooks/useChatMode";
 import { createScratchProjectActions } from "../hooks/useScratchProject";
 import { getClientSettings } from "../hooks/useSettings";
 import { startNewThreadFromContext } from "../lib/chatThreadActions";
@@ -154,7 +154,7 @@ export function installChatRouteCommands(router: AnyRouter): () => void {
   };
 
   const startNewLocal: CommandHandler = (event) => {
-    if (getClientSettings().sidebarMode === "chat") {
+    if (getSidebarMode() === "chat") {
       startNewChatFromShortcut(event);
       return;
     }
@@ -193,7 +193,7 @@ export function installChatRouteCommands(router: AnyRouter): () => void {
         void scratch.startScratchThread(environmentId);
       },
       "chat.new": (event) => {
-        if (getClientSettings().sidebarMode === "chat") {
+        if (getSidebarMode() === "chat") {
           startNewChatFromShortcut(event);
           return;
         }

@@ -1,6 +1,7 @@
 import type {
   EnvironmentId,
   ProjectId,
+  ScopedThreadRef,
   ServerConfig,
   ServerSettings,
   SidebarMode,
@@ -21,6 +22,7 @@ import { availableScratchWorkspaceRoot } from "../operations/projects.ts";
 import type { EnvironmentProject, EnvironmentThreadShell } from "./models.ts";
 import type { OlderSettledScope } from "./olderSettledThreads.ts";
 import { isScratchProject } from "./projects.ts";
+import { resolveListedAncestorThreadRef } from "./threadShell.ts";
 import { resolveThreadActivityTimestamp, toSortableTimestamp } from "./threadSort.ts";
 
 export interface ChatEnvironmentCandidate {
@@ -316,6 +318,88 @@ export function resolveSidebarModeForThread(
   context: ChatThreadClassificationContext,
 ): SidebarMode {
   return isChatViewThread(thread, context) ? "chat" : "code";
+}
+
+/**
+ * Classifies an open thread by its listed sidebar row (resolving hidden delegated children,
+ * side chats, and subagents to their listed ancestor), returning null until that row and its
+ * project are loaded.
+ */
+export function resolveSidebarModeForListedThread(
+  ref: ScopedThreadRef,
+  threads: ReadonlyArray<
+    Pick<
+      EnvironmentThreadShell,
+      "id" | "environmentId" | "projectId" | "lineage" | "delegatedFrom" | "archivedAt"
+    >
+  >,
+  context: ChatThreadClassificationContext,
+): { readonly listedThreadKey: string; readonly expectedMode: SidebarMode } | null {
+  const ancestorRef = resolveListedAncestorThreadRef(ref, threads);
+  const ancestor = threads.find(
+    (candidate) =>
+      candidate.environmentId === ancestorRef.environmentId &&
+      candidate.id === ancestorRef.threadId,
+  );
+  if (!ancestor) return null;
+  if (
+    !context.projectByKey.has(
+      scopedProjectKey(scopeProjectRef(ancestor.environmentId, ancestor.projectId)),
+    )
+  ) {
+    return null;
+  }
+  return {
+    listedThreadKey: scopedThreadKey(ancestorRef),
+    expectedMode: resolveSidebarModeForThread(ancestor, context),
+  };
+}
+
+export interface SidebarRouteSyncState {
+  readonly routeKey: string;
+  readonly expectedMode: SidebarMode;
+}
+
+export type SidebarRouteSyncDecision =
+  | { readonly action: "reset"; readonly nextSynced: null }
+  | { readonly action: "keep"; readonly nextSynced: SidebarRouteSyncState }
+  | {
+      readonly action: "switch-window";
+      readonly mode: SidebarMode;
+      readonly nextSynced: SidebarRouteSyncState;
+    };
+
+/**
+ * Decides whether a route/partition update should switch this window's sidebar view.
+ * Manual toggles stay intact while the open target and its partition are unchanged; when the
+ * target changes or its partition moves (host connects, Turn into project, Offer Chat toggled),
+ * the window follows the row without writing to persisted settings.
+ */
+export function nextSidebarRouteSyncDecision(
+  lastSynced: SidebarRouteSyncState | null,
+  current: {
+    readonly routeKey: string | null;
+    readonly expectedMode: SidebarMode | null;
+  },
+): SidebarRouteSyncDecision {
+  if (current.routeKey === null || current.expectedMode === null) {
+    return { action: "reset", nextSynced: null };
+  }
+  if (
+    lastSynced !== null &&
+    lastSynced.routeKey === current.routeKey &&
+    lastSynced.expectedMode === current.expectedMode
+  ) {
+    return { action: "keep", nextSynced: lastSynced };
+  }
+  return {
+    action: "switch-window",
+    mode: current.expectedMode,
+    nextSynced: {
+      routeKey: current.routeKey,
+      expectedMode: current.expectedMode,
+    },
+  };
 }
 
 export function isDraftInSidebarMode(
