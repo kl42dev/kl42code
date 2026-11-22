@@ -62,6 +62,7 @@ import * as RuntimePolicy from "./RuntimePolicy.ts";
 import * as RuntimeRequestService from "./RuntimeRequestService.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ThreadLaunchService from "./ThreadLaunchService.ts";
+import * as ThreadInstructions from "./ThreadInstructions.ts";
 import * as ThreadForkService from "./ThreadForkService.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
@@ -422,6 +423,16 @@ export const layer = Layer.mergeAll(
 );
 
 export const layerProduction = Layer.mergeAll(
+  ThreadInstructions.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        ProjectionStore.layer,
+        ProviderAdapterRegistry.layerFromProviderInstanceRegistry,
+        layerProviderSessionManagerProvided,
+        layerRuntimePolicyProvided,
+      ),
+    ),
+  ),
   ProjectSetupService.layer.pipe(
     Layer.provide(layerProjectService),
     Layer.provide(TextGeneration.layer),

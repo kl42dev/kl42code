@@ -1,4 +1,9 @@
 import {
+  ThreadInstructionsReadInput,
+  ThreadInstructionsReadResult,
+  ThreadInstructionsReadError,
+} from "./threadInstructions.ts";
+import {
   ActivePromptCreateSkillInput,
   ActivePromptCreateSkillResult,
   ActivePromptDeleteSkillInput,
@@ -535,6 +540,7 @@ export const WS_METHODS = {
   activePromptsWriteSkill: "activePrompts.writeSkill",
   activePromptsCreateSkill: "activePrompts.createSkill",
   activePromptsDeleteSkill: "activePrompts.deleteSkill",
+  threadInstructionsRead: "thread.instructions.read",
   projectsListEntries: "projects.listEntries",
   projectsListIgnoredFiles: "projects.listIgnoredFiles",
   projectsReadFile: "projects.readFile",
@@ -1747,6 +1753,12 @@ const WsActivePromptsListSkillsRpc = Rpc.make(WS_METHODS.activePromptsListSkills
   error: EnvironmentAuthorizationError,
 });
 
+const WsThreadInstructionsReadRpc = Rpc.make(WS_METHODS.threadInstructionsRead, {
+  payload: ThreadInstructionsReadInput,
+  success: ThreadInstructionsReadResult,
+  error: ThreadInstructionsReadError,
+});
+
 const WsActivePromptsReadSkillRpc = Rpc.make(WS_METHODS.activePromptsReadSkill, {
   payload: ActivePromptReadSkillInput,
   success: ActivePromptReadSkillResult,
@@ -2811,6 +2823,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsActivePromptsWriteSkillRpc,
   WsActivePromptsCreateSkillRpc,
   WsActivePromptsDeleteSkillRpc,
+  WsThreadInstructionsReadRpc,
   WsProjectsCreateNewRpc,
   WsProjectsCreateFromThreadRpc,
   WsProjectsWriteFileRpc,

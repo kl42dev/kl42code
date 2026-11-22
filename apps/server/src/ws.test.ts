@@ -142,6 +142,7 @@ import * as ProviderSessionManager from "./orchestration-v2/ProviderSessionManag
 import * as PullRequestReviewGuideService from "./pullRequest/PullRequestReviewGuideService.ts";
 import * as IssueService from "./issue/IssueService.ts";
 import * as ThreadIssueService from "./orchestration-v2/ThreadIssueService.ts";
+import * as ThreadInstructions from "./orchestration-v2/ThreadInstructions.ts";
 import * as IssueTrackerConnections from "./issue/IssueTrackerConnections.ts";
 import * as PullRequestService from "./pullRequest/PullRequestService.ts";
 import * as PullRequestSyncReactor from "./orchestration-v2/PullRequestSyncReactor.ts";
@@ -900,6 +901,7 @@ const layerUnusedConfigRpcServices = Layer.mergeAll(
   Layer.mock(PullRequestService.PullRequestService)({}),
   Layer.mock(IssueService.IssueService)({}),
   Layer.mock(ThreadIssueService.ThreadIssueService)({}),
+  Layer.mock(ThreadInstructions.ThreadInstructions)({}),
   Layer.mock(IssueTrackerConnections.IssueTrackerConnections)({}),
   Layer.mock(PullRequestSyncReactor.PullRequestSyncReactor)({}),
   Layer.mock(RelayClient.RelayClient)({}),
@@ -1070,7 +1072,7 @@ it.effect.each(["expiry", "unlink", "standalone session revoke"] as const)(
                 label: "Socket test host",
                 platform: { os: "darwin", arch: "arm64" },
                 serverVersion: "0.0.0-test",
-                capabilities: { repositoryIdentity: true },
+                capabilities: { repositoryIdentity: true, threadInstructionsRead: true },
               }),
             }),
           ),
@@ -1232,6 +1234,11 @@ it.effect.each(["expiry", "unlink", "standalone session revoke"] as const)(
       );
       const config = decodeSocketExit(yield* rpc("config", WS_METHODS.serverGetConfig)).exit;
       assert.nestedPropertyVal(config, "value.environment.capabilities.teamHostAccess", 1);
+      assert.nestedPropertyVal(
+        config,
+        "value.environment.capabilities.threadInstructionsRead",
+        true,
+      );
       assert.notNestedProperty(config, "value.directEndpoints");
       assert.notNestedProperty(config, "value.settings.providerInstances.codex.env");
       assert.equal(

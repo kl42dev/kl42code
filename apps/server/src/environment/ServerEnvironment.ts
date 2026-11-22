@@ -251,6 +251,7 @@ export const make = Effect.gen(function* () {
       activePrompts: true,
       activePromptsManage: true,
       activePromptsCatalog: true,
+      threadInstructionsRead: true,
       threadAutoSettlementScope: true,
       threadRestartContinuation: true,
       projectSettingsOverrides: true,

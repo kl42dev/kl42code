@@ -1,7 +1,13 @@
-import type { ProviderInteractionMode } from "@t3tools/contracts";
+import type { ProviderInteractionMode, ThreadInstructionSection } from "@t3tools/contracts";
+import {
+  buildWorkspaceInstructions,
+  PULL_REQUEST_LINKING_INSTRUCTIONS,
+  runtimeInfoText,
+  type T3RuntimeInstructionInput,
+} from "./runtimeInstructions.ts";
 
 // Codex truncates entries over 4,000 bytes; keep each section self-contained and below that limit.
-const T3_CODE_ORCHESTRATION_SECTIONS: ReadonlyArray<string> = [
+const T3_CODE_ORCHESTRATION_SECTIONS = [
   `## T3 Code orchestration
 
 Ordinary coding tasks need no T3 tools.
@@ -23,9 +29,9 @@ Ordinary coding tasks need no T3 tools.
 
 - Answer data with a trend or comparison with a chart and show any visual the user asks for here: pass an HTML file path or inline HTML to \`html_preview\`, then \`html_render\`. A screenshot on disk or a text description doesn't show it. Never start a server for it. Page tools write only on user request. Never use them to show results. Asked for an image to post, send or use elsewhere: a \`.png\` file and its path, never \`html_render\`.
 - Never use \`preview_*\` unasked to verify or show your own edit. Use them when the current request asks for browser work, including recording edits, or names a page or tab. Don't repeat preview calls from an earlier turn. Public pages: web fetch or search unless browser work was asked; then preview tools only, no web fetch. Close a tab you opened before you reply, unless the user asked for it or uses it.`,
-];
+] as const;
 
-export const t3OrchestrationSections = (linkedEnvironmentsEnabled = false): ReadonlyArray<string> =>
+const t3OrchestrationSections = (linkedEnvironmentsEnabled = false): ReadonlyArray<string> =>
   T3_CODE_ORCHESTRATION_SECTIONS.map((section) =>
     linkedEnvironmentsEnabled
       ? section
@@ -35,15 +41,12 @@ export const t3OrchestrationSections = (linkedEnvironmentsEnabled = false): Read
           .join("\n"),
   );
 
-export const t3OrchestrationInstructions = (linkedEnvironmentsEnabled = false) =>
-  `\n\n${t3OrchestrationSections(linkedEnvironmentsEnabled).join("\n\n")}\n`;
-
 export const T3_CODE_ORCHESTRATION_INSTRUCTIONS = `
 
 ${t3OrchestrationSections().join("\n\n")}
 `;
 
-export const T3_CODE_BROWSER_TOOL_INSTRUCTIONS = `
+const T3_CODE_BROWSER_TOOL_INSTRUCTIONS = `
 
 ## T3 Code browser
 
@@ -81,6 +84,29 @@ const T3_CODE_ACP_PLAN_MODE_INSTRUCTIONS = `## T3 Code interaction mode: Plan
 
 Investigate with read-only actions and do not edit files or otherwise execute the implementation. Resolve discoverable facts before asking questions. When the requirements are decision complete, return a concrete implementation plan and do not start implementing it. Treat this mode as active until T3 Code supplies a different interaction-mode instruction.`;
 
+// Claude Code defers MCP tools behind ToolSearch, so the agent only finds
+// t3_background_wait when the system prompt says when to reach for it.
+const CLAUDE_BACKGROUND_WAIT_INSTRUCTIONS = `
+
+### Background work you wait on
+
+To wait for a background command or Monitor you started (tests, a build), call \`t3_background_wait\` with its task ID before you end your turn. Do not mark work you leave running, or PRs. T3 MCP tools are deferred: load one with ToolSearch before you call it.
+`;
+
+// Claude 5.1+ returns text written before a tool call as a progress update, which the API
+// returns only as a summary.
+const CLAUDE_SEND_TO_USER_INSTRUCTIONS = `
+### Text the user must read mid-turn
+
+Text you write before a tool call may reach the user only as a one-line summary. When the user must read something in full before your turn ends, such as a draft, a code block, or what a question you're about to ask refers to, send it with \`send_to_user\`. Put everything else in your final reply.
+`;
+
+const CURSOR_BACKGROUND_WAIT_INSTRUCTIONS =
+  "To wait for a background shell you started (tests, a build), call `t3_background_wait` with its shell ID or pid before you end your turn. It returns at once, and T3 wakes you when the shell exits. Do not mark work you leave running, or PRs.";
+
+const OPENCODE_BACKGROUND_WAIT_INSTRUCTIONS =
+  "To wait for a background shell you started (tests, a build), call `t3_background_wait` with its shell ID before you end your turn. Do not mark work you leave running, or PRs.";
+
 export interface T3AcpInstructionState {
   readonly interactionMode: ProviderInteractionMode;
   readonly hasT3Mcp: boolean;
@@ -91,11 +117,18 @@ export interface T3AcpInstructionState {
 }
 
 /** ACP lacks system/developer fields; inject context on first prompt and tool/mode changes. */
-export function t3AcpPromptWithInstructions(input: {
-  readonly prompt: string;
-  readonly state: T3AcpInstructionState;
-  readonly previousState?: T3AcpInstructionState;
-}): string {
+export function t3AcpPromptWithInstructions(
+  input: {
+    readonly prompt: string;
+    readonly state: T3AcpInstructionState;
+    readonly previousState?: T3AcpInstructionState;
+  },
+  sections = t3InstructionSections({
+    driver: "acpRegistry",
+    ...input.state,
+    device: input.state.hasDeviceTools,
+  }),
+): string {
   // Native slash commands must remain at the start of the prompt.
   if (input.prompt.trimStart().startsWith("/")) return input.prompt;
   if (
@@ -108,63 +141,277 @@ export function t3AcpPromptWithInstructions(input: {
     return input.prompt;
   }
   const instructions = [
-    input.state.interactionMode === "plan"
-      ? T3_CODE_ACP_PLAN_MODE_INSTRUCTIONS
-      : T3_CODE_ACP_DEFAULT_MODE_INSTRUCTIONS,
-    ...(input.state.hasT3Mcp
-      ? [
-          T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim(),
-          ...(input.state.hasDeviceTools ? [T3_CODE_DEVICE_TOOL_INSTRUCTIONS] : []),
-          t3OrchestrationInstructions(input.state.linkedEnvironmentsEnabled).trim(),
-          T3_CODE_ACP_MCP_FALLBACK_INSTRUCTIONS,
-        ]
-      : []),
+    ...sections.filter(({ channel }) => channel === "wrapped-user-prompt").map(({ text }) => text),
     ...(input.state.activePrompts === undefined ? [] : [input.state.activePrompts]),
   ];
   return `<t3_code_instructions>\n${instructions.join("\n\n")}\n</t3_code_instructions>\n\n<user_request>\n${input.prompt}\n</user_request>`;
 }
 
-const orchestrationInstructions = (hasDeviceTools: boolean, linkedEnvironmentsEnabled = false) =>
-  hasDeviceTools
-    ? `${t3OrchestrationInstructions(linkedEnvironmentsEnabled)}\n${T3_CODE_DEVICE_TOOL_INSTRUCTIONS}\n`
-    : t3OrchestrationInstructions(linkedEnvironmentsEnabled);
-
-function prependT3OrchestrationInstructions(prompt: string, instructions: string): string {
-  return `<t3_code_orchestration_instructions>${instructions.trim()}</t3_code_orchestration_instructions>\n\n<user_request>\n${prompt}\n</user_request>`;
-}
-
 /** For providers whose instructions ride on the prompt, so a compacted conversation loses them. */
 export function t3OrchestrationPrompt(input: {
   readonly prompt: string;
-  readonly hasT3Mcp: boolean;
-  readonly hasDeviceTools: boolean;
-  readonly linkedEnvironmentsEnabled?: boolean;
+  readonly sections: ReadonlyArray<InstructionSection>;
   readonly orchestrationDelivered: boolean;
   readonly deviceInstructionsDelivered: boolean;
-  /** Guidance for this provider's own tools, sent until `providerInstructionsDelivered`. */
-  readonly providerInstructions?: string;
-  readonly providerInstructionsDelivered?: boolean;
+  readonly providerInstructionsDelivered: boolean;
 }): string {
-  if (!input.hasT3Mcp) return input.prompt;
-  const instructions = [
-    !input.orchestrationDelivered
-      ? orchestrationInstructions(input.hasDeviceTools, input.linkedEnvironmentsEnabled)
-      : input.hasDeviceTools && !input.deviceInstructionsDelivered
-        ? T3_CODE_DEVICE_TOOL_INSTRUCTIONS
-        : undefined,
-    input.providerInstructionsDelivered === true ? undefined : input.providerInstructions,
-  ].flatMap((part) => (part === undefined ? [] : [part.trim()]));
+  const instructions = input.sections
+    .filter(
+      ({ id, channel }) =>
+        channel === "wrapped-user-prompt" &&
+        (id === "devices"
+          ? !input.orchestrationDelivered || !input.deviceInstructionsDelivered
+          : id === "cursor.background-wait"
+            ? !input.providerInstructionsDelivered
+            : !input.orchestrationDelivered),
+    )
+    .map(({ text }) => text.trim());
   return instructions.length === 0
     ? input.prompt
-    : prependT3OrchestrationInstructions(input.prompt, instructions.join("\n\n"));
+    : `<t3_code_orchestration_instructions>${instructions.join("\n\n")}</t3_code_orchestration_instructions>\n\n<user_request>\n${input.prompt}\n</user_request>`;
 }
 
 export function t3OrchestrationSystemPrompt(
-  hasT3Mcp: boolean,
-  hasDeviceTools: boolean,
-  linkedEnvironmentsEnabled = false,
+  sections: ReadonlyArray<InstructionSection>,
 ): string | undefined {
-  return hasT3Mcp
-    ? orchestrationInstructions(hasDeviceTools, linkedEnvironmentsEnabled)
-    : undefined;
+  const orchestration = sections
+    .filter(({ id }) => id.startsWith("orchestration."))
+    .map(({ text }) => text);
+  if (orchestration.length === 0) return undefined;
+  const devices = sections.find(
+    ({ id, channel }) => id === "devices" && channel !== "system-prompt-append",
+  );
+  return `\n\n${orchestration.join("\n\n")}\n${devices === undefined ? "" : `\n${devices.text}\n`}`;
+}
+
+export function t3RuntimePrompt(sections: ReadonlyArray<InstructionSection>): string {
+  return sections
+    .filter(
+      ({ id, channel }) =>
+        id === "runtime-info" ||
+        id === "workspace-folders" ||
+        (id === "pull-request-linking" && channel !== "session-system-prompt-append"),
+    )
+    .map(({ text }) => text)
+    .join("\n\n");
+}
+
+type InstructionSection = Omit<ThreadInstructionSection, "utf8Bytes">;
+type InstructionChannel = InstructionSection["channel"];
+type InstructionCondition = InstructionSection["conditions"][number];
+
+export interface T3InstructionOverrides {
+  readonly openCodeGeneration?: "v1" | "v2";
+  readonly mcpUnavailable?: boolean;
+  readonly sessionPullRequestLinking?: boolean;
+  readonly acpHarness?: string;
+  readonly model?: string | undefined;
+  readonly reasoningEffort?: string | undefined;
+}
+
+interface T3InstructionInput extends T3InstructionOverrides {
+  readonly driver: string;
+  readonly hasT3Mcp?: boolean;
+  readonly browser?: boolean;
+  readonly device?: boolean;
+  readonly linkedEnvironmentsEnabled?: boolean | undefined;
+  readonly interactionMode?: ProviderInteractionMode;
+  readonly modelName?: string | undefined;
+  readonly runtimePolicy?: T3RuntimeInstructionInput["runtimePolicy"];
+}
+
+const orchestrationIds = [
+  "orchestration.core",
+  "orchestration.threads",
+  "orchestration.preview",
+] as const;
+const acpHarnesses: Readonly<Record<string, string | undefined>> = {
+  antigravity: "Antigravity",
+  grok: "Grok",
+  kiro: "Kiro",
+  fx: "fx",
+  acpRegistry: "acpRegistry",
+};
+
+export function t3InstructionSections(
+  input: T3InstructionInput,
+): ReadonlyArray<InstructionSection> {
+  const sections: Array<InstructionSection> = [];
+  const mcp = input.hasT3Mcp === true && input.mcpUnavailable !== true;
+  const devices = mcp && input.device === true;
+  const add = (
+    id: InstructionSection["id"],
+    channel: InstructionChannel,
+    text: string,
+    ...conditions: Array<InstructionCondition>
+  ) => sections.push({ id, channel, text, conditions });
+  const orchestration = (channel: InstructionChannel) => {
+    if (!mcp) return;
+    t3OrchestrationSections(input.linkedEnvironmentsEnabled).forEach((text, index) => {
+      const id = orchestrationIds[index]!;
+      add(
+        id,
+        channel,
+        text,
+        "t3-mcp",
+        ...(id === "orchestration.threads" && input.linkedEnvironmentsEnabled === true
+          ? ["linkedEnvironmentsEnabled" as const]
+          : []),
+      );
+    });
+  };
+  const device = (channel: InstructionChannel, toolSearch = false) => {
+    if (devices) {
+      add(
+        "devices",
+        channel,
+        toolSearch
+          ? T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH
+          : T3_CODE_DEVICE_TOOL_INSTRUCTIONS,
+        "t3-mcp",
+        "enableDeviceSupport",
+        "enableAgentDeviceAccess",
+      );
+    }
+  };
+  const linking = (channel: InstructionChannel, ...conditions: Array<InstructionCondition>) =>
+    add("pull-request-linking", channel, PULL_REQUEST_LINKING_INSTRUCTIONS, ...conditions);
+  const workspace = (channel: InstructionChannel) => {
+    const text =
+      input.runtimePolicy === undefined ? "" : buildWorkspaceInstructions(input.runtimePolicy);
+    if (text !== "") add("workspace-folders", channel, text, "workspace-folders");
+  };
+  const runtime = (harness: string, channel: InstructionChannel) => {
+    add(
+      "runtime-info",
+      channel,
+      runtimeInfoText({
+        harness,
+        model: harness === "Claude Code" ? undefined : input.model,
+        modelName: input.driver === "codex" ? input.modelName : undefined,
+        reasoningEffort:
+          input.driver === "codex" || input.driver === "muse" ? input.reasoningEffort : undefined,
+      }),
+      input.driver === "codex" ? "t3-mcp" : "always",
+    );
+    if (input.sessionPullRequestLinking !== true) {
+      linking(channel, input.driver === "codex" ? "t3-mcp" : "always");
+    }
+    if (input.driver !== "codex") workspace(channel);
+  };
+  const acpHarness =
+    input.acpHarness ??
+    (Object.hasOwn(acpHarnesses, input.driver) ? acpHarnesses[input.driver] : undefined);
+  if (acpHarness !== undefined) {
+    if (input.sessionPullRequestLinking === true)
+      linking("session-system-prompt-append", "provider");
+    const channel = "wrapped-user-prompt";
+    const plan = input.interactionMode === "plan";
+    add(
+      "acp.interaction-mode",
+      channel,
+      plan ? T3_CODE_ACP_PLAN_MODE_INSTRUCTIONS : T3_CODE_ACP_DEFAULT_MODE_INSTRUCTIONS,
+      "provider",
+      plan ? "interaction-mode.plan" : "interaction-mode.default",
+    );
+    if (mcp) {
+      add("browser", channel, T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim(), "provider", "t3-mcp");
+      device(channel);
+      orchestration(channel);
+      add("acp.mcp-fallback", channel, T3_CODE_ACP_MCP_FALLBACK_INSTRUCTIONS, "provider", "t3-mcp");
+    }
+    runtime(acpHarness, "prompt-text-block");
+    return sections;
+  }
+  switch (input.driver) {
+    case "claude":
+    case "omlx": {
+      const channel = "system-prompt-append";
+      runtime("Claude Code", channel);
+      orchestration(channel);
+      if (mcp) {
+        add(
+          "claude.background-wait",
+          channel,
+          CLAUDE_BACKGROUND_WAIT_INSTRUCTIONS,
+          "provider",
+          "t3-mcp",
+        );
+        add("claude.send-to-user", channel, CLAUDE_SEND_TO_USER_INSTRUCTIONS, "provider", "t3-mcp");
+        device(channel, true);
+        if (devices)
+          add(
+            "claude.subagent-devices",
+            "subagent-context",
+            T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH,
+            "provider",
+            "t3-mcp",
+            "enableDeviceSupport",
+            "enableAgentDeviceAccess",
+          );
+      }
+      break;
+    }
+    case "codex": {
+      const channel = "additional-context";
+      if (mcp) {
+        orchestration(channel);
+        runtime("Codex", channel);
+        if (input.browser === true)
+          add(
+            "browser",
+            channel,
+            T3_CODE_BROWSER_TOOL_INSTRUCTIONS,
+            "t3-mcp",
+            "enableAgentBrowserAccess",
+          );
+        device(channel);
+      }
+      workspace(channel);
+      break;
+    }
+    case "opencode": {
+      if (input.openCodeGeneration === "v2") {
+        const channel = "session-instructions";
+        runtime("OpenCode", channel);
+        orchestration(channel);
+        device(channel);
+        if (mcp)
+          add(
+            "opencode.background-wait",
+            channel,
+            OPENCODE_BACKGROUND_WAIT_INSTRUCTIONS,
+            "provider",
+            "t3-mcp",
+          );
+      } else {
+        orchestration("prompt-system");
+        device("prompt-system");
+        runtime("OpenCode", "prompt-system");
+      }
+      break;
+    }
+    case "cursor":
+      orchestration("wrapped-user-prompt");
+      device("wrapped-user-prompt");
+      if (mcp)
+        add(
+          "cursor.background-wait",
+          "wrapped-user-prompt",
+          CURSOR_BACKGROUND_WAIT_INSTRUCTIONS,
+          "provider",
+          "t3-mcp",
+        );
+      runtime("Cursor", "appended-user-prompt");
+      break;
+    case "muse":
+      runtime("Muse Code", "prompt-text-block");
+      break;
+    case "omp":
+    case "pi":
+      orchestration("extension-system-prompt");
+      if (mcp && input.driver === "pi") linking("extension-system-prompt", "provider", "t3-mcp");
+      break;
+  }
+  return sections;
 }

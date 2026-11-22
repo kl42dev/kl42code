@@ -67,8 +67,11 @@ import * as OpenCode2Server from "./OpenCode2Server.ts";
 import * as OpenCodeRuntime from "../OpenCodeRuntime.ts";
 import { readableProviderErrorMessage } from "../providerErrorMessage.ts";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
-import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
-import { t3OrchestrationSystemPrompt } from "@t3tools/provider-core/server/orchestrationInstructions";
+import {
+  t3InstructionSections,
+  t3OrchestrationSystemPrompt,
+  t3RuntimePrompt,
+} from "@t3tools/provider-core/server/orchestrationInstructions";
 import { SKILL_MENTION_PATTERN } from "@t3tools/shared/composerInlineTokens";
 import { HTML_RENDER_TOOL_NAME } from "@t3tools/shared/htmlRender";
 import { htmlRenderFromToolItem } from "@t3tools/shared/toolOutput";
@@ -391,6 +394,7 @@ interface ThreadState {
   mcp:
     | { readonly name: string; readonly directory: string; readonly credential: string }
     | undefined;
+  mcpRegistrationFailed: boolean;
   instructions: string | undefined;
 }
 
@@ -953,6 +957,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       stoppedChildren: new Set(),
       strandedSteers: new Set(),
       externalPrompts: new Map(),
+      mcpRegistrationFailed: false,
       mcp: undefined,
       instructions: undefined,
     });
@@ -4428,20 +4433,20 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           yield* Effect.sleep(MCP_TOOL_RELOAD_SETTLE);
         }
       }
+      state.mcpRegistrationFailed = wanted !== undefined && !mcpAvailable;
+      const sections = t3InstructionSections({
+        driver: "opencode",
+        openCodeGeneration: "v2",
+        hasT3Mcp: mcpAvailable,
+        device: mcpSession?.capabilities?.has("device") === true,
+        linkedEnvironmentsEnabled: mcpSession?.linkedEnvironmentsEnabled,
+        model: turnInput.modelSelection.model,
+        runtimePolicy: turnInput.runtimePolicy,
+      });
       const instructions = [
-        buildRuntimeInstructions({
-          harness: "OpenCode",
-          model: turnInput.modelSelection.model,
-          runtimePolicy: turnInput.runtimePolicy,
-        }),
-        t3OrchestrationSystemPrompt(
-          mcpAvailable,
-          mcpSession?.capabilities?.has("device") === true,
-          mcpSession?.linkedEnvironmentsEnabled ?? false,
-        ),
-        mcpAvailable
-          ? "To wait for a background shell you started (tests, a build), call `t3_background_wait` with its shell ID before you end your turn. Do not mark work you leave running, or PRs."
-          : undefined,
+        t3RuntimePrompt(sections),
+        t3OrchestrationSystemPrompt(sections),
+        sections.find(({ id }) => id === "opencode.background-wait")?.text,
         turnInput.activePrompts,
       ]
         .filter((part) => part !== undefined && part.length > 0)
@@ -4769,6 +4774,16 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       instanceId,
       driver,
       providerSessionId: input.providerSessionId,
+      readInstructionOverrides: (_selection, threadId) =>
+        Effect.sync(() => {
+          const state = [...threads.values()].find(
+            ({ providerThread }) => providerThread.appThreadId === threadId,
+          );
+          return {
+            openCodeGeneration: "v2",
+            mcpUnavailable: connection.external || state?.mcpRegistrationFailed === true,
+          };
+        }),
       get providerSession() {
         return session;
       },

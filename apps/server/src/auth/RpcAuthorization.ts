@@ -369,6 +369,7 @@ const viewerMethods = new Set<string>([
   ORCHESTRATION_V2_WS_METHODS.getWorktreeThreadIds,
   ORCHESTRATION_V2_WS_METHODS.getOlderSettledThreads,
   ORCHESTRATION_V2_WS_METHODS.getThreadProjection,
+  WS_METHODS.threadInstructionsRead,
   ORCHESTRATION_V2_WS_METHODS.getTurnItem,
   ORCHESTRATION_V2_WS_METHODS.getTurnDiff,
   ORCHESTRATION_V2_WS_METHODS.getFullThreadDiff,

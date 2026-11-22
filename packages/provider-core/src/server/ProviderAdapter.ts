@@ -1,3 +1,4 @@
+import type { T3InstructionOverrides } from "./orchestrationInstructions.ts";
 import type { OrchestrationV2NativeChildWork } from "@t3tools/contracts";
 import type { OrchestrationV2HistoricalMessage } from "@t3tools/contracts";
 import {
@@ -801,7 +802,13 @@ export type ProviderAdapterV2SubagentOutcome = {
   readonly result: OrchestrationV2Subagent["result"];
 };
 
+type ReadInstructionOverrides = (
+  modelSelection: ModelSelection,
+  threadId: ThreadId,
+) => Effect.Effect<T3InstructionOverrides>;
+
 export interface ProviderAdapterV2SessionRuntime {
+  readonly readInstructionOverrides?: ReadInstructionOverrides;
   readonly instanceId: ProviderInstanceId;
   readonly driver: ProviderDriverKind;
   readonly providerSessionId: ProviderSessionId;
@@ -939,6 +946,7 @@ export class ProviderAdapterV2 extends Context.Service<
     readonly checksVersionAtHandshake?: boolean;
     /** The environment this instance launches its provider with, when it is not the server's. */
     readonly launchEnvironment?: NodeJS.ProcessEnv;
+    readonly readInstructionOverrides?: ReadInstructionOverrides;
     readonly readCapabilityInventory?: (cwd: string) => Effect.Effect<ProviderCapabilityInventory>;
     readonly getCapabilities: () => Effect.Effect<
       OrchestrationV2ProviderCapabilities,

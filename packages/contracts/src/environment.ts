@@ -126,6 +126,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   activePromptsManage: Schema.optionalKey(Schema.Boolean),
   /** Serves `activePrompts.listSkills` and resolves a pin from any provider's copy. */
   activePromptsCatalog: Schema.optionalKey(Schema.Boolean),
+  /** Serves `thread.instructions.read`. */
+  threadInstructionsRead: Schema.optionalKey(Schema.Boolean),
   threadAutoSettlementScope: Schema.optionalKey(Schema.Boolean),
   threadRestartContinuation: Schema.optionalKey(Schema.Boolean),
   projectSettingsOverrides: Schema.optionalKey(Schema.Boolean),
