@@ -6552,6 +6552,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   : yield* applyContextPolicyNegotiation(knownProviderThread);
               const providerThread: OrchestrationV2ProviderThread = {
                 ...thread,
+                // The settled turn's snapshot is still cached as active; no turn runs now.
+                ...(context === null && thread.status === "active"
+                  ? { status: "idle" as const }
+                  : {}),
                 contextUsage: stripAcpContextPolicyMeasurement(
                   stateEvent._tag === "UsageUpdated"
                     ? stateEvent.usage
