@@ -540,6 +540,8 @@ export const OrchestrationV2AppThread = Schema.Struct({
   tags: Schema.optional(StoredThreadTags),
   /** Skill names whose instructions apply to every later turn (Labs: Active prompts). Absent means none. */
   activePromptSkills: Schema.optional(StoredActivePromptSkills),
+  /** A reset dropped an explicit override, so its conversation may still hold earlier prompts. */
+  activePromptsReset: Schema.optional(Schema.Boolean),
   lastVisitedAt: Schema.NullOr(Schema.DateTimeUtc).pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
