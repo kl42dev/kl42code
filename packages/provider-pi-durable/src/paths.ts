@@ -35,7 +35,7 @@ export function statPath(path: string) {
   }
 }
 
-function checkDirectory(path: string, privateMode: boolean, create = false): boolean {
+function checkPrivateDirectory(path: string, create = false): boolean {
   if (create) {
     try {
       NodeFS.mkdirSync(path, { mode: 0o700 });
@@ -45,14 +45,21 @@ function checkDirectory(path: string, privateMode: boolean, create = false): boo
   }
   const stat = statPath(path);
   if (stat === undefined) return false;
-  if (
-    !stat.isDirectory() ||
-    stat.uid !== uid() ||
-    (privateMode ? (stat.mode & 0o777) !== 0o700 : (stat.mode & 0o022) !== 0)
-  ) {
+  if (!stat.isDirectory() || stat.uid !== uid() || (stat.mode & 0o777) !== 0o700) {
     throw new HostError({ code: "unsafe-path" });
   }
   return true;
+}
+
+function checkAncestor(path: string) {
+  const stat = statPath(path);
+  if (
+    !stat?.isDirectory() ||
+    (stat.uid !== uid() && stat.uid !== 0) ||
+    ((stat.mode & 0o002) !== 0 && (stat.mode & 0o1000) === 0)
+  ) {
+    throw new HostError({ code: "unsafe-path" });
+  }
 }
 
 // SQLite leases are restricted to ext, XFS, Btrfs, tmpfs, OverlayFS and ZFS on Linux.
@@ -80,12 +87,15 @@ function canonicalRoots(input: HostRootPaths): HostRootPaths {
   ) {
     throw new HostError({ code: "unsafe-path" });
   }
-  checkDirectory(baseDir, false);
-  let stateDir = baseDir;
-  for (const segment of relative.split(NodePath.sep)) {
-    stateDir = NodePath.join(stateDir, segment);
-    if (!checkDirectory(stateDir, false)) throw new HostError({ code: "unsafe-path" });
+  const stateDir = NodePath.join(baseDir, relative);
+  let ancestor = NodePath.dirname(stateDir);
+  for (;;) {
+    checkAncestor(ancestor);
+    const parent = NodePath.dirname(ancestor);
+    if (parent === ancestor) break;
+    ancestor = parent;
   }
+  if (!checkPrivateDirectory(stateDir)) throw new HostError({ code: "unsafe-path" });
   requireLocal(stateDir);
   return { baseDir, stateDir };
 }
@@ -128,9 +138,9 @@ export function resolveHostPaths(input: HostRootPaths, instanceId: ProviderInsta
 export type HostPaths = ReturnType<typeof resolveHostPaths>;
 
 function checkPrivateTree(parent: string, child: string, create: boolean): boolean {
-  if (!checkDirectory(parent, true, create)) return false;
+  if (!checkPrivateDirectory(parent, create)) return false;
   requireLocal(parent);
-  if (!checkDirectory(child, true, create)) return false;
+  if (!checkPrivateDirectory(child, create)) return false;
   requireLocal(child);
   return true;
 }
@@ -238,13 +248,13 @@ export function listHostInstances(input: HostRootPaths) {
   if (!hostSupported) return [];
   const roots = canonicalRoots(input);
   const root = NodePath.join(roots.stateDir, PI_DURABLE_CONTROL_DIRECTORY);
-  if (!checkDirectory(root, true)) return [];
+  if (!checkPrivateDirectory(root)) return [];
   const found: ProviderInstanceId[] = [];
   for (const name of NodeFS.readdirSync(root)) {
     if (!/^[a-zA-Z0-9_-]{16}$/.test(name)) continue;
     try {
       const directory = NodePath.join(root, name);
-      if (!checkDirectory(directory, true)) continue;
+      if (!checkPrivateDirectory(directory)) continue;
       const record = readRecord(NodePath.join(directory, HOST_RECORD_NAME));
       if (record === undefined) continue;
       const paths = resolveHostPaths(roots, record.instanceId);
