@@ -212,6 +212,7 @@ export const piStaticCapabilities = ProviderAdapter.makeStaticProviderCapabiliti
       costSource: "none",
     },
     instructions: { channel: "system" },
+    // Pi's context-files documentation names AGENTS.md as a harness default.
     contextFiles: { names: ["AGENTS.md"] },
   },
 );

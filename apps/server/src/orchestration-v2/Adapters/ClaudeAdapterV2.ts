@@ -676,6 +676,7 @@ export const claudeStaticCapabilities = ProviderAdapter.makeStaticProviderCapabi
       costSource: "none",
     },
     instructions: { channel: "system" },
+    // Claude Code memory documentation names CLAUDE.md as the harness default.
     contextFiles: { names: ["CLAUDE.md"] },
     tools: { introspection: "mcp" },
     skills: {
