@@ -185,6 +185,10 @@ contextBridge.exposeInMainWorld("desktopBridge", {
   getConnectionCatalog: () => ipcRenderer.invoke(IpcChannels.GET_CONNECTION_CATALOG_CHANNEL),
   setConnectionCatalog: (catalog) =>
     ipcRenderer.invoke(IpcChannels.SET_CONNECTION_CATALOG_CHANNEL, catalog),
+  getWsConnectSession: (origin) =>
+    ipcRenderer.invoke(IpcChannels.GET_WS_CONNECT_SESSION_CHANNEL, origin),
+  setWsConnectSession: (input) =>
+    ipcRenderer.invoke(IpcChannels.SET_WS_CONNECT_SESSION_CHANNEL, input),
   discoverSshHosts: () => ipcRenderer.invoke(IpcChannels.DISCOVER_SSH_HOSTS_CHANNEL),
   resolveSshHost: (alias) => ipcRenderer.invoke(IpcChannels.RESOLVE_SSH_HOST_CHANNEL, alias),
   ensureSshEnvironment: async (target, options) =>

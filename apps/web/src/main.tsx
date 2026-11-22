@@ -16,6 +16,7 @@ const router = startAppServices();
 
 if (wsConnectController) {
   const { refreshSession } = wsConnectController;
+  void refreshSession();
   window.addEventListener("focus", () => void refreshSession());
 }
 

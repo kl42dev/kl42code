@@ -44,8 +44,10 @@ config is present. Only the origin belongs in build configuration.
 
 Open **Settings → Connections → WS Connect** on web, desktop or mobile. Sign in with an account
 created by the installation administrator. **Settings → Connections → Library** then opens that
-account's Private Library in the Connect registry. Web and desktop require signing in again
-after a reload. Mobile saves its token in the device's secure storage.
+account's Private Library in the Connect registry. The browser client keeps its token in memory and
+requires signing in again after a reload. Desktop saves its token in the operating system's secure
+storage (falling back to memory only when secure storage is unavailable), and mobile saves its
+token in the device's secure storage.
 
 ## CLI OAuth application
 

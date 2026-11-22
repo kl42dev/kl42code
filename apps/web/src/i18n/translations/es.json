@@ -12193,6 +12193,7 @@
   "e3f8a9f162782583": "Usuario creado.",
   "8ad84265b5711f2b": "Estado del usuario actualizado.",
   "61bbdd3f189ad7a8": "Contraseña restablecida.",
+  "884058f5c1e3458f": "No se pudo actualizar el almacenamiento seguro de la sesión en este dispositivo.",
   "eb61b42f989896b8": "{domains} y {last}",
   "fa338b04cd05c0cf": "{count, plural, one {{domains} y {count} más} other {{domains} y {count} más}}",
   "f37c0766ca212865": "Bajo",

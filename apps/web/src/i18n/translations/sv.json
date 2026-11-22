@@ -12206,6 +12206,7 @@
   "e3f8a9f162782583": "Användaren har skapats.",
   "8ad84265b5711f2b": "Användarens status har uppdaterats.",
   "61bbdd3f189ad7a8": "Lösenordet har återställts.",
+  "884058f5c1e3458f": "Det gick inte att uppdatera den säkra sessionslagringen på enheten.",
   "eb61b42f989896b8": "{domains} och {last}",
   "fa338b04cd05c0cf": "{count, plural, one {{domains} och {count} till} other {{domains} och {count} till}}",
   "f37c0766ca212865": "Låg",

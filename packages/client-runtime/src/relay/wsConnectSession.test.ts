@@ -395,4 +395,72 @@ describe("WS Connect account session", () => {
     expect(relaySession()).toBeNull();
     expect(state()).toMatchObject({ account: null, error: "sessionExpired" });
   });
+
+  it("clears a refused restored token on startup without treating the user as signed in", async () => {
+    const storage = {
+      load: vi.fn(async () => firstToken),
+      save: vi.fn(async (_token: string | null) => undefined),
+    };
+    const { controller, fetch, state, relaySession } = fixture(storage);
+    fetch.mockResolvedValueOnce(error(401));
+
+    await controller.refreshSession();
+
+    expect(state()).toMatchObject({ account: null, error: "sessionExpired" });
+    expect(relaySession()).toBeNull();
+    expect(storage.save).toHaveBeenCalledWith(null);
+
+    // After clearing, further refreshes do not re-read storage or contact the relay.
+    await controller.refreshSession();
+    expect(storage.load).toHaveBeenCalledTimes(1);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps a stored token across transient restore errors and clears it on sign-out, password rotation, or account disable", async () => {
+    const storage = {
+      load: vi.fn(async () => firstToken),
+      save: vi.fn(async (_token: string | null) => undefined),
+    };
+    const { controller, fetch, state, relaySession } = fixture(storage);
+    fetch
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce(Response.json({ account: admin, expiresAt }))
+      .mockResolvedValueOnce(auth(admin, secondToken));
+
+    // Offline restore stays signed out without wiping the stored token.
+    await controller.refreshSession();
+    expect(state().account).toBeNull();
+    expect(relaySession()).toBeNull();
+    expect(storage.save).not.toHaveBeenCalled();
+
+    // Once reachable, restore signs in.
+    await controller.refreshSession();
+    expect(state().account).toEqual(admin);
+    expect(relaySession()?.accountId).toBe(admin.userId);
+
+    // Password change replaces the persisted token with the rotated token.
+    await controller.changePassword({
+      currentPassword: credentials.password,
+      newPassword: "new-rotated-password",
+    });
+    expect(storage.save).toHaveBeenLastCalledWith(secondToken);
+
+    // Revocation (for example, an admin disabling the account) clears persisted storage.
+    const activeRelay = relaySession();
+    if (activeRelay?.kind === "ws-connect") activeRelay.onUnauthorized(secondToken);
+    await Promise.resolve();
+    expect(state()).toMatchObject({ account: null, error: "sessionExpired" });
+    expect(relaySession()).toBeNull();
+    expect(storage.save).toHaveBeenLastCalledWith(null);
+
+    // Sign-out clears persisted storage even if the relay logout request fails.
+    fetch
+      .mockResolvedValueOnce(auth(admin, firstToken))
+      .mockRejectedValueOnce(new Error("logout offline"));
+    await controller.signIn(credentials);
+    expect(storage.save).toHaveBeenLastCalledWith(firstToken);
+    await controller.signOut();
+    expect(state()).toMatchObject({ account: null, error: "logoutFailed" });
+    expect(storage.save).toHaveBeenLastCalledWith(null);
+  });
 });

@@ -315,6 +315,11 @@ function AccountStatus({ state }: { readonly state: WsConnectAccountState }) {
       <div role="status" className="text-sm text-muted-foreground empty:hidden">
         {state.pending ? gt("Working…") : state.notice ? notices[state.notice] : null}
       </div>
+      {state.storageFailed ? (
+        <p role="status" className="text-sm text-muted-foreground">
+          {gt("Could not update secure session storage on this device.")}
+        </p>
+      ) : null}
     </>
   );
 }
