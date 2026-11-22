@@ -50,7 +50,7 @@ export function summarizeThreadContextFiles(
   for (const file of files) {
     if (file.skipped) {
       skippedCount += 1;
-    } else if (file.applicability === "conditional") {
+    } else if (file.applicability !== "expected") {
       conditionalCount += 1;
     } else {
       expectedCount += 1;

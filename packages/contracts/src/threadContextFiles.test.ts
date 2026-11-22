@@ -2,6 +2,7 @@ import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 import { ExecutionEnvironmentDescriptor } from "./environment.ts";
 import {
+  THREAD_CONTEXT_FILE_APPLICABILITIES,
   THREAD_CONTEXT_FILE_SCOPES,
   THREAD_CONTEXT_FILE_SKIP_REASONS,
   ThreadContextFilesListError,
@@ -17,7 +18,7 @@ const decodeDescriptor = Schema.decodeUnknownSync(ExecutionEnvironmentDescriptor
 const knownFile = {
   path: "/repo/AGENTS.md",
   scope: THREAD_CONTEXT_FILE_SCOPES[3],
-  applicability: "expected",
+  applicability: THREAD_CONTEXT_FILE_APPLICABILITIES[0],
   sizeBytes: 42,
   truncated: false,
   skipped: false,
@@ -56,6 +57,10 @@ describe("threadContextFiles contract compatibility", () => {
 
   it.each([
     ["scope", { ...knownResult, files: [{ ...knownFile, scope: "future-scope" }] }],
+    [
+      "applicability",
+      { ...knownResult, files: [{ ...knownFile, applicability: "future-applicability" }] },
+    ],
     [
       "skipReason",
       {

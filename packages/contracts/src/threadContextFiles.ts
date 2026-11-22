@@ -14,15 +14,15 @@ export const THREAD_CONTEXT_FILE_SKIP_REASONS = [
 ] as const;
 export type ThreadContextFileSkipReason = (typeof THREAD_CONTEXT_FILE_SKIP_REASONS)[number];
 
-const ThreadContextFileApplicability = Schema.Literals(["expected", "conditional"]);
-export type ThreadContextFileApplicability = typeof ThreadContextFileApplicability.Type;
+export const THREAD_CONTEXT_FILE_APPLICABILITIES = ["expected", "conditional"] as const;
+export type ThreadContextFileApplicability = (typeof THREAD_CONTEXT_FILE_APPLICABILITIES)[number];
 
 const ThreadContextFileEntry = Schema.Struct({
   path: Schema.String,
   /** Open string on the wire so older clients accept scopes added by newer servers. */
   scope: Schema.String,
-  /** Conditional candidates depend on harness settings or runtime policy not evaluated here. */
-  applicability: ThreadContextFileApplicability,
+  /** Open string on the wire. Conditional candidates depend on harness settings or runtime policy. */
+  applicability: Schema.String,
   sizeBytes: Schema.NullOr(NonNegativeInt),
   truncated: Schema.Boolean,
   skipped: Schema.Boolean,

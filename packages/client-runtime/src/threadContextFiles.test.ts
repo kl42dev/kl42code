@@ -111,10 +111,15 @@ describe("thread context files", () => {
           refreshing: false,
         }),
       );
-      expect(summarizeThreadContextFiles(answer.files)).toEqual({
-        count: 3,
+      expect(
+        summarizeThreadContextFiles([
+          ...answer.files,
+          { ...answer.files[0]!, applicability: "future-applicability" },
+        ]),
+      ).toEqual({
+        count: 4,
         expectedCount: 1,
-        conditionalCount: 1,
+        conditionalCount: 2,
         skippedCount: 1,
         truncatedCount: 1,
         expectedBytes: 240,
