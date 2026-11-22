@@ -287,6 +287,113 @@ fi
   }
 });
 
+it.for(["relative path", "missing parent", "unwritable parent"] as const)(
+  "rejects a restore key path with a $0 before decrypting",
+  (kind, context) => {
+    if (kind === "unwritable parent" && process.getuid?.() === 0) {
+      return context.skip("A privileged process can write the test directory.");
+    }
+    const directory = NodeFS.mkdtempSync(NodePath.join("/tmp", "ws-connect-key-path-"));
+    try {
+      for (const name of ["archive", "identity"])
+        NodeFS.writeFileSync(NodePath.join(directory, name), "");
+      for (const name of ["pg_restore", "psql"]) {
+        NodeFS.writeFileSync(NodePath.join(directory, name), "#!/bin/sh\nexit 1\n", {
+          mode: 0o700,
+        });
+      }
+      NodeFS.writeFileSync(
+        NodePath.join(directory, "age"),
+        '#!/bin/sh\n: > "$AGE_MARKER"\nexit 1\n',
+        { mode: 0o700 },
+      );
+      const parent = NodePath.join(directory, "key-parent");
+      if (kind === "unwritable parent") NodeFS.mkdirSync(parent, { mode: 0o500 });
+      const marker = NodePath.join(directory, "age-called");
+      const result = command(
+        backupScript,
+        [
+          "restore",
+          NodePath.join(directory, "archive"),
+          "--identity-file",
+          NodePath.join(directory, "identity"),
+        ],
+        {
+          ...fixtureEnv,
+          PATH: `${directory}${NodePath.delimiter}${fixtureEnv.PATH}`,
+          TMPDIR: directory,
+          AGE_MARKER: marker,
+          WS_CONNECT_TEAM_HOST_SIGNING_KEY_FILE:
+            kind === "relative path" ? "key.pem" : NodePath.join(parent, "key.pem"),
+        },
+      );
+      expect(result.status).toBe(1);
+      expect(NodeFS.existsSync(marker), result.stderr).toBe(false);
+      expect(result.stderr).toContain(
+        kind === "relative path" ? "to an absolute path" : "directory must exist and be writable",
+      );
+    } finally {
+      NodeFS.rmSync(directory, { recursive: true, force: true });
+    }
+  },
+);
+
+it("cleans private backup staging when only the script receives SIGTERM", async (context) => {
+  const directory = NodeFS.mkdtempSync(NodePath.join("/tmp", "ws-connect-signal-"));
+  const scratch = NodePath.join(directory, "scratch");
+  const archives = NodePath.join(directory, "archives");
+  NodeFS.mkdirSync(scratch);
+  NodeFS.mkdirSync(archives);
+  const recipient = NodePath.join(directory, "recipient");
+  NodeFS.writeFileSync(recipient, "fixture recipient\n");
+  for (const name of ["age", "pg_dump", "psql"]) {
+    NodeFS.writeFileSync(NodePath.join(directory, name), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  }
+  NodeFS.writeFileSync(
+    NodePath.join(directory, "node"),
+    "#!/bin/sh\nprintf 'fixture helper started\\n'\nIFS= read -r ignored\n",
+    { mode: 0o700 },
+  );
+  const script = NodeChildProcess.spawn(
+    backupScript,
+    ["backup", "--recipient-file", recipient, "--output-dir", archives],
+    {
+      env: {
+        ...fixtureEnv,
+        PATH: `${directory}${NodePath.delimiter}${fixtureEnv.PATH}`,
+        TMPDIR: scratch,
+      },
+      stdio: ["pipe", "pipe", "ignore"],
+    },
+  );
+  const closed = new Promise<[number | null, NodeJS.Signals | null]>((resolve, reject) => {
+    script.once("error", reject);
+    script.once("close", (code, signal) => resolve([code, signal]));
+  });
+  context.onTestFinished(async () => {
+    try {
+      script.stdin.end();
+      await closed;
+    } finally {
+      NodeFS.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+  const lines = NodeReadline.createInterface({ input: script.stdout });
+  const started = new Promise<string>((resolve) => lines.once("line", resolve));
+  expect(await Promise.race([started, closed.then(() => undefined)])).toBe(
+    "fixture helper started",
+  );
+  for (const parent of [scratch, archives]) {
+    const entries = NodeFS.readdirSync(parent);
+    expect(entries).toHaveLength(1);
+    expect(NodeFS.statSync(NodePath.join(parent, entries[0]!)).mode & 0o777).toBe(0o700);
+  }
+  expect(script.kill("SIGTERM")).toBe(true);
+  expect(await closed).toEqual([143, null]);
+  expect(NodeFS.readdirSync(scratch)).toEqual([]);
+  expect(NodeFS.readdirSync(archives)).toEqual([]);
+});
+
 function startPostgres(cluster: string, directory: string) {
   const server = NodeChildProcess.spawn(
     "postgres",

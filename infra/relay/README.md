@@ -140,8 +140,9 @@ It requires `expect` and an owner-only file containing one passphrase line. Veri
 offline. Before restoring, stop the relay and point `WS_CONNECT_DATABASE_URL` at an empty
 database and `WS_CONNECT_TEAM_HOST_SIGNING_KEY_FILE` at the destination. Use `--force` to replace
 an existing signing key. Use `--purge-sessions` after an incident or when restoring an older
-snapshot that could revive sessions. Apply the configuration printed on success, keeping the
-archived issuer, before restarting the relay.
+snapshot that could revive sessions. Older snapshots can also re-enable disabled accounts or
+bring back old passwords. Apply the configuration printed on success, keeping the archived issuer,
+before restarting the relay.
 
 To recover a forgotten administrator password, pipe one new password line to the relay-host CLI.
 The command ends all sessions for that administrator.
