@@ -23,6 +23,7 @@ import { useMemo, useState } from "react";
 
 import { scopedProjectKey, scopedThreadKey } from "../../lib/scopedEntities";
 import { useOlderSettledShelf, useOlderSettledShelfGrowth } from "../../state/olderSettledShelf";
+import { useFormattingLocale } from "../../i18n/I18nProvider";
 import { homeThreadSearchInput } from "../home/homeThreadList";
 import { useThreadSearch } from "../../state/queries";
 import { useThreadListSearchMatches } from "./useThreadListSearchMatches";
@@ -41,7 +42,7 @@ const EMPTY_THREADS_ATOM = Atom.make(EMPTY_THREADS);
 const EMPTY_PENDING: ReadonlyArray<PendingNewTask> = [];
 const EMPTY_ITEMS: ReadonlyArray<ThreadListV2ListItem> = [];
 const EMPTY_KEY_SET: ReadonlySet<string> = new Set();
-const EMPTY_MATCHES: ReadonlyMap<string, never> = new Map();
+const EMPTY_MATCHES: ReadonlyMap<string, never> = new Map<string, never>();
 const EMPTY_DATE_GROUPS: ReadonlyArray<ChatDateGroup<EnvironmentThreadShell>> = [];
 
 export interface MobileThreadListFooter {
@@ -63,9 +64,9 @@ export function useMobileChatThreadList(input: {
   readonly matchedThreadKeys: ReadonlySet<string>;
   readonly selectedThreadKey: string | null;
   readonly now: string;
-  readonly locale?: string;
 }) {
   const m = useMessages();
+  const locale = useFormattingLocale();
   const [visibleCount, setVisibleCount] = useState(THREAD_LIST_V2_SETTLED_INITIAL_COUNT);
   const isSearching = input.searchQuery.trim().length > 0;
 
@@ -95,11 +96,11 @@ export function useMobileChatThreadList(input: {
     () =>
       input.enabled
         ? groupChatThreadsByDate(chatThreads, dateFromLocalCalendarDayKey(localDayKey), {
-            ...(input.locale !== undefined ? { locale: input.locale } : {}),
+            locale,
             resolve: m,
           })
         : EMPTY_DATE_GROUPS,
-    [input.enabled, input.locale, localDayKey, m, chatThreads],
+    [input.enabled, locale, localDayKey, m, chatThreads],
   );
   const orderedChatThreads = useMemo(
     () => dateGroups.flatMap((group) => group.threads),
@@ -168,7 +169,6 @@ export function useMobileChatThreadList(input: {
               pendingTasks: input.pendingTasks ?? EMPTY_PENDING,
               preGrouped,
               now: input.now,
-              ...(input.locale !== undefined ? { locale: input.locale } : {}),
               searchQuery: input.searchQuery,
               matchedThreadKeys: input.matchedThreadKeys,
               queuedThreadKeys: input.queuedThreadKeys,
@@ -180,7 +180,6 @@ export function useMobileChatThreadList(input: {
         : null,
     [
       input.enabled,
-      input.locale,
       input.matchedThreadKeys,
       input.now,
       input.pendingTasks,
@@ -229,7 +228,6 @@ export function useMobileModeThreadList(input: {
   readonly settledVisibleCount: number;
   readonly onShowMoreCodeSettled: () => void;
   readonly now: string;
-  readonly locale?: string;
   readonly pendingOrder: Parameters<typeof useThreadListV2>[0]["pendingOrder"];
   readonly shelfPreferencesLoaded: boolean;
   readonly workingShelfEnabled: boolean;
@@ -304,6 +302,7 @@ export function useMobileModeThreadList(input: {
   );
 
   const codeList = useThreadListV2({
+    enabled: !isChatMode,
     threads: isChatMode ? EMPTY_THREADS : activeThreads,
     pendingTasks: codePendingTasks,
     environmentId: input.selectedEnvironmentId,
@@ -361,7 +360,6 @@ export function useMobileModeThreadList(input: {
     matchedThreadKeys: chatMatchedThreadKeys,
     selectedThreadKey: input.selectedThreadKey,
     now: input.now,
-    ...(input.locale !== undefined ? { locale: input.locale } : {}),
   });
 
   const footer: MobileThreadListFooter | null = isChatMode
@@ -395,6 +393,7 @@ export function useMobileModeThreadList(input: {
       : null;
 
   return {
+    activeThreads,
     threadSearch,
     searchMatches,
     items: isChatMode ? chatList.items : codeList.items,

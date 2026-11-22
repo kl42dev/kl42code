@@ -1,3 +1,4 @@
+import { asLaunchingThread } from "@t3tools/client-runtime/state/thread-inbox";
 import { act, useLayoutEffect } from "react";
 import { createRoot } from "react-dom/client";
 import { RegistryContext } from "@effect/atom-react";
@@ -31,6 +32,7 @@ vi.mock("../../state/threads", () => ({
   steadyThreadListShells: { threadShellsAtom: Atom.make([]) },
 }));
 vi.mock("../../state/atom-registry", () => ({ appAtomRegistry: undefined }));
+vi.mock("../../i18n/I18nProvider", () => ({ useFormattingLocale: () => "en-GB" }));
 vi.mock("../../state/queries", () => ({
   useThreadSearch: () => ({ matches: [], query: "", isPending: false, failed: false }),
 }));
@@ -113,7 +115,6 @@ function chatListHarness() {
     matchedThreadKeys: empty,
     selectedThreadKey: null,
     now: "2026-11-22T12:00:00.000Z",
-    locale: "en-US",
   };
   const seen: Array<ReturnType<typeof useMobileChatThreadList>> = [];
   function Inner(props: Partial<typeof defaults>) {
@@ -225,9 +226,29 @@ it("does not advertise another page when the last fetched chat is hidden", async
   expect(list.result().hiddenCount).toBe(0);
 });
 
-it("keeps Chat drafts and queued tasks in one list until their live row is present", async () => {
+it("uses the device’s regional week rather than the English catalog week", async () => {
+  const resolvedOptions = Intl.DateTimeFormat.prototype.resolvedOptions;
+  using _defaultLocale = vi
+    .spyOn(Intl.DateTimeFormat.prototype, "resolvedOptions")
+    .mockImplementation(function (this: Intl.DateTimeFormat) {
+      return { ...resolvedOptions.call(this), locale: "en-US" };
+    });
+  using list = chatListHarness();
+  const sunday = list.makeThread({
+    id: ThreadId.make("sunday-chat"),
+    updatedAt: DateTime.makeUnsafe(Date.parse("2026-11-22T12:00:00")),
+  });
+  await list.render({ threads: [sunday], now: "2026-11-25T12:00:00" });
+  expect(list.result().items[0]).toMatchObject({
+    type: "v2-date-header",
+    key: "v2-date:month:2026-11",
+  });
+});
+
+function modeListHarness() {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-  using _globals = { [Symbol.dispose]: () => vi.unstubAllGlobals() };
+  const cleanup = new DisposableStack();
+  cleanup.defer(() => vi.unstubAllGlobals());
 
   const envId = EnvironmentId.make("env-shared");
   const scratchId = ProjectId.make("scratch-shared");
@@ -237,7 +258,7 @@ it("keeps Chat drafts and queued tasks in one list until their live row is prese
   );
   vi.mocked(olderSettledThreads.shelfAtom).mockReturnValue(emptyShelfAtom);
   const registry = AtomRegistry.make();
-  using _registry = { [Symbol.dispose]: () => registry.dispose() };
+  cleanup.defer(() => registry.dispose());
 
   const scratchProject = {
     id: scratchId,
@@ -291,6 +312,84 @@ it("keeps Chat drafts and queued tasks in one list until their live row is prese
     connectedEnvironmentIds: envSet,
   };
 
+  const seen: Array<ReturnType<typeof useMobileModeThreadList>> = [];
+  type ProbeProps = {
+    readonly mode: "code" | "chat";
+    readonly pendingTasks?: ReturnType<typeof buildPendingNewTasks>;
+    readonly connected?: boolean;
+    readonly hasLiveChat?: boolean;
+    readonly threads?: typeof threads;
+    readonly workingShelfEnabled?: boolean;
+  };
+  function Probe(props: ProbeProps) {
+    return (
+      <RegistryContext value={registry}>
+        <Inner {...props} />
+      </RegistryContext>
+    );
+  }
+  function Inner(props: ProbeProps) {
+    const result = useMobileModeThreadList({
+      sidebarMode: props.mode,
+      threads: props.threads ?? (props.hasLiveChat ? threads : [codeThread]),
+      projects,
+      pendingTasks: props.pendingTasks ?? [],
+      classificationContext:
+        props.connected === false
+          ? {
+              ...classificationContext,
+              connectedEnvironmentIds: new Set(),
+              serverConfigByEnvironmentId: new Map(),
+            }
+          : classificationContext,
+      selectedEnvironmentId: null,
+      selectedProjectRefs: null,
+      searchQuery: "",
+      settlementEnvironmentIds: envSet,
+      snoozeEnvironmentIds: envSet,
+      pinReorderEnvironmentIds: envSet,
+      activeReorderEnvironmentIds: envSet,
+      queuedThreadKeys: emptySet,
+      settledVisibleCount: 25,
+      onShowMoreCodeSettled: () => {},
+      now: "2026-11-22T12:00:00.000Z",
+      pendingOrder: null,
+      shelfPreferencesLoaded: true,
+      workingShelfEnabled: props.workingShelfEnabled ?? false,
+      workingShelfExpanded: false,
+      snoozedShelfExpanded: false,
+      settledShelfExpanded: false,
+      selectedThreadKey: null,
+      sidebarGroups: null,
+      collapsedSidebarGroupIds: [],
+    });
+    useLayoutEffect(() => {
+      seen.push(result);
+    });
+    return null;
+  }
+
+  const root = createRoot(document.createElement("div"));
+  cleanup.defer(() => act(() => root.unmount()));
+  const render = (props: ProbeProps) => act(async () => root.render(<Probe {...props} />));
+  const rows = () => seen.at(-1)!.items;
+  const ids = () =>
+    rows().flatMap((item) => (item.type === "v2-thread" ? [item.item.thread.id] : []));
+  return {
+    render,
+    rows,
+    ids,
+    envId,
+    scratchId,
+    chatThread,
+    codeThread,
+    [Symbol.dispose]: () => cleanup.dispose(),
+  };
+}
+
+it("keeps Chat drafts and queued tasks in one list until their live row is present", async () => {
+  using list = modeListHarness();
+  const { envId, scratchId, chatThread, codeThread } = list;
   const sendGate = {
     connectedEnvironmentIds: new Set<EnvironmentId>(),
     operableEnvironmentIds: new Set<EnvironmentId>(),
@@ -334,90 +433,47 @@ it("keeps Chat drafts and queued tasks in one list until their live row is prese
     sendGate,
   });
 
-  const seen: Array<ReturnType<typeof useMobileModeThreadList>> = [];
-  type ProbeProps = {
-    readonly mode: "code" | "chat";
-    readonly pendingTasks?: ReturnType<typeof buildPendingNewTasks>;
-    readonly connected?: boolean;
-    readonly hasLiveChat?: boolean;
-  };
-  function Probe(props: ProbeProps) {
-    return (
-      <RegistryContext value={registry}>
-        <Inner {...props} />
-      </RegistryContext>
-    );
-  }
-  function Inner(props: ProbeProps) {
-    const result = useMobileModeThreadList({
-      sidebarMode: props.mode,
-      threads: props.hasLiveChat ? threads : [codeThread],
-      projects,
-      pendingTasks: props.pendingTasks ?? [],
-      classificationContext:
-        props.connected === false
-          ? {
-              ...classificationContext,
-              connectedEnvironmentIds: new Set(),
-              serverConfigByEnvironmentId: new Map(),
-            }
-          : classificationContext,
-      selectedEnvironmentId: null,
-      selectedProjectRefs: null,
-      searchQuery: "",
-      settlementEnvironmentIds: envSet,
-      snoozeEnvironmentIds: envSet,
-      pinReorderEnvironmentIds: envSet,
-      activeReorderEnvironmentIds: envSet,
-      queuedThreadKeys: emptySet,
-      settledVisibleCount: 25,
-      onShowMoreCodeSettled: () => {},
-      now: "2026-11-22T12:00:00.000Z",
-      locale: "en-US",
-      pendingOrder: null,
-      shelfPreferencesLoaded: true,
-      workingShelfEnabled: false,
-      workingShelfExpanded: false,
-      snoozedShelfExpanded: false,
-      settledShelfExpanded: false,
-      selectedThreadKey: null,
-      sidebarGroups: null,
-      collapsedSidebarGroupIds: [],
-    });
-    useLayoutEffect(() => {
-      seen.push(result);
-    });
-    return null;
-  }
-
-  const root = createRoot(document.createElement("div"));
-  using _root = { [Symbol.dispose]: () => act(() => root.unmount()) };
-
-  await act(async () => root.render(<Probe mode="code" pendingTasks={draftTasks} />));
-  const codeIds = seen
-    .at(-1)!
-    .items.filter((item) => item.type === "v2-thread")
-    .map((item) => item.item.thread.id);
-  expect(codeIds).toEqual([codeThread.id]);
-
+  await list.render({ mode: "code", pendingTasks: draftTasks });
+  expect(list.ids()).toEqual([codeThread.id]);
   const pendingKinds = () =>
-    seen
-      .at(-1)!
-      .items.flatMap((item) => (item.type === "v2-pending" ? [item.pendingTask.kind] : []));
+    list.rows().flatMap((item) => (item.type === "v2-pending" ? [item.pendingTask.kind] : []));
   expect(pendingKinds()).toEqual([]);
-  await act(async () => root.render(<Probe mode="chat" pendingTasks={draftTasks} />));
+  await list.render({ mode: "chat", pendingTasks: draftTasks });
   expect(pendingKinds()).toEqual(["draft"]);
-  await act(async () => root.render(<Probe mode="chat" pendingTasks={queuedTasks} />));
+  await list.render({ mode: "chat", pendingTasks: queuedTasks });
   expect(pendingKinds()).toEqual(["pending"]);
-  await act(async () =>
-    root.render(<Probe mode="chat" pendingTasks={queuedTasks} connected={false} />),
-  );
+  await list.render({ mode: "chat", pendingTasks: queuedTasks, connected: false });
   expect(pendingKinds()).toEqual(["pending"]);
-  await act(async () => root.render(<Probe mode="chat" pendingTasks={queuedTasks} hasLiveChat />));
+  await list.render({ mode: "chat", pendingTasks: queuedTasks, hasLiveChat: true });
   expect(pendingKinds()).toEqual([]);
-  const chatIds = seen
-    .at(-1)!
-    .items.filter((item) => item.type === "v2-thread")
-    .map((item) => item.item.thread.id);
-  expect(chatIds).toEqual([chatThread.id]);
+  expect(list.ids()).toEqual([chatThread.id]);
+});
+
+it("keeps an observed Working shelf return time across a switch to Chat", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  using _clock = { [Symbol.dispose]: () => vi.useRealTimers() };
+  vi.setSystemTime(new Date("2026-11-22T12:00:00.000Z"));
+  using list = modeListHarness();
+  const old = list.codeThread;
+  const newer = presentThreadShell(
+    list.envId,
+    makeRawThreadShell({
+      id: ThreadId.make("newer-code"),
+      projectId: old.projectId,
+      createdAt: DateTime.makeUnsafe("2026-10-01T12:00:00.000Z"),
+      updatedAt: DateTime.makeUnsafe("2026-10-01T12:00:00.000Z"),
+    }),
+  );
+  const returned = { ...old, hasPendingApprovals: true };
+  await list.render({
+    mode: "code",
+    threads: [asLaunchingThread(old), newer],
+    workingShelfEnabled: true,
+  });
+  const returnedThreads = [returned, newer];
+  await list.render({ mode: "code", threads: returnedThreads, workingShelfEnabled: true });
+  expect(list.ids()).toEqual([old.id, newer.id]);
+  await list.render({ mode: "chat", threads: returnedThreads, workingShelfEnabled: true });
+  await list.render({ mode: "code", threads: returnedThreads, workingShelfEnabled: true });
+  expect(list.ids()).toEqual([old.id, newer.id]);
 });

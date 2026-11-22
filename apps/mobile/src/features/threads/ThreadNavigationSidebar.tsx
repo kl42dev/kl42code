@@ -1,4 +1,4 @@
-import { useGT, useLocale, useMessages } from "gt-react-native";
+import { useGT, useMessages } from "gt-react-native";
 import {
   shouldHideScratchProjectInCodeView,
   type PrimaryChatEnvironmentResolution,
@@ -137,7 +137,6 @@ export function ThreadNavigationSidebar(props: ThreadNavigationSidebarProps) {
 
 function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
   const gt = useGT();
-  const locale = useLocale();
   const messages = useMessages();
   const floatingTabsEnabled = useAndroidFloatingTabs();
   const { themeVariables: materialTheme } = useAppearancePreferences();
@@ -304,7 +303,6 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     settledVisibleCount,
     onShowMoreCodeSettled: showMoreSettled,
     now,
-    locale,
     pendingOrder,
     shelfPreferencesLoaded,
     workingShelfEnabled,

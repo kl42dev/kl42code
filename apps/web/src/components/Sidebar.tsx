@@ -492,6 +492,20 @@ function routeThreadOnly(
   return routeThread === undefined ? EMPTY_THREADS : [routeThread];
 }
 
+const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
+const EMPTY_SIDEBAR_THREAD_PARTITION = {
+  pinnedThreads: EMPTY_THREADS,
+  draggableThreadKeys: EMPTY_STRING_SET,
+  activeReorderableThreadKeys: EMPTY_STRING_SET,
+  activeThreads: EMPTY_THREADS,
+  workingThreads: EMPTY_THREADS,
+  snoozedThreads: EMPTY_THREADS,
+  settledThreads: EMPTY_THREADS,
+  visibleThreads: EMPTY_THREADS,
+  snoozeNow: "",
+};
+const subscribeWhileHidden = () => () => {};
+
 // Separate hooks cache maps independently of later Sidebar hooks and preserve dnd-kit inputs.
 function useSidebarThreads(input: {
   readonly enabled: boolean;
@@ -531,7 +545,7 @@ function useSidebarThreads(input: {
   const workingShelfEnabled =
     useClientSettings((s) => s.sidebarWorkingShelfEnabled) && folderGroups === null;
   const inboxReturnsVersion = useSyncExternalStore(
-    inboxReturns.subscribe,
+    enabled ? inboxReturns.subscribe : subscribeWhileHidden,
     inboxReturns.getSnapshot,
   );
   const nowMinute = useNowMinute();
@@ -565,17 +579,19 @@ function useSidebarThreads(input: {
   const settledVisibleCount =
     settledTail.scopeKey === projectScopeKey ? settledTail.count : SETTLED_TAIL_INITIAL_COUNT;
 
-  const partition = partitionSidebarThreads({
-    threads,
-    scopedProjectKeys,
-    delegatedUnderParent,
-    serverConfigs,
-    connectedEnvironmentIds,
-    optimisticDrop,
-    workingShelfEnabled,
-    sortActiveBySend: folderGroups !== null,
-    clockKey: `${nowMinute}:${snoozeWakeClock}:${inboxReturnsVersion}`,
-  });
+  const partition = enabled
+    ? partitionSidebarThreads({
+        threads,
+        scopedProjectKeys,
+        delegatedUnderParent,
+        serverConfigs,
+        connectedEnvironmentIds,
+        optimisticDrop,
+        workingShelfEnabled,
+        sortActiveBySend: folderGroups !== null,
+        clockKey: `${nowMinute}:${snoozeWakeClock}:${inboxReturnsVersion}`,
+      })
+    : EMPTY_SIDEBAR_THREAD_PARTITION;
 
   const { snoozedThreads, settledThreads } = partition;
   const [collapsedGroupIds, setCollapsedGroupIds] = useLocalStorage(
@@ -585,7 +601,7 @@ function useSidebarThreads(input: {
   );
   // Groups take the inbox rows (pinned, active, working); Snoozed and Settled stay shelves.
   const grouping =
-    sidebarGroups === null
+    !enabled || sidebarGroups === null
       ? null
       : {
           pinned: partitionSidebarGroups(sidebarGroups, partition.pinnedThreads),
@@ -631,7 +647,7 @@ function useSidebarThreads(input: {
     ? workingThreads
     : routeThreadOnly(workingThreads, routeRowThreadKey);
   const projectFolders =
-    folderGroups === null
+    !enabled || folderGroups === null
       ? null
       : groupSidebarThreadsByProject(folderGroups, activeThreads, keepEmpty).map((folder) => {
           const collapsed = !resolveProjectExpanded(
@@ -651,7 +667,7 @@ function useSidebarThreads(input: {
           };
         });
   const projectFoldersByGroup = new Map<string, SidebarProjectSnapshot[]>();
-  if (sidebarGroups !== null && folderGroups !== null) {
+  if (enabled && sidebarGroups !== null && folderGroups !== null) {
     for (const folder of folderGroups) {
       const groupId = resolveSidebarProjectGroupId(sidebarGroups, folder.memberProjectRefs);
       if (typeof groupId !== "string") continue;
@@ -995,7 +1011,6 @@ const CHAT_INITIAL_VISIBLE_COUNT = 50;
 const CHAT_PAGE_COUNT = 50;
 const EMPTY_OLDER_SETTLED_SCOPES: ReadonlyArray<OlderSettledScope> = [];
 const EMPTY_CHAT_DATE_GROUPS: ReadonlyArray<ChatDateGroup<EnvironmentThreadShell>> = [];
-const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
 const EMPTY_SECTION_MAP: ReadonlyMap<string, SidebarSection> = new Map();
 
 function useChatSidebarThreads(input: {

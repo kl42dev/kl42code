@@ -1,4 +1,4 @@
-import { useGT, useLocale, useMessages } from "gt-react-native";
+import { useGT, useMessages } from "gt-react-native";
 
 import { useContentTopInset } from "../../components/ui/useBarInset";
 import { usePaneRole } from "../../components/ui/Pane";
@@ -219,7 +219,6 @@ export function HomeScreen(props: HomeScreenProps) {
 
 function HomeThreadList(props: HomeScreenProps) {
   const gt = useGT();
-  const locale = useLocale();
   const m = useMessages();
   const isChatMode = props.sidebarMode === "chat";
   const chatClassificationContext = props.chatEnvironments.classificationContext;
@@ -434,6 +433,7 @@ function HomeThreadList(props: HomeScreenProps) {
     contentOnlyThreadKeys,
     settledCount: activeModeSettledCount,
     footer: listFooter,
+    activeThreads,
     threadSearch,
     searchMatches: threadSearchMatchByKey,
   } = useMobileModeThreadList({
@@ -453,7 +453,6 @@ function HomeThreadList(props: HomeScreenProps) {
     settledVisibleCount,
     onShowMoreCodeSettled: showMoreSettled,
     now,
-    locale,
     pendingOrder,
     shelfPreferencesLoaded,
     workingShelfEnabled,
@@ -772,7 +771,7 @@ function HomeThreadList(props: HomeScreenProps) {
           projects={pickableProjectGroups(
             sortHomeProjectScopes({
               scopes: projectScopes,
-              threads: codeThreads,
+              threads: activeThreads,
               pendingTasks: [],
               projectSortOrder: "updated_at",
             }),

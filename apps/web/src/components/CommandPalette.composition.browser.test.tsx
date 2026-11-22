@@ -46,10 +46,13 @@ const githubAvailable = {
 
 vi.mock("@effect/atom-react", async (original) => ({
   ...(await original<typeof import("@effect/atom-react")>()),
-  useAtomValue: (atom: { readonly label?: string }) =>
+  useAtomValue: (atom: unknown) =>
     atom === primaryServerKeybindingsAtom
       ? DEFAULT_RESOLVED_KEYBINDINGS
-      : String(atom.label).includes("last-known-offer-chat-by-environment")
+      : typeof atom === "object" &&
+          atom !== null &&
+          "label" in atom &&
+          String(atom.label).includes("last-known-offer-chat-by-environment")
         ? new Map()
         : [],
 }));
