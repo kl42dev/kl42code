@@ -123,6 +123,31 @@ const journal = (sql: PgClient.PgClient) =>
   sql`SELECT * FROM drizzle.__drizzle_migrations ORDER BY id`;
 
 describe("self-hosted teams migration", () => {
+  it.effect("disables the statement timeout only while applying the migration", () =>
+    Effect.gen(function* () {
+      const sql = yield* seedBaseline();
+      yield* sql`CREATE TABLE migration_timeouts (value text NOT NULL)`;
+      yield* sql`
+        CREATE FUNCTION record_migration_timeout() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          INSERT INTO migration_timeouts VALUES (current_setting('statement_timeout'));
+          RETURN NEW;
+        END;
+        $$
+      `;
+      yield* sql`
+        CREATE TRIGGER record_migration_timeout BEFORE UPDATE OF user_id ON relay_registry_revision_files
+        FOR EACH ROW EXECUTE FUNCTION record_migration_timeout()
+      `;
+      yield* sql`SET statement_timeout = '100ms'`;
+
+      yield* Database.migrate;
+
+      expect(yield* sql`SELECT value FROM migration_timeouts`).toEqual([{ value: "0" }]);
+      expect(yield* sql`SHOW statement_timeout`).toEqual([{ statement_timeout: "100ms" }]);
+    }).pipe(Effect.provide(layerTestDatabase)),
+  );
+
   it.effect("preserves the legacy team, every host and grant, and every Library row", () =>
     Effect.gen(function* () {
       const sql = yield* seedBaseline();

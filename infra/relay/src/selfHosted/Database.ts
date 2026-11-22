@@ -43,8 +43,10 @@ export const migrate = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   yield* fs.access(path.join(directory, "20261122202431_ws_connect_teams", "migration.sql"));
   yield* db.$client.withTransaction(
-    db.$client`SELECT pg_advisory_xact_lock(hashtextextended('ws-connect:migrations', 0))`.pipe(
-      Effect.andThen(Effect.suspend(() => drizzleMigrate(db, { migrationsFolder: directory }))),
-    ),
+    Effect.gen(function* () {
+      yield* db.$client`SET LOCAL statement_timeout = '0'`;
+      yield* db.$client`SELECT pg_advisory_xact_lock(hashtextextended('ws-connect:migrations', 0))`;
+      yield* drizzleMigrate(db, { migrationsFolder: directory });
+    }),
   );
 }).pipe(Effect.withSpan("wsConnect.database.migrate"));
