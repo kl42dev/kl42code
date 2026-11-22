@@ -51,6 +51,14 @@ describe("ServerProvider", () => {
     ["legacy", { reportsContextWindow: true }],
     ["partial", { capabilities: { delivery: { steer: false }, skills: {} } }],
     [
+      "earlier preview",
+      {
+        capabilities: {
+          skills: { personalRoots: "unknown", extraRoots: "unknown", nativeDisable: "unknown" },
+        },
+      },
+    ],
+    [
       "advertised",
       {
         capabilities: {
@@ -81,10 +89,9 @@ describe("ServerProvider", () => {
           },
           skills: {
             projectRoots: [".agents/skills"],
-            personalRoots: "unknown",
             extraRoots: [{ mechanism: "test-plugin", scope: "session" }],
-            nativeDisable: "unknown",
-            builtInRecognition: "unknown",
+            nativeDisable: "none",
+            builtInRecognition: "future-agent-marker",
             pluginRecognition: "path-prefix",
             nameRules: "frontmatter",
           },
