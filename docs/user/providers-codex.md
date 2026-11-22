@@ -33,6 +33,25 @@ Running `codex login` does not change a managed ChatGPT connection. In
 and complete the wizard. Then select that instance from the thread's model
 picker. See [Use multiple accounts](#use-multiple-accounts).
 
+## Use a custom API endpoint
+
+Open your Codex instance in **Settings > Providers** and set its **Endpoint**
+to a Responses-compatible base URL. Enter the endpoint's API key or bearer
+token if it requires one. T3 Code stores the credential on the selected server.
+The instance shows whether a credential is saved and where the effective
+endpoint comes from.
+
+For managed Codex, the custom endpoint uses its own credential and the
+existing ChatGPT connection stays available for when you clear the endpoint.
+Enable **Ignore the machine's provider variables** to exclude inherited OpenAI
+settings from this instance. Managed Codex enables this by default. Variables
+you set on the instance still apply, subject to the endpoint's own URL and
+credential.
+
+Changes take effect the next time a Codex session starts. **Clear credential**
+keeps the URL. **Clear endpoint** removes the URL and saved credential so
+Codex uses its usual routing with the current isolation setting.
+
 ## Allow more time for provider checks
 
 If an authenticated Codex installation reports “Timed out while checking Codex
