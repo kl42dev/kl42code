@@ -14,6 +14,7 @@ import { makeIdleExit, IDLE_EXIT_MS } from "../host/idle.ts";
 import { hostSupported, readHostRecord, resolveHostPaths } from "../paths.ts";
 import { V1_OFFER } from "../protocol/management.ts";
 import { makeJsonlPeer } from "../protocol/peer.ts";
+import * as HostClient from "./hostClient.ts";
 import {
   makeHostSupervisor,
   type HostLaunchHandle,
@@ -145,7 +146,7 @@ live("gives two simultaneous launches one SQLite owner and one controller", () =
   }),
 );
 
-live("recovers a stale lock and socket on the same inode, and fences stale Stops", () =>
+live("concurrent stale lease recovery keeps one controller and fences stale Stops", () =>
   Effect.promise(async () => {
     await using test = fixture();
     const first = (await test.supervisor.startOrAttach(start, test.launch))!;
@@ -156,11 +157,46 @@ live("recovers a stale lock and socket on the same inode, and fences stale Stops
     expect(await old.exit).toMatchObject({ signal: "SIGKILL" });
     expect(NodeFS.existsSync(paths.socket)).toBe(true);
     expect(readHostRecord(paths)?.epoch).toBe(first.epoch);
-    const next = (await test.supervisor.startOrAttach(start, test.launch))!;
+    const other = makeHostSupervisor(test.paths, instanceId);
+    const attempts = await Promise.allSettled([
+      test.supervisor.startOrAttach(start, test.launch),
+      other.startOrAttach(start, test.launch),
+    ]);
+    expect(attempts.map(({ status }) => status)).toEqual(["fulfilled", "fulfilled"]);
+    const controllers = attempts.flatMap((attempt) =>
+      attempt.status === "fulfilled" && attempt.value ? [attempt.value] : [],
+    );
+    expect(controllers).toHaveLength(1);
+    const next = controllers[0]!;
     expect(next.epoch).not.toBe(first.epoch);
     expect(NodeFS.lstatSync(paths.lease).ino).toBe(inode);
+    const winner = test.handles.find(({ pid }) => pid === readHostRecord(paths)?.pid);
     await expect(test.supervisor.stop(first.epoch)).rejects.toMatchObject({ code: "stale-epoch" });
     expect(await test.supervisor.stop(next.epoch)).toMatchObject({ state: "accepted" });
+    expect(await winner?.exit).toMatchObject({ code: 0 });
+  }),
+);
+
+live("authenticates the new owner when stale discovery races with socket publication", () =>
+  Effect.promise(async () => {
+    await using test = fixture();
+    await test.supervisor.startOrAttach(start, test.launch);
+    const old = test.handles[0]!;
+    expect(old.kill("SIGKILL")).toBe(true);
+    await old.exit;
+
+    const connect = HostClient.connectHost;
+    using _racing = vi.spyOn(HostClient, "connectHost").mockImplementationOnce(async (...args) => {
+      const winner = await test.supervisor.startOrAttach(start, test.launch);
+      expect(winner?.epoch).not.toBe(args[1].epoch);
+      return connect(...args);
+    });
+    const other = makeHostSupervisor(test.paths, instanceId);
+    await expect(other.startOrAttach(start, test.launch)).resolves.toBeUndefined();
+    expect(test.handles).toHaveLength(2);
+    const observed = await other.status();
+    expect(observed?.status.controllerAttached).toBe(true);
+    await other.stop(observed!.status.epoch);
     expect(await test.handles[1]?.exit).toMatchObject({ code: 0 });
   }),
 );
@@ -170,11 +206,31 @@ live("recovers an interrupted atomic publication of the storage owner", () =>
     await using test = fixture();
     const paths = resolveHostPaths(test.paths, instanceId);
     NodeFS.mkdirSync(paths.storageRoot, { recursive: true, mode: 0o700 });
+    NodeFS.mkdirSync(paths.controlDir, { recursive: true, mode: 0o700 });
     NodeFS.writeFileSync(`${paths.storageIdentity}.tmp`, "partial", { mode: 0o600 });
+    NodeFS.writeFileSync(paths.record, "{partial", { mode: 0o600 });
     const controller = (await test.supervisor.startOrAttach(start, test.launch))!;
     expect(NodeFS.readFileSync(paths.storageIdentity, "utf8")).toBe(instanceId);
+    expect(readHostRecord(paths)?.epoch).toBe(controller.epoch);
     await test.supervisor.stop(controller.epoch);
     expect(await test.handles[0]?.exit).toMatchObject({ code: 0 });
+  }),
+);
+
+live("refuses a stale record with a different instance even if the schema is unreadable", () =>
+  Effect.promise(async () => {
+    await using test = fixture();
+    const paths = resolveHostPaths(test.paths, instanceId);
+    NodeFS.mkdirSync(paths.controlDir, { recursive: true, mode: 0o700 });
+    NodeFS.writeFileSync(
+      paths.record,
+      JSON.stringify({ version: 99, instanceId: "another-instance" }),
+      { mode: 0o600 },
+    );
+    await expect(test.supervisor.startOrAttach(start, test.launch)).rejects.toMatchObject({
+      code: "identity-mismatch",
+    });
+    expect(test.handles).toHaveLength(0);
   }),
 );
 

@@ -12,6 +12,7 @@ import type {
 
 import {
   checkControlPaths,
+  isCorruptHostRecord,
   readHostRecord,
   resolveHostPaths,
   type HostPaths,
@@ -37,6 +38,15 @@ export interface HostLaunchHandle {
 
 export type LaunchHost = (input: HostLaunchInput) => Promise<HostLaunchHandle>;
 
+function discoverHost(paths: HostPaths) {
+  try {
+    return { record: readHostRecord(paths), corrupt: false };
+  } catch (cause) {
+    if (!isCorruptHostRecord(cause)) throw cause;
+    return { record: undefined, corrupt: true };
+  }
+}
+
 function watchHostRecord<A>(
   paths: HostPaths,
   match: (record: PiDurableHostRecord | undefined) => A | undefined,
@@ -44,8 +54,9 @@ function watchHostRecord<A>(
   const ready = Promise.withResolvers<A>();
   const check = () => {
     try {
-      const value = match(readHostRecord(paths));
+      const value = match(discoverHost(paths).record);
       if (value !== undefined) ready.resolve(value);
+      return value;
     } catch (cause) {
       ready.reject(cause);
     }
@@ -56,8 +67,8 @@ function watchHostRecord<A>(
     () => ready.reject(new HostError({ code: "timeout" })),
     START_TIMEOUT_MS,
   ).unref();
-  check();
   return {
+    initial: check(),
     promise: ready.promise,
     close: () => {
       watcher.close();
@@ -167,12 +178,36 @@ export function makeHostSupervisor(roots: HostRootPaths, instanceId: ProviderIns
     if (!input.enabled) return undefined;
     const offer = input.offer ?? V1_OFFER;
     const paths = resolveHostPaths(roots, instanceId);
-    const previous = readHostRecord(paths);
-    if (previous !== undefined) {
-      const client = await connectHost(paths, previous, offer).catch((cause: unknown) => {
-        if (isHostError(cause) && cause.code === "unreachable") return undefined;
+    const { record: previous, corrupt } = discoverHost(paths);
+    let recovering = corrupt;
+    const attachPublished = async (record: PiDurableHostRecord) => {
+      const client = await connectHost(paths, record, offer);
+      try {
+        return await attach(client, record, input.runtime.pin, "current");
+      } catch (cause) {
+        // Recovery can discover the winner after another server took its controller.
+        if (recovering && isHostError(cause) && cause.code === "controller-busy") return undefined;
         throw cause;
-      });
+      }
+    };
+    if (previous !== undefined) {
+      let client: HostClient | undefined;
+      try {
+        client = await connectHost(paths, previous, offer);
+      } catch (cause) {
+        if (
+          !isHostError(cause) ||
+          (cause.code !== "unreachable" && cause.code !== "closed" && cause.code !== "auth-failed")
+        ) {
+          throw cause;
+        }
+        const current = discoverHost(paths).record;
+        recovering = true;
+        if (current !== undefined) {
+          if (current.epoch !== previous.epoch) return attachPublished(current);
+          if (cause.code !== "unreachable") throw cause;
+        }
+      }
       if (client !== undefined) {
         if (sameRuntimePin(input.runtime.pin, previous.runtime.pin)) {
           return attach(client, previous, input.runtime.pin, "current");
@@ -203,18 +238,19 @@ export function makeHostSupervisor(roots: HostRootPaths, instanceId: ProviderIns
       record?.epoch !== previous?.epoch ? record : undefined;
     const watcher = watchHostRecord(paths, published);
     try {
+      if (watcher.initial !== undefined) return await attachPublished(watcher.initial);
       const earlyExit = launch({ paths: paths.roots, instanceId, runtime: input.runtime })
         .then((handle) => handle.exit)
         .then(({ code }) => {
-          const record = published(readHostRecord(paths));
+          const record = published(discoverHost(paths).record);
           if (record !== undefined) return record;
+          if (recovering && code === HOST_BUSY_EXIT) return watcher.promise;
           throw new HostError({
             code: code === HOST_BUSY_EXIT ? "starting-or-busy" : "launch-failed",
           });
         });
       const record = await Promise.race([watcher.promise, earlyExit]);
-      const client = await connectHost(paths, record, offer);
-      return attach(client, record, input.runtime.pin, "current");
+      return await attachPublished(record);
     } finally {
       watcher.close();
     }

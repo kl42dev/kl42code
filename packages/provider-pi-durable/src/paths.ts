@@ -11,7 +11,7 @@ import {
 } from "@t3tools/contracts/piDurableHost";
 import * as Schema from "effect/Schema";
 
-import { HostError } from "./protocol/management.ts";
+import { HostError, isHostError } from "./protocol/management.ts";
 
 export interface HostRootPaths {
   readonly baseDir: string;
@@ -220,28 +220,39 @@ export function writePrivateFile(path: string, data: string | Uint8Array): void 
   }
 }
 
-const decodeRecord = Schema.decodeUnknownSync(Schema.fromJsonString(PiDurableHostRecord));
+const decodeRecord = Schema.decodeUnknownSync(PiDurableHostRecord);
 
-function readRecord(path: string) {
+function readRecord(path: string, expected?: Pick<HostPaths, "instanceId" | "storageRoot">) {
   const bytes = readPrivateFile(path, 16 * 1024);
   if (bytes === undefined) return undefined;
   try {
-    return decodeRecord(bytes.toString("utf8"));
-  } catch {
+    const value: unknown = JSON.parse(bytes.toString("utf8"));
+    if (
+      expected !== undefined &&
+      typeof value === "object" &&
+      value !== null &&
+      (("instanceId" in value &&
+        typeof value.instanceId === "string" &&
+        value.instanceId !== expected.instanceId) ||
+        ("storageRoot" in value &&
+          typeof value.storageRoot === "string" &&
+          value.storageRoot !== expected.storageRoot))
+    ) {
+      throw new HostError({ code: "identity-mismatch" });
+    }
+    return decodeRecord(value);
+  } catch (cause) {
+    if (isHostError(cause)) throw cause;
     throw new HostError({ code: "invalid-frame" });
   }
 }
 
+export const isCorruptHostRecord = (cause: unknown) =>
+  isHostError(cause) && (cause.code === "invalid-frame" || cause.code === "frame-limit");
+
 export function readHostRecord(paths: HostPaths) {
   if (!checkControlPaths(paths)) return undefined;
-  const record = readRecord(paths.record);
-  if (
-    record &&
-    (record.instanceId !== paths.instanceId || record.storageRoot !== paths.storageRoot)
-  ) {
-    throw new HostError({ code: "identity-mismatch" });
-  }
-  return record;
+  return readRecord(paths.record, paths);
 }
 
 export function listHostInstances(input: HostRootPaths) {

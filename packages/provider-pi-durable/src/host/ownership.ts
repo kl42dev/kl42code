@@ -13,6 +13,7 @@ import {
   createStorageRoot,
   ensureLeaseFile,
   HOST_SOCKET_NAME,
+  isCorruptHostRecord,
   readHostRecord,
   resolveHostPaths,
   writePrivateFile,
@@ -66,9 +67,15 @@ export function acquireHostOwnership(input: HostLaunchInput, offer: PiDurableVer
     throw cause;
   }
   try {
-    const stale = readHostRecord(paths);
+    let stale: boolean;
+    try {
+      stale = readHostRecord(paths) !== undefined;
+    } catch (cause) {
+      if (!isCorruptHostRecord(cause)) throw cause;
+      stale = true;
+    }
     createStorageRoot(paths);
-    if (stale !== undefined) NodeFS.unlinkSync(paths.record);
+    if (stale) NodeFS.unlinkSync(paths.record);
     if (checkSocket(paths.socket, false)) NodeFS.unlinkSync(paths.socket);
 
     const key = NodeCrypto.randomBytes(32);
