@@ -23,12 +23,11 @@ enrollments, unenroll the hosts locally, enroll them again, and recreate grants.
 
 Run relay commands from `infra/relay` in a checkout with the relay migrations and
 installed dependencies. The backup script uses Bash, Node, tar, age, and PostgreSQL
-client tools. Use a relay checkout with the PostgreSQL version check. For backup,
-`psql` and `pg_dump` must match the server's PostgreSQL major version. For
-restore, `psql` and `pg_restore` must match the target server's major version.
-The script refuses a mismatch and reports both versions. New manifests record the
-source server and dump tool majors. Use the archive's source major for recovery,
-then handle any major upgrade separately.
+client tools. For backup, `psql` and `pg_dump` must match the server's PostgreSQL
+major version. For restore, `psql` and `pg_restore` must match the target server's
+major version. The script refuses a mismatch and reports both versions. New
+manifests record the source server and dump tool majors. Use the archive's source
+major for recovery, then handle any major upgrade separately.
 
 Choose one encryption method.
 
