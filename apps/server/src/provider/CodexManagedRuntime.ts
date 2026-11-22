@@ -4,7 +4,6 @@ import {
   ProviderSetupError,
   type ProviderInstanceId,
   type ProviderInstanceEnvironment,
-  parseProviderEndpointUrl,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -19,6 +18,7 @@ import { makeCodexChatGptAuth } from "./CodexChatGptAuth.ts";
 import { COMMAND_TIMEOUT_MS } from "./CodexManagedTokenProtocol.ts";
 import { mergeProviderProcessEnvironment } from "./providerProcessEnvironment.ts";
 import { materializeCodexShadowHome } from "./Drivers/CodexHomeLayout.ts";
+import { resolveCodexInstanceEndpoint } from "./codexLaunchArgs.ts";
 
 export interface CodexEffectiveRuntime {
   readonly config: CodexSettings;
@@ -96,9 +96,7 @@ export const makeCodexManagedRuntime = Effect.fn("makeCodexManagedRuntime")(func
       ),
     );
   });
-  const customEndpoint =
-    options.config.endpointUrl !== undefined &&
-    parseProviderEndpointUrl(options.config.endpointUrl) !== undefined;
+  const customEndpoint = resolveCodexInstanceEndpoint(options.config);
   const resolve = Effect.gen(function* () {
     const executable = yield* installation.acquire().pipe(
       Effect.mapError(

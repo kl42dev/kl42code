@@ -145,8 +145,8 @@ import {
 } from "../../provider/EventNdjsonLogger.ts";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import {
-  CODEX_INSTANCE_ENDPOINT_PROVIDER,
   codexAppServerArgs,
+  resolveCodexInstanceEndpoint,
   resolveCodexLaunchArgs,
 } from "../../provider/codexLaunchArgs.ts";
 import {
@@ -2098,6 +2098,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             ? input.runtimePolicy.library
             : undefined;
         const settings = resolvedRuntime?.config ?? adapterOptions.settings;
+        const endpoint = resolveCodexInstanceEndpoint(settings);
         const client = yield* clientFactory.open({
           instanceId: adapterOptions.instanceId,
           threadId: input.threadId,
@@ -2282,7 +2283,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               library,
               stdioMcpServers: codexStdioMcpServerNames(servers),
             }),
-            ...(settings.endpointUrl ? { modelProvider: CODEX_INSTANCE_ENDPOINT_PROVIDER } : {}),
+            ...(endpoint ? { modelProvider: endpoint.modelProvider } : {}),
           };
         });
         // A failed open is discarded, so the next turn spawns the updated binary. A Library

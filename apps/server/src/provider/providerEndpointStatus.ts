@@ -10,7 +10,11 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import { parse as parseToml } from "smol-toml";
-import { codexExecLaunchArgs, resolveCodexLaunchArgs } from "./codexLaunchArgs.ts";
+import {
+  codexExecLaunchArgs,
+  resolveCodexInstanceEndpoint,
+  resolveCodexLaunchArgs,
+} from "./codexLaunchArgs.ts";
 import { readClaudeSettingsEnv } from "./Drivers/ClaudeSkills.ts";
 import { claudeEndpointFlagSettings } from "./providerProcessEnvironment.ts";
 
@@ -166,8 +170,8 @@ export const readCodexEndpointStatus = Effect.fn("readCodexEndpointStatus")(func
   environment: NodeJS.ProcessEnv,
   instanceEnvironment: ProviderInstanceEnvironment | undefined,
 ) {
-  if (config.endpointUrl && parseProviderEndpointUrl(config.endpointUrl))
-    return describeEndpoint(config.endpointUrl, "instance", codexDefaultHostname);
+  const endpoint = resolveCodexInstanceEndpoint(config);
+  if (endpoint) return describeEndpoint(endpoint.baseUrl, "instance", codexDefaultHostname);
   if (config.setupMode === "managed")
     return describeEndpoint(undefined, "vendorDefault", codexDefaultHostname);
 
