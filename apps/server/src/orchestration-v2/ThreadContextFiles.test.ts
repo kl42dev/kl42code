@@ -152,7 +152,7 @@ describe("ThreadContextFiles", () => {
 
           const liveWorktreeResult = yield* Effect.flatMap(
             ThreadContextFiles.ThreadContextFiles,
-            (service) => service.list(threadId),
+            (service) => service.list(threadId, { includeHostEntries: true }),
           ).pipe(
             Effect.provide(makeServiceLayer({ thread, project, instance, homeDirectory: home })),
           );
@@ -161,9 +161,11 @@ describe("ThreadContextFiles", () => {
           expect(liveWorktreeResult.cwd).toBe(worktree);
           expect(liveWorktreeResult.ruleUnknown).toBe(true);
           expect(liveWorktreeResult.files.map((file) => [file.scope, file.path])).toEqual([
-            ["user", NodePath.join(customCodexHome, "AGENTS.md")],
+            ["user", "~/custom-codex/AGENTS.md"],
             ["cwd", NodePath.join(worktree, "AGENTS.md")],
           ]);
+          expect(liveWorktreeResult.hostEntriesWithheld).toBe(false);
+          expect(liveWorktreeResult.files.every((file) => !("sha256Prefix" in file))).toBe(true);
 
           // Remove the worktree; listing must fall back to the project root.
           yield* Effect.promise(() => NodeFSP.rm(worktree, { recursive: true, force: true }));
@@ -177,9 +179,9 @@ describe("ThreadContextFiles", () => {
 
           expect(fallbackResult.cwd).toBe(projectRoot);
           expect(fallbackResult.files.map((file) => [file.scope, file.path])).toEqual([
-            ["user", NodePath.join(customCodexHome, "AGENTS.md")],
             ["cwd", NodePath.join(projectRoot, "AGENTS.md")],
           ]);
+          expect(fallbackResult.hostEntriesWithheld).toBe(true);
         }),
       ),
   );

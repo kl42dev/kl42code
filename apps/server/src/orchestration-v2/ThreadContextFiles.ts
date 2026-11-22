@@ -24,6 +24,7 @@ export class ThreadContextFiles extends Context.Service<
   {
     readonly list: (
       threadId: ThreadId,
+      options?: { readonly includeHostEntries: boolean },
     ) => Effect.Effect<ThreadContextFilesListResult, ThreadContextFilesListError>;
   }
 >()("t3/orchestration-v2/ThreadContextFiles") {}
@@ -43,7 +44,10 @@ const make = Effect.gen(function* () {
       Effect.orElseSucceed(() => false),
     );
 
-  const list = Effect.fn("ThreadContextFiles.list")(function* (threadId: ThreadId) {
+  const list = Effect.fn("ThreadContextFiles.list")(function* (
+    threadId: ThreadId,
+    { includeHostEntries = false }: { readonly includeHostEntries?: boolean } = {},
+  ) {
     const thread = yield* projections
       .getThread(threadId)
       .pipe(Effect.mapError(() => new ThreadContextFilesListError({ threadId, reason: "thread" })));
@@ -81,14 +85,13 @@ const make = Effect.gen(function* () {
       platform,
       declaration: instance.contextFiles ?? UNKNOWN_CONTEXT_FILES_DECLARATION,
       userConfigDir: instance.contextFilesConfig?.userConfigDir,
+      includeHostEntries,
     }).pipe(Effect.provideService(Path.Path, path));
 
     return {
       driver: instance.driverKind,
       cwd,
-      ruleUnknown: resolved.ruleUnknown,
-      truncated: resolved.truncated,
-      files: resolved.files,
+      ...resolved,
     };
   });
 

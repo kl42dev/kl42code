@@ -23,6 +23,7 @@ export type ThreadContextFilesState =
       readonly cwd: string;
       readonly ruleUnknown: boolean;
       readonly truncated: boolean;
+      readonly hostEntriesWithheld: boolean;
       readonly files: ReadonlyArray<ThreadContextFileEntry>;
       readonly refreshing: boolean;
     };
@@ -102,6 +103,7 @@ export function createThreadContextFilesAtomFamily<E>(
           cwd: result.value.cwd,
           ruleUnknown: result.value.ruleUnknown,
           truncated: result.value.truncated,
+          hostEntriesWithheld: result.value.hostEntriesWithheld,
           files: result.value.files,
           refreshing: result.waiting,
         };

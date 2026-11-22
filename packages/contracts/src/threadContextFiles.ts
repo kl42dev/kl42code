@@ -19,7 +19,6 @@ const ThreadContextFileEntry = Schema.Struct({
   /** Open string on the wire so older clients accept scopes added by newer servers. */
   scope: Schema.String,
   sizeBytes: Schema.NullOr(NonNegativeInt),
-  sha256Prefix: Schema.NullOr(Schema.String),
   truncated: Schema.Boolean,
   skipped: Schema.Boolean,
   /** Open string on the wire so older clients accept skip reasons added by newer servers. */
@@ -28,12 +27,15 @@ const ThreadContextFileEntry = Schema.Struct({
 });
 export type ThreadContextFileEntry = typeof ThreadContextFileEntry.Type;
 
+/** Inventory inferred from current harness rules for this directory, independent of session history. */
 export const ThreadContextFilesListResult = Schema.Struct({
   driver: ProviderDriverKind,
   cwd: Schema.String,
   ruleUnknown: Schema.Boolean,
   /** True when the listing hit the file-count or directory-depth cap. */
   truncated: Schema.Boolean,
+  /** True when user and system scopes were omitted from lookup for this session. */
+  hostEntriesWithheld: Schema.Boolean,
   files: Schema.Array(ThreadContextFileEntry),
 });
 export type ThreadContextFilesListResult = typeof ThreadContextFilesListResult.Type;

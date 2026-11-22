@@ -1,5 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off -- Bounded symlink-safe filesystem reads and SHA-256 hashing.
-import * as NodeCrypto from "node:crypto";
+// @effect-diagnostics nodeBuiltinImport:off -- Bounded symlink-safe filesystem reads.
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 
@@ -10,7 +9,6 @@ const CONTEXT_FILES_MAX_FILES = 64;
 const CONTEXT_FILES_MAX_ANCESTOR_DEPTH = 32;
 const CONTEXT_FILES_MAX_GLOB_DEPTH = 8;
 const CONTEXT_FILES_MAX_FILE_BYTES = 1024 * 1024;
-export const CONTEXT_FILES_HASH_PREFIX_LENGTH = 12;
 
 export type ContextFileScope = "system" | "user" | "ancestor" | "cwd";
 export type ContextFileSkipReason = "too-large" | "unreadable" | "outside-allowed-roots";
@@ -81,7 +79,6 @@ export interface ResolvedContextFile {
   readonly path: string;
   readonly scope: ContextFileScope;
   readonly sizeBytes: number | null;
-  readonly sha256Prefix: string | null;
   readonly truncated: boolean;
   readonly skipped: boolean;
   readonly skipReason?: ContextFileSkipReason;
@@ -91,6 +88,7 @@ export interface ResolvedContextFile {
 export interface ResolvedContextFilesResult {
   readonly ruleUnknown: boolean;
   readonly truncated: boolean;
+  readonly hostEntriesWithheld: boolean;
   readonly files: ReadonlyArray<ResolvedContextFile>;
 }
 
@@ -107,6 +105,7 @@ export interface ResolveContextFilesInput {
   readonly homeDirectory: string;
   readonly platform: NodeJS.Platform;
   readonly declaration: DriverContextFilesDeclaration;
+  readonly includeHostEntries?: boolean;
   readonly userConfigDir?: string | undefined;
   /** Overrides `declaration.systemRoots[platform]` when provided (for isolated testing). */
   readonly systemRoots?: ReadonlyArray<string> | undefined;
@@ -275,7 +274,6 @@ async function inspectCandidateFile(input: {
       path: candidatePath,
       scope,
       sizeBytes: null,
-      sha256Prefix: null,
       truncated: false,
       skipped: true,
       skipReason: "unreadable",
@@ -301,7 +299,6 @@ async function inspectCandidateFile(input: {
               path: candidatePath,
               scope,
               sizeBytes: null,
-              sha256Prefix: null,
               truncated: false,
               skipped: true,
               skipReason: "outside-allowed-roots",
@@ -317,7 +314,6 @@ async function inspectCandidateFile(input: {
         path: candidatePath,
         scope,
         sizeBytes: null,
-        sha256Prefix: null,
         truncated: false,
         skipped: true,
         skipReason: "unreadable",
@@ -331,7 +327,6 @@ async function inspectCandidateFile(input: {
         path: candidatePath,
         scope,
         sizeBytes: null,
-        sha256Prefix: null,
         truncated: false,
         skipped: true,
         skipReason: "unreadable",
@@ -346,7 +341,6 @@ async function inspectCandidateFile(input: {
       path: candidatePath,
       scope,
       sizeBytes: null,
-      sha256Prefix: null,
       truncated: false,
       skipped: true,
       skipReason: "outside-allowed-roots",
@@ -363,7 +357,6 @@ async function inspectCandidateFile(input: {
       path: candidatePath,
       scope,
       sizeBytes: null,
-      sha256Prefix: null,
       truncated: false,
       skipped: true,
       skipReason: "unreadable",
@@ -383,7 +376,6 @@ async function inspectCandidateFile(input: {
       path: candidatePath,
       scope,
       sizeBytes: fileStat.size,
-      sha256Prefix: null,
       truncated: false,
       skipped: true,
       skipReason: "too-large",
@@ -400,7 +392,6 @@ async function inspectCandidateFile(input: {
       path: candidatePath,
       scope,
       sizeBytes: fileStat.size,
-      sha256Prefix: null,
       truncated: false,
       skipped: true,
       skipReason: "unreadable",
@@ -411,57 +402,31 @@ async function inspectCandidateFile(input: {
   try {
     const openedStat = await handle.stat();
     if (!openedStat.isFile()) return null;
-    if (openedStat.size > maxFileBytes) {
+    if (
+      openedStat.size > maxFileBytes ||
+      (sizeLimit.kind === "bytes" &&
+        sizeLimit.behavior === "skip" &&
+        openedStat.size > sizeLimit.maxBytes)
+    ) {
       return {
         path: candidatePath,
         scope,
         sizeBytes: openedStat.size,
-        sha256Prefix: null,
         truncated: false,
         skipped: true,
         skipReason: "too-large",
         ruleUnknown,
       };
     }
-
-    const buffer = Buffer.alloc(Math.min(maxFileBytes + 1, Math.max(openedStat.size + 1, 1)));
-    let totalRead = 0;
-    while (totalRead <= maxFileBytes) {
-      const remaining = buffer.length - totalRead;
-      if (remaining <= 0) break;
-      const { bytesRead } = await handle.read(buffer, totalRead, remaining, totalRead);
-      if (bytesRead === 0) break;
-      totalRead += bytesRead;
-    }
-
-    if (totalRead > maxFileBytes) {
-      return {
-        path: candidatePath,
-        scope,
-        sizeBytes: totalRead,
-        sha256Prefix: null,
-        truncated: false,
-        skipped: true,
-        skipReason: "too-large",
-        ruleUnknown,
-      };
-    }
-
-    const bytes = buffer.subarray(0, totalRead);
-    const sha256Prefix = NodeCrypto.createHash("sha256")
-      .update(bytes)
-      .digest("hex")
-      .slice(0, CONTEXT_FILES_HASH_PREFIX_LENGTH);
     const truncated =
       sizeLimit.kind === "bytes" &&
       sizeLimit.behavior === "truncate" &&
-      totalRead > sizeLimit.maxBytes;
+      openedStat.size > sizeLimit.maxBytes;
 
     return {
       path: candidatePath,
       scope,
-      sizeBytes: totalRead,
-      sha256Prefix,
+      sizeBytes: openedStat.size,
       truncated,
       skipped: false,
       ruleUnknown,
@@ -471,7 +436,6 @@ async function inspectCandidateFile(input: {
       path: candidatePath,
       scope,
       sizeBytes: fileStat.size,
-      sha256Prefix: null,
       truncated: false,
       skipped: true,
       skipReason: "unreadable",
@@ -535,7 +499,6 @@ async function scanDirectoryGlob(input: {
         path: dirPath,
         scope,
         sizeBytes: null,
-        sha256Prefix: null,
         truncated: false,
         skipped: true,
         skipReason: "unreadable",
@@ -555,7 +518,6 @@ async function scanDirectoryGlob(input: {
         path: dirPath,
         scope,
         sizeBytes: null,
-        sha256Prefix: null,
         truncated: false,
         skipped: true,
         skipReason: "outside-allowed-roots",
@@ -588,7 +550,6 @@ async function scanDirectoryGlob(input: {
         path: dirPath,
         scope,
         sizeBytes: null,
-        sha256Prefix: null,
         truncated: false,
         skipped: true,
         skipReason: "unreadable",
@@ -620,7 +581,6 @@ async function scanDirectoryGlob(input: {
             path: childPath,
             scope,
             sizeBytes: null,
-            sha256Prefix: null,
             truncated: false,
             skipped: true,
             skipReason: "outside-allowed-roots",
@@ -686,8 +646,9 @@ export const resolveContextFiles = Effect.fn("contextFiles.resolve")(function* (
   const maxFileBytes = Math.max(1, input.limits?.maxFileBytes ?? CONTEXT_FILES_MAX_FILE_BYTES);
 
   const ruleUnknown = input.declaration.status !== "known";
+  const hostEntriesWithheld = input.includeHostEntries !== true;
   if (input.declaration.rules.length === 0) {
-    return { ruleUnknown, truncated: false, files: [] };
+    return { ruleUnknown, truncated: false, hostEntriesWithheld, files: [] };
   }
 
   return yield* Effect.promise(async (): Promise<ResolvedContextFilesResult> => {
@@ -697,7 +658,7 @@ export const resolveContextFiles = Effect.fn("contextFiles.resolve")(function* (
     const resolvedCwd = path.resolve(input.cwd);
     const realCwd = await realpathOrNull(resolvedCwd);
     if (realCwd === null || isOtherUserHome(path, realCwd, realHome)) {
-      return { ruleUnknown, truncated: false, files: [] };
+      return { ruleUnknown, truncated: false, hostEntriesWithheld, files: [] };
     }
 
     const resolvedProjectRoot =
@@ -757,7 +718,9 @@ export const resolveContextFiles = Effect.fn("contextFiles.resolve")(function* (
         ? path.join(realHome, input.declaration.defaultUserConfigDir)
         : realHome);
     const resolvedConfigDir = path.resolve(rawConfigDir);
-    const realConfigDir = (await realpathOrNull(resolvedConfigDir)) ?? resolvedConfigDir;
+    const realConfigDir = hostEntriesWithheld
+      ? resolvedConfigDir
+      : ((await realpathOrNull(resolvedConfigDir)) ?? resolvedConfigDir);
     const configDirAllowedRoots = isOtherUserHome(path, realConfigDir, realHome)
       ? []
       : isWithinRoot(path, realConfigDir, realHome)
@@ -774,6 +737,7 @@ export const resolveContextFiles = Effect.fn("contextFiles.resolve")(function* (
       );
 
     for (const { rule, ruleIndex } of indexedRules) {
+      if (hostEntriesWithheld && (rule.scope === "user" || rule.scope === "system")) continue;
       const priority = rule.priority ?? 0;
       const skipEmpty = rule.skipEmpty === true;
 
@@ -920,7 +884,12 @@ export const resolveContextFiles = Effect.fn("contextFiles.resolve")(function* (
     return {
       ruleUnknown,
       truncated: hitCap,
-      files: records.map((record) => record.entry),
+      hostEntriesWithheld,
+      files: records.map(({ entry }) =>
+        isWithinRoot(path, entry.path, realHome)
+          ? { ...entry, path: `~/${path.relative(realHome, entry.path).split(path.sep).join("/")}` }
+          : entry,
+      ),
     };
   });
 });

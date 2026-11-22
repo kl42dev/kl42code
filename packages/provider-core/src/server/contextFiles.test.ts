@@ -1,5 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off -- Temporary fixture setup, symlink creation, and SHA-256 verification.
-import * as NodeCrypto from "node:crypto";
+// @effect-diagnostics nodeBuiltinImport:off -- Temporary fixture setup and symlink creation.
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -10,7 +9,6 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 
 import {
-  CONTEXT_FILES_HASH_PREFIX_LENGTH,
   resolveContextFiles,
   UNKNOWN_CONTEXT_FILES_DECLARATION,
   type DriverContextFilesDeclaration,
@@ -30,13 +28,6 @@ const withTempFixture = <A, E, R>(fn: (root: string) => Effect.Effect<A, E, R>) 
 async function writeFixtureFile(filePath: string, content: string): Promise<void> {
   await NodeFSP.mkdir(NodePath.dirname(filePath), { recursive: true });
   await NodeFSP.writeFile(filePath, content, "utf8");
-}
-
-function sha256Prefix(content: string): string {
-  return NodeCrypto.createHash("sha256")
-    .update(Buffer.from(content, "utf8"))
-    .digest("hex")
-    .slice(0, CONTEXT_FILES_HASH_PREFIX_LENGTH);
 }
 
 describe("resolveContextFiles", () => {
@@ -85,6 +76,7 @@ describe("resolveContextFiles", () => {
             platform: "linux",
             declaration,
             systemRoots: [systemRoot],
+            includeHostEntries: true,
           });
 
           expect(result.ruleUnknown).toBe(false);
@@ -94,16 +86,14 @@ describe("resolveContextFiles", () => {
               path: NodePath.join(systemRoot, "AGENTS.md"),
               scope: "system",
               sizeBytes: 12,
-              sha256Prefix: sha256Prefix("system rules"),
               truncated: false,
               skipped: false,
               ruleUnknown: false,
             },
             {
-              path: NodePath.join(home, ".codex", "AGENTS.md"),
+              path: "~/.codex/AGENTS.md",
               scope: "user",
               sizeBytes: 10,
-              sha256Prefix: sha256Prefix("user rules"),
               truncated: false,
               skipped: false,
               ruleUnknown: false,
@@ -112,7 +102,6 @@ describe("resolveContextFiles", () => {
               path: NodePath.join(repo, "AGENTS.md"),
               scope: "ancestor",
               sizeBytes: 15,
-              sha256Prefix: sha256Prefix("repo root rules"),
               truncated: false,
               skipped: false,
               ruleUnknown: false,
@@ -121,7 +110,6 @@ describe("resolveContextFiles", () => {
               path: NodePath.join(repo, "packages", "AGENTS.md"),
               scope: "ancestor",
               sizeBytes: 14,
-              sha256Prefix: sha256Prefix("packages rules"),
               truncated: false,
               skipped: false,
               ruleUnknown: false,
@@ -130,7 +118,6 @@ describe("resolveContextFiles", () => {
               path: NodePath.join(sub, "AGENTS.md"),
               scope: "cwd",
               sizeBytes: 9,
-              sha256Prefix: sha256Prefix("app rules"),
               truncated: false,
               skipped: false,
               ruleUnknown: false,
@@ -209,11 +196,12 @@ describe("resolveContextFiles", () => {
             homeDirectory: home,
             platform: "linux",
             declaration,
+            includeHostEntries: true,
           });
 
           expect(result.files.map((file) => [file.scope, file.path])).toEqual([
             ["cwd", NodePath.join(repo, "AGENTS.md")],
-            ["user", NodePath.join(home, ".omp", "agent", "AGENTS.md")],
+            ["user", "~/.omp/agent/AGENTS.md"],
           ]);
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
@@ -275,7 +263,6 @@ describe("resolveContextFiles", () => {
               path: NodePath.join(repo, "CLAUDE.md"),
               scope: "cwd",
               sizeBytes: 12,
-              sha256Prefix: sha256Prefix("shared rules"),
               truncated: false,
               skipped: false,
               ruleUnknown: true,
@@ -284,7 +271,6 @@ describe("resolveContextFiles", () => {
               path: NodePath.join(repo, ".claude", "rules", "escape.md"),
               scope: "cwd",
               sizeBytes: null,
-              sha256Prefix: null,
               truncated: false,
               skipped: true,
               skipReason: "outside-allowed-roots",
@@ -328,7 +314,6 @@ describe("resolveContextFiles", () => {
             path: NodePath.join(repo, "AGENTS.md"),
             scope: "cwd",
             sizeBytes: 200,
-            sha256Prefix: null,
             truncated: false,
             skipped: true,
             skipReason: "too-large",
@@ -350,7 +335,6 @@ describe("resolveContextFiles", () => {
         });
         expect(harnessTruncated.files[0]).toMatchObject({
           sizeBytes: 200,
-          sha256Prefix: sha256Prefix("a".repeat(200)),
           truncated: true,
           skipped: false,
         });
@@ -429,7 +413,12 @@ describe("resolveContextFiles", () => {
           declaration: UNKNOWN_CONTEXT_FILES_DECLARATION,
         });
 
-        expect(result).toEqual({ ruleUnknown: true, truncated: false, files: [] });
+        expect(result).toEqual({
+          ruleUnknown: true,
+          truncated: false,
+          hostEntriesWithheld: true,
+          files: [],
+        });
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
   );
@@ -466,7 +455,6 @@ describe("resolveContextFiles", () => {
               path: filePath,
               scope: "cwd",
               sizeBytes: 6,
-              sha256Prefix: null,
               truncated: false,
               skipped: true,
               skipReason: "unreadable",

@@ -37,6 +37,7 @@ import {
   authScopeResponse,
   AuthAccessStreamError,
   type AuthAccessStreamEvent,
+  AuthFilesystemReadScope,
   AuthOrchestrationOperateScope,
   AuthProvidersManageScope,
   type AuthEnvironmentScope,
@@ -2252,7 +2253,11 @@ export const layerWsRpc = (
           ),
         [WS_METHODS.threadContextFilesList]: ({ threadId }) =>
           Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": threadId }).pipe(
-            Effect.andThen(threadContextFiles.list(threadId)),
+            Effect.andThen(
+              threadContextFiles.list(threadId, {
+                includeHostEntries: currentSession.scopes.includes(AuthFilesystemReadScope),
+              }),
+            ),
           ),
         [ORCHESTRATION_V2_WS_METHODS.getThreadProjection]: (input) =>
           Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(

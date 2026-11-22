@@ -18,7 +18,6 @@ const knownFile = {
   path: "/repo/AGENTS.md",
   scope: THREAD_CONTEXT_FILE_SCOPES[3],
   sizeBytes: 42,
-  sha256Prefix: "0123456789ab",
   truncated: false,
   skipped: false,
   ruleUnknown: false,
@@ -29,10 +28,21 @@ const knownResult = {
   cwd: "/repo",
   ruleUnknown: false,
   truncated: false,
+  hostEntriesWithheld: false,
   files: [knownFile],
 };
 
 describe("threadContextFiles contract compatibility", () => {
+  it("reports withheld scopes and drops content fingerprints", () => {
+    const decoded = decodeResult({
+      ...knownResult,
+      hostEntriesWithheld: true,
+      files: [{ ...knownFile, sha256Prefix: "0123456789ab" }],
+    });
+    expect(decoded).toMatchObject({ hostEntriesWithheld: true });
+    expect(decoded.files[0]).not.toHaveProperty("sha256Prefix");
+  });
+
   it("decodes request inputs and typed errors", () => {
     expect(decodeInput({ threadId: "thread-1" })).toEqual({ threadId: "thread-1" });
     const err = decodeError({
@@ -53,7 +63,6 @@ describe("threadContextFiles contract compatibility", () => {
           {
             ...knownFile,
             sizeBytes: null,
-            sha256Prefix: null,
             skipped: true,
             skipReason: "future-skip-reason",
           },
@@ -68,7 +77,6 @@ describe("threadContextFiles contract compatibility", () => {
           {
             ...knownFile,
             sizeBytes: 2048,
-            sha256Prefix: null,
             skipped: true,
             skipReason: THREAD_CONTEXT_FILE_SKIP_REASONS[0],
           },

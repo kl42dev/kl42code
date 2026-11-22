@@ -114,6 +114,7 @@ describe("built-in driver contextFiles declarations", () => {
               platform: "linux",
               declaration: driver!.contextFiles!,
               systemRoots: [systemRoot],
+              includeHostEntries: true,
             });
 
             expect(result.ruleUnknown).toBe(ruleUnknown);
