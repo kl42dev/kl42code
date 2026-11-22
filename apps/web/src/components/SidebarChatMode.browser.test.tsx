@@ -21,6 +21,7 @@ import { useThreadRouteTarget } from "../hooks/useThreadRouteTarget";
 import { useProjects, useQuietThreadShells, useServerConfigs } from "../state/entities";
 import {
   type EnvironmentPresentation,
+  readEnvironments,
   useConnectedEnvironmentIds,
   useEnvironmentIdentities,
   useEnvironments,
@@ -78,7 +79,7 @@ function makeEnvPresentation(
     label,
     displayUrl: null,
     isPrimary: environmentId === ENV_A,
-    isEnabled: true,
+    entry: { enabled: true },
     connection: { phase, error: null, traceId: null },
     serverConfig,
     refusedRouteIds: [],
@@ -165,6 +166,8 @@ describe("Sidebar Code / Chat mode", () => {
         title: "Compare travel routes",
         createdAt: chatYesterdayAt,
         updatedAt: chatYesterdayAt,
+        settledOverride: "settled",
+        settledAt: chatYesterdayAt,
       }),
       makeThreadFixture({
         environmentId: ENV_DEV,
@@ -240,14 +243,24 @@ describe("Sidebar Code / Chat mode", () => {
     await expect.element(screen.getByText("Refactor parser")).not.toBeInTheDocument();
     await expect.element(screen.getByText("Dev scratch note")).not.toBeInTheDocument();
 
+    const search = screen.getByRole("combobox", { name: "Search chats" });
+    await search.fill("travel");
+    const settledMatch = screen.getByRole("option", { name: /Compare travel routes/ });
+    await expect
+      .element(settledMatch.getByText("Compare travel routes"))
+      .toHaveClass("font-normal");
+    await search.fill("");
+
     // Primary offline: clicking New chat never silently starts on Workstation.
     vi.mocked(useConnectedEnvironmentIds).mockReturnValue([ENV_B, ENV_DEV]);
+    const offlineEnvironments = [
+      makeEnvPresentation(ENV_A, "MacBook", "offline", null),
+      makeEnvPresentation(ENV_B, "Workstation", "connected", configB),
+      makeEnvPresentation(ENV_DEV, "BuildBox", "connected", configDev),
+    ];
+    vi.mocked(readEnvironments).mockReturnValue(offlineEnvironments);
     vi.mocked(useEnvironments).mockReturnValue({
-      environments: [
-        makeEnvPresentation(ENV_A, "MacBook", "offline", null),
-        makeEnvPresentation(ENV_B, "Workstation", "connected", configB),
-        makeEnvPresentation(ENV_DEV, "BuildBox", "connected", configDev),
-      ],
+      environments: offlineEnvironments,
       isReady: true,
     } as ReturnType<typeof useEnvironments>);
 

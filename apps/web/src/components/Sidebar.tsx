@@ -3894,7 +3894,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                       );
                       return (
                         <SidebarSearchResultRow
-                          isSettled={settledThreadKeys.has(threadKey)}
+                          isSettled={activeSettledThreadKeys.has(threadKey)}
                           key={threadKey}
                           thread={thread}
                           project={
