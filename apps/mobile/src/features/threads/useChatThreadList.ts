@@ -1,7 +1,10 @@
+import { useAtomValue } from "@effect/atom-react";
+import { Atom } from "effect/reactivity";
 import {
   buildModeOlderSettledScopes,
   dateFromLocalCalendarDayKey,
   filterChatViewThreads,
+  filterChatDateGroups,
   groupChatThreadsByDate,
   isCodeViewThread,
   isDraftInSidebarMode,
@@ -20,6 +23,7 @@ import { useMemo, useState } from "react";
 
 import { scopedProjectKey, scopedThreadKey } from "../../lib/scopedEntities";
 import { useOlderSettledShelf, useOlderSettledShelfGrowth } from "../../state/olderSettledShelf";
+import { steadyThreadListShells } from "../../state/threads";
 import type { PendingNewTask } from "../../state/use-pending-new-tasks";
 import {
   buildChatThreadListV2Items,
@@ -30,6 +34,7 @@ import {
 import { useThreadListV2 } from "./useThreadListV2";
 
 const EMPTY_THREADS: ReadonlyArray<EnvironmentThreadShell> = [];
+const EMPTY_THREADS_ATOM = Atom.make(EMPTY_THREADS);
 const EMPTY_PENDING: ReadonlyArray<PendingNewTask> = [];
 const EMPTY_ITEMS: ReadonlyArray<ThreadListV2ListItem> = [];
 const EMPTY_KEY_SET: ReadonlySet<string> = new Set();
@@ -88,54 +93,81 @@ export function useMobileChatThreadList(input: {
     visibleCount: isSearching ? 0 : visibleCount,
   });
 
-  const listedChatThreads = useMemo(
-    () => (input.enabled ? chatThreads.filter(olderSettledShelf.isListed) : EMPTY_THREADS),
-    [chatThreads, input.enabled, olderSettledShelf.isListed],
-  );
-  useOlderSettledShelfGrowth(olderSettledShelf, listedChatThreads);
-
-  const visibleChatThreads = useMemo(() => {
-    if (!input.enabled) return EMPTY_THREADS;
-    if (isSearching || listedChatThreads.length <= visibleCount) return listedChatThreads;
-    const sliced = listedChatThreads.slice(0, visibleCount);
-    if (
-      input.selectedThreadKey !== null &&
-      !sliced.some(
-        (thread) => scopedThreadKey(thread.environmentId, thread.id) === input.selectedThreadKey,
-      )
-    ) {
-      const selected = listedChatThreads.find(
-        (thread) => scopedThreadKey(thread.environmentId, thread.id) === input.selectedThreadKey,
-      );
-      if (selected) return [...sliced, selected];
-    }
-    return sliced;
-  }, [input.enabled, input.selectedThreadKey, isSearching, listedChatThreads, visibleCount]);
-
-  const hiddenCount =
-    !input.enabled || isSearching
-      ? 0
-      : Math.max(0, listedChatThreads.length - visibleChatThreads.length) +
-        olderSettledShelf.unloadedCount(chatThreads);
-
   const localDayKey = input.enabled ? localCalendarDayKey(new Date(input.now)) : "";
-  const preGrouped = useMemo(
+  const dateGroups = useMemo(
     () =>
       input.enabled
-        ? groupChatThreadsByDate(visibleChatThreads, dateFromLocalCalendarDayKey(localDayKey), {
+        ? groupChatThreadsByDate(chatThreads, dateFromLocalCalendarDayKey(localDayKey), {
             ...(input.locale !== undefined ? { locale: input.locale } : {}),
             resolve: m,
           })
         : EMPTY_DATE_GROUPS,
-    [input.enabled, input.locale, localDayKey, m, visibleChatThreads],
+    [input.enabled, input.locale, localDayKey, m, chatThreads],
   );
+  const orderedChatThreads = useMemo(
+    () => dateGroups.flatMap((group) => group.threads),
+    [dateGroups],
+  );
+  const listedChatThreads = useMemo(
+    () =>
+      input.enabled && !isSearching
+        ? orderedChatThreads.filter(olderSettledShelf.isListed)
+        : EMPTY_THREADS,
+    [input.enabled, isSearching, orderedChatThreads, olderSettledShelf.isListed],
+  );
+  useOlderSettledShelfGrowth(olderSettledShelf, listedChatThreads);
+
+  const visible = useMemo(() => {
+    if (!input.enabled || isSearching) return null;
+    const keyOf = (thread: EnvironmentThreadShell) =>
+      scopedThreadKey(thread.environmentId, thread.id);
+    const keys = new Set(listedChatThreads.slice(0, visibleCount).map(keyOf));
+    // A thread opened through a link or message search can be above the visible limit
+    // or outside the loaded paging prefix.
+    const selectedKey = input.selectedThreadKey;
+    if (
+      selectedKey !== null &&
+      !keys.has(selectedKey) &&
+      chatThreads.some((thread) => keyOf(thread) === selectedKey)
+    ) {
+      keys.add(selectedKey);
+    }
+    return {
+      keys,
+      preGrouped: filterChatDateGroups(dateGroups, (thread) => keys.has(keyOf(thread))),
+    };
+  }, [
+    chatThreads,
+    dateGroups,
+    input.enabled,
+    input.selectedThreadKey,
+    isSearching,
+    listedChatThreads,
+    visibleCount,
+  ]);
+
+  const canPage =
+    input.enabled &&
+    !isSearching &&
+    [...olderSettledShelf.environments.values()].some(({ pages }) => pages.frontier !== null);
+  // Server counts include rows removed by the navigation filters, such as delegated children.
+  const loadedThreads = useAtomValue(
+    canPage ? steadyThreadListShells.threadShellsAtom : EMPTY_THREADS_ATOM,
+  );
+  const hiddenCount =
+    visible === null
+      ? 0
+      : chatThreads.length -
+        visible.keys.size +
+        (canPage ? olderSettledShelf.unloadedCount(loadedThreads, { onlyPageable: true }) : 0);
+  const preGrouped = visible?.preGrouped ?? dateGroups;
 
   const built = useMemo(
     () =>
       input.enabled
         ? buildChatThreadListV2Items(
             {
-              threads: visibleChatThreads,
+              threads: chatThreads,
               pendingTasks: input.pendingTasks ?? EMPTY_PENDING,
               preGrouped,
               now: input.now,
@@ -161,7 +193,7 @@ export function useMobileChatThreadList(input: {
       input.snoozeEnvironmentIds,
       m,
       preGrouped,
-      visibleChatThreads,
+      chatThreads,
     ],
   );
 
@@ -171,8 +203,8 @@ export function useMobileChatThreadList(input: {
     items: built?.items ?? EMPTY_ITEMS,
     contentOnlyThreadKeys: built?.contentOnlyThreadKeys ?? EMPTY_KEY_SET,
     hiddenCount,
-    loading: olderSettledShelf.loading,
-    failed: olderSettledShelf.failed,
+    loading: !isSearching && olderSettledShelf.loading,
+    failed: !isSearching && olderSettledShelf.failed,
     retry: olderSettledShelf.retry,
     showMore,
   };

@@ -28,51 +28,44 @@ vi.mock("../../state/threads", () => ({
     retryPages: vi.fn(),
   },
   threadFamilies: { mountRows: () => () => {} },
+  steadyThreadListShells: { threadShellsAtom: Atom.make([]) },
 }));
 vi.mock("../../state/atom-registry", () => ({ appAtomRegistry: undefined }));
 
-it("requests older settled Chat pages, exposes hiddenCount/loading/failed/retry, and loads older chats", async () => {
+function chatListHarness() {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-  using _globals = { [Symbol.dispose]: () => vi.unstubAllGlobals() };
+  const cleanup = new DisposableStack();
+  cleanup.defer(() => vi.unstubAllGlobals());
+  const registry = AtomRegistry.make();
+  cleanup.defer(() => registry.dispose());
 
   const envId = EnvironmentId.make("env-chat");
   const scratchId = ProjectId.make("scratch-1");
-  const frontier = { settledAt: "2026-11-01T00:00:00.000Z" };
-  const initialShelfMap: ReadonlyMap<EnvironmentId, OlderSettledShelfEnvironment> = new Map([
-    [
-      envId,
-      {
-        older: {
-          before: "2026-11-01T00:00:00.000Z",
-          beforeMs: Date.parse("2026-11-01T00:00:00.000Z"),
-          counts: new Map([[scratchId, 5]]),
+  const before = "2026-11-01T00:00:00.000Z";
+  const frontier = { settledAt: before };
+  const shelf = (pages: OlderSettledShelfEnvironment["pages"], count = 5) =>
+    new Map([
+      [
+        envId,
+        {
+          older: {
+            before,
+            beforeMs: Date.parse(before),
+            counts: new Map([[scratchId, count]]),
+          },
+          pages,
         },
-        pages: { reads: [], frontier, status: "ready" as const },
-      },
-    ],
-  ]);
-  const initialShelfAtom = Atom.make(initialShelfMap);
-  const pageOneShelfMap: ReadonlyMap<EnvironmentId, OlderSettledShelfEnvironment> = new Map([
-    [
-      envId,
-      {
-        older: {
-          before: "2026-11-01T00:00:00.000Z",
-          beforeMs: Date.parse("2026-11-01T00:00:00.000Z"),
-          counts: new Map([[scratchId, 5]]),
-        },
-        pages: { reads: [], frontier, status: "pending" as const },
-      },
-    ],
-  ]);
-  const pageOneShelfAtom = Atom.make(pageOneShelfMap);
+      ],
+    ]);
+  const initialAtom = Atom.make(shelf({ reads: [], frontier, status: "ready" }));
+  const grownAtom = Atom.make(shelf({ reads: [], frontier, status: "pending" }));
   const shelfSpy = vi
     .mocked(olderSettledThreads.shelfAtom)
+    .mockReset()
     .mockImplementation((scopes) =>
-      scopes.some((entry) => entry.pages > 0) ? pageOneShelfAtom : initialShelfAtom,
+      scopes.some((entry) => entry.pages > 0) ? grownAtom : initialAtom,
     );
-  const registry = AtomRegistry.make();
-  using _registry = { [Symbol.dispose]: () => registry.dispose() };
+  vi.mocked(olderSettledThreads.retryPages).mockClear();
 
   const project = {
     id: scratchId,
@@ -88,136 +81,145 @@ it("requests older settled Chat pages, exposes hiddenCount/loading/failed/retry,
   };
   const projects = [project];
   const settlementEnvironmentIds = new Set([envId]);
-  const snoozeEnvironmentIds = new Set([envId]);
-  const queuedThreadKeys = new Set<string>();
-  const matchedThreadKeys = new Set<string>();
+  const empty = new Set<string>();
   const classificationContext = {
     projectByKey: new Map([[`${envId}:${scratchId}`, project]]),
     serverConfigByEnvironmentId: new Map([
-      [
-        envId,
-        {
-          scratchWorkspaceRoot: "/scratch",
-          settings: { ...DEFAULT_SERVER_SETTINGS, offerChat: true },
-        },
-      ],
+      [envId, { scratchWorkspaceRoot: "/scratch", settings: DEFAULT_SERVER_SETTINGS }],
     ]),
-    connectedEnvironmentIds: new Set([envId]),
+    connectedEnvironmentIds: settlementEnvironmentIds,
   };
+  const makeThread = (fields: Partial<Parameters<typeof makeRawThreadShell>[0]>) =>
+    presentThreadShell(envId, makeRawThreadShell({ projectId: scratchId, ...fields }));
+  const olderChat = makeThread({
+    id: ThreadId.make("older-chat"),
+    title: "Older chat",
+    settledOverride: "settled",
+    settledAt: DateTime.makeUnsafe("2026-10-15T10:00:00.000Z"),
+  });
 
+  const defaults: Parameters<typeof useMobileChatThreadList>[0] = {
+    enabled: true,
+    threads: [],
+    projects,
+    classificationContext,
+    settlementEnvironmentIds,
+    snoozeEnvironmentIds: settlementEnvironmentIds,
+    queuedThreadKeys: empty,
+    searchQuery: "",
+    matchedThreadKeys: empty,
+    selectedThreadKey: null,
+    now: "2026-11-22T12:00:00.000Z",
+    locale: "en-US",
+  };
   const seen: Array<ReturnType<typeof useMobileChatThreadList>> = [];
-  function Probe(props: {
-    readonly enabled: boolean;
-    readonly threads: ReturnType<typeof presentThreadShell>[];
-  }) {
-    return (
-      <RegistryContext value={registry}>
-        <Inner {...props} />
-      </RegistryContext>
-    );
-  }
-  function Inner(props: {
-    readonly enabled: boolean;
-    readonly threads: ReturnType<typeof presentThreadShell>[];
-  }) {
-    const result = useMobileChatThreadList({
-      enabled: props.enabled,
-      threads: props.threads,
-      projects,
-      classificationContext,
-      settlementEnvironmentIds,
-      snoozeEnvironmentIds,
-      queuedThreadKeys,
-      searchQuery: "",
-      matchedThreadKeys,
-      selectedThreadKey: null,
-      now: "2026-11-22T12:00:00.000Z",
-      locale: "en-US",
-    });
+  function Inner(props: Partial<typeof defaults>) {
+    const result = useMobileChatThreadList({ ...defaults, ...props });
     useLayoutEffect(() => {
       seen.push(result);
     });
     return null;
   }
-
   const root = createRoot(document.createElement("div"));
-  using _root = { [Symbol.dispose]: () => act(() => root.unmount()) };
+  cleanup.defer(() => act(() => root.unmount()));
+  const render = async (props: Partial<typeof defaults> = {}) => {
+    await act(async () =>
+      root.render(
+        <RegistryContext value={registry}>
+          <Inner {...props} />
+        </RegistryContext>,
+      ),
+    );
+  };
+  const result = () => seen.at(-1)!;
+  const ids = () =>
+    result().items.flatMap((item) => (item.type === "v2-thread" ? [item.item.thread.id] : []));
+  const updateShelf = async (pages: OlderSettledShelfEnvironment["pages"], count: number) => {
+    await act(async () => {
+      const map = shelf(pages, count);
+      registry.set(initialAtom, map);
+      registry.set(grownAtom, map);
+    });
+  };
+  return {
+    render,
+    result,
+    ids,
+    updateShelf,
+    frontier,
+    shelfSpy,
+    envId,
+    scratchId,
+    makeThread,
+    olderChat,
+    [Symbol.dispose]: () => cleanup.dispose(),
+  };
+}
 
-  await act(async () => root.render(<Probe enabled threads={[]} />));
-
-  // Growth immediately requested page 1 for the Chat scratch project scope.
+it("requests older Chat pages, supports retry, and shows rows as they arrive", async () => {
+  using list = chatListHarness();
+  await list.render();
   expect(
-    shelfSpy.mock.calls.some(([scopes]) =>
+    list.shelfSpy.mock.calls.some(([scopes]) =>
       scopes.some(
         (entry) =>
-          entry.scope.environmentId === envId &&
-          entry.scope.projectIds?.includes(scratchId) &&
+          entry.scope.environmentId === list.envId &&
+          entry.scope.projectIds?.includes(list.scratchId) &&
           entry.pages === 1,
       ),
     ),
   ).toBe(true);
-  expect(seen.at(-1)!.hiddenCount).toBe(5);
-  expect(seen.at(-1)!.loading).toBe(true);
+  expect(list.result().hiddenCount).toBe(5);
+  expect(list.result().loading).toBe(true);
 
-  // Failed state surfaces for the footer and retry invokes retryPages.
-  await act(async () => {
-    registry.set(
-      pageOneShelfAtom,
-      new Map([
-        [
-          envId,
-          {
-            older: {
-              before: "2026-11-01T00:00:00.000Z",
-              beforeMs: Date.parse("2026-11-01T00:00:00.000Z"),
-              counts: new Map([[scratchId, 5]]),
-            },
-            pages: { reads: [], frontier, status: "failed" },
-          },
-        ],
-      ]),
-    );
-  });
-  expect(seen.at(-1)!.failed).toBe(true);
-  act(() => seen.at(-1)!.retry());
+  await list.updateShelf({ reads: [], frontier: list.frontier, status: "failed" }, 5);
+  expect(list.result().failed).toBe(true);
+  act(() => list.result().retry());
   expect(olderSettledThreads.retryPages).toHaveBeenCalled();
 
-  // Loaded older settled chat arrives above the cleared frontier and renders in Chat.
-  const olderChat = presentThreadShell(
-    envId,
-    makeRawThreadShell({
-      id: ThreadId.make("older-chat-1"),
-      projectId: scratchId,
-      title: "Older chat",
-      settledOverride: "settled",
-      settledAt: DateTime.makeUnsafe("2026-10-15T10:00:00.000Z"),
+  await list.updateShelf({ reads: [], frontier: null, status: "ready" }, 1);
+  await list.render({ threads: [list.olderChat] });
+  expect(list.result().hiddenCount).toBe(0);
+  expect(list.ids()).toEqual([list.olderChat.id]);
+});
+
+it("pages the newest chats first even when the shell delivers oldest first", async () => {
+  using list = chatListHarness();
+  const ascending = Array.from({ length: 11 }, (_, index) =>
+    list.makeThread({
+      id: ThreadId.make(`chat-${index + 1}`),
+      updatedAt: DateTime.makeUnsafe(`2026-11-${index + 10}T10:00:00.000Z`),
     }),
   );
-  await act(async () => {
-    registry.set(
-      pageOneShelfAtom,
-      new Map([
-        [
-          envId,
-          {
-            older: {
-              before: "2026-11-01T00:00:00.000Z",
-              beforeMs: Date.parse("2026-11-01T00:00:00.000Z"),
-              counts: new Map([[scratchId, 1]]),
-            },
-            pages: { reads: [], frontier: null, status: "ready" },
-          },
-        ],
-      ]),
-    );
-    root.render(<Probe enabled threads={[olderChat]} />);
+  await list.render({ threads: ascending });
+  expect(list.ids()).toEqual(
+    ascending
+      .slice(1)
+      .reverse()
+      .map((thread) => thread.id),
+  );
+  act(() => list.result().showMore());
+  expect(list.ids()).toEqual(ascending.toReversed().map((thread) => thread.id));
+});
+
+it("keeps a loaded older chat searchable and selected below the page frontier", async () => {
+  using list = chatListHarness();
+  await list.render({ threads: [list.olderChat], searchQuery: "older chat" });
+  expect(list.ids()).toEqual([list.olderChat.id]);
+  await list.render({
+    threads: [list.olderChat],
+    selectedThreadKey: `${list.envId}:${list.olderChat.id}`,
   });
-  expect(seen.at(-1)!.hiddenCount).toBe(0);
-  expect(
-    seen
-      .at(-1)!
-      .items.some((item) => item.type === "v2-thread" && item.item.thread.id === olderChat.id),
-  ).toBe(true);
+  expect(list.ids()).toEqual([list.olderChat.id]);
+});
+
+it("does not advertise another page when the last fetched chat is hidden", async () => {
+  using list = chatListHarness();
+  await list.render();
+  await list.updateShelf({ reads: [], frontier: null, status: "ready" }, 1);
+  // A counted settled child can be hidden under a Code parent in the navigation list.
+  expect(list.ids()).toEqual([]);
+  expect(list.result().hiddenCount).toBe(0);
 });
 
 it("keeps Chat drafts and queued tasks in one list until their live row is present", async () => {
