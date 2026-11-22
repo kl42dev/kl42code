@@ -99,6 +99,7 @@ import { Menu } from "../../components/ui/Menu";
 import {
   composerRunsDraftLocally,
   type ActiveTurnComposerAction,
+  type ComposerDeliveryTurnCapabilities,
 } from "@t3tools/client-runtime/state/composer-dispatch";
 import type { FollowUpBehavior } from "../../lib/followUpBehavior";
 import {
@@ -173,6 +174,9 @@ export interface ThreadComposerProps {
   } | null;
   readonly followUpBehavior: FollowUpBehavior;
   readonly canSteerActiveTurn: boolean;
+  readonly turnCapabilities?: ComposerDeliveryTurnCapabilities | null;
+  readonly activeRunIsMaintenance?: boolean;
+  readonly activeRunStatus?: string | null;
   readonly hidden: boolean;
   readonly editorRef?: RefObject<ComposerEditorHandle | null>;
   readonly onChangeDraftMessage: (value: string) => void;
@@ -210,7 +214,7 @@ const FOLLOW_UP_ACTION_LABEL = {
 
 const FOLLOW_UP_ACTION_SUBTITLE = {
   queue: msg("Run after the current turn"),
-  steer: msg("Interrupt what the agent is doing"),
+  steer: msg("Send into the running turn"),
   restart: msg("Start the turn over with this message"),
 } as const;
 
@@ -237,9 +241,7 @@ function SendActionButton(props: {
   if (!presentation.offersFollowUpChoice || presentation.action === null || props.disabled) {
     return button;
   }
-  const actions = [presentation.action, presentation.alternate].filter(
-    (action): action is ActiveTurnComposerAction => action !== null,
-  );
+  const actions = presentation.availableActions;
   return (
     <Menu
       accessibilityLabel={gt("Choose how to send this message")}
@@ -390,6 +392,10 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
       editingQueuedMessage: queuedEdit !== null,
       running: props.activeThreadBusy && !draftRunsLocally,
       canSteer: props.canSteerActiveTurn,
+      canInterrupt: props.canStopThread,
+      turnCapabilities: props.turnCapabilities ?? null,
+      activeRunIsMaintenance: props.activeRunIsMaintenance === true,
+      activeRunStatus: props.activeRunStatus ?? null,
       followUpBehavior: props.followUpBehavior,
       deliveryDeferred:
         !draftRunsLocally &&

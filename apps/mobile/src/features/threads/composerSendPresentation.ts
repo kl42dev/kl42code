@@ -1,6 +1,7 @@
 import {
-  alternateComposerDispatchAction,
+  resolveComposerDeliveryState,
   type ActiveTurnComposerAction,
+  type ComposerDeliveryTurnCapabilities,
 } from "@t3tools/client-runtime/state/composer-dispatch";
 import { msg } from "gt-react-native";
 
@@ -15,9 +16,11 @@ export interface ComposerSendPresentation {
     | "tray.and.arrow.up"
     | "checkmark"
     | "list.number"
-    | "arrow.turn.left.up";
+    | "arrow.turn.left.up"
+    | "arrow.clockwise";
   readonly action: ActiveTurnComposerAction | null;
   readonly alternate: ActiveTurnComposerAction | null;
+  readonly availableActions: ReadonlyArray<ActiveTurnComposerAction>;
   readonly offersFollowUpChoice: boolean;
 }
 
@@ -32,6 +35,10 @@ export function resolveComposerSendPresentation(
     readonly editingQueuedMessage: boolean;
     readonly running: boolean;
     readonly canSteer: boolean;
+    readonly canInterrupt?: boolean;
+    readonly turnCapabilities?: ComposerDeliveryTurnCapabilities | null;
+    readonly activeRunIsMaintenance?: boolean;
+    readonly activeRunStatus?: string | null;
     readonly followUpBehavior: FollowUpBehavior;
     readonly deliveryDeferred: boolean;
   },
@@ -43,6 +50,7 @@ export function resolveComposerSendPresentation(
       icon: "checkmark",
       action: null,
       alternate: null,
+      availableActions: [],
       offersFollowUpChoice: false,
     };
   }
@@ -54,16 +62,30 @@ export function resolveComposerSendPresentation(
       icon: input.deliveryDeferred ? "tray.and.arrow.up" : "arrow.up",
       action: null,
       alternate: null,
+      availableActions: [],
       offersFollowUpChoice: false,
     };
   }
-  const action: ActiveTurnComposerAction = input.canSteer ? input.followUpBehavior : "queue";
-  const alternate = alternateComposerDispatchAction(action);
+  const delivery = resolveComposerDeliveryState({
+    activeTurnDefault: input.followUpBehavior,
+    turnCapabilities: input.turnCapabilities ?? null,
+    canSteer: input.canSteer,
+    canInterrupt: input.canInterrupt ?? input.canSteer,
+    activeRunIsMaintenance: input.activeRunIsMaintenance === true,
+    activeRunStatus: input.activeRunStatus ?? null,
+  });
+  const action = delivery.primaryAction;
   return {
     label: resolve(ACTION_LABEL[action]),
-    icon: action === "steer" ? "arrow.turn.left.up" : "list.number",
+    icon:
+      action === "steer"
+        ? "arrow.turn.left.up"
+        : action === "restart"
+          ? "arrow.clockwise"
+          : "list.number",
     action,
-    alternate: input.canSteer ? alternate : null,
-    offersFollowUpChoice: input.canSteer,
+    alternate: delivery.alternateAction,
+    availableActions: delivery.availableOptions,
+    offersFollowUpChoice: delivery.availableOptions.length > 1,
   };
 }

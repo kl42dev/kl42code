@@ -8,7 +8,10 @@ import { useAtomValue } from "@effect/atom-react";
 import { compactBeforeSendTokens } from "@t3tools/client-runtime/state/context-window";
 import { threadRuntimeIsActive } from "@t3tools/client-runtime/state/shell";
 import type { ThreadCheckpointSummary } from "@t3tools/client-runtime/state/thread-checkpoints";
-import { threadSteersDuringCompaction } from "@t3tools/client-runtime/state/thread-workflows";
+import {
+  resolveThreadTurnCapabilities,
+  threadSteersDuringCompaction,
+} from "@t3tools/client-runtime/state/thread-workflows";
 import { resolvePendingHandoff } from "@t3tools/client-runtime/handoff";
 import {
   announcedRun,
@@ -443,7 +446,10 @@ export function useThreadComposerState(input: {
     run: selectedThreadProjection?.projection.runs.find((run) => run.id === activeRunId),
     messages: selectedThreadMessages,
   });
-  const canSteerActiveTurn = queueWorkflow?.canPromoteToSteer === true && !compactionBlocksSteer;
+  const turnCapabilities =
+    resolveThreadTurnCapabilities(selectedThreadProjection?.projection) ?? null;
+  const activeRunStatus = selectedThreadActivityRun?.status ?? null;
+  const canSteerActiveTurn = !compactionBlocksSteer;
   // A stop or a restart holds the queue, completion wakes included, until it
   // is resumed; the queue sheet lists only the user's own messages.
   const queueHeld = queueWorkflow?.isHeld === true;
@@ -889,9 +895,15 @@ export function useThreadComposerState(input: {
     // An approval redirect must steer the waiting turn instead of queueing behind it.
     const activeTurnDefault = beforeDispatch !== undefined ? "steer" : followUpBehavior;
     const followUpAction = resolveComposerDispatchMode({
-      running: activeThreadBusy && canSteerActiveTurn,
-      alternateModifier: followUpOverride !== undefined && followUpOverride !== activeTurnDefault,
+      running: activeThreadBusy,
+      alternateModifier: false,
       activeTurnDefault,
+      threadOverride: beforeDispatch !== undefined ? null : followUpOverride,
+      turnCapabilities,
+      canSteer: canSteerActiveTurn,
+      canInterrupt: interruptibleRunId !== null,
+      activeRunIsMaintenance: compactCommandIsActive,
+      activeRunStatus,
     });
     const setupRunning = [selectedThreadActivityRun?.status, selectedThreadRuntime?.status].some(
       (status) => status === "preparing" || status === "starting",
@@ -902,7 +914,9 @@ export function useThreadComposerState(input: {
         ? null
         : followUpAction === "queue"
           ? "queue"
-          : "auto";
+          : followUpAction === "restart"
+            ? "restart"
+            : "auto";
 
     // A redirect belongs to the approval it answers; the armed session waits for the next message.
     const freshContext = beforeDispatch === undefined && isFreshSessionPending(threadKey);
@@ -1110,6 +1124,9 @@ export function useThreadComposerState(input: {
     composerDraftKey,
     followUpBehavior,
     canSteerActiveTurn,
+    turnCapabilities,
+    activeRunIsMaintenance: compactCommandIsActive,
+    activeRunStatus,
     queueHeld,
     resumableRunId,
     canResume,

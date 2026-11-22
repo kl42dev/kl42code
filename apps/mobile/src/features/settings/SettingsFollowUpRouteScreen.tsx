@@ -28,6 +28,11 @@ const FOLLOW_UP_OPTIONS: ReadonlyArray<{
     label: msg("Steer", { $context: "verb, follow-up behavior" }),
     description: msg("Your message reaches the agent right away, changing what it is working on."),
   },
+  {
+    behavior: "restart",
+    label: msg("Interrupt and send", { $context: "verb, follow-up behavior" }),
+    description: msg("Stops the current turn and sends your message right away."),
+  },
 ];
 
 export function SettingsFollowUpRouteScreen() {
@@ -66,7 +71,7 @@ export function SettingsFollowUpRouteScreen() {
       </SettingsSection>
       <Text className="px-2 text-sm text-foreground-muted">
         <T>
-          Long-press the send button to use the other option for a single message. With a hardware
+          Long-press the send button to choose another option for a single message. With a hardware
           keyboard, hold <Var>{Platform.OS === "android" ? "Ctrl" : "Command"}</Var> while sending.
         </T>
       </Text>

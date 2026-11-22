@@ -80,7 +80,10 @@ import { formatModelSlugName, resolveSelectableModel } from "@t3tools/shared/mod
 import { isProviderNativeSubagentThread } from "@t3tools/contracts";
 import type { QueuedRunEdit } from "../../state/queued-run-edit";
 import type { FollowUpBehavior } from "../../lib/followUpBehavior";
-import type { ActiveTurnComposerAction } from "@t3tools/client-runtime/state/composer-dispatch";
+import type {
+  ActiveTurnComposerAction,
+  ComposerDeliveryTurnCapabilities,
+} from "@t3tools/client-runtime/state/composer-dispatch";
 import * as Haptics from "expo-haptics";
 import {
   useCallback,
@@ -284,6 +287,9 @@ export interface ThreadDetailScreenProps {
   readonly composerDraftKey: string | null;
   readonly followUpBehavior: FollowUpBehavior;
   readonly canSteerActiveTurn: boolean;
+  readonly turnCapabilities?: ComposerDeliveryTurnCapabilities | null;
+  readonly activeRunIsMaintenance?: boolean;
+  readonly activeRunStatus?: string | null;
   readonly isSavingQueuedEdit: boolean;
   readonly onCancelQueuedRunEdit: () => void;
   readonly onRemoveQueuedEditAttachment: (attachmentId: string) => void;
@@ -1978,6 +1984,9 @@ function ThreadDetailBody(
                             : props.followUpBehavior
                         }
                         canSteerActiveTurn={props.canSteerActiveTurn}
+                        turnCapabilities={props.turnCapabilities ?? null}
+                        activeRunIsMaintenance={props.activeRunIsMaintenance === true}
+                        activeRunStatus={props.activeRunStatus ?? null}
                         hidden={composerSlotHidden}
                         queuedEdit={
                           props.queuedRunEdit === null
