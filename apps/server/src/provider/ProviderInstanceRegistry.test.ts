@@ -411,16 +411,25 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
         });
         const instance = yield* registry.getInstance(instanceId);
         expect(instance?.contextFiles).toBe(CodexDriver.contextFiles);
+        expect(instance?.contextFilesConfig).toMatchObject({
+          userConfigDir: shadowHome,
+          sharedUserConfigDir: sharedHome,
+        });
 
+        const platform = yield* HostProcess.Platform;
         const list = resolveContextFiles({
           cwd,
           homeDirectory: home,
-          platform: yield* HostProcess.Platform,
+          platform,
           declaration: instance!.contextFiles!,
           ...instance!.contextFilesConfig,
           includeHostEntries: true,
         });
         const result = yield* list;
+        if (platform !== "linux") {
+          expect(result).toMatchObject({ unavailableReason: "unsupported-platform", files: [] });
+          return;
+        }
         expect(result.files).toMatchObject([
           {
             scope: "user",

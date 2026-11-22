@@ -22,6 +22,7 @@ export type ThreadContextFilesState =
       readonly driver: ThreadContextFilesListResult["driver"];
       readonly cwd: string;
       readonly ruleUnknown: boolean;
+      readonly unavailableReason?: string;
       readonly truncated: boolean;
       readonly hostEntriesWithheld: boolean;
       readonly files: ReadonlyArray<ThreadContextFileEntry>;
@@ -108,6 +109,9 @@ export function createThreadContextFilesAtomFamily<E>(
           driver: result.value.driver,
           cwd: result.value.cwd,
           ruleUnknown: result.value.ruleUnknown,
+          ...(result.value.unavailableReason === undefined
+            ? {}
+            : { unavailableReason: result.value.unavailableReason }),
           truncated: result.value.truncated,
           hostEntriesWithheld: result.value.hostEntriesWithheld,
           files: result.value.files,

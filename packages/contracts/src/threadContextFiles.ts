@@ -36,8 +36,10 @@ export type ThreadContextFileEntry = typeof ThreadContextFileEntry.Type;
 export const ThreadContextFilesListResult = Schema.Struct({
   driver: ProviderDriverKind,
   cwd: Schema.String,
-  /** True when the inventory may omit unverified rules or policies. */
+  /** True when the inventory is unavailable or may omit unverified rules or policies. */
   ruleUnknown: Schema.Boolean,
+  /** Inventory was withheld because path confinement could not be verified. */
+  unavailableReason: Schema.optionalKey(Schema.String),
   /** True when the scan reached a file, directory entry, or depth limit. */
   truncated: Schema.Boolean,
   /** True when user and system scopes were omitted from lookup for this session. */

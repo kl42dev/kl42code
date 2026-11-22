@@ -125,10 +125,11 @@ describe("built-in driver contextFiles declarations", () => {
               );
             });
 
+            const platform = yield* HostProcess.Platform;
             const list = resolveContextFiles({
               cwd,
               homeDirectory: home,
-              platform: yield* HostProcess.Platform,
+              platform,
               declaration: driver!.contextFiles!,
               systemRoots: [systemRoot],
               includeHostEntries: true,
@@ -143,11 +144,14 @@ describe("built-in driver contextFiles declarations", () => {
                 applicability,
               ]);
             const result = yield* list;
-            expect(scopedPaths(result)).toEqual(expectedFiles);
+            expect(scopedPaths(result)).toEqual(platform === "linux" ? expectedFiles : []);
+            expect(result.unavailableReason).toBe(
+              platform !== "linux" && expectedFiles.length > 0 ? "unsupported-platform" : undefined,
+            );
             expect(result.ruleUnknown).toBe(true);
             expect(driver?.contextFiles?.status).toBe(status);
 
-            if (driverKind === "omp") {
+            if (driverKind === "omp" && platform === "linux") {
               yield* Effect.promise(() => NodeFSP.unlink(ompSettings));
               expect(scopedPaths(yield* list)).toEqual([
                 ["user", "~/.omp/agent/AGENTS.md", "conditional"],

@@ -60,7 +60,7 @@ const make = Effect.gen(function* () {
       );
     const projectRoot = Option.getOrUndefined(project)?.workspaceRoot ?? null;
     const isExistingDirectory = (dir: string) =>
-      isContextFilesWorkspaceDirectory(dir, platform, projectRoot).pipe(
+      isContextFilesWorkspaceDirectory(dir, projectRoot).pipe(
         Effect.provideService(Path.Path, path),
       );
 

@@ -14,6 +14,7 @@ import { vi } from "vite-plus/test";
 import {
   resolveContextFiles,
   UNKNOWN_CONTEXT_FILES_DECLARATION,
+  type ContextFileRule,
   type DriverContextFilesDeclaration,
 } from "./contextFiles.ts";
 
@@ -33,7 +34,7 @@ async function writeFixtureFile(filePath: string, content: string): Promise<void
   await NodeFSP.writeFile(filePath, content, "utf8");
 }
 
-function spyOnFilesystem<K extends "lstat" | "open" | "opendir">(method: K) {
+function spyOnFilesystem<K extends "lstat" | "open" | "opendir" | "readlink">(method: K) {
   const mutableFs: typeof NodeFSP = NodeModule.createRequire(import.meta.url)("node:fs/promises");
   const spy = vi.spyOn(mutableFs, method);
   NodeModule.syncBuiltinESMExports();
@@ -46,8 +47,175 @@ function spyOnFilesystem<K extends "lstat" | "open" | "opendir">(method: K) {
   };
 }
 
+const rulesRequiringContainedLookup = [
+  {
+    scope: "cwd",
+    pattern: { kind: "directory-glob", directory: ".rules", extensions: [".md"], recursive: true },
+  },
+  {
+    scope: "nearest-nonempty-directory",
+    pattern: { kind: "file", relativePath: ".rules/AGENTS.md" },
+  },
+  { scope: "cwd", pattern: { kind: "file", relativePath: ".rules/AGENTS.md" } },
+] as const satisfies ReadonlyArray<ContextFileRule>;
+
+it.effect.each(rulesRequiringContainedLookup)(
+  "omits $scope/$pattern.kind rules when contained filesystem operations are unavailable",
+  (rule) =>
+    withTempFixture((root) =>
+      Effect.gen(function* () {
+        const repo = NodePath.join(root, "repo");
+        yield* Effect.promise(async () => {
+          await NodeFSP.mkdir(NodePath.join(repo, ".git"), { recursive: true });
+          await writeFixtureFile(NodePath.join(repo, ".rules", "AGENTS.md"), "workspace rules");
+        });
+        using opens = spyOnFilesystem("open");
+        using directoryOpens = spyOnFilesystem("opendir");
+        using stats = spyOnFilesystem("lstat");
+        const result = yield* resolveContextFiles({
+          cwd: repo,
+          homeDirectory: NodePath.join(root, "home"),
+          platform: "darwin",
+          declaration: {
+            status: "known",
+            rules: [rule],
+            precedence: ["cwd"],
+            sizeLimit: { kind: "none" },
+          },
+        });
+        expect(result).toEqual({
+          ruleUnknown: true,
+          unavailableReason: "unsupported-platform",
+          truncated: false,
+          hostEntriesWithheld: true,
+          files: [],
+        });
+        expect(opens.spy).not.toHaveBeenCalled();
+        expect(directoryOpens.spy).not.toHaveBeenCalled();
+        expect(stats.spy).not.toHaveBeenCalled();
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("returns a blocked inventory when Linux cannot verify a directory descriptor", () =>
+  withTempFixture((root) =>
+    Effect.gen(function* () {
+      const repo = NodePath.join(root, "repo");
+      yield* Effect.promise(() => writeFixtureFile(NodePath.join(repo, "AGENTS.md"), "rules"));
+      using links = spyOnFilesystem("readlink");
+      links.spy.mockRejectedValue(new Error("Descriptor pathname unavailable"));
+      const result = yield* resolveContextFiles({
+        cwd: repo,
+        homeDirectory: NodePath.join(root, "home"),
+        platform: "linux",
+        declaration: {
+          status: "known",
+          rules: [{ scope: "cwd", pattern: { kind: "file", relativePath: "AGENTS.md" } }],
+          precedence: ["cwd"],
+          sizeLimit: { kind: "none" },
+        },
+      });
+      expect(result).toEqual({
+        unavailableReason: "blocked",
+        ruleUnknown: true,
+        truncated: false,
+        hostEntriesWithheld: true,
+        files: [],
+      });
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+describe.runIf(HostProcess.Platform.defaultValue() === "linux")(
+  "resolveContextFiles with procfs",
+  () => {
+    it.effect.each(rulesRequiringContainedLookup)(
+      "discards $scope/$pattern.kind results after descriptor validation fails",
+      (rule) =>
+        withTempFixture((root) =>
+          Effect.gen(function* () {
+            const repo = NodePath.join(root, "repo");
+            const rules = NodePath.join(repo, ".rules");
+            yield* Effect.promise(async () => {
+              await NodeFSP.mkdir(NodePath.join(repo, ".git"), { recursive: true });
+              await NodeFSP.mkdir(rules);
+              if (rule.scope !== "nearest-nonempty-directory") {
+                await writeFixtureFile(NodePath.join(rules, "AGENTS.md"), "workspace rules");
+              }
+            });
+
+            let checkedDescriptor: string | undefined;
+            let rejected = false;
+            const open = NodeFSP.open;
+            const opendir = NodeFSP.opendir;
+            const readlink = NodeFSP.readlink;
+            using fileOpens = spyOnFilesystem("open");
+            using dirOpens = spyOnFilesystem("opendir");
+            using links = spyOnFilesystem("readlink");
+            if (rule.scope === "cwd" && rule.pattern.kind === "file") {
+              fileOpens.spy.mockImplementation(async (path, ...args) => {
+                const handle = await open(path, ...args);
+                if (NodePath.basename(String(path)) === "AGENTS.md") {
+                  const stat = handle.stat.bind(handle);
+                  vi.spyOn(handle, "stat").mockImplementation(async (options) => {
+                    const observed = await stat(options);
+                    checkedDescriptor = `/proc/self/fd/${handle.fd}`;
+                    return observed;
+                  });
+                }
+                return handle;
+              });
+            } else {
+              dirOpens.spy.mockImplementation(async (path, options) => {
+                const dir = await opendir(path, options);
+                const read = dir.read.bind(dir);
+                vi.spyOn(dir, "read").mockImplementation((async () => {
+                  const entry = await read();
+                  if (entry === null) {
+                    checkedDescriptor = String(path);
+                  }
+                  return entry;
+                }) as typeof dir.read);
+                return dir;
+              });
+            }
+            links.spy.mockImplementation(async (path, options) => {
+              if (String(path) === checkedDescriptor) {
+                rejected = true;
+                throw new Error("Descriptor pathname changed");
+              }
+              return readlink(path, options);
+            });
+
+            const result = yield* resolveContextFiles({
+              cwd: repo,
+              homeDirectory: NodePath.join(root, "home"),
+              platform: "linux",
+              declaration: {
+                status: "known",
+                rules: [rule],
+                precedence: ["cwd"],
+                sizeLimit: { kind: "none" },
+              },
+            });
+            expect(rejected).toBe(true);
+            expect(result).toEqual({
+              unavailableReason: "blocked",
+              ruleUnknown: true,
+              truncated: false,
+              hostEntriesWithheld: true,
+              files: [],
+            });
+          }),
+        ).pipe(Effect.provide(NodeServices.layer)),
+    );
+  },
+);
+
+const itOnLinux = it.effect.runIf(HostProcess.Platform.defaultValue() === "linux");
+
 describe("resolveContextFiles", () => {
-  it.effect(
+  itOnLinux(
     "walks past a nested project registration to the repository root in precedence order",
     () =>
       withTempFixture((root) =>
@@ -154,7 +322,7 @@ describe("resolveContextFiles", () => {
       ).pipe(Effect.provide(NodeServices.layer)),
   );
 
-  it.effect(
+  itOnLinux(
     "applies one-per-scope priority shadowing and ignores empty files when skipEmpty is set",
     () =>
       withTempFixture((root) =>
@@ -234,7 +402,7 @@ describe("resolveContextFiles", () => {
       ).pipe(Effect.provide(NodeServices.layer)),
   );
 
-  it.effect(
+  itOnLinux(
     "blocks symlinks escaping allowed roots while allowing symlinks inside the workspace",
     () =>
       withTempFixture((root) =>
@@ -310,7 +478,7 @@ describe("resolveContextFiles", () => {
       ).pipe(Effect.provide(NodeServices.layer)),
   );
 
-  it.effect("validates a linked parent before checking whether either candidate exists", () =>
+  itOnLinux("validates a linked parent before checking whether either candidate exists", () =>
     withTempFixture((root) =>
       Effect.gen(function* () {
         const repo = NodePath.join(root, "repo");
@@ -365,7 +533,7 @@ describe("resolveContextFiles", () => {
     ).pipe(Effect.provide(NodeServices.layer)),
   );
 
-  it.effect(
+  itOnLinux(
     "resolves links above the workspace and home roots without following links below them",
     () =>
       withTempFixture((root) =>
@@ -415,7 +583,7 @@ describe("resolveContextFiles", () => {
       ).pipe(Effect.provide(NodeServices.layer)),
   );
 
-  it.effect("requires an explicit provider root for a config folder outside the home", () =>
+  itOnLinux("requires an explicit provider root for a config folder outside the home", () =>
     withTempFixture((root) =>
       Effect.gen(function* () {
         const repo = NodePath.join(root, "repo");
@@ -477,7 +645,7 @@ describe("resolveContextFiles", () => {
     ).pipe(Effect.provide(NodeServices.layer)),
   );
 
-  it.effect("reports only matching unresolved links as unreadable in a rule glob", () =>
+  itOnLinux("reports only matching unresolved links as unreadable in a rule glob", () =>
     withTempFixture((root) =>
       Effect.gen(function* () {
         const repo = NodePath.join(root, "repo");
@@ -527,7 +695,7 @@ describe("resolveContextFiles", () => {
     ).pipe(Effect.provide(NodeServices.layer)),
   );
 
-  it.effect("marks oversized files as skipped or truncated and enforces file and depth caps", () =>
+  itOnLinux("marks oversized files as skipped or truncated and enforces file and depth caps", () =>
     withTempFixture((root) =>
       Effect.gen(function* () {
         const home = NodePath.join(root, "home");
@@ -648,7 +816,7 @@ describe("resolveContextFiles", () => {
     ).pipe(Effect.provide(NodeServices.layer)),
   );
 
-  it.effect("bounds directory entries even when no filename matches a rule", () =>
+  itOnLinux("bounds directory entries even when no filename matches a rule", () =>
     withTempFixture((root) =>
       Effect.gen(function* () {
         const repo = NodePath.join(root, "repo");
@@ -704,7 +872,7 @@ describe("resolveContextFiles", () => {
     ).pipe(Effect.provide(NodeServices.layer)),
   );
 
-  it.effect("closes an in-flight file open on interruption without inspecting the file", () =>
+  itOnLinux("closes an in-flight file open on interruption without inspecting the file", () =>
     withTempFixture((root) =>
       Effect.gen(function* () {
         const repo = NodePath.join(root, "repo");
@@ -786,7 +954,7 @@ describe("resolveContextFiles", () => {
     ).pipe(Effect.provide(NodeServices.layer)),
   );
 
-  it.effect("reports unreadable files without failing the listing", () =>
+  itOnLinux("reports unreadable files without failing the listing", () =>
     withTempFixture((root) =>
       Effect.gen(function* () {
         if ((yield* HostProcess.Platform) === "win32" || process.getuid?.() === 0) return;

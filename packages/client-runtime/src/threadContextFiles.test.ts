@@ -156,11 +156,11 @@ describe("thread context files", () => {
     }),
   );
 
-  it.effect("distinguishes an empty unknown-rule answer from typed and generic errors", () =>
+  it.effect("distinguishes a blocked inventory from typed and generic errors", () =>
     Effect.gen(function* () {
       const registry = yield* makeRegistry;
       const permissionAtom = () => Atom.make(true);
-      const emptyUnknown = createThreadContextFilesAtomFamily({
+      const blocked = createThreadContextFilesAtomFamily({
         label: "list",
         permissionAtom,
         run: () =>
@@ -168,6 +168,7 @@ describe("thread context files", () => {
             driver: ProviderDriverKind.make("pi"),
             cwd: "/repo",
             ruleUnknown: true,
+            unavailableReason: "blocked",
             truncated: false,
             hostEntriesWithheld: false,
             files: [],
@@ -178,12 +179,13 @@ describe("thread context files", () => {
         permissionAtom,
         run: () => Effect.fail("offline"),
       });
-      expect(yield* settledState(registry, emptyUnknown(target))).toEqual(
+      expect(yield* settledState(registry, blocked(target))).toEqual(
         Option.some({
           kind: "ready",
           driver: ProviderDriverKind.make("pi"),
           cwd: "/repo",
           ruleUnknown: true,
+          unavailableReason: "blocked",
           truncated: false,
           hostEntriesWithheld: false,
           files: [],

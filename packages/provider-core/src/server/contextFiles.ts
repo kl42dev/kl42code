@@ -4,7 +4,9 @@ import * as Path from "effect/Path";
 
 import {
   ContextFilePaths,
+  ContextPathBlocked,
   contextFilePathsSupported,
+  isContextPathBlocked,
   isWithinRoot,
   type ContextFilePath,
   type ContextFileRoot,
@@ -120,6 +122,7 @@ export interface ResolvedContextFile {
 
 export interface ResolvedContextFilesResult {
   readonly ruleUnknown: boolean;
+  readonly unavailableReason?: "unsupported-platform" | "blocked";
   readonly truncated: boolean;
   readonly hostEntriesWithheld: boolean;
   readonly files: ReadonlyArray<ResolvedContextFile>;
@@ -186,7 +189,7 @@ async function walkWorkspaceAncestors(input: {
   readonly path: Path.Path;
   readonly cwd: string;
   readonly fallbackRoot: ContextFileRoot;
-  readonly home: string;
+  readonly home: ContextFileRoot;
   readonly files: ContextFilePaths;
   readonly maxAncestorDepth: number;
   readonly signal: AbortSignal;
@@ -194,30 +197,34 @@ async function walkWorkspaceAncestors(input: {
   const { path, cwd, fallbackRoot, home, files, maxAncestorDepth, signal } = input;
   const walked: Array<AncestorInfo> = [];
   let current = cwd;
+  let physical = path.join(fallbackRoot.path, path.relative(fallbackRoot.requested, cwd));
   let hitDepthCap = false;
 
   for (let depth = 0; !signal.aborted; depth += 1) {
-    if (current === home && depth > 0) break;
     walked.push({ dir: current, depth });
 
-    const root = isWithinRoot(path, current, fallbackRoot.requested)
-      ? {
-          requested: current,
-          path: path.join(fallbackRoot.path, path.relative(fallbackRoot.requested, current)),
-        }
-      : await files.root(current);
+    const root = { requested: current, path: physical };
     const git = await files.find(path.join(current, ".git"), [root]);
     if (typeof git !== "string" && (git.stat.isDirectory() || git.stat.isFile())) {
       return { ancestors: walked, workspaceRoot: root, hitDepthCap: false };
     }
 
     const parent = path.dirname(current);
-    if (parent === current || parent === home) break;
+    const physicalParent = path.dirname(physical);
+    if (
+      parent === current ||
+      physicalParent === physical ||
+      parent === home.requested ||
+      physicalParent === home.path ||
+      (parent === path.parse(parent).root && parent !== physicalParent)
+    )
+      break;
     if (depth >= maxAncestorDepth) {
       hitDepthCap = true;
       break;
     }
     current = parent;
+    physical = physicalParent;
   }
 
   return {
@@ -278,21 +285,22 @@ async function inspectCandidateFile(
   const stat = await files.readFileStat(entry);
   if (budget.signal.aborted) return null;
   if (stat === null) return skippedFile(scan, candidatePath, scope, "unreadable");
+  const sizeBytes = Number(stat.size);
   if (
-    stat.size > maxFileBytes ||
-    (sizeLimit.kind === "bytes" && sizeLimit.behavior === "skip" && stat.size > sizeLimit.maxBytes)
+    sizeBytes > maxFileBytes ||
+    (sizeLimit.kind === "bytes" && sizeLimit.behavior === "skip" && sizeBytes > sizeLimit.maxBytes)
   ) {
-    return skippedFile(scan, candidatePath, scope, "too-large", stat.size);
+    return skippedFile(scan, candidatePath, scope, "too-large", sizeBytes);
   }
   return {
     path: candidatePath,
     scope,
-    sizeBytes: stat.size,
+    sizeBytes,
     applicability,
     truncated:
       sizeLimit.kind === "bytes" &&
       sizeLimit.behavior === "truncate" &&
-      stat.size > sizeLimit.maxBytes,
+      sizeBytes > sizeLimit.maxBytes,
     skipped: false,
     ruleUnknown,
   };
@@ -300,8 +308,8 @@ async function inspectCandidateFile(
 
 async function fileInNonemptyDirectory(
   scan: ContextScan,
-  candidate: string,
   directory: string,
+  filename: string,
   allowedRoots: ReadonlyArray<ContextFileRoot>,
 ): Promise<ContextFilePath | ContextPathFailure | undefined> {
   const { files, budget } = scan;
@@ -311,13 +319,13 @@ async function fileInNonemptyDirectory(
   if (!parent.stat.isDirectory()) return undefined;
 
   try {
-    const nonempty = await files.readDirectory(parent, async (stream) => {
-      if (budget.signal.aborted || (await stream.read()) === null) return false;
+    return await files.readDirectory(parent, allowedRoots, async (stream, lookup) => {
+      if (budget.signal.aborted || (await stream.read()) === null) return undefined;
       budget.directoryEntriesVisited += 1;
-      return true;
+      return lookup(filename);
     });
-    return nonempty ? files.find(candidate, allowedRoots) : undefined;
-  } catch {
+  } catch (error) {
+    if (isContextPathBlocked(error)) throw error;
     return "unreadable";
   }
 }
@@ -361,7 +369,7 @@ async function scanDirectoryGlob(input: {
     visitedDirs.add(directory.path);
 
     try {
-      await files.readDirectory(directory, async (stream) => {
+      await files.readDirectory(directory, allowedRoots, async (stream, lookup) => {
         while (!shouldStop()) {
           const dirent = await stream.read();
           if (dirent === null || budget.signal.aborted) break;
@@ -373,7 +381,8 @@ async function scanDirectoryGlob(input: {
             continue;
           }
           const childPath = path.join(dirPath, name);
-          const child = await files.find(path.join(directory.path, name), allowedRoots);
+          const child = await lookup(name);
+          if (child === "missing") throw new ContextPathBlocked();
           if (typeof child !== "string" && child.stat.isDirectory()) {
             if (!recursive) continue;
             if (depth >= maxGlobDepth) {
@@ -387,7 +396,8 @@ async function scanDirectoryGlob(input: {
           }
         }
       });
-    } catch {
+    } catch (error) {
+      if (isContextPathBlocked(error)) throw error;
       if (!shouldStop()) onFile(skippedFile(scan, dirPath, scope, "unreadable"));
     }
   };
@@ -401,10 +411,10 @@ async function scanDirectoryGlob(input: {
 }
 
 export const isContextFilesWorkspaceDirectory = Effect.fn("contextFiles.isWorkspaceDirectory")(
-  function* (directory: string, platform: NodeJS.Platform, projectRoot: string | null) {
+  function* (directory: string, projectRoot: string | null) {
     const path = yield* Path.Path;
     return yield* Effect.promise(async (signal) => {
-      const files = new ContextFilePaths(path, platform, signal);
+      const files = new ContextFilePaths(path, signal);
       const cwd = path.resolve(directory);
       const root = await files.root(
         workspaceBase(path, cwd, projectRoot && path.resolve(projectRoot)),
@@ -430,27 +440,30 @@ export const resolveContextFiles = Effect.fn("contextFiles.resolve")(function* (
   const maxGlobDepth = Math.max(0, input.limits?.maxGlobDepth ?? CONTEXT_FILES_MAX_GLOB_DEPTH);
   const maxFileBytes = Math.max(1, input.limits?.maxFileBytes ?? CONTEXT_FILES_MAX_FILE_BYTES);
 
-  const ruleUnknown =
-    input.declaration.status !== "known" || !contextFilePathsSupported(input.platform);
+  const ruleUnknown = input.declaration.status !== "known";
   const hostEntriesWithheld = input.includeHostEntries !== true;
   const empty = { ruleUnknown, truncated: false, hostEntriesWithheld, files: [] };
-  if (!contextFilePathsSupported(input.platform) || input.declaration.rules.length === 0)
-    return empty;
+  const blocked = { ...empty, ruleUnknown: true, unavailableReason: "blocked" as const };
+  if (input.declaration.rules.length === 0) return empty;
+  if (!contextFilePathsSupported(input.platform)) {
+    return { ...empty, ruleUnknown: true, unavailableReason: "unsupported-platform" };
+  }
 
   return yield* Effect.promise(async (signal): Promise<ResolvedContextFilesResult> => {
     const budget = new ScanBudget(signal, maxFiles, maxDirectoryEntries);
-    const files = new ContextFilePaths(path, input.platform, signal);
+    const files = new ContextFilePaths(path, signal);
     const home = path.resolve(input.homeDirectory);
     const cwd = path.resolve(input.cwd);
     const projectRoot = input.projectRoot ? path.resolve(input.projectRoot) : null;
     const fallbackRoot = await files.root(workspaceBase(path, cwd, projectRoot));
-    if (!(await files.isWorkspaceDirectory(cwd, fallbackRoot)) || signal.aborted) return empty;
+    if (!(await files.isWorkspaceDirectory(cwd, fallbackRoot)) || signal.aborted) return blocked;
+    const homeRoot = await files.root(home);
 
     const walk = await walkWorkspaceAncestors({
       path,
       cwd,
       fallbackRoot,
-      home,
+      home: homeRoot,
       files,
       maxAncestorDepth,
       signal,
@@ -577,7 +590,8 @@ export const resolveContextFiles = Effect.fn("contextFiles.resolve")(function* (
         if (rule.pattern.kind === "file") {
           const candidatePath = path.join(target.baseDir, rule.pattern.relativePath);
           const nearestDirectory = rule.scope === "nearest-nonempty-directory";
-          if (nearestDirectory && target.baseDir === home) continue;
+          if (nearestDirectory && (target.baseDir === home || target.baseDir === homeRoot.path))
+            continue;
           const projectedFile =
             target.scope === "user" && rule.base === "config-dir" && sharedConfigDir !== null
               ? {
@@ -588,8 +602,8 @@ export const resolveContextFiles = Effect.fn("contextFiles.resolve")(function* (
           const candidate = nearestDirectory
             ? await fileInNonemptyDirectory(
                 scan,
-                candidatePath,
                 path.dirname(candidatePath),
+                path.basename(candidatePath),
                 target.allowedRoots,
               )
             : await files.find(candidatePath, target.allowedRoots, projectedFile);
@@ -664,11 +678,16 @@ export const resolveContextFiles = Effect.fn("contextFiles.resolve")(function* (
       ruleUnknown,
       truncated: hitCap || reachedLimit(),
       hostEntriesWithheld,
-      files: records.map(({ entry }) =>
-        isWithinRoot(path, entry.path, home)
-          ? { ...entry, path: `~/${path.relative(home, entry.path).split(path.sep).join("/")}` }
-          : entry,
-      ),
+      files: records.map(({ entry }) => {
+        const homePath = isWithinRoot(path, entry.path, home) ? home : homeRoot.path;
+        return isWithinRoot(path, entry.path, homePath)
+          ? { ...entry, path: `~/${path.relative(homePath, entry.path).split(path.sep).join("/")}` }
+          : entry;
+      }),
     };
-  });
+  }).pipe(
+    Effect.catchDefect((error) =>
+      isContextPathBlocked(error) ? Effect.succeed(blocked) : Effect.die(error),
+    ),
+  );
 });

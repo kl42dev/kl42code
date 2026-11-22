@@ -55,6 +55,16 @@ describe("threadContextFiles contract compatibility", () => {
     expect(err.reason).toBe("workspace");
   });
 
+  it("preserves the reason a server withheld the entire inventory", () => {
+    const blocked = {
+      ...knownResult,
+      files: [],
+      ruleUnknown: true,
+      unavailableReason: "blocked",
+    };
+    expect(decodeResult(blocked)).toEqual(blocked);
+  });
+
   it.each([
     ["scope", { ...knownResult, files: [{ ...knownFile, scope: "future-scope" }] }],
     [
