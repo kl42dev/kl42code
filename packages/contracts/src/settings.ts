@@ -70,6 +70,23 @@ export type FollowUpBehavior = typeof FollowUpBehavior.Type;
 const DEFAULT_FOLLOW_UP_BEHAVIOR: FollowUpBehavior = "steer";
 
 const decodeFollowUpBehaviorOption = Schema.decodeUnknownOption(FollowUpBehavior);
+
+export function decodePersistedFollowUpBehavior(
+  followUpBehavior: unknown,
+  followUpBehaviorOverride: unknown,
+): FollowUpBehavior | undefined {
+  return followUpBehavior === "queue" && followUpBehaviorOverride === "restart"
+    ? "restart"
+    : Option.getOrUndefined(decodeFollowUpBehaviorOption(followUpBehavior));
+}
+
+export function encodePersistedFollowUpBehavior(followUpBehavior: FollowUpBehavior) {
+  // Older clients read Queue, which cannot interrupt work.
+  return followUpBehavior === "restart"
+    ? ({ followUpBehavior: "queue", followUpBehaviorOverride: "restart" } as const)
+    : { followUpBehavior };
+}
+
 const ForwardCompatibleFollowUpBehavior = Schema.Unknown.pipe(
   Schema.decodeTo(
     FollowUpBehavior,
@@ -443,7 +460,7 @@ export const VoiceTranscriptionDestination = Schema.Union([
 ]);
 export type VoiceTranscriptionDestination = typeof VoiceTranscriptionDestination.Type;
 
-export const ClientSettingsSchema = Schema.Struct({
+const ClientSettingsRecord = Schema.Struct({
   notificationMode: NotificationMode.pipe(
     Schema.withDecodingDefault(Effect.succeed("off" as const)),
   ),
@@ -649,6 +666,27 @@ export const ClientSettingsSchema = Schema.Struct({
   // KaTeX out of the render path entirely.
   mathRenderingEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
 });
+
+export const ClientSettingsSchema = ClientSettingsRecord.mapFields((fields) => ({
+  ...fields,
+  followUpBehaviorOverride: Schema.optionalKey(Schema.Unknown),
+})).pipe(
+  Schema.decodeTo(
+    Schema.toType(ClientSettingsRecord),
+    SchemaTransformation.transform({
+      decode: ({ followUpBehavior, followUpBehaviorOverride, ...settings }) => ({
+        ...settings,
+        followUpBehavior:
+          decodePersistedFollowUpBehavior(followUpBehavior, followUpBehaviorOverride) ??
+          DEFAULT_FOLLOW_UP_BEHAVIOR,
+      }),
+      encode: ({ followUpBehavior, ...settings }) => ({
+        ...settings,
+        ...encodePersistedFollowUpBehavior(followUpBehavior),
+      }),
+    }),
+  ),
+);
 export type ClientSettings = typeof ClientSettingsSchema.Type;
 
 export const DEFAULT_CLIENT_SETTINGS: ClientSettings = Schema.decodeSync(ClientSettingsSchema)({});
