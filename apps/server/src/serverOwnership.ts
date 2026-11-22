@@ -8,6 +8,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Runtime from "effect/Runtime";
@@ -172,10 +173,36 @@ const olderBootServiceHome = Effect.fn("olderBootServiceHome")(
 export const ownershipLockPath = (stateDir: string) =>
   NodePath.join(stateDir, "server-owner.sqlite");
 
+const isServerAlreadyRunningError = Schema.is(ServerAlreadyRunningError);
+
+const ownershipLockError = (stateDir: string, cause: unknown) =>
+  isServerAlreadyRunningError(cause)
+    ? cause
+    : isSqliteBusy(cause)
+      ? new ServerAlreadyRunningError({ stateDir })
+      : new ServerOwnershipError({ stateDir, cause });
+
+export const probeExistingOwnershipLock = Effect.fn("probeExistingOwnershipLock")(function* (
+  stateDir: string,
+) {
+  yield* Effect.try({
+    try: () => {
+      const db = new NodeSqlite.DatabaseSync(ownershipLockPath(stateDir), { readOnly: true });
+      try {
+        db.exec("PRAGMA busy_timeout = 250");
+        db.prepare("PRAGMA schema_version").get();
+      } finally {
+        db.close();
+      }
+    },
+    catch: (cause) => ownershipLockError(stateDir, cause),
+  });
+});
+
 /**
  * The lock is an exclusive transaction on `server-owner.sqlite`, which never
- * holds data and must never be unlinked: the OS releases it when the process
- * exits, even on SIGKILL, so a crashed owner never blocks the next start.
+ * holds data. Keep the published lock path attached to its inode. The OS drops
+ * the lock when the holder exits, even on SIGKILL.
  */
 const openOwnershipLock = (stateDir: string, fileMode = 0o644) =>
   Effect.try({
@@ -183,39 +210,63 @@ const openOwnershipLock = (stateDir: string, fileMode = 0o644) =>
       const lockPath = ownershipLockPath(stateDir);
       NodeFS.mkdirSync(stateDir, { recursive: true });
       let before = NodeFS.statSync(lockPath, { bigint: true, throwIfNoEntry: false });
+      let created = false;
       if (before === undefined) {
-        NodeFS.closeSync(NodeFS.openSync(lockPath, "a", fileMode));
-        before = NodeFS.statSync(lockPath, { bigint: true });
+        try {
+          const fd = NodeFS.openSync(lockPath, "ax", fileMode);
+          try {
+            before = NodeFS.fstatSync(fd, { bigint: true });
+            created = true;
+          } finally {
+            NodeFS.closeSync(fd);
+          }
+        } catch (cause) {
+          if (!(cause instanceof Error && "code" in cause && cause.code === "EEXIST")) {
+            throw cause;
+          }
+          before = NodeFS.statSync(lockPath, { bigint: true });
+        }
       }
       const db = new NodeSqlite.DatabaseSync(lockPath);
       try {
         // An idle service launcher probes this lock for a moment; wait out that probe.
         db.exec("PRAGMA busy_timeout = 250; BEGIN EXCLUSIVE;");
-        const identity = NodeFS.statSync(lockPath, { bigint: true });
-        return {
-          db,
-          identity,
-          replacedDuringAcquire: before.dev !== identity.dev || before.ino !== identity.ino,
-        };
+        const identity = NodeFS.statSync(lockPath, { bigint: true, throwIfNoEntry: false });
+        if (identity === undefined || before.dev !== identity.dev || before.ino !== identity.ino) {
+          throw new ServerAlreadyRunningError({ stateDir });
+        }
+        return { db, identity, created };
       } catch (cause) {
         db.close();
         throw cause;
       }
     },
-    catch: (cause) =>
-      isSqliteBusy(cause)
-        ? new ServerAlreadyRunningError({ stateDir })
-        : new ServerOwnershipError({ stateDir, cause }),
+    catch: (cause) => ownershipLockError(stateDir, cause),
   });
 
 /** Hold only the ownership lock until the scope closes, without claiming the runtime state. */
 export const holdServerOwnershipLock = Effect.fn("holdServerOwnershipLock")(function* (
   statePath: string,
-  options?: { readonly fileMode: number },
+  options?: { readonly fileMode: number; readonly removeNewLockOnFailure?: boolean },
 ) {
+  const stateDir = NodePath.dirname(statePath);
+  const lockPath = ownershipLockPath(stateDir);
   yield* Effect.acquireRelease(
-    openOwnershipLock(NodePath.dirname(statePath), options?.fileMode),
-    ({ db }) => Effect.sync(() => db.close()),
+    openOwnershipLock(stateDir, options?.fileMode),
+    ({ db, identity, created }, exit) =>
+      Effect.gen(function* () {
+        if (!created || !options?.removeNewLockOnFailure || Exit.isSuccess(exit)) return;
+        // The exclusive lock is still held. A waiter must recheck the inode after acquiring it.
+        yield* Effect.try({
+          try: () => {
+            const current = NodeFS.lstatSync(lockPath, { bigint: true, throwIfNoEntry: false });
+            if (current?.dev === identity.dev && current.ino === identity.ino) {
+              NodeFS.unlinkSync(lockPath);
+            }
+          },
+          catch: (cause) => new ServerOwnershipError({ stateDir, cause }),
+        }).pipe(Effect.catch(() => Effect.logWarning("Could not remove the unused restore lock.")));
+      }).pipe(Effect.ensuring(Effect.sync(() => db.close()))),
   );
 });
 
@@ -257,7 +308,7 @@ export const acquireServerOwnership = Effect.fn("acquireServerOwnership")(functi
   }
 
   yield* Effect.gen(function* () {
-    let lost = lock.replacedDuringAcquire;
+    let lost = false;
     let statWarningLogged = false;
     while (!lost) {
       yield* Effect.sleep("5 seconds");

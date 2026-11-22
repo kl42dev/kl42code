@@ -5,9 +5,9 @@ import * as NodeSqlite from "node:sqlite";
 import { migrationManifest } from "./Migrations.ts";
 
 export const BUILD_MIGRATION_HEAD = Math.max(...migrationManifest.map(([id]) => id));
-const knownMigrationIds = new Set<number>(migrationManifest.map(([id]) => id));
+const knownMigrationNames: ReadonlyMap<number, string> = new Map(migrationManifest);
 
-export const isKnownMigrationId = (id: number): boolean => knownMigrationIds.has(id);
+export const knownMigrationName = (id: number): string | undefined => knownMigrationNames.get(id);
 
 /** Migrations the database records, read-only. A missing or new database records none; one that
  * exists but cannot be read is null, since its history is unknown. */

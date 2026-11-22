@@ -19,9 +19,12 @@ import { rotateEnvironmentKeyPair } from "../cloud/environmentKeys.ts";
 import { clearCloneServiceCredentials } from "../cloud/serviceEnv.ts";
 import { SERVICE_ENV_FILE } from "../cloud/serviceProtocol.ts";
 import { deriveServerPaths } from "../config.ts";
-import { BUILD_MIGRATION_HEAD, isKnownMigrationId } from "../persistence/databaseMigrationHead.ts";
+import { BUILD_MIGRATION_HEAD, knownMigrationName } from "../persistence/databaseMigrationHead.ts";
+import { skippedV2MigrationEntries } from "../persistence/Migrations.ts";
+import { reconciledV2PreviewHistory } from "../persistence/reconcileV2PreviewMigration.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
 import { readLiveServerRuntimeState } from "../serverRuntimeState.ts";
+import { removeEmptyDirectory } from "../vcs/removeEmptyDirectory.ts";
 import {
   authenticateBackupArchive,
   BackupCryptoError,
@@ -80,7 +83,7 @@ class EnvironmentBackupError extends Schema.TaggedError<
       case "occupied":
         return "This T3 home already contains state. Use --replace to move it into a rollback folder before restoring.";
       case "schema":
-        return `This build does not support database migration ${this.migrationId}. Restore with a compatible T3 Code version.`;
+        return `This build cannot restore the backup's database history at migration ${this.migrationId}. Restore with a compatible T3 Code version.`;
       case "publish":
         return "Could not publish the restored state. The previous state was kept.";
       case "rollback":
@@ -129,6 +132,16 @@ const localSigningKeys: ReadonlySet<string> = new Set([
   "mcp-oauth-signing-key",
   "server-signing-key",
 ]);
+
+function incompatibleMigration(manifest: BackupManifest): number | undefined {
+  if (manifest.maxMigrationId > BUILD_MIGRATION_HEAD) return manifest.maxMigrationId;
+  const history = reconciledV2PreviewHistory(manifest.migrations);
+  if (history === null) return manifest.maxMigrationId;
+  return (
+    history.find(({ id, name }) => knownMigrationName(id) !== name)?.id ??
+    skippedV2MigrationEntries(history)[0]?.id
+  );
+}
 
 // Interruption waits for native pipelines to close before the staging directory is removed.
 function streamIO<A, E>(run: (signal: AbortSignal) => Promise<A>, onError: (cause: unknown) => E) {
@@ -353,30 +366,73 @@ const make = Effect.gen(function* () {
     if (Option.isSome(live)) return yield* new EnvironmentBackupError({ reason: "live" });
   });
 
-  const lockTarget = Effect.fn("EnvironmentBackup.lockTarget")(function* (baseDir: string) {
-    const { stateDir, serverRuntimeStatePath } = yield* deriveServerPaths(baseDir, undefined).pipe(
-      Effect.provideContext(dependencies),
-    );
+  const checkTarget = Effect.fn("EnvironmentBackup.checkTarget")(function* (
+    stateDir: string,
+    runtimePath: string,
+  ) {
     const stateType = yield* entryType(stateDir);
     if (stateType !== undefined && stateType !== "Directory") {
       return yield* new EnvironmentBackupError({ reason: "target" });
     }
-    yield* refuseLiveServer(serverRuntimeStatePath);
-    yield* fs.makeDirectory(stateDir, { recursive: true, mode: 0o700 });
+    yield* refuseLiveServer(runtimePath);
     const lockType = yield* entryType(ServerOwnership.ownershipLockPath(stateDir));
     if (lockType !== undefined && lockType !== "File") {
       return yield* new EnvironmentBackupError({ reason: "target" });
     }
-    yield* ServerOwnership.holdServerOwnershipLock(serverRuntimeStatePath, {
-      fileMode: 0o600,
-    }).pipe(
+    return lockType === "File";
+  });
+
+  const mapOwnershipError = <A, R>(
+    effect: Effect.Effect<
+      A,
+      ServerOwnership.ServerAlreadyRunningError | ServerOwnership.ServerOwnershipError,
+      R
+    >,
+  ) =>
+    effect.pipe(
       Effect.catchTags({
         ServerAlreadyRunningError: (cause) => new EnvironmentBackupError({ reason: "live", cause }),
         ServerOwnershipError: (cause) => new EnvironmentBackupError({ reason: "target", cause }),
       }),
     );
-    yield* refuseLiveServer(serverRuntimeStatePath);
-    return stateDir;
+
+  const ensureTargetDirectory = Effect.fn("EnvironmentBackup.ensureTargetDirectory")(function* (
+    target: string,
+  ) {
+    const missing: string[] = [];
+    for (
+      let current = target;
+      (yield* entryType(current)) === undefined;
+      current = path.dirname(current)
+    ) {
+      missing.push(current);
+    }
+    for (const directory of missing.toReversed()) {
+      yield* Effect.acquireRelease(
+        fs.makeDirectory(directory, { mode: 0o700 }).pipe(
+          Effect.as(true),
+          Effect.catchReason("PlatformError", "AlreadyExists", () => Effect.succeed(false)),
+        ),
+        (created, exit) =>
+          created && Exit.isFailure(exit)
+            ? removeEmptyDirectory(directory).pipe(Effect.ignore)
+            : Effect.void,
+      );
+    }
+  });
+
+  const stageOnTargetVolume = Effect.fn("EnvironmentBackup.stageOnTargetVolume")(function* (
+    stage: string,
+    baseDir: string,
+  ) {
+    if ((yield* fs.stat(stage)).dev === (yield* fs.stat(baseDir)).dev) return stage;
+    const targetStage = yield* fs.makeTempDirectoryScoped({
+      directory: baseDir,
+      prefix: ".t3-backup-restore-",
+    });
+    const contents = path.join(targetStage, "contents");
+    yield* fs.copy(stage, contents).pipe(Effect.uninterruptible);
+    return contents;
   });
 
   const existingState = Effect.fn("EnvironmentBackup.existingState")(function* (
@@ -455,7 +511,7 @@ const make = Effect.gen(function* () {
     const moved: Array<{ from: string; to: string }> = [];
     // The restore span covers this rename loop and its compensating moves.
     const move = Effect.fnUntraced(function* (from: string, to: string) {
-      yield* fs.makeDirectory(path.dirname(to), { recursive: true, mode: 0o700 });
+      yield* ensureTargetDirectory(path.dirname(to));
       yield* fs.rename(from, to);
       moved.push({ from, to });
     });
@@ -498,31 +554,41 @@ const make = Effect.gen(function* () {
 
   const restore: EnvironmentBackup["Service"]["restore"] = Effect.fn("EnvironmentBackup.restore")(
     function* (input) {
-      const { compressedPath } = yield* authenticate(input);
       const baseDir = path.resolve(input.baseDir);
-      yield* fs.makeDirectory(baseDir, { recursive: true, mode: 0o700 });
-      const stage = yield* fs.makeTempDirectoryScoped({
-        directory: baseDir,
-        prefix: ".t3-backup-restore-",
-      });
+      const { stateDir, serverRuntimeStatePath } = yield* deriveServerPaths(
+        baseDir,
+        undefined,
+      ).pipe(Effect.provideContext(dependencies));
+      if (yield* checkTarget(stateDir, serverRuntimeStatePath)) {
+        yield* ServerOwnership.probeExistingOwnershipLock(stateDir).pipe(mapOwnershipError);
+      }
+      yield* existingState(baseDir, input.replace);
+
+      const { scratch, compressedPath } = yield* authenticate(input);
+      const stage = path.join(scratch, "contents");
       const manifest = yield* validate(compressedPath, stage);
-      const unsupported =
-        manifest.maxMigrationId > BUILD_MIGRATION_HEAD
-          ? manifest.maxMigrationId
-          : manifest.migrations.find(({ id }) => !isKnownMigrationId(id))?.id;
+      const unsupported = incompatibleMigration(manifest);
       if (unsupported !== undefined) {
         return yield* new EnvironmentBackupError({ reason: "schema", migrationId: unsupported });
       }
 
-      const stateDir = yield* lockTarget(baseDir);
-      const existing = yield* existingState(baseDir, input.replace);
       yield* BackupDatabase.prepareBackupDatabase(
         path.join(stage, BACKUP_DATABASE),
         input.newIdentity,
       ).pipe(Effect.provideContext(dependencies));
       if (input.newIdentity) yield* newIdentity(stage);
-      yield* fs.chmod(stateDir, 0o700);
-      return yield* publish(baseDir, stage, existing, input.replace);
+
+      yield* ensureTargetDirectory(baseDir);
+      const staged = yield* stageOnTargetVolume(stage, baseDir);
+      yield* ensureTargetDirectory(stateDir);
+      yield* checkTarget(stateDir, serverRuntimeStatePath);
+      yield* ServerOwnership.holdServerOwnershipLock(serverRuntimeStatePath, {
+        fileMode: 0o600,
+        removeNewLockOnFailure: true,
+      }).pipe(mapOwnershipError);
+      yield* checkTarget(stateDir, serverRuntimeStatePath);
+      const existing = yield* existingState(baseDir, input.replace);
+      return yield* publish(baseDir, staged, existing, input.replace);
     },
     Effect.catchTags({
       PlatformError: (cause) => new EnvironmentBackupError({ reason: "target", cause }),
