@@ -232,6 +232,8 @@ const layerGitFixtureTemplates = Layer.effect(
     yield* runGit(repo, ["init", "--initial-branch=main", "--template="]);
     yield* runGit(repo, ["config", "user.email", "test@example.com"]);
     yield* runGit(repo, ["config", "user.name", "Test User"]);
+    // A detached maintenance process can write packs during fixture teardown.
+    yield* runGit(repo, ["config", "maintenance.auto", "false"]);
     // Override global autocrlf on Windows for LF assertions, including linked worktrees.
     yield* runGit(repo, ["config", "core.autocrlf", "false"]);
     yield* fs.writeFileString(NodePath.join(repo, "README.md"), "hello\n");
