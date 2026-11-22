@@ -6,11 +6,13 @@ import {
   describeThreadInstructionsError,
   describeThreadInstructionsSource,
   formatThreadInstructionSize,
+  keyedThreadInstructions,
   summarizeThreadInstructions,
   type ThreadInstructionsState,
 } from "@t3tools/client-runtime/thread-instructions";
 import { useGT, useLocale, useMessages } from "gt-react";
 import { ChevronRightIcon, RefreshCwIcon, RotateCcwIcon } from "lucide-react";
+import { useId } from "react";
 import { cn } from "~/lib/utils";
 import { serverEnvironment } from "~/state/server";
 import { Button } from "../ui/button";
@@ -42,6 +44,7 @@ export function ActivePromptT3Instructions(props: {
   const gt = useGT();
   const resolve = useMessages();
   const locale = useLocale();
+  const headingId = useId();
   const { state } = props;
   if (state.kind === "hidden") return null;
   const total = state.kind === "ready" ? summarizeThreadInstructions(state.sections) : null;
@@ -54,10 +57,12 @@ export function ActivePromptT3Instructions(props: {
         : describeThreadInstructionsSource(state.source, resolve);
 
   return (
-    <section aria-label={gt("T3")} className="mx-2.5 mb-2.5 rounded-lg border bg-muted/30">
+    <section aria-labelledby={headingId} className="mx-2.5 mb-2.5 rounded-lg border bg-muted/30">
       <div className="space-y-1 px-2.5 py-2">
         <div className="flex flex-wrap items-center justify-between gap-x-2">
-          <h3 className="text-xs font-semibold">{gt("T3")}</h3>
+          <h3 id={headingId} className="text-xs font-semibold">
+            {gt("T3")}
+          </h3>
           <div className="flex items-center gap-1">
             {total ? (
               <p className="text-xs text-muted-foreground tabular-nums">
@@ -99,7 +104,7 @@ export function ActivePromptT3Instructions(props: {
       </div>
       {state.kind === "ready" && state.sections.length > 0 ? (
         <ul className="divide-y border-t">
-          {state.sections.map((section) => {
+          {keyedThreadInstructions(state.sections).map(({ key, section }) => {
             const { name, primaryReason, size } = describeThreadInstruction(
               section,
               resolve,
@@ -107,7 +112,7 @@ export function ActivePromptT3Instructions(props: {
             );
             const selected = props.selected === section;
             return (
-              <li key={section.id}>
+              <li key={key}>
                 <button
                   type="button"
                   aria-current={selected ? "true" : undefined}

@@ -19,6 +19,7 @@ import {
   describeThreadInstructionsError,
   describeThreadInstructionsSource,
   formatThreadInstructionSize,
+  keyedThreadInstructions,
   summarizeThreadInstructions,
   type ThreadInstructionsState,
 } from "./threadInstructions.ts";
@@ -271,5 +272,11 @@ describe("thread instructions", () => {
       size: "2 B",
     });
     expect(describeThreadInstruction(answer.sections[1]!).primaryReason).toBe("Device hub is on");
+    const keys = keyedThreadInstructions([
+      { id: "dup", channel: "a" },
+      { id: "dup", channel: "b" },
+      { id: "dup", channel: "a" },
+    ]).map((entry) => entry.key);
+    expect(new Set(keys).size).toBe(3);
   });
 });

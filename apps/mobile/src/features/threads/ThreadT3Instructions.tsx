@@ -6,6 +6,7 @@ import {
   describeThreadInstructionsError,
   describeThreadInstructionsSource,
   formatThreadInstructionSize,
+  keyedThreadInstructions,
   summarizeThreadInstructions,
   type ThreadInstructionsState,
 } from "@t3tools/client-runtime/thread-instructions";
@@ -89,7 +90,7 @@ export function ThreadT3Instructions(props: {
         ) : null}
       </View>
       {state.kind === "ready"
-        ? state.sections.map((section) => {
+        ? keyedThreadInstructions(state.sections).map(({ key, section }) => {
             const { name, primaryReason, size } = describeThreadInstruction(
               section,
               resolve,
@@ -97,7 +98,7 @@ export function ThreadT3Instructions(props: {
             );
             return (
               <Pressable
-                key={section.id}
+                key={key}
                 accessibilityRole="button"
                 className="min-h-11 flex-row items-center gap-2 border-t border-border px-3.5 py-2.5 active:opacity-70"
                 onPress={() => props.onSelect(section)}

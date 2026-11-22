@@ -33,6 +33,7 @@ import {
   unpinsAfterActivePromptDelete,
   type ActivePromptCatalogChoice,
 } from "@t3tools/client-runtime/providerSkills";
+import { keyedThreadInstructions } from "@t3tools/client-runtime/thread-instructions";
 import { clearProjectSettingsOverrides } from "@t3tools/shared/projectSettings";
 import { useGT } from "gt-react";
 import {
@@ -268,12 +269,13 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
   const [instructionSelection, setInstructionSelection] = useState<ThreadInstructionSection | null>(
     null,
   );
-  const selectedInstruction =
-    instructions.kind === "ready" &&
-    instructionSelection !== null &&
-    instructions.sections.includes(instructionSelection)
-      ? instructionSelection
+  const selectedInstructionEntry =
+    instructions.kind === "ready" && instructionSelection !== null
+      ? (keyedThreadInstructions(instructions.sections).find(
+          (entry) => entry.section === instructionSelection,
+        ) ?? null)
       : null;
+  const selectedInstruction = selectedInstructionEntry?.section ?? null;
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedName, setSelectedName] = useState<string | null>(null);
   const [selectedCopyId, setSelectedCopyId] = useState<string | null>(null);
@@ -1079,10 +1081,10 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
 
         {/* Right pane: Content preview, editor, or create form */}
         <div className="flex min-h-0 flex-col bg-background">
-          {selectedInstruction ? (
+          {selectedInstructionEntry ? (
             <ActivePromptT3InstructionDetail
-              key={selectedInstruction.id}
-              section={selectedInstruction}
+              key={selectedInstructionEntry.key}
+              section={selectedInstructionEntry.section}
             />
           ) : panelMode === "create" ? (
             <div className="flex min-h-0 flex-1 flex-col">

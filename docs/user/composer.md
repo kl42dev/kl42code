@@ -354,8 +354,8 @@ and turned on but not created here.
 
 On **This thread**, open a section under **T3** to read the built-in instructions for the running
 session or preview what the next session will get. These instructions are read-only. **Agent browser
-access**, **Device hub**, **Agent device access**, and **Linked environments** can affect which
-instructions apply.
+access**, **Device hub**, and **Agent device access** can affect which sections apply, and **Linked
+environments** changes the content of **Threads and environments**.
 
 You can also set default active prompts for a project or the whole environment from the manager's
 scope tabs or from Settings, which needs one environment or project checkout selected. Threads

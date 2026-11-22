@@ -85,6 +85,18 @@ export function summarizeThreadInstructions(
   };
 }
 
+export function keyedThreadInstructions<
+  T extends { readonly id: string; readonly channel: string },
+>(sections: ReadonlyArray<T>): ReadonlyArray<{ readonly key: string; readonly section: T }> {
+  const seen = new Map<string, number>();
+  return sections.map((section) => {
+    const base = `${section.id}\0${section.channel}`;
+    const count = (seen.get(base) ?? 0) + 1;
+    seen.set(base, count);
+    return { key: count === 1 ? base : `${base}\0${count}`, section };
+  });
+}
+
 export function describeThreadInstruction(
   section: {
     readonly id: string;
