@@ -174,6 +174,7 @@ export function useChatEnvironments(chosenPrimary?: WebChatEnvironmentCandidate 
   };
   return {
     candidates,
+    lastKnownOfferChat,
     primaryResolution,
     selectableEnvironments,
     showEnvironmentBadge,

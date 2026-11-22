@@ -1191,6 +1191,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const isChatMode = sidebarMode === "chat";
   const {
     primaryResolution: chatPrimaryResolution,
+    lastKnownOfferChat,
     selectableEnvironments: chatSelectableEnvironments,
     showEnvironmentBadge: showChatEnvironmentBadge,
     configuredPrimaryChatEnvironmentId,
@@ -1507,6 +1508,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     projectByKey,
     serverConfigByEnvironmentId: serverConfigs,
     connectedEnvironmentIds: connectedEnvironmentIdSet,
+    lastKnownOfferChatByEnvironmentId: lastKnownOfferChat,
   };
   const chatScratchProjectRefs = projects
     .filter((project) => shouldHideScratchProjectInCodeView(project, chatClassificationContext))

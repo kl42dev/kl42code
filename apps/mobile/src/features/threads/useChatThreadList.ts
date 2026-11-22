@@ -45,6 +45,7 @@ export interface MobileThreadListFooter {
 export function useMobileChatThreadList(input: {
   readonly enabled: boolean;
   readonly threads: ReadonlyArray<EnvironmentThreadShell>;
+  readonly pendingTasks?: ReadonlyArray<PendingNewTask>;
   readonly projects: ReadonlyArray<EnvironmentProject>;
   readonly classificationContext: ChatThreadClassificationContext;
   readonly settlementEnvironmentIds: ReadonlySet<EnvironmentId>;
@@ -135,6 +136,7 @@ export function useMobileChatThreadList(input: {
         ? buildChatThreadListV2Items(
             {
               threads: visibleChatThreads,
+              pendingTasks: input.pendingTasks ?? EMPTY_PENDING,
               preGrouped,
               now: input.now,
               ...(input.locale !== undefined ? { locale: input.locale } : {}),
@@ -152,6 +154,7 @@ export function useMobileChatThreadList(input: {
       input.locale,
       input.matchedThreadKeys,
       input.now,
+      input.pendingTasks,
       input.queuedThreadKeys,
       input.searchQuery,
       input.settlementEnvironmentIds,
@@ -284,6 +287,21 @@ export function useMobileModeThreadList(input: {
     collapsedSidebarGroupIds: input.collapsedSidebarGroupIds,
   });
 
+  const chatPendingTasks = useMemo(() => {
+    if (!isChatMode || input.pendingTasks.length === 0) return EMPTY_PENDING;
+    const drafts = input.pendingTasks.filter((task) =>
+      isDraftInSidebarMode(task, "chat", input.classificationContext),
+    );
+    if (!drafts.some((task) => task.kind === "pending")) return drafts;
+    const threadKeys = new Set(
+      input.threads.map((thread) => scopedThreadKey(thread.environmentId, thread.id)),
+    );
+    return drafts.filter(
+      (task) =>
+        task.kind === "draft" ||
+        !threadKeys.has(scopedThreadKey(task.environmentId, task.message.threadId)),
+    );
+  }, [input.classificationContext, input.pendingTasks, input.threads, isChatMode]);
   const chatMatchedThreadKeys = useMemo(
     () => (isChatMode ? new Set(input.searchMatches.keys()) : EMPTY_KEY_SET),
     [input.searchMatches, isChatMode],
@@ -291,6 +309,7 @@ export function useMobileModeThreadList(input: {
   const chatList = useMobileChatThreadList({
     enabled: isChatMode,
     threads: input.threads,
+    pendingTasks: chatPendingTasks,
     projects: input.projects,
     classificationContext: input.classificationContext,
     settlementEnvironmentIds: input.settlementEnvironmentIds,

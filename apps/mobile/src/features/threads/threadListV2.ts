@@ -649,6 +649,18 @@ export function threadListV2RowIndex(
   return items.findIndex((item) => item.key === `v2-thread:${threadKey}`);
 }
 
+function buildPendingThreadListItems(
+  pendingTasks: ReadonlyArray<PendingNewTask>,
+): ThreadListV2PendingListItem[] {
+  return pendingTasks.map((pendingTask, index) => ({
+    type: "v2-pending",
+    key: `v2-${pendingTask.key}`,
+    pendingTask,
+    showPendingDivider: index === 0,
+    showTrailingDivider: index + 1 < pendingTasks.length,
+  }));
+}
+
 export function buildThreadListV2ListItems(input: {
   readonly items: ReadonlyArray<ThreadListV2Item>;
   readonly groups?: ReadonlyArray<ThreadListV2GroupLayout>;
@@ -715,13 +727,7 @@ export function buildThreadListV2ListItems(input: {
     },
     ...layout.items.map((item) => toThreadItem(item, true)),
   ]);
-  const pendingItems = input.pendingTasks.map((pendingTask, index): ThreadListV2ListItem => ({
-    type: "v2-pending",
-    key: `v2-${pendingTask.key}`,
-    pendingTask,
-    showPendingDivider: index === 0,
-    showTrailingDivider: false,
-  }));
+  const pendingItems = buildPendingThreadListItems(input.pendingTasks);
   const workingCount = input.workingCount ?? 0;
   const workingShelfHeaderIndex = input.workingShelfHeaderIndex ?? null;
   const snoozedCount = input.snoozedCount ?? 0;
@@ -1154,6 +1160,7 @@ export function buildThreadListV2Items(input: {
 export function buildChatThreadListV2Items(
   input: {
     readonly threads: ReadonlyArray<EnvironmentThreadShell>;
+    readonly pendingTasks?: ReadonlyArray<PendingNewTask>;
     /** Pre-sorted date groups cached by local day so search edits filter in place without re-sorting. */
     readonly preGrouped?: ReadonlyArray<ChatDateGroup<EnvironmentThreadShell>>;
     readonly now: string;
@@ -1199,7 +1206,12 @@ export function buildChatThreadListV2Items(
         })
       : baseGroups;
   const snoozePresetMinute = `${input.now.slice(0, 16)}:00.000Z`;
-  const listItems: ThreadListV2ListItem[] = [];
+  const pendingQuery = input.searchQuery.trim().toLocaleLowerCase();
+  const listItems: ThreadListV2ListItem[] = buildPendingThreadListItems(
+    (input.pendingTasks ?? []).filter(
+      (task) => pendingQuery.length === 0 || task.title.toLocaleLowerCase().includes(pendingQuery),
+    ),
+  );
   for (const group of groups) {
     listItems.push({
       type: "v2-date-header",

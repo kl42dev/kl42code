@@ -4,10 +4,18 @@ import { RegistryContext } from "@effect/atom-react";
 import type { OlderSettledShelfEnvironment } from "@t3tools/client-runtime/state/threads";
 import { presentThreadShell } from "@t3tools/client-runtime/state/shell";
 import * as DateTime from "effect/DateTime";
-import { DEFAULT_SERVER_SETTINGS, EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
+import {
+  CommandId,
+  DEFAULT_SERVER_SETTINGS,
+  EnvironmentId,
+  MessageId,
+  ProjectId,
+  ThreadId,
+} from "@t3tools/contracts";
 import { Atom, AtomRegistry } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
 
+import { buildPendingNewTasks } from "../../state/pending-new-tasks-model";
 import { olderSettledThreads } from "../../state/threads";
 import { makeRawThreadShell } from "../../test-fixtures";
 import { useMobileChatThreadList, useMobileModeThreadList } from "./useChatThreadList";
@@ -212,7 +220,7 @@ it("requests older settled Chat pages, exposes hiddenCount/loading/failed/retry,
   ).toBe(true);
 });
 
-it("partitions Code and Chat cleanly in the shared mode thread list hook", async () => {
+it("keeps Chat drafts and queued tasks in one list until their live row is present", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   using _globals = { [Symbol.dispose]: () => vi.unstubAllGlobals() };
 
@@ -279,21 +287,77 @@ it("partitions Code and Chat cleanly in the shared mode thread list hook", async
     connectedEnvironmentIds: envSet,
   };
 
+  const sendGate = {
+    connectedEnvironmentIds: new Set<EnvironmentId>(),
+    operableEnvironmentIds: new Set<EnvironmentId>(),
+    shellStatuses: new Map(),
+    retryingMessageIds: {},
+  };
+  const draftTasks = buildPendingNewTasks({
+    drafts: {
+      "new-task:chat-draft": {
+        text: "Unsent chat",
+        attachments: [],
+        project: {
+          environmentId: envId,
+          projectId: scratchId,
+          createdAt: "2026-11-22T12:00:00.000Z",
+        },
+      },
+    },
+    queuedMessages: [],
+    sendGate,
+  });
+  const queuedTasks = buildPendingNewTasks({
+    drafts: {},
+    queuedMessages: [
+      {
+        environmentId: envId,
+        threadId: chatThread.id,
+        messageId: MessageId.make("chat-message"),
+        commandId: CommandId.make("chat-command"),
+        text: "Queued chat",
+        attachments: [],
+        creation: {
+          projectId: scratchId,
+          workspaceMode: "local",
+          branch: null,
+          worktreePath: null,
+        },
+        createdAt: "2026-11-22T12:00:00.000Z",
+      },
+    ],
+    sendGate,
+  });
+
   const seen: Array<ReturnType<typeof useMobileModeThreadList>> = [];
-  function Probe(props: { readonly mode: "code" | "chat" }) {
+  type ProbeProps = {
+    readonly mode: "code" | "chat";
+    readonly pendingTasks?: ReturnType<typeof buildPendingNewTasks>;
+    readonly connected?: boolean;
+    readonly hasLiveChat?: boolean;
+  };
+  function Probe(props: ProbeProps) {
     return (
       <RegistryContext value={registry}>
-        <Inner mode={props.mode} />
+        <Inner {...props} />
       </RegistryContext>
     );
   }
-  function Inner(props: { readonly mode: "code" | "chat" }) {
+  function Inner(props: ProbeProps) {
     const result = useMobileModeThreadList({
       sidebarMode: props.mode,
-      threads,
+      threads: props.hasLiveChat ? threads : [codeThread],
       projects,
-      pendingTasks: [],
-      classificationContext,
+      pendingTasks: props.pendingTasks ?? [],
+      classificationContext:
+        props.connected === false
+          ? {
+              ...classificationContext,
+              connectedEnvironmentIds: new Set(),
+              serverConfigByEnvironmentId: new Map(),
+            }
+          : classificationContext,
       selectedEnvironmentId: null,
       selectedProjectRefs: null,
       searchQuery: "",
@@ -326,14 +390,28 @@ it("partitions Code and Chat cleanly in the shared mode thread list hook", async
   const root = createRoot(document.createElement("div"));
   using _root = { [Symbol.dispose]: () => act(() => root.unmount()) };
 
-  await act(async () => root.render(<Probe mode="code" />));
+  await act(async () => root.render(<Probe mode="code" pendingTasks={draftTasks} />));
   const codeIds = seen
     .at(-1)!
     .items.filter((item) => item.type === "v2-thread")
     .map((item) => item.item.thread.id);
   expect(codeIds).toEqual([codeThread.id]);
 
-  await act(async () => root.render(<Probe mode="chat" />));
+  const pendingKinds = () =>
+    seen
+      .at(-1)!
+      .items.flatMap((item) => (item.type === "v2-pending" ? [item.pendingTask.kind] : []));
+  expect(pendingKinds()).toEqual([]);
+  await act(async () => root.render(<Probe mode="chat" pendingTasks={draftTasks} />));
+  expect(pendingKinds()).toEqual(["draft"]);
+  await act(async () => root.render(<Probe mode="chat" pendingTasks={queuedTasks} />));
+  expect(pendingKinds()).toEqual(["pending"]);
+  await act(async () =>
+    root.render(<Probe mode="chat" pendingTasks={queuedTasks} connected={false} />),
+  );
+  expect(pendingKinds()).toEqual(["pending"]);
+  await act(async () => root.render(<Probe mode="chat" pendingTasks={queuedTasks} hasLiveChat />));
+  expect(pendingKinds()).toEqual([]);
   const chatIds = seen
     .at(-1)!
     .items.filter((item) => item.type === "v2-thread")

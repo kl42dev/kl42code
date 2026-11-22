@@ -285,6 +285,7 @@ export interface ChatThreadClassificationContext {
     }
   >;
   readonly connectedEnvironmentIds: ReadonlySet<EnvironmentId>;
+  readonly lastKnownOfferChatByEnvironmentId?: ReadonlyMap<EnvironmentId, boolean>;
 }
 
 function isProjectlessThread(
@@ -451,7 +452,14 @@ export function isDraftInSidebarMode(
   mode: SidebarMode,
   context: ChatThreadClassificationContext,
 ): boolean {
-  return mode === "chat" ? isChatViewThread(draft, context) : isCodeViewThread(draft, context);
+  const config = context.serverConfigByEnvironmentId.get(draft.environmentId);
+  const offersChat =
+    config !== undefined
+      ? serverConfigOffersChat(config)
+      : context.lastKnownOfferChatByEnvironmentId?.get(draft.environmentId) !== false;
+  // Local drafts must stay reachable while the environment reconnects.
+  const draftMode = isProjectlessThread(draft, context) && offersChat ? "chat" : "code";
+  return mode === draftMode;
 }
 
 /**

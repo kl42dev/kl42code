@@ -140,6 +140,7 @@ export function useMobileChatEnvironments() {
     projectByKey,
     serverConfigByEnvironmentId: serverConfigs,
     connectedEnvironmentIds,
+    lastKnownOfferChatByEnvironmentId: lastKnownOfferChat,
   };
 
   const setPrimaryChatEnvironmentId = (environmentId: EnvironmentId | null) => {
