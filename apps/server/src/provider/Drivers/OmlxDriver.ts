@@ -207,7 +207,10 @@ export const OmlxDriver: ProviderDriver<OmlxSettings, OmlxDriverEnv> = {
   },
   configSchema: OmlxSettings,
   defaultConfig: (): OmlxSettings => decodeOmlxSettings({}),
-  getStaticCapabilities: () => claudeStaticCapabilities,
+  getStaticCapabilities: () => ({
+    ...claudeStaticCapabilities,
+    context: { ...claudeStaticCapabilities.context, autoCompaction: { mode: "native" } },
+  }),
   create: Effect.fn("OmlxDriver.create")(function* ({
     instanceId,
     displayName,
