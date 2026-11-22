@@ -823,6 +823,19 @@ it("uses the compaction capability when the command catalog is empty", async () 
     router: false,
   });
   await expect.element(page.getByText(`Answer 0 for ${thread.id}.`)).toBeVisible();
+  await act(() =>
+    appAtomRegistry.refresh(
+      serverEnvironment.configProjection({ environmentId: ENVIRONMENT_ID, input: {} }),
+    ),
+  );
+  await vi.waitFor(() =>
+    expect(
+      appAtomRegistry
+        .get(serverEnvironment.configValueAtom(ENVIRONMENT_ID))
+        ?.providers.find(({ instanceId }) => instanceId === CODEX_PROVIDER.instanceId)?.capabilities
+        ?.context?.manualCompaction,
+    ).toBe(true),
+  );
   await act(() => useRightPanelStore.getState().open(ref, "agent"));
   const compact = page.getByRole("button", { name: "Compact now" });
   await expect.element(compact).toBeEnabled();
