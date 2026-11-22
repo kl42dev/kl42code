@@ -18,11 +18,14 @@ allowBuilds:
   electron: false
   electron-winstaller: false
   esbuild: true
+  # Pulled in by @earendil-works/pi-ai (Pi Durable). Neither install script is needed at run time.
+  "@google/genai": false
   # Ships prebuilds; its host-architecture probe triggers source builds during cross-packaging.
   koffi: false
   node-pty: true
   # Ships N-API prebuilds; its install script only rebuilds from source.
   objc-js: false
+  protobufjs: false
   "react-native-enriched-markdown@file:apps/mobile/deps/react-native-enriched-markdown-1.2.0-t3.18-16db4c75.tgz": true
   sharp: true
   utf-8-validate: false
