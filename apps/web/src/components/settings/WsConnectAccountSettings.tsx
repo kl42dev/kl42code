@@ -8,6 +8,7 @@ import {
   wsConnectOriginAtom,
 } from "@t3tools/client-runtime/relay";
 import { WS_CONNECT_PASSWORD_MAX_BYTES } from "@t3tools/contracts/wsConnectAuth";
+import { WS_CONNECT_URL_MAX_LENGTH } from "@t3tools/shared/relayUrl";
 import { useGT } from "gt-react";
 import { useId, useState, type ReactNode } from "react";
 
@@ -109,6 +110,7 @@ function RelayAddressForm({ settings }: { readonly settings: WsConnectAddressSet
         id={inputId}
         autoComplete="off"
         inputMode="url"
+        maxLength={WS_CONNECT_URL_MAX_LENGTH}
         spellCheck={false}
         disabled={busy}
         aria-invalid={error === "invalid"}

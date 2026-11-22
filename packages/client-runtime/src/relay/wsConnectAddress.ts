@@ -1,4 +1,4 @@
-import { normalizeWsConnectUrl } from "@t3tools/shared/relayUrl";
+import { normalizeWsConnectUrl, parseWsConnectUrlInput } from "@t3tools/shared/relayUrl";
 import { Atom, type AtomRegistry } from "effect/reactivity";
 
 import type { WsConnectSessionController } from "./wsConnectSession.ts";
@@ -64,9 +64,8 @@ export function createWsConnectAddressController(input: {
     ) {
       const current = input.registry.get(wsConnectAddressAtom);
       if (!current || changing) return "failed";
-      const raw = value.trim();
-      const override = normalizeWsConnectUrl(raw);
-      if (override === null && raw !== "") return "invalid";
+      const override = parseWsConnectUrlInput(value);
+      if (override === undefined) return "invalid";
       if (override === current.override) return "saved";
       const updated = addressSettings(override, current.fallback);
       changing = true;

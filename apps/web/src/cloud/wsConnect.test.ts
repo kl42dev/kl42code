@@ -97,6 +97,9 @@ describe("WS Connect address", () => {
 
       const confirm = vi.fn().mockResolvedValueOnce(false).mockResolvedValue(true);
       expect(await settings.change(`${next}/path`, confirm)).toBe("invalid");
+      expect(await settings.change(`${next}\n`, confirm)).toBe("invalid");
+      expect(await settings.change("\t", confirm)).toBe("invalid");
+      expect(await settings.change(" ".repeat(2_049), confirm)).toBe("invalid");
       expect(confirm).not.toHaveBeenCalled();
       expect(await settings.change(next, confirm)).toBe("cancelled");
       expect(save).not.toHaveBeenCalled();

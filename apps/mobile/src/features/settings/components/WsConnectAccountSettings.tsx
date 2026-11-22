@@ -8,6 +8,7 @@ import {
   wsConnectOriginAtom,
 } from "@t3tools/client-runtime/relay";
 import { WS_CONNECT_PASSWORD_MAX_BYTES } from "@t3tools/contracts/wsConnectAuth";
+import { WS_CONNECT_URL_MAX_LENGTH } from "@t3tools/shared/relayUrl";
 import { useGT } from "gt-react-native";
 import { useState } from "react";
 import { View } from "react-native";
@@ -121,6 +122,7 @@ function RelayAddressForm({ settings }: { readonly settings: WsConnectAddressSet
         autoCapitalize="none"
         autoCorrect={false}
         keyboardType="url"
+        maxLength={WS_CONNECT_URL_MAX_LENGTH}
         editable={!busy}
         value={value}
         onChangeText={(next) => {
