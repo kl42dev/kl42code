@@ -32,11 +32,10 @@ const EXPECTED_DRIVERS = [
   },
   {
     driverKind: "omp",
-    status: "known",
+    status: "partial",
     expectedFiles: [
-      ["ancestor", "repo/AGENTS.md", "expected"],
-      ["cwd", "repo/sub/AGENTS.md", "expected"],
-      ["user", "~/.omp/agent/AGENTS.md", "expected"],
+      ["user", "~/.omp/agent/AGENTS.md", "conditional"],
+      ["ancestor", "repo/AGENTS.md", "conditional"],
     ],
   },
   {
@@ -87,12 +86,11 @@ describe("built-in driver contextFiles declarations", () => {
         (root) =>
           Effect.gen(function* () {
             const driver = BUILT_IN_DRIVERS.find((entry) => entry.driverKind === driverKind);
-            expect(driver?.contextFiles?.status).toBe(status);
-
             const home = NodePath.join(root, "home");
             const systemRoot = NodePath.join(root, "system");
             const repo = NodePath.join(root, "repo");
-            const cwd = NodePath.join(repo, "sub");
+            const cwd = NodePath.join(repo, driverKind === "omp" ? ".scratch" : "sub");
+            const ompSettings = NodePath.join(cwd, ".omp", "settings.json");
 
             yield* Effect.promise(async () => {
               await NodeFSP.mkdir(NodePath.join(repo, ".git"), { recursive: true });
@@ -100,6 +98,8 @@ describe("built-in driver contextFiles declarations", () => {
               await writeFixtureFile(NodePath.join(home, ".claude", "CLAUDE.md"), "user claude");
               await writeFixtureFile(NodePath.join(home, ".codex", "AGENTS.md"), "user codex");
               await writeFixtureFile(NodePath.join(home, ".omp", "agent", "AGENTS.md"), "user omp");
+              await writeFixtureFile(NodePath.join(repo, ".omp", "AGENTS.md"), "outer omp rules");
+              await writeFixtureFile(ompSettings, "{}");
               await writeFixtureFile(NodePath.join(repo, "CLAUDE.md"), "repo claude");
               await writeFixtureFile(NodePath.join(repo, "AGENTS.md"), "repo agents");
               await writeFixtureFile(NodePath.join(cwd, "CLAUDE.md"), "sub claude");
@@ -118,7 +118,7 @@ describe("built-in driver contextFiles declarations", () => {
               );
             });
 
-            const result = yield* resolveContextFiles({
+            const list = resolveContextFiles({
               cwd,
               homeDirectory: home,
               platform: yield* HostProcess.Platform,
@@ -127,16 +127,30 @@ describe("built-in driver contextFiles declarations", () => {
               includeHostEntries: true,
             });
 
-            expect(result.ruleUnknown).toBe(status !== "known");
-            expect(
+            const scopedPaths = (result: Effect.Success<typeof list>) =>
               result.files.map(({ scope, path, applicability }) => [
                 scope,
                 path.startsWith("~/")
                   ? path
                   : NodePath.relative(root, path).split(NodePath.sep).join("/"),
                 applicability,
-              ]),
-            ).toEqual(expectedFiles);
+              ]);
+            const result = yield* list;
+            expect(scopedPaths(result)).toEqual(expectedFiles);
+            expect(result.ruleUnknown).toBe(status !== "known");
+            expect(driver?.contextFiles?.status).toBe(status);
+
+            if (driverKind === "omp") {
+              yield* Effect.promise(() => NodeFSP.unlink(ompSettings));
+              expect(scopedPaths(yield* list)).toEqual([
+                ["user", "~/.omp/agent/AGENTS.md", "conditional"],
+                ["ancestor", "repo/.omp/AGENTS.md", "conditional"],
+              ]);
+              yield* Effect.promise(() =>
+                writeFixtureFile(NodePath.join(cwd, ".omp", "AGENTS.md"), ""),
+              );
+              expect(scopedPaths(yield* list)).toEqual(expectedFiles);
+            }
           }),
         (dir) =>
           Effect.promise(() => NodeFSP.rm(dir, { recursive: true, force: true })).pipe(

@@ -193,7 +193,7 @@ describe("resolveContextFiles", () => {
                 skipEmpty: true,
               },
               {
-                scope: "nearest-ancestor",
+                scope: "nearest-nonempty-directory",
                 pattern: { kind: "file", relativePath: ".omp/AGENTS.md" },
                 slot: "one-per-scope",
                 priority: 100,

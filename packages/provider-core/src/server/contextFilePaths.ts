@@ -17,7 +17,7 @@ export interface ContextFilePath {
   readonly stat: NodeFS.Stats;
 }
 
-type PathFailure = "missing" | "unreadable" | "outside-allowed-roots";
+export type ContextPathFailure = "missing" | "unreadable" | "outside-allowed-roots";
 type PathStep =
   | ContextFilePath
   | { readonly redirect: string; readonly requiresDirectory: boolean };
@@ -132,7 +132,7 @@ export class ContextFilePaths {
     candidate: string,
     roots: ReadonlyArray<string>,
     projectedFile?: { readonly root: string; readonly path: string },
-  ): Promise<ContextFilePath | PathFailure> {
+  ): Promise<ContextFilePath | ContextPathFailure> {
     const path = this.#path;
     const rootFor = (target: string) =>
       roots.find((root) => isWithinRoot(path, target, root)) ??

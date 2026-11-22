@@ -71,11 +71,12 @@ const withInstanceIdentity =
   });
 
 const OMP_CONTEXT_FILES: DriverContextFilesDeclaration = {
-  // Confirmed from omp/packages/coding-agent/src/discovery/* and system-prompt.ts (default enabled sources).
-  status: "known",
+  // Profile selection, source switches, imports and content deduplication can change these candidates.
+  status: "partial",
   defaultUserConfigDir: ".omp/agent",
   rules: [
     {
+      applicability: "conditional",
       scope: "user",
       base: "config-dir",
       pattern: { kind: "file", relativePath: "AGENTS.md" },
@@ -84,6 +85,7 @@ const OMP_CONTEXT_FILES: DriverContextFilesDeclaration = {
       skipEmpty: true,
     },
     {
+      applicability: "conditional",
       scope: "user",
       base: "home",
       pattern: { kind: "file", relativePath: ".agent/AGENTS.md" },
@@ -92,6 +94,7 @@ const OMP_CONTEXT_FILES: DriverContextFilesDeclaration = {
       skipEmpty: true,
     },
     {
+      applicability: "conditional",
       scope: "user",
       base: "home",
       pattern: { kind: "file", relativePath: ".agents/AGENTS.md" },
@@ -100,13 +103,15 @@ const OMP_CONTEXT_FILES: DriverContextFilesDeclaration = {
       skipEmpty: true,
     },
     {
-      scope: "nearest-ancestor",
+      applicability: "conditional",
+      scope: "nearest-nonempty-directory",
       pattern: { kind: "file", relativePath: ".omp/AGENTS.md" },
       slot: "one-per-scope",
       priority: 100,
       skipEmpty: true,
     },
     {
+      applicability: "conditional",
       scope: "cwd",
       pattern: { kind: "file", relativePath: ".claude/CLAUDE.md" },
       slot: "one-per-scope",
@@ -114,6 +119,7 @@ const OMP_CONTEXT_FILES: DriverContextFilesDeclaration = {
       skipEmpty: true,
     },
     {
+      applicability: "conditional",
       scope: "ancestors",
       pattern: { kind: "file", relativePath: ".agent/AGENTS.md" },
       slot: "one-per-scope",
@@ -121,6 +127,7 @@ const OMP_CONTEXT_FILES: DriverContextFilesDeclaration = {
       skipEmpty: true,
     },
     {
+      applicability: "conditional",
       scope: "ancestors",
       pattern: { kind: "file", relativePath: ".agents/AGENTS.md" },
       slot: "one-per-scope",
@@ -128,6 +135,7 @@ const OMP_CONTEXT_FILES: DriverContextFilesDeclaration = {
       skipEmpty: true,
     },
     {
+      applicability: "conditional",
       scope: "cwd",
       pattern: { kind: "file", relativePath: ".gemini/GEMINI.md" },
       slot: "one-per-scope",
@@ -135,6 +143,7 @@ const OMP_CONTEXT_FILES: DriverContextFilesDeclaration = {
       skipEmpty: true,
     },
     {
+      applicability: "conditional",
       scope: "cwd",
       pattern: { kind: "file", relativePath: ".github/copilot-instructions.md" },
       slot: "one-per-scope",
@@ -142,21 +151,25 @@ const OMP_CONTEXT_FILES: DriverContextFilesDeclaration = {
       skipEmpty: true,
     },
     {
+      applicability: "conditional",
       scope: "ancestors",
+      excludeDotDirectories: true,
       pattern: { kind: "file", relativePath: "AGENTS.md" },
       slot: "one-per-scope",
       priority: 10,
       skipEmpty: true,
     },
     {
+      applicability: "conditional",
       scope: "ancestors",
+      excludeDotDirectories: true,
       pattern: { kind: "file", relativePath: "CLAUDE.md" },
       slot: "one-per-scope",
       priority: 10,
       skipEmpty: true,
     },
   ],
-  precedence: ["ancestor", "cwd", "user"],
+  precedence: "unknown",
   sizeLimit: { kind: "none" },
 };
 
