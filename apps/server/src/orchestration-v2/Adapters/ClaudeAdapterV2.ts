@@ -5563,6 +5563,7 @@ interface ClaudeLiveQueryContext {
   // The SDK's per-process model ledger at the last result; a new process starts at zero.
   modelLedger: ClaudeModelLedger | undefined;
   cumulativeCostUsd: number | undefined;
+  costResetPending: boolean;
   // Per process, not per session: a relative temp dir follows the cwd this CLI
   // was launched in, and a later turn's cwd can differ.
   readonly taskOutputRoot: string | undefined;
@@ -12697,6 +12698,46 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           const message = input.message;
           const context = yield* Ref.get(activeTurn);
           const liveQuery = yield* Ref.get(queryContext);
+          if (liveQuery?.query === input.query) {
+            if (message.type === "conversation_reset" && message.trigger === "clear") {
+              liveQuery.costResetPending = true;
+            }
+            // Peer and subagent results can carry a different cost ledger on the same query.
+            if (
+              message.type === "result" &&
+              (message.origin === undefined || message.origin.kind === "human") &&
+              typeof Reflect.get(message, "parent_tool_use_id") !== "string" &&
+              (message.session_id === liveQuery.nativeThreadId ||
+                message.session_id === clearedNativeSessions.get(liveQuery.nativeThreadId))
+            ) {
+              const current = providerReportedTurnCost(message.total_cost_usd)?.amount;
+              const previous = liveQuery.cumulativeCostUsd;
+              const cleared =
+                message.subtype === "success" &&
+                !message.is_error &&
+                current === 0 &&
+                (liveQuery.costResetPending || message.local_command === "clear");
+              liveQuery.costResetPending = false;
+              if (
+                context?.promptUuid == null ||
+                isClaudeResultForOtherTurn({
+                  message,
+                  promptUuid: context.promptUuid,
+                  steerUuids: context.steerUuids,
+                  promptEchoMode: liveQuery.promptEchoMode,
+                }) ||
+                current === undefined ||
+                (!cleared && previous !== undefined && current < previous)
+              ) {
+                liveQuery.cumulativeCostUsd = undefined;
+              } else {
+                if (!cleared && previous !== undefined) {
+                  resultCostsUsd.set(message, current - previous);
+                }
+                liveQuery.cumulativeCostUsd = current;
+              }
+            }
+          }
           // The API answering again is recovery; a long text or tool input block emits nothing
           // else. Judged here, in arrival order: held and buffered frames are handled later.
           if (
@@ -13744,6 +13785,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             ),
             modelLedger: new Map(),
             cumulativeCostUsd: shouldResume ? undefined : 0,
+            costResetPending: false,
             taskOutputRoot: claudeTaskOutputRoot(
               adapterOptions.environment,
               path,
@@ -13805,20 +13847,6 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     context.permissionMode = message.permissionMode;
                   }
                   if (message.type === "result") {
-                    const previousCost = context.cumulativeCostUsd;
-                    const currentCost = providerReportedTurnCost(message.total_cost_usd)?.amount;
-                    if (
-                      currentCost !== undefined &&
-                      previousCost !== undefined &&
-                      currentCost >= previousCost
-                    ) {
-                      resultCostsUsd.set(message, currentCost - previousCost);
-                    }
-                    // A crash can zero the ledger. A successful /clear establishes a new baseline.
-                    context.cumulativeCostUsd =
-                      message.is_error && currentCost === 0 && previousCost !== 0
-                        ? undefined
-                        : currentCost;
                     const ledger = claudeModelLedger(message.modelUsage);
                     const growth = claudeLedgerDelta(context.modelLedger, ledger);
                     if (growth !== undefined) resultLedgerUsage.set(message, growth);

@@ -52,11 +52,10 @@ export function assertClaudeCompactAfterPeerTurnOutput(
   assert.deepEqual(runs[2]?.replies, ["PEER_ACK"]);
   assert.deepEqual(runs[2]?.compactions, []);
 
-  const usage = projection.runs.map(
-    (run) =>
-      projection.providerTurns.find((turn) => turn.runAttemptId === run.activeAttemptId)
-        ?.turnTokenUsage,
+  const turns = projection.runs.map((run) =>
+    projection.providerTurns.find((turn) => turn.runAttemptId === run.activeAttemptId),
   );
+  const usage = turns.map((turn) => turn?.turnTokenUsage);
   assert.deepInclude(usage[0], {
     outputTokens: 7,
     otherUsage: { inputTokens: 1015, outputTokens: 12 },
@@ -72,4 +71,9 @@ export function assertClaudeCompactAfterPeerTurnOutput(
   assert.deepInclude(usage[2], { usageStatus: "complete", outputTokens: 4 });
   assert.notProperty(usage[1], "otherUsage");
   assert.notProperty(usage[2], "otherUsage");
+  assert.closeTo(turns[0]?.cost?.amount ?? NaN, 0.167949, 1e-12);
+  assert.closeTo(turns[1]?.cost?.amount ?? NaN, 0.0292875, 1e-12);
+  assert.isUndefined(turns[2]?.cost);
+  assert.lengthOf(projection.usageTotals?.costs ?? [], 1);
+  assert.closeTo(projection.usageTotals?.costs?.[0]?.amount ?? NaN, 0.1972365, 1e-12);
 }
