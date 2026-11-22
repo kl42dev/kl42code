@@ -1410,6 +1410,7 @@ export const OrchestrationV2RuntimeRequest = Schema.Struct({
       type: Schema.Literal("live"),
       providerSessionId: ProviderSessionId,
       supportsFeedback: Schema.optional(Schema.Boolean),
+      supportsDismissal: Schema.optional(Schema.Boolean),
     }),
     Schema.Struct({ type: Schema.Literal("message") }),
     Schema.Struct({ type: Schema.Literal("not_resumable"), reason: Schema.String }),
@@ -1565,6 +1566,32 @@ export const OrchestrationV2UserInputQuestion = Schema.Struct({
   allowCustomAnswer: Schema.optional(Schema.Boolean),
   initialAnswer: Schema.optional(Schema.String),
   required: Schema.optional(Schema.Boolean),
+  formField: Schema.optional(
+    Schema.Union([
+      Schema.Struct({
+        kind: Schema.Literal("choice"),
+        prompt: Schema.optional(Schema.String),
+        defaultHeader: Schema.optional(Schema.Boolean),
+        defaultPrompt: Schema.optional(Schema.Boolean),
+        initialOptionValues: Schema.optional(Schema.Array(Schema.String)),
+        skipOptionValue: Schema.optional(Schema.String),
+        unlabelledOptionValues: Schema.optional(Schema.Array(Schema.String)),
+        disabledOptionValues: Schema.optional(Schema.Array(Schema.String)),
+      }),
+      Schema.Struct({
+        kind: Schema.Literal("text"),
+        prompt: Schema.optional(Schema.String),
+        defaultHeader: Schema.optional(Schema.Boolean),
+        defaultPrompt: Schema.optional(Schema.Boolean),
+        inputType: Schema.optional(Schema.Literals(["number", "email", "url"])),
+        min: Schema.optional(Schema.Finite),
+        max: Schema.optional(Schema.Finite),
+        minLength: Schema.optional(Schema.Finite),
+        maxLength: Schema.optional(Schema.Finite),
+        pattern: Schema.optional(Schema.String),
+      }),
+    ]),
+  ),
 });
 export type OrchestrationV2UserInputQuestion = typeof OrchestrationV2UserInputQuestion.Type;
 

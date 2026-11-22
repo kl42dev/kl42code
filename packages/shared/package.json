@@ -539,6 +539,10 @@
       "types": "./src/generatedImageMarkdown.ts",
       "import": "./src/generatedImageMarkdown.ts"
     },
+    "./userInputForm": {
+      "types": "./src/userInputForm.ts",
+      "import": "./src/userInputForm.ts"
+    },
     "./markdownPipeline": {
       "types": "./src/markdownPipeline.ts",
       "import": "./src/markdownPipeline.ts"

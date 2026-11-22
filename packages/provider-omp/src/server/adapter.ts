@@ -5,6 +5,9 @@ import { mergeOmpSubagentTranscript, type OmpSubagentTranscript } from "./subage
 import { ompTodoSteps } from "./todo.ts";
 import { ompSessionLease, ompSessionIdentityMatches, ompSessionHeaderId } from "./takeover.ts";
 import { ompAskQuestions, ompAskResponse, ompDialogQuestion } from "./questions.ts";
+import { readOmpForm, type OmpForm } from "./forms.ts";
+import { validateUserInputForm } from "@t3tools/provider-core/server/validateUserInputForm";
+import { presentUserInputAnswers } from "@t3tools/shared/userInputForm";
 import { isOmpSessionSettled, ompPromptFailure, ompForkMessageParent } from "./lifecycle.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeUtil from "node:util";
@@ -68,6 +71,7 @@ import {
 import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
 import {
   makeOmpRpcConnection,
+  ompLaunchFailureMessage,
   parseOmpModelSlug,
   ompRecordField as recordField,
   ompRecordNumber as recordNumber,
@@ -407,6 +411,8 @@ interface OmpTurnTreeRefs {
 
 interface PendingOmpPrompt {
   readonly nativeRequestId: string;
+  readonly owner: OmpDialogOwner;
+  readonly form?: OmpForm;
   readonly review?: {
     sessionId: string;
     reviewId: string;
@@ -414,7 +420,7 @@ interface PendingOmpPrompt {
     roles: ReadonlyArray<string>;
   };
   submitted?: boolean;
-  readonly method: "select" | "confirm" | "input" | "editor" | "ask";
+  readonly method: "select" | "confirm" | "input" | "editor" | "ask" | "form";
   readonly questions: ReadonlyArray<OrchestrationV2UserInputQuestion>;
   readonly questionId: string;
   readonly approvalKey: string;
@@ -423,6 +429,19 @@ interface PendingOmpPrompt {
   runtimeRequest: OrchestrationV2RuntimeRequest;
   readonly node: OrchestrationV2ExecutionNode;
   readonly turnItem: OrchestrationV2TurnItem;
+}
+
+interface OmpDialogOwner {
+  readonly rootSessionId: string | undefined;
+  readonly child: { readonly agentId: string; readonly sessionId: string } | undefined;
+}
+
+function matchingOmpDialogOwner(a: OmpDialogOwner, b: OmpDialogOwner): boolean {
+  return (
+    a.rootSessionId === b.rootSessionId &&
+    a.child?.agentId === b.child?.agentId &&
+    a.child?.sessionId === b.child?.sessionId
+  );
 }
 
 function ompApprovalRequestKind(title: string): "command" | "file-change" {
@@ -440,6 +459,10 @@ interface OmpPromptSend {
   readonly providerTurnId: OrchestrationV2ProviderTurn["id"];
   readonly kind: "turn_start" | "steer";
   readonly record: OmpRpcRecord;
+}
+
+interface SentOmpPrompt extends OmpPromptSend {
+  readonly id: string;
 }
 
 interface OmpThreadState {
@@ -653,8 +676,10 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
       let processDefaultModel: { provider: string; modelId: string } | null | undefined;
       const modelContextWindows = new Map<string, number>();
       let modelsDiscovered = false;
-      // Prompt ACKs lack IDs; retain session send order and ownership so late ACKs cannot affect new turns.
-      const pendingPromptResponses: Array<OmpPromptSend> = [];
+      // Keep send order for old peers that omit prompt IDs.
+      const pendingPromptResponses: SentOmpPrompt[] = [];
+      const promptResultOwners = new Map<string, OrchestrationV2ProviderTurn["id"]>();
+      let nextPromptId = 0;
       const pendingCompactResponses: Array<{
         readonly providerTurnId: OrchestrationV2ProviderTurn["id"];
         readonly kind: "turn_start" | "steer";
@@ -672,8 +697,10 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           heldPrompts.push(prompt);
           return;
         }
-        yield* connection.send(prompt.record);
-        pendingPromptResponses.push(prompt);
+        const id = `t3-prompt-${++nextPromptId}`;
+        yield* connection.send({ ...prompt.record, id });
+        pendingPromptResponses.push({ ...prompt, id });
+        promptResultOwners.set(id, prompt.providerTurnId);
       });
       // A just-released prompt has not started its run yet, so a settle probe
       // racing it would see Omp idle. Its ack re-arms the probe instead.
@@ -1438,7 +1465,11 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
             return;
           }
         }
-        const output = ompToolOutput(resultRecord, toolName);
+        // OMP includes hidden form values in ask arguments and results; the question records the visible answers.
+        const htmlForm =
+          toolName === "ask" &&
+          (typeof args === "string" || recordString(args, "html") !== undefined);
+        const output = htmlForm ? undefined : ompToolOutput(resultRecord, toolName);
         yield* emit({
           type: "turn_item.updated",
           driver: OMP_PROVIDER,
@@ -1448,7 +1479,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
             type: "dynamic_tool",
             ...mcpToolPresentation({ toolName }),
             toolName,
-            input: args ?? {},
+            input: htmlForm ? {} : (args ?? {}),
             ...(output === undefined ? {} : { output }),
           },
         });
@@ -1569,24 +1600,20 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         }
       });
 
-      const cancelPrompt = Effect.fn("OmpAdapter.cancelPrompt")(function* (
+      const finishPrompt = Effect.fn("OmpAdapter.finishPrompt")(function* (
         pending: PendingOmpPrompt,
         resolvedAt: DateTime.Utc,
+        status: "resolved" | "cancelled" | "expired",
+        answers?: Record<string, unknown>,
       ) {
         if (pending.expirationFiber !== null) yield* Fiber.interrupt(pending.expirationFiber);
-        if (pending.review === undefined)
-          yield* connection
-            .send({
-              type: "extension_ui_response",
-              id: pending.nativeRequestId,
-              cancelled: true,
-            })
-            .pipe(Effect.ignore);
         pending.runtimeRequest = {
           ...pending.runtimeRequest,
-          status: "cancelled",
+          status,
           resolvedAt,
+          ...(answers === undefined ? {} : { answers }),
         };
+        const itemStatus = status === "resolved" ? "completed" : "cancelled";
         yield* emit({
           type: "runtime_request.updated",
           driver: OMP_PROVIDER,
@@ -1596,18 +1623,47 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         yield* emit({
           type: "node.updated",
           driver: OMP_PROVIDER,
-          node: { ...pending.node, status: "cancelled", completedAt: resolvedAt },
+          node: { ...pending.node, status: itemStatus, completedAt: resolvedAt },
         });
         yield* emit({
           type: "turn_item.updated",
           driver: OMP_PROVIDER,
           turnItem: {
             ...pending.turnItem,
-            status: "cancelled",
+            ...(answers === undefined || pending.turnItem.type !== "user_input_request"
+              ? {}
+              : {
+                  questionAnswer: {
+                    requestId: pending.runtimeRequest.id,
+                    ...presentUserInputAnswers(pending.turnItem.questions, answers),
+                    attachmentsByQuestionId: {},
+                  },
+                }),
+            status: itemStatus,
             completedAt: resolvedAt,
             updatedAt: resolvedAt,
           },
         });
+      });
+
+      const cancelPrompt = Effect.fn("OmpAdapter.cancelPrompt")(function* (
+        pending: PendingOmpPrompt,
+        resolvedAt: DateTime.Utc,
+        cause: "host" | "peer" | "timeout" = "host",
+      ) {
+        if (cause !== "peer" && pending.review === undefined) {
+          yield* connection
+            .send({
+              type: "extension_ui_response",
+              id: pending.nativeRequestId,
+              cancelled: true,
+              ...(cause === "timeout" && (pending.method === "form" || pending.method === "ask")
+                ? { timedOut: true }
+                : {}),
+            })
+            .pipe(Effect.ignore);
+        }
+        yield* finishPrompt(pending, resolvedAt, cause === "timeout" ? "expired" : "cancelled");
       });
 
       const cancelPendingPrompts = Effect.fn("OmpAdapter.cancelPendingPrompts")(function* (
@@ -1680,15 +1736,6 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         const method = recordString(event, "method");
         const nativeRequestId = recordString(event, "id");
         if (method === undefined) return;
-        if (method === "cancel") {
-          const targetId = recordString(event, "targetId");
-          for (const [id, pending] of pendingPrompts) {
-            if (pending.nativeRequestId !== targetId) continue;
-            pendingPrompts.delete(id);
-            yield* cancelPrompt(pending, yield* DateTime.now);
-          }
-          return;
-        }
         if (method === "notify") {
           const state = threadState;
           const turn = state?.activeTurn ?? null;
@@ -1706,27 +1753,59 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           method !== "confirm" &&
           method !== "input" &&
           method !== "editor" &&
-          method !== "ask"
+          method !== "ask" &&
+          method !== "form" &&
+          method !== "cancel"
         ) {
           yield* Effect.logDebug("Ignoring omp extension UI update.", { method });
           return;
         }
         if (nativeRequestId === undefined) return;
+        if (
+          method !== "cancel" &&
+          Array.from(pendingPrompts.values()).some(
+            (pending) => pending.nativeRequestId === nativeRequestId,
+          )
+        )
+          return;
         const child = recordField(event, "subagent");
         const childId = recordString(child, "agentId");
         const childSessionId = recordString(child, "sessionId");
+        const parentAgentId = recordString(child, "parentAgentId");
+        const rootSessionId = recordString(event, "rootSessionId");
         if (
-          child !== undefined &&
-          (!childApprovals ||
-            childId === undefined ||
-            childSessionId === undefined ||
-            recordString(event, "rootSessionId") !== nativeSessionId)
+          (rootSessionId !== undefined && rootSessionId !== nativeSessionId) ||
+          (child !== undefined &&
+            (!childApprovals || !childId || !childSessionId || !rootSessionId))
         ) {
-          yield* connection.send({
-            type: "extension_ui_response",
-            id: nativeRequestId,
-            cancelled: true,
-          });
+          if (method !== "cancel") {
+            yield* connection.send({
+              type: "extension_ui_response",
+              id: nativeRequestId,
+              cancelled: true,
+            });
+          }
+          return;
+        }
+        const owner: OmpDialogOwner = {
+          rootSessionId: child === undefined ? undefined : rootSessionId,
+          child:
+            childId === undefined || childSessionId === undefined
+              ? undefined
+              : { agentId: childId, sessionId: childSessionId },
+        };
+        if (method === "cancel") {
+          const targetId = recordString(event, "targetId");
+          for (const [id, pending] of pendingPrompts) {
+            if (
+              pending.nativeRequestId !== targetId ||
+              pending.review !== undefined ||
+              !matchingOmpDialogOwner(pending.owner, owner)
+            )
+              continue;
+            pendingPrompts.delete(id);
+            yield* cancelPrompt(pending, yield* DateTime.now, "peer");
+          }
           return;
         }
         const approvalTitle = recordString(event, "title") ?? "";
@@ -1751,11 +1830,31 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           childId === undefined
             ? (state?.activeTurn ?? null)
             : (nativeChildDescriptions.get(childId)?.owner ?? null);
+        const html = method === "form" ? recordString(event, "html") : undefined;
+        const form = html === undefined ? null : readOmpForm(html);
+        if (
+          (method === "form" && form === null) ||
+          (method === "input" && event["secret"] === true)
+        ) {
+          yield* connection.send({
+            type: "extension_ui_response",
+            id: nativeRequestId,
+            cancelled: true,
+          });
+          if (turn !== null) {
+            yield* emitSystemNotice(
+              turn,
+              `unsupported-dialog:${nativeRequestId}`,
+              "T3 Code dismissed an OMP dialog it could not safely present.",
+            );
+          }
+          return;
+        }
         const createdAt = yield* DateTime.now;
         const timeout = recordNumber(event, "timeout");
-        // Omp treats zero as no timeout and negative durations as immediate expiry.
+        // Legacy dialogs treat zero as no timeout. The form timer runs whenever timeout is present.
         const expiresAt =
-          timeout === undefined || timeout === 0
+          timeout === undefined || (timeout === 0 && method !== "form")
             ? null
             : DateTime.toEpochMillis(createdAt) + Math.max(0, timeout);
         const requestId = yield* idAllocator.allocate.runtimeRequest({
@@ -1764,7 +1863,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           nativeRequestId,
         });
         const nodeId = idAllocator.derive.approvalNode({ requestId });
-        const title = recordString(event, "title") ?? method;
+        const title = form?.title ?? recordString(event, "title") ?? method;
         const threadId =
           turn?.turnInput.threadId ?? state?.providerThread.appThreadId ?? input.threadId;
         const providerThreadId = state?.providerThread.id ?? null;
@@ -1776,7 +1875,11 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           nativeRequestRef: providerRef(nativeRequestId),
           kind: method === "confirm" ? "command" : "user_input",
           status: "pending",
-          responseCapability: { type: "live", providerSessionId: input.providerSessionId },
+          responseCapability: {
+            type: "live",
+            providerSessionId: input.providerSessionId,
+            ...(form === null ? {} : { supportsDismissal: true }),
+          },
           createdAt,
           resolvedAt: null,
         };
@@ -1826,6 +1929,8 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           completedAt: null,
           updatedAt: createdAt,
         };
+        const questions =
+          reviewQuestions ?? form?.questions ?? (method === "ask" ? ompAskQuestions(event) : []);
         const turnItem: OrchestrationV2TurnItem =
           method === "confirm"
             ? {
@@ -1840,16 +1945,17 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
                 type: "user_input_request",
                 requestId,
                 questions:
-                  reviewQuestions ??
-                  (method === "ask"
-                    ? ompAskQuestions(event)
-                    : [ompDialogQuestion(nativeRequestId, method, title, event)]),
+                  method === "select" || method === "input" || method === "editor"
+                    ? [ompDialogQuestion(nativeRequestId, method, title, event)]
+                    : questions,
               };
         const pending: PendingOmpPrompt = {
           nativeRequestId,
+          owner,
+          ...(form === null ? {} : { form }),
           method,
           questionId: nativeRequestId,
-          questions: method === "ask" ? ompAskQuestions(event) : [],
+          questions,
           approvalKey,
           expiresAt,
           expirationFiber: null,
@@ -1863,7 +1969,6 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
             driver: OMP_PROVIDER,
             nativeItemId: childId,
           });
-          const parentAgentId = recordString(child, "parentAgentId");
           const knownParent =
             parentAgentId === undefined ? undefined : nativeChildDescriptions.get(parentAgentId);
           yield* emit({
@@ -2009,6 +2114,9 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         state.activeTurn = null;
         const interrupted = turn.interrupted || turn.nativeAborted;
         const completedAt = yield* DateTime.now;
+        for (const [id, owner] of promptResultOwners) {
+          if (owner === turn.providerTurn.id) promptResultOwners.delete(id);
+        }
         yield* completeOpenStreamItems(turn);
         if (turn.activeCompaction !== null) {
           const status = interrupted ? "cancelled" : turn.failure === null ? "completed" : "failed";
@@ -2334,19 +2442,14 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           const state = threadState;
           const sessionId = recordString(event, "sessionId");
           const sessionFile = recordString(event, "sessionFile");
-          if (
-            !nativePlanReview ||
-            state === null ||
-            sessionId === undefined ||
-            sessionFile === undefined
-          )
-            return;
+          if (state === null || sessionId === undefined || sessionFile === undefined) return;
           if (
             sessionId === nativeSessionId &&
             sessionFile === state.providerThread.nativeThreadRef?.nativeId
           )
             return;
           yield* cancelPendingPrompts(yield* DateTime.now);
+          promptResultOwners.clear();
           nativeSessionId = sessionId;
           if (state.activeTurn !== null) state.activeTurn.settleProbeGeneration += 1;
           lastNativeThreadId = sessionFile;
@@ -2382,7 +2485,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         // Model hooks can show dialogs before turn ownership; keep requests session-scoped and buffer output.
         const interactiveUiRequest =
           event["type"] === "extension_ui_request" &&
-          ["select", "confirm", "input", "editor", "ask", "cancel"].includes(
+          ["select", "confirm", "input", "editor", "ask", "form", "cancel"].includes(
             String(event["method"]),
           );
         if (
@@ -2858,6 +2961,11 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           }
           case "prompt_result": {
             if (turn === null) return;
+            const id = recordString(event, "id");
+            if (id !== undefined) {
+              if (promptResultOwners.get(id) !== turn.providerTurn.id) return;
+              promptResultOwners.delete(id);
+            }
             const failure = ompPromptFailure(event);
             if (failure !== undefined)
               turn.failure = makeProviderFailure({ message: failure, class: "provider_error" });
@@ -2930,7 +3038,22 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
               }
               return;
             }
-            const pendingPrompt = command === "prompt" ? pendingPromptResponses.shift() : undefined;
+            const responseId = recordString(event, "id");
+            const responseIndex =
+              command !== "prompt"
+                ? -1
+                : responseId === undefined
+                  ? 0
+                  : pendingPromptResponses.findIndex((pending) => pending.id === responseId);
+            const pendingPrompt =
+              responseIndex < 0 ? undefined : pendingPromptResponses.splice(responseIndex, 1)[0];
+            const agentInvoked = recordField(recordField(event, "data"), "agentInvoked");
+            if (
+              pendingPrompt !== undefined &&
+              (event["success"] === false || agentInvoked === false)
+            ) {
+              promptResultOwners.delete(pendingPrompt.id);
+            }
             const responseTurn =
               pendingPrompt?.providerTurnId === turn?.providerTurn.id ? turn : null;
             if (
@@ -2950,11 +3073,14 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
               yield* scheduleSettleProbe(responseTurn, true);
             }
             if (event["success"] === true) {
-              // Command-only prompts emit no session_settled; probe idle and re-queue behind preceding native events.
+              // An admission normally keeps waiting for prompt_result or session_settled.
               if (
                 pendingPrompt?.kind === "turn_start" &&
                 responseTurn !== null &&
-                ((responseTurn.promptMayBeCommandOnly && !responseTurn.sawAgentActivity) ||
+                (agentInvoked === false ||
+                  (responseId === undefined &&
+                    responseTurn.promptMayBeCommandOnly &&
+                    !responseTurn.sawAgentActivity) ||
                   (responseTurn.adoptedWake &&
                     (responseTurn.settleWhenIdle || responseTurn.promptMayBeCommandOnly)))
               ) {
@@ -2998,7 +3124,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
             const pending = pendingPrompts.get(requestId);
             if (pending === undefined || pending !== event["pending"]) return;
             pendingPrompts.delete(requestId);
-            yield* cancelPrompt(pending, yield* DateTime.now);
+            yield* cancelPrompt(pending, yield* DateTime.now, "timeout");
             return;
           }
           case "t3.flush_extension_errors": {
@@ -3129,7 +3255,10 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
               } else {
                 yield* updateProviderSession(
                   "error",
-                  interrupted ? "Omp process was stopped." : "Omp process exited unexpectedly.",
+                  interrupted
+                    ? "Omp process was stopped."
+                    : (ompLaunchFailureMessage(Cause.squash(cause)) ??
+                        "Omp process exited unexpectedly."),
                 );
                 yield* Queue.fail(
                   events,
@@ -3258,7 +3387,10 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         if (resumeId != null || needsNewSession) {
           lastNativeThreadId = resumeId ?? lastNativeThreadId;
           // Failed lifecycle operations can still change native sessions; invalidate bindings and defaults.
+          yield* sessionEventPermit.withPermits(1)(cancelPendingPrompts(yield* DateTime.now));
           threadState = null;
+          nativeSessionId = undefined;
+          promptResultOwners.clear();
           nativeChildDescriptions.clear();
           appliedModel = null;
           appliedThinking = null;
@@ -3288,7 +3420,12 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
             return yield* protocolError("A Omp extension cancelled the session switch");
           }
         }
-        yield* request({ type: "set_ask_dialog", enabled: true });
+        yield* request({ type: "set_ask_dialog", enabled: true }).pipe(
+          Effect.catchTags({
+            OmpRpcError: (error) =>
+              error.operation === "set_ask_dialog" ? Effect.void : Effect.fail(error),
+          }),
+        );
         yield* request({ type: "set_subagent_subscription", level: "progress" });
         let stateData = yield* request({ type: "get_state" });
         if (resumeId != null && resumeSessionId !== undefined) {
@@ -4082,49 +4219,60 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
               DateTime.toEpochMillis(answeredAt) >= pending.expiresAt
             ) {
               pendingPrompts.delete(String(requestInput.requestId));
-              yield* cancelPrompt(pending, answeredAt);
+              yield* cancelPrompt(pending, answeredAt, "timeout");
               return yield* protocolError(
                 `Omp extension request ${requestInput.requestId} has expired`,
               );
             }
-            const response = ompUiResponse(pending, requestInput.decision, requestInput.answers);
-            yield* connection.send({
-              type: "extension_ui_response",
-              id: pending.nativeRequestId,
-              ...response,
-            });
-            pendingPrompts.delete(String(requestInput.requestId));
-            if (pending.expirationFiber !== null) yield* Fiber.interrupt(pending.expirationFiber);
+            let response: OmpRpcRecord;
+            let formAnswers: Record<string, unknown> | undefined;
+            const form = pending.form;
+            if (form === undefined) {
+              response = ompUiResponse(pending, requestInput.decision, requestInput.answers);
+            } else if (requestInput.decision === "cancel") {
+              response = { cancelled: true };
+            } else {
+              if (requestInput.decision !== undefined)
+                return yield* protocolError("Submit answers or dismiss the OMP form");
+              const result = validateUserInputForm(form.questions, requestInput.answers);
+              if ("error" in result) return yield* protocolError(result.error);
+              response = {
+                data: Object.fromEntries(
+                  form.questions.flatMap((question) => {
+                    const value = result.answers[question.id];
+                    if (!Object.hasOwn(result.answers, question.id)) return [];
+                    const numeric =
+                      question.formField?.kind === "text" &&
+                      question.formField.inputType === "number" &&
+                      typeof value === "string" &&
+                      value.trim() !== "";
+                    return [[form.namesById.get(question.id)!, numeric ? Number(value) : value]];
+                  }),
+                ),
+              };
+              formAnswers = result.answers;
+            }
+            yield* connection
+              .send({
+                type: "extension_ui_response",
+                id: pending.nativeRequestId,
+                ...response,
+              })
+              .pipe(
+                Effect.tap(() =>
+                  Effect.sync(() => pendingPrompts.delete(String(requestInput.requestId))),
+                ),
+                Effect.uninterruptible,
+              );
             if (pending.method === "confirm" && requestInput.decision === "acceptForSession") {
               sessionApprovals.add(pending.approvalKey);
             }
-            const resolvedAt = yield* DateTime.now;
-            pending.runtimeRequest = {
-              ...pending.runtimeRequest,
-              status: "resolved",
-              resolvedAt,
-            };
-            yield* emit({
-              type: "runtime_request.updated",
-              driver: OMP_PROVIDER,
-              threadId: pending.node.threadId,
-              runtimeRequest: pending.runtimeRequest,
-            });
-            yield* emit({
-              type: "node.updated",
-              driver: OMP_PROVIDER,
-              node: { ...pending.node, status: "completed", completedAt: resolvedAt },
-            });
-            yield* emit({
-              type: "turn_item.updated",
-              driver: OMP_PROVIDER,
-              turnItem: {
-                ...pending.turnItem,
-                status: "completed",
-                completedAt: resolvedAt,
-                updatedAt: resolvedAt,
-              },
-            });
+            yield* finishPrompt(
+              pending,
+              yield* DateTime.now,
+              form !== undefined && response["cancelled"] === true ? "cancelled" : "resolved",
+              formAnswers,
+            );
           },
           (effect, requestInput) =>
             effect.pipe(

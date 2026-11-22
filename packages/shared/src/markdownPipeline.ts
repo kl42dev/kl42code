@@ -39,6 +39,12 @@ import { THREAD_LINK_PROTOCOL } from "./threadLinks.ts";
 
 export { remarkEnableOrderedListNumbers } from "./markdownOrderedListNumbers.ts";
 
+const htmlFragmentParser = unified().use(rehypeRaw).freeze();
+
+export function parseHtmlFragment(value: string) {
+  return htmlFragmentParser.runSync({ type: "root", children: [{ type: "raw", value }] });
+}
+
 type MarkdownImageHastNode = {
   type?: string;
   value?: string;

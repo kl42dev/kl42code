@@ -5908,5 +5908,18 @@
   "ad208e3e32c85029": "Tout masquer",
   "3328503592789bed": "Zen",
   "856812e7e1fc445e": "Appels d’outils dans la discussion",
-  "8d545d54c0a9e950": "Masque les commandes, modifications et recherches lancées par les agents. Masquer les réussis garde les échecs. Zen n’affiche que les réponses finales. Les approbations, questions et erreurs s’affichent toujours."
+  "8d545d54c0a9e950": "Masque les commandes, modifications et recherches lancées par les agents. Masquer les réussis garde les échecs. Zen n’affiche que les réponses finales. Les approbations, questions et erreurs s’affichent toujours.",
+  "74392d8f1b025160": "Formulaire",
+  "c87767f1683d87e4": "Laisser vide",
+  "0da715eeeab3b7f7": "Valeur vide",
+  "664d0eee283040a8": "Sélection par défaut",
+  "d6d1be94bc3fe7c8": "Nombre",
+  "bd3deac54c2c3113": "Adresse e-mail",
+  "19d0e988baf4ac90": "URL complète",
+  "8f394dcbae658fe2": "Minimum {value}",
+  "2ad1a0d7e9e3bf8d": "Maximum {value}",
+  "b8a1d8674e96010b": "Longueur minimale {length}",
+  "ae7e9a12d7c3ab51": "Longueur maximale {length}",
+  "8bee8e20b85d2177": "Format {pattern}",
+  "29ea79cb3aeabe1a": "Réponse"
 }

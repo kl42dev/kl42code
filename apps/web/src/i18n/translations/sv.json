@@ -12950,5 +12950,18 @@
   "27d76249d09eb69f": "Granskningsguiden är klar",
   "faa3bb26abb39c93": "Granskningsguiden misslyckades",
   "b7df38b7d8792d78": "Öppna guiden",
-  "9e91e9a77b664e4e": "Kunde inte starta en granskningsguide"
+  "9e91e9a77b664e4e": "Kunde inte starta en granskningsguide",
+  "74392d8f1b025160": "Formulär",
+  "c87767f1683d87e4": "Lämna tomt",
+  "0da715eeeab3b7f7": "Tomt värde",
+  "664d0eee283040a8": "Valt som standard",
+  "d6d1be94bc3fe7c8": "Tal",
+  "bd3deac54c2c3113": "E-postadress",
+  "19d0e988baf4ac90": "Fullständig webbadress",
+  "8f394dcbae658fe2": "Minst {value}",
+  "2ad1a0d7e9e3bf8d": "Högst {value}",
+  "b8a1d8674e96010b": "Minsta längd {length}",
+  "ae7e9a12d7c3ab51": "Största längd {length}",
+  "8bee8e20b85d2177": "Format {pattern}",
+  "29ea79cb3aeabe1a": "Svar"
 }

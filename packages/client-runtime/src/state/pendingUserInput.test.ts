@@ -31,6 +31,39 @@ const nativeChoiceQuestion = {
   multiSelect: false,
 } as const;
 
+it("combines selected OMP form options with Other and can clear the selection", () => {
+  const question = {
+    ...nativeChoiceQuestion,
+    multiSelect: true,
+    allowCustomAnswer: true,
+    required: false,
+    formField: { kind: "choice", initialOptionValues: [" first\t"], skipOptionValue: "skip" },
+    options: [...nativeChoiceQuestion.options, { value: "skip", label: "Leave blank" }],
+  } as const;
+  const selected = { selectedOptionValues: [" first\t"] };
+  const withOther = setPendingUserInputCustomAnswer(question, selected, "  An alternative ");
+  expect(resolvePendingUserInputAnswer(question, withOther)).toEqual([
+    " first\t",
+    "An alternative",
+  ]);
+  expect(isPendingUserInputOptionSelected(question, withOther, " first\t")).toBe(true);
+  const both = togglePendingUserInputOptionSelection(question, withOther, "second");
+  expect(isPendingUserInputOptionSelected(question, both, "second")).toBe(true);
+  expect(resolvePendingUserInputAnswer(question, both)).toEqual([
+    " first\t",
+    "second",
+    "An alternative",
+  ]);
+  const blank = togglePendingUserInputOptionSelection(question, both, "skip");
+  expect(resolvePendingUserInputAnswer(question, blank)).toEqual(["skip"]);
+  expect(
+    resolvePendingUserInputAnswer(
+      question,
+      togglePendingUserInputOptionSelection(question, blank, "second"),
+    ),
+  ).toEqual(["second"]);
+});
+
 describe("resolvePendingUserInputAnswer", () => {
   it("preserves exact editor text, including a deliberately cleared answer", () => {
     const question = { ...singleSelectQuestion, initialAnswer: "  Proposed message\n" };

@@ -1,3 +1,4 @@
+import { OrchestrationV2UserInputQuestion } from "@t3tools/contracts";
 import { tokenizeCliArgs } from "@t3tools/shared/cliArgs";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -15,6 +16,13 @@ import {
   T3_OMP_RUNTIME_MODE_ENV,
   T3_OMP_MCP_EXTENSION_PATH_ENV,
 } from "./mcpExtensionSource.ts";
+
+const OMP_FORM_BRIDGE_ENV = "T3CODE_OMP_FORM_BRIDGE";
+// The form handler and renderer ship with this question field.
+export const supportsOmpFormBridge = Object.hasOwn(
+  OrchestrationV2UserInputQuestion.fields,
+  "formField",
+);
 
 const RESERVED_OMP_LAUNCH_ARGUMENTS = new Set([
   "--restore",
@@ -327,11 +335,13 @@ export function buildOmpRpcLaunch(input: {
   delete environment[T3_MCP_URL_ENV];
   delete environment[T3_MCP_BEARER_ENV];
   delete environment[T3_OMP_MCP_EXTENSION_PATH_ENV];
+  delete environment[OMP_FORM_BRIDGE_ENV];
 
   return {
     args,
     env: {
       ...environment,
+      ...(supportsOmpFormBridge ? { [OMP_FORM_BRIDGE_ENV]: "1" } : {}),
       ...(hasT3Extension && input.extensionPath !== undefined
         ? { [T3_OMP_MCP_EXTENSION_PATH_ENV]: input.extensionPath }
         : {}),

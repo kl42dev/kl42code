@@ -142,6 +142,12 @@ import {
   visibleDeltaRunOrdinals,
 } from "./ContextHandoffService.ts";
 import { notificationTurnItem } from "@t3tools/provider-core/server/notification";
+import { validateUserInputForm } from "@t3tools/provider-core/server/validateUserInputForm";
+import {
+  canDismissUserInput,
+  isUserInputForm,
+  presentUserInputAnswers,
+} from "@t3tools/shared/userInputForm";
 import {
   cancelledBeforeStart,
   continuationFailedBeforePrompt,
@@ -11593,8 +11599,49 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause: `Provider session ${providerSessionId} was not found.`,
         });
       }
+      const approvalTurnItem = context.item;
+      const questions =
+        approvalTurnItem?.type === "user_input_request" ? approvalTurnItem.questions : undefined;
+      const canDismiss = canDismissUserInput(runtimeRequest);
+      if (
+        runtimeRequest.responseCapability.type === "live" &&
+        canDismiss &&
+        questions === undefined
+      ) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "The question has not finished loading.",
+        });
+      }
       let answers = command.answers;
-      if (runtimeRequest.kind === "user_input" && answers !== undefined) {
+      if (runtimeRequest.kind === "user_input" && questions && isUserInputForm(questions)) {
+        const cancelling = command.decision === "cancel";
+        if (
+          (command.decision !== undefined &&
+            !(cancelling && canDismiss && answers === undefined)) ||
+          Object.values(command.attachmentsByQuestionId ?? {}).some(
+            (attachments) => attachments.length > 0,
+          )
+        ) {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: "Submit form answers without attachments or dismiss the form.",
+          });
+        }
+        if (!cancelling) {
+          const validated = validateUserInputForm(questions, answers);
+          if ("error" in validated) {
+            return yield* new OrchestratorDispatchError({
+              commandId: command.commandId,
+              commandType: command.type,
+              cause: validated.error,
+            });
+          }
+          answers = validated.answers;
+        }
+      } else if (runtimeRequest.kind === "user_input" && answers !== undefined) {
         const decoded = yield* decodeUserInputAnswers(answers).pipe(mapDispatchError(command));
         answers = Object.fromEntries(
           Object.entries(decoded).map(([questionId, answer]) => [
@@ -11604,7 +11651,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         );
       }
 
-      const approvalTurnItem = context.item;
+      const answerPresentation =
+        questions === undefined || answers === undefined
+          ? undefined
+          : presentUserInputAnswers(questions, answers);
       const resolvedNodeStatus =
         command.decision === "decline" || command.decision === "cancel"
           ? ("cancelled" as const)
@@ -11652,7 +11702,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           });
         }
         for (const question of approvalTurnItem.questions) {
-          const answer = answers?.[question.id];
+          const answer = answerPresentation?.answers[question.id];
           const answered = isMessageQuestionAnswer(answer);
           // Clients send "" for a skipped optional question, such as an attachment-only answer.
           if (!answered && question.required === false) continue;
@@ -11664,7 +11714,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             });
           }
           const text = typeof answer === "string" ? answer : answer.join(", ");
-          replies.push(`${question.question}\n${text.trim()}`);
+          const prompt = answerPresentation?.questionTextById[question.id] ?? question.question;
+          replies.push(`${prompt}\n${text.trim()}`);
         }
         if (replies.length === 0) {
           return yield* new OrchestratorDispatchError({
@@ -11678,7 +11729,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const now = yield* DateTime.now;
       const resolvedRequest = {
         ...runtimeRequest,
-        status: "resolved" as const,
+        status:
+          canDismiss &&
+          runtimeRequest.responseCapability.type === "live" &&
+          command.decision === "cancel"
+            ? ("cancelled" as const)
+            : ("resolved" as const),
         resolvedAt: now,
         ...(command.decision === undefined ? {} : { decision: command.decision }),
         ...(command.feedback === undefined ? {} : { feedback: command.feedback }),
@@ -11798,18 +11854,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           occurredAt: now,
           payload: {
             ...approvalTurnItem,
-            ...(approvalTurnItem.type === "user_input_request" && answers !== undefined
+            ...(answerPresentation !== undefined
               ? {
                   questionAnswer: {
                     requestId: command.requestId,
-                    answers,
+                    ...answerPresentation,
                     attachmentsByQuestionId: command.attachmentsByQuestionId ?? {},
-                    questionTextById: Object.fromEntries(
-                      approvalTurnItem.questions.map((question) => [
-                        question.id,
-                        question.question,
-                      ]),
-                    ),
                   },
                 }
               : {}),
@@ -11981,7 +12031,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause: "This question has already been answered.",
         });
       }
-      if (request.kind !== "user_input" || request.responseCapability.type !== "message") {
+      if (!canDismissUserInput(request)) {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
           commandType: command.type,

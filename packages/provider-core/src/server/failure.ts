@@ -35,6 +35,15 @@ export class ContextHandoffBackgroundWorkError extends Schema.TaggedError<Contex
   }
 }
 
+export class WsOmpMixedMajorError extends Schema.TaggedError<WsOmpMixedMajorError>()(
+  "WsOmpMixedMajorError",
+  {},
+) {
+  override get message(): string {
+    return "A different major version of WS OMP is still in use. Close its sessions and wait for its daemon to exit, then retry. Use Update on each managed OMP instance you want to move to the same major.";
+  }
+}
+
 export const MAX_PROVIDER_FAILURE_MESSAGE_LENGTH = 4_096;
 const MAX_PROVIDER_FAILURE_CODE_LENGTH = 128;
 
@@ -123,6 +132,8 @@ function curatedCauseMessages(cause: unknown): {
       switch (tag) {
         case "ContextHandoffBudgetError":
           return { known: new ContextHandoffBudgetError().message, category: categoryMessage() };
+        case "WsOmpMixedMajorError":
+          return { known: new WsOmpMixedMajorError().message, category: categoryMessage() };
         case "ContextHandoffBackgroundWorkError":
           return {
             known: new ContextHandoffBackgroundWorkError().message,

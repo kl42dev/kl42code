@@ -10,6 +10,7 @@ import {
 import * as Effect from "effect/Effect";
 import { modelSelectionCommandType } from "@t3tools/shared/model";
 import { topOfPinnedRunOrderKey } from "@t3tools/shared/pinOrderKey";
+import { canDismissUserInput, userInputQuestionText } from "@t3tools/shared/userInputForm";
 
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
@@ -269,7 +270,7 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
     ),
   ),
   t3_pending_request: McpToolAccess.either(
-    (input) => input.action !== "respond",
+    (input) => input.action === "list" || input.action === "read",
     McpToolAccess.reads((input) =>
       Effect.gen(function* () {
         if (input.action === "list") {
@@ -281,27 +282,44 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
           };
         }
         const requestId = yield* required(input.requestId, "requestId");
-        const { item } = yield* readQuestion({ threadId: input.threadId, requestId });
-        return { requestId, questions: item.questions };
+        const { item, request } = yield* readQuestion({ threadId: input.threadId, requestId });
+        return {
+          requestId,
+          questions: item.questions.map((question) => ({
+            ...question,
+            question: userInputQuestionText(question),
+          })),
+          ...(canDismissUserInput(request) ? { dismissible: true } : {}),
+        };
       }),
     ),
     writesThread((input) =>
       Effect.gen(function* () {
         const requestId = yield* required(input.requestId, "requestId");
-        const answers = yield* required(input.answers, "answers");
-        const { threads, projection } = yield* readQuestion({
+        const { threads, projection, request } = yield* readQuestion({
           threadId: input.threadId,
           requestId,
         });
-        const result = yield* threads
-          .dispatch({
-            type: "runtime-request.respond",
-            threadId: projection.thread.id,
-            commandId: yield* newCommandId(),
-            requestId,
-            answers,
-          })
-          .pipe(Effect.mapError(dispatchFailure));
+        if (input.action === "dismiss" && !canDismissUserInput(request)) {
+          return yield* new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: "This user-input request cannot be dismissed.",
+          });
+        }
+        const common = {
+          threadId: projection.thread.id,
+          commandId: yield* newCommandId(),
+          requestId,
+        };
+        const command: OrchestrationV2Command =
+          input.action === "dismiss"
+            ? { ...common, type: "thread.user-input.dismiss" }
+            : {
+                ...common,
+                type: "runtime-request.respond",
+                answers: yield* required(input.answers, "answers"),
+              };
+        const result = yield* threads.dispatch(command).pipe(Effect.mapError(dispatchFailure));
         return { sequence: result.sequence };
       }),
     ),

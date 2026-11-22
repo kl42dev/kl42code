@@ -597,36 +597,18 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
               update.lockKey,
             );
             yield* setRunningMessage("Waiting for running provider work to finish.");
-            const result = yield* installationGate.update(
-              sharingInstances,
-              setRunningMessage(`Running ${describeCommand(command)}`).pipe(
-                Effect.andThen(runMaintenanceCommand(command, setRunningMessage)),
-              ),
-            );
-            const finishedAt = yield* nowIso;
-            if (result.timedOut || result.exitCode !== 0) {
-              yield* Effect.logWarning("Provider update command failed", {
-                provider,
-                command: describeCommand(command),
-                exitCode: result.exitCode,
-                timedOut: result.timedOut,
-                output: commandOutput(result),
-              });
-              return yield* finish(
-                makeUpdateState({
-                  status: "failed",
-                  startedAt,
-                  finishedAt,
-                  message: failureMessage(result),
-                  output: commandOutput(result),
-                }),
-              );
-            }
-
-            yield* setRunningMessage("Verifying the installed version");
-            const binaryPathChange = command.binaryPathAfterUpdate;
-            if (binaryPathChange) {
-              const changeBinaryPath = Effect.gen(function* () {
+            const install = Effect.gen(function* () {
+              yield* setRunningMessage(`Running ${describeCommand(command)}`);
+              const result = yield* runMaintenanceCommand(command, setRunningMessage);
+              if (result.timedOut || result.exitCode !== 0) {
+                return yield* Effect.fail({
+                  _tag: "ProviderInstallProcessFailed" as const,
+                  result,
+                });
+              }
+              yield* setRunningMessage("Verifying the installed version");
+              const binaryPathChange = command.binaryPathAfterUpdate;
+              if (binaryPathChange) {
                 const settingsServiceOption = yield* Effect.serviceOption(ServerSettingsService);
                 if (Option.isNone(settingsServiceOption))
                   return yield* new ServerProviderUpdateError({
@@ -668,11 +650,40 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
                   },
                   (next) => Equal.equals(next.providerInstances, current.providerInstances),
                 );
+              }
+              return result;
+            });
+            const guarded = command.withRuntimeChange
+              ? command.withRuntimeChange(install)
+              : install;
+            const result = yield* installationGate.update(
+              sharingInstances,
+              guarded.pipe(
+                Effect.catchTags({
+                  ProviderInstallProcessFailed: ({ result }) => Effect.succeed(result),
+                }),
+              ),
+            );
+            const finishedAt = yield* nowIso;
+            if (result.timedOut || result.exitCode !== 0) {
+              yield* Effect.logWarning("Provider update command failed", {
+                provider,
+                command: describeCommand(command),
+                exitCode: result.exitCode,
+                timedOut: result.timedOut,
+                output: commandOutput(result),
               });
-              yield* command.withRuntimeChange
-                ? command.withRuntimeChange(changeBinaryPath)
-                : changeBinaryPath;
+              return yield* finish(
+                makeUpdateState({
+                  status: "failed",
+                  startedAt,
+                  finishedAt,
+                  message: failureMessage(result),
+                  output: commandOutput(result),
+                }),
+              );
             }
+
             const verified = yield* providerRegistry.getProviderMaintenanceCapabilitiesForInstance(
               instanceId,
               provider,

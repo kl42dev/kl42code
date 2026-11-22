@@ -377,6 +377,7 @@ export function useSelectedThreadRequests() {
       import("@t3tools/contracts").UserInputAttachments[string]
     >();
     for (const question of activePendingUserInput.questions) {
+      if (question.formField) continue;
       const key = questionAttachmentDraftKey(
         selectedThreadShell.environmentId,
         selectedThreadShell.id,

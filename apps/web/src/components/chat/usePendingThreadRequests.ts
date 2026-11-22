@@ -263,7 +263,9 @@ function makePendingCustomAnswerSetter(input: {
         ...existing[activePendingRequestKey],
         [questionId]: setPendingUserInputCustomAnswer(
           question,
-          existing[activePendingRequestKey]?.[questionId],
+          seedUserInputDraftAnswers([question], existing[activePendingRequestKey] ?? {})[
+            questionId
+          ],
           value,
         ),
       },
@@ -419,6 +421,7 @@ export function usePendingThreadRequests(input: {
         return { question, target, draft };
       });
       for (const { question, target, draft } of questionDrafts) {
+        if (question.formField) continue;
         if ((useQuestionAttachmentPreparation.getState().counts[target] ?? 0) > 0) return;
         providerAnswers[question.id] = projectPendingUserInputAnswer(
           answers[question.id],
@@ -529,13 +532,17 @@ export function usePendingThreadRequests(input: {
   };
 
   const onSelectActivePendingUserInputOption = (questionId: string, optionValue: string) => {
-    if (!activePendingUserInput) {
-      return;
-    }
+    const question = activePendingUserInput?.questions.find((entry) => entry.id === questionId);
+    if (!activePendingUserInput || !question) return;
+    const keepOther =
+      question.formField?.kind === "choice" &&
+      question.multiSelect &&
+      question.formField.skipOptionValue !== optionValue;
     // The option replaces the custom answer. Anything typed there is the
     // user's text, so it goes back to the thread draft instead of vanishing.
-    const displacedAnswer =
-      readPendingUserInputDraft(draftScope).activePendingDraftAnswers[questionId]?.customAnswer;
+    const displacedAnswer = keepOther
+      ? undefined
+      : readPendingUserInputDraft(draftScope).activePendingDraftAnswers[questionId]?.customAnswer;
     const currentPrompt =
       useComposerDraftStore.getState().getComposerDraft(composerDraftTarget)?.prompt ?? "";
     const nextPrompt = carryDisplacedCustomAnswerIntoPrompt(currentPrompt, displacedAnswer);
@@ -570,26 +577,23 @@ export function usePendingThreadRequests(input: {
         );
       }
     }
-    setPendingUserInputAnswersByRequestId((existing) => {
-      const question = activePendingUserInput.questions.find((entry) => entry.id === questionId);
-      if (!question) {
-        return existing;
-      }
-
-      return {
-        ...existing,
-        [activePendingRequestKey]: {
-          ...existing[activePendingRequestKey],
-          [questionId]: togglePendingUserInputOptionSelection(
-            question,
-            existing[activePendingRequestKey]?.[questionId],
-            optionValue,
-          ),
-        },
-      };
-    });
-    promptRef.current = "";
-    composerRef.current?.resetCursorState({ cursor: 0 });
+    setPendingUserInputAnswersByRequestId((existing) => ({
+      ...existing,
+      [activePendingRequestKey]: {
+        ...existing[activePendingRequestKey],
+        [questionId]: togglePendingUserInputOptionSelection(
+          question,
+          seedUserInputDraftAnswers([question], existing[activePendingRequestKey] ?? {})[
+            questionId
+          ],
+          optionValue,
+        ),
+      },
+    }));
+    if (!keepOther) {
+      promptRef.current = "";
+      composerRef.current?.resetCursorState({ cursor: 0 });
+    }
   };
   const onSelectActivePendingUserInputOptionStable = useStableCallback(
     onSelectActivePendingUserInputOption,
