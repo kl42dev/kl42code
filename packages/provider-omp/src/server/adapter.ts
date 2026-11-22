@@ -51,6 +51,7 @@ import * as Stream from "effect/Stream";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+import { MessageTurnUsage } from "@t3tools/provider-core/server/usage";
 import { providerMessageTextWithAttachmentPaths } from "@t3tools/provider-core/server/attachmentPrompt";
 import { mcpToolPresentation } from "@t3tools/provider-core/server/mcpToolPresentation";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
@@ -379,7 +380,7 @@ interface ActiveOmpTurn {
   latestCompactionAfterTokens: number | null;
   lastLiveUsedTokens: number | null;
   /** Main-agent usage summed from this turn's assistant messages; null until one reports usage. */
-  messageUsage: OmpTurnMessageUsage | null;
+  readonly messageUsage: MessageTurnUsage;
   sawSubagent: boolean;
   settleProbeGeneration: number;
   /** An extension may start compaction immediately after Omp emits session_settled. */
@@ -391,15 +392,6 @@ interface ActiveOmpTurn {
   failure: ReturnType<typeof makeProviderFailure> | null;
   rejectedPromptFailure: ReturnType<typeof makeProviderFailure> | null;
   stopTreeRefs?: OmpTurnTreeRefs | null;
-}
-
-interface OmpTurnMessageUsage {
-  input: number;
-  output: number;
-  cacheRead: number;
-  cacheWrite: number;
-  reasoning: number;
-  readonly models: Set<string>;
 }
 
 interface OmpTurnTreeRefs {
@@ -2139,6 +2131,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           ? yield* readTokenUsage(turn.latestCompactionAfterTokens, completedAt)
           : undefined;
         const failure = interrupted ? null : (turn.rejectedPromptFailure ?? turn.failure);
+        const status = interrupted ? "interrupted" : failure !== null ? "failed" : "completed";
         yield* emit({
           type: "provider_turn.updated",
           driver: OMP_PROVIDER,
@@ -2148,31 +2141,10 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
             ...(treeRefs === null || treeRefs.nativeTurnRef === undefined
               ? {}
               : { nativeTurnRef: treeRefs.nativeTurnRef }),
-            status: interrupted ? "interrupted" : failure !== null ? "failed" : "completed",
+            status,
             completedAt,
             ...(tokenUsage === undefined ? {} : { tokenUsage }),
-            ...(turn.messageUsage === null
-              ? {}
-              : {
-                  turnTokenUsage: {
-                    usageScope: "main_agent" as const,
-                    usageStatus: "complete" as const,
-                    hasSubagents: turn.sawSubagent,
-                    // Omp counts cache reads and writes apart from input; the contract folds them in.
-                    inputTokens:
-                      turn.messageUsage.input +
-                      turn.messageUsage.cacheRead +
-                      turn.messageUsage.cacheWrite,
-                    outputTokens: turn.messageUsage.output,
-                    cachedInputTokens: turn.messageUsage.cacheRead,
-                    cacheCreationTokens: turn.messageUsage.cacheWrite,
-                    reasoningTokens: Math.min(
-                      turn.messageUsage.output,
-                      turn.messageUsage.reasoning,
-                    ),
-                    models: [...turn.messageUsage.models],
-                  },
-                }),
+            ...turn.messageUsage.finish(status, turn.sawSubagent),
           },
         });
         yield* updateProviderThread(
@@ -2654,23 +2626,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
             const usage = recordField(message, "usage");
             const provider = recordString(message, "provider");
             const model = recordString(message, "responseModel") ?? recordString(message, "model");
-            if (usage !== undefined && usage !== null) {
-              const totals = (turn.messageUsage ??= {
-                input: 0,
-                output: 0,
-                cacheRead: 0,
-                cacheWrite: 0,
-                reasoning: 0,
-                models: new Set(),
-              });
-              totals.input += nonNegativeInteger(usage, "input") ?? 0;
-              totals.output += nonNegativeInteger(usage, "output") ?? 0;
-              totals.cacheRead += nonNegativeInteger(usage, "cacheRead") ?? 0;
-              totals.cacheWrite += nonNegativeInteger(usage, "cacheWrite") ?? 0;
-              totals.reasoning += nonNegativeInteger(usage, "reasoning") ?? 0;
-              if (provider !== undefined && model !== undefined)
-                totals.models.add(`${provider}/${model}`);
-            }
+            turn.messageUsage.add(usage, provider && model ? `${provider}/${model}` : undefined);
             yield* completeOpenStreamItems(turn);
             if (recordString(message, "stopReason") === "error" && turn.failure === null) {
               turn.failure = makeProviderFailure({
@@ -3941,7 +3897,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
                 (payload?.message.trimStart().startsWith("/") ?? false),
               latestCompactionAfterTokens: null,
               lastLiveUsedTokens: null,
-              messageUsage: null,
+              messageUsage: new MessageTurnUsage(),
               sawSubagent: false,
               settleProbeGeneration: 0,
               settleWhenIdle: false,

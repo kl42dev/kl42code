@@ -3769,6 +3769,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     readonly uuid: string;
     readonly result: string;
     readonly numTurns?: number;
+    readonly costUsd?: number;
     readonly origin?: { readonly kind: "task-notification" };
     readonly subtype?: string;
     readonly isError?: boolean;
@@ -3793,7 +3794,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       num_turns: input.numTurns ?? 1,
       result: input.result,
       stop_reason: "end_turn",
-      total_cost_usd: 0,
+      total_cost_usd: input.costUsd ?? 0,
       usage: input.usage ?? {
         input_tokens: 1,
         output_tokens: 1,
@@ -11554,9 +11555,16 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           makeResultFrame({
             uuid: `00000000-0000-4000-8000-00000000081${ordinal}`,
             result: "Done.",
+            costUsd: ordinal === 1 ? 0.125 : 0.375,
           }),
         );
         assert.equal((yield* Queue.take(harness.terminalReceipts)).status, "completed");
+        const turn = harness.events.findLast((event) => event.type === "provider_turn.updated");
+        assert.deepEqual(turn?.providerTurn.cost, {
+          amount: ordinal === 1 ? 0.125 : 0.25,
+          currency: "USD",
+          source: "providerReported",
+        });
       }
       assert.deepEqual(
         harness.events.flatMap((event) =>
@@ -11757,6 +11765,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           makeResultFrame({
             uuid: "00000000-0000-4000-8000-000000000202",
             result: "Compacted conversation.",
+            costUsd: 0.125,
             modelUsage: {
               "gateway-model": {
                 inputTokens: 1,
@@ -11800,6 +11809,11 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         );
         assert.equal(completed?.type, "provider_turn.updated");
         if (completed?.type === "provider_turn.updated") {
+          assert.deepEqual(completed.providerTurn.cost, {
+            amount: 0.125,
+            currency: "USD",
+            source: "providerReported",
+          });
           assert.deepEqual(completed.providerTurn.turnTokenUsage, {
             usageScope: "main_agent",
             usageStatus: "complete",

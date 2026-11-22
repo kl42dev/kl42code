@@ -973,6 +973,12 @@ describe("OpenCodeAdapterV2", () => {
                 hasSubagents: false,
               },
         );
+        assert.deepEqual(
+          completed?.providerTurn.cost,
+          ending === "unavailable"
+            ? undefined
+            : { amount: 0.02, currency: "USD", source: "providerReported" },
+        );
         // The thread's context window reads tokenUsage: the last step's context fill.
         if (ending === "completed") {
           assert.equal(completed?.providerTurn.tokenUsage?.usedTokens, 22);

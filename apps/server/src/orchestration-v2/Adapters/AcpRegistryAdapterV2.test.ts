@@ -2944,21 +2944,29 @@ describe("AcpRegistryAdapterV2", () => {
                 }
               : entry,
           ),
-          {
-            type: "expect_outbound",
-            frame: { kind: "request", method: "session/prompt", params: "<any>" },
-          },
-          {
-            type: "emit_inbound",
-            frame: {
-              kind: "response",
-              method: "session/prompt",
-              result: {
-                stopReason: "end_turn",
-                usage: { totalTokens: 3_000, inputTokens: 2_500, outputTokens: 500 },
+          ...[0.125, 0.375].flatMap((amount) => [
+            {
+              type: "expect_outbound",
+              frame: { kind: "request", method: "session/prompt", params: "<any>" },
+            },
+            claudeFrames.update(CLAUDE_ROOT_SESSION, {
+              sessionUpdate: "usage_update",
+              used: 2500,
+              size: 100_000,
+              cost: { amount, currency: "EUR" },
+            }),
+            {
+              type: "emit_inbound",
+              frame: {
+                kind: "response",
+                method: "session/prompt",
+                result: {
+                  stopReason: "end_turn",
+                  usage: { totalTokens: 3_000, inputTokens: 2_500, outputTokens: 500 },
+                },
               },
             },
-          },
+          ]),
           claudeFrames.closeRequest,
           claudeFrames.closed,
         ],
@@ -2985,6 +2993,22 @@ describe("AcpRegistryAdapterV2", () => {
       const terminal = events.at(-1)!;
       if (terminal.type !== "turn.terminal") throw new Error("Missing terminal");
       assert.equal(terminal.status, "completed");
+      assert.deepEqual(
+        completed?.type === "provider_turn.updated" ? completed.providerTurn.cost : undefined,
+        {
+          amount: 0.125,
+          currency: "EUR",
+          source: "providerReported",
+        },
+      );
+      yield* session.runtime.startTurn(session.turnInput(2)).pipe(Effect.forkScoped);
+      const next = yield* session.until((event) => event.type === "turn.terminal");
+      const nextTurn = next.findLast((event) => event.type === "provider_turn.updated");
+      assert.deepEqual(nextTurn?.providerTurn.cost, {
+        amount: 0.25,
+        currency: "EUR",
+        source: "providerReported",
+      });
     }).pipe(Effect.provide(layerTest), Effect.scoped),
   );
 

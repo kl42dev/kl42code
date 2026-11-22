@@ -254,6 +254,7 @@ import {
 import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
 import { providerMessageTextWithAttachmentPaths } from "@t3tools/provider-core/server/attachmentPrompt";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import { providerReportedTurnCost } from "@t3tools/provider-core/server/usage";
 import {
   ProviderAdapterDriverCreateError,
   type ProviderAdapterDriverCreateInput,
@@ -5463,6 +5464,7 @@ interface ActiveClaudeTurnContext {
   nativeSessionTitle: string | null;
   // Steers end segments whose usage is excluded from the final result; bill them too, oldest first.
   readonly steeredSegmentUsage: Array<SDKResultMessage["usage"]>;
+  readonly steeredSegmentCostsUsd: Array<number | undefined>;
   // Set as finalization starts: a steer admitted later would stay pending
   // forever, so it fails and the orchestrator follows up instead.
   steersClosed: boolean;
@@ -5560,6 +5562,7 @@ interface ClaudeLiveQueryContext {
   handedOffSubagents: ReadonlySet<ActiveClaudeSubagent>;
   // The SDK's per-process model ledger at the last result; a new process starts at zero.
   modelLedger: ClaudeModelLedger | undefined;
+  cumulativeCostUsd: number | undefined;
   // Per process, not per session: a relative temp dir follows the cwd this CLI
   // was launched in, and a later turn's cwd can differ.
   readonly taskOutputRoot: string | undefined;
@@ -6341,6 +6344,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         const queryContext = yield* Ref.make<ClaudeLiveQueryContext | null>(null);
         // Wake buffers replay result frames, so ledger growth is measured once on arrival.
         const resultLedgerUsage = new WeakMap<SDKMessage, ClaudeLedgerUsage>();
+        const resultCostsUsd = new WeakMap<SDKResultMessage, number>();
         const resultsReportingNewContextWindow = new WeakSet<SDKMessage>();
         // A worktree handoff changes the project settings even within one session.
         let bypassCache: { cwd: string | null; availability: ClaudeBypassAvailability } | null =
@@ -9757,6 +9761,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             assistant.fallbackText = "";
           }
           context.steeredSegmentUsage.push(context.heldResult.usage);
+          context.steeredSegmentCostsUsd.push(resultCostsUsd.get(context.heldResult));
           context.steeredLedgerUsage = addClaudeLedgerUsage(
             context.steeredLedgerUsage,
             resultLedgerUsage.get(context.heldResult),
@@ -10073,6 +10078,12 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   failure: null,
                   threadDisposition,
                 };
+          const segmentCosts = [...input.context.steeredSegmentCostsUsd];
+          if (input.result !== undefined) segmentCosts.push(resultCostsUsd.get(input.result));
+          const cost =
+            segmentCosts.length > 0 && segmentCosts.every((amount) => amount !== undefined)
+              ? providerReportedTurnCost(segmentCosts.reduce((sum, amount) => sum + amount, 0))
+              : undefined;
           yield* Effect.all(
             [
               emitProviderEvent({
@@ -10084,6 +10095,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     status: input.status,
                     completedAt: input.completedAt,
                   }),
+                  ...(cost === undefined ? {} : { cost }),
                   turnTokenUsage: normalizeClaudeTurnTokenUsage(
                     input.result,
                     input.context.subagentsByTaskId.size > 0 ||
@@ -12468,6 +12480,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 });
               }
               context.steeredSegmentUsage.push(message.usage);
+              context.steeredSegmentCostsUsd.push(resultCostsUsd.get(message));
               context.steeredLedgerUsage = addClaudeLedgerUsage(
                 context.steeredLedgerUsage,
                 resultLedgerUsage.get(message),
@@ -13730,6 +13743,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               ),
             ),
             modelLedger: new Map(),
+            cumulativeCostUsd: shouldResume ? undefined : 0,
             taskOutputRoot: claudeTaskOutputRoot(
               adapterOptions.environment,
               path,
@@ -13791,6 +13805,20 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     context.permissionMode = message.permissionMode;
                   }
                   if (message.type === "result") {
+                    const previousCost = context.cumulativeCostUsd;
+                    const currentCost = providerReportedTurnCost(message.total_cost_usd)?.amount;
+                    if (
+                      currentCost !== undefined &&
+                      previousCost !== undefined &&
+                      currentCost >= previousCost
+                    ) {
+                      resultCostsUsd.set(message, currentCost - previousCost);
+                    }
+                    // A crash can zero the ledger. A successful /clear establishes a new baseline.
+                    context.cumulativeCostUsd =
+                      message.is_error && currentCost === 0 && previousCost !== 0
+                        ? undefined
+                        : currentCost;
                     const ledger = claudeModelLedger(message.modelUsage);
                     const growth = claudeLedgerDelta(context.modelLedger, ledger);
                     if (growth !== undefined) resultLedgerUsage.set(message, growth);
@@ -14046,6 +14074,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               compactionFailure: null,
               nativeSessionTitle: null,
               steeredSegmentUsage: [],
+              steeredSegmentCostsUsd: [],
               steersClosed: false,
               steeredLedgerUsage: { inputTokens: 0, outputTokens: 0 },
               rootModels: new Set(),

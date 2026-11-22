@@ -75,6 +75,7 @@ import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
 import { providerMessageTextWithAttachmentPaths } from "@t3tools/provider-core/server/attachmentPrompt";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import { providerReportedTurnCost } from "@t3tools/provider-core/server/usage";
 import {
   ProviderAdapterDriverCreateError,
   type ProviderAdapterDriver,
@@ -216,7 +217,7 @@ type TerminalTurnStatus = Extract<
 
 type OpenCodeStepUsage = Pick<
   Extract<OpenCodePart, { readonly type: "step-finish" }>,
-  "id" | "tokens"
+  "id" | "tokens" | "cost"
 >;
 
 interface OpenCodeTurnTokenUsageAccumulator {
@@ -229,6 +230,7 @@ interface OpenCodeTurnTokenUsageAccumulator {
   cacheCreationTokens: number;
   outputTokens: number;
   reasoningTokens: number;
+  costUsd: number | null;
   hasSubagents: boolean;
   complete: boolean;
   lastStep: OpenCodeStepUsage | null;
@@ -245,6 +247,7 @@ function makeOpenCodeTurnTokenUsageAccumulator(): OpenCodeTurnTokenUsageAccumula
     cacheCreationTokens: 0,
     outputTokens: 0,
     reasoningTokens: 0,
+    costUsd: 0,
     hasSubagents: false,
     complete: true,
     lastStep: null,
@@ -257,6 +260,9 @@ function accumulateOpenCodeStepUsage(
 ): void {
   if (accumulator.partIds.has(part.id)) return;
   accumulator.partIds.add(part.id);
+  const cost = providerReportedTurnCost(part.cost);
+  accumulator.costUsd =
+    accumulator.costUsd === null || cost === undefined ? null : accumulator.costUsd + cost.amount;
   accumulator.inputTokens += part.tokens.input + part.tokens.cache.read + part.tokens.cache.write;
   accumulator.cachedInputTokens += part.tokens.cache.read;
   accumulator.cacheCreationTokens += part.tokens.cache.write;
@@ -1276,8 +1282,13 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
           status: OrchestrationV2ProviderTurn["status"],
           completedAt: DateTime.Utc | null,
         ) => {
+          const cost =
+            completedAt === null || turn.usage.partIds.size === 0
+              ? undefined
+              : providerReportedTurnCost(turn.usage.costUsd);
           const providerTurn: OrchestrationV2ProviderTurn = {
             ...turn.providerTurn,
+            ...(cost === undefined ? {} : { cost }),
             nativeTurnRef:
               turn.nativeUserMessageId === null
                 ? turn.providerTurn.nativeTurnRef
@@ -2749,7 +2760,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
               const steps =
                 usage.unresolvedStepsByMessageId.get(part.messageID) ??
                 new Map<string, OpenCodeStepUsage>();
-              steps.set(part.id, { id: part.id, tokens: part.tokens });
+              steps.set(part.id, { id: part.id, tokens: part.tokens, cost: part.cost });
               usage.unresolvedStepsByMessageId.set(part.messageID, steps);
             }
             return;

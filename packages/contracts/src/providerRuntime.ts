@@ -85,6 +85,36 @@ export const TurnTokenUsage = Schema.Union([
 ]);
 export type TurnTokenUsage = typeof TurnTokenUsage.Type;
 
+const usageCostFields = {
+  amount: Schema.Number.check(Schema.isFinite(), Schema.isGreaterThanOrEqualTo(0)),
+  currency: TrimmedNonEmptyStringSchema.check(Schema.isMaxLength(32)),
+};
+
+export const TurnCost = Schema.Struct({
+  ...usageCostFields,
+  source: Schema.Literals(["providerReported", "modelPriced"]),
+});
+export type TurnCost = typeof TurnCost.Type;
+
+/** Usage recorded by this thread's own terminal provider turns, including rewound turns. */
+export const ThreadUsageTotals = Schema.Struct({
+  inputTokens: Schema.optionalKey(NonNegativeInt),
+  cachedInputTokens: Schema.optionalKey(NonNegativeInt),
+  cacheCreationTokens: Schema.optionalKey(NonNegativeInt),
+  outputTokens: Schema.optionalKey(NonNegativeInt),
+  reasoningTokens: Schema.optionalKey(NonNegativeInt),
+  /** One sum per currency. Mixed means the currency includes both reported and estimated costs. */
+  costs: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        ...usageCostFields,
+        source: Schema.Literals(["providerReported", "modelPriced", "mixed"]),
+      }),
+    ),
+  ),
+});
+export type ThreadUsageTotals = typeof ThreadUsageTotals.Type;
+
 export const ToolActivitySurface = Schema.Literals(["browser", "computer"]);
 export type ToolActivitySurface = typeof ToolActivitySurface.Type;
 

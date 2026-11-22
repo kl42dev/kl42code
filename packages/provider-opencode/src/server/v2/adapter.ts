@@ -97,6 +97,7 @@ import {
   subagentThreadTitle,
 } from "@t3tools/provider-core/server/subagentProjection";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import { providerReportedTurnCost } from "@t3tools/provider-core/server/usage";
 import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
 import { OPENCODE_PROVIDER, openCodePermissionRequestKind } from "../adapter.ts";
 import {
@@ -256,6 +257,7 @@ interface ActiveTurn {
   // A reconnect dropped events, so steps may have ended unseen.
   missedEvents: boolean;
   steps: number;
+  costUsd: number | undefined;
   readonly models: Set<string>;
   lastStep: Tokens | undefined;
   before: string | null | undefined;
@@ -1668,6 +1670,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       startedSteps: 0,
       missedEvents: false,
       steps: 0,
+      costUsd: undefined,
       models: new Set(),
       lastStep: undefined,
       before: undefined,
@@ -2401,11 +2404,13 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       );
       const window = windowOf(turn.input.runtimePolicy.cwd, turn.input.modelSelection.model);
       const lastStep = turn.lastStep;
+      const cost = turn.missedEvents ? undefined : providerReportedTurnCost(turn.costUsd);
       yield* emitProviderTurn(state, turn, {
         ...turn.providerTurn,
         status: terminal.status,
         completedAt,
         turnTokenUsage: turnTokenUsage(turn, terminal.status),
+        ...(cost === undefined ? {} : { cost }),
         ...(lastStep === undefined
           ? {}
           : {
@@ -2987,6 +2992,8 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           return;
         case "session.step.ended":
         case "session.step.failed": {
+          const cost = providerReportedTurnCost(event.data.cost);
+          if (cost !== undefined) turn.costUsd = (turn.costUsd ?? 0) + cost.amount;
           const tokens = event.data.tokens;
           if (tokens === undefined) return;
           turn.steps += 1;

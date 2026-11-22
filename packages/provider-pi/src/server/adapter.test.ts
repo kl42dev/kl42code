@@ -1187,10 +1187,41 @@ describe("PiAdapterV2", () => {
             role: "assistant",
             content: [{ type: "text", text: "Resumed prompt completed" }],
             stopReason: "stop",
+            provider: "openai",
+            model: "example-model",
+            usage: { input: 300, output: 20, cacheRead: 50, cost: { total: 0.125 } },
+          },
+        });
+        yield* fake.emit({
+          type: "message_end",
+          message: {
+            role: "assistant",
+            usage: { input: 100, output: 30, cacheRead: 0, cost: { total: 0.25 } },
           },
         });
         fake.queueState({ isStreaming: false });
         yield* fake.emit({ type: "agent_settled" });
+        const settled = yield* takeEvent(
+          (event) =>
+            event.type === "provider_turn.updated" && event.providerTurn.status === "completed",
+        );
+        assert.isTrue(settled.type === "provider_turn.updated");
+        if (settled.type === "provider_turn.updated") {
+          assert.deepEqual(settled.providerTurn.turnTokenUsage, {
+            usageScope: "main_agent",
+            usageStatus: "complete",
+            hasSubagents: false,
+            models: ["openai/example-model"],
+            inputTokens: 450,
+            cachedInputTokens: 50,
+            outputTokens: 50,
+          });
+          assert.deepEqual(settled.providerTurn.cost, {
+            amount: 0.375,
+            currency: "USD",
+            source: "providerReported",
+          });
+        }
         const terminal = yield* takeEvent((event) => event.type === "turn.terminal");
         assert.isTrue(terminal.type === "turn.terminal" && terminal.status === "completed");
       }).pipe(Effect.scoped, Effect.provide(layerTest)),
