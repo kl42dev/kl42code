@@ -17,10 +17,20 @@ In **Settings → Chat → Send shortcut**, choose whether Enter sends, requires
 `mod+Enter` for multiline prompts, or always requires `mod+Enter`. `Shift+Enter`
 inserts a new line. This applies to the web and desktop composer at desktop widths.
 
-**Follow-up behavior** chooses Queue, Steer, or Interrupt and send while the agent runs. Use
-`mod+Enter` to switch for one message (to Queue from Steer or Interrupt and send, or to Steer from
-Queue when supported), even when the send shortcut
-requires a modifier. `mod+Alt+Enter` sends, keeps that thread running in the
+**Follow-up behavior** chooses Queue, Steer, or Interrupt and send while the agent runs. Interrupt
+and send stops the agent's current work, including work it runs in the background. The alternate
+shortcut queues from Steer or Interrupt and send, or steers from Queue when the turn can take it.
+
+| Send shortcut preference        | Send with the active mode                        | Alternate for one message                                    |
+| ------------------------------- | ------------------------------------------------ | ------------------------------------------------------------ |
+| Enter                           | Enter                                            | `mod+Enter`                                                  |
+| Mod+Enter for multiline prompts | Enter on one line, `mod+Enter` on multiple lines | `mod+Enter` on one line, `mod+Shift+Enter` on multiple lines |
+| Mod+Enter                       | `mod+Enter`                                      | `mod+Shift+Enter`                                            |
+
+During a pending approval, the composer uses the displayed approval action and the alternate
+shortcut is unavailable. Standalone `/compact` and `/logout` queue while the agent is working.
+
+`mod+Alt+Enter` sends, keeps that thread running in the
 background, and opens a fresh new-thread composer. In a new thread, `mod+Enter`
 does the same. Change these shortcuts in **Settings → Keybindings** under
 **Composer: Opposite Queue or Steer Action**, **Composer: Start in Background**,
@@ -34,8 +44,9 @@ while a turn is running, or as a new turn when the thread is stopped. Change it 
 Use `mod+shift+m` to choose a model and `mod+shift+h` to choose a host.
 To step a new thread to the next machine instead of opening the menu, bind
 **Composer: Cycle Host** in Keybindings. It has no default shortcut.
-Use `mod+shift+e` for effort, `mod+shift+a` for permissions, `mod+shift+y` for delivery mode while
-a turn is running, `mod+shift+x` for the
+**Composer: Delivery Mode** opens the delivery menu whenever the chevron is enabled. Assign it
+in Keybindings on a supporting server. It has no default shortcut.
+Use `mod+shift+e` for effort, `mod+shift+a` for permissions, `mod+shift+x` for the
 workspace, and `mod+shift+g` for the Git branch. The workspace menu includes the
 current checkout, a new worktree, and the previous worktree when available.
 Use `mod+shift+l` to reuse the previous worktree directly.

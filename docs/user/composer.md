@@ -63,29 +63,31 @@ See [images and videos](#images-and-videos-in-messages) for previewing and savin
 ## Send while the agent is working
 
 On web and desktop, choose **Settings → Chat → Follow-up behavior** to set your default action
-while a turn is running: **Queue** (send after the current turn finishes), **Steer** (send into the
-running turn), or **Interrupt and send** (stop the current turn and send now). The setting applies
-to this client; already queued messages keep their place. Queued messages are saved on the server
-and can be edited or removed before they send.
+while a turn is running. **Queue** sends after the current turn finishes, and **Steer** sends into
+the running turn. **Interrupt and send** stops the agent's current work, including work it runs in
+the background, and sends your message now. A delayed interrupt is queued if the run or its attempt
+has changed. Queued messages are saved on the server and can be edited or removed before they send.
 
-While a run is active, the send button includes a delivery menu to override the mode for the current
-thread, and **Stop** stays visible beside it. Open the delivery menu from the chevron on the send
-button, with `mod+shift+y` (**Composer: Delivery Mode**), or from the command palette (**Delivery
-mode: Queue**, **Steer**, or **Interrupt and send**). The override stays local to the thread on
-this client; picking your default returns the thread to the setting. Providers that do not support
-native steering offer **Queue** and **Interrupt and send** only, and fall back to **Queue** when
-the default is **Steer**.
+**Stop** stays beside the send control during a run. When more than one delivery mode is available,
+use the chevron or search for **Delivery mode** in the command palette. The choice applies to this
+thread on this client. Pick your default to return to the setting. You can assign a shortcut to
+**Composer: Delivery Mode** in **Settings → Keybindings** on a server that supports it.
 
-When Enter sends, `Cmd+Enter` on macOS or `Ctrl+Enter` on Windows and Linux switches for a single
-message: it queues when the active delivery mode is **Steer** or **Interrupt and send**, and steers
-when the active mode is **Queue** on a steering-capable provider.
-A slash command such as `/compact` or `/context` waits for the current turn to
-finish, because a command steered into a turn would replace the agent's task.
-Sending a queued command now moves it to the front of the queue. [Goal](#goals)
-commands are the exception: some can stop the current turn.
-If your **Send shortcut** requires `Cmd+Enter` or `Ctrl+Enter`, that shortcut uses
-your active delivery mode; add **Shift** to switch for one message. This
-applies only to multiline messages when you choose the multiline send option.
+Use the alternate shortcut to queue one message when the active mode is Steer or Interrupt and send,
+or to steer one message from Queue when the running turn can take it. **Mod** is **Cmd** on macOS
+and **Ctrl** on Windows and Linux.
+
+| Send shortcut preference        | Send with the active mode                      | Alternate for one message                                |
+| ------------------------------- | ---------------------------------------------- | -------------------------------------------------------- |
+| Enter                           | Enter                                          | Mod+Enter                                                |
+| Mod+Enter for multiline prompts | Enter on one line, Mod+Enter on multiple lines | Mod+Enter on one line, Mod+Shift+Enter on multiple lines |
+| Mod+Enter                       | Mod+Enter                                      | Mod+Shift+Enter                                          |
+
+A pending approval owns the send control. Approve, decline, or use the displayed feedback or
+redirect action. Delivery choices and the alternate shortcut return when the request clears.
+Standalone `/compact` and `/logout` run after the current turn. A fresh session or a Build/Plan
+change also needs its own turn. Other slash commands such as `/context` can use Interrupt and send
+when that option is available.
 
 Use `Cmd+Shift+Enter` on macOS or `Ctrl+Shift+Enter` on Windows and Linux to send
 the oldest queued message as a steer. This leaves the current draft intact and
@@ -108,11 +110,11 @@ start of the composer to edit the most recently queued message. Change
 `thread.editQueuedMessage` to use another shortcut.
 
 Mobile has the same three choices under **Settings → Chat**. While a turn is
-running the send button shows which action it will take. Long-press it to choose
-**Queue**, **Steer now**, or **Restart turn** for a single message. From a hardware
-keyboard, `Cmd+Return` (`Ctrl+Return` on Android) switches for one message, or
-`Cmd+Shift+Return` (`Ctrl+Shift+Return`) when Return inserts a new line. The menu
-only offers **Steer now** when the running agent supports native steering.
+running the send button shows which action it will take. A long-press choice applies to that
+message, and the next mobile send follows the global setting. From a hardware keyboard,
+`Cmd+Return` (`Ctrl+Return` on Android) alternates when Return sends. When Return inserts a new
+line, `Cmd+Return` (`Ctrl+Return`) sends and adding Shift alternates. The menu offers **Steer now**
+when the running turn can take the draft as steering input.
 
 ## Queue messages offline on mobile
 
