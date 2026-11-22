@@ -6039,5 +6039,6 @@
   "41f1fd14584716ba": "Last turn",
   "a2d405c9545b593e": "{label}. Recorded totals {total}. Last turn {last}.",
   "4c7fddd4cb229779": "Close agent panel",
-  "1de91acd75c291c5": "Open agent panel"
+  "1de91acd75c291c5": "Open agent panel",
+  "f45099d76469d2da": "连接到 {label} 以查看其服务提供商账户和使用限额。"
 }

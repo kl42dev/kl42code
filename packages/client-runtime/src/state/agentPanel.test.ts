@@ -162,6 +162,52 @@ describe("selectAgentPanelCompaction", () => {
 });
 
 describe("selectAgentPanel", () => {
+  it("keeps the session and observed measurements when the thread is read through a link", () => {
+    const panel = selectAgentPanel({
+      connection: "linked",
+      environmentLabel: "Linked Studio",
+      projection: {
+        ...projection,
+        providerTurns: [
+          {
+            ...finishedTurn,
+            tokenUsage: {
+              usedTokens: 50,
+              maxTokens: 100,
+              updatedAt: DateTime.formatIso(completedAt),
+            },
+          },
+        ],
+        usageTotals: { inputTokens: 210, costs: [finishedTurn.cost!] },
+      },
+    });
+    expect(panel?.session).toMatchObject({
+      environment: "Linked Studio",
+      model: { kind: "known", value: selection.model },
+      nativeSessionId: { kind: "known", value: "native-work" },
+      account: { kind: "unknown" },
+      limits: undefined,
+    });
+    expect(panel?.context).toMatchObject({
+      window: { kind: "known", value: { usedTokens: 50, maxTokens: 100 } },
+      manualCompaction: false,
+    });
+    expect(panel?.stats).toMatchObject({
+      totals: {
+        tokens: expect.arrayContaining([
+          { key: "input", measurement: { kind: "known", value: 210 } },
+        ]),
+        cost: { kind: "known", value: [finishedTurn.cost] },
+      },
+      lastTurn: {
+        tokens: expect.arrayContaining([
+          { key: "input", measurement: { kind: "known", value: 0 } },
+        ]),
+        cost: { kind: "known", value: [finishedTurn.cost] },
+      },
+    });
+  });
+
   it("uses the active native session and its provider account during a provider switch", () => {
     expect(select(projection, config)?.session).toMatchObject({
       title: "Thread",

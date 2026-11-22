@@ -22,6 +22,7 @@ import {
 } from "@t3tools/shared/keybindings";
 import type * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Stream from "effect/Stream";
 import { expect, it, vi } from "vite-plus/test";
 import { cdp, page, userEvent } from "vite-plus/test/browser";
 
@@ -54,6 +55,7 @@ import {
   emitThreadEvent,
   hasPendingAssetUrl,
   installFakeEnvironment,
+  projectionOf,
   rejectPendingCommand,
   runningRun,
   threadWithHistory,
@@ -855,6 +857,56 @@ it("uses the compaction capability when the command catalog is empty", async () 
     ),
   );
   expect(editor.element().textContent).toContain("Draft to keep");
+});
+
+it("opens and closes the read-only Agent view on a linked thread", async () => {
+  await page.viewport(1280, 800);
+  const parent = threadWithHistory("agent-proxy-parent", 1);
+  const linked = threadWithHistory("agent-proxy", 1);
+  using _environment = installFakeEnvironment([parent]);
+  using _proxy = answerRpc(WS_METHODS.peerLinksSubscribeThread, () =>
+    Stream.concat(
+      Stream.make(
+        {
+          kind: "snapshot" as const,
+          snapshotSequence: 1,
+          projection: { ...projectionOf(linked), usageTotals: { inputTokens: 123 } },
+        },
+        { kind: "synchronized" as const },
+      ),
+      Stream.never,
+    ),
+  );
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${parent.id}`] }),
+  );
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, {
+    // AppRoot brings its own router.
+    router: false,
+  });
+  await expect.element(page.getByText(`Answer 0 for ${parent.id}.`)).toBeVisible();
+  await act(() =>
+    useRightPanelStore.getState().openLinkedThread(scopeThreadRef(ENVIRONMENT_ID, parent.id), {
+      viaEnvironmentId: ENVIRONMENT_ID,
+      environmentId: EnvironmentId.make("agent-peer"),
+      threadId: linked.id,
+      label: "Linked Studio",
+      title: null,
+    }),
+  );
+  const answer = page.getByText(`Answer 0 for ${linked.id}.`);
+  await expect.element(answer).toBeVisible();
+  await page.getByRole("button", { name: "Open agent panel" }).click();
+  await expect.element(page.getByRole("cell", { name: "123", exact: true })).toBeVisible();
+  await expect.element(page.getByText(/provider account and usage limits/)).toBeVisible();
+  await expect.element(page.getByRole("button", { name: "Compact now" })).not.toBeInTheDocument();
+  await page.getByRole("button", { name: "Close agent panel" }).click();
+  await expect.element(answer).toBeVisible();
 });
 
 it("a shortcut conditioned on rightPanelOpen sees the thread's open right panel", async () => {

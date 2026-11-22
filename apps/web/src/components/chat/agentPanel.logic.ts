@@ -1,4 +1,7 @@
+import { useAtomValue } from "@effect/atom-react";
+import type { LinkedThreadTarget } from "@t3tools/client-runtime/linked-thread";
 import {
+  quietLinkedAgentPanelProjectionAtom,
   selectAgentPanel,
   selectAgentPanelThreadCosts,
   type AgentPanelConfig,
@@ -6,6 +9,21 @@ import {
 import type { ScopedThreadRef } from "@t3tools/contracts";
 
 import { useQuietThreadProjection, useQuietThreadShell } from "../../state/entities";
+import { peerLinkEnvironment } from "../../state/peerLinks";
+
+export function useLinkedAgentPanel({
+  viaEnvironmentId,
+  environmentId,
+  threadId,
+  label,
+}: LinkedThreadTarget) {
+  const view = peerLinkEnvironment.lastThreadView({
+    environmentId: viaEnvironmentId,
+    input: { environmentId, threadId },
+  });
+  const projection = useAtomValue(quietLinkedAgentPanelProjectionAtom(view));
+  return selectAgentPanel({ connection: "linked", projection, environmentLabel: label });
+}
 
 export function useWebAgentPanel(input: {
   readonly threadRef: ScopedThreadRef;

@@ -1,5 +1,8 @@
+import type { LinkedThreadTarget } from "@t3tools/client-runtime/linked-thread";
 import {
+  linkedAgentPanelNote,
   presentAgentPanel,
+  type AgentPanel,
   selectAgentPanelCompaction,
 } from "@t3tools/client-runtime/state/threads";
 import type { MessageId, ScopedThreadRef } from "@t3tools/contracts";
@@ -14,7 +17,7 @@ import * as Dialog from "../../components/ui/Dialog";
 import { IconButton } from "../../components/ui/IconButton";
 import { ScreenScrollView } from "../../components/ui/ScreenScrollView";
 import { tryCopyTextWithHaptic } from "../../lib/copyTextWithHaptic";
-import { useMobileAgentPanel } from "./agentPanel.logic";
+import { useLinkedAgentPanel, useMobileAgentPanel } from "./agentPanel.logic";
 
 function InspectorSection(props: {
   readonly title: string;
@@ -87,11 +90,8 @@ export function AgentInspector({
   readonly onSendCommand: (text: string) => Promise<MessageId | null>;
 }) {
   const gt = useGT();
-  const resolve = useMessages();
-  const locale = useLocale();
   const { panel, compactTarget } = useMobileAgentPanel(threadRef, projectPath);
   const [submitting, setSubmitting] = useState(false);
-  const rows = panel === null ? null : presentAgentPanel(panel, locale, resolve);
   const compaction = selectAgentPanelCompaction(
     panel,
     compactTarget,
@@ -111,98 +111,128 @@ export function AgentInspector({
   return (
     <>
       <AppBar title={gt("Agent")} />
-      <ScreenScrollView
-        contentInsetAdjustmentBehavior="automatic"
-        contentContainerClassName="px-4 pb-8"
-        className="flex-1 bg-screen"
-      >
-        {rows === null ? (
-          <Text className="py-4 text-sm text-foreground-muted">
-            {gt("Agent details are unavailable.")}
-          </Text>
-        ) : (
-          <>
-            <InspectorSection title={gt("Session")}>
-              <InspectorRows rows={rows.sessionRows} />
-            </InspectorSection>
-            <InspectorSection
-              title={gt("Context")}
-              action={
-                compaction === "hidden" ? null : (
-                  <Button
-                    label={gt("Compact now")}
-                    disabled={compaction === "disabled"}
-                    loading={submitting}
-                    size="compact"
-                    onPress={compact}
-                  />
-                )
-              }
-            >
-              {rows.contextMeter.used === null ? null : (
+      <AgentInspectorDetails
+        panel={panel}
+        compactAction={
+          compaction === "hidden" ? null : (
+            <Button
+              label={gt("Compact now")}
+              disabled={compaction === "disabled"}
+              loading={submitting}
+              size="compact"
+              onPress={compact}
+            />
+          )
+        }
+      />
+    </>
+  );
+}
+
+export function LinkedAgentInspector({ target }: { readonly target: LinkedThreadTarget }) {
+  const resolve = useMessages();
+  const panel = useLinkedAgentPanel(target);
+  return (
+    <AgentInspectorDetails
+      panel={panel}
+      connectionNote={linkedAgentPanelNote(target.label, resolve)}
+    />
+  );
+}
+
+function AgentInspectorDetails({
+  panel,
+  compactAction,
+  connectionNote,
+}: {
+  readonly panel: AgentPanel | null;
+  readonly compactAction?: ReactNode;
+  readonly connectionNote?: string;
+}) {
+  const gt = useGT();
+  const resolve = useMessages();
+  const locale = useLocale();
+  const rows = panel === null ? null : presentAgentPanel(panel, locale, resolve);
+  return (
+    <ScreenScrollView
+      contentInsetAdjustmentBehavior="automatic"
+      contentContainerClassName="px-4 pb-8"
+      className="flex-1 bg-screen"
+    >
+      {rows === null ? (
+        <Text className="py-4 text-sm text-foreground-muted">
+          {gt("Agent details are unavailable.")}
+        </Text>
+      ) : (
+        <>
+          <InspectorSection title={gt("Session")}>
+            {connectionNote ? (
+              <Text className="text-sm text-foreground-muted">{connectionNote}</Text>
+            ) : null}
+            <InspectorRows rows={rows.sessionRows} />
+          </InspectorSection>
+          <InspectorSection title={gt("Context")} action={compactAction}>
+            {rows.contextMeter.used === null ? null : (
+              <View
+                accessibilityElementsHidden
+                importantForAccessibility="no-hide-descendants"
+                className="relative h-1 rounded-full bg-subtle-strong"
+              >
                 <View
-                  accessibilityElementsHidden
-                  importantForAccessibility="no-hide-descendants"
-                  className="relative h-1 rounded-full bg-subtle-strong"
-                >
+                  className="h-full rounded-full bg-foreground/65"
+                  style={{ width: `${rows.contextMeter.used}%` }}
+                />
+                {rows.contextMeter.ticks.map((tick) => (
                   <View
-                    className="h-full rounded-full bg-foreground/65"
-                    style={{ width: `${rows.contextMeter.used}%` }}
+                    key={tick}
+                    className="absolute -top-0.5 h-2 w-px bg-foreground"
+                    style={{ left: `${tick}%` }}
                   />
-                  {rows.contextMeter.ticks.map((tick) => (
-                    <View
-                      key={tick}
-                      className="absolute -top-0.5 h-2 w-px bg-foreground"
-                      style={{ left: `${tick}%` }}
-                    />
-                  ))}
-                </View>
-              )}
-              <InspectorRows rows={rows.contextRows} />
-            </InspectorSection>
-            <InspectorSection title={gt("Stats")}>
-              <View className="gap-2">
-                <View
-                  accessibilityElementsHidden
-                  importantForAccessibility="no-hide-descendants"
-                  className="flex-row gap-2"
-                >
-                  <View className="flex-[1.1]" />
-                  <Text className="min-w-0 flex-1 font-t3-medium text-xs text-foreground-muted">
-                    {gt("Recorded totals")}
-                  </Text>
-                  <Text className="min-w-0 flex-1 font-t3-medium text-xs text-foreground-muted">
-                    {gt("Last turn")}
-                  </Text>
-                </View>
-                {rows.statsRows.map(({ id, label, total, last }) => (
-                  <View
-                    key={id}
-                    accessible
-                    accessibilityLabel={gt("{label}. Recorded totals {total}. Last turn {last}.", {
-                      label,
-                      total,
-                      last,
-                    })}
-                    className="flex-row items-start gap-2"
-                  >
-                    <Text className="min-w-0 flex-[1.1] text-xs text-foreground-muted">
-                      {label}
-                    </Text>
-                    <Text className="min-w-0 flex-1 text-xs tabular-nums">{total}</Text>
-                    <Text className="min-w-0 flex-1 text-xs tabular-nums">{last}</Text>
-                  </View>
                 ))}
               </View>
-              {rows.statsNotes.map((note) => (
-                <Text key={note} className="text-xs text-foreground-muted">
-                  {note}
+            )}
+            <InspectorRows rows={rows.contextRows} />
+          </InspectorSection>
+          <InspectorSection title={gt("Stats")}>
+            <View className="gap-2">
+              <View
+                accessibilityElementsHidden
+                importantForAccessibility="no-hide-descendants"
+                className="flex-row gap-2"
+              >
+                <View className="flex-[1.1]" />
+                <Text className="min-w-0 flex-1 font-t3-medium text-xs text-foreground-muted">
+                  {gt("Recorded totals")}
                 </Text>
+                <Text className="min-w-0 flex-1 font-t3-medium text-xs text-foreground-muted">
+                  {gt("Last turn")}
+                </Text>
+              </View>
+              {rows.statsRows.map(({ id, label, total, last }) => (
+                <View
+                  key={id}
+                  accessible
+                  accessibilityLabel={gt("{label}. Recorded totals {total}. Last turn {last}.", {
+                    label,
+                    total,
+                    last,
+                  })}
+                  className="flex-row items-start gap-2"
+                >
+                  <Text className="min-w-0 flex-[1.1] text-xs text-foreground-muted">{label}</Text>
+                  <Text className="min-w-0 flex-1 text-xs tabular-nums">{total}</Text>
+                  <Text className="min-w-0 flex-1 text-xs tabular-nums">{last}</Text>
+                </View>
               ))}
-            </InspectorSection>
-          </>
-        )}
-      </ScreenScrollView>
-    </>
+            </View>
+            {rows.statsNotes.map((note) => (
+              <Text key={note} className="text-xs text-foreground-muted">
+                {note}
+              </Text>
+            ))}
+          </InspectorSection>
+        </>
+      )}
+    </ScreenScrollView>
   );
 }

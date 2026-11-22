@@ -64,6 +64,12 @@ function formattersFor(locale: string) {
   return formatters;
 }
 
+export function linkedAgentPanelNote(label: string, resolve: MFunctionType): string {
+  return resolve(
+    msg("Connect to {label} to see its provider account and usage limits.", { label }),
+  );
+}
+
 function formatReading<Value>(
   measurement: Reading<Value>,
   format: (value: Value) => string,

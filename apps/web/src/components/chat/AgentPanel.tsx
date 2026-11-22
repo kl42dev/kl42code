@@ -1,6 +1,9 @@
+import type { LinkedThreadTarget } from "@t3tools/client-runtime/linked-thread";
 import {
+  linkedAgentPanelNote,
   presentAgentPanel,
   selectAgentPanelCompaction,
+  type AgentPanel as AgentPanelData,
   type AgentPanelConfig,
 } from "@t3tools/client-runtime/state/threads";
 import type { ModelSelection, ScopedThreadRef } from "@t3tools/contracts";
@@ -12,7 +15,7 @@ import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { Button } from "../ui/button";
 import { ScrollArea } from "../ui/scroll-area";
 import { toastManager } from "../ui/toast";
-import { useWebAgentPanel } from "./agentPanel.logic";
+import { useLinkedAgentPanel, useWebAgentPanel } from "./agentPanel.logic";
 import { UsageMeter } from "./UsageMeter";
 
 export interface AgentPanelProps {
@@ -100,9 +103,51 @@ export function AgentPanel({
   onCompact,
 }: AgentPanelProps) {
   const gt = useGT();
+  const panel = useWebAgentPanel({ threadRef, config, projectPath, environmentLabel });
+  const selection = panel?.session.selection;
+  const compaction = selectAgentPanelCompaction(panel, compactTarget, compactDisabled);
+  return (
+    <AgentPanelDetails
+      panel={panel}
+      compactAction={
+        compaction === "hidden" ? null : (
+          <Button
+            type="button"
+            variant="outline"
+            size="xs"
+            disabled={compaction === "disabled"}
+            onClick={() => {
+              if (selection) onCompact(selection);
+            }}
+          >
+            {gt("Compact now")}
+          </Button>
+        )
+      }
+    />
+  );
+}
+
+export function LinkedAgentPanel({ target }: { readonly target: LinkedThreadTarget }) {
+  const resolve = useMessages();
+  const panel = useLinkedAgentPanel(target);
+  return (
+    <AgentPanelDetails panel={panel} connectionNote={linkedAgentPanelNote(target.label, resolve)} />
+  );
+}
+
+function AgentPanelDetails({
+  panel,
+  compactAction,
+  connectionNote,
+}: {
+  readonly panel: AgentPanelData | null;
+  readonly compactAction?: ReactNode;
+  readonly connectionNote?: string;
+}) {
+  const gt = useGT();
   const resolve = useMessages();
   const locale = useLocale();
-  const panel = useWebAgentPanel({ threadRef, config, projectPath, environmentLabel });
   if (panel === null) {
     return (
       <p className="p-4 text-sm text-muted-foreground">{gt("Agent details are unavailable.")}</p>
@@ -110,32 +155,14 @@ export function AgentPanel({
   }
 
   const rows = presentAgentPanel(panel, locale, resolve);
-  const selection = panel.session.selection;
-  const compaction = selectAgentPanelCompaction(panel, compactTarget, compactDisabled);
 
   return (
     <ScrollArea viewportTabIndex={0} aria-label={resolve(msg("Agent"))}>
       <AgentPanelSection title={gt("Session")}>
+        {connectionNote ? <p className="text-xs text-muted-foreground">{connectionNote}</p> : null}
         <AgentPanelRows rows={rows.sessionRows} />
       </AgentPanelSection>
-      <AgentPanelSection
-        title={gt("Context")}
-        action={
-          compaction === "hidden" ? null : (
-            <Button
-              type="button"
-              variant="outline"
-              size="xs"
-              disabled={compaction === "disabled"}
-              onClick={() => {
-                if (selection) onCompact(selection);
-              }}
-            >
-              {gt("Compact now")}
-            </Button>
-          )
-        }
-      >
+      <AgentPanelSection title={gt("Context")} action={compactAction}>
         {rows.contextMeter.used === null ? null : (
           <div className="py-1">
             <UsageMeter fill={rows.contextMeter.used} ticks={rows.contextMeter.ticks} muted />

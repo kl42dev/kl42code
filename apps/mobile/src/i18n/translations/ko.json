@@ -6033,5 +6033,6 @@
   "41f1fd14584716ba": "Last turn",
   "a2d405c9545b593e": "{label}. Recorded totals {total}. Last turn {last}.",
   "4c7fddd4cb229779": "Close agent panel",
-  "1de91acd75c291c5": "Open agent panel"
+  "1de91acd75c291c5": "Open agent panel",
+  "f45099d76469d2da": "제공업체 계정과 사용 한도를 확인하려면 {label}에 연결하세요."
 }

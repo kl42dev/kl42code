@@ -3,6 +3,7 @@ import {
   type ExecutionEnvironmentCapabilities,
   type ModelSelection,
   type OrchestrationV2ProviderTurn,
+  type OrchestrationV2ThreadProjection,
   type ProviderOptionSelectionValue,
   type ServerProvider,
   type ServerProviderCapabilities,
@@ -10,7 +11,9 @@ import {
 } from "@t3tools/contracts";
 import { getProviderOptionDescriptors, getProviderOptionStatedValue } from "@t3tools/shared/model";
 import * as DateTime from "effect/DateTime";
+import { Atom } from "effect/reactivity";
 
+import type { LinkedThreadView } from "../linkedThread.ts";
 import {
   deriveLatestContextWindowSnapshot,
   latestProviderTurnTokenUsage,
@@ -21,6 +24,7 @@ import type {
   ThreadStructureTurnItem,
   ThreadStructureVisibleTurnItem,
 } from "./models.ts";
+import { sameThreadStructure } from "./threadDetail.ts";
 
 type Reading<Value> =
   | { readonly kind: "known"; readonly value: Value }
@@ -159,10 +163,14 @@ export function selectAgentPanelThreadCosts(
   config: Pick<AgentPanelConfig, "environment"> | null,
   projection: Pick<ThreadStructure, "usageTotals"> | null,
 ): AgentPanelCostReading {
-  const totals =
+  return readThreadCosts(
     config?.environment.capabilities.threadUsageTotals === true
       ? projection?.usageTotals
-      : undefined;
+      : undefined,
+  );
+}
+
+function readThreadCosts(totals: ThreadUsageTotals | undefined): AgentPanelCostReading {
   const costs = totals?.costs;
   const hasUnpricedTurns = totals?.hasUnpricedTurns;
   return {
@@ -171,14 +179,39 @@ export function selectAgentPanelThreadCosts(
   };
 }
 
-export function selectAgentPanel(input: {
-  readonly projection: ThreadStructure | null;
-  readonly shell: PanelShell | null;
-  readonly config: AgentPanelConfig | null;
-  readonly projectPath: string | null;
-  readonly environmentLabel: string;
-}) {
-  const { projection, shell, config } = input;
+export const quietLinkedAgentPanelProjectionAtom = Atom.family(
+  (view: Atom.Atom<LinkedThreadView | null>) => {
+    let previous: OrchestrationV2ThreadProjection | null = null;
+    let structure: ThreadStructure | null = null;
+    return Atom.make((get) => {
+      const next = get(view)?.thread.projection ?? null;
+      if (next === null || previous === null || !sameThreadStructure(previous, next)) {
+        structure = next;
+      }
+      previous = next;
+      return structure;
+    }).pipe(Atom.setIdleTTL(0));
+  },
+);
+
+export function selectAgentPanel(
+  input: {
+    readonly projection: ThreadStructure | null;
+    readonly environmentLabel: string;
+  } & (
+    | {
+        readonly connection?: "direct";
+        readonly shell: PanelShell | null;
+        readonly config: AgentPanelConfig | null;
+        readonly projectPath: string | null;
+      }
+    | { readonly connection: "linked" }
+  ),
+) {
+  const { projection } = input;
+  const isLinked = input.connection === "linked";
+  const shell = isLinked ? null : input.shell;
+  const config = isLinked ? null : input.config;
   const thread = projection?.thread ?? shell;
   if (thread === null) return null;
   const providerThreads = projection?.providerThreads ?? [];
@@ -199,7 +232,7 @@ export function selectAgentPanel(input: {
 
   const session = {
     title: thread.title,
-    projectPath: input.projectPath,
+    projectPath: isLinked ? null : input.projectPath,
     environment: input.environmentLabel,
     instanceId,
     providerName:
@@ -254,7 +287,9 @@ export function selectAgentPanel(input: {
     manualCompaction: contextCapabilities?.manualCompaction === true,
   };
 
-  const usageTotalsSupported = config?.environment.capabilities.threadUsageTotals === true;
+  const usageTotalsSupported =
+    isLinked || config?.environment.capabilities.threadUsageTotals === true;
+  const totals = usageTotalsSupported ? projection?.usageTotals : undefined;
   const lastTurn = latestSettledTurn(providerTurns);
   const lastProviderThread = providerThreads.find(
     (candidate) => candidate.id === lastTurn?.providerThreadId,
@@ -277,10 +312,10 @@ export function selectAgentPanel(input: {
   const usage = usageTotalsSupported ? lastTurn?.turnTokenUsage : undefined;
   const stats = {
     totals: {
-      tokens: tokenReadings(usageTotalsSupported ? projection?.usageTotals : undefined, (key) =>
+      tokens: tokenReadings(totals, (key) =>
         totalsCapabilities.every((capability) => capability?.[key] === false),
       ),
-      cost: selectAgentPanelThreadCosts(config, projection),
+      cost: readThreadCosts(totals),
     },
     lastTurn: {
       tokens: tokenReadings(usage, (key) => lastCapabilities?.usage?.tokens?.[key] === false),
