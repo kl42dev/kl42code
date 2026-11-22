@@ -1,3 +1,4 @@
+import { observedTurnTokenFields } from "@t3tools/provider-testing/observedTurnTokenFields";
 // @effect-diagnostics-next-line nodeBuiltinImport:off - Exercise HTTP authentication with the real SDK.
 import * as NodeHttp from "node:http";
 import * as ChildProcess from "effect/process/ChildProcess";
@@ -54,6 +55,7 @@ import {
   openCodePermissionRules,
   makeOpenCodeProtocolLogger,
   makeOpenCodeAdapterV2,
+  getOpenCodeStaticCapabilities,
   OPENCODE_PROVIDER,
   reconcileOpenCodePromptAdmissionStatus,
 } from "./adapter.ts";
@@ -977,6 +979,25 @@ describe("OpenCodeAdapterV2", () => {
         if (ending === "completed") {
           assert.equal(completed?.providerTurn.tokenUsage?.usedTokens, 22);
           assert.equal(completed?.providerTurn.tokenUsage?.maxTokens, 200_000);
+          const capabilities = getOpenCodeStaticCapabilities(OPEN_CODE_TEST_SETTINGS);
+          assert.deepEqual(
+            capabilities.usage?.tokens,
+            observedTurnTokenFields(completed?.providerTurn.turnTokenUsage),
+          );
+          const reportsContextDuringTurn = events.some(
+            (event) =>
+              event.type === "provider_turn.updated" &&
+              event.providerTurn.completedAt === null &&
+              event.providerTurn.tokenUsage !== undefined,
+          );
+          assert.equal(
+            capabilities.context?.usageReporting,
+            reportsContextDuringTurn ? "live" : "per-turn",
+          );
+          assert.equal(
+            capabilities.tools?.introspection,
+            harness.runtime.mcpApps?.listTools ? "mcp" : "none",
+          );
         }
       }).pipe(Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer))),
   );
@@ -3456,6 +3477,10 @@ describe("OpenCodeAdapterV2", () => {
       );
       yield* Fiber.join(start);
       assert.equal(promptCalls, 0);
+      assert.equal(
+        getOpenCodeStaticCapabilities(OPEN_CODE_TEST_SETTINGS).context?.manualCompaction,
+        summarizeCalls.length > 0,
+      );
       release.resolve();
     }).pipe(Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer))),
   );

@@ -404,6 +404,12 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
       );
       yield* instance.snapshot.resolveMaintenance({ fresh: true });
       const capabilities = yield* instance.orchestrationAdapter.getCapabilities();
+      const advertised = OpenCodeDriver.getStaticCapabilities?.(OpenCodeDriver.defaultConfig());
+      assert.deepEqual(advertised?.delivery, {
+        steer: capabilities.turns.supportsActiveSteering,
+        restart: capabilities.turns.supportsSteeringByInterruptRestart,
+        queue: capabilities.turns.supportsQueuedMessages,
+      });
       assert.isTrue(capabilities.tools.supportsMcpTools);
       assert.equal(
         capabilities.turns.supportsNativeGoals === true,

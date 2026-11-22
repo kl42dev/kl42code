@@ -25,7 +25,7 @@ type SkillRoot = {
   readonly followsLinks?: false;
 };
 
-const FX_WORKSPACE_ROOTS: ReadonlyArray<SkillRoot> = [
+export const FX_WORKSPACE_ROOTS: ReadonlyArray<SkillRoot> = [
   { relative: ".fx/skills", rank: 1 },
   { relative: "skills", rank: 1 },
   { relative: ".opencode/skills", rank: 2 },
@@ -34,7 +34,7 @@ const FX_WORKSPACE_ROOTS: ReadonlyArray<SkillRoot> = [
   { relative: ".agents/skills", rank: 2 },
   { relative: ".claw/skills", rank: 2 },
 ];
-const FX_HOME_ROOTS: ReadonlyArray<SkillRoot> = [
+export const FX_HOME_ROOTS: ReadonlyArray<SkillRoot> = [
   { relative: ".fx/skills", rank: 0, followsLinks: false },
   { relative: ".config/opencode/skills", rank: 2 },
   { relative: ".codex/skills", rank: 2 },

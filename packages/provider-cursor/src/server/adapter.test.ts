@@ -1,3 +1,4 @@
+import { observedTurnTokenFields } from "@t3tools/provider-testing/observedTurnTokenFields";
 // @effect-diagnostics nodeBuiltinImport:off -- A loopback fake of Cursor's backend drives the real SDK.
 import * as NodeHttp from "node:http";
 
@@ -43,6 +44,7 @@ import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import {
   cursorMcpServers,
   cursorRuntimeAgentPolicy,
+  cursorStaticCapabilities,
   makeCursorAgentOptions,
   makeCursorAdapterV2,
   nestedToolCallFromEnvelope,
@@ -457,6 +459,7 @@ describe("CursorAdapterV2", () => {
             outputTokens: 181,
             cacheReadTokens: 0,
             cacheWriteTokens: 31_955,
+            reasoningTokens: 3,
           },
         },
       ] satisfies ReadonlyArray<InteractionUpdate>,
@@ -473,6 +476,7 @@ describe("CursorAdapterV2", () => {
         cachedInputTokens: 0,
         cacheCreationTokens: 31_955,
         outputTokens: 181,
+        reasoningTokens: 3,
       },
       // The checkpoint holds the context fill; billed input counts every step.
       contextFill: { usedTokens: 8_304, maxTokens: 200_000 },
@@ -598,6 +602,20 @@ describe("CursorAdapterV2", () => {
         assert(completedTurn?.type === "provider_turn.updated");
         assert.deepInclude(completedTurn.providerTurn.turnTokenUsage, usage);
         assert.deepInclude(completedTurn.providerTurn.tokenUsage, contextFill);
+        assert.deepEqual(
+          cursorStaticCapabilities.usage?.tokens,
+          observedTurnTokenFields(completedTurn.providerTurn.turnTokenUsage),
+        );
+        const reportsContextDuringTurn = events.some(
+          (event) =>
+            event.type === "provider_turn.updated" &&
+            event.providerTurn.completedAt === null &&
+            event.providerTurn.tokenUsage !== undefined,
+        );
+        assert.equal(
+          cursorStaticCapabilities.context?.usageReporting,
+          reportsContextDuringTurn ? "live" : "per-turn",
+        );
       }
     }).pipe(
       Effect.scoped,
@@ -723,6 +741,14 @@ describe("CursorAdapterV2", () => {
       }
 
       assert.isDefined(runtime.compactThread);
+      assert.equal(
+        cursorStaticCapabilities.context?.manualCompaction,
+        runtime.compactThread !== undefined,
+      );
+      assert.equal(
+        cursorStaticCapabilities.tools?.introspection,
+        runtime.mcpApps?.listTools ? "mcp" : "none",
+      );
       yield* runtime.compactThread!({
         threadId,
         providerThread,

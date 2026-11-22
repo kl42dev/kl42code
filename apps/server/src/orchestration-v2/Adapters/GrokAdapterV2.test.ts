@@ -1,3 +1,5 @@
+import { GrokDriver } from "@t3tools/provider-grok/server";
+import { observedTurnTokenFields } from "@t3tools/provider-testing/observedTurnTokenFields";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
@@ -97,6 +99,10 @@ describe("GrokAdapterV2 capabilities", () => {
       } as unknown as Parameters<typeof makeGrokAcpAdapterFlavor>[0],
       "/home/ada",
     );
+    const capabilities = GrokDriver.getStaticCapabilities?.(GrokDriver.defaultConfig());
+    assert.equal(capabilities?.context?.manualCompaction, flavor.supportsCompaction === true);
+    assert.isUndefined(flavor.reportsPerTurnPromptUsage);
+    assert.deepEqual(capabilities?.usage?.tokens, observedTurnTokenFields(undefined));
     const limit = flavor.promptFailure?.(
       new EffectAcpErrors.AcpRequestError({
         code: xAiRateLimitedErrorCode,

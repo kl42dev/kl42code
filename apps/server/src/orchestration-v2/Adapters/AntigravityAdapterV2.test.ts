@@ -36,7 +36,8 @@ import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
-import { makeAcpAdapterV2 } from "@t3tools/provider-acp/server/adapter";
+import { acpPerTurnPromptUsage, makeAcpAdapterV2 } from "@t3tools/provider-acp/server/adapter";
+import { observedTurnTokenFields } from "@t3tools/provider-testing/observedTurnTokenFields";
 import { makeAntigravityAcpRuntime } from "../../provider/acp/AntigravityAcpSupport.ts";
 import { normalizeAntigravitySessionUpdate } from "../../provider/acp/AntigravityProtocol.ts";
 import { ANTIGRAVITY_SIGN_IN_REQUIRED_MESSAGE } from "../../provider/antigravityAuthSupport.ts";
@@ -47,6 +48,7 @@ import type * as ProviderContinuationRequests from "@t3tools/provider-core/serve
 import {
   type AntigravityAdapterV2Options,
   type AntigravityAdapterV2RuntimeInput,
+  antigravityStaticCapabilities,
   makeAntigravityAcpAdapterFlavor,
   makeAntigravityAdapterV2,
 } from "./AntigravityAdapterV2.ts";
@@ -263,6 +265,33 @@ describe("AntigravityAdapterV2 compaction", () => {
         });
         const compactThread = session.compactThread;
         assert.isDefined(compactThread);
+        assert.equal(
+          antigravityStaticCapabilities.context?.manualCompaction,
+          flavor.compactViaAdvertisedCommand ? undefined : compactThread !== undefined,
+        );
+        assert.equal(
+          antigravityStaticCapabilities.tools?.introspection,
+          session.mcpApps?.listTools ? "mcp" : "none",
+        );
+        const usage = acpPerTurnPromptUsage(
+          flavor.reportsPerTurnPromptUsage
+            ? {
+                totalTokens: 12,
+                inputTokens: 10,
+                outputTokens: 2,
+                cachedReadTokens: 1,
+                cachedWriteTokens: 1,
+                thoughtTokens: 1,
+              }
+            : undefined,
+          false,
+          "completed",
+          flavor.geminiPromptUsage,
+        );
+        assert.deepEqual(
+          antigravityStaticCapabilities.usage?.tokens,
+          observedTurnTokenFields(usage),
+        );
         assert.equal(session.providerSession.capabilities.turns.supportsNativeGoals, nativeGoals);
         assert.equal((yield* adapter.getCapabilities()).turns.supportsNativeGoals, nativeGoals);
         const providerThread = yield* session.ensureThread({

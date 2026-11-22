@@ -1,3 +1,5 @@
+import { OpenCodeDriver } from "@t3tools/provider-opencode/server";
+import { observedTurnTokenFields } from "@t3tools/provider-testing/observedTurnTokenFields";
 import * as NodeURL from "node:url";
 import { toolOutputImages } from "@t3tools/shared/toolOutput";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -5965,15 +5967,18 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
       );
       yield* runtime.startTurn(turnInput(thread));
       const settled = Option.getOrUndefined(yield* Fiber.join(turn));
-      assert.deepInclude(
-        settled?.type === "provider_turn.updated" ? settled.providerTurn.turnTokenUsage : undefined,
-        {
-          inputTokens: 1200 + 300 + 2500,
-          cachedInputTokens: 300,
-          cacheCreationTokens: 2500,
-          outputTokens: 40,
-        },
-      );
+      const usage =
+        settled?.type === "provider_turn.updated" ? settled.providerTurn.turnTokenUsage : undefined;
+      assert.deepInclude(usage, {
+        inputTokens: 1200 + 300 + 2500,
+        cachedInputTokens: 300,
+        cacheCreationTokens: 2500,
+        outputTokens: 40,
+      });
+      const capabilities = OpenCodeDriver.getStaticCapabilities?.(OpenCodeDriver.defaultConfig());
+      assert.deepEqual(capabilities?.usage?.tokens, observedTurnTokenFields(usage));
+      assert.equal(capabilities?.context?.manualCompaction, runtime.compactThread !== undefined);
+      assert.equal(capabilities?.tools?.introspection, runtime.mcpApps?.listTools ? "mcp" : "none");
     }),
   );
 

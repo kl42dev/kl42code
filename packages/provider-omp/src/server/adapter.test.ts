@@ -1,3 +1,4 @@
+import { observedTurnTokenFields } from "@t3tools/provider-testing/observedTurnTokenFields";
 import { assert, describe, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
@@ -35,7 +36,7 @@ import { knownProviderFailureMessage } from "@t3tools/provider-core/server/failu
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
-import { makeOmpAdapterV2 } from "./adapter.ts";
+import { makeOmpAdapterV2, ompStaticCapabilities } from "./adapter.ts";
 import { makeOmpRpcConnection, type OmpRpcRecord } from "./rpc.ts";
 
 const layerTest = Layer.mergeAll(
@@ -809,6 +810,18 @@ describe("OmpAdapterV2", () => {
           reasoningTokens: 5,
           models: ["openai/fallback"],
         });
+        assert.deepEqual(
+          ompStaticCapabilities.usage?.tokens,
+          observedTurnTokenFields(completed.providerTurn.turnTokenUsage),
+        );
+        assert.equal(
+          ompStaticCapabilities.context?.manualCompaction,
+          runtime.compactThread !== undefined,
+        );
+        assert.equal(
+          ompStaticCapabilities.tools?.introspection,
+          runtime.mcpApps?.listTools ? "mcp" : "none",
+        );
       }
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );

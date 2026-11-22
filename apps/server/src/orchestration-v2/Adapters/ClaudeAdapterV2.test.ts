@@ -1,3 +1,4 @@
+import { observedTurnTokenFields } from "@t3tools/provider-testing/observedTurnTokenFields";
 // @effect-diagnostics nodeBuiltinImport:off -- workflow fixtures use files and the fake Claude CLI uses Node streams
 import * as NodeEvents from "node:events";
 import * as NodeFS from "node:fs";
@@ -518,10 +519,13 @@ describe("ClaudeAdapterV2 runtime query policy", () => {
       cwd: "/workspace",
       settings: { ...DEFAULT_CLAUDE_SETTINGS, autoCompactWindow: "400000" },
     });
-    assert.equal(
-      (options.settings as { env?: Record<string, string> }).env?.CLAUDE_CODE_AUTO_COMPACT_WINDOW,
-      "400000",
-    );
+    const threshold = (options.settings as { env?: Record<string, string> }).env
+      ?.CLAUDE_CODE_AUTO_COMPACT_WINDOW;
+    assert.equal(threshold, "400000");
+    assert.deepEqual(ClaudeAdapterV2.claudeStaticCapabilities.context?.autoCompaction, {
+      mode: "native",
+      ...(threshold === undefined ? {} : { scope: "instance" }),
+    });
   });
 
   it("sends a custom model named like a Claude Code alias to the API unchanged", () => {
@@ -3781,6 +3785,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       readonly output_tokens: number;
       readonly cache_creation_input_tokens: number;
       readonly cache_read_input_tokens: number;
+      readonly output_tokens_details?: { readonly thinking_tokens: number };
     };
     readonly modelUsage?: SDKResultMessage["modelUsage"];
   }) =>
@@ -7160,6 +7165,10 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       assert.include(html, "probe.server app");
 
       const mcpApps = harness.runtime.mcpApps;
+      assert.equal(
+        ClaudeAdapterV2.claudeStaticCapabilities.tools?.introspection,
+        mcpApps?.listTools ? "mcp" : "none",
+      );
       if (mcpApps === undefined) throw new Error("Claude runtime must expose MCP Apps.");
       const [tool, appOnlyTool] = yield* mcpApps.listTools({
         providerThread: harness.providerThread,
@@ -11726,6 +11735,10 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         const harness = yield* makeWakeHarness;
         const now = yield* DateTime.now;
         const compact = harness.runtime.compactThread;
+        assert.equal(
+          ClaudeAdapterV2.claudeStaticCapabilities.context?.manualCompaction,
+          compact !== undefined,
+        );
         assert.isDefined(compact);
         if (compact === undefined) return;
         yield* compact(
@@ -11757,6 +11770,13 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           makeResultFrame({
             uuid: "00000000-0000-4000-8000-000000000202",
             result: "Compacted conversation.",
+            usage: {
+              input_tokens: 1,
+              output_tokens: 1,
+              cache_creation_input_tokens: 0,
+              cache_read_input_tokens: 0,
+              output_tokens_details: { thinking_tokens: 1 },
+            },
             modelUsage: {
               "gateway-model": {
                 inputTokens: 1,
@@ -11808,8 +11828,13 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             outputTokens: 1,
             cachedInputTokens: 0,
             cacheCreationTokens: 0,
+            reasoningTokens: 1,
             otherUsage: { inputTokens: 0, outputTokens: 0 },
           });
+          assert.deepEqual(
+            ClaudeAdapterV2.claudeStaticCapabilities.usage?.tokens,
+            observedTurnTokenFields(completed.providerTurn.turnTokenUsage),
+          );
         }
       }).pipe(
         Effect.scoped,

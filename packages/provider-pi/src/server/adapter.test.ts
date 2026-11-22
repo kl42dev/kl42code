@@ -1,3 +1,4 @@
+import { observedTurnTokenFields } from "@t3tools/provider-testing/observedTurnTokenFields";
 import { assert, describe, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
@@ -51,6 +52,7 @@ import { AgentScope } from "@t3tools/shared/AgentScope";
 import { toolOutputImages, compactDynamicToolOutput } from "@t3tools/shared/toolOutput";
 import {
   makePiAdapterV2,
+  piStaticCapabilities,
   PiAdapterV2Driver,
   PI_PROVIDER,
   type PiAdapterV2Options,
@@ -5879,6 +5881,14 @@ describe("PiAdapterV2", () => {
     Effect.gen(function* () {
       const fake = yield* makeFakePi;
       const { runtime, takeEvent } = yield* openRuntime(fake);
+      assert.equal(
+        piStaticCapabilities.context?.manualCompaction,
+        runtime.compactThread !== undefined,
+      );
+      assert.equal(
+        piStaticCapabilities.tools?.introspection,
+        runtime.mcpApps?.listTools ? "mcp" : "none",
+      );
       const providerThread = yield* runtime.ensureThread({
         threadId: THREAD_ID,
         modelSelection: modelSelection("default"),
@@ -5936,6 +5946,15 @@ describe("PiAdapterV2", () => {
       );
 
       yield* fake.emit({ type: "agent_settled" });
+      const completedTurn = yield* takeEvent(
+        (event) =>
+          event.type === "provider_turn.updated" && event.providerTurn.completedAt !== null,
+      );
+      assert(completedTurn.type === "provider_turn.updated");
+      assert.deepEqual(
+        piStaticCapabilities.usage?.tokens,
+        observedTurnTokenFields(completedTurn.providerTurn.turnTokenUsage),
+      );
       const terminal = yield* takeEvent((event) => event.type === "turn.terminal");
       assert.isTrue(terminal.type === "turn.terminal" && terminal.status === "completed");
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
