@@ -1496,3 +1496,40 @@ export function sortScopedProjectsForSidebar<
       left.id.localeCompare(right.id),
   );
 }
+
+/**
+ * Derives settled/snoozed key sets and per-row sections for Chat threads without adopting Code's
+ * shelf grouping, so context menus (Unsettle/Unsnooze), row actions, and next-thread navigation
+ * reflect each Chat row's real state.
+ */
+export function buildChatSidebarThreadStates(input: {
+  readonly threads: ReadonlyArray<
+    Pick<
+      EnvironmentThreadShell,
+      "id" | "environmentId" | "settledOverride" | "snoozedAt" | "snoozedUntil" | "pinnedAt"
+    >
+  >;
+  readonly loadedEnvironmentIds: ReadonlySet<EnvironmentId>;
+  readonly now: string;
+}): {
+  readonly settledThreadKeys: ReadonlySet<string>;
+  readonly snoozedThreadKeys: ReadonlySet<string>;
+  readonly sectionByThreadKey: ReadonlyMap<string, SidebarSection>;
+} {
+  const settledThreadKeys = new Set<string>();
+  const snoozedThreadKeys = new Set<string>();
+  const sectionByThreadKey = new Map<string, SidebarSection>();
+  for (const thread of input.threads) {
+    const configLoaded = input.loadedEnvironmentIds.has(thread.environmentId);
+    const key = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
+    const section = resolveSidebarThreadSection({
+      snoozed: configLoaded && effectiveSnoozed(thread, { now: input.now }),
+      settled: configLoaded && thread.settledOverride === "settled",
+      pinned: thread.pinnedAt != null,
+    });
+    sectionByThreadKey.set(key, section);
+    if (section === "settled") settledThreadKeys.add(key);
+    else if (section === "snoozed") snoozedThreadKeys.add(key);
+  }
+  return { settledThreadKeys, snoozedThreadKeys, sectionByThreadKey };
+}

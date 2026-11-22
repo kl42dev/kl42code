@@ -1210,24 +1210,44 @@ export function buildChatThreadListV2Items(
     group.threads.forEach((thread, index) => {
       const hasQueuedMessages =
         input.queuedThreadKeys?.has(`${thread.environmentId}:${thread.id}`) === true;
+      const supportsSnooze = input.snoozeEnvironmentIds?.has(thread.environmentId) ?? true;
+      const supportsSettlement = input.settlementEnvironmentIds?.has(thread.environmentId) ?? true;
+      const slimShelf = resolveThreadListV2SlimShelf(thread, {
+        now: input.now,
+        supportsSettlement,
+        supportsSnooze,
+        hasQueuedMessages,
+      });
+      const snoozed = slimShelf === "snoozed";
+      const variant: ThreadListV2Item["variant"] = slimShelf !== null ? "slim" : "card";
+      const wokeAt = !snoozed ? resolveThreadListV2WokeAt(thread, { now: input.now }) : null;
+      const snoozeWakeLabelText =
+        snoozed && thread.snoozedUntil != null
+          ? snoozeWakeLabel(thread.snoozedUntil, { now: snoozePresetMinute }, resolve)
+          : undefined;
       const item: ThreadListV2Item = {
         thread,
-        variant: "card",
-        snoozed: false,
+        variant,
+        snoozed,
         pinned: thread.pinnedAt != null,
-        wokeAt: null,
+        wokeAt,
         isLast: index === group.threads.length - 1,
       };
       listItems.push({
         type: "v2-thread",
-        key: `${thread.environmentId}:${thread.id}`,
+        key: `v2-thread:${thread.environmentId}:${thread.id}`,
         item,
         showTrailingDivider: index < group.threads.length - 1,
-        snoozePresetMinute: input.snoozeEnvironmentIds?.has(thread.environmentId)
-          ? snoozePresetMinute
-          : undefined,
-        snoozeWakeLabelText: undefined,
-        timeLabel: resolveThreadListV2ItemTimeLabel(item, false, resolve),
+        snoozePresetMinute:
+          !snoozed && supportsSnooze && canSnooze(thread, { now: snoozePresetMinute })
+            ? snoozePresetMinute
+            : undefined,
+        snoozeWakeLabelText,
+        timeLabel: resolveThreadListV2ItemTimeLabel(
+          item,
+          snoozeWakeLabelText !== undefined,
+          resolve,
+        ),
         hasQueuedMessages,
         canMoveUp: false,
         canMoveDown: false,

@@ -209,6 +209,7 @@ import {
 } from "./threadActionMenu.logic";
 import {
   applySidebarThreadDrop,
+  buildChatSidebarThreadStates,
   filterSidebarV2VisibleThreads,
   groupSidebarThreadsByProject,
   sidebarFolderExpansionKeys,
@@ -997,6 +998,16 @@ function useChatSidebarThreads(input: {
   const language = useClientSettings((s) => s.language);
   const [visibleCount, setVisibleCount] = useState(CHAT_INITIAL_VISIBLE_COUNT);
   const chatThreads = filterChatViewThreads(threads, context, delegatedUnderParent);
+  const snoozeWakeClock = useSnoozeWakeClock(chatThreads);
+  const snoozeNow = snoozeWakeClock ?? `${nowMinute}:00.000Z`;
+  const loadedEnvironmentIds = new Set(context.serverConfigByEnvironmentId.keys());
+  const { settledThreadKeys, snoozedThreadKeys, sectionByThreadKey } = buildChatSidebarThreadStates(
+    {
+      threads: chatThreads,
+      loadedEnvironmentIds,
+      now: snoozeNow,
+    },
+  );
   const olderSettled = useOlderSettledShelf({
     scopes: chatOlderSettledScopes,
     expanded: enabled,
@@ -1019,6 +1030,10 @@ function useChatSidebarThreads(input: {
     orderedThreads,
     orderedThreadKeys: orderedThreads.map(threadShellKey),
     threadByKey: new Map(orderedThreads.map((thread) => [threadShellKey(thread), thread] as const)),
+    settledThreadKeys,
+    snoozedThreadKeys,
+    sectionByThreadKey,
+    snoozeNow,
     olderSettled,
     unloadedCount,
     showMore: () => setVisibleCount((count) => count + CHAT_PAGE_COUNT),
@@ -1792,6 +1807,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const activeSearchableThreads = isChatMode ? chatSidebar.chatThreads : searchableThreads;
   const activeOrderedThreadKeys = isChatMode ? chatSidebar.orderedThreadKeys : orderedThreadKeys;
   const activeThreadByKey = isChatMode ? chatSidebar.threadByKey : threadByKey;
+  const activeSettledThreadKeys = isChatMode ? chatSidebar.settledThreadKeys : settledThreadKeys;
+  const activeSnoozedThreadKeys = isChatMode ? chatSidebar.snoozedThreadKeys : snoozedThreadKeys;
+  const activeSectionByThreadKey = isChatMode ? chatSidebar.sectionByThreadKey : sectionByThreadKey;
+  const activeSnoozeNow = isChatMode ? chatSidebar.snoozeNow : snoozeNow;
 
   // Ranked across environments as the palette ranks them, so one
   // environment's list does not sit above another's better matches; rows
@@ -1869,8 +1888,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const orderedThreadKeysRef = useRef(activeOrderedThreadKeys);
   // Read changing maps/sets through refs so streamed events preserve row callbacks.
   const threadByKeyRef = useRef(activeThreadByKey);
-  const settledThreadKeysRef = useRef(settledThreadKeys);
-  const snoozedThreadKeysRef = useRef(snoozedThreadKeys);
+  const settledThreadKeysRef = useRef(activeSettledThreadKeys);
+  const snoozedThreadKeysRef = useRef(activeSnoozedThreadKeys);
 
   const { draftIds, routeDraftComposer } = useSidebarDrafts(
     effectiveDraftScopeKeys,
@@ -2255,15 +2274,15 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     onDrop: dropThreadContextDrag,
   };
   const dndSensors = useSensors(useSensor(SidebarPointerSensor, pointerSensorOptions));
-  const sectionByThreadKeyRef = useRef(sectionByThreadKey);
+  const sectionByThreadKeyRef = useRef(activeSectionByThreadKey);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- publishes committed list data to refs read by stable drag and sweep callbacks
   useLayoutEffect(() => {
     projectGroupsRef.current = projectGroups;
     orderedThreadKeysRef.current = activeOrderedThreadKeys;
     threadByKeyRef.current = activeThreadByKey;
-    settledThreadKeysRef.current = settledThreadKeys;
-    snoozedThreadKeysRef.current = snoozedThreadKeys;
-    sectionByThreadKeyRef.current = sectionByThreadKey;
+    settledThreadKeysRef.current = activeSettledThreadKeys;
+    snoozedThreadKeysRef.current = activeSnoozedThreadKeys;
+    sectionByThreadKeyRef.current = activeSectionByThreadKey;
   });
   const startActionSweep = useStableCallback(
     (threadRef: ScopedThreadRef, action: SidebarSweepAction, event: PointerEvent) => {
@@ -4095,7 +4114,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                   )
                                 : null
                             }
-                            wokeAt={threadWokeAt(thread, { now: snoozeNow })}
+                            wokeAt={threadWokeAt(thread, { now: activeSnoozeNow })}
                             isActive={routeRowThreadKey === threadKey}
                             revealRef={
                               routeRowThreadKey === threadKey ? revealActiveRow : undefined
@@ -4180,7 +4199,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                             </li>,
                           );
                           for (const thread of group.threads) {
-                            items.push(renderThreadRow(thread, "active"));
+                            const section =
+                              chatSidebar.sectionByThreadKey.get(threadShellKey(thread)) ??
+                              "active";
+                            items.push(renderThreadRow(thread, section));
                           }
                         }
                         return items;

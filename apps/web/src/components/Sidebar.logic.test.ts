@@ -7,6 +7,7 @@ import { describe, expect, it } from "vite-plus/test";
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 import {
+  buildChatSidebarThreadStates,
   shouldCreateNewThreadInCurrentProject,
   resolveScopedNewThreadProjectRef,
   deleteSelectedThreadEntries,
@@ -1809,5 +1810,47 @@ describe("resolveScopedNewThreadProjectRef", () => {
         viewed: viewedWeb,
       }),
     ).toBeNull();
+  });
+});
+
+describe("buildChatSidebarThreadStates", () => {
+  it("computes settled, snoozed, and per-row sections from Chat threads so Unsettle/Unsnooze and next-thread skip apply", () => {
+    const now = "2026-11-22T12:00:00.000Z";
+    const active = {
+      id: ThreadId.make("chat-active"),
+      environmentId: localEnvironmentId,
+      settledOverride: null,
+      snoozedAt: null,
+      snoozedUntil: null,
+      pinnedAt: null,
+    };
+    const settled = {
+      ...active,
+      id: ThreadId.make("chat-settled"),
+      settledOverride: "settled" as const,
+    };
+    const snoozed = {
+      ...active,
+      id: ThreadId.make("chat-snoozed"),
+      snoozedAt: "2026-11-22T11:00:00.000Z",
+      snoozedUntil: "2026-11-22T15:00:00.000Z",
+    };
+
+    const states = buildChatSidebarThreadStates({
+      threads: [active, settled, snoozed],
+      loadedEnvironmentIds: new Set([localEnvironmentId]),
+      now,
+    });
+    const activeKey = scopedThreadKey(scopeThreadRef(localEnvironmentId, active.id));
+    const settledKey = scopedThreadKey(scopeThreadRef(localEnvironmentId, settled.id));
+    const snoozedKey = scopedThreadKey(scopeThreadRef(localEnvironmentId, snoozed.id));
+
+    expect(states.settledThreadKeys.has(settledKey)).toBe(true);
+    expect(states.settledThreadKeys.has(activeKey)).toBe(false);
+    expect(states.snoozedThreadKeys.has(snoozedKey)).toBe(true);
+    expect(states.snoozedThreadKeys.has(activeKey)).toBe(false);
+    expect(states.sectionByThreadKey.get(activeKey)).toBe("active");
+    expect(states.sectionByThreadKey.get(settledKey)).toBe("settled");
+    expect(states.sectionByThreadKey.get(snoozedKey)).toBe("snoozed");
   });
 });

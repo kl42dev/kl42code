@@ -38,6 +38,7 @@ import type { PendingNewTask } from "../../state/use-pending-new-tasks";
 import { makeRawThreadShell, makeThreadShellFixture } from "../../test-fixtures";
 import { threadJumpTarget } from "../keyboard/threadKeyboardShortcuts";
 import {
+  buildChatThreadListV2Items,
   buildThreadListV2Items,
   buildThreadListV2ListItems,
   getThreadListV2OrderedSection,
@@ -2078,5 +2079,41 @@ describe("queued messages keep a settled thread active", () => {
       ["settled", "slim"],
     ]);
     expect(layout.settledCount).toBe(1);
+  });
+});
+
+describe("buildChatThreadListV2Items settled and snoozed state", () => {
+  it("preserves real settled and snoozed states for reverse row actions while keeping date grouping", () => {
+    const active = makeThread({ id: ThreadId.make("chat-active"), title: "Active chat" });
+    const settled = makeThread({
+      id: ThreadId.make("chat-settled"),
+      title: "Settled chat",
+      settledOverride: "settled",
+      settledAt: NOW,
+    });
+    const snoozed = makeThread({
+      id: ThreadId.make("chat-snoozed"),
+      title: "Snoozed chat",
+      snoozedAt: NOW,
+      snoozedUntil: "2026-06-02T06:00:00.000Z",
+    });
+
+    const built = buildChatThreadListV2Items({
+      threads: [active, settled, snoozed],
+      now: NOW,
+      searchQuery: "",
+      settlementEnvironmentIds: new Set([environmentId]),
+      snoozeEnvironmentIds: new Set([environmentId]),
+    });
+
+    const byId = new Map(
+      built.items.flatMap((entry) =>
+        entry.type === "v2-thread" ? [[entry.item.thread.id, entry] as const] : [],
+      ),
+    );
+    expect(byId.get(active.id)?.item).toMatchObject({ variant: "card", snoozed: false });
+    expect(byId.get(settled.id)?.item).toMatchObject({ variant: "slim", snoozed: false });
+    expect(byId.get(snoozed.id)?.item).toMatchObject({ variant: "slim", snoozed: true });
+    expect(byId.get(snoozed.id)?.snoozeWakeLabelText).toBeTruthy();
   });
 });
