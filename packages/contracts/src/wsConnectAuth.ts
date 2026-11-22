@@ -9,6 +9,12 @@ const teamsPath = "/v1/ws-connect/teams";
 const adminTeamsPath = "/v1/ws-connect/admin/teams";
 const teamPath = `${teamsPath}/:teamId`;
 
+export const WS_CONNECT_CAPABILITIES_PATH = "/v1/ws-connect/capabilities";
+export const WsConnectCapabilities = Schema.Struct({
+  teamsV1: Schema.optionalKey(Schema.Boolean),
+});
+export type WsConnectCapabilities = typeof WsConnectCapabilities.Type;
+
 export const WS_CONNECT_AUTH_PATHS = {
   login: "/v1/ws-connect/auth/login",
   session: "/v1/ws-connect/auth/session",

@@ -1,7 +1,9 @@
 import { describe, expect, it } from "@effect/vitest";
 import {
   WS_CONNECT_AUTH_PATHS,
+  WS_CONNECT_CAPABILITIES_PATH,
   WsConnectAuthResponse,
+  WsConnectCapabilities,
   WsConnectTeamResponse,
   WsConnectUserResponse,
 } from "@t3tools/contracts/wsConnectAuth";
@@ -86,6 +88,10 @@ describe("self-hosted HTTP routes", () => {
   it.live("keeps installation authority separate from team membership and team authority", () =>
     Effect.gen(function* () {
       const { send } = yield* makeFixture();
+      const discovery = yield* send(WS_CONNECT_CAPABILITIES_PATH);
+      expect(discovery.status).toBe(200);
+      expect(discovery.headers.get("cache-control")).toBe("no-store");
+      expect(yield* Effect.promise(() => discovery.json())).toEqual({ teamsV1: true });
       const auth = yield* LocalAuth.LocalAuth;
       const admin = yield* auth.login({
         ...credentials,
@@ -116,6 +122,9 @@ describe("self-hosted HTTP routes", () => {
       );
       expect(created.status).toBe(201);
       const read = (response: Response) => Effect.promise(() => response.json());
+      const decodeCapabilities = Schema.decodeUnknownSync(WsConnectCapabilities);
+      expect(decodeCapabilities({})).toEqual({});
+      expect(decodeCapabilities({ teamsV1: true, futureFeature: true })).toEqual({ teamsV1: true });
       const { team } = yield* read(created).pipe(
         Effect.flatMap(Schema.decodeUnknownEffect(WsConnectTeamResponse)),
       );

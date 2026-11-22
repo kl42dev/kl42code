@@ -1,3 +1,4 @@
+import type { WsConnectTeamRole } from "@t3tools/contracts/wsConnectAuth";
 import { sql } from "drizzle-orm";
 import {
   boolean,
@@ -37,7 +38,7 @@ export const wsConnectTeamMembers = pgTable(
     userId: uuid("user_id")
       .notNull()
       .references(() => wsConnectUsers.userId, { onDelete: "cascade" }),
-    role: text("role").notNull().$type<"admin" | "member">(),
+    role: text("role").notNull().$type<WsConnectTeamRole>(),
   },
   (table) => [
     primaryKey({ columns: [table.teamId, table.userId] }),

@@ -2,27 +2,29 @@ import { CONNECT_REGISTRY_LIMITS } from "@t3tools/contracts/connectRegistry";
 import { RelayApi, type RelayHealthResponse } from "@t3tools/contracts/relay";
 import {
   WS_CONNECT_AUTH_PATHS,
+  WS_CONNECT_CAPABILITIES_PATH,
   WS_CONNECT_TEAM_PATHS,
   type WsConnectAuthResponse,
-  type WsConnectListUsersResponse,
-  type WsConnectUserResponse,
+  type WsConnectCapabilities,
   WsConnectChangePasswordRequest,
-  WsConnectCreateUserRequest,
-  WsConnectLoginRequest,
-  WsConnectResetPasswordRequest,
-  WsConnectSetUserStatusRequest,
-  WsConnectSetUserRoleRequest,
-  WsConnectUserId,
   WsConnectCreateTeamRequest,
-  WsConnectPutTeamMemberRequest,
-  WsConnectRenameTeamRequest,
-  WsConnectSetTeamArchiveRequest,
-  WsConnectTeamId,
+  WsConnectCreateUserRequest,
   type WsConnectListAdminTeamsResponse,
   type WsConnectListMyTeamsResponse,
   type WsConnectListTeamMembersResponse,
+  type WsConnectListUsersResponse,
+  WsConnectLoginRequest,
+  WsConnectPutTeamMemberRequest,
+  WsConnectRenameTeamRequest,
+  WsConnectResetPasswordRequest,
+  WsConnectSetTeamArchiveRequest,
+  WsConnectSetUserRoleRequest,
+  WsConnectSetUserStatusRequest,
+  WsConnectTeamId,
   type WsConnectTeamMemberResponse,
   type WsConnectTeamResponse,
+  WsConnectUserId,
+  type WsConnectUserResponse,
 } from "@t3tools/contracts/wsConnectAuth";
 import * as ByteSize from "effect/ByteSize";
 import * as Clock from "effect/Clock";
@@ -335,6 +337,11 @@ const layerTeamRoutes = HttpRouter.use(
   Effect.fnUntraced(function* (router) {
     const teams = yield* Teams.Teams;
     const paths = WS_CONNECT_TEAM_PATHS;
+    yield* router.add(
+      "GET",
+      WS_CONNECT_CAPABILITIES_PATH,
+      HttpServerResponse.jsonUnsafe({ teamsV1: true } satisfies WsConnectCapabilities),
+    );
     yield* router.add(
       "GET",
       paths.teams,
