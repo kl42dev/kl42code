@@ -12201,6 +12201,7 @@
   "884058f5c1e3458f": "Impossible de mettre à jour le stockage sécurisé de la session sur cet appareil.",
   "850b26baecbfa451": "Votre connexion est conservée uniquement jusqu’à la fermeture de l’application.",
   "b715127984f2af1b": "Impossible de supprimer la connexion enregistrée sur cet appareil.",
+  "cd1a0f5cca3a8457": "Impossible de vérifier votre connexion enregistrée.",
   "eb61b42f989896b8": "{domains} et {last}",
   "fa338b04cd05c0cf": "{count, plural, one {{domains} et {count} autre} other {{domains} et {count} autres}}",
   "f37c0766ca212865": "Faible",

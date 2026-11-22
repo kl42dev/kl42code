@@ -12209,6 +12209,7 @@
   "884058f5c1e3458f": "Det gick inte att uppdatera den säkra sessionslagringen på enheten.",
   "850b26baecbfa451": "Du förblir inloggad tills du stänger appen.",
   "b715127984f2af1b": "Det gick inte att ta bort den sparade inloggningen från den här enheten.",
+  "cd1a0f5cca3a8457": "Det gick inte att verifiera din sparade inloggning.",
   "eb61b42f989896b8": "{domains} och {last}",
   "fa338b04cd05c0cf": "{count, plural, one {{domains} och {count} till} other {{domains} och {count} till}}",
   "f37c0766ca212865": "Låg",

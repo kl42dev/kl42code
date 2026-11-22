@@ -360,11 +360,12 @@ describe("WS Connect account session", () => {
 
     const restore = controller.refreshSession();
     await validationStarted.promise;
+    expect(state()).toMatchObject({ restoreStatus: "checking", pending: null });
     await controller.signIn({ ...credentials, username: "member" });
     savedSession.resolve(Response.json({ account: admin, expiresAt }));
     await restore;
 
-    expect(state().account).toEqual(member);
+    expect(state()).toMatchObject({ account: member, restoreStatus: null });
     expect(relaySession()?.accountId).toBe(member.userId);
     expect(storage.save).toHaveBeenLastCalledWith(secondToken);
   });
@@ -467,13 +468,13 @@ describe("WS Connect account session", () => {
 
     // Offline restore stays signed out without wiping the stored token.
     await controller.refreshSession();
-    expect(state().account).toBeNull();
+    expect(state()).toMatchObject({ account: null, pending: null, restoreStatus: "failed" });
     expect(relaySession()).toBeNull();
     expect(storage.save).not.toHaveBeenCalled();
 
     // Once reachable, restore signs in.
     await controller.refreshSession();
-    expect(state().account).toEqual(admin);
+    expect(state()).toMatchObject({ account: admin, restoreStatus: null });
     expect(relaySession()?.accountId).toBe(admin.userId);
 
     // Password change replaces the persisted token with the rotated token.

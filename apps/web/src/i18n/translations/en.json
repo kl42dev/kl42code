@@ -12211,6 +12211,7 @@
   "884058f5c1e3458f": "Could not update secure session storage on this device.",
   "850b26baecbfa451": "Your sign-in is kept for this launch only.",
   "b715127984f2af1b": "Could not remove the saved sign-in from this device.",
+  "cd1a0f5cca3a8457": "Your saved sign-in could not be checked.",
   "eb61b42f989896b8": "{domains} and {last}",
   "fa338b04cd05c0cf": "{count, plural, one {{domains} and {count} more} other {{domains} and {count} more}}",
   "f37c0766ca212865": "Low",

@@ -56,6 +56,7 @@ export interface WsConnectAccountState {
     | "userPasswordReset"
     | null;
   readonly storageIssue: "readFailed" | "launchOnly" | "clearFailed" | null;
+  readonly restoreStatus: "checking" | "failed" | null;
 }
 
 export interface WsConnectSessionStorage {
@@ -71,6 +72,7 @@ const emptyState: WsConnectAccountState = {
   error: null,
   notice: null,
   storageIssue: null,
+  restoreStatus: null,
 };
 
 export const wsConnectAccountAtom = Atom.make(emptyState).pipe(
@@ -237,7 +239,7 @@ export function createWsConnectSessionController({
         },
       });
     }
-    update({ account, ...(account.role === "member" ? { users: null } : {}) });
+    update({ account, restoreStatus: null, ...(account.role === "member" ? { users: null } : {}) });
     expiry?.interruptUnsafe();
     expiry = Effect.runFork(
       Effect.sleep(expiresAtMillis - now).pipe(
@@ -309,7 +311,8 @@ export function createWsConnectSessionController({
   };
 
   async function verifySession(token: string | undefined, started: number, current: () => boolean) {
-    if (token === undefined && storage) {
+    const restoring = token === undefined;
+    if (restoring && storage) {
       try {
         const loaded = await enqueueStorage(async () => {
           const result = await storage.load();
@@ -331,13 +334,17 @@ export function createWsConnectSessionController({
     if (!current()) return;
     if (token === undefined) {
       canRestore = false;
+      if (state().restoreStatus !== null) update({ restoreStatus: null });
       return;
     }
+    if (restoring) update({ restoreStatus: "checking" });
     try {
       const session = await client.session(token);
       if (current()) applySession(token, session);
     } catch (error) {
-      if (current() && requestStatus(error) === 401) await rejectSession();
+      if (!current()) return;
+      if (requestStatus(error) === 401) await rejectSession();
+      else if (restoring) update({ restoreStatus: "failed" });
     }
   }
 
@@ -361,6 +368,7 @@ export function createWsConnectSessionController({
     signIn: (input: WsConnectLoginRequest) => {
       if (active || state().pending) return Promise.resolve();
       revision += 1;
+      if (state().restoreStatus === "checking") update({ restoreStatus: "failed" });
       return run("signIn", async (current) => {
         const auth = await client.login(input);
         if (!current()) return;

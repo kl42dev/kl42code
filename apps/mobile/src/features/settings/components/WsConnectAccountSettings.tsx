@@ -95,7 +95,7 @@ function AccountPanel({ controller }: { readonly controller: WsConnectSessionCon
           onSubmit={({ username, password }) => controller.signIn({ username, password })}
         />
       )}
-      <AccountStatus state={state} />
+      <AccountStatus state={state} onRestoreRetry={controller.refreshSession} />
     </>
   );
 }
@@ -251,7 +251,13 @@ function AccountForm({
   );
 }
 
-function AccountStatus({ state }: { readonly state: WsConnectAccountState }) {
+function AccountStatus({
+  state,
+  onRestoreRetry,
+}: {
+  readonly state: WsConnectAccountState;
+  readonly onRestoreRetry: () => Promise<void>;
+}) {
   const gt = useGT();
   const errors = {
     invalidCredentials: gt("Check your username and password."),
@@ -272,12 +278,19 @@ function AccountStatus({ state }: { readonly state: WsConnectAccountState }) {
     userStatusChanged: gt("User status updated."),
     userPasswordReset: gt("Password reset."),
   };
+  const launchOnly = gt("Your sign-in is kept for this launch only.");
+  const clearFailed = gt("Could not remove the saved sign-in from this device.");
   const storageIssues = {
     readFailed: gt("Could not update secure session storage on this device."),
-    launchOnly: state.account ? gt("Your sign-in is kept for this launch only.") : null,
-    clearFailed: gt("Could not remove the saved sign-in from this device."),
+    launchOnly: state.account ? launchOnly : null,
+    clearFailed: state.account ? `${launchOnly} ${clearFailed}` : clearFailed,
   };
-  const status = state.pending ? gt("Working…") : state.notice ? notices[state.notice] : null;
+  const status =
+    state.pending || state.restoreStatus === "checking"
+      ? gt("Working…")
+      : state.notice
+        ? notices[state.notice]
+        : null;
   return (
     <>
       {state.error ? (
@@ -293,6 +306,19 @@ function AccountStatus({ state }: { readonly state: WsConnectAccountState }) {
         <Text accessibilityLiveRegion="polite" className="text-sm text-foreground-muted">
           {status}
         </Text>
+      ) : null}
+      {state.restoreStatus === "failed" ? (
+        <View className="flex-row flex-wrap items-center gap-2">
+          <Text accessibilityLiveRegion="polite" className="text-sm text-foreground-muted">
+            {gt("Your saved sign-in could not be checked.")}
+          </Text>
+          <Button
+            size="compact"
+            label={gt("Retry")}
+            disabled={state.pending !== null}
+            onPress={() => void onRestoreRetry()}
+          />
+        </View>
       ) : null}
       {state.storageIssue && storageIssues[state.storageIssue] ? (
         <Text accessibilityLiveRegion="polite" className="text-sm text-foreground-muted">
