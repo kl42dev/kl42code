@@ -1,4 +1,8 @@
-import { selectAgentPanel, type AgentPanelConfig } from "@t3tools/client-runtime/state/agent-panel";
+import {
+  selectAgentPanel,
+  selectAgentPanelThreadCosts,
+  type AgentPanelConfig,
+} from "@t3tools/client-runtime/state/agent-panel";
 import type { ScopedThreadRef } from "@t3tools/contracts";
 
 import { useQuietThreadProjection, useQuietThreadShell } from "../../state/entities";
@@ -18,4 +22,12 @@ export function useWebAgentPanel(input: {
     projectPath: input.projectPath,
     environmentLabel: input.environmentLabel,
   });
+}
+
+export function useWebAgentPanelThreadCosts(
+  threadRef: ScopedThreadRef,
+  config: Pick<AgentPanelConfig, "environment"> | null,
+) {
+  const projection = useQuietThreadProjection(threadRef)?.projection ?? null;
+  return selectAgentPanelThreadCosts(config, projection);
 }

@@ -25,6 +25,7 @@ import { AppRoot } from "~/AppRoot";
 // The route loads ChatView lazily, and its first transform (React Compiler over ~4k lines)
 // takes 6-11s; importing it here keeps that out of the test's timeout.
 import "~/components/ChatView";
+import { dispatchCommandPalette } from "~/commandPaletteStore";
 import { DraftId, useComposerDraftStore } from "~/composerDraftStore";
 import { selectThreadDiffPanelSelection, useDiffPanelStore } from "~/diffPanelStore";
 import { __setClientSettingsForTests } from "~/hooks/useSettings";
@@ -722,6 +723,52 @@ it("a mounted thread view lets go of the thread structures it has replaced", asy
   // The thread keeps its latest structure, and the timeline may remember the one before it.
   const kept = shown.slice(0, -2).flatMap((structure, round) => (structure.deref() ? [round] : []));
   expect(kept).toEqual([]);
+});
+
+it("opens the Agent surface from the panel menu, command palette, and a configured shortcut", async () => {
+  await page.viewport(1280, 800);
+  const thread = threadWithHistory("agent-panel", 1);
+  using _environment = installFakeEnvironment([thread], {
+    keybindings: mergeWithDefaultKeybindings(
+      compileResolvedKeybindingsConfig([{ key: "ctrl+shift+g", command: "rightPanel.openAgent" }]),
+    ),
+  });
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+  );
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, {
+    // AppRoot brings its own router.
+    router: false,
+  });
+
+  await page.getByRole("button", { name: "Toggle right panel", exact: true }).click();
+  await page.getByRole("button", { name: "Add panel surface" }).click();
+  await page.getByRole("menuitem", { name: "Agent", exact: true }).click();
+
+  const panel = page.getByRole("heading", { name: "Session", exact: true });
+  await expect.element(panel).toBeVisible();
+  await expect.element(page.getByRole("heading", { name: "Context", exact: true })).toBeVisible();
+  await expect.element(page.getByRole("heading", { name: "Stats", exact: true })).toBeVisible();
+  await expect.element(page.getByRole("button", { name: "Compact now" })).not.toBeInTheDocument();
+
+  const close = page.getByRole("button", { name: "Close Agent", exact: true });
+  await close.click();
+  await expect.element(panel).not.toBeInTheDocument();
+
+  await act(() => dispatchCommandPalette({ _tag: "SetOpen", open: true }));
+  await page.getByPlaceholder("Search commands, projects, and threads...").fill("Open agent panel");
+  await page.getByText("Open agent panel", { exact: true }).click();
+  await expect.element(panel).toBeVisible();
+  await close.click();
+
+  await page.getByTestId("composer-editor").click();
+  await userEvent.keyboard("{Control>}{Shift>}g{/Shift}{/Control}");
+  await expect.element(panel).toBeVisible();
 });
 
 it("a shortcut conditioned on rightPanelOpen sees the thread's open right panel", async () => {

@@ -154,8 +154,8 @@ function observedToolUses(
   return count > 0 ? count : undefined;
 }
 
-function selectAgentPanelThreadCosts(
-  config: AgentPanelConfig | null,
+export function selectAgentPanelThreadCosts(
+  config: Pick<AgentPanelConfig, "environment"> | null,
   projection: Pick<ThreadStructure, "usageTotals"> | null,
 ): Reading<Costs> {
   const costs =

@@ -57,7 +57,11 @@ function formatReading<Value>(
   }
 }
 
-function formatAgentPanelCosts(costs: Reading<Costs>, locale: string, resolve: MFunctionType) {
+export function formatAgentPanelCosts(
+  costs: Reading<Costs>,
+  locale: string,
+  resolve: MFunctionType,
+) {
   return formatReading(
     costs,
     (values) =>
