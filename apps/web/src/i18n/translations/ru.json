@@ -12176,6 +12176,7 @@
   "c8e701f81284c886": "Using the configured default.",
   "5eb99767847c1209": "Using your custom address.",
   "84775e973a7cb5b3": "Save address",
+  "6413eb9ee38973e1": "Clear address",
   "8c7d60ac27283000": "Use default address",
   "5ef6a0f47728cf63": "Enter an HTTPS origin. HTTP works only on loopback.",
   "b4af3995d8a7bcd8": "Could not save the relay address.",

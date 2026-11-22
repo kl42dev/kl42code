@@ -132,7 +132,7 @@ function RelayAddressForm({ settings }: { readonly settings: WsConnectAddressSet
             disabled={busy}
             onClick={() => void change("")}
           >
-            {gt("Use default address")}
+            {settings.fallback === null ? gt("Clear address") : gt("Use default address")}
           </Button>
         ) : null}
       </div>

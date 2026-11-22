@@ -5848,6 +5848,7 @@
   "bb081b4501ebd5a7": "Enviar",
   "04f3a7fba387cfcb": "Loading relay address…",
   "b232816704c22aa2": "Relay address",
+  "6413eb9ee38973e1": "Clear address",
   "172975dda76e95da": "Remove the WS Connect relay address {previous}? This signs you out and disconnects Team Hosts.",
   "62cc9435c8a4f549": "Change the WS Connect relay from {previous} to {next}? This signs you out and disconnects Team Hosts.",
   "84775e973a7cb5b3": "Save address",

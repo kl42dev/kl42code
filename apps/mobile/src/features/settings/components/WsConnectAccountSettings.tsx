@@ -69,6 +69,7 @@ function RelayAddressForm({ settings }: { readonly settings: WsConnectAddressSet
   const value = draft ?? settings.override ?? "";
   const canSave = !busy && value !== (settings.override ?? "");
   const label = gt("Relay address");
+  const clearLabel = gt("Clear address");
 
   async function change(value: string) {
     if (busy) return;
@@ -90,7 +91,7 @@ function RelayAddressForm({ settings }: { readonly settings: WsConnectAddressSet
                     "Change the WS Connect relay from {previous} to {next}? This signs you out and disconnects Team Hosts.",
                     { previous, next },
                   ),
-            confirmText: gt("Save address"),
+            confirmText: next === null ? clearLabel : gt("Save address"),
             onConfirm: () => resolve(true),
             onCancel: () => resolve(false),
           }),
@@ -144,7 +145,7 @@ function RelayAddressForm({ settings }: { readonly settings: WsConnectAddressSet
           <Button
             size="compact"
             disabled={busy}
-            label={gt("Use default address")}
+            label={settings.fallback === null ? clearLabel : gt("Use default address")}
             onPress={() => void change("")}
           />
         ) : null}
