@@ -306,6 +306,9 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
     enabled,
     snapshot,
     capabilityInventoryForCwd: orchestrationAdapter.readCapabilityInventory!,
+    contextFilesConfig: {
+      userConfigDir: runtime.homeLayout.effectiveHomePath ?? runtime.homeLayout.sharedHomePath,
+    },
     orchestrationAdapter,
     textGeneration,
     auth: runtime.auth.controller,

@@ -37,6 +37,7 @@ import { makeManagedServerProvider } from "@t3tools/provider-core/server/managed
 import * as ModelCatalog from "@t3tools/provider-core/server/ModelCatalog";
 import { applyCodexModelCatalog } from "../codexModelCatalog.ts";
 import type { ProviderDriver, ProviderInstance } from "@t3tools/provider-core/server/driver";
+import type { DriverContextFilesDeclaration } from "@t3tools/provider-core/server/contextFiles";
 import { withInstanceIdentity } from "@t3tools/provider-core/server/instanceIdentity";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import {
@@ -147,6 +148,18 @@ export type CodexDriverEnv =
   | CodexInstallation.CodexInstallation
   | CodexManagedTokenBroker.CodexManagedTokenBroker;
 
+const CODEX_CONTEXT_FILES: DriverContextFilesDeclaration = {
+  // App-server transcripts confirm $CODEX_HOME/AGENTS.md then ancestor AGENTS.md; limits/fallbacks are unconfirmed here.
+  status: "partial",
+  defaultUserConfigDir: ".codex",
+  rules: [
+    { scope: "user", base: "config-dir", pattern: { kind: "file", relativePath: "AGENTS.md" } },
+    { scope: "ancestors", pattern: { kind: "file", relativePath: "AGENTS.md" } },
+  ],
+  precedence: ["user", "ancestor", "cwd"],
+  sizeLimit: { kind: "unknown" },
+};
+
 export const CodexDriver: ProviderDriver<
   CodexSettings,
   CodexDriverEnv,
@@ -157,6 +170,7 @@ export const CodexDriver: ProviderDriver<
     displayName: "Codex",
     supportsMultipleInstances: true,
   },
+  contextFiles: CODEX_CONTEXT_FILES,
   configSchema: CodexSettings,
   defaultConfig: (): CodexSettings => decodeCodexSettings({}),
   usage: codexUsageReader,
@@ -430,6 +444,9 @@ export const CodexDriver: ProviderDriver<
       snapshotForCwd,
       consumeResetCredit,
       capabilityInventoryForCwd: orchestrationAdapter.readCapabilityInventory!,
+      contextFilesConfig: {
+        userConfigDir: homeLayout.effectiveHomePath ?? homeLayout.sharedHomePath,
+      },
       orchestrationAdapter,
       textGeneration,
     } satisfies ProviderInstance;

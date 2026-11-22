@@ -12,6 +12,7 @@ import {
   type ProviderDriver,
   type ProviderInstance,
 } from "@t3tools/provider-core/server/driver";
+import { UNKNOWN_CONTEXT_FILES_DECLARATION } from "@t3tools/provider-core/server/contextFiles";
 import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
@@ -70,6 +71,7 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
     displayName: "Kiro",
     supportsMultipleInstances: true,
   },
+  contextFiles: UNKNOWN_CONTEXT_FILES_DECLARATION,
   configSchema: KiroSettings,
   defaultConfig: (): KiroSettings => decodeKiroSettings({}),
   create: Effect.fn("KiroDriver.create")(function* ({

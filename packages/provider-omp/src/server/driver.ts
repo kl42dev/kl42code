@@ -30,6 +30,7 @@ import {
   type ProviderDriver,
   type ProviderInstance,
 } from "@t3tools/provider-core/server/driver";
+import type { DriverContextFilesDeclaration } from "@t3tools/provider-core/server/contextFiles";
 import type { ServerProviderDraft } from "@t3tools/provider-core/server/snapshotProbe";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import { makeCachedProviderMaintenanceResolution } from "@t3tools/provider-core/server/maintenanceResolver";
@@ -69,12 +70,103 @@ const withInstanceIdentity =
     continuation: { groupKey: input.continuationGroupKey },
   });
 
+const OMP_CONTEXT_FILES: DriverContextFilesDeclaration = {
+  // Confirmed from omp/packages/coding-agent/src/discovery/* and system-prompt.ts (default enabled sources).
+  status: "known",
+  defaultUserConfigDir: ".omp/agent",
+  rules: [
+    {
+      scope: "user",
+      base: "config-dir",
+      pattern: { kind: "file", relativePath: "AGENTS.md" },
+      slot: "one-per-scope",
+      priority: 100,
+      skipEmpty: true,
+    },
+    {
+      scope: "user",
+      base: "home",
+      pattern: { kind: "file", relativePath: ".agent/AGENTS.md" },
+      slot: "one-per-scope",
+      priority: 70,
+      skipEmpty: true,
+    },
+    {
+      scope: "user",
+      base: "home",
+      pattern: { kind: "file", relativePath: ".agents/AGENTS.md" },
+      slot: "one-per-scope",
+      priority: 70,
+      skipEmpty: true,
+    },
+    {
+      scope: "nearest-ancestor",
+      pattern: { kind: "file", relativePath: ".omp/AGENTS.md" },
+      slot: "one-per-scope",
+      priority: 100,
+      skipEmpty: true,
+    },
+    {
+      scope: "cwd",
+      pattern: { kind: "file", relativePath: ".claude/CLAUDE.md" },
+      slot: "one-per-scope",
+      priority: 80,
+      skipEmpty: true,
+    },
+    {
+      scope: "ancestors",
+      pattern: { kind: "file", relativePath: ".agent/AGENTS.md" },
+      slot: "one-per-scope",
+      priority: 70,
+      skipEmpty: true,
+    },
+    {
+      scope: "ancestors",
+      pattern: { kind: "file", relativePath: ".agents/AGENTS.md" },
+      slot: "one-per-scope",
+      priority: 70,
+      skipEmpty: true,
+    },
+    {
+      scope: "cwd",
+      pattern: { kind: "file", relativePath: ".gemini/GEMINI.md" },
+      slot: "one-per-scope",
+      priority: 60,
+      skipEmpty: true,
+    },
+    {
+      scope: "cwd",
+      pattern: { kind: "file", relativePath: ".github/copilot-instructions.md" },
+      slot: "one-per-scope",
+      priority: 30,
+      skipEmpty: true,
+    },
+    {
+      scope: "ancestors",
+      pattern: { kind: "file", relativePath: "AGENTS.md" },
+      slot: "one-per-scope",
+      priority: 10,
+      skipEmpty: true,
+    },
+    {
+      scope: "ancestors",
+      pattern: { kind: "file", relativePath: "CLAUDE.md" },
+      slot: "one-per-scope",
+      priority: 10,
+      skipEmpty: true,
+    },
+  ],
+  precedence: ["ancestor", "cwd", "user"],
+  sizeLimit: { kind: "none" },
+};
+
 export const OmpDriver: ProviderDriver<OmpSettings, OmpDriverEnv, Path.Path> = {
   driverKind: DRIVER_KIND,
   metadata: {
     displayName: "OMP",
     supportsMultipleInstances: true,
   },
+  contextFiles: OMP_CONTEXT_FILES,
   usage: ompUsageReader,
   configSchema: OmpSettings,
   defaultConfig: (): OmpSettings => decodeOmpSettings({}),
@@ -207,6 +299,13 @@ export const OmpDriver: ProviderDriver<OmpSettings, OmpDriverEnv, Path.Path> = {
             ),
           ),
         ),
+      ...(processEnv.PI_CODING_AGENT_DIR?.trim()
+        ? {
+            contextFilesConfig: {
+              userConfigDir: pathService.resolve(processEnv.PI_CODING_AGENT_DIR.trim()),
+            },
+          }
+        : {}),
       snapshotForCwd: (workspaceCwd) =>
         !effectiveConfig.enabled
           ? snapshot.getSnapshot

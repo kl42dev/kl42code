@@ -350,10 +350,15 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
     };
   }
 
+  const instance =
+    createResult.success.contextFiles === undefined && driver.contextFiles !== undefined
+      ? { ...createResult.success, contextFiles: driver.contextFiles }
+      : createResult.success;
+
   return {
     kind: "live" as const,
     live: {
-      instance: createResult.success,
+      instance,
       scope: childScope,
       entry,
       secrets,
