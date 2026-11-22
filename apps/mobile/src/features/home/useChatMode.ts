@@ -2,8 +2,10 @@ import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentConnectionPhase } from "@t3tools/client-runtime/connection";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import {
+  canStartChatOnEnvironment,
   resolvePrimaryChatEnvironment,
   selectablePrimaryChatEnvironments,
+  serverConfigOffersChat,
   shouldShowChatEnvironmentBadge,
   type ChatEnvironmentCandidate,
   type ChatThreadClassificationContext,
@@ -122,6 +124,43 @@ async function startMobileChatOnEnvironment(
   environmentId: EnvironmentId,
   openThreadRoute: (params: ReactNavigation.RootParamList["Thread"]) => void,
 ): Promise<boolean> {
+  const environments = appAtomRegistry.get(workspaceConnections.environmentsAtom);
+  const serverConfigs = appAtomRegistry.get(environmentServerConfigsAtom);
+  const liveEnvironment = environments.find((entry) => entry.environmentId === environmentId);
+  const liveConfig = serverConfigs.get(environmentId) ?? null;
+  const liveCandidate: ChatEnvironmentCandidate | null = liveEnvironment
+    ? {
+        environmentId: liveEnvironment.environmentId,
+        label: liveEnvironment.environmentLabel,
+        connectionPhase: liveEnvironment.isEnabled
+          ? toConnectionPhase(liveEnvironment.connectionState)
+          : "offline",
+        serverConfig: liveConfig,
+      }
+    : null;
+  if (!liveCandidate || !canStartChatOnEnvironment(liveCandidate)) {
+    if (
+      liveCandidate &&
+      liveCandidate.connectionPhase === "connected" &&
+      !serverConfigOffersChat(liveConfig)
+    ) {
+      Dialog.alert(
+        m(msg("{environment} no longer offers Chat", { environment: liveCandidate.label })),
+        m(msg("Offer Chat was turned off on this environment. Choose another environment.")),
+      );
+    } else if (liveCandidate) {
+      Dialog.alert(
+        m(msg("{environment} is offline", { environment: liveCandidate.label })),
+        m(msg("Connect this environment or choose another environment to start a chat.")),
+      );
+    } else {
+      Dialog.alert(
+        m(msg("Could not start a new chat")),
+        m(msg("This environment is no longer available.")),
+      );
+    }
+    return false;
+  }
   const result = await runAtomCommand(
     appAtomRegistry,
     projectEnvironment.openScratch,

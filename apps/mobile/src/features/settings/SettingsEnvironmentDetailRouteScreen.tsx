@@ -1,5 +1,8 @@
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
-import { environmentOffersChatSetting } from "@t3tools/client-runtime/state/chat-mode";
+import {
+  serverConfigOffersChat,
+  serverSupportsOfferChatSetting,
+} from "@t3tools/client-runtime/state/chat-mode";
 import { serverUpdateFailureText } from "@t3tools/client-runtime/state/server";
 import { T, useGT, useMessages, Var } from "gt-react-native";
 import * as Dialog from "../../components/ui/Dialog";
@@ -267,16 +270,21 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
                   <SettingsSwitchRow
                     label={gt("Offer Chat on this environment")}
                     subtitle={
-                      !canWriteSettings
-                        ? gt("This connection does not have permission to change server settings.")
-                        : gt(
-                            "Show threads without a project in Chat and allow new chats to start here.",
-                          )
+                      !serverSupportsOfferChatSetting(config)
+                        ? gt("Update this environment to change its Chat setting.")
+                        : !canWriteSettings
+                          ? gt(
+                              "This connection does not have permission to change server settings.",
+                            )
+                          : gt(
+                              "Show threads without a project in Chat and allow new chats to start here.",
+                            )
                     }
-                    value={environmentOffersChatSetting(config.settings)}
-                    disabled={busy || !canWriteSettings}
+                    value={serverConfigOffersChat(config)}
+                    disabled={busy || !canWriteSettings || !serverSupportsOfferChatSetting(config)}
                     onValueChange={(nextValue) => {
-                      if (busy || !canWriteSettings) return;
+                      if (busy || !canWriteSettings || !serverSupportsOfferChatSetting(config))
+                        return;
                       void run("offerChat", async () => {
                         const result = await updateServerSettings({
                           environmentId,

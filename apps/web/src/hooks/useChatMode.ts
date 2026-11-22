@@ -1,17 +1,23 @@
 import { useEffect, useRef } from "react";
 import {
+  canStartChatOnEnvironment,
   resolvePrimaryChatEnvironment,
   selectablePrimaryChatEnvironments,
+  serverConfigOffersChat,
   shouldShowChatEnvironmentBadge,
   type ChatEnvironmentCandidate,
   type PrimaryChatEnvironmentResolution,
 } from "@t3tools/client-runtime/state/chat-mode";
 import type { EnvironmentId, SidebarMode } from "@t3tools/contracts";
+import { msg } from "gt-react";
 
+import { stackedThreadToast, toastManager } from "~/components/ui/toast";
+import { m } from "~/i18n/messages";
 import { getClientSettings, persistClientSettingsPatch, useClientSettings } from "./useSettings";
 import { useScratchProject } from "./useScratchProject";
 import {
   type EnvironmentPresentation,
+  readEnvironment,
   useEnvironments,
   usePrimaryEnvironmentId,
 } from "../state/environments";
@@ -107,6 +113,43 @@ export function useStartChat() {
   const { startScratchThread } = useScratchProject();
 
   const startChatOnEnvironment = async (environmentId: EnvironmentId) => {
+    const live = readEnvironment(environmentId);
+    const liveCandidate = live
+      ? {
+          environmentId: live.environmentId,
+          label: live.label,
+          connectionPhase: live.connection.phase,
+          serverConfig: live.serverConfig,
+        }
+      : chatEnvironments.candidates.find((entry) => entry.environmentId === environmentId);
+    if (!liveCandidate || !canStartChatOnEnvironment(liveCandidate)) {
+      if (
+        liveCandidate &&
+        liveCandidate.connectionPhase === "connected" &&
+        !serverConfigOffersChat(liveCandidate.serverConfig)
+      ) {
+        toastManager.add(
+          stackedThreadToast({
+            type: "warning",
+            title: m(
+              msg("{environment} no longer offers Chat", { environment: liveCandidate.label }),
+            ),
+            description: m(msg("Offer Chat was turned off on this environment.")),
+          }),
+        );
+      } else {
+        toastManager.add(
+          stackedThreadToast({
+            type: "warning",
+            title: liveCandidate
+              ? m(msg("{environment} is offline", { environment: liveCandidate.label }))
+              : m(msg("Environment unavailable")),
+            description: m(msg("Connect this environment or choose another one to start a chat.")),
+          }),
+        );
+      }
+      return;
+    }
     setSidebarMode("chat");
     await startScratchThread(environmentId);
   };

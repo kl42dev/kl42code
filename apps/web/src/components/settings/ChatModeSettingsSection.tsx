@@ -1,4 +1,7 @@
-import { environmentOffersChatSetting } from "@t3tools/client-runtime/state/chat-mode";
+import {
+  serverConfigOffersChat,
+  serverSupportsOfferChatSetting,
+} from "@t3tools/client-runtime/state/chat-mode";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
@@ -191,20 +194,24 @@ export function ChatModeSettingsSection() {
             sessionResult && sessionResult._tag !== "Failure"
               ? AsyncResult.getOrElse(sessionResult, () => null)
               : null;
+          const connected = env !== undefined && env.connection.phase === "connected";
+          const supportsOfferChat = serverSupportsOfferChatSetting(env?.serverConfig);
           const canWrite =
-            env !== undefined &&
-            env.connection.phase === "connected" &&
+            connected &&
+            supportsOfferChat &&
             (session === null || sessionGrantsScope(session, AuthSettingsWriteScope));
-          const checked = environmentOffersChatSetting(env?.serverConfig?.settings);
+          const checked = serverConfigOffersChat(env?.serverConfig);
           return (
             <SettingsRow
               {...setting("offer-chat")}
               description={
-                env === undefined || env.connection.phase !== "connected"
+                !connected
                   ? gt("Connect this environment to change whether it offers Chat.")
-                  : gt(
-                      "Show project-less threads from this environment in Chat and allow starting new chats here. Turn off on development-only machines.",
-                    )
+                  : !supportsOfferChat
+                    ? gt("Update this environment to change whether it offers Chat.")
+                    : gt(
+                        "Show project-less threads from this environment in Chat and allow starting new chats here. Turn off on development-only machines.",
+                      )
               }
               control={
                 <Switch
@@ -237,25 +244,34 @@ export function ChatModeSettingsSection() {
                     ? AsyncResult.getOrElse(sessionResult, () => null)
                     : null;
                 const connected = env.connection.phase === "connected";
+                const supportsOfferChat = serverSupportsOfferChatSetting(env.serverConfig);
                 const canWrite =
                   connected &&
+                  supportsOfferChat &&
                   (session === null || sessionGrantsScope(session, AuthSettingsWriteScope));
-                const checked = environmentOffersChatSetting(env.serverConfig?.settings);
+                const checked = serverConfigOffersChat(env.serverConfig);
                 return (
                   <div
                     key={env.environmentId}
                     className="flex items-center justify-between gap-3 rounded-md border border-border/60 px-2.5 py-1.5"
                   >
-                    <div className="flex min-w-0 items-center gap-2">
-                      <EnvironmentMachineIcon
-                        aria-hidden
-                        kind={resolveEnvironmentMachineKind(env.serverConfig)}
-                        className="size-3.5 shrink-0 text-muted-foreground"
-                      />
-                      <span className="truncate text-sm text-foreground">{env.label}</span>
-                      {!connected ? (
-                        <span className="shrink-0 text-xs text-muted-foreground">
-                          {gt("Offline")}
+                    <div className="flex min-w-0 flex-col">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <EnvironmentMachineIcon
+                          aria-hidden
+                          kind={resolveEnvironmentMachineKind(env.serverConfig)}
+                          className="size-3.5 shrink-0 text-muted-foreground"
+                        />
+                        <span className="truncate text-sm text-foreground">{env.label}</span>
+                        {!connected ? (
+                          <span className="shrink-0 text-xs text-muted-foreground">
+                            {gt("Offline")}
+                          </span>
+                        ) : null}
+                      </div>
+                      {connected && !supportsOfferChat ? (
+                        <span className="text-xs text-muted-foreground">
+                          {gt("Update this environment to change its Chat setting.")}
                         </span>
                       ) : null}
                     </div>

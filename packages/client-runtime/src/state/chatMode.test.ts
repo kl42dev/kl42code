@@ -19,6 +19,8 @@ import {
   resolvePrimaryChatEnvironment,
   resolveSidebarModeForThread,
   selectablePrimaryChatEnvironments,
+  serverConfigOffersChat,
+  serverSupportsOfferChatSetting,
   shouldHideScratchProjectInCodeView,
   shouldShowChatEnvironmentBadge,
   type ChatEnvironmentCandidate,
@@ -103,6 +105,33 @@ describe("chatMode", () => {
       expect(environmentOffersChatSetting({})).toBe(true);
       expect(environmentOffersChatSetting({ offerChat: true })).toBe(true);
       expect(environmentOffersChatSetting({ offerChat: false })).toBe(false);
+    });
+
+    it("detects whether a server advertises offerChatSetting capability", () => {
+      expect(serverSupportsOfferChatSetting(null)).toBe(false);
+      expect(serverSupportsOfferChatSetting({ environment: { capabilities: {} } })).toBe(false);
+      expect(
+        serverSupportsOfferChatSetting({
+          environment: { capabilities: { offerChatSetting: false } },
+        }),
+      ).toBe(false);
+      expect(
+        serverSupportsOfferChatSetting({
+          environment: { capabilities: { offerChatSetting: true } },
+        }),
+      ).toBe(true);
+      expect(
+        serverConfigOffersChat({
+          environment: { capabilities: {} },
+          settings: { ...DEFAULT_SERVER_SETTINGS, offerChat: false },
+        }),
+      ).toBe(true);
+      expect(
+        serverConfigOffersChat({
+          environment: { capabilities: { offerChatSetting: true } },
+          settings: { ...DEFAULT_SERVER_SETTINGS, offerChat: false },
+        }),
+      ).toBe(false);
     });
 
     it("requires a scratch root and connected status to start a new chat", () => {

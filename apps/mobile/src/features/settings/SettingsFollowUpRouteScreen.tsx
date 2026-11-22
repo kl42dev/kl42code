@@ -1,5 +1,8 @@
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
-import { environmentOffersChatSetting } from "@t3tools/client-runtime/state/chat-mode";
+import {
+  serverConfigOffersChat,
+  serverSupportsOfferChatSetting,
+} from "@t3tools/client-runtime/state/chat-mode";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import { AuthSettingsWriteScope, type EnvironmentId } from "@t3tools/contracts";
 import { msg, T, useGT, useMessages, Var } from "gt-react-native";
@@ -132,8 +135,12 @@ export function SettingsFollowUpRouteScreen() {
           {chatEnvironments.candidates.map((environment) => {
             const connected =
               environment.connectionPhase === "connected" && environment.serverConfig !== null;
-            const canWrite = connected && writableEnvironmentIds.has(environment.environmentId);
-            const offerChat = environmentOffersChatSetting(environment.serverConfig?.settings);
+            const supportsOfferChat = serverSupportsOfferChatSetting(environment.serverConfig);
+            const canWrite =
+              connected &&
+              supportsOfferChat &&
+              writableEnvironmentIds.has(environment.environmentId);
+            const offerChat = serverConfigOffersChat(environment.serverConfig);
             return (
               <SettingsSwitchRow
                 key={environment.environmentId}
@@ -141,13 +148,17 @@ export function SettingsFollowUpRouteScreen() {
                 subtitle={
                   !connected
                     ? gt("Connect this environment to change its Chat setting.")
-                    : !canWrite
-                      ? gt("This connection does not have permission to change server settings.")
-                      : offerChat
-                        ? gt(
-                            "Threads without a project appear in Chat and new chats can start here.",
-                          )
-                        : gt("Threads without a project stay in Code and no new chats start here.")
+                    : !supportsOfferChat
+                      ? gt("Update this environment to change its Chat setting.")
+                      : !canWrite
+                        ? gt("This connection does not have permission to change server settings.")
+                        : offerChat
+                          ? gt(
+                              "Threads without a project appear in Chat and new chats can start here.",
+                            )
+                          : gt(
+                              "Threads without a project stay in Code and no new chats start here.",
+                            )
                 }
                 value={offerChat}
                 disabled={!canWrite || savingEnvironmentIds.has(environment.environmentId)}

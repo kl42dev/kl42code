@@ -26,7 +26,15 @@ export interface ChatEnvironmentCandidate {
   readonly environmentId: EnvironmentId;
   readonly label: string;
   readonly connectionPhase: EnvironmentConnectionPhase;
-  readonly serverConfig: Pick<ServerConfig, "scratchWorkspaceRoot" | "settings"> | null;
+  readonly serverConfig:
+    | (Pick<ServerConfig, "scratchWorkspaceRoot" | "settings"> & {
+        readonly environment?: {
+          readonly capabilities?: {
+            readonly offerChatSetting?: boolean | undefined;
+          };
+        };
+      })
+    | null;
 }
 
 export type PrimaryChatEnvironmentResolution<
@@ -58,12 +66,44 @@ export function environmentOffersChatSetting(
   return settings?.offerChat !== false;
 }
 
+export function serverSupportsOfferChatSetting(
+  serverConfig:
+    | {
+        readonly environment?: {
+          readonly capabilities?: {
+            readonly offerChatSetting?: boolean | undefined;
+          };
+        };
+      }
+    | null
+    | undefined,
+): boolean {
+  return serverConfig?.environment?.capabilities?.offerChatSetting === true;
+}
+
+export function serverConfigOffersChat(
+  serverConfig:
+    | (Partial<Pick<ServerConfig, "settings">> & {
+        readonly environment?: {
+          readonly capabilities?: {
+            readonly offerChatSetting?: boolean | undefined;
+          };
+        };
+      })
+    | null
+    | undefined,
+): boolean {
+  if (serverConfig?.environment !== undefined && !serverSupportsOfferChatSetting(serverConfig)) {
+    return true;
+  }
+  return environmentOffersChatSetting(serverConfig?.settings);
+}
+
 function isConnectedChatEnvironment(
   environment: Pick<ChatEnvironmentCandidate, "connectionPhase" | "serverConfig">,
 ): boolean {
   return (
-    environment.connectionPhase === "connected" &&
-    environmentOffersChatSetting(environment.serverConfig?.settings)
+    environment.connectionPhase === "connected" && serverConfigOffersChat(environment.serverConfig)
   );
 }
 
@@ -79,7 +119,7 @@ export function canStartChatOnEnvironment(
 function environmentEligibleForPrimaryChat(
   environment: Pick<ChatEnvironmentCandidate, "connectionPhase" | "serverConfig">,
 ): boolean {
-  if (!environmentOffersChatSetting(environment.serverConfig?.settings)) return false;
+  if (!serverConfigOffersChat(environment.serverConfig)) return false;
   if (environment.connectionPhase === "connected" && environment.serverConfig !== null) {
     return canStartChatOnEnvironment(environment);
   }
@@ -180,7 +220,13 @@ export interface ChatThreadClassificationContext {
   >;
   readonly serverConfigByEnvironmentId: ReadonlyMap<
     EnvironmentId,
-    Pick<ServerConfig, "scratchWorkspaceRoot" | "settings">
+    Pick<ServerConfig, "scratchWorkspaceRoot" | "settings"> & {
+      readonly environment?: {
+        readonly capabilities?: {
+          readonly offerChatSetting?: boolean | undefined;
+        };
+      };
+    }
   >;
   readonly connectedEnvironmentIds: ReadonlySet<EnvironmentId>;
 }
@@ -210,9 +256,7 @@ export function isChatViewThread(
 ): boolean {
   if (!isProjectlessThread(thread, context)) return false;
   if (!context.connectedEnvironmentIds.has(thread.environmentId)) return false;
-  return environmentOffersChatSetting(
-    context.serverConfigByEnvironmentId.get(thread.environmentId)?.settings,
-  );
+  return serverConfigOffersChat(context.serverConfigByEnvironmentId.get(thread.environmentId));
 }
 
 export function isCodeViewThread(
@@ -232,7 +276,7 @@ export function shouldHideScratchProjectInCodeView(
   const serverConfig = context.serverConfigByEnvironmentId.get(project.environmentId);
   if (!isScratchProject(project, serverConfig?.scratchWorkspaceRoot)) return false;
   if (!context.connectedEnvironmentIds.has(project.environmentId)) return false;
-  return environmentOffersChatSetting(serverConfig?.settings);
+  return serverConfigOffersChat(serverConfig);
 }
 
 export function filterChatViewThreads<
