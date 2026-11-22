@@ -165,14 +165,18 @@ export async function serveHost(
         }
         fence();
         try {
-          return peer.send({
-            kind: "stop-reply",
-            id: request.id,
-            status: status(),
-            holdQueue: request.mode === "interrupt",
-          } satisfies PiDurableReply);
-        } finally {
+          return peer.send(
+            {
+              kind: "stop-reply",
+              id: request.id,
+              status: status(),
+              holdQueue: request.mode === "interrupt",
+            } satisfies PiDurableReply,
+            drain,
+          );
+        } catch (cause) {
           drain();
+          throw cause;
         }
       case "attach": {
         if (stopPhase !== undefined) return error("stopping");

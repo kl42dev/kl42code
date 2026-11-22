@@ -68,7 +68,7 @@ export function makeJsonlPeer(socket: NodeNet.Socket) {
   });
 
   return {
-    send(value: unknown) {
+    send(value: unknown, flushed?: () => void) {
       if (failure !== undefined) throw failure;
       const frame = encodeFrame(value);
       if (socket.writableLength + frame.length > MAX_QUEUED_BYTES) {
@@ -76,7 +76,7 @@ export function makeJsonlPeer(socket: NodeNet.Socket) {
         fail(error);
         throw error;
       }
-      socket.write(frame);
+      socket.write(frame, flushed);
     },
     read(signal?: AbortSignal): Promise<unknown> {
       if (signal?.aborted) return Promise.reject(new HostError({ code: "timeout" }));

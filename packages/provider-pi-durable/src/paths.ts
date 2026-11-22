@@ -125,7 +125,9 @@ export function resolveHostPaths(input: HostRootPaths, instanceId: ProviderInsta
 export type HostPaths = ReturnType<typeof resolveHostPaths>;
 
 function checkPrivateTree(parent: string, child: string, create: boolean): boolean {
-  if (!checkDirectory(parent, true, create) || !checkDirectory(child, true, create)) return false;
+  if (!checkDirectory(parent, true, create)) return false;
+  requireLocal(parent);
+  if (!checkDirectory(child, true, create)) return false;
   requireLocal(child);
   return true;
 }
@@ -141,7 +143,7 @@ export function createStorageRoot(paths: HostPaths) {
   }
   if (owner === undefined) {
     // Existing state without its owner cannot be claimed by a differently named instance.
-    if (NodeFS.readdirSync(paths.storageRoot).length > 0) {
+    if (NodeFS.readdirSync(paths.storageRoot).some((name) => name !== "instance-id.tmp")) {
       throw new HostError({ code: "identity-mismatch" });
     }
     writePrivateFile(paths.storageIdentity, paths.instanceId);
@@ -190,7 +192,13 @@ export function readPrivateFile(path: string, limit: number): Buffer | undefined
 export function writePrivateFile(path: string, data: string | Uint8Array): void {
   const existing = statPath(path);
   if (existing !== undefined) assertPrivateFile(existing);
-  const staging = `${path}.${NodeCrypto.randomUUID()}`;
+  // Only the lease holder writes here, so it can replace its predecessor's incomplete staging file.
+  const staging = `${path}.tmp`;
+  const abandoned = statPath(staging);
+  if (abandoned !== undefined) {
+    assertPrivateFile(abandoned);
+    NodeFS.unlinkSync(staging);
+  }
   try {
     NodeFS.writeFileSync(staging, data, { mode: 0o600, flag: "wx", flush: true });
     NodeFS.renameSync(staging, path);

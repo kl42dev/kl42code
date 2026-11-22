@@ -40,8 +40,12 @@ function fixture() {
     }
   > = [];
 
-  function spawn(args: ReadonlyArray<string>, captureOutput = false) {
-    const entry = NodeURL.fileURLToPath(new URL("./hostSupervisor.fixture.ts", import.meta.url));
+  function spawn(
+    args: ReadonlyArray<string>,
+    captureOutput = false,
+    entryPath = "./hostSupervisor.fixture.ts",
+  ) {
+    const entry = NodeURL.fileURLToPath(new URL(entryPath, import.meta.url));
     const child = NodeChildProcess.spawn(process.execPath, [entry, ...args], {
       detached: true,
       cwd: baseDir,
@@ -66,7 +70,12 @@ function fixture() {
   }
 
   function launch(config: HostLaunchInput, variant = "normal") {
-    return Promise.resolve(spawn(["host", JSON.stringify(config), variant]));
+    const input = JSON.stringify(config);
+    return Promise.resolve(
+      variant === "normal"
+        ? spawn([input], false, "../host/main.ts")
+        : spawn(["host", input, variant]),
+    );
   }
 
   return {
@@ -153,6 +162,19 @@ live("recovers a stale lock and socket on the same inode, and fences stale Stops
     await expect(test.supervisor.stop(first.epoch)).rejects.toMatchObject({ code: "stale-epoch" });
     expect(await test.supervisor.stop(next.epoch)).toMatchObject({ state: "accepted" });
     expect(await test.handles[1]?.exit).toMatchObject({ code: 0 });
+  }),
+);
+
+live("recovers an interrupted atomic publication of the storage owner", () =>
+  Effect.promise(async () => {
+    await using test = fixture();
+    const paths = resolveHostPaths(test.paths, instanceId);
+    NodeFS.mkdirSync(paths.storageRoot, { recursive: true, mode: 0o700 });
+    NodeFS.writeFileSync(`${paths.storageIdentity}.tmp`, "partial", { mode: 0o600 });
+    const controller = (await test.supervisor.startOrAttach(start, test.launch))!;
+    expect(NodeFS.readFileSync(paths.storageIdentity, "utf8")).toBe(instanceId);
+    await test.supervisor.stop(controller.epoch);
+    expect(await test.handles[0]?.exit).toMatchObject({ code: 0 });
   }),
 );
 
@@ -260,6 +282,9 @@ live(
         test.launch(input, "busy"),
       ))!;
       const other = makeHostSupervisor(test.paths, instanceId);
+      await controller.detach();
+      const existing = (await other.attachExisting(runtime.pin))!;
+      expect(existing.admission).toBe("existing-work-only");
       const waiting = await other.status(V1_OFFER);
       expect(waiting?.status).toMatchObject({
         phase: "running",
@@ -268,17 +293,17 @@ live(
       await expect(
         other.startOrAttach({ ...start, runtime: nextRuntime }, test.launch),
       ).rejects.toMatchObject({ code: "replacement-blocked" });
-      const result = await other.stop(controller.epoch);
+      const result = await other.stop(existing.epoch);
       expect(result).toMatchObject({
         state: "accepted",
         status: { phase: "stopping", controllerAttached: false },
         holdQueue: true,
       });
       await expect(
-        controller.request({
+        existing.request({
           kind: "session",
           id: "fenced",
-          generation: controller.generation,
+          generation: existing.generation,
           method: "inspect",
         }),
       ).rejects.toMatchObject({ code: "stopping" });
