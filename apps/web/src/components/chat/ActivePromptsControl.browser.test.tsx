@@ -7,9 +7,11 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   ThreadId,
+  ThreadInstructionsReadError,
   type ServerProviderSkill,
   type ThreadInstructionsReadResult,
 } from "@t3tools/contracts";
+import * as Schema from "effect/Schema";
 import { Atom } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
@@ -18,6 +20,7 @@ const environmentId = EnvironmentId.make("env-active-prompts");
 const projectId = ProjectId.make("proj-active-prompts");
 const threadId = ThreadId.make("thread-active-prompts");
 const instanceId = ProviderInstanceId.make("claudeAgent");
+const isThreadInstructionsReadError = Schema.is(ThreadInstructionsReadError);
 
 const instructionText = "# Runtime metadata\n\n  Use the environment for this thread.";
 const instructions = {
@@ -51,6 +54,7 @@ const state = vi.hoisted(() => ({
   catalogAnswer: undefined as
     | { promise: Promise<unknown>; resolve: (value: unknown) => void }
     | undefined,
+  instructionsResponses: [] as Array<ThreadInstructionsReadResult | ThreadInstructionsReadError>,
 }));
 
 function setup(overrides?: {
@@ -99,6 +103,7 @@ function setup(overrides?: {
   state.extraProviders = [];
   state.readSkillCalls = [];
   state.catalogAnswer = undefined;
+  state.instructionsResponses = [];
 }
 
 vi.mock(import("~/state/entities"), () => ({
@@ -193,7 +198,10 @@ vi.mock(import("~/state/server"), (async () => {
       readThreadInstructions: {
         label: "read",
         permissionAtom: () => Atom.make(true),
-        run: () => Effect.succeed(instructions),
+        run: () => {
+          const next = state.instructionsResponses.shift() ?? instructions;
+          return isThreadInstructionsReadError(next) ? Effect.fail(next) : Effect.succeed(next);
+        },
       },
       readActivePromptSkill: "readActivePromptSkill",
       writeActivePromptSkill: "writeActivePromptSkill",
@@ -514,5 +522,20 @@ it("shows T3 instructions in the thread detail pane and clears selection on scop
   await expect.element(t3).toBeVisible();
   await expect
     .element(page.getByRole("heading", { name: "Agent runtime" }))
+    .not.toBeInTheDocument();
+
+  state.instructionsResponses = [
+    new ThreadInstructionsReadError({ threadId, reason: "provider" }),
+    { ...instructions, source: "live-mcp-session" },
+    { ...instructions, source: "future-source" },
+  ];
+  await userEvent.click(t3.getByRole("button", { name: "Refresh" }));
+  await expect.element(t3.getByText("This thread's provider is not available.")).toBeVisible();
+  await userEvent.click(t3.getByRole("button", { name: "Retry" }));
+  await expect.element(t3.getByText("Based on the running session.")).toBeVisible();
+  await userEvent.click(t3.getByRole("button", { name: "Refresh" }));
+  await expect.element(t3.getByText("Based on the running session.")).not.toBeInTheDocument();
+  await expect
+    .element(t3.getByText("Based on settings for the next session."))
     .not.toBeInTheDocument();
 });

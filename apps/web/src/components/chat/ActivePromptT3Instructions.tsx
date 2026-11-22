@@ -1,16 +1,19 @@
-import { useAtomValue } from "@effect/atom-react";
+import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import type { EnvironmentId, ThreadId, ThreadInstructionSection } from "@t3tools/contracts";
 import {
   createThreadInstructionsAtomFamily,
   describeThreadInstruction,
+  describeThreadInstructionsError,
+  describeThreadInstructionsSource,
   formatThreadInstructionSize,
   summarizeThreadInstructions,
   type ThreadInstructionsState,
 } from "@t3tools/client-runtime/thread-instructions";
 import { useGT, useLocale, useMessages } from "gt-react";
-import { ChevronRightIcon } from "lucide-react";
+import { ChevronRightIcon, RefreshCwIcon, RotateCcwIcon } from "lucide-react";
 import { cn } from "~/lib/utils";
 import { serverEnvironment } from "~/state/server";
+import { Button } from "../ui/button";
 import { ScrollArea } from "../ui/scroll-area";
 
 const threadInstructions = createThreadInstructionsAtomFamily(
@@ -23,13 +26,18 @@ export function useThreadInstructions(target: {
   readonly active: boolean;
   readonly capability: boolean;
 }) {
-  return useAtomValue(threadInstructions(target));
+  const atom = threadInstructions(target);
+  return {
+    state: useAtomValue(atom),
+    refresh: useAtomRefresh(atom),
+  };
 }
 
 export function ActivePromptT3Instructions(props: {
   readonly state: ThreadInstructionsState;
   readonly selected: ThreadInstructionSection | null;
   readonly onSelect: (section: ThreadInstructionSection) => void;
+  readonly onRefresh: () => void;
 }) {
   const gt = useGT();
   const resolve = useMessages();
@@ -37,30 +45,52 @@ export function ActivePromptT3Instructions(props: {
   const { state } = props;
   if (state.kind === "hidden") return null;
   const total = state.kind === "ready" ? summarizeThreadInstructions(state.sections) : null;
+  const busy = state.kind === "loading" || (state.kind === "ready" && state.refreshing);
+  const statusText =
+    state.kind === "loading"
+      ? gt("Reading T3 instructions…")
+      : state.kind === "error"
+        ? describeThreadInstructionsError(state.reason, resolve)
+        : describeThreadInstructionsSource(state.source, resolve);
 
   return (
     <section aria-label={gt("T3")} className="mx-2.5 mb-2.5 rounded-lg border bg-muted/30">
       <div className="space-y-1 px-2.5 py-2">
-        <div className="flex flex-wrap items-baseline justify-between gap-x-2">
+        <div className="flex flex-wrap items-center justify-between gap-x-2">
           <h3 className="text-xs font-semibold">{gt("T3")}</h3>
-          {total ? (
-            <p className="text-xs text-muted-foreground tabular-nums">
-              {gt("{count, plural, one {{count} section} other {{count} sections}} · {size}", {
-                count: total.count,
-                size: formatThreadInstructionSize(total.utf8Bytes, locale, resolve),
-              })}
-            </p>
-          ) : null}
+          <div className="flex items-center gap-1">
+            {total ? (
+              <p className="text-xs text-muted-foreground tabular-nums">
+                {gt("{count, plural, one {{count} section} other {{count} sections}} · {size}", {
+                  count: total.count,
+                  size: formatThreadInstructionSize(total.utf8Bytes, locale, resolve),
+                })}
+              </p>
+            ) : null}
+            <Button
+              size="icon-micro"
+              variant="ghost-muted"
+              aria-label={gt("Refresh")}
+              disabled={busy}
+              onClick={props.onRefresh}
+            >
+              <RefreshCwIcon />
+            </Button>
+          </div>
         </div>
-        <p className="text-xs text-muted-foreground" role="status">
-          {state.kind === "loading"
-            ? gt("Reading T3 instructions…")
-            : state.kind === "error"
-              ? gt("Could not read T3 instructions.")
-              : state.source === "live-mcp-session"
-                ? gt("Based on the running session.")
-                : gt("Based on settings for the next session.")}
-        </p>
+        {statusText ? (
+          <p className="text-xs text-muted-foreground" role="status">
+            {statusText}
+          </p>
+        ) : null}
+        {state.kind === "error" ? (
+          <div>
+            <Button size="xs" variant="ghost" onClick={props.onRefresh}>
+              <RotateCcwIcon />
+              {gt("Retry")}
+            </Button>
+          </div>
+        ) : null}
         {total?.count === 0 ? (
           <p className="text-xs text-muted-foreground">
             {gt("No T3 instructions for this thread.")}

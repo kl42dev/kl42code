@@ -259,7 +259,7 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
       : (availableScopes[0] ?? "thread");
 
   const [activeScope, setActiveScope] = useState<ActivePromptsManagerScope>(defaultScope);
-  const instructions = useThreadInstructions({
+  const { state: instructions, refresh: refreshInstructions } = useThreadInstructions({
     environmentId: props.environmentId,
     threadId: props.threadId,
     active: activeScope === "thread",
@@ -1067,6 +1067,7 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
             <ActivePromptT3Instructions
               state={instructions}
               selected={selectedInstruction}
+              onRefresh={refreshInstructions}
               onSelect={(section) => {
                 setInstructionSelection(section);
                 setPanelMode("preview");

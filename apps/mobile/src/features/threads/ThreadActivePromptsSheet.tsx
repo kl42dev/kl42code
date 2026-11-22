@@ -194,7 +194,7 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
       : (availableScopes[0] ?? "thread");
 
   const [activeScope, setActiveScope] = useState<MobileActivePromptsScope>(initialScope);
-  const instructions = useThreadInstructions({
+  const { state: instructions, refresh: refreshInstructions } = useThreadInstructions({
     environmentId: props.environmentId,
     threadId: props.threadId,
     active: activeScope === "thread",
@@ -828,7 +828,11 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
               )}
             </View>
 
-            <ThreadT3Instructions state={instructions} onSelect={setInstructionSelection} />
+            <ThreadT3Instructions
+              state={instructions}
+              onSelect={setInstructionSelection}
+              onRefresh={refreshInstructions}
+            />
 
             <View className="gap-2">
               <Text className="px-1 text-xs font-semibold uppercase text-foreground-muted">

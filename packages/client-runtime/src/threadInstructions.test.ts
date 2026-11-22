@@ -2,6 +2,7 @@ import {
   EnvironmentId,
   ProviderDriverKind,
   ThreadId,
+  ThreadInstructionsReadError,
   type ThreadInstructionsReadResult,
 } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
@@ -15,6 +16,8 @@ import { vi } from "vite-plus/test";
 import {
   createThreadInstructionsAtomFamily,
   describeThreadInstruction,
+  describeThreadInstructionsError,
+  describeThreadInstructionsSource,
   formatThreadInstructionSize,
   summarizeThreadInstructions,
   type ThreadInstructionsState,
@@ -50,7 +53,9 @@ function settledState(
   atom: Atom.Atom<ThreadInstructionsState>,
 ) {
   return AtomRegistry.toStream(registry, atom).pipe(
-    Stream.filter((state) => state.kind === "ready" || state.kind === "error"),
+    Stream.filter(
+      (state) => (state.kind === "ready" && !state.refreshing) || state.kind === "error",
+    ),
     Stream.runHead,
   );
 }
@@ -86,6 +91,7 @@ describe("thread instructions", () => {
           kind: "ready",
           source: "resolved-settings",
           sections: answer.sections,
+          refreshing: false,
         }),
       );
       expect(summarizeThreadInstructions(answer.sections)).toEqual({ count: 2, utf8Bytes: 21 });
@@ -105,6 +111,7 @@ describe("thread instructions", () => {
       });
       const atom = instructions(target);
       expect(registry.get(atom)).toEqual({ kind: "hidden" });
+      registry.refresh(atom);
       registry.set(allowed, true);
       expect(registry.get(instructions({ ...target, active: false }))).toEqual({ kind: "hidden" });
       expect(registry.get(instructions({ ...target, threadId: undefined }))).toEqual({
@@ -121,30 +128,132 @@ describe("thread instructions", () => {
     }),
   );
 
-  it.effect("distinguishes a successful empty answer from a failed read", () =>
+  it.effect(
+    "distinguishes a successful empty answer from a failed read and preserves error reasons",
+    () =>
+      Effect.gen(function* () {
+        const registry = yield* makeRegistry;
+        const permissionAtom = () => Atom.make(true);
+        const empty = createThreadInstructionsAtomFamily({
+          label: "read",
+          permissionAtom,
+          run: () => Effect.succeed({ ...answer, source: "live-mcp-session", sections: [] }),
+        });
+        const failedGeneric = createThreadInstructionsAtomFamily({
+          label: "read",
+          permissionAtom,
+          run: () => Effect.fail("offline"),
+        });
+        expect(yield* settledState(registry, empty(target))).toEqual(
+          Option.some({
+            kind: "ready",
+            source: "live-mcp-session",
+            sections: [],
+            refreshing: false,
+          }),
+        );
+        expect(yield* settledState(registry, failedGeneric(target))).toEqual(
+          Option.some({ kind: "error", reason: null }),
+        );
+        for (const reason of ["thread", "provider", "workspace"] as const) {
+          const failedTyped = createThreadInstructionsAtomFamily({
+            label: "read",
+            permissionAtom,
+            run: () => Effect.fail(new ThreadInstructionsReadError({ threadId, reason })),
+          });
+          expect(yield* settledState(registry, failedTyped(target))).toEqual(
+            Option.some({ kind: "error", reason }),
+          );
+        }
+      }),
+  );
+
+  it.effect("retries after a failed read and refreshes a loaded answer on demand", () =>
     Effect.gen(function* () {
       const registry = yield* makeRegistry;
-      const permissionAtom = () => Atom.make(true);
-      const empty = createThreadInstructionsAtomFamily({
+      const first = yield* Deferred.make<
+        ThreadInstructionsReadResult,
+        ThreadInstructionsReadError
+      >();
+      const second = yield* Deferred.make<
+        ThreadInstructionsReadResult,
+        ThreadInstructionsReadError
+      >();
+      const third = yield* Deferred.make<
+        ThreadInstructionsReadResult,
+        ThreadInstructionsReadError
+      >();
+      const replies = [first, second, third];
+      const run = vi.fn(() => Deferred.await(replies.shift()!));
+      const instructions = createThreadInstructionsAtomFamily({
         label: "read",
-        permissionAtom,
-        run: () => Effect.succeed({ ...answer, source: "live-mcp-session", sections: [] }),
+        permissionAtom: () => Atom.make(true),
+        run,
       });
-      const failed = createThreadInstructionsAtomFamily({
-        label: "read",
-        permissionAtom,
-        run: () => Effect.fail("offline"),
+      const atom = instructions(target);
+      yield* AtomRegistry.mount(registry, atom);
+      expect(registry.get(atom)).toEqual({ kind: "loading" });
+
+      yield* Deferred.fail(
+        first,
+        new ThreadInstructionsReadError({ threadId, reason: "provider" }),
+      );
+      expect(yield* settledState(registry, atom)).toEqual(
+        Option.some({ kind: "error", reason: "provider" }),
+      );
+
+      registry.refresh(atom);
+      expect(registry.get(atom)).toEqual({ kind: "loading" });
+      yield* Deferred.succeed(second, answer);
+      expect(yield* settledState(registry, atom)).toEqual(
+        Option.some({
+          kind: "ready",
+          source: "resolved-settings",
+          sections: answer.sections,
+          refreshing: false,
+        }),
+      );
+
+      registry.refresh(atom);
+      expect(registry.get(atom)).toEqual({
+        kind: "ready",
+        source: "resolved-settings",
+        sections: answer.sections,
+        refreshing: true,
       });
-      expect(yield* settledState(registry, empty(target))).toEqual(
+      const updated = { ...answer, source: "live-mcp-session", sections: [answer.sections[0]!] };
+      yield* Deferred.succeed(third, updated);
+      expect(yield* settledState(registry, atom)).toEqual(
         Option.some({
           kind: "ready",
           source: "live-mcp-session",
-          sections: [],
+          sections: updated.sections,
+          refreshing: false,
         }),
       );
-      expect(yield* settledState(registry, failed(target))).toEqual(Option.some({ kind: "error" }));
+      expect(run).toHaveBeenCalledTimes(3);
     }),
   );
+
+  it("maps known sources and error reasons and omits unknown sources", () => {
+    expect(describeThreadInstructionsSource("live-mcp-session")).toBe(
+      "Based on the running session.",
+    );
+    expect(describeThreadInstructionsSource("resolved-settings")).toBe(
+      "Based on settings for the next session.",
+    );
+    expect(describeThreadInstructionsSource("future-source")).toBeNull();
+    expect(describeThreadInstructionsSource("constructor")).toBeNull();
+
+    expect(describeThreadInstructionsError("thread")).toBe("This thread is not available.");
+    expect(describeThreadInstructionsError("provider")).toBe(
+      "This thread's provider is not available.",
+    );
+    expect(describeThreadInstructionsError("workspace")).toBe(
+      "This thread's workspace is not available.",
+    );
+    expect(describeThreadInstructionsError(null)).toBe("Could not read T3 instructions.");
+  });
 
   it("preserves unknown labels and surfaces the substantive inclusion reason", () => {
     expect(

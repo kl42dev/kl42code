@@ -1,8 +1,10 @@
-import { useAtomValue } from "@effect/atom-react";
+import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import type { EnvironmentId, ThreadId, ThreadInstructionSection } from "@t3tools/contracts";
 import {
   createThreadInstructionsAtomFamily,
   describeThreadInstruction,
+  describeThreadInstructionsError,
+  describeThreadInstructionsSource,
   formatThreadInstructionSize,
   summarizeThreadInstructions,
   type ThreadInstructionsState,
@@ -24,12 +26,17 @@ export function useThreadInstructions(target: {
   readonly active: boolean;
   readonly capability: boolean;
 }) {
-  return useAtomValue(threadInstructions(target));
+  const atom = threadInstructions(target);
+  return {
+    state: useAtomValue(atom),
+    refresh: useAtomRefresh(atom),
+  };
 }
 
 export function ThreadT3Instructions(props: {
   readonly state: ThreadInstructionsState;
   readonly onSelect: (section: ThreadInstructionSection) => void;
+  readonly onRefresh: () => void;
 }) {
   const gt = useGT();
   const resolve = useMessages();
@@ -37,32 +44,44 @@ export function ThreadT3Instructions(props: {
   const { state } = props;
   if (state.kind === "hidden") return null;
   const total = state.kind === "ready" ? summarizeThreadInstructions(state.sections) : null;
+  const busy = state.kind === "loading" || (state.kind === "ready" && state.refreshing);
+  const statusText =
+    state.kind === "loading"
+      ? gt("Reading T3 instructions…")
+      : state.kind === "error"
+        ? describeThreadInstructionsError(state.reason, resolve)
+        : describeThreadInstructionsSource(state.source, resolve);
 
   return (
     <View className="rounded-xl border border-border bg-card-alt">
       <View className="gap-1 px-3.5 py-2.5">
-        <View className="flex-row flex-wrap items-baseline justify-between gap-x-2">
+        <View className="flex-row flex-wrap items-center justify-between gap-x-2">
           <Text accessibilityRole="header" className="text-sm font-semibold text-foreground">
             {gt("T3")}
           </Text>
-          {total ? (
-            <Text className="text-xs text-foreground-muted">
-              {gt("{count, plural, one {{count} section} other {{count} sections}} · {size}", {
-                count: total.count,
-                size: formatThreadInstructionSize(total.utf8Bytes, locale, resolve),
-              })}
-            </Text>
-          ) : null}
+          <View className="flex-row items-center gap-1">
+            {total ? (
+              <Text className="text-xs text-foreground-muted">
+                {gt("{count, plural, one {{count} section} other {{count} sections}} · {size}", {
+                  count: total.count,
+                  size: formatThreadInstructionSize(total.utf8Bytes, locale, resolve),
+                })}
+              </Text>
+            ) : null}
+            <Button
+              size="compact"
+              tone="text"
+              disabled={busy}
+              label={state.kind === "error" ? gt("Retry") : gt("Refresh")}
+              onPress={props.onRefresh}
+            />
+          </View>
         </View>
-        <Text accessibilityLiveRegion="polite" className="text-xs text-foreground-muted">
-          {state.kind === "loading"
-            ? gt("Reading T3 instructions…")
-            : state.kind === "error"
-              ? gt("Could not read T3 instructions.")
-              : state.source === "live-mcp-session"
-                ? gt("Based on the running session.")
-                : gt("Based on settings for the next session.")}
-        </Text>
+        {statusText ? (
+          <Text accessibilityLiveRegion="polite" className="text-xs text-foreground-muted">
+            {statusText}
+          </Text>
+        ) : null}
         {total?.count === 0 ? (
           <Text className="text-xs text-foreground-muted">
             {gt("No T3 instructions for this thread.")}

@@ -1,10 +1,14 @@
-import type {
-  EnvironmentId,
-  ThreadId,
-  ThreadInstructionSection,
-  ThreadInstructionsReadResult,
+import {
+  type EnvironmentId,
+  type ThreadId,
+  type ThreadInstructionSection,
+  ThreadInstructionsReadError,
+  type ThreadInstructionsReadResult,
 } from "@t3tools/contracts";
-import { AsyncResult, Atom } from "effect/reactivity";
+import * as Cause from "effect/Cause";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import { Atom } from "effect/reactivity";
 import { mFallback, msg } from "gt-i18n";
 import type { MFunctionType } from "gt-i18n/types";
 import type { AtomCommand } from "./state/runtime.ts";
@@ -105,14 +109,53 @@ export function describeThreadInstruction(
   };
 }
 
+type ThreadInstructionsErrorReason = ThreadInstructionsReadError["reason"];
+
+const sourceLabels: Readonly<Record<string, string>> = {
+  "live-mcp-session": msg("Based on the running session."),
+  "resolved-settings": msg("Based on settings for the next session."),
+};
+
+const errorLabels: Readonly<Record<ThreadInstructionsErrorReason, string>> = {
+  thread: msg("This thread is not available."),
+  provider: msg("This thread's provider is not available."),
+  workspace: msg("This thread's workspace is not available."),
+};
+
+const genericErrorLabel = msg("Could not read T3 instructions.");
+
+const isThreadInstructionsReadError = Schema.is(ThreadInstructionsReadError);
+
+function readErrorReason(cause: Cause.Cause<unknown>): ThreadInstructionsErrorReason | null {
+  const error = Option.getOrNull(Cause.findErrorOption(cause));
+  return isThreadInstructionsReadError(error) ? error.reason : null;
+}
+
+export function describeThreadInstructionsSource(
+  source: string,
+  resolve: MFunctionType = mFallback,
+): string | null {
+  return Object.hasOwn(sourceLabels, source) ? resolve(sourceLabels[source]!) : null;
+}
+
+export function describeThreadInstructionsError(
+  reason: ThreadInstructionsErrorReason | null,
+  resolve: MFunctionType = mFallback,
+): string {
+  return reason !== null && Object.hasOwn(errorLabels, reason)
+    ? resolve(errorLabels[reason])
+    : resolve(genericErrorLabel);
+}
+
 export type ThreadInstructionsState =
   | { readonly kind: "hidden" }
   | { readonly kind: "loading" }
-  | { readonly kind: "error" }
+  | { readonly kind: "error"; readonly reason: ThreadInstructionsErrorReason | null }
   | {
       readonly kind: "ready";
       readonly source: ThreadInstructionsReadResult["source"];
       readonly sections: ReadonlyArray<ThreadInstructionSection>;
+      readonly refreshing: boolean;
     };
 
 const HIDDEN: ThreadInstructionsState = { kind: "hidden" };
@@ -131,18 +174,27 @@ export function createThreadInstructionsAtomFamily<E>(
     const read = Atom.make((get) =>
       command.run(get.registry, { environmentId, input: { threadId } }),
     );
-    return Atom.make((get): ThreadInstructionsState => {
-      if (!get(permission)) return HIDDEN;
-      return AsyncResult.match(get(read), {
-        onInitial: () => ({ kind: "loading" }),
-        onFailure: () => ({ kind: "error" }),
-        onSuccess: ({ value }) => ({
+    return Atom.readable(
+      (get): ThreadInstructionsState => {
+        if (!get(permission)) return HIDDEN;
+        const result = get(read);
+        if (result._tag === "Initial" || (result._tag === "Failure" && result.waiting)) {
+          return { kind: "loading" };
+        }
+        if (result._tag === "Failure") {
+          return { kind: "error", reason: readErrorReason(result.cause) };
+        }
+        return {
           kind: "ready",
-          source: value.source,
-          sections: value.sections,
-        }),
-      });
-    }).pipe(Atom.withLabel("thread-instructions:read"));
+          source: result.value.source,
+          sections: result.value.sections,
+          refreshing: result.waiting,
+        };
+      },
+      (refresh) => {
+        refresh(read);
+      },
+    ).pipe(Atom.withLabel("thread-instructions:read"));
   });
 
   return (target: {
