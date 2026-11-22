@@ -1,5 +1,10 @@
 import { resolveManagedCodexHomeLayout } from "./CodexManagedHome.ts";
-import { CodexSettings, ProviderSetupError, type ProviderInstanceId } from "@t3tools/contracts";
+import {
+  CodexSettings,
+  ProviderSetupError,
+  type ProviderInstanceId,
+  type ProviderInstanceEnvironment,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -11,6 +16,7 @@ import { resolveSelfInvocation, selfInvocationArgs } from "@t3tools/shared/nodeR
 import * as CodexInstallation from "./CodexInstallation.ts";
 import { makeCodexChatGptAuth } from "./CodexChatGptAuth.ts";
 import { COMMAND_TIMEOUT_MS } from "./CodexManagedTokenProtocol.ts";
+import { mergeProviderProcessEnvironment } from "./providerProcessEnvironment.ts";
 import { materializeCodexShadowHome } from "./Drivers/CodexHomeLayout.ts";
 
 export interface CodexEffectiveRuntime {
@@ -34,7 +40,8 @@ const managedCodexLaunchArgs = (command: string, args: ReadonlyArray<string>) =>
 export const makeCodexManagedRuntime = Effect.fn("makeCodexManagedRuntime")(function* (options: {
   readonly instanceId: ProviderInstanceId;
   readonly enabled: boolean;
-  readonly environment: NodeJS.ProcessEnv;
+  readonly instanceEnvironment?: ProviderInstanceEnvironment | undefined;
+  readonly environment?: NodeJS.ProcessEnv;
   readonly config: CodexSettings;
 }) {
   const installation = yield* CodexInstallation.CodexInstallation;
@@ -58,6 +65,12 @@ export const makeCodexManagedRuntime = Effect.fn("makeCodexManagedRuntime")(func
     options.config,
   );
   const homePath = homeLayout.effectiveHomePath ?? homeLayout.sharedHomePath;
+  const processEnvironment = yield* mergeProviderProcessEnvironment(
+    "codex",
+    { ...options.config, setupMode: "managed" },
+    options.instanceEnvironment,
+    options.environment,
+  );
   const resolve = Effect.gen(function* () {
     // Establish renewal availability before auth.access can consume a refresh token.
     const endpoint = yield* broker.endpoint.pipe(
@@ -113,15 +126,7 @@ export const makeCodexManagedRuntime = Effect.fn("makeCodexManagedRuntime")(func
           }),
       ),
     );
-    // Ambient CLI overrides cannot redirect a T3-owned token to a different provider.
-    const environment: NodeJS.ProcessEnv = {
-      ...options.environment,
-      CODEX_HOME: homePath,
-    };
-    delete environment.ACCESS_TOKEN;
-    delete environment.T3CODE_CODEX_LAUNCH_ARGS;
-    delete environment.OPENAI_API_KEY;
-    delete environment.OPENAI_BASE_URL;
+    const environment: NodeJS.ProcessEnv = { ...processEnvironment, CODEX_HOME: homePath };
     return {
       config: decodeSettings({
         enabled: options.enabled,
