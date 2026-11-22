@@ -1342,28 +1342,32 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
     }
   });
 
-  const enrichProcessExitWithStderr = (
+  const enrichTerminationWithStderr = (
     error: EffectAcpErrors.AcpError,
-  ): Effect.Effect<EffectAcpErrors.AcpError> =>
-    error._tag !== "AcpProcessExitedError" || (error.stderr?.trim().length ?? 0) > 0
-      ? Effect.succeed(error)
-      : Deferred.await(stderrDrained).pipe(
-          Effect.timeout("250 millis"),
-          Effect.ignore,
-          Effect.andThen(Ref.get(stderrTailRef)),
-          Effect.map((tail) => {
-            const stderr = sanitizeAcpStderrExcerpt(tail, homeDirectory);
-            return stderr.length === 0
-              ? error
-              : new EffectAcpErrors.AcpProcessExitedError({
-                  ...(error.code !== undefined ? { code: error.code } : {}),
-                  ...(error.signal !== undefined ? { signal: error.signal } : {}),
-                  ...(error.pid !== undefined ? { pid: error.pid } : {}),
-                  stderr,
-                  ...(error.cause !== undefined ? { cause: error.cause } : {}),
-                });
-          }),
-        );
+  ): Effect.Effect<EffectAcpErrors.AcpError> => {
+    if (
+      (error._tag !== "AcpProcessExitedError" &&
+        (error._tag !== "AcpTransportError" ||
+          error.operation === undefined ||
+          error.operation === "call-rpc")) ||
+      error.stderr?.trim()
+    ) {
+      return Effect.succeed(error);
+    }
+    return Deferred.await(stderrDrained).pipe(
+      Effect.timeout("250 millis"),
+      withWallClock,
+      Effect.ignore,
+      Effect.andThen(Ref.get(stderrTailRef)),
+      Effect.map((tail) => {
+        const stderr = sanitizeAcpStderrExcerpt(tail, homeDirectory);
+        if (stderr.length === 0) return error;
+        return error._tag === "AcpProcessExitedError"
+          ? new EffectAcpErrors.AcpProcessExitedError({ ...error, cause: error.cause, stderr })
+          : new EffectAcpErrors.AcpTransportError({ ...error, cause: error.cause, stderr });
+      }),
+    );
+  };
 
   const recordTermination = Effect.fn("AcpSessionRuntime.recordTermination")(function* (
     error: EffectAcpErrors.AcpError,
@@ -1371,7 +1375,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
     if (yield* Ref.get(stoppingRef)) {
       return;
     }
-    const enriched = yield* enrichProcessExitWithStderr(error);
+    const enriched = yield* enrichTerminationWithStderr(error);
     const firstTermination = yield* Ref.modify(terminationErrorRef, (current) =>
       Option.isSome(current)
         ? ([false, current] as const)
@@ -1407,8 +1411,16 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
     logRequest({ method, payload, status: "started" }).pipe(
       Effect.flatMap(() =>
         (options.onStderr ? Effect.raceFirst(effect, Deferred.await(stderrFailure)) : effect).pipe(
+          // Closing a failed ACP connection can interrupt the pending RPC before it receives the error.
+          Effect.catchCauseIf(Cause.hasInterruptsOnly, (cause) =>
+            Ref.get(terminationErrorRef).pipe(
+              Effect.flatMap((terminal) =>
+                Option.isSome(terminal) ? Effect.fail(terminal.value) : Effect.failCause(cause),
+              ),
+            ),
+          ),
           Effect.catch((error) =>
-            enrichProcessExitWithStderr(error).pipe(Effect.flatMap(Effect.fail)),
+            enrichTerminationWithStderr(error).pipe(Effect.flatMap(Effect.fail)),
           ),
           Effect.tap((result) =>
             logRequest({
