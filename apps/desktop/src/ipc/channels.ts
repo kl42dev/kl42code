@@ -68,6 +68,7 @@ export const SET_WS_CONNECT_SESSION_CHANNEL = "desktop:set-ws-connect-session";
 export const FORGET_WS_CONNECT_SESSION_CHANNEL = "desktop:forget-ws-connect-session";
 export const GET_WS_CONNECT_URL_CHANNEL = "desktop:get-ws-connect-url";
 export const SET_WS_CONNECT_URL_CHANNEL = "desktop:set-ws-connect-url";
+export const WS_CONNECT_URL_CHANGED_CHANNEL = "desktop:ws-connect-url-changed";
 export const DISCOVER_SSH_HOSTS_CHANNEL = "desktop:discover-ssh-hosts";
 export const RESOLVE_SSH_HOST_CHANNEL = "desktop:resolve-ssh-host";
 export const ENSURE_SSH_ENVIRONMENT_CHANNEL = "desktop:ensure-ssh-environment";

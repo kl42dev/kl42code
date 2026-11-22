@@ -5,8 +5,11 @@ import { DesktopWsConnectUrlSettings } from "@t3tools/contracts/wsConnectAuth";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
 
 import * as DesktopConfig from "../app/DesktopConfig.ts";
@@ -127,6 +130,66 @@ describe("DesktopSettings", () => {
         }),
         { wsConnectUrl: "https://ENV.example.test/" },
       ),
+  );
+
+  it.effect.each(["regular", "symlinked"])(
+    "observes another desktop instance's relay address saves and clears through a %s settings file",
+    (file) =>
+      withSettings(
+        Effect.gen(function* () {
+          const environment = yield* DesktopEnvironment.DesktopEnvironment;
+          if (file === "symlinked") {
+            const fs = yield* FileSystem.FileSystem;
+            const path = yield* Path.Path;
+            const target = path.join(environment.baseDir, "linked-settings.json");
+            yield* fs.makeDirectory(environment.stateDir, { recursive: true });
+            yield* fs.writeFileString(target, "{}\n");
+            yield* fs.symlink(target, environment.desktopSettingsPath);
+          }
+
+          const settings = yield* DesktopAppSettings.DesktopAppSettings;
+          const writer = yield* DesktopAppSettings.make;
+          yield* settings.load;
+          yield* writer.load;
+          const updates = yield* Queue.unbounded<string | null>();
+          yield* settings.wsConnectUrlChanges.pipe(
+            Stream.runForEach((value) => Queue.offer(updates, value)),
+            Effect.forkScoped,
+          );
+          assert.isNull(yield* Queue.take(updates));
+
+          const address = "https://other-window.example.test";
+          assert.isTrue(yield* writer.setWsConnectUrl(address));
+          assert.equal(yield* Queue.take(updates), address);
+          assert.equal(
+            (yield* decodeWsConnectUrlSettings(yield* getWsConnectUrl.handler())).override,
+            address,
+          );
+
+          assert.isTrue(yield* writer.setWsConnectUrl(null));
+          assert.isNull(yield* Queue.take(updates));
+          assert.isNull((yield* settings.get).wsConnectUrl);
+        }),
+      ),
+  );
+
+  it.effect("keeps another desktop instance's relay address when saving a different setting", () =>
+    withSettings(
+      Effect.gen(function* () {
+        const settings = yield* DesktopAppSettings.DesktopAppSettings;
+        const writer = yield* DesktopAppSettings.make;
+        yield* settings.load;
+        yield* writer.load;
+        const address = "https://other-window.example.test";
+
+        assert.isTrue(yield* writer.setWsConnectUrl(address));
+        yield* settings.setAppIcon("glass");
+
+        const persisted = yield* writer.load;
+        assert.equal(persisted.wsConnectUrl, address);
+        assert.equal(persisted.appIcon, "glass");
+      }),
+    ),
   );
 
   it.effect("records one bounds operation span with its input attributes", () =>

@@ -1,13 +1,16 @@
 import {
   createWsConnectAddressController,
   createWsConnectSessionController,
+  managedRelaySessionAtom,
   wsConnectAccountAtom,
   wsConnectAddressAtom,
   wsConnectOriginAtom,
 } from "@t3tools/client-runtime/relay";
+import { getConnectRegistryStore } from "@t3tools/client-runtime/state/connectRegistry";
 import type { DesktopBridge } from "@t3tools/contracts";
+import { WS_CONNECT_AUTH_PATHS } from "@t3tools/contracts/wsConnectAuth";
 import { AtomRegistry } from "effect/reactivity";
-import { describe, expect, it, vi } from "vite-plus/test";
+import { assert, describe, expect, it, vi } from "vite-plus/test";
 
 import {
   createDesktopWsConnectSessionStorage,
@@ -16,6 +19,13 @@ import {
 
 const origin = "https://connect.example.test";
 const validToken = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG";
+const account = {
+  userId: "de77443d-b1c9-49a7-80cd-60a18e01c351",
+  username: "admin",
+  role: "admin",
+};
+const signInResponse = () =>
+  Response.json({ account, accessToken: validToken, expiresAt: "2030-01-01T00:10:00.000Z" });
 
 describe("WS Connect address", () => {
   it.each([
@@ -31,14 +41,14 @@ describe("WS Connect address", () => {
         Response.json({ wsConnectUrl: runtimeDefault }),
       );
       const storage = createWebWsConnectAddressStorage(
-        {
+        Object.assign(new EventTarget(), {
           location,
           localStorage: {
-            getItem: (key) => values.get(key) ?? null,
-            setItem: (key, value) => values.set(key, value),
-            removeItem: (key) => values.delete(key),
+            getItem: (key: string) => values.get(key) ?? null,
+            setItem: (key: string, value: string) => values.set(key, value),
+            removeItem: (key: string) => values.delete(key),
           },
-        },
+        }),
         fetch,
       );
       const registry = AtomRegistry.make();
@@ -72,17 +82,7 @@ describe("WS Connect address", () => {
       const registry = AtomRegistry.make();
       const fetch = vi
         .fn<typeof globalThis.fetch>()
-        .mockResolvedValueOnce(
-          Response.json({
-            account: {
-              userId: "de77443d-b1c9-49a7-80cd-60a18e01c351",
-              username: "admin",
-              role: "admin",
-            },
-            accessToken: validToken,
-            expiresAt: "2030-01-01T00:10:00.000Z",
-          }),
-        )
+        .mockResolvedValueOnce(signInResponse())
         .mockResolvedValueOnce(new Response(null, { status: 204 }));
       const session = createWsConnectSessionController({ registry, fetch });
       const save = vi.fn(async (_value: string | null) => {});
@@ -122,6 +122,101 @@ describe("WS Connect address", () => {
         `${origin}/v1/ws-connect/auth/logout`,
       ]);
     } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("follows another tab's relay address and drops the old session and its work", async () => {
+    const key = "t3code.wsConnectUrl";
+    const next = "https://next.example.test";
+    const fallback = "https://default.example.test";
+    const values = new Map([[key, origin]]);
+    const localStorage = {
+      getItem: (name: string) => values.get(name) ?? null,
+      setItem: (name: string, value: string) => values.set(name, value),
+      removeItem: (name: string) => values.delete(name),
+    };
+    const page = Object.assign(new EventTarget(), {
+      location: new URL("https://app.t3.codes"),
+      localStorage,
+    });
+    const notify = (key: string | null, storageArea = localStorage) =>
+      page.dispatchEvent(Object.assign(new Event("storage"), { key, storageArea }));
+    const pendingUsers = Promise.withResolvers<Response>();
+    const usersRequested = Promise.withResolvers<void>();
+    const paths = WS_CONNECT_AUTH_PATHS;
+    const fetch = vi.fn<typeof globalThis.fetch>().mockImplementation(async (input) => {
+      const { pathname } = new URL(String(input));
+      if (pathname === paths.login) return signInResponse();
+      if (pathname === paths.users) {
+        usersRequested.resolve();
+        return pendingUsers.promise;
+      }
+      return new Response(null, { status: 204 });
+    });
+    const registry = AtomRegistry.make();
+    const session = createWsConnectSessionController({ registry, fetch });
+    const settings = createWsConnectAddressController({
+      registry,
+      session,
+      buildDefault: fallback,
+      storage: createWebWsConnectAddressStorage(page, fetch),
+    });
+    vi.useFakeTimers({ now: new Date("2030-01-01T00:00:00.000Z") });
+    try {
+      await settings.load();
+      await session.signIn({ username: "admin", password: "fixture-password" });
+      const managed = registry.get(managedRelaySessionAtom);
+      assert(managed?.kind === "ws-connect");
+      const store = getConnectRegistryStore(registry);
+      const pageSnapshot = { items: [], nextCursor: null };
+      store.patchActiveSlot(
+        { id: managed.accountId, origin, teamAdmin: true, lifetime: managed.registryLifetime! },
+        "private",
+        { projects: pageSnapshot, packages: pageSnapshot },
+      );
+      const users = session.listUsers();
+      const decision = Promise.withResolvers<boolean>();
+      const pendingChange = settings.change("https://draft.example.test", () => decision.promise);
+      try {
+        await usersRequested.promise;
+        localStorage.setItem(key, next);
+        notify("unrelated-setting");
+        notify(null, { ...localStorage });
+        expect(registry.get(wsConnectOriginAtom)).toBe(origin);
+        expect(registry.get(managedRelaySessionAtom) === managed).toBe(true);
+        expect(registry.get(wsConnectAccountAtom).pending).toBe("listUsers");
+        expect(store.getSpaceSnapshot("private").projects).toEqual(pageSnapshot);
+
+        notify(key);
+        expect(registry.get(wsConnectOriginAtom)).toBe(next);
+        expect(registry.get(wsConnectAddressAtom)).toMatchObject({ override: next, origin: next });
+        expect(registry.get(managedRelaySessionAtom)).toBeNull();
+        expect(registry.get(wsConnectAccountAtom)).toMatchObject({ account: null, pending: null });
+        expect(store.getSpaceSnapshot("private")).toMatchObject({ projects: null, packages: null });
+      } finally {
+        decision.resolve(true);
+        pendingUsers.resolve(Response.json({ users: [] }));
+        await users;
+      }
+      expect(await pendingChange).toBe("cancelled");
+      expect(localStorage.getItem(key)).toBe(next);
+      expect(registry.get(wsConnectAccountAtom).users).toBeNull();
+      expect(fetch.mock.calls.map(([url]) => String(url))).toEqual([
+        `${origin}${paths.login}`,
+        `${origin}${paths.users}`,
+        `${origin}${paths.logout}`,
+      ]);
+
+      localStorage.removeItem(key);
+      notify(null);
+      expect(registry.get(wsConnectAddressAtom)).toMatchObject({
+        override: null,
+        origin: fallback,
+      });
+    } finally {
+      await session.setOrigin(null);
+      registry.dispose();
       vi.useRealTimers();
     }
   });
@@ -180,16 +275,7 @@ describe("createDesktopWsConnectSessionStorage", () => {
   it("keeps a sign-in for this launch when the desktop bridge refuses the save", async () => {
     vi.useFakeTimers({ now: new Date("2030-01-01T00:00:00.000Z") });
     const registry = AtomRegistry.make();
-    const account = {
-      userId: "de77443d-b1c9-49a7-80cd-60a18e01c351",
-      username: "admin",
-      role: "admin",
-    };
-    const fetch = vi
-      .fn<typeof globalThis.fetch>()
-      .mockResolvedValueOnce(
-        Response.json({ accessToken: validToken, account, expiresAt: "2030-01-01T00:10:00.000Z" }),
-      );
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(signInResponse());
     const storage = createDesktopWsConnectSessionStorage({
       getWsConnectSession: async () => ({ status: "ready", token: null }),
       setWsConnectSession: async () => "launchOnly",

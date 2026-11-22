@@ -33,15 +33,28 @@ export function createWsConnectAddressController(input: {
   readonly storage: {
     readonly load: () => Promise<AddressDefaults>;
     readonly save: (override: string | null) => Promise<void>;
+    readonly subscribe?: (onChange: (override: string | null) => void) => void;
   };
 }) {
   let loading: Promise<void> | undefined;
   let changing = false;
+  const apply = (settings: WsConnectAddressSettings) => {
+    const cleared = input.session.setOrigin(settings.origin);
+    input.registry.set(wsConnectAddressAtom, settings);
+    return cleared;
+  };
+  const syncOverride = (rawOverride: string | null) => {
+    const current = input.registry.get(wsConnectAddressAtom);
+    const override = normalizeWsConnectUrl(rawOverride ?? "");
+    if (current && override !== current.override) {
+      void apply(addressSettings(override, current.fallback));
+    }
+  };
   const load = () =>
     (loading ??= Promise.resolve()
       .then(input.storage.load)
       .catch(() => ({ override: null, runtimeDefault: null }))
-      .then(async ({ override, runtimeDefault }) => {
+      .then(({ override, runtimeDefault }) => {
         const configured = normalizeWsConnectUrl(runtimeDefault ?? "");
         const built = normalizeWsConnectUrl(input.buildDefault ?? "");
         const settings = addressSettings(
@@ -52,8 +65,9 @@ export function createWsConnectAddressController(input: {
               ? { origin: built, source: "build" }
               : null,
         );
-        await input.session.setOrigin(settings.origin);
-        input.registry.set(wsConnectAddressAtom, settings);
+        const applied = apply(settings);
+        input.storage.subscribe?.(syncOverride);
+        return applied;
       }));
 
   return {
@@ -77,10 +91,9 @@ export function createWsConnectAddressController(input: {
         ) {
           return "cancelled";
         }
+        if (input.registry.get(wsConnectAddressAtom) !== current) return "cancelled";
         await input.storage.save(override);
-        const cleared = input.session.setOrigin(updated.origin);
-        input.registry.set(wsConnectAddressAtom, updated);
-        await cleared;
+        await apply(updated);
         return "saved";
       } catch {
         return "failed";

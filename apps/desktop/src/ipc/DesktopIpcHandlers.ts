@@ -13,6 +13,7 @@ import { getClientSettings, setClientSettings } from "./methods/clientSettings.t
 import { getConnectionCatalog, setConnectionCatalog } from "./methods/connectionCatalog.ts";
 import {
   forgetWsConnectSession,
+  forwardWsConnectUrlChanges,
   getWsConnectSession,
   getWsConnectUrl,
   setWsConnectSession,
@@ -131,6 +132,7 @@ export const installDesktopIpcHandlers = Effect.fn("desktop.ipc.installHandlers"
   yield* ipc.handle(getConnectionCatalog);
   yield* ipc.handleSync(getWsConnectUrl);
   yield* ipc.handle(setWsConnectUrl);
+  yield* forwardWsConnectUrlChanges();
   yield* ipc.handle(getWsConnectSession);
   yield* ipc.handle(setWsConnectSession);
   yield* ipc.handle(forgetWsConnectSession);

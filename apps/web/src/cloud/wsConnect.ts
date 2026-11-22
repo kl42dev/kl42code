@@ -47,30 +47,38 @@ export function createWebWsConnectAddressStorage(
     | {
         readonly location: Pick<Location, "origin" | "protocol">;
         readonly localStorage: Pick<Storage, "getItem" | "setItem" | "removeItem">;
-        readonly desktopBridge?: Pick<DesktopBridge, "getWsConnectUrl" | "setWsConnectUrl">;
+        readonly addEventListener: EventTarget["addEventListener"];
+        readonly desktopBridge?: Pick<
+          DesktopBridge,
+          "getWsConnectUrl" | "setWsConnectUrl" | "onWsConnectUrlChanged"
+        >;
       }
     | undefined,
   fetch: typeof globalThis.fetch,
 ) {
   const bridge = page?.desktopBridge;
   const desktop = bridge?.getWsConnectUrl && bridge.setWsConnectUrl ? bridge : undefined;
+  const readOverride = (event?: StorageEvent) => {
+    try {
+      const storage = page?.localStorage;
+      if (event && event.storageArea !== storage) return undefined;
+      return storage?.getItem(ADDRESS_STORAGE_KEY) ?? null;
+    } catch {
+      // Some browser profiles block persistence while still allowing sign-in.
+      return undefined;
+    }
+  };
   return {
     async load() {
       if (!page) return { override: null, runtimeDefault: null };
       if (desktop) return desktop.getWsConnectUrl?.() ?? { override: null, runtimeDefault: null };
-      let override = null;
-      try {
-        override = page.localStorage.getItem(ADDRESS_STORAGE_KEY);
-      } catch {
-        // Some browser profiles block persistence while still allowing sign-in.
-      }
       const { origin, protocol } = page.location;
       if (
         bridge ||
         (protocol !== "https:" && protocol !== "http:") ||
         isHostedStaticApp(new URL(origin))
       ) {
-        return { override, runtimeDefault: null };
+        return { override: readOverride() ?? null, runtimeDefault: null };
       }
       const runtimeDefault = await fetch(`${origin}${WS_CONNECT_CLIENT_CONFIG_PATH}`, {
         credentials: "omit",
@@ -84,7 +92,7 @@ export function createWebWsConnectAddressStorage(
             : null,
         )
         .catch(() => null);
-      return { override, runtimeDefault };
+      return { override: readOverride() ?? null, runtimeDefault };
     },
     async save(override: string | null) {
       if (desktop) {
@@ -94,6 +102,22 @@ export function createWebWsConnectAddressStorage(
       if (!page) throw new Error("Relay address storage is unavailable.");
       if (override === null) page.localStorage.removeItem(ADDRESS_STORAGE_KEY);
       else page.localStorage.setItem(ADDRESS_STORAGE_KEY, override);
+    },
+    subscribe(onChange: (override: string | null) => void) {
+      if (desktop) {
+        desktop.onWsConnectUrlChanged?.(() => {
+          const current = desktop.getWsConnectUrl?.();
+          if (current) onChange(current.override);
+        });
+      } else if (page && !bridge) {
+        // Other tabs share the override, and each tab owns its own in-memory session.
+        page.addEventListener("storage", (event) => {
+          const storageEvent = event as StorageEvent;
+          if (storageEvent.key !== ADDRESS_STORAGE_KEY && storageEvent.key !== null) return;
+          const override = readOverride(storageEvent);
+          if (override !== undefined) onChange(override);
+        });
+      }
     },
   };
 }

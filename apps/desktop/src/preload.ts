@@ -192,6 +192,11 @@ contextBridge.exposeInMainWorld("desktopBridge", {
   forgetWsConnectSession: () => ipcRenderer.invoke(IpcChannels.FORGET_WS_CONNECT_SESSION_CHANNEL),
   getWsConnectUrl: () => ipcRenderer.sendSync(IpcChannels.GET_WS_CONNECT_URL_CHANNEL),
   setWsConnectUrl: (url) => ipcRenderer.invoke(IpcChannels.SET_WS_CONNECT_URL_CHANNEL, url),
+  onWsConnectUrlChanged: (listener) => {
+    const notify = () => listener();
+    ipcRenderer.on(IpcChannels.WS_CONNECT_URL_CHANGED_CHANNEL, notify);
+    return () => ipcRenderer.removeListener(IpcChannels.WS_CONNECT_URL_CHANGED_CHANNEL, notify);
+  },
   discoverSshHosts: () => ipcRenderer.invoke(IpcChannels.DISCOVER_SSH_HOSTS_CHANNEL),
   resolveSshHost: (alias) => ipcRenderer.invoke(IpcChannels.RESOLVE_SSH_HOST_CHANNEL, alias),
   ensureSshEnvironment: async (target, options) =>

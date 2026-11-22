@@ -5,10 +5,13 @@ import {
   WsConnectSessionStorageUpdate,
 } from "@t3tools/contracts/wsConnectAuth";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 
 import * as DesktopWsConnectSessionStore from "../../app/DesktopWsConnectSessionStore.ts";
 import * as DesktopEnvironment from "../../app/DesktopEnvironment.ts";
+import * as ElectronWindow from "../../electron/ElectronWindow.ts";
 import * as DesktopAppSettings from "../../settings/DesktopAppSettings.ts";
 import * as IpcChannels from "../channels.ts";
 import * as DesktopIpc from "../DesktopIpc.ts";
@@ -38,6 +41,23 @@ export const setWsConnectUrl = DesktopIpc.makeIpcMethod({
     );
   }),
 });
+
+export const forwardWsConnectUrlChanges = Effect.fn("desktop.ipc.forwardWsConnectUrlChanges")(
+  function* () {
+    const settings = yield* DesktopAppSettings.DesktopAppSettings;
+    const windows = yield* ElectronWindow.ElectronWindow;
+    yield* settings.wsConnectUrlChanges.pipe(
+      Stream.runForEach(() =>
+        Effect.map(windows.main, (main) => {
+          if (Option.isSome(main)) {
+            main.value.webContents.send(IpcChannels.WS_CONNECT_URL_CHANGED_CHANNEL);
+          }
+        }),
+      ),
+      Effect.forkScoped,
+    );
+  },
+);
 
 export const getWsConnectSession = DesktopIpc.makeIpcMethod({
   channel: IpcChannels.GET_WS_CONNECT_SESSION_CHANNEL,

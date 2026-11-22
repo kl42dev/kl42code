@@ -1165,6 +1165,7 @@ export interface DesktopBridge {
   setConnectionCatalog: (catalog: string) => Promise<boolean>;
   getWsConnectUrl?: () => DesktopWsConnectUrlSettings | undefined;
   setWsConnectUrl?: (url: string | null) => Promise<boolean>;
+  onWsConnectUrlChanged?: (listener: () => void) => () => void;
   forgetWsConnectSession?: () => Promise<WsConnectSessionSaveResult>;
   getWsConnectSession?: (origin: string) => Promise<WsConnectSessionLoadResult>;
   setWsConnectSession?: (
