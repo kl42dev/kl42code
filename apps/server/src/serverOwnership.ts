@@ -169,21 +169,22 @@ const olderBootServiceHome = Effect.fn("olderBootServiceHome")(
   Effect.orElseSucceed(() => undefined),
 );
 
-const ownershipLockPath = (stateDir: string) => NodePath.join(stateDir, "server-owner.sqlite");
+export const ownershipLockPath = (stateDir: string) =>
+  NodePath.join(stateDir, "server-owner.sqlite");
 
 /**
  * The lock is an exclusive transaction on `server-owner.sqlite`, which never
  * holds data and must never be unlinked: the OS releases it when the process
  * exits, even on SIGKILL, so a crashed owner never blocks the next start.
  */
-const openOwnershipLock = (stateDir: string) =>
+const openOwnershipLock = (stateDir: string, fileMode = 0o644) =>
   Effect.try({
     try: () => {
       const lockPath = ownershipLockPath(stateDir);
       NodeFS.mkdirSync(stateDir, { recursive: true });
       let before = NodeFS.statSync(lockPath, { bigint: true, throwIfNoEntry: false });
       if (before === undefined) {
-        NodeFS.closeSync(NodeFS.openSync(lockPath, "a", 0o644));
+        NodeFS.closeSync(NodeFS.openSync(lockPath, "a", fileMode));
         before = NodeFS.statSync(lockPath, { bigint: true });
       }
       const db = new NodeSqlite.DatabaseSync(lockPath);
@@ -210,9 +211,11 @@ const openOwnershipLock = (stateDir: string) =>
 /** Hold only the ownership lock until the scope closes, without claiming the runtime state. */
 export const holdServerOwnershipLock = Effect.fn("holdServerOwnershipLock")(function* (
   statePath: string,
+  options?: { readonly fileMode: number },
 ) {
-  yield* Effect.acquireRelease(openOwnershipLock(NodePath.dirname(statePath)), ({ db }) =>
-    Effect.sync(() => db.close()),
+  yield* Effect.acquireRelease(
+    openOwnershipLock(NodePath.dirname(statePath), options?.fileMode),
+    ({ db }) => Effect.sync(() => db.close()),
   );
 });
 

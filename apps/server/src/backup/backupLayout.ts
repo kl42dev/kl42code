@@ -2,9 +2,9 @@ import { isPortablePackagePath } from "@t3tools/contracts/library";
 
 export const BACKUP_DATABASE = "userdata/statev2.sqlite";
 export const BACKUP_IDENTITY = "userdata/environment-id";
-const BACKUP_RECOVERY_IDENTITY = "userdata/environment-id.recovery";
+export const BACKUP_RECOVERY_IDENTITY = "userdata/environment-id.recovery";
 
-const BACKUP_FILES = [
+export const BACKUP_FILES = [
   BACKUP_DATABASE,
   BACKUP_IDENTITY,
   BACKUP_RECOVERY_IDENTITY,
@@ -15,16 +15,28 @@ const BACKUP_FILES = [
   "service.env",
 ] as const;
 
-const BACKUP_ATTACHMENTS = "userdata/attachments";
+export const BACKUP_ATTACHMENTS = "userdata/attachments";
+export const BACKUP_SECRETS = "userdata/secrets";
 
-const BACKUP_DIRECTORIES = [
-  "userdata/secrets",
+export const BACKUP_DIRECTORIES = [
+  BACKUP_SECRETS,
   "userdata/library/blobs",
   "userdata/library/revisions",
   "userdata/library/selections",
   "userdata/themes",
   BACKUP_ATTACHMENTS,
 ] as const;
+
+export const BACKUP_SQLITE_SIDECARS = ["-wal", "-shm", "-journal"] as const;
+const LEGACY_DATABASE = "userdata/state.sqlite";
+
+export const REPLACED_BACKUP_PATHS = [
+  ...BACKUP_FILES,
+  ...BACKUP_DIRECTORIES,
+  LEGACY_DATABASE,
+  ...BACKUP_SQLITE_SIDECARS.map((suffix) => BACKUP_DATABASE + suffix),
+  ...BACKUP_SQLITE_SIDECARS.map((suffix) => LEGACY_DATABASE + suffix),
+];
 
 const backupFiles: ReadonlySet<string> = new Set(BACKUP_FILES);
 const extraWindowsDevice = /^(?:(?:com|lpt)[¹²³]|conin\$|conout\$)(?:\..*)?$/i;

@@ -128,23 +128,27 @@ export async function* packBackupTar(
     if (!isBackupMemberName(name)) throw new BackupTarError({ reason: "entry" });
     try {
       const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = NodeFS.constants;
-      await using file = await NodeFSP.open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
-      const stat = await file.stat();
-      if (!stat.isFile()) throw new BackupTarError({ reason: "source" });
-      const size = stat.size;
-      yield* fileHeaders(name, size);
-      const hash = NodeCrypto.createHash("sha256");
-      let length = 0;
-      const stream: AsyncIterable<Buffer> = file.createReadStream({ end: size });
-      for await (const bytes of stream) {
-        length += bytes.length;
-        if (length > size) throw new BackupTarError({ reason: "source" });
-        hash.update(bytes);
-        yield bytes;
+      const file = await NodeFSP.open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+      try {
+        const stat = await file.stat();
+        if (!stat.isFile()) throw new BackupTarError({ reason: "source" });
+        const size = stat.size;
+        yield* fileHeaders(name, size);
+        const hash = NodeCrypto.createHash("sha256");
+        let length = 0;
+        const stream: AsyncIterable<Buffer> = file.createReadStream({ end: size });
+        for await (const bytes of stream) {
+          length += bytes.length;
+          if (length > size) throw new BackupTarError({ reason: "source" });
+          hash.update(bytes);
+          yield bytes;
+        }
+        if (length !== size) throw new BackupTarError({ reason: "source" });
+        sha256.push({ name, digest: hash.digest("hex") });
+        yield Buffer.alloc(padding(size));
+      } finally {
+        await file.close();
       }
-      if (length !== size) throw new BackupTarError({ reason: "source" });
-      sha256.push({ name, digest: hash.digest("hex") });
-      yield Buffer.alloc(padding(size));
     } catch (cause) {
       if (isBackupTarError(cause)) throw cause;
       throw new BackupTarError({ reason: "source", cause });

@@ -19,7 +19,7 @@ export class BackupCryptoError extends Schema.TaggedError<
   BackupCryptoError,
   { readonly brand: unique symbol }
 >()("BackupCryptoError", {
-  reason: Schema.Literals(["format", "authentication", "read", "write"]),
+  reason: Schema.Literals(["format", "authentication", "read", "write", "exists"]),
   cause: Schema.optional(Schema.Defect()),
 }) {
   override get message() {
@@ -32,6 +32,8 @@ export class BackupCryptoError extends Schema.TaggedError<
         return "Could not read the backup archive.";
       case "write":
         return "Could not write the backup archive. Check permissions and available disk space.";
+      case "exists":
+        return "An archive already exists at that path. Choose a new destination.";
     }
   }
 }
@@ -86,46 +88,52 @@ export async function authenticateBackupArchive(
   signal?: AbortSignal,
 ): Promise<void> {
   const { O_RDONLY, O_NONBLOCK } = NodeFS.constants;
-  await using input = await NodeFSP.open(archive, O_RDONLY | O_NONBLOCK).catch((cause) => {
+  const input = await NodeFSP.open(archive, O_RDONLY | O_NONBLOCK).catch((cause) => {
     throw new BackupCryptoError({ reason: "read", cause });
   });
-  const stat = await input.stat();
-  if (!stat.isFile() || stat.size <= HEADER_BYTES + TAG_BYTES) {
-    throw new BackupCryptoError({ reason: "format" });
-  }
-  const tagOffset = stat.size - TAG_BYTES;
-  const header = await readAt(input, HEADER_BYTES, 0);
-  if (!header.subarray(0, MAGIC.length).equals(MAGIC)) {
-    throw new BackupCryptoError({ reason: "format" });
-  }
-  const tag = await readAt(input, TAG_BYTES, tagOffset);
-  const salt = header.subarray(MAGIC.length, MAGIC.length + SALT_BYTES);
-  const nonce = header.subarray(MAGIC.length + SALT_BYTES);
-  const key = await deriveKey(passphrase, salt);
-  const decipher = NodeCrypto.createDecipheriv("aes-256-gcm", key, nonce, {
-    authTagLength: TAG_BYTES,
-  });
-  key.fill(0);
-  decipher.setAAD(header);
-  decipher.setAuthTag(tag);
-  signal?.throwIfAborted();
-
-  await using output = await NodeFSP.open(destination, "wx", 0o600).catch((cause) => {
-    throw new BackupCryptoError({ reason: "write", cause });
-  });
   try {
-    // GCM emits plaintext before finalizing. Do not interpret it until the tag has passed.
-    await NodeStreamPromises.pipeline(
-      input.createReadStream({ start: HEADER_BYTES, end: tagOffset - 1 }),
-      decipher,
-      output.createWriteStream(),
-      { signal },
-    );
-  } catch (cause) {
-    await output.close();
-    await NodeFSP.rm(destination, { force: true });
-    const systemError =
-      cause instanceof Error && "code" in cause && /^E[A-Z]+$/.test(String(cause.code));
-    throw new BackupCryptoError({ reason: systemError ? "write" : "authentication", cause });
+    const stat = await input.stat();
+    if (!stat.isFile() || stat.size <= HEADER_BYTES + TAG_BYTES) {
+      throw new BackupCryptoError({ reason: "format" });
+    }
+    const tagOffset = stat.size - TAG_BYTES;
+    const header = await readAt(input, HEADER_BYTES, 0);
+    if (!header.subarray(0, MAGIC.length).equals(MAGIC)) {
+      throw new BackupCryptoError({ reason: "format" });
+    }
+    const tag = await readAt(input, TAG_BYTES, tagOffset);
+    const salt = header.subarray(MAGIC.length, MAGIC.length + SALT_BYTES);
+    const nonce = header.subarray(MAGIC.length + SALT_BYTES);
+    const key = await deriveKey(passphrase, salt);
+    const decipher = NodeCrypto.createDecipheriv("aes-256-gcm", key, nonce, {
+      authTagLength: TAG_BYTES,
+    });
+    key.fill(0);
+    decipher.setAAD(header);
+    decipher.setAuthTag(tag);
+    signal?.throwIfAborted();
+
+    const output = await NodeFSP.open(destination, "wx", 0o600).catch((cause) => {
+      throw new BackupCryptoError({ reason: "write", cause });
+    });
+    try {
+      // GCM emits plaintext before finalizing. Do not interpret it until the tag has passed.
+      await NodeStreamPromises.pipeline(
+        input.createReadStream({ start: HEADER_BYTES, end: tagOffset - 1 }),
+        decipher,
+        output.createWriteStream(),
+        { signal },
+      );
+    } catch (cause) {
+      await output.close();
+      await NodeFSP.rm(destination, { force: true });
+      const systemError =
+        cause instanceof Error && "code" in cause && /^E[A-Z]+$/.test(String(cause.code));
+      throw new BackupCryptoError({ reason: systemError ? "write" : "authentication", cause });
+    } finally {
+      await output.close();
+    }
+  } finally {
+    await input.close();
   }
 }

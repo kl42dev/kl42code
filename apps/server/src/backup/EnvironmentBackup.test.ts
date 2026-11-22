@@ -1,0 +1,469 @@
+// @effect-diagnostics nodeBuiltinImport:off -- Native SQLite holds a writer open across the backup.
+import * as NodeSqlite from "node:sqlite";
+
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { assert, it } from "@effect/vitest";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
+import * as Redacted from "effect/Redacted";
+import * as SqlClient from "effect/sql/SqlClient";
+
+import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import { getOrCreateEnvironmentKeyPairFromSecretStore } from "../cloud/environmentKeys.ts";
+import * as ServerConfig from "../config.ts";
+import * as PackageLibrary from "../library/PackageLibrary.ts";
+import { BUILD_MIGRATION_HEAD } from "../persistence/databaseMigrationHead.ts";
+import { runMigrations } from "../persistence/Migrations.ts";
+import * as ServerOwnership from "../serverOwnership.ts";
+import {
+  makePersistedServerRuntimeState,
+  persistServerRuntimeState,
+} from "../serverRuntimeState.ts";
+import * as EnvironmentBackup from "./EnvironmentBackup.ts";
+import { writeBackupArchive } from "./backupCrypto.ts";
+import { BACKUP_DATABASE, BACKUP_IDENTITY } from "./backupLayout.ts";
+import { packBackupTar } from "./backupTar.ts";
+
+const fixtureIdentity = "fixture-environment";
+const packageId = "fixture.docs";
+const secretBytes = new Uint8Array([41, 42, 43]);
+
+const setup = Effect.fn("EnvironmentBackupTest.setup")(function* (toMigrationInclusive?: number) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({ prefix: "t3-env-backup-" }));
+  const baseDir = path.join(root, "source");
+  const target = path.join(root, "target");
+  const dbPath = path.join(baseDir, BACKUP_DATABASE);
+  const archivePath = path.join(root, "environment.t3backup");
+  yield* fs.makeDirectory(path.dirname(dbPath), { recursive: true });
+  yield* fs.writeFileString(path.join(baseDir, BACKUP_IDENTITY), fixtureIdentity + "\n");
+  yield* runMigrations({ toMigrationInclusive }).pipe(
+    Effect.provide(NodeSqliteClient.layer({ filename: dbPath })),
+  );
+  const random = yield* SecureRandom.SecureRandom;
+  const passphrase = Redacted.make(yield* random.uuidV4());
+  return { root, baseDir, target, dbPath, archivePath, passphrase };
+});
+
+const writeFixture = Effect.fn("EnvironmentBackupTest.writeFixture")(function* (
+  baseDir: string,
+  relativePath: string,
+  contents: string,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const target = path.join(baseDir, relativePath);
+  yield* fs.makeDirectory(path.dirname(target), { recursive: true });
+  yield* fs.writeFileString(target, contents);
+});
+
+const openDb = Effect.fn("EnvironmentBackupTest.openDb")(function* (
+  dbPath: string,
+  readOnly = false,
+) {
+  return yield* Effect.acquireRelease(
+    Effect.sync(() => new NodeSqlite.DatabaseSync(dbPath, { readOnly })),
+    (database) => Effect.sync(() => database.close()),
+  );
+});
+
+const fixtureLayer = EnvironmentBackup.layer.pipe(
+  Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+);
+
+it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
+  it.effect(
+    "restores committed WAL data, secrets, a Library revision, attachments, and search",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const backup = yield* EnvironmentBackup.EnvironmentBackup;
+        const fixture = yield* setup(111);
+        const keyPair = yield* Effect.gen(function* () {
+          const secrets = yield* ServerSecretStore.ServerSecretStore;
+          yield* secrets.set("fixture", secretBytes);
+          return yield* getOrCreateEnvironmentKeyPairFromSecretStore(secrets);
+        }).pipe(
+          Effect.provide(
+            ServerSecretStore.layer.pipe(
+              Layer.provide(ServerConfig.layerTest(fixture.root, fixture.baseDir)),
+            ),
+          ),
+        );
+
+        const packageRoot = path.join(fixture.root, "library-source");
+        yield* writeFixture(
+          packageRoot,
+          "t3-package.json",
+          JSON.stringify({
+            schemaVersion: 1,
+            packageId,
+            version: "1.0.0",
+            components: [{ id: "docs", kind: "support", path: "docs" }],
+          }),
+        );
+        yield* writeFixture(packageRoot, "docs/guide.md", "Library backup fixture");
+        const { revision } = yield* Effect.gen(function* () {
+          const library = yield* PackageLibrary.PackageLibrary;
+          return yield* library.importDirectory({ sourcePath: packageRoot });
+        }).pipe(
+          Effect.provide(
+            PackageLibrary.layer.pipe(
+              Layer.provide(ServerConfig.layerTest(fixture.root, fixture.baseDir)),
+            ),
+          ),
+        );
+
+        const preservedFiles = [
+          "service.env",
+          "userdata/settings.json",
+          "userdata/keybindings.json",
+          "userdata/desktop-settings.json",
+          "userdata/anonymous-id",
+          "userdata/themes/fixture.json",
+          "userdata/attachments/fixture.txt",
+        ];
+        const excludedFiles = [
+          "userdata/library/tmp/fixture",
+          "userdata/library/projections/fixture",
+          "userdata/server-owner.sqlite",
+          "userdata/server-runtime.json",
+          "userdata/logs/fixture.log",
+          "userdata/browser-artifacts/fixture",
+          "userdata/server-browser/fixture",
+          "userdata/secrets/fixture.bin.tmp",
+          "userdata/attachments/upload.part",
+          "runtime/fixture",
+          "tools/fixture",
+          "worktrees/fixture",
+          "caches/fixture",
+        ];
+        for (const name of [...preservedFiles, ...excludedFiles]) {
+          yield* writeFixture(fixture.baseDir, name, "fixture");
+        }
+
+        const writer = yield* openDb(fixture.dbPath);
+        writer.exec(`
+        PRAGMA journal_mode = WAL;
+        PRAGMA wal_autocheckpoint = 0;
+        INSERT INTO orchestration_v2_projection_threads
+          (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
+            created_at, updated_at, payload_json)
+          VALUES ('thread-1', 'project-1', 'Saved thread', 'codex', 'default', 'default',
+            '2026-09-01T00:00:00.000Z', '2026-09-01T00:00:00.000Z', '{}');
+        INSERT INTO orchestration_v2_projection_messages
+          (message_id, thread_id, role, streaming, created_at, updated_at, payload_json)
+          VALUES ('message-1', 'thread-1', 'user', 0, '2026-09-01T00:00:00.000Z',
+            '2026-09-01T00:00:00.000Z', '{"text":"needle from the backed up thread"}');
+        INSERT INTO orchestration_v2_message_search (orchestration_v2_message_search)
+          VALUES ('delete-all');
+        BEGIN IMMEDIATE;
+        UPDATE orchestration_v2_projection_threads SET title = 'Uncommitted thread';
+      `);
+        assert.isTrue((yield* fs.stat(fixture.dbPath + "-wal")).size > 0n);
+        const archive = { archivePath: fixture.archivePath, passphrase: fixture.passphrase };
+        const create = backup.create({
+          ...archive,
+          baseDir: fixture.baseDir,
+          includeAttachments: true,
+        });
+        yield* create;
+        writer.exec("ROLLBACK");
+        assert.propertyVal(yield* Effect.flip(create), "reason", "exists");
+
+        const manifest = yield* backup.verify(archive);
+        assert.equal(manifest.environmentId, fixtureIdentity);
+        assert.equal(manifest.maxMigrationId, 111);
+        const names = manifest.sha256.map(({ name }) => name);
+        assert.isTrue(preservedFiles.every((name) => names.includes(name)));
+        assert.isFalse(excludedFiles.some((name) => names.includes(name)));
+        assert.isFalse(yield* fs.exists(fixture.target));
+
+        const restored = yield* backup.restore({
+          ...archive,
+          baseDir: fixture.target,
+          replace: false,
+          newIdentity: false,
+        });
+        assert.equal(restored.rollbackPath, undefined);
+        assert.equal(
+          yield* fs.readFileString(path.join(fixture.target, BACKUP_IDENTITY)),
+          fixtureIdentity + "\n",
+        );
+        assert.equal(
+          yield* fs.readFileString(path.join(fixture.target, "userdata/attachments/fixture.txt")),
+          "fixture",
+        );
+        const restoredDbPath = path.join(fixture.target, BACKUP_DATABASE);
+        assert.isFalse(yield* fs.exists(restoredDbPath + "-wal"));
+        assert.isFalse(yield* fs.exists(restoredDbPath + "-shm"));
+        const db = yield* openDb(restoredDbPath, true);
+        assert.deepEqual(db.prepare("PRAGMA journal_mode").get(), { journal_mode: "wal" });
+        assert.deepEqual(
+          db.prepare("SELECT max(migration_id) AS id FROM effect_sql_migrations").get(),
+          {
+            id: BUILD_MIGRATION_HEAD,
+          },
+        );
+        assert.deepEqual(
+          db.prepare("SELECT title FROM orchestration_v2_projection_threads").all(),
+          [{ title: "Saved thread" }],
+        );
+        const messages = db
+          .prepare(`
+        SELECT message_id FROM orchestration_v2_message_search AS search
+        JOIN orchestration_v2_projection_messages AS messages ON messages.rowid = search.rowid
+        WHERE orchestration_v2_message_search MATCH '"needle"'
+      `)
+          .all();
+        assert.deepEqual(messages, [{ message_id: "message-1" }]);
+
+        yield* Effect.gen(function* () {
+          const secrets = yield* ServerSecretStore.ServerSecretStore;
+          const saved = yield* secrets.get("fixture");
+          assert.isTrue(saved._tag === "Some" && Buffer.from(saved.value).equals(secretBytes));
+          const restoredKey = yield* getOrCreateEnvironmentKeyPairFromSecretStore(secrets);
+          assert.isTrue(restoredKey.publicKey === keyPair.publicKey);
+          const library = yield* PackageLibrary.PackageLibrary;
+          const guide = yield* library.readRevisionFile({
+            packageId: revision.packageId,
+            revisionId: revision.revisionId,
+            path: "docs/guide.md",
+          });
+          assert.equal(new TextDecoder().decode(guide), "Library backup fixture");
+        }).pipe(
+          Effect.provide(
+            Layer.merge(ServerSecretStore.layer, PackageLibrary.layer).pipe(
+              Layer.provide(ServerConfig.layerTest(fixture.root, fixture.target)),
+            ),
+          ),
+        );
+      }),
+  );
+
+  it.effect("refuses both an owned home and a recorded live PID", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const backup = yield* EnvironmentBackup.EnvironmentBackup;
+      const fixture = yield* setup();
+      const archive = { archivePath: fixture.archivePath, passphrase: fixture.passphrase };
+      yield* backup.create({ ...archive, baseDir: fixture.baseDir, includeAttachments: true });
+      const runtimePath = path.join(fixture.target, "userdata/server-runtime.json");
+      const restore = backup.restore({
+        ...archive,
+        baseDir: fixture.target,
+        replace: true,
+        newIdentity: false,
+      });
+      yield* Effect.gen(function* () {
+        yield* ServerOwnership.holdServerOwnershipLock(runtimePath);
+        const error = yield* Effect.flip(restore);
+        assert.propertyVal(error, "reason", "live");
+      }).pipe(Effect.scoped);
+
+      const runtime = yield* makePersistedServerRuntimeState({
+        config: { host: undefined, devUrl: undefined },
+        port: 3773,
+      });
+      yield* persistServerRuntimeState({ path: runtimePath, state: runtime });
+      const error = yield* Effect.flip(restore);
+      assert.propertyVal(error, "reason", "live");
+      assert.isFalse(yield* fs.exists(path.join(fixture.target, BACKUP_DATABASE)));
+    }),
+  );
+
+  it.effect.each([BUILD_MIGRATION_HEAD + 1, 100])("refuses incompatible migration %s", (id) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const backup = yield* EnvironmentBackup.EnvironmentBackup;
+      const fixture = yield* setup();
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`INSERT INTO effect_sql_migrations (migration_id, name, created_at)
+          VALUES (${id}, 'IncompatibleFixture', '2026-09-01T00:00:00.000Z')`;
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: fixture.dbPath })));
+
+      const archive = { archivePath: fixture.archivePath, passphrase: fixture.passphrase };
+      yield* backup.create({ ...archive, baseDir: fixture.baseDir, includeAttachments: true });
+      yield* backup.verify(archive);
+      const error = yield* Effect.flip(
+        backup.restore({ ...archive, baseDir: fixture.target, replace: true, newIdentity: false }),
+      );
+      assert.propertyVal(error, "reason", "schema");
+      assert.isFalse(yield* fs.exists(path.join(fixture.target, BACKUP_DATABASE)));
+    }),
+  );
+
+  it.effect("keeps moved state in a private rollback and rotates a clone's identity", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const backup = yield* EnvironmentBackup.EnvironmentBackup;
+      const fixture = yield* setup();
+      const sourcePair = yield* Effect.gen(function* () {
+        const secrets = yield* ServerSecretStore.ServerSecretStore;
+        return yield* getOrCreateEnvironmentKeyPairFromSecretStore(secrets);
+      }).pipe(
+        Effect.provide(
+          ServerSecretStore.layer.pipe(
+            Layer.provide(ServerConfig.layerTest(fixture.root, fixture.baseDir)),
+          ),
+        ),
+      );
+
+      yield* writeFixture(fixture.baseDir, "userdata/attachments/excluded.txt", "excluded");
+      const oldState = [
+        BACKUP_DATABASE,
+        BACKUP_DATABASE + "-wal",
+        BACKUP_DATABASE + "-shm",
+        "userdata/secrets/old.bin",
+        "userdata/settings.json",
+        "userdata/attachments/old.txt",
+      ];
+      for (const name of oldState) yield* writeFixture(fixture.target, name, "old fixture");
+      yield* writeFixture(fixture.target, "userdata/logs/old.log", "untouched fixture");
+      const archive = { archivePath: fixture.archivePath, passphrase: fixture.passphrase };
+      yield* backup.create({ ...archive, baseDir: fixture.baseDir, includeAttachments: false });
+      const restore = { ...archive, baseDir: fixture.target, newIdentity: true };
+      const error = yield* Effect.flip(backup.restore({ ...restore, replace: false }));
+      assert.propertyVal(error, "reason", "occupied");
+      assert.equal(
+        yield* fs.readFileString(path.join(fixture.target, BACKUP_DATABASE)),
+        "old fixture",
+      );
+
+      const result = yield* backup.restore({ ...restore, replace: true });
+      const rollbackPath = result.rollbackPath;
+      assert.isDefined(rollbackPath);
+      for (const name of oldState) {
+        assert.isTrue((yield* fs.readFileString(path.join(rollbackPath!, name))) === "old fixture");
+      }
+      if ((yield* HostProcess.Platform) !== "win32") {
+        assert.equal((yield* fs.stat(rollbackPath!)).mode & 0o777, 0o700);
+        assert.equal(
+          (yield* fs.stat(path.join(fixture.target, BACKUP_DATABASE))).mode & 0o777,
+          0o600,
+        );
+      }
+      assert.isFalse(yield* fs.exists(path.join(fixture.target, BACKUP_DATABASE + "-wal")));
+      assert.isFalse(
+        yield* fs.exists(path.join(fixture.target, "userdata/attachments/excluded.txt")),
+      );
+      assert.equal(
+        yield* fs.readFileString(path.join(fixture.target, "userdata/logs/old.log")),
+        "untouched fixture",
+      );
+      const id = yield* fs.readFileString(path.join(fixture.target, BACKUP_IDENTITY));
+      assert.match(id.trim(), /^[0-9a-f-]{36}$/);
+      assert.notEqual(id.trim(), fixtureIdentity);
+      assert.isTrue(
+        yield* fs.exists(
+          path.join(fixture.target, "userdata/secrets/cloud-link-ed25519-key-pair.bin"),
+        ),
+      );
+      const pair = yield* Effect.gen(function* () {
+        const secrets = yield* ServerSecretStore.ServerSecretStore;
+        return yield* getOrCreateEnvironmentKeyPairFromSecretStore(secrets);
+      }).pipe(
+        Effect.provide(
+          ServerSecretStore.layer.pipe(
+            Layer.provide(ServerConfig.layerTest(fixture.root, fixture.target)),
+          ),
+        ),
+      );
+      assert.isTrue(pair.publicKey !== sourcePair.publicKey);
+    }),
+  );
+
+  it.effect("rejects authenticated data that is not a valid SQLite snapshot", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const backup = yield* EnvironmentBackup.EnvironmentBackup;
+      const fixture = yield* setup();
+      yield* fs.writeFileString(fixture.dbPath, "fixture, not a database");
+      const { archivePath, passphrase } = fixture;
+      yield* Effect.promise(() =>
+        writeBackupArchive(
+          archivePath,
+          passphrase,
+          packBackupTar(
+            [
+              { name: BACKUP_DATABASE, path: fixture.dbPath },
+              { name: BACKUP_IDENTITY, path: path.join(fixture.baseDir, BACKUP_IDENTITY) },
+            ],
+            {
+              formatVersion: 1,
+              serverVersion: "test",
+              environmentId: fixtureIdentity,
+              maxMigrationId: 0,
+              migrations: [],
+            },
+          ),
+        ),
+      );
+      assert.propertyVal(
+        yield* Effect.flip(backup.verify({ archivePath, passphrase })),
+        "reason",
+        "database",
+      );
+    }),
+  );
+
+  it.effect("returns the previous state when publication fails partway through", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const backup = yield* EnvironmentBackup.EnvironmentBackup;
+      const fixture = yield* setup();
+      const settings = "userdata/settings.json";
+      yield* writeFixture(fixture.baseDir, settings, "archived fixture");
+      yield* writeFixture(fixture.target, settings, "previous fixture");
+      yield* writeFixture(fixture.target, BACKUP_DATABASE, "previous database");
+      const archive = { archivePath: fixture.archivePath, passphrase: fixture.passphrase };
+      yield* backup.create({ ...archive, baseDir: fixture.baseDir, includeAttachments: true });
+
+      const targetSettings = path.join(fixture.target, settings);
+      const fault = FileSystem.make({
+        ...fs,
+        rename: (from, to) =>
+          from.includes(".t3-backup-restore-") && to === targetSettings
+            ? Effect.fail(
+                PlatformError.systemError({
+                  _tag: "PermissionDenied",
+                  module: "FileSystem",
+                  method: "rename",
+                  pathOrDescriptor: to,
+                }),
+              )
+            : fs.rename(from, to),
+      });
+      const error = yield* EnvironmentBackup.EnvironmentBackup.use((service) =>
+        service.restore({ ...archive, baseDir: fixture.target, replace: true, newIdentity: false }),
+      ).pipe(
+        Effect.provide(Layer.fresh(EnvironmentBackup.layer)),
+        Effect.provideService(FileSystem.FileSystem, fault),
+        Effect.flip,
+      );
+
+      assert.propertyVal(error, "reason", "publish");
+      assert.equal(yield* fs.readFileString(targetSettings), "previous fixture");
+      assert.equal(
+        yield* fs.readFileString(path.join(fixture.target, BACKUP_DATABASE)),
+        "previous database",
+      );
+      assert.deepEqual(yield* fs.readDirectory(fixture.target), ["userdata"]);
+    }),
+  );
+});
