@@ -1,3 +1,4 @@
+import { agentPanelMatchesSelection } from "@t3tools/client-runtime/state/agent-panel";
 import { m } from "../i18n/messages";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { useGT, useMessages } from "gt-react";
@@ -3013,6 +3014,19 @@ export default function ChatView(props: ChatViewProps) {
     void sendStandaloneCommand("/compact", gt("Failed to compact context."));
   };
 
+  const onAgentCompactContext = useStableCallback((selection: ModelSelection) => {
+    if (
+      pendingHandoff !== null ||
+      !agentPanelMatchesSelection(
+        selection,
+        composerRef.current?.getSendContext().selectedModelSelection,
+      )
+    ) {
+      return;
+    }
+    onCompactContext();
+  });
+
   const {
     getModelDisabledReason,
     handleInteractionModeChangeStable,
@@ -3399,6 +3413,17 @@ export default function ChatView(props: ChatViewProps) {
       onSendAnnotation={sendPreviewAnnotationStable}
       onCloseSurface={closeRightPanelSurface}
       sideChatParentPanel={sideChatParentPanel}
+      agent={{
+        config:
+          serverConfig === null
+            ? null
+            : { environment: serverConfig.environment, providers: providerStatuses },
+        projectPath: activeProject?.workspaceRoot ?? null,
+        environmentLabel: activeEnvironment?.label ?? activeThread.environmentId,
+        compactDisabled: compactDisabled || pendingHandoff !== null,
+        compactTarget: pendingHandoffSelection,
+        onCompact: onAgentCompactContext,
+      }}
       terminal={{
         launchContext: activeTerminalLaunchContext ?? null,
         keybindings,

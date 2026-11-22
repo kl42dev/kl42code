@@ -504,6 +504,44 @@ describe("rightPanelStore", () => {
     expect(store.getUserActionRevision(refA)).toBe(revision);
   });
 
+  it("upgrades a version 16 layout without changing its active tab or panel preferences", async () => {
+    const { storage, name, version } = useRightPanelStore.persist.getOptions();
+    await storage!.setItem(name!, {
+      version: 16,
+      state: {
+        byThreadKey: {
+          "env-1:thread-A": {
+            isOpen: true,
+            activeSurfaceId: "files",
+            surfaces: [
+              { id: "diff", kind: "diff" },
+              { id: "files", kind: "files" },
+            ],
+            maximized: true,
+          },
+        },
+        threadPanelVisibilityByThreadKey: {
+          "env-1:thread-A": { inlineOpen: false, popoverOpen: false },
+        },
+      },
+    });
+    await useRightPanelStore.persist.rehydrate();
+    const state = useRightPanelStore.getState();
+    expect(selectActiveRightPanel(state.byThreadKey, refA)).toBe("files");
+    expect(selectThreadRightPanelState(state.byThreadKey, refA)).toMatchObject({
+      surfaces: [
+        { id: "diff", kind: "diff" },
+        { id: "files", kind: "files" },
+      ],
+      maximized: true,
+    });
+    expect(
+      selectThreadPanelVisibility(state.threadPanelVisibilityByThreadKey, refA).inlineOpen,
+    ).toBe(false);
+    expect(version).toBe(17);
+    expect((await storage!.getItem(name!))?.version).toBe(17);
+  });
+
   it("restores a saved maximized panel during migration", () => {
     const migrated = migratePersistedRightPanelState({
       byThreadKey: {

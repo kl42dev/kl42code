@@ -288,3 +288,15 @@ export function selectAgentPanel(input: {
 }
 
 export type AgentPanel = NonNullable<ReturnType<typeof selectAgentPanel>>;
+
+export function agentPanelMatchesSelection(
+  session: ModelSelection | null,
+  target: ModelSelection | null | undefined,
+): boolean {
+  return (
+    session !== null &&
+    target != null &&
+    target.instanceId === session.instanceId &&
+    target.model === session.model
+  );
+}
