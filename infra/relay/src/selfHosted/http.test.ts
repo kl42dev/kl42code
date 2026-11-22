@@ -1,0 +1,290 @@
+import { describe, expect, it } from "@effect/vitest";
+import {
+  WS_CONNECT_AUTH_PATHS,
+  WsConnectAuthResponse,
+  WsConnectUserResponse,
+} from "@t3tools/contracts/wsConnectAuth";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Redacted from "effect/Redacted";
+import * as Schema from "effect/Schema";
+import * as HttpRouter from "effect/http/HttpRouter";
+import * as HttpServer from "effect/http/HttpServer";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
+import * as NetAddress from "effect/net/NetAddress";
+import * as TestClock from "effect/testing/TestClock";
+
+import * as RelayDb from "../db.ts";
+import * as Database from "./Database.ts";
+import { makeSelfHostedRoutes } from "./http.ts";
+import { withSelfHostedPrincipal } from "./httpAuth.ts";
+import * as LocalAuth from "./LocalAuth.ts";
+import { layerTestDatabase } from "./testDatabase.ts";
+
+const credentials = { username: "test-admin", password: "test admin passphrase" };
+
+const decodeAuth = Schema.decodeUnknownEffect(WsConnectAuthResponse);
+const decodeUserResponse = Schema.decodeUnknownEffect(WsConnectUserResponse, {
+  onExcessProperty: "error",
+});
+
+const teamPath = "/v1/ws-connect/team/actor";
+const additionalRoutes = HttpRouter.add(
+  "GET",
+  teamPath,
+  withSelfHostedPrincipal(
+    LocalAuth.SelfHostedPrincipal.pipe(Effect.map((actor) => HttpServerResponse.jsonUnsafe(actor))),
+  ),
+);
+
+const makeFixture = Effect.fn("SelfHostedHttpTest.makeFixture")(function* (
+  trustedProxy?: NetAddress.IpAddress,
+) {
+  const auth = yield* LocalAuth.LocalAuth;
+  const db = yield* RelayDb.RelayDb;
+  yield* Database.migrate;
+  const account = yield* auth.bootstrapAdmin({
+    ...credentials,
+    password: Redacted.make(credentials.password),
+  });
+  const handler = yield* HttpRouter.toHttpEffect(
+    makeSelfHostedRoutes({ additionalRoutes, trustedProxy }).pipe(
+      Layer.provide(Layer.succeed(LocalAuth.LocalAuth, auth)),
+      Layer.provide(Layer.succeed(RelayDb.RelayDb, db)),
+      Layer.provide(HttpServer.layerServices),
+    ),
+  );
+  const send = (path: string, init?: RequestInit & { duplex?: "half" }, peer = "192.0.2.1") =>
+    handler.pipe(
+      Effect.provideService(
+        HttpServerRequest.HttpServerRequest,
+        HttpServerRequest.fromWeb(new Request(`http://test.invalid${path}`, init)).modify({
+          peerAddress: Option.some(peer),
+        }),
+      ),
+      Effect.scoped,
+      Effect.map((response) => HttpServerResponse.toWeb(response)),
+    );
+  return { account, send };
+});
+
+const withDatabase = Effect.provide(LocalAuth.layer.pipe(Layer.provideMerge(layerTestDatabase)));
+const json = (body: unknown, headers?: Record<string, string>) => ({
+  method: "POST",
+  body: JSON.stringify(body),
+  headers: { "content-type": "application/json", ...headers },
+});
+const readAuth = (response: Response) =>
+  Effect.promise(() => response.json()).pipe(Effect.flatMap(decodeAuth));
+
+describe("self-hosted HTTP routes", () => {
+  it.effect(
+    "isolates login budgets by trusted source and leaves password mutations available",
+    () =>
+      Effect.gen(function* () {
+        const proxy = NetAddress.ipFromStringUnsafe("192.0.2.2");
+        const { send } = yield* makeFixture(proxy);
+        const login = WS_CONNECT_AUTH_PATHS.login;
+        const wrong = { ...credentials, password: "test incorrect passphrase" };
+        const limitedPeer = "2001:db8:1:2::1";
+        const admin = yield* readAuth(yield* send(login, json(credentials), "192.0.2.3"));
+
+        for (let attempt = 0; attempt < 8; attempt++) {
+          const response = yield* send(
+            login,
+            json(wrong, {
+              "x-forwarded-for": `198.51.100.${attempt + 1}`,
+              "x-real-ip": `198.51.100.${attempt + 1}`,
+            }),
+            limitedPeer,
+          );
+          expect(response.status).toBe(401);
+        }
+        const limited = yield* send(
+          login,
+          json({ ...wrong, username: "test-unknown" }),
+          "2001:db8:1:2::2",
+        );
+        expect(limited.status).toBe(429);
+        expect(limited.headers.get("retry-after")).toBe("60");
+        expect(
+          (yield* send(login, json(credentials, { "x-real-ip": limitedPeer }), "::ffff:192.0.2.2"))
+            .status,
+        ).toBe(429);
+
+        const adminHeaders = { authorization: `Bearer ${admin.accessToken}` };
+        expect(
+          (yield* send(
+            WS_CONNECT_AUTH_PATHS.users,
+            json({ ...credentials, username: "test-member" }, adminHeaders),
+          )).status,
+        ).toBe(201);
+        const nextPassword = "test updated passphrase";
+        expect(
+          (yield* send(
+            WS_CONNECT_AUTH_PATHS.password,
+            json(
+              { currentPassword: credentials.password, newPassword: nextPassword },
+              adminHeaders,
+            ),
+          )).status,
+        ).toBe(200);
+
+        const proxiedLogin = yield* send(
+          login,
+          json({ ...credentials, password: nextPassword }, { "x-real-ip": "198.51.100.10" }),
+          "::ffff:192.0.2.2",
+        );
+        expect(proxiedLogin.status).toBe(200);
+        yield* TestClock.adjust("1 minute");
+        expect((yield* send(login, json(wrong), limitedPeer)).status).toBe(401);
+      }).pipe(withDatabase),
+  );
+
+  it.effect(
+    "caps pending login bodies, preserves other routes and reclaims the slots on deadline",
+    () =>
+      Effect.gen(function* () {
+        const { account, send } = yield* makeFixture();
+        const login = WS_CONNECT_AUTH_PATHS.login;
+        const admin = yield* readAuth(yield* send(login, json(credentials)));
+        const headers = { authorization: `Bearer ${admin.accessToken}` };
+        const held = yield* Effect.forEach(
+          Array.from({ length: 8 }, (_, index) => index),
+          (index) =>
+            Effect.gen(function* () {
+              const reading = yield* Deferred.make<void>();
+              const body = new ReadableStream<Uint8Array>(
+                {
+                  pull() {
+                    Deferred.doneUnsafe(reading, Effect.void);
+                  },
+                },
+                { highWaterMark: 0 },
+              );
+              const fiber = yield* send(
+                login,
+                {
+                  method: "POST",
+                  headers: { "content-type": "application/json" },
+                  body,
+                  duplex: "half",
+                },
+                `192.0.2.${index + 10}`,
+              ).pipe(Effect.forkScoped);
+              yield* Deferred.await(reading);
+              return fiber;
+            }),
+        );
+
+        const overflow = yield* send(login, json(credentials));
+        expect(overflow.status).toBe(429);
+        expect(overflow.headers.get("retry-after")).toBe("1");
+        expect((yield* send("/health")).status).toBe(200);
+        expect((yield* send("/v1/registry", { headers })).status).toBe(200);
+        const directory = yield* send(teamPath, { headers });
+        expect(directory.status).toBe(200);
+        expect(yield* Effect.promise(() => directory.json())).toEqual({
+          userId: account.userId,
+          role: "admin",
+        });
+        expect((yield* send(WS_CONNECT_AUTH_PATHS.session, { headers })).status).toBe(200);
+
+        yield* TestClock.adjust("2 seconds");
+        const expired = yield* Effect.forEach(held, Fiber.join);
+        expect(expired.map((response) => response.status)).toEqual(Array(8).fill(400));
+        expect(expired.every((response) => response.headers.get("connection") === "close")).toBe(
+          true,
+        );
+        expect((yield* send(login, json(credentials))).status).toBe(200);
+      }).pipe(withDatabase),
+  );
+
+  it.effect("accepts only real local sessions for admin, registry and composed team routes", () =>
+    Effect.gen(function* () {
+      const { account, send } = yield* makeFixture();
+      const read = (response: Response) => Effect.promise(() => response.json());
+      expect((yield* send("/v1/ws-connect/auth/signup", json(credentials))).status).toBe(404);
+      expect((yield* send("/v1/ws-connect/auth/bootstrap", json(credentials))).status).toBe(404);
+      expect((yield* send("/v1/environments")).status).toBe(404);
+      expect((yield* send("/v1/registry")).status).toBe(401);
+      expect((yield* send(teamPath, { headers: { "x-user-id": account.userId } })).status).toBe(
+        401,
+      );
+      expect(
+        (yield* send("/v1/registry", { headers: { authorization: `Bearer ${account.userId}` } }))
+          .status,
+      ).toBe(401);
+      const preflight = yield* send("/v1/registry", {
+        method: "OPTIONS",
+        headers: {
+          origin: "https://client.example",
+          "access-control-request-method": "POST",
+          "access-control-request-headers":
+            "authorization,content-type,x-ws-connect-registry-scope",
+        },
+      });
+      expect(preflight.status).toBe(204);
+      expect(preflight.headers.get("access-control-allow-origin")).toBe("*");
+      expect(preflight.headers.get("access-control-allow-headers")).toContain(
+        "x-ws-connect-registry-scope",
+      );
+      const oversized = yield* send(WS_CONNECT_AUTH_PATHS.login, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "x".repeat(4097),
+      });
+      expect(oversized.status).toBe(413);
+
+      const response = yield* send(WS_CONNECT_AUTH_PATHS.login, json(credentials));
+      expect(response.status).toBe(200);
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      const signedIn = yield* readAuth(response);
+      const headers = { authorization: `Bearer ${signedIn.accessToken}` };
+      expect(yield* read(yield* send(teamPath, { headers }))).toEqual({
+        userId: account.userId,
+        role: "admin",
+      });
+      expect((yield* send(WS_CONNECT_AUTH_PATHS.session, { headers })).status).toBe(200);
+      expect((yield* send("/v1/registry", { headers })).status).toBe(200);
+      const registration = {
+        projectId: "demo",
+        name: "Private demo",
+        gitReference: null,
+        desiredSelection: [],
+      };
+      expect((yield* send("/v1/registry/projects", json(registration, headers))).status).toBe(200);
+      const memberCredentials = { username: "test-member", password: "test member passphrase" };
+      const escalation = yield* send(
+        WS_CONNECT_AUTH_PATHS.users,
+        json({ ...memberCredentials, role: "admin", userId: account.userId }, headers),
+      );
+      expect(escalation.status).toBe(400);
+      const created = yield* send(WS_CONNECT_AUTH_PATHS.users, json(memberCredentials, headers));
+      expect(created.status).toBe(201);
+      expect(Object.keys((yield* decodeUserResponse(yield* read(created))).user).sort()).toEqual([
+        "enabled",
+        "role",
+        "userId",
+        "username",
+      ]);
+      const member = yield* readAuth(
+        yield* send(WS_CONNECT_AUTH_PATHS.login, json(memberCredentials)),
+      );
+      const memberHeaders = {
+        authorization: `Bearer ${member.accessToken}`,
+        "x-user-id": account.userId,
+      };
+      expect((yield* send(WS_CONNECT_AUTH_PATHS.users, { headers: memberHeaders })).status).toBe(
+        403,
+      );
+      expect((yield* send("/v1/registry/projects/demo", { headers: memberHeaders })).status).toBe(
+        404,
+      );
+    }).pipe(withDatabase),
+  );
+});

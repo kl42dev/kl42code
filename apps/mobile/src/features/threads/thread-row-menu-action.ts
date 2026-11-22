@@ -1,6 +1,8 @@
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import type { SnoozePreset } from "@t3tools/client-runtime/state/thread-settled";
 import { threadChipCopyTarget } from "@t3tools/client-runtime/thread-reference";
+import { msg } from "gt-react-native";
+import { m, type MessageResolver } from "../../i18n/messages";
 import type { SnoozePresetSetting } from "@t3tools/contracts/settings";
 
 import * as Dialog from "../../components/ui/Dialog";
@@ -25,6 +27,7 @@ export interface ThreadRowMenuHandlers {
   readonly moveDown?: () => void;
   readonly archive: () => void;
   readonly markUnread: () => void;
+  readonly shareGuest?: () => void;
   readonly rename: () => void;
   readonly regenerateTitle: () => void;
   readonly delete: () => void;
@@ -33,12 +36,13 @@ export interface ThreadRowMenuHandlers {
 /** Runs an action picked from `buildThreadRowMenuActions`. */
 export function runThreadRowMenuAction(input: {
   readonly event: string;
+  readonly resolve?: MessageResolver;
   readonly thread: EnvironmentThreadShell;
   readonly handlers: ThreadRowMenuHandlers;
   readonly displayedSnoozePresets: ReadonlyArray<SnoozePreset>;
   readonly snoozePresets: ReadonlyArray<SnoozePresetSetting> | undefined;
 }) {
-  const { event, thread, handlers } = input;
+  const { event, thread, handlers, resolve = m } = input;
   switch (event) {
     case "new-thread-on-branch":
       return handlers.newThreadOnBranch();
@@ -72,13 +76,18 @@ export function runThreadRowMenuAction(input: {
       return handlers.regenerateTitle();
     case "turn-into-project":
       return void turnThreadIntoProject(thread);
+    case "share-guest":
+      return handlers.shareGuest?.();
     case "copy-thread": {
       const target = threadChipCopyTarget(
         { environmentId: thread.environmentId, threadId: thread.id },
         thread.title,
+        undefined,
+        resolve,
       );
       void copyThreadReference(target).then((didCopy) => {
-        if (!didCopy) Dialog.alert(target.failureTitle, "Try copying this thread again.");
+        if (!didCopy)
+          Dialog.alert(target.failureTitle, resolve(msg("Try copying this thread again.")));
       });
       return;
     }
@@ -98,6 +107,9 @@ export function runThreadRowMenuAction(input: {
   if (snoozeSelection._tag === "selected") {
     handlers.snooze(snoozeSelection.preset.snoozedUntil);
   } else if (snoozeSelection._tag === "expired") {
-    Dialog.alert("Could not snooze thread", "That snooze time has passed. Choose another time.");
+    Dialog.alert(
+      resolve(msg("Could not snooze thread")),
+      resolve(msg("That snooze time has passed. Choose another time.")),
+    );
   }
 }

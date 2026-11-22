@@ -4,8 +4,8 @@ import {
   ProviderInstanceId,
   type ServerProvider,
 } from "@t3tools/contracts";
-import * as Cause from "effect/Cause";
-import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
+import * as Effect from "effect/Effect";
+import { Atom, AtomRegistry } from "effect/reactivity";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import {
@@ -14,6 +14,9 @@ import {
   getProviderSkillsForSlashMenu,
   hasCompleteProviderWorkspaceSnapshot,
   isProviderWorkspaceSnapshotScanning,
+  observedProjectSkills,
+  observedProjectCapabilities,
+  projectCapabilityProviders,
   resolveProviderSkillsForCwd,
   resolveProviderSlashCommandsForCwd,
   resolveProvidersForCwd,
@@ -40,6 +43,108 @@ const provider = {
     },
   ],
 } satisfies ServerProvider;
+
+describe("project capability observations", () => {
+  it("uses only the selected cwd and preserves disabled entries and duplicate names", () => {
+    const skills = [
+      { name: "shared", path: "/user/shared/SKILL.md", scope: "USER", enabled: false },
+      { name: "shared", path: "/project/shared/SKILL.md", scope: "repo", enabled: true },
+      { name: "other", path: "/project/other/SKILL.md", enabled: true },
+    ];
+    const inventory = observedProjectSkills(
+      {
+        ...provider,
+        workspaceSnapshots: [{ ...provider.workspaceSnapshots[0]!, skills }],
+      },
+      "/workspace/project-a",
+    );
+    expect(inventory.state).toBe("observed");
+    expect(inventory.checkedAt).toBe(provider.workspaceSnapshots[0]!.checkedAt);
+    expect(inventory.skills.map(({ skill, scope }) => [skill, scope])).toEqual([
+      [skills[0], "environment"],
+      [skills[1], "project"],
+      [skills[2], "provider"],
+    ]);
+    expect(observedProjectSkills(provider, "/workspace/project-b").state).toBe("unobserved");
+    expect(observedProjectSkills(provider, "/workspace/project-b").skills[0]?.scope).toBe(
+      "provider",
+    );
+  });
+
+  it("never assigns a fallback catalog's project scope to the selected project", () => {
+    const inventory = observedProjectSkills(
+      {
+        ...provider,
+        skills: [
+          { name: "user", path: "/user/SKILL.md", scope: "user", enabled: true },
+          {
+            name: "different-project",
+            path: "/elsewhere/SKILL.md",
+            scope: "project",
+            enabled: true,
+          },
+        ],
+        workspaceSnapshots: [{ ...provider.workspaceSnapshots[0]!, slashCommandsPending: true }],
+      },
+      "/workspace/project-a",
+    );
+    expect(inventory.state).toBe("pending");
+    expect(inventory.skills.map(({ skill, scope }) => [skill.name, scope])).toEqual([
+      ["user", "environment"],
+      ["different-project", "provider"],
+    ]);
+    const omitted = observedProjectSkills(
+      { ...provider, catalogDigest: "new", loadedCatalogDigest: "old" },
+      "/missing",
+    );
+    expect(omitted.skills).toEqual([]);
+    expect(omitted.checkedAt).toBeNull();
+  });
+
+  it("does not treat OMP synthetic paths as file or project provenance", () => {
+    const inventory = observedProjectSkills(
+      {
+        ...provider,
+        driver: ProviderDriverKind.make("omp"),
+        workspaceSnapshots: [
+          {
+            ...provider.workspaceSnapshots[0]!,
+            skills: [
+              { name: "review", path: "omp:skill:review", scope: "project", enabled: true },
+              {
+                name: "native",
+                path: "/repo/.omp/skills/native/SKILL.md",
+                scope: "project",
+                enabled: true,
+              },
+            ],
+          },
+        ],
+      },
+      "/workspace/project-a",
+    );
+    expect(inventory.skills.map(({ scope, syntheticPath }) => [scope, syntheticPath])).toEqual([
+      ["provider", true],
+      ["project", false],
+    ]);
+  });
+
+  it("retains each harness instance and explicitly represents an unreported harness", () => {
+    const second = { ...provider, instanceId: ProviderInstanceId.make("codex-secondary") };
+    const unsupported = { ...provider, driver: ProviderDriverKind.make("pi") };
+    expect(
+      projectCapabilityProviders([provider, second, unsupported]).map(
+        ({ key, provider: entry }) => [key, entry?.driver],
+      ),
+    ).toEqual([
+      [provider.instanceId, "codex"],
+      [second.instanceId, "codex"],
+      ["missing:claudeAgent", undefined],
+      ["missing:omp", undefined],
+    ]);
+    expect(projectCapabilityProviders(null)).toEqual([]);
+  });
+});
 
 describe("getProviderSkillsForSlashMenu", () => {
   it("shows one row when enabled skills share a name", () => {
@@ -215,17 +320,16 @@ describe("provider workspace snapshot refresh atom", () => {
     let droppedReplies = options?.droppedReplies ?? 0;
     const providersAtom = Atom.make<ReadonlyArray<ServerProvider> | null>(initialProviders);
     const responses: Response[] = [...(initialResponses ?? [])];
-    const run = vi.fn(async () => {
-      const providers = await (responses.shift() ?? (() => null))();
-      if (providers === null) {
-        return AsyncResult.failure<{ providers: ReadonlyArray<ServerProvider> }, string>(
-          Cause.fail("offline"),
-        );
-      }
-      if (droppedReplies > 0) droppedReplies -= 1;
-      else registry.set(providersAtom, providers);
-      return AsyncResult.success({ providers });
-    });
+    const run = vi.fn(() =>
+      Effect.promise(async () => (responses.shift() ?? (() => null))()).pipe(
+        Effect.flatMap((providers) => {
+          if (providers === null) return Effect.fail("offline");
+          if (droppedReplies > 0) droppedReplies -= 1;
+          else registry.set(providersAtom, providers);
+          return Effect.succeed({ providers });
+        }),
+      ),
+    );
     const family = createProviderWorkspaceSnapshotRefreshAtomFamily({
       providers: () => providersAtom,
       refreshProviders: { label: "refresh", run },
@@ -481,5 +585,32 @@ describe("provider workspace snapshot refresh atom", () => {
     registry.set(providersAtom, withSnapshot("2026-01-01T00:00:00.000Z"));
     expect(run).not.toHaveBeenCalled();
     unmount();
+  });
+});
+
+describe("native capability inventory", () => {
+  it("distinguishes missing, empty, stale and offline inventory", () => {
+    const inventory = {
+      mcp: {
+        coverage: "complete",
+        authority: "codex-config",
+        checkedAt: "2026-01-01T00:01:00.000Z",
+        entries: [],
+      },
+      plugins: { coverage: "unsupported", authority: "none", checkedAt: null, entries: [] },
+    } as const;
+    const now = Date.parse("2026-01-01T00:02:00.000Z");
+    expect(
+      observedProjectCapabilities(inventory, true, now).map((group) => [
+        group.coverage,
+        group.stale,
+      ]),
+    ).toEqual([
+      ["complete", false],
+      ["unsupported", false],
+    ]);
+    expect(observedProjectCapabilities(undefined, true, now)[0]?.coverage).toBe("unknown");
+    expect(observedProjectCapabilities(inventory, false, now)[0]?.stale).toBe(true);
+    expect(observedProjectCapabilities(inventory, true, now + 300_000)[0]?.stale).toBe(true);
   });
 });

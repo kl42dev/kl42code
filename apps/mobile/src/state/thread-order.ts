@@ -12,6 +12,7 @@ import {
 } from "../features/threads/threadListV2";
 import { appAtomRegistry } from "./atom-registry";
 import { environmentServerConfigsAtom } from "./server";
+import { mobileSidebarGroupsAtom } from "./sidebar-group-preferences";
 import { steadyNavigationThreadShellsAtom } from "./threads";
 import { queuedThreadKeysAtom } from "./use-thread-outbox";
 
@@ -71,6 +72,7 @@ export function beginPendingThreadOrder(pending: PendingThreadOrder) {
       section: current.section,
       now: new Date(nowMs).toISOString(),
       queuedThreadKeys: appAtomRegistry.get(queuedThreadKeysAtom),
+      sidebarGroups: appAtomRegistry.get(mobileSidebarGroupsAtom),
       settlementEnvironmentIds: new Set(configs.keys()),
       snoozeEnvironmentIds: new Set(configs.keys()),
     });
@@ -90,6 +92,7 @@ export function beginPendingThreadOrder(pending: PendingThreadOrder) {
     appAtomRegistry.subscribe(steadyNavigationThreadShellsAtom, refresh),
     appAtomRegistry.subscribe(environmentServerConfigsAtom, refresh),
     appAtomRegistry.subscribe(queuedThreadKeysAtom, refresh),
+    appAtomRegistry.subscribe(mobileSidebarGroupsAtom, refresh),
     minuteTick.subscribe(refresh),
   );
   armWake(nextSnoozeWakeAfter(appAtomRegistry.get(steadyNavigationThreadShellsAtom), Date.now()));

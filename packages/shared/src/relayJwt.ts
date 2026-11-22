@@ -1,6 +1,7 @@
 import type * as Signature from "effect/crypto/Signature";
 import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Base64Url from "effect/encoding/Base64Url";
 import * as JoseError from "effect/jose/JoseError";
 import * as Jwk from "effect/jose/Jwk";
 import * as Jws from "effect/jose/Jws";
@@ -68,6 +69,42 @@ export const importRelayPrivateKey = (pem: string) =>
 
 /** Parses an SPKI PEM relay verification key once, for callers that verify repeatedly. */
 export const importRelayPublicKey = (pem: string) => Jwk.importSpki(normalizePem(pem), "EdDSA");
+
+const isRelayJwtError = Schema.is(RelayJwtError);
+const compactVerificationError = (cause: unknown) =>
+  isRelayJwtError(cause) ? cause : new RelayJwtError({ operation: "verify", cause });
+
+/** Verifies compact Ed25519 signatures in clients without SubtleCrypto. */
+export const verifyCompactRelaySignature = Effect.fn("relayJwt.verifyCompactSignature")(function* (
+  token: Redacted.Redacted<string>,
+  key: Jwk.PublicKey,
+  expectedType: string,
+) {
+  const { protectedHeader } = yield* Jwt.decodeUnverified(token);
+  const { jwk } = key;
+  if (
+    protectedHeader.typ !== expectedType ||
+    protectedHeader.alg !== "EdDSA" ||
+    jwk.kty !== "OKP" ||
+    jwk.crv !== "Ed25519"
+  ) {
+    return false;
+  }
+  const parts = Redacted.value(token).split(".");
+  const [header, payload, encodedSignature] = parts;
+  if (parts.length !== 3 || !header || !payload || !encodedSignature) return false;
+  const signature = yield* Effect.fromResult(Base64Url.decode(encodedSignature));
+  const bytes = yield* Effect.fromResult(Base64Url.decode(jwk.x));
+  const message = new TextEncoder().encode(`${header}.${payload}`);
+  const { ed25519 } = yield* Effect.tryPromise({
+    try: () => import("@noble/curves/ed25519.js"),
+    catch: compactVerificationError,
+  });
+  return yield* Effect.try({
+    try: () => ed25519.verify(signature, message, bytes, { zip215: false }),
+    catch: compactVerificationError,
+  });
+}, Effect.mapError(compactVerificationError));
 
 // A parsed key carries its own algorithm; relay JWTs are EdDSA only.
 const requireEdDsa = <K extends Jwk.PrivateKey | Jwk.PublicKey>(key: K) =>

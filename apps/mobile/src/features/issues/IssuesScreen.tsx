@@ -5,10 +5,14 @@ import {
   groupIssues,
   holdIssuePages,
   issueFilterScopes,
+  issueListTargets,
   issueOrder,
+  issueProjectFilterOptions,
+  rememberIssueContinuations,
   type EnvironmentIssueEntry,
   type HeldIssuePage,
 } from "@t3tools/client-runtime/issue-list";
+import { issueTrackerDetailText } from "@t3tools/client-runtime/state/issue-trackers";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import type {
   EnvironmentId,
@@ -16,9 +20,12 @@ import type {
   IssueListInput,
   IssueListSort,
   IssueListState,
+  ProjectId,
+  ScopedProjectRef,
 } from "@t3tools/contracts";
 import { AsyncResult } from "effect/reactivity";
-import { use, useRef, useState, type ReactNode } from "react";
+import { msg, useGT, useMessages } from "gt-react-native";
+import { use, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Keyboard, Platform, ScrollView, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
@@ -31,6 +38,8 @@ import { EmptyState } from "../../components/ui/EmptyState";
 import { usePaneRole } from "../../components/ui/Pane";
 import { RefreshControl } from "../../components/ui/RefreshControl";
 import { useContentTopInset } from "../../components/ui/useBarInset";
+import { I18nProvider } from "../../i18n/I18nProvider";
+import { m, type MessageResolver } from "../../i18n/messages";
 import { NativeScrollView } from "../../native/NativeScrollViewMarker";
 import { useNativeColumnLayoutMetrics } from "../../native/native-layout-metrics";
 import { NativePrimaryColumnContext } from "../../native/v5-workspace-context";
@@ -54,19 +63,19 @@ import { useAppearancePreferences } from "../settings/appearance/AppearancePrefe
 
 const DEFAULT_ISSUE_LIST_INPUT = { state: "open", involvement: "all", limit: 50 } as const;
 const STATES = {
-  open: "Open",
-  closed: "Closed",
-  all: "All states",
+  open: msg("Open", { $context: "issue state" }),
+  closed: msg("Closed", { $context: "issue state" }),
+  all: msg("All states"),
 } as const satisfies Record<IssueListState, string>;
 const INVOLVEMENT = {
-  all: "Everyone",
-  assigned: "Assigned to you",
-  authored: "Opened by you",
-  mentioned: "Mentioning you",
+  all: msg("Everyone", { $context: "issue filter" }),
+  assigned: msg("Assigned to you"),
+  authored: msg("Opened by you"),
+  mentioned: msg("Mentioning you"),
 } as const satisfies Record<IssueInvolvement, string>;
 const SORTS = {
-  updated: "Recently updated",
-  created: "Newest",
+  updated: msg("Recently updated"),
+  created: msg("Newest", { $context: "sort order" }),
 } as const satisfies Record<IssueListSort, string>;
 // A 12dp inset keeps 16dp chips concentric with Android's 28dp ScreenContent corner.
 const FILTER_ROW_STYLE =
@@ -77,15 +86,19 @@ const FILTER_ROW_STYLE =
 function choices<Value extends string>(
   options: Readonly<Record<Value, string>>,
   selected: Value,
+  resolve: MessageResolver,
   /** Prefixes the ids, for a menu that holds more than one set of choices. */
   field?: string,
 ) {
   return (Object.entries(options) as Array<[Value, string]>).map(([id, title]) => ({
     id: field ? `${field}:${id}` : id,
-    title,
+    title: resolve(title),
     state: id === selected ? ("on" as const) : ("off" as const),
   }));
 }
+
+const ALL_PROJECTS = "all";
+const PROJECT_FIELD = "project:";
 
 const rowKey = (item: EnvironmentIssueEntry) =>
   issueParamsKey({
@@ -96,14 +109,24 @@ const rowKey = (item: EnvironmentIssueEntry) =>
     issueKey: item.key,
   });
 
-export function IssuesScreen(
-  props: {
-    readonly sidebar?: boolean;
-    readonly selectedIssueKey?: string | null;
-    /** Places the list under a header of the caller's (the Android toolbar). */
-    readonly renderFrame?: (filters: PullRequestFilterMenu | null, list: ReactNode) => ReactNode;
-  } = {},
-) {
+interface IssuesScreenProps {
+  readonly sidebar?: boolean;
+  readonly selectedIssueKey?: string | null;
+  /** Places the list under a header of the caller's (the Android toolbar). */
+  readonly renderFrame?: (filters: PullRequestFilterMenu | null, list: ReactNode) => ReactNode;
+}
+
+export function IssuesScreen(props: IssuesScreenProps = {}) {
+  return (
+    <I18nProvider>
+      <IssuesList {...props} />
+    </I18nProvider>
+  );
+}
+
+function IssuesList(props: IssuesScreenProps) {
+  const gt = useGT();
+  const messages = useMessages();
   const primaryColumn = use(NativePrimaryColumnContext);
   const workspace = useWorkspaceTabs()!;
   const { environments } = useWorkspaceState();
@@ -132,6 +155,7 @@ export function IssuesScreen(
   const [{ labels, assignee }, setFilters] = useAtom(issueListFiltersAtom);
   const { themeAppearance } = useAppearancePreferences();
   const [sort, setSort] = useState<IssueListSort>("updated");
+  const [project, setProject] = useState<ScopedProjectRef | null>(null);
   const listInput: IssueListInput = {
     ...DEFAULT_ISSUE_LIST_INPUT,
     state,
@@ -146,27 +170,72 @@ export function IssuesScreen(
       configs.get(environment.environmentId)?.environment.capabilities.issues === true,
   );
   const connected = capable.filter((environment) => environment.connectionState === "connected");
-  const targets = connected
-    .map((environment) => ({ environmentId: environment.environmentId, input: listInput }))
-    .sort((left, right) => left.environmentId.localeCompare(right.environmentId));
+  const targets = issueListTargets(
+    connected
+      .map((environment) => environment.environmentId)
+      .sort((left, right) => left.localeCompare(right)),
+    listInput,
+    project,
+  );
   const list = useIssueList(targets);
+  const projectOptions = issueProjectFilterOptions(
+    projects.filter((candidate) =>
+      capable.some((environment) => environment.environmentId === candidate.environmentId),
+    ),
+    project,
+    new Map(
+      environments.map((environment) => [environment.environmentId, environment.environmentLabel]),
+    ),
+  );
+  const chosenProject =
+    project === null
+      ? undefined
+      : projectOptions.find(
+          (option) =>
+            option.filter.environmentId === project.environmentId &&
+            option.filter.projectId === project.projectId,
+        );
+  const allProjectsLabel = gt("All projects");
+  const unavailableProjectLabel = gt("Unavailable project");
+  const projectChoices = (field = "") => [
+    {
+      id: `${field}${ALL_PROJECTS}`,
+      title: allProjectsLabel,
+      state: project === null ? ("on" as const) : ("off" as const),
+    },
+    ...projectOptions.map((option) => ({
+      id: `${field}${option.key}`,
+      title: option.label ?? unavailableProjectLabel,
+      state: option === chosenProject ? ("on" as const) : ("off" as const),
+    })),
+  ];
+  const selectProject = (key: string) =>
+    setProject(projectOptions.find((option) => option.key === key)?.filter ?? null);
 
   const [pages, setPages] = useState<ReadonlyMap<EnvironmentId, HeldIssuePage>>(new Map());
+  const currentAnswers = useRef(list.answers);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- gives in-flight pagination callbacks the last committed listing
+  useLayoutEffect(() => {
+    currentAnswers.current = list.answers;
+  }, [list.answers]);
   const held = holdIssuePages(list.answers, pages);
   const loadPage = useAtomCommand(issueEnvironment.listPage, { reportFailure: false });
   const [loadingMore, setLoadingMore] = useState(false);
   const loading = useRef(false);
-  const continuable = [...held].filter(([, page]) => Object.keys(page.nextCursors).length > 0);
+  const continuable = targets.flatMap((target) => {
+    const page = held.get(target.environmentId);
+    return page && Object.keys(page.nextCursors).length > 0 ? [{ ...target, page }] : [];
+  });
   const moreFailure = [...held.values()].find((page) => page.moreFailure)?.moreFailure ?? null;
   const loadMore = async (retry = false) => {
-    if (loading.current || (moreFailure !== null && !retry)) return;
+    if (continuable.length === 0 || loading.current || (moreFailure !== null && !retry)) return;
     loading.current = true;
     setLoadingMore(true);
     const loaded = await Promise.all(
-      continuable.map(async ([environmentId, page]) => {
+      continuable.map(async ({ environmentId, input, page }) => {
         const result = await loadPage({
           environmentId,
-          input: { ...listInput, cursors: page.nextCursors },
+          input: { ...input, cursors: page.nextCursors },
         });
         const failure = AsyncResult.isFailure(result) ? squashAtomCommandFailure(result) : null;
         return [
@@ -174,7 +243,10 @@ export function IssuesScreen(
           continueIssuePage(
             page,
             AsyncResult.isFailure(result)
-              ? { failure: failure instanceof Error ? failure.message : "The next page failed." }
+              ? {
+                  failure:
+                    failure instanceof Error ? failure.message : m(msg("The next page failed.")),
+                }
               : result.value,
           ),
         ] as const;
@@ -182,19 +254,22 @@ export function IssuesScreen(
     );
     loading.current = false;
     setLoadingMore(false);
-    setPages(new Map([...held, ...loaded]));
+    const answers = currentAnswers.current;
+    setPages((current) => rememberIssueContinuations(current, answers, loaded));
   };
 
   const groups = groupIssues(held, query, projects, sort);
   const entries = groups.flatMap((group) => group.rows).sort(issueOrder(sort));
-  const filterScopes = issueFilterScopes(held, projects);
+  const filterScopes = issueFilterScopes(held, projects, project);
   const notices = [
     // An environment that failed while another answered: its issues are missing from the rows.
     ...(entries.length > 0 && list.error ? [list.error] : []),
     ...groups.flatMap((group) => [
       ...(group.tracker.configured
         ? []
-        : [`${group.tracker.host}: ${group.tracker.detail ?? "This tracker cannot be read."}`]),
+        : [
+            `${group.tracker.host}: ${group.tracker.detail === null ? gt("This tracker cannot be read.") : issueTrackerDetailText(group.tracker.detail, messages)}`,
+          ]),
       ...group.errors.map((error) => `${error.projectTitle}: ${error.message}`),
     ]),
   ];
@@ -226,31 +301,52 @@ export function IssuesScreen(
     involvement !== "all" ||
     sort !== "updated" ||
     labels.length > 0 ||
-    assignee !== null;
+    assignee !== null ||
+    project !== null;
   // The Android header's filter button opens every filter, as the pull request list's does.
   const headerMenu: PullRequestFilterMenu | null =
     Platform.OS === "android"
       ? {
           actions: [
-            { id: "state", title: "State", subactions: choices(STATES, state, "state") },
             {
-              id: "involvement",
-              title: "Involvement",
-              subactions: choices(INVOLVEMENT, involvement, "involvement"),
+              id: "state",
+              title: gt("State", { $context: "issue state filter" }),
+              subactions: choices(STATES, state, messages, "state"),
             },
             {
+              id: "involvement",
+              title: gt("Involvement"),
+              subactions: choices(INVOLVEMENT, involvement, messages, "involvement"),
+            },
+            { id: "project", title: gt("Project"), subactions: projectChoices(PROJECT_FIELD) },
+            {
               id: "labels",
-              title: labels.length === 0 ? "Labels…" : `Labels (${labels.length})…`,
+              title:
+                labels.length === 0
+                  ? gt("Labels…")
+                  : gt("Labels ({count})…", { count: labels.length }),
             },
             {
               id: "assignee",
               title:
-                assignee === null ? "Assignee…" : `Assignee: ${assignee.name ?? assignee.login}…`,
+                assignee === null
+                  ? gt("Assignee…")
+                  : gt("Assignee: {name}…", { name: assignee.name ?? assignee.login }),
             },
-            { id: "sort", title: "Sort", subactions: choices(SORTS, sort, "sort") },
-            { id: "reset", title: "Reset filters", attributes: { disabled: !customized } },
+            {
+              id: "sort",
+              title: gt("Sort", { $context: "noun, sort order menu" }),
+              subactions: choices(SORTS, sort, messages, "sort"),
+            },
+            {
+              id: "reset",
+              title: gt("Reset filters"),
+              attributes: { disabled: !customized },
+            },
           ],
           onSelect: (id) => {
+            // A project key may hold a colon, so it is not split like the other fields.
+            if (id.startsWith(PROJECT_FIELD)) return selectProject(id.slice(PROJECT_FIELD.length));
             const [field, value] = id.split(":");
             if (field === "state") setState(value as IssueListState);
             if (field === "involvement") setInvolvement(value as IssueInvolvement);
@@ -262,6 +358,7 @@ export function IssuesScreen(
               setInvolvement("all");
               setSort("updated");
               setFilters({ labels: [], assignee: null });
+              setProject(null);
             }
           },
           customized,
@@ -332,9 +429,8 @@ export function IssuesScreen(
               <SavedViewsMenu
                 read={(preferences) => preferences.issueSavedViews}
                 write={(issueSavedViews) => ({ issueSavedViews })}
-                noun="issue"
-                shortNoun="issue"
-                suggestedName={involvement === "assigned" ? "Issues Assigned to Me" : ""}
+                list="issue"
+                suggestedName={involvement === "assigned" ? gt("Issues Assigned to Me") : ""}
                 matches={issueViewMatches}
                 scope={{
                   query: tab.searchMode === "resting" ? "" : tab.query,
@@ -343,12 +439,26 @@ export function IssuesScreen(
                   sort,
                   labels,
                   assignee,
+                  ...(project === null
+                    ? {}
+                    : {
+                        projectId: String(project.projectId),
+                        projectEnvironmentId: String(project.environmentId),
+                      }),
                 }}
                 onApply={(view) => {
                   setState(view.state);
                   setInvolvement(view.involvement);
                   setSort(view.sort);
                   setFilters({ labels: view.labels, assignee: view.assignee });
+                  setProject(
+                    view.projectId && view.projectEnvironmentId
+                      ? {
+                          environmentId: view.projectEnvironmentId as EnvironmentId,
+                          projectId: view.projectId as ProjectId,
+                        }
+                      : null,
+                  );
                   const viewQuery = view.query.trim();
                   workspace.dispatch(
                     viewQuery
@@ -360,20 +470,36 @@ export function IssuesScreen(
                 }}
               />
               <ListFilterMenu
-                label={STATES[state]}
+                label={messages(STATES[state])}
                 active={state !== "open"}
-                accessibilityLabel="Filter by state"
-                actions={choices(STATES, state)}
+                accessibilityLabel={gt("Filter by state")}
+                actions={choices(STATES, state, messages)}
                 onSelect={(id) => {
                   setState(id as IssueListState);
                   scrollToTop();
                 }}
               />
+              {projectOptions.length > 1 || project !== null ? (
+                <ListFilterMenu
+                  label={
+                    project === null
+                      ? allProjectsLabel
+                      : (chosenProject?.label ?? unavailableProjectLabel)
+                  }
+                  active={project !== null}
+                  accessibilityLabel={gt("Filter by project")}
+                  actions={projectChoices()}
+                  onSelect={(key) => {
+                    selectProject(key);
+                    scrollToTop();
+                  }}
+                />
+              ) : null}
               <ListFilterMenu
-                label={INVOLVEMENT[involvement]}
+                label={messages(INVOLVEMENT[involvement])}
                 active={involvement !== "all"}
-                accessibilityLabel="Filter by involvement"
-                actions={choices(INVOLVEMENT, involvement)}
+                accessibilityLabel={gt("Filter by involvement")}
+                actions={choices(INVOLVEMENT, involvement, messages)}
                 onSelect={(id) => {
                   setInvolvement(id as IssueInvolvement);
                   scrollToTop();
@@ -382,27 +508,27 @@ export function IssuesScreen(
               <Chip
                 label={
                   labels.length === 0
-                    ? "Labels"
+                    ? gt("Labels")
                     : labels.length === 1
                       ? labels[0]!
-                      : `Labels ${labels.length}`
+                      : gt("Labels {count}", { count: labels.length })
                 }
                 selected={labels.length > 0}
                 trailingIcon="chevron.down"
                 glass
                 colorScheme={themeAppearance}
-                accessibilityLabel="Filter by label"
+                accessibilityLabel={gt("Filter by label")}
                 onPress={() =>
                   navigation.navigate("IssueFilterSearch", { kind: "labels", scopes: filterScopes })
                 }
               />
               <Chip
-                label={assignee === null ? "Assignee" : (assignee.name ?? assignee.login)}
+                label={assignee === null ? gt("Assignee") : (assignee.name ?? assignee.login)}
                 selected={assignee !== null}
                 trailingIcon="chevron.down"
                 glass
                 colorScheme={themeAppearance}
-                accessibilityLabel="Filter by assignee"
+                accessibilityLabel={gt("Filter by assignee")}
                 onPress={() =>
                   navigation.navigate("IssueFilterSearch", {
                     kind: "assignee",
@@ -411,10 +537,10 @@ export function IssuesScreen(
                 }
               />
               <ListFilterMenu
-                label={SORTS[sort]}
+                label={messages(SORTS[sort])}
                 active={sort !== "updated"}
-                accessibilityLabel="Sort issues"
-                actions={choices(SORTS, sort)}
+                accessibilityLabel={gt("Sort issues")}
+                actions={choices(SORTS, sort, messages)}
                 onSelect={(id) => {
                   setSort(id as IssueListSort);
                   scrollToTop();
@@ -433,15 +559,15 @@ export function IssuesScreen(
             <View className="items-center py-5">
               <AppActivityIndicator
                 colorClassName="accent-icon"
-                accessibilityLabel="Loading more issues"
+                accessibilityLabel={gt("Loading more issues")}
               />
             </View>
           ) : moreFailure ? (
             <View className="items-center gap-2 px-8 py-4">
               <Text className="text-xs text-foreground-muted">{moreFailure}</Text>
               <Button
-                label="Try again"
-                accessibilityLabel="Retry loading more issues"
+                label={gt("Try again")}
+                accessibilityLabel={gt("Retry loading more issues")}
                 onPress={() => void loadMore(true)}
               />
             </View>
@@ -449,8 +575,8 @@ export function IssuesScreen(
             // A filtered page can be too short to scroll, which leaves nothing to reach the end of.
             <View className="items-center py-4">
               <Button
-                label="Load more"
-                accessibilityLabel="Load more issues"
+                label={gt("Load more")}
+                accessibilityLabel={gt("Load more issues")}
                 onPress={() => void loadMore()}
               />
             </View>
@@ -466,26 +592,26 @@ export function IssuesScreen(
               <EmptyState
                 title={
                   list.error
-                    ? "Couldn't load issues"
+                    ? gt("Couldn't load issues")
                     : connected.length > 0
                       ? query
-                        ? "No results"
-                        : "No matching issues"
+                        ? gt("No results")
+                        : gt("No matching issues")
                       : capable.length > 0
-                        ? "Environment offline"
+                        ? gt("Environment offline")
                         : environments.length > 0
-                          ? "Issues unavailable"
-                          : "Connect an environment"
+                          ? gt("Issues unavailable")
+                          : gt("Connect an environment")
                 }
                 detail={
                   list.error ??
                   (connected.length > 0
-                    ? "Issues from your environments' projects appear here."
+                    ? gt("Issues from your environments' projects appear here.")
                     : capable.length > 0
-                      ? "Reconnect to load issues."
+                      ? gt("Reconnect to load issues.")
                       : environments.length > 0
-                        ? "Update the environment's T3 Code server to browse issues."
-                        : "Add an environment in Settings to browse its issues.")
+                        ? gt("Update the environment's T3 Code server to browse issues.")
+                        : gt("Add an environment in Settings to browse its issues."))
                 }
                 variant="plain"
               />

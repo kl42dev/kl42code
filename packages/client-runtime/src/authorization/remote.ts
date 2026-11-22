@@ -11,6 +11,8 @@ import {
 import { encodeOAuthScope } from "@t3tools/shared/oauthScope";
 import { hashTelemetryId } from "@t3tools/shared/telemetryId";
 import * as Effect from "effect/Effect";
+import * as Clock from "effect/Clock";
+import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
@@ -118,6 +120,8 @@ export const exchangeRemoteDpopAccessToken = Effect.fn(
 )(function* (input: {
   readonly httpBaseUrl: string;
   readonly credential: string;
+  /** An access token renews its own session on hosts that advertise `accessTokenRenewal`. */
+  readonly credentialType?: typeof AuthEnvironmentBootstrapTokenType | typeof AuthAccessTokenType;
   readonly scopes?: ReadonlyArray<AuthEnvironmentScope>;
   readonly clientMetadata?: AuthClientPresentationMetadata;
   readonly dpopProof: string;
@@ -132,7 +136,7 @@ export const exchangeRemoteDpopAccessToken = Effect.fn(
       payload: {
         grant_type: AuthTokenExchangeGrantType,
         subject_token: input.credential,
-        subject_token_type: AuthEnvironmentBootstrapTokenType,
+        subject_token_type: input.credentialType ?? AuthEnvironmentBootstrapTokenType,
         requested_token_type: AuthAccessTokenType,
         ...(input.scopes ? { scope: encodeOAuthScope(input.scopes) } : {}),
         ...clientMetadataTokenExchangeFields(input.clientMetadata),
@@ -321,6 +325,7 @@ export const resolveRemoteDpopWebSocketConnectionUrl = Effect.fn(
   readonly clientMetadata?: AuthClientPresentationMetadata;
   readonly connectionMethod?: ClientConnectionMethod;
   readonly timeoutMs?: number;
+  readonly strictAudience?: true;
 }) {
   const ticketProof = yield* input.createProof({
     method: "POST",
@@ -332,13 +337,17 @@ export const resolveRemoteDpopWebSocketConnectionUrl = Effect.fn(
     accessToken: input.accessToken,
     dpopProof: ticketProof,
     use: "rpc",
-    fallbackProof: Effect.suspend(() =>
-      input.createProof({
-        method: "POST",
-        url: environmentEndpointUrl(input.httpBaseUrl, webSocketTicketPath(undefined)),
-        accessToken: input.accessToken,
-      }),
-    ),
+    ...(input.strictAudience
+      ? {}
+      : {
+          fallbackProof: Effect.suspend(() =>
+            input.createProof({
+              method: "POST",
+              url: environmentEndpointUrl(input.httpBaseUrl, webSocketTicketPath(undefined)),
+              accessToken: input.accessToken,
+            }),
+          ),
+        }),
     ...(input.timeoutMs ? { timeoutMs: input.timeoutMs } : {}),
   });
   const url = rpcSocketUrl(input.wsBaseUrl);
@@ -347,13 +356,22 @@ export const resolveRemoteDpopWebSocketConnectionUrl = Effect.fn(
     url: `${url.protocol === "wss:" ? "https:" : "http:"}//${url.host}${url.pathname}`,
     accessToken: Redacted.value(issued.ticket),
   });
+  if (
+    input.strictAudience &&
+    DateTime.toEpochMillis(issued.expiresAt) <= (yield* Clock.currentTimeMillis)
+  ) {
+    return yield* new RemoteEnvironmentAuthUndeclaredStatusError({
+      requestUrl: environmentEndpointUrl(input.httpBaseUrl, webSocketTicketPath("rpc")),
+      status: 401,
+    });
+  }
   url.searchParams.set("wsTicket", Redacted.value(issued.ticket));
   url.searchParams.set("dpop", upgradeProof);
   appendClientConnectionParams(
     url,
     input.clientMetadata,
     input.connectionMethod,
-    yield* readClientOwnerParams,
+    input.strictAudience ? undefined : yield* readClientOwnerParams,
   );
   return url.toString();
 });

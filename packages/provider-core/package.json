@@ -23,6 +23,10 @@
       "types": "./src/server/attachmentPrompt.ts",
       "import": "./src/server/attachmentPrompt.ts"
     },
+    "./server/compatibility": {
+      "types": "./src/server/compatibility.ts",
+      "import": "./src/server/compatibility.ts"
+    },
     "./server/auth": {
       "types": "./src/server/auth.ts",
       "import": "./src/server/auth.ts"
@@ -107,6 +111,10 @@
       "types": "./src/server/processGroup.ts",
       "import": "./src/server/processGroup.ts"
     },
+    "./server/validateUserInputForm": {
+      "types": "./src/server/validateUserInputForm.ts",
+      "import": "./src/server/validateUserInputForm.ts"
+    },
     "./server/ProviderAdapter": {
       "types": "./src/server/ProviderAdapter.ts",
       "import": "./src/server/ProviderAdapter.ts"
@@ -190,6 +198,10 @@
     "./server/usageLimits": {
       "types": "./src/server/usageLimits.ts",
       "import": "./src/server/usageLimits.ts"
+    },
+    "./server/capabilityInventory": {
+      "types": "./src/server/capabilityInventory.ts",
+      "import": "./src/server/capabilityInventory.ts"
     }
   },
   "scripts": {

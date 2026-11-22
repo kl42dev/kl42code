@@ -10,6 +10,7 @@ import {
 import * as Effect from "effect/Effect";
 import { modelSelectionCommandType } from "@t3tools/shared/model";
 import { topOfPinnedRunOrderKey } from "@t3tools/shared/pinOrderKey";
+import { canDismissUserInput, userInputQuestionText } from "@t3tools/shared/userInputForm";
 
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
@@ -21,6 +22,7 @@ import {
   unavailable,
 } from "../../threadAccess.ts";
 import type * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
+import * as ThreadMessageIntake from "../../../orchestration-v2/ThreadMessageIntake.ts";
 import * as ThreadSearch from "../../../orchestration-v2/ThreadSearch.ts";
 import * as ScheduledTasks from "../../../scheduledTasks/ScheduledTaskService.ts";
 import { queuedRunsInDeliveryOrder } from "../../../orchestration-v2/QueuedRunOrder.ts";
@@ -268,7 +270,7 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
     ),
   ),
   t3_pending_request: McpToolAccess.either(
-    (input) => input.action !== "respond",
+    (input) => input.action === "list" || input.action === "read",
     McpToolAccess.reads((input) =>
       Effect.gen(function* () {
         if (input.action === "list") {
@@ -280,30 +282,73 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
           };
         }
         const requestId = yield* required(input.requestId, "requestId");
-        const { item } = yield* readQuestion({ threadId: input.threadId, requestId });
-        return { requestId, questions: item.questions };
+        const { item, request } = yield* readQuestion({ threadId: input.threadId, requestId });
+        return {
+          requestId,
+          questions: item.questions.map((question) => ({
+            ...question,
+            question: userInputQuestionText(question),
+          })),
+          ...(canDismissUserInput(request) ? { dismissible: true } : {}),
+        };
       }),
     ),
     writesThread((input) =>
       Effect.gen(function* () {
         const requestId = yield* required(input.requestId, "requestId");
-        const answers = yield* required(input.answers, "answers");
-        const { threads, projection } = yield* readQuestion({
+        const { threads, projection, request } = yield* readQuestion({
           threadId: input.threadId,
           requestId,
         });
-        const result = yield* threads
-          .dispatch({
-            type: "runtime-request.respond",
-            threadId: projection.thread.id,
-            commandId: yield* newCommandId(),
-            requestId,
-            answers,
-          })
-          .pipe(Effect.mapError(dispatchFailure));
+        if (input.action === "dismiss" && !canDismissUserInput(request)) {
+          return yield* new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: "This user-input request cannot be dismissed.",
+          });
+        }
+        const common = {
+          threadId: projection.thread.id,
+          commandId: yield* newCommandId(),
+          requestId,
+        };
+        const command: OrchestrationV2Command =
+          input.action === "dismiss"
+            ? { ...common, type: "thread.user-input.dismiss" }
+            : {
+                ...common,
+                type: "runtime-request.respond",
+                answers: yield* required(input.answers, "answers"),
+              };
+        const result = yield* threads.dispatch(command).pipe(Effect.mapError(dispatchFailure));
         return { sequence: result.sequence };
       }),
     ),
+  ),
+  t3_submit_output: McpToolAccess.actsAsCaller((input) =>
+    Effect.gen(function* () {
+      const { scope, threads } = yield* readCaller();
+      if (scope.thread === undefined) return yield* unavailable();
+      return yield* threads
+        .submitRunOutput({
+          threadId: scope.thread.threadId,
+          commandId: yield* newCommandId(),
+          json: input.json,
+        })
+        .pipe(
+          Effect.mapError((error) =>
+            error._tag === "ThreadManagementRunOutputRejectedError"
+              ? new OrchestratorMcpFailure({
+                  code: "invalid_request",
+                  // The agent wrote the value, so it is told what in it did not fit.
+                  message:
+                    error.cause instanceof Error
+                      ? `${error.message}\n${error.cause.message.slice(0, 2000)}`
+                      : error.message,
+                })
+              : unavailable(),
+          ),
+        );
+    }),
   ),
   t3_queue: McpToolAccess.either(
     (input) => input.action === "list" || input.action === "read",
@@ -347,12 +392,26 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
         switch (input.action) {
           case "edit": {
             const text = yield* required(input.text, "text");
-            return yield* dispatch(input.threadId, (common) => ({
-              ...common,
+            const { threads, projection } = yield* readThread(input.threadId);
+            // An agent must not turn a person's queued message into a provider sign-out.
+            const command = yield* ThreadMessageIntake.withQueuedAttachmentsOnSignOutText({
               type: "queued-run.edit",
+              commandId: yield* newCommandId(),
+              threadId: projection.thread.id,
               runId,
               text,
-            }));
+            }).pipe(
+              Effect.mapError((error) =>
+                error._tag === "EnvironmentAuthorizationError"
+                  ? new OrchestratorMcpFailure({
+                      code: "invalid_request",
+                      message: "A queued message cannot be edited into a provider sign-out.",
+                    })
+                  : dispatchFailure(error),
+              ),
+            );
+            const result = yield* threads.dispatch(command).pipe(Effect.mapError(dispatchFailure));
+            return { sequence: result.sequence };
           }
           case "reorder": {
             const beforeRunId = yield* required(input.beforeRunId, "beforeRunId");

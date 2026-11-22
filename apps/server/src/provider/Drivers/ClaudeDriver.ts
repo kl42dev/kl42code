@@ -1,3 +1,4 @@
+import { discoverClaudeCapabilityInventory } from "./ClaudeSkills.ts";
 import { ClaudeSettings, ProviderDriverKind } from "@t3tools/contracts";
 import * as Cache from "effect/Cache";
 import type * as Cause from "effect/Cause";
@@ -38,7 +39,10 @@ import {
 } from "../ClaudeProvider.ts";
 import { makeManagedServerProvider } from "@t3tools/provider-core/server/managedProvider";
 import * as ModelCatalog from "@t3tools/provider-core/server/ModelCatalog";
-import { resolveClaudeModelCatalog } from "../ClaudeModelCatalog.ts";
+import {
+  resolveClaudeModelCatalog,
+  scopeClaudeUpgradeMessageToChannel,
+} from "../ClaudeModelCatalog.ts";
 import {
   makeClaudeCodeModelRoutes,
   resolveClaudeModelSettingsKey,
@@ -184,10 +188,18 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       },
       {
         scopedLimitNames,
+        inventoryIdentity: Effect.suspend(() => snapshot.getSnapshot).pipe(
+          Effect.map((provider) =>
+            JSON.stringify([provider.auth, provider.runtimePaths, provider.continuation]),
+          ),
+        ),
         onUsageLimits: (update) => snapshot.applyUsageLimits(update),
         onSessionInit: (cwd) => Queue.offer(workspaceRescans, cwd).pipe(Effect.asVoid),
         modelCatalog,
         routeModelCatalog: modelRoutes.route,
+        libraryCliVersion: Effect.suspend(() => snapshot.getSnapshot).pipe(
+          Effect.map((provider) => provider.version),
+        ),
       },
     ).pipe(
       Effect.mapError(
@@ -324,6 +336,13 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
               enableProviderUpdateChecks: settings.enableProviderUpdateChecks,
             }),
           ),
+          Effect.flatMap((enrichedSnapshot) =>
+            modelCatalog.pipe(
+              Effect.map((catalog) =>
+                scopeClaudeUpgradeMessageToChannel(catalog, enrichedSnapshot),
+              ),
+            ),
+          ),
           Effect.provideService(HttpClient.HttpClient, httpClient),
           Effect.provideService(ProviderLatestVersions.ProviderLatestVersions, latestVersions),
           Effect.flatMap((enrichedSnapshot) => publishSnapshot(enrichedSnapshot)),
@@ -427,6 +446,19 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
           ),
           Effect.provideService(FileSystem.FileSystem, fileSystem),
           Effect.provideService(Path.Path, path),
+        ),
+      capabilityInventoryForCwd: (cwd: string) =>
+        discoverClaudeCapabilityInventory(effectiveConfig, cwd, processEnv).pipe(
+          Effect.provideService(Path.Path, path),
+          Effect.flatMap((configured) =>
+            orchestrationAdapter.readCapabilityInventory!(cwd).pipe(
+              Effect.map((observed) => ({
+                mcp: observed.mcp.checkedAt === null ? configured.mcp : observed.mcp,
+                plugins:
+                  observed.plugins.checkedAt === null ? configured.plugins : observed.plugins,
+              })),
+            ),
+          ),
         ),
       orchestrationAdapter,
       textGeneration,

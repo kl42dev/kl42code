@@ -10,6 +10,7 @@ import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import { supportsOmpFormBridge } from "./mcpInjection.ts";
 import { WS_OMP_RUNTIME_SOURCE } from "./wsOmpRuntimeSource.ts";
 
 export function compareWsOmpVersions(current: string, latest: string): number {
@@ -29,7 +30,16 @@ export const resolveWsOmpMaintenance = Effect.fn("resolveWsOmpMaintenance")(func
   const platform = yield* HostProcess.Platform;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const root = path.join(input.baseDir, "runtime", "ws-omp");
-  const installed = path.join(root, "omp");
+  const channelMajor = supportsOmpFormBridge ? "19" : "18";
+  const installed = path.join(root, supportsOmpFormBridge ? "omp-bridge" : "omp");
+  const runtimeArgs = [
+    "-c",
+    WS_OMP_RUNTIME_SOURCE,
+    "--ws-root",
+    root,
+    "--ws-channel",
+    channelMajor,
+  ];
   let python: string | null = null;
   if (platform !== "win32") {
     for (const candidate of [
@@ -76,14 +86,10 @@ export const resolveWsOmpMaintenance = Effect.fn("resolveWsOmpMaintenance")(func
       ? Effect.succeed(null)
       : Effect.gen(function* () {
           const child = yield* spawner.spawn(
-            ChildProcess.make(
-              executable,
-              ["-c", WS_OMP_RUNTIME_SOURCE, "--ws-root", root, "check"],
-              {
-                env: input.env,
-                extendEnv: true,
-              },
-            ),
+            ChildProcess.make(executable, [...runtimeArgs, "check"], {
+              env: input.env,
+              extendEnv: true,
+            }),
           );
           const [stdout, code] = yield* Effect.all(
             [
@@ -110,7 +116,7 @@ export const resolveWsOmpMaintenance = Effect.fn("resolveWsOmpMaintenance")(func
     packageName: null,
     latestVersion: null,
     lookupLatestVersion,
-    latestVersionCacheKey: "ws-omp-private:" + root,
+    latestVersionCacheKey: `ws-omp-private:${channelMajor}:${root}`,
     compareVersions: compareWsOmpVersions,
     installPath: installed,
     update:
@@ -119,7 +125,7 @@ export const resolveWsOmpMaintenance = Effect.fn("resolveWsOmpMaintenance")(func
         : {
             command: "Install/update private WS OMP",
             executable: python,
-            args: ["-c", WS_OMP_RUNTIME_SOURCE, "--ws-root", root, "update"],
+            args: [...runtimeArgs, "update"],
             lockKey: "ws-omp:" + root,
             env: input.env,
             ...(input.binaryPath !== installed

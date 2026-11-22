@@ -1,6 +1,14 @@
-import { EnvironmentId, type ExecutionEnvironmentDescriptor } from "@t3tools/contracts";
+import {
+  type AuthEnvironmentScope,
+  EnvironmentId,
+  type ExecutionEnvironmentDescriptor,
+} from "@t3tools/contracts";
 import { RelayEnvironmentEndpointFailure } from "@t3tools/contracts/relay";
+import type * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import type { HttpMethod } from "effect/http";
+
+import { MarkedText } from "../errors/translatable.ts";
 
 const ConnectionTargetBase = {
   environmentId: EnvironmentId,
@@ -46,6 +54,19 @@ export const ConnectionTarget = Schema.Union([
   SshConnectionTarget,
 ]);
 export type ConnectionTarget = typeof ConnectionTarget.Type;
+
+/** The route carries its live account's authority and has no persisted representation. */
+export interface TeamHostConnectionTarget {
+  readonly _tag: "TeamHostConnectionTarget";
+  readonly environmentId: EnvironmentId;
+  readonly label: string;
+  readonly origin: string;
+  readonly probe: Effect.Effect<"answered" | "silent">;
+  readonly prepare: Effect.Effect<PreparedConnection, ConnectionAttemptError>;
+  readonly deny: (error: ConnectionBlockedError) => Effect.Effect<void>;
+}
+
+export type RuntimeConnectionTarget = ConnectionTarget | TeamHostConnectionTarget;
 
 export const PersistedConnectionTarget = Schema.Union([
   BearerConnectionTarget,
@@ -109,6 +130,7 @@ export class ConnectionTransientError extends Schema.TaggedError<ConnectionTrans
   {
     reason: ConnectionTransientReason,
     detail: Schema.String,
+    i18nMessage: Schema.optionalKey(MarkedText),
     traceId: Schema.optionalKey(Schema.String),
     /** The code this device shows while the host decides whether to trust it. */
     verificationCode: Schema.optionalKey(Schema.String),
@@ -125,10 +147,12 @@ export class ConnectionBlockedError extends Schema.TaggedError<ConnectionBlocked
   {
     reason: ConnectionBlockedReason,
     detail: Schema.String,
+    i18nMessage: Schema.optionalKey(MarkedText),
     traceId: Schema.optionalKey(Schema.String),
     ...ConnectionFailureFields,
 
     serverUpdateRequired: Schema.optionalKey(Schema.Boolean),
+    tryAlternateRoute: Schema.optionalKey(Schema.Literal(true)),
   },
 ) {
   override get message(): string {
@@ -140,6 +164,24 @@ export type ConnectionAttemptError = ConnectionTransientError | ConnectionBlocke
 
 export const DPOP_ACCESS_TOKEN_REFRESH_SKEW_MS = 60_000;
 
+export interface TeamHostHttpAuthorization {
+  readonly _tag: "TeamHost";
+  readonly permissions: ReadonlyArray<AuthEnvironmentScope>;
+  readonly expiresAtEpochMs: number;
+  readonly valid: Effect.Effect<void, ConnectionAttemptError>;
+  readonly ended: Effect.Effect<never, ConnectionAttemptError>;
+  readonly release: Effect.Effect<void>;
+  readonly deny: (error: ConnectionBlockedError) => Effect.Effect<void>;
+  readonly request: <A, E, R>(
+    method: HttpMethod.HttpMethod,
+    url: string,
+    send: (headers: {
+      readonly authorization: string;
+      readonly dpop: string;
+    }) => Effect.Effect<A, E, R>,
+  ) => Effect.Effect<A, E | ConnectionAttemptError, R>;
+}
+
 export type PreparedHttpAuthorization =
   | {
       readonly _tag: "Bearer";
@@ -149,7 +191,16 @@ export type PreparedHttpAuthorization =
       readonly _tag: "Dpop";
       readonly accessToken: string;
       readonly expiresAtEpochMs: number;
-    };
+      /** Set when the token renews directly with the host instead of through T3 Connect. */
+      readonly directConnection?: DirectDpopConnection;
+    }
+  | TeamHostHttpAuthorization;
+
+export interface DirectDpopConnection {
+  /** The credential store key. */
+  readonly connectionId: string;
+  readonly httpBaseUrl: string;
+}
 
 export interface PreparedConnection {
   readonly environmentId: EnvironmentId;
@@ -157,7 +208,7 @@ export interface PreparedConnection {
   readonly httpBaseUrl: string;
   readonly socketUrl: string;
   readonly httpAuthorization: PreparedHttpAuthorization | null;
-  readonly target: ConnectionTarget;
+  readonly target: RuntimeConnectionTarget;
   /** What the server said about itself while this connection was prepared. */
   readonly descriptor?: ExecutionEnvironmentDescriptor;
 }

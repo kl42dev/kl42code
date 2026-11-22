@@ -1,7 +1,8 @@
+import { useMessages } from "gt-react";
 import { AuthEnvironmentMaintainScope } from "@t3tools/contracts";
 
 import { usePrimaryCloudLinkState } from "~/cloud/cloudLinkState";
-import { hasCloudPublicConfig } from "~/cloud/publicConfig";
+import { hasCloudPublicConfig, resolveCloudPublicConfig } from "~/cloud/publicConfig";
 import { isElectron } from "~/env";
 import { isLocalEnvironmentDisabled } from "~/localEnvironment";
 import { desktopAppIconStateAtom } from "~/state/desktopAppIcon";
@@ -62,9 +63,11 @@ export function useAvailableSettingsSearchItems() {
   const canManageLocalBackend = !localEnvironmentDisabled && canMaintain;
   const desktopWsl = useEnvironmentQuery(
     isElectron && canManageLocalBackend ? desktopWslStateAtom : null,
+    useMessages(),
   );
   const desktopAppIcon = useEnvironmentQuery(isElectron ? desktopAppIconStateAtom : null);
   const cloudPublicConfig = hasCloudPublicConfig() === true;
+  const wsConnect = resolveCloudPublicConfig().wsConnect;
   const wslSettingsRowVisible =
     isWslSettingsRowVisible({ state: desktopWsl.data, error: desktopWsl.error }) === true;
 
@@ -72,6 +75,8 @@ export function useAvailableSettingsSearchItems() {
     hasAlternateAppIcons: (desktopAppIcon.data?.available.length ?? 0) > 0,
     localEnvironmentDisabled,
     hasCloudPublicConfig: cloudPublicConfig,
+    hasWsConnectConfig: wsConnect !== null,
+    hasConnectRegistryConfig: cloudPublicConfig || Boolean(wsConnect?.url),
     hasEnvironment,
     hasProviderSettingsEnvironment,
     canManageLocalBackend,

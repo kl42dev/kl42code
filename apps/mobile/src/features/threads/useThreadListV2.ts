@@ -1,7 +1,9 @@
 import type { OlderSettledScope } from "@t3tools/client-runtime/state/threads";
+import type { SidebarGroupsState } from "@t3tools/client-runtime/state/sidebar-groups";
 import type { EnvironmentId } from "@t3tools/contracts";
 import { useMemo, useSyncExternalStore } from "react";
 
+import { keepMarked } from "../../i18n/messages";
 import { scopedProjectKey } from "../../lib/scopedEntities";
 import { useOlderSettledShelf, useOlderSettledShelfGrowth } from "../../state/olderSettledShelf";
 import type { PendingNewTask } from "../../state/use-pending-new-tasks";
@@ -65,6 +67,9 @@ export function useThreadListV2(input: {
   readonly snoozedShelfExpanded: boolean;
   readonly settledShelfExpanded: boolean;
   readonly selectedThreadKey: string | null;
+  /** Labs groups, from `useMobileSidebarGroups().listGroups`; null keeps the plain list. */
+  readonly sidebarGroups: SidebarGroupsState | null;
+  readonly collapsedSidebarGroupIds: ReadonlyArray<string>;
 }) {
   const { threads, workingShelfEnabled } = input;
   const layoutTime = useMemo(
@@ -97,6 +102,7 @@ export function useThreadListV2(input: {
           settlementEnvironmentIds: input.settlementEnvironmentIds,
           snoozeEnvironmentIds: input.snoozeEnvironmentIds,
           queuedThreadKeys: input.queuedThreadKeys,
+          sidebarGroups: input.sidebarGroups,
         }),
       });
     return new Map([
@@ -112,6 +118,7 @@ export function useThreadListV2(input: {
     input.settlementEnvironmentIds,
     input.snoozeEnvironmentIds,
     input.queuedThreadKeys,
+    input.sidebarGroups,
     workingShelfEnabled,
   ]);
   // Older settled threads load in pages; the shelf lists them only as far as they are loaded.
@@ -131,6 +138,18 @@ export function useThreadListV2(input: {
     visibleCount: input.searchQuery.trim().length === 0 ? input.settledLimit : 0,
   });
   const { isListed, unloadedCount } = olderSettledShelf;
+  const sidebarGroups = input.sidebarGroups;
+  const collapsedGroupIds = input.collapsedSidebarGroupIds;
+  const groups = useMemo(
+    () =>
+      sidebarGroups === null
+        ? null
+        : {
+            state: sidebarGroups,
+            collapsedIds: collapsedGroupIds,
+          },
+    [sidebarGroups, collapsedGroupIds],
+  );
   const layout = useMemo(
     () =>
       buildThreadListV2Items({
@@ -152,6 +171,7 @@ export function useThreadListV2(input: {
         snoozedShelfExpanded: input.snoozedShelfExpanded,
         settledShelfExpanded: input.settledShelfExpanded,
         selectedThreadKey: input.selectedThreadKey,
+        groups,
         isListedSettled: isListed,
         unloadedSettledCount: unloadedCount(
           threads.filter(
@@ -187,6 +207,7 @@ export function useThreadListV2(input: {
       isListed,
       unloadedCount,
       scopes,
+      groups,
     ],
   );
   useOlderSettledShelfGrowth(olderSettledShelf, layout.listedSettledThreads);
@@ -213,6 +234,7 @@ export function useThreadListV2(input: {
     () =>
       buildThreadListV2ListItems({
         items: layout.items,
+        groups: layout.groups,
         pendingTasks,
         workingCount: layout.workingCount,
         workingShelfExpanded: input.workingShelfExpanded,
@@ -228,6 +250,7 @@ export function useThreadListV2(input: {
         queuedThreadKeys: input.queuedThreadKeys,
         moveAvailability,
         shelfPreferencesLoading: !input.shelfPreferencesLoaded,
+        resolve: keepMarked,
       }),
     [
       layout,

@@ -20,7 +20,7 @@ import { AsyncResult, Atom } from "effect/reactivity";
 
 import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
 import * as EnvironmentRegistry from "../connection/registry.ts";
-import type { PreparedConnection } from "../connection/model.ts";
+import type { ConnectionTarget, PreparedConnection } from "../connection/model.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import * as ManagedRelay from "../relay/managedRelay.ts";
 import {
@@ -68,6 +68,11 @@ const isSessionRejectionError = Schema.is(
 const isSessionResponse = Schema.is(AuthSessionState);
 const isUndeclaredStatusError = Schema.is(RemoteEnvironmentAuthUndeclaredStatusError);
 const isAuthFetchError = Schema.is(RemoteEnvironmentAuthFetchError);
+
+type SavedPreparedConnection = PreparedConnection & { readonly target: ConnectionTarget };
+const isSavedPreparedConnection = (
+  connection: PreparedConnection,
+): connection is SavedPreparedConnection => connection.target._tag !== "TeamHostConnectionTarget";
 
 /**
  * True only when the host said no: its session lacks the scope, or it rejected the credential.
@@ -171,18 +176,22 @@ function makeEnvironmentSessionAtoms<R, E>(
         environmentId,
         Stream.unwrap(
           EnvironmentSupervisor.EnvironmentSupervisor.pipe(
-            Effect.map((supervisor) => SubscriptionRef.changes(supervisor.prepared)),
+            Effect.map((supervisor) =>
+              SubscriptionRef.changes(supervisor.prepared).pipe(
+                Stream.map(Option.filter(isSavedPreparedConnection)),
+              ),
+            ),
           ),
         ),
       ),
-      { initialValue: Option.none<PreparedConnection>() },
+      { initialValue: Option.none<SavedPreparedConnection>() },
     ),
   );
 
   const preparedConnectionValueAtom = Atom.family((environmentId: EnvironmentId) =>
     Atom.make((get) =>
       AsyncResult.getOrElse(get(preparedConnectionAtom(environmentId)), () =>
-        Option.none<PreparedConnection>(),
+        Option.none<SavedPreparedConnection>(),
       ),
     ).pipe(Atom.withLabel(`environment-prepared-connection:${environmentId}`)),
   );
@@ -271,6 +280,7 @@ function makeEnvironmentSessionAtoms<R, E>(
     preparedConnectionValueAtom,
     sessionStateAtom,
     sessionStateValueAtom,
+    transportSessionAtom,
   };
 }
 

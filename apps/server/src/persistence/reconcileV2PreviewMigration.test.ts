@@ -78,6 +78,14 @@ describe("V2 preview upgrade", () => {
         [96, "RepairStaleTitleRegeneration"],
         [97, "IssueTrackerBindings"],
         [98, "ActiveShellIndexIndexes"],
+        [99, "AuthTeamHostAccess"],
+        [106, "BackgroundRecoveryIndexes"],
+        [107, "TurnStartReadIndexes"],
+        [108, "DelegatedTaskReadIndexes"],
+        [109, "ThreadItemCounts"],
+        [110, "IssueTrackerAdditionalScopes"],
+        [111, "ProjectionProjectsTrackedFolders"],
+        [112, "TaskFolders"],
       ]);
       assert.deepStrictEqual(yield* runMigrations(), []);
       assert.deepStrictEqual(yield* sql`SELECT * FROM orchestration_v2_legacy_imports`, imports);
@@ -199,6 +207,14 @@ describe("V2 preview upgrade", () => {
         [96, "RepairStaleTitleRegeneration"],
         [97, "IssueTrackerBindings"],
         [98, "ActiveShellIndexIndexes"],
+        [99, "AuthTeamHostAccess"],
+        [106, "BackgroundRecoveryIndexes"],
+        [107, "TurnStartReadIndexes"],
+        [108, "DelegatedTaskReadIndexes"],
+        [109, "ThreadItemCounts"],
+        [110, "IssueTrackerAdditionalScopes"],
+        [111, "ProjectionProjectsTrackedFolders"],
+        [112, "TaskFolders"],
       ]);
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );

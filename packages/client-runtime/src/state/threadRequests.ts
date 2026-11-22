@@ -18,6 +18,14 @@ import type { EnvironmentThreadShell } from "./models.ts";
 import * as DateTime from "effect/DateTime";
 import type { AtomCommandResult } from "./runtime.ts";
 import type { ThreadStructure, ThreadStructureVisibleTurnItem } from "./models.ts";
+import { mFallback, msg } from "gt-i18n";
+import type { MFunctionType } from "gt-i18n/types";
+import type { PendingUserInputDraftAnswer } from "./pendingUserInput.ts";
+import {
+  canDismissUserInput,
+  presentUserInputAnswers,
+  userInputQuestionText,
+} from "@t3tools/shared/userInputForm";
 
 export type ApprovalResponder = (
   requestId: RuntimeRequestId,
@@ -62,14 +70,23 @@ export interface ThreadPendingApproval {
   readonly supportsFeedback?: boolean;
 }
 
-export const FULL_ACCESS_OVERRIDE_QUESTION = "Why am I being asked this?";
+export const FULL_ACCESS_OVERRIDE_QUESTION = msg("Why am I being asked this?");
 
 export function fullAccessOverrideExplanation(
   override: ProviderApprovalFullAccessOverride,
+  resolve: MFunctionType = mFallback,
 ): string {
   return override === "ask_rule"
-    ? "Full access skips approvals, but an ask rule in the agent's own settings matches this action, so it still asks. Remove or narrow that rule to stop these prompts."
-    : "Full access skips approvals, but the agent still stops for a few safety checks of its own that no setting can skip, such as a delete whose path it can't verify. T3 Code can't turn these off, so check the request and approve it if it's what you expect.";
+    ? resolve(
+        msg(
+          "Full access skips approvals, but an ask rule in the agent's own settings matches this action, so it still asks. Remove or narrow that rule to stop these prompts.",
+        ),
+      )
+    : resolve(
+        msg(
+          "Full access skips approvals, but the agent still stops for a few safety checks of its own that no setting can skip, such as a delete whose path it can't verify. T3 Code can't turn these off, so check the request and approve it if it's what you expect.",
+        ),
+      );
 }
 
 export interface ThreadUserInputQuestion extends Omit<
@@ -77,6 +94,60 @@ export interface ThreadUserInputQuestion extends Omit<
   "multiSelect"
 > {
   readonly multiSelect: boolean;
+}
+
+export function displayUserInputQuestion(
+  question: OrchestrationV2UserInputQuestion,
+  resolve: MFunctionType,
+) {
+  const field = question.formField;
+  if (!field) return question;
+  const text = field.defaultPrompt ? resolve(msg("Answer")) : userInputQuestionText(question);
+  const header = field.defaultHeader ? resolve(msg("Form")) : question.header;
+  if (field.kind === "choice") {
+    return {
+      ...question,
+      header,
+      question: text,
+      options: question.options.map((option) => {
+        const value = option.value ?? option.label;
+        if (value === field.skipOptionValue) {
+          const label = resolve(msg("Leave blank"));
+          return { ...option, value, label, description: label };
+        }
+        const label = field.unlabelledOptionValues?.includes(value)
+          ? resolve(msg("Empty value"))
+          : option.label;
+        const description = field.initialOptionValues?.includes(value)
+          ? resolve(msg("Selected by default"))
+          : option.description === option.label
+            ? label
+            : option.description;
+        return { ...option, value, label, description };
+      }),
+    };
+  }
+  const hints = [
+    field.inputType === "number" ? resolve(msg("Number")) : undefined,
+    field.inputType === "email" ? resolve(msg("Email address")) : undefined,
+    field.inputType === "url" ? resolve(msg("Full URL")) : undefined,
+    field.min === undefined ? undefined : resolve(msg("Minimum {value}", { value: field.min })),
+    field.max === undefined ? undefined : resolve(msg("Maximum {value}", { value: field.max })),
+    field.minLength === undefined
+      ? undefined
+      : resolve(msg("Minimum length {length}", { length: field.minLength })),
+    field.maxLength === undefined
+      ? undefined
+      : resolve(msg("Maximum length {length}", { length: field.maxLength })),
+    field.pattern ? resolve(msg("Format {pattern}", { pattern: field.pattern })) : undefined,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  return {
+    ...question,
+    header,
+    question: hints && field.prompt !== undefined ? `${text}\n\n${hints}` : text,
+  };
 }
 
 export interface ThreadPendingUserInput {
@@ -93,20 +164,25 @@ export interface PendingThreadRequests {
   readonly userInputs: ReadonlyArray<ThreadPendingUserInput>;
 }
 
-export function seedUserInputDraftAnswers<Draft extends { readonly customAnswer?: string }>(
+export function seedUserInputDraftAnswers(
   questions: ReadonlyArray<
-    Pick<OrchestrationV2UserInputQuestion, "id" | "allowCustomAnswer" | "initialAnswer">
+    Pick<
+      OrchestrationV2UserInputQuestion,
+      "id" | "allowCustomAnswer" | "initialAnswer" | "formField"
+    >
   >,
-  drafts: Record<string, Draft>,
-): Record<string, Draft | { customAnswer: string }> {
+  drafts: Record<string, PendingUserInputDraftAnswer>,
+): Record<string, PendingUserInputDraftAnswer> {
   // Entries, not assignment, so an id such as `__proto__` becomes an own draft.
-  const seeds = questions.flatMap((question) =>
-    question.initialAnswer === undefined ||
-    question.allowCustomAnswer === false ||
-    Object.hasOwn(drafts, question.id)
-      ? []
-      : [[question.id, { customAnswer: question.initialAnswer }] as const],
-  );
+  const seeds = questions.flatMap((question): Array<[string, PendingUserInputDraftAnswer]> => {
+    if (Object.hasOwn(drafts, question.id)) return [];
+    if (question.formField?.kind === "choice" && question.formField.initialOptionValues) {
+      return [[question.id, { selectedOptionValues: question.formField.initialOptionValues }]];
+    }
+    return question.initialAnswer !== undefined && question.allowCustomAnswer !== false
+      ? [[question.id, { customAnswer: question.initialAnswer }]]
+      : [];
+  });
   return seeds.length === 0 ? drafts : { ...drafts, ...Object.fromEntries(seeds) };
 }
 
@@ -256,7 +332,7 @@ export function derivePendingThreadRequests(
           multiSelect: question.multiSelect ?? false,
         })),
         responseCapability,
-        dismissible: item.responseMode === "message" || responseCapability === "message",
+        dismissible: item.responseMode === "message" || canDismissUserInput(request),
         ...(item.responseMode === "message" || responseCapability === "message"
           ? { responseMode: "message" as const }
           : {}),
@@ -317,11 +393,8 @@ export function createQuestionHistoryProjector<
               ...item,
               questionAnswer: {
                 requestId: request.id,
-                answers: request.answers,
+                ...presentUserInputAnswers(item.questions, request.answers),
                 attachmentsByQuestionId: {},
-                questionTextById: Object.fromEntries(
-                  item.questions.map((question) => [question.id, question.question]),
-                ),
               },
             },
           };

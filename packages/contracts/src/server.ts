@@ -92,6 +92,14 @@ export const ServerProviderModel = Schema.Struct({
 });
 export type ServerProviderModel = typeof ServerProviderModel.Type;
 
+/** A backend a provider's models run on, such as one of fx's. */
+export const ServerProviderSubProvider = Schema.Struct({
+  name: TrimmedNonEmptyString,
+  /** Why none of its models can run now, such as a signed-out backend. */
+  unavailableReason: Schema.optional(TrimmedNonEmptyString),
+});
+export type ServerProviderSubProvider = typeof ServerProviderSubProvider.Type;
+
 export const ServerProviderUpdateRequiredModel = Schema.Struct({
   slug: TrimmedNonEmptyString,
   name: TrimmedNonEmptyString,
@@ -126,6 +134,40 @@ export const ServerProviderSkill = Schema.Struct({
   userInvocable: Schema.optional(Schema.Boolean),
 });
 export type ServerProviderSkill = typeof ServerProviderSkill.Type;
+
+export const ProviderCapabilityEntry = Schema.Struct({
+  name: TrimmedNonEmptyString.check(
+    Schema.isMaxLength(120),
+    Schema.isPattern(/^[a-zA-Z0-9][a-zA-Z0-9_.:@/-]*$/),
+  ),
+  state: Schema.Literals(["configured", "projected", "observed", "loaded", "unknown"]),
+  scope: Schema.Literals(["environment", "project", "session", "unknown"]),
+  enabled: Schema.optionalKey(Schema.Boolean),
+  connection: Schema.optionalKey(
+    Schema.Literals(["connected", "failed", "needs-auth", "pending", "disabled"]),
+  ),
+});
+export type ProviderCapabilityEntry = typeof ProviderCapabilityEntry.Type;
+export const ProviderCapabilityObservation = Schema.Struct({
+  coverage: Schema.Literals(["complete", "partial", "unsupported", "unknown"]),
+  authority: Schema.Literals([
+    "codex-config",
+    "claude-settings",
+    "claude-sdk",
+    "omp-config",
+    "omp-projection",
+    "none",
+  ]),
+  checkedAt: Schema.NullOr(IsoDateTime),
+  entries: Schema.Array(ProviderCapabilityEntry).check(Schema.isMaxLength(200)),
+  sessionId: Schema.optionalKey(TrimmedNonEmptyString),
+});
+export type ProviderCapabilityObservation = typeof ProviderCapabilityObservation.Type;
+export const ProviderCapabilityInventory = Schema.Struct({
+  mcp: ProviderCapabilityObservation,
+  plugins: ProviderCapabilityObservation,
+});
+export type ProviderCapabilityInventory = typeof ProviderCapabilityInventory.Type;
 
 export const ServerProviderWorkspaceSnapshot = Schema.Struct({
   cwd: TrimmedNonEmptyString,
@@ -269,12 +311,17 @@ export const ServerProvider = Schema.Struct({
   availability: Schema.optional(ServerProviderAvailability),
   unavailableReason: Schema.optional(TrimmedNonEmptyString),
   models: Schema.Array(ServerProviderModel),
+  // Pickers group `models` under these, in order, by `subProvider`.
+  subProviders: Schema.optional(Schema.Array(ServerProviderSubProvider)),
+  // Set for the one failed check that follows a ready one: pickers keep offering `models`.
+  modelsRetained: Schema.optionalKey(Schema.Boolean),
   // Kept apart from `models` so clients that predate it never offer them.
   updateRequiredModels: Schema.optionalKey(Schema.Array(ServerProviderUpdateRequiredModel)),
   slashCommands: Schema.Array(ServerProviderSlashCommand).pipe(
     Schema.withDecodingDefault(Effect.succeed([])),
   ),
   skills: Schema.Array(ServerProviderSkill).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
+  capabilityInventoryRead: Schema.optionalKey(Schema.Boolean),
   workspaceSnapshots: Schema.optionalKey(Schema.Array(ServerProviderWorkspaceSnapshot)),
   /**
    * Set when the server rescanned a workspace after a session start and its skills or commands
@@ -689,6 +736,12 @@ export const ServerEventLoopStall = Schema.Struct({
 export type ServerEventLoopStall = typeof ServerEventLoopStall.Type;
 
 export const ServerConfig = Schema.Struct({
+  libraryPortable: Schema.optionalKey(Schema.Literal(1)),
+  libraryManagement: Schema.optionalKey(Schema.Literal(1)),
+  /** Serves `library.inspectCheckout` and `library.writeCheckoutLock`; older servers omit it. */
+  libraryCheckoutLock: Schema.optionalKey(Schema.Literal(1)),
+  /** `library.inspectSource`/`library.importSource` accept public GitHub sources. */
+  librarySources: Schema.optionalKey(Schema.Literal(1)),
   environment: ExecutionEnvironmentDescriptor,
   auth: ServerAuthDescriptor,
   cwd: TrimmedNonEmptyString,
@@ -1058,6 +1111,13 @@ export class ServerSelfUpdateError extends Schema.TaggedError<ServerSelfUpdateEr
   "ServerSelfUpdateError",
   {
     reason: TrimmedNonEmptyString,
+    /** Set when the host's desktop app refused only because its build and saved tracks differ. */
+    trackMismatch: Schema.optionalKey(
+      Schema.Struct({
+        buildChannel: DesktopUpdateChannelSchema,
+        savedChannel: DesktopUpdateChannelSchema,
+      }),
+    ),
     cause: Schema.optional(Schema.Defect()),
   },
 ) {

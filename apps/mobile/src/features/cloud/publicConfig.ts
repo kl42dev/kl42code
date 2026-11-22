@@ -22,6 +22,7 @@ export interface CloudPublicConfig {
   readonly relay: {
     readonly url: string | null;
   };
+  readonly wsConnect: { readonly url: string | null } | null;
   readonly observability: {
     readonly tracesUrl: string | null;
     readonly tracesDataset: string | null;
@@ -35,7 +36,9 @@ type UntrustedSection<T> = {
 
 type ExpoExtra =
   | {
-      readonly [Section in keyof CloudPublicConfig]?: UntrustedSection<CloudPublicConfig[Section]>;
+      readonly [Section in keyof CloudPublicConfig]?: UntrustedSection<
+        NonNullable<CloudPublicConfig[Section]>
+      >;
     }
   | undefined;
 
@@ -57,14 +60,16 @@ function normalizeSecureUrl(value: unknown): string | null {
 }
 
 export function resolveCloudPublicConfig(extra: ExpoExtra = Constants.expoConfig?.extra) {
+  const wsConnectUrl = trimNonEmpty(extra?.wsConnect?.url);
   return {
     clerk: {
       publishableKey: trimNonEmpty(extra?.clerk?.publishableKey),
       jwtTemplate: trimNonEmpty(extra?.clerk?.jwtTemplate),
     },
     relay: {
-      url: normalizeSecureRelayUrl(trimNonEmpty(extra?.relay?.url) ?? ""),
+      url: wsConnectUrl ? null : normalizeSecureRelayUrl(trimNonEmpty(extra?.relay?.url) ?? ""),
     },
+    wsConnect: wsConnectUrl ? { url: normalizeSecureRelayUrl(wsConnectUrl) } : null,
     observability: {
       tracesUrl: normalizeSecureUrl(extra?.observability?.tracesUrl),
       tracesDataset: trimNonEmpty(extra?.observability?.tracesDataset),
@@ -76,6 +81,10 @@ export function resolveCloudPublicConfig(extra: ExpoExtra = Constants.expoConfig
 export function hasCloudPublicConfig(): boolean {
   const config = resolveCloudPublicConfig();
   return Boolean(config.clerk.publishableKey && config.clerk.jwtTemplate && config.relay.url);
+}
+
+export function hasConnectRegistryPublicConfig(): boolean {
+  return Boolean(resolveCloudPublicConfig().wsConnect?.url) || hasCloudPublicConfig();
 }
 
 type Configured<T> = {

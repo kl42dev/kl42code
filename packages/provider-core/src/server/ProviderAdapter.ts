@@ -23,6 +23,8 @@ import {
   ProviderInteractionMode,
   ProviderDriverKind,
   ProviderInstanceId,
+  type ProviderCapabilityInventory,
+  ProviderMcpSignInError,
   PositiveInt,
   ProviderUserInputAnswers,
   ProviderSessionId,
@@ -46,6 +48,69 @@ import type {
   ProviderSelectionTransitionPlan,
 } from "./selectionTransition.ts";
 
+/**
+ * A stdio MCP server from a Library package. `env` holds only the package's literal values and is
+ * passed in memory; a server needing a secret is refused before it gets here.
+ */
+export const ProviderLibraryMcpServer = Schema.Struct({
+  name: Schema.String,
+  /**
+   * Absolute for package files. A bare name stays bare only for Codex, which resolves it on its own
+   * PATH; other harnesses receive it resolved against their launch environment.
+   */
+  command: Schema.String,
+  args: Schema.Array(Schema.String),
+  cwd: Schema.String,
+  env: Schema.Record(Schema.String, Schema.String),
+});
+export type ProviderLibraryMcpServer = typeof ProviderLibraryMcpServer.Type;
+
+/** A project's verified Library projection, in the form one harness loads it. */
+export const ProviderLibraryRuntime = Schema.Union([
+  Schema.Struct({
+    harness: Schema.Literal("codex"),
+    /** Identifies the projection; Codex skill roots are app-server wide, so one app-server per key. */
+    processKey: Schema.String,
+    skillRoots: Schema.Array(Schema.String),
+    threadMcpServers: Schema.Array(ProviderLibraryMcpServer),
+  }),
+  Schema.Struct({
+    harness: Schema.Literal("claudeAgent"),
+    plugins: Schema.Array(
+      Schema.Struct({
+        type: Schema.Literal("local"),
+        path: Schema.String,
+        skipMcpDiscovery: Schema.Literal(true),
+      }),
+    ),
+    mcpServers: Schema.Array(ProviderLibraryMcpServer),
+  }),
+  Schema.Struct({
+    harness: Schema.Literal("omp"),
+    pluginDirs: Schema.Array(Schema.String),
+  }),
+]);
+export type ProviderLibraryRuntime = typeof ProviderLibraryRuntime.Type;
+
+export interface ProviderAdapterThreadAdmission {
+  readonly cwd: string | null;
+  readonly library: ProviderLibraryRuntime | undefined;
+}
+
+/** The folders of a multi-folder thread besides `cwd`. Single-folder threads omit it. */
+export const ProviderAdapterV2RuntimeWorkspace = Schema.Struct({
+  folders: Schema.Array(
+    Schema.Struct({
+      name: Schema.String,
+      path: Schema.String,
+      isGitRepository: Schema.Boolean,
+    }),
+  ),
+  /** Folder paths outside `cwd`. Adapters grant them as writable roots where the provider can. */
+  extraRoots: Schema.Array(Schema.String),
+});
+export type ProviderAdapterV2RuntimeWorkspace = typeof ProviderAdapterV2RuntimeWorkspace.Type;
+
 export const ProviderAdapterV2RuntimePolicy = Schema.Struct({
   runtimeMode: RuntimeMode,
   interactionMode: ProviderInteractionMode,
@@ -57,6 +122,12 @@ export const ProviderAdapterV2RuntimePolicy = Schema.Struct({
    * it; adapters use it to refuse native mode choices a user makes beside T3 Code's own.
    */
   maxRuntimeMode: Schema.optional(RuntimeMode),
+  /**
+   * Set only by the provider session manager: the Library projection admitted for this thread
+   * when it joined the live session. Absent means no Library delivery.
+   */
+  library: Schema.optional(ProviderLibraryRuntime),
+  workspace: Schema.optional(ProviderAdapterV2RuntimeWorkspace),
 });
 export type ProviderAdapterV2RuntimePolicy = typeof ProviderAdapterV2RuntimePolicy.Type;
 
@@ -530,6 +601,12 @@ export interface ProviderAdapterV2OpenSessionInput {
   readonly resumeFromSession?: OrchestrationV2ProviderSession;
   readonly initialNativeThreadId?: string;
   readonly initialProviderItemIdentityVersion?: 2;
+  /**
+   * Supplies the target app thread's checkout and pinned Library when a native load has no policy.
+   */
+  readonly admittedThread?: (
+    threadId: ThreadId,
+  ) => Effect.Effect<ProviderAdapterThreadAdmission | undefined, ProviderAdapterProtocolError>;
 }
 
 export interface ProviderAdapterV2EnsureThreadInput {
@@ -594,6 +671,8 @@ export interface ProviderAdapterV2SteerInput {
   readonly message: ProviderAdapterV2TurnMessage;
   /** The selection sent with the message when it differs from the running turn's. */
   readonly modelSelection?: ModelSelection;
+  /** The thread's MCP app notes; the adapter sends those the agent has not seen yet. */
+  readonly appContext?: ProviderAdapterV2TurnInput["appContext"];
 }
 
 export interface ProviderAdapterV2InterruptInput {
@@ -696,6 +775,26 @@ export interface ProviderAdapterV2McpApps {
   }) => Effect.Effect<{ readonly contents: ReadonlyArray<unknown> }, ProviderAdapterV2Error>;
 }
 
+/**
+ * Signs one of the session's MCP servers in. `start` returns the page to approve
+ * on; `complete` takes the address the browser was sent back to afterwards,
+ * usually a localhost page that may sit on another machine, and finishes here.
+ */
+export interface ProviderAdapterV2McpSignIn {
+  readonly start: (input: {
+    readonly providerThread: OrchestrationV2ProviderThread;
+    readonly server: string;
+  }) => Effect.Effect<
+    { readonly authorizationUrl: string | null },
+    ProviderMcpSignInError | ProviderAdapterV2Error
+  >;
+  readonly complete: (input: {
+    readonly providerThread: OrchestrationV2ProviderThread;
+    readonly server: string;
+    readonly callbackUrl: string;
+  }) => Effect.Effect<void, ProviderMcpSignInError | ProviderAdapterV2Error>;
+}
+
 export type ProviderAdapterV2SubagentOutcome = {
   readonly status: "completed" | "failed" | "cancelled";
   readonly completedAt: NonNullable<OrchestrationV2Subagent["completedAt"]>;
@@ -739,6 +838,8 @@ export interface ProviderAdapterV2SessionRuntime {
     readonly threadId?: ThreadId;
     readonly modelSelection?: ModelSelection;
     readonly runtimePolicy?: ProviderAdapterV2RuntimePolicy;
+    /** The native session is the only copy of the thread's imported history: fail when it is gone. */
+    readonly importedNativeSession?: boolean;
   }) => Effect.Effect<OrchestrationV2ProviderThread, ProviderAdapterV2Error>;
   /** False means the native protocol explicitly does not support history injection. */
   readonly injectHistory?: (
@@ -816,6 +917,8 @@ export interface ProviderAdapterV2SessionRuntime {
   }) => Effect.Effect<{ readonly feedbackId: string }, ProviderAdapterV2Error>;
   /** Absent means non-interactive apps with plain tool rows. */
   readonly mcpApps?: ProviderAdapterV2McpApps;
+  /** Absent when the agent has no way to sign an MCP server in. */
+  readonly mcpSignIn?: ProviderAdapterV2McpSignIn;
   readonly rollbackThread: (
     input: ProviderAdapterV2RollbackThreadInput,
   ) => Effect.Effect<ProviderAdapterV2ThreadSnapshot, ProviderAdapterV2Error>;
@@ -829,6 +932,14 @@ export class ProviderAdapterV2 extends Context.Service<
   {
     readonly instanceId: ProviderInstanceId;
     readonly driver: ProviderDriverKind;
+    /**
+     * Set when `openSession` rates the version the runtime reports at its handshake. The host then
+     * skips its own check, which only knows the version from the last status probe.
+     */
+    readonly checksVersionAtHandshake?: boolean;
+    /** The environment this instance launches its provider with, when it is not the server's. */
+    readonly launchEnvironment?: NodeJS.ProcessEnv;
+    readonly readCapabilityInventory?: (cwd: string) => Effect.Effect<ProviderCapabilityInventory>;
     readonly getCapabilities: () => Effect.Effect<
       OrchestrationV2ProviderCapabilities,
       ProviderAdapterV2Error

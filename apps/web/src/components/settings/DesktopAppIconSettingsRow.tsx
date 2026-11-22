@@ -1,3 +1,4 @@
+import { useGT, msg, useMessages } from "gt-react";
 import type { DesktopAppIcon } from "@t3tools/contracts";
 import { useState } from "react";
 
@@ -13,24 +14,27 @@ import defaultIconUrl from "./app-icons/default.png";
 import glassIconUrl from "./app-icons/glass.png";
 import metalIconUrl from "./app-icons/metal.png";
 import { SettingsRow } from "./settingsLayout";
-import { searchableSetting } from "./settingsSearch";
+import { useSearchableSetting } from "./settingsSearch";
 
 const APP_ICONS: Record<DesktopAppIcon, { readonly label: string; readonly url: string }> = {
-  default: { label: "Default", url: defaultIconUrl },
-  metal: { label: "Metal", url: metalIconUrl },
-  glass: { label: "Glass", url: glassIconUrl },
+  default: { label: msg("Default"), url: defaultIconUrl },
+  metal: { label: msg("Metal"), url: metalIconUrl },
+  glass: { label: msg("Glass"), url: glassIconUrl },
 };
 
 function AppIconOption({ icon }: { readonly icon: DesktopAppIcon }) {
+  const resolve = useMessages();
   return (
     <span className="flex items-center gap-2">
       <img alt="" src={APP_ICONS[icon].url} className="size-4 shrink-0" />
-      {APP_ICONS[icon].label}
+      {resolve(APP_ICONS[icon].label)}
     </span>
   );
 }
 
 export function DesktopAppIconSettingsRow() {
+  const searchableSetting = useSearchableSetting();
+  const gt = useGT();
   const bridge = getDesktopAppIconBridge();
   const { data: state } = useEnvironmentQuery(bridge ? desktopAppIconStateAtom : null);
   const [pending, setPending] = useState(false);
@@ -48,8 +52,8 @@ export function DesktopAppIconSettingsRow() {
         toastManager.add(
           stackedThreadToast({
             type: "error",
-            title: "Could not change the app icon",
-            description: error instanceof Error ? error.message : "Something went wrong.",
+            title: gt("Could not change the app icon"),
+            description: error instanceof Error ? error.message : gt("Something went wrong."),
           }),
         );
       })
@@ -59,7 +63,7 @@ export function DesktopAppIconSettingsRow() {
   return (
     <SettingsRow
       {...searchableSetting("app-icon")}
-      description="The icon in the Dock or taskbar while T3 Code runs."
+      description={gt("The icon in the Dock or taskbar while T3 Code runs.")}
       control={
         <Select
           value={state.selected}
@@ -71,7 +75,7 @@ export function DesktopAppIconSettingsRow() {
           <SelectTrigger
             size="sm"
             className="w-full sm:w-40"
-            aria-label="App icon"
+            aria-label={gt("App icon")}
             disabled={pending}
           >
             <SelectValue>

@@ -1,0 +1,642 @@
+{
+  "type": "diff",
+  "version": "9",
+  "dialect": "postgres",
+  "id": "a3bb25c7-6a5e-4b7c-8fc4-205cb8944826",
+  "prevIds": ["d6c4d9c5-54c9-4472-a2f9-fde556ceda01"],
+  "footprints": [
+    {
+      "statementType": "create_table",
+      "statementTarget": ["table", "public", "ws_team_host_enrollments"],
+      "writes": [
+        "s|tbl|public.ws_team_host_enrollments",
+        "n|tbl|public.ws_team_host_enrollments",
+        "e|tbl|public.ws_team_host_enrollments",
+        "n|rel|public.ws_team_host_enrollments",
+        "n|type|public.ws_team_host_enrollments",
+        "n|rel|public.ws_team_host_enrollments_pkey"
+      ],
+      "reads": ["n|sch|public"]
+    },
+    {
+      "statementType": "create_table",
+      "statementTarget": ["table", "public", "ws_team_host_grants"],
+      "writes": [
+        "s|tbl|public.ws_team_host_grants",
+        "n|tbl|public.ws_team_host_grants",
+        "e|tbl|public.ws_team_host_grants",
+        "n|rel|public.ws_team_host_grants",
+        "n|type|public.ws_team_host_grants",
+        "n|rel|public.ws_team_host_grants_pkey",
+        "n|rel|public.ws_team_host_grants_grant_id_key"
+      ],
+      "reads": ["n|sch|public"]
+    },
+    {
+      "statementType": "create_table",
+      "statementTarget": ["table", "public", "ws_team_host_team"],
+      "writes": [
+        "s|tbl|public.ws_team_host_team",
+        "n|tbl|public.ws_team_host_team",
+        "e|tbl|public.ws_team_host_team",
+        "n|rel|public.ws_team_host_team",
+        "n|type|public.ws_team_host_team",
+        "n|rel|public.ws_team_host_team_pkey"
+      ],
+      "reads": ["n|sch|public"]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "ws_team_host_enrollments",
+        "ws_team_host_current_environment"
+      ],
+      "writes": [
+        "s|idx|public.ws_team_host_current_environment",
+        "n|idx|public.ws_team_host_current_environment",
+        "e|idx|public.ws_team_host_current_environment",
+        "n|rel|public.ws_team_host_current_environment"
+      ],
+      "reads": [
+        "n|tbl|public.ws_team_host_enrollments",
+        "n|sch|public",
+        "n|col|public.ws_team_host_enrollments.environment_id"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "ws_team_host_grants",
+        "ws_team_host_enabled_grants_by_account"
+      ],
+      "writes": [
+        "s|idx|public.ws_team_host_enabled_grants_by_account",
+        "n|idx|public.ws_team_host_enabled_grants_by_account",
+        "e|idx|public.ws_team_host_enabled_grants_by_account",
+        "n|rel|public.ws_team_host_enabled_grants_by_account"
+      ],
+      "reads": [
+        "n|tbl|public.ws_team_host_grants",
+        "n|sch|public",
+        "n|col|public.ws_team_host_grants.account_id"
+      ]
+    },
+    {
+      "statementType": "create_fk",
+      "statementTarget": ["table", "public", "ws_team_host_grants"],
+      "writes": [
+        "s|fk|public.ws_team_host_grants.ws_team_host_grants_zEMVIaMnkwK1_fkey",
+        "n|fk|public.ws_team_host_grants.ws_team_host_grants_zEMVIaMnkwK1_fkey",
+        "e|fk|public.ws_team_host_grants.ws_team_host_grants_zEMVIaMnkwK1_fkey",
+        "n|con|public.ws_team_host_grants.ws_team_host_grants_zEMVIaMnkwK1_fkey"
+      ],
+      "reads": [
+        "n|tbl|public.ws_team_host_grants",
+        "n|sch|public",
+        "n|tbl|public.ws_team_host_enrollments",
+        "n|sch|public",
+        "n|col|public.ws_team_host_grants.enrollment_id",
+        "n|col|public.ws_team_host_enrollments.enrollment_id",
+        "e|uniqueness|public.ws_team_host_enrollments.enrollment_id"
+      ]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "name": "ws_team_host_enrollments",
+        "isRlsEnabled": false,
+        "entityType": "tables"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "name": "ws_team_host_grants",
+        "isRlsEnabled": false,
+        "entityType": "tables"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "name": "ws_team_host_team",
+        "isRlsEnabled": false,
+        "entityType": "tables"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_enrollments",
+        "name": "enrollment_id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_enrollments",
+        "name": "environment_id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_enrollments",
+        "name": "revision",
+        "type": "integer",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_enrollments",
+        "name": "current",
+        "type": "boolean",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_enrollments",
+        "name": "status",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_enrollments",
+        "name": "initiating_account_id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_enrollments",
+        "name": "challenge_id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_enrollments",
+        "name": "challenge_issued_at",
+        "type": "bigint",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_enrollments",
+        "name": "challenge_expires_at",
+        "type": "bigint",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_enrollments",
+        "name": "relay_issuer",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_enrollments",
+        "name": "relay_key_thumbprint",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_enrollments",
+        "name": "enrollment",
+        "type": "jsonb",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_enrollments",
+        "name": "acceptance_digest",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_grants",
+        "name": "enrollment_id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_grants",
+        "name": "account_id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_grants",
+        "name": "grant_id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_grants",
+        "name": "version",
+        "type": "integer",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_grants",
+        "name": "enabled",
+        "type": "boolean",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_grants",
+        "name": "profile",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_team",
+        "name": "singleton",
+        "type": "boolean",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "true",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_team",
+        "name": "team_id",
+        "type": "uuid",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "gen_random_uuid()",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_enrollments",
+        "name": "ws_team_host_current_environment",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "environment_id",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          }
+        ],
+        "isUnique": true,
+        "where": "\"current\"",
+        "with": "",
+        "method": "btree",
+        "concurrently": false,
+        "entityType": "indexes"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_grants",
+        "name": "ws_team_host_enabled_grants_by_account",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "account_id",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          }
+        ],
+        "isUnique": false,
+        "where": "\"enabled\"",
+        "with": "",
+        "method": "btree",
+        "concurrently": false,
+        "entityType": "indexes"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_grants",
+        "name": "ws_team_host_grants_zEMVIaMnkwK1_fkey",
+        "nameExplicit": false,
+        "columns": ["enrollment_id"],
+        "schemaTo": "public",
+        "tableTo": "ws_team_host_enrollments",
+        "columnsTo": ["enrollment_id"],
+        "onUpdate": "NO ACTION",
+        "onDelete": "NO ACTION",
+        "entityType": "fks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_grants",
+        "name": "ws_team_host_grants_pkey",
+        "columns": ["enrollment_id", "account_id"],
+        "nameExplicit": false,
+        "entityType": "pks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_enrollments",
+        "name": "ws_team_host_enrollments_pkey",
+        "columns": ["enrollment_id"],
+        "nameExplicit": false,
+        "entityType": "pks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_team",
+        "name": "ws_team_host_team_pkey",
+        "columns": ["singleton"],
+        "nameExplicit": false,
+        "entityType": "pks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_grants",
+        "name": "ws_team_host_grants_grant_id_key",
+        "nameExplicit": false,
+        "columns": ["grant_id"],
+        "nullsNotDistinct": false,
+        "entityType": "uniques"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_enrollments",
+        "name": "ws_team_host_enrollment_revision",
+        "value": "\"revision\" > 0",
+        "entityType": "checks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_enrollments",
+        "name": "ws_team_host_enrollment_status",
+        "value": "\"status\" IN ('pending', 'active', 'disabled')\n        AND (\"current\" OR \"status\" = 'disabled')\n        AND (\"status\" <> 'active' OR \"enrollment\" IS NOT NULL)\n        AND (\"status\" <> 'pending' OR \"enrollment\" IS NULL)\n        AND ((\"enrollment\" IS NULL) = (\"acceptance_digest\" IS NULL))",
+        "entityType": "checks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_enrollments",
+        "name": "ws_team_host_challenge_lifetime",
+        "value": "\"challenge_expires_at\" - \"challenge_issued_at\" BETWEEN 1 AND 300",
+        "entityType": "checks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_grants",
+        "name": "ws_team_host_grant_version",
+        "value": "\"version\" > 0",
+        "entityType": "checks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_grants",
+        "name": "ws_team_host_grant_profile",
+        "value": "\"profile\" IN ('viewer', 'trusted-operator')",
+        "entityType": "checks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_team",
+        "name": "ws_team_host_team_singleton",
+        "value": "\"singleton\"",
+        "entityType": "checks"
+      }
+    }
+  ]
+}

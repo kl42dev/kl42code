@@ -15,6 +15,7 @@ import type {
   ProviderInstanceId,
   ServerProvider,
   ServerProviderWorkspaceSnapshot,
+  ProviderCapabilityInventory,
 } from "@t3tools/contracts";
 import type * as Effect from "effect/Effect";
 import type * as Schema from "effect/Schema";
@@ -54,6 +55,7 @@ export interface ProviderInstance {
   readonly snapshotForCwd?: (
     cwd: string,
   ) => Effect.Effect<ProviderWorkspaceSnapshot, ProviderDriverError>;
+  readonly capabilityInventoryForCwd?: (cwd: string) => Effect.Effect<ProviderCapabilityInventory>;
   /**
    * Cwds whose workspace skills may have changed. The registry rescans only cwds already
    * requested. The stream must end when the instance is torn down.

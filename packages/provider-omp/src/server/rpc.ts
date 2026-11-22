@@ -18,9 +18,12 @@ import {
   MAX_TOOL_OUTPUT_IMAGE_BASE64_LENGTH,
 } from "@t3tools/shared/toolOutput";
 
-import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
+import { makeProviderFailure, WsOmpMixedMajorError } from "@t3tools/provider-core/server/failure";
 
 import { signalProcessGroup } from "@t3tools/provider-core/server/processGroup";
+
+const WS_OMP_MIXED_MAJOR_EXIT_CODE = 75; // EX_TEMPFAIL from the WS launcher.
+const isWsOmpMixedMajorError = Schema.is(WsOmpMixedMajorError);
 
 export class OmpRpcError extends Schema.TaggedError<OmpRpcError>()("OmpRpcError", {
   operation: Schema.String,
@@ -28,8 +31,15 @@ export class OmpRpcError extends Schema.TaggedError<OmpRpcError>()("OmpRpcError"
   cause: Schema.optional(Schema.Defect()),
 }) {
   override get message(): string {
+    if (isWsOmpMixedMajorError(this.cause)) return this.cause.message;
     return `Omp RPC ${this.operation} failed${this.detail === undefined ? "" : `: ${this.detail}`}.`;
   }
+}
+
+const isOmpRpcError = Schema.is(OmpRpcError);
+
+export function ompLaunchFailureMessage(error: unknown): string | undefined {
+  if (isOmpRpcError(error) && isWsOmpMixedMajorError(error.cause)) return error.cause.message;
 }
 
 export class OmpRpcTimeoutError extends Schema.TaggedError<OmpRpcTimeoutError>()(
@@ -223,6 +233,7 @@ export const makeOmpRpcConnection = Effect.fnUntraced(function* (options: OmpRpc
       : makeProviderFailure({ message: text.split("\n").slice(-8).join("\n") }).message;
   };
   let startupPending = true;
+  let receivedReady = false;
   let childExited = false;
   let diagnosingStdoutClose = false;
 
@@ -271,6 +282,7 @@ export const makeOmpRpcConnection = Effect.fnUntraced(function* (options: OmpRpc
   const transportDown = yield* Deferred.make<never, OmpRpcError>();
   const ready = yield* Deferred.make<void>();
   const exitDeferred = yield* Deferred.make<number, OmpRpcError>();
+  const stderrClosed = yield* Deferred.make<void>();
   let nextRequestId = 0;
 
   const failTransport = Effect.fn("OmpRpc.failTransport")(function* (error: OmpRpcError) {
@@ -287,7 +299,10 @@ export const makeOmpRpcConnection = Effect.fnUntraced(function* (options: OmpRpc
   const routeRecord =
     /* Protocol records and writes include streaming deltas; avoid a span per record. */
     Effect.fnUntraced(function* (record: OmpRpcRecord) {
-      if (record["type"] === "ready") yield* Deferred.succeed(ready, undefined);
+      if (record["type"] === "ready") {
+        receivedReady = true;
+        yield* Deferred.succeed(ready, undefined);
+      }
       if (record["type"] === "response" && typeof record["id"] === "string") {
         const pending = pendingRequests.get(record["id"]);
         if (pending !== undefined) {
@@ -309,6 +324,33 @@ export const makeOmpRpcConnection = Effect.fnUntraced(function* (options: OmpRpc
       }
       yield* Queue.offer(events, record);
     });
+
+  // Real subprocess pipes can close before exit or remain open in descendants.
+  const waitForClose = <A, E>(effect: Effect.Effect<A, E>) =>
+    effect.pipe(
+      Effect.timeoutOption(Duration.millis(250)),
+      Effect.provideService(Clock.Clock, Clock.Clock.defaultValue()),
+      Effect.orElseSucceed(() => Option.none<A>()),
+    );
+  const exitCodeAfterClose = waitForClose(Deferred.await(exitDeferred)).pipe(
+    Effect.map(Option.getOrUndefined),
+  );
+  const exitError = Effect.fn("OmpRpc.exitError")(function* (
+    operation: string,
+    code: number | undefined,
+    writeCause?: unknown,
+  ) {
+    if (!receivedReady && code === WS_OMP_MIXED_MAJOR_EXIT_CODE) {
+      yield* waitForClose(Deferred.await(stderrClosed));
+      const cause = new WsOmpMixedMajorError();
+      if (stderrTail.split("\n").some((line) => line.trim() === cause.message)) {
+        return new OmpRpcError({ operation: "launch", cause });
+      }
+    }
+    return writeCause === undefined
+      ? new OmpRpcError({ operation, detail: describeOmpStdoutClosure(code) })
+      : new OmpRpcError({ operation, cause: writeCause });
+  });
 
   // Watch exit before reading stdout so immediate crashes populate exitDeferred for diagnosis.
   yield* child.exitCode.pipe(
@@ -358,26 +400,7 @@ export const makeOmpRpcConnection = Effect.fnUntraced(function* (options: OmpRpc
       onSuccess: Effect.fnUntraced(function* () {
         // Claim stdout-close diagnosis before waiting so broken stdin cannot replace the exit error.
         diagnosingStdoutClose = true;
-        const polled = yield* Deferred.poll(exitDeferred);
-        const maybeExitCode = Option.isSome(polled)
-          ? yield* polled.value.pipe(
-              Effect.asSome,
-              Effect.orElseSucceed(() => Option.none<number>()),
-            )
-          : yield* Deferred.await(exitDeferred).pipe(
-              Effect.timeoutOption(Duration.millis(250)),
-              // Stdout-close waits need wall time; TestClock would strand Stop-with-restart without an exit.
-              Effect.provideService(Clock.Clock, Clock.Clock.defaultValue()),
-              Effect.orElseSucceed(() => Option.none<number>()),
-            );
-        return yield* failTransport(
-          new OmpRpcError({
-            operation: "read",
-            detail: describeOmpStdoutClosure(
-              Option.isSome(maybeExitCode) ? maybeExitCode.value : undefined,
-            ),
-          }),
-        );
+        return yield* failTransport(yield* exitError("read", yield* exitCodeAfterClose));
       }),
     }),
     Effect.forkIn(scope),
@@ -404,16 +427,19 @@ export const makeOmpRpcConnection = Effect.fnUntraced(function* (options: OmpRpc
         : Effect.logDebug("omp stderr", { stderrLength: chunk.length });
     }),
     Effect.ignore,
+    Effect.ensuring(Deferred.succeed(stderrClosed, undefined)),
     Effect.forkIn(scope),
   );
 
   // Start the reader first so stdout-close diagnosis can win over broken-pipe stdin.
   yield* Stream.fromQueue(outgoing).pipe(
     Stream.run(child.stdin),
-    Effect.catchCause((cause) =>
-      diagnosingStdoutClose
-        ? Effect.void
-        : failTransport(new OmpRpcError({ operation: "write", cause })),
+    Effect.catchCause(
+      Effect.fn("OmpRpc.onStdinError")(function* (cause) {
+        if (diagnosingStdoutClose) return;
+        const code = receivedReady ? undefined : yield* exitCodeAfterClose;
+        return yield* failTransport(yield* exitError("write", code, cause));
+      }),
     ),
     Effect.forkIn(scope),
   );
@@ -471,11 +497,8 @@ export const makeOmpRpcConnection = Effect.fnUntraced(function* (options: OmpRpc
     ready: Effect.raceFirst(
       Effect.raceFirst(Deferred.await(ready), Deferred.await(transportDown)),
       Deferred.await(exitDeferred).pipe(
-        Effect.flatMap((code) =>
-          Effect.fail(
-            new OmpRpcError({ operation: "startup", detail: describeOmpStdoutClosure(code) }),
-          ),
-        ),
+        Effect.flatMap((code) => exitError("startup", code)),
+        Effect.flatMap(Effect.fail),
       ),
     ).pipe(
       Effect.timeoutOrElse({

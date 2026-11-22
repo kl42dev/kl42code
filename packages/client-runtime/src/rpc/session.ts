@@ -1,3 +1,5 @@
+import { msg } from "gt-i18n";
+import { translatableDetail } from "../errors/translatable.ts";
 import {
   type ServerConfig,
   type ServerConfigStreamEvent,
@@ -194,7 +196,14 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
     const via = connection.target._tag === "RelayConnectionTarget" ? "relay" : "direct";
     const networkHint = via === "relay" ? ` ${NETWORK_BLOCKING_HINT}` : "";
     const mapRpcError = (error: Parameters<typeof mapSessionRpcError>[0]) =>
-      mapSessionRpcError(error, networkHint, via);
+      connection.target._tag === "TeamHostConnectionTarget" && error._tag === "RpcClientError"
+        ? new ConnectionTransientErrorClass({
+            reason: "transport",
+            detail: "The team host RPC connection was interrupted.",
+            hop: "server",
+            via: "direct",
+          })
+        : mapSessionRpcError(error, networkHint, via);
     yield* Effect.annotateCurrentSpan({
       "connection.environment.id": connection.environmentId,
     });
@@ -213,11 +222,22 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
               // The network hint only fits a socket that never opened. Once it
               // opened, the path worked, and a host that goes quiet is more
               // often overloaded or asleep than blocked.
-              detail: !wasConnected
-                ? `${connection.label} could not establish a WebSocket connection.${networkHint}`
+              ...(!wasConnected
+                ? translatableDetail(
+                    msg("{host} could not establish a WebSocket connection.", {
+                      host: connection.label,
+                    }),
+                    ...(via === "relay" ? [NETWORK_BLOCKING_HINT] : []),
+                  )
                 : timedOut
-                  ? `${connection.label} stopped responding for ${PING_TIMEOUT_SECONDS}s. ${UNRESPONSIVE_HOST_HINT}`
-                  : `${connection.label} disconnected.`,
+                  ? translatableDetail(
+                      msg("{host} stopped responding for {seconds}s.", {
+                        host: connection.label,
+                        seconds: String(PING_TIMEOUT_SECONDS),
+                      }),
+                      UNRESPONSIVE_HOST_HINT,
+                    )
+                  : translatableDetail(msg("{host} disconnected.", { host: connection.label }))),
               ...socketFailureLocation(via),
             }),
           ),
@@ -337,7 +357,10 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
           if (event.type === "snapshot") {
             // Later snapshots may repeat the first one's serverTime. Record
             // before readiness so the first timers already use its clock.
-            if (!(yield* Deferred.isDone(initialConfigDeferred))) {
+            if (
+              connection.target._tag !== "TeamHostConnectionTarget" &&
+              !(yield* Deferred.isDone(initialConfigDeferred))
+            ) {
               const { serverTime } = event.config;
               recordServerClock(connection.environmentId, {
                 serverTimeMs: serverTime === undefined ? undefined : Date.parse(serverTime),

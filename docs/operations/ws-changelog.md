@@ -1,5 +1,68 @@
 # WS changelog
 
+## 0.1.12-nightly.20261121.ws-900011.1 (source milestone)
+
+- Merged `v0.1.12-nightly.20261121.5064` (`1a9a858d457340dfb7007b66171eec50a6f3f75e`).
+  Projects can span several repositories. A task folder gives selected repositories their own
+  worktrees, diffs and Git actions. Existing projects keep their checkout and thread history.
+- Project Issues can cover several Linear teams. The existing team remains the default for new
+  issues, and agents can specify another team in the project's binding.
+- Linked environments can serve read-only threads. Eligible users can connect from a linked thread
+  or link through an intermediary. WS device sharing still requires its own explicit grant.
+- SQLite adds `110_IssueTrackerAdditionalScopes`, `111_ProjectionProjectsTrackedFolders` and
+  `112_TaskFolders`. Upgrades keep recorded WS migration IDs. Restore the pre-upgrade database
+  snapshot when returning to an earlier release.
+
+## 0.1.11-nightly.20261120.ws-900010.1 (source milestone)
+
+- Merged stable `v0.1.11` (`59651c1761f6c63e9b6056839067066968e6a406`), published November
+  20, 2026. The version format keeps `nightly` in the display version for the stable baseline.
+- Upstream `47888ec226` includes the cleanup fetch timeout and garbage-collection fixes,
+  `8009cd8c3b` includes live Codex speed changes, and `d085ee5d15` includes HEIC decoding under
+  the desktop content security policy. All three are part of this baseline.
+- Upstream `6927cfe2ad` supplies local workspace selection when the bundled desktop server is
+  off. Folder activation and the command palette use the same selection, which finds the paired
+  service sharing the desktop app's T3 home.
+- Desktop absolute and `~/` paths in the composer use the folder browser's search ranking.
+  Prefix matches come first, followed by partial and fuzzy matches. Dotfiles appear when the
+  name you type starts with a dot.
+- Claude Code loads the checkout’s pinned Library plugins alongside configured `--plugin-dir`
+  entries. The Library copy takes precedence when the same path appears twice.
+- SQLite keeps `099_AuthTeamHostAccess` as shipped and records upstream migrations 099–102 as
+  WS 106–109. Any following upstream migrations use the same +7 offset, so upstream 103–105
+  advance WS databases at 109 to 110–112.
+
+## 0.1.11-nightly.20261117.ws-900009.3
+
+- Shipped server, desktop and mobile source `6ac922cfd4033c4b53f87e9c3fbb5b31d311d671`,
+  tree `b448312b4e8797ff3497b351b36be881a119793d`. It uses upstream
+  `v0.1.11-nightly.20261117.4838` (`ea6d3fc30fb066635f31326f49b85cdee8fbf8d7`) and the
+  three upstream fixes listed under 900009.1.
+- The T3 source records OMP gitlink `da78c119a61f5d49cb24032475aa2eeb16bb4d45`. The separately
+  built WS OMP runtime `18.22.0-ws.900009.2` used `5d3e8741f444bdf36e385e6750516d02fde26b0f`,
+  which includes two subsequent settings commits.
+- Self-hosted WS Connect adds local accounts, private and team Library spaces, and direct access
+  to enrolled team servers. Host administrators choose the maximum profile, and members use
+  short leases bound to their device key. Unlinking a host ends its team sessions.
+
+## 0.1.11-nightly.20261117.ws-900009.2
+
+- **Groups** in Settings → Labs adds collapsible sidebar groups for whole projects and
+  individual threads across environments. A collapsed group shows work in progress and
+  requests for your attention. Deleting a group returns its projects and threads to Ungrouped.
+- **Library** stores exact package and component revisions in each environment. Review a local
+  directory or public GitHub subtree before importing. Select revisions for new Codex, Claude
+  Code and OMP sessions, or commit `t3.json` and its generated Library lock to pin a checkout
+  and its worktrees. Transfer reviewed revisions over existing environment links.
+- **Agent capabilities** shows named MCP connectors and plugins when configuration or existing
+  runtime observations are available. The panel identifies the source, scope and time of each
+  observation and distinguishes declarations from loaded capabilities.
+- **Connect registry** keeps reviewed Library revisions and registered projects with placements
+  in an optional account-scoped relay. Publish and pull explicit revisions, including when the
+  source environment is offline. Availability depends on the client's Connect configuration and
+  the relay's registry setting.
+- The upstream baseline and its selected commits are recorded in [WS release policy](ws-release.json).
+
 ## 0.1.11-nightly.20261117.ws-900009.1
 
 From [PR #54](https://github.com/klukacin/t3code-ws/pull/54) and

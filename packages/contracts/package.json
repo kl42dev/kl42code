@@ -1,6 +1,6 @@
 {
   "name": "@t3tools/contracts",
-  "version": "0.1.10",
+  "version": "0.1.11",
   "private": true,
   "files": [
     "dist"
@@ -15,9 +15,41 @@
       "types": "./src/settings.ts",
       "import": "./src/settings.ts"
     },
+    "./wsConnectAuth": {
+      "types": "./src/wsConnectAuth.ts",
+      "import": "./src/wsConnectAuth.ts"
+    },
     "./relay": {
       "types": "./src/relay.ts",
       "import": "./src/relay.ts"
+    },
+    "./teamHostRelay": {
+      "types": "./src/teamHostRelay.ts",
+      "import": "./src/teamHostRelay.ts"
+    },
+    "./library": {
+      "types": "./src/library.ts",
+      "import": "./src/library.ts"
+    },
+    "./libraryRpc": {
+      "types": "./src/libraryRpc.ts",
+      "default": "./src/libraryRpc.ts"
+    },
+    "./librarySource": {
+      "types": "./src/librarySource.ts",
+      "default": "./src/librarySource.ts"
+    },
+    "./libraryPortable": {
+      "types": "./src/libraryPortable.ts",
+      "import": "./src/libraryPortable.ts"
+    },
+    "./connectRegistry": {
+      "types": "./src/connectRegistry.ts",
+      "import": "./src/connectRegistry.ts"
+    },
+    "./teamHostAccess": {
+      "types": "./src/teamHostAccess.ts",
+      "import": "./src/teamHostAccess.ts"
     }
   },
   "scripts": {

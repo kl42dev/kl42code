@@ -28,7 +28,6 @@ import {
   BearerConnectionCredential,
   BearerConnectionProfile,
   BearerConnectionRegistration,
-  type ConnectionCatalogEntry,
   type ConnectionRegistration,
   type ConnectionRoute,
   PrimaryConnectionRegistration,
@@ -381,11 +380,22 @@ const makeHarness = Effect.fn("TestEnvironmentRegistry.makeHarness")(function* (
     disconnect: (target) => Ref.update(disconnectedSshTargets, (current) => [...current, target]),
   });
   const connectedRoutes = yield* Ref.make<ReadonlyArray<string>>([]);
-  const checkRoute = (route: ConnectionRoute) =>
-    Effect.succeed(options?.checkRoute?.(route) ?? "unchecked");
-  const connectRoute = (entry: ConnectionCatalogEntry, route: ConnectionRoute) =>
+  const checkRoute = (
+    route: Parameters<ConnectionDriver.ConnectionDriver["Service"]["preflight"]>[1],
+  ) =>
+    Effect.succeed(
+      route.target._tag === "TeamHostConnectionTarget"
+        ? "unchecked"
+        : (options?.checkRoute?.({ ...route, target: route.target }) ?? "unchecked"),
+    );
+  const connectRoute = (
+    route: Parameters<ConnectionDriver.ConnectionDriver["Service"]["preflight"]>[1],
+  ) =>
     Effect.gen(function* () {
       const target = route.target;
+      if (target._tag === "TeamHostConnectionTarget") {
+        return yield* Effect.die(new Error("The saved registry cannot select a team route."));
+      }
       const credential =
         target._tag === "BearerConnectionTarget"
           ? yield* credentialStore.get(target.connectionId)
@@ -394,9 +404,10 @@ const makeHarness = Effect.fn("TestEnvironmentRegistry.makeHarness")(function* (
         ...PREPARED,
         environmentId: target.environmentId,
         label: target.label,
-        httpAuthorization: Option.isSome(credential)
-          ? { _tag: "Bearer", token: credential.value.token }
-          : null,
+        httpAuthorization:
+          Option.isSome(credential) && credential.value._tag === "BearerConnectionCredential"
+            ? { _tag: "Bearer", token: credential.value.token }
+            : null,
         target,
       };
       if (options?.prepareError) return yield* options.prepareError;
@@ -438,11 +449,7 @@ const makeHarness = Effect.fn("TestEnvironmentRegistry.makeHarness")(function* (
   const driver = ConnectionDriver.ConnectionDriver.of({
     connect: (entry, reportProgress) =>
       reportProgress({ stage: "preparing" }).pipe(
-        Effect.andThen(
-          ConnectionDriver.connectOverRoutes(entry, checkRoute, (route) =>
-            connectRoute(entry, route),
-          ),
-        ),
+        Effect.andThen(ConnectionDriver.connectOverRoutes(entry, checkRoute, connectRoute)),
       ),
     preflight: (_entry, route) =>
       checkRoute(route).pipe(
@@ -1421,11 +1428,13 @@ describe("EnvironmentRegistry", () => {
           target._tag !== "BearerConnectionTarget" || storedCredentials === undefined
             ? Effect.undefined
             : Ref.get(storedCredentials).pipe(
-                Effect.map((current) =>
-                  current.get(target.connectionId)?.token === "old-bearer"
+                Effect.map((current) => {
+                  const stored = current.get(target.connectionId);
+                  return stored?._tag === "BearerConnectionCredential" &&
+                    stored.token === "old-bearer"
                     ? new ConnectionBlockedError({ reason: "authentication", detail: "revoked" })
-                    : undefined,
-                ),
+                    : undefined;
+                }),
               ),
       });
       storedCredentials = harness.storedCredentials;

@@ -40,6 +40,42 @@ function clerkToken(subject: string, nonce: string): string {
 }
 
 describe("ManagedRelayClient", () => {
+  it.effect(
+    "uses only the configured HTTPS Registry without sharing hosted credentials or cookies",
+    () => {
+      const requests: Array<{ url: string; auth: string | null; init?: RequestInit }> = [];
+      const fetchFn: typeof globalThis.fetch = async (input, init) => {
+        requests.push({
+          url: String(input),
+          auth: new Headers(init?.headers).get("authorization"),
+          ...(init ? { init } : {}),
+        });
+        return Response.json({ packages: [], nextCursor: null });
+      };
+      const relay = ManagedRelay.layerRegistryOnly("https://connect.example.test").pipe(
+        Layer.provide(RpcHttp.layerRemoteHttpClient(fetchFn)),
+      );
+      return Effect.gen(function* () {
+        const client = yield* ManagedRelay.ManagedRelayClient;
+        yield* client.listEnvironments({ clerkToken: "hosted-fixture" }).pipe(Effect.flip);
+        const registry = yield* Effect.fromNullishOr(client.registry);
+        yield* registry.listPackages({
+          headers: { authorization: "Bearer ws-fixture" },
+          query: {},
+        });
+
+        expect(requests).toMatchObject([
+          {
+            url: "https://connect.example.test/v1/registry/packages",
+            auth: "Bearer ws-fixture",
+            init: { credentials: "omit", redirect: "error", cache: "no-store" },
+          },
+        ]);
+        expect(new Headers(requests[0]?.init?.headers).get("traceparent")).toBeNull();
+      }).pipe(Effect.provide(relay));
+    },
+  );
+
   it.effect("rejects unsafe relay URLs before sending credentials", () => {
     let requestCount = 0;
     const fetchFn = (() => {

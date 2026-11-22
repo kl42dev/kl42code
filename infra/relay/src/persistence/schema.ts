@@ -1,4 +1,10 @@
 import type {
+  ConnectRegistryGitReference,
+  ConnectRegistryPlacementKind,
+  ConnectRegistryPlacementObservation,
+} from "@t3tools/contracts/connectRegistry";
+import type { LibrarySelectionEntry } from "@t3tools/contracts/library";
+import type {
   RelayAgentActivityAggregateState,
   RelayAgentActivityState,
   RelayAgentAwarenessPreferences,
@@ -7,6 +13,7 @@ import type {
 import {
   bigint,
   boolean,
+  bytea,
   index,
   integer,
   jsonb,
@@ -16,6 +23,8 @@ import {
   uniqueIndex,
   varchar,
 } from "drizzle-orm/pg-core";
+
+export { wsConnectSessions, wsConnectUsers } from "./wsConnectAuthSchema.ts";
 
 export const relayMobileDevices = pgTable(
   "relay_mobile_devices",
@@ -195,7 +204,95 @@ export const relayDpopProofs = pgTable(
     createdAt: varchar("created_at", { length: 64 }).notNull(),
   },
   (table) => [
+    // No index on expires_at: pruning a few minutes of proofs is cheaper as a scan than
+    // maintaining a second index on every request's insert.
     primaryKey({ columns: [table.thumbprint, table.jti] }),
-    index("idx_relay_dpop_proofs_expires_at").on(table.expiresAt),
   ],
 );
+
+// Connect WS registry. Each key starts with the authorized registry namespace.
+export const relayRegistryRevisions = pgTable(
+  "relay_registry_revisions",
+  {
+    userId: varchar("user_id", { length: 255 }).notNull(),
+    packageId: varchar("package_id", { length: 128 }).notNull(),
+    revisionId: varchar("revision_id", { length: 71 }).notNull(),
+    version: text("version"),
+    name: text("name"),
+    fileCount: integer("file_count").notNull(),
+    totalBytes: integer("total_bytes").notNull(),
+    sourceEnvironmentId: varchar("source_environment_id", { length: 191 }),
+    publishedAt: varchar("published_at", { length: 64 }).notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.userId, table.packageId, table.revisionId] }),
+    index("idx_relay_registry_revisions_published").on(
+      table.userId,
+      table.packageId,
+      table.publishedAt,
+    ),
+  ],
+);
+
+export const relayRegistryRevisionFiles = pgTable(
+  "relay_registry_revision_files",
+  {
+    userId: varchar("user_id", { length: 255 }).notNull(),
+    packageId: varchar("package_id", { length: 128 }).notNull(),
+    revisionId: varchar("revision_id", { length: 71 }).notNull(),
+    path: varchar("path", { length: 1024 }).notNull(),
+    size: integer("size").notNull(),
+    executable: boolean("executable").notNull(),
+    sha256: varchar("sha256", { length: 71 }).notNull(),
+    content: bytea("content").notNull().$type<Uint8Array>(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.userId, table.packageId, table.revisionId, table.path] }),
+  ],
+);
+
+// One clock per account issues every project and placement revision, so a record removed and
+// created again never repeats a revision a delayed compare-and-set could still carry.
+export const relayRegistryAccounts = pgTable("relay_registry_accounts", {
+  userId: varchar("user_id", { length: 255 }).primaryKey(),
+  revisionClock: integer("revision_clock").notNull(),
+});
+
+export const relayRegistryProjects = pgTable(
+  "relay_registry_projects",
+  {
+    userId: varchar("user_id", { length: 255 }).notNull(),
+    projectId: varchar("project_id", { length: 128 }).notNull(),
+    name: text("name").notNull(),
+    gitReference: jsonb("git_reference").$type<ConnectRegistryGitReference>(),
+    desiredSelection: jsonb("desired_selection")
+      .notNull()
+      .$type<ReadonlyArray<LibrarySelectionEntry>>(),
+    revision: integer("revision").notNull(),
+    createdAt: varchar("created_at", { length: 64 }).notNull(),
+    updatedAt: varchar("updated_at", { length: 64 }).notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.userId, table.projectId] })],
+);
+
+export const relayRegistryPlacements = pgTable(
+  "relay_registry_placements",
+  {
+    userId: varchar("user_id", { length: 255 }).notNull(),
+    projectId: varchar("project_id", { length: 128 }).notNull(),
+    environmentId: varchar("environment_id", { length: 191 }).notNull(),
+    localProjectId: varchar("local_project_id", { length: 255 }).notNull(),
+    kind: varchar("kind", { length: 16 }).notNull().$type<ConnectRegistryPlacementKind>(),
+    observation: jsonb("observation").$type<ConnectRegistryPlacementObservation>(),
+    revision: integer("revision").notNull(),
+    linkedAt: varchar("linked_at", { length: 64 }).notNull(),
+    updatedAt: varchar("updated_at", { length: 64 }).notNull(),
+  },
+  (table) => [
+    primaryKey({
+      columns: [table.userId, table.projectId, table.environmentId, table.localProjectId],
+    }),
+  ],
+);
+
+export { wsTeamHostEnrollments, wsTeamHostGrants, wsTeamHostTeam } from "./wsTeamHostSchema.ts";

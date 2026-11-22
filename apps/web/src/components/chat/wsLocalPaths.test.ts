@@ -89,8 +89,9 @@ describe("composerLocalPathItems", () => {
     [
       "~/.",
       [
-        [".config", "directory", "~/.config/"],
         [".zshrc", "file", null],
+        [".config", "directory", "~/.config/"],
+        ["plan.md", "file", null],
       ],
     ],
     ["~/Application\\ ", [["Application Support", "directory", "~/Application\\ Support/"]]],
@@ -99,6 +100,8 @@ describe("composerLocalPathItems", () => {
       [
         ["plan.md", "file", null],
         ["pictures", "directory", "~/pictures/"],
+        ["Applications", "directory", "~/Applications/"],
+        ["Application Support", "directory", "~/Application\\ Support/"],
       ],
     ],
   ] as const)("lists %j", (query, expected) => {

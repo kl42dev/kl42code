@@ -15,7 +15,7 @@ export const makeRuntimeChangeGuard = Effect.fn("makeRuntimeChangeGuard")(functi
     new ServerProviderUpdateError({
       provider: ProviderDriverKind.make("omp"),
       reason:
-        "WS OMP was staged, but this provider still has open sessions or is changing runtime. Close its sessions and retry; no agents were stopped.",
+        "This provider still has open sessions or is changing runtime. Close its sessions and retry the WS OMP update.",
     });
   const acquire = Ref.modify(state, (value) =>
     value.retiring || value.disposed

@@ -56,7 +56,7 @@ export const clientHostEnvironmentAtom = Atom.family((environmentId: Environment
       environmentId,
       get(hostEnvironmentIdAtom),
       entry === null ? null : activeConnectionRoute(entry, prepared?.target ?? null),
-      window.desktopBridge !== undefined,
+      typeof window !== "undefined" && window.desktopBridge !== undefined,
     );
   }),
 );

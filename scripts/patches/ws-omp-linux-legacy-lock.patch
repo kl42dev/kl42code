@@ -1,0 +1,118 @@
+diff --git a/crates/natives/src/file_lock/legacy_abstract.rs b/crates/natives/src/file_lock/legacy_abstract.rs
+index a7b3447..2202ad1 100644
+--- a/crates/natives/src/file_lock/legacy_abstract.rs
++++ b/crates/natives/src/file_lock/legacy_abstract.rs
+@@ -6,6 +6,20 @@ use std::{
+ 	},
+ };
+ 
++/// Reserve the same name a WS OMP 18 writer uses for this file.
++pub fn try_bind(path: &str) -> io::Result<Option<UnixDatagram>> {
++	let address = SocketAddr::from_abstract_name(super::memory_lock_name(path).as_bytes())?;
++	match UnixDatagram::bind_addr(&address) {
++		Ok(socket) => Ok(Some(socket)),
++		Err(error)
++			if matches!(error.kind(), io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied) =>
++		{
++			Ok(None)
++		},
++		Err(error) => Err(error),
++	}
++}
++
+ /// Whether an older omp build holds `path` by binding its abstract-socket
+ /// name. `connect(2)` resolves the name without binding it. An LSM or seccomp
+ /// policy can refuse that connect (`EACCES`/`EPERM`); the probe then cannot
+diff --git a/crates/natives/src/file_lock/mod.rs b/crates/natives/src/file_lock/mod.rs
+index 477f640..9d79700 100644
+--- a/crates/natives/src/file_lock/mod.rs
++++ b/crates/natives/src/file_lock/mod.rs
+@@ -2,8 +2,8 @@
+ //!
+ //! Windows uses named mutexes, so it leaves no filesystem artifact. Unix
+ //! platforms lock a persistent sidecar: Linux takes an open-file-description
+-//! record lock, other Unix platforms `flock(2)`. Linux also treats a path as
+-//! held while an older build still binds its abstract-socket name.
++//! record lock and reserves the legacy abstract-socket name for WS OMP 18.
++//! Other Unix platforms use `flock(2)`.
+ 
+ use std::{io, path::Path};
+ 
+@@ -57,14 +57,7 @@ impl FileLock {
+ 		let path = path.to_str().ok_or_else(|| {
+ 			io::Error::new(io::ErrorKind::InvalidInput, "lock path is not valid UTF-8")
+ 		})?;
+-		let inner = platform::try_acquire(path)?;
+-		#[cfg(target_os = "linux")]
+-		let inner = if inner.is_some() && legacy_abstract::is_bound(path)? {
+-			None
+-		} else {
+-			inner
+-		};
+-		Ok(Self { inner })
++		Ok(Self { inner: platform::try_acquire(path)? })
+ 	}
+ 
+ 	pub(crate) fn is_held_path(path: &str) -> io::Result<bool> {
+@@ -204,7 +197,9 @@ mod tests {
+ 		assert!(!FileLock::is_held_path(&path).expect("probe after the older build exits"));
+ 		let mut lock = FileLock::try_acquire_path(Path::new(&path)).expect("acquire");
+ 		assert!(lock.is_acquired());
++		assert!(super::legacy_abstract::is_bound(&path).expect("18 detects the owner"));
+ 		lock.release_native().expect("release");
++		assert!(!super::legacy_abstract::is_bound(&path).expect("18 detects release"));
+ 		let _ = std::fs::remove_file(&path);
+ 	}
+ }
+diff --git a/crates/natives/src/file_lock/unix.rs b/crates/natives/src/file_lock/unix.rs
+index 95ac9fb..bbaa2e9 100644
+--- a/crates/natives/src/file_lock/unix.rs
++++ b/crates/natives/src/file_lock/unix.rs
+@@ -1,5 +1,7 @@
+ #[cfg(not(target_os = "linux"))]
+ use std::fs::TryLockError;
++#[cfg(target_os = "linux")]
++use std::os::unix::net::UnixDatagram;
+ use std::{
+ 	fs::{File, OpenOptions},
+ 	io,
+@@ -8,7 +10,9 @@ use std::{
+ 
+ /// Unix lock held by a persistent sidecar's open file description.
+ pub struct PlatformFileLock {
+-	file: Option<File>,
++	file:   Option<File>,
++	#[cfg(target_os = "linux")]
++	legacy: Option<UnixDatagram>,
+ }
+ 
+ pub fn try_acquire(path: &str) -> io::Result<Option<PlatformFileLock>> {
+@@ -19,7 +23,18 @@ pub fn try_acquire(path: &str) -> io::Result<Option<PlatformFileLock>> {
+ 		.truncate(false)
+ 		.mode(0o600)
+ 		.open(path)?;
+-	Ok(lock_exclusive(&file)?.then(|| PlatformFileLock { file: Some(file) }))
++	if !lock_exclusive(&file)? {
++		return Ok(None);
++	}
++	#[cfg(target_os = "linux")]
++	let Some(legacy) = super::legacy_abstract::try_bind(path)? else {
++		return Ok(None);
++	};
++	Ok(Some(PlatformFileLock {
++		file: Some(file),
++		#[cfg(target_os = "linux")]
++		legacy: Some(legacy),
++	}))
+ }
+ 
+ #[cfg(target_os = "linux")]
+@@ -95,6 +110,8 @@ impl PlatformFileLock {
+ 	#[allow(clippy::unnecessary_wraps, reason = "uniform cross-platform interface")]
+ 	pub fn release(&mut self) -> io::Result<()> {
+ 		drop(self.file.take());
++		#[cfg(target_os = "linux")]
++		drop(self.legacy.take());
+ 		Ok(())
+ 	}
+ }

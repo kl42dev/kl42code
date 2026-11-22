@@ -220,6 +220,7 @@ describe("initial user input drafts", () => {
     { id: "empty", initialAnswer: "" },
     { id: "ordinary" },
     { id: "choices", initialAnswer: "Ignore this", allowCustomAnswer: false },
+    { id: "form-choice", formField: { kind: "choice" as const, initialOptionValues: [" exact "] } },
   ];
 
   it("seeds editable answers and preserves edits and selections on later snapshots", () => {
@@ -227,11 +228,13 @@ describe("initial user input drafts", () => {
     expect(seeded).toEqual({
       editor: { customAnswer: "  Proposed commit\n\n" },
       empty: { customAnswer: "" },
+      "form-choice": { selectedOptionValues: [" exact "] },
     });
     const edits = {
       ...seeded,
       editor: { customAnswer: "" },
       empty: { selectedOptionValues: ["empty"], customAnswer: "" },
+      "form-choice": { selectedOptionValues: [] },
     };
     expect(seedUserInputDraftAnswers(questions, edits)).toEqual(edits);
     expect(
@@ -329,7 +332,7 @@ describe("pending v2 questions", () => {
     ]);
   });
 
-  it("only marks asynchronous questions as dismissible", () => {
+  it("requires an asynchronous question or an explicit live dismissal capability", () => {
     const live = {
       ...projection,
       runtimeRequests: projection.runtimeRequests.map((request) => ({
@@ -344,6 +347,14 @@ describe("pending v2 questions", () => {
       ),
     };
     expect(derivePendingThreadRequests(live).userInputs[0]?.dismissible).toBe(false);
+    const cancellable = {
+      ...live,
+      runtimeRequests: live.runtimeRequests.map((request) => ({
+        ...request,
+        responseCapability: { ...request.responseCapability, supportsDismissal: true },
+      })),
+    };
+    expect(derivePendingThreadRequests(cancellable).userInputs[0]?.dismissible).toBe(true);
   });
 });
 

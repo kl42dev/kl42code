@@ -1,3 +1,6 @@
+import { msg } from "gt-react";
+import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import { m } from "~/i18n/messages";
 import type { ThreadStructure } from "@t3tools/client-runtime/state/shell";
 import {
   AuthOrchestrationOperateScope,
@@ -260,7 +263,9 @@ function makePendingCustomAnswerSetter(input: {
         ...existing[activePendingRequestKey],
         [questionId]: setPendingUserInputCustomAnswer(
           question,
-          existing[activePendingRequestKey]?.[questionId],
+          seedUserInputDraftAnswers([question], existing[activePendingRequestKey] ?? {})[
+            questionId
+          ],
           value,
         ),
       },
@@ -377,7 +382,7 @@ export function usePendingThreadRequests(input: {
       const error = squashAtomCommandFailure(result);
       setThreadError(
         activeThreadId,
-        error instanceof Error ? error.message : "Failed to submit approval decision.",
+        thrownErrorMessage(error, m) ?? m(msg("Failed to submit approval decision.")),
       );
     }
     setRespondingRequestIds((existing) => existing.filter((id) => id !== requestId));
@@ -416,6 +421,7 @@ export function usePendingThreadRequests(input: {
         return { question, target, draft };
       });
       for (const { question, target, draft } of questionDrafts) {
+        if (question.formField) continue;
         if ((useQuestionAttachmentPreparation.getState().counts[target] ?? 0) > 0) return;
         providerAnswers[question.id] = projectPendingUserInputAnswer(
           answers[question.id],
@@ -436,7 +442,7 @@ export function usePendingThreadRequests(input: {
         ) {
           setThreadError(
             activeThreadId,
-            "Answer changed while preparing attachments. Review it and send again.",
+            m(msg("Answer changed while preparing attachments. Review it and send again.")),
           );
           return;
         }
@@ -444,7 +450,7 @@ export function usePendingThreadRequests(input: {
         if (!uploaded) {
           setThreadError(
             activeThreadId,
-            "Wait for attachments to finish uploading, or remove failed uploads.",
+            m(msg("Wait for attachments to finish uploading, or remove failed uploads.")),
           );
           return;
         }
@@ -463,7 +469,7 @@ export function usePendingThreadRequests(input: {
       ) {
         setThreadError(
           activeThreadId,
-          "Answer changed while preparing attachments. Review it and send again.",
+          m(msg("Answer changed while preparing attachments. Review it and send again.")),
         );
         return;
       }
@@ -482,7 +488,7 @@ export function usePendingThreadRequests(input: {
         const error = squashAtomCommandFailure(result);
         setThreadError(
           activeThreadId,
-          error instanceof Error ? error.message : "Failed to submit user input.",
+          thrownErrorMessage(error, m) ?? m(msg("Failed to submit user input.")),
         );
       }
       return result;
@@ -507,7 +513,7 @@ export function usePendingThreadRequests(input: {
       const error = squashAtomCommandFailure(result);
       setThreadError(
         activeThreadId,
-        error instanceof Error ? error.message : "Failed to dismiss the question.",
+        thrownErrorMessage(error, m) ?? m(msg("Failed to dismiss the question.")),
       );
     }
     setRespondingUserInputRequestIds((existing) => existing.filter((id) => id !== requestId));
@@ -526,13 +532,17 @@ export function usePendingThreadRequests(input: {
   };
 
   const onSelectActivePendingUserInputOption = (questionId: string, optionValue: string) => {
-    if (!activePendingUserInput) {
-      return;
-    }
+    const question = activePendingUserInput?.questions.find((entry) => entry.id === questionId);
+    if (!activePendingUserInput || !question) return;
+    const keepOther =
+      question.formField?.kind === "choice" &&
+      question.multiSelect &&
+      question.formField.skipOptionValue !== optionValue;
     // The option replaces the custom answer. Anything typed there is the
     // user's text, so it goes back to the thread draft instead of vanishing.
-    const displacedAnswer =
-      readPendingUserInputDraft(draftScope).activePendingDraftAnswers[questionId]?.customAnswer;
+    const displacedAnswer = keepOther
+      ? undefined
+      : readPendingUserInputDraft(draftScope).activePendingDraftAnswers[questionId]?.customAnswer;
     const currentPrompt =
       useComposerDraftStore.getState().getComposerDraft(composerDraftTarget)?.prompt ?? "";
     const nextPrompt = carryDisplacedCustomAnswerIntoPrompt(currentPrompt, displacedAnswer);
@@ -545,8 +555,8 @@ export function usePendingThreadRequests(input: {
       });
       toastManager.add({
         type: "info",
-        title: "Your typed text was set aside",
-        description: "It will be back in the composer once the question is answered.",
+        title: m(msg("Your typed text was set aside")),
+        description: m(msg("It will be back in the composer once the question is answered.")),
         data: { threadRef: activeThreadId ? { environmentId, threadId: activeThreadId } : null },
       });
       if (activeThreadId) {
@@ -567,26 +577,23 @@ export function usePendingThreadRequests(input: {
         );
       }
     }
-    setPendingUserInputAnswersByRequestId((existing) => {
-      const question = activePendingUserInput.questions.find((entry) => entry.id === questionId);
-      if (!question) {
-        return existing;
-      }
-
-      return {
-        ...existing,
-        [activePendingRequestKey]: {
-          ...existing[activePendingRequestKey],
-          [questionId]: togglePendingUserInputOptionSelection(
-            question,
-            existing[activePendingRequestKey]?.[questionId],
-            optionValue,
-          ),
-        },
-      };
-    });
-    promptRef.current = "";
-    composerRef.current?.resetCursorState({ cursor: 0 });
+    setPendingUserInputAnswersByRequestId((existing) => ({
+      ...existing,
+      [activePendingRequestKey]: {
+        ...existing[activePendingRequestKey],
+        [questionId]: togglePendingUserInputOptionSelection(
+          question,
+          seedUserInputDraftAnswers([question], existing[activePendingRequestKey] ?? {})[
+            questionId
+          ],
+          optionValue,
+        ),
+      },
+    }));
+    if (!keepOther) {
+      promptRef.current = "";
+      composerRef.current?.resetCursorState({ cursor: 0 });
+    }
   };
   const onSelectActivePendingUserInputOptionStable = useStableCallback(
     onSelectActivePendingUserInputOption,

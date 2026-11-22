@@ -10,7 +10,9 @@ import type {
   ScopedThreadRef,
   ThreadId,
 } from "@t3tools/contracts";
+import { rewindFileRestore } from "@t3tools/client-runtime/state/thread-repositories";
 import { useAtomValue } from "@effect/atom-react";
+import { T, Var, useGT } from "gt-react";
 import { Atom } from "effect/reactivity";
 
 import { appAtomRegistry } from "~/rpc/atomRegistry";
@@ -32,6 +34,8 @@ import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import { Dialog } from "../ui/dialog";
 import { WizardPopup } from "../ui/wizard";
 import { findRevertCheckpoint } from "../../session-logic";
+import { filesystemEnvironment } from "../../state/filesystem";
+import { useEnvironmentQuery } from "../../state/query";
 import { registerThreadOverlay } from "./threadOverlayRetention";
 
 /**
@@ -163,15 +167,25 @@ export function BranchRestoreConfirmHost(props: {
       <AlertDialogPopup>
         <AlertDialogHeader>
           <AlertDialogTitle>
-            Switch to <code className="font-medium">{props.threadBranch}</code>?
+            <T>
+              Switch to{" "}
+              <code className="font-medium">
+                <Var>{props.threadBranch}</Var>
+              </code>
+              ?
+            </T>
           </AlertDialogTitle>
           <AlertDialogDescription>
-            You have uncommitted changes. They'll carry over to the other branch, or block the
-            switch if they conflict.
+            <T>
+              You have uncommitted changes. They'll carry over to the other branch, or block the
+              switch if they conflict.
+            </T>
           </AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>
-          <AlertDialogClose render={<Button variant="outline" />}>Cancel</AlertDialogClose>
+          <AlertDialogClose render={<Button variant="outline" />}>
+            <T>Cancel</T>
+          </AlertDialogClose>
           <Button
             variant="default"
             disabled={!props.canWriteSourceControl}
@@ -180,7 +194,7 @@ export function BranchRestoreConfirmHost(props: {
               props.onConfirm();
             }}
           >
-            Switch branch
+            <T>Switch branch</T>
           </Button>
         </AlertDialogFooter>
       </AlertDialogPopup>
@@ -201,18 +215,39 @@ export function openRevertConfirm(threadKey: string, pending: PendingRevert): vo
 
 export function RevertConfirmHost(props: {
   readonly threadKey: string;
-  readonly checkpoints: OrchestrationV2ThreadProjection["checkpoints"] | undefined;
+  readonly environmentId: EnvironmentId;
+  /** The thread's worktree, which may be a task folder. */
+  readonly taskFolderPath: string | null;
+  readonly projection: Pick<
+    OrchestrationV2ThreadProjection,
+    "checkpoints" | "checkpointScopes"
+  > | null;
   readonly worktreePath: string | null;
   readonly onConfirm: (turnCount: number, messageId: MessageId, restoreFiles: boolean) => void;
 }) {
   const pending = useThreadOverlay(revertConfirmAtom, props.threadKey);
-  // The server refuses file restore outside an isolated worktree.
-  const canRestoreFiles =
-    pending !== null &&
-    props.worktreePath !== null &&
-    findRevertCheckpoint(props.checkpoints ?? [], pending.turnCount)?.status === "ready";
+  const checkpoint =
+    pending === null ? undefined : findRevertCheckpoint(props.projection, pending.turnCount);
+  // Only a missing snapshot depends on the task folder: its repositories may still restore.
+  const taskFolderQuery = useEnvironmentQuery(
+    checkpoint?.status === "missing" && props.taskFolderPath !== null
+      ? filesystemEnvironment.taskFolder({
+          environmentId: props.environmentId,
+          input: { worktreePath: props.taskFolderPath },
+        })
+      : null,
+  );
+  const fileRestore =
+    // The server refuses file restore outside an isolated worktree.
+    props.projection === null || props.worktreePath === null
+      ? null
+      : rewindFileRestore({
+          projection: props.projection,
+          checkpoint,
+          taskFolder: taskFolderQuery.data?.taskFolder,
+        });
   const confirm = (restoreFiles: boolean) => {
-    if (pending === null || (restoreFiles && !canRestoreFiles)) return;
+    if (pending === null || (restoreFiles && fileRestore === null)) return;
     closeThreadOverlay(revertConfirmAtom);
     props.onConfirm(pending.turnCount, pending.messageId, restoreFiles);
   };
@@ -225,22 +260,42 @@ export function RevertConfirmHost(props: {
     >
       <AlertDialogPopup>
         <AlertDialogHeader>
-          <AlertDialogTitle>Edit from here?</AlertDialogTitle>
+          <AlertDialogTitle>
+            <T>Edit from here?</T>
+          </AlertDialogTitle>
           <AlertDialogDescription>
-            Rewind chat to before this message. Your prompt and attachments return to the composer.
-            “Revert files too” also undoes your own edits.
+            {fileRestore === "repositories" ? (
+              <T>
+                Rewind chat to before this message. Your prompt and attachments return to the
+                composer. “Revert repositories too” also undoes your own edits in this thread’s
+                repository worktrees. Files in the project folder itself stay as they are.
+              </T>
+            ) : (
+              <T>
+                Rewind chat to before this message. Your prompt and attachments return to the
+                composer. “Revert files too” also undoes your own edits.
+              </T>
+            )}
           </AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>
-          <AlertDialogClose render={<Button variant="outline" />}>Cancel</AlertDialogClose>
+          <AlertDialogClose render={<Button variant="outline" />}>
+            <T>Cancel</T>
+          </AlertDialogClose>
           <Button
             variant="destructive-outline"
-            disabled={!canRestoreFiles}
+            disabled={fileRestore === null}
             onClick={() => confirm(true)}
           >
-            Revert files too
+            {fileRestore === "repositories" ? (
+              <T>Revert repositories too</T>
+            ) : (
+              <T>Revert files too</T>
+            )}
           </Button>
-          <Button onClick={() => confirm(false)}>Revert and keep changes</Button>
+          <Button onClick={() => confirm(false)}>
+            <T>Revert and keep changes</T>
+          </Button>
         </AlertDialogFooter>
       </AlertDialogPopup>
     </AlertDialog>
@@ -258,6 +313,7 @@ export function RuntimeModeChangeHost(props: {
   readonly environmentId: EnvironmentId;
   readonly thread: Pick<OrchestrationV2ThreadShell, "id" | "runtimeModeChange">;
 }) {
+  const gt = useGT();
   const selectedMode = useThreadOverlay(runtimeModeChangeAtom, props.threadKey);
   const setMode = useOrchestrationCommand(threadEnvironment.setRuntimeMode);
   const canChange = useEnvironmentScope(props.environmentId, AuthOrchestrationOperateScope);
@@ -277,12 +333,14 @@ export function RuntimeModeChangeHost(props: {
         <div className="flex items-center gap-2 px-4 py-2 text-sm" role="status">
           <span>
             {change.status === "waiting"
-              ? "Permission change is waiting for current work to finish."
+              ? gt("Permission change is waiting for current work to finish.")
               : change.status === "applying"
-                ? "Applying permission change…"
+                ? gt("Applying permission change…")
                 : change.status === "failed"
-                  ? `Permission change failed: ${change.error ?? "Try again."}`
-                  : "Permission change applied."}
+                  ? gt("Permission change failed: {error}", {
+                      error: change.error ?? gt("Try again."),
+                    })
+                  : gt("Permission change applied.")}
           </span>
           {(change.status === "waiting" || change.status === "failed") && (
             <Button
@@ -291,7 +349,7 @@ export function RuntimeModeChangeHost(props: {
               disabled={disabled}
               onClick={() => void request(change.requestedMode, "cancel")}
             >
-              Cancel change
+              {gt("Cancel change")}
             </Button>
           )}
         </div>
@@ -304,26 +362,29 @@ export function RuntimeModeChangeHost(props: {
       >
         <AlertDialogPopup>
           <AlertDialogHeader>
-            <AlertDialogTitle>Change permissions?</AlertDialogTitle>
+            <AlertDialogTitle>{gt("Change permissions?")}</AlertDialogTitle>
             <AlertDialogDescription>
-              Work is still active. Stop it and apply the new permissions now, or wait until it
-              finishes. The current permissions remain active until the change is confirmed.
+              {gt(
+                "Work is still active. Stop it and apply the new permissions now, or wait until it finishes. The current permissions remain active until the change is confirmed.",
+              )}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogClose render={<Button variant="outline" />}>Cancel</AlertDialogClose>
+            <AlertDialogClose render={<Button variant="outline" />}>
+              {gt("Cancel")}
+            </AlertDialogClose>
             <Button
               variant="destructive-outline"
               disabled={disabled}
               onClick={() => selectedMode && void request(selectedMode, "interrupt")}
             >
-              Stop and change now
+              {gt("Stop and change now")}
             </Button>
             <Button
               disabled={disabled}
               onClick={() => selectedMode && void request(selectedMode, "when-idle")}
             >
-              Wait until finished
+              {gt("Wait until finished")}
             </Button>
           </AlertDialogFooter>
         </AlertDialogPopup>

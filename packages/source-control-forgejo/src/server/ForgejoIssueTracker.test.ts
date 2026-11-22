@@ -1,12 +1,14 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
 import * as TestSourceControlHost from "@t3tools/source-control-testing/TestSourceControlHost";
 
 import * as ForgejoCli from "./ForgejoCli.ts";
 import * as ForgejoIssueTracker from "./ForgejoIssueTracker.ts";
 
 const encode = (value: unknown) => JSON.stringify(value);
+const isCliError = Schema.is(ForgejoCli.ForgejoCliError);
 
 const ISSUE = {
   number: 42,
@@ -136,18 +138,23 @@ function answer(path: string): { readonly stdout: string; readonly stderr?: stri
 }
 
 function tracker(
-  onApi: (input: ForgejoCli.ForgejoApiInput) => {
-    readonly stdout: string;
-    readonly stderr?: string;
-  },
+  onApi: (input: ForgejoCli.ForgejoApiInput) =>
+    | {
+        readonly stdout: string;
+        readonly stderr?: string;
+      }
+    | ForgejoCli.ForgejoCliError,
 ) {
   return ForgejoIssueTracker.make.pipe(
     Effect.provide(
       Layer.mock(ForgejoCli.ForgejoCli)({
         api: (input) => {
-          const { stdout, stderr } = onApi(input);
+          const answered = onApi(input);
+          if (isCliError(answered)) return Effect.fail(answered);
           return Effect.succeed(
-            TestSourceControlHost.processOutput(stdout, { stderr: stderr ?? "" }),
+            TestSourceControlHost.processOutput(answered.stdout, {
+              stderr: answered.stderr ?? "",
+            }),
           );
         },
       }),
@@ -331,7 +338,6 @@ describe("ForgejoIssueTracker", () => {
         scope: "acme/web",
         state: "open",
         involvement: "all",
-        viewer: "julius",
         labels: ["bug", "p1"],
         assignee: "theo",
         sort: "created",
@@ -362,6 +368,90 @@ describe("ForgejoIssueTracker", () => {
       expect(page.items.map((item) => item.key)).toEqual(["42"]);
       // No `Link` header at all means the server may still have more; a full page carries on.
       expect(page.nextCursor).toBe("3");
+    }),
+  );
+
+  it.effect("lists nothing for a repository whose issues are switched off", () =>
+    Effect.gen(function* () {
+      const httpError = (httpStatus: number, reason?: "not-found" | "authentication") =>
+        new ForgejoCli.ForgejoCliError({
+          command: "fj",
+          cwd: "/w",
+          detail: `HTTP ${httpStatus}`,
+          httpStatus,
+          ...(reason === undefined ? {} : { reason }),
+        });
+      const listing = {
+        cwd: "/w",
+        host: "forgejo.test:3000",
+        state: "open",
+        involvement: "all",
+        viewer: "julius",
+        sort: "updated",
+        limit: 50,
+      } as const;
+      const paths: string[] = [];
+      // Forgejo answers 404 for the issues of a repository that has them disabled.
+      const api = yield* tracker((input) => {
+        paths.push(input.path);
+        const [route] = input.path.split("?");
+        switch (route) {
+          case "repos/acme/off/issues":
+          case "repos/acme/gone/issues":
+          case "repos/acme/unknown/issues":
+          case "repos/acme/private/issues":
+            return httpError(404, "not-found");
+          case "repos/acme/off":
+            return { stdout: encode({ full_name: "acme/off", has_issues: false }) };
+          case "repos/acme/gone":
+            return { stdout: encode({ full_name: "acme/gone", has_issues: true }) };
+          case "repos/acme/unknown":
+            return { stdout: encode({ full_name: "acme/unknown" }) };
+          case "repos/acme/private":
+            return httpError(404, "not-found");
+          case "repos/acme/denied/issues":
+            return httpError(401, "authentication");
+          case "repos/acme/web/issues":
+            return { stdout: encode([ISSUE]), stderr: "link: \n" };
+          default:
+            throw new Error(`unexpected path ${input.path}`);
+        }
+      });
+
+      for (const cursor of [undefined, "3"]) {
+        const page = yield* api.listIssues({
+          ...listing,
+          scope: "acme/off",
+          ...(cursor === undefined ? {} : { cursor }),
+        });
+        expect(page).toEqual({ items: [], nextCursor: null });
+      }
+      // A 404 the repository does not explain stays a not-found, as does one it cannot be read for.
+      for (const scope of ["acme/gone", "acme/unknown", "acme/private"]) {
+        const error = yield* Effect.flip(api.listIssues({ ...listing, scope }));
+        expect(error).toMatchObject({ operation: "listIssues", reason: "not-found" });
+      }
+      // Other failures are never explained away by the repository.
+      const denied = yield* Effect.flip(api.listIssues({ ...listing, scope: "acme/denied" }));
+      expect(denied.reason).toBe("unauthenticated");
+      // A listing that answered never reads the repository.
+      const listed = yield* api.listIssues({ ...listing, scope: "acme/web" });
+      expect(listed.items.map((item) => item.key)).toEqual(["42"]);
+
+      expect(paths.map((path) => path.split("?")[0])).toEqual([
+        "repos/acme/off/issues",
+        "repos/acme/off",
+        "repos/acme/off/issues",
+        "repos/acme/off",
+        "repos/acme/gone/issues",
+        "repos/acme/gone",
+        "repos/acme/unknown/issues",
+        "repos/acme/unknown",
+        "repos/acme/private/issues",
+        "repos/acme/private",
+        "repos/acme/denied/issues",
+        "repos/acme/web/issues",
+      ]);
     }),
   );
 });

@@ -3,12 +3,14 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 import * as NodeUtil from "node:util";
+import { normalizeSecureRelayUrl } from "@t3tools/shared/relayUrl";
 
 export interface T3CodePublicConfig {
   readonly clerkPublishableKey: string | undefined;
   readonly clerkJwtTemplate: string | undefined;
   readonly clerkCliOAuthClientId: string | undefined;
   readonly relayUrl: string | undefined;
+  readonly wsConnectUrl: string | undefined;
   readonly mobileOtlpTracesUrl: string | undefined;
   readonly mobileOtlpTracesDataset: string | undefined;
   readonly mobileOtlpTracesToken: string | undefined;
@@ -62,6 +64,12 @@ export function loadRepoEnv({
           VITE_T3CODE_RELAY_URL: config.relayUrl,
         }
       : {}),
+    ...(config.wsConnectUrl
+      ? {
+          T3CODE_WS_CONNECT_URL: config.wsConnectUrl,
+          VITE_T3CODE_WS_CONNECT_URL: config.wsConnectUrl,
+        }
+      : {}),
     ...(config.mobileOtlpTracesUrl
       ? {
           T3CODE_MOBILE_OTLP_TRACES_URL: config.mobileOtlpTracesUrl,
@@ -102,6 +110,11 @@ export function loadRepoEnv({
 }
 
 function resolvePublicConfig(...sources: readonly Environment[]): T3CodePublicConfig {
+  const wsConnectUrl = firstNonEmpty(
+    sources,
+    "T3CODE_WS_CONNECT_URL",
+    "VITE_T3CODE_WS_CONNECT_URL",
+  );
   return {
     clerkPublishableKey: firstNonEmpty(
       sources,
@@ -121,6 +134,7 @@ function resolvePublicConfig(...sources: readonly Environment[]): T3CodePublicCo
       "VITE_CLERK_CLI_OAUTH_CLIENT_ID",
     ),
     relayUrl: firstNonEmpty(sources, "T3CODE_RELAY_URL", "VITE_T3CODE_RELAY_URL"),
+    wsConnectUrl: wsConnectUrl ? (normalizeSecureRelayUrl(wsConnectUrl) ?? "invalid") : undefined,
     mobileOtlpTracesUrl: firstNonEmpty(
       sources,
       "T3CODE_MOBILE_OTLP_TRACES_URL",

@@ -72,6 +72,8 @@ export class RelayConfiguration extends Context.Service<
     readonly legacyManagedEndpointCleanupMode?: ManagedEndpointCleanupMode;
     readonly legacyTunnelGraceMinutes?: number;
     readonly t3Chat?: T3ChatSettings;
+    /** Serves the optional Connect WS registry routes; off answers them with 404. */
+    readonly registryEnabled?: boolean;
   }
 >()("t3code-relay/Config/RelayConfiguration") {}
 

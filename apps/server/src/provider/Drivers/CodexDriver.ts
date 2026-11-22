@@ -53,6 +53,7 @@ import {
 } from "@t3tools/provider-core/server/snapshotSettings";
 import {
   codexContinuationIdentity,
+  codexHomeLaunchArgs,
   materializeCodexShadowHome,
   resolveCodexHomeLayout,
 } from "./CodexHomeLayout.ts";
@@ -219,6 +220,7 @@ export const CodexDriver: ProviderDriver<
       enabled,
       binaryPath: expandHomePath(config.binaryPath, yield* HostProcess.HomeDirectory),
       homePath: homeLayout.effectiveHomePath ?? "",
+      launchArgs: codexHomeLaunchArgs(pathService, homeLayout, config.launchArgs),
     } satisfies CodexSettings;
     const resolveInstallation = yield* makeCachedProviderMaintenanceResolution(
       resolveProviderMaintenanceCapabilitiesEffect(
@@ -248,6 +250,11 @@ export const CodexDriver: ProviderDriver<
         config: homeConfig,
       },
       {
+        inventoryIdentity: Effect.suspend(() => snapshot.getSnapshot).pipe(
+          Effect.map((provider) =>
+            JSON.stringify([provider.auth, provider.runtimePaths, provider.continuation]),
+          ),
+        ),
         onUsageLimits: (update) => snapshot.applyUsageLimits(update),
         models: Effect.suspend(() => snapshot.getSnapshot).pipe(
           Effect.map((value) => value.models),
@@ -422,6 +429,7 @@ export const CodexDriver: ProviderDriver<
       snapshot,
       snapshotForCwd,
       consumeResetCredit,
+      capabilityInventoryForCwd: orchestrationAdapter.readCapabilityInventory!,
       orchestrationAdapter,
       textGeneration,
     } satisfies ProviderInstance;

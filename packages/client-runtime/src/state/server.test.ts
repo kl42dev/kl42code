@@ -3,6 +3,7 @@ import {
   ProviderDriverKind,
   ServerSelfUpdateError,
   ProviderInstanceId,
+  ProjectId,
   type ProviderInstallState,
   type ProviderSetupInput,
   ServerObservability,
@@ -45,6 +46,7 @@ import {
 } from "../connection/model.ts";
 import * as EnvironmentRegistry from "../connection/registry.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
+import * as RpcHttp from "../rpc/http.ts";
 import { RpcPermissionGuard } from "../rpc/client.ts";
 import * as Persistence from "../platform/persistence.ts";
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
@@ -57,6 +59,8 @@ import {
   makeEnvironmentServerConfigState,
   isLegacyUpdateHandoffLoss,
   recordFetchedWorkspaceSnapshot,
+  recordFetchedCapabilityInventory,
+  currentCapabilityInventories,
   withFetchedWorkspaceSnapshots,
   matchesServerUpdateReadyEvent,
   matchesServerUpdateResumeEvent,
@@ -66,12 +70,15 @@ import {
   resolveServerUpdateProgressResult,
   serverUpdateStateForProgressEvent,
   serverUpdateStateAtom,
+  serverUpdateFailureText,
   serverUpdateStateForServerVersion,
   validateServerUpdateReadyEvent,
   waitForNextEnvironmentReconnect,
   waitForDesktopUpdateTarget,
   runDesktopCommitWithReconnectObserver,
 } from "./server.ts";
+import { errorDisplayMessage, errorI18nMessage } from "../errors/translatable.ts";
+import { runAtomCommand } from "./runtime.ts";
 import { applyServerConfigProjection } from "./serverConfigProjection.ts";
 
 const CONFIG = {
@@ -238,14 +245,21 @@ describe("accepted server update recovery", () => {
     { loss: "interrupt", resumes: true },
     { loss: "socket", resumes: true },
     { loss: "server_error", resumes: false },
+    { loss: "track_mismatch", method: "desktop-managed", resumes: false },
+    { loss: "track_mismatch", method: "desktop-managed", unary: true, resumes: false },
     { loss: "no_progress", resumes: false },
     { loss: "cancel", resumes: false },
     { loss: "socket", method: "respawn", resumes: true },
     { loss: "socket", method: "desktop-managed", resumes: false },
-  ] as const)("handles $loss with $method and recovery=$resumes", (scenario) =>
+  ] as const)("handles $loss with $method, unary=$unary and recovery=$resumes", (scenario) =>
     Effect.gen(function* () {
       const { loss, resumes } = scenario;
       const method = "method" in scenario ? scenario.method : "boot-service";
+      const trackMismatch = new ServerSelfUpdateError({
+        reason:
+          "This Stable build can't update from the Nightly track on its own. Switch the update track back to Stable, or use Review beside Update track to retry the switch to Nightly.",
+        trackMismatch: { buildChannel: "latest", savedChannel: "nightly" },
+      });
       const observing = yield* Deferred.make<void>();
       const cancelFiber = yield* Deferred.make<Fiber.Fiber<unknown, unknown>>();
       const oldReadyObserved = yield* Deferred.make<void>();
@@ -256,7 +270,10 @@ describe("accepted server update recovery", () => {
         environment: {
           ...CONFIG.environment,
           serverVersion: "0.0.30",
-          capabilities: { serverSelfUpdate: method, serverSelfUpdateProgress: true },
+          capabilities: {
+            serverSelfUpdate: method,
+            serverSelfUpdateProgress: !("unary" in scenario),
+          },
         },
       } as ServerConfig;
       const ready = (serverVersion: string) =>
@@ -282,6 +299,7 @@ describe("accepted server update recovery", () => {
                 ),
               )
             : Stream.make(ready("0.0.30")).pipe(Stream.concat(Stream.never)),
+        [WS_METHODS.serverUpdateServer]: () => Effect.fail(trackMismatch),
         [WS_METHODS.serverUpdateServerWithProgress]: () =>
           Stream.unwrap(
             Effect.sync(() => {
@@ -305,9 +323,11 @@ describe("accepted server update recovery", () => {
                           ? new ServerSelfUpdateError({
                               reason: "Archive verification failed.",
                             })
-                          : new RpcClientError.RpcClientError({
-                              reason: new Socket.SocketCloseError({ code: 1006 }),
-                            }),
+                          : loss === "track_mismatch"
+                            ? trackMismatch
+                            : new RpcClientError.RpcClientError({
+                                reason: new Socket.SocketCloseError({ code: 1006 }),
+                              }),
                       ),
               ),
             ),
@@ -350,10 +370,14 @@ describe("accepted server update recovery", () => {
       const registry = yield* Effect.acquireRelease(Effect.sync(AtomRegistry.make), (value) =>
         Effect.sync(() => value.dispose()),
       );
-      const pending = atoms.updateServer.run(registry, {
-        environmentId: TARGET.environmentId,
-        input: { targetVersion: "0.0.31" },
-      });
+      // The registry drops an unmounted atom's value while the update is still running.
+      yield* AtomRegistry.mount(registry, serverUpdateStateAtom(TARGET.environmentId));
+      const pending = runAtomCommand(
+        registry,
+        atoms.updateServer,
+        { environmentId: TARGET.environmentId, input: { targetVersion: "0.0.31" } },
+        { reportFailure: false, reportDefect: false },
+      );
       if (loss === "cancel") {
         yield* Fiber.interrupt(yield* Deferred.await(cancelFiber));
         const cancelled = yield* Effect.promise(() => pending);
@@ -372,10 +396,22 @@ describe("accepted server update recovery", () => {
       );
       if (!resumes) {
         expect(first).toBe("settled");
-        expect(AsyncResult.isFailure(yield* Effect.promise(() => pending))).toBe(true);
-        expect(registry.get(serverUpdateStateAtom(TARGET.environmentId))).toMatchObject({
-          status: "failed",
-        });
+        const failure = yield* Effect.promise(() => pending);
+        expect(AsyncResult.isFailure(failure)).toBe(true);
+        const failed = registry.get(serverUpdateStateAtom(TARGET.environmentId));
+        expect(failed).toMatchObject({ status: "failed" });
+        if (
+          loss === "track_mismatch" &&
+          AsyncResult.isFailure(failure) &&
+          failed.status === "failed"
+        ) {
+          const cause = Cause.squash(failure.cause);
+          const marked = errorI18nMessage(cause);
+          expect(marked).toHaveLength(2);
+          expect(failed.i18nMessage).toEqual(marked);
+          expect(errorDisplayMessage(cause)).toBe(trackMismatch.message);
+          expect(serverUpdateFailureText(failed)).toBe(trackMismatch.message);
+        }
         return;
       }
       expect(first).toBe("observing");
@@ -1213,6 +1249,99 @@ describe("server state projection", () => {
     ).toBe(live);
   });
 
+  it("keeps inventory independent of discovery and rejects stale identity replies", () => {
+    const instanceId = ProviderInstanceId.make("codex");
+    const projectId = ProjectId.make("project-a");
+    const provider = {
+      instanceId,
+      driver: "codex",
+      enabled: true,
+      installed: true,
+      auth: { status: "authenticated" },
+      models: [],
+      slashCommands: [],
+      skills: [],
+    } as unknown as ServerConfig["providers"][number];
+    const inventory = {
+      mcp: {
+        coverage: "complete" as const,
+        authority: "codex-config" as const,
+        checkedAt: "2026-01-01T00:01:00.000Z",
+        entries: [],
+      },
+      plugins: {
+        coverage: "unknown" as const,
+        authority: "none" as const,
+        checkedAt: null,
+        entries: [],
+      },
+    };
+    const result = { cwd: "/checkout", inventory };
+    const fetched = recordFetchedCapabilityInventory(
+      [],
+      { instanceId, projectId },
+      result,
+      provider,
+    );
+    expect(currentCapabilityInventories(fetched, [provider])[0]?.inventory).toBe(inventory);
+    expect(provider.workspaceSnapshots).toBeUndefined();
+    expect(
+      currentCapabilityInventories(fetched, [
+        {
+          ...provider,
+          skills: [{ name: "new", path: "/skill", enabled: true }],
+          models: [],
+          slashCommands: [{ name: "new-command" }],
+        },
+      ]),
+    ).toEqual(fetched);
+    for (const delta of [
+      { driver: "omp" },
+      { auth: { status: "authenticated", profileId: "another-account" } },
+      { continuation: { groupKey: "another-home" } },
+      { runtimePaths: { homePath: "/other", shadowHomePath: null } },
+      { enabled: false },
+      { installed: false },
+      { availability: "unavailable" },
+      { workspaceRescannedAt: "2026-01-01T00:02:00.000Z" },
+    ]) {
+      expect(
+        currentCapabilityInventories(fetched, [{ ...provider, ...delta } as typeof provider]),
+      ).toEqual([]);
+    }
+    expect(currentCapabilityInventories(fetched, [])).toEqual([]);
+    expect(
+      currentCapabilityInventories(fetched, [
+        { ...provider, instanceId: ProviderInstanceId.make("other") },
+      ]),
+    ).toEqual([]);
+    const anotherProject = recordFetchedCapabilityInventory(
+      fetched,
+      { instanceId, projectId: ProjectId.make("project-b") },
+      { ...result, cwd: "/another" },
+      provider,
+    );
+    expect(anotherProject.map((entry) => entry.cwd)).toEqual(["/checkout", "/another"]);
+    expect(
+      recordFetchedCapabilityInventory(
+        fetched,
+        { instanceId, projectId },
+        { ...result, inventory: null },
+        provider,
+      ),
+    ).toEqual([]);
+    let bounded = fetched;
+    for (let index = 0; index < 40; index++)
+      bounded = recordFetchedCapabilityInventory(
+        bounded,
+        { instanceId, projectId: ProjectId.make(`project-${index}`) },
+        result,
+        provider,
+      );
+    expect(bounded).toHaveLength(32);
+    expect(bounded[0]?.projectId).toBe("project-8");
+  });
+
   it("merges fetched workspace snapshots only from servers that omit them", () => {
     const claude = ProviderInstanceId.make("claudeAgent");
     const codex = ProviderInstanceId.make("codex");
@@ -1278,6 +1407,18 @@ describe("server state projection", () => {
       ).providers[0]?.workspaceSnapshots,
     ).toEqual([claudeA]);
 
+    for (const identity of [
+      { auth: { status: "authenticated", profileId: "other-account" } },
+      { continuation: { groupKey: "other-home" } },
+      { runtimePaths: { homePath: "/other-home", shadowHomePath: null } },
+    ]) {
+      expect(
+        withFetchedWorkspaceSnapshots(
+          configWith(true, [{ ...provider(claude), ...identity }] as ServerConfig["providers"]),
+          fetched,
+        ).providers[0]?.workspaceSnapshots,
+      ).toBeUndefined();
+    }
     // New provider-wide commands, such as a live session's, retire the old snapshot.
     expect(
       withFetchedWorkspaceSnapshots(
@@ -1584,11 +1725,13 @@ describe("launcher update resume", () => {
     const updateStateAtom = serverUpdateStateAtom(TARGET.environmentId);
     yield* AtomRegistry.mount(registry, updateStateAtom);
 
-    yield* Effect.promise(() =>
-      atoms.updateServer.run(registry, {
-        environmentId: TARGET.environmentId,
-        input: { targetVersion: "0.0.31" },
-      }),
+    yield* Effect.promise((signal) =>
+      runAtomCommand(
+        registry,
+        atoms.updateServer,
+        { environmentId: TARGET.environmentId, input: { targetVersion: "0.0.31" } },
+        { reportFailure: false, reportDefect: false, signal },
+      ),
     ).pipe(Effect.forkScoped);
     return {
       // The host saw its first call: the update request or a lifecycle subscription.
@@ -1689,6 +1832,171 @@ describe("launcher update resume", () => {
 });
 
 describe("provider setup commands", () => {
+  it.effect("reads project inventory without replacing fetched discovery or falling back", () =>
+    Effect.gen(function* () {
+      const instanceId = ProviderInstanceId.make("codex");
+      const projectId = ProjectId.make("project");
+      const cwd = "/checkout";
+      const provider = {
+        instanceId,
+        driver: "codex",
+        enabled: true,
+        installed: true,
+        auth: { status: "authenticated" },
+        models: [],
+        slashCommands: [{ name: "machine-command" }],
+        skills: [{ name: "machine-skill", path: "/machine-skill", enabled: true }],
+        catalogDigest: "catalog",
+        loadedCatalogDigest: "catalog",
+      } as unknown as ServerConfig["providers"][number];
+      const initialConfig = Atom.make<ServerConfig>({
+        ...CONFIG,
+        providers: [provider],
+        environment: {
+          ...CONFIG.environment,
+          capabilities: { repositoryIdentity: false, providerWorkspaceSnapshotsOnDemand: true },
+        },
+      });
+      const scanStarted = yield* Deferred.make<void>();
+      const scanResult = yield* Deferred.make<{ readonly providers: ServerConfig["providers"] }>();
+      let scans = 0;
+      let reads = 0;
+      const inventory = {
+        mcp: {
+          coverage: "complete" as const,
+          authority: "codex-config" as const,
+          checkedAt: "2026-01-01T00:01:00.000Z",
+          entries: [],
+        },
+        plugins: {
+          coverage: "unknown" as const,
+          authority: "none" as const,
+          checkedAt: null,
+          entries: [],
+        },
+      };
+      const client = {
+        [WS_METHODS.subscribeServerConfig]: () => Stream.never,
+        [WS_METHODS.serverRefreshProviders]: () =>
+          Effect.gen(function* () {
+            scans++;
+            yield* Deferred.succeed(scanStarted, undefined);
+            return yield* Deferred.await(scanResult);
+          }),
+        [WS_METHODS.serverReadProviderInventory]: (input: {
+          instanceId: ProviderInstanceId;
+          projectId: ProjectId;
+        }) =>
+          Effect.sync(() => {
+            reads++;
+            expect(input).toEqual({ instanceId, projectId });
+            return { cwd, inventory };
+          }),
+      } as unknown as WsRpcProtocolClient;
+      const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
+        target: TARGET,
+        state: yield* SubscriptionRef.make(AVAILABLE_CONNECTION_STATE),
+        session: yield* SubscriptionRef.make(Option.some(session(client))),
+        prepared: yield* SubscriptionRef.make(
+          Option.some<PreparedConnection>({
+            environmentId: TARGET.environmentId,
+            label: TARGET.label,
+            httpBaseUrl: TARGET.httpBaseUrl,
+            socketUrl: "wss://environment.example.test/ws",
+            httpAuthorization: { _tag: "Bearer", token: "test-token" },
+            target: TARGET,
+          }),
+        ),
+        connect: Effect.void,
+        disconnect: Effect.void,
+        retryNow: Effect.void,
+      });
+      const runtime = Atom.runtime(
+        Layer.mergeAll(
+          Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, {
+            followStream: (_environmentId, stream) =>
+              Stream.provideService(
+                stream,
+                EnvironmentSupervisor.EnvironmentSupervisor,
+                supervisor,
+              ),
+            run: (_environmentId, effect) =>
+              Effect.provideService(
+                effect,
+                EnvironmentSupervisor.EnvironmentSupervisor,
+                supervisor,
+              ),
+          } as EnvironmentRegistry.EnvironmentRegistry["Service"]),
+          Layer.succeed(RpcPermissionGuard, { authorize: () => Effect.void }),
+          RpcHttp.layerRemoteHttpClient(async () =>
+            Response.json({
+              authenticated: true,
+              auth: {
+                policy: "remote-reachable",
+                bootstrapMethods: [],
+                sessionMethods: [],
+                sessionCookieName: "test",
+              },
+              scopes: ["orchestration:read"],
+              permissions: ["orchestration:read"],
+            }),
+          ),
+          Layer.succeed(Persistence.EnvironmentCacheStore, {
+            loadServerConfig: () => Effect.succeedNone,
+          } as unknown as Persistence.EnvironmentCacheStore["Service"]),
+        ),
+      );
+      const atoms = createServerEnvironmentAtoms(runtime, {
+        initialConfigValueAtom: () => initialConfig,
+      });
+      const registry = yield* Effect.acquireRelease(Effect.sync(AtomRegistry.make), (value) =>
+        Effect.sync(() => value.dispose()),
+      );
+      const scan = yield* atoms.refreshProviders
+        .run(registry, { environmentId: TARGET.environmentId, input: { instanceId, cwd } })
+        .pipe(Effect.forkScoped);
+      yield* Deferred.await(scanStarted);
+      const before = registry.get(atoms.providersValueAtom(TARGET.environmentId));
+      const inspect = () =>
+        atoms.refreshProviders.run(registry, {
+          environmentId: TARGET.environmentId,
+          input: { instanceId, projectId, cwd, inventoryOnly: true },
+        });
+      yield* inspect();
+      expect(registry.get(atoms.providersValueAtom(TARGET.environmentId))).toBe(before);
+      const snapshot = {
+        cwd,
+        checkedAt: "2026-01-01T00:00:00.000Z",
+        skills: [{ name: "scanned", path: "/scanned", enabled: true }],
+        slashCommands: [{ name: "scanned-command" }],
+      };
+      yield* Deferred.succeed(scanResult, {
+        providers: [{ ...provider, workspaceSnapshots: [snapshot] }],
+      });
+      yield* Fiber.join(scan);
+      const after = registry.get(atoms.providersValueAtom(TARGET.environmentId));
+      expect(after?.[0]?.workspaceSnapshots).toEqual([snapshot]);
+      yield* inspect();
+      expect(registry.get(atoms.providersValueAtom(TARGET.environmentId))).toBe(after);
+      expect(
+        registry.get(atoms.capabilityInventoriesValueAtom(TARGET.environmentId))[0]?.inventory,
+      ).toEqual(inventory);
+      expect(after?.[0]?.skills).toEqual(provider.skills);
+      expect(after?.[0]?.slashCommands).toEqual(provider.slashCommands);
+      yield* atoms.refreshProviders.run(registry, {
+        environmentId: TARGET.environmentId,
+        input: { instanceId, cwd, inventoryOnly: true },
+      });
+      expect(scans).toBe(1);
+      expect(reads).toBe(2);
+      registry.set(initialConfig, {
+        ...registry.get(initialConfig),
+        providers: [{ ...provider, auth: { status: "authenticated", profileId: "other" } }],
+      });
+      expect(registry.get(atoms.capabilityInventoriesValueAtom(TARGET.environmentId))).toEqual([]);
+    }).pipe(Effect.scoped),
+  );
+
   it.effect("starts installs for two instances in one environment separately", () =>
     Effect.gen(function* () {
       const requested = yield* Queue.unbounded<ProviderInstanceId>();
@@ -1743,25 +2051,28 @@ describe("provider setup commands", () => {
         Effect.sync(() => registry.dispose()),
       );
       const install = (instanceId: string) =>
-        atoms.startProviderInstall.run(registry, {
-          environmentId: TARGET.environmentId,
-          input: { instanceId: ProviderInstanceId.make(instanceId) },
-        });
+        Effect.forkChild(
+          Effect.exit(
+            atoms.startProviderInstall.run(registry, {
+              environmentId: TARGET.environmentId,
+              input: { instanceId: ProviderInstanceId.make(instanceId) },
+            }),
+          ),
+          { startImmediately: true },
+        );
 
-      const codex = install("codex");
+      const codex = yield* install("codex");
       expect(yield* Queue.take(requested)).toBe("codex");
-      const duplicateCodex = install("codex");
-      const antigravity = install("antigravity");
+      const duplicateCodex = yield* install("codex");
+      const antigravity = yield* install("antigravity");
       yield* Deferred.succeed(release, undefined);
 
-      expect(yield* Effect.promise(() => codex)).toMatchObject({
+      expect(yield* Fiber.join(codex)).toMatchObject({
         _tag: "Success",
         value: { driver: "codex" },
       });
-      expect(yield* Effect.promise(() => duplicateCodex)).toEqual(
-        yield* Effect.promise(() => codex),
-      );
-      expect(yield* Effect.promise(() => antigravity)).toMatchObject({
+      expect(yield* Fiber.join(duplicateCodex)).toEqual(yield* Fiber.join(codex));
+      expect(yield* Fiber.join(antigravity)).toMatchObject({
         _tag: "Success",
         value: { driver: "antigravity" },
       });
@@ -1811,22 +2122,28 @@ describe("provider setup commands", () => {
         Effect.sync(() => registry.dispose()),
       );
 
-      void atoms.updateProvider.run(registry, {
-        environmentId: TARGET.environmentId,
-        input: { provider: ProviderDriverKind.make("opencode") },
-      });
+      yield* Effect.forkChild(
+        atoms.updateProvider.run(registry, {
+          environmentId: TARGET.environmentId,
+          input: { provider: ProviderDriverKind.make("opencode") },
+        }),
+        { startImmediately: true },
+      );
       yield* Deferred.await(updateStarted);
-      void atoms.mutateProviderInstance.run(registry, {
-        environmentId: TARGET.environmentId,
-        input: {
-          patch: {},
-          providerInstanceMutation: {
-            operation: "upsert",
-            instanceId: ProviderInstanceId.make("codex"),
-            instance: { driver: ProviderDriverKind.make("codex"), enabled: false },
+      yield* Effect.forkChild(
+        atoms.mutateProviderInstance.run(registry, {
+          environmentId: TARGET.environmentId,
+          input: {
+            patch: {},
+            providerInstanceMutation: {
+              operation: "upsert",
+              instanceId: ProviderInstanceId.make("codex"),
+              instance: { driver: ProviderDriverKind.make("codex"), enabled: false },
+            },
           },
-        },
-      });
+        }),
+        { startImmediately: true },
+      );
 
       const saved = yield* Deferred.await(settingsSaved).pipe(
         Effect.as(true),

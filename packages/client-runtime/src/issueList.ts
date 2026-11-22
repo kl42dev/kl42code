@@ -2,15 +2,18 @@ import type {
   EnvironmentId,
   IssueListCursors,
   IssueListEntry,
+  IssueListInput,
   IssueListProjectError,
   IssueListResult,
   IssueListSort,
   IssueScopeRef,
   IssueTrackerSummary,
+  ScopedProjectRef,
   SourceControlProviderKind,
 } from "@t3tools/contracts";
 
-import { mergeIssueListPage } from "./state/issues.ts";
+import { labelFilterProjects, type FilterProject } from "./pullRequestProjectFilter.ts";
+import { mergeIssueListPage, type IssueListTarget } from "./state/issues.ts";
 import { sourceControlClients } from "./sourceControlClients.ts";
 import type { EnvironmentProject } from "./state/shell.ts";
 
@@ -31,6 +34,56 @@ export interface HeldIssuePage {
   readonly nextCursors: IssueListCursors;
   /** Why the last "Load more" failed, until a retry succeeds or a new first page arrives. */
   readonly moreFailure: string | null;
+}
+
+/** Project ids are unique only within an environment. */
+export function issueProjectFilterKey(project: ScopedProjectRef): string {
+  return JSON.stringify([project.environmentId, project.projectId]);
+}
+
+const isChosenProject = (
+  project: Pick<EnvironmentProject, "id" | "environmentId">,
+  chosen: ScopedProjectRef,
+) => project.environmentId === chosen.environmentId && project.id === chosen.projectId;
+
+/** One listing per environment, or only the chosen project's environment, asked for that project. */
+export function issueListTargets(
+  environmentIds: ReadonlyArray<EnvironmentId>,
+  input: IssueListInput,
+  project: ScopedProjectRef | null,
+): ReadonlyArray<IssueListTarget> {
+  if (project === null) return environmentIds.map((environmentId) => ({ environmentId, input }));
+  return environmentIds.includes(project.environmentId)
+    ? [{ environmentId: project.environmentId, input: { ...input, projectId: project.projectId } }]
+    : [];
+}
+
+/**
+ * Keep distinct checkouts because their issue tracker bindings can differ. A missing selection
+ * stays listed so the filter can still be cleared.
+ */
+export function issueProjectFilterOptions<Project extends FilterProject>(
+  projects: ReadonlyArray<Project>,
+  chosen: ScopedProjectRef | null,
+  environmentLabels: ReadonlyMap<EnvironmentId, string>,
+) {
+  const options: Array<{
+    readonly key: string;
+    readonly filter: ScopedProjectRef;
+    readonly label: string | null;
+    readonly project: Project | null;
+  }> = labelFilterProjects(projects, environmentLabels).map((project) => {
+    const filter = { environmentId: project.environmentId, projectId: project.id };
+    return { key: issueProjectFilterKey(filter), filter, label: project.title, project };
+  });
+  if (chosen !== null && !projects.some((project) => isChosenProject(project, chosen)))
+    options.push({
+      key: issueProjectFilterKey(chosen),
+      filter: chosen,
+      label: null,
+      project: null,
+    });
+  return options;
 }
 
 export function issueTrackerKey(tracker: Pick<IssueTrackerSummary, "tracker" | "host">): string {
@@ -60,6 +113,18 @@ export function holdIssuePages(
     );
   }
   return next;
+}
+
+export function rememberIssueContinuations(
+  pages: ReadonlyMap<EnvironmentId, HeldIssuePage>,
+  answers: ReadonlyArray<readonly [EnvironmentId, IssueListResult]>,
+  continuations: ReadonlyArray<readonly [EnvironmentId, HeldIssuePage]>,
+): ReadonlyMap<EnvironmentId, HeldIssuePage> {
+  const active = new Map(answers);
+  const completed = continuations.filter(
+    ([environmentId, page]) => active.get(environmentId) === page.answer,
+  );
+  return completed.length === 0 ? pages : new Map([...pages, ...completed]);
 }
 
 /** The cursors of one tracker host, so its "Load more" leaves the other trackers where they are. */
@@ -115,6 +180,7 @@ export function groupIssues(
       more: EnvironmentId[];
     }
   >();
+  const listed = new Set<string>();
   const needle = query.toLowerCase();
   for (const [environmentId, page] of held) {
     for (const tracker of page.answer.trackers) {
@@ -137,6 +203,9 @@ export function groupIssues(
         !entry.displayKey.toLowerCase().includes(needle)
       )
         continue;
+      // Environments holding the same repository answer the same issue; the first one keeps it.
+      if (listed.has(entry.url)) continue;
+      listed.add(entry.url);
       group.rows.push({ ...entry, environmentId });
     }
     for (const error of page.errors) {
@@ -159,35 +228,39 @@ export function groupIssues(
   );
 }
 
-/** The scopes whose labels and people a list filter offers, each reached through one project. */
+/**
+ * The scopes whose labels and people a list filter offers, each reached through one project.
+ * With a project chosen, only that project's scopes: the listing itself reads no others.
+ */
 export function issueFilterScopes(
   held: ReadonlyMap<EnvironmentId, HeldIssuePage>,
   projects: ReadonlyArray<EnvironmentProject>,
+  chosen: ScopedProjectRef | null = null,
 ) {
   const scopes: Array<{ readonly environmentId: EnvironmentId; readonly input: IssueScopeRef }> =
     [];
   for (const [environmentId, page] of held) {
     for (const project of projects) {
       if (project.environmentId !== environmentId) continue;
-      const identity = project.repositoryIdentity;
-      const kind = identity?.provider as SourceControlProviderKind | undefined;
-      const scope = sourceControlClients.issueScope(identity);
-      if (!identity || !kind || scope === null) continue;
-      const host = sourceControlClients.changeRequestHost(identity, kind);
-      const tracker = page.answer.trackers.find(
-        (t) => String(t.tracker) === kind && t.host.toLowerCase() === host.toLowerCase(),
-      );
-      if (!tracker?.configured || tracker.capabilities === null) continue;
-      if (
-        scopes.some(
-          (s) => s.input.scope.toLowerCase() === scope.toLowerCase() && s.input.host === host,
+      if (chosen !== null && !isChosenProject(project, chosen)) continue;
+      for (const { tracker: kind, host, scope } of sourceControlClients.issueBindings(
+        project.repositoryIdentity,
+      )) {
+        const tracker = page.answer.trackers.find(
+          (t) => String(t.tracker) === kind && t.host.toLowerCase() === host.toLowerCase(),
+        );
+        if (!tracker?.configured || tracker.capabilities === null) continue;
+        if (
+          scopes.some(
+            (s) => s.input.scope.toLowerCase() === scope.toLowerCase() && s.input.host === host,
+          )
         )
-      )
-        continue;
-      scopes.push({
-        environmentId,
-        input: { projectId: project.id, tracker: tracker.tracker, host, scope },
-      });
+          continue;
+        scopes.push({
+          environmentId,
+          input: { projectId: project.id, tracker: tracker.tracker, host, scope },
+        });
+      }
     }
     // A tracker bound in settings (a Linear team) is no repository's; the answer names its scope,
     // matched or not. Older servers do not, so their rows stand in.
@@ -200,6 +273,8 @@ export function issueFilterScopes(
         scope,
       }));
     for (const input of covered) {
+      if (chosen !== null && !isChosenProject({ environmentId, id: input.projectId }, chosen))
+        continue;
       const host = input.host?.toLowerCase();
       const tracker = page.answer.trackers.find(
         (t) => t.tracker === input.tracker && t.host.toLowerCase() === host,

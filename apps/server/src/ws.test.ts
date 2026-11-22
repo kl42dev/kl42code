@@ -1,3 +1,6 @@
+import * as LibraryTransfer from "./library/LibraryTransfer.ts";
+import * as LibraryManagement from "./library/LibraryManagement.ts";
+import * as LibrarySources from "./library/LibrarySources.ts";
 import * as ProjectSetupService from "./project/ProjectSetupService.ts";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
@@ -13,8 +16,10 @@ import {
   AuthOrchestrationReadScope,
   AuthSessionId,
   AuthSourceControlWriteScope,
+  AuthStandardClientScopes,
   ORCHESTRATION_PROTOCOL_VERSION,
   ORCHESTRATION_PROTOCOL_QUERY_PARAM,
+  ORCHESTRATION_V2_WS_METHODS,
   EnvironmentId,
   EventId,
   GitManagerError,
@@ -31,6 +36,7 @@ import {
   WS_METHODS,
   WsRpcGroup,
   WsServerRefreshProvidersRpc,
+  WsServerReadProviderInventoryRpc,
   WsSubscribeServerConfigRpc,
   type AuthAccessStreamEvent,
   type OrchestrationV2AppThread,
@@ -42,6 +48,7 @@ import {
   type ServerConfigStreamEvent,
   type ServerProvider,
 } from "@t3tools/contracts";
+import { TEAM_HOST_PERMISSIONS } from "@t3tools/contracts/teamHostAccess";
 import { SOCKET_FRAME_PARTS_QUERY_PARAM } from "@t3tools/shared/socketFrameParts";
 import * as Deferred from "effect/Deferred";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
@@ -54,10 +61,12 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as PubSub from "effect/PubSub";
+import * as Redacted from "effect/Redacted";
+import * as Schema from "effect/Schema";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
-import { Headers, HttpRouter, HttpServer } from "effect/http";
+import { Headers, HttpRouter, HttpServer, HttpServerRequest } from "effect/http";
 import * as Context from "effect/Context";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as VcsProcess from "./vcs/VcsProcess.ts";
@@ -70,6 +79,7 @@ import * as Statement from "effect/sql/Statement";
 import { vi } from "vite-plus/test";
 
 import * as AssetSigner from "./assets/AssetSigner.ts";
+import * as WorkspacePreviewRevisions from "./assets/WorkspacePreviewRevisions.ts";
 import * as PreviewAutomationBroker from "./mcp/PreviewAutomationBroker.ts";
 import * as ServerBrowser from "./preview/ServerBrowser.ts";
 import * as AcpRegistryRuntimeCoordinator from "@t3tools/provider-acp-registry/server/AcpRegistryRuntimeCoordinator";
@@ -83,23 +93,37 @@ import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
 import * as CheckpointDiffQuery from "./checkpointing/CheckpointDiffQuery.ts";
 import * as NativeChildWorkQuery from "./orchestration-v2/NativeChildWorkQuery.ts";
 import * as CommandOutputHub from "./orchestration-v2/CommandOutputHub.ts";
+import * as ThreadViewers from "./orchestration-v2/ThreadViewers.ts";
 import * as CodexInstallation from "./provider/CodexInstallation.ts";
 import * as DeviceService from "./device/DeviceService.ts";
 import * as DocumentText from "./provider/DocumentText.ts";
 import * as DirectEndpoints from "./environment/DirectEndpoints.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
+import { makeDpopKey } from "./auth/dpop.testkit.ts";
+import * as TeamHostAccess from "./cloud/TeamHostAccess.ts";
+import {
+  layerTeamHostAuthFixture,
+  makeTeamRelay,
+  TEAM_ENROLLMENT_ID,
+  TEAM_HOST_ORIGIN,
+  TEAM_RELAY_ISSUER,
+  FIXTURE_UPLOAD_URL,
+} from "./cloud/TeamHostAccess.testkit.ts";
 import * as EnvironmentTheme from "./environmentTheme.ts";
 import * as GitWorkflowService from "./git/GitWorkflowService.ts";
 import * as HostResources from "./resourceTelemetry/HostResources.ts";
 import * as ManagedProjectFolders from "./project/ManagedProjectFolders.ts";
 import * as ScratchThreadPromotion from "./project/ScratchThreadPromotion.ts";
 import * as McpAppRequests from "./mcpApps/McpAppRequests.ts";
+import * as McpSignIn from "./mcpApps/McpSignIn.ts";
 import * as ModelManifest from "./provider/ModelManifest.ts";
 import * as Orchestrator from "./orchestration-v2/Orchestrator.ts";
 import * as OtlpEndpointCheck from "./observability/OtlpEndpointCheck.ts";
 import * as PairingGrantStore from "./auth/PairingGrantStore.ts";
 import * as RpcAuthorization from "./auth/RpcAuthorization.ts";
 import * as PeerLinkRequests from "./peer/PeerLinkRequests.ts";
+import * as PeerThreadRelay from "./peer/PeerThreadRelay.ts";
+import * as PeerClientPairing from "./peer/PeerClientPairing.ts";
 import * as PeerLinks from "./peer/PeerLinks.ts";
 import * as PortScanner from "./preview/PortScanner.ts";
 import * as PreviewManager from "./preview/Manager.ts";
@@ -116,6 +140,7 @@ import * as ProviderRegistry from "./provider/ProviderRegistry.ts";
 import * as ProviderSessionManager from "./orchestration-v2/ProviderSessionManager.ts";
 import * as PullRequestReviewGuideService from "./pullRequest/PullRequestReviewGuideService.ts";
 import * as IssueService from "./issue/IssueService.ts";
+import * as ThreadIssueService from "./orchestration-v2/ThreadIssueService.ts";
 import * as IssueTrackerConnections from "./issue/IssueTrackerConnections.ts";
 import * as PullRequestService from "./pullRequest/PullRequestService.ts";
 import * as PullRequestSyncReactor from "./orchestration-v2/PullRequestSyncReactor.ts";
@@ -146,6 +171,8 @@ import * as UsageService from "./usage/UsageService.ts";
 import * as VcsProvisioningService from "./vcs/VcsProvisioningService.ts";
 import * as VcsStatusBroadcaster from "./vcs/VcsStatusBroadcaster.ts";
 import * as WorkspaceEntries from "./workspace/WorkspaceEntries.ts";
+import * as WorkspaceFolders from "./workspace/WorkspaceFolders.ts";
+import * as TaskFolders from "./workspace/TaskFolders.ts";
 import * as WorkspaceFileSystem from "./workspace/WorkspaceFileSystem.ts";
 import * as WorktreeSetupTracker from "./project/WorktreeSetupTracker.ts";
 import * as ProjectFaviconResolver from "./project/ProjectFaviconResolver.ts";
@@ -832,12 +859,14 @@ const layerUnusedConfigRpcServices = Layer.mergeAll(
   Layer.mock(CheckpointDiffQuery.CheckpointDiffQuery)({}),
   Layer.mock(NativeChildWorkQuery.NativeChildWorkQuery)({}),
   Layer.mock(CommandOutputHub.CommandOutputHub)({}),
+  ThreadViewers.layer,
   Layer.mock(CodexInstallation.CodexInstallation)({ managedDirectory: "/unused" }),
   Layer.mock(DeviceService.DeviceService)({}),
   Layer.mock(EnvironmentTheme.EnvironmentThemeService)({}),
   Layer.mock(GitWorkflowService.GitWorkflowService)({}),
   Layer.mock(HostResources.HostResources)({}),
   Layer.mock(McpAppRequests.McpAppRequests)({}),
+  Layer.mock(McpSignIn.McpSignIn)({}),
   Layer.mock(ModelManifest.ModelManifest)({}),
   Layer.mock(OrchestrationEventStore.OrchestrationEventStore)({}),
   Layer.mock(Orchestrator.OrchestratorV2)({}),
@@ -845,6 +874,8 @@ const layerUnusedConfigRpcServices = Layer.mergeAll(
   Layer.mock(PairingGrantStore.PairingGrantStore)({}),
   Layer.mock(PeerLinks.PeerLinks)({}),
   Layer.mock(PeerLinkRequests.PeerLinkRequests)({}),
+  Layer.mock(PeerThreadRelay.PeerThreadRelay)({}),
+  Layer.mock(PeerClientPairing.PeerClientPairing)({}),
   Layer.mock(PortScanner.PortDiscovery)({ trackAgent: () => () => undefined }),
   Layer.mock(PreviewManager.PreviewManager)({}),
   Layer.mock(ProcessDiagnostics.ProcessDiagnostics)({}),
@@ -853,6 +884,9 @@ const layerUnusedConfigRpcServices = Layer.mergeAll(
   Layer.mock(ProjectService.ProjectService)({}),
   Layer.mock(ProjectSetupScriptRunner.ProjectSetupScriptRunner)({}),
   Layer.mock(ProjectSetupService.ProjectSetupService)({}),
+  Layer.mock(LibraryManagement.LibraryManagement)({}),
+  Layer.mock(LibraryTransfer.LibraryTransfer)({}),
+  Layer.mock(LibrarySources.LibrarySources)({}),
   Layer.mock(ProjectStore.ProjectStoreV2)({}),
   Layer.mock(ProviderAuthService.ProviderAuthService)({}),
   Layer.mock(ProviderInstallation.ProviderInstallation)({}),
@@ -863,6 +897,7 @@ const layerUnusedConfigRpcServices = Layer.mergeAll(
   Layer.mock(PullRequestReviewGuideService.PullRequestReviewGuideService)({}),
   Layer.mock(PullRequestService.PullRequestService)({}),
   Layer.mock(IssueService.IssueService)({}),
+  Layer.mock(ThreadIssueService.ThreadIssueService)({}),
   Layer.mock(IssueTrackerConnections.IssueTrackerConnections)({}),
   Layer.mock(PullRequestSyncReactor.PullRequestSyncReactor)({}),
   Layer.mock(RelayClient.RelayClient)({}),
@@ -891,6 +926,8 @@ const layerUnusedConfigRpcServices = Layer.mergeAll(
   Layer.mock(VcsProvisioningService.VcsProvisioningService)({}),
   Layer.mock(VcsStatusBroadcaster.VcsStatusBroadcaster)({}),
   Layer.mock(WorkspaceEntries.WorkspaceEntries)({}),
+  Layer.mock(WorkspaceFolders.WorkspaceFolders)({}),
+  Layer.mock(TaskFolders.TaskFolders)({}),
   Layer.mock(WorkspaceFileSystem.WorkspaceFileSystem)({}),
   Layer.mock(WorktreeSetupTracker.WorktreeSetupTracker)({}),
 );
@@ -898,6 +935,7 @@ const layerUnusedConfigRpcServices = Layer.mergeAll(
 const layerConfigSources = Layer.mergeAll(
   Keybindings.layer,
   AssetSigner.layer.pipe(Layer.provide(ServerSecretStore.layer)),
+  WorkspacePreviewRevisions.layer,
   ServerSettings.layer.pipe(
     Layer.provide(Layer.merge(ServerSecretStore.layer, ManagedPolicy.layerTest())),
   ),
@@ -911,6 +949,40 @@ const layerConfigSources = Layer.mergeAll(
   Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
 );
 
+const layerSocketFixture = Layer.mergeAll(
+  layerUnusedConfigRpcServices,
+  Layer.mock(ServerBrowser.ServerBrowser)({ profileReporter: Effect.succeed(() => Effect.void) }),
+  Layer.mock(AnalyticsService.AnalyticsService)({ recordOwners: () => Effect.void }),
+  Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({ namedProjectsRoot: process.cwd() }),
+  Layer.mock(ScratchThreadPromotion.ScratchThreadPromotion)({}),
+  Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
+  Layer.mock(UsageLimitSources.UsageLimitSources)({}),
+  Layer.mock(ExternalLauncher.ExternalLauncher)({}),
+  Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({}),
+  Layer.mock(DirectEndpoints.DirectEndpoints)({}),
+  Layer.mock(VcsProcess.VcsProcess)({
+    run: (input) =>
+      Effect.fail(
+        new VcsProcessSpawnError({
+          operation: input.operation,
+          command: input.command,
+          cwd: input.cwd,
+          cause: "No VCS commands in the socket fixture",
+        }),
+      ),
+  }),
+  ProviderInstallationGate.layer,
+  FetchHttpClient.layer,
+);
+
+const encodeSocketFrame = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+const decodeSocketFrame = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
+const decodeSocketExit = Schema.decodeUnknownSync(
+  Schema.Struct({
+    exit: Schema.Struct({ _tag: Schema.String, value: Schema.optionalKey(Schema.Unknown) }),
+  }),
+);
+
 it.live.each([
   { subject: "desktop-bootstrap", extensions: "", framed: false },
   { subject: "desktop-bootstrap", extensions: "", framed: true },
@@ -921,10 +993,7 @@ it.live.each([
   ({ subject, extensions, framed }) =>
     Effect.gen(function* () {
       const services = Layer.mergeAll(
-        layerUnusedConfigRpcServices,
-        Layer.mock(ServerBrowser.ServerBrowser)({
-          profileReporter: Effect.succeed(() => Effect.void),
-        }),
+        layerSocketFixture,
         Layer.mock(EnvironmentAuth.EnvironmentAuth)({
           authenticateWebSocketUpgrade: () =>
             Effect.succeed({
@@ -941,30 +1010,7 @@ it.live.each([
           markDisconnected: () => Effect.void,
           awaitInvalidation: () => Effect.never,
         }),
-        Layer.mock(AnalyticsService.AnalyticsService)({ recordOwners: () => Effect.void }),
-        Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
-          namedProjectsRoot: process.cwd(),
-        }),
-        Layer.mock(ScratchThreadPromotion.ScratchThreadPromotion)({}),
-        Layer.mock(ProviderRegistry.ProviderRegistry)({}),
-        Layer.mock(UsageLimitSources.UsageLimitSources)({}),
-        Layer.mock(ExternalLauncher.ExternalLauncher)({}),
-        Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({}),
-        Layer.mock(DirectEndpoints.DirectEndpoints)({}),
         Layer.mock(ServerEnvironment.ServerEnvironment)({}),
-        Layer.mock(VcsProcess.VcsProcess)({
-          run: (input) =>
-            Effect.fail(
-              new VcsProcessSpawnError({
-                operation: input.operation,
-                command: input.command,
-                cwd: input.cwd,
-                cause: "No VCS commands in the compression fixture",
-              }),
-            ),
-        }),
-        ProviderInstallationGate.layer,
-        FetchHttpClient.layer,
       );
       const context = yield* Layer.build(
         HttpRouter.serve(Ws.layer, { disableListenLog: true }).pipe(
@@ -1002,6 +1048,234 @@ it.live.each([
       );
       assert.equal(socket.extensions, extensions);
     }).pipe(Effect.scoped),
+);
+
+it.effect.each(["expiry", "unlink", "standalone session revoke"] as const)(
+  "closes an idle team RPC socket on %s and denies other audiences",
+  (end) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(DateTime.makeUnsafe("2026-01-01T00:00:00Z").epochMilliseconds);
+      const context = yield* Layer.build(
+        HttpRouter.serve(Ws.layer, { disableListenLog: true }).pipe(
+          Layer.provideMerge(
+            NodeHttpServer.layer(NodeHttp.createServer, { host: "127.0.0.1", port: 0 }),
+          ),
+          Layer.provideMerge(layerTeamHostAuthFixture),
+          Layer.provide(
+            Layer.mock(ServerEnvironment.ServerEnvironment)({
+              getDescriptor: Effect.succeed({
+                environmentId: EnvironmentId.make("team-host-socket"),
+                label: "Socket test host",
+                platform: { os: "darwin", arch: "arm64" },
+                serverVersion: "0.0.0-test",
+                capabilities: { repositoryIdentity: true },
+              }),
+            }),
+          ),
+          Layer.provide(ManagedPolicy.layerTest()),
+          Layer.provide(
+            Layer.mock(ThreadManagement.ThreadManagementService)({
+              getTurnItem: ({ threadId, itemId }) =>
+                DateTime.now.pipe(
+                  Effect.map((updatedAt) => ({
+                    item: {
+                      id: itemId,
+                      threadId,
+                      runId: null,
+                      nodeId: null,
+                      providerThreadId: null,
+                      providerTurnId: null,
+                      nativeItemRef: null,
+                      parentItemId: null,
+                      ordinal: 1,
+                      status: "completed",
+                      title: null,
+                      updatedAt,
+                      startedAt: null,
+                      completedAt: null,
+                      type: "dynamic_tool",
+                      input: {},
+                      toolName: "t3_attachment_prepare_upload",
+                      output: { result: { uploadUrl: `${TEAM_HOST_ORIGIN}${FIXTURE_UPLOAD_URL}` } },
+                    },
+                  })),
+                ),
+            }),
+          ),
+          Layer.provide(layerSocketFixture),
+          Layer.provideMerge(layerConfigSources),
+        ),
+      );
+      const server = Context.get(context, HttpServer.HttpServer);
+      const teamAccess = Context.get(context, TeamHostAccess.TeamHostAccess);
+      const auth = Context.get(context, EnvironmentAuth.EnvironmentAuth);
+      const sessions = Context.get(context, SessionStore.SessionStore);
+      const identity = Context.get(context, ServerEnvironment.ServerEnvironmentIdentity);
+      const relay = yield* makeTeamRelay(yield* identity.getEnvironmentId);
+      const adminScopes = new Set(AuthStandardClientScopes);
+      yield* teamAccess.enroll(
+        {
+          challenge: Redacted.make(yield* relay.challenge()),
+          relayIssuer: TEAM_RELAY_ISSUER,
+          relaySigningPublicKey: relay.relaySigningPublicKey,
+          origins: [TEAM_HOST_ORIGIN],
+          ...(end === "expiry" ? { profile: "trusted-operator" } : {}),
+        },
+        adminScopes,
+      );
+      const key = makeDpopKey();
+      const signed = (method: "GET" | "POST", url: string, token?: string) =>
+        DateTime.now.pipe(
+          Effect.map((now) =>
+            key.sign({
+              method,
+              url,
+              ...(token === undefined ? {} : { token }),
+              iat: Math.floor(now.epochMilliseconds / 1_000),
+            }),
+          ),
+        );
+      const tokenUrl = `${TEAM_HOST_ORIGIN}/oauth/token`;
+      const exchangeRequest = signed("POST", tokenUrl).pipe(
+        Effect.map((dpop) =>
+          HttpServerRequest.fromWeb(
+            new Request(tokenUrl, {
+              method: "POST",
+              headers: { host: "team-host.test", dpop },
+            }),
+          ),
+        ),
+      );
+      const authToken = yield* teamAccess.exchangeAssertion({
+        assertion: yield* relay.assertion(
+          "socket-grant",
+          key.thumbprint,
+          end === "expiry"
+            ? {
+                profile: "trusted-operator",
+                permissions: TEAM_HOST_PERMISSIONS["trusted-operator"],
+              }
+            : {},
+        ),
+        request: yield* exchangeRequest,
+        client: { deviceType: "desktop" },
+      });
+      const ticketUrl = `${TEAM_HOST_ORIGIN}/api/auth/websocket-ticket/rpc`;
+      const ticketRequest = HttpServerRequest.fromWeb(
+        new Request(ticketUrl, {
+          method: "POST",
+          headers: {
+            host: "team-host.test",
+            authorization: `DPoP ${authToken.access_token}`,
+            dpop: yield* signed("POST", ticketUrl, authToken.access_token),
+          },
+        }),
+      );
+      const session = yield* auth.authenticateHttpRequest(ticketRequest);
+      const ticket = yield* auth.issueWebSocketTicket(session, { use: "rpc" });
+      assert.equal(ticket.expiresAt.epochMilliseconds, authToken.expires_at?.epochMilliseconds);
+      const legacyTicket = yield* sessions.issueWebSocketToken(session.sessionId);
+      assert.isFalse(
+        yield* sessions.verifyWebSocketToken(legacyTicket.token).pipe(Effect.isSuccess),
+      );
+      const wsUrl = new URL("/ws", TEAM_HOST_ORIGIN);
+      wsUrl.searchParams.set(
+        ORCHESTRATION_PROTOCOL_QUERY_PARAM,
+        String(ORCHESTRATION_PROTOCOL_VERSION),
+      );
+      wsUrl.searchParams.set("wsTicket", Redacted.value(ticket.ticket));
+      wsUrl.searchParams.set(
+        "dpop",
+        yield* signed("GET", `${TEAM_HOST_ORIGIN}/ws`, Redacted.value(ticket.ticket)),
+      );
+      const mediaRequest = HttpServerRequest.fromWeb(
+        new Request(wsUrl, { headers: { host: "team-host.test" } }),
+      );
+      assert.isFalse(
+        yield* auth.authenticateWebSocketUpgrade(mediaRequest, "media").pipe(Effect.isSuccess),
+      );
+      const origin = HttpServer.formatAddress(server.address).replace(/^http/, "ws");
+      const socket = yield* Effect.acquireRelease(
+        Effect.sync(
+          () =>
+            new WebSocket(`${origin}${wsUrl.pathname}${wsUrl.search}`, {
+              headers: { host: "team-host.test", "x-forwarded-proto": "https" },
+            }),
+        ),
+        (socket) => Effect.sync(() => socket.terminate()),
+      );
+      yield* Effect.promise(
+        () =>
+          new Promise<void>((resolve, reject) => {
+            socket.once("open", resolve);
+            socket.once("error", reject);
+          }),
+      );
+      const rpc = (id: string, tag: string, payload: unknown = {}) =>
+        Effect.promise(
+          () =>
+            new Promise<unknown>((resolve, reject) => {
+              socket.once("message", (data) => resolve(decodeSocketFrame(data.toString())));
+              socket.send(
+                encodeSocketFrame({ _tag: "Request", id, tag, payload, headers: [] }),
+                (error) => {
+                  if (error) reject(error);
+                },
+              );
+            }),
+        );
+      assert.equal(
+        decodeSocketExit(yield* rpc("probe", WS_METHODS.serverProbe)).exit._tag,
+        "Success",
+      );
+      const config = decodeSocketExit(yield* rpc("config", WS_METHODS.serverGetConfig)).exit;
+      assert.nestedPropertyVal(config, "value.environment.capabilities.teamHostAccess", 1);
+      assert.notNestedProperty(config, "value.directEndpoints");
+      assert.notNestedProperty(config, "value.settings.providerInstances.codex.env");
+      assert.equal(
+        decodeSocketExit(yield* rpc("preview", WS_METHODS.previewList)).exit._tag,
+        "Failure",
+      );
+      const tool = decodeSocketExit(
+        yield* rpc("work-item", ORCHESTRATION_V2_WS_METHODS.getTurnItem, {
+          threadId: "shared-thread",
+          itemId: "upload-tool-item",
+        }),
+      ).exit;
+      assert.equal(tool._tag, "Success");
+      assert.isFalse(encodeSocketFrame(tool.value).includes(FIXTURE_UPLOAD_URL));
+      const closed = new Promise<number>((resolve) => socket.once("close", resolve));
+      const personal = yield* sessions.issue({
+        method: "dpop-access-token",
+        proofKeyThumbprint: key.thumbprint,
+        subject: session.subject,
+      });
+      switch (end) {
+        case "expiry": {
+          yield* TestClock.adjust("4 minutes");
+          const downgrade = yield* teamAccess.exchangeAssertion({
+            assertion: yield* relay.assertion("downgraded-socket-grant", key.thumbprint),
+            request: yield* exchangeRequest,
+            client: { deviceType: "desktop" },
+          });
+          assert.equal(downgrade.scope, "orchestration:read");
+          yield* TestClock.adjust("1 minute");
+          break;
+        }
+        case "unlink":
+          yield* teamAccess.unenroll(TEAM_ENROLLMENT_ID, adminScopes);
+          break;
+        case "standalone session revoke": {
+          const sql = Context.get(context, SqlClient.SqlClient);
+          const now = DateTime.formatIso(yield* DateTime.now);
+          yield* sql`UPDATE auth_sessions SET revoked_at = ${now} WHERE session_id = ${session.sessionId}`;
+          yield* TestClock.adjust("5 seconds");
+          break;
+        }
+      }
+      yield* Effect.promise(() => closed);
+      assert.equal((yield* sessions.verify(personal.token)).sessionId, personal.sessionId);
+    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(TestClock.layer(), NodeCrypto.layer))),
 );
 
 it.effect.each([
@@ -1418,6 +1692,7 @@ it.effect("on-demand clients get provider config without workspace snapshots", (
       ],
     };
     let scansCwd = true;
+    let inventoryRead = false;
     let registryProviders: ReadonlyArray<ServerProvider> = [provider];
     const providerChanges = yield* Queue.unbounded<ReadonlyArray<ServerProvider>>();
     const pulled = yield* Queue.unbounded<void>();
@@ -1435,9 +1710,34 @@ it.effect("on-demand clients get provider config without workspace snapshots", (
         ),
         refresh: () => Effect.sync(() => registryProviders),
         refreshWorkspaceSnapshot: () => Effect.sync(() => registryProviders),
+        readCapabilityInventory: (input) =>
+          Effect.sync(() => {
+            assert.deepEqual(input, { instanceId, cwd: "/b" });
+            inventoryRead = true;
+            return {
+              mcp: {
+                coverage: "complete" as const,
+                authority: "codex-config" as const,
+                checkedAt: "2026-10-25T00:00:00.000Z",
+                entries: [],
+              },
+              plugins: {
+                coverage: "unknown" as const,
+                authority: "none" as const,
+                checkedAt: null,
+                entries: [],
+              },
+            };
+          }),
       }),
       Layer.mock(ProjectService.ProjectService)({
         workspaceScanDirectory: (cwd) => Effect.succeed(cwd),
+      }),
+      Layer.mock(ProjectStore.ProjectStoreV2)({
+        getShell: (id) => {
+          assert.equal(id, "inventory-project");
+          return Effect.succeedSome({ workspaceRoot: "/b" } as never);
+        },
       }),
       Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
         listInstances: Effect.sync(() => [
@@ -1490,7 +1790,11 @@ it.effect("on-demand clients get provider config without workspace snapshots", (
       }),
     );
     const server = yield* RpcServer.makeNoSerialization(
-      RpcGroup.make(WsSubscribeServerConfigRpc, WsServerRefreshProvidersRpc),
+      RpcGroup.make(
+        WsSubscribeServerConfigRpc,
+        WsServerRefreshProvidersRpc,
+        WsServerReadProviderInventoryRpc,
+      ),
       {
         ...WS_RPC_SERVER_OPTIONS,
         onFromServer: (response) =>
@@ -1535,6 +1839,28 @@ it.effect("on-demand clients get provider config without workspace snapshots", (
       { name: "machine-skill", path: "/skills/machine-skill", enabled: true },
     ]);
     yield* server.write(0, { _tag: "Ack", requestId: configRequest });
+
+    yield* server.write(0, {
+      _tag: "Request",
+      id: RpcMessage.RequestId("inventory"),
+      tag: WS_METHODS.serverReadProviderInventory,
+      payload: { instanceId, projectId: ProjectId.make("inventory-project"), cwd: "/unregistered" },
+      headers: Headers.empty,
+    });
+    const inventoryReply = yield* Queue.take(responses);
+    assert.equal(inventoryRead, true);
+    assert.deepEqual(inventoryReply, {
+      cwd: "/b",
+      inventory: {
+        mcp: {
+          coverage: "complete",
+          authority: "codex-config",
+          checkedAt: "2026-10-25T00:00:00.000Z",
+          entries: [],
+        },
+        plugins: { coverage: "unknown", authority: "none", checkedAt: null, entries: [] },
+      },
+    });
 
     // A rescan that only touches a snapshot sends nothing; the next real change does.
     yield* Queue.offer(providerChanges, [

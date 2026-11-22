@@ -220,6 +220,7 @@ function makeRegistry(
           })),
         );
       },
+      readCapabilityInventory: () => Effect.succeed(null),
       refreshWorkspaceSnapshot: () => Ref.get(providersRef),
       invalidateModelCaches: () => Effect.void,
       refreshModelCatalog: Effect.void,
@@ -289,10 +290,11 @@ function layerFailingLatestLookupAfterFirst() {
 }
 
 describe("providerMaintenanceRunner", () => {
-  it.effect.each([0, 1, 2, 3, 4])(
+  it.effect.each([0, 1, 2, 3, 4, 5])(
     "changes only the selected binary path after successful installation (exit %s)",
-    (exitCode) =>
-      Effect.gen(function* () {
+    (exitCode) => {
+      let installs = 0;
+      return Effect.gen(function* () {
         const settings = yield* ServerSettings.ServerSettingsService;
         const before = yield* settings.getSettings;
         const { registry } = yield* makeRegistry(baseNativeCliProvider);
@@ -302,6 +304,17 @@ describe("providerMaintenanceRunner", () => {
           ...base,
           update: {
             ...base.update,
+            ...(exitCode === 5
+              ? {
+                  withRuntimeChange: () =>
+                    Effect.fail(
+                      new ServerProviderUpdateError({
+                        provider: NATIVE_CLI_DRIVER,
+                        reason: "The runtime is busy.",
+                      }),
+                    ),
+                }
+              : {}),
             binaryPathAfterUpdate: {
               expected:
                 exitCode === 2 ? "/concurrently-changed/omp" : exitCode >= 3 ? "omp" : "/old/omp",
@@ -318,7 +331,7 @@ describe("providerMaintenanceRunner", () => {
         const after = yield* settings.getSettings;
         assert.deepStrictEqual(
           after.providerInstances,
-          exitCode === 0 || exitCode >= 3
+          exitCode === 0 || exitCode === 3 || exitCode === 4
             ? {
                 ...before.providerInstances,
                 [NATIVE_CLI_INSTANCE_ID]: {
@@ -332,6 +345,7 @@ describe("providerMaintenanceRunner", () => {
               }
             : before.providerInstances,
         );
+        assert.strictEqual(installs, exitCode === 5 ? 0 : 1);
       }).pipe(
         Effect.provide(
           Layer.mergeAll(
@@ -349,17 +363,27 @@ describe("providerMaintenanceRunner", () => {
                     customModels: [],
                   },
                 },
+                [ProviderInstanceId.make("otherNativeCli")]: {
+                  driver: NATIVE_CLI_DRIVER,
+                  enabled: true,
+                  environment: [],
+                  config: { binaryPath: "/external/omp", launchArgs: "--no-lsp" },
+                },
               },
             }),
             layerNonWindowsPlatform,
             layerLatestVersionHttpClient("1.0.0"),
-            layerMockSpawner(() => ({
-              stdout: "installed",
-              exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(exitCode === 1 ? 1 : 0)),
-            })),
+            layerMockSpawner(() => {
+              installs++;
+              return {
+                stdout: "installed",
+                exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(exitCode === 1 ? 1 : 0)),
+              };
+            }),
           ),
         ),
-      ),
+      );
+    },
   );
 
   it.effect("runs the allowlisted provider update command and records success", () => {

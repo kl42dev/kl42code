@@ -18,7 +18,11 @@ import {
   PullRequestMergeMethod,
   type SidebarProjectGroupingMode,
 } from "@t3tools/contracts";
-import { ToolCallVisibility } from "@t3tools/contracts/settings";
+import {
+  SidebarGroup,
+  SidebarGroupAssignments,
+  ToolCallVisibility,
+} from "@t3tools/contracts/settings";
 import type { AndroidNavigationStyle } from "../lib/androidNavigationStyle";
 import type { ComposerEnterBehavior } from "../lib/composerEnterBehavior";
 import type { FollowUpBehavior } from "../lib/followUpBehavior";
@@ -61,6 +65,9 @@ export const IssueSavedView = Schema.Struct({
   assignee: Schema.NullOr(
     Schema.Struct({ login: Schema.String, name: Schema.NullOr(Schema.String) }),
   ),
+  /** Absent in views saved before the project filter, which cover every project. */
+  projectId: Schema.optional(Schema.String),
+  projectEnvironmentId: Schema.optional(Schema.String),
 });
 export type IssueSavedView = typeof IssueSavedView.Type;
 const isIssueSavedView = Schema.is(IssueSavedView);
@@ -169,6 +176,11 @@ export interface Preferences {
   readonly projectGroupingMode?: SidebarProjectGroupingMode;
   readonly toolCallVisibility?: ToolCallVisibility;
   readonly workingShelfEnabled?: boolean;
+  /** Labs: personal thread list groups, kept on this device only. */
+  readonly sidebarGroupsEnabled?: boolean;
+  readonly sidebarGroups?: ReadonlyArray<SidebarGroup>;
+  readonly sidebarGroupAssignments?: SidebarGroupAssignments;
+  readonly collapsedSidebarGroups?: readonly string[];
   readonly useLastProjectForNewThreads?: boolean;
   readonly lastThreadProject?: typeof ThreadProject.Type;
   readonly modelFavorites?: ReadonlyArray<{
@@ -225,6 +237,8 @@ export class MobilePreferencesStore extends Context.Service<
 >()("@t3tools/mobile/persistence/mobile-preferences/MobilePreferencesStore") {}
 
 const isToolCallVisibility = Schema.is(ToolCallVisibility);
+const isSidebarGroup = Schema.is(SidebarGroup);
+const isSidebarGroupAssignments = Schema.is(SidebarGroupAssignments);
 const isPullRequestMergeMethod = Schema.is(PullRequestMergeMethod);
 
 function sanitizePreferences(parsed: Preferences): Preferences {
@@ -259,6 +273,10 @@ function sanitizePreferences(parsed: Preferences): Preferences {
     projectGroupingMode?: SidebarProjectGroupingMode;
     toolCallVisibility?: ToolCallVisibility;
     workingShelfEnabled?: boolean;
+    sidebarGroupsEnabled?: boolean;
+    sidebarGroups?: ReadonlyArray<SidebarGroup>;
+    sidebarGroupAssignments?: SidebarGroupAssignments;
+    collapsedSidebarGroups?: readonly string[];
     useLastProjectForNewThreads?: boolean;
     lastThreadProject?: typeof ThreadProject.Type;
     modelFavorites?: Preferences["modelFavorites"];
@@ -393,6 +411,20 @@ function sanitizePreferences(parsed: Preferences): Preferences {
   }
   if (typeof parsed.workingShelfEnabled === "boolean") {
     preferences.workingShelfEnabled = parsed.workingShelfEnabled;
+  }
+  if (typeof parsed.sidebarGroupsEnabled === "boolean") {
+    preferences.sidebarGroupsEnabled = parsed.sidebarGroupsEnabled;
+  }
+  if (Array.isArray(parsed.sidebarGroups)) {
+    preferences.sidebarGroups = parsed.sidebarGroups.filter(isSidebarGroup);
+  }
+  if (isSidebarGroupAssignments(parsed.sidebarGroupAssignments)) {
+    preferences.sidebarGroupAssignments = parsed.sidebarGroupAssignments;
+  }
+  if (Array.isArray(parsed.collapsedSidebarGroups)) {
+    preferences.collapsedSidebarGroups = parsed.collapsedSidebarGroups.filter(
+      (id): id is string => typeof id === "string",
+    );
   }
   if (typeof parsed.useLastProjectForNewThreads === "boolean") {
     preferences.useLastProjectForNewThreads = parsed.useLastProjectForNewThreads;

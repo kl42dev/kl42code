@@ -1,3 +1,5 @@
+import type { OrchestrationV2UserInputQuestion } from "@t3tools/contracts";
+
 /** The question fields answer handling reads. Web and mobile question types both fit it. */
 export interface PendingUserInputQuestion {
   readonly id: string;
@@ -6,6 +8,7 @@ export interface PendingUserInputQuestion {
   readonly allowCustomAnswer?: boolean | undefined;
   readonly initialAnswer?: string | undefined;
   readonly required?: boolean | undefined;
+  readonly formField?: OrchestrationV2UserInputQuestion["formField"];
 }
 
 export interface PendingUserInputDraftAnswer {
@@ -63,6 +66,23 @@ export function resolvePendingUserInputAnswer(
   draft: PendingUserInputDraftAnswer | undefined,
 ): PendingUserInputAnswer | null {
   if (draft?.attachmentsBlocked) return null;
+  if (question.formField?.kind === "text") {
+    const text = draft?.customAnswer ?? question.initialAnswer ?? "";
+    return question.required && !text.trim() ? null : text;
+  }
+  if (question.formField?.kind === "choice") {
+    const selected = normalizeSelectedOptionValues(question, draft?.selectedOptionValues);
+    const other = question.allowCustomAnswer ? normalizeDraftAnswer(draft?.customAnswer) : null;
+    if (question.multiSelect) {
+      const values = other === null || selected.includes(other) ? selected : [...selected, other];
+      return values.length === 0 && question.required ? null : values;
+    }
+    return (
+      other ??
+      selected[0] ??
+      (question.required ? null : (question.formField.skipOptionValue ?? ""))
+    );
+  }
   const customAnswer =
     question.allowCustomAnswer === false
       ? null
@@ -98,6 +118,16 @@ export function setPendingUserInputCustomAnswer(
   if (question.allowCustomAnswer === false) {
     return draft ?? {};
   }
+  if (question.formField?.kind === "choice" && question.multiSelect) {
+    const { skipOptionValue } = question.formField;
+    return {
+      customAnswer,
+      selectedOptionValues: normalizeSelectedOptionValues(
+        question,
+        draft?.selectedOptionValues,
+      ).filter((value) => value !== skipOptionValue),
+    };
+  }
 
   const selectedOptionValues =
     question.initialAnswer !== undefined || customAnswer.trim().length > 0
@@ -114,7 +144,12 @@ export function isPendingUserInputOptionSelected(
   draft: PendingUserInputDraftAnswer | undefined,
   optionValue: string,
 ): boolean {
-  if (question.allowCustomAnswer !== false && normalizeDraftAnswer(draft?.customAnswer)) {
+  const keepsSelections = question.formField?.kind === "choice" && question.multiSelect;
+  if (
+    !keepsSelections &&
+    question.allowCustomAnswer !== false &&
+    normalizeDraftAnswer(draft?.customAnswer)
+  ) {
     return false;
   }
 
@@ -139,16 +174,20 @@ export function togglePendingUserInputOptionSelection(
   }
 
   if (question.multiSelect) {
+    const formField = question.formField?.kind === "choice" ? question.formField : undefined;
+    if (formField?.skipOptionValue === resolvedOptionValue) {
+      return { customAnswer: "", selectedOptionValues: [resolvedOptionValue] };
+    }
     const selectedOptionValues = normalizeSelectedOptionValues(
       question,
       draft?.selectedOptionValues,
-    );
+    ).filter((value) => value !== formField?.skipOptionValue);
     const nextSelectedOptionValues = selectedOptionValues.includes(resolvedOptionValue)
       ? selectedOptionValues.filter((value) => value !== resolvedOptionValue)
       : [...selectedOptionValues, resolvedOptionValue];
 
     return {
-      customAnswer: "",
+      customAnswer: formField === undefined ? "" : (draft?.customAnswer ?? ""),
       ...(nextSelectedOptionValues.length > 0
         ? { selectedOptionValues: nextSelectedOptionValues }
         : {}),

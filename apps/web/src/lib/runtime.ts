@@ -17,11 +17,11 @@ import {
 } from "../cloud/publicConfig";
 import * as ClientTracer from "../observability/clientTracer";
 
-function configuredRelayUrl(): string {
-  return resolveCloudPublicConfig().relayUrl ?? "http://relay.invalid";
-}
-
 const layerHttpClient = layerRemoteHttpClient((input, init) => globalThis.fetch(input, init));
+const cloudConfig = resolveCloudPublicConfig();
+const layerManagedRelay = cloudConfig.wsConnect?.url
+  ? ManagedRelayLayer.layer(cloudConfig.wsConnect.url, "registry-only")
+  : ManagedRelayLayer.layer(cloudConfig.relayUrl ?? "http://relay.invalid");
 const layerRelayTracing = RelayTracing.layer(
   resolveRelayTracingConfig(),
   {
@@ -40,7 +40,7 @@ type RuntimeLayerSource =
   | typeof Socket.layerWebSocketConstructorGlobal
   | typeof layerRelayTracing
   | typeof ClientTracer.layer
-  | ReturnType<typeof ManagedRelayLayer.layer>;
+  | typeof layerManagedRelay;
 
 const primaryHttpRuntime = ManagedRuntime.make(
   PrimaryEnvironmentHttpClient.layer.pipe(Layer.provide(PrimaryEnvironmentHttpLayer.layer)),
@@ -69,9 +69,7 @@ const layerRuntime = Layer.mergeAll(
   Socket.layerWebSocketConstructorGlobal,
   ClientTracer.layer,
   layerRelayTracing,
-  ManagedRelayLayer.layer(configuredRelayUrl()).pipe(
-    Layer.provide(Layer.mergeAll(layerHttpClient, Dpop.layer)),
-  ),
+  layerManagedRelay.pipe(Layer.provide(Layer.mergeAll(layerHttpClient, Dpop.layer))),
 );
 
 export const runtime: ManagedRuntime.ManagedRuntime<

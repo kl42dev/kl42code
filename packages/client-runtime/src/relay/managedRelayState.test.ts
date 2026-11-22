@@ -1,10 +1,12 @@
 import { EnvironmentId } from "@t3tools/contracts";
 import {
+  RelayAuthInvalidError,
   type RelayClientDeviceRecord,
   type RelayClientEnvironmentRecord,
 } from "@t3tools/contracts/relay";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
@@ -17,9 +19,11 @@ import {
   createManagedRelayQueryManager,
   createManagedRelaySession,
   deregisterManagedRelayEnvironment,
+  hostedManagedRelaySessionAtom,
   ManagedRelaySessionError,
   managedRelaySessionAtom,
   setManagedRelaySession,
+  withConnectRegistry,
 } from "./managedRelayState.ts";
 
 let registry = AtomRegistry.make();
@@ -164,6 +168,68 @@ describe("createManagedRelayQueryManager", () => {
     }),
   );
 
+  it.effect("discards registry data returned after changing Connect accounts", () =>
+    Effect.gen(function* () {
+      const entered = yield* Deferred.make<void>();
+      const proceed = yield* Deferred.make<void>();
+      const client = createClient({
+        registry: {} as NonNullable<ManagedRelay.ManagedRelayClient["Service"]["registry"]>,
+      });
+      setSession();
+      const result = yield* withConnectRegistry(registry, "account-1", (_api, headers) =>
+        Effect.gen(function* () {
+          expect(headers.authorization).toBe("Bearer clerk-token");
+          yield* Deferred.succeed(entered, undefined);
+          yield* Deferred.await(proceed);
+          return "previous account package metadata";
+        }),
+      ).pipe(
+        Effect.provideService(ManagedRelay.ManagedRelayClient, client),
+        Effect.result,
+        Effect.forkChild,
+      );
+      yield* Deferred.await(entered);
+      setManagedRelaySession(registry, {
+        accountId: "account-2",
+        readClerkToken: () => Promise.resolve("second-credential"),
+      });
+      yield* Deferred.succeed(proceed, undefined);
+      expect(yield* Fiber.join(result)).toMatchObject({
+        _tag: "Failure",
+        failure: { _tag: "ManagedRelaySessionError" },
+      });
+    }),
+  );
+
+  it.effect("uses an opaque token for Registry only and invalidates it on rejection", () =>
+    Effect.gen(function* () {
+      const client = createClient({
+        registry: {} as NonNullable<ManagedRelay.ManagedRelayClient["Service"]["registry"]>,
+      });
+      registry.set(managedRelaySessionAtom, {
+        kind: "ws-connect",
+        accountId: "account-1",
+        readAccessToken: () => Effect.succeed("opaque-token"),
+        onUnauthorized: () => registry.set(managedRelaySessionAtom, null),
+      });
+
+      expect(registry.get(hostedManagedRelaySessionAtom)).toBeNull();
+      const error = yield* withConnectRegistry(registry, "account-1", (_api, headers) => {
+        expect(headers.authorization).toBe("Bearer opaque-token");
+        return Effect.fail(
+          new RelayAuthInvalidError({
+            code: "auth_invalid",
+            reason: "invalid_bearer",
+            traceId: "test-trace",
+          }),
+        );
+      }).pipe(Effect.provideService(ManagedRelay.ManagedRelayClient, client), Effect.flip);
+
+      expect(error).toBeInstanceOf(RelayAuthInvalidError);
+      expect(registry.get(managedRelaySessionAtom)).toBeNull();
+    }),
+  );
+
   it.effect("deduplicates concurrent Clerk token reads and reuses the token until JWT expiry", () =>
     Effect.gen(function* () {
       const token = clerkToken(4_102_444_800);
@@ -235,7 +301,7 @@ describe("createManagedRelayQueryManager", () => {
         accountId: "account-1",
         readClerkToken: firstRead,
       });
-      const firstSession = registry.get(managedRelaySessionAtom);
+      const firstSession = registry.get(hostedManagedRelaySessionAtom);
       expect(firstSession).not.toBeNull();
       expect(yield* firstSession!.readClerkToken()).toBeNull();
 
@@ -262,7 +328,7 @@ describe("createManagedRelayQueryManager", () => {
             resolveFirst = resolve;
           }),
       });
-      const session = registry.get(managedRelaySessionAtom);
+      const session = registry.get(hostedManagedRelaySessionAtom);
       const firstRead = yield* session!.readClerkToken().pipe(Effect.forkChild);
       yield* Effect.yieldNow;
 

@@ -48,6 +48,11 @@ Settings that are environment-wide stay read-only while a project is selected. W
 targets disagree, a control shows **Mixed** until you choose one value. Appearance, keyboard,
 and other phone-only settings ignore the filter.
 
+## Projects with several repositories
+
+A project covers every repository inside its folder, and any folder you add under **Settings →
+Projects → Repositories**; see [Projects with several repositories](multi-repo-projects.md).
+
 ## Pin and archive projects
 
 Pinned projects come first in the project pickers: the project picker on a new thread, the
@@ -308,6 +313,106 @@ are listed here too.
 
 Browser captures and rotated logs have separate retention periods. Expired capture links stop
 working. Current logs, message attachments, and browser profiles are kept.
+
+## Agent capabilities
+
+In **Settings → Project → Agent capabilities**, choose a provider instance for each checkout.
+**Refresh MCP and plugins** reads safe declarations and existing native observations without
+starting a provider or connector. Configured or projected entries do not confirm runtime loading.
+Native observations identify their session and time; offline or old evidence is marked stale.
+Missing evidence and unsupported inventory are shown separately from a verified empty list.
+
+## Local Library selections
+
+Select a project in **Settings → Project → Agent capabilities → Local Library**. Each checkout
+shows its destination environment and project. Refresh the Library, inspect an absolute package
+directory on that environment, then confirm its exact revision to import it. The directory must
+contain a valid `t3-package.json`. Re-importing the same revision checks and repairs stored files.
+
+Select an imported package or individual components, preview the dependency lock and conflicts,
+then save the reviewed selection. Imports retain older revisions and never update a project's
+selection automatically. Remove draft entries and select an older revision to revert, or clear
+and save an empty selection to remove it. Codex, Claude and OMP sessions receive the selection
+when they start; other providers receive none. A thread keeps the selection it started with
+until its provider session restarts, so a change reaches threads started afterwards. Native
+capability observations remain separate.
+
+Reading server directories requires `filesystem.read`. Import also requires `settings.write`;
+changing project selections requires `settings.write`. Paths refer to the selected environment,
+including when controlling it remotely from a phone. Directory import requires macOS or Linux
+with `/proc` available.
+
+### Import from GitHub
+
+Under **Import from GitHub**, paste a public `https://github.com/OWNER/REPO/tree/REF/FOLDER` URL
+and inspect it. The environment resolves the branch, tag or commit to an exact commit, downloads
+only that folder, and shows the revision, every file with its executable flag, the components, and
+which components Codex, Claude and OMP could use. Confirm to import exactly that revision; if the
+branch moved in the meantime, the import fails and you inspect again. Nothing in the source runs,
+and no Git credentials or settings are used. Private repositories, symlinks, submodule contents
+and files that look like credentials are not imported.
+
+Folders without `t3-package.json` get a generated manifest when they hold `skills/NAME/SKILL.md`
+folders, a single skill, or a folder of skills. Each skill depends on the package's shared files
+and the sibling skills it links to. Agents, hooks, automations and native configuration are kept
+as files and listed as unsupported. Turn on **Author's Claude Code distribution** only for a
+folder the author built for Claude Code (it has `.claude-plugin/plugin.json`); it is imported as a
+separate `-claude` package. Imports are limited to 2047 files and about 7.5 MB so they stay
+transferable, and require `settings.write`. For a branch whose name matches another branch or tag
+prefix, or has more than three slashes, use a commit URL.
+
+### Pin a checkout's Library in t3.json
+
+A repository can pin its own selection so every checkout of a branch, including new worktrees,
+gets the same revisions. Add the exact revisions to the checkout's `t3.json` as shown below.
+
+```json
+{
+  "library": {
+    "selection": [
+      { "packageId": "acme.review-kit", "revisionId": "sha256:…", "componentIds": ["review"] }
+    ]
+  }
+}
+```
+
+Then open **Checkout Library pin** next to Local Library, choose **Inspect checkout pin**, and
+choose **Generate lock**. T3 Code writes `t3.library.lock.json` beside `t3.json` and leaves
+`t3.json` untouched. Commit both files. Import the revisions into each environment's Library
+before starting sessions there.
+
+A declaration with a current lock replaces the saved project selection in that checkout. If the
+lock is missing, stale, unreadable or names a revision this environment lacks, sessions in that
+checkout fail to start instead of using the saved selection. After editing the declaration,
+choose **Regenerate lock**. T3 Code locks only the declaration you inspected: if the lock or
+the declaration changed meanwhile, it shows the current state instead, so review it and retry.
+Remove the `library` key to use the saved project selection again. Generating a lock requires
+`filesystem.write` and `settings.write`.
+
+## Connect registry
+
+Use **Settings → Connections → Connect registry** or **Settings → Environments** on mobile.
+Select **Check registry** to see whether your T3 Connect account can reach the registry. The
+local Library works independently of that connection.
+
+**Private Library** belongs to your account and is selected when you sign in. If your Connect
+relay offers **Team Library**, choose it in Connect registry to browse shared revisions and
+projects. Members can read and publish in Team Library. Team administrators can also manage
+projects and placements and remove published revisions.
+
+To publish, inspect an imported revision under **Local Library**, choose **Review publish**, and
+confirm the destination and file list. A revision must stay within 8 MiB and 2,048 files. To
+pull from the selected space, choose **Show revisions** and **Review pull**, check the files,
+then pick the environment Library to import into. The import adds the revision for future
+selection in that environment.
+
+Under **Local Library**, **Connect registry project** registers a checkout as a new logical
+project or links it to an existing one in the named Library space. Team project selections and
+placement reports can reference revisions published in Team Library. Reload the registry project
+before retrying an edit if it changed elsewhere. **Report saved selection** records the checkout's
+saved environment selection and the time it was reported. Manage the selection used to start
+sessions through Local Library or the checkout's repository pin. Removing or unlinking a record
+requires confirmation. Switching Library spaces or Connect accounts clears open reviews and drafts.
 
 ## Project icons
 

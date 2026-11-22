@@ -1,3 +1,4 @@
+import { readOmpCapabilityInventory } from "./capabilityInventory.ts";
 import { makeRuntimeChangeGuard } from "./runtimeChangeGuard.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { resolveWsOmpMaintenance } from "./wsMaintenance.ts";
@@ -62,6 +63,7 @@ const withInstanceIdentity =
     ...snapshot,
     instanceId: input.instanceId,
     driver: DRIVER_KIND,
+    capabilityInventoryRead: true,
     ...(input.displayName ? { displayName: input.displayName } : {}),
     ...(input.accentColor ? { accentColor: input.accentColor } : {}),
     continuation: { groupKey: input.continuationGroupKey },
@@ -192,6 +194,19 @@ export const OmpDriver: ProviderDriver<OmpSettings, OmpDriverEnv, Path.Path> = {
       accentColor,
       enabled,
       snapshot,
+      capabilityInventoryForCwd: (workspaceCwd) =>
+        readOmpCapabilityInventory(workspaceCwd, effectiveConfig.launchArgs).pipe(
+          Effect.provideService(Path.Path, pathService),
+          Effect.flatMap((configured) =>
+            orchestrationAdapter.readCapabilityInventory!(workspaceCwd).pipe(
+              Effect.map((projected) => ({
+                mcp: projected.mcp.checkedAt === null ? configured.mcp : projected.mcp,
+                plugins:
+                  projected.plugins.checkedAt === null ? configured.plugins : projected.plugins,
+              })),
+            ),
+          ),
+        ),
       snapshotForCwd: (workspaceCwd) =>
         !effectiveConfig.enabled
           ? snapshot.getSnapshot

@@ -22,11 +22,31 @@ import { WS_METHODS } from "./rpc.ts";
 export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.agentSessionsScan]: AuthOrchestrationReadScope,
   [WS_METHODS.agentSessionsImport]: AuthOrchestrationOperateScope,
+  [WS_METHODS.libraryList]: AuthOrchestrationReadScope,
+  [WS_METHODS.libraryReadRevision]: AuthOrchestrationReadScope,
+  [WS_METHODS.libraryPreviewExport]: AuthFilesystemReadScope,
+  [WS_METHODS.libraryExportRevision]: AuthFilesystemReadScope,
+  [WS_METHODS.libraryImportRevision]: AuthSettingsWriteScope,
+  [WS_METHODS.libraryPreviewTransfer]: AuthFilesystemReadScope,
+  [WS_METHODS.libraryTransfer]: AuthFilesystemReadScope,
+  [WS_METHODS.libraryInspect]: AuthFilesystemReadScope,
+  [WS_METHODS.libraryImport]: AuthFilesystemReadScope,
+  [WS_METHODS.libraryGetSelection]: AuthOrchestrationReadScope,
+  [WS_METHODS.libraryPreviewSelection]: AuthOrchestrationReadScope,
+  [WS_METHODS.libraryCommitSelection]: AuthSettingsWriteScope,
+  [WS_METHODS.libraryInspectCheckout]: AuthFilesystemReadScope,
+  [WS_METHODS.libraryWriteCheckoutLock]: AuthFilesystemWriteScope,
+  // Inspecting a remote source makes the server download it, so it needs the import's grant.
+  [WS_METHODS.libraryInspectSource]: AuthSettingsWriteScope,
+  [WS_METHODS.libraryImportSource]: AuthSettingsWriteScope,
   [WS_METHODS.projectSetupInspect]: AuthFilesystemReadScope,
   [WS_METHODS.projectSetupPreview]: AuthFilesystemReadScope,
   [WS_METHODS.projectSetupApply]: AuthFilesystemWriteScope,
   [WS_METHODS.projectSetupAdvise]: AuthSettingsWriteScope,
   [WS_METHODS.providerAuthRemoveMethod]: AuthProvidersManageScope,
+  // An MCP sign-in stores a credential for the agent, as an account sign-in does.
+  [WS_METHODS.providerMcpSignInStart]: AuthProvidersManageScope,
+  [WS_METHODS.providerMcpSignInComplete]: AuthProvidersManageScope,
   [WS_METHODS.previewClose]: AuthPreviewOperateScope,
   // Stopping a server signals its processes, as closing a terminal does.
   [WS_METHODS.previewStopLocalServer]: AuthTerminalOperateScope,
@@ -38,6 +58,7 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   // Listing models spends the stored API key, so only those who can choose a model may.
   [WS_METHODS.serverListTextGeneratorModels]: AuthSettingsWriteScope,
   [WS_METHODS.serverRefreshProviders]: AuthOrchestrationReadScope,
+  [WS_METHODS.serverReadProviderInventory]: AuthOrchestrationReadScope,
   // OMP settings include provider endpoints and stored-credential markers.
   [WS_METHODS.serverGetOmpSettings]: AuthProvidersManageScope,
   [WS_METHODS.serverSetOmpSetting]: AuthProvidersManageScope,
@@ -80,6 +101,7 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.gitPreparePullRequestThread]: AuthSourceControlWriteScope,
   [WS_METHODS.vcsCreateWorktree]: AuthSourceControlWriteScope,
   [WS_METHODS.vcsRemoveWorktree]: AuthSourceControlWriteScope,
+  [WS_METHODS.workspaceAddTaskFolderRepository]: AuthSourceControlWriteScope,
   [WS_METHODS.vcsCreateRef]: AuthSourceControlWriteScope,
   [WS_METHODS.vcsSwitchRef]: AuthSourceControlWriteScope,
   [WS_METHODS.vcsInit]: AuthSourceControlWriteScope,
@@ -103,6 +125,8 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.peerLinksUnlink]: AuthAccessWriteScope,
   // A link lets every agent here reach the other environment: Settings' bar.
   [WS_METHODS.peerLinksAnswerRequest]: AuthAccessWriteScope,
+  [WS_METHODS.peerLinksPairClient]: AuthAccessWriteScope,
+  [WS_METHODS.peerLinksPairLink]: AuthAccessWriteScope,
 } as const;
 export type ClientGuardedRpcTag = keyof typeof CLIENT_GUARDED_RPC_SCOPES;
 
@@ -127,7 +151,11 @@ export function clientRpcRequiredScopes(
     )
       return [AuthSourceControlWriteScope, AuthOrchestrationReadScope];
   }
-  if (method === WS_METHODS.projectSetupApply)
+  if (method === WS_METHODS.libraryTransfer || method === WS_METHODS.libraryPreviewTransfer)
+    return [AuthFilesystemReadScope, AuthSettingsWriteScope];
+  if (method === WS_METHODS.libraryImport) return [AuthFilesystemReadScope, AuthSettingsWriteScope];
+  // A lock changes what agents in the checkout load, as a saved selection does.
+  if (method === WS_METHODS.projectSetupApply || method === WS_METHODS.libraryWriteCheckoutLock)
     return [AuthFilesystemWriteScope, AuthSettingsWriteScope];
   if (method === WS_METHODS.projectSetupAdvise)
     return [AuthFilesystemReadScope, AuthSettingsWriteScope];

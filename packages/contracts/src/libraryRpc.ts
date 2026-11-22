@@ -1,0 +1,165 @@
+import { LibraryPortableRevision } from "./libraryPortable.ts";
+import { EnvironmentId } from "./baseSchemas.ts";
+import * as Schema from "effect/Schema";
+import { NonNegativeInt, ProjectId, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import {
+  LibraryPackageId,
+  LibraryRevisionId,
+  LibraryPackageSummary,
+  LibraryRevisionSummary,
+  LibraryResolvedComponent,
+  LibraryRevisionFile,
+  LibrarySelectionEntry,
+  LibraryProjectSelection,
+  LibrarySelectionPreview,
+  LibrarySelectionConflict,
+  LibraryContentDigest,
+  LibraryLockedComponent,
+} from "./library.ts";
+
+export class LibraryOperationError extends Schema.TaggedError<LibraryOperationError>()(
+  "LibraryOperationError",
+  {
+    reason: Schema.Literals([
+      "source-changed",
+      "portable-invalid",
+      "transfer-unavailable",
+      "transfer-denied",
+      "transfer-unsupported",
+      "selection-stale",
+      "conflict",
+      "project-unavailable",
+      "revision-unavailable",
+      "import-unsupported",
+      "source-invalid",
+      /** The checkout's declaration or lock changed, or is being written elsewhere; inspect again. */
+      "lock-changed",
+      /** No usable declaration, or a lock that must be repaired by hand first. */
+      "lock-unwritable",
+      "unavailable",
+      // Remote sources (library.inspectSource / library.importSource) only.
+      "url-invalid",
+      "ref-not-found",
+      "ref-ambiguous",
+      "path-not-found",
+      "layout-mismatch",
+      "source-limit",
+      "source-unreachable",
+      "rate-limited",
+    ]),
+    actualGeneration: Schema.optionalKey(NonNegativeInt),
+    conflicts: Schema.optionalKey(Schema.Array(LibrarySelectionConflict)),
+  },
+) {
+  override get message(): string {
+    return "Library operation failed. Refresh and review before retrying.";
+  }
+}
+
+export const LibraryDirectoryInput = Schema.Struct({
+  sourcePath: TrimmedNonEmptyString.check(Schema.isMaxLength(4096)),
+});
+export const LibraryImportInput = Schema.Struct({
+  ...LibraryDirectoryInput.fields,
+  expectedRevisionId: LibraryRevisionId,
+});
+export const LibraryRevisionInput = Schema.Struct({
+  packageId: LibraryPackageId,
+  revisionId: LibraryRevisionId,
+});
+export const LibraryProjectInput = Schema.Struct({ projectId: ProjectId });
+export const LibraryPreviewInput = Schema.Struct({
+  ...LibraryProjectInput.fields,
+  entries: Schema.Array(LibrarySelectionEntry).check(Schema.isMaxLength(1024)),
+});
+export const LibraryCommitInput = Schema.Struct({
+  ...LibraryPreviewInput.fields,
+  expectedGeneration: NonNegativeInt,
+});
+export const LibraryRevisionView = Schema.Struct({
+  summary: LibraryRevisionSummary,
+  components: Schema.Array(LibraryResolvedComponent),
+});
+export const LibraryImportView = Schema.Struct({
+  ...LibraryRevisionView.fields,
+  repairedFileCount: NonNegativeInt,
+});
+export const LibraryInspectionView = Schema.Struct({
+  ...LibraryRevisionView.fields,
+  files: Schema.Array(LibraryRevisionFile),
+  excluded: Schema.Array(Schema.String),
+  alreadyImported: Schema.Boolean,
+  sameVersionRevisions: Schema.Array(LibraryRevisionId),
+});
+export type LibraryInspectionView = typeof LibraryInspectionView.Type;
+export type LibraryImportView = typeof LibraryImportView.Type;
+export type LibraryRevisionView = typeof LibraryRevisionView.Type;
+export { LibraryPackageSummary, LibraryProjectSelection, LibrarySelectionPreview };
+
+export const LibraryExportInput = Schema.Struct({
+  ...LibraryRevisionInput.fields,
+  confirmed: Schema.Literal(true),
+});
+export const LibraryPortableImportInput = Schema.Struct({
+  ...LibraryExportInput.fields,
+  revision: LibraryPortableRevision,
+});
+export const LibraryTransferInput = Schema.Struct({
+  ...LibraryRevisionInput.fields,
+  destinationEnvironmentId: EnvironmentId,
+});
+export const LibraryTransferConfirmInput = Schema.Struct({
+  ...LibraryTransferInput.fields,
+  confirmed: Schema.Literal(true),
+});
+export const LibraryDestinationView = Schema.Struct({
+  ...LibraryTransferInput.fields,
+  alreadyImported: Schema.Boolean,
+  revisions: Schema.Array(LibraryRevisionId),
+});
+export const LibraryTransferPreview = Schema.Struct({
+  source: LibraryInspectionView,
+  destination: LibraryDestinationView,
+});
+export type LibraryTransferPreview = typeof LibraryTransferPreview.Type;
+export type LibraryDestinationView = typeof LibraryDestinationView.Type;
+
+/** Addresses the project's registered checkout; the server resolves its path, never the client. */
+export const LibraryCheckoutLockInput = Schema.Struct({
+  ...LibraryProjectInput.fields,
+  /** The lock generation being replaced; 0 when no lock exists. */
+  expectedGeneration: NonNegativeInt,
+  /** The inspected `selectionDigest`: the lock is written only for that declaration. */
+  expectedSelectionDigest: LibraryContentDigest,
+});
+export const LibraryCheckoutLockStatus = Schema.Literals([
+  /** t3.json declares no `library`; the environment selection applies. */
+  "absent",
+  "valid",
+  "missing",
+  /** The declaration changed, or local revisions resolve differently, since the lock was written. */
+  "stale",
+  /** The lock is malformed or was edited by hand. */
+  "invalid",
+  /** A declared revision or component is not in this environment's Library. */
+  "unavailable",
+  "conflict",
+  "declaration-invalid",
+]);
+export type LibraryCheckoutLockStatus = typeof LibraryCheckoutLockStatus.Type;
+/** Which selection sessions in a checkout start with. A declared lock never falls back. */
+export const LibraryCheckoutPin = Schema.Struct({
+  applies: Schema.Literals(["repository", "environment", "none"]),
+  status: LibraryCheckoutLockStatus,
+  /** The declared `library.selection`, exactly as t3.json states it. */
+  selection: Schema.Array(LibrarySelectionEntry),
+  /** Canonical digest of the declared `selection`; null when nothing usable is declared. */
+  selectionDigest: Schema.NullOr(LibraryContentDigest),
+  /** The lock file's generation: 0 when absent, null when unreadable. */
+  lockGeneration: Schema.NullOr(NonNegativeInt),
+  lockDigest: Schema.NullOr(LibraryContentDigest),
+  /** The components sessions receive: the verified lock, or the environment selection. */
+  locked: Schema.Array(LibraryLockedComponent),
+  environmentGeneration: NonNegativeInt,
+});
+export type LibraryCheckoutPin = typeof LibraryCheckoutPin.Type;

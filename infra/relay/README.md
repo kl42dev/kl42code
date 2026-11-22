@@ -74,7 +74,54 @@ vp run typecheck
 Backend changes should include tests. Prefer testing the real business logic with external
 dependencies represented at their boundary rather than mocking internal behavior.
 
-## Deployment
+## Self-hosted WS Connect
+
+The Node runtime serves local accounts and the Connect registry against a dedicated PostgreSQL
+database. Set `WS_CONNECT_DATABASE_URL` in the process environment to an explicit PostgreSQL URL
+with a host, database and username. The database user needs permission to apply the relay
+migrations. Run these commands from `infra/relay`.
+
+```sh
+vp run self-hosted:migrate
+vp run self-hosted:serve
+```
+
+Serving also applies pending migrations before accepting connections. The default listener is
+`127.0.0.1:8788`. Set `WS_CONNECT_HOST` or `WS_CONNECT_PORT` to change it. Use an HTTPS origin for
+client connections outside loopback. Health is available at `GET /health`.
+
+For an internet-facing deployment, keep the Node listener private and use an HTTPS reverse proxy
+that buffers request bodies before forwarding and enforces header, body, and connection limits.
+Login bodies are limited to 4 KiB and must arrive at Node within two seconds. Keep proxy limits for
+other routes compatible with their larger payloads.
+
+The relay admits up to eight login requests per minute per TCP peer (an IPv4 address or IPv6
+`/64`). Behind a reverse proxy, set `WS_CONNECT_TRUSTED_PROXY_IP` to the single IP address the relay
+sees as its immediate peer. The proxy must overwrite `X-Real-IP` with the verified client IP on
+every request. Restrict reachability so only that trusted proxy can connect from the configured
+address. Without that setting, clients behind the same proxy share its login budget. Missing or
+invalid `X-Real-IP` from the configured proxy also falls back to its peer address. The relay ignores
+forwarding headers from all other peers.
+
+Pipe one UTF-8 password line to `vp run self-hosted:bootstrap-admin -- <username> --password-stdin`.
+Passwords require at least 12 Unicode characters and at most 256 UTF-8 bytes. Bootstrap creates
+one admin. The admin creates and manages members under `/v1/ws-connect/admin/users`. Members and
+the admin change their own passwords under `/v1/ws-connect/auth/password`. A password change issues
+a replacement token and revokes the account's previous tokens. Account and administration
+paths and JSON schemas are in [the WS Connect contract](../../packages/contracts/src/wsConnectAuth.ts).
+
+Web, desktop and mobile clients use this relay when `T3CODE_WS_CONNECT_URL` points to its
+HTTPS origin in their build configuration. Each account gets a private Library. Active
+accounts in the same database can also share the team Library.
+
+For direct team server access, set `WS_CONNECT_TEAM_HOST_ISSUER` to the relay's canonical
+HTTPS origin and `WS_CONNECT_TEAM_HOST_SIGNING_KEY_FILE` to the absolute path of an
+owner-only PKCS#8 Ed25519 private key file. Keep the signing key stable across restarts.
+Each shared host also needs an approved HTTPS origin reachable by its members, with WebSocket
+upgrades forwarded to T3. Members exchange relay assertions directly on that host.
+[Share a server in WS Connect](../../docs/user/remote-access.md#share-a-server-in-ws-connect)
+
+## Hosted Worker deployment
 
 The relay deploys with the Alchemy CLI (`vp run --filter t3code-relay deploy` is `alchemy deploy`
 in this directory):
@@ -150,6 +197,9 @@ The `production` GitHub environment must define these Actions variables:
 - `CLERK_PUBLISHABLE_KEY`
 - `CLERK_JWT_AUDIENCE`
 - `CLERK_JWT_TEMPLATE`
+- `RELAY_REGISTRY_ENABLED`, optional. Defaults to `false`. Set it to `true` to serve the
+  account-scoped Connect registry after applying the registry migrations under
+  `migrations/postgres`. Clients use the existing relay URL and Clerk configuration.
 - `APNS_ENVIRONMENT`
 - `APNS_TEAM_ID`
 - `APNS_KEY_ID`

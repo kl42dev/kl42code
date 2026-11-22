@@ -1,3 +1,5 @@
+import { m } from "../../i18n/messages";
+import { msg, useGT, useLocale, useMessages } from "gt-react";
 import { linkedEnvironmentTransferFailureMessage } from "@t3tools/client-runtime/state/peerLinks";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import { useRef, useState } from "react";
@@ -25,7 +27,7 @@ import {
 import * as DateTime from "effect/DateTime";
 import { environmentCatalog } from "../../connection/catalog";
 import { isDesktopLocalConnectionTarget } from "../../connection/desktopLocal";
-import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
+import { namedClipboardTarget, useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import type { EnvironmentPresentation } from "../../state/environments";
 import { peerLinkEnvironment } from "../../state/peerLinks";
 import { transferAuth, importTransfer } from "../../state/environmentTransfer";
@@ -53,22 +55,18 @@ const STATUS_BADGE: Record<
   failed: "error",
 };
 
-const INTERRUPTED = "Transfer interrupted. Check saved environments before trying again.";
+const INTERRUPTED = msg("Transfer interrupted. Check saved environments before trying again.");
 
 async function settleTransfer(operation: () => Promise<void>, report: (message: string) => void) {
   try {
     await operation();
   } catch {
-    report(INTERRUPTED);
+    report(m(INTERRUPTED));
   }
 }
 
-function formatExpiry(iso: string) {
-  return new Date(iso).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
-}
-
-function plural(count: number, noun: string) {
-  return `${count} ${count === 1 ? noun : noun.endsWith("s") ? `${noun}es` : `${noun}s`}`;
+function formatExpiry(iso: string, locale: string) {
+  return new Date(iso).toLocaleTimeString(locale, { hour: "numeric", minute: "2-digit" });
 }
 
 interface ExportResult {
@@ -93,6 +91,9 @@ export function EnvironmentTransferPanel({
   readonly environments: ReadonlyArray<EnvironmentPresentation>;
   readonly onAddRoute: (environment: EnvironmentPresentation) => void;
 }) {
+  const gt = useGT();
+  const locale = useLocale();
+  const resolve = useMessages();
   const catalog = useAtomValue(environmentCatalog.catalogValueAtom);
   const candidates = [...catalog.entries.values()].map((entry) => ({
     environmentId: entry.target.environmentId,
@@ -123,12 +124,12 @@ export function EnvironmentTransferPanel({
   const mint = useAtomCommand(transferAuth.createPairingCredential, { reportFailure: false });
   const importEnvironments = useAtomCommand(importTransfer, { reportFailure: false });
   const { copyToClipboard, isCopied } = useCopyToClipboard({
-    target: "environment JSON",
+    target: namedClipboardTarget("environment JSON"),
     onError: (error) => {
       toastManager.add(
         stackedThreadToast({
           type: "error",
-          title: "Could not copy environment JSON",
+          title: gt("Could not copy environment JSON"),
           description: error.message,
         }),
       );
@@ -174,7 +175,7 @@ export function EnvironmentTransferPanel({
     } catch {
       setPreview(null);
       setImportError(
-        "Invalid environment JSON. Check the version, addresses and expiration dates.",
+        gt("Invalid environment JSON. Check the version, addresses and expiration dates."),
       );
     }
   }
@@ -194,7 +195,9 @@ export function EnvironmentTransferPanel({
         input: { excludeEnvironmentIds: [...catalog.entries.keys()] },
       });
       if (result._tag === "Failure") {
-        setImportError(linkedEnvironmentTransferFailureMessage(squashAtomCommandFailure(result)));
+        setImportError(
+          linkedEnvironmentTransferFailureMessage(squashAtomCommandFailure(result), resolve),
+        );
         return;
       }
       const prepared = prepareLinkedEnvironmentTransfer(
@@ -222,7 +225,7 @@ export function EnvironmentTransferPanel({
         if (!routes.length || !permitted.has(candidate.environmentId)) continue;
         const result = await mint({
           environmentId: candidate.environmentId,
-          input: { label: "Environment transfer", scopes: AuthStandardClientScopes },
+          input: { label: gt("Environment transfer"), scopes: AuthStandardClientScopes },
         });
         if (result._tag === "Success")
           environments.push({
@@ -258,7 +261,7 @@ export function EnvironmentTransferPanel({
             status: row.status,
           })),
         });
-      else setImportError("Import interrupted. Check saved environments before retrying.");
+      else setImportError(gt("Import interrupted. Check saved environments before retrying."));
       setPreview(null);
       setJson("");
     }, setImportError);
@@ -310,7 +313,7 @@ export function EnvironmentTransferPanel({
       {unavailable.map((entry) => (
         <SettingsRow
           key={entry.environmentId}
-          title={`${entry.label}: unavailable`}
+          title={gt("{label}: unavailable", { label: entry.label })}
           description={entry.reason}
         />
       ))}
@@ -322,10 +325,10 @@ export function EnvironmentTransferPanel({
           dimmed={status !== "ready"}
           subtitle={
             status === "ready"
-              ? `Code expires at ${formatExpiry(entry.expiresAt)}`
+              ? gt("Code expires at {time}", { time: formatExpiry(entry.expiresAt, locale) })
               : status === "duplicate"
-                ? "Already on this device, will be skipped"
-                : "Ask for a fresh export"
+                ? gt("Already on this device, will be skipped")
+                : gt("Ask for a fresh export")
           }
           detail={
             status === "ready" && entry.routes.length > 1 ? (
@@ -337,7 +340,10 @@ export function EnvironmentTransferPanel({
                     if (url !== null) chooseRoute(index, url as string);
                   }}
                 >
-                  <SelectTrigger size="sm" aria-label={`Route for ${entry.label}`}>
+                  <SelectTrigger
+                    size="sm"
+                    aria-label={gt("Route for {label}", { label: entry.label })}
+                  >
                     <SelectValue>
                       {(url: string) => {
                         const route = entry.routes.find((candidate) => candidate.url === url);
@@ -380,7 +386,7 @@ export function EnvironmentTransferPanel({
               setPulled(null);
             }}
           >
-            Cancel
+            {gt("Cancel")}
           </Button>
           <Button
             size="sm"
@@ -388,20 +394,24 @@ export function EnvironmentTransferPanel({
             onClick={() => void importSelected()}
           >
             {busy === "import"
-              ? "Importing…"
+              ? gt("Importing…")
               : readyCount > 0
-                ? `Import ${plural(readyCount, "environment")}`
-                : "Nothing to import"}
+                ? gt("{count, plural, one {Import # environment} other {Import # environments}}", {
+                    count: readyCount,
+                  })
+                : gt("Nothing to import")}
           </Button>
         </div>
       ) : null}
       {imported ? (
         <SettingsRow
           role="status"
-          title="Import finished"
+          title={gt("Import finished")}
           description={
             importFailed
-              ? "Successful imports are saved. For failures, check that the address is reachable from this device and ask for a fresh code if it expired or was already used."
+              ? gt(
+                  "Successful imports are saved. For failures, check that the address is reachable from this device and ask for a fresh code if it expired or was already used.",
+                )
               : undefined
           }
         >
@@ -422,10 +432,12 @@ export function EnvironmentTransferPanel({
 
   return (
     <>
-      <SettingsSection title="Add linked environments">
+      <SettingsSection title={gt("Add linked environments")}>
         <SettingsRow
-          title="Use a connected environment’s links"
-          description="Review its linked machines, then connect directly from this device. VPN addresses require NetBird or Tailscale on this device."
+          title={gt("Use a connected environment’s links")}
+          description={gt(
+            "Review its linked machines, then connect directly from this device. VPN addresses require NetBird or Tailscale on this device.",
+          )}
         />
         {environments
           .filter(
@@ -447,15 +459,19 @@ export function EnvironmentTransferPanel({
           <SettingsRow
             role="status"
             title={linkedEnvironmentTransferSummary(pulled)}
-            description={`From ${presentations.get(importSource)?.label ?? "linked environment"}`}
+            description={gt("From {label}", {
+              label: presentations.get(importSource)?.label ?? gt("linked environment"),
+            })}
           />
         ) : null}
         {importSource !== null ? importResult : null}
       </SettingsSection>
-      <SettingsSection title="Import environments">
+      <SettingsSection title={gt("Import environments")}>
         <SettingsRow
-          title="Environment JSON"
-          description="Open the file exported on another device or paste its contents. You can review each environment before anything is saved."
+          title={gt("Environment JSON")}
+          description={gt(
+            "Open the file exported on another device or paste its contents. You can review each environment before anything is saved.",
+          )}
           control={
             <>
               <input
@@ -472,13 +488,13 @@ export function EnvironmentTransferPanel({
                   if (!file) return;
                   changeJson("");
                   if (file.size > 1_000_000) {
-                    setImportError("File is too large.");
+                    setImportError(gt("File is too large."));
                     return;
                   }
                   void file
                     .text()
                     .then(changeJson)
-                    .catch(() => setImportError("Could not read file."));
+                    .catch(() => setImportError(gt("Could not read file.")));
                 }}
               />
               <Button
@@ -488,15 +504,15 @@ export function EnvironmentTransferPanel({
                 onClick={() => fileInput.current?.click()}
               >
                 <FileJsonIcon />
-                Open file
+                {gt("Open file")}
               </Button>
             </>
           }
         >
           <div className="space-y-2 pt-1 pb-2">
             <Textarea
-              aria-label="Environment transfer JSON"
-              placeholder="Or paste the exported JSON here"
+              aria-label={gt("Environment transfer JSON")}
+              placeholder={gt("Or paste the exported JSON here")}
               value={json}
               disabled={working}
               onChange={(event) => changeJson(event.target.value)}
@@ -505,7 +521,7 @@ export function EnvironmentTransferPanel({
             {preview === null ? (
               <div className="flex justify-end">
                 <Button variant="secondary" size="sm" disabled={working || !json} onClick={inspect}>
-                  Preview import
+                  {gt("Preview import")}
                 </Button>
               </div>
             ) : null}
@@ -513,17 +529,19 @@ export function EnvironmentTransferPanel({
         </SettingsRow>
         {importSource === null ? importResult : null}
       </SettingsSection>
-      <SettingsSection title="Export environments">
+      <SettingsSection title={gt("Export environments")}>
         <SettingsRow
-          title="Share with another device"
-          description="Choose addresses the receiving device can reach; VPN addresses need NetBird or Tailscale there too. Each environment gets a one-time code valid for five minutes. Sign-ins and SSH settings stay here."
+          title={gt("Share with another device")}
+          description={gt(
+            "Choose addresses the receiving device can reach; VPN addresses need NetBird or Tailscale there too. Each environment gets a one-time code valid for five minutes. Sign-ins and SSH settings stay here.",
+          )}
           control={
             <Button disabled={working || exportCount === 0} onClick={() => void exportSelected()}>
               {busy === "export"
-                ? "Exporting…"
+                ? gt("Exporting…")
                 : exportCount > 1
-                  ? `Export ${exportCount}`
-                  : "Export"}
+                  ? gt("Export {count}", { count: exportCount })
+                  : gt("Export")}
             </Button>
           }
         />
@@ -551,16 +569,24 @@ export function EnvironmentTransferPanel({
                     {environmentTransferUnavailableReason(candidate.entry)}
                   </span>
                 ) : !allowed ? (
-                  "Requires access management permission"
+                  gt("Requires access management permission")
                 ) : chosen > 0 ? (
-                  `${chosen} of ${plural(candidate.routes.length, "address")} selected`
+                  gt(
+                    "{total, plural, one {{chosen} of # address selected} other {{chosen} of # addresses selected}}",
+                    { chosen, total: candidate.routes.length },
+                  )
                 ) : (
-                  plural(candidate.routes.length, "address")
+                  gt("{count, plural, one {# address} other {# addresses}}", {
+                    count: candidate.routes.length,
+                  })
                 )
               }
               detail={
                 candidate.routes.length > 0 ? (
-                  <ul className="pt-1.5" aria-label={`Addresses for ${candidate.label}`}>
+                  <ul
+                    className="pt-1.5"
+                    aria-label={gt("Addresses for {label}", { label: candidate.label })}
+                  >
                     {candidate.routes.map((route, index) => (
                       <li key={route.url}>
                         <label className="flex min-w-0 cursor-pointer items-center gap-2.5 py-1 has-data-disabled:cursor-default">
@@ -584,9 +610,9 @@ export function EnvironmentTransferPanel({
             >
               {candidate.routes.length > 1 ? (
                 <label className="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground has-data-disabled:cursor-default">
-                  All
+                  {gt("All")}
                   <Checkbox
-                    aria-label={`All addresses for ${candidate.label}`}
+                    aria-label={gt("All addresses for {label}", { label: candidate.label })}
                     checked={chosen === keys.length}
                     indeterminate={chosen > 0 && chosen < keys.length}
                     disabled={working || !allowed}
@@ -596,7 +622,7 @@ export function EnvironmentTransferPanel({
               ) : candidate.routes.length === 0 && canAddRoute ? (
                 <Button size="xs" variant="ghost-muted" onClick={() => onAddRoute(presentation)}>
                   <PlusIcon className="size-3" />
-                  Add route
+                  {gt("Add route")}
                 </Button>
               ) : null}
             </EnvironmentRow>
@@ -607,22 +633,31 @@ export function EnvironmentTransferPanel({
             role="status"
             title={
               exportError
-                ? "Export interrupted"
+                ? gt("Export interrupted")
                 : exported!.count > 0
-                  ? `${plural(exported!.count, "environment")} exported`
-                  : "Nothing exported"
+                  ? gt(
+                      "{count, plural, one {# environment exported} other {# environments exported}}",
+                      { count: exported!.count },
+                    )
+                  : gt("Nothing exported")
             }
             description={
               exportError ||
               (exported!.expiresAt
-                ? `Codes work once and expire at ${formatExpiry(exported!.expiresAt)}. Send this JSON privately.`
+                ? gt("Codes work once and expire at {time}. Send this JSON privately.", {
+                    time: formatExpiry(exported!.expiresAt, locale),
+                  })
                 : undefined)
             }
             status={
               exported && exported.failed.length > 0 ? (
                 <span className="text-destructive-foreground">
-                  Could not export {exported.failed.join(", ")}. Access management and standard
-                  client permissions are required.
+                  {gt(
+                    "Could not export {labels}. Access management and standard client permissions are required.",
+                    {
+                      labels: exported.failed.join(", "),
+                    },
+                  )}
                 </span>
               ) : undefined
             }
@@ -635,11 +670,11 @@ export function EnvironmentTransferPanel({
                     onClick={() => copyToClipboard(exported.json!, undefined)}
                   >
                     {isCopied ? <CheckIcon /> : <CopyIcon />}
-                    {isCopied ? "Copied" : "Copy JSON"}
+                    {isCopied ? gt("Copied") : gt("Copy JSON")}
                   </Button>
                   <Button variant="outline" size="sm" onClick={() => downloadJson(exported.json!)}>
                     <DownloadIcon />
-                    Download JSON
+                    {gt("Download JSON")}
                   </Button>
                 </>
               ) : undefined
@@ -664,18 +699,19 @@ function PullLinkedAction({
   readonly loading: boolean;
   readonly onPull: (environmentId: EnvironmentId) => Promise<void>;
 }) {
+  const gt = useGT();
   const allowed = useAtomValue(peerLinkEnvironment.exportTransfer.permissionAtom(environmentId));
   return (
     <SettingsRow
-      title={`Add environments from ${label}`}
-      description={allowed ? undefined : "Requires all standard-client permissions"}
+      title={gt("Add environments from {label}", { label })}
+      description={allowed ? undefined : gt("Requires all standard-client permissions")}
       control={
         <Button
           disabled={disabled || !allowed}
           aria-busy={loading}
           onClick={() => void onPull(environmentId)}
         >
-          {loading ? "Loading…" : "Review linked environments"}
+          {loading ? gt("Loading…") : gt("Review linked environments")}
         </Button>
       }
     />

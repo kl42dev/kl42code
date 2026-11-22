@@ -1,5 +1,6 @@
 import {
   authScopeRequiredResponse,
+  AuthAccessTokenType,
   AuthAccessWriteScope,
   AuthPeerDeviceShareScope,
   AuthStandardClientScopes,
@@ -22,6 +23,7 @@ import {
   mcpClientScopes,
 } from "@t3tools/contracts";
 import type { AuthEnvironmentScope, DpopFailureReason } from "@t3tools/contracts";
+import { TEAM_HOST_SUBJECT_TOKEN_TYPE } from "@t3tools/contracts/teamHostAccess";
 import { parseOAuthScope } from "@t3tools/shared/oauthScope";
 import { causeErrorTag } from "@t3tools/shared/observability";
 import * as Clock from "effect/Clock";
@@ -37,6 +39,8 @@ import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 
 import * as EnvironmentAuth from "./EnvironmentAuth.ts";
 import * as SessionStore from "./SessionStore.ts";
+import * as TeamHostAccess from "../cloud/TeamHostAccess.ts";
+import { redactTeamHostHttpResponse } from "../cloud/TeamHostView.ts";
 import { traceAuthenticatedRelayRequest, traceRelayRequest } from "../cloud/traceRelayRequest.ts";
 import { deriveAuthClientMetadata } from "./utils.ts";
 import { checkRequestDpopProof } from "./dpop.ts";
@@ -138,7 +142,7 @@ export function failEnvironmentScopeRequired(requiredScope: AuthEnvironmentScope
   );
 }
 
-function failEnvironmentOperationForbidden(reason: "current_session_revoke_not_allowed") {
+function failEnvironmentOperationForbidden(reason: EnvironmentOperationForbiddenError["reason"]) {
   return currentEnvironmentTraceId.pipe(
     Effect.flatMap((traceId) =>
       Effect.fail(
@@ -191,7 +195,11 @@ export const authenticateMediaRequest =
 
 export const failEnvironmentInternal =
   /* Request instrumentation already owns the span; keep this helper in that context. */
-  Effect.fnUntraced(function* (reason: EnvironmentInternalErrorReason, error?: unknown) {
+  Effect.fnUntraced(function* (
+    reason: EnvironmentInternalErrorReason,
+    error?: unknown,
+    detail?: string,
+  ) {
     const traceId = yield* currentEnvironmentTraceId;
     if (error !== undefined) {
       yield* Effect.logError("environment api operation failed", {
@@ -200,7 +208,12 @@ export const failEnvironmentInternal =
         cause: error,
       });
     }
-    return yield* new EnvironmentInternalError({ code: "internal_error", reason, traceId });
+    return yield* new EnvironmentInternalError({
+      code: "internal_error",
+      reason,
+      traceId,
+      ...(detail === undefined ? {} : { detail }),
+    });
   });
 
 // Plaintext LAN servers still need the cookie; TLS arrives through a proxy that sets X-Forwarded-Proto.
@@ -245,7 +258,8 @@ export const layerAuthenticatedAuth = Layer.effect(
   EnvironmentAuthenticatedAuth,
   Effect.gen(function* () {
     const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
-    return (httpEffect) =>
+    const sessions = yield* SessionStore.SessionStore;
+    return (httpEffect, { endpoint, group }) =>
       Effect.gen(function* () {
         const request = yield* HttpServerRequest.HttpServerRequest;
         const startTime = yield* Clock.currentTimeNanos;
@@ -267,6 +281,33 @@ export const layerAuthenticatedAuth = Layer.effect(
             scopes: new Set(session.scopes),
           }),
         );
+        if (session.teamHost !== undefined) {
+          yield* appendCredentialResponseHeaders;
+          if (!isTeamHostHttpEndpoint(group.identifier, endpoint.identifier, request)) {
+            return yield* failEnvironmentOperationForbidden("team_host_route_not_allowed");
+          }
+          const deadlineNanos = session.teamHost.deadlineNanos;
+          if (
+            !(yield* sessions.isTeamSessionActive(session.sessionId, deadlineNanos).pipe(
+              Effect.catchTags({
+                SessionCredentialVerificationError: (error) =>
+                  failEnvironmentInternal("internal_error", error),
+              }),
+            ))
+          ) {
+            return yield* failEnvironmentAuthInvalid("invalid_credential");
+          }
+          return yield* Effect.raceFirst(
+            handler.pipe(Effect.map(redactTeamHostHttpResponse)),
+            sessions.awaitInvalidation(session.sessionId, undefined, deadlineNanos).pipe(
+              Effect.andThen(failEnvironmentAuthInvalid("invalid_credential")),
+              Effect.catchTags({
+                SessionCredentialVerificationError: (error) =>
+                  failEnvironmentInternal("internal_error", error),
+              }),
+            ),
+          );
+        }
         return yield* session.subject === EnvironmentAuth.CLOUD_CONNECT_SUBJECT
           ? traceAuthenticatedRelayRequest(handler, { startTime, endTime })
           : handler;
@@ -274,12 +315,44 @@ export const layerAuthenticatedAuth = Layer.effect(
   }),
 );
 
+const teamHostOrchestrationReads = new Set<string>([
+  "shellSnapshot",
+  "threadSnapshot",
+  "threadBoundedSnapshot",
+  "threadHistoryPage",
+  "threadTranscript",
+] satisfies ReadonlyArray<keyof typeof EnvironmentHttpApi.groups.orchestration.endpoints>);
+
+function isTeamHostHttpEndpoint(
+  group: string,
+  endpoint: string,
+  request: HttpServerRequest.HttpServerRequest,
+) {
+  switch (group) {
+    case "orchestration":
+      return teamHostOrchestrationReads.has(endpoint);
+    case "projects":
+      return endpoint === "snapshot";
+    case "auth":
+      return (
+        endpoint === "webSocketTicketFor" &&
+        Option.exists(
+          requestUrl(request),
+          (url) => url.pathname === "/api/auth/websocket-ticket/rpc",
+        )
+      );
+    default:
+      return false;
+  }
+}
+
 export const layer = HttpApiBuilder.group(
   EnvironmentHttpApi,
   "auth",
   Effect.fnUntraced(function* (handlers) {
     const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
     const sessions = yield* SessionStore.SessionStore;
+    const teamHost = yield* TeamHostAccess.TeamHostAccess;
 
     return handlers
       .handle(
@@ -289,6 +362,7 @@ export const layer = HttpApiBuilder.group(
             yield* annotateEnvironmentRequest(args.endpoint.name);
             const request = yield* HttpServerRequest.HttpServerRequest;
             const result = yield* serverAuth.getSessionState(request);
+            if (result.teamHost !== undefined) yield* appendCredentialResponseHeaders;
             const credential = EnvironmentAuth.selectRequestCredential(
               request,
               sessions.cookieName,
@@ -374,6 +448,30 @@ export const layer = HttpApiBuilder.group(
           function* (args) {
             yield* annotateEnvironmentRequest(args.endpoint.name);
             const request = yield* HttpServerRequest.HttpServerRequest;
+            const client = deriveAuthClientMetadata({
+              request,
+              presented: {
+                ...(args.payload.client_label ? { label: args.payload.client_label } : {}),
+                ...(args.payload.client_device_type
+                  ? { deviceType: args.payload.client_device_type }
+                  : {}),
+                ...(args.payload.client_os ? { os: args.payload.client_os } : {}),
+              },
+            });
+            if (args.payload.subject_token_type === TEAM_HOST_SUBJECT_TOKEN_TYPE) {
+              yield* appendCredentialResponseHeaders;
+              if (args.payload.scope !== undefined)
+                return yield* failEnvironmentInvalidRequest("invalid_scope");
+              return yield* teamHost
+                .exchangeAssertion({ assertion: args.payload.subject_token, request, client })
+                .pipe(
+                  Effect.tapError((error) =>
+                    EnvironmentAuth.isServerAuthCredentialError(error)
+                      ? appendDpopChallengeHeader
+                      : Effect.void,
+                  ),
+                );
+            }
             const requestedScopes =
               args.payload.scope === undefined
                 ? undefined
@@ -381,8 +479,7 @@ export const layer = HttpApiBuilder.group(
             if (requestedScopes === null || requestedScopes?.length === 0) {
               return yield* failEnvironmentInvalidRequest("invalid_scope");
             }
-            // Not recorded: a replayer also holds the subject token and could sign its own proof.
-            // Recording would let anyone write replay state to disk.
+            // Bootstrap exchanges leave the proof unrecorded because its key is not always trusted.
             const proof = args.headers.dpop
               ? yield* checkRequestDpopProof({ request }).pipe(
                   Effect.catchIf(EnvironmentAuth.isServerAuthCredentialError, (error) =>
@@ -401,19 +498,24 @@ export const layer = HttpApiBuilder.group(
                 )
               : undefined;
             yield* appendCredentialResponseHeaders;
+            if (args.payload.subject_token_type === AuthAccessTokenType) {
+              if (requestedScopes !== undefined) {
+                return yield* failEnvironmentInvalidRequest("invalid_scope");
+              }
+              if (!proof) {
+                yield* appendDpopChallengeHeader;
+                return yield* failEnvironmentAuthInvalid("invalid_credential");
+              }
+              return yield* serverAuth.renewAccessToken(
+                args.payload.subject_token,
+                proof.thumbprint,
+                proof.consume,
+              );
+            }
             return yield* serverAuth.exchangeBootstrapCredentialForAccessToken(
               args.payload.subject_token,
               requestedScopes,
-              deriveAuthClientMetadata({
-                request,
-                presented: {
-                  ...(args.payload.client_label ? { label: args.payload.client_label } : {}),
-                  ...(args.payload.client_device_type
-                    ? { deviceType: args.payload.client_device_type }
-                    : {}),
-                  ...(args.payload.client_os ? { os: args.payload.client_os } : {}),
-                },
-              }),
+              client,
               proof ? { proofKeyThumbprint: proof.thumbprint } : undefined,
             );
           },
@@ -454,6 +556,10 @@ export const layer = HttpApiBuilder.group(
             yield* appendCredentialResponseHeaders;
             return yield* serverAuth.issueWebSocketTicket(session);
           },
+          Effect.catchTags({
+            ServerAuthInvalidCredentialError: () =>
+              failEnvironmentAuthInvalid("invalid_credential"),
+          }),
           Effect.catchIf(EnvironmentAuth.isServerAuthInternalError, (error) =>
             failEnvironmentInternal("websocket_ticket_issuance_failed", error),
           ),
@@ -468,6 +574,10 @@ export const layer = HttpApiBuilder.group(
             yield* appendCredentialResponseHeaders;
             return yield* serverAuth.issueWebSocketTicket(session, { use: args.params.use });
           },
+          Effect.catchTags({
+            ServerAuthInvalidCredentialError: () =>
+              failEnvironmentAuthInvalid("invalid_credential"),
+          }),
           Effect.catchIf(EnvironmentAuth.isServerAuthInternalError, (error) =>
             failEnvironmentInternal("websocket_ticket_issuance_failed", error),
           ),

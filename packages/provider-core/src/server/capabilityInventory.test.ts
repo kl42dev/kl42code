@@ -1,0 +1,71 @@
+import { it } from "@effect/vitest";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import { describe, expect } from "vite-plus/test";
+import {
+  configuredCapabilityEntries,
+  codexConfigInventory,
+  readCapabilityMetadata,
+} from "./capabilityInventory.ts";
+
+describe("redacted capability metadata", () => {
+  it("keeps only bounded names and fixed state from untrusted config", () => {
+    const entries = configuredCapabilityEntries(
+      {
+        safe: { command: "secret-command", env: { TOKEN: "secret" }, url: "https://secret" },
+        disabled: { enabled: false },
+        "https://host/?token=secret": {},
+        "bad\nname": {},
+        ["x".repeat(200)]: {},
+      },
+      "project",
+    );
+    expect(entries).toEqual([
+      { name: "safe", state: "configured", scope: "project" },
+      { name: "disabled", state: "configured", scope: "project", enabled: false },
+    ]);
+    expect(JSON.stringify(entries)).not.toContain("secret");
+  });
+
+  it("distinguishes authoritative empty config from absent or unsupported inventory", () => {
+    expect(codexConfigInventory({}, "2026-11-20T00:00:00.000Z").mcp.coverage).toBe("complete");
+    expect(codexConfigInventory({}, "2026-11-20T00:00:00.000Z").mcp.entries).toEqual([]);
+    expect(codexConfigInventory({}, "2026-11-20T00:00:00.000Z").plugins.coverage).toBe("unknown");
+  });
+});
+
+it.effect("bounds metadata reads and never follows file symlinks or returns private fields", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const root = yield* fs.makeTempDirectoryScoped();
+    const file = `${root}/settings.json`;
+    yield* fs.writeFileString(
+      file,
+      JSON.stringify({
+        name: "fixture",
+        enabledPlugins: { safe: true },
+        mcpServers: {
+          connector: {
+            url: "https://private.invalid",
+            env: { TOKEN: "private-env" },
+            headers: { Authorization: "private-header" },
+          },
+        },
+        unrelated: "private-other",
+      }),
+    );
+    const result = yield* readCapabilityMetadata(file);
+    expect(JSON.stringify(result)).not.toContain("private");
+    expect(result?.name).toBe("fixture");
+    expect(result?.enabledPlugins).toEqual({ safe: true });
+    expect(result?.mcpServers).toEqual({ connector: {} });
+    yield* fs.symlink(file, `${root}/link.json`);
+    expect(yield* readCapabilityMetadata(`${root}/link.json`)).toBeUndefined();
+    yield* fs.writeFileString(`${root}/huge.json`, "x".repeat(256 * 1024 + 1));
+    expect(yield* readCapabilityMetadata(`${root}/huge.json`)).toBeUndefined();
+    expect(yield* readCapabilityMetadata(`${root}/missing.json`)).toBeUndefined();
+    yield* fs.writeFileString(file, "{ /* malformed */ }");
+    expect(yield* readCapabilityMetadata(file)).toBeUndefined();
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);

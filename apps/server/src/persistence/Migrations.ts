@@ -106,6 +106,14 @@ import Migration0095 from "./Migrations/095_TurnItemInlineWorkOutput.ts";
 import Migration0096 from "./Migrations/096_RepairStaleTitleRegeneration.ts";
 import Migration0097 from "./Migrations/097_IssueTrackerBindings.ts";
 import Migration0098 from "./Migrations/098_ActiveShellIndexIndexes.ts";
+import Migration0099 from "./Migrations/099_AuthTeamHostAccess.ts";
+import Migration0106 from "./Migrations/106_BackgroundRecoveryIndexes.ts";
+import Migration0107 from "./Migrations/107_TurnStartReadIndexes.ts";
+import Migration0108 from "./Migrations/108_DelegatedTaskReadIndexes.ts";
+import Migration0109 from "./Migrations/109_ThreadItemCounts.ts";
+import Migration0110 from "./Migrations/110_IssueTrackerAdditionalScopes.ts";
+import Migration0111 from "./Migrations/111_ProjectionProjectsTrackedFolders.ts";
+import Migration0112 from "./Migrations/112_TaskFolders.ts";
 
 const migrationEntries = [
   [1, "OrchestrationEvents", Migration0001],
@@ -207,6 +215,15 @@ const migrationEntries = [
   [96, "RepairStaleTitleRegeneration", Migration0096],
   [97, "IssueTrackerBindings", Migration0097],
   [98, "ActiveShellIndexIndexes", Migration0098],
+  [99, "AuthTeamHostAccess", Migration0099],
+  // WS shipped its own 099. Upstream ids from 099 onward are stored with a +7 offset.
+  [106, "BackgroundRecoveryIndexes", Migration0106],
+  [107, "TurnStartReadIndexes", Migration0107],
+  [108, "DelegatedTaskReadIndexes", Migration0108],
+  [109, "ThreadItemCounts", Migration0109],
+  [110, "IssueTrackerAdditionalScopes", Migration0110],
+  [111, "ProjectionProjectsTrackedFolders", Migration0111],
+  [112, "TaskFolders", Migration0112],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

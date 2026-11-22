@@ -27,6 +27,38 @@ model. DPoP binds a token to a client's proof key; an invalid proof must fail
 rather than fall back to bearer authentication. The OAuth token-exchange
 vocabulary gives these grants a familiar meaning.
 
+A device that exchanges a plain pairing link with a DPoP proof gets a one-hour
+token on a session that renews: presenting the token, even expired, with a
+proof from the same key moves the session's expiry 30 days out and returns a
+fresh token for the same session. The session itself must still be unexpired
+and unrevoked, so a device idle past the window pairs again. Renewal stays in place rather than issuing a
+successor, so live sockets keep their session, Sharing & access shows one row
+per device for its whole renewal window, and one revoke ends it. T3 Connect,
+CLI and desktop sessions never renew, so unlinking Connect or rotating
+their credential still cuts a device off.
+
+A [peer link](remote.md#peer-links)'s session renews on use instead: its
+bearer token is never reissued, so the session row alone holds its deadline and
+the token's own expiry is ignored. Authenticating a call from it moves the
+row 30 days out, at most once a day so a busy link does not write on every
+call. Only an unexpired, unrevoked row moves, so an idle link still ends after
+30 days and a revoke is final. Other MCP clients keep the fixed 30 days their
+token carries.
+
+### Direct team access
+
+A host administrator can enroll one environment with a self-hosted WS Connect relay. The host pins
+the relay signing key and the client's HTTPS origins. The relay signs a single-use assertion for an
+explicit member grant and the member's DPoP key. The host exchanges it for an environment session
+with a fixed lease of at most five minutes. A fresh lease requires a fresh grant decision at the
+relay. Removing the enrollment on the host revokes its sessions locally.
+
+Viewer is the default enrollment ceiling and grants environment-wide project and thread viewing.
+An administrator who explicitly raises the ceiling to Trusted Operator can grant agent execution
+and approvals. Trust those members with the T3 process account's OS privileges. Agent execution can
+use those privileges to acquire lasting access independently, even though the team token itself
+cannot issue credentials. Revocation closes the team connection. Committed agent work continues.
+
 ### Guest links are not sessions
 
 A [guest link](../user/guest-links.md) gives one browser read access to one
@@ -59,7 +91,10 @@ The result is an ordinary session with subject `mcp-client`. A read-only
 grant holds `orchestration:read` alone. On `/mcp` it passes only tools
 declared as reads in [McpToolAccess](../../apps/server/src/mcp/McpToolAccess.ts),
 where every tool must declare who may call it to compile. Any other grant adds
-`orchestration:operate` and a signed ceiling. Only `/mcp` accepts these sessions. Every other HTTP and WebSocket
+`orchestration:operate` and a signed ceiling. Only `/mcp` accepts these sessions, and for a
+[peer link](remote.md#peer-links)'s session alone the thread routes in
+[linkThreadHttp](../../apps/server/src/peer/linkThreadHttp.ts), which only read, and the
+client pairing described below. Every other HTTP and WebSocket
 path rejects that subject, because the RPC surface would let the agent act
 above its ceiling. Inside MCP the credential sets the limits and tool
 parameters only pick targets; see
@@ -70,6 +105,17 @@ act as one, such as `request_secret` or `delegate_task`. Hiding is only
 discovery: the handlers still refuse such a call with
 `thread_credential_required`. A secret card belongs to a thread's run, so an
 outside agent that needs a secret starts a thread and lets that agent ask.
+
+A full-access [peer link](../../apps/server/src/peer/PeerClientPairing.ts) may
+mint a one-time pairing for a client of the environment that holds it. Its
+agents already run as this machine's user and could run `t3 auth pairing create`,
+so this adds no authority; a narrower link would gain some, so it is refused
+here, on the linked side, whatever the linking side sent. The pairing carries
+the client's scopes on the linking environment intersected with a normal
+pairing's. A person starts it: the linking environment exposes it as a WebSocket
+RPC behind `access:write`, and the linked side as an HTTP route that accepts only
+a link's session. It is not an MCP tool, because a tool is reachable by whatever
+holds a thread credential, and hiding one from tool listings is only discovery.
 
 Issuer and resource URLs come from the request's Host and
 `X-Forwarded-Proto`, so one server answers over loopback, Tailscale Serve and a
