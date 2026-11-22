@@ -1,6 +1,5 @@
 import { AuthPreviewOperateScope, type EnvironmentId } from "@t3tools/contracts";
 import type { AnyRouter } from "@tanstack/react-router";
-import { chatDestinationUnavailableTitle } from "@t3tools/client-runtime/state/chat-mode";
 import { msg } from "gt-react";
 
 import { stackedThreadToast, toastManager } from "~/components/ui/toast";
@@ -17,7 +16,7 @@ import {
   readLastUsedProjectKey,
   resolveDefaultProjectRef,
 } from "../hooks/useHandleNewThread";
-import { getSidebarMode, resolveCurrentWebChatEnvironment } from "../hooks/useChatMode";
+import { newThreadActionForSidebarMode, requestWebNewChat } from "../hooks/useChatMode";
 import { createScratchProjectActions } from "../hooks/useScratchProject";
 import { getClientSettings } from "../hooks/useSettings";
 import { startNewThreadFromContext } from "../lib/chatThreadActions";
@@ -115,44 +114,8 @@ export function installChatRouteCommands(router: AnyRouter): () => void {
     event.stopPropagation();
   };
 
-  const startNewChatFromShortcut: CommandHandler = (event) => {
-    claim(event);
-    const resolution = resolveCurrentWebChatEnvironment();
-    if (resolution.status === "ready") {
-      void scratch.startScratchThread(resolution.primary.environmentId);
-      return;
-    }
-    if (resolution.status !== "none") {
-      if (resolution.alternatives.length > 0) {
-        openCommandPalette({ open: "new-chat" });
-        return;
-      }
-      toastManager.add(
-        stackedThreadToast({
-          type: "warning",
-          title: chatDestinationUnavailableTitle(resolution, m),
-          description: m(msg("No other environment offering Chat is connected.")),
-        }),
-      );
-      return;
-    }
-    toastManager.add(
-      stackedThreadToast({
-        type: "warning",
-        title: m(msg("No environment offers Chat")),
-        description: m(
-          msg("Connect an environment with Offer Chat enabled in Settings to start a chat."),
-        ),
-      }),
-    );
-  };
-
-  const startNewLocal: CommandHandler = (event) => {
-    if (getSidebarMode() === "chat") {
-      startNewChatFromShortcut(event);
-      return;
-    }
-    claim(event);
+  const startNewChat = () => void requestWebNewChat(scratch.startScratchThread);
+  const startNewCodeThread = () => {
     // With no current or open project, such as when every project is archived, pick one.
     void startNewThreadFromContext(readThreadContext()).then((started) => {
       if (!started) openCommandPalette({ open: "new-thread-in" });
@@ -176,7 +139,10 @@ export function installChatRouteCommands(router: AnyRouter): () => void {
 
   return registerCommands(
     {
-      "chat.newLocal": startNewLocal,
+      "chat.newLocal": (event) => {
+        claim(event);
+        newThreadActionForSidebarMode(startNewCodeThread, startNewChat)();
+      },
       "chat.newWithoutProject": (event) => {
         const { activeThread, activeDraftThread } = readThreadContext();
         const environmentId = scratch.scratchEnvironmentId(
@@ -187,23 +153,21 @@ export function installChatRouteCommands(router: AnyRouter): () => void {
         void scratch.startScratchThread(environmentId);
       },
       "chat.new": (event) => {
-        if (getSidebarMode() === "chat") {
-          startNewChatFromShortcut(event);
-          return;
-        }
-        const groups = readProjectGroups();
-        if (
-          !shouldCreateNewThreadInCurrentProject(
-            false,
-            groups.filter((group) => !group.archived).length,
-            groups.length,
-          )
-        ) {
-          claim(event);
-          openCommandPalette({ open: "new-thread-in" });
-          return;
-        }
-        startNewLocal(event);
+        claim(event);
+        newThreadActionForSidebarMode(() => {
+          const groups = readProjectGroups();
+          if (
+            shouldCreateNewThreadInCurrentProject(
+              false,
+              groups.filter((group) => !group.archived).length,
+              groups.length,
+            )
+          ) {
+            startNewCodeThread();
+          } else {
+            openCommandPalette({ open: "new-thread-in" });
+          }
+        }, startNewChat)();
       },
       "preview.toggle": (event) => {
         claim(event);

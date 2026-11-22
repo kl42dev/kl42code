@@ -67,6 +67,7 @@ import { recordPromptSent } from "../GitHubStarPrompt";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import { writeTextToClipboard } from "~/hooks/useCopyToClipboard";
 import { newMessageId, newThreadId } from "~/lib/utils";
+import { getSidebarMode, newThreadActionForSidebarMode } from "../../hooks/useChatMode";
 import { useNewThreadHandler } from "../../hooks/useHandleNewThread";
 import { buildThreadRouteParams } from "../../threadRoutes";
 import {
@@ -281,6 +282,7 @@ interface ComposerSendInput {
   /** Refuses `/side` with this reason and keeps the draft. */
   readonly sideChatDisabledReason: string | null;
   readonly handleNewThreadInActiveProject: () => void;
+  readonly handleNewChat: () => void;
   readonly persistThreadSettingsForNextTurn: (input: {
     threadId: ThreadId;
     createdAt: string;
@@ -372,6 +374,7 @@ export function useComposerSend(input: ComposerSendInput) {
     onSideChat,
     sideChatDisabledReason,
     handleNewThreadInActiveProject,
+    handleNewChat,
     persistThreadSettingsForNextTurn,
     linkCheckoutPullRequest,
     releaseSentInteractionMode,
@@ -1281,13 +1284,19 @@ export function useComposerSend(input: ComposerSendInput) {
         return;
       }
     }
+    const openNewAfterSend = newThreadActionForSidebarMode(
+      handleNewThreadInActiveProject,
+      handleNewChat,
+    );
+    const opensBackgroundDraft =
+      submissionIntent === "background" && isLocalDraftThread && getSidebarMode() !== "chat";
     if (sendQueuesBehindSetup) {
       setSetupQueueSendThreadKey(activeThreadKey);
     } else {
       beginLocalDispatch({
         preparingWorktree: multipleModelSelections !== null || Boolean(baseBranchForWorktree),
         submissionIntent:
-          submissionIntent === "background" && !isLocalDraftThread
+          submissionIntent === "background" && !opensBackgroundDraft
             ? "foreground"
             : submissionIntent,
       });
@@ -1476,10 +1485,9 @@ export function useComposerSend(input: ComposerSendInput) {
                 : {}),
             }
           : undefined;
-      const backgroundThreadRef =
-        submissionIntent === "background" && isLocalDraftThread
-          ? scopeThreadRef(environmentId, threadIdForSend)
-          : null;
+      const backgroundThreadRef = opensBackgroundDraft
+        ? scopeThreadRef(environmentId, threadIdForSend)
+        : null;
       // Read the live session, not the render snapshot: the draft is finalized away once the
       // thread exists.
       const checkoutPullRequestUrl = isLocalDraftThread
@@ -1584,7 +1592,7 @@ export function useComposerSend(input: ComposerSendInput) {
           submissionIntent === "background" &&
           currentRouteThreadKeyRef.current === routeThreadKey
         ) {
-          handleNewThreadInActiveProject();
+          openNewAfterSend();
         }
         void recordPromptSent(environmentId);
       }

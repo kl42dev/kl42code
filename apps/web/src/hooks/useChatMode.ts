@@ -12,6 +12,8 @@ import {
   type SidebarRouteSyncState,
 } from "@t3tools/client-runtime/state/chat-mode";
 import type { EnvironmentId, SidebarMode } from "@t3tools/contracts";
+import { msg } from "gt-react";
+import { openCommandPalette } from "../commandPaletteBus";
 
 import { stackedThreadToast, toastManager } from "~/components/ui/toast";
 import { m } from "~/i18n/messages";
@@ -151,7 +153,7 @@ function buildChatEnvironmentCandidates(
   }));
 }
 
-export function useChatEnvironments() {
+export function useChatEnvironments(chosenPrimary?: WebChatEnvironmentCandidate | null) {
   const { environments } = useEnvironments();
   const primaryEnvironmentId = useAtomValue(localEnvironmentIdAtom);
   const lastKnownOfferChat = useAtomValue(lastKnownOfferChatAtom);
@@ -163,6 +165,7 @@ export function useChatEnvironments() {
     environments: candidates,
     configuredPrimaryChatEnvironmentId,
     clientPrimaryEnvironmentId: primaryEnvironmentId,
+    chosenPrimary: chosenPrimary ?? null,
   });
   const selectableEnvironments = selectablePrimaryChatEnvironments(candidates);
   const showEnvironmentBadge = shouldShowChatEnvironmentBadge(candidates);
@@ -179,7 +182,7 @@ export function useChatEnvironments() {
   };
 }
 
-export function resolveCurrentWebChatEnvironment(
+function resolveCurrentWebChatEnvironment(
   chosenPrimary: WebChatEnvironmentCandidate | null = null,
 ): PrimaryChatEnvironmentResolution<WebChatEnvironmentCandidate> {
   const candidates = buildChatEnvironmentCandidates(
@@ -194,57 +197,59 @@ export function resolveCurrentWebChatEnvironment(
   });
 }
 
-export type NewChatRequestResult =
-  | { readonly started: true }
-  | {
-      readonly started: false;
-      readonly resolution: Extract<
-        PrimaryChatEnvironmentResolution<WebChatEnvironmentCandidate>,
-        {
-          readonly status:
-            | "primary-offline"
-            | "primary-chat-disabled"
-            | "primary-unavailable"
-            | "none";
-        }
-      >;
-    };
+export type UnavailableWebChatDestination = Exclude<
+  PrimaryChatEnvironmentResolution<WebChatEnvironmentCandidate>,
+  { readonly status: "ready" }
+>;
 
-export function useStartChat() {
-  const chatEnvironments = useChatEnvironments();
+function promptForWebChatDestination(resolution: UnavailableWebChatDestination): void {
+  if (resolution.primary !== null && resolution.alternatives.length > 0) {
+    openCommandPalette({ open: "new-chat", chatPrimary: resolution.primary });
+    return;
+  }
+  toastManager.add(
+    stackedThreadToast({
+      type: "warning",
+      title: chatDestinationUnavailableTitle(resolution, m),
+      description:
+        resolution.status === "none"
+          ? m(msg("Connect an environment with Offer Chat enabled in Settings to start a chat."))
+          : m(msg("No other environment offering Chat is connected.")),
+    }),
+  );
+}
+
+interface RequestNewChatOptions {
+  readonly chosenPrimary?: WebChatEnvironmentCandidate | null;
+  readonly onUnavailable?: (resolution: UnavailableWebChatDestination) => void;
+}
+
+export async function requestWebNewChat(
+  startScratchThread: (environmentId: EnvironmentId) => Promise<void>,
+  options: RequestNewChatOptions = {},
+): Promise<boolean> {
+  const resolution = resolveCurrentWebChatEnvironment(options.chosenPrimary);
+  if (resolution.status !== "ready") {
+    (options.onUnavailable ?? promptForWebChatDestination)(resolution);
+    return false;
+  }
+  setWindowSidebarMode("chat");
+  await startScratchThread(resolution.primary.environmentId);
+  return true;
+}
+
+/** Dispatches generic New actions according to the window's view at activation. */
+export function newThreadActionForSidebarMode<T>(startCode: () => T, startChat: () => T): () => T {
+  return getSidebarMode() === "chat" ? startChat : startCode;
+}
+
+export function useStartChat(chosenPrimary?: WebChatEnvironmentCandidate) {
+  const chatEnvironments = useChatEnvironments(chosenPrimary);
   const { startScratchThread } = useScratchProject();
-
-  const startChatOnEnvironment = async (environmentId: EnvironmentId) => {
-    const chosen = chatEnvironments.candidates.find(
-      (entry) => entry.environmentId === environmentId,
-    );
-    if (!chosen) return;
-    const resolution = resolveCurrentWebChatEnvironment(chosen);
-    if (resolution.status !== "ready") {
-      toastManager.add(
-        stackedThreadToast({
-          type: "warning",
-          title: chatDestinationUnavailableTitle(resolution, m),
-        }),
-      );
-      return;
-    }
-    setWindowSidebarMode("chat");
-    await startScratchThread(environmentId);
-  };
-
-  const requestNewChat = async (): Promise<NewChatRequestResult> => {
-    const resolution = resolveCurrentWebChatEnvironment(chatEnvironments.primaryResolution.primary);
-    if (resolution.status !== "ready") return { started: false, resolution };
-
-    setWindowSidebarMode("chat");
-    await startScratchThread(resolution.primary.environmentId);
-    return { started: true };
-  };
-
-  return {
-    ...chatEnvironments,
-    startChatOnEnvironment,
-    requestNewChat,
-  };
+  const requestNewChat = (options: RequestNewChatOptions = {}) =>
+    requestWebNewChat(startScratchThread, {
+      chosenPrimary: chatEnvironments.primaryResolution.primary,
+      ...options,
+    });
+  return { ...chatEnvironments, requestNewChat };
 }

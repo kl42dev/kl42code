@@ -17,7 +17,10 @@ import {
 } from "lucide-react";
 import type { KeyboardEvent as ReactKeyboardEvent, RefObject } from "react";
 
-import type { WebChatEnvironmentCandidate } from "~/hooks/useChatMode";
+import type {
+  UnavailableWebChatDestination,
+  WebChatEnvironmentCandidate,
+} from "~/hooks/useChatMode";
 import { cn } from "~/lib/utils";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import { Button } from "../ui/button";
@@ -45,8 +48,8 @@ export interface SidebarChatHeaderProps {
   onSelectPrimaryEnvironment: (environmentId: EnvironmentId | null) => void;
   onOpenChatSettings: () => void;
   onNewChat: () => void;
-  onStartChatOnEnvironment: (environmentId: EnvironmentId) => void;
-  offlinePromptOpen: boolean;
+  onStartChatOnEnvironment: (environment: WebChatEnvironmentCandidate) => void;
+  unavailableDestination: UnavailableWebChatDestination | null;
   onDismissOfflinePrompt: () => void;
   searchInputRef: RefObject<HTMLInputElement | null>;
   searchQuery: string;
@@ -70,7 +73,7 @@ export function SidebarChatHeader({
   onOpenChatSettings,
   onNewChat,
   onStartChatOnEnvironment,
-  offlinePromptOpen,
+  unavailableDestination,
   onDismissOfflinePrompt,
   searchInputRef,
   searchQuery,
@@ -277,10 +280,7 @@ export function SidebarChatHeader({
         </div>
       ) : null}
 
-      {offlinePromptOpen &&
-      (primaryResolution.status === "primary-offline" ||
-        primaryResolution.status === "primary-chat-disabled" ||
-        primaryResolution.status === "primary-unavailable") ? (
+      {unavailableDestination ? (
         <div
           role="alert"
           className="mx-1 flex flex-col gap-2 rounded-md border border-border bg-card p-2.5 text-xs"
@@ -289,26 +289,28 @@ export function SidebarChatHeader({
             <div className="flex items-start gap-1.5 min-w-0">
               <AlertCircleIcon className="mt-0.5 size-3.5 shrink-0 text-warning-foreground" />
               <p className="text-foreground">
-                {primaryResolution.status === "primary-chat-disabled"
-                  ? primaryResolution.alternatives.length > 0
-                    ? gt(
-                        "{environment} no longer offers Chat. Start a new chat on another environment:",
-                        { environment: primaryResolution.primary.label },
-                      )
-                    : gt(
-                        "{environment} no longer offers Chat and no other environment offering Chat is connected.",
-                        { environment: primaryResolution.primary.label },
-                      )
-                  : primaryResolution.status === "primary-unavailable"
-                    ? unavailableTitle
-                    : primaryResolution.alternatives.length > 0
-                      ? gt("{environment} is offline. Start a new chat on another environment:", {
-                          environment: primaryResolution.primary.label,
-                        })
+                {unavailableDestination.status === "none"
+                  ? chatDestinationUnavailableTitle(unavailableDestination, messages)
+                  : unavailableDestination.status === "primary-chat-disabled"
+                    ? unavailableDestination.alternatives.length > 0
+                      ? gt(
+                          "{environment} no longer offers Chat. Start a new chat on another environment:",
+                          { environment: unavailableDestination.primary.label },
+                        )
                       : gt(
-                          "{environment} is offline and no other environment offering Chat is connected.",
-                          { environment: primaryResolution.primary.label },
-                        )}
+                          "{environment} no longer offers Chat and no other environment offering Chat is connected.",
+                          { environment: unavailableDestination.primary.label },
+                        )
+                    : unavailableDestination.status === "primary-unavailable"
+                      ? chatDestinationUnavailableTitle(unavailableDestination, messages)
+                      : unavailableDestination.alternatives.length > 0
+                        ? gt("{environment} is offline. Start a new chat on another environment:", {
+                            environment: unavailableDestination.primary.label,
+                          })
+                        : gt(
+                            "{environment} is offline and no other environment offering Chat is connected.",
+                            { environment: unavailableDestination.primary.label },
+                          )}
               </p>
             </div>
             <Button
@@ -321,9 +323,9 @@ export function SidebarChatHeader({
               <XIcon className="size-3" />
             </Button>
           </div>
-          {primaryResolution.alternatives.length > 0 ? (
+          {unavailableDestination.alternatives.length > 0 ? (
             <div className="flex flex-wrap gap-1.5">
-              {primaryResolution.alternatives.map((alternative) => (
+              {unavailableDestination.alternatives.map((alternative) => (
                 <Button
                   key={alternative.environmentId}
                   type="button"
@@ -331,7 +333,7 @@ export function SidebarChatHeader({
                   variant="outline"
                   onClick={() => {
                     onDismissOfflinePrompt();
-                    onStartChatOnEnvironment(alternative.environmentId);
+                    onStartChatOnEnvironment(alternative);
                   }}
                 >
                   <EnvironmentMachineIcon

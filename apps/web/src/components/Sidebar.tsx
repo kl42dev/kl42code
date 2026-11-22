@@ -298,7 +298,14 @@ import {
   type ChatDateGroup,
   type ChatThreadClassificationContext,
 } from "@t3tools/client-runtime/state/chat-mode";
-import { useSidebarMode, useStartChat, useSyncSidebarModeForRoute } from "../hooks/useChatMode";
+import {
+  getSidebarMode,
+  useSidebarMode,
+  useStartChat,
+  useSyncSidebarModeForRoute,
+  type UnavailableWebChatDestination,
+  type WebChatEnvironmentCandidate,
+} from "../hooks/useChatMode";
 import { SidebarChatHeader } from "./sidebar/SidebarChatHeader";
 import { SidebarChromeFooter, SidebarChromeHeader } from "./sidebar/SidebarChrome";
 import { SidebarHeaderIconButton, SidebarThreadHeader } from "./sidebar/SidebarThreadHeader";
@@ -1189,14 +1196,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     configuredPrimaryChatEnvironmentId,
     setPrimaryChatEnvironmentId,
     requestNewChat,
-    startChatOnEnvironment,
   } = useStartChat();
-  const [chatOfflinePromptOpen, setChatOfflinePromptOpen] = useState(false);
-  const showChatOfflinePrompt =
-    chatOfflinePromptOpen &&
-    (chatPrimaryResolution.status === "primary-offline" ||
-      chatPrimaryResolution.status === "primary-chat-disabled" ||
-      chatPrimaryResolution.status === "primary-unavailable");
+  const [chatOfflinePrompt, setChatOfflinePrompt] = useState<UnavailableWebChatDestination | null>(
+    null,
+  );
   const {
     projects,
     serverConfigs,
@@ -2108,7 +2111,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     const nextThread = nextCardKey ? threadByKeyRef.current.get(nextCardKey) : null;
     return nextThread
       ? () => navigateToThread(scopeThreadRef(nextThread.environmentId, nextThread.id))
-      : shell
+      : shell && getSidebarMode() !== "chat"
         ? () => void handleNewThread(scopeProjectRef(shell.environmentId, shell.projectId))
         : () => void router.navigate({ to: "/" });
   };
@@ -3196,7 +3199,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                   threadRef.environmentId,
                   AuthOrchestrationOperateScope,
                 ),
-                branch: thread.branch ?? null,
+                branch: isChatMode ? null : (thread.branch ?? null),
                 // An archived project is not a filter choice.
                 projectFilter:
                   threadProjectGroup && !threadProjectGroup.archived
@@ -3282,6 +3285,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               });
             return;
           case "new-thread-on-branch": {
+            if (getSidebarMode() === "chat") {
+              void requestNewChat();
+              return;
+            }
             const result = await settlePromise(() =>
               handleNewThread(scopeProjectRef(thread.environmentId, thread.projectId), {
                 branch: thread.branch,
@@ -3562,26 +3569,18 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     openCommandPalette({ open: "new-thread-in" });
   };
 
-  const handleNewChatClick = () => {
-    void requestNewChat().then((result) => {
-      if (result.started) {
-        setChatOfflinePromptOpen(false);
+  const startChatFromSidebar = (chosenPrimary?: WebChatEnvironmentCandidate) => {
+    void requestNewChat({
+      ...(chosenPrimary === undefined ? {} : { chosenPrimary }),
+      onUnavailable: setChatOfflinePrompt,
+    }).then((started) => {
+      if (started) {
+        setChatOfflinePrompt(null);
         if (isMobile) setOpenMobile(false);
-        return;
-      }
-      if (
-        result.resolution.status === "primary-offline" ||
-        result.resolution.status === "primary-chat-disabled" ||
-        result.resolution.status === "primary-unavailable"
-      ) {
-        setChatOfflinePromptOpen(true);
       }
     });
   };
-  const handleStartChatOnAlternative = (environmentId: EnvironmentId) => {
-    if (isMobile) setOpenMobile(false);
-    void startChatOnEnvironment(environmentId);
-  };
+  const handleNewChatClick = () => startChatFromSidebar();
   const handleOpenChatSettings = () => {
     if (isMobile) setOpenMobile(false);
     void router.navigate({ to: "/settings/chat" });
@@ -3609,9 +3608,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                 onSelectPrimaryEnvironment={setPrimaryChatEnvironmentId}
                 onOpenChatSettings={handleOpenChatSettings}
                 onNewChat={handleNewChatClick}
-                onStartChatOnEnvironment={handleStartChatOnAlternative}
-                offlinePromptOpen={showChatOfflinePrompt}
-                onDismissOfflinePrompt={() => setChatOfflinePromptOpen(false)}
+                onStartChatOnEnvironment={startChatFromSidebar}
+                unavailableDestination={chatOfflinePrompt}
+                onDismissOfflinePrompt={() => setChatOfflinePrompt(null)}
                 searchInputRef={threadSearchInputRef}
                 searchQuery={threadSearchQuery}
                 onSearchQueryChange={(value) => {

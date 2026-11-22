@@ -1,3 +1,4 @@
+import type { WebChatEnvironmentCandidate } from "../hooks/useChatMode";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import {
   foldSearchQuery,
@@ -80,7 +81,8 @@ export function browseInputEndPaddingClass(input: {
 export type SearchOverlayMode = "command" | "files" | "content";
 
 export type CommandPaletteOpenIntent =
-  | { readonly kind: "add-project" | "new-thread-in" | "new-chat" | "change-theme" }
+  | { readonly kind: "add-project" | "new-thread-in" | "change-theme" }
+  | { readonly kind: "new-chat"; readonly primary: WebChatEnvironmentCandidate | null }
   | {
       readonly kind: "search";
       readonly query: string;
@@ -108,7 +110,7 @@ export type CommandPaletteUiAction =
     }
   | { readonly _tag: "OpenAddProject" }
   | { readonly _tag: "OpenNewThreadIn" }
-  | { readonly _tag: "OpenNewChat" }
+  | { readonly _tag: "OpenNewChat"; readonly primary: WebChatEnvironmentCandidate | null }
   | { readonly _tag: "OpenChangeTheme" }
   | {
       readonly _tag: "OpenChildSearch";
@@ -166,7 +168,7 @@ export function reduceCommandPaletteUiState(
     case "OpenNewThreadIn":
       return openWithIntent({ kind: "new-thread-in" });
     case "OpenNewChat":
-      return openWithIntent({ kind: "new-chat" });
+      return openWithIntent({ kind: "new-chat", primary: action.primary });
     case "OpenChangeTheme":
       return openWithIntent({ kind: "change-theme" });
   }

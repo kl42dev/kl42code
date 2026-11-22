@@ -1,3 +1,5 @@
+import { newThreadActionForSidebarMode, requestWebNewChat } from "../hooks/useChatMode";
+import { useScratchProject } from "../hooks/useScratchProject";
 import { m } from "../i18n/messages";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { useGT, useMessages } from "gt-react";
@@ -1203,7 +1205,11 @@ export default function ChatView(props: ChatViewProps) {
   const handleNewThreadInActiveProject = () => {
     startNewThreadForProject(activeProjectRef, handleNewThread);
   };
-  const handleNewThreadInActiveProjectStable = useStableCallback(handleNewThreadInActiveProject);
+  const { startScratchThread } = useScratchProject();
+  const handleNewChat = () => void requestWebNewChat(startScratchThread);
+  const handleNewThreadInActiveProjectStable = useStableCallback(() =>
+    newThreadActionForSidebarMode(handleNewThreadInActiveProject, handleNewChat)(),
+  );
   const projectGroupingSettings = selectProjectGroupingSettings(settings);
   const activeDraftLogicalProjectKey =
     !isServerThread && activeProject
@@ -3143,6 +3149,7 @@ export default function ChatView(props: ChatViewProps) {
     onSideChat: sideChat.available ? sendSideChatStable : undefined,
     sideChatDisabledReason,
     handleNewThreadInActiveProject,
+    handleNewChat,
     persistThreadSettingsForNextTurn,
     linkCheckoutPullRequest,
     releaseSentInteractionMode: releaseComposerInteractionMode,

@@ -131,13 +131,19 @@ describe("new thread commands", () => {
     } as unknown as KeyboardEvent;
 
     commands["chat.new"]!(event);
-    expect(openPicker).toHaveBeenCalledWith({ open: "new-chat" });
+    expect(openPicker).toHaveBeenCalledWith({
+      open: "new-chat",
+      chatPrimary: expect.objectContaining({ environmentId: envPrimary }),
+    });
     expect(startLocal).not.toHaveBeenCalled();
     expect(startScratchThread).not.toHaveBeenCalled();
 
     openPicker.mockClear();
     commands["chat.newLocal"]!(event);
-    expect(openPicker).toHaveBeenCalledWith({ open: "new-chat" });
+    expect(openPicker).toHaveBeenCalledWith({
+      open: "new-chat",
+      chatPrimary: expect.objectContaining({ environmentId: envPrimary }),
+    });
     expect(startLocal).not.toHaveBeenCalled();
     expect(startScratchThread).not.toHaveBeenCalled();
 

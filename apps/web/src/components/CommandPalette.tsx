@@ -492,7 +492,9 @@ function OpenCommandPaletteDialog(props: {
   });
   const { scratchEnvironmentId, scratchWorkspaceRootFor, startScratchThread } = useScratchProject();
   const [sidebarMode] = useSidebarMode();
-  const { primaryResolution: chatPrimaryResolution, startChatOnEnvironment } = useStartChat();
+  const { primaryResolution: chatPrimaryResolution, requestNewChat } = useStartChat(
+    props.openIntent?.kind === "new-chat" ? (props.openIntent.primary ?? undefined) : undefined,
+  );
   const startTriage = useStartTriage();
   const lookupRepository = useAtomQueryRunner(sourceControlEnvironment.repository, {
     reportFailure: false,
@@ -1367,7 +1369,7 @@ function OpenCommandPaletteDialog(props: {
       actionItems.push({
         kind: "action",
         value: "action:new-thread",
-        searchTerms: ["new thread", "chat", "create", "draft"],
+        searchTerms: ["new thread", "create", "draft"],
         title: (
           <T>
             New thread in{" "}
@@ -1378,7 +1380,7 @@ function OpenCommandPaletteDialog(props: {
         ),
         searchTitle: gt("New thread in {project}", { project: activeProjectTitle }),
         icon: <SquarePenIcon className={ITEM_ICON_CLASS} />,
-        shortcutCommand: "chat.newLocal",
+        ...(sidebarMode === "code" ? { shortcutCommand: "chat.newLocal" as const } : {}),
         run: async () => {
           await startNewThreadFromContext({
             activeDraftThread,
@@ -1418,58 +1420,31 @@ function OpenCommandPaletteDialog(props: {
               searchTerms: ["new chat", alternative.label],
               title: alternative.label,
               icon: <MessageSquareIcon className={ITEM_ICON_CLASS} />,
-              run: () => startChatOnEnvironment(alternative.environmentId),
+              run: async () => {
+                await requestNewChat({ chosenPrimary: alternative });
+              },
             })),
           },
         ]
       : [];
 
-  if (chatPrimaryResolution.status === "ready") {
+  if (chatPrimaryResolution.status !== "none") {
     actionItems.push({
       kind: "action",
       value: "action:new-chat",
       searchTerms: ["new chat", "chat", "no project", "scratch", "ask"],
       title: gt("New chat"),
-      description: gt("Start a chat on {environment}", {
-        environment: chatPrimaryResolution.primary.label,
-      }),
+      description:
+        newChatUnavailableTitle ??
+        gt("Start a chat on {environment}", {
+          environment: chatPrimaryResolution.primary.label,
+        }),
       icon: <MessageSquareIcon className={ITEM_ICON_CLASS} />,
       ...(sidebarMode === "chat" ? { shortcutCommand: "chat.new" as const } : {}),
-      run: () => startChatOnEnvironment(chatPrimaryResolution.primary.environmentId),
+      run: async () => {
+        await requestNewChat();
+      },
     });
-  } else if (chatPrimaryResolution.status !== "none" && newChatUnavailableTitle !== null) {
-    if (chatPrimaryResolution.alternatives.length > 0) {
-      actionItems.push({
-        kind: "submenu",
-        value: "action:new-chat",
-        searchTerms: ["new chat", "chat", "no project", "scratch", "ask"],
-        title: gt("New chat"),
-        description: newChatUnavailableTitle,
-        icon: <MessageSquareIcon className={ITEM_ICON_CLASS} />,
-        addonIcon: <MessageSquareIcon className={ADDON_ICON_CLASS} />,
-        ...(sidebarMode === "chat" ? { shortcutCommand: "chat.new" as const } : {}),
-        groups: newChatAlternativeGroups,
-      });
-    } else {
-      actionItems.push({
-        kind: "action",
-        value: "action:new-chat",
-        searchTerms: ["new chat", "chat", "no project", "scratch", "ask"],
-        title: gt("New chat"),
-        description: newChatUnavailableTitle,
-        icon: <MessageSquareIcon className={ITEM_ICON_CLASS} />,
-        ...(sidebarMode === "chat" ? { shortcutCommand: "chat.new" as const } : {}),
-        run: async () => {
-          toastManager.add(
-            stackedThreadToast({
-              type: "warning",
-              title: newChatUnavailableTitle,
-              description: gt("No other environment offering Chat is connected."),
-            }),
-          );
-        },
-      });
-    }
   }
 
   actionItems.push({
@@ -2814,6 +2789,20 @@ function OpenCommandPaletteDialog(props: {
         highlightedItem.pin.toggle();
         return;
       }
+    }
+    // A New shortcut must work even when the current palette view has no New row.
+    if (
+      sidebarMode === "chat" &&
+      (command === "chat.new" || command === "chat.newLocal") &&
+      !event.nativeEvent.isComposing &&
+      event.keyCode !== 229
+    ) {
+      (event as typeof event & { preventBaseUIHandler?: () => void }).preventBaseUIHandler?.();
+      event.preventDefault();
+      event.stopPropagation();
+      setOpen(false);
+      void requestNewChat();
+      return;
     }
     // Global new-thread handlers ignore shortcuts while the palette is open.
     const isJump = threadJumpIndexFromCommand(command ?? "") !== null;
