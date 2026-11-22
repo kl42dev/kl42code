@@ -12,8 +12,12 @@ import * as References from "effect/References";
 import * as Schema from "effect/Schema";
 
 import packageJson from "../../package.json" with { type: "json" };
+import { DPOP_REPLAY_MARKER_PREFIX } from "../auth/dpop.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import { clearClonedCloudLink } from "../cloud/CliState.ts";
 import { rotateEnvironmentKeyPair } from "../cloud/environmentKeys.ts";
+import { clearCloneServiceCredentials } from "../cloud/serviceEnv.ts";
+import { SERVICE_ENV_FILE } from "../cloud/serviceProtocol.ts";
 import { deriveServerPaths } from "../config.ts";
 import { BUILD_MIGRATION_HEAD, isKnownMigrationId } from "../persistence/databaseMigrationHead.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
@@ -25,6 +29,7 @@ import {
 } from "./backupCrypto.ts";
 import * as BackupDatabase from "./backupDatabase.ts";
 import {
+  BACKUP_ANONYMOUS_ID,
   BACKUP_ATTACHMENTS,
   BACKUP_DATABASE,
   BACKUP_DIRECTORIES,
@@ -118,6 +123,12 @@ export class EnvironmentBackup extends Context.Service<
 
 const isBackupCryptoError = Schema.is(BackupCryptoError);
 const isBackupTarError = Schema.is(BackupTarError);
+const localSigningKeys: ReadonlySet<string> = new Set([
+  "asset-access-signing-key",
+  "guest-share-signing-key",
+  "mcp-oauth-signing-key",
+  "server-signing-key",
+]);
 
 // Interruption waits for native pipelines to close before the staging directory is removed.
 function streamIO<A, E>(run: (signal: AbortSignal) => Promise<A>, onError: (cause: unknown) => E) {
@@ -399,7 +410,32 @@ const make = Effect.gen(function* () {
       const identity = yield* random.uuidV4();
       yield* fs.writeFileString(path.join(stage, BACKUP_IDENTITY), `${identity}\n`);
       yield* fs.remove(path.join(stage, BACKUP_RECOVERY_IDENTITY), { force: true });
-      const secrets = yield* ServerSecretStore.makeForDirectory(path.join(stage, BACKUP_SECRETS));
+      yield* fs.remove(path.join(stage, BACKUP_ANONYMOUS_ID), { force: true });
+      const serviceEnv = path.join(stage, SERVICE_ENV_FILE);
+      if ((yield* entryType(serviceEnv)) === "File") {
+        const contents = yield* fs.readFileString(serviceEnv);
+        const scrubbed = clearCloneServiceCredentials(contents);
+        if (scrubbed === undefined)
+          return yield* new EnvironmentBackupError({ reason: "identity" });
+        if (scrubbed !== contents) yield* fs.writeFileString(serviceEnv, scrubbed);
+      }
+      const secretsDir = path.join(stage, BACKUP_SECRETS);
+      const secrets = yield* ServerSecretStore.makeForDirectory(secretsDir);
+      const names = (yield* fs.readDirectory(secretsDir))
+        .filter((file) => file.endsWith(".bin"))
+        .map((file) => file.slice(0, -".bin".length));
+      yield* clearClonedCloudLink(names).pipe(
+        Effect.provideService(ServerSecretStore.ServerSecretStore, secrets),
+      );
+      const localCredentials = names.filter((name) => {
+        const folded = name.toLowerCase();
+        return (
+          localSigningKeys.has(folded) ||
+          folded.startsWith(DPOP_REPLAY_MARKER_PREFIX) ||
+          folded.startsWith("peer-link-")
+        );
+      });
+      yield* Effect.forEach(localCredentials, secrets.remove, { concurrency: 16, discard: true });
       yield* rotateEnvironmentKeyPair(secrets);
     },
     Effect.provideContext(dependencies),
@@ -480,9 +516,10 @@ const make = Effect.gen(function* () {
 
       const stateDir = yield* lockTarget(baseDir);
       const existing = yield* existingState(baseDir, input.replace);
-      yield* BackupDatabase.prepareBackupDatabase(path.join(stage, BACKUP_DATABASE)).pipe(
-        Effect.provideContext(dependencies),
-      );
+      yield* BackupDatabase.prepareBackupDatabase(
+        path.join(stage, BACKUP_DATABASE),
+        input.newIdentity,
+      ).pipe(Effect.provideContext(dependencies));
       if (input.newIdentity) yield* newIdentity(stage);
       yield* fs.chmod(stateDir, 0o700);
       return yield* publish(baseDir, stage, existing, input.replace);

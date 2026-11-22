@@ -3,7 +3,7 @@ import * as NodeSqlite from "node:sqlite";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { assert, it } from "@effect/vitest";
+import { assert, expect, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -322,6 +322,92 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
         ),
       );
 
+      const clearedSecrets = [
+        "cloud-cli-desired-link",
+        "cloud-cli-oauth-token",
+        "cloud-endpoint-confirmed-origin",
+        "cloud-endpoint-http2-fallback",
+        "cloud-endpoint-runtime-config",
+        "cloud-health-jti-fixture",
+        "cloud-health-nonce-fixture",
+        "cloud-link-ed25519-private-key",
+        "cloud-link-ed25519-public-key",
+        "cloud-link-revoked",
+        "cloud-linked-user-id",
+        "cloud-mint-ed25519-public-key",
+        "cloud-mint-jti-fixture",
+        "cloud-mint-nonce-fixture",
+        "cloud-publish-agent-activity",
+        "cloud-hold-webhooks-while-offline",
+        "cloud-relay-environment-credential",
+        "cloud-relay-issuer",
+        "cloud-relay-url",
+        "dpop-proof-fixture",
+        "peer-link-fixture",
+        "peer-link-orphan",
+        "server-signing-key",
+        "mcp-oauth-signing-key",
+        "asset-access-signing-key",
+        "guest-share-signing-key",
+      ];
+      const retainedSecrets = [
+        "provider-auth-fixture",
+        "provider-config-fixture",
+        "provider-env-fixture",
+        "source-control-fixture",
+        "issue-tracker-fixture",
+        "usage-limit-source-fixture",
+        "text-generator-fixture",
+        "device-host-fixture",
+        "simlock-device-host-fixture",
+        "voice-cloud-fixture",
+        "secret-request-salt",
+        "secret-request-fixture",
+      ];
+      for (const name of [...clearedSecrets, ...retainedSecrets]) {
+        yield* writeFixture(fixture.baseDir, `userdata/secrets/${name}.bin`, "fixture");
+      }
+      const identityFiles = ["userdata/anonymous-id", "userdata/environment-id.recovery"];
+      for (const name of [...identityFiles, "userdata/settings.json"]) {
+        yield* writeFixture(fixture.baseDir, name, "fixture");
+      }
+      const retainedServiceEnv = "# fixture config\nPROVIDER_API_KEY=fixture\n";
+      const serviceEnv =
+        retainedServiceEnv +
+        'export T3CODE_DEV_AUTH_TOKEN="fixture\nfixture"\nTUNNEL_TOKEN=fixture\ntunnel_token_file=fixture\n';
+      yield* writeFixture(fixture.baseDir, "service.env", serviceEnv);
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const db = yield* openDb(fixture.dbPath);
+          db.exec(`
+            INSERT INTO auth_sessions (session_id, subject, scopes, method, issued_at, expires_at)
+              VALUES ('session-fixture', 'client-fixture', '[]', 'bearer-access-token',
+                '2026-09-01T00:00:00.000Z', '2099-09-01T00:00:00.000Z');
+            INSERT INTO auth_pairing_links (id, credential, method, scopes, subject, created_at, expires_at)
+              VALUES ('pair-fixture', 'fixture', 'bearer-access-token', '[]', 'client-fixture',
+                '2026-09-01T00:00:00.000Z', '2099-09-01T00:00:00.000Z');
+            INSERT INTO auth_connect_devices (proof_key_thumbprint, approved_at)
+              VALUES ('device-fixture', '2026-09-01T00:00:00.000Z');
+            INSERT INTO auth_team_host_enrollments (enrollment_id, enrollment_json, challenge_digest, removed_at)
+              VALUES ('enrollment-fixture', '{}', 'fixture', NULL),
+                ('removed-fixture', '{}', 'fixture', '2026-09-01T00:00:00.000Z');
+            INSERT INTO auth_team_host_replay_uses (kind, namespace, jti, expires_at)
+              VALUES ('assertion', 'enrollment-fixture', 'fixture', '2099-09-01T00:00:00.000Z');
+            INSERT INTO peer_environment_links (environment_id, secret_name, label, urls_json, access,
+                linked_at, expires_at)
+              VALUES ('peer-fixture', 'peer-link-fixture', 'Peer fixture', '[]', 'read-only',
+                '2026-09-01T00:00:00.000Z', '2099-09-01T00:00:00.000Z');
+            INSERT INTO scheduled_tasks (task_id, title, prompt, enabled, schedule_json, project_id,
+                workspace_strategy_json, model_selection_json, runtime_mode, interaction_mode,
+                created_by, creation_source, created_at, updated_at, last_run_status, run_count,
+                webhook_token, webhook_secret)
+              VALUES ('task-fixture', 'Fixture', 'Fixture', 0, '{"type":"webhook"}', 'project-fixture',
+                '{}', '{}', 'default', 'default', 'fixture', 'fixture', '2026-09-01T00:00:00.000Z',
+                '2026-09-01T00:00:00.000Z', 'idle', 0, 'fixture', 'fixture');
+          `);
+        }),
+      );
+
       yield* writeFixture(fixture.baseDir, "userdata/attachments/excluded.txt", "excluded");
       const oldState = [
         BACKUP_DATABASE,
@@ -344,6 +430,8 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
       );
 
       const result = yield* backup.restore({ ...restore, replace: true });
+      const recovery = path.join(fixture.root, "recovery");
+      yield* backup.restore({ ...archive, baseDir: recovery, replace: false, newIdentity: false });
       const rollbackPath = result.rollbackPath;
       assert.isDefined(rollbackPath);
       for (const name of oldState) {
@@ -383,6 +471,68 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
         ),
       );
       assert.isTrue(pair.publicKey !== sourcePair.publicKey);
+
+      for (const [baseDir, clone] of [
+        [fixture.target, true],
+        [recovery, false],
+      ] as const) {
+        for (const name of clearedSecrets) {
+          expect
+            .soft(yield* fs.exists(path.join(baseDir, `userdata/secrets/${name}.bin`)), name)
+            .toBe(!clone);
+        }
+        for (const name of retainedSecrets) {
+          expect
+            .soft(
+              (yield* fs.readFileString(path.join(baseDir, `userdata/secrets/${name}.bin`))) ===
+                "fixture",
+              name,
+            )
+            .toBe(true);
+        }
+        for (const name of identityFiles) {
+          expect.soft(yield* fs.exists(path.join(baseDir, name)), name).toBe(!clone);
+        }
+        expect
+          .soft(
+            (yield* fs.readFileString(path.join(baseDir, "service.env"))) ===
+              (clone ? retainedServiceEnv : serviceEnv),
+            "service.env keeps unrelated settings only in a clone",
+          )
+          .toBe(true);
+        assert.isTrue(
+          (yield* fs.readFileString(path.join(baseDir, "userdata/settings.json"))) === "fixture",
+        );
+        const db = yield* openDb(path.join(baseDir, BACKUP_DATABASE), true);
+        for (const [table, originalRows] of [
+          ["auth_sessions", 1],
+          ["auth_pairing_links", 1],
+          ["auth_connect_devices", 1],
+          ["auth_team_host_enrollments", 2],
+          ["auth_team_host_replay_uses", 1],
+          ["peer_environment_links", 1],
+        ] as const) {
+          expect
+            .soft(db.prepare(`SELECT count(*) AS rows FROM ${table}`).get()?.rows, table)
+            .toBe(clone ? 0 : originalRows);
+        }
+        const webhook = db
+          .prepare("SELECT webhook_token, webhook_secret FROM scheduled_tasks WHERE task_id = ?")
+          .get("task-fixture");
+        expect
+          .soft(webhook?.webhook_token === "fixture", "source webhook URL credential")
+          .toBe(!clone);
+        if (clone) {
+          expect
+            .soft(
+              typeof webhook?.webhook_token === "string" &&
+                /^[\w-]{43}$/.test(webhook.webhook_token),
+              "new webhook URL credential",
+            )
+            .toBe(true);
+        }
+        assert.isTrue(webhook?.webhook_secret === "fixture");
+      }
     }),
   );
 

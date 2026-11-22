@@ -66,13 +66,16 @@ t3 backup restore environment.t3backup
 
 Use `--replace` for a destination that already has state. T3 Code prints the
 path to the private rollback folder containing the previous state. Use
-`--new-identity` if the original environment will stay in use. When recovering
-with the original identity, keep the original environment offline.
+`--new-identity` if the original environment will stay in use. Pair clients
+again, set up T3 Connect and Team Host access for the clone, and reconnect
+any peer environments. Use the clone's new webhook URLs for scheduled tasks.
+When recovering with the original identity, keep the original environment offline.
 
-Backups carry threads, settings, T3 credentials, and Library data. Copy project
-folders and their Git history separately, and sign in to your providers again
-on the destination. Keep backups somewhere you can reach if the source disk
-fails.
+Backups carry threads, settings, saved provider credentials in the T3 home,
+and Library data. Sign-ins in separate provider homes stay where they are.
+Sign in again if the destination uses a different provider home. Copy project
+folders and their Git history separately. Keep backups somewhere you can
+reach if the source disk fails.
 
 ## Local network access
 

@@ -1,18 +1,21 @@
 import { isPortablePackagePath } from "@t3tools/contracts/library";
 
+import { SERVICE_ENV_FILE } from "../cloud/serviceProtocol.ts";
+
 export const BACKUP_DATABASE = "userdata/statev2.sqlite";
 export const BACKUP_IDENTITY = "userdata/environment-id";
 export const BACKUP_RECOVERY_IDENTITY = "userdata/environment-id.recovery";
+export const BACKUP_ANONYMOUS_ID = "userdata/anonymous-id";
 
 export const BACKUP_FILES = [
   BACKUP_DATABASE,
   BACKUP_IDENTITY,
   BACKUP_RECOVERY_IDENTITY,
-  "userdata/anonymous-id",
+  BACKUP_ANONYMOUS_ID,
   "userdata/settings.json",
   "userdata/keybindings.json",
   "userdata/desktop-settings.json",
-  "service.env",
+  SERVICE_ENV_FILE,
 ] as const;
 
 export const BACKUP_ATTACHMENTS = "userdata/attachments";

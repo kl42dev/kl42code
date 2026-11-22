@@ -127,7 +127,9 @@ const restoreCommand = Command.make("restore", {
     Flag.withDefault(false),
   ),
   newIdentity: Flag.Boolean("new-identity").pipe(
-    Flag.withDescription("Generate a new environment ID and link key pair for a clone."),
+    Flag.withDescription(
+      "Give the clone a new identity and clear its links, enrollment, and client access. Keep provider sign-ins in their existing provider homes.",
+    ),
     Flag.withDefault(false),
   ),
 }).pipe(

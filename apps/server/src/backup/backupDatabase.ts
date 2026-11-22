@@ -1,4 +1,6 @@
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Base64Url from "effect/encoding/Base64Url";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as References from "effect/References";
@@ -79,8 +81,33 @@ export const snapshotBackupDatabase = Effect.fn("BackupDatabase.snapshot")(funct
   return yield* inspectBackupDatabase(snapshotPath);
 });
 
+const resetDatabaseIdentity = Effect.fn("BackupDatabase.resetIdentity")(function* (
+  sql: SqlClient.SqlClient,
+) {
+  const random = yield* SecureRandom.SecureRandom;
+  yield* sql`PRAGMA secure_delete = ON`;
+  yield* sql.withTransaction(
+    Effect.gen(function* () {
+      yield* sql`DELETE FROM auth_sessions`;
+      yield* sql`DELETE FROM auth_pairing_links`;
+      yield* sql`DELETE FROM auth_connect_devices`;
+      yield* sql`DELETE FROM auth_team_host_replay_uses`;
+      yield* sql`DELETE FROM auth_team_host_enrollments`;
+      yield* sql`DELETE FROM peer_environment_links`;
+      const hooks = yield* sql<{ readonly task_id: string }>`
+        SELECT task_id FROM scheduled_tasks WHERE webhook_token IS NOT NULL
+      `;
+      for (const { task_id } of hooks) {
+        const token = Base64Url.encode(yield* random.randomBytes(32));
+        yield* sql`UPDATE scheduled_tasks SET webhook_token = ${token} WHERE task_id = ${task_id}`;
+      }
+    }),
+  );
+});
+
 export const prepareBackupDatabase = Effect.fn("BackupDatabase.prepare")(function* (
   dbPath: string,
+  newIdentity: boolean,
 ) {
   yield* Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
@@ -89,6 +116,7 @@ export const prepareBackupDatabase = Effect.fn("BackupDatabase.prepare")(functio
     if (journal?.journal_mode !== "wal")
       return yield* new BackupDatabaseError({ reason: "migration" });
     yield* runMigrations();
+    if (newIdentity) yield* resetDatabaseIdentity(sql);
     yield* rebuildMessageSearch(sql);
     yield* quickCheck(sql);
     const [checkpoint] = yield* sql<{ readonly busy: number }>`PRAGMA wal_checkpoint(TRUNCATE)`;
