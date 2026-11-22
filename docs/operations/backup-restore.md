@@ -36,10 +36,13 @@ Choose one encryption method.
   identity on the recovery side. Give the backup account only the public recipient
   file, whose path is `relay_recipients` below.
 - **Passphrase.** Use `--passphrase-file` in place of the recipient or identity file
-  option in all three operations. Install `expect` and supply a private regular
-  file with one printable UTF-8 passphrase line of up to 512 bytes. The backup
-  process needs that file during each run. Keep the recovery copy of the
-  passphrase in a separate secret store and restrict access to the local file.
+  option in all three operations. Install `expect` and set `relay_passphrase` to
+  a readable, owner-only regular file with one printable UTF-8 passphrase line
+  of up to 512 bytes. Set its mode with `chmod 600 "$relay_passphrase"`. If the
+  file fails validation, the script prints
+  `Supply an owner-only regular passphrase file containing one UTF-8 passphrase line of up to 512 bytes.`
+  The backup process needs that file during each run. Keep the recovery copy of
+  the passphrase in a separate secret store.
 
 As the relay OS user, load `WS_CONNECT_DATABASE_URL`,
 `WS_CONNECT_TEAM_HOST_SIGNING_KEY_FILE`, and `WS_CONNECT_TEAM_HOST_ISSUER` from
@@ -108,18 +111,19 @@ unavailable, use the backup host's version records to choose the PostgreSQL majo
    the proxy, sign in, open an expected Library revision, and obtain a Team Host
    assertion for a known enrollment before reopening access.
 
-| Refusal or failure                                                                     | What to do                                                                                                                                                            |
-| -------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Missing tool, flag value, unreadable encryption input or unwritable output directory   | Check the tool paths, supply exactly one encryption method, and use readable inputs and an existing writable directory. A pre-existing archive is kept.               |
-| Invalid issuer, database URL, signing key or key path                                  | Use the relay's canonical HTTPS origin and explicit PostgreSQL URL. Use an absolute key path in a writable directory and an owner-only Ed25519 PKCS#8 PEM for backup. |
-| Decryption, archive layout, checksum, signing-key or dump listing failure              | Confirm the decryption credential and compatible `pg_restore`. Retrieve another trusted copy if verification still fails.                                             |
-| PostgreSQL version mismatch                                                            | Select client tools with the server's major version on `PATH` and retry. Confirm the restore database uses the archive's source major.                                |
-| Snapshot, connection or permission failure                                             | Confirm the exact database and role and check that the source is migrated. On restore, confirm the role can create the archived objects and apply migrations.         |
-| Active `ws-connect` connection                                                         | Stop the relay and wait for its connections to close. Keep other writers away too.                                                                                    |
-| Target database already contains tables                                                | Point at a fresh empty database.                                                                                                                                      |
-| Unknown migration or a ledger that disagrees with the manifest                         | For an unknown migration, use the checkout that made the archive or a newer compatible checkout. For a missing or inconsistent ledger, use another verified archive.  |
-| Target signing key exists or is an unsafe file type                                    | Use a new path, or preserve the existing regular file and opt in with `--force`. Choose a regular file path in place of a symlink or directory.                       |
-| Import finished, but a count, migration, session purge or key installation step failed | Keep the relay stopped. Preserve the error output and inspect the target. Correct the reported problem and retry into a fresh empty database.                         |
+| Refusal or failure                                                                                      | What to do                                                                                                                                                            |
+| ------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Missing tool or flag value, invalid or unreadable age key file, or unwritable output directory          | Check the tool paths, supply exactly one encryption method, and use valid, readable age inputs and an existing writable directory. A pre-existing archive is kept.    |
+| `Supply an owner-only regular passphrase file containing one UTF-8 passphrase line of up to 512 bytes.` | Use a readable regular file with one printable UTF-8 passphrase line of up to 512 bytes and set its mode with `chmod 600 "$relay_passphrase"`.                        |
+| Invalid issuer, database URL, signing key or key path                                                   | Use the relay's canonical HTTPS origin and explicit PostgreSQL URL. Use an absolute key path in a writable directory and an owner-only Ed25519 PKCS#8 PEM for backup. |
+| Decryption, archive layout, checksum, signing-key or dump listing failure                               | Confirm the decryption credential and compatible `pg_restore`. Retrieve another trusted copy if verification still fails.                                             |
+| PostgreSQL version mismatch                                                                             | Select client tools with the server's major version on `PATH` and retry. Confirm the restore database uses the archive's source major.                                |
+| Snapshot, connection or permission failure                                                              | Confirm the exact database and role and check that the source is migrated. On restore, confirm the role can create the archived objects and apply migrations.         |
+| Active `ws-connect` connection                                                                          | Stop the relay and wait for its connections to close. Keep other writers away too.                                                                                    |
+| Target database already contains tables                                                                 | Point at a fresh empty database.                                                                                                                                      |
+| Unknown migration or a ledger that disagrees with the manifest                                          | For an unknown migration, use the checkout that made the archive or a newer compatible checkout. For a missing or inconsistent ledger, use another verified archive.  |
+| Target signing key exists or is an unsafe file type                                                     | Use a new path, or preserve the existing regular file and opt in with `--force`. Choose a regular file path in place of a symlink or directory.                       |
+| Import finished, but a count, migration, session purge or key installation step failed                  | Keep the relay stopped. Preserve the error output and inspect the target. Correct the reported problem and retry into a fresh empty database.                         |
 
 ### Recover a forgotten administrator password
 
