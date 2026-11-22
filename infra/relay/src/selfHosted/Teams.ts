@@ -298,9 +298,11 @@ const make = Effect.gen(function* () {
             ? yield* lockTeam(teamId, "update")
             : yield* requireTeamAdmin(teamId, actor, "update");
           if (!subject) return yield* new LocalAuthError({ code: "user_not_found" });
-          if (input.recovery && !subject.enabled)
-            return yield* new LocalAuthError({ code: "user_disabled" });
           const current = yield* membership(team.id, subject.userId);
+          const addsOrPromotes = !current || (input.role === "admin" && current.role !== "admin");
+          if (!subject.enabled && (addsOrPromotes || input.recovery)) {
+            return yield* new LocalAuthError({ code: "user_disabled" });
+          }
           if (current?.role === "admin" && subject.enabled && input.role === "member") {
             yield* requireEligibleTeamAdmin(db, team.id, subject.userId);
           }

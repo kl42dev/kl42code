@@ -124,6 +124,43 @@ describe("WS Connect administrator guard", () => {
     ),
   );
 
+  it.live("rejects new authority for disabled accounts while allowing demotion and removal", () =>
+    withServices(
+      Effect.gen(function* () {
+        const { auth, teams, first, second } = yield* fixture;
+        const token = first.accessToken;
+        const team = yield* teams.createTeam(token, { name: "Managed roster" });
+        const outsider = yield* auth.createUser(token, { username: "disabled-outsider", password });
+        const memberId = second.account.userId;
+        yield* teams.putMember(token, team.id, memberId, { role: "admin" });
+        yield* auth.setUserStatus(token, memberId, false);
+        yield* auth.setUserStatus(token, outsider.userId, false);
+
+        expect(yield* teams.putMember(token, team.id, memberId, { role: "member" })).toMatchObject({
+          enabled: false,
+          role: "member",
+        });
+        const members = yield* teams.listMembers(token, team.id);
+        const attempts = [
+          teams.putMember(token, team.id, outsider.userId, { role: "member" }),
+          teams.putMember(token, team.id, memberId, { role: "admin" }),
+          teams.putMember(token, team.id, memberId, { role: "admin", recovery: true }),
+        ];
+        for (const attempt of attempts) {
+          expect.soft(yield* Effect.result(attempt)).toMatchObject({
+            failure: { code: "user_disabled" },
+          });
+        }
+        expect.soft(yield* teams.listMembers(token, team.id)).toEqual(members);
+
+        yield* teams.removeMember(token, team.id, memberId);
+        expect((yield* teams.listMembers(token, team.id)).map(({ userId }) => userId)).toEqual([
+          first.account.userId,
+        ]);
+      }),
+    ),
+  );
+
   it.live(
     "commits scoped audit records with administrative writes and rolls back on audit failure",
     () =>
