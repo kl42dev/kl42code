@@ -40,3 +40,6 @@ export const DESKTOP_UPDATE_RESTART_MARKER_FILE = "desktop-update-restart";
 
 export const DESKTOP_UPDATE_IN_PROGRESS_MARKER_FILE = "desktop-update-in-progress";
 export const DESKTOP_UPDATE_IN_PROGRESS_TTL_MS = 60_000;
+
+/** PID-qualified so a quit request targets the backend the desktop is stopping. */
+export const desktopQuitMarkerFile = (pid: number) => `desktop-quit-${pid}`;

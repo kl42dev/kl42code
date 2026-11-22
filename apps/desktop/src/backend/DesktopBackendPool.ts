@@ -87,6 +87,7 @@ export class DesktopBackendPool extends Context.Service<
 
 export type BackendInstanceFactoryRequirements =
   | FileSystem.FileSystem
+  | Path.Path
   | ChildProcessSpawner.ChildProcessSpawner
   | HttpClient.HttpClient
   | DesktopObservability.DesktopBackendOutputLogFactory

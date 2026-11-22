@@ -19,6 +19,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
@@ -125,6 +126,7 @@ function decodeBootstrap(raw: string) {
 
 interface MakeInstanceInput {
   readonly spawnerLayer: Layer.Layer<ChildProcessSpawner.ChildProcessSpawner>;
+  readonly fileSystem?: Partial<FileSystem.FileSystem>;
   readonly httpClientLayer?: Layer.Layer<HttpClient.HttpClient>;
   readonly backendOutputLog?: Partial<DesktopObservability.DesktopBackendOutputLogShape>;
   readonly onReady?: Effect.Effect<void>;
@@ -160,7 +162,9 @@ function makeTestInstance(input: MakeInstanceInput) {
   const layerServices = Layer.mergeAll(
     FileSystem.layerNoop({
       exists: () => Effect.succeed(true),
+      ...input.fileSystem,
     }),
+    Path.layer,
     input.spawnerLayer,
     input.httpClientLayer ?? layerHealthyHttpClient,
     Layer.succeed(DesktopObservability.DesktopBackendOutputLogFactory, {
@@ -199,45 +203,63 @@ function makeTestInstance(input: MakeInstanceInput) {
 }
 
 describe("DesktopBackendManager", () => {
-  it.effect("notifies readiness waiters on HTTP readiness and stop without clock advancement", () =>
-    Effect.gen(function* () {
-      const probe = yield* Deferred.make<void>();
-      const ready = yield* Deferred.make<void>();
-      const exit = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
-      const instance = yield* makeTestInstance({
-        spawnerLayer: Layer.succeed(
-          ChildProcessSpawner.ChildProcessSpawner,
-          ChildProcessSpawner.make(() =>
-            Effect.acquireRelease(
-              Effect.succeed(
-                makeProcess({
-                  exitCode: Deferred.await(exit),
-                  kill: () =>
-                    Deferred.succeed(exit, ChildProcessSpawner.ExitCode(0)).pipe(Effect.asVoid),
-                }),
+  it.effect.each([false, true])(
+    "reports readiness and scopes the backend quit marker (quit=%s)",
+    (quit) =>
+      Effect.gen(function* () {
+        const events: string[] = [];
+        const probe = yield* Deferred.make<void>();
+        const ready = yield* Deferred.make<void>();
+        const exit = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
+        const instance = yield* makeTestInstance({
+          fileSystem: {
+            makeDirectory: () => Effect.void,
+            writeFileString: (path, _data, options) =>
+              Effect.sync(() => {
+                assert.equal(options?.mode, 0o600);
+                events.push(path);
+              }),
+          },
+          spawnerLayer: Layer.succeed(
+            ChildProcessSpawner.ChildProcessSpawner,
+            ChildProcessSpawner.make(() =>
+              Effect.acquireRelease(
+                Effect.succeed(
+                  makeProcess({
+                    exitCode: Deferred.await(exit),
+                    kill: () =>
+                      Deferred.succeed(exit, ChildProcessSpawner.ExitCode(0)).pipe(Effect.asVoid),
+                  }),
+                ),
+                () =>
+                  Effect.sync(() => {
+                    events.push("released");
+                  }).pipe(Effect.andThen(Deferred.succeed(exit, ChildProcessSpawner.ExitCode(0)))),
               ),
-              () => Deferred.succeed(exit, ChildProcessSpawner.ExitCode(0)),
             ),
           ),
-        ),
-        httpClientLayer: Layer.succeed(
-          HttpClient.HttpClient,
-          HttpClient.make((request) =>
-            Deferred.succeed(probe, undefined).pipe(
-              Effect.andThen(Deferred.await(ready)),
-              Effect.as(HttpClientResponse.fromWeb(request, new Response("{}"))),
+          httpClientLayer: Layer.succeed(
+            HttpClient.HttpClient,
+            HttpClient.make((request) =>
+              Deferred.succeed(probe, undefined).pipe(
+                Effect.andThen(Deferred.await(ready)),
+                Effect.as(HttpClientResponse.fromWeb(request, new Response("{}"))),
+              ),
             ),
           ),
-        ),
-      });
-      yield* instance.start;
-      yield* Deferred.await(probe);
-      const waiter = yield* instance.waitForReady(Duration.seconds(15)).pipe(Effect.forkChild);
-      yield* Deferred.succeed(ready, undefined);
-      assert.isTrue(yield* Fiber.join(waiter));
-      yield* instance.stop();
-      assert.isFalse(yield* instance.waitForReady(Duration.seconds(15)));
-    }),
+        });
+        yield* instance.start;
+        yield* Deferred.await(probe);
+        const waiter = yield* instance.waitForReady(Duration.seconds(15)).pipe(Effect.forkChild);
+        yield* Deferred.succeed(ready, undefined);
+        assert.isTrue(yield* Fiber.join(waiter));
+        yield* instance.stop({ quit });
+        assert.isFalse(yield* instance.waitForReady(Duration.seconds(15)));
+        assert.deepEqual(
+          events,
+          quit ? ["/tmp/t3/runtime/desktop-quit-123", "released"] : ["released"],
+        );
+      }),
   );
 
   it.effect("notices a WSL backend soon after it listens despite slow refused connects", () =>

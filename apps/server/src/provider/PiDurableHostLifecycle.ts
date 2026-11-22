@@ -1,0 +1,202 @@
+// @effect-diagnostics nodeBuiltinImport:off -- a detached native host cannot use the scoped spawner's kill finalizer.
+import * as NodeChildProcess from "node:child_process";
+
+import type { ProviderInstanceId } from "@t3tools/contracts";
+import type { PiDurableRuntime } from "@t3tools/contracts/piDurableHost";
+import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+import {
+  HostError,
+  isHostError,
+  hostSupported,
+  listHostInstances,
+  makeHostSupervisor,
+  V1_OFFER,
+  type HostController,
+  type HostLaunchHandle,
+} from "@t3tools/provider-pi-durable/server";
+import { AgentScope } from "@t3tools/shared/AgentScope";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
+
+import { SERVICE_LAUNCHER_CONTEXT_ENV, SERVICE_UNIT_ENV } from "../cloud/serviceProtocol.ts";
+import type { ShutdownDisposition } from "../cloud/updateHandoff.ts";
+
+interface StagedRuntime {
+  readonly executable: string;
+  readonly entry: string;
+  readonly runtime: PiDurableRuntime;
+}
+
+type Supervisor = ReturnType<typeof makeHostSupervisor>;
+
+export class PiDurableHostLifecycle extends Context.Service<
+  PiDurableHostLifecycle,
+  {
+    readonly startOrAttach: (input: {
+      readonly instanceId: ProviderInstanceId;
+      readonly enabled: boolean;
+      readonly staged: StagedRuntime;
+    }) => Effect.Effect<HostController | undefined, HostError>;
+    readonly status: (
+      instanceId: ProviderInstanceId,
+    ) => Effect.Effect<Awaited<ReturnType<Supervisor["status"]>>, HostError>;
+    readonly stop: (
+      instanceId: ProviderInstanceId,
+      epoch: string,
+    ) => Effect.Effect<Awaited<ReturnType<Supervisor["stop"]>>, HostError>;
+    readonly shutdown: (intent: ShutdownDisposition) => Effect.Effect<void>;
+  }
+>()("t3/provider/PiDurableHostLifecycle") {}
+
+function spawnHost(
+  command: string,
+  args: ReadonlyArray<string>,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+): HostLaunchHandle {
+  const child = NodeChildProcess.spawn(command, args, {
+    cwd,
+    env,
+    detached: true,
+    stdio: "ignore",
+  });
+  const pid = child.pid;
+  const exit: HostLaunchHandle["exit"] = new Promise((resolve) => {
+    child.once("exit", (code, signal) => resolve({ code, signal }));
+    child.once("error", () => resolve({ code: null, signal: null }));
+  });
+  if (pid === undefined) throw new HostError({ code: "launch-failed" });
+  child.unref();
+  return { pid, exit };
+}
+
+const make = Effect.gen(function* () {
+  const { paths } = yield* ProviderHost.ProviderHost;
+  const path = yield* Path.Path;
+  const agentScope = yield* AgentScope;
+  const platform = yield* HostProcess.Platform;
+  const environment = yield* HostProcess.Environment;
+  const requiresScope =
+    platform === "linux" &&
+    (environment[SERVICE_LAUNCHER_CONTEXT_ENV] !== undefined ||
+      environment[SERVICE_UNIT_ENV] !== undefined);
+  const env = {
+    PATH: "/usr/bin:/bin",
+    ...(environment.XDG_RUNTIME_DIR === undefined
+      ? {}
+      : { XDG_RUNTIME_DIR: environment.XDG_RUNTIME_DIR }),
+  };
+  const controllers = new Set<HostController>();
+  let closing = false;
+  const supervisor = (instanceId: ProviderInstanceId) => makeHostSupervisor(paths, instanceId);
+
+  const startOrAttach = Effect.fn("PiDurableHostLifecycle.startOrAttach")(function* ({
+    instanceId,
+    enabled,
+    staged,
+  }: Parameters<PiDurableHostLifecycle["Service"]["startOrAttach"]>[0]) {
+    if (!enabled) return undefined;
+    if (!hostSupported) return yield* new HostError({ code: "unsupported-platform" });
+    if (closing) return yield* new HostError({ code: "stopping" });
+    if (!path.isAbsolute(staged.executable) || !path.isAbsolute(staged.entry)) {
+      return yield* new HostError({ code: "launch-failed" });
+    }
+    const launch = yield* agentScope.wrap({
+      command: staged.executable,
+      args: [staged.entry],
+      name: "pi-durable",
+      survivesRestart: true,
+      env,
+    });
+    return yield* Effect.tryPromise({
+      try: async (signal) => {
+        const controller = await supervisor(instanceId).startOrAttach(
+          { enabled, runtime: staged.runtime },
+          (input) => {
+            if (closing) throw new HostError({ code: "stopping" });
+            if (requiresScope && launch.unit === undefined) {
+              throw new HostError({ code: "independent-scope-unavailable" });
+            }
+            return Promise.resolve(
+              spawnHost(
+                launch.command,
+                [...launch.args, JSON.stringify(input)],
+                input.paths.baseDir,
+                env,
+              ),
+            );
+          },
+        );
+        if (controller === undefined) return undefined;
+        if (closing || signal.aborted) {
+          controller.close();
+          throw new HostError({ code: "stopping" });
+        }
+        controllers.add(controller);
+        void controller.closed.then(() => controllers.delete(controller));
+        return controller;
+      },
+      catch: (cause) => (isHostError(cause) ? cause : new HostError({ code: "launch-failed" })),
+    });
+  });
+
+  const status = Effect.fn("PiDurableHostLifecycle.status")((instanceId: ProviderInstanceId) =>
+    Effect.tryPromise({
+      try: () => supervisor(instanceId).status(),
+      catch: (cause) => (isHostError(cause) ? cause : new HostError({ code: "unreachable" })),
+    }),
+  );
+
+  const stop = Effect.fn("PiDurableHostLifecycle.stop")(
+    (instanceId: ProviderInstanceId, epoch: string) =>
+      Effect.tryPromise({
+        try: () => supervisor(instanceId).stop(epoch),
+        catch: (cause) => (isHostError(cause) ? cause : new HostError({ code: "unreachable" })),
+      }),
+  );
+
+  const shutdown: PiDurableHostLifecycle["Service"]["shutdown"] = Effect.fn(
+    "PiDurableHostLifecycle.shutdown",
+  )(
+    function* (intent) {
+      closing = true;
+      if (intent !== "quit" || !hostSupported) return;
+      yield* Effect.tryPromise({
+        try: async () => {
+          const deadline = AbortSignal.timeout(4000);
+          const ids = listHostInstances(paths);
+          const results = await Promise.allSettled(
+            ids.map(async (instanceId) => {
+              const host = supervisor(instanceId);
+              const found = await host.status(V1_OFFER, deadline);
+              if (found) await host.stop(found.status.epoch, V1_OFFER, deadline);
+            }),
+          );
+          return results.filter((result) => result.status === "rejected").length;
+        },
+        catch: () => new HostError({ code: "unreachable" }),
+      }).pipe(
+        Effect.tap((failures) =>
+          failures > 0
+            ? Effect.logWarning("Pi Durable hosts did not acknowledge quit", { failures })
+            : Effect.void,
+        ),
+        Effect.catch(() => Effect.logWarning("Pi Durable host discovery failed during quit")),
+      );
+    },
+    Effect.ensuring(
+      Effect.sync(() => {
+        for (const controller of controllers) controller.close();
+        controllers.clear();
+      }),
+    ),
+  );
+
+  yield* Effect.addFinalizer(() => shutdown("detach"));
+  return PiDurableHostLifecycle.of({ startOrAttach, status, stop, shutdown });
+});
+
+export const layer = Layer.effect(PiDurableHostLifecycle, make);

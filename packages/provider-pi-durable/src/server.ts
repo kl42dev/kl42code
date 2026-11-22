@@ -10,3 +10,4 @@ export {
   type HostLaunchInput,
   type LaunchHost,
 } from "./server/hostSupervisor.ts";
+export { isHostError } from "./protocol/management.ts";

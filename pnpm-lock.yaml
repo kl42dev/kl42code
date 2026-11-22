@@ -911,6 +911,9 @@ importers:
       '@t3tools/provider-pi':
         specifier: workspace:*
         version: link:../../packages/provider-pi
+      '@t3tools/provider-pi-durable':
+        specifier: workspace:*
+        version: link:../../packages/provider-pi-durable
       '@t3tools/source-control-azure-devops':
         specifier: workspace:*
         version: link:../../packages/source-control-azure-devops

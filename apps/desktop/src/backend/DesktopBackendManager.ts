@@ -7,6 +7,7 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Ref from "effect/Ref";
 import * as SubscriptionRef from "effect/SubscriptionRef";
@@ -21,6 +22,7 @@ import {
   SERVER_EXIT_CODE_MANAGED_POLICY,
   SERVER_EXIT_CODE_STATE_DIR_OWNED,
   DesktopBackendBootstrap,
+  desktopQuitMarkerFile,
   type DesktopBackendBootstrap as DesktopBackendBootstrapValue,
   PRIMARY_LOCAL_ENVIRONMENT_ID,
   DesktopTelemetryControlMessage,
@@ -244,7 +246,10 @@ export interface DesktopBackendInstance {
   readonly label: Effect.Effect<string>;
   readonly start: Effect.Effect<void>;
   /** Timeout controls the warning; stop still waits for process teardown and exit. */
-  readonly stop: (options?: { readonly timeout?: Duration.Duration }) => Effect.Effect<void>;
+  readonly stop: (options?: {
+    readonly timeout?: Duration.Duration;
+    readonly quit?: boolean;
+  }) => Effect.Effect<void>;
   readonly currentConfig: Effect.Effect<Option.Option<DesktopBackendStartConfig>>;
   readonly snapshot: Effect.Effect<DesktopBackendSnapshot>;
   readonly waitForReady: (timeout: Duration.Duration) => Effect.Effect<boolean>;
@@ -666,6 +671,7 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
   DesktopBackendInstance,
   never,
   | FileSystem.FileSystem
+  | Path.Path
   | ChildProcessSpawner.ChildProcessSpawner
   | HttpClient.HttpClient
   | DesktopObservability.DesktopBackendOutputLogFactory
@@ -680,6 +686,7 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
   const backendOutputLog = yield* backendOutputLogFactory.forInstance(spec.id);
   const desktopTelemetryPublisher = yield* DesktopTelemetryPublisher.DesktopTelemetryPublisher;
   const desktopBrowserHost = yield* DesktopBrowserHost.DesktopBrowserHost;
+  const path = yield* Path.Path;
   const wslEnvironment = yield* DesktopWslEnvironment.DesktopWslEnvironment;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const httpClient = yield* HttpClient.HttpClient;
@@ -1109,8 +1116,9 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
 
   const stop = Effect.fn("desktop.backendInstance.stop")(function* (options?: {
     readonly timeout?: Duration.Duration;
+    readonly quit?: boolean;
   }) {
-    const { active, restartFiber, notifyShutdown } = yield* mutex.withPermits(1)(
+    const { active, config, restartFiber, notifyShutdown } = yield* mutex.withPermits(1)(
       Effect.gen(function* () {
         const result = yield* SubscriptionRef.modify(state, (latest) => {
           const active = Option.map(latest.active, (run) =>
@@ -1119,6 +1127,7 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
           return [
             {
               active,
+              config: Option.getOrUndefined(latest.config),
               restartFiber: latest.restartFiber,
               notifyShutdown: latest.ready,
             },
@@ -1146,7 +1155,33 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
       onNone: () => Effect.void,
       // The enclosing operation owns the span for this inline handler.
       onSome: Effect.fnUntraced(function* (run) {
-        yield* closeRun(run, parentScope, options);
+        const pid = Option.getOrUndefined(run.pid);
+        const baseDir = config?.bootstrap.t3Home;
+        let marker: string | undefined;
+        if (
+          options?.quit &&
+          !run.exitObserved &&
+          pid !== undefined &&
+          baseDir &&
+          !config?.runningDistro
+        ) {
+          const runtimeDir = path.join(baseDir, "runtime");
+          const quitMarker = path.join(runtimeDir, desktopQuitMarkerFile(pid));
+          marker = yield* fileSystem.makeDirectory(runtimeDir, { recursive: true }).pipe(
+            Effect.andThen(fileSystem.writeFileString(quitMarker, "", { mode: 0o600 })),
+            Effect.as(quitMarker),
+            Effect.catch(() =>
+              logInstanceWarning("could not record explicit backend quit").pipe(
+                Effect.as(undefined),
+              ),
+            ),
+          );
+        }
+        yield* closeRun(run, parentScope, options).pipe(
+          Effect.ensuring(
+            marker === undefined ? Effect.void : fileSystem.remove(marker).pipe(Effect.ignore),
+          ),
+        );
         const cleanup = yield* mutex.withPermits(1)(
           SubscriptionRef.modify(
             state,

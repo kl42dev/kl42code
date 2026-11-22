@@ -2,12 +2,16 @@ import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
+
+export type DesktopShutdownIntent = "quit" | "detach";
 
 export class DesktopShutdown extends Context.Service<
   DesktopShutdown,
   {
-    readonly request: Effect.Effect<void>;
+    readonly request: (intent?: DesktopShutdownIntent) => Effect.Effect<void>;
+    readonly intent: Effect.Effect<DesktopShutdownIntent>;
     readonly awaitRequest: Effect.Effect<void>;
     readonly markComplete: Effect.Effect<void>;
     readonly awaitComplete: Effect.Effect<void>;
@@ -16,13 +20,18 @@ export class DesktopShutdown extends Context.Service<
 >()("@t3tools/desktop/app/DesktopShutdown") {}
 
 const make = Effect.gen(function* () {
-  const requested = yield* Deferred.make<void>();
+  const requested = yield* Deferred.make<DesktopShutdownIntent>();
   const completed = yield* Deferred.make<void>();
   const completedRef = yield* Ref.make(false);
 
   return DesktopShutdown.of({
-    request: Deferred.succeed(requested, undefined).pipe(Effect.asVoid),
-    awaitRequest: Deferred.await(requested),
+    request: Effect.fn("DesktopShutdown.request")((intent: DesktopShutdownIntent = "detach") =>
+      Deferred.succeed(requested, intent).pipe(Effect.asVoid),
+    ),
+    intent: Deferred.poll(requested).pipe(
+      Effect.flatMap(Option.getOrElse(() => Effect.succeed("detach" as const))),
+    ),
+    awaitRequest: Deferred.await(requested).pipe(Effect.asVoid),
     markComplete: Ref.set(completedRef, true).pipe(
       Effect.andThen(Deferred.succeed(completed, undefined)),
       Effect.asVoid,
