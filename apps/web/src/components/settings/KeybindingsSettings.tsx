@@ -90,6 +90,7 @@ import {
   type KeybindingGroup,
   type KeybindingRow,
   type WhenVariableOption,
+  supportedKeybindingTargets,
   unknownWhenVariables,
   whenAstToExpression,
   whenNodeRemoveLabel,
@@ -1491,11 +1492,12 @@ function keybindingAnchorIds(rows: ReturnType<typeof buildKeybindingRows>) {
 // Cache rows in a separate hook so the compiler does not rebuild them per search keystroke.
 function useKeybindingCatalog() {
   const sendShortcut = useClientSettings((settings) => settings.sendShortcut);
-  const serverKeybindings = useSettingsScope().environment?.serverConfig?.keybindings;
+  const { environment, connectedEnvironments } = useSettingsScope();
+  const serverKeybindings = environment?.serverConfig?.keybindings;
   const merged = mergeWithDefaultKeybindings(serverKeybindings ?? []);
   const m = useMessages();
   return {
-    commandOptions: buildKeybindingCommandOptions(merged, m),
+    commandOptions: buildKeybindingCommandOptions(merged, m, connectedEnvironments),
     allRows: buildKeybindingRows(merged, navigator.platform, sendShortcut, m),
   };
 }
@@ -1567,11 +1569,11 @@ export function KeybindingsSettingsPanel() {
   };
 
   const saveKeybinding = (input: ServerUpsertKeybindingInput) => {
+    const targets = supportedKeybindingTargets(connectedEnvironments, input.command);
     if (
       !primaryEnvironment ||
-      !connectedEnvironments.every((target) =>
-        readEnvironmentScope(target.environmentId, AuthSettingsWriteScope),
-      )
+      targets.length === 0 ||
+      !targets.every((target) => readEnvironmentScope(target.environmentId, AuthSettingsWriteScope))
     )
       return;
     setSavingCommand(input.command);
@@ -1583,7 +1585,7 @@ export function KeybindingsSettingsPanel() {
     };
     void (async () => {
       const results = await Promise.all(
-        connectedEnvironments.map((target) =>
+        targets.map((target) =>
           upsertKeybinding({ environmentId: target.environmentId, input: payload }),
         ),
       );
@@ -1608,17 +1610,17 @@ export function KeybindingsSettingsPanel() {
   };
 
   const removeKeybinding = (row: KeybindingRow) => {
+    const targets = supportedKeybindingTargets(connectedEnvironments, row.command);
     if (
       !primaryEnvironment ||
-      !connectedEnvironments.every((target) =>
-        readEnvironmentScope(target.environmentId, AuthSettingsWriteScope),
-      )
+      targets.length === 0 ||
+      !targets.every((target) => readEnvironmentScope(target.environmentId, AuthSettingsWriteScope))
     )
       return;
     setSavingCommand(row.command);
     void (async () => {
       const results = await Promise.all(
-        connectedEnvironments.map((target) =>
+        targets.map((target) =>
           removeKeybindingMutation({
             environmentId: target.environmentId,
             input: rowKeybindingTarget(row),

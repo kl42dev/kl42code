@@ -420,15 +420,46 @@ export function buildWhenVariableOptions(): ReadonlyArray<WhenVariableOption> {
   });
 }
 
+export interface KeybindingTargetServerConfig {
+  readonly environment?: {
+    readonly capabilities?: {
+      readonly sidebarSwitchModeKeybinding?: boolean | undefined;
+    };
+  };
+}
+
+export function serverSupportsKeybindingCommand(
+  serverConfig: KeybindingTargetServerConfig | null | undefined,
+  command: KeybindingCommand,
+): boolean {
+  if (command === "sidebar.switchMode") {
+    return serverConfig?.environment?.capabilities?.sidebarSwitchModeKeybinding === true;
+  }
+  return true;
+}
+
+export function supportedKeybindingTargets<
+  TTarget extends { readonly serverConfig: KeybindingTargetServerConfig | null | undefined },
+>(targets: ReadonlyArray<TTarget>, command: KeybindingCommand): ReadonlyArray<TTarget> {
+  return targets.filter((target) => serverSupportsKeybindingCommand(target.serverConfig, command));
+}
+
 export function buildKeybindingCommandOptions(
   keybindings: ResolvedKeybindingsConfig,
   resolve: MessageResolver = m,
+  targets?: ReadonlyArray<{
+    readonly serverConfig: KeybindingTargetServerConfig | null | undefined;
+  }>,
 ): ReadonlyArray<KeybindingCommandOption> {
   const commands = new Set<KeybindingCommand>(STATIC_KEYBINDING_COMMANDS);
   for (const binding of keybindings) {
     commands.add(binding.command);
   }
-  return [...commands].toSorted((left, right) =>
+  const filtered =
+    targets === undefined
+      ? [...commands]
+      : [...commands].filter((command) => supportedKeybindingTargets(targets, command).length > 0);
+  return filtered.toSorted((left, right) =>
     compareCommands(left, right, (command) => commandLabel(command, resolve)),
   );
 }
