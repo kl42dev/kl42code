@@ -187,18 +187,14 @@ const make = Effect.gen(function* () {
     );
   }, persisted("createTeam"));
 
-  const revokeTeamHostAccess = Effect.fn("wsConnect.teams.revokeTeamHostAccess")(function* (
+  const revokeTeamHostGrants = Effect.fn("wsConnect.teams.revokeTeamHostGrants")(function* (
     teamId: string,
   ) {
     const [grants] = yield* db.$client<{ readonly count: number }>`
       WITH revoked AS (DELETE FROM ws_team_host_grants WHERE team_id = ${teamId} RETURNING 1)
       SELECT count(*)::integer AS count FROM revoked
     `;
-    const [links] = yield* db.$client<{ readonly count: number }>`
-      WITH revoked AS (DELETE FROM ws_team_host_enrollment_teams WHERE team_id = ${teamId} RETURNING 1)
-      SELECT count(*)::integer AS count FROM revoked
-    `;
-    return { grantsRevoked: grants?.count ?? 0, linksRevoked: links?.count ?? 0 };
+    return { grantsRevoked: grants?.count ?? 0 };
   });
 
   const setArchived = Effect.fn("wsConnect.teams.setArchived")(function* (
@@ -212,7 +208,7 @@ const make = Effect.gen(function* () {
         const team = yield* lockTeam(teamId, "update");
         if ((team.archivedAt !== null) === archived) return teamView(team);
         if (!archived) yield* requireEligibleTeamAdmin(db, team.id);
-        const revoked = archived ? yield* revokeTeamHostAccess(team.id) : {};
+        const revoked = archived ? yield* revokeTeamHostGrants(team.id) : {};
         const [updated] = yield* db
           .update(teams)
           .set({ archivedAt: archived ? sql`statement_timestamp()` : null })

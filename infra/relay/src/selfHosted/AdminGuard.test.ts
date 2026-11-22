@@ -197,7 +197,7 @@ describe("WS Connect administrator guard", () => {
   );
 
   it.live(
-    "revokes only the affected team grants and preserves the archived anchor and Library",
+    "revokes only the archived team's grants and preserves host links and Library data on restore",
     () =>
       withServices(
         Effect.gen(function* () {
@@ -238,6 +238,14 @@ describe("WS Connect administrator guard", () => {
           SELECT grant_id, enabled, version FROM ws_team_host_grants
           WHERE enrollment_id = ${enrollment} ORDER BY grant_id
         `;
+          const linkRows = sql`
+            SELECT team_id, approval_id FROM ws_team_host_enrollment_teams
+            WHERE enrollment_id = ${enrollment} ORDER BY approval_id NULLS FIRST
+          `;
+          const originalLinks = [
+            { team_id: legacy.id, approval_id: null },
+            { team_id: extra.id, approval_id: "other-approval" },
+          ];
           yield* teams.removeMember(first.accessToken, legacy.id, member);
           yield* teams.putMember(first.accessToken, legacy.id, member, { role: "member" });
           const otherGrant = { grant_id: "other-grant", enabled: true, version: 5 };
@@ -250,13 +258,10 @@ describe("WS Connect administrator guard", () => {
           expect((yield* teams.listMyTeams(second.accessToken)).map(({ id }) => id)).toEqual([
             extra.id,
           ]);
+          expect(yield* linkRows).toEqual(originalLinks);
           yield* teams.setArchived(first.accessToken, legacy.id, false);
           expect(yield* grantRows).toEqual([otherGrant]);
-          expect(
-            yield* sql`
-            SELECT team_id, approval_id FROM ws_team_host_enrollment_teams WHERE enrollment_id = ${enrollment}
-          `,
-          ).toEqual([{ team_id: extra.id, approval_id: "other-approval" }]);
+          expect(yield* linkRows).toEqual(originalLinks);
           expect(
             yield* sql`SELECT anchor_team_id FROM ws_team_host_enrollments WHERE enrollment_id = ${enrollment}`,
           ).toEqual([{ anchor_team_id: legacy.id }]);

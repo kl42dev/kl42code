@@ -43,6 +43,8 @@ import * as TestClock from "effect/testing/TestClock";
 import { vi } from "vite-plus/test";
 
 import * as RelayDb from "../db.ts";
+import * as LocalAuth from "../selfHosted/LocalAuth.ts";
+import * as Teams from "../selfHosted/Teams.ts";
 import { lastSingleTeamMigration } from "../selfHosted/testDatabase.ts";
 import { pgliteStream } from "../testUtils/pgliteStream.ts";
 import * as TeamHostAccessApi from "./TeamHostAccessApi.ts";
@@ -146,9 +148,10 @@ const fixture = Effect.fn("TeamHostFixture.make")(function* (
   );
   const sql = yield* makeFixtureClient(port);
   yield* loadMigrations(sql, "baseline");
-  const db = yield* PgDrizzle.makeWithDefaults({ paramsInErrors: false }).pipe(
+  const drizzle = yield* PgDrizzle.makeWithDefaults({ paramsInErrors: false }).pipe(
     Effect.provideService(PgClient.PgClient, sql),
   );
+  const db = Object.assign(drizzle, { $client: sql });
   const signingKeyFile = yield* keyFile();
   const signingOptions = { issuer, signingKeyFile };
   const createAccount = Effect.fn("TeamHostFixture.createAccount")(function* (
@@ -202,7 +205,7 @@ const fixture = Effect.fn("TeamHostFixture.make")(function* (
     Effect.sync(() =>
       HttpRouter.toWebHandler(
         routes.pipe(
-          Layer.provide(Layer.succeed(RelayDb.RelayDb, Object.assign(db, { $client: sql }))),
+          Layer.provide(Layer.succeed(RelayDb.RelayDb, db)),
           Layer.provide(NodeHttpServer.layerHttpServices),
           Layer.provide(
             Layer.succeed(
@@ -252,6 +255,7 @@ const fixture = Effect.fn("TeamHostFixture.make")(function* (
     bob,
     call,
     handle,
+    db,
     sql,
     realPostgres: port !== undefined,
     legacy,
@@ -476,6 +480,122 @@ const expectCode = Effect.fn("TeamHostFixture.expectCode")(function* (
 });
 
 it.layer(Layer.merge(NodeServices.layer, Reactivity.layer))("team host relay", (it) => {
+  it.effect("restores active, pending and disabled enrollments with grants revoked", () =>
+    Effect.gen(function* () {
+      const { admin, alice, api, call, db } = yield* fixture();
+      const adminAuth = { headers: admin.headers };
+      const start = (state: string) =>
+        api.startEnrollment({
+          ...adminAuth,
+          payload: { environmentId: EnvironmentId.make(`archive-${state}`), expectedRevision: 0 },
+        });
+      const started = yield* start("active");
+      const active = yield* api.completeEnrollment({
+        ...adminAuth,
+        params: started,
+        payload: hostAcceptance(started),
+      });
+      const pending = yield* start("pending");
+      const disabled = yield* api.disableEnrollment({
+        ...adminAuth,
+        params: yield* start("disabled"),
+        payload: { expectedRevision: 1 },
+      });
+      const grantParams = { enrollmentId: active.enrollmentId, accountId: aliceId };
+      const grant = yield* api.putGrant({
+        ...adminAuth,
+        params: grantParams,
+        payload: { expectedVersion: 0, enabled: true },
+      });
+      const original = yield* api.listEnrollments(adminAuth);
+      expect(original.enrollments).toEqual([
+        active,
+        disabled,
+        expect.objectContaining({
+          enrollmentId: pending.enrollmentId,
+          status: "pending",
+          revision: pending.revision,
+        }),
+      ]);
+      const listHosts = api.listHosts({ headers: alice.headers });
+      expect((yield* listHosts).hosts).toMatchObject([{ grantId: grant.grantId }]);
+      // The archive service validates expiry against database time, independently of TestClock.
+      yield* db.$client`
+        UPDATE ws_connect_sessions SET expires_at = '2100-01-01T00:00:00Z' WHERE user_id = ${adminId}
+      `;
+      const setArchived = (archived: boolean) =>
+        Teams.Teams.use((teams) =>
+          teams.setArchived(Redacted.make(admin.token), original.teamId, archived),
+        ).pipe(
+          Effect.provide(
+            Teams.layer.pipe(
+              Layer.provide(LocalAuth.layer),
+              Layer.provide(Layer.succeed(RelayDb.RelayDb, db)),
+            ),
+          ),
+        );
+      yield* setArchived(true);
+      expect((yield* listHosts).hosts).toEqual([]);
+      yield* expectCode(
+        yield* call("GET", `${TEAM_HOST_RELAY_PATH}/enrollments`, admin.token),
+        403,
+        "team_host_admin_required",
+      );
+      yield* setArchived(false);
+
+      expect(yield* api.listEnrollments(adminAuth)).toEqual(original);
+      expect((yield* listHosts).hosts).toEqual([]);
+      const path = issuePath(active.enrollmentId);
+      yield* expectCode(
+        yield* call(
+          "POST",
+          path,
+          alice.token,
+          { environmentId: active.environmentId },
+          dpop(path, alice.token).proof,
+        ),
+        403,
+        "team_host_grant_required",
+      );
+      const reauthorized = yield* api.putGrant({
+        ...adminAuth,
+        params: grantParams,
+        payload: { expectedVersion: 0, enabled: true },
+      });
+      expect((yield* listHosts).hosts).toMatchObject([{ grantId: reauthorized.grantId }]);
+
+      for (const enrollment of original.enrollments) {
+        const path = `${TEAM_HOST_RELAY_PATH}/${enrollment.enrollmentId}/disable`;
+        const { revision, environmentId } = enrollment;
+        let expectedRevision = revision;
+        if (enrollment.status === "disabled") {
+          yield* expectCode(
+            yield* call("POST", path, admin.token, { expectedRevision: revision }),
+            409,
+            "team_host_conflict",
+          );
+        } else {
+          const next = yield* api.disableEnrollment({
+            ...adminAuth,
+            params: enrollment,
+            payload: { expectedRevision: revision },
+          });
+          expect(next).toMatchObject({ status: "disabled", revision: revision + 1 });
+          expectedRevision = next.revision;
+        }
+        const replacement = yield* api.startEnrollment({
+          ...adminAuth,
+          payload: { environmentId, expectedRevision },
+        });
+        expect(replacement.revision).toBe(expectedRevision + 1);
+        expect(replacement.enrollmentId).not.toBe(enrollment.enrollmentId);
+      }
+      expect(
+        (yield* api.listEnrollments(adminAuth)).enrollments.map(({ status }) => status),
+      ).toEqual(["pending", "pending", "pending"]);
+    }),
+  );
+
   it.effect("keeps signed legacy enrollments and grants usable after the team migration", () =>
     Effect.gen(function* () {
       const { admin, alice, bob, api, call, sql, legacy } = yield* fixture(undefined, true);

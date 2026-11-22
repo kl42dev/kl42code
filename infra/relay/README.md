@@ -115,9 +115,10 @@ selected account's sessions. Accounts can change their own passwords under
 
 Installation administrators create, archive and restore teams. Team administrators manage their
 team's name, roster and roles. The relay requires an enabled administrator for the installation
-and for each active team. Archival revokes the team's host links and grants and preserves its
-Library. Restored teams need fresh host approvals. The teams and account API paths and schemas
-are in [the WS Connect contract](../../packages/contracts/src/wsConnectAuth.ts).
+and for each active team. Archiving a team suspends its host links, revokes its grants and
+preserves its Library. Restoring the team brings back its enrollment records. Give members a new
+grant before they can connect to a restored host. The teams and account API paths and schemas are
+in [the WS Connect contract](../../packages/contracts/src/wsConnectAuth.ts).
 
 Web, desktop and mobile clients use this relay when `T3CODE_WS_CONNECT_URL` points to its
 HTTPS origin in their build configuration. Each account gets a private Library. Members of
