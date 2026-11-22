@@ -1,6 +1,11 @@
-import { useAtomMount, useAtomRefresh, useAtomSet, useAtomValue } from "@effect/atom-react";
 import {
-  type ActivePromptListSkillsResult,
+  RegistryContext,
+  useAtomMount,
+  useAtomRefresh,
+  useAtomSet,
+  useAtomValue,
+} from "@effect/atom-react";
+import {
   type ActivePromptReadSkillResult,
   type ActivePromptSkillScope,
   activePromptSkillCreationRoots,
@@ -42,7 +47,7 @@ import { clearProjectSettingsOverrides } from "@t3tools/shared/projectSettings";
 import type { MenuAction } from "@react-native-menu/menu";
 import { Atom } from "effect/reactivity";
 import { useGT } from "gt-react-native";
-import { useEffect, useRef, useState } from "react";
+import { useContext, useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Pressable,
@@ -164,6 +169,7 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
       ? activePromptCatalog({ environmentId: props.environmentId, cwd: props.cwd })
       : idleActivePromptCatalog;
   const catalogState = useAtomValue(catalogAtom);
+  const atomRegistry = useContext(RegistryContext);
   const reloadCatalog = useAtomRefresh(catalogAtom);
   const writeCatalog = useAtomSet(catalogAtom);
   // The server rereads every provider's list once.
@@ -266,11 +272,9 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
 
   const readRequestRef = useRef(0);
   const [pendingReopen, setPendingReopen] = useState<{
-    readonly key: string;
-    readonly name: string;
-    readonly previousCatalog: ActivePromptListSkillsResult | null;
+    readonly atom: typeof catalogAtom;
+    readonly beforeReload: typeof catalogState;
   } | null>(null);
-  const pendingReopenSawLoadingRef = useRef(false);
   const scrollRef = useRef<ScrollViewInstance>(null);
   const listScrollYRef = useRef(0);
   const pendingScrollYRef = useRef<number | null>(null);
@@ -375,7 +379,6 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
   ) => {
     const requestId = ++readRequestRef.current;
     setPendingReopen(null);
-    pendingReopenSawLoadingRef.current = false;
     const key = activePromptSkillKey(skillName);
     const choice = choices.find((candidate) => activePromptSkillKey(candidate.name) === key);
     const copy = activePromptSelectedCopy(choice, copyId ?? null);
@@ -436,40 +439,37 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
     if (opened === null) return;
     if (catalogCapability && canListSkills) {
       readRequestRef.current++;
-      pendingReopenSawLoadingRef.current = false;
       setOpened({ ...opened, detail: null });
       setDetailError(null);
-      setDetailLoading(true);
-      setPendingReopen({
-        key: opened.key,
-        name: opened.name,
-        previousCatalog: catalogState.catalog,
-      });
-      reloadCatalog();
+      setDetailLoading(false);
+      setPendingReopen({ atom: catalogAtom, beforeReload: atomRegistry.get(catalogAtom) });
+      refreshCatalog();
       return;
     }
     openDetail(opened.name, undefined, { preserveActionError: true });
   };
 
+  const reopening = pendingReopen?.atom === catalogAtom;
+  const reloadFinished =
+    reopening && catalogState !== pendingReopen.beforeReload && !catalogState.loading;
+  const readyToReopen = (() => {
+    if (!reloadFinished || catalogState.failed || opened === null) return false;
+    const ready = (instanceId: ProviderInstanceId | undefined) =>
+      catalogState.catalog?.instances.some(
+        (instance) => instance.instanceId === instanceId && instance.status === "ready",
+      ) ?? false;
+    if (!ready(opened.instanceId)) return false;
+    const copy = activePromptSelectedCopy(selectedChoice, opened.copyId);
+    return copy === undefined || ready(activePromptCopyInstance(copy, props.instanceId));
+  })();
+
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reopens skill detail against the reloaded catalog after a conflict
   useEffect(() => {
-    if (pendingReopen === null || view !== "detail") return;
-    if (catalogState.loading) {
-      pendingReopenSawLoadingRef.current = true;
+    if (view === "detail" && readyToReopen && opened !== null) {
+      // oxlint-disable-next-line react/set-state-in-effect -- Starting the file read marks its new selection as loading before the RPC answers.
+      openDetail(opened.name, opened.copyId ?? undefined, { preserveActionError: true });
     }
-    const reloaded =
-      catalogState.catalog !== pendingReopen.previousCatalog ||
-      (!catalogState.loading && (pendingReopenSawLoadingRef.current || catalogState.failed));
-    if (!reloaded) return;
-    openDetail(pendingReopen.name, undefined, { preserveActionError: true });
-  }, [
-    catalogState.catalog,
-    catalogState.failed,
-    catalogState.loading,
-    openDetail,
-    pendingReopen,
-    view,
-  ]);
+  }, [openDetail, opened, readyToReopen, view]);
 
   const canEditCurrentScope =
     activeScope === "thread" ? canOperate && props.threadId !== undefined : canWriteSettings;
@@ -742,6 +742,13 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
           <View className="rounded-xl border border-destructive/40 bg-destructive/10 p-3">
             <Text className="text-xs text-destructive-foreground">{actionError}</Text>
           </View>
+        ) : null}
+        {view === "detail" && reopening ? (
+          reloadFinished && !readyToReopen ? (
+            <Button size="compact" tone="secondary" label={gt("Retry")} onPress={reopenDetail} />
+          ) : (
+            <ActivityIndicator />
+          )
         ) : null}
         {notice ? (
           <View className="rounded-xl border border-border bg-card p-3">
@@ -1101,7 +1108,7 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
         ) : view === "detail" && selectedChoice === null ? (
           <View className="gap-3.5">
             <Button size="compact" tone="text" label={gt("Back to list")} onPress={backToList} />
-            {catalogState.loading ? (
+            {reopening ? null : catalogState.loading ? (
               <Text className="text-sm text-foreground-muted">{gt("Looking for skills…")}</Text>
             ) : (
               <Text className="text-sm text-warning-foreground">
@@ -1266,11 +1273,11 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
               </View>
             ) : null}
 
-            {catalogCapability &&
-            opened?.copyId == null &&
-            detail === null &&
-            !detailLoading &&
-            detailError === null ? (
+            {reopening ? null : catalogCapability &&
+              opened?.copyId == null &&
+              detail === null &&
+              !detailLoading &&
+              detailError === null ? (
               selectedChoice.copy !== undefined ? (
                 // Opened before any list held it; the catalog lists it now.
                 <Button
