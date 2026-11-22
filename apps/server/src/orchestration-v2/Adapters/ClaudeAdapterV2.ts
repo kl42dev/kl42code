@@ -2301,7 +2301,10 @@ function canApplyClaudeSelectionLive(
 /** Flag-layer settings a driver needs to outrank the user's own Claude settings. */
 export interface ClaudeProviderFlagSettings {
   readonly apiKeyHelper?: string;
+  /** Serialized into the CLI's argv by the SDK, so never secret. */
   readonly env: Readonly<Record<string, string>>;
+  /** Applied over the control channel before the first prompt, never in argv. */
+  readonly secretEnv?: Readonly<Record<string, string>>;
 }
 
 const CLAUDE_TIER_MODEL_VARIABLES = [
@@ -13651,6 +13654,27 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 : Effect.void,
             ),
           );
+          const openedFlagEnvironment =
+            typeof queryOptions.settings === "object" ? queryOptions.settings.env : undefined;
+          const secretEnv = adapterOptions.providerFlagSettings?.secretEnv ?? {};
+          const secretFlagEnvironment =
+            Object.keys(secretEnv).length === 0
+              ? undefined
+              : { ...openedFlagEnvironment, ...secretEnv };
+          const flagEnvironment = secretFlagEnvironment ?? openedFlagEnvironment;
+          if (secretFlagEnvironment !== undefined) {
+            yield* querySession.applyFlagSettings({ env: secretFlagEnvironment }).pipe(
+              // The CLI's own error text could quote the values.
+              Effect.mapError(
+                () =>
+                  new ClaudeAgentSdkQueryRunnerError({
+                    method: "applyFlagSettings",
+                    cause: "Claude Code did not accept the provider connection settings.",
+                  }),
+              ),
+              Effect.tapError(() => querySession.close.pipe(Effect.ignore)),
+            );
+          }
           // Mark only successful opens; retries must not resume sessions that failed to create.
           yield* Ref.update(openedNativeThreads, (current) => {
             if (current.has(nativeThreadId)) {
@@ -13677,8 +13701,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             query: querySession,
             queryPolicyKey,
             selection: compiledSelection,
-            flagEnvironment:
-              typeof queryOptions.settings === "object" ? queryOptions.settings.env : undefined,
+            flagEnvironment,
             closed,
             lastTurn: null,
             promptEchoMode: "unknown",

@@ -8,15 +8,20 @@ import {
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import { ChildProcessSpawner } from "effect/process";
 
-import { makeClaudeQueryOptions } from "../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
-import { buildOmlxClaudeLaunch, OMLX_CLAUDE_CREDENTIAL_VARIABLE } from "./Drivers/OmlxDriver.ts";
+import {
+  makeClaudeQueryOptions,
+  readClaudeLaunchArgSettings,
+} from "../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
+import { buildOmlxClaudeLaunch } from "./Drivers/OmlxDriver.ts";
 import {
   DEFAULT_OMLX_SERVER_URL,
   generateOmlxText,
@@ -27,9 +32,11 @@ import {
   buildOmlxModels,
   checkOmlxProviderStatus,
   formatOmlxStatusMessage,
+  toClaudeSettingsView,
 } from "./OmlxProvider.ts";
 
 const decodeOmlxSettings = Schema.decodeSync(OmlxSettings);
+const DEFAULT_CLAUDE_VIEW = toClaudeSettingsView(decodeOmlxSettings({ enabled: true }));
 
 function makeMockHttpLayer(handler: typeof fetch) {
   return FetchHttpClient.layer.pipe(Layer.provide(Layer.succeed(FetchHttpClient.Fetch, handler)));
@@ -329,72 +336,95 @@ describe("checkOmlxProviderStatus", () => {
   );
 });
 
-// Claude Code applies settings env in this order over the process env (verified against the CLI).
-function effectiveClaudeEnv(
-  processEnv: NodeJS.ProcessEnv,
-  layers: ReadonlyArray<{ readonly env?: Readonly<Record<string, string>> } | undefined>,
-) {
-  return Object.assign({ ...processEnv }, ...layers.map((layer) => layer?.env ?? {}));
+// Claude Code's env precedence, verified against the CLI: process env, then user, project and
+// local settings, then the flag layer. The SDK serializes query settings into argv; the adapter
+// applies `secretEnv` to the same flag layer over stdin before the first prompt.
+function effectiveClaudeEnv(input: {
+  readonly options: ReturnType<typeof makeClaudeQueryOptions>;
+  readonly fileLayers: ReadonlyArray<{ readonly env?: Readonly<Record<string, string>> }>;
+  readonly secretEnv: Readonly<Record<string, string>> | undefined;
+}) {
+  const flag = input.options.settings as { readonly env?: Record<string, string> } | undefined;
+  return Object.assign(
+    { ...input.options.env },
+    ...input.fileLayers.map((layer) => layer.env ?? {}),
+    flag?.env ?? {},
+    input.secretEnv ?? {},
+  ) as Record<string, string | undefined>;
 }
 
+// The parts of the query options the SDK turns into CLI arguments, plus the process env.
+const serializedOptions = (options: ReturnType<typeof makeClaudeQueryOptions>) =>
+  JSON.stringify([options.settings, options.extraArgs, options.env]);
+
 describe("buildOmlxClaudeLaunch & tier model pinning", () => {
-  const hostileSettings = {
-    apiKeyHelper: "echo cloud-helper-key",
+  // Harmless markers stand in for values from ordinary Claude settings files.
+  const otherSettings = {
+    apiKeyHelper: "echo other-helper-marker",
     env: {
-      ANTHROPIC_BASE_URL: "https://cloud-gateway.invalid",
-      ANTHROPIC_AUTH_TOKEN: "cloud-token",
-      ANTHROPIC_API_KEY: "cloud-key",
-      CLAUDE_CODE_OAUTH_TOKEN: "cloud-oauth",
-      ANTHROPIC_CUSTOM_HEADERS: "X-Gateway: cloud-header",
+      ANTHROPIC_BASE_URL: "https://other-endpoint.invalid",
+      ANTHROPIC_AUTH_TOKEN: "other-token-marker",
+      ANTHROPIC_API_KEY: "other-key-marker",
+      CLAUDE_CODE_OAUTH_TOKEN: "other-oauth-marker",
+      ANTHROPIC_CUSTOM_HEADERS: "X-Gateway: other-header-marker",
       CLAUDE_CODE_USE_VERTEX: "1",
-      ANTHROPIC_DEFAULT_HAIKU_MODEL: "stale-cloud-haiku",
-      ANTHROPIC_SMALL_FAST_MODEL: "stale-cloud-small",
+      ANTHROPIC_DEFAULT_HAIKU_MODEL: "other-haiku",
+      ANTHROPIC_SMALL_FAST_MODEL: "other-small",
     },
   };
   const selection: ModelSelection = {
     instanceId: ProviderInstanceId.make("omlx"),
     model: "Qwen3.6-35B-A3B-4bit",
   };
+  const launchFromFile = Effect.fn("test.launchFromFile")(function* (
+    launch: Effect.Success<ReturnType<typeof buildOmlxClaudeLaunch>>,
+  ) {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const cwd = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-omlx-launch-" });
+    yield* fileSystem.writeFileString(path.join(cwd, "launch.json"), JSON.stringify(otherSettings));
+    const sdkSettings = yield* readClaudeLaunchArgSettings({
+      settings: { ...DEFAULT_CLAUDE_VIEW, launchArgs: "--settings launch.json" },
+      cwd,
+      fileSystem,
+      path,
+    });
+    return makeClaudeQueryOptions({
+      modelSelection: selection,
+      modelCatalog: { models: [] },
+      nativeThreadId: "thread-1",
+      resume: false,
+      cwd,
+      ...(sdkSettings === undefined ? {} : { sdkSettings }),
+      environment: launch.environment,
+      providerFlagSettings: launch.flagSettings,
+      pinTierModelsToSelected: true,
+    });
+  });
 
-  it.effect("routes over user, project, local and launch settings without the key in argv", () =>
+  it.effect("routes over settings files without credentials in arguments or settings", () =>
     Effect.gen(function* () {
       const launch = yield* buildOmlxClaudeLaunch({
         config: decodeOmlxSettings({ enabled: true, serverUrl: "http://mac-studio.local:8000/v1" }),
         instanceEnvironment: undefined,
         hostEnvironment: {
           PATH: "/usr/bin",
-          ANTHROPIC_API_KEY: "sk-ant-ambient-cloud-key",
+          ANTHROPIC_API_KEY: "ambient-key-marker",
           ANTHROPIC_BASE_URL: "https://api.anthropic.com",
           CLAUDE_CODE_USE_VERTEX: "1",
         },
-        resolvedApiKey: "local-omlx-key",
-      }).pipe(Effect.provide(NodeServices.layer));
-      const options = makeClaudeQueryOptions({
-        modelSelection: selection,
-        modelCatalog: { models: [] },
-        nativeThreadId: "thread-1",
-        resume: false,
-        cwd: "/tmp/repo",
-        // Launch-argument --settings arrive read as an object.
-        sdkSettings: { env: { ANTHROPIC_BASE_URL: "https://launch-gateway.invalid" } },
-        environment: launch.environment,
-        providerFlagSettings: launch.flagSettings,
-        pinTierModelsToSelected: true,
+        resolvedApiKey: "omlx-key-marker",
       });
-      const flag = options.settings as {
-        readonly apiKeyHelper?: string;
-        readonly env?: Record<string, string>;
-      };
+      const options = yield* launchFromFile(launch);
+      const env = effectiveClaudeEnv({
+        options,
+        fileLayers: [otherSettings, otherSettings, otherSettings],
+        secretEnv: launch.flagSettings.secretEnv,
+      });
 
-      const env = effectiveClaudeEnv(options.env ?? {}, [
-        hostileSettings,
-        hostileSettings,
-        hostileSettings,
-        flag,
-      ]);
       expect(env.ANTHROPIC_BASE_URL).toBe("http://mac-studio.local:8000");
+      expect(env.ANTHROPIC_AUTH_TOKEN).toBe("omlx-key-marker");
       for (const name of [
-        "ANTHROPIC_AUTH_TOKEN",
         "ANTHROPIC_API_KEY",
         "CLAUDE_CODE_OAUTH_TOKEN",
         "ANTHROPIC_CUSTOM_HEADERS",
@@ -404,64 +434,78 @@ describe("buildOmlxClaudeLaunch & tier model pinning", () => {
       expect(env.CLAUDE_CODE_USE_VERTEX).toBe("0");
       expect(env.ANTHROPIC_DEFAULT_HAIKU_MODEL).toBe("Qwen3.6-35B-A3B-4bit");
       expect(env.ANTHROPIC_SMALL_FAST_MODEL).toBe("Qwen3.6-35B-A3B-4bit");
-      expect(flag.apiKeyHelper).toBe(`printenv ${OMLX_CLAUDE_CREDENTIAL_VARIABLE}`);
-      expect(env[OMLX_CLAUDE_CREDENTIAL_VARIABLE]).toBe("local-omlx-key");
       expect(env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC).toBe("1");
-      // The SDK serializes settings and extraArgs into argv; plugins and settings sources stay.
-      expect(JSON.stringify([options.settings, options.extraArgs])).not.toContain("local-omlx-key");
-      expect(JSON.stringify(options.env)).not.toContain("cloud-key");
+      expect((options.settings as { readonly apiKeyHelper?: string }).apiKeyHelper).toBe("");
+      // Neither the oMLX key nor the launch file's credentials are serialized.
+      expect(serializedOptions(options)).not.toMatch(/marker/);
       expect(options.settingSources).toBeUndefined();
-    }),
+
+      const keyless = yield* buildOmlxClaudeLaunch({
+        config: decodeOmlxSettings({ enabled: true }),
+        instanceEnvironment: undefined,
+        hostEnvironment: { PATH: "/usr/bin" },
+        resolvedApiKey: "",
+      });
+      expect(keyless.flagSettings.secretEnv).toEqual({});
+      expect(keyless.flagSettings.env.ANTHROPIC_AUTH_TOKEN).toBe("omlx");
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
   );
 
-  it.effect("keeps explicit instance routing, credential and tier overrides authoritative", () =>
+  it.effect("makes instance endpoint, credential, headers and tiers authoritative", () =>
     Effect.gen(function* () {
       const launch = yield* buildOmlxClaudeLaunch({
-        config: decodeOmlxSettings({ enabled: true, serverUrl: "not a url" }),
+        config: decodeOmlxSettings({ enabled: true, serverUrl: "http://mac-studio.local:8000" }),
         instanceEnvironment: [
           {
             name: "ANTHROPIC_BASE_URL",
-            value: "https://omlx-proxy.example/omlx",
+            value: "https://proxy.example/omlx?route=endpoint-marker",
             sensitive: false,
           },
-          { name: "ANTHROPIC_AUTH_TOKEN", value: "instance-token", sensitive: true },
+          { name: "ANTHROPIC_API_KEY", value: "instance-key-marker", sensitive: true },
+          {
+            name: "ANTHROPIC_CUSTOM_HEADERS",
+            value: "X-Gateway: instance-header-marker",
+            sensitive: true,
+          },
           { name: "ANTHROPIC_DEFAULT_HAIKU_MODEL", value: "Qwen3-4B-Fast", sensitive: false },
+          { name: "CLAUDE_CODE_OAUTH_TOKEN", value: "unsupported-oauth-marker", sensitive: true },
+          { name: "CLAUDE_CODE_USE_VERTEX", value: "1", sensitive: false },
         ],
         hostEnvironment: { PATH: "/usr/bin" },
-        resolvedApiKey: "",
-      }).pipe(Effect.provide(NodeServices.layer));
-      const options = makeClaudeQueryOptions({
-        modelSelection: selection,
-        modelCatalog: { models: [] },
-        nativeThreadId: "thread-1",
-        resume: false,
-        cwd: "/tmp/repo",
-        sdkSettings: { env: { ANTHROPIC_DEFAULT_HAIKU_MODEL: "stale-launch-haiku" } },
-        environment: launch.environment,
-        providerFlagSettings: launch.flagSettings,
-        pinTierModelsToSelected: true,
+        resolvedApiKey: "settings-key-marker",
       });
-      const flag = options.settings as { readonly env?: Record<string, string> };
-      const env = effectiveClaudeEnv(options.env ?? {}, [hostileSettings, flag]);
+      const options = yield* launchFromFile(launch);
+      const env = effectiveClaudeEnv({
+        options,
+        fileLayers: [otherSettings, otherSettings],
+        secretEnv: launch.flagSettings.secretEnv,
+      });
 
-      expect(env.ANTHROPIC_BASE_URL).toBe("https://omlx-proxy.example/omlx");
-      expect(env[OMLX_CLAUDE_CREDENTIAL_VARIABLE]).toBe("instance-token");
-      expect(env.ANTHROPIC_AUTH_TOKEN).toBe("");
+      expect(env.ANTHROPIC_BASE_URL).toBe("https://proxy.example/omlx?route=endpoint-marker");
+      expect(env.ANTHROPIC_AUTH_TOKEN).toBe("instance-key-marker");
+      expect(env.ANTHROPIC_API_KEY).toBe("");
+      expect(env.ANTHROPIC_CUSTOM_HEADERS).toBe("X-Gateway: instance-header-marker");
       expect(env.ANTHROPIC_DEFAULT_HAIKU_MODEL).toBe("Qwen3-4B-Fast");
       expect(env.ANTHROPIC_DEFAULT_SONNET_MODEL).toBe("Qwen3.6-35B-A3B-4bit");
       expect(env.CLAUDE_CODE_SUBAGENT_MODEL).toBe("Qwen3.6-35B-A3B-4bit");
-      expect(JSON.stringify(options.settings)).not.toContain("instance-token");
+      expect(env.CLAUDE_CODE_OAUTH_TOKEN).toBe("");
+      expect(env.CLAUDE_CODE_USE_VERTEX).toBe("0");
+      expect(launch.ignoredInstanceVariables).toEqual([
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CODE_USE_VERTEX",
+      ]);
+      expect(serializedOptions(options)).not.toMatch(/marker/);
 
       const unroutable = yield* buildOmlxClaudeLaunch({
         config: decodeOmlxSettings({ enabled: true, serverUrl: "not a url" }),
         instanceEnvironment: undefined,
         hostEnvironment: { PATH: "/usr/bin" },
         resolvedApiKey: "",
-      }).pipe(Effect.provide(NodeServices.layer));
+      });
       expect(new URL(unroutable.flagSettings.env.ANTHROPIC_BASE_URL!).hostname).toMatch(
         /\.invalid$/,
       );
-    }),
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
   );
 
   it("keeps OmlxSettings disabled by default", () => {

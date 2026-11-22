@@ -8541,6 +8541,76 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     ),
   );
 
+  it.effect("applies provider secrets over the control channel before the first prompt", () =>
+    Effect.gen(function* () {
+      const routing = {
+        ANTHROPIC_BASE_URL: "http://mac-studio.local:8000",
+        ANTHROPIC_AUTH_TOKEN: "omlx",
+      };
+      const secretEnv = { ANTHROPIC_AUTH_TOKEN: "secret-marker" };
+      const promptsAtApply: Array<number> = [];
+      let rejectApply = false;
+      const harness = yield* makeWakeHarnessWithOptions({
+        modelCatalog: Effect.succeed({ models: [] }),
+        providerFlagSettings: { env: routing, secretEnv },
+        applyFlagSettings: () =>
+          Effect.suspend(() => {
+            promptsAtApply.push(harness.offeredMessages.length);
+            return rejectApply
+              ? Effect.fail(
+                  new ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerError({
+                    method: "applyFlagSettings",
+                    cause: new Error("rejected env secret-marker"),
+                  }),
+                )
+              : Effect.void;
+          }),
+      });
+      const now = yield* DateTime.now;
+      const turn = (ordinal: number) =>
+        makeClaudeTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now,
+          attemptId: RunAttemptId.make(`attempt-provider-secrets-${ordinal}`),
+          providerTurnOrdinal: ordinal,
+          text: `Request ${ordinal}`,
+          attachments: [],
+          modelSelection: {
+            instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
+            model: "Qwen-A",
+          },
+        });
+
+      yield* harness.runtime.startTurn(turn(1));
+      assert.deepEqual(harness.liveSelectionChanges, [{ env: { ...routing, ...secretEnv } }]);
+      assert.deepEqual(promptsAtApply, [0]);
+      assert.notInclude(JSON.stringify(harness.getOpenedOptions()), "secret-marker");
+
+      // A process that cannot take the secrets never receives a prompt or reveals them.
+      yield* harness.offerAndWait(turnOneResult);
+      yield* Queue.take(harness.terminalReceipts);
+      rejectApply = true;
+      const failure = yield* harness.runtime
+        .startTurn({ ...turn(2), resume: true })
+        .pipe(Effect.flip);
+      assert.lengthOf(harness.offeredMessages, 1);
+      assert.lengthOf(promptsAtApply, 2);
+      assert.include(JSON.stringify(failure), "did not accept the provider connection settings");
+      assert.notInclude(JSON.stringify(failure), "secret-marker");
+      assert.notInclude(String(failure), "secret-marker");
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
   it.effect("fails a model-changing steer when the turn ends during the selection change", () =>
     Effect.gen(function* () {
       let duringFlags: Effect.Effect<void> = Effect.void;

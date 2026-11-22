@@ -86,15 +86,20 @@ function withoutAmbientCloudCredentials(hostEnvironment: NodeJS.ProcessEnv): Nod
   return sanitized;
 }
 
-/** Process-env name the Claude CLI's apiKeyHelper reads the oMLX credential from. */
-export const OMLX_CLAUDE_CREDENTIAL_VARIABLE = "T3CODE_OMLX_AUTH_TOKEN";
 // `.invalid` never resolves, so an unusable Server URL fails closed instead of reaching a default.
 const UNROUTABLE_BASE_URL = "http://omlx-server-url.invalid";
+// oMLX always serves the Anthropic API directly, so these instance overrides cannot apply.
+const OMLX_UNSUPPORTED_INSTANCE_VARIABLES: ReadonlyArray<string> = [
+  "CLAUDE_CODE_OAUTH_TOKEN",
+  "CLAUDE_CODE_USE_BEDROCK",
+  "CLAUDE_CODE_USE_VERTEX",
+  "CLAUDE_CODE_USE_FOUNDRY",
+];
 
 /**
  * Claude Code applies settings `env` over the process env, and user, project and local settings
- * may route to a cloud backend. Only the flag layer outranks them, and the SDK passes it in argv,
- * so it carries routing but never the credential: apiKeyHelper reads that from the process env.
+ * may route elsewhere. Only the flag layer outranks them, but the SDK puts query settings in argv,
+ * so argv carries non-secret routing and placeholders and `secretEnv` replaces them over stdin.
  */
 export const buildOmlxClaudeLaunch = Effect.fn("OmlxDriver.buildOmlxClaudeLaunch")(
   function* (input: {
@@ -115,38 +120,53 @@ export const buildOmlxClaudeLaunch = Effect.fn("OmlxDriver.buildOmlxClaudeLaunch
     const explicit = new Map(
       (input.instanceEnvironment ?? []).map((variable) => [variable.name, variable.value.trim()]),
     );
-    const baseUrl =
-      explicit.get("ANTHROPIC_BASE_URL") ||
-      normalizeOmlxServerUrl(input.config.serverUrl)?.baseUrl ||
-      UNROUTABLE_BASE_URL;
+    // Instance values may be secret, so all of them travel in secretEnv.
+    const explicitBaseUrl = explicit.get("ANTHROPIC_BASE_URL") || undefined;
+    const baseUrl = explicitBaseUrl
+      ? UNROUTABLE_BASE_URL
+      : (normalizeOmlxServerUrl(input.config.serverUrl)?.baseUrl ?? UNROUTABLE_BASE_URL);
     const credential =
       explicit.get("ANTHROPIC_AUTH_TOKEN") ||
       explicit.get("ANTHROPIC_API_KEY") ||
       input.resolvedApiKey.trim() ||
-      "omlx";
-    delete environment.ANTHROPIC_AUTH_TOKEN;
-    delete environment.ANTHROPIC_API_KEY;
+      undefined;
+    const customHeaders = explicit.get("ANTHROPIC_CUSTOM_HEADERS") || undefined;
+    const ignoredInstanceVariables = OMLX_UNSUPPORTED_INSTANCE_VARIABLES.filter((name) =>
+      explicit.has(name),
+    );
+    for (const name of [
+      "ANTHROPIC_AUTH_TOKEN",
+      "ANTHROPIC_API_KEY",
+      "ANTHROPIC_CUSTOM_HEADERS",
+      ...OMLX_UNSUPPORTED_INSTANCE_VARIABLES,
+    ]) {
+      delete environment[name];
+    }
     environment.ANTHROPIC_BASE_URL = baseUrl;
-    environment[OMLX_CLAUDE_CREDENTIAL_VARIABLE] = credential;
     if (!explicit.has("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC")) {
       environment.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1";
     }
     const flagSettings: ClaudeProviderFlagSettings = {
-      apiKeyHelper: `printenv ${OMLX_CLAUDE_CREDENTIAL_VARIABLE}`,
+      // Empty disables a helper from the user's settings; empty env values count as unset.
+      apiKeyHelper: "",
       env: {
         ANTHROPIC_BASE_URL: baseUrl,
-        // Empty values count as unset, so these cannot outrank apiKeyHelper or add cloud headers.
-        ANTHROPIC_AUTH_TOKEN: "",
+        // oMLX without an API key accepts any token; it also outranks a claude.ai sign-in.
+        ANTHROPIC_AUTH_TOKEN: "omlx",
         ANTHROPIC_API_KEY: "",
         CLAUDE_CODE_OAUTH_TOKEN: "",
-        // Instance headers may hold secrets, so they stay in the process env, out of argv.
-        ...(explicit.has("ANTHROPIC_CUSTOM_HEADERS") ? {} : { ANTHROPIC_CUSTOM_HEADERS: "" }),
+        ANTHROPIC_CUSTOM_HEADERS: "",
         CLAUDE_CODE_USE_BEDROCK: "0",
         CLAUDE_CODE_USE_VERTEX: "0",
         CLAUDE_CODE_USE_FOUNDRY: "0",
       },
+      secretEnv: {
+        ...(explicitBaseUrl === undefined ? {} : { ANTHROPIC_BASE_URL: explicitBaseUrl }),
+        ...(credential === undefined ? {} : { ANTHROPIC_AUTH_TOKEN: credential }),
+        ...(customHeaders === undefined ? {} : { ANTHROPIC_CUSTOM_HEADERS: customHeaders }),
+      },
     };
-    return { environment, flagSettings };
+    return { environment, flagSettings, ignoredInstanceVariables };
   },
 );
 
@@ -191,12 +211,22 @@ export const OmlxDriver: ProviderDriver<OmlxSettings, OmlxDriverEnv> = {
       enabled,
       binaryPath: expandHomePath(config.binaryPath, homeDir),
     };
-    const { environment: claudeEnvironment, flagSettings } = yield* buildOmlxClaudeLaunch({
+    const {
+      environment: claudeEnvironment,
+      flagSettings,
+      ignoredInstanceVariables,
+    } = yield* buildOmlxClaudeLaunch({
       config: effectiveConfig,
       instanceEnvironment: environment,
       hostEnvironment,
       resolvedApiKey,
     });
+    if (ignoredInstanceVariables.length > 0) {
+      yield* Effect.logWarning("oMLX ignores these instance environment variables", {
+        instanceId,
+        names: ignoredInstanceVariables,
+      });
+    }
 
     const normalizedUrl = normalizeOmlxServerUrl(effectiveConfig.serverUrl);
     const configDir = yield* resolveClaudeHomePath(
