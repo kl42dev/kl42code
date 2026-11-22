@@ -33,6 +33,7 @@ import {
   wsTeamHostEnrollmentTeams as enrollmentTeams,
   wsTeamHostGrants as grants,
 } from "../persistence/wsTeamHostSchema.ts";
+import { appendAuditEvent } from "../selfHosted/AuditRecord.ts";
 import { legacyTeam, lockActiveLegacyMembership } from "../selfHosted/LegacyTeam.ts";
 import * as TeamHostAccounts from "./TeamHostAccounts.ts";
 import {
@@ -488,6 +489,18 @@ const make = Effect.gen(function* () {
         environmentId,
         enrollmentId,
       });
+      yield* appendAuditEvent(db, {
+        actor: admin,
+        teamId,
+        action: "host.start",
+        targetType: "host_enrollment",
+        targetId: enrollmentId,
+        details: {
+          environmentId,
+          before: current ? { revision: current.revision, status: current.status } : null,
+          after: { revision, status: "pending" },
+        },
+      });
       return {
         teamId,
         environmentId,
@@ -581,6 +594,17 @@ const make = Effect.gen(function* () {
         },
       };
       yield* db.update(enrollments).set(accepted).where(eq(enrollments.enrollmentId, enrollmentId));
+      yield* appendAuditEvent(db, {
+        actor: admin,
+        teamId,
+        action: "host.complete",
+        targetType: "host_enrollment",
+        targetId: enrollmentId,
+        details: {
+          before: { revision: row.revision, status: row.status },
+          after: { revision: accepted.revision, status: accepted.status },
+        },
+      });
       return toEnrollmentRecord({ ...row, ...accepted });
     },
     withTransaction,
@@ -599,6 +623,14 @@ const make = Effect.gen(function* () {
       yield* decisionTime(admin);
       const disabled = { status: "disabled" as const, revision: row.revision + 1 };
       yield* db.update(enrollments).set(disabled).where(eq(enrollments.enrollmentId, enrollmentId));
+      yield* appendAuditEvent(db, {
+        actor: admin,
+        teamId,
+        action: "host.disable",
+        targetType: "host_enrollment",
+        targetId: enrollmentId,
+        details: { before: { revision: row.revision, status: row.status }, after: disabled },
+      });
       return toEnrollmentRecord({ ...row, ...disabled });
     },
     withTransaction,
@@ -661,6 +693,21 @@ const make = Effect.gen(function* () {
       const grant = { enrollmentId, teamId, accountId, grantId, ...values };
       if (current) yield* db.update(grants).set(values).where(key);
       else yield* db.insert(grants).values(grant);
+      yield* appendAuditEvent(db, {
+        actor: admin,
+        teamId,
+        action: "host.grant_set",
+        targetType: "host_grant",
+        targetId: grantId,
+        details: {
+          accountId,
+          enrollmentId,
+          before: current
+            ? { enabled: current.enabled, profile: current.profile, version: current.version }
+            : null,
+          after: values,
+        },
+      });
       return toGrant(grant);
     },
     withTransaction,

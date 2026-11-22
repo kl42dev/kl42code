@@ -36,6 +36,7 @@ import {
   requireOtherInstallationAdmin,
 } from "./AdminGuard.ts";
 import { type Failure, LocalAuthError, LocalAuthSystemError, persisted } from "./AuthErrors.ts";
+import { type AuditEvent, appendAuditEvent } from "./AuditRecord.ts";
 import { activeLegacyTeam } from "./LegacyTeam.ts";
 
 export { type Failure, LocalAuthError } from "./AuthErrors.ts";
@@ -295,11 +296,17 @@ const make = Effect.gen(function* () {
     return identity;
   });
 
-  const revokeSessions = (id: string) =>
-    db.delete(wsConnectSessions).where(eq(wsConnectSessions.userId, id));
+  const revokeSessions = Effect.fn("wsConnect.auth.revokeSessions")(function* (id: string) {
+    const [result] = yield* db.$client<{ readonly count: number }>`
+      WITH revoked AS (DELETE FROM ws_connect_sessions WHERE user_id = ${id} RETURNING 1)
+      SELECT count(*)::integer AS count FROM revoked
+    `;
+    return result?.count ?? 0;
+  });
 
   const joinLegacyTeam = Effect.fn("wsConnect.auth.joinLegacyTeam")(function* (
     account: Pick<WsConnectAccount, "userId" | "role">,
+    actor: AuditEvent["actor"],
   ) {
     const [team] = yield* db
       .select({ id: wsConnectTeams.id })
@@ -307,10 +314,21 @@ const make = Effect.gen(function* () {
       .where(activeLegacyTeam)
       .for("share");
     if (!team) return false;
-    yield* db
+    const [joined] = yield* db
       .insert(wsConnectTeamMembers)
       .values({ teamId: team.id, userId: account.userId, role: account.role })
-      .onConflictDoNothing();
+      .onConflictDoNothing()
+      .returning({ teamId: wsConnectTeamMembers.teamId });
+    if (joined) {
+      yield* appendAuditEvent(db, {
+        actor,
+        action: "membership.set",
+        teamId: joined.teamId,
+        targetType: "membership",
+        targetId: account.userId,
+        details: { before: null, after: { role: account.role } },
+      });
+    }
     return true;
   });
 
@@ -361,12 +379,22 @@ const make = Effect.gen(function* () {
           .onConflictDoNothing({ target: username })
           .returning(accountColumns);
         if (!account) return yield* new LocalAuthError({ code: "username_taken" });
-        if (!(yield* joinLegacyTeam(account))) {
+        if (!(yield* joinLegacyTeam(account, null))) {
           return yield* new LocalAuthSystemError({
             operation: "bootstrapAdmin",
             cause: "missing active legacy team",
           });
         }
+        yield* appendAuditEvent(db, {
+          actor: null,
+          action: "account.bootstrap",
+          targetType: "account",
+          targetId: account.userId,
+          details: {
+            before: null,
+            after: { username: account.username, role: account.role, enabled: true },
+          },
+        });
         return account;
       }),
     );
@@ -391,7 +419,14 @@ const make = Effect.gen(function* () {
           return yield* new LocalAuthError({ code: "user_not_found" });
         }
         yield* db.update(wsConnectUsers).set({ passwordHash }).where(eq(userId, account.userId));
-        yield* revokeSessions(account.userId);
+        const sessionsRevoked = yield* revokeSessions(account.userId);
+        yield* appendAuditEvent(db, {
+          actor: null,
+          action: "account.recover",
+          targetType: "account",
+          targetId: account.userId,
+          details: { sessionsRevoked },
+        });
       }),
     );
   }, persisted("resetAdminPassword"));
@@ -476,7 +511,14 @@ const make = Effect.gen(function* () {
           return yield* new LocalAuthError({ code: "invalid_session" });
         }
         yield* db.update(wsConnectUsers).set({ passwordHash }).where(eq(wsConnectUsers.userId, id));
-        yield* revokeSessions(id);
+        const sessionsRevoked = yield* revokeSessions(id);
+        yield* appendAuditEvent(db, {
+          actor: account,
+          action: "account.password_change",
+          targetType: "account",
+          targetId: id,
+          details: { sessionsRevoked },
+        });
         return yield* issueSession(account);
       }),
     );
@@ -517,7 +559,17 @@ const make = Effect.gen(function* () {
           .onConflictDoNothing({ target: wsConnectUsers.username })
           .returning(userColumns);
         if (!user) return yield* new LocalAuthError({ code: "username_taken" });
-        yield* joinLegacyTeam(user);
+        yield* appendAuditEvent(db, {
+          actor,
+          action: "account.create",
+          targetType: "account",
+          targetId: user.userId,
+          details: {
+            before: null,
+            after: { username: user.username, role: user.role, enabled: user.enabled },
+          },
+        });
+        yield* joinLegacyTeam(user, actor);
         return user;
       }),
     );
@@ -543,7 +595,14 @@ const make = Effect.gen(function* () {
         if (subject.role === "admin")
           return yield* new LocalAuthError({ code: "admin_account_required" });
         yield* db.update(wsConnectUsers).set({ passwordHash }).where(eq(wsConnectUsers.userId, id));
-        yield* revokeSessions(id);
+        const sessionsRevoked = yield* revokeSessions(subject.userId);
+        yield* appendAuditEvent(db, {
+          actor,
+          action: "account.password_reset",
+          targetType: "account",
+          targetId: subject.userId,
+          details: { sessionsRevoked },
+        });
       }),
     );
   }, persisted("resetPassword"));
@@ -562,7 +621,7 @@ const make = Effect.gen(function* () {
           if (!account) return yield* new LocalAuthError({ code: "user_not_found" });
           if (!enable) yield* requireAccountCanLoseAdminAccess(db, account);
           const consumeLegacyJoin = enable && account.legacyTeamJoinOnEnable;
-          if (consumeLegacyJoin) yield* joinLegacyTeam(account);
+          if (consumeLegacyJoin) yield* joinLegacyTeam(account, actor);
           yield* db
             .update(wsConnectUsers)
             .set({
@@ -570,7 +629,20 @@ const make = Effect.gen(function* () {
               ...(consumeLegacyJoin ? { legacyTeamJoinOnEnable: false } : {}),
             })
             .where(eq(wsConnectUsers.userId, id));
-          if (!enable) yield* revokeSessions(id);
+          const sessionsRevoked = enable ? 0 : yield* revokeSessions(account.userId);
+          if (account.enabled !== enable || sessionsRevoked > 0) {
+            yield* appendAuditEvent(db, {
+              actor,
+              action: "account.status",
+              targetType: "account",
+              targetId: account.userId,
+              details: {
+                before: { enabled: account.enabled },
+                after: { enabled: enable },
+                ...(enable ? {} : { sessionsRevoked }),
+              },
+            });
+          }
           return userView({ ...account, enabled: enable });
         }),
     );
@@ -600,6 +672,13 @@ const make = Effect.gen(function* () {
             .update(wsConnectUsers)
             .set({ role: nextRole })
             .where(eq(userId, subject.userId));
+          yield* appendAuditEvent(db, {
+            actor,
+            action: "account.role",
+            targetType: "account",
+            targetId: subject.userId,
+            details: { before: { role: subject.role }, after: { role: nextRole } },
+          });
           return userView({ ...subject, role: nextRole });
         }),
     );

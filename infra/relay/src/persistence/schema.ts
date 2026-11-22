@@ -25,6 +25,7 @@ import {
 } from "drizzle-orm/pg-core";
 
 export { wsConnectSessions, wsConnectUsers } from "./wsConnectAuthSchema.ts";
+export { wsConnectAuditEvents } from "./wsConnectAuditSchema.ts";
 export { wsConnectTeamMembers, wsConnectTeams } from "./wsConnectTeamSchema.ts";
 
 export const relayMobileDevices = pgTable(

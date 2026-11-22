@@ -220,6 +220,7 @@ describe("self-hosted teams migration", () => {
       expect(afterJournal.slice(beforeJournal.length).map(({ name }) => name)).toEqual([
         "20261122202431_ws_connect_teams",
         "20261122222600_ws_connect_administrators",
+        "20261122223420_ws_connect_audit_events",
       ]);
       yield* Database.migrate;
       expect(yield* journal(sql)).toEqual(afterJournal);

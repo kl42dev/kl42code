@@ -45,6 +45,7 @@ import {
   relayRegistryRevisionFiles,
   relayRegistryRevisions,
 } from "../persistence/schema.ts";
+import { type AuditEvent, appendAuditEvent } from "../selfHosted/AuditRecord.ts";
 import { verifyPortableRevision } from "./portableRevision.ts";
 
 export class ConnectRegistryPersistenceError extends Schema.TaggedError<ConnectRegistryPersistenceError>()(
@@ -95,6 +96,10 @@ interface Account {
 interface ProjectWrite extends Account {
   readonly requirePublishedSelection?: boolean;
 }
+
+export const RegistryTeamAuditScope = Context.Reference<
+  { readonly teamId: string; readonly actor: NonNullable<AuditEvent["actor"]> } | undefined
+>("t3code-relay/registry/ConnectRegistry/TeamAuditScope", { defaultValue: () => undefined });
 
 export class ConnectRegistry extends Context.Service<
   ConnectRegistry,
@@ -228,6 +233,13 @@ const make = Effect.gen(function* () {
   const { withTransaction } = yield* RelayDb.RelayTransactions;
 
   const now = DateTime.now.pipe(Effect.map(DateTime.formatIso));
+
+  const auditTeamChange = Effect.fn("relay.registry.audit_team_change")(function* (
+    event: Omit<AuditEvent, "actor" | "teamId">,
+  ) {
+    const scope = yield* RegistryTeamAuditScope;
+    if (scope) yield* appendAuditEvent(db, { ...event, ...scope });
+  });
 
   /** Domain errors pass through; anything else from the database becomes a persistence error. */
   const persisted =
@@ -568,7 +580,7 @@ const make = Effect.gen(function* () {
               eq(relayRegistryRevisionFiles.revisionId, input.revisionId),
             ),
           );
-        const removed = yield* db
+        const [removed] = yield* db
           .delete(relayRegistryRevisions)
           .where(
             and(
@@ -577,8 +589,16 @@ const make = Effect.gen(function* () {
               eq(relayRegistryRevisions.revisionId, input.revisionId),
             ),
           )
-          .returning({ revisionId: relayRegistryRevisions.revisionId });
-        return { removed: removed.length > 0 };
+          .returning({ name: relayRegistryRevisions.name });
+        if (removed) {
+          yield* auditTeamChange({
+            action: "library.revision_remove",
+            targetType: "library_revision",
+            targetId: input.revisionId,
+            details: { packageId: input.packageId, before: { name: removed.name }, after: null },
+          });
+        }
+        return { removed: removed !== undefined };
       }),
     ).pipe(persisted("remove-revision"));
   });
@@ -705,7 +725,14 @@ const make = Effect.gen(function* () {
             updatedAt: at,
           })
           .returning();
-        return { project: yield* toProject(row!, []), created: true };
+        if (!row) return yield* Effect.die("PostgreSQL did not return the new Library project");
+        yield* auditTeamChange({
+          action: "library.project_create",
+          targetType: "library_project",
+          targetId: row.projectId,
+          details: { before: null, after: { name: row.name, revision: row.revision } },
+        });
+        return { project: yield* toProject(row, []), created: true };
       }),
     ).pipe(persisted("register-project"));
   });
@@ -754,6 +781,15 @@ const make = Effect.gen(function* () {
           )
           .returning();
         if (!row) return yield* conflict("revision_mismatch");
+        yield* auditTeamChange({
+          action: "library.project_update",
+          targetType: "library_project",
+          targetId: row.projectId,
+          details: {
+            before: { name: existing.name, revision: existing.revision },
+            after: { name: row.name, revision: row.revision },
+          },
+        });
         return yield* loadProject(input.userId, row);
       }),
     ).pipe(persisted("update-project"));
@@ -786,6 +822,12 @@ const make = Effect.gen(function* () {
               eq(relayRegistryProjects.projectId, input.projectId),
             ),
           );
+        yield* auditTeamChange({
+          action: "library.project_remove",
+          targetType: "library_project",
+          targetId: existing.projectId,
+          details: { before: { name: existing.name, revision: existing.revision }, after: null },
+        });
         return { removed: true };
       }),
     ).pipe(persisted("remove-project"));
@@ -803,6 +845,23 @@ const make = Effect.gen(function* () {
       eq(relayRegistryPlacements.environmentId, input.environmentId),
       eq(relayRegistryPlacements.localProjectId, input.localProjectId),
     );
+
+  const auditPlacement = Effect.fn("relay.registry.audit_placement")(function* (
+    input: {
+      readonly projectId: string;
+      readonly environmentId: string;
+      readonly localProjectId: string;
+    },
+    before: Pick<PlacementRow, "kind" | "revision"> | null,
+    after: Pick<PlacementRow, "kind" | "revision"> | null,
+  ) {
+    yield* auditTeamChange({
+      action: after ? "library.placement_set" : "library.placement_remove",
+      targetType: "library_placement",
+      targetId: input.localProjectId,
+      details: { projectId: input.projectId, environmentId: input.environmentId, before, after },
+    });
+  });
 
   const putPlacement: ConnectRegistry["Service"]["putPlacement"] = Effect.fn(
     "relay.registry.put_placement",
@@ -865,7 +924,9 @@ const make = Effect.gen(function* () {
               updatedAt: at,
             })
             .returning();
-          return { placement: yield* toPlacement(row!), created: true };
+          if (!row) return yield* Effect.die("PostgreSQL did not return the new Library placement");
+          yield* auditPlacement(input, null, { kind: row.kind, revision: row.revision });
+          return { placement: yield* toPlacement(row), created: true };
         }
         if (!existing) return yield* notFound("placement");
         if (existing.revision !== request.expectedRevision) {
@@ -883,6 +944,11 @@ const make = Effect.gen(function* () {
           .where(and(placementKey(input), eq(relayRegistryPlacements.revision, existing.revision)))
           .returning();
         if (!row) return yield* conflict("revision_mismatch");
+        yield* auditPlacement(
+          input,
+          { kind: existing.kind, revision: existing.revision },
+          { kind: row.kind, revision: row.revision },
+        );
         return { placement: yield* toPlacement(row), created: false };
       }),
     ).pipe(persisted("put-placement"));
@@ -895,7 +961,10 @@ const make = Effect.gen(function* () {
       input.userId,
       Effect.gen(function* () {
         const [existing] = yield* db
-          .select({ revision: relayRegistryPlacements.revision })
+          .select({
+            revision: relayRegistryPlacements.revision,
+            kind: relayRegistryPlacements.kind,
+          })
           .from(relayRegistryPlacements)
           .where(placementKey(input))
           .limit(1);
@@ -904,6 +973,7 @@ const make = Effect.gen(function* () {
           return yield* conflict("revision_mismatch", { currentRevision: existing.revision });
         }
         yield* db.delete(relayRegistryPlacements).where(placementKey(input));
+        yield* auditPlacement(input, existing, null);
         return { removed: true };
       }),
     ).pipe(persisted("remove-placement"));

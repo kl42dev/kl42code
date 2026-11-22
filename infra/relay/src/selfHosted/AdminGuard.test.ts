@@ -123,6 +123,78 @@ describe("WS Connect administrator guard", () => {
     ),
   );
 
+  it.live(
+    "commits scoped audit records with administrative writes and rolls back on audit failure",
+    () =>
+      withServices(
+        Effect.gen(function* () {
+          const { auth, teams, first, second } = yield* fixture;
+          const { $client: sql } = yield* RelayDb.RelayDb;
+          const team = yield* teams.createTeam(first.accessToken, { name: "Before rename" });
+          yield* teams.rename(first.accessToken, team.id, "After rename");
+          yield* teams.putMember(first.accessToken, team.id, second.account.userId, {
+            role: "admin",
+            recovery: true,
+          });
+          yield* auth.setUserRole(first.accessToken, second.account.userId, "admin");
+          yield* auth.resetAdminPassword(otherAccount);
+          expect(
+            yield* sql`
+            SELECT actor_id, actor_name, team_id, target_type, target_id, details
+            FROM ws_connect_audit_events WHERE action = 'team.rename' AND team_id = ${team.id}
+          `,
+          ).toEqual([
+            {
+              actor_id: first.account.userId,
+              actor_name: first.account.username,
+              team_id: team.id,
+              target_type: "team",
+              target_id: team.id,
+              details: { before: { name: "Before rename" }, after: { name: "After rename" } },
+            },
+          ]);
+          expect(
+            yield* sql`
+            SELECT actor_id, target_id, details FROM ws_connect_audit_events
+            WHERE action = 'membership.recover' AND team_id = ${team.id}
+          `,
+          ).toEqual([
+            {
+              actor_id: first.account.userId,
+              target_id: second.account.userId,
+              details: { before: null, after: { role: "admin" } },
+            },
+          ]);
+          expect(
+            yield* sql`
+            SELECT actor_id, actor_name, team_id, target_id, details
+            FROM ws_connect_audit_events WHERE action = 'account.recover'
+          `,
+          ).toEqual([
+            {
+              actor_id: null,
+              actor_name: "local operator",
+              team_id: null,
+              target_id: second.account.userId,
+              details: { sessionsRevoked: 1 },
+            },
+          ]);
+
+          yield* sql`
+          ALTER TABLE ws_connect_audit_events ADD CHECK (details -> 'after' ->> 'name' <> 'Blocked rename')
+        `;
+          expect(
+            yield* Effect.result(teams.rename(first.accessToken, team.id, "Blocked rename")),
+          ).toMatchObject({ failure: { _tag: "LocalAuthSystemError" } });
+          expect(yield* teams.listMyTeams(first.accessToken)).toContainEqual({
+            ...team,
+            name: "After rename",
+            role: "admin",
+          });
+        }),
+      ),
+  );
+
   if (process.env["TEAM_HOST_TEST_POSTGRES_PORT"] !== undefined) {
     it.live.each(["installation demotion", "team demotion", "team removal"] as const)(
       "keeps one administrator after concurrent %s on separate PostgreSQL connections",

@@ -28,6 +28,7 @@ export class TeamHostAccounts extends Context.Service<
     ) => Effect.Effect<
       | {
           readonly userId: string;
+          readonly username: string;
           readonly role: WsConnectRole;
           readonly expiresAtEpochMs: number;
           readonly subjectEnabled: boolean | undefined;
@@ -76,6 +77,7 @@ const make = Effect.gen(function* () {
     return (
       session && {
         userId: account.userId,
+        username: account.username,
         role: account.role,
         ...session,
         subjectEnabled,

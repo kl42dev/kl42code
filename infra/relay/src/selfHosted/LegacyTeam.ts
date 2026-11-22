@@ -32,6 +32,7 @@ export const findActiveMembership = Effect.fn("wsConnect.legacyTeam.findActiveMe
   function* (db: RelayDb.RelayDb["Service"], userId: string) {
     const [account] = yield* lockAccounts(db, [userId], "share");
     if (!account?.enabled) return undefined;
-    return yield* lockActiveLegacyMembership(db, userId);
+    const membership = yield* lockActiveLegacyMembership(db, userId);
+    return membership && { ...membership, username: account.username };
   },
 );

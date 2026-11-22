@@ -91,7 +91,8 @@ interface SelfHostedRegistryScope {
   readonly membership: (
     userId: string,
   ) => Effect.Effect<
-    { readonly teamId: string; readonly role: RegistryAccess } | undefined,
+    | { readonly teamId: string; readonly role: RegistryAccess; readonly username: string }
+    | undefined,
     ConnectRegistry.ConnectRegistryPersistenceError
   >;
   readonly withTransaction: RelayDb.RelayTransactions["Service"]["withTransaction"];
@@ -165,7 +166,15 @@ export const layerRegistryApi = HttpApiBuilder.group(
         if (!membership || (access === "admin" && membership.role !== "admin")) {
           return yield* forbiddenSpace();
         }
-        return yield* run(`ws-connect:team:${membership.teamId}`, space, userId);
+        const action = run(`ws-connect:team:${membership.teamId}`, space, userId);
+        return yield* access === "admin"
+          ? action.pipe(
+              Effect.provideService(ConnectRegistry.RegistryTeamAuditScope, {
+                teamId: membership.teamId,
+                actor: { userId, username: membership.username },
+              }),
+            )
+          : action;
       });
       // Hold the membership decision through the Team Library operation.
       const scoped =

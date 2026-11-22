@@ -17,12 +17,9 @@ import {
   wsConnectTeamMembers as members,
   wsConnectTeams as teams,
 } from "../persistence/wsConnectTeamSchema.ts";
-import {
-  wsTeamHostEnrollmentTeams as links,
-  wsTeamHostGrants as grants,
-} from "../persistence/wsTeamHostSchema.ts";
 import { requireEligibleTeamAdmin, requireInstallationAdmin } from "./AdminGuard.ts";
 import { type Failure, LocalAuthError, persisted } from "./AuthErrors.ts";
+import { appendAuditEvent } from "./AuditRecord.ts";
 import { LocalAuth } from "./LocalAuth.ts";
 
 type Bearer = Redacted.Redacted<string>;
@@ -148,10 +145,40 @@ const make = Effect.gen(function* () {
           yield* db
             .insert(members)
             .values({ teamId: team.id, userId: admin.userId, role: "admin" });
+          yield* appendAuditEvent(db, {
+            actor,
+            teamId: team.id,
+            action: "team.create",
+            targetType: "team",
+            targetId: team.id,
+            details: { before: null, after: { name: team.name, archivedAt: null } },
+          });
+          yield* appendAuditEvent(db, {
+            actor,
+            teamId: team.id,
+            action: "membership.set",
+            targetType: "membership",
+            targetId: admin.userId,
+            details: { before: null, after: { role: "admin" } },
+          });
           return teamView(team);
         }),
     );
   }, persisted("createTeam"));
+
+  const revokeTeamHostAccess = Effect.fn("wsConnect.teams.revokeTeamHostAccess")(function* (
+    teamId: string,
+  ) {
+    const [grants] = yield* db.$client<{ readonly count: number }>`
+      WITH revoked AS (DELETE FROM ws_team_host_grants WHERE team_id = ${teamId} RETURNING 1)
+      SELECT count(*)::integer AS count FROM revoked
+    `;
+    const [links] = yield* db.$client<{ readonly count: number }>`
+      WITH revoked AS (DELETE FROM ws_team_host_enrollment_teams WHERE team_id = ${teamId} RETURNING 1)
+      SELECT count(*)::integer AS count FROM revoked
+    `;
+    return { grantsRevoked: grants?.count ?? 0, linksRevoked: links?.count ?? 0 };
+  });
 
   const setArchived = Effect.fn("wsConnect.teams.setArchived")(function* (
     token: Bearer,
@@ -163,19 +190,28 @@ const make = Effect.gen(function* () {
         yield* requireInstallationAdmin(actor);
         const team = yield* lockTeam(teamId, "update");
         if ((team.archivedAt !== null) === archived) return teamView(team);
-        if (archived) {
-          yield* db.delete(grants).where(eq(grants.teamId, teamId));
-          yield* db.delete(links).where(eq(links.teamId, teamId));
-        } else {
-          yield* requireEligibleTeamAdmin(db, teamId);
-        }
+        if (!archived) yield* requireEligibleTeamAdmin(db, team.id);
+        const revoked = archived ? yield* revokeTeamHostAccess(team.id) : {};
         const [updated] = yield* db
           .update(teams)
           .set({ archivedAt: archived ? sql`statement_timestamp()` : null })
           .where(eq(teams.id, teamId))
           .returning();
         if (!updated) return yield* Effect.die("PostgreSQL lost the locked WS Connect team");
-        return teamView(updated);
+        const result = teamView(updated);
+        yield* appendAuditEvent(db, {
+          actor,
+          teamId: team.id,
+          action: archived ? "team.archive" : "team.restore",
+          targetType: "team",
+          targetId: team.id,
+          details: {
+            before: { archivedAt: team.archivedAt?.toISOString() ?? null },
+            after: { archivedAt: result.archivedAt },
+            ...revoked,
+          },
+        });
+        return result;
       }),
     );
   }, persisted("setArchived"));
@@ -190,6 +226,14 @@ const make = Effect.gen(function* () {
         const team = yield* requireTeamAdmin(teamId, actor.userId, "update");
         if (team.name === name) return teamView(team);
         yield* db.update(teams).set({ name }).where(eq(teams.id, teamId));
+        yield* appendAuditEvent(db, {
+          actor,
+          teamId: team.id,
+          action: "team.rename",
+          targetType: "team",
+          targetId: team.id,
+          details: { before: { name: team.name }, after: { name } },
+        });
         return teamView({ ...team, name });
       }),
     );
@@ -228,27 +272,36 @@ const make = Effect.gen(function* () {
       { lock: "update", subjectId: userId },
       ({ actor, subject }) =>
         Effect.gen(function* () {
-          if (input.recovery) {
-            yield* requireInstallationAdmin(actor);
-            yield* lockTeam(teamId, "update");
-          } else {
-            yield* requireTeamAdmin(teamId, actor.userId, "update");
-          }
+          if (input.recovery) yield* requireInstallationAdmin(actor);
+          const team = input.recovery
+            ? yield* lockTeam(teamId, "update")
+            : yield* requireTeamAdmin(teamId, actor.userId, "update");
           if (!subject) return yield* new LocalAuthError({ code: "user_not_found" });
           if (input.recovery && !subject.enabled)
             return yield* new LocalAuthError({ code: "user_disabled" });
-          const current = yield* membership(teamId, subject.userId);
+          const current = yield* membership(team.id, subject.userId);
           if (current?.role === "admin" && subject.enabled && input.role === "member") {
-            yield* requireEligibleTeamAdmin(db, teamId, subject.userId);
+            yield* requireEligibleTeamAdmin(db, team.id, subject.userId);
           }
           if (current?.role !== input.role) {
             yield* db
               .insert(members)
-              .values({ teamId, userId: subject.userId, role: input.role })
+              .values({ teamId: team.id, userId: subject.userId, role: input.role })
               .onConflictDoUpdate({
                 target: [members.teamId, members.userId],
                 set: { role: input.role },
               });
+            yield* appendAuditEvent(db, {
+              actor,
+              teamId: team.id,
+              action: input.recovery ? "membership.recover" : "membership.set",
+              targetType: "membership",
+              targetId: subject.userId,
+              details: {
+                before: current ? { role: current.role } : null,
+                after: { role: input.role },
+              },
+            });
           }
           return {
             userId: subject.userId,
@@ -270,24 +323,34 @@ const make = Effect.gen(function* () {
       { lock: "update", subjectId: userId },
       ({ actor, subject }) =>
         Effect.gen(function* () {
-          yield* requireTeamAdmin(teamId, actor.userId, "update");
+          const team = yield* requireTeamAdmin(teamId, actor.userId, "update");
           if (!subject) return;
-          const current = yield* membership(teamId, subject.userId);
+          const current = yield* membership(team.id, subject.userId);
           if (!current) return;
           if (current.role === "admin" && subject.enabled) {
-            yield* requireEligibleTeamAdmin(db, teamId, subject.userId);
+            yield* requireEligibleTeamAdmin(db, team.id, subject.userId);
           }
-          yield* db
-            .update(grants)
-            .set({ enabled: false, version: sql`${grants.version} + 1` })
-            .where(
-              and(
-                eq(grants.teamId, teamId),
-                eq(grants.accountId, subject.userId),
-                eq(grants.enabled, true),
-              ),
-            );
-          yield* db.delete(members).where(memberKey(teamId, subject.userId));
+          const [revoked] = yield* db.$client<{ readonly count: number }>`
+            WITH revoked AS (
+              UPDATE ws_team_host_grants SET enabled = false, version = version + 1
+              WHERE team_id = ${team.id} AND account_id = ${subject.userId} AND enabled
+              RETURNING 1
+            )
+            SELECT count(*)::integer AS count FROM revoked
+          `;
+          yield* db.delete(members).where(memberKey(team.id, subject.userId));
+          yield* appendAuditEvent(db, {
+            actor,
+            teamId: team.id,
+            action: "membership.remove",
+            targetType: "membership",
+            targetId: subject.userId,
+            details: {
+              before: { role: current.role },
+              after: null,
+              grantsRevoked: revoked?.count ?? 0,
+            },
+          });
         }),
     );
   }, persisted("removeTeamMember"));

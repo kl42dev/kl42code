@@ -41,7 +41,13 @@ export const migrate = Effect.gen(function* () {
   const path = yield* Path.Path;
   const directory = yield* path.fromFileUrl(new URL("../../migrations/postgres/", import.meta.url));
   const fs = yield* FileSystem.FileSystem;
-  yield* fs.access(path.join(directory, "20261122202431_ws_connect_teams", "migration.sql"));
+  for (const migration of [
+    "20261122202431_ws_connect_teams",
+    "20261122222600_ws_connect_administrators",
+    "20261122223420_ws_connect_audit_events",
+  ]) {
+    yield* fs.access(path.join(directory, migration, "migration.sql"));
+  }
   yield* db.$client.withTransaction(
     Effect.gen(function* () {
       yield* db.$client`SET LOCAL statement_timeout = '0'`;
