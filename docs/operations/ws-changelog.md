@@ -22,8 +22,9 @@ First WS release candidate on `v0.1.12-nightly.20261121.5064`
 - **WS Connect** and **Library** are separate pages under Settings → Connections on web, desktop
   and mobile instead of sections of Environments. Library lists Private and Team Library packages
   and opens a project's Library selection. Old links to those sections still open them.
-- Thread details on web and desktop, and the thread's top bar on mobile, show the thread's project
-  and open its settings on that project's own environment and checkout.
+- Thread details and the thread menu on web and desktop, and the thread's top bar on mobile (the
+  More actions menu on Android), open the thread's project settings on its own environment and
+  checkout, also when the project has another checkout on the same machine.
 - Claude Code loads the checkout's pinned Library plugins alongside configured `--plugin-dir`
   entries. The Library copy takes precedence when the same path appears twice.
   [T3 PR #61](https://github.com/klukacin/t3code-ws/pull/61)

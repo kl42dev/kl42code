@@ -191,13 +191,13 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
   const environmentMenu = useSettingsEnvironmentMenu();
   const insets = useSafeAreaInsets();
   const navigation = useNavigation();
-  const { selectedTargets, projectGroups, selectedProjectKey } = useSettingsEnvironmentFilter();
-  const selectedProject = projectGroups.find((group) => group.key === selectedProjectKey);
+  const { selectedTargets, selectedProjectKey, selectedProjectGroup, selectedProjectMembers } =
+    useSettingsEnvironmentFilter();
   const writableEnvironments = useEnvironmentsWithScope(selectedTargets, AuthSettingsWriteScope);
   const projectSelected = selectedProjectKey !== null;
   const targets = resolveMobileSettingsTargets(
     selectedTargets,
-    projectSelected ? (selectedProject?.members.map((member) => member.project) ?? []) : null,
+    projectSelected ? selectedProjectMembers : null,
   );
   const [pendingWrites, setPendingWrites] = useState(0);
   const writeInFlight = useRef(false);
@@ -315,7 +315,7 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
             <ManagedPolicyNotice targets={targets} />
             {projectSelected ? (
               <SettingsProjectOverridesSection
-                projectLabel={selectedProject?.label ?? gt("Unavailable project")}
+                projectLabel={selectedProjectGroup?.label ?? gt("Unavailable project")}
                 hasOverrides={targets.some((target) =>
                   PAGE_PROJECT_KEYS[props.page].some((key) => target.sources[key] === "project"),
                 )}

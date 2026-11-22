@@ -5946,5 +5946,8 @@
   "d10d01458520c295": "checkout pin",
   "b24758f4d7fd2d93": "Imported revisions are stored in each environment's Library. Choose a project's revisions under Projects → Agent capabilities; a checkout's t3.json can pin its own. Packages published to your Private Library or Team Library are listed under Connect registry.",
   "15a6942a08f2a3d8": "Imported revisions are stored in each environment's Library. Choose a project's revisions under Projects → Agent capabilities; a checkout's t3.json can pin its own.",
-  "24adf508b4c5d6b5": "Project settings"
+  "24adf508b4c5d6b5": "Project settings",
+  "0191af80bb08a8dd": "Show all checkouts",
+  "546f3b8c1d821fa7": "{count, plural, other {One of {count} checkouts}}",
+  "3cbcfb81017ac61a": "This checkout is no longer available. Show the project's other checkouts."
 }

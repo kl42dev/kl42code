@@ -254,15 +254,16 @@ function SettingsList(props: { readonly connections: readonly SettingsListRow[] 
 
 function useSettingsIndexSections(): SettingsListSection[] {
   const gt = useGT();
-  const { selectedTargets, projectGroups, selectedProjectKey } = useSettingsEnvironmentFilter();
+  const {
+    selectedTargets,
+    selectedProjectGroup: selectedProject,
+    selectedProjectKey,
+    selectedProjectMembers,
+  } = useSettingsEnvironmentFilter();
   const noServerTargets = selectedTargets.length === 0;
-  const selectedProject = projectGroups.find((group) => group.key === selectedProjectKey);
-  const scopedProjectMembers =
-    selectedProject?.members
-      .map((member) => member.project)
-      .filter((project) =>
-        selectedTargets.some((target) => target.environmentId === project.environmentId),
-      ) ?? [];
+  const scopedProjectMembers = selectedProjectMembers.filter((project) =>
+    selectedTargets.some((target) => target.environmentId === project.environmentId),
+  );
   const projectLabel =
     selectedProject && scopedProjectMembers.length > 0
       ? deriveProjectGroupLabel({

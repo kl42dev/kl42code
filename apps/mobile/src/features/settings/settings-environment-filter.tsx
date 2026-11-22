@@ -5,18 +5,25 @@ import {
   createContext,
   useContext,
   useMemo,
+  useReducer,
   useRef,
-  useState,
   type Dispatch,
   type ReactNode,
-  type SetStateAction,
 } from "react";
 
 import type { MessageResolver } from "../../i18n/messages";
 import { useEnvironments, type EnvironmentPresentation } from "../../state/environments";
 import { useProjects } from "../../state/entities";
 import { useMobileProjectGroupingSettings } from "../../state/project-grouping";
-import { toggleSettingsEnvironment } from "./settings-environment-filter.logic";
+import {
+  EMPTY_SETTINGS_SCOPE,
+  reduceSettingsScope,
+  settingsProjectMembers,
+  toggleSettingsEnvironment,
+  type SettingsCheckout,
+  type SettingsScopeAction,
+  type SettingsScopeSelection,
+} from "./settings-environment-filter.logic";
 
 export type SettingsTarget = EnvironmentPresentation & {
   readonly serverConfig: NonNullable<EnvironmentPresentation["serverConfig"]>;
@@ -66,11 +73,10 @@ function settingsProjectGroups(
   return groups;
 }
 
-interface SettingsEnvironmentSelection {
-  readonly selectedIds: ReadonlySet<EnvironmentId> | null;
-  readonly selectedProjectKey: string | null;
-  readonly setSelectedIds: Dispatch<SetStateAction<ReadonlySet<EnvironmentId> | null>>;
+interface SettingsEnvironmentSelection extends SettingsScopeSelection {
+  readonly dispatch: Dispatch<SettingsScopeAction>;
   readonly selectProject: (projectKey: string | null) => void;
+  readonly selectProjectCheckout: (projectKey: string, checkout: SettingsCheckout) => void;
   /** The selection as of now, for async work that outlives the render it started in. */
   readonly getSelectedProjectKey: () => string | null;
 }
@@ -89,26 +95,26 @@ export function SettingsEnvironmentFilterProvider(props: {
   readonly open: boolean;
   readonly children: ReactNode;
 }) {
-  const [selectedIds, setSelectedIds] = useState<ReadonlySet<EnvironmentId> | null>(null);
-  const [selectedProjectKey, setSelectedProjectKey] = useState<string | null>(null);
+  const [selection, dispatch] = useReducer(reduceSettingsScope, EMPTY_SETTINGS_SCOPE);
   // Written only by selectProject, so it can keep a key that the close reset below cleared.
   // Its one reader, a project removal that finishes after Settings closed, then clears an
   // already empty selection, which is harmless.
   const currentProjectKey = useRef<string | null>(null);
-  if (!props.open && (selectedIds !== null || selectedProjectKey !== null)) {
-    setSelectedIds(null);
-    setSelectedProjectKey(null);
-  }
+  if (!props.open && selection !== EMPTY_SETTINGS_SCOPE) dispatch({ type: "reset" });
   const selectProject = (projectKey: string | null) => {
     currentProjectKey.current = projectKey;
-    setSelectedProjectKey(projectKey);
+    dispatch({ type: "project", projectKey });
+  };
+  const selectProjectCheckout = (projectKey: string, checkout: SettingsCheckout) => {
+    currentProjectKey.current = projectKey;
+    dispatch({ type: "checkout", projectKey, checkout });
   };
   const getSelectedProjectKey = () => currentProjectKey.current;
   const value = {
-    selectedIds,
-    selectedProjectKey,
-    setSelectedIds,
+    ...selection,
+    dispatch,
     selectProject,
+    selectProjectCheckout,
     getSelectedProjectKey,
   };
   return (
@@ -121,8 +127,15 @@ export function SettingsEnvironmentFilterProvider(props: {
 export function useSettingsEnvironmentFilter() {
   const selection = useContext(SettingsEnvironmentSelectionContext);
   if (selection === null) throw new Error("Settings environment filter provider is missing.");
-  const { selectedIds, selectedProjectKey, setSelectedIds, selectProject, getSelectedProjectKey } =
-    selection;
+  const {
+    selectedIds,
+    selectedProjectKey,
+    selectedCheckout,
+    dispatch,
+    selectProject,
+    selectProjectCheckout,
+    getSelectedProjectKey,
+  } = selection;
   const { environments } = useEnvironments();
   const projects = useProjects();
   const groupingSettings = useMobileProjectGroupingSettings();
@@ -147,6 +160,14 @@ export function useSettingsEnvironmentFilter() {
       ),
     [projectGroups, selectedTargets],
   );
+  const selectedProjectGroup = projectGroups.find((group) => group.key === selectedProjectKey);
+  const selectedProjectMembers = useMemo(
+    () =>
+      settingsProjectMembers(selectedProjectGroup, selectedCheckout).map(
+        (member) => member.project,
+      ),
+    [selectedProjectGroup, selectedCheckout],
+  );
   return useMemo(
     () => ({
       availableTargets,
@@ -155,18 +176,21 @@ export function useSettingsEnvironmentFilter() {
       projectGroups,
       selectableProjectGroups,
       selectedProjectKey,
+      selectedProjectGroup,
+      selectedCheckout,
+      /** The selected project's checkouts, or the one checkout a link chose; empty when it is gone. */
+      selectedProjectMembers,
       selectProject,
       getSelectedProjectKey,
-      selectAll: () => setSelectedIds(null),
-      /** One project on one machine, such as the project of the thread Settings was opened from. */
-      selectProjectOnEnvironment: (projectKey: string, environmentId: EnvironmentId) => {
-        selectProject(projectKey);
-        setSelectedIds(new Set([environmentId]));
-      },
+      selectAll: () => dispatch({ type: "environments", update: null }),
+      /** The checkout a thread runs in, on its own machine. */
+      selectProjectCheckout,
       toggleEnvironment: (environmentId: EnvironmentId) =>
-        setSelectedIds((current) =>
-          toggleSettingsEnvironment(current, availableTargets, environmentId, environments),
-        ),
+        dispatch({
+          type: "environments",
+          update: (current) =>
+            toggleSettingsEnvironment(current, availableTargets, environmentId, environments),
+        }),
     }),
     [
       environments,
@@ -176,8 +200,12 @@ export function useSettingsEnvironmentFilter() {
       projectGroups,
       selectableProjectGroups,
       selectedProjectKey,
-      setSelectedIds,
+      selectedProjectGroup,
+      selectedCheckout,
+      selectedProjectMembers,
+      dispatch,
       selectProject,
+      selectProjectCheckout,
       getSelectedProjectKey,
     ],
   );

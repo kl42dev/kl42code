@@ -5944,5 +5944,8 @@
   "d10d01458520c295": "Checkout-Pin",
   "b24758f4d7fd2d93": "Importierte Revisionen werden in der Bibliothek der jeweiligen Umgebung gespeichert. Wähle die Revisionen eines Projekts unter Projekte → Agent-Funktionen; die t3.json eines Checkouts kann eigene anheften. Pakete, die in deiner privaten Bibliothek oder Team-Bibliothek veröffentlicht sind, findest du unter Connect-Registry.",
   "15a6942a08f2a3d8": "Importierte Revisionen werden in der Bibliothek der jeweiligen Umgebung gespeichert. Wähle die Revisionen eines Projekts unter Projekte → Agent-Funktionen; die t3.json eines Checkouts kann eigene anheften.",
-  "24adf508b4c5d6b5": "Projekteinstellungen"
+  "24adf508b4c5d6b5": "Projekteinstellungen",
+  "0191af80bb08a8dd": "Alle Checkouts anzeigen",
+  "546f3b8c1d821fa7": "{count, plural, other {Einer von {count} Checkouts}}",
+  "3cbcfb81017ac61a": "Dieser Checkout ist nicht mehr verfügbar. Zeige die anderen Checkouts des Projekts an."
 }

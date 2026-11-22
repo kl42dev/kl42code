@@ -5944,5 +5944,8 @@
   "d10d01458520c295": "fästning för arbetskopia",
   "b24758f4d7fd2d93": "Importerade revisioner lagras i varje miljös bibliotek. Välj ett projekts revisioner under Projekt → Agentfunktioner; en arbetskopias t3.json kan fästa egna. Paket som publicerats i ditt privata bibliotek eller teambibliotek visas under Connect-registret.",
   "15a6942a08f2a3d8": "Importerade revisioner lagras i varje miljös bibliotek. Välj ett projekts revisioner under Projekt → Agentfunktioner; en arbetskopias t3.json kan fästa egna.",
-  "24adf508b4c5d6b5": "Projektinställningar"
+  "24adf508b4c5d6b5": "Projektinställningar",
+  "0191af80bb08a8dd": "Visa alla utcheckningar",
+  "546f3b8c1d821fa7": "{count, plural, other {En av {count} utcheckningar}}",
+  "3cbcfb81017ac61a": "Den här utcheckningen är inte längre tillgänglig. Visa projektets andra utcheckningar."
 }

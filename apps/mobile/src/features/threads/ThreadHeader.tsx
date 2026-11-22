@@ -18,7 +18,7 @@ import {
 } from "./ThreadGitControls";
 import { useThreadHeaderTitle } from "./ThreadHeaderTitle";
 import { useThreadActivePromptsMenu } from "./useThreadActivePromptsMenu";
-import { useThreadProjectMenu } from "./useThreadProjectMenu";
+import { useThreadProjectHeaderItems } from "./useThreadProjectHeaderItems";
 
 export function ThreadHeader(props: {
   readonly title: string;
@@ -47,21 +47,24 @@ export function ThreadHeader(props: {
     thread: props.thread,
     cwd: props.threadCwd ?? null,
   });
-  const projectMenu = useThreadProjectMenu(props.projectRef);
+  const project = useThreadProjectHeaderItems(props.projectRef);
   const filesVisible = props.inspectorMode === "files" && panes.auxiliaryPaneVisible;
-  const actions: AppBarAction[] = props.hasThreadCwd
-    ? [
-        {
-          accessibilityLabel: filesVisible ? gt("Close files") : gt("Open files"),
-          icon: "folder",
-          selected: filesVisible,
-          disabled: !props.gitControls.canOpenFiles,
-          separateBackground: false,
-          onPress: filesVisible ? toggleAuxiliaryPane : props.onOpenFilesInspector,
-        },
-      ]
-    : [];
-  const menus = [gitMenu, terminalMenu, activePromptsMenu, projectMenu].filter(
+  const actions: AppBarAction[] = [
+    ...(props.hasThreadCwd
+      ? [
+          {
+            accessibilityLabel: filesVisible ? gt("Close files") : gt("Open files"),
+            icon: "folder" as const,
+            selected: filesVisible,
+            disabled: !props.gitControls.canOpenFiles,
+            separateBackground: false,
+            onPress: filesVisible ? toggleAuxiliaryPane : props.onOpenFilesInspector,
+          },
+        ]
+      : []),
+    ...(project.action ? [project.action] : []),
+  ];
+  const menus = [gitMenu, terminalMenu, activePromptsMenu, project.menu].filter(
     (menu): menu is AppBarMenu => menu !== null,
   );
   const { titleContent, customSnoozeSheet } = useThreadHeaderTitle(props);

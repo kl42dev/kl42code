@@ -2,8 +2,11 @@ import { EnvironmentId, ProjectId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  reduceSettingsScope,
+  settingsProjectMembers,
   settingsProjectSelectionFor,
   toggleSettingsEnvironment,
+  type SettingsScopeSelection,
 } from "./settings-environment-filter.logic";
 
 describe("settings selection across disconnected environments", () => {
@@ -55,9 +58,13 @@ describe("the Settings scope for a thread's project", () => {
   const member = (environmentId: EnvironmentId, id = project) => ({
     project: { environmentId, id, title: "T3 Code" },
   });
-  // Two same-named projects; the grouped one has checkouts on both machines.
+  const sibling = ProjectId.make("sibling");
+  // Two same-named projects; the grouped one has two checkouts on the laptop and one on the server.
   const groups = [
-    { key: "grouped", members: [member(laptop), member(server, ProjectId.make("other"))] },
+    {
+      key: "grouped",
+      members: [member(laptop), member(laptop, sibling), member(server, ProjectId.make("other"))],
+    },
     { key: "separate", members: [member(server)] },
   ];
 
@@ -65,6 +72,12 @@ describe("the Settings scope for a thread's project", () => {
     {
       name: "a grouped checkout",
       ref: { environmentId: laptop, projectId: project },
+      key: "grouped",
+      environmentId: laptop,
+    },
+    {
+      name: "its sibling checkout on the same machine",
+      ref: { environmentId: laptop, projectId: sibling },
       key: "grouped",
       environmentId: laptop,
     },
@@ -80,8 +93,14 @@ describe("the Settings scope for a thread's project", () => {
       key: "separate",
       environmentId: server,
     },
-  ])("selects the owning project and machine: $name", ({ ref, key, environmentId }) => {
-    expect(settingsProjectSelectionFor(groups, ref)).toEqual({ projectKey: key, environmentId });
+  ])("selects the owning project, machine and checkout: $name", ({ ref, key, environmentId }) => {
+    const selection = settingsProjectSelectionFor(groups, ref);
+    expect(selection).toEqual({ projectKey: key, environmentId, checkout: ref });
+    // The landing shows that one checkout, not every checkout of the project on its machine.
+    const group = groups.find((candidate) => candidate.key === key);
+    expect(settingsProjectMembers(group, selection!.checkout)).toEqual([
+      member(ref.environmentId, ref.projectId),
+    ]);
   });
 
   it("selects nothing for a project this client does not know", () => {
@@ -91,5 +110,53 @@ describe("the Settings scope for a thread's project", () => {
         projectId: ProjectId.make("gone"),
       }),
     ).toBeNull();
+  });
+});
+
+describe("Settings scope changes", () => {
+  const laptop = EnvironmentId.make("laptop");
+  const server = EnvironmentId.make("server");
+  const checkout = { environmentId: laptop, projectId: ProjectId.make("project") };
+  const scoped: SettingsScopeSelection = reduceSettingsScope(
+    { selectedIds: null, selectedProjectKey: null, selectedCheckout: null },
+    { type: "checkout", projectKey: "grouped", checkout },
+  );
+
+  it("opens one checkout on its machine", () => {
+    expect(scoped).toEqual({
+      selectedIds: new Set([laptop]),
+      selectedProjectKey: "grouped",
+      selectedCheckout: checkout,
+    });
+  });
+
+  it.each([
+    { name: "choosing another project", action: { type: "project", projectKey: "other" } },
+    { name: "choosing all projects", action: { type: "project", projectKey: null } },
+    { name: "choosing the same project again", action: { type: "project", projectKey: "grouped" } },
+    { name: "choosing all environments", action: { type: "environments", update: null } },
+    {
+      name: "toggling an environment",
+      action: {
+        type: "environments",
+        update: (current: ReadonlySet<EnvironmentId> | null) =>
+          new Set([...(current ?? []), server]),
+      },
+    },
+  ] as const)("$name leaves the checkout", ({ action }) => {
+    expect(reduceSettingsScope(scoped, action).selectedCheckout).toBeNull();
+  });
+
+  it("leaves a checkout that no longer exists unavailable instead of widening it", () => {
+    expect(settingsProjectMembers({ members: [] }, checkout)).toEqual([]);
+    expect(settingsProjectMembers(undefined, checkout)).toEqual([]);
+  });
+
+  it("forgets the whole selection when Settings closes", () => {
+    expect(reduceSettingsScope(scoped, { type: "reset" })).toEqual({
+      selectedIds: null,
+      selectedProjectKey: null,
+      selectedCheckout: null,
+    });
   });
 });

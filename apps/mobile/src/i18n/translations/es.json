@@ -5938,5 +5938,8 @@
   "d10d01458520c295": "fijación de la copia de trabajo",
   "b24758f4d7fd2d93": "Las revisiones importadas se guardan en la Biblioteca de cada entorno. Elige las revisiones de un proyecto en Proyectos → Capacidades del agente; el t3.json de una copia de trabajo puede fijar las suyas. Los paquetes publicados en tu Biblioteca privada o Biblioteca del equipo aparecen en Registro de Connect.",
   "15a6942a08f2a3d8": "Las revisiones importadas se guardan en la Biblioteca de cada entorno. Elige las revisiones de un proyecto en Proyectos → Capacidades del agente; el t3.json de una copia de trabajo puede fijar las suyas.",
-  "24adf508b4c5d6b5": "Ajustes del proyecto"
+  "24adf508b4c5d6b5": "Ajustes del proyecto",
+  "0191af80bb08a8dd": "Mostrar todos los checkouts",
+  "546f3b8c1d821fa7": "{count, plural, other {Uno de {count} checkouts}}",
+  "3cbcfb81017ac61a": "Este checkout ya no está disponible. Muestra los demás checkouts del proyecto."
 }

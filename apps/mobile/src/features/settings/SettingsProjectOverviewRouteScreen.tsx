@@ -67,7 +67,13 @@ import { m } from "../../i18n/messages";
 export function SettingsProjectOverviewRouteScreen({
   route,
 }: StaticScreenProps<
-  { readonly project?: string | undefined; readonly environment?: string | undefined } | undefined
+  | {
+      readonly project?: string | undefined;
+      readonly environment?: string | undefined;
+      /** The project id of one checkout on `environment`, such as a thread's own. */
+      readonly checkout?: string | undefined;
+    }
+  | undefined
 >) {
   const gt = useGT();
   const environmentMenu = useSettingsEnvironmentMenu();
@@ -91,19 +97,35 @@ export function SettingsProjectOverviewRouteScreen({
     selectedProjectKey,
     selectProject,
     getSelectedProjectKey,
-    selectProjectOnEnvironment,
+    selectProjectCheckout,
+    selectedCheckout,
+    selectedProjectMembers,
+    selectAll,
   } = useSettingsEnvironmentFilter();
   const linkedProject = route.params?.project;
   const linkedEnvironment = route.params?.environment;
-  const applyLinkedScope = useEffectEvent((project: string, environment: string) => {
-    selectProjectOnEnvironment(project, EnvironmentId.make(environment));
-    // Consumed, so later filter changes stay the user's and the same link applies again.
-    navigation.dispatch(CommonActions.setParams({ project: undefined, environment: undefined }));
-  });
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- a link's project and machine go into the Settings scope that every Settings page shares
+  const linkedCheckout = route.params?.checkout;
+  const applyLinkedScope = useEffectEvent(
+    (project: string, environment: string, checkout: string) => {
+      selectProjectCheckout(project, {
+        environmentId: EnvironmentId.make(environment),
+        projectId: checkout,
+      });
+      // Consumed, so later filter changes stay the user's and the same link applies again.
+      navigation.dispatch(
+        CommonActions.setParams({
+          project: undefined,
+          environment: undefined,
+          checkout: undefined,
+        }),
+      );
+    },
+  );
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- a link's project and checkout go into the Settings scope that every Settings page shares
   useLayoutEffect(() => {
-    if (linkedProject && linkedEnvironment) applyLinkedScope(linkedProject, linkedEnvironment);
-  }, [linkedProject, linkedEnvironment]);
+    if (linkedProject && linkedEnvironment && linkedCheckout)
+      applyLinkedScope(linkedProject, linkedEnvironment, linkedCheckout);
+  }, [linkedProject, linkedEnvironment, linkedCheckout]);
   // The filter can move to another project while a removal is still running.
   const finishProjectRemoval = (projectKey: string | null) => {
     if (getSelectedProjectKey() !== projectKey) return;
@@ -114,10 +136,14 @@ export function SettingsProjectOverviewRouteScreen({
   };
   const group = projectGroups.find((entry) => entry.key === selectedProjectKey);
   const selectedEnvironmentIds = new Set(selectedTargets.map((entry) => entry.environmentId));
-  const members =
-    group?.members
-      .map((entry) => entry.project)
-      .filter((project) => selectedEnvironmentIds.has(project.environmentId)) ?? [];
+  const members = selectedProjectMembers.filter((project) =>
+    selectedEnvironmentIds.has(project.environmentId),
+  );
+  // A link opened one checkout; the whole project is one tap away.
+  const showAllCheckouts =
+    selectedCheckout !== null && group !== undefined && group.members.length > 1
+      ? selectAll
+      : undefined;
 
   return (
     <SettingsScreen title={gt("Projects")} menus={[environmentMenu]}>
@@ -132,6 +158,13 @@ export function SettingsProjectOverviewRouteScreen({
           <Text className="px-2 text-base text-foreground-muted">
             <T>Choose a project with the filter above to manage its name, checkouts and removal.</T>
           </Text>
+        ) : selectedCheckout !== null && members.length === 0 ? (
+          <View className="items-start gap-3 px-2">
+            <Text className="text-base text-foreground-muted">
+              <T>This checkout is no longer available. Show the project's other checkouts.</T>
+            </Text>
+            <Button label={gt("Show all checkouts")} tone="secondary" onPress={selectAll} />
+          </View>
         ) : !group || members.length === 0 ? (
           <Text className="px-2 text-base text-foreground-muted">
             <T>
@@ -147,6 +180,7 @@ export function SettingsProjectOverviewRouteScreen({
             connectedTargets={availableTargets}
             environments={selectedTargets}
             hasOtherMembers={members.length < (group?.members.length ?? 0)}
+            onShowAllCheckouts={showAllCheckouts}
             isRemoving={isRemoving}
             setIsRemoving={setIsRemoving}
             startRemoval={startRemoval}
@@ -219,6 +253,8 @@ function ProjectOverviewContent(props: {
   readonly finishRemoval: () => void;
   readonly projectKey: string | null;
   readonly onProjectRemoved: (projectKey: string | null) => void;
+  /** Set while a link narrowed the page to one of several checkouts. */
+  readonly onShowAllCheckouts?: (() => void) | undefined;
 }) {
   const gt = useGT();
   const { isRemoving, setIsRemoving, startRemoval, finishRemoval } = props;
@@ -417,12 +453,26 @@ function ProjectOverviewContent(props: {
             {displayName}
           </Text>
           <Text className="text-sm text-foreground-muted">
-            {gt("{count, plural, one {{count} checkout} other {{count} checkouts}}", {
-              count: props.members.length,
-            })}
+            {props.onShowAllCheckouts
+              ? gt("{count, plural, other {One of {count} checkouts}}", {
+                  count: props.group.members.length,
+                })
+              : gt("{count, plural, one {{count} checkout} other {{count} checkouts}}", {
+                  count: props.members.length,
+                })}
           </Text>
         </View>
       </View>
+      {props.onShowAllCheckouts ? (
+        <View className="flex-row px-2">
+          <Button
+            label={gt("Show all checkouts")}
+            tone="secondary"
+            size="compact"
+            onPress={props.onShowAllCheckouts}
+          />
+        </View>
+      ) : null}
 
       <SettingsSection title={gt("Project")}>
         <View className="gap-3 p-4">

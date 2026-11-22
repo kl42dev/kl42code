@@ -49,9 +49,11 @@ targets disagree, a control shows **Mixed** until you choose one value. Appearan
 and other phone-only settings ignore the filter.
 
 To change the settings of the project a thread belongs to, select the project row at the top of
-the thread details card on web and desktop, or **Project → Project settings** in the thread's top
-bar on mobile. Settings opens on that project and the thread's environment, and on web and desktop
-also on its checkout, even when other projects share its name.
+the thread details card or **Project settings** in the thread's menu on web and desktop. On iOS,
+choose **Project → Project settings** in the thread's top bar; on Android, it is in the top bar's
+**More actions** menu. Settings opens on the thread's own checkout and environment, even when other
+projects share its name or the project has another checkout on the same machine. On mobile, choose
+**Show all checkouts** to see the whole project; changing the filter also leaves the checkout.
 
 ## Projects with several repositories
 

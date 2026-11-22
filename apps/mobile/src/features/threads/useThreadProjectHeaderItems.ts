@@ -2,15 +2,16 @@ import type { ScopedProjectRef } from "@t3tools/contracts";
 import { fileDisplayName } from "@t3tools/shared/path";
 import { useNavigation } from "@react-navigation/native";
 import { useGT } from "gt-react-native";
+import { Platform } from "react-native";
 
-import type { AppBarMenu } from "../../components/ui/AppBar.types";
 import { useEnvironments } from "../../state/environments";
 import { settingsProjectSelectionFor } from "../settings/settings-environment-filter.logic";
 import { useSettingsEnvironmentFilter } from "../settings/settings-environment-filter";
 import { openSettings } from "../settings/settings-navigation";
+import { threadProjectHeaderItems } from "./thread-project-header";
 
-/** The thread's own project, opening Project settings on it and its machine. */
-export function useThreadProjectMenu(projectRef: ScopedProjectRef | null): AppBarMenu | null {
+/** The thread's own project, opening Project settings on exactly its checkout. */
+export function useThreadProjectHeaderItems(projectRef: ScopedProjectRef | null) {
   const gt = useGT();
   const navigation = useNavigation();
   const { projectGroups } = useSettingsEnvironmentFilter();
@@ -24,12 +25,12 @@ export function useThreadProjectMenu(projectRef: ScopedProjectRef | null): AppBa
       entry.project.environmentId === projectRef?.environmentId &&
       entry.project.id === projectRef.projectId,
   );
-  if (!selection || !group || !member) return null;
+  if (!selection || !group || !member) return { menu: null, action: null };
   // Grouped checkouts read alike, so name the machine and, when it holds several, the folder.
   const sharesEnvironment = group.members.some(
     (entry) => entry !== member && entry.project.environmentId === member.project.environmentId,
   );
-  const checkout =
+  const checkoutLabel =
     group.members.length > 1
       ? [
           environments.find((entry) => entry.environmentId === member.project.environmentId)?.label,
@@ -38,30 +39,16 @@ export function useThreadProjectMenu(projectRef: ScopedProjectRef | null): AppBa
           .filter(Boolean)
           .join(" · ")
       : "";
-  return {
+  return threadProjectHeaderItems(Platform.OS, {
     title: gt("Project"),
-    status: group.label,
-    icon: "folder.badge.gearshape",
-    separateBackground: false,
-    items: [
-      {
-        id: "project-name",
-        title: group.label,
-        subtitle: checkout || undefined,
-        icon: "folder",
-        disabled: true,
-        onPress: () => {},
-      },
-      {
-        id: "project-settings",
-        title: gt("Project settings"),
-        icon: "gearshape",
-        onPress: () =>
-          openSettings(navigation, "SettingsProjectOverview", {
-            project: selection.projectKey,
-            environment: selection.environmentId,
-          }),
-      },
-    ],
-  };
+    settingsLabel: gt("Project settings"),
+    projectLabel: group.label,
+    checkoutLabel,
+    onOpenSettings: () =>
+      openSettings(navigation, "SettingsProjectOverview", {
+        project: selection.projectKey,
+        environment: selection.checkout.environmentId,
+        checkout: selection.checkout.projectId,
+      }),
+  });
 }
