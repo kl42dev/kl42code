@@ -22,6 +22,7 @@ import * as Path from "effect/Path";
 
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
+import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ActivePrompts from "./ActivePrompts.ts";
 import { KnownWorkspaces } from "../workspace/KnownWorkspaces.ts";
@@ -154,17 +155,18 @@ it.layer(NodeServices.layer)("ActivePrompts.forTurn", (it) => {
       assert.isUndefined(
         yield* forTurn({ enabled: false, providers, pins: undefined, cwd: "/repo" }),
       );
-      // With Labs on, a resumed conversation without pins is told none apply; it may hold some.
-      assert.include(
-        yield* forTurn({
-          enabled: true,
-          providers,
-          pins: undefined,
-          cwd: "/repo",
-          conversationHasEarlierTurns: true,
-        }),
-        "Earlier active prompts no longer apply.",
-      );
+      // Where active prompts never applied, a resumed conversation gets nothing, Labs on or off.
+      for (const enabled of [true, false]) {
+        assert.isUndefined(
+          yield* forTurn({
+            enabled,
+            providers,
+            pins: undefined,
+            cwd: "/repo",
+            conversationHasEarlierTurns: true,
+          }),
+        );
+      }
 
       const block = yield* forTurn({ enabled: true, providers, pins, cwd: "/repo" });
       assert.isDefined(block);
@@ -457,11 +459,16 @@ it.layer(NodeServices.layer)("ActivePrompts.forThread", (it) => {
   });
 
   it.effect(
-    "inherits environment and project defaults, and revokes them after a reset or clear, across restarts",
+    "inherits environment and project defaults, and revokes them after a reset, a clear or Labs off, across restarts",
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-active-prompts-defaults-" });
+        // The environment's T3 home survives restarts; a second one never used active prompts.
+        const t3Home = yield* fs.makeTempDirectoryScoped({ prefix: "t3-active-prompts-home-" });
+        const unusedT3Home = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-active-prompts-unused-",
+        });
         const envSkill = yield* writeSkill(root, "env-rule", "Environment rule.");
         const projSkill = yield* writeSkill(root, "proj-rule", "Project rule.");
         const skills: ReadonlyArray<ServerProviderSkill> = [
@@ -479,7 +486,7 @@ it.layer(NodeServices.layer)("ActivePrompts.forThread", (it) => {
         const otherProject = ProjectId.make("project:other-defaults");
         const otherThread = ThreadId.make("thread:other-project-defaults");
         // Each provide builds a fresh service, as a server restart does: nothing kept in memory.
-        const layer = () =>
+        const layer = (home: string) =>
           ActivePrompts.layer.pipe(
             Layer.provide(
               Layer.mergeAll(
@@ -491,6 +498,7 @@ it.layer(NodeServices.layer)("ActivePrompts.forThread", (it) => {
                     Effect.succeed([makeProvider({ workspace: { cwd, skills } })]),
                 }),
                 layerUnusedStores,
+                ServerConfig.layerTest(root, home),
               ),
             ),
           );
@@ -499,6 +507,7 @@ it.layer(NodeServices.layer)("ActivePrompts.forThread", (it) => {
             readonly activePromptSkills?: ReadonlyArray<string>;
           },
           conversationHasEarlierTurns: boolean,
+          home = t3Home,
         ) =>
           Effect.gen(function* () {
             const service = yield* ActivePrompts.ActivePrompts;
@@ -508,7 +517,7 @@ it.layer(NodeServices.layer)("ActivePrompts.forThread", (it) => {
               cwd: "/repo",
               conversationHasEarlierTurns,
             });
-          }).pipe(Effect.provide(layer()));
+          }).pipe(Effect.provide(layer(home)));
 
         // Project override wins over environment default when thread has no explicit override.
         const projectBlock = yield* turn({ id: threadId, projectId }, false);
@@ -541,6 +550,23 @@ it.layer(NodeServices.layer)("ActivePrompts.forThread", (it) => {
         }
         // A conversation with no earlier turns has nothing to revoke.
         assert.isUndefined(yield* turn({ id: otherThread, projectId: otherProject }, false));
+
+        // Labs turned off after the reset or clear, then a restart and a retried delivery: still revoked.
+        currentSettings = { ...currentSettings, activePromptsEnabled: false };
+        for (let attempt = 0; attempt < 2; attempt++) {
+          for (const appThread of [
+            { id: threadId, projectId },
+            { id: otherThread, projectId: otherProject },
+          ]) {
+            const revoked = yield* turn(appThread, true);
+            assert.equal(
+              revoked,
+              "<t3_active_prompts>\nNo active prompts apply to this thread now. Earlier active prompts no longer apply.\n</t3_active_prompts>",
+            );
+          }
+        }
+        // An environment where active prompts never applied keeps its turns free of the block.
+        assert.isUndefined(yield* turn({ id: threadId, projectId }, true, unusedT3Home));
       }),
   );
 

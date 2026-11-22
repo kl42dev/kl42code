@@ -174,10 +174,33 @@ export const layer = Layer.effect(
       Effect.orElseSucceed(() => DEFAULT_SERVER_SETTINGS),
     );
 
+    // Survives restarts beside the server's other state files; absent where prompts never applied.
+    const appliedMarker = Option.isSome(serverConfig)
+      ? path.join(serverConfig.value.stateDir, "active-prompts-applied")
+      : null;
+    let appliedOnEnvironment =
+      appliedMarker !== null &&
+      (yield* fileSystem.exists(appliedMarker).pipe(Effect.orElseSucceed(() => false)));
+    // Written once, before the first delivery, so later turns can still revoke it.
+    const recordApplied = Effect.fn("ActivePrompts.recordApplied")(function* () {
+      if (appliedOnEnvironment) return;
+      appliedOnEnvironment = true;
+      if (appliedMarker === null) return;
+      yield* fileSystem.writeFileString(appliedMarker, "", { flag: "wx" }).pipe(
+        Effect.catchIf(
+          (cause) => cause.reason._tag === "AlreadyExists",
+          () => Effect.void,
+        ),
+        Effect.catchCause((cause) =>
+          Effect.logWarning("Could not record that active prompts applied.", { cause }),
+        ),
+      );
+    });
+
     /**
-     * What applies to the thread now. With nothing to apply, a thread that pinned (explicit
-     * override) or whose conversation may hold inherited defaults is told earlier prompts no
-     * longer apply; that is derived from durable state so it survives restarts.
+     * What applies to the thread now. With nothing to apply, a thread with an explicit override, or
+     * a resumed conversation on an environment where active prompts ever applied, is told earlier
+     * ones no longer apply. Both facts are durable, so a revocation survives restarts and retries.
      */
     const resolveEffectivePins = Effect.fn("ActivePrompts.resolveEffectivePins")(function* (input: {
       readonly projectId?: ProjectId | undefined;
@@ -187,17 +210,16 @@ export const layer = Layer.effect(
       const resolvedSettings = yield* currentSettings;
       const defaults = resolveProjectSettings(resolvedSettings, input.projectId ?? null).settings
         .defaultActivePromptSkills;
-      if (!resolvedSettings.activePromptsEnabled) {
-        return input.explicit !== undefined || defaults.length > 0
-          ? { kind: "revoke" as const }
-          : { kind: "none" as const };
+      const effective = resolvedSettings.activePromptsEnabled ? (input.explicit ?? defaults) : [];
+      if (effective.length > 0) {
+        yield* recordApplied();
+        return { kind: "active" as const, pinned: effective };
       }
-      const effective = input.explicit ?? defaults;
-      if (effective.length > 0) return { kind: "active" as const, pinned: effective };
-      if (input.explicit !== undefined || input.conversationHasEarlierTurns) {
-        return { kind: "revoke" as const };
-      }
-      return { kind: "none" as const };
+      const mayHoldEarlier =
+        input.explicit !== undefined ||
+        (!resolvedSettings.activePromptsEnabled && defaults.length > 0) ||
+        (appliedOnEnvironment && input.conversationHasEarlierTurns);
+      return mayHoldEarlier ? { kind: "revoke" as const } : { kind: "none" as const };
     });
 
     const providerFor = Effect.fn("ActivePrompts.providerFor")(function* (
