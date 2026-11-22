@@ -5482,6 +5482,10 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
         }
         yield* Fiber.join(started);
         assert.equal((yield* Fiber.join(terminal))?.status, "completed");
+        assert.deepEqual(
+          yield* runtime.readInstructionOverrides?.(bigPickle, threadId) ?? Effect.undefined,
+          { openCodeGeneration: "v2", mcpUnavailable: index === 1 },
+        );
       }
     }),
   );
