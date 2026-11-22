@@ -158,6 +158,8 @@ export const make = Effect.gen(function* () {
   const safeStorage = yield* ElectronSafeStorage.ElectronSafeStorage;
   const random = yield* SecureRandom.SecureRandom;
   const sessionPath = path.join(environment.stateDir, "ws-connect-session.json");
+  const linuxStorageBackend =
+    environment.platform === "linux" ? safeStorage.selectedStorageBackend : Effect.succeedNone;
 
   const encryptionAvailable = safeStorage.isEncryptionAvailable.pipe(
     Effect.mapError(
@@ -176,13 +178,34 @@ export const make = Effect.gen(function* () {
       ),
     );
 
+  const canUseProtectedStorage = Effect.fn("desktop.wsConnectSessionStore.canUseProtectedStorage")(
+    function* () {
+      if (environment.platform === "linux") {
+        const backend = Option.getOrNull(yield* linuxStorageBackend);
+        if (backend === "basic_text") {
+          yield* removeSessionFile;
+          return false;
+        }
+        if (
+          backend !== "gnome_libsecret" &&
+          backend !== "kwallet" &&
+          backend !== "kwallet5" &&
+          backend !== "kwallet6"
+        ) {
+          return false;
+        }
+      }
+      return yield* encryptionAvailable;
+    },
+  );
+
   return DesktopWsConnectSessionStore.of({
     get: Effect.fn("desktop.wsConnectSessionStore.get")(function* (origin) {
-      const document = yield* readDocument(fileSystem, sessionPath);
-      if (Option.isNone(document)) {
+      if (!(yield* canUseProtectedStorage())) {
         return Option.none<string>();
       }
-      if (!(yield* encryptionAvailable)) {
+      const document = yield* readDocument(fileSystem, sessionPath);
+      if (Option.isNone(document)) {
         return Option.none<string>();
       }
       const encryptedBytes = yield* Effect.fromResult(
@@ -210,9 +233,8 @@ export const make = Effect.gen(function* () {
       if (!isAccessToken(input.token)) {
         return yield* new DesktopWsConnectSessionStoreError({ operation: "validate-token" });
       }
-      if (!(yield* encryptionAvailable)) {
-        // Never write the token in plain text; drop any stale encrypted file before staying memory-only.
-        yield* removeSessionFile.pipe(Effect.ignore);
+      if (!(yield* canUseProtectedStorage())) {
+        if (environment.platform !== "linux") yield* removeSessionFile.pipe(Effect.ignore);
         return false;
       }
       const payload = yield* encodeStoredWsConnectSessionPayloadJson({

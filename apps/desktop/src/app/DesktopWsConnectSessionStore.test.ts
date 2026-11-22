@@ -30,6 +30,7 @@ interface SafeStorageBehavior {
   available: boolean;
   failEncrypt: boolean;
   failDecrypt: boolean;
+  backend?: string;
 }
 
 function layerSafeStorageFor(behavior: Ref.Ref<SafeStorageBehavior>) {
@@ -54,15 +55,21 @@ function layerSafeStorageFor(behavior: Ref.Ref<SafeStorageBehavior>) {
         }
         return Buffer.from(decoded.slice("sealed:".length), "hex").toString("utf8");
       }),
-    selectedStorageBackend: Effect.succeedNone,
+    selectedStorageBackend: Ref.get(behavior).pipe(
+      Effect.map(({ backend }) => Option.fromNullishOr(backend)),
+    ),
   } satisfies ElectronSafeStorage.ElectronSafeStorage["Service"]);
 }
 
-function layerFor(baseDir: string, behavior: Ref.Ref<SafeStorageBehavior>) {
+function layerFor(
+  baseDir: string,
+  behavior: Ref.Ref<SafeStorageBehavior>,
+  platform: NodeJS.Platform,
+) {
   const layerEnvironment = DesktopEnvironment.layer({
     dirname: "/repo/apps/desktop/src",
     homeDirectory: baseDir,
-    platform: "darwin",
+    platform,
     processArch: "arm64",
     appVersion: "1.2.3",
     appPath: "/repo",
@@ -96,6 +103,7 @@ const withStore = <A, E, R>(
     | Path.Path
   >,
   initial: Partial<SafeStorageBehavior> = {},
+  platform: NodeJS.Platform = "darwin",
 ) =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
@@ -106,8 +114,9 @@ const withStore = <A, E, R>(
       available: initial.available ?? true,
       failEncrypt: initial.failEncrypt ?? false,
       failDecrypt: initial.failDecrypt ?? false,
+      ...(initial.backend === undefined ? {} : { backend: initial.backend }),
     });
-    return yield* effect(behavior).pipe(Effect.provide(layerFor(baseDir, behavior)));
+    return yield* effect(behavior).pipe(Effect.provide(layerFor(baseDir, behavior, platform)));
   }).pipe(Effect.provide(NodeServices.layer));
 
 describe("DesktopWsConnectSessionStore", () => {
@@ -134,6 +143,29 @@ describe("DesktopWsConnectSessionStore", () => {
         assert.isFalse(yield* fileSystem.exists(sessionPath));
         assert.deepStrictEqual(yield* store.get(origin), Option.none());
       }),
+    ),
+  );
+
+  it.effect("refuses Linux basic_text even when Electron reports encryption available", () =>
+    withStore(
+      (behavior) =>
+        Effect.gen(function* () {
+          const store = yield* DesktopWsConnectSessionStore.DesktopWsConnectSessionStore;
+          const environment = yield* DesktopEnvironment.DesktopEnvironment;
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const sessionPath = path.join(environment.stateDir, "ws-connect-session.json");
+
+          assert.isTrue(yield* store.set({ origin, token: validToken }));
+          yield* Ref.update(behavior, (state) => ({ ...state, backend: "basic_text" }));
+
+          assert.isTrue(Option.isNone(yield* store.get(origin)));
+          assert.isFalse(yield* fileSystem.exists(sessionPath));
+          assert.isFalse(yield* store.set({ origin, token: validToken }));
+          assert.isFalse(yield* fileSystem.exists(sessionPath));
+        }),
+      { backend: "gnome_libsecret" },
+      "linux",
     ),
   );
 
