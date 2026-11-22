@@ -331,6 +331,7 @@ it.effect.each([
   { method: WS_METHODS.activePromptsWriteSkill, scope: AuthFilesystemWriteScope },
   { method: WS_METHODS.activePromptsCreateSkill, scope: AuthFilesystemWriteScope },
   { method: WS_METHODS.activePromptsDeleteSkill, scope: AuthFilesystemWriteScope },
+  { method: WS_METHODS.threadInstructionsRead, scope: AuthOrchestrationReadScope },
 ])("requires $scope on the destination for $method", ({ method, scope }) =>
   Effect.gen(function* () {
     const registry = yield* setup;

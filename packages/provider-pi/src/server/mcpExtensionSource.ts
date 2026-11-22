@@ -1,8 +1,7 @@
 import { ACTIVE_PROMPTS_EXTENSION_SOURCE } from "@t3tools/provider-core/server/activePrompts";
 import { T3_LINKED_ENVIRONMENTS_ENV } from "@t3tools/provider-core/server/mcpSession";
 // No T3 imports inside the string; resolve Pi and typebox from the user's Pi install.
-import { t3OrchestrationInstructions } from "@t3tools/provider-core/server/orchestrationInstructions";
-import { PULL_REQUEST_LINKING_INSTRUCTIONS } from "@t3tools/provider-core/server/runtimeInstructions";
+import { t3InstructionSections } from "@t3tools/provider-core/server/orchestrationInstructions";
 
 export const PI_T3_MCP_EXTENSION_FILENAME = "pi-t3-mcp-extension.ts";
 
@@ -26,9 +25,16 @@ const URL_ENV = ${JSON.stringify(T3_MCP_URL_ENV)};
 const TOKEN_ENV = ${JSON.stringify(T3_MCP_BEARER_ENV)};
 const RUNTIME_MODE_ENV = ${JSON.stringify(T3_PI_RUNTIME_MODE_ENV)};
 const EXTENSION_PATH_ENV = ${JSON.stringify(T3_PI_MCP_EXTENSION_PATH_ENV)};
-const ORCHESTRATION_INSTRUCTIONS = ${JSON.stringify(t3OrchestrationInstructions(false).trim())};
-const LINKED_ORCHESTRATION_INSTRUCTIONS = ${JSON.stringify(t3OrchestrationInstructions(true).trim())};
-const PULL_REQUEST_LINKING_INSTRUCTIONS = ${JSON.stringify(PULL_REQUEST_LINKING_INSTRUCTIONS)};
+const ORCHESTRATION_INSTRUCTIONS = ${JSON.stringify(
+  t3InstructionSections({ driver: "pi", hasT3Mcp: true, linkedEnvironmentsEnabled: false })
+    .map(({ text }) => text)
+    .join("\n\n"),
+)};
+const LINKED_ORCHESTRATION_INSTRUCTIONS = ${JSON.stringify(
+  t3InstructionSections({ driver: "pi", hasT3Mcp: true, linkedEnvironmentsEnabled: true })
+    .map(({ text }) => text)
+    .join("\n\n"),
+)};
 const SERVICE_TIER_COMMAND = ${JSON.stringify(PI_T3_SERVICE_TIER_COMMAND)};
 const PROTOCOL = "2025-06-18";
 const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls"]);
@@ -549,7 +555,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
     reconcileDiscovery(ctx);
     const active = await t3ActivePrompts(endpoint, token, skillFiles(pi));
     const orchestration = process.env[${JSON.stringify(T3_LINKED_ENVIRONMENTS_ENV)}] === "true" ? LINKED_ORCHESTRATION_INSTRUCTIONS : ORCHESTRATION_INSTRUCTIONS;
-    const instructions = orchestration + "\\n\\n" + PULL_REQUEST_LINKING_INSTRUCTIONS + (active === "" ? "" : "\\n\\n" + active);
+    const instructions = orchestration + (active === "" ? "" : "\\n\\n" + active);
     const sections = event.systemPromptOptions?.sections;
     if (sections && typeof sections === "object" && event.systemPromptOptions?.forceSystemPrompt === undefined) {
       // A full prompt override bypasses Pi's later section rendering.

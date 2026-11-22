@@ -2068,6 +2068,10 @@ export function createServerEnvironmentAtoms<R, E>(
         key: ({ environmentId }) => environmentId,
       },
     }),
+    readThreadInstructions: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:thread:read-instructions",
+      tag: WS_METHODS.threadInstructionsRead,
+    }),
     readActivePromptSkill: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:active-prompts:read-skill",
       tag: WS_METHODS.activePromptsReadSkill,

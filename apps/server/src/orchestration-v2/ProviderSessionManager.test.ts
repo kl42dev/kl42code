@@ -64,6 +64,8 @@ import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
+import * as ThreadInstructions from "./ThreadInstructions.ts";
+import * as RuntimePolicy from "./RuntimePolicy.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as CommandOutputHub from "./CommandOutputHub.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -803,6 +805,7 @@ function layerTest(input: {
     EffectOutbox.layer.pipe(Layer.provide(layerTestDatabase)),
     IdAllocator.layer,
     layerConfiguredMcpRegistry,
+    layerRegistry.pipe(Layer.provide(McpProviderSessions.layer)),
     McpProviderSessions.layer,
     ProviderSessionManager.layerWithOptions({
       idleTimeoutMs: input.idleTimeoutMs,
@@ -3058,6 +3061,87 @@ it.effect(
         ),
       );
     }),
+);
+
+it.effect("reads a thread's configured instructions and then uses the live MCP settings", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    const settingsLayer = ServerSettings.layerTest({
+      enableAgentBrowserAccess: false,
+      enableAgentDeviceAccess: false,
+      enableDeviceSupport: true,
+      linkedEnvironmentsEnabled: false,
+    });
+    const workspace = {
+      folders: [{ name: "Café", path: "/projects/café", isGitRepository: true }],
+      extraRoots: ["/projects/café"],
+    };
+    const policyLayer = Layer.mock(RuntimePolicy.RuntimePolicyV2)({
+      resolveWorkspace: ({ thread }) => Effect.succeed({ cwd: thread.worktreePath, workspace }),
+    });
+    yield* Effect.gen(function* () {
+      const eventSink = yield* EventSink.EventSinkV2;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const settings = yield* ServerSettings.ServerSettingsService;
+      const configs = yield* McpProviderSessions.McpProviderSessions;
+      const instructions = yield* ThreadInstructions.ThreadInstructions;
+      const threadId = ThreadId.make("thread-instructions");
+      const providerSessionId = yield* idAllocator.allocate.providerSession({
+        providerInstanceId: modelSelection.instanceId,
+        threadId,
+      });
+      yield* eventSink.write({
+        events: [
+          yield* makeThreadCreatedEvent({ idAllocator, threadId, now: yield* DateTime.now }),
+        ],
+      });
+
+      const resolved = yield* instructions.read(threadId);
+      assert.equal(resolved.source, "resolved-settings");
+      assert.notInclude(
+        resolved.sections.map(({ id }) => id),
+        "browser",
+      );
+      const folders = resolved.sections.find(({ id }) => id === "workspace-folders");
+      assert.include(folders?.text, "Café");
+      assert.equal(folders?.utf8Bytes, Buffer.byteLength(folders?.text ?? "", "utf8"));
+      assert.isUndefined(yield* configs.read(threadId));
+
+      yield* manager.open({ threadId, providerSessionId, modelSelection, runtimePolicy });
+      yield* settings.updateSettings({
+        enableAgentBrowserAccess: true,
+        enableAgentDeviceAccess: true,
+        linkedEnvironmentsEnabled: true,
+      });
+      const live = yield* instructions.read(threadId);
+      assert.deepEqual(live, { ...resolved, source: "live-mcp-session" });
+
+      yield* manager.close(providerSessionId);
+      const refreshed = yield* instructions.read(threadId);
+      assert.equal(refreshed.source, "resolved-settings");
+      assert.includeMembers(
+        refreshed.sections.map(({ id }) => id),
+        ["browser", "devices"],
+      );
+      assert.include(
+        refreshed.sections.find(({ id }) => id === "orchestration.threads")?.conditions ?? [],
+        "linkedEnvironmentsEnabled",
+      );
+    }).pipe(
+      Effect.provide(
+        ThreadInstructions.layer.pipe(
+          Layer.provideMerge(
+            Layer.mergeAll(
+              policyLayer,
+              layerTest({ state, idleTimeoutMs: 1_000, serverSettingsLayer: settingsLayer }),
+              settingsLayer,
+            ),
+          ),
+        ),
+      ),
+    );
+  }),
 );
 
 it.effect("ProviderSessionManagerV2 honors a project browser-access opt-out", () =>
