@@ -114,6 +114,11 @@ export const ActivePromptReadSkillResult = Schema.Struct({
   truncated: Schema.Boolean,
   /** Identifies the bytes read; a save must name it so a file changed since is not overwritten. */
   revision: Schema.optionalKey(Schema.String),
+  /**
+   * Opaque identity of the file shown. A save or delete that sends it back fails with `conflict`
+   * when the skill now resolves to another file. Never a path.
+   */
+  fileId: Schema.optionalKey(Schema.String),
   unavailableReason: Schema.optionalKey(Schema.Literals(["missing", "virtual", "unreadable"])),
 });
 export type ActivePromptReadSkillResult = typeof ActivePromptReadSkillResult.Type;
@@ -124,6 +129,8 @@ export const ActivePromptWriteSkillInput = Schema.Struct({
   skillName: ActivePromptSkillName,
   /** The `revision` the content was read at. */
   expectedRevision: Schema.String,
+  /** The `fileId` the content was read from; without it, the current file is saved. */
+  expectedFileId: Schema.optionalKey(Schema.String),
   content: Schema.String.check(Schema.isMaxLength(ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES)),
 });
 export type ActivePromptWriteSkillInput = typeof ActivePromptWriteSkillInput.Type;
@@ -162,12 +169,19 @@ export const ActivePromptDeleteSkillInput = Schema.Struct({
   instanceId: ProviderInstanceId,
   cwd: Schema.NullOr(TrimmedNonEmptyString),
   skillName: ActivePromptSkillName,
+  /** The `fileId` the user confirmed; without it, the current file is deleted. */
+  expectedFileId: Schema.optionalKey(Schema.String),
 });
 export type ActivePromptDeleteSkillInput = typeof ActivePromptDeleteSkillInput.Type;
 
 export const ActivePromptDeleteSkillResult = Schema.Struct({
   deleted: Schema.Boolean,
   filePath: Schema.String,
+  /**
+   * Whether an enabled provider on the environment still lists the name after the delete:
+   * `unknown` while a list is unread, so a pin is kept. Absent from older servers.
+   */
+  remaining: Schema.optionalKey(Schema.Literals(["some", "none", "unknown"])),
 });
 export type ActivePromptDeleteSkillResult = typeof ActivePromptDeleteSkillResult.Type;
 
@@ -223,15 +237,33 @@ export const ActivePromptCatalogCopyScope = Schema.Literals([
 ]);
 export type ActivePromptCatalogCopyScope = typeof ActivePromptCatalogCopyScope.Type;
 
-/** One file a provider instance lists under a skill name. `origin` leaves room for other sources. */
+/** How one provider instance lists a copy: its own name, locator and on/off state. */
+export const ActivePromptCatalogListing = Schema.Struct({
+  instanceId: ProviderInstanceId,
+  /** The name the provider lists it under, which a turn delivers it as. */
+  name: TrimmedNonEmptyString,
+  /** The provider's locator: the file, its folder, or a synthetic locator. */
+  path: TrimmedNonEmptyString,
+  enabled: Schema.Boolean,
+});
+export type ActivePromptCatalogListing = typeof ActivePromptCatalogListing.Type;
+
+/**
+ * One physical skill file, or one synthetic locator, with every instance listing it under this
+ * name. `origin` leaves room for other sources.
+ */
 export const ActivePromptCatalogProviderCopy = Schema.Struct({
   origin: Schema.Literal("provider"),
+  /** Stable for the file across listings and requests; clients select copies by it. */
+  id: TrimmedNonEmptyString,
   path: TrimmedNonEmptyString,
   scope: ActivePromptCatalogCopyScope,
+  /** Some instance lists it enabled. */
   enabled: Schema.Boolean,
   description: Schema.optionalKey(TrimmedNonEmptyString),
-  /** Every enabled instance listing this file under this name, in registry order. */
+  /** Every enabled instance listing this file, in registry order. */
   instanceIds: Schema.Array(ProviderInstanceId),
+  listings: Schema.Array(ActivePromptCatalogListing),
 });
 export type ActivePromptCatalogProviderCopy = typeof ActivePromptCatalogProviderCopy.Type;
 
@@ -246,12 +278,14 @@ export const ActivePromptCatalogSkill = Schema.Struct({
 export type ActivePromptCatalogSkill = typeof ActivePromptCatalogSkill.Type;
 
 /**
- * `ready`: the instance's list for the folder was read. `pending`: still reading when the answer
- * was due; what it listed before is included. `failed`: no list could be read. `unsupported`: the
- * driver discovers no skills.
+ * How current an instance's skill list for the folder is, apart from its models and commands.
+ * `ready`: read and current. `stale`: the last refresh failed, so the list held before is shown.
+ * `pending`: still reading when the answer was due; what it listed before is included. `failed`:
+ * no list could be read. `unsupported`: the driver discovers no skills.
  */
 export const ActivePromptCatalogInstanceStatus = Schema.Literals([
   "ready",
+  "stale",
   "pending",
   "failed",
   "unsupported",
@@ -267,6 +301,8 @@ export type ActivePromptCatalogInstance = typeof ActivePromptCatalogInstance.Typ
 export const ActivePromptListSkillsInput = Schema.Struct({
   /** The folder whose project skills join the machine ones; null for machine skills only. */
   cwd: Schema.NullOr(TrimmedNonEmptyString),
+  /** Reads every enabled instance's list again, once, instead of the lists held. */
+  refresh: Schema.optionalKey(Schema.Boolean),
 });
 export type ActivePromptListSkillsInput = typeof ActivePromptListSkillsInput.Type;
 
@@ -290,6 +326,23 @@ function isWithinFolder(filePath: string, folder: string): boolean {
   return root.length > 0 && (file === root || file.startsWith(`${root}/`));
 }
 
+/** A file locator as its skill file: a skill folder stands for the `SKILL.md` inside it. */
+function activePromptSkillFileLocator(locator: string): string {
+  if (!isActivePromptSkillFilePath(locator)) return locator;
+  const trimmed = locator.replace(/[\\/]+$/, "");
+  return /\.md$/i.test(trimmed) ? trimmed : `${trimmed}/SKILL.md`;
+}
+
+/**
+ * A copy identity from the locator alone, for clients and as the server's fallback: the server
+ * resolves links and folders on disk so aliases of one file share it.
+ */
+export function activePromptLexicalCopyId(locator: string): string {
+  return isActivePromptSkillFilePath(locator)
+    ? `file:${activePromptSkillFileLocator(locator)}`
+    : `locator:${locator}`;
+}
+
 function activePromptCatalogCopyScope(
   skill: { readonly path: string; readonly scope?: string | undefined },
   cwd: string | null,
@@ -302,22 +355,25 @@ function activePromptCatalogCopyScope(
   return "personal";
 }
 
+/** A repository never outranks a skill the user keeps in a personal folder. */
 const COPY_SCOPE_RANK: Record<ActivePromptCatalogCopyScope, number> = {
-  project: 0,
-  personal: 1,
+  personal: 0,
+  project: 1,
   system: 2,
   other: 3,
 };
 
+export interface ActivePromptCatalogListedSkill {
+  readonly name: string;
+  readonly path: string;
+  readonly scope?: string | undefined;
+  readonly enabled: boolean;
+  readonly description?: string | undefined;
+  readonly shortDescription?: string | undefined;
+}
+
 export interface ActivePromptCatalogInstanceList<
-  Skill extends {
-    readonly name: string;
-    readonly path: string;
-    readonly scope?: string | undefined;
-    readonly enabled: boolean;
-    readonly description?: string | undefined;
-    readonly shortDescription?: string | undefined;
-  },
+  Skill extends ActivePromptCatalogListedSkill = ActivePromptCatalogListedSkill,
 > {
   readonly instanceId: ProviderInstanceId;
   readonly status: ActivePromptCatalogInstanceStatus;
@@ -326,25 +382,19 @@ export interface ActivePromptCatalogInstanceList<
 
 /**
  * Merges each instance's list into one entry per skill name, matched as pins are. Each instance
- * contributes the copy its own pin would resolve to (else its first disabled one), and instances
- * listing the same file share one copy. Copies are ordered project, personal, system, then other,
- * and within a scope by the first instance listing them, in the order `lists` gives.
+ * contributes the listing its own pin would resolve to (else its first disabled one), and listings
+ * of one file, by `copyId`, share one copy. Copies are ordered personal, project, system, then
+ * other, and within a scope by the first instance listing them, in the order `lists` gives.
  */
-export function mergeActivePromptCatalog(
-  lists: ReadonlyArray<
-    ActivePromptCatalogInstanceList<{
-      readonly name: string;
-      readonly path: string;
-      readonly scope?: string | undefined;
-      readonly enabled: boolean;
-      readonly description?: string | undefined;
-      readonly shortDescription?: string | undefined;
-    }>
-  >,
+export function mergeActivePromptCatalog<Skill extends ActivePromptCatalogListedSkill>(
+  lists: ReadonlyArray<ActivePromptCatalogInstanceList<Skill>>,
   cwd: string | null,
+  copyId: (skill: Skill) => string = (skill) => activePromptLexicalCopyId(skill.path),
 ): ActivePromptListSkillsResult {
-  type Draft = Omit<ActivePromptCatalogProviderCopy, "instanceIds"> & {
+  type Draft = Omit<ActivePromptCatalogProviderCopy, "instanceIds" | "listings" | "enabled"> & {
+    enabled: boolean;
     readonly instanceIds: Array<ProviderInstanceId>;
+    readonly listings: Array<ActivePromptCatalogListing>;
     readonly rank: number;
   };
   const entries = new Map<string, { name: string; copies: Map<string, Draft> }>();
@@ -357,21 +407,31 @@ export function mergeActivePromptCatalog(
     for (const [key, skill] of chosen) {
       const entry = entries.get(key) ?? { name: skill.name.trim(), copies: new Map() };
       entries.set(key, entry);
-      const copyKey = `${skill.enabled ? "1" : "0"}:${skill.path}`;
-      const existing = entry.copies.get(copyKey);
+      const id = copyId(skill);
+      const listing = {
+        instanceId: list.instanceId,
+        name: skill.name.trim(),
+        path: skill.path,
+        enabled: skill.enabled,
+      };
+      const existing = entry.copies.get(id);
       if (existing !== undefined) {
         existing.instanceIds.push(list.instanceId);
+        existing.listings.push(listing);
+        existing.enabled ||= skill.enabled;
         continue;
       }
       const description = (skill.shortDescription ?? skill.description)?.trim();
       const scope = activePromptCatalogCopyScope(skill, cwd);
-      entry.copies.set(copyKey, {
+      entry.copies.set(id, {
         origin: "provider",
-        path: skill.path,
+        id,
+        path: activePromptSkillFileLocator(skill.path),
         scope,
         enabled: skill.enabled,
         ...(description ? { description } : {}),
         instanceIds: [list.instanceId],
+        listings: [listing],
         rank: COPY_SCOPE_RANK[scope] * lists.length + listIndex,
       });
     }
@@ -390,23 +450,42 @@ export function mergeActivePromptCatalog(
   };
 }
 
+/** The listing a copy is read and delivered through: `preferred`'s when it lists it enabled. */
+export function activePromptCopyListing(
+  copy: Pick<ActivePromptCatalogCopy, "listings">,
+  preferred: ProviderInstanceId | null | undefined,
+): ActivePromptCatalogListing | undefined {
+  return (
+    copy.listings.find((listing) => listing.enabled && listing.instanceId === preferred) ??
+    copy.listings.find((listing) => listing.enabled) ??
+    copy.listings.find((listing) => listing.instanceId === preferred) ??
+    copy.listings[0]
+  );
+}
+
 /**
  * The copies a pin of this skill can deliver on a turn of `instanceId`, in the order T3 tries them:
- * the instance's own enabled copy, then the other enabled copies with a local file. A copy the
- * instance lists without a file is the agent's to read, and one it lists only disabled stays off,
- * so nothing else is tried for either.
+ * the instance's own enabled copy, then other enabled copies with a local file, personal before
+ * project before system. A copy the instance lists without a file is the agent's to read, and one
+ * it lists only disabled stays off, so nothing else is tried for either.
  */
 export function activePromptCatalogDeliveryOrder(
   skill: Pick<ActivePromptCatalogSkill, "copies">,
   instanceId: ProviderInstanceId | null,
 ): ReadonlyArray<ActivePromptCatalogCopy> {
-  const listed =
-    instanceId === null ? [] : skill.copies.filter((copy) => copy.instanceIds.includes(instanceId));
-  const own = listed.find((copy) => copy.enabled);
+  const ownListing = (copy: ActivePromptCatalogCopy) =>
+    instanceId === null
+      ? undefined
+      : copy.listings.find((listing) => listing.instanceId === instanceId);
+  const listed = skill.copies.filter((copy) => ownListing(copy) !== undefined);
+  const own = listed.find((copy) => ownListing(copy)?.enabled === true);
   if (own === undefined && listed.length > 0) return [];
   if (own !== undefined && !isActivePromptSkillFilePath(own.path)) return [own];
   const others = skill.copies.filter(
-    (copy) => copy !== own && copy.enabled && isActivePromptSkillFilePath(copy.path),
+    (copy) =>
+      copy !== own &&
+      isActivePromptSkillFilePath(copy.path) &&
+      copy.listings.some((listing) => listing.enabled && listing.instanceId !== instanceId),
   );
   return own === undefined ? others : [own, ...others];
 }

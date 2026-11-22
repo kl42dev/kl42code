@@ -9,6 +9,7 @@ import {
   type SecretReference,
   type ServerProvider,
   type ServerProviderUpdateState,
+  type ServerProviderWorkspaceSnapshot,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
@@ -57,6 +58,18 @@ import type { ProviderSnapshotSource } from "./builtInProviderCatalog.ts";
 
 export type ProviderMaintenanceActionKind = "update";
 
+/**
+ * `current`: the held list was read by the last scan. `stale`: a later scan failed, so the held
+ * list is older. `scanning`: a scan is running. `failed`: the last scan failed and nothing is held.
+ * `missing`: nothing held and no scan ran. `unsupported`: the driver has no folder discovery.
+ */
+export type WorkspaceSkillInventory =
+  | { readonly outcome: "unsupported" }
+  | {
+      readonly outcome: "current" | "stale" | "scanning" | "failed" | "missing";
+      readonly snapshot: ServerProviderWorkspaceSnapshot | undefined;
+    };
+
 export class ProviderRegistry extends Context.Service<
   ProviderRegistry,
   {
@@ -94,7 +107,18 @@ export class ProviderRegistry extends Context.Service<
       /** Directory the driver scans; the snapshot stays keyed by `cwd`. Defaults to `cwd`. */
       readonly scanCwd?: string;
       readonly fresh?: boolean;
+      /**
+       * With `fresh`, leaves other instances' lists for the folder alone: for an explicit reread of
+       * every instance, not a change to the folder's files.
+       */
+      readonly keepOtherInstances?: boolean;
     }) => Effect.Effect<ReadonlyArray<ServerProvider>>;
+
+    /** How current an instance's skill list for a folder is, apart from its models and commands. */
+    readonly workspaceSkillInventory: (input: {
+      readonly instanceId: ProviderInstanceId;
+      readonly cwd: string;
+    }) => Effect.Effect<WorkspaceSkillInventory>;
 
     /**
      * Drops every folder catalog of these instances and tells their clients to fetch again, for a
@@ -577,6 +601,19 @@ export const layer = Layer.effect(
     const workspaceRefreshesRef = yield* Ref.make<
       ReadonlyMap<ProviderInstance, ReadonlyMap<string, Deferred.Deferred<void>>>
     >(new Map());
+    // Folders whose last scan failed, by instance; a later published scan clears its entry.
+    const workspaceScanFailuresRef = yield* Ref.make<ReadonlySet<string>>(new Set());
+    const scanFailureKey = (instanceId: ProviderInstanceId, cwd: string) =>
+      JSON.stringify([instanceId, cwd]);
+    const setScanFailure = (instanceId: ProviderInstanceId, cwd: string, failed: boolean) =>
+      Ref.update(workspaceScanFailuresRef, (failures) => {
+        const key = scanFailureKey(instanceId, cwd);
+        if (failures.has(key) === failed) return failures;
+        const next = new Set(failures);
+        if (failed) next.add(key);
+        else next.delete(key);
+        return next;
+      });
     const workspaceRescans = yield* Queue.unbounded<{
       readonly instance: ProviderInstance;
       readonly cwd: string;
@@ -1183,6 +1220,7 @@ export const layer = Layer.effect(
       readonly cwd: string;
       readonly scanCwd?: string;
       readonly fresh?: boolean;
+      readonly keepOtherInstances?: boolean;
       // Set by an instance's own report that its workspace skills changed.
       readonly rescan?: ProviderInstance;
     }) {
@@ -1202,7 +1240,7 @@ export const layer = Layer.effect(
         ? (yield* Ref.get(workspaceRefreshesRef)).get(input.rescan)?.get(input.cwd)
         : undefined;
       if (runningScan) yield* Deferred.await(runningScan);
-      if (input.fresh) {
+      if (input.fresh && !input.keepOtherInstances) {
         // Other instances reading this checkout hold, or are scanning, a list from before the
         // change: their scans may not publish, and their clients must fetch again.
         const released = yield* Ref.modify(workspaceRefreshesRef, (refreshes) => {
@@ -1277,6 +1315,12 @@ export const layer = Layer.effect(
           })),
         ),
         // Scans fail on error; returned inventory remains valid even when provider health reports an error.
+        Effect.tap(() => setScanFailure(input.instanceId, input.cwd, false)),
+        Effect.tapCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.void
+            : setScanFailure(input.instanceId, input.cwd, true),
+        ),
         Effect.flatMap(({ scanBase, scopedSnapshot }) =>
           instanceRegistry.getInstance(input.instanceId).pipe(
             Effect.flatMap((currentInstance) => {
@@ -1354,6 +1398,34 @@ export const layer = Layer.effect(
       }
       return yield* Fiber.join(claim.scan);
     });
+    const workspaceSkillInventory = Effect.fn("ProviderRegistry.workspaceSkillInventory")(
+      function* (input: {
+        readonly instanceId: ProviderInstanceId;
+        readonly cwd: string;
+      }): Effect.fn.Return<WorkspaceSkillInventory> {
+        const instance = yield* instanceRegistry.getInstance(input.instanceId);
+        if (instance?.snapshotForCwd === undefined) return { outcome: "unsupported" };
+        // Claims first: a scan publishes before it releases its claim.
+        const scanning = (yield* Ref.get(workspaceRefreshesRef)).get(instance)?.has(input.cwd);
+        const failed = (yield* Ref.get(workspaceScanFailuresRef)).has(
+          scanFailureKey(input.instanceId, input.cwd),
+        );
+        const snapshot = (yield* Ref.get(providersRef))
+          .find((candidate) => candidate.instanceId === input.instanceId)
+          ?.workspaceSnapshots?.find((candidate) => candidate.cwd === input.cwd);
+        const outcome = scanning
+          ? "scanning"
+          : snapshot === undefined
+            ? failed
+              ? "failed"
+              : "missing"
+            : failed
+              ? "stale"
+              : "current";
+        return { outcome, snapshot };
+      },
+    );
+
     yield* Stream.runForEach(Stream.fromQueue(workspaceRescans), ({ instance, cwd }) =>
       refreshWorkspaceSnapshot({ instanceId: instance.instanceId, cwd, rescan: instance }).pipe(
         Effect.ignoreCause({ log: true }),
@@ -1450,6 +1522,7 @@ export const layer = Layer.effect(
       readCapabilityInventory,
       refreshWorkspaceSnapshot: (input) =>
         refreshWorkspaceSnapshot(input).pipe(Effect.catchCause(recoverRefreshFailure)),
+      workspaceSkillInventory,
       invalidateWorkspaceCatalogs,
       personalSkillReaders,
       refreshAfterUpdate,

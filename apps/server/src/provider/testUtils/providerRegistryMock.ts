@@ -16,6 +16,7 @@ const makeProviderRegistryMock = (
   refreshAfterUpdate: () => Effect.succeed(providers),
   readCapabilityInventory: () => Effect.succeed(null),
   refreshWorkspaceSnapshot: () => Effect.succeed(providers),
+  workspaceSkillInventory: () => Effect.succeed({ outcome: "missing", snapshot: undefined }),
   invalidateWorkspaceCatalogs: () => Effect.void,
   personalSkillReaders: () => Effect.succeed(new Set()),
   invalidateModelCaches: () => Effect.void,
