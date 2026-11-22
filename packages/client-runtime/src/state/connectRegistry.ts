@@ -153,6 +153,30 @@ interface Page<A> {
   readonly nextCursor: string | null;
 }
 
+export type ConnectRegistrySpaceKey = ConnectRegistrySpace | `team:${string}`;
+
+export interface ConnectRegistryStoreKey {
+  readonly accountId: string;
+  readonly origin: string | null;
+  readonly spaceKey: ConnectRegistrySpaceKey;
+}
+
+export interface ConnectRegistryListOptions {
+  readonly packages?: boolean;
+  readonly projects?: boolean;
+}
+
+export interface ConnectRegistrySpaceSnapshot {
+  readonly availability: ConnectRegistryAvailability;
+  readonly refreshing: boolean;
+  readonly refreshError: ConnectRegistryFailure | null;
+  readonly packages: Page<ConnectRegistryPackageSummary> | null;
+  readonly revisions:
+    | (Page<ConnectRegistryRevisionSummary> & { readonly packageId: string })
+    | null;
+  readonly projects: Page<ConnectRegistryProject> | null;
+}
+
 export interface ConnectRegistryState {
   readonly accountId: string | null;
   readonly scopeVersion: number;
@@ -160,6 +184,8 @@ export interface ConnectRegistryState {
   readonly teamAvailable: boolean;
   readonly canManage: boolean;
   readonly availability: ConnectRegistryAvailability;
+  readonly refreshing: boolean;
+  readonly refreshError: ConnectRegistryFailure | null;
   readonly busy: boolean;
   readonly error: ConnectRegistryFailure | null;
   readonly packages: Page<ConnectRegistryPackageSummary> | null;
@@ -429,6 +455,26 @@ interface RegistrySelection {
   readonly teamAvailable: boolean;
 }
 
+function accountIdentityKey(account: RegistryAccount): string {
+  return JSON.stringify([account.id, account.origin ?? ""]);
+}
+
+function sameAccountIdentity(left: RegistryAccount | null, right: RegistryAccount | null): boolean {
+  return left !== null && right !== null && left.id === right.id && left.origin === right.origin;
+}
+
+export function connectRegistryStoreKey(key: ConnectRegistryStoreKey): string {
+  return JSON.stringify([key.accountId, key.origin ?? "", key.spaceKey]);
+}
+
+function isTeamSpaceKey(spaceKey: ConnectRegistrySpaceKey): boolean {
+  return spaceKey === "team" || spaceKey.startsWith("team:");
+}
+
+function headerSpaceForKey(spaceKey: ConnectRegistrySpaceKey): ConnectRegistrySpace {
+  return isTeamSpaceKey(spaceKey) ? "team" : "private";
+}
+
 const selectedRegistrySpaceAtom = Atom.make<RegistrySelection | null>(null).pipe(Atom.keepAlive);
 const registryAccountAtom = Atom.make((get): RegistryAccount | null => {
   const session: (ManagedRelaySession & ConnectRegistrySessionContext) | null =
@@ -445,34 +491,447 @@ const registryAccountAtom = Atom.make((get): RegistryAccount | null => {
 const registrySelectionAtom = Atom.make((get): RegistrySelection => {
   const account = get(registryAccountAtom);
   const selected = get(selectedRegistrySpaceAtom);
-  return selected?.account === account
-    ? selected
-    : { account, origin: account?.origin ?? null, space: "private", teamAvailable: false };
+  if (selected && sameAccountIdentity(selected.account, account)) {
+    return selected.account === account ? selected : { ...selected, account };
+  }
+  return { account, origin: account?.origin ?? null, space: "private", teamAvailable: false };
 }).pipe(Atom.keepAlive);
 
-const registryWritesAtom = Atom.make<ReadonlyMap<RegistryAccount, number>>(new Map()).pipe(
-  Atom.keepAlive,
-);
+const registryWritesAtom = Atom.make<ReadonlyMap<string, number>>(new Map()).pipe(Atom.keepAlive);
 
 export const registrySpaceLockedAtom = Atom.make((get) => {
   const account = get(registryAccountAtom);
-  return account !== null && get(registryWritesAtom).has(account);
+  return account !== null && get(registryWritesAtom).has(accountIdentityKey(account));
 });
 
-function initialState(selection: RegistrySelection, scopeVersion: number): ConnectRegistryState {
-  const { account, space } = selection;
+function emptySpaceSnapshot(): ConnectRegistrySpaceSnapshot {
   return {
-    accountId: account?.id ?? null,
-    scopeVersion,
-    space,
-    teamAvailable: selection.teamAvailable,
-    canManage: space === "private" || account?.teamAdmin === true,
-    availability: account ? { status: "unknown" } : { status: "signed-out" },
-    busy: false,
-    error: null,
+    availability: { status: "unknown" },
+    refreshing: false,
+    refreshError: null,
     packages: null,
     revisions: null,
     projects: null,
+  };
+}
+
+interface InFlightSpaceLoad {
+  promise: Promise<void>;
+  needPackages: boolean;
+  needProjects: boolean;
+}
+
+interface SpaceSlot {
+  readonly key: string;
+  readonly accountIdentity: string;
+  readonly spaceKey: ConnectRegistrySpaceKey;
+  generation: number;
+  snapshot: ConnectRegistrySpaceSnapshot;
+  inFlight: InFlightSpaceLoad | null;
+}
+
+interface SharedStoreLoadInput {
+  readonly account: RegistryAccount;
+  readonly spaceKey: ConnectRegistrySpaceKey;
+  readonly expectedOrigin: string | null;
+  readonly mode: "ensure" | "refresh";
+  readonly include: ConnectRegistryListOptions;
+  readonly run: ConnectRegistryWorkflowOptions["run"];
+  readonly onCapabilities: (input: {
+    readonly origin: string;
+    readonly capabilities: ConnectRegistryCapabilities;
+    readonly teamAvailable: boolean;
+    readonly lostTeamSpace: boolean;
+  }) => boolean;
+  readonly onOriginChanged: () => void;
+  readonly onTerminalFailure: () => void;
+}
+
+const STALE = Symbol("connect-registry-stale");
+const ORIGIN_CHANGED = Symbol("connect-registry-origin-changed");
+
+/**
+ * Shared read state for Connect registry spaces per AtomRegistry, keyed by account, origin, and
+ * space key (including future multi-team keys like `team:<id>`). Single-flight per key; no polling.
+ */
+class ConnectRegistrySharedStore {
+  private readonly registry: AtomRegistry.AtomRegistry;
+  private accountIdentity: string | null = null;
+  private readonly entries = new Map<string, SpaceSlot>();
+  private readonly listeners = new Set<() => void>();
+
+  constructor(registry: AtomRegistry.AtomRegistry) {
+    this.registry = registry;
+  }
+
+  private emit() {
+    for (const listener of this.listeners) listener();
+  }
+
+  subscribe(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  syncAccount(account: RegistryAccount | null): boolean {
+    const nextIdentity = account ? accountIdentityKey(account) : null;
+    if (nextIdentity === this.accountIdentity) return false;
+    this.accountIdentity = nextIdentity;
+    this.invalidateAll();
+    return true;
+  }
+
+  private invalidateAll() {
+    for (const slot of this.entries.values()) {
+      slot.generation += 1;
+      slot.inFlight = null;
+    }
+    this.entries.clear();
+  }
+
+  clearAll(emitChange = true) {
+    this.invalidateAll();
+    if (emitChange) this.emit();
+  }
+
+  private getOrCreateSlot(account: RegistryAccount, spaceKey: ConnectRegistrySpaceKey): SpaceSlot {
+    this.syncAccount(account);
+    const key = connectRegistryStoreKey({
+      accountId: account.id,
+      origin: account.origin,
+      spaceKey,
+    });
+    let slot = this.entries.get(key);
+    if (!slot) {
+      slot = {
+        key,
+        accountIdentity: accountIdentityKey(account),
+        spaceKey,
+        generation: 0,
+        snapshot: emptySpaceSnapshot(),
+        inFlight: null,
+      };
+      this.entries.set(key, slot);
+    }
+    return slot;
+  }
+
+  getSnapshot(
+    account: RegistryAccount | null,
+    spaceKey: ConnectRegistrySpaceKey,
+  ): ConnectRegistrySpaceSnapshot {
+    this.syncAccount(account);
+    if (!account) return emptySpaceSnapshot();
+    return this.getOrCreateSlot(account, spaceKey).snapshot;
+  }
+
+  getSpaceSnapshot(spaceKey: ConnectRegistrySpaceKey): ConnectRegistrySpaceSnapshot {
+    return this.getSnapshot(this.registry.get(registryAccountAtom), spaceKey);
+  }
+
+  private isSlotCurrent(slot: SpaceSlot, generation: number): boolean {
+    return (
+      this.accountIdentity === slot.accountIdentity &&
+      this.entries.get(slot.key) === slot &&
+      slot.generation === generation
+    );
+  }
+
+  private updateSlot(
+    slot: SpaceSlot,
+    generation: number,
+    patch: Partial<ConnectRegistrySpaceSnapshot>,
+  ): boolean {
+    if (!this.isSlotCurrent(slot, generation)) return false;
+    slot.snapshot = { ...slot.snapshot, ...patch };
+    this.emit();
+    return true;
+  }
+
+  patchActiveSlot(
+    account: RegistryAccount,
+    spaceKey: ConnectRegistrySpaceKey,
+    patch: Partial<ConnectRegistrySpaceSnapshot>,
+  ): void {
+    const slot = this.getOrCreateSlot(account, spaceKey);
+    slot.snapshot = { ...slot.snapshot, ...patch };
+    this.emit();
+  }
+
+  applyTerminalFailure(
+    account: RegistryAccount,
+    spaceKey: ConnectRegistrySpaceKey,
+    status: AvailabilityFailure,
+    failure: ConnectRegistryFailure,
+  ): void {
+    this.invalidateAll();
+    const slot = this.getOrCreateSlot(account, spaceKey);
+    slot.generation += 1;
+    slot.inFlight = null;
+    slot.snapshot = {
+      ...emptySpaceSnapshot(),
+      availability: { status },
+      refreshError: failure,
+    };
+    this.emit();
+  }
+
+  load(input: SharedStoreLoadInput): Promise<void> {
+    const { account, spaceKey, mode, include } = input;
+    const wantPackages = include.packages ?? true;
+    const wantProjects = include.projects ?? true;
+    const slot = this.getOrCreateSlot(account, spaceKey);
+
+    if (slot.inFlight) {
+      if (wantPackages) slot.inFlight.needPackages = true;
+      if (wantProjects) slot.inFlight.needProjects = true;
+      return slot.inFlight.promise;
+    }
+
+    let needProbe: boolean;
+    let needPackages: boolean;
+    let needProjects: boolean;
+
+    if (mode === "ensure") {
+      if (slot.snapshot.refreshError !== null) return Promise.resolve();
+      const status = slot.snapshot.availability.status;
+      if (status === "unknown") {
+        needProbe = true;
+        needPackages = wantPackages;
+        needProjects = wantProjects;
+      } else if (status === "ready") {
+        needPackages = wantPackages && slot.snapshot.packages === null;
+        needProjects = wantProjects && slot.snapshot.projects === null;
+        if (!needPackages && !needProjects) return Promise.resolve();
+        needProbe = false;
+      } else {
+        return Promise.resolve();
+      }
+    } else {
+      needProbe = true;
+      needPackages = wantPackages;
+      needProjects = wantProjects;
+    }
+
+    const generation = slot.generation;
+    const previousCapabilities =
+      slot.snapshot.availability.status === "ready"
+        ? slot.snapshot.availability.capabilities
+        : null;
+    const wasReady = previousCapabilities !== null;
+    const headerSpace = headerSpaceForKey(spaceKey);
+    const inFlight: InFlightSpaceLoad = {
+      promise: Promise.resolve(),
+      needPackages,
+      needProjects,
+    };
+    slot.inFlight = inFlight;
+
+    const guard = () => {
+      if (!this.isSlotCurrent(slot, generation)) throw STALE;
+    };
+    const currentRelay = Effect.gen(function* () {
+      const relay = yield* ManagedRelay.ManagedRelayClient;
+      if (input.expectedOrigin !== null && relay.relayUrl !== input.expectedOrigin) {
+        return yield* Effect.fail(ORIGIN_CHANGED);
+      }
+      if (!relay.registry) return yield* Effect.fail(CLIENT_MISSING);
+      return relay;
+    });
+    const runEffect = async <A, E>(
+      effect: Effect.Effect<A, E, ManagedRelay.ManagedRelayClient>,
+    ) => {
+      guard();
+      const exit = await input.run(effect);
+      guard();
+      if (Exit.isFailure(exit)) throw Cause.squash(exit.cause);
+      return exit.value;
+    };
+    const registry = this.registry;
+    const isCurrentSlot = () => this.isSlotCurrent(slot, generation);
+    const withRegistry = <A, E>(
+      request: (api: RegistryApi, headers: RegistryHeaders) => Effect.Effect<A, E>,
+      scopedSpace?: ConnectRegistrySpace,
+    ) =>
+      runEffect(
+        Effect.gen(function* () {
+          const relay = yield* currentRelay;
+          const origin = relay.relayUrl;
+          const value = yield* withConnectRegistry(registry, account.id, (api, bearer) =>
+            Effect.suspend((): Effect.Effect<A, E | typeof STALE> => {
+              if (!isCurrentSlot()) return Effect.fail(STALE);
+              // Older hosted relays omit this header from their CORS policy.
+              const headers: RegistryHeaders =
+                scopedSpace === "team"
+                  ? { ...bearer, [CONNECT_REGISTRY_SPACE_HEADER]: scopedSpace }
+                  : bearer;
+              return request(api, headers);
+            }),
+          );
+          return { origin, value };
+        }),
+      );
+
+    this.updateSlot(slot, generation, {
+      refreshing: true,
+      refreshError: null,
+      ...(!wasReady ? { availability: { status: "checking" } } : {}),
+    });
+
+    const execute = async () => {
+      let fetchedPackages = false;
+      let fetchedProjects = false;
+      try {
+        guard();
+        if (needProbe) {
+          const { origin, value: capabilities } = await withRegistry((api, headers) =>
+            api.getCapabilities({ headers }),
+          );
+          guard();
+          const teamAvailable = capabilities.teamLibrary === true;
+          const lostTeamSpace = isTeamSpaceKey(spaceKey) && !teamAvailable;
+          const accepted = input.onCapabilities({
+            origin,
+            capabilities,
+            teamAvailable,
+            lostTeamSpace,
+          });
+          if (!accepted) return;
+          if (lostTeamSpace) {
+            slot.generation += 1;
+            slot.inFlight = null;
+            slot.snapshot = emptySpaceSnapshot();
+            const privateSlot = this.getOrCreateSlot(account, "private");
+            privateSlot.generation += 1;
+            privateSlot.inFlight = null;
+            privateSlot.snapshot = {
+              ...emptySpaceSnapshot(),
+              availability: { status: "ready", capabilities },
+              refreshError: { kind: "team-unavailable" },
+            };
+            this.emit();
+            return;
+          }
+          this.updateSlot(slot, generation, {
+            availability: { status: "ready", capabilities },
+          });
+        }
+
+        // Loop once more if a second panel joined mid-flight and requested the other list.
+        while (
+          (inFlight.needPackages && !fetchedPackages) ||
+          (inFlight.needProjects && !fetchedProjects)
+        ) {
+          if (inFlight.needPackages && !fetchedPackages) {
+            fetchedPackages = true;
+            const { value: page } = await withRegistry(
+              (api, headers) => api.listPackages({ headers, query: {} }),
+              headerSpace,
+            );
+            guard();
+            this.updateSlot(slot, generation, {
+              packages: { items: page.packages, nextCursor: page.nextCursor },
+            });
+          }
+          if (inFlight.needProjects && !fetchedProjects) {
+            fetchedProjects = true;
+            const { value: page } = await withRegistry(
+              (api, headers) => api.listProjects({ headers, query: {} }),
+              headerSpace,
+            );
+            guard();
+            this.updateSlot(slot, generation, {
+              projects: { items: page.projects, nextCursor: page.nextCursor },
+            });
+          }
+        }
+      } catch (error) {
+        if (error === STALE || !this.isSlotCurrent(slot, generation)) return;
+        if (error === ORIGIN_CHANGED) {
+          this.clearAll(false);
+          input.onOriginChanged();
+          const currentAccount = this.registry.get(registryAccountAtom);
+          if (currentAccount && sameAccountIdentity(currentAccount, account)) {
+            this.patchActiveSlot(currentAccount, "private", {
+              refreshError: { kind: "origin-changed" },
+            });
+          }
+          return;
+        }
+        const failure = classifyConnectRegistryFailure(error);
+        const status = availabilityFor(failure);
+        if (status && status !== "offline") {
+          input.onTerminalFailure();
+          const currentAccount = this.registry.get(registryAccountAtom);
+          if (currentAccount && sameAccountIdentity(currentAccount, account)) {
+            const targetSpace = this.registry.get(registrySelectionAtom).space;
+            this.applyTerminalFailure(currentAccount, targetSpace, status, failure);
+          }
+          return;
+        }
+        if (wasReady && previousCapabilities) {
+          this.updateSlot(slot, generation, {
+            availability: { status: "ready", capabilities: previousCapabilities },
+            refreshError: failure,
+          });
+        } else {
+          const failedStatus =
+            status ??
+            (slot.snapshot.availability.status === "checking" ||
+            (slot.snapshot.packages === null && slot.snapshot.projects === null)
+              ? "offline"
+              : null);
+          this.updateSlot(slot, generation, {
+            refreshError: failure,
+            ...(failedStatus ? { availability: { status: failedStatus } } : {}),
+          });
+        }
+      } finally {
+        if (slot.inFlight === inFlight) slot.inFlight = null;
+        if (this.isSlotCurrent(slot, generation)) {
+          this.updateSlot(slot, generation, { refreshing: false });
+        }
+      }
+    };
+
+    inFlight.promise = execute();
+    return inFlight.promise;
+  }
+}
+
+const sharedStores = new WeakMap<AtomRegistry.AtomRegistry, ConnectRegistrySharedStore>();
+
+export function getConnectRegistryStore(
+  registry: AtomRegistry.AtomRegistry,
+): ConnectRegistrySharedStore {
+  let store = sharedStores.get(registry);
+  if (!store) {
+    store = new ConnectRegistrySharedStore(registry);
+    sharedStores.set(registry, store);
+  }
+  return store;
+}
+
+interface PanelState {
+  readonly scopeVersion: number;
+  readonly busy: boolean;
+  readonly error: ConnectRegistryFailure | null;
+  readonly publish: ConnectRegistryState["publish"];
+  readonly published: ConnectRegistryState["published"];
+  readonly pull: ConnectRegistryState["pull"];
+  readonly pulled: ConnectRegistryState["pulled"];
+  readonly removal: ConnectRegistryState["removal"];
+  readonly registrationId: ConnectRegistryState["registrationId"];
+  readonly draft: ConnectRegistryState["draft"];
+}
+
+function emptyPanelState(scopeVersion: number): PanelState {
+  return {
+    scopeVersion,
+    busy: false,
+    error: null,
     publish: null,
     published: null,
     pull: null,
@@ -483,33 +942,99 @@ function initialState(selection: RegistrySelection, scopeVersion: number): Conne
   };
 }
 
-const STALE = Symbol("connect-registry-stale");
-const ORIGIN_CHANGED = Symbol("connect-registry-origin-changed");
+function scopeChanged(previous: RegistrySelection, next: RegistrySelection): boolean {
+  if ((previous.account === null) !== (next.account === null)) return true;
+  if (previous.account && next.account) {
+    if (!sameAccountIdentity(previous.account, next.account)) return true;
+    if (previous.account.teamAdmin !== next.account.teamAdmin) return true;
+  }
+  if (previous.space !== next.space) return true;
+  if (previous.origin !== null && previous.origin !== next.origin) return true;
+  return false;
+}
+
+function combineState(
+  selection: RegistrySelection,
+  shared: ConnectRegistrySpaceSnapshot,
+  panel: PanelState,
+): ConnectRegistryState {
+  const { account, space } = selection;
+  const signedIn = account !== null;
+  return {
+    accountId: account?.id ?? null,
+    scopeVersion: panel.scopeVersion,
+    space,
+    teamAvailable: selection.teamAvailable,
+    canManage: space === "private" || account?.teamAdmin === true,
+    availability: signedIn ? shared.availability : { status: "signed-out" },
+    refreshing: signedIn ? shared.refreshing : false,
+    refreshError: signedIn ? shared.refreshError : null,
+    busy: panel.busy || (signedIn ? shared.refreshing : false),
+    error: panel.error ?? (signedIn ? shared.refreshError : null),
+    packages: signedIn ? shared.packages : null,
+    revisions: signedIn ? shared.revisions : null,
+    projects: signedIn ? shared.projects : null,
+    publish: panel.publish,
+    published: panel.published,
+    pull: panel.pull,
+    pulled: panel.pulled,
+    removal: panel.removal,
+    registrationId: panel.registrationId,
+    draft: panel.draft,
+  };
+}
 
 /**
- * Registry views share the selected space, with independent lists and reviews. A scope version
- * also invalidates callbacks from a render before a switch away and back to the same space.
+ * Registry views share the selected space and per-account/space listings in one store, while each
+ * view owns its interactive review/draft state. A scope version invalidates callbacks from a render
+ * before a switch away and back to the same space.
  */
 export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOptions) {
   const { registry, commands } = options;
+  const sharedStore = getConnectRegistryStore(registry);
   let selection = registry.get(registrySelectionAtom);
-  let state = initialState(selection, 0);
+  sharedStore.syncAccount(selection.account);
+  let panel = emptyPanelState(0);
+  let lastSelection = selection;
+  let lastShared = sharedStore.getSnapshot(selection.account, selection.space);
+  let lastPanel = panel;
+  let state = combineState(selection, lastShared, panel);
   const listeners = new Set<() => void>();
   let detachSelection: (() => void) | null = null;
+  let detachShared: (() => void) | null = null;
 
+  const rebuildIfChanged = (): boolean => {
+    const shared = sharedStore.getSnapshot(selection.account, selection.space);
+    if (selection === lastSelection && shared === lastShared && panel === lastPanel) {
+      return false;
+    }
+    lastSelection = selection;
+    lastShared = shared;
+    lastPanel = panel;
+    state = combineState(selection, shared, panel);
+    return true;
+  };
   const emit = () => {
     for (const listener of listeners) listener();
   };
-  const update = (patch: Partial<ConnectRegistryState>) => {
-    state = { ...state, ...patch };
-    emit();
+  const updatePanel = (patch: Partial<PanelState>) => {
+    panel = { ...panel, ...patch };
+    if (rebuildIfChanged()) emit();
+  };
+  const updateShared = (patch: Partial<ConnectRegistrySpaceSnapshot>) => {
+    if (!selection.account) return;
+    sharedStore.patchActiveSlot(selection.account, selection.space, patch);
+    rebuildIfChanged();
   };
   const sync = () => {
     const next = registry.get(registrySelectionAtom);
-    if (next === selection) return;
-    selection = next;
-    state = initialState(next, state.scopeVersion + 1);
-    emit();
+    sharedStore.syncAccount(next.account);
+    if (next !== selection) {
+      const bumped = scopeChanged(selection, next);
+      selection = next;
+      if (bumped) panel = emptyPanelState(panel.scopeVersion + 1);
+    }
+    if (rebuildIfChanged()) emit();
   };
   const setSelection = (next: RegistrySelection) => {
     registry.set(selectedRegistrySpaceAtom, next);
@@ -517,14 +1042,14 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
   };
   const isCurrent = (scopeVersion: number) => {
     sync();
-    return state.scopeVersion === scopeVersion;
+    return panel.scopeVersion === scopeVersion;
   };
   const ready = () => state.availability.status === "ready";
   const canManage = () => ready() && state.canManage;
   const upsertProject = (context: Context, project: ConnectRegistryProject) => {
     if (!state.projects) return;
     const exists = state.projects.items.some((entry) => entry.projectId === project.projectId);
-    context.update({
+    context.updateShared({
       projects: {
         ...state.projects,
         items: exists
@@ -557,32 +1082,30 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
       request: (api: RegistryApi, headers: RegistryHeaders) => Effect.Effect<A, E>,
     ) => Promise<A>;
     readonly write: Context["call"];
-    readonly probe: () => Promise<{
-      readonly origin: string;
-      readonly value: ConnectRegistryCapabilities;
-    }>;
     readonly checkRelay: () => Promise<void>;
     readonly guard: () => void;
     readonly environment: <A, E>(
       command: () => Promise<AtomCommandResult<A, E>>,
       mode?: "write",
     ) => Promise<A>;
-    readonly update: (patch: Partial<ConnectRegistryState>) => void;
+    readonly update: (patch: Partial<PanelState>) => void;
+    readonly updateShared: (patch: Partial<ConnectRegistrySpaceSnapshot>) => void;
   }
 
   const run = async <A>(scopeVersion: number, operation: (context: Context) => Promise<A>) => {
     if (!isCurrent(scopeVersion) || state.busy) return;
     const { account: owner, space, origin: expectedOrigin, teamAvailable } = selection;
     if (!owner) {
-      update({ error: { kind: "signed-out" } });
+      updatePanel({ error: { kind: "signed-out" } });
       return;
     }
+    const ownerKey = accountIdentityKey(owner);
     let writeStarted = false;
     const changeWriteCount = (delta: 1 | -1) => {
       const writes = new Map(registry.get(registryWritesAtom));
-      const count = (writes.get(owner) ?? 0) + delta;
-      if (count > 0) writes.set(owner, count);
-      else writes.delete(owner);
+      const count = (writes.get(ownerKey) ?? 0) + delta;
+      if (count > 0) writes.set(ownerKey, count);
+      else writes.delete(ownerKey);
       registry.set(registryWritesAtom, writes);
     };
     const startWrite = () => {
@@ -645,7 +1168,6 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
     const context: Context = {
       call: scopedCall,
       write: (request) => scopedCall(request, "write"),
-      probe: () => withRegistry((api, headers) => api.getCapabilities({ headers })),
       checkRelay: async () => {
         await runEffect(currentRelay);
       },
@@ -660,16 +1182,21 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
       },
       update: (patch) => {
         guard();
-        update(patch);
+        updatePanel(patch);
+      },
+      updateShared: (patch) => {
+        guard();
+        updateShared(patch);
       },
     };
-    update({ busy: true, error: null });
+    updatePanel({ busy: true, error: null });
     try {
       guard();
       return await operation(context);
     } catch (error) {
       if (error === STALE || !isCurrent(scopeVersion)) return;
       if (error === ORIGIN_CHANGED) {
+        sharedStore.clearAll(false);
         const next = {
           account: owner,
           origin: owner.origin,
@@ -677,29 +1204,29 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
           teamAvailable: false,
         } as const;
         setSelection(next);
-        if (selection === next) update({ error: { kind: "origin-changed" } });
+        if (selection.account && sameAccountIdentity(selection.account, owner)) {
+          sharedStore.patchActiveSlot(selection.account, "private", {
+            refreshError: { kind: "origin-changed" },
+          });
+        }
         return;
       }
       const failure = classifyConnectRegistryFailure(error);
-      const status =
-        availabilityFor(failure) ?? (state.availability.status === "checking" ? "offline" : null);
+      const status = availabilityFor(failure);
       if (status && status !== "offline") {
         if (selection.teamAvailable) {
           const next = { ...selection, space: "private", teamAvailable: false } as const;
           setSelection(next);
-          if (selection !== next) return;
         }
-        update({
-          ...initialState(selection, state.scopeVersion + 1),
-          error: failure,
-          availability: { status },
-        });
+        panel = emptyPanelState(panel.scopeVersion + 1);
+        sharedStore.applyTerminalFailure(owner, selection.space, status, failure);
+        sync();
       } else {
-        update({ error: failure, ...(status === "offline" ? { availability: { status } } : {}) });
+        updatePanel({ error: failure });
       }
     } finally {
       if (writeStarted) changeWriteCount(-1);
-      if (isCurrent(scopeVersion)) update({ busy: false });
+      if (isCurrent(scopeVersion)) updatePanel({ busy: false });
     }
   };
 
@@ -707,7 +1234,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
     const page = await context.call((api, headers) =>
       api.listPackages({ headers, query: cursor ? { cursor } : {} }),
     );
-    context.update({
+    context.updateShared({
       packages: {
         items: cursor ? [...(state.packages?.items ?? []), ...page.packages] : page.packages,
         nextCursor: page.nextCursor,
@@ -718,7 +1245,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
     const page = await context.call((api, headers) =>
       api.listProjects({ headers, query: cursor ? { cursor } : {} }),
     );
-    context.update({
+    context.updateShared({
       projects: {
         items: cursor ? [...(state.projects?.items ?? []), ...page.projects] : page.projects,
         nextCursor: page.nextCursor,
@@ -729,7 +1256,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
     const page = await context.call((api, headers) =>
       api.listRevisions({ headers, params: { packageId }, query: cursor ? { cursor } : {} }),
     );
-    context.update({
+    context.updateShared({
       revisions: {
         packageId,
         items:
@@ -741,44 +1268,82 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
     });
   };
 
-  type RegistryLists = { readonly packages?: boolean; readonly projects?: boolean };
-  const refresh = async (scopeVersion: number, include: RegistryLists = {}) => {
-    const checkedVersion = await run(scopeVersion, async (context) => {
-      context.update({ availability: { status: "checking" } });
-      const { origin, value: capabilities } = await context.probe();
-      context.guard();
-      const requestedSpace = selection.space;
-      const teamAvailable = capabilities.teamLibrary === true;
-      const space = teamAvailable ? requestedSpace : "private";
-      if (selection.origin !== origin || selection.teamAvailable !== teamAvailable) {
-        const next = { ...selection, origin, space, teamAvailable };
-        setSelection(next);
-        if (selection !== next) return;
-      }
-      const version = state.scopeVersion;
-      update({
-        availability: { status: "ready", capabilities },
-        error: space === requestedSpace ? null : { kind: "team-unavailable" },
-      });
-      if (space === requestedSpace) return version;
-    });
-    if (checkedVersion === undefined || (include.packages === false && include.projects === false))
-      return;
-    await run(checkedVersion, async (context) => {
-      if (include.packages ?? true) await listPackages(context);
-      if (include.projects ?? true) await listProjects(context);
+  const loadSpace = (
+    scopeVersion: number,
+    mode: "ensure" | "refresh",
+    include: ConnectRegistryListOptions = {},
+  ): Promise<void> => {
+    if (!isCurrent(scopeVersion)) return Promise.resolve();
+    const { account: owner, space, origin: expectedOrigin } = selection;
+    if (!owner) {
+      if (mode === "refresh") updatePanel({ error: { kind: "signed-out" } });
+      return Promise.resolve();
+    }
+    if (mode === "refresh" && panel.error !== null) {
+      updatePanel({ error: null });
+    }
+    return sharedStore.load({
+      account: owner,
+      spaceKey: space,
+      expectedOrigin,
+      mode,
+      include,
+      run: options.run,
+      onCapabilities: ({ origin, teamAvailable, lostTeamSpace }) => {
+        if (!isCurrent(scopeVersion)) return false;
+        const nextSpace: ConnectRegistrySpace = lostTeamSpace ? "private" : selection.space;
+        if (
+          selection.origin !== origin ||
+          selection.teamAvailable !== teamAvailable ||
+          selection.space !== nextSpace
+        ) {
+          const next: RegistrySelection = {
+            ...selection,
+            origin,
+            space: nextSpace,
+            teamAvailable,
+          };
+          setSelection(next);
+          if (selection.space !== nextSpace || !sameAccountIdentity(selection.account, owner)) {
+            return false;
+          }
+        }
+        return true;
+      },
+      onOriginChanged: () => {
+        if (!isCurrent(scopeVersion)) return;
+        setSelection({
+          account: owner,
+          origin: owner.origin,
+          space: "private",
+          teamAvailable: false,
+        });
+      },
+      onTerminalFailure: () => {
+        if (selection.teamAvailable && sameAccountIdentity(selection.account, owner)) {
+          setSelection({ ...selection, space: "private", teamAvailable: false });
+        }
+        panel = emptyPanelState(panel.scopeVersion + 1);
+      },
     });
   };
+
+  const ensureLoaded = (scopeVersion: number, include: ConnectRegistryListOptions = {}) =>
+    loadSpace(scopeVersion, "ensure", include);
+  const refresh = (scopeVersion: number, include: ConnectRegistryListOptions = {}) =>
+    loadSpace(scopeVersion, "refresh", include);
 
   return {
     getSnapshot: () => {
       if (!detachSelection) sync();
+      else rebuildIfChanged();
       return state;
     },
     subscribe: (listener: () => void) => {
       listeners.add(listener);
       if (!detachSelection) {
         detachSelection = registry.subscribe(registrySelectionAtom, sync);
+        detachShared = sharedStore.subscribe(sync);
         sync();
       }
       return () => {
@@ -786,14 +1351,17 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
         if (listeners.size === 0 && detachSelection) {
           detachSelection();
           detachSelection = null;
+          detachShared?.();
+          detachShared = null;
         }
       };
     },
+    ensureLoaded,
     refresh,
     selectSpace: async (
       scopeVersion: number,
       space: ConnectRegistrySpace,
-      include?: RegistryLists,
+      include?: ConnectRegistryListOptions,
     ) => {
       if (
         !isCurrent(scopeVersion) ||
@@ -805,7 +1373,9 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
         return;
       const next = { ...selection, space };
       setSelection(next);
-      if (selection === next) await refresh(state.scopeVersion, include);
+      if (selection.space === space && sameAccountIdentity(selection.account, next.account)) {
+        await ensureLoaded(panel.scopeVersion, include);
+      }
     },
     loadMorePackages: (scopeVersion: number) =>
       run(scopeVersion, async (context) => {
@@ -877,7 +1447,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
         });
       }),
     cancelPublish: (scopeVersion: number) => {
-      if (isCurrent(scopeVersion) && !state.busy) update({ publish: null, error: null });
+      if (isCurrent(scopeVersion) && !state.busy) updatePanel({ publish: null, error: null });
     },
     confirmPublish: (scopeVersion: number, review: NonNullable<ConnectRegistryState["publish"]>) =>
       run(scopeVersion, async (context) => {
@@ -955,7 +1525,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
         });
       }),
     cancelPull: (scopeVersion: number) => {
-      if (isCurrent(scopeVersion) && !state.busy) update({ pull: null, error: null });
+      if (isCurrent(scopeVersion) && !state.busy) updatePanel({ pull: null, error: null });
     },
     confirmPull: (
       scopeVersion: number,
@@ -990,10 +1560,11 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
       }),
 
     requestRemoval: (scopeVersion: number, removal: ConnectRegistryRemoval) => {
-      if (isCurrent(scopeVersion) && canManage() && !state.busy) update({ removal, error: null });
+      if (isCurrent(scopeVersion) && canManage() && !state.busy)
+        updatePanel({ removal, error: null });
     },
     cancelRemoval: (scopeVersion: number) => {
-      if (isCurrent(scopeVersion) && !state.busy) update({ removal: null });
+      if (isCurrent(scopeVersion) && !state.busy) updatePanel({ removal: null });
     },
     confirmRemoval: (scopeVersion: number, removal: ConnectRegistryRemoval) =>
       run(scopeVersion, async (context) => {
@@ -1023,18 +1594,18 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
             );
             context.update({
               removal: null,
-              ...(state.projects
-                ? {
-                    projects: {
-                      ...state.projects,
-                      items: state.projects.items.filter(
-                        (project) => project.projectId !== removal.projectId,
-                      ),
-                    },
-                  }
-                : {}),
               ...(state.draft?.projectId === removal.projectId ? { draft: null } : {}),
             });
+            if (state.projects) {
+              context.updateShared({
+                projects: {
+                  ...state.projects,
+                  items: state.projects.items.filter(
+                    (project) => project.projectId !== removal.projectId,
+                  ),
+                },
+              });
+            }
             return;
           }
           case "placement": {
@@ -1109,7 +1680,8 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
         upsertProject(context, project);
       }),
     cancelRegistration: (scopeVersion: number) => {
-      if (isCurrent(scopeVersion) && !state.busy) update({ registrationId: null, error: null });
+      if (isCurrent(scopeVersion) && !state.busy)
+        updatePanel({ registrationId: null, error: null });
     },
     link: (
       scopeVersion: number,
@@ -1182,14 +1754,14 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
     beginEdit: (scopeVersion: number, projectId: ConnectRegistryProjectId) => {
       if (!isCurrent(scopeVersion) || !canManage() || state.busy) return;
       const project = state.projects?.items.find((entry) => entry.projectId === projectId);
-      if (project) update({ draft: draftFrom(project), error: null });
+      if (project) updatePanel({ draft: draftFrom(project), error: null });
     },
     editDraft: (
       scopeVersion: number,
       patch: Partial<Pick<ConnectRegistryProjectDraft, "name" | "git" | "entries">>,
     ) => {
       if (isCurrent(scopeVersion) && !state.busy && state.draft) {
-        update({ draft: { ...state.draft, ...patch } });
+        updatePanel({ draft: { ...state.draft, ...patch } });
       }
     },
     addDraftEntry: (scopeVersion: number, entry: LibrarySelectionEntry) => {
@@ -1198,17 +1770,17 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
       if (state.busy || !draft) return;
       const key = selectionKey(entry);
       if (draft.entries.some((existing) => selectionKey(existing) === key)) return;
-      update({ draft: { ...draft, entries: [...draft.entries, entry] } });
+      updatePanel({ draft: { ...draft, entries: [...draft.entries, entry] } });
     },
     removeDraftEntry: (scopeVersion: number, index: number) => {
       if (!isCurrent(scopeVersion) || state.busy || !state.draft) return;
       const draft = state.draft;
-      update({
+      updatePanel({
         draft: { ...draft, entries: draft.entries.filter((_, position) => position !== index) },
       });
     },
     cancelEdit: (scopeVersion: number) => {
-      if (isCurrent(scopeVersion) && !state.busy) update({ draft: null, error: null });
+      if (isCurrent(scopeVersion) && !state.busy) updatePanel({ draft: null, error: null });
     },
     saveDraft: (scopeVersion: number, draft: ConnectRegistryProjectDraft) =>
       run(scopeVersion, async (context) => {

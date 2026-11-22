@@ -25,11 +25,15 @@ export function RegistryPublish(props: {
   const gt = useGT();
   const config = useAtomValue(serverEnvironment.configValueAtom(props.environmentId));
   const allowed = useAtomValue(library.exportRevision.permissionAtom(props.environmentId));
-  const [workflow, state] = useConnectRegistryWorkflow();
+  const portable = supportsLibraryPortable(config);
+  const [workflow, state] = useConnectRegistryWorkflow({
+    include: PUBLISH_LISTS,
+    enabled: portable,
+  });
   const { scopeVersion } = state;
   const spaceLabel = useRegistrySpaceLabel();
   const space = spaceLabel(state.space);
-  if (!supportsLibraryPortable(config)) return null;
+  if (!portable) return null;
   const ready = state.availability.status === "ready";
   const review = state.publish;
   const limits =

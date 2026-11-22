@@ -1,4 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
+import { CommonActions, useNavigation } from "@react-navigation/native";
 import {
   registrySpaceLockedAtom,
   type ConnectRegistryAvailability,
@@ -14,6 +15,7 @@ import { View } from "react-native";
 import { AppText as Text } from "../../../components/ui/AppText";
 import { Button } from "../../../components/ui/Button";
 import { SegmentedControl } from "../../../components/ui/SegmentedControl";
+import { hasWsConnectPublicConfig } from "../../cloud/publicConfig";
 
 function useAvailabilityText() {
   const gt = useGT();
@@ -165,24 +167,61 @@ export function ConnectRegistryStatus(props: {
   readonly onRefresh: () => void;
 }) {
   const gt = useGT();
+  const navigation = useNavigation();
   const availability = useAvailabilityText();
   const failure = useFailureText();
   const status = props.state.availability.status;
+  const loading = status === "checking" || props.state.refreshing;
+  const failed =
+    status === "offline" ||
+    status === "unsupported" ||
+    status === "disabled" ||
+    status === "incompatible" ||
+    status === "unauthorized" ||
+    props.state.refreshError !== null;
   const repeatsAvailability = props.state.error !== null && props.state.error.kind === status;
+  const hasLoadedLists = props.state.packages !== null || props.state.projects !== null;
+  const refreshFailedWhileReady =
+    status === "ready" &&
+    hasLoadedLists &&
+    props.state.refreshError !== null &&
+    props.state.refreshError.kind !== "team-unavailable" &&
+    props.state.error === props.state.refreshError;
+  const openSignIn = () =>
+    navigation.dispatch(
+      CommonActions.navigate(
+        hasWsConnectPublicConfig() ? "SettingsWsConnect" : "SettingsEnvironments",
+      ),
+    );
   return (
     <View className="gap-2">
-      <Text className="text-xs text-foreground-muted">{availability(status)}</Text>
+      <Text className="text-xs text-foreground-muted">
+        {status === "ready" && props.state.refreshing
+          ? gt("Refreshing the Connect registry…")
+          : availability(status)}
+      </Text>
       {props.state.error && !repeatsAvailability ? (
         <Text accessibilityRole="alert" className="text-sm text-danger-foreground">
-          {failure(props.state.error)}
+          {refreshFailedWhileReady
+            ? gt("Could not refresh the Connect registry. Showing the last loaded data.")
+            : failure(props.state.error)}
         </Text>
       ) : null}
-      <Button
-        tone="secondary"
-        disabled={props.state.busy || status === "signed-out"}
-        onPress={props.onRefresh}
-        label={status === "ready" ? gt("Refresh registry") : gt("Check registry")}
-      />
+      {status === "signed-out" ? (
+        <Button tone="secondary" onPress={openSignIn} label={gt("Sign in")} />
+      ) : (
+        <>
+          <Button
+            tone="secondary"
+            disabled={props.state.busy || loading}
+            onPress={props.onRefresh}
+            label={failed ? gt("Retry") : gt("Refresh")}
+          />
+          {status === "unauthorized" ? (
+            <Button tone="secondary" onPress={openSignIn} label={gt("Sign in")} />
+          ) : null}
+        </>
+      )}
     </View>
   );
 }
