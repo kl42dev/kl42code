@@ -140,8 +140,6 @@ password file after use and sign in again with the new password.
 
 For interactive commands and service control on an installed server, use
 [Running T3 Code in the background](../user/background-service.md#back-up-and-restore-an-environment).
-For scheduled backups, use the create and verify commands in the [drill](#restore-drill)
-with the intended source home. Keep the archive and passphrase in separate stores.
 
 - **Move or recover the original.** Restore without `--new-identity` to keep the
   environment ID, link keys, and access state. The restored copy is the original
@@ -172,6 +170,61 @@ database, Library and attachment files can be up to 32 GiB each. Configuration,
 themes and secrets can be up to 16 MiB per file, and identity files up to 4 KiB
 each. The manifest has a separate 32 MiB limit. Allow disk space for temporary
 compressed and extracted data and any previous state kept during restore.
+
+### Schedule environment backups
+
+Set `source_t3_home` to the source home, `environment_backups` to an existing
+private output directory, and `environment_passphrase` to a private passphrase
+file. Run this as a nightly script. `t3 backup create` takes a file path and
+refuses to overwrite it. Give each run a new path, including retries or jobs
+that start in the same second.
+
+```sh
+backup_stamp=$(date -u +%Y%m%dT%H%M%SZ) || exit 1
+environment_archive="$environment_backups/environment-$backup_stamp.t3backup"
+t3 backup create "$environment_archive" --base-dir "$source_t3_home" --passphrase-file "$environment_passphrase" &&
+  t3 backup verify "$environment_archive" --passphrase-file "$environment_passphrase"
+```
+
+Alert on a nonzero exit. Copy the verified archive off the source host and
+keep its passphrase in a separate store.
+
+### Refusals and failures
+
+For argument or flag errors, use `t3 backup create --help`,
+`t3 backup verify --help`, or `t3 backup restore --help`.
+
+| Message                                                                                                                                | What it means and what to do                                                                                                                                                                                                                          |
+| -------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Use --passphrase-file when running without a terminal.`                                                                               | A script cannot answer the prompt. Pass a readable private file with `--passphrase-file`.                                                                                                                                                             |
+| `Could not read the passphrase file.`                                                                                                  | Check the passphrase file path and the backup user's read permissions.                                                                                                                                                                                |
+| `The passphrase file must contain 1 to 4096 bytes.`                                                                                    | The file has zero bytes or exceeds the limit. Supply a file of 1 to 4096 bytes.                                                                                                                                                                       |
+| `The passphrase file is empty.`                                                                                                        | The file has no passphrase after the trailing newline is removed. Use a file containing the passphrase.                                                                                                                                               |
+| `Enter a non-empty passphrase.`                                                                                                        | The terminal prompt received an empty answer. Rerun and enter the passphrase.                                                                                                                                                                         |
+| `The passphrases did not match.`                                                                                                       | The two creation prompts received different answers. Rerun and enter the same passphrase twice.                                                                                                                                                       |
+| `An archive already exists at that path. Choose a new destination.`                                                                    | The existing archive was kept. Choose an unused filename.                                                                                                                                                                                             |
+| `Could not authenticate the backup. Check the passphrase and archive.`                                                                 | Check the passphrase and retry. If it is correct, retrieve another trusted copy of the archive.                                                                                                                                                       |
+| `Backup authentication was interrupted.`                                                                                               | Verification or restore was interrupted while authenticating the archive. Retry once the interruption is resolved.                                                                                                                                    |
+| `The backup archive header is invalid or uses an unsupported version.`                                                                 | Check that the file is an intact T3 backup. Use a compatible T3 build or retrieve another trusted copy.                                                                                                                                               |
+| `Could not read the backup archive.`                                                                                                   | Check the input path, read permissions, and storage availability.                                                                                                                                                                                     |
+| `Could not write the backup archive. Check permissions and available disk space.`                                                      | Check free space and write permissions in `TMPDIR` and, for create, in the archive directory. Creating an archive also requires a destination that supports hard links.                                                                               |
+| `Could not read the T3 home for backup. Check that the required files exist and that archived paths are regular files or directories.` | Confirm the source home, its `userdata/statev2.sqlite` and `userdata/environment-id`, and the types and permissions of the archived paths.                                                                                                            |
+| `Could not read or prepare the environment identity.`                                                                                  | Check that `userdata/environment-id` is readable, nonempty, and at most 4 KiB. When cloning, check the source `service.env` for credential entries that cannot be parsed and removed safely. Correct the source and create a new archive if possible. |
+| `A backup source file was unreadable, unsafe, or changed size during backup.`                                                          | Check that the source files are regular and readable. Pause changes to the files and retry.                                                                                                                                                           |
+| `The backup contains an unsafe, unsupported, or duplicate member, or exceeds its size limits.`                                         | For create, check the size limits and fix unsafe paths and case-insensitive name collisions. For verify or restore, retrieve another trusted archive.                                                                                                 |
+| `The backup manifest is missing, invalid, or disagrees with its members.`                                                              | The manifest is too large, malformed, missing, or inconsistent with the archive's files or checksums. Create a fresh backup or retrieve another trusted copy.                                                                                         |
+| `The backup's compressed TAR payload is invalid.`                                                                                      | The authenticated archive has an unreadable compressed payload. Create a fresh backup or retrieve another trusted copy.                                                                                                                               |
+| `Could not snapshot the T3 database. Check that it exists and can be read.`                                                            | Confirm that the source SQLite database is readable and healthy, then retry the backup.                                                                                                                                                               |
+| `The backup database failed its SQLite integrity or migration history check.`                                                          | Check the source database's integrity and migration history before making a new backup, or choose another verified archive.                                                                                                                           |
+| `The environment identity or SQLite migration history does not match the backup manifest.`                                             | The extracted identity or migration history disagrees with the manifest. Create a fresh backup or use another verified archive.                                                                                                                       |
+| `This build cannot restore the backup's database history at migration N. Restore with a compatible T3 Code version.`                   | The build does not recognize the reported migration history. Restore with the T3 version that wrote it or a compatible newer one.                                                                                                                     |
+| `Could not migrate or rebuild search in the backup database.`                                                                          | The extracted database could not be prepared for restore. Check scratch space and retry with a compatible build or use another verified archive.                                                                                                      |
+| `Could not prepare the restore target. Check its permissions, disk space, and directory layout.`                                       | Check that the destination and its `userdata` layout are valid, writable, and have room for staging. Fix the target or choose another home.                                                                                                           |
+| `A T3 Code server owns this home or its recorded process is still alive. Stop the server before restoring.`                            | Stop the service or desktop backend that owns the home and wait for its process to exit before retrying.                                                                                                                                              |
+| `This T3 home already contains state. Use --replace to move it into a rollback folder before restoring.`                               | Choose an empty home, or pass `--replace` if you intend to replace the managed state and keep the previous state for rollback.                                                                                                                        |
+| `Could not publish the restored state. The previous state was kept.`                                                                   | Restore undid the moves it made. Check the destination's permissions and free space, correct the problem, and retry.                                                                                                                                  |
+| `Could not undo all restore changes. Keep the server stopped and inspect the rollback folder at <path>.`                               | Keep T3 stopped. Preserve the printed rollback folder and use it to reconcile the previous state with the partially restored target.                                                                                                                  |
+| `Could not undo all restore changes. Keep the server stopped and inspect the T3 home.`                                                 | Keep T3 stopped. Inspect the home for partial state and retry into an empty home after correcting the cause.                                                                                                                                          |
 
 ## Restore drill
 
@@ -207,10 +260,7 @@ compressed and extracted data and any previous state kept during restore.
 Environment verification authenticates the archive and checks member paths,
 checksums, identity and SQLite integrity using scratch space. An intact archive
 can verify even if the restore build cannot read its migration history. Use a
-compatible build for that archive. If a restore reports a live owner, stop it
-before retrying. If restore
-cannot publish or undo every change, keep the home offline and inspect the
-reported rollback location before starting T3.
+compatible build for that archive.
 
 ## Verification limits
 
