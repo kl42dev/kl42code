@@ -28,10 +28,14 @@ function addUsageTotals(left: ThreadUsageTotals, right: ThreadUsageTotals): Thre
     const count = a === undefined ? b : a + (b ?? 0);
     if (count !== undefined) tokens[field] = count;
   }
+  const known = {
+    ...tokens,
+    hasUnpricedTurns: left.hasUnpricedTurns === true || right.hasUnpricedTurns === true,
+  };
   if (left.costs === undefined) {
-    return { ...tokens, ...(right.costs === undefined ? {} : { costs: right.costs }) };
+    return { ...known, ...(right.costs === undefined ? {} : { costs: right.costs }) };
   }
-  if (right.costs === undefined) return { ...tokens, costs: left.costs };
+  if (right.costs === undefined) return { ...known, costs: left.costs };
 
   const byCurrency = new Map(left.costs.map((cost) => [cost.currency, cost]));
   for (const cost of right.costs) {
@@ -48,7 +52,7 @@ function addUsageTotals(left: ThreadUsageTotals, right: ThreadUsageTotals): Thre
     );
   }
   return {
-    ...tokens,
+    ...known,
     costs: [...byCurrency.values()].toSorted((a, b) => a.currency.localeCompare(b.currency)),
   };
 }
@@ -62,8 +66,9 @@ function turnContribution(
     const count = turn.turnTokenUsage?.[field];
     if (count !== undefined) tokens[field] = count;
   }
-  if (turn.cost !== undefined) return { ...tokens, costs: [turn.cost] };
-  return Object.keys(tokens).length === 0 ? undefined : tokens;
+  return turn.cost === undefined
+    ? { ...tokens, hasUnpricedTurns: true }
+    : { ...tokens, hasUnpricedTurns: false, costs: [turn.cost] };
 }
 
 const totalsJson = Schema.fromJsonString(ThreadUsageTotals);
@@ -117,11 +122,11 @@ export function makeThreadUsageTotals(sql: SqlClient.SqlClient) {
         if (row[field] !== null) tokens[field] = row[field];
       }
       const { amount, currency, source } = row;
+      const hasCost = amount !== null && currency !== null && source !== null;
       totals = addUsageTotals(totals, {
         ...tokens,
-        ...(amount === null || currency === null || source === null
-          ? {}
-          : { costs: [{ amount, currency, source }] }),
+        hasUnpricedTurns: !hasCost,
+        ...(hasCost ? { costs: [{ amount, currency, source }] } : {}),
       });
     }
     return totals;
@@ -129,9 +134,9 @@ export function makeThreadUsageTotals(sql: SqlClient.SqlClient) {
 
   const read = Effect.fn("ProjectionStore.readThreadUsageTotals")(function* (threadId: ThreadId) {
     const stored = yield* readStored(threadId);
-    if (stored !== undefined) return stored;
+    if (stored?.hasUnpricedTurns !== undefined) return stored;
     const totals = yield* sumTurns(threadId);
-    return Object.keys(totals).length === 0 ? undefined : totals;
+    return totals.hasUnpricedTurns === undefined ? stored : totals;
   });
 
   const record = Effect.fn("ProjectionStore.recordThreadUsageTotals")(function* (
@@ -145,6 +150,7 @@ export function makeThreadUsageTotals(sql: SqlClient.SqlClient) {
     const nextCost = after?.costs?.[0];
     if (
       tokenFields.every((field) => before?.[field] === after?.[field]) &&
+      before?.hasUnpricedTurns === after?.hasUnpricedTurns &&
       previousCost?.amount === nextCost?.amount &&
       previousCost?.currency === nextCost?.currency &&
       previousCost?.source === nextCost?.source
@@ -155,7 +161,7 @@ export function makeThreadUsageTotals(sql: SqlClient.SqlClient) {
     const stored = yield* readStored(threadId);
     // Replacement is rare; a scoped sum also handles removing the last observation of a token type.
     const totals =
-      stored === undefined || before !== undefined || after === undefined
+      stored?.hasUnpricedTurns === undefined || before !== undefined || after === undefined
         ? yield* sumTurns(threadId)
         : addUsageTotals(stored, after);
     const json = yield* encodeTotals(totals);

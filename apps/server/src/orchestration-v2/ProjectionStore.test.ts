@@ -4042,9 +4042,19 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           (provider_turn_id, thread_id, provider_thread_id, node_id, ordinal, status, payload_json)
         VALUES (${legacyTurn.id}, ${threadId}, ${providerThreadId}, ${nodeId}, 2, 'completed', ${legacyPayload})
       `;
-      const initialTotals = { inputTokens: 100, cachedInputTokens: 0, outputTokens: 20 };
+      const legacyTotals = { inputTokens: 100, cachedInputTokens: 0, outputTokens: 20 };
+      const initialTotals = { ...legacyTotals, hasUnpricedTurns: true };
       const legacy = yield* projectionStore.getThreadSnapshotWindow(threadId, { rowLimit: 0 });
       assert.deepEqual(legacy.projection.usageTotals, initialTotals);
+      yield* sql`
+        UPDATE orchestration_v2_projection_threads
+        SET usage_totals_json = ${encodeUnknownJsonString(legacyTotals)}
+        WHERE thread_id = ${threadId}
+      `;
+      assert.deepEqual(
+        (yield* projectionStore.getThreadProjection(threadId)).usageTotals,
+        initialTotals,
+      );
 
       const applyTurn = (suffix: string, payload: OrchestrationV2ProviderTurnJson) =>
         projectionStore.apply({
@@ -4089,6 +4099,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       assert.deepEqual(failedTurn?.tokenUsage, replacementUsage);
       assert.deepEqual(failedTurn?.turnTokenUsage, usage);
       assert.deepEqual(reloaded.usageTotals, {
+        hasUnpricedTurns: true,
         inputTokens: 110,
         cachedInputTokens: 0,
         outputTokens: 25,
@@ -4125,12 +4136,24 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         turnTokenUsage: { ...extraTurn.turnTokenUsage, outputTokens: 9 },
       });
       const bounded = yield* projectionStore.getThreadSnapshotWindow(threadId, { rowLimit: 0 });
-      assert.deepEqual(bounded.projection.usageTotals, {
+      const correctedTotals = {
         inputTokens: 150,
         cachedInputTokens: 0,
         outputTokens: 42,
         reasoningTokens: 9,
-        costs: [inEuro.cost, { amount: 0.375, currency: "USD", source: "mixed" }],
+        costs: [inEuro.cost, { amount: 0.375, currency: "USD", source: "mixed" as const }],
+      };
+      assert.deepEqual(bounded.projection.usageTotals, {
+        ...correctedTotals,
+        hasUnpricedTurns: true,
+      });
+      yield* applyTurn("legacy-priced", {
+        ...legacyTurn,
+        cost: { ...inEuro.cost, amount: 0 },
+      });
+      assert.deepEqual((yield* projectionStore.getThreadProjection(threadId)).usageTotals, {
+        ...correctedTotals,
+        hasUnpricedTurns: false,
       });
     }),
   );

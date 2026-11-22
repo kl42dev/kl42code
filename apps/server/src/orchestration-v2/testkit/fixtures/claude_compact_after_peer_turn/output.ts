@@ -76,4 +76,5 @@ export function assertClaudeCompactAfterPeerTurnOutput(
   assert.isUndefined(turns[2]?.cost);
   assert.lengthOf(projection.usageTotals?.costs ?? [], 1);
   assert.closeTo(projection.usageTotals?.costs?.[0]?.amount ?? NaN, 0.1972365, 1e-12);
+  assert.isTrue(projection.usageTotals?.hasUnpricedTurns);
 }

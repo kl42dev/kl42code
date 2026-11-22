@@ -446,7 +446,13 @@ it.effect("records accepted billed turn usage once without billing the context w
     const cost = { amount: 11.25, currency: "USD", source: "modelPriced" } as const;
     assert.deepInclude(persisted[0]?.event, {
       type: "provider-turn.updated",
-      usageTotals: { inputTokens: 40, cachedInputTokens: 30, outputTokens: 10, costs: [cost] },
+      usageTotals: {
+        inputTokens: 40,
+        cachedInputTokens: 30,
+        outputTokens: 10,
+        costs: [cost],
+        hasUnpricedTurns: false,
+      },
     });
     assert.deepInclude(persisted[0]?.event.payload, { cost });
     const events = yield* EventStore.EventStoreV2;
@@ -483,7 +489,7 @@ it.effect("records accepted billed turn usage once without billing the context w
   }).pipe(Effect.provide(layerTest.pipe(Layer.provide(Layer.merge(layerAnalytics, layerPricing)))));
 });
 
-it.effect("uses the same empty usage totals in a correction and its snapshots", () =>
+it.effect("uses the same cleared usage totals in a correction and its snapshots", () =>
   Effect.gen(function* () {
     const now = yield* DateTime.now;
     const idAllocator = yield* IdAllocator.IdAllocatorV2;
@@ -539,7 +545,7 @@ it.effect("uses the same empty usage totals in a correction and its snapshots", 
     const correction = cleared?.event;
     assert.isTrue(correction?.type === "provider-turn.updated");
     if (correction?.type !== "provider-turn.updated") return;
-    assert.deepEqual(correction.usageTotals, {});
+    assert.deepEqual(correction.usageTotals, { hasUnpricedTurns: true });
     assert.deepEqual(
       ProjectionStore.applyToProjection(original, correction).usageTotals,
       correction.usageTotals,
@@ -1002,7 +1008,11 @@ layer("ProviderEventIngestorV2", (it) => {
       });
 
       const projection = yield* projectionStore.getThreadProjection(threadId);
-      assert.deepEqual(projection.usageTotals, { inputTokens: 600, outputTokens: 60 });
+      assert.deepEqual(projection.usageTotals, {
+        inputTokens: 600,
+        outputTokens: 60,
+        hasUnpricedTurns: true,
+      });
       const runIds = [otherProviderRun, keptRun, abandonedRun, unlocatedRun, rewindingRun];
       assert.deepEqual(
         runIds.map((runId) => projection.runs.find((run) => run.id === runId)?.status),

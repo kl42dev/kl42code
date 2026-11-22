@@ -103,6 +103,8 @@ export const ThreadUsageTotals = Schema.Struct({
   cacheCreationTokens: Schema.optionalKey(NonNegativeInt),
   outputTokens: Schema.optionalKey(NonNegativeInt),
   reasoningTokens: Schema.optionalKey(NonNegativeInt),
+  /** At least one terminal turn has no attributable cost. Absent on older projections. */
+  hasUnpricedTurns: Schema.optionalKey(Schema.Boolean),
   /** One sum per currency. Mixed means the currency includes both reported and estimated costs. */
   costs: Schema.optionalKey(
     Schema.Array(

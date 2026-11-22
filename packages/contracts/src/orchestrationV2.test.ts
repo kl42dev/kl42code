@@ -121,6 +121,7 @@ describe("orchestration V2 contracts", () => {
     const usageTotals = {
       outputTokens: 50,
       costs: [{ amount: 0, currency: "EUR", source: "providerReported" }],
+      hasUnpricedTurns: true,
     };
     const [legacy, current] = decodeItems([
       record,
