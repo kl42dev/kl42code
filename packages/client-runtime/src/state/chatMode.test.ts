@@ -1,0 +1,394 @@
+import {
+  DEFAULT_SERVER_SETTINGS,
+  EnvironmentId,
+  ProjectId,
+  ThreadId,
+  type ServerSettings,
+} from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
+import { describe, expect, it } from "vite-plus/test";
+
+import {
+  canStartChatOnEnvironment,
+  classifyChatDateBucket,
+  environmentOffersChatSetting,
+  filterChatViewThreads,
+  groupChatThreadsByDate,
+  isChatViewThread,
+  isCodeViewThread,
+  resolvePrimaryChatEnvironment,
+  resolveSidebarModeForThread,
+  selectablePrimaryChatEnvironments,
+  shouldHideScratchProjectInCodeView,
+  shouldShowChatEnvironmentBadge,
+  type ChatEnvironmentCandidate,
+  type ChatThreadClassificationContext,
+} from "./chatMode.ts";
+import { scopedProjectKey, scopeProjectRef } from "../environment/scoped.ts";
+
+const ENV_A = EnvironmentId.make("env-a");
+const ENV_B = EnvironmentId.make("env-b");
+const ENV_C = EnvironmentId.make("env-c");
+
+function localDate(year: number, monthIndex: number, day: number, hours = 12, minutes = 0): Date {
+  const iso = `${year}-${String(monthIndex + 1).padStart(2, "0")}-${String(day).padStart(2, "0")}T${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}:00`;
+  return DateTime.toDate(DateTime.makeUnsafe(Date.parse(iso)));
+}
+
+function makeEnv(
+  id: EnvironmentId,
+  overrides: Partial<ChatEnvironmentCandidate> & {
+    readonly offerChat?: boolean | undefined;
+    readonly scratchWorkspaceRoot?: string | null;
+    readonly omitOfferChat?: boolean;
+  } = {},
+): ChatEnvironmentCandidate {
+  const {
+    offerChat = true,
+    scratchWorkspaceRoot = "/scratch",
+    omitOfferChat = false,
+    ...rest
+  } = overrides;
+  const settings = omitOfferChat
+    ? ({ ...DEFAULT_SERVER_SETTINGS } as Record<string, unknown>)
+    : { ...DEFAULT_SERVER_SETTINGS, offerChat };
+  if (omitOfferChat) {
+    delete settings.offerChat;
+  }
+  return {
+    environmentId: id,
+    label: `Env ${id}`,
+    connectionPhase: "connected",
+    serverConfig: {
+      ...(scratchWorkspaceRoot === null ? {} : { scratchWorkspaceRoot }),
+      settings: settings as ServerSettings,
+    },
+    ...rest,
+  };
+}
+
+function makeThread(input: {
+  id: string;
+  environmentId: EnvironmentId;
+  projectId: ProjectId;
+  createdAt?: string;
+  updatedAt?: string;
+  latestUserMessageAt?: string | null;
+  archivedAt?: string | null;
+  parentThreadId?: ThreadId | null;
+}) {
+  const id = ThreadId.make(input.id);
+  return {
+    id,
+    environmentId: input.environmentId,
+    projectId: input.projectId,
+    createdAt: input.createdAt ?? "2026-11-22T10:00:00.000Z",
+    updatedAt: input.updatedAt ?? input.createdAt ?? "2026-11-22T10:00:00.000Z",
+    latestUserMessageAt: input.latestUserMessageAt ?? null,
+    latestRun: null,
+    archivedAt: input.archivedAt ?? null,
+    lineage: {
+      parentThreadId: input.parentThreadId ?? null,
+      relationshipToParent: null,
+      rootThreadId: id,
+    },
+  };
+}
+
+describe("chatMode", () => {
+  describe("environmentOffersChatSetting and older servers", () => {
+    it("treats missing or undefined offerChat as true for older servers", () => {
+      expect(environmentOffersChatSetting(undefined)).toBe(true);
+      expect(environmentOffersChatSetting(null)).toBe(true);
+      expect(environmentOffersChatSetting({})).toBe(true);
+      expect(environmentOffersChatSetting({ offerChat: true })).toBe(true);
+      expect(environmentOffersChatSetting({ offerChat: false })).toBe(false);
+    });
+
+    it("requires a scratch root and connected status to start a new chat", () => {
+      expect(canStartChatOnEnvironment(makeEnv(ENV_A, { omitOfferChat: true }))).toBe(true);
+      expect(canStartChatOnEnvironment(makeEnv(ENV_A, { offerChat: false }))).toBe(false);
+      expect(canStartChatOnEnvironment(makeEnv(ENV_A, { connectionPhase: "offline" }))).toBe(false);
+      expect(canStartChatOnEnvironment(makeEnv(ENV_A, { scratchWorkspaceRoot: null }))).toBe(false);
+    });
+
+    it("shows the environment badge only when more than one connected environment offers Chat", () => {
+      expect(shouldShowChatEnvironmentBadge([makeEnv(ENV_A)])).toBe(false);
+      expect(
+        shouldShowChatEnvironmentBadge([makeEnv(ENV_A), makeEnv(ENV_B, { offerChat: false })]),
+      ).toBe(false);
+      expect(
+        shouldShowChatEnvironmentBadge([
+          makeEnv(ENV_A),
+          makeEnv(ENV_B, { connectionPhase: "offline" }),
+        ]),
+      ).toBe(false);
+      expect(shouldShowChatEnvironmentBadge([makeEnv(ENV_A), makeEnv(ENV_B)])).toBe(true);
+    });
+  });
+
+  describe("resolvePrimaryChatEnvironment", () => {
+    it("defaults to the client primary environment when it offers Chat", () => {
+      const envA = makeEnv(ENV_A);
+      const envB = makeEnv(ENV_B);
+      const result = resolvePrimaryChatEnvironment({
+        environments: [envA, envB],
+        configuredPrimaryChatEnvironmentId: null,
+        clientPrimaryEnvironmentId: ENV_B,
+      });
+      expect(result).toEqual({
+        status: "ready",
+        primary: envB,
+        alternatives: [envA],
+        isExplicit: false,
+      });
+    });
+
+    it("falls back to the first chat-offering environment when client primary turns Chat off", () => {
+      const envA = makeEnv(ENV_A, { offerChat: false });
+      const envB = makeEnv(ENV_B);
+      const result = resolvePrimaryChatEnvironment({
+        environments: [envA, envB],
+        configuredPrimaryChatEnvironmentId: null,
+        clientPrimaryEnvironmentId: ENV_A,
+      });
+      expect(result).toEqual({
+        status: "ready",
+        primary: envB,
+        alternatives: [],
+        isExplicit: false,
+      });
+    });
+
+    it("reports primary-offline and offers alternatives instead of silently starting elsewhere", () => {
+      const offlinePrimary = makeEnv(ENV_A, {
+        connectionPhase: "offline",
+        serverConfig: null,
+      });
+      const onlineOther = makeEnv(ENV_B);
+      const devOnly = makeEnv(ENV_C, { offerChat: false });
+      const result = resolvePrimaryChatEnvironment({
+        environments: [offlinePrimary, onlineOther, devOnly],
+        configuredPrimaryChatEnvironmentId: ENV_A,
+        clientPrimaryEnvironmentId: ENV_B,
+      });
+      expect(result).toEqual({
+        status: "primary-offline",
+        primary: offlinePrimary,
+        alternatives: [onlineOther],
+        isExplicit: true,
+      });
+    });
+
+    it("never keeps an environment with offerChat disabled as the primary", () => {
+      const devOnly = makeEnv(ENV_A, { offerChat: false });
+      const chatHost = makeEnv(ENV_B);
+      expect(selectablePrimaryChatEnvironments([devOnly, chatHost])).toEqual([chatHost]);
+      const result = resolvePrimaryChatEnvironment({
+        environments: [devOnly, chatHost],
+        configuredPrimaryChatEnvironmentId: ENV_A,
+        clientPrimaryEnvironmentId: ENV_A,
+      });
+      expect(result).toEqual({
+        status: "ready",
+        primary: chatHost,
+        alternatives: [],
+        isExplicit: false,
+      });
+    });
+
+    it("returns none when no environment offers Chat", () => {
+      const result = resolvePrimaryChatEnvironment({
+        environments: [makeEnv(ENV_A, { offerChat: false })],
+        configuredPrimaryChatEnvironmentId: null,
+        clientPrimaryEnvironmentId: ENV_A,
+      });
+      expect(result).toEqual({
+        status: "none",
+        primary: null,
+        alternatives: [],
+        isExplicit: false,
+      });
+    });
+  });
+
+  describe("thread classification and Code/Chat reachability", () => {
+    const scratchA = ProjectId.make("scratch-a");
+    const scratchB = ProjectId.make("scratch-b");
+    const scratchC = ProjectId.make("scratch-c");
+    const codeA = ProjectId.make("code-a");
+
+    const context: ChatThreadClassificationContext = {
+      projectByKey: new Map([
+        [
+          scopedProjectKey(scopeProjectRef(ENV_A, scratchA)),
+          { workspaceRoot: "/a/scratch", isScratch: true },
+        ],
+        [
+          scopedProjectKey(scopeProjectRef(ENV_B, scratchB)),
+          { workspaceRoot: "/b/scratch", isScratch: true },
+        ],
+        [
+          scopedProjectKey(scopeProjectRef(ENV_C, scratchC)),
+          { workspaceRoot: "/c/scratch", isScratch: true },
+        ],
+        [scopedProjectKey(scopeProjectRef(ENV_A, codeA)), { workspaceRoot: "/a/repo" }],
+      ]),
+      serverConfigByEnvironmentId: new Map([
+        [
+          ENV_A,
+          makeEnv(ENV_A, { offerChat: true, scratchWorkspaceRoot: "/a/scratch" }).serverConfig!,
+        ],
+        [
+          ENV_B,
+          makeEnv(ENV_B, { offerChat: false, scratchWorkspaceRoot: "/b/scratch" }).serverConfig!,
+        ],
+        [
+          ENV_C,
+          makeEnv(ENV_C, { offerChat: true, scratchWorkspaceRoot: "/c/scratch" }).serverConfig!,
+        ],
+      ]),
+      connectedEnvironmentIds: new Set([ENV_A, ENV_B]),
+    };
+
+    it("routes connected chat-offering scratch threads to Chat and keeps dev-only and offline ones in Code", () => {
+      const chatThread = makeThread({ id: "t-chat", environmentId: ENV_A, projectId: scratchA });
+      const devOnlyScratch = makeThread({ id: "t-dev", environmentId: ENV_B, projectId: scratchB });
+      const offlineScratch = makeThread({ id: "t-off", environmentId: ENV_C, projectId: scratchC });
+      const codeThread = makeThread({ id: "t-code", environmentId: ENV_A, projectId: codeA });
+
+      expect(isChatViewThread(chatThread, context)).toBe(true);
+      expect(isCodeViewThread(chatThread, context)).toBe(false);
+
+      expect(isChatViewThread(devOnlyScratch, context)).toBe(false);
+      expect(isCodeViewThread(devOnlyScratch, context)).toBe(true);
+
+      expect(isChatViewThread(offlineScratch, context)).toBe(false);
+      expect(isCodeViewThread(offlineScratch, context)).toBe(true);
+
+      expect(isChatViewThread(codeThread, context)).toBe(false);
+      expect(isCodeViewThread(codeThread, context)).toBe(true);
+
+      expect(
+        filterChatViewThreads(
+          [chatThread, devOnlyScratch, offlineScratch, codeThread],
+          context,
+        ).map((t) => t.id),
+      ).toEqual([chatThread.id]);
+    });
+
+    it("hides scratch projects from Code only when their environment is connected and offers Chat", () => {
+      expect(
+        shouldHideScratchProjectInCodeView(
+          { environmentId: ENV_A, workspaceRoot: "/a/scratch", isScratch: true },
+          context,
+        ),
+      ).toBe(true);
+      expect(
+        shouldHideScratchProjectInCodeView(
+          { environmentId: ENV_B, workspaceRoot: "/b/scratch", isScratch: true },
+          context,
+        ),
+      ).toBe(false);
+      expect(
+        shouldHideScratchProjectInCodeView(
+          { environmentId: ENV_C, workspaceRoot: "/c/scratch", isScratch: true },
+          context,
+        ),
+      ).toBe(false);
+      expect(
+        shouldHideScratchProjectInCodeView(
+          { environmentId: ENV_A, workspaceRoot: "/a/repo" },
+          context,
+        ),
+      ).toBe(false);
+    });
+
+    it("switches mode for opened threads and when a chat is turned into a project", () => {
+      expect(
+        resolveSidebarModeForThread({ environmentId: ENV_A, projectId: scratchA }, context),
+      ).toBe("chat");
+      expect(resolveSidebarModeForThread({ environmentId: ENV_A, projectId: codeA }, context)).toBe(
+        "code",
+      );
+      expect(
+        resolveSidebarModeForThread({ environmentId: ENV_B, projectId: scratchB }, context),
+      ).toBe("code");
+    });
+  });
+
+  describe("groupChatThreadsByDate", () => {
+    const projectId = ProjectId.make("scratch");
+    const now = localDate(2026, 10, 22, 15, 0);
+
+    it("classifies Today, Yesterday, Earlier this week, and older months", () => {
+      expect(classifyChatDateBucket(localDate(2026, 10, 22, 9, 0).getTime(), now).key).toBe(
+        "today",
+      );
+      expect(classifyChatDateBucket(localDate(2026, 10, 21, 23, 55).getTime(), now).key).toBe(
+        "yesterday",
+      );
+      expect(classifyChatDateBucket(localDate(2026, 10, 17, 12, 0).getTime(), now).key).toBe(
+        "earlier-this-week",
+      );
+      expect(classifyChatDateBucket(localDate(2026, 10, 10, 12, 0).getTime(), now).key).toBe(
+        "month:2026-11",
+      );
+      expect(classifyChatDateBucket(localDate(2025, 11, 5, 12, 0).getTime(), now).key).toBe(
+        "month:2025-12",
+      );
+    });
+
+    it("sorts newest first across environments and groups by date bucket", () => {
+      const threads = [
+        makeThread({
+          id: "old-year",
+          environmentId: ENV_A,
+          projectId,
+          createdAt: localDate(2025, 11, 5, 12, 0).toISOString(),
+        }),
+        makeThread({
+          id: "today-early",
+          environmentId: ENV_B,
+          projectId,
+          createdAt: localDate(2026, 10, 22, 8, 0).toISOString(),
+        }),
+        makeThread({
+          id: "earlier-week",
+          environmentId: ENV_A,
+          projectId,
+          createdAt: localDate(2026, 10, 18, 12, 0).toISOString(),
+        }),
+        makeThread({
+          id: "today-late",
+          environmentId: ENV_A,
+          projectId,
+          createdAt: localDate(2026, 10, 22, 14, 0).toISOString(),
+        }),
+        makeThread({
+          id: "october",
+          environmentId: ENV_A,
+          projectId,
+          createdAt: localDate(2026, 9, 15, 12, 0).toISOString(),
+        }),
+        makeThread({
+          id: "yesterday",
+          environmentId: ENV_B,
+          projectId,
+          createdAt: localDate(2026, 10, 21, 18, 0).toISOString(),
+        }),
+      ];
+
+      const groups = groupChatThreadsByDate(threads, now, { locale: "en-US" });
+      expect(
+        groups.map((group) => [group.key, group.label, group.threads.map((t) => t.id)]),
+      ).toEqual([
+        ["today", "Today", [ThreadId.make("today-late"), ThreadId.make("today-early")]],
+        ["yesterday", "Yesterday", [ThreadId.make("yesterday")]],
+        ["earlier-this-week", "Earlier this week", [ThreadId.make("earlier-week")]],
+        ["month:2026-10", "October", [ThreadId.make("october")]],
+        ["month:2025-12", "December 2025", [ThreadId.make("old-year")]],
+      ]);
+    });
+  });
+});

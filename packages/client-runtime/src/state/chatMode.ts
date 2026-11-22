@@ -1,0 +1,385 @@
+import type {
+  EnvironmentId,
+  ProjectId,
+  ServerConfig,
+  ServerSettings,
+  SidebarMode,
+} from "@t3tools/contracts";
+import { isListedThreadLineage } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
+import { mFallback, msg } from "gt-i18n";
+import type { MFunctionType } from "gt-i18n/types";
+
+import type { EnvironmentConnectionPhase } from "../connection/presentation.ts";
+import {
+  scopedProjectKey,
+  scopedThreadKey,
+  scopeProjectRef,
+  scopeThreadRef,
+} from "../environment/scoped.ts";
+import { availableScratchWorkspaceRoot } from "../operations/projects.ts";
+import type { EnvironmentProject, EnvironmentThreadShell } from "./models.ts";
+import { isScratchProject } from "./projects.ts";
+import { resolveThreadActivityTimestamp, toSortableTimestamp } from "./threadSort.ts";
+
+export interface ChatEnvironmentCandidate {
+  readonly environmentId: EnvironmentId;
+  readonly label: string;
+  readonly connectionPhase: EnvironmentConnectionPhase;
+  readonly serverConfig: Pick<ServerConfig, "scratchWorkspaceRoot" | "settings"> | null;
+}
+
+export type PrimaryChatEnvironmentResolution<
+  T extends ChatEnvironmentCandidate = ChatEnvironmentCandidate,
+> =
+  | {
+      readonly status: "ready";
+      readonly primary: T;
+      readonly alternatives: readonly T[];
+      readonly isExplicit: boolean;
+    }
+  | {
+      readonly status: "primary-offline";
+      readonly primary: T;
+      readonly alternatives: readonly T[];
+      readonly isExplicit: boolean;
+    }
+  | {
+      readonly status: "none";
+      readonly primary: null;
+      readonly alternatives: readonly T[];
+      readonly isExplicit: false;
+    };
+
+/** Older servers without `offerChat` are treated as offering Chat. */
+export function environmentOffersChatSetting(
+  settings: Partial<Pick<ServerSettings, "offerChat">> | null | undefined,
+): boolean {
+  return settings?.offerChat !== false;
+}
+
+function isConnectedChatEnvironment(
+  environment: Pick<ChatEnvironmentCandidate, "connectionPhase" | "serverConfig">,
+): boolean {
+  return (
+    environment.connectionPhase === "connected" &&
+    environmentOffersChatSetting(environment.serverConfig?.settings)
+  );
+}
+
+export function canStartChatOnEnvironment(
+  environment: Pick<ChatEnvironmentCandidate, "connectionPhase" | "serverConfig">,
+): boolean {
+  return (
+    isConnectedChatEnvironment(environment) &&
+    availableScratchWorkspaceRoot(environment.connectionPhase, environment.serverConfig) !== null
+  );
+}
+
+function environmentEligibleForPrimaryChat(
+  environment: Pick<ChatEnvironmentCandidate, "connectionPhase" | "serverConfig">,
+): boolean {
+  if (!environmentOffersChatSetting(environment.serverConfig?.settings)) return false;
+  if (environment.connectionPhase === "connected" && environment.serverConfig !== null) {
+    return canStartChatOnEnvironment(environment);
+  }
+  return true;
+}
+
+export function selectablePrimaryChatEnvironments<T extends ChatEnvironmentCandidate>(
+  environments: ReadonlyArray<T>,
+): T[] {
+  return environments.filter(environmentEligibleForPrimaryChat);
+}
+
+export function shouldShowChatEnvironmentBadge(
+  environments: ReadonlyArray<Pick<ChatEnvironmentCandidate, "connectionPhase" | "serverConfig">>,
+): boolean {
+  return environments.filter(isConnectedChatEnvironment).length > 1;
+}
+
+export function resolvePrimaryChatEnvironment<T extends ChatEnvironmentCandidate>(input: {
+  readonly environments: ReadonlyArray<T>;
+  readonly configuredPrimaryChatEnvironmentId: EnvironmentId | null;
+  readonly clientPrimaryEnvironmentId: EnvironmentId | null;
+}): PrimaryChatEnvironmentResolution<T> {
+  const ready = input.environments.filter(canStartChatOnEnvironment);
+  const eligible = input.environments.filter(environmentEligibleForPrimaryChat);
+  const others = (environmentId: EnvironmentId) =>
+    ready.filter((candidate) => candidate.environmentId !== environmentId);
+
+  if (input.configuredPrimaryChatEnvironmentId !== null) {
+    const configured = input.environments.find(
+      (candidate) => candidate.environmentId === input.configuredPrimaryChatEnvironmentId,
+    );
+    if (configured !== undefined && environmentEligibleForPrimaryChat(configured)) {
+      return canStartChatOnEnvironment(configured)
+        ? {
+            status: "ready",
+            primary: configured,
+            alternatives: others(configured.environmentId),
+            isExplicit: true,
+          }
+        : {
+            status: "primary-offline",
+            primary: configured,
+            alternatives: ready,
+            isExplicit: true,
+          };
+    }
+  }
+
+  if (input.clientPrimaryEnvironmentId !== null) {
+    const clientPrimary = input.environments.find(
+      (candidate) => candidate.environmentId === input.clientPrimaryEnvironmentId,
+    );
+    if (clientPrimary !== undefined && environmentEligibleForPrimaryChat(clientPrimary)) {
+      return canStartChatOnEnvironment(clientPrimary)
+        ? {
+            status: "ready",
+            primary: clientPrimary,
+            alternatives: others(clientPrimary.environmentId),
+            isExplicit: false,
+          }
+        : {
+            status: "primary-offline",
+            primary: clientPrimary,
+            alternatives: ready,
+            isExplicit: false,
+          };
+    }
+  }
+
+  const firstReady = ready[0];
+  if (firstReady !== undefined) {
+    return {
+      status: "ready",
+      primary: firstReady,
+      alternatives: ready.slice(1),
+      isExplicit: false,
+    };
+  }
+
+  const firstEligible = eligible[0];
+  if (firstEligible !== undefined) {
+    return {
+      status: "primary-offline",
+      primary: firstEligible,
+      alternatives: [],
+      isExplicit: false,
+    };
+  }
+
+  return { status: "none", primary: null, alternatives: [], isExplicit: false };
+}
+
+export interface ChatThreadClassificationContext {
+  readonly projectByKey: ReadonlyMap<
+    string,
+    Pick<EnvironmentProject, "workspaceRoot" | "isScratch">
+  >;
+  readonly serverConfigByEnvironmentId: ReadonlyMap<
+    EnvironmentId,
+    Pick<ServerConfig, "scratchWorkspaceRoot" | "settings">
+  >;
+  readonly connectedEnvironmentIds: ReadonlySet<EnvironmentId>;
+}
+
+function isProjectlessThread(
+  thread: { readonly environmentId: EnvironmentId; readonly projectId: ProjectId },
+  context: Pick<ChatThreadClassificationContext, "projectByKey" | "serverConfigByEnvironmentId">,
+): boolean {
+  const project = context.projectByKey.get(
+    scopedProjectKey(scopeProjectRef(thread.environmentId, thread.projectId)),
+  );
+  if (!project) return false;
+  return isScratchProject(
+    project,
+    context.serverConfigByEnvironmentId.get(thread.environmentId)?.scratchWorkspaceRoot,
+  );
+}
+
+/**
+ * A project-less thread lives in Chat while its environment is connected and offers Chat.
+ * Otherwise it stays reachable in Code so no thread disappears when an environment turns Chat off
+ * or goes offline.
+ */
+export function isChatViewThread(
+  thread: { readonly environmentId: EnvironmentId; readonly projectId: ProjectId },
+  context: ChatThreadClassificationContext,
+): boolean {
+  if (!isProjectlessThread(thread, context)) return false;
+  if (!context.connectedEnvironmentIds.has(thread.environmentId)) return false;
+  return environmentOffersChatSetting(
+    context.serverConfigByEnvironmentId.get(thread.environmentId)?.settings,
+  );
+}
+
+export function isCodeViewThread(
+  thread: { readonly environmentId: EnvironmentId; readonly projectId: ProjectId },
+  context: ChatThreadClassificationContext,
+): boolean {
+  return !isChatViewThread(thread, context);
+}
+
+export function shouldHideScratchProjectInCodeView(
+  project: Pick<EnvironmentProject, "environmentId" | "workspaceRoot" | "isScratch">,
+  context: Pick<
+    ChatThreadClassificationContext,
+    "serverConfigByEnvironmentId" | "connectedEnvironmentIds"
+  >,
+): boolean {
+  const serverConfig = context.serverConfigByEnvironmentId.get(project.environmentId);
+  if (!isScratchProject(project, serverConfig?.scratchWorkspaceRoot)) return false;
+  if (!context.connectedEnvironmentIds.has(project.environmentId)) return false;
+  return environmentOffersChatSetting(serverConfig?.settings);
+}
+
+export function filterChatViewThreads<
+  TThread extends Pick<
+    EnvironmentThreadShell,
+    "id" | "environmentId" | "projectId" | "archivedAt" | "lineage"
+  >,
+>(
+  threads: ReadonlyArray<TThread>,
+  context: ChatThreadClassificationContext,
+  delegatedUnderParent?: ReadonlySet<string>,
+): TThread[] {
+  return threads.filter((thread) => {
+    if (thread.archivedAt !== null) return false;
+    if (!isListedThreadLineage(thread.lineage)) return false;
+    if (
+      delegatedUnderParent?.has(scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)))
+    ) {
+      return false;
+    }
+    return isChatViewThread(thread, context);
+  });
+}
+
+export function resolveSidebarModeForThread(
+  thread: { readonly environmentId: EnvironmentId; readonly projectId: ProjectId },
+  context: ChatThreadClassificationContext,
+): SidebarMode {
+  return isChatViewThread(thread, context) ? "chat" : "code";
+}
+
+export type ChatDateBucketKey = "today" | "yesterday" | "earlier-this-week" | `month:${string}`;
+
+export interface ChatDateGroup<TThread> {
+  readonly key: ChatDateBucketKey;
+  readonly label: string;
+  readonly threads: ReadonlyArray<TThread>;
+}
+
+const MS_PER_DAY = 86_400_000;
+
+function resolveChatThreadTimestampMs(
+  thread: Pick<
+    EnvironmentThreadShell,
+    "createdAt" | "updatedAt" | "latestUserMessageAt" | "latestRun"
+  >,
+): number {
+  const activity = resolveThreadActivityTimestamp(thread);
+  return toSortableTimestamp(activity ?? undefined) ?? toSortableTimestamp(thread.createdAt) ?? 0;
+}
+
+interface ClassifiedChatDateBucket {
+  readonly key: ChatDateBucketKey;
+  readonly year: number;
+  readonly month: number;
+}
+
+export function classifyChatDateBucket(timestampMs: number, now: Date): ClassifiedChatDateBucket {
+  const date = DateTime.toDate(DateTime.makeUnsafe(timestampMs));
+  const todayUtc = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
+  const dateUtc = Date.UTC(date.getFullYear(), date.getMonth(), date.getDate());
+  const diffDays = Math.round((todayUtc - dateUtc) / MS_PER_DAY);
+  const year = date.getFullYear();
+  const month = date.getMonth() + 1;
+  if (diffDays <= 0) {
+    return { key: "today", year, month };
+  }
+  if (diffDays === 1) {
+    return { key: "yesterday", year, month };
+  }
+  if (diffDays < 7) {
+    return { key: "earlier-this-week", year, month };
+  }
+  return {
+    key: `month:${year}-${String(month).padStart(2, "0")}`,
+    year,
+    month,
+  };
+}
+
+function formatChatDateGroupLabel(
+  bucket: ClassifiedChatDateBucket,
+  now: Date,
+  options?: { readonly locale?: string; readonly resolve?: MFunctionType },
+): string {
+  const resolve = options?.resolve ?? mFallback;
+  switch (bucket.key) {
+    case "today":
+      return resolve(msg("Today"));
+    case "yesterday":
+      return resolve(msg("Yesterday"));
+    case "earlier-this-week":
+      return resolve(msg("Earlier this week"));
+    default: {
+      const sameYear = bucket.year === now.getFullYear();
+      const monthDate = DateTime.toDate(
+        DateTime.makeUnsafe(Date.UTC(bucket.year, bucket.month - 1, 15, 12, 0, 0)),
+      );
+      return new Intl.DateTimeFormat(options?.locale, {
+        month: "long",
+        ...(sameYear ? {} : { year: "numeric" }),
+        timeZone: "UTC",
+      }).format(monthDate);
+    }
+  }
+}
+
+export function groupChatThreadsByDate<
+  TThread extends Pick<
+    EnvironmentThreadShell,
+    "id" | "environmentId" | "createdAt" | "updatedAt" | "latestUserMessageAt" | "latestRun"
+  >,
+>(
+  threads: ReadonlyArray<TThread>,
+  now: Date,
+  options?: { readonly locale?: string; readonly resolve?: MFunctionType },
+): ReadonlyArray<ChatDateGroup<TThread>> {
+  if (threads.length === 0) return [];
+  const stamped = threads.map((thread) => ({
+    thread,
+    timestampMs: resolveChatThreadTimestampMs(thread),
+  }));
+  stamped.sort(
+    (left, right) =>
+      right.timestampMs - left.timestampMs ||
+      left.thread.environmentId.localeCompare(right.thread.environmentId) ||
+      left.thread.id.localeCompare(right.thread.id),
+  );
+  const groups: Array<{
+    readonly key: ChatDateBucketKey;
+    readonly label: string;
+    readonly threads: TThread[];
+  }> = [];
+  const byKey = new Map<ChatDateBucketKey, (typeof groups)[number]>();
+  for (const { thread, timestampMs } of stamped) {
+    const bucket = classifyChatDateBucket(timestampMs, now);
+    let group = byKey.get(bucket.key);
+    if (!group) {
+      group = {
+        key: bucket.key,
+        label: formatChatDateGroupLabel(bucket, now, options),
+        threads: [],
+      };
+      byKey.set(bucket.key, group);
+      groups.push(group);
+    }
+    group.threads.push(thread);
+  }
+  return groups;
+}
