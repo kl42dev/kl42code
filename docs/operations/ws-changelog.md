@@ -1,17 +1,42 @@
 # WS changelog
 
-## 0.1.12-nightly.20261121.ws-900011.1 (source milestone)
+## 0.1.12-nightly.20261121.ws-900011.1
 
-- Merged `v0.1.12-nightly.20261121.5064` (`1a9a858d457340dfb7007b66171eec50a6f3f75e`).
-  Projects can span several repositories. A task folder gives selected repositories their own
+First WS release candidate on `v0.1.12-nightly.20261121.5064`
+(`1a9a858d457340dfb7007b66171eec50a6f3f75e`), compared with the production
+`0.1.11-nightly.20261117.ws-900009.3` source. [T3 PR #65](https://github.com/klukacin/t3code-ws/pull/65)
+
+- Projects can span several repositories. A task folder gives selected repositories their own
   worktrees, diffs and Git actions. Existing projects keep their checkout and thread history.
+  [T3 PR #62](https://github.com/klukacin/t3code-ws/pull/62)
+- On web, desktop and mobile, filter Issues by project checkout, including separate checkouts of
+  the same repository. Saved views remember the checkout. Forgejo repositories with Issues
+  disabled show an empty list. [T3 PR #58](https://github.com/klukacin/t3code-ws/pull/58)
 - Project Issues can cover several Linear teams. The existing team remains the default for new
   issues, and agents can specify another team in the project's binding.
 - Linked environments can serve read-only threads. Eligible users can connect from a linked thread
   or link through an intermediary. WS device sharing still requires its own explicit grant.
+- Claude Code loads the checkout's pinned Library plugins alongside configured `--plugin-dir`
+  entries. The Library copy takes precedence when the same path appears twice.
+  [T3 PR #61](https://github.com/klukacin/t3code-ws/pull/61)
+- Private OMP 19.1.0 (`5430519b0512809d6486a9584e0d5923d325d7ab`) is the source pin for this
+  candidate. Private OMP 18.22.2 (`780a28a449933d24a84cedd7b4271e9f3e177b5e`) remains the
+  fallback for older T3 servers and runtime rollback. The two majors use separate private update
+  channels. [T3 PR #59](https://github.com/klukacin/t3code-ws/pull/59) ·
+  [T3 PR #60](https://github.com/klukacin/t3code-ws/pull/60) ·
+  [OMP PR #1](https://github.com/klukacin/oh-my-pi-ws/pull/1) ·
+  [OMP PR #2](https://github.com/klukacin/oh-my-pi-ws/pull/2)
+- Submit or dismiss native OMP forms on web, desktop and mobile. Invalid answers leave the form
+  open, and T3 checks session ownership before settling dialogs. OMP 18 prompts still work.
+  [T3 PR #64](https://github.com/klukacin/t3code-ws/pull/64)
+- Managed OMP instances block a major switch while sessions or a daemon still own the runtime.
+  Close those sessions and wait for the daemon to exit. Use `rollback --legacy` to return to an
+  installed, verified OMP 18 runtime before rolling back the T3 server.
+  [T3 PR #63](https://github.com/klukacin/t3code-ws/pull/63) · [OMP rollback](ws-development.md#omp-source-and-builds)
 - SQLite adds `110_IssueTrackerAdditionalScopes`, `111_ProjectionProjectsTrackedFolders` and
-  `112_TaskFolders`. Upgrades keep recorded WS migration IDs. Restore the pre-upgrade database
-  snapshot when returning to an earlier release.
+  `112_TaskFolders`. Upgrades keep recorded WS migration IDs. Take a consistent snapshot of
+  `userdata/statev2.sqlite` before upgrading. To return to `900009.3`, stop the upgraded server
+  and restore that snapshot before starting the older server.
 
 ## 0.1.11-nightly.20261120.ws-900010.1 (source milestone)
 
