@@ -6,6 +6,7 @@ import * as CodexManagedTokenBroker from "./CodexManagedTokenBroker.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as ClaudeSdk from "@anthropic-ai/claude-agent-sdk";
 import type { ModelInfo } from "@anthropic-ai/claude-agent-sdk";
 import { describe, it, assert, expect } from "@effect/vitest";
 import * as Cause from "effect/Cause";
@@ -56,7 +57,7 @@ import {
   type CodexAppServerProviderSnapshot,
 } from "./CodexProvider.ts";
 import { BUNDLED_CLAUDE_MODEL_CATALOG } from "./ClaudeModelCatalog.ts";
-import { checkClaudeProviderStatus } from "./ClaudeProvider.ts";
+import { checkClaudeProviderStatus, probeClaudeCapabilities } from "./ClaudeProvider.ts";
 import { claudeEndpointStatus } from "./providerEndpointStatus.ts";
 import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
 import * as AntigravityInstallation from "./AntigravityInstallation.ts";
@@ -319,7 +320,7 @@ function booleanDescriptor(id: string, label: string) {
 }
 
 type TestClaudeCapabilities = {
-  readonly usesInstanceEndpointCredential?: true;
+  readonly isolatesHomeAccount?: true;
   readonly email: string | undefined;
   readonly subscriptionType: string | undefined;
   readonly tokenSource: string | undefined;
@@ -4955,7 +4956,7 @@ it.layer(
             endpointCredential: Redacted.make("fake-instance-api-key"),
           },
           claudeCapabilities({
-            usesInstanceEndpointCredential: true,
+            isolatesHomeAccount: true,
             apiProvider: "firstParty",
             ...account,
           }),
@@ -5087,6 +5088,105 @@ it.layer(
               const joined = args.join(" ");
               if (joined === "--version") return { stdout: "1.0.0\n", stderr: "", code: 0 };
               throw new Error(`Unexpected args: ${joined}`);
+            }),
+          ),
+        ),
+    );
+
+    it.effect.each([
+      { endpointUrl: "https://gateway.example.test/v1", native: false },
+      { endpointUrl: "https://api.anthropic.com", native: true },
+    ])(
+      "uses the Claude home sign-in without an endpoint credential ($endpointUrl)",
+      ({ endpointUrl, native }) =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const home = yield* fs.makeTempDirectoryScoped();
+          let checkedLimits = false;
+          let checkedCredits = false;
+          const probeQuery: Pick<
+            ClaudeSdk.Query,
+            "initializationResult" | "usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET"
+          > = {
+            initializationResult: async () => ({
+              account: {
+                email: "home@example.test",
+                subscriptionType: "pro",
+                tokenSource: "oauth",
+              },
+              commands: [],
+              models: [{ value: "home-model", displayName: "Home model", description: "" }],
+              agents: [],
+              output_style: "default",
+              available_output_styles: ["default"],
+            }),
+            usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: async () => {
+              checkedLimits = true;
+              return {
+                session: {
+                  total_cost_usd: 0,
+                  total_api_duration_ms: 0,
+                  total_duration_ms: 0,
+                  total_lines_added: 0,
+                  total_lines_removed: 0,
+                  model_usage: {},
+                },
+                subscription_type: "pro",
+                rate_limits_available: true,
+                rate_limits: { five_hour: { utilization: 25, resets_at: null } },
+                behaviors: null,
+              };
+            },
+          };
+          const query = vi.spyOn(ClaudeSdk, "query").mockReturnValue(probeQuery as ClaudeSdk.Query);
+          yield* Effect.addFinalizer(() => Effect.sync(() => query.mockRestore()));
+          const config = { ...defaultClaudeSettings, homePath: home, endpointUrl };
+          const env = { HOME: home };
+          const credits = { availableCount: 2, nextCreditId: "fixture-credit" };
+          const status = yield* checkClaudeProviderStatus(
+            config,
+            () =>
+              probeClaudeCapabilities(config, env, home).pipe(
+                Effect.map((capabilities) => ({ ...capabilities, workspaceId: "home-workspace" })),
+                Effect.provideService(FileSystem.FileSystem, fs),
+                Effect.provideService(Path.Path, path),
+              ),
+            env,
+            home,
+            undefined,
+            undefined,
+            () =>
+              Effect.sync(() => {
+                checkedCredits = true;
+                return credits;
+              }),
+          );
+          if (native) {
+            assert.strictEqual(status.auth.status, "authenticated");
+            assert.strictEqual(status.auth.email, "home@example.test");
+            assert.strictEqual(status.auth.workspaceId, "home-workspace");
+            assert.strictEqual(status.usageLimits?.windows[0]?.usedPercent, 25);
+            assert.deepStrictEqual(status.usageLimits?.resetCredits, credits);
+          } else {
+            assert.deepStrictEqual(status.auth, {
+              status: "unknown",
+              type: "endpointHomeSignIn",
+              label: "Uses sign-in from the Claude config folder",
+              endpoint: "https://gateway.example.test",
+            });
+            assert.strictEqual(status.usageLimits?.unavailable?.reason, "unsupported");
+            assert.deepStrictEqual(status.usageLimits?.windows, []);
+            assert.isUndefined(status.usageLimits?.resetCredits);
+            assert.isFalse(status.models.some(({ slug }) => slug === "home-model"));
+          }
+          assert.strictEqual(checkedLimits, native);
+          assert.strictEqual(checkedCredits, native);
+        }).pipe(
+          Effect.provide(
+            layerMockSpawner((args) => {
+              if (args.join(" ") === "--version") return { stdout: "2.9.9\n", stderr: "", code: 0 };
+              throw new Error("Unexpected Claude probe");
             }),
           ),
         ),

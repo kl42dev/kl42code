@@ -12260,6 +12260,7 @@
   "608db1513cc8c165": "Up to {sessions, plural, one {{sessions} session} other {{sessions} sessions}} at once, each stopped after {maxMinutes} min or {idleMinutes} idle min",
   "28a4cd11ce51865e": "Custom API endpoint",
   "a335aee134f03ed5": "Uses the instance's credential",
+  "11f923a2c7b3c0ff": "Uses sign-in from the Claude config folder",
   "49c009661b1e91d6": "Checking provider status",
   "9c52dc73cc75980f": "Waiting for the server to report installation and authentication details.",
   "7b4990ffdca7c727": "This provider is installed but disabled for new sessions in T3 Code.",

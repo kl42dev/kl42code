@@ -12252,6 +12252,7 @@
   "608db1513cc8c165": "Bis zu {sessions, plural, one {{sessions} Sitzung} other {{sessions} Sitzungen}} gleichzeitig, jeweils beendet nach {maxMinutes} Min. oder {idleMinutes} Min. Leerlauf",
   "28a4cd11ce51865e": "Eigener API-Endpunkt",
   "a335aee134f03ed5": "Verwendet die Zugangsdaten der Instanz",
+  "11f923a2c7b3c0ff": "Verwendet die Anmeldung aus dem Claude-Konfigurationsordner",
   "49c009661b1e91d6": "Anbieterstatus wird geprüft",
   "9c52dc73cc75980f": "Warte darauf, dass der Server Installations- und Authentifizierungsdetails meldet.",
   "7b4990ffdca7c727": "Dieser Anbieter ist installiert, aber in T3 Code für neue Sitzungen deaktiviert.",

@@ -12250,6 +12250,7 @@
   "608db1513cc8c165": "Jusqu’à {sessions, plural, one {{sessions} session} other {{sessions} sessions}} à la fois, chacune arrêtée après {maxMinutes} min ou {idleMinutes} min d’inactivité",
   "28a4cd11ce51865e": "API personnalisée",
   "a335aee134f03ed5": "Utilise l’identifiant d’accès de l’instance",
+  "11f923a2c7b3c0ff": "Utilise la connexion du dossier de configuration de Claude",
   "49c009661b1e91d6": "Vérification du statut du fournisseur",
   "9c52dc73cc75980f": "En attente des détails d’installation et d’authentification du serveur.",
   "7b4990ffdca7c727": "Ce fournisseur est installé mais désactivé pour les nouvelles sessions dans T3 Code.",

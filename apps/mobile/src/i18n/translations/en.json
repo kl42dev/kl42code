@@ -3237,6 +3237,7 @@
   "a22bd02596f10c6c": "Could not save the {provider} account.",
   "ae4201340e2977d3": "Turned off",
   "a335aee134f03ed5": "Uses the instance's credential",
+  "11f923a2c7b3c0ff": "Uses sign-in from the Claude config folder",
   "9e8db85a88bbfa4a": "Signed in",
   "874d3705b30da727": "Not signed in",
   "d0b478e8de8a123a": "Not installed",

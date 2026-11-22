@@ -77,17 +77,29 @@ export function ClaudeAccount({
   const instance = environment.serverConfig.settings.providerInstances[provider.instanceId];
   const configDir = claudeConfigDir(instance);
   const name = provider.displayName ?? "Claude";
+  const endpointAuthLabel =
+    provider.auth.type === "instanceEndpoint"
+      ? gt("Uses the instance's credential")
+      : provider.auth.type === "endpointHomeSignIn"
+        ? gt("Uses sign-in from the Claude config folder")
+        : null;
   const status = !provider.enabled
     ? gt("Turned off")
-    : provider.auth.status === "authenticated"
-      ? provider.auth.type === "instanceEndpoint"
-        ? gt("Uses the instance's credential")
-        : gt("Signed in")
-      : provider.auth.status === "unauthenticated"
-        ? gt("Not signed in")
-        : !provider.installed
-          ? gt("Not installed")
-          : null;
+    : (endpointAuthLabel ??
+      (provider.auth.status === "authenticated"
+        ? gt("Signed in")
+        : provider.auth.status === "unauthenticated"
+          ? gt("Not signed in")
+          : !provider.installed
+            ? gt("Not installed")
+            : null));
+  const endpointDiagnostic =
+    provider.enabled &&
+    endpointAuthLabel &&
+    provider.auth.status === "unknown" &&
+    (provider.status === "warning" || provider.status === "error")
+      ? provider.message
+      : undefined;
   const removable =
     provider.instanceId !== DEFAULT_CLAUDE_INSTANCE_ID &&
     !isManagedSettingPath(
@@ -136,6 +148,11 @@ export function ClaudeAccount({
           <Text textRole="footnote" className="text-foreground-muted" numberOfLines={2}>
             {[status, configDir || gt("Default config folder")].filter(Boolean).join(" · ")}
           </Text>
+          {endpointDiagnostic ? (
+            <Text textRole="footnote" className="text-foreground-muted">
+              {endpointDiagnostic}
+            </Text>
+          ) : null}
         </View>
         {editing ? null : (
           <Menu

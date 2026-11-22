@@ -8544,6 +8544,51 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     ),
   );
 
+  it.effect.each([
+    { endpointUrl: "https://relay.example.test", expectedUpdates: 0 },
+    { endpointUrl: "https://api.anthropic.com", expectedUpdates: 1 },
+  ])(
+    "publishes usage for a Claude endpoint without its own key only on Anthropic ($endpointUrl)",
+    ({ endpointUrl, expectedUpdates }) =>
+      Effect.gen(function* () {
+        const homePath = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+        const updates = yield* Ref.make(0);
+        const harness = yield* makeWakeHarnessWithOptions({
+          settings: { ...DEFAULT_CLAUDE_SETTINGS, homePath, endpointUrl },
+          environment: { HOME: homePath },
+          onUsageLimits: () => Ref.update(updates, (count) => count + 1),
+        });
+        yield* harness.runtime.startTurn(
+          makeClaudeTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("attempt-endpoint-usage"),
+            text: "Fixture",
+            attachments: [],
+          }),
+        );
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            type: "rate_limit_event",
+            rate_limit_info: { status: "allowed", rateLimitType: "five_hour", utilization: 0.5 },
+            uuid: "00000000-0000-4000-8000-000000000629",
+            session_id: WAKE_NATIVE_SESSION,
+          }),
+        );
+        assert.strictEqual(yield* Ref.get(updates), expectedUpdates);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
   it.effect("applies provider secrets over the control channel before the first prompt", () =>
     Effect.gen(function* () {
       const baseUrl = "https://relay.example.test";

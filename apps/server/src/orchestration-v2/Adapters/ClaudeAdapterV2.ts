@@ -1,4 +1,7 @@
-import { resolveClaudeEndpointFlags } from "../../provider/providerEndpointStatus.ts";
+import {
+  isolatesClaudeHomeAccount,
+  resolveClaudeEndpointFlags,
+} from "../../provider/providerEndpointStatus.ts";
 import type {
   ProviderCapabilityInventory,
   ProviderCapabilityObservation,
@@ -6025,6 +6028,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
     endpointCredentialValue(adapterOptions.settings.endpointCredential),
   );
   const providerFlagSettings = endpointFlags ?? adapterOptions.providerFlagSettings;
+  const isolatesHomeAccount = isolatesClaudeHomeAccount(endpointFlags);
   const environment = isolateEndpointEnvironment(
     "claudeAgent",
     adapterOptions.settings,
@@ -11138,7 +11142,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               : { overageIncluded: undefined };
             const update = claudeRateLimitEventToUpdate(rateLimitInfo, names);
             const now = yield* DateTime.now;
-            if (update && !endpointFlags?.secretEnv && adapterOptions.onUsageLimits) {
+            if (update && !isolatesHomeAccount && adapterOptions.onUsageLimits) {
               yield* adapterOptions.onUsageLimits({
                 ...update,
                 checkedAt: DateTime.formatIso(now),

@@ -1,4 +1,8 @@
-import { readClaudeEndpointStatus } from "../providerEndpointStatus.ts";
+import {
+  isolatesClaudeHomeAccount,
+  readClaudeEndpointStatus,
+  resolveClaudeEndpointFlags,
+} from "../providerEndpointStatus.ts";
 import { discoverClaudeCapabilityInventory } from "./ClaudeSkills.ts";
 import { ClaudeSettings, ProviderDriverKind } from "@t3tools/contracts";
 import * as Cache from "effect/Cache";
@@ -69,7 +73,6 @@ import {
 } from "./ClaudeHome.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { makeClaudeMaintenanceResolution } from "./ClaudeMaintenance.ts";
-import { endpointCredentialValue } from "../providerProcessEnvironment.ts";
 const decodeClaudeSettings = Schema.decodeSync(ClaudeSettings);
 
 const DRIVER_KIND = ProviderDriverKind.make("claudeAgent");
@@ -234,7 +237,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       () =>
         probeClaudeCapabilities(effectiveConfig, processEnv, stateDir).pipe(
           Effect.flatMap((capabilities) =>
-            (capabilities.usesInstanceEndpointCredential
+            (capabilities.isolatesHomeAccount
               ? Effect.undefined
               : ClaudeResetCredits.readClaudeOrganizationId(accountConfigPath)
             ).pipe(
@@ -246,27 +249,24 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
             ),
           ),
           Effect.tap(({ capabilities }) =>
-            Ref.set(lastGoodCapabilities, capabilities).pipe(
-              Effect.andThen(modelRoutes.record(capabilities.models ?? [])),
-            ),
+            Ref.set(
+              lastGoodCapabilities,
+              capabilities.isolatesHomeAccount ? undefined : capabilities,
+            ).pipe(Effect.andThen(modelRoutes.record(capabilities.models ?? []))),
           ),
           Effect.ensuring(modelRoutes.settle),
           Effect.catch((error) =>
             Ref.getAndSet(lastGoodCapabilities, undefined).pipe(
               Effect.flatMap((capabilities) =>
-                capabilities === undefined ||
-                endpointCredentialValue(effectiveConfig.endpointCredential) !== undefined
-                  ? Effect.fail(error)
-                  : ClaudeResetCredits.readClaudeOrganizationId(accountConfigPath).pipe(
-                      Effect.flatMap((workspaceId) =>
-                        workspaceId === capabilities.workspaceId
-                          ? Effect.succeed({
-                              _tag: "fallback" as const,
-                              capabilities: withoutUsage(capabilities),
-                            })
-                          : Effect.fail(error),
-                      ),
-                    ),
+                Effect.gen(function* () {
+                  if (!capabilities) return yield* error;
+                  const endpoint = yield* resolveClaudeEndpointFlags(effectiveConfig, processEnv);
+                  if (isolatesClaudeHomeAccount(endpoint)) return yield* error;
+                  const workspaceId =
+                    yield* ClaudeResetCredits.readClaudeOrganizationId(accountConfigPath);
+                  if (workspaceId !== capabilities.workspaceId) return yield* error;
+                  return { _tag: "fallback" as const, capabilities: withoutUsage(capabilities) };
+                }),
               ),
             ),
           ),

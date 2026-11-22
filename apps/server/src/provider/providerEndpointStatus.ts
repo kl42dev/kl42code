@@ -15,7 +15,7 @@ import {
   resolveCodexInstanceEndpoint,
   resolveCodexLaunchArgs,
 } from "./codexLaunchArgs.ts";
-import { readClaudeSettingsEnv } from "./Drivers/ClaudeSkills.ts";
+import { customClaudeApiEndpointHost, readClaudeSettingsEnv } from "./Drivers/ClaudeSkills.ts";
 import {
   claudeEndpointFlagSettings,
   endpointCredentialValue,
@@ -131,6 +131,16 @@ export const resolveClaudeEndpointFlags = Effect.fn("resolveClaudeEndpointFlags"
   // Managed Claude policy can change the destination. Keep the supplied credential on its own route.
   return instanceEndpointWins(flags.env.ANTHROPIC_BASE_URL, managed) ? flags : undefined;
 });
+
+export function isolatesClaudeHomeAccount(
+  endpoint: Effect.Success<ReturnType<typeof resolveClaudeEndpointFlags>>,
+): boolean {
+  return (
+    endpoint !== undefined &&
+    (endpoint.secretEnv !== undefined ||
+      customClaudeApiEndpointHost(endpoint.env.ANTHROPIC_BASE_URL) !== undefined)
+  );
+}
 
 const codexDefaultHostname = "api.openai.com";
 type TomlTable = Record<string, unknown>;
