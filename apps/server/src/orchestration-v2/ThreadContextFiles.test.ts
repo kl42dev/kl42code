@@ -12,11 +12,11 @@ import {
   ThreadContextFilesListError,
   ThreadId,
   type OrchestrationV2AppThread,
-  type Project,
 } from "@t3tools/contracts";
 import type { DriverContextFilesDeclaration } from "@t3tools/provider-core/server/contextFiles";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -67,19 +67,21 @@ function makeThread(overrides: Partial<OrchestrationV2AppThread> = {}): Orchestr
   } as OrchestrationV2AppThread;
 }
 
-function makeProject(workspaceRoot: string): Project {
+function makeProject(workspaceRoot: string): ProjectStore.ProjectRow {
   return {
-    id: projectId,
+    projectId,
     title: "Test Project",
+    hasCustomTitle: false,
     workspaceRoot,
     scripts: [],
-  } as unknown as Project;
+    deletedAt: null,
+  } as unknown as ProjectStore.ProjectRow;
 }
 
 function makeInstance(input: {
-  readonly driverKind?: ProviderDriverKind;
-  readonly contextFiles?: DriverContextFilesDeclaration;
-  readonly userConfigDir?: string;
+  readonly driverKind?: ProviderDriverKind | undefined;
+  readonly contextFiles?: DriverContextFilesDeclaration | undefined;
+  readonly userConfigDir?: string | undefined;
 }): ProviderInstance {
   return {
     instanceId,
@@ -94,7 +96,7 @@ function makeInstance(input: {
 
 function makeServiceLayer(input: {
   readonly thread: OrchestrationV2AppThread | null;
-  readonly project: Project | null;
+  readonly project: ProjectStore.ProjectRow | null;
   readonly instance: ProviderInstance | undefined;
   readonly homeDirectory: string;
 }) {
@@ -232,7 +234,9 @@ describe("ThreadContextFiles", () => {
             await NodeFSP.mkdir(validDir, { recursive: true });
           });
 
-          const deletedThread = makeThread({ deletedAt: "2026-01-01T00:00:00.000Z" });
+          const deletedThread = makeThread({
+            deletedAt: DateTime.makeUnsafe("2026-01-01T00:00:00.000Z"),
+          });
           const instance = makeInstance({ contextFiles: CodexDriver.contextFiles });
 
           const missingThreadErr = yield* Effect.flatMap(
