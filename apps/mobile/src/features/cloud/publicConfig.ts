@@ -35,11 +35,11 @@ type UntrustedSection<T> = {
 };
 
 type ExpoExtra =
-  | {
+  | ({
       readonly [Section in keyof CloudPublicConfig]?: UntrustedSection<
         NonNullable<CloudPublicConfig[Section]>
       >;
-    }
+    } & { readonly appVariant?: unknown })
   | undefined;
 
 function trimNonEmpty(value: unknown): string | null {
@@ -61,15 +61,19 @@ function normalizeSecureUrl(value: unknown): string | null {
 
 export function resolveCloudPublicConfig(extra: ExpoExtra = Constants.expoConfig?.extra) {
   const wsConnectUrl = trimNonEmpty(extra?.wsConnect?.url);
+  const wsConnect =
+    wsConnectUrl !== null || extra?.appVariant === "wsagency"
+      ? { url: normalizeWsConnectUrl(wsConnectUrl ?? "") }
+      : null;
   return {
     clerk: {
       publishableKey: trimNonEmpty(extra?.clerk?.publishableKey),
       jwtTemplate: trimNonEmpty(extra?.clerk?.jwtTemplate),
     },
     relay: {
-      url: wsConnectUrl ? null : normalizeSecureRelayUrl(trimNonEmpty(extra?.relay?.url) ?? ""),
+      url: wsConnect ? null : normalizeSecureRelayUrl(trimNonEmpty(extra?.relay?.url) ?? ""),
     },
-    wsConnect: wsConnectUrl ? { url: normalizeWsConnectUrl(wsConnectUrl) } : null,
+    wsConnect,
     observability: {
       tracesUrl: normalizeSecureUrl(extra?.observability?.tracesUrl),
       tracesDataset: trimNonEmpty(extra?.observability?.tracesDataset),

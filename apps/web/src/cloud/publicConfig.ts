@@ -1,3 +1,4 @@
+import { isWsReleaseVersion } from "@t3tools/shared/cliRelease";
 import {
   clerkFrontendApiHostnameFromPublishableKey,
   relayClerkTokenOptions,
@@ -45,17 +46,21 @@ export function resolveCloudPublicConfig(): CloudPublicConfig {
   const wsConnectUrl = trimNonEmpty(
     import.meta.env.VITE_T3CODE_WS_CONNECT_URL as string | undefined,
   );
+  const wsConnect =
+    wsConnectUrl !== null || isWsReleaseVersion(import.meta.env.APP_VERSION ?? "")
+      ? { url: normalizeWsConnectUrl(wsConnectUrl ?? "") }
+      : null;
   return {
     clerkPublishableKey: trimNonEmpty(
       import.meta.env.VITE_CLERK_PUBLISHABLE_KEY as string | undefined,
     ),
     clerkJwtTemplate: trimNonEmpty(import.meta.env.VITE_CLERK_JWT_TEMPLATE as string | undefined),
-    relayUrl: wsConnectUrl
+    relayUrl: wsConnect
       ? null
       : normalizeSecureRelayUrl(
           (import.meta.env.VITE_T3CODE_RELAY_URL as string | undefined) ?? "",
         ),
-    wsConnect: wsConnectUrl ? { url: normalizeWsConnectUrl(wsConnectUrl) } : null,
+    wsConnect,
     relayTracing: {
       tracesUrl: normalizeSecureUrl(
         (import.meta.env.VITE_RELAY_OTLP_TRACES_URL as string | undefined) ?? "",
