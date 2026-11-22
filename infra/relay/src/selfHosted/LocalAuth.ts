@@ -6,7 +6,6 @@ import {
   type WsConnectAccount,
   type WsConnectAdminUser,
   type WsConnectAuthResponse,
-  WsConnectErrorCode,
   WsConnectNewPassword,
   WsConnectPassword,
   type WsConnectSessionResponse,
@@ -22,35 +21,26 @@ import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
+import { isSqlError } from "effect/sql/SqlError";
 
 import * as RelayDb from "../db.ts";
 import { wsConnectSessions, wsConnectUsers } from "../persistence/wsConnectAuthSchema.ts";
 import { wsConnectTeamMembers, wsConnectTeams } from "../persistence/wsConnectTeamSchema.ts";
+import { type LockedAccount, lockAccounts, lockInstallation } from "./AdminGuard.ts";
+import { type Failure, LocalAuthError, LocalAuthSystemError, persisted } from "./AuthErrors.ts";
 import { activeLegacyTeam } from "./LegacyTeam.ts";
 
-export class LocalAuthError extends Schema.TaggedError<LocalAuthError>()("LocalAuthError", {
-  code: Schema.Union([WsConnectErrorCode, Schema.Literal("bootstrap_already_completed")]),
-  retryAfterSeconds: Schema.optionalKey(Schema.Number),
-}) {
-  override get message() {
-    return "WS Connect identity request rejected";
-  }
-}
+export { type Failure, LocalAuthError } from "./AuthErrors.ts";
 
-class LocalAuthSystemError extends Schema.TaggedError<LocalAuthSystemError>()(
-  "LocalAuthSystemError",
-  { operation: Schema.String, cause: Schema.Defect() },
-) {
-  override get message() {
-    return "WS Connect identity operation failed";
-  }
-}
-
-export type Failure = LocalAuthError | LocalAuthSystemError;
 type Secret = Redacted.Redacted<string>;
 type PasswordLogin = { readonly username: string; readonly password: Secret };
 type PasswordChange = { readonly currentPassword: Secret; readonly newPassword: Secret };
 type SessionGrant = Omit<WsConnectAuthResponse, "accessToken"> & { readonly accessToken: Secret };
+type AccountLock = { readonly lock: "share" | "update"; readonly subjectId?: string };
+type LockedSessionAccounts = {
+  readonly actor: LockedAccount;
+  readonly subject: LockedAccount | undefined;
+};
 
 export class SelfHostedPrincipal extends Context.Service<
   SelfHostedPrincipal,
@@ -63,6 +53,11 @@ export class LocalAuth extends Context.Service<
     readonly bootstrapAdmin: (input: PasswordLogin) => Effect.Effect<WsConnectAccount, Failure>;
     readonly login: (input: PasswordLogin) => Effect.Effect<SessionGrant, Failure>;
     readonly session: (token: Secret) => Effect.Effect<WsConnectSessionResponse, Failure>;
+    readonly withAccountSession: <A, E, R>(
+      token: Secret,
+      options: AccountLock,
+      use: (accounts: LockedSessionAccounts) => Effect.Effect<A, E, R>,
+    ) => Effect.Effect<A, E | Failure, R>;
     readonly logout: (token: Secret) => Effect.Effect<void, Failure>;
     readonly changePassword: (
       token: Secret,
@@ -89,8 +84,6 @@ export class LocalAuth extends Context.Service<
   }
 >()("t3code-relay/selfHosted/LocalAuth") {}
 
-const isLocalAuthError = Schema.is(LocalAuthError);
-const isLocalAuthSystemError = Schema.is(LocalAuthSystemError);
 const isUsername = Schema.is(WsConnectUsername);
 const isPassword = Schema.is(WsConnectPassword);
 const isNewPassword = Schema.is(WsConnectNewPassword);
@@ -146,17 +139,6 @@ const verifyPassword = Effect.fn("wsConnect.auth.verifyPassword")(function* (
   const derived = yield* derivePassword(password, Buffer.from(salt, "base64url"));
   return expected.length === derived.length && NodeCrypto.timingSafeEqual(expected, derived);
 });
-
-const persisted =
-  (operation: string) =>
-  <A, E, R>(effect: Effect.Effect<A, E, R>) =>
-    effect.pipe(
-      Effect.mapError((cause) =>
-        isLocalAuthError(cause) || isLocalAuthSystemError(cause)
-          ? cause
-          : new LocalAuthSystemError({ operation, cause }),
-      ),
-    );
 
 const make = Effect.gen(function* () {
   const db = yield* RelayDb.RelayDb;
@@ -216,6 +198,44 @@ const make = Effect.gen(function* () {
     const result = yield* sessionLookups.withPermitsIfAvailable(1)(lookupSession(digest));
     if (Option.isNone(result)) return yield* new LocalAuthError({ code: "rate_limited" });
     return { ...result.value, digest };
+  });
+
+  const withAccountSession = Effect.fn("wsConnect.auth.withAccountSession")(function* <A, E, R>(
+    token: Secret,
+    options: AccountLock,
+    use: (accounts: LockedSessionAccounts) => Effect.Effect<A, E, R>,
+  ) {
+    const identity = yield* authenticate(token).pipe(persisted("accountSession"));
+    const actorId = identity.account.userId;
+    const subjectId = options.subjectId?.toLowerCase();
+    if (subjectId !== undefined && !isUserId(subjectId)) {
+      return yield* new LocalAuthError({ code: "invalid_input" });
+    }
+    return yield* db.$client
+      .withTransaction(
+        Effect.gen(function* () {
+          if (options.lock === "update") yield* lockInstallation(db);
+          const accounts = yield* lockAccounts(
+            db,
+            subjectId === undefined ? [actorId] : [actorId, subjectId],
+            options.lock,
+          ).pipe(persisted("accountSession"));
+          const actor = accounts.find((account) => account.userId === actorId);
+          if (!actor?.enabled) return yield* new LocalAuthError({ code: "invalid_session" });
+          yield* lookupSession(identity.digest).pipe(persisted("accountSession"));
+          return yield* use({
+            actor,
+            subject: accounts.find((account) => account.userId === subjectId),
+          });
+        }),
+      )
+      .pipe(
+        Effect.mapError((cause) =>
+          isSqlError(cause)
+            ? new LocalAuthSystemError({ operation: "accountSession", cause })
+            : cause,
+        ),
+      );
   });
 
   const lockUser = Effect.fn("wsConnect.auth.lockUser")(function* (id: string) {
@@ -529,6 +549,7 @@ const make = Effect.gen(function* () {
     bootstrapAdmin,
     login,
     session,
+    withAccountSession,
     logout,
     changePassword,
     listUsers,

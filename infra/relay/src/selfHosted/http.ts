@@ -2,6 +2,7 @@ import { CONNECT_REGISTRY_LIMITS } from "@t3tools/contracts/connectRegistry";
 import { RelayApi, type RelayHealthResponse } from "@t3tools/contracts/relay";
 import {
   WS_CONNECT_AUTH_PATHS,
+  WS_CONNECT_TEAM_PATHS,
   type WsConnectAuthResponse,
   type WsConnectListUsersResponse,
   type WsConnectUserResponse,
@@ -11,6 +12,16 @@ import {
   WsConnectResetPasswordRequest,
   WsConnectSetUserStatusRequest,
   WsConnectUserId,
+  WsConnectCreateTeamRequest,
+  WsConnectPutTeamMemberRequest,
+  WsConnectRenameTeamRequest,
+  WsConnectSetTeamArchiveRequest,
+  WsConnectTeamId,
+  type WsConnectListAdminTeamsResponse,
+  type WsConnectListMyTeamsResponse,
+  type WsConnectListTeamMembersResponse,
+  type WsConnectTeamMemberResponse,
+  type WsConnectTeamResponse,
 } from "@t3tools/contracts/wsConnectAuth";
 import * as ByteSize from "effect/ByteSize";
 import * as Clock from "effect/Clock";
@@ -45,6 +56,7 @@ import {
   readBearer,
 } from "./httpAuth.ts";
 import * as LocalAuth from "./LocalAuth.ts";
+import * as Teams from "./Teams.ts";
 
 const AUTH_BODY_LIMIT = 4 * 1024;
 const LOGIN_BODY_READERS = 8;
@@ -294,6 +306,111 @@ const layerIdentityRoutes = HttpRouter.use(
   }),
 );
 
+const teamParams = HttpRouter.schemaParams(Schema.Struct({ teamId: WsConnectTeamId })).pipe(
+  Effect.mapError(() => new LocalAuth.LocalAuthError({ code: "invalid_input" })),
+);
+const teamMemberParams = HttpRouter.schemaParams(
+  Schema.Struct({ teamId: WsConnectTeamId, userId: WsConnectUserId }),
+).pipe(Effect.mapError(() => new LocalAuth.LocalAuthError({ code: "invalid_input" })));
+
+const createTeamBody = body(jsonDecoder(WsConnectCreateTeamRequest));
+const renameTeamBody = body(jsonDecoder(WsConnectRenameTeamRequest));
+const archiveTeamBody = body(jsonDecoder(WsConnectSetTeamArchiveRequest));
+const putTeamMemberBody = body(jsonDecoder(WsConnectPutTeamMemberRequest));
+
+const layerTeamRoutes = HttpRouter.use(
+  Effect.fnUntraced(function* (router) {
+    const teams = yield* Teams.Teams;
+    const paths = WS_CONNECT_TEAM_PATHS;
+    yield* router.add(
+      "GET",
+      paths.teams,
+      Effect.gen(function* () {
+        const token = yield* readBearer;
+        return HttpServerResponse.jsonUnsafe({
+          teams: yield* teams.listMyTeams(token),
+        } satisfies WsConnectListMyTeamsResponse);
+      }).pipe(mapAuthErrors),
+    );
+    yield* router.add(
+      "GET",
+      paths.adminTeams,
+      Effect.gen(function* () {
+        const token = yield* readBearer;
+        return HttpServerResponse.jsonUnsafe({
+          teams: yield* teams.listAdminTeams(token),
+        } satisfies WsConnectListAdminTeamsResponse);
+      }).pipe(mapAuthErrors),
+    );
+    yield* router.add(
+      "POST",
+      paths.adminTeams,
+      Effect.gen(function* () {
+        const token = yield* readBearer;
+        const input = yield* createTeamBody;
+        const team = yield* teams.createTeam(token, input);
+        return HttpServerResponse.jsonUnsafe({ team } satisfies WsConnectTeamResponse, {
+          status: 201,
+        });
+      }).pipe(mapAuthErrors),
+    );
+    yield* router.add(
+      "PATCH",
+      paths.adminTeam,
+      Effect.gen(function* () {
+        const token = yield* readBearer;
+        const { teamId } = yield* teamParams;
+        const { archived } = yield* archiveTeamBody;
+        const team = yield* teams.setArchived(token, teamId, archived);
+        return HttpServerResponse.jsonUnsafe({ team } satisfies WsConnectTeamResponse);
+      }).pipe(mapAuthErrors),
+    );
+    yield* router.add(
+      "PATCH",
+      paths.team,
+      Effect.gen(function* () {
+        const token = yield* readBearer;
+        const { teamId } = yield* teamParams;
+        const { name } = yield* renameTeamBody;
+        const team = yield* teams.rename(token, teamId, name);
+        return HttpServerResponse.jsonUnsafe({ team } satisfies WsConnectTeamResponse);
+      }).pipe(mapAuthErrors),
+    );
+    yield* router.add(
+      "GET",
+      paths.members,
+      Effect.gen(function* () {
+        const token = yield* readBearer;
+        const { teamId } = yield* teamParams;
+        return HttpServerResponse.jsonUnsafe({
+          members: yield* teams.listMembers(token, teamId),
+        } satisfies WsConnectListTeamMembersResponse);
+      }).pipe(mapAuthErrors),
+    );
+    yield* router.add(
+      "PUT",
+      paths.member,
+      Effect.gen(function* () {
+        const token = yield* readBearer;
+        const { teamId, userId } = yield* teamMemberParams;
+        const input = yield* putTeamMemberBody;
+        const member = yield* teams.putMember(token, teamId, userId, input);
+        return HttpServerResponse.jsonUnsafe({ member } satisfies WsConnectTeamMemberResponse);
+      }).pipe(mapAuthErrors),
+    );
+    yield* router.add(
+      "DELETE",
+      paths.member,
+      Effect.gen(function* () {
+        const token = yield* readBearer;
+        const { teamId, userId } = yield* teamMemberParams;
+        yield* teams.removeMember(token, teamId, userId);
+        return HttpServerResponse.empty({ status: 204 });
+      }).pipe(mapAuthErrors),
+    );
+  }),
+).pipe(Layer.provide(Teams.layer));
+
 const layerHealthRoute = HttpRouter.use(
   Effect.fnUntraced(function* (router) {
     const db = yield* RelayDb.RelayDb;
@@ -402,6 +519,7 @@ export const makeSelfHostedRoutes = <A = never, E = never, R = never>(options?: 
     Layer.mergeAll(
       layerRegistryRoutes,
       layerIdentityRoutes,
+      layerTeamRoutes,
       layerHealthRoute,
       layerNotFoundRoute,
       options?.additionalRoutes ?? Layer.empty,

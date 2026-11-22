@@ -2,7 +2,12 @@ import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
+import { TrimmedNonEmptyString } from "./baseSchemas.ts";
+
 const usersPath = "/v1/ws-connect/admin/users";
+const teamsPath = "/v1/ws-connect/teams";
+const adminTeamsPath = "/v1/ws-connect/admin/teams";
+const teamPath = `${teamsPath}/:teamId`;
 
 export const WS_CONNECT_AUTH_PATHS = {
   login: "/v1/ws-connect/auth/login",
@@ -12,6 +17,15 @@ export const WS_CONNECT_AUTH_PATHS = {
   users: usersPath,
   userPassword: `${usersPath}/:userId/password`,
   userStatus: `${usersPath}/:userId/status`,
+} as const;
+
+export const WS_CONNECT_TEAM_PATHS = {
+  teams: teamsPath,
+  team: teamPath,
+  members: `${teamPath}/members`,
+  member: `${teamPath}/members/:userId`,
+  adminTeams: adminTeamsPath,
+  adminTeam: `${adminTeamsPath}/:teamId`,
 } as const;
 
 export const WsConnectUsername = Schema.String.check(
@@ -54,17 +68,19 @@ export const WsConnectAccount = Schema.Struct({
 });
 export type WsConnectAccount = typeof WsConnectAccount.Type;
 
+const utcTimestamp = Schema.String.check(
+  Schema.makeFilter(
+    (value) => {
+      const date = DateTime.make(value);
+      return Option.isSome(date) && DateTime.formatIso(date.value) === value;
+    },
+    { expected: "a UTC ISO timestamp" },
+  ),
+);
+
 const sessionFields = {
   account: WsConnectAccount,
-  expiresAt: Schema.String.check(
-    Schema.makeFilter(
-      (value) => {
-        const date = DateTime.make(value);
-        return Option.isSome(date) && DateTime.formatIso(date.value) === value;
-      },
-      { expected: "a UTC ISO timestamp" },
-    ),
-  ),
+  expiresAt: utcTimestamp,
 };
 
 export const WsConnectSessionResponse = Schema.Struct(sessionFields);
@@ -114,6 +130,69 @@ export type WsConnectResetPasswordRequest = typeof WsConnectResetPasswordRequest
 export const WsConnectSetUserStatusRequest = Schema.Struct({ enabled: Schema.Boolean });
 export type WsConnectSetUserStatusRequest = typeof WsConnectSetUserStatusRequest.Type;
 
+export const WsConnectTeamId = Schema.String.check(Schema.isUUID(4));
+export const WsConnectTeamName = TrimmedNonEmptyString.check(
+  Schema.isMaxLength(128),
+  Schema.isPattern(/^[^\p{Cc}\p{Cs}]+$/u),
+);
+export const WsConnectTeamRole = WsConnectRole;
+export type WsConnectTeamRole = typeof WsConnectTeamRole.Type;
+
+const WsConnectTeam = Schema.Struct({
+  id: WsConnectTeamId,
+  name: WsConnectTeamName,
+  archivedAt: Schema.NullOr(utcTimestamp),
+  legacyDefault: Schema.Boolean,
+});
+export type WsConnectTeam = typeof WsConnectTeam.Type;
+
+const WsConnectMyTeam = Schema.Struct({ ...WsConnectTeam.fields, role: WsConnectTeamRole });
+export type WsConnectMyTeam = typeof WsConnectMyTeam.Type;
+
+const WsConnectTeamMember = Schema.Struct({
+  userId: WsConnectUserId,
+  username: WsConnectUsername,
+  enabled: Schema.Boolean,
+  role: WsConnectTeamRole,
+});
+export type WsConnectTeamMember = typeof WsConnectTeamMember.Type;
+
+export const WsConnectListMyTeamsResponse = Schema.Struct({ teams: Schema.Array(WsConnectMyTeam) });
+export type WsConnectListMyTeamsResponse = typeof WsConnectListMyTeamsResponse.Type;
+export const WsConnectListAdminTeamsResponse = Schema.Struct({
+  teams: Schema.Array(WsConnectTeam),
+});
+export type WsConnectListAdminTeamsResponse = typeof WsConnectListAdminTeamsResponse.Type;
+export const WsConnectTeamResponse = Schema.Struct({ team: WsConnectTeam });
+export type WsConnectTeamResponse = typeof WsConnectTeamResponse.Type;
+export const WsConnectListTeamMembersResponse = Schema.Struct({
+  members: Schema.Array(WsConnectTeamMember),
+});
+export type WsConnectListTeamMembersResponse = typeof WsConnectListTeamMembersResponse.Type;
+export const WsConnectTeamMemberResponse = Schema.Struct({ member: WsConnectTeamMember });
+export type WsConnectTeamMemberResponse = typeof WsConnectTeamMemberResponse.Type;
+
+export const WsConnectCreateTeamRequest = Schema.Struct({
+  name: WsConnectTeamName,
+  initialAdminUserId: Schema.optionalKey(WsConnectUserId),
+});
+export type WsConnectCreateTeamRequest = typeof WsConnectCreateTeamRequest.Type;
+
+export const WsConnectRenameTeamRequest = Schema.Struct({ name: WsConnectTeamName });
+export const WsConnectSetTeamArchiveRequest = Schema.Struct({ archived: Schema.Boolean });
+
+export const WsConnectPutTeamMemberRequest = Schema.Union([
+  Schema.Struct({
+    role: WsConnectTeamRole,
+    recovery: Schema.optionalKey(Schema.Literal(false)),
+  }),
+  Schema.Struct({
+    role: Schema.Literal("admin"),
+    recovery: Schema.Literal(true),
+  }),
+]);
+export type WsConnectPutTeamMemberRequest = typeof WsConnectPutTeamMemberRequest.Type;
+
 export const WsConnectErrorCode = Schema.Literals([
   "invalid_input",
   "request_too_large",
@@ -123,6 +202,10 @@ export const WsConnectErrorCode = Schema.Literals([
   "user_not_found",
   "username_taken",
   "admin_account_required",
+  "user_disabled",
+  "team_not_found",
+  "team_admin_required",
+  "last_team_admin",
   "rate_limited",
   "internal_error",
 ]);

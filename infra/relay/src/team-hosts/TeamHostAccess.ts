@@ -33,7 +33,7 @@ import {
   wsTeamHostEnrollmentTeams as enrollmentTeams,
   wsTeamHostGrants as grants,
 } from "../persistence/wsTeamHostSchema.ts";
-import { findActiveMembership, legacyTeam } from "../selfHosted/LegacyTeam.ts";
+import { legacyTeam, lockActiveLegacyMembership } from "../selfHosted/LegacyTeam.ts";
 import * as TeamHostAccounts from "./TeamHostAccounts.ts";
 import {
   TEAM_HOST_CHALLENGE_SECONDS,
@@ -219,7 +219,7 @@ const make = Effect.gen(function* () {
       eq(grants.accountId, accountId),
     );
   const findLegacyMembership = (userId: string) =>
-    findActiveMembership(db, userId).pipe(
+    lockActiveLegacyMembership(db, userId).pipe(
       Effect.map((membership) => (membership?.teamId === teamId ? membership : undefined)),
     );
 
@@ -239,8 +239,9 @@ const make = Effect.gen(function* () {
   const authenticate = Effect.fn("wsConnect.teamHosts.authenticate")(function* (
     bearer: Bearer,
     admin = false,
+    subjectId?: string,
   ) {
-    const session = yield* accounts.lockSession(bearer);
+    const session = yield* accounts.lockSession(bearer, subjectId);
     if (!session) return yield* denied("team_host_auth_invalid");
     yield* decisionTime(session);
     const membership = yield* findLegacyMembership(session.userId);
@@ -623,8 +624,8 @@ const make = Effect.gen(function* () {
       accountId: string,
       input: TeamHostPutGrantRequest,
     ) {
-      const admin = yield* authenticate(bearer, true);
-      const accountEnabled = yield* accounts.lockAccount(accountId);
+      const admin = yield* authenticate(bearer, true, accountId);
+      const accountEnabled = admin.subjectEnabled;
       if (accountEnabled === undefined) return yield* denied("team_host_not_found");
       if (input.enabled && (!accountEnabled || !(yield* findLegacyMembership(accountId)))) {
         return yield* denied("team_host_grant_required");

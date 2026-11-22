@@ -2,6 +2,7 @@ import { describe, expect, it } from "@effect/vitest";
 import {
   WS_CONNECT_AUTH_PATHS,
   WsConnectAuthResponse,
+  WsConnectTeamResponse,
   WsConnectUserResponse,
 } from "@t3tools/contracts/wsConnectAuth";
 import * as Deferred from "effect/Deferred";
@@ -82,6 +83,115 @@ const readAuth = (response: Response) =>
   Effect.promise(() => response.json()).pipe(Effect.flatMap(decodeAuth));
 
 describe("self-hosted HTTP routes", () => {
+  it.live("keeps installation authority separate from team membership and team authority", () =>
+    Effect.gen(function* () {
+      const { send } = yield* makeFixture();
+      const auth = yield* LocalAuth.LocalAuth;
+      const admin = yield* auth.login({
+        ...credentials,
+        password: Redacted.make(credentials.password),
+      });
+      const password = Redacted.make("test member passphrase");
+      const teamAdmin = yield* auth.createUser(admin.accessToken, {
+        username: "team-admin",
+        password,
+      });
+      const member = yield* auth.createUser(admin.accessToken, {
+        username: "team-member",
+        password,
+      });
+      const teamAdminSession = yield* auth.login({ username: teamAdmin.username, password });
+      const memberSession = yield* auth.login({ username: member.username, password });
+      const actors = {
+        installationAdmin: { authorization: `Bearer ${Redacted.value(admin.accessToken)}` },
+        teamAdmin: { authorization: `Bearer ${Redacted.value(teamAdminSession.accessToken)}` },
+        member: { authorization: `Bearer ${Redacted.value(memberSession.accessToken)}` },
+      };
+      const teams = "/v1/ws-connect/teams";
+      const adminTeams = "/v1/ws-connect/admin/teams";
+      expect((yield* send(teams)).status).toBe(401);
+      const created = yield* send(
+        adminTeams,
+        json({ name: "Research", initialAdminUserId: teamAdmin.userId }, actors.installationAdmin),
+      );
+      expect(created.status).toBe(201);
+      const read = (response: Response) => Effect.promise(() => response.json());
+      const { team } = yield* read(created).pipe(
+        Effect.flatMap(Schema.decodeUnknownEffect(WsConnectTeamResponse)),
+      );
+      const expectedTeam = {
+        id: expect.any(String),
+        name: "Research",
+        archivedAt: null,
+        legacyDefault: false,
+      };
+      expect(team).toEqual(expectedTeam);
+      const teamPath = `${teams}/${team.id}`;
+      const adminTeamPath = `${adminTeams}/${team.id}`;
+      const membersPath = `${teamPath}/members`;
+      const memberPath = `${membersPath}/${member.userId}`;
+      const putMember = (headers: Record<string, string>, role = "member", recovery = false) =>
+        send(memberPath, { ...json({ role, recovery }, headers), method: "PUT" });
+      expect((yield* putMember(actors.teamAdmin)).status).toBe(200);
+
+      const list = (headers: Record<string, string>, path: string) => send(path, { headers });
+      const rename = (headers: Record<string, string>) =>
+        send(teamPath, { ...json({ name: "Design" }, headers), method: "PATCH" });
+      const archive = (headers: Record<string, string>, archived: boolean) =>
+        send(adminTeamPath, { ...json({ archived }, headers), method: "PATCH" });
+      const removeMember = (headers: Record<string, string>) =>
+        send(memberPath, { headers, method: "DELETE" });
+
+      const matrix = [
+        {
+          operation: "list all teams",
+          run: (headers: Record<string, string>) => list(headers, adminTeams),
+          status: [200, 403, 403],
+        },
+        {
+          operation: "list roster",
+          run: (headers: Record<string, string>) => list(headers, membersPath),
+          status: [403, 200, 403],
+        },
+        { operation: "rename", run: rename, status: [403, 200, 403] },
+        { operation: "change roster", run: putMember, status: [403, 200, 403] },
+        { operation: "remove member", run: removeMember, status: [403, 204, 403] },
+        {
+          operation: "archive",
+          run: (headers: Record<string, string>) => archive(headers, true),
+          status: [200, 403, 403],
+        },
+      ];
+      for (const { operation, run, status } of matrix) {
+        const results = [];
+        for (const headers of Object.values(actors)) results.push((yield* run(headers)).status);
+        expect(results, operation).toEqual(status);
+      }
+
+      expect(yield* read(yield* list(actors.teamAdmin, teams))).toEqual({
+        teams: [
+          {
+            id: expect.any(String),
+            name: "Team",
+            archivedAt: null,
+            legacyDefault: true,
+            role: "member",
+          },
+        ],
+      });
+      expect((yield* putMember(actors.teamAdmin, "admin", true)).status).toBe(403);
+      expect((yield* putMember(actors.installationAdmin, "member", true)).status).toBe(400);
+      expect((yield* putMember(actors.installationAdmin, "admin", true)).status).toBe(200);
+      expect((yield* archive(actors.installationAdmin, false)).status).toBe(200);
+      expect(yield* read(yield* list(actors.member, teams))).toEqual({
+        teams: expect.arrayContaining([{ ...team, name: "Design", role: "admin" }]),
+      });
+      expect((yield* send(`${teams}/invalid/members`, { headers: actors.teamAdmin })).status).toBe(
+        400,
+      );
+    }).pipe(withDatabase),
+  );
+
   it.effect(
     "isolates login budgets by trusted source and leaves password mutations available",
     () =>

@@ -5,9 +5,9 @@ import * as Hex from "effect/encoding/Hex";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
-import type { SqlError } from "effect/sql/SqlError";
 
 import * as RelayDb from "../db.ts";
+import { lockAccounts } from "../selfHosted/AdminGuard.ts";
 
 export class TeamHostAccountLookupError extends Schema.TaggedError<
   TeamHostAccountLookupError,
@@ -23,59 +23,58 @@ export class TeamHostAccounts extends Context.Service<
   {
     readonly lockSession: (
       bearer: Redacted.Redacted<string>,
+      subjectId?: string,
     ) => Effect.Effect<
-      { readonly userId: string; readonly expiresAtEpochMs: number } | undefined,
+      | {
+          readonly userId: string;
+          readonly expiresAtEpochMs: number;
+          readonly subjectEnabled: boolean | undefined;
+        }
+      | undefined,
       TeamHostAccountLookupError
     >;
-    readonly lockAccount: (
-      userId: string,
-    ) => Effect.Effect<boolean | undefined, TeamHostAccountLookupError>;
   }
 >()("t3code-relay/team-hosts/TeamHostAccounts") {}
 
 const isLocalToken = /^[A-Za-z0-9_-]{43}$/u;
 const isLocalId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
-const lookupFailed = (cause: SqlError) => new TeamHostAccountLookupError({ cause });
+const lookupFailed = (cause: unknown) => new TeamHostAccountLookupError({ cause });
 
 const make = Effect.gen(function* () {
-  const { $client: sql } = yield* RelayDb.RelayDb;
-
-  const lockUser = Effect.fn("wsConnect.teamHosts.lockUser")(function* (userId: string) {
-    const [account] = yield* sql<{ readonly enabled: boolean }>`
-      SELECT enabled FROM ws_connect_users WHERE user_id = ${userId} FOR SHARE
-    `.pipe(Effect.mapError(lookupFailed));
-    return account;
-  });
+  const db = yield* RelayDb.RelayDb;
+  const sql = db.$client;
 
   const lockSession = Effect.fn("wsConnect.teamHosts.lockSession")(function* (
     bearer: Redacted.Redacted<string>,
+    subjectId?: string,
   ) {
     const token = Redacted.value(bearer);
     if (!isLocalToken.test(token)) return undefined;
     const digest = Hex.encode(sha256(new TextEncoder().encode(token)));
     const [candidate] = yield* sql<{ readonly userId: string }>`
       SELECT user_id AS "userId" FROM ws_connect_sessions WHERE token_digest = ${digest}
-    `.pipe(Effect.mapError(lookupFailed));
+    `;
     if (!candidate) return undefined;
 
     // LocalAuth locks the account before revoking sessions. Re-read after waiting for that lock.
-    const account = yield* lockUser(candidate.userId);
+    const ids =
+      subjectId !== undefined && isLocalId.test(subjectId)
+        ? [candidate.userId, subjectId]
+        : [candidate.userId];
+    const accounts = yield* lockAccounts(db, ids, "share");
+    const account = accounts.find(({ userId }) => userId === candidate.userId);
     if (!account?.enabled) return undefined;
     const [session] = yield* sql<{ readonly expiresAtEpochMs: number }>`
       SELECT (extract(epoch FROM expires_at) * 1000)::double precision AS "expiresAtEpochMs"
       FROM ws_connect_sessions
       WHERE token_digest = ${digest} AND user_id = ${candidate.userId}
       FOR SHARE
-    `.pipe(Effect.mapError(lookupFailed));
-    return session && { userId: candidate.userId, ...session };
-  });
+    `;
+    const subjectEnabled = accounts.find(({ userId }) => userId === subjectId)?.enabled;
+    return session && { userId: candidate.userId, ...session, subjectEnabled };
+  }, Effect.mapError(lookupFailed));
 
-  const lockAccount = Effect.fn("wsConnect.teamHosts.lockAccount")(function* (userId: string) {
-    if (!isLocalId.test(userId)) return undefined;
-    return (yield* lockUser(userId))?.enabled;
-  });
-
-  return TeamHostAccounts.of({ lockSession, lockAccount });
+  return TeamHostAccounts.of({ lockSession });
 });
 
 export const layer = Layer.effect(TeamHostAccounts, make);
