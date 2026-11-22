@@ -217,34 +217,113 @@ describe("chatMode", () => {
       });
     });
 
-    it("keeps Automatic on the first offering environment in catalog order even while it is connecting or offline", () => {
-      const envAConnecting = makeEnv(ENV_A, { connectionPhase: "connecting", serverConfig: null });
-      const envAOffline = makeEnv(ENV_A, { connectionPhase: "offline", serverConfig: null });
-      const envBReady = makeEnv(ENV_B);
-
-      expect(
-        resolvePrimaryChatEnvironment({
-          environments: [envAConnecting, envBReady],
-          configuredPrimaryChatEnvironmentId: null,
-          clientPrimaryEnvironmentId: null,
-        }),
-      ).toEqual({
+    it.each([
+      {
+        name: "uses the client primary even when another entry comes first",
+        first: makeEnv(ENV_B),
+        second: makeEnv(ENV_A),
+        clientPrimary: ENV_A,
+        expectedPrimary: ENV_A,
+        status: "ready",
+        alternatives: [ENV_B],
+      },
+      {
+        name: "uses the saved order when the client has no primary",
+        first: makeEnv(ENV_B),
+        second: makeEnv(ENV_A),
+        clientPrimary: null,
+        expectedPrimary: ENV_B,
+        status: "ready",
+        alternatives: [ENV_A],
+      },
+      {
+        name: "keeps the same candidate while connecting",
+        first: makeEnv(ENV_A, { connectionPhase: "connecting", serverConfig: null }),
+        second: makeEnv(ENV_B),
+        clientPrimary: null,
+        expectedPrimary: ENV_A,
+        status: "primary-unavailable",
+        reason: "connecting",
+        alternatives: [ENV_B],
+      },
+      {
+        name: "waits for a connected candidate's config",
+        first: makeEnv(ENV_A, { serverConfig: null }),
+        second: makeEnv(ENV_B),
+        clientPrimary: null,
+        expectedPrimary: ENV_A,
+        status: "primary-unavailable",
+        reason: "loading-config",
+        alternatives: [ENV_B],
+      },
+      {
+        name: "keeps a connected candidate whose config arrives without a scratch folder",
+        first: makeEnv(ENV_A, { scratchWorkspaceRoot: null }),
+        second: makeEnv(ENV_B),
+        clientPrimary: null,
+        expectedPrimary: ENV_A,
+        status: "primary-unavailable",
+        reason: "missing-scratch",
+        alternatives: [ENV_B],
+      },
+      {
+        name: "starts on the same candidate once its scratch folder is ready",
+        first: makeEnv(ENV_A),
+        second: makeEnv(ENV_B),
+        clientPrimary: null,
+        expectedPrimary: ENV_A,
+        status: "ready",
+        alternatives: [ENV_B],
+      },
+      {
+        name: "keeps a disabled but eligible first entry as the destination",
+        first: makeEnv(ENV_A, { isEnabled: false, serverConfig: null }),
+        second: makeEnv(ENV_B),
+        clientPrimary: null,
+        expectedPrimary: ENV_A,
         status: "primary-offline",
-        primary: envAConnecting,
-        alternatives: [envBReady],
-        isExplicit: false,
-      });
-
-      expect(
-        resolvePrimaryChatEnvironment({
-          environments: [envAOffline, envBReady],
+        alternatives: [ENV_B],
+      },
+      {
+        name: "skips an opt-out even when the config is temporarily missing",
+        first: { ...makeEnv(ENV_A, { serverConfig: null }), lastKnownOfferChat: false },
+        second: makeEnv(ENV_B),
+        clientPrimary: ENV_A,
+        expectedPrimary: ENV_B,
+        status: "ready",
+        alternatives: [],
+      },
+    ])(
+      "$name",
+      ({ first, second, clientPrimary, expectedPrimary, status, reason, alternatives }) => {
+        const result = resolvePrimaryChatEnvironment({
+          environments: [first, second],
           configuredPrimaryChatEnvironmentId: null,
-          clientPrimaryEnvironmentId: null,
-        }),
-      ).toEqual({
-        status: "primary-offline",
-        primary: envAOffline,
-        alternatives: [envBReady],
+          clientPrimaryEnvironmentId: clientPrimary,
+        });
+        expect(result.status).toBe(status);
+        if (reason !== undefined) expect(result).toHaveProperty("reason", reason);
+        expect(result.primary?.environmentId).toBe(expectedPrimary);
+        expect(result.alternatives.map((environment) => environment.environmentId)).toEqual(
+          alternatives,
+        );
+      },
+    );
+
+    it("reports an opt-out after Automatic chose its destination", () => {
+      const before = makeEnv(ENV_A);
+      const after = makeEnv(ENV_A, { offerChat: false });
+      const other = makeEnv(ENV_B);
+      const input = {
+        environments: [after, other],
+        configuredPrimaryChatEnvironmentId: null,
+        clientPrimaryEnvironmentId: null,
+        chosenPrimary: before,
+      };
+      expect(resolvePrimaryChatEnvironment(input)).toEqual({
+        status: "primary-chat-disabled",
+        primary: after,
+        alternatives: [other],
         isExplicit: false,
       });
     });

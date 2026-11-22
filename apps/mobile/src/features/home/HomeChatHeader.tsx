@@ -1,9 +1,10 @@
-import type {
-  ChatEnvironmentCandidate,
-  PrimaryChatEnvironmentResolution,
+import {
+  chatDestinationUnavailableTitle,
+  type ChatEnvironmentCandidate,
+  type PrimaryChatEnvironmentResolution,
 } from "@t3tools/client-runtime/state/chat-mode";
 import type { EnvironmentId, SidebarMode } from "@t3tools/contracts";
-import { useGT } from "gt-react-native";
+import { useGT, useMessages } from "gt-react-native";
 import { Pressable, View } from "react-native";
 
 import { SymbolView } from "../../components/ui/AppSymbol";
@@ -14,24 +15,17 @@ import { ListFilterMenu } from "../layout/workspace/ListFilterMenu";
 export function formatMobileChatEmptyDetail(
   resolution: PrimaryChatEnvironmentResolution,
   gt: ReturnType<typeof useGT>,
+  messages: ReturnType<typeof useMessages>,
 ): string {
   if (resolution.status === "ready") {
     return gt("Start a new chat on {environment}.", {
       environment: resolution.primary.label,
     });
   }
-  if (resolution.status === "primary-chat-disabled") {
-    return gt(
-      "{environment} no longer offers Chat. Tap New chat to choose another connected environment.",
-      { environment: resolution.primary.label },
-    );
+  if (resolution.status === "none") {
+    return gt("Connect an environment with Offer Chat enabled in Settings to start a chat.");
   }
-  if (resolution.status === "primary-offline") {
-    return gt("{environment} is offline. Tap New chat to choose another connected environment.", {
-      environment: resolution.primary.label,
-    });
-  }
-  return gt("Connect an environment with Offer Chat enabled in Settings to start a chat.");
+  return chatDestinationUnavailableTitle(resolution, messages);
 }
 
 export function HomeChatHeader(props: {
@@ -45,6 +39,7 @@ export function HomeChatHeader(props: {
   readonly onStartNewChat: () => void;
 }) {
   const gt = useGT();
+  const messages = useMessages();
   const primaryLabel =
     props.resolution.status === "ready"
       ? props.resolution.primary.label
@@ -52,7 +47,9 @@ export function HomeChatHeader(props: {
         ? gt("{environment} (Offer Chat off)", { environment: props.resolution.primary.label })
         : props.resolution.status === "primary-offline"
           ? gt("{environment} (offline)", { environment: props.resolution.primary.label })
-          : gt("No chat host");
+          : props.resolution.status === "primary-unavailable"
+            ? chatDestinationUnavailableTitle(props.resolution, messages)
+            : gt("No chat host");
   const resolution = props.resolution;
   const unavailableSavedPrimary =
     resolution.status === "primary-chat-disabled"
@@ -83,10 +80,7 @@ export function HomeChatHeader(props: {
             <ListFilterMenu
               label={primaryLabel}
               accessibilityLabel={gt("Primary chat environment")}
-              active={
-                props.resolution.status === "primary-offline" ||
-                props.resolution.status === "primary-chat-disabled"
-              }
+              active={props.resolution.status !== "ready" && props.resolution.status !== "none"}
               actions={[
                 {
                   id: "auto",

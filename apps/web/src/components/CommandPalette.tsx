@@ -1,3 +1,4 @@
+import { chatDestinationUnavailableTitle } from "@t3tools/client-runtime/state/chat-mode";
 import { openSessionImportDialog } from "./onboarding/sessionImportDialogState";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { decodeMsg, msg, T, useGT, useMessages, Var } from "gt-react";
@@ -1401,23 +1402,16 @@ function OpenCommandPaletteDialog(props: {
   }
 
   const newChatUnavailableTitle =
-    chatPrimaryResolution.status === "primary-chat-disabled"
-      ? gt("{environment} no longer offers Chat", {
-          environment: chatPrimaryResolution.primary.label,
-        })
-      : chatPrimaryResolution.status === "primary-offline"
-        ? gt("{environment} is offline", {
-            environment: chatPrimaryResolution.primary.label,
-          })
-        : gt("No environment offers Chat");
+    chatPrimaryResolution.status === "ready"
+      ? null
+      : chatDestinationUnavailableTitle(chatPrimaryResolution, m);
 
   const newChatAlternativeGroups: ReadonlyArray<CommandPaletteGroup> =
-    chatPrimaryResolution.status === "primary-offline" ||
-    chatPrimaryResolution.status === "primary-chat-disabled"
+    chatPrimaryResolution.status !== "none" && chatPrimaryResolution.status !== "ready"
       ? [
           {
             value: NEW_CHAT_ALTERNATIVES_GROUP,
-            label: newChatUnavailableTitle,
+            label: newChatUnavailableTitle ?? gt("New chat"),
             items: chatPrimaryResolution.alternatives.map((alternative) => ({
               kind: "action" as const,
               value: `action:new-chat:${alternative.environmentId}`,
@@ -1443,24 +1437,14 @@ function OpenCommandPaletteDialog(props: {
       ...(sidebarMode === "chat" ? { shortcutCommand: "chat.new" as const } : {}),
       run: () => startChatOnEnvironment(chatPrimaryResolution.primary.environmentId),
     });
-  } else if (
-    chatPrimaryResolution.status === "primary-offline" ||
-    chatPrimaryResolution.status === "primary-chat-disabled"
-  ) {
+  } else if (chatPrimaryResolution.status !== "none" && newChatUnavailableTitle !== null) {
     if (chatPrimaryResolution.alternatives.length > 0) {
       actionItems.push({
         kind: "submenu",
         value: "action:new-chat",
         searchTerms: ["new chat", "chat", "no project", "scratch", "ask"],
         title: gt("New chat"),
-        description:
-          chatPrimaryResolution.status === "primary-chat-disabled"
-            ? gt("{environment} no longer offers Chat. Choose another environment.", {
-                environment: chatPrimaryResolution.primary.label,
-              })
-            : gt("{environment} is offline. Choose another environment.", {
-                environment: chatPrimaryResolution.primary.label,
-              }),
+        description: newChatUnavailableTitle,
         icon: <MessageSquareIcon className={ITEM_ICON_CLASS} />,
         addonIcon: <MessageSquareIcon className={ADDON_ICON_CLASS} />,
         ...(sidebarMode === "chat" ? { shortcutCommand: "chat.new" as const } : {}),

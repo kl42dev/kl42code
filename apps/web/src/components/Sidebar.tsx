@@ -1195,7 +1195,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const showChatOfflinePrompt =
     chatOfflinePromptOpen &&
     (chatPrimaryResolution.status === "primary-offline" ||
-      chatPrimaryResolution.status === "primary-chat-disabled");
+      chatPrimaryResolution.status === "primary-chat-disabled" ||
+      chatPrimaryResolution.status === "primary-unavailable");
   const {
     projects,
     serverConfigs,
@@ -3570,7 +3571,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       }
       if (
         result.resolution.status === "primary-offline" ||
-        result.resolution.status === "primary-chat-disabled"
+        result.resolution.status === "primary-chat-disabled" ||
+        result.resolution.status === "primary-unavailable"
       ) {
         setChatOfflinePromptOpen(true);
       }

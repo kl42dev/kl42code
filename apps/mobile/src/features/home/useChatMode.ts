@@ -2,10 +2,10 @@ import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentConnectionPhase } from "@t3tools/client-runtime/connection";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import {
-  canStartChatOnEnvironment,
+  chatDestinationUnavailableTitle,
+  createLastKnownOfferChatByEnvironmentAtom,
   resolvePrimaryChatEnvironment,
   selectablePrimaryChatEnvironments,
-  serverConfigOffersChat,
   shouldShowChatEnvironmentBadge,
   type ChatEnvironmentCandidate,
   type ChatThreadClassificationContext,
@@ -21,6 +21,7 @@ import type { EnvironmentId, ServerConfig, SidebarMode } from "@t3tools/contract
 import { AsyncResult, Atom } from "effect/reactivity";
 import { msg } from "gt-react-native";
 
+import { environmentCatalog } from "../../connection/catalog";
 import * as Dialog from "../../components/ui/Dialog";
 import { m } from "../../i18n/messages";
 import { scopedProjectKey } from "../../lib/scopedEntities";
@@ -29,10 +30,15 @@ import { appAtomRegistry } from "../../state/atom-registry";
 import { useProjects, useServerConfigs } from "../../state/entities";
 import { mobilePreferencesAtom, saveMobilePreferences } from "../../state/preferences";
 import { projectEnvironment } from "../../state/projects";
-import { environmentServerConfigsAtom } from "../../state/server";
+import { environmentServerConfigsAtom, serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useWorkspaceEnvironments, workspaceConnections } from "../../state/workspace";
 import type { WorkspaceEnvironment } from "../../state/workspaceModel";
+
+const lastKnownOfferChatAtom = createLastKnownOfferChatByEnvironmentAtom({
+  catalogValueAtom: environmentCatalog.catalogValueAtom,
+  serverConfigValueAtom: serverEnvironment.configValueAtom,
+});
 
 function toConnectionPhase(
   connectionState: WorkspaceEnvironment["connectionState"],
@@ -47,6 +53,7 @@ function toConnectionPhase(
 function buildMobileChatEnvironmentCandidates(
   environments: ReadonlyArray<WorkspaceEnvironment>,
   serverConfigs: ReadonlyMap<EnvironmentId, ServerConfig>,
+  lastKnownOfferChat: ReadonlyMap<EnvironmentId, boolean>,
 ): ChatEnvironmentCandidate[] {
   return environments.map((environment) => ({
     environmentId: environment.environmentId,
@@ -56,6 +63,7 @@ function buildMobileChatEnvironmentCandidates(
       ? toConnectionPhase(environment.connectionState)
       : "offline",
     serverConfig: serverConfigs.get(environment.environmentId) ?? null,
+    lastKnownOfferChat: lastKnownOfferChat.get(environment.environmentId),
   }));
 }
 
@@ -99,13 +107,18 @@ export function useMobileChatEnvironments() {
   const workspaceEnvironments = useWorkspaceEnvironments();
   const serverConfigs = useServerConfigs();
   const projects = useProjects();
+  const lastKnownOfferChat = useAtomValue(lastKnownOfferChatAtom);
   const preferencesResult = useAtomValue(mobilePreferencesAtom);
   const savePreferences = useAtomCommand(saveMobilePreferences, { reportFailure: false });
   const primaryChatEnvironmentId = AsyncResult.isSuccess(preferencesResult)
     ? (preferencesResult.value.primaryChatEnvironmentId ?? null)
     : null;
 
-  const candidates = buildMobileChatEnvironmentCandidates(workspaceEnvironments, serverConfigs);
+  const candidates = buildMobileChatEnvironmentCandidates(
+    workspaceEnvironments,
+    serverConfigs,
+    lastKnownOfferChat,
+  );
   const selectable = selectablePrimaryChatEnvironments(candidates);
   const resolution = resolvePrimaryChatEnvironment({
     configuredPrimaryChatEnvironmentId: primaryChatEnvironmentId,
@@ -148,43 +161,6 @@ async function startMobileChatOnEnvironment(
   environmentId: EnvironmentId,
   openThreadRoute: (params: ReactNavigation.RootParamList["Thread"]) => void,
 ): Promise<boolean> {
-  const environments = appAtomRegistry.get(workspaceConnections.environmentsAtom);
-  const serverConfigs = appAtomRegistry.get(environmentServerConfigsAtom);
-  const liveEnvironment = environments.find((entry) => entry.environmentId === environmentId);
-  const liveConfig = serverConfigs.get(environmentId) ?? null;
-  const liveCandidate: ChatEnvironmentCandidate | null = liveEnvironment
-    ? {
-        environmentId: liveEnvironment.environmentId,
-        label: liveEnvironment.environmentLabel,
-        connectionPhase: liveEnvironment.isEnabled
-          ? toConnectionPhase(liveEnvironment.connectionState)
-          : "offline",
-        serverConfig: liveConfig,
-      }
-    : null;
-  if (!liveCandidate || !canStartChatOnEnvironment(liveCandidate)) {
-    if (
-      liveCandidate &&
-      liveCandidate.connectionPhase === "connected" &&
-      !serverConfigOffersChat(liveConfig)
-    ) {
-      Dialog.alert(
-        m(msg("{environment} no longer offers Chat", { environment: liveCandidate.label })),
-        m(msg("Offer Chat was turned off on this environment. Choose another environment.")),
-      );
-    } else if (liveCandidate) {
-      Dialog.alert(
-        m(msg("{environment} is offline", { environment: liveCandidate.label })),
-        m(msg("Connect this environment or choose another environment to start a chat.")),
-      );
-    } else {
-      Dialog.alert(
-        m(msg("Could not start a new chat")),
-        m(msg("This environment is no longer available.")),
-      );
-    }
-    return false;
-  }
   const result = await runAtomCommand(
     appAtomRegistry,
     projectEnvironment.openScratch,
@@ -215,16 +191,23 @@ async function startMobileChatOnEnvironment(
   return true;
 }
 
-function resolveCurrentMobileChatResolution(): PrimaryChatEnvironmentResolution {
+function resolveCurrentMobileChatResolution(
+  chosenPrimary: ChatEnvironmentCandidate | null,
+): PrimaryChatEnvironmentResolution {
   const preferencesResult = appAtomRegistry.get(mobilePreferencesAtom);
   const preferredEnvironmentId = AsyncResult.isSuccess(preferencesResult)
     ? (preferencesResult.value.primaryChatEnvironmentId ?? null)
     : null;
   const environments = appAtomRegistry.get(workspaceConnections.environmentsAtom);
   const serverConfigs = appAtomRegistry.get(environmentServerConfigsAtom);
-  const candidates = buildMobileChatEnvironmentCandidates(environments, serverConfigs);
+  const candidates = buildMobileChatEnvironmentCandidates(
+    environments,
+    serverConfigs,
+    appAtomRegistry.get(lastKnownOfferChatAtom),
+  );
   return resolvePrimaryChatEnvironment({
     configuredPrimaryChatEnvironmentId: preferredEnvironmentId,
+    chosenPrimary,
     clientPrimaryEnvironmentId: null,
     environments: candidates,
   });
@@ -232,59 +215,36 @@ function resolveCurrentMobileChatResolution(): PrimaryChatEnvironmentResolution 
 
 export function triggerMobileNewChat(
   openThreadRoute: (params: ReactNavigation.RootParamList["Thread"]) => void,
-  resolution: PrimaryChatEnvironmentResolution = resolveCurrentMobileChatResolution(),
+  displayedResolution?: PrimaryChatEnvironmentResolution,
 ): void {
-  if (resolution.status === "ready") {
-    void startMobileChatOnEnvironment(resolution.primary.environmentId, openThreadRoute);
-    return;
-  }
-  if (resolution.status === "primary-offline" || resolution.status === "primary-chat-disabled") {
-    const isChatDisabled = resolution.status === "primary-chat-disabled";
-    const title = isChatDisabled
-      ? m(msg("{environment} no longer offers Chat", { environment: resolution.primary.label }))
-      : m(msg("{environment} is offline", { environment: resolution.primary.label }));
-    if (resolution.alternatives.length > 0) {
+  const chooseDestination = (chosenPrimary: ChatEnvironmentCandidate | null) => {
+    const resolution = resolveCurrentMobileChatResolution(chosenPrimary);
+    if (resolution.status === "ready") {
+      void startMobileChatOnEnvironment(resolution.primary.environmentId, openThreadRoute);
+      return;
+    }
+
+    const title = chatDestinationUnavailableTitle(resolution, m);
+    if (resolution.status === "none") {
+      Dialog.alert(
+        title,
+        m(msg("Connect an environment with Offer Chat enabled in Settings to start a chat.")),
+      );
+    } else if (resolution.alternatives.length > 0) {
       Dialog.choose({
         title,
-        message: isChatDisabled
-          ? m(
-              msg(
-                "Offer Chat was turned off on your primary chat environment. Choose another connected environment to start this chat, or change your primary in Settings.",
-              ),
-            )
-          : m(
-              msg(
-                "Your primary chat environment is offline. Choose another connected environment to start this chat, or reconnect it.",
-              ),
-            ),
+        message: m(msg("Choose another connected environment to start a chat.")),
         options: resolution.alternatives.map((alternative) => ({
           id: String(alternative.environmentId),
           label: m(msg("Start on {environment}", { environment: alternative.label })),
-          onSelect: () =>
-            void startMobileChatOnEnvironment(alternative.environmentId, openThreadRoute),
+          onSelect: () => chooseDestination(alternative),
         })),
         cancelText: m(msg("Cancel")),
       });
     } else {
-      Dialog.alert(
-        title,
-        isChatDisabled
-          ? m(
-              msg(
-                "Offer Chat was turned off on your primary chat environment and no other connected environment offers Chat.",
-              ),
-            )
-          : m(
-              msg(
-                "Your primary chat environment is offline and no other connected environment offers Chat.",
-              ),
-            ),
-      );
+      Dialog.alert(title, m(msg("No other environment offering Chat is connected.")));
     }
-    return;
-  }
-  Dialog.alert(
-    m(msg("No environment offers Chat")),
-    m(msg("Connect an environment with Offer Chat enabled in Settings to start a chat.")),
-  );
+  };
+
+  chooseDestination(displayedResolution?.primary ?? null);
 }

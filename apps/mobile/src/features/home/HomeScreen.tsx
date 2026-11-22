@@ -826,7 +826,7 @@ function HomeThreadList(props: HomeScreenProps) {
     </>
   );
 
-  const chatEmptyDetail = formatMobileChatEmptyDetail(props.chatEnvironments.resolution, gt);
+  const chatEmptyDetail = formatMobileChatEmptyDetail(props.chatEnvironments.resolution, gt, m);
 
   const v2ListEmpty =
     hasSearchQuery && threadSearch.isPending ? (

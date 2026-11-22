@@ -700,7 +700,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
                     ? gt("No matching chats")
                     : gt("No matching threads")
               : isChatMode
-                ? formatMobileChatEmptyDetail(chatEnvironments.resolution, gt)
+                ? formatMobileChatEmptyDetail(chatEnvironments.resolution, gt, messages)
                 : selectedProjectScope !== null
                   ? gt("No threads in {project}", { project: selectedProjectScope.title })
                   : gt("No threads yet")}

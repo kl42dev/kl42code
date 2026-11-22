@@ -95,12 +95,14 @@ describe("new thread commands", () => {
       {
         environmentId: envPrimary,
         label: "Primary",
+        entry: { enabled: true },
         connection: { phase: "offline", error: null, traceId: null },
         serverConfig: null,
       } as unknown as environmentsState.EnvironmentPresentation,
       {
         environmentId: envOther,
         label: "Other",
+        entry: { enabled: true },
         connection: { phase: "connected", error: null, traceId: null },
         serverConfig: {
           scratchWorkspaceRoot: "/scratch",

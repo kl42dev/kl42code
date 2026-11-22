@@ -1,10 +1,11 @@
+import { chatDestinationUnavailableTitle } from "@t3tools/client-runtime/state/chat-mode";
 import {
   resolveEnvironmentMachineKind,
   type EnvironmentId,
   type EnvironmentMachineKind,
 } from "@t3tools/contracts";
 import type { PrimaryChatEnvironmentResolution } from "@t3tools/client-runtime/state/chat-mode";
-import { useGT } from "gt-react";
+import { useGT, useMessages } from "gt-react";
 import {
   AlertCircleIcon,
   CheckIcon,
@@ -81,12 +82,17 @@ export function SidebarChatHeader({
   onClearSearch,
 }: SidebarChatHeaderProps) {
   const gt = useGT();
+  const messages = useMessages();
   const resultsVisible = isSearching && searchResultCount > 0;
   const activeResultExists = resultsVisible && activeSearchResultIndex < searchResultCount;
   const primary = primaryResolution.primary;
   const primaryOffline = primaryResolution.status === "primary-offline";
   const primaryChatDisabled = primaryResolution.status === "primary-chat-disabled";
-  const primaryUnavailable = primaryOffline || primaryChatDisabled;
+  const primaryUnavailable =
+    primaryResolution.status !== "ready" && primaryResolution.status !== "none";
+  const unavailableTitle = primaryUnavailable
+    ? chatDestinationUnavailableTitle(primaryResolution, messages)
+    : null;
   const noChatEnvironments = primaryResolution.status === "none";
   const selectedMenuValue =
     configuredPrimaryChatEnvironmentId !== null &&
@@ -144,15 +150,10 @@ export function SidebarChatHeader({
             tooltip={
               noChatEnvironments
                 ? gt("No connected environment offers Chat")
-                : primaryChatDisabled && primary
-                  ? gt("New chat ({environment} no longer offers Chat)", {
-                      environment: primary.label,
-                    })
-                  : primaryOffline && primary
-                    ? gt("New chat ({environment} is offline)", { environment: primary.label })
-                    : primary
-                      ? gt("New chat on {environment}", { environment: primary.label })
-                      : gt("New chat")
+                : (unavailableTitle ??
+                  (primary
+                    ? gt("New chat on {environment}", { environment: primary.label })
+                    : gt("New chat")))
             }
             disabled={noChatEnvironments}
             onClick={onNewChat}
@@ -278,7 +279,8 @@ export function SidebarChatHeader({
 
       {offlinePromptOpen &&
       (primaryResolution.status === "primary-offline" ||
-        primaryResolution.status === "primary-chat-disabled") ? (
+        primaryResolution.status === "primary-chat-disabled" ||
+        primaryResolution.status === "primary-unavailable") ? (
         <div
           role="alert"
           className="mx-1 flex flex-col gap-2 rounded-md border border-border bg-card p-2.5 text-xs"
@@ -297,14 +299,16 @@ export function SidebarChatHeader({
                         "{environment} no longer offers Chat and no other environment offering Chat is connected.",
                         { environment: primaryResolution.primary.label },
                       )
-                  : primaryResolution.alternatives.length > 0
-                    ? gt("{environment} is offline. Start a new chat on another environment:", {
-                        environment: primaryResolution.primary.label,
-                      })
-                    : gt(
-                        "{environment} is offline and no other environment offering Chat is connected.",
-                        { environment: primaryResolution.primary.label },
-                      )}
+                  : primaryResolution.status === "primary-unavailable"
+                    ? unavailableTitle
+                    : primaryResolution.alternatives.length > 0
+                      ? gt("{environment} is offline. Start a new chat on another environment:", {
+                          environment: primaryResolution.primary.label,
+                        })
+                      : gt(
+                          "{environment} is offline and no other environment offering Chat is connected.",
+                          { environment: primaryResolution.primary.label },
+                        )}
               </p>
             </div>
             <Button

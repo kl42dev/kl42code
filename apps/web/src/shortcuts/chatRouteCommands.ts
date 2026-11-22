@@ -1,5 +1,6 @@
 import { AuthPreviewOperateScope, type EnvironmentId } from "@t3tools/contracts";
 import type { AnyRouter } from "@tanstack/react-router";
+import { chatDestinationUnavailableTitle } from "@t3tools/client-runtime/state/chat-mode";
 import { msg } from "gt-react";
 
 import { stackedThreadToast, toastManager } from "~/components/ui/toast";
@@ -121,7 +122,7 @@ export function installChatRouteCommands(router: AnyRouter): () => void {
       void scratch.startScratchThread(resolution.primary.environmentId);
       return;
     }
-    if (resolution.status === "primary-offline" || resolution.status === "primary-chat-disabled") {
+    if (resolution.status !== "none") {
       if (resolution.alternatives.length > 0) {
         openCommandPalette({ open: "new-chat" });
         return;
@@ -129,14 +130,7 @@ export function installChatRouteCommands(router: AnyRouter): () => void {
       toastManager.add(
         stackedThreadToast({
           type: "warning",
-          title:
-            resolution.status === "primary-chat-disabled"
-              ? m(
-                  msg("{environment} no longer offers Chat", {
-                    environment: resolution.primary.label,
-                  }),
-                )
-              : m(msg("{environment} is offline", { environment: resolution.primary.label })),
+          title: chatDestinationUnavailableTitle(resolution, m),
           description: m(msg("No other environment offering Chat is connected.")),
         }),
       );

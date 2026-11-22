@@ -1,17 +1,17 @@
+import { useAtomValue } from "@effect/atom-react";
 import { useEffect, useRef, useSyncExternalStore } from "react";
 import {
-  canStartChatOnEnvironment,
+  chatDestinationUnavailableTitle,
+  createLastKnownOfferChatByEnvironmentAtom,
   nextSidebarRouteSyncDecision,
   resolvePrimaryChatEnvironment,
   selectablePrimaryChatEnvironments,
-  serverConfigOffersChat,
   shouldShowChatEnvironmentBadge,
   type ChatEnvironmentCandidate,
   type PrimaryChatEnvironmentResolution,
   type SidebarRouteSyncState,
 } from "@t3tools/client-runtime/state/chat-mode";
 import type { EnvironmentId, SidebarMode } from "@t3tools/contracts";
-import { msg } from "gt-react";
 
 import { stackedThreadToast, toastManager } from "~/components/ui/toast";
 import { m } from "~/i18n/messages";
@@ -26,12 +26,18 @@ import {
 import { useScratchProject } from "./useScratchProject";
 import {
   type EnvironmentPresentation,
-  readEnvironment,
   readEnvironments,
-  readPrimaryEnvironmentId,
   useEnvironments,
-  usePrimaryEnvironmentId,
 } from "../state/environments";
+import { environmentCatalog } from "../connection/catalog";
+import { appAtomRegistry } from "../rpc/atomRegistry";
+import { localEnvironmentIdAtom } from "../state/primaryEnvironment";
+import { serverEnvironment } from "../state/server";
+
+const lastKnownOfferChatAtom = createLastKnownOfferChatByEnvironmentAtom({
+  catalogValueAtom: environmentCatalog.catalogValueAtom,
+  serverConfigValueAtom: serverEnvironment.configValueAtom,
+});
 
 export interface WebChatEnvironmentCandidate extends ChatEnvironmentCandidate {
   readonly presentation: EnvironmentPresentation;
@@ -132,23 +138,27 @@ export function useSyncSidebarModeForRoute(
 
 function buildChatEnvironmentCandidates(
   environments: ReadonlyArray<EnvironmentPresentation>,
+  lastKnownOfferChat: ReadonlyMap<EnvironmentId, boolean>,
 ): WebChatEnvironmentCandidate[] {
   return environments.map((presentation) => ({
     environmentId: presentation.environmentId,
     label: presentation.label,
     connectionPhase: presentation.connection.phase,
+    isEnabled: presentation.entry.enabled,
     serverConfig: presentation.serverConfig,
+    lastKnownOfferChat: lastKnownOfferChat.get(presentation.environmentId),
     presentation,
   }));
 }
 
 export function useChatEnvironments() {
   const { environments } = useEnvironments();
-  const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const primaryEnvironmentId = useAtomValue(localEnvironmentIdAtom);
+  const lastKnownOfferChat = useAtomValue(lastKnownOfferChatAtom);
   const configuredPrimaryChatEnvironmentId = useClientSettings(
     (settings) => settings.primaryChatEnvironmentId,
   );
-  const candidates = buildChatEnvironmentCandidates(environments);
+  const candidates = buildChatEnvironmentCandidates(environments, lastKnownOfferChat);
   const primaryResolution = resolvePrimaryChatEnvironment({
     environments: candidates,
     configuredPrimaryChatEnvironmentId,
@@ -169,12 +179,18 @@ export function useChatEnvironments() {
   };
 }
 
-export function resolveCurrentWebChatEnvironment(): PrimaryChatEnvironmentResolution<WebChatEnvironmentCandidate> {
-  const candidates = buildChatEnvironmentCandidates(readEnvironments());
+export function resolveCurrentWebChatEnvironment(
+  chosenPrimary: WebChatEnvironmentCandidate | null = null,
+): PrimaryChatEnvironmentResolution<WebChatEnvironmentCandidate> {
+  const candidates = buildChatEnvironmentCandidates(
+    readEnvironments(),
+    appAtomRegistry.get(lastKnownOfferChatAtom),
+  );
   return resolvePrimaryChatEnvironment({
     environments: candidates,
     configuredPrimaryChatEnvironmentId: getClientSettings().primaryChatEnvironmentId,
-    clientPrimaryEnvironmentId: readPrimaryEnvironmentId(),
+    clientPrimaryEnvironmentId: appAtomRegistry.get(localEnvironmentIdAtom),
+    chosenPrimary,
   });
 }
 
@@ -184,7 +200,13 @@ export type NewChatRequestResult =
       readonly started: false;
       readonly resolution: Extract<
         PrimaryChatEnvironmentResolution<WebChatEnvironmentCandidate>,
-        { readonly status: "primary-offline" | "primary-chat-disabled" | "none" }
+        {
+          readonly status:
+            | "primary-offline"
+            | "primary-chat-disabled"
+            | "primary-unavailable"
+            | "none";
+        }
       >;
     };
 
@@ -193,41 +215,18 @@ export function useStartChat() {
   const { startScratchThread } = useScratchProject();
 
   const startChatOnEnvironment = async (environmentId: EnvironmentId) => {
-    const live = readEnvironment(environmentId);
-    const liveCandidate = live
-      ? {
-          environmentId: live.environmentId,
-          label: live.label,
-          connectionPhase: live.connection.phase,
-          serverConfig: live.serverConfig,
-        }
-      : chatEnvironments.candidates.find((entry) => entry.environmentId === environmentId);
-    if (!liveCandidate || !canStartChatOnEnvironment(liveCandidate)) {
-      if (
-        liveCandidate &&
-        liveCandidate.connectionPhase === "connected" &&
-        !serverConfigOffersChat(liveCandidate.serverConfig)
-      ) {
-        toastManager.add(
-          stackedThreadToast({
-            type: "warning",
-            title: m(
-              msg("{environment} no longer offers Chat", { environment: liveCandidate.label }),
-            ),
-            description: m(msg("Offer Chat was turned off on this environment.")),
-          }),
-        );
-      } else {
-        toastManager.add(
-          stackedThreadToast({
-            type: "warning",
-            title: liveCandidate
-              ? m(msg("{environment} is offline", { environment: liveCandidate.label }))
-              : m(msg("Environment unavailable")),
-            description: m(msg("Connect this environment or choose another one to start a chat.")),
-          }),
-        );
-      }
+    const chosen = chatEnvironments.candidates.find(
+      (entry) => entry.environmentId === environmentId,
+    );
+    if (!chosen) return;
+    const resolution = resolveCurrentWebChatEnvironment(chosen);
+    if (resolution.status !== "ready") {
+      toastManager.add(
+        stackedThreadToast({
+          type: "warning",
+          title: chatDestinationUnavailableTitle(resolution, m),
+        }),
+      );
       return;
     }
     setWindowSidebarMode("chat");
@@ -235,12 +234,12 @@ export function useStartChat() {
   };
 
   const requestNewChat = async (): Promise<NewChatRequestResult> => {
-    const { primaryResolution } = chatEnvironments;
-    if (primaryResolution.status === "ready") {
-      await startChatOnEnvironment(primaryResolution.primary.environmentId);
-      return { started: true };
-    }
-    return { started: false, resolution: primaryResolution };
+    const resolution = resolveCurrentWebChatEnvironment(chatEnvironments.primaryResolution.primary);
+    if (resolution.status !== "ready") return { started: false, resolution };
+
+    setWindowSidebarMode("chat");
+    await startScratchThread(resolution.primary.environmentId);
+    return { started: true };
   };
 
   return {
