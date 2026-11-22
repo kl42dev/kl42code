@@ -25,6 +25,8 @@ import * as Semaphore from "effect/Semaphore";
 
 import * as RelayDb from "../db.ts";
 import { wsConnectSessions, wsConnectUsers } from "../persistence/wsConnectAuthSchema.ts";
+import { wsConnectTeamMembers, wsConnectTeams } from "../persistence/wsConnectTeamSchema.ts";
+import { activeLegacyTeam } from "./LegacyTeam.ts";
 
 export class LocalAuthError extends Schema.TaggedError<LocalAuthError>()("LocalAuthError", {
   code: Schema.Union([WsConnectErrorCode, Schema.Literal("bootstrap_already_completed")]),
@@ -272,6 +274,22 @@ const make = Effect.gen(function* () {
   const revokeSessions = (id: string) =>
     db.delete(wsConnectSessions).where(eq(wsConnectSessions.userId, id));
 
+  const joinLegacyTeam = Effect.fn("wsConnect.auth.joinLegacyTeam")(function* (
+    account: Pick<WsConnectAccount, "userId" | "role">,
+  ) {
+    const [team] = yield* db
+      .select({ id: wsConnectTeams.id })
+      .from(wsConnectTeams)
+      .where(activeLegacyTeam)
+      .for("share");
+    if (!team) return false;
+    yield* db
+      .insert(wsConnectTeamMembers)
+      .values({ teamId: team.id, userId: account.userId, role: account.role })
+      .onConflictDoNothing();
+    return true;
+  });
+
   const issueSession = Effect.fn("wsConnect.auth.issueSession")(function* (
     account: WsConnectAccount,
   ) {
@@ -299,18 +317,28 @@ const make = Effect.gen(function* () {
       return yield* new LocalAuthError({ code: "invalid_input" });
     }
     const passwordHash = yield* withPasswordAttempt("bootstrap", hashPassword(input.password));
-    const [account] = yield* db
-      .insert(wsConnectUsers)
-      .values({
-        userId: NodeCrypto.randomUUID(),
-        username: input.username,
-        role: "admin",
-        passwordHash,
-      })
-      .onConflictDoNothing()
-      .returning(accountColumns);
-    if (!account) return yield* new LocalAuthError({ code: "bootstrap_already_completed" });
-    return account;
+    return yield* db.$client.withTransaction(
+      Effect.gen(function* () {
+        const [account] = yield* db
+          .insert(wsConnectUsers)
+          .values({
+            userId: NodeCrypto.randomUUID(),
+            username: input.username,
+            role: "admin",
+            passwordHash,
+          })
+          .onConflictDoNothing()
+          .returning(accountColumns);
+        if (!account) return yield* new LocalAuthError({ code: "bootstrap_already_completed" });
+        if (!(yield* joinLegacyTeam(account))) {
+          return yield* new LocalAuthSystemError({
+            operation: "bootstrapAdmin",
+            cause: "missing active legacy team",
+          });
+        }
+        return account;
+      }),
+    );
   }, persisted("bootstrapAdmin"));
 
   const login = Effect.fn("wsConnect.auth.login")(
@@ -430,6 +458,7 @@ const make = Effect.gen(function* () {
           .onConflictDoNothing({ target: wsConnectUsers.username })
           .returning(userColumns);
         if (!user) return yield* new LocalAuthError({ code: "username_taken" });
+        yield* joinLegacyTeam(user);
         return user;
       }),
     );
@@ -468,9 +497,10 @@ const make = Effect.gen(function* () {
       admin,
       Effect.gen(function* () {
         const account = yield* lockMember(id);
+        const joined = enable && account.legacyTeamJoinOnEnable && (yield* joinLegacyTeam(account));
         yield* db
           .update(wsConnectUsers)
-          .set({ enabled: enable })
+          .set({ enabled: enable, ...(joined ? { legacyTeamJoinOnEnable: false } : {}) })
           .where(eq(wsConnectUsers.userId, id));
         if (!enable) yield* revokeSessions(id);
         return { ...accountView(account), enabled: enable };

@@ -25,6 +25,7 @@ import {
 } from "drizzle-orm/pg-core";
 
 export { wsConnectSessions, wsConnectUsers } from "./wsConnectAuthSchema.ts";
+export { wsConnectTeamMembers, wsConnectTeams } from "./wsConnectTeamSchema.ts";
 
 export const relayMobileDevices = pgTable(
   "relay_mobile_devices",
@@ -295,4 +296,8 @@ export const relayRegistryPlacements = pgTable(
   ],
 );
 
-export { wsTeamHostEnrollments, wsTeamHostGrants, wsTeamHostTeam } from "./wsTeamHostSchema.ts";
+export {
+  wsTeamHostEnrollments,
+  wsTeamHostEnrollmentTeams,
+  wsTeamHostGrants,
+} from "./wsTeamHostSchema.ts";

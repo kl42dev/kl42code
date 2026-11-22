@@ -14,7 +14,7 @@ import {
   type TeamHostStartEnrollmentResponse,
 } from "@t3tools/contracts/teamHostRelay";
 import { DPOP_MAX_CLOCK_SKEW_SECONDS, verifyDpopProof } from "@t3tools/shared/dpop";
-import { and, asc, eq } from "drizzle-orm";
+import { and, asc, eq, exists, ne } from "drizzle-orm";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -27,11 +27,13 @@ import * as Schema from "effect/Schema";
 
 import * as DpopProofs from "../auth/DpopProofs.ts";
 import * as RelayDb from "../db.ts";
+import { wsConnectTeams } from "../persistence/wsConnectTeamSchema.ts";
 import {
   wsTeamHostEnrollments as enrollments,
+  wsTeamHostEnrollmentTeams as enrollmentTeams,
   wsTeamHostGrants as grants,
-  wsTeamHostTeam,
 } from "../persistence/wsTeamHostSchema.ts";
+import { findActiveMembership, legacyTeam } from "../selfHosted/LegacyTeam.ts";
 import * as TeamHostAccounts from "./TeamHostAccounts.ts";
 import {
   TEAM_HOST_CHALLENGE_SECONDS,
@@ -156,7 +158,12 @@ const toEnrollmentRecord = (row: EnrollmentRow): TeamHostEnrollmentRecord => ({
 });
 
 const toGrant = (row: GrantRow): TeamHostGrant => ({
-  ...row,
+  enrollmentId: row.enrollmentId,
+  accountId: row.accountId,
+  grantId: row.grantId,
+  version: row.version,
+  enabled: row.enabled,
+  profile: row.profile,
   permissions: TEAM_HOST_RELAY_PERMISSIONS[row.profile],
 });
 
@@ -174,8 +181,9 @@ const decisionTime = Effect.fn("wsConnect.teamHosts.decisionTime")(function* (se
 const loadTeam = Effect.fn("wsConnect.teamHosts.loadTeam")(function* () {
   const db = yield* RelayDb.RelayDb;
   const [team] = yield* db
-    .select({ teamId: wsTeamHostTeam.teamId })
-    .from(wsTeamHostTeam)
+    .select({ teamId: wsConnectTeams.id })
+    .from(wsConnectTeams)
+    .where(legacyTeam)
     .pipe(persisted("load-team"));
   if (!team)
     return yield* new TeamHostSystemError({ operation: "load-team", cause: "missing team" });
@@ -190,6 +198,43 @@ const make = Effect.gen(function* () {
   const proofs = yield* DpopProofs.DpopProofReplay;
   const random = yield* SecureRandom.SecureRandom;
   const teamId = yield* loadTeam();
+  const legacyEnrollment = and(
+    eq(enrollments.anchorTeamId, teamId),
+    exists(
+      db
+        .select({ enrollmentId: enrollmentTeams.enrollmentId })
+        .from(enrollmentTeams)
+        .where(
+          and(
+            eq(enrollmentTeams.enrollmentId, enrollments.enrollmentId),
+            eq(enrollmentTeams.teamId, teamId),
+          ),
+        ),
+    ),
+  );
+  const grantKey = (enrollmentId: string, accountId: string) =>
+    and(
+      eq(grants.enrollmentId, enrollmentId),
+      eq(grants.teamId, teamId),
+      eq(grants.accountId, accountId),
+    );
+  const isLegacyMember = (userId: string) =>
+    findActiveMembership(db, userId).pipe(
+      Effect.map((membership) => membership?.teamId === teamId),
+    );
+
+  const hasAdditionalTeamLinks = Effect.fn("wsConnect.teamHosts.hasAdditionalTeamLinks")(function* (
+    enrollmentId: string,
+  ) {
+    const [otherLink] = yield* db
+      .select({ teamId: enrollmentTeams.teamId })
+      .from(enrollmentTeams)
+      .where(
+        and(eq(enrollmentTeams.enrollmentId, enrollmentId), ne(enrollmentTeams.teamId, teamId)),
+      )
+      .limit(1);
+    return otherLink !== undefined;
+  });
 
   const authenticate = Effect.fn("wsConnect.teamHosts.authenticate")(function* (
     bearer: Bearer,
@@ -199,7 +244,9 @@ const make = Effect.gen(function* () {
     if (!session) return yield* denied("team_host_auth_invalid");
     yield* decisionTime(session);
     if (admin && session.role !== "admin") return yield* denied("team_host_admin_required");
-    return session;
+    const member = yield* isLegacyMember(session.userId);
+    if (admin && !member) return yield* denied("team_host_admin_required");
+    return { ...session, member };
   });
 
   const hasCurrentSigningKey = (row: EnrollmentRow) =>
@@ -212,7 +259,7 @@ const make = Effect.gen(function* () {
     const [row] = yield* db
       .select()
       .from(enrollments)
-      .where(eq(enrollments.enrollmentId, enrollmentId))
+      .where(and(legacyEnrollment, eq(enrollments.enrollmentId, enrollmentId)))
       .for(lock);
     return row;
   });
@@ -220,6 +267,7 @@ const make = Effect.gen(function* () {
   const listHosts = Effect.fn("wsConnect.teamHosts.listHosts")(
     function* (bearer: Bearer) {
       const session = yield* authenticate(bearer);
+      if (!session.member) return { teamId, hosts: [] };
       const rows = yield* db
         .select({
           environmentId: enrollments.environmentId,
@@ -230,6 +278,8 @@ const make = Effect.gen(function* () {
         .innerJoin(enrollments, eq(enrollments.enrollmentId, grants.enrollmentId))
         .where(
           and(
+            legacyEnrollment,
+            eq(grants.teamId, teamId),
             eq(grants.accountId, session.userId),
             eq(grants.enabled, true),
             eq(enrollments.current, true),
@@ -296,13 +346,14 @@ const make = Effect.gen(function* () {
         hasCurrentSigningKey(row)
           ? row.enrollment
           : null;
-      const [grant] = enrollment
-        ? yield* db
-            .select()
-            .from(grants)
-            .where(and(eq(grants.enrollmentId, enrollmentId), eq(grants.accountId, session.userId)))
-            .for("share")
-        : [];
+      const [grant] =
+        enrollment && session.member
+          ? yield* db
+              .select()
+              .from(grants)
+              .where(grantKey(enrollmentId, session.userId))
+              .for("share")
+          : [];
 
       const consumed = yield* proofs.consume({
         thumbprint: verified.thumbprint,
@@ -356,7 +407,7 @@ const make = Effect.gen(function* () {
       const rows = yield* db
         .select()
         .from(enrollments)
-        .where(eq(enrollments.current, true))
+        .where(and(legacyEnrollment, eq(enrollments.current, true)))
         .orderBy(asc(enrollments.environmentId));
       yield* decisionTime(admin);
       return { teamId, enrollments: rows.map(toEnrollmentRecord) };
@@ -374,12 +425,21 @@ const make = Effect.gen(function* () {
       const [current] = yield* db
         .select()
         .from(enrollments)
-        .where(and(eq(enrollments.environmentId, environmentId), eq(enrollments.current, true)))
+        .where(
+          and(
+            legacyEnrollment,
+            eq(enrollments.environmentId, environmentId),
+            eq(enrollments.current, true),
+          ),
+        )
         .for("update");
       if ((current?.revision ?? 0) !== expectedRevision || current?.status === "active") {
         return yield* denied("team_host_conflict");
       }
       if (current) {
+        if (yield* hasAdditionalTeamLinks(current.enrollmentId)) {
+          return yield* denied("team_host_conflict");
+        }
         yield* db
           .update(enrollments)
           .set({ current: false, status: "disabled" })
@@ -396,6 +456,7 @@ const make = Effect.gen(function* () {
         .values({
           enrollmentId,
           environmentId,
+          anchorTeamId: teamId,
           revision,
           current: true,
           status: "pending",
@@ -409,6 +470,7 @@ const make = Effect.gen(function* () {
         .onConflictDoNothing()
         .returning({ enrollmentId: enrollments.enrollmentId });
       if (created.length === 0) return yield* denied("team_host_conflict");
+      yield* db.insert(enrollmentTeams).values({ enrollmentId, teamId });
 
       const challenge = yield* signing.signChallenge({
         iss: signing.issuer,
@@ -478,7 +540,7 @@ const make = Effect.gen(function* () {
       if (
         proof.sub !== row.environmentId ||
         proof.environmentId !== row.environmentId ||
-        proof.teamId !== teamId ||
+        proof.teamId !== row.anchorTeamId ||
         proof.enrollmentId !== enrollmentId ||
         proof.jti !== enrollmentId ||
         proof.accountId !== admin.userId ||
@@ -501,7 +563,7 @@ const make = Effect.gen(function* () {
         revision: row.revision + 1,
         acceptanceDigest,
         enrollment: {
-          teamId,
+          teamId: row.anchorTeamId,
           environmentId: row.environmentId,
           enrollmentId,
           relayIssuer: signing.issuer,
@@ -528,6 +590,7 @@ const make = Effect.gen(function* () {
       if (!row.current || row.status === "disabled" || row.revision !== expectedRevision) {
         return yield* denied("team_host_conflict");
       }
+      if (yield* hasAdditionalTeamLinks(enrollmentId)) return yield* denied("team_host_conflict");
       yield* decisionTime(admin);
       const disabled = { status: "disabled" as const, revision: row.revision + 1 };
       yield* db.update(enrollments).set(disabled).where(eq(enrollments.enrollmentId, enrollmentId));
@@ -545,7 +608,7 @@ const make = Effect.gen(function* () {
       const rows = yield* db
         .select()
         .from(grants)
-        .where(eq(grants.enrollmentId, enrollmentId))
+        .where(and(eq(grants.enrollmentId, enrollmentId), eq(grants.teamId, teamId)))
         .orderBy(asc(grants.accountId));
       yield* decisionTime(admin);
       return { grants: rows.map(toGrant) };
@@ -564,7 +627,9 @@ const make = Effect.gen(function* () {
       const admin = yield* authenticate(bearer, true);
       const accountEnabled = yield* accounts.lockAccount(accountId);
       if (accountEnabled === undefined) return yield* denied("team_host_not_found");
-      if (!accountEnabled && input.enabled) return yield* denied("team_host_grant_required");
+      if (input.enabled && (!accountEnabled || !(yield* isLegacyMember(accountId)))) {
+        return yield* denied("team_host_grant_required");
+      }
 
       const row = yield* enrollmentById(enrollmentId, "update");
       if (!row) return yield* denied("team_host_not_found");
@@ -576,7 +641,7 @@ const make = Effect.gen(function* () {
       ) {
         return yield* denied("team_host_conflict");
       }
-      const key = and(eq(grants.enrollmentId, enrollmentId), eq(grants.accountId, accountId));
+      const key = grantKey(enrollmentId, accountId);
       const [current] = yield* db.select().from(grants).where(key);
       if ((current?.version ?? 0) !== input.expectedVersion)
         return yield* denied("team_host_conflict");
@@ -588,7 +653,7 @@ const make = Effect.gen(function* () {
 
       const values = { enabled: input.enabled, profile, version: input.expectedVersion + 1 };
       const grantId = current?.grantId ?? (yield* random.uuidV4());
-      const grant = { enrollmentId, accountId, grantId, ...values };
+      const grant = { enrollmentId, teamId, accountId, grantId, ...values };
       if (current) yield* db.update(grants).set(values).where(key);
       else yield* db.insert(grants).values(grant);
       return toGrant(grant);

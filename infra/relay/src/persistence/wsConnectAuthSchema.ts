@@ -19,6 +19,7 @@ export const wsConnectUsers = pgTable(
     username: varchar("username", { length: 64 }).notNull().unique(),
     role: varchar("role", { length: 6 }).notNull().$type<WsConnectRole>(),
     enabled: boolean("enabled").notNull().default(true),
+    legacyTeamJoinOnEnable: boolean("legacy_team_join_on_enable").notNull().default(false),
     passwordHash: text("password_hash").notNull(),
   },
   (table) => [

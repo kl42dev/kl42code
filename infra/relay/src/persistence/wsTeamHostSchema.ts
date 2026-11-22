@@ -9,6 +9,7 @@ import {
   bigint,
   boolean,
   check,
+  foreignKey,
   index,
   integer,
   jsonb,
@@ -19,20 +20,16 @@ import {
   uuid,
 } from "drizzle-orm/pg-core";
 
-export const wsTeamHostTeam = pgTable(
-  "ws_team_host_team",
-  {
-    singleton: boolean("singleton").primaryKey().default(true),
-    teamId: uuid("team_id").notNull().defaultRandom(),
-  },
-  (table) => [check("ws_team_host_team_singleton", sql`${table.singleton}`)],
-);
+import { wsConnectTeams } from "./wsConnectTeamSchema.ts";
 
 export const wsTeamHostEnrollments = pgTable(
   "ws_team_host_enrollments",
   {
     enrollmentId: text("enrollment_id").primaryKey(),
     environmentId: text("environment_id").notNull().$type<EnvironmentId>(),
+    anchorTeamId: uuid("anchor_team_id")
+      .notNull()
+      .references(() => wsConnectTeams.id),
     revision: integer("revision").notNull(),
     current: boolean("current").notNull(),
     status: text("status").notNull().$type<TeamHostEnrollmentStatus>(),
@@ -53,6 +50,7 @@ export const wsTeamHostEnrollments = pgTable(
     uniqueIndex("ws_team_host_current_environment")
       .on(table.environmentId)
       .where(sql`${table.current}`),
+    index("ws_team_host_enrollments_anchor_team").on(table.anchorTeamId),
     check("ws_team_host_enrollment_revision", sql`${table.revision} > 0`),
     check(
       "ws_team_host_enrollment_status",
@@ -69,12 +67,28 @@ export const wsTeamHostEnrollments = pgTable(
   ],
 );
 
-export const wsTeamHostGrants = pgTable(
-  "ws_team_host_grants",
+export const wsTeamHostEnrollmentTeams = pgTable(
+  "ws_team_host_enrollment_teams",
   {
     enrollmentId: text("enrollment_id")
       .notNull()
       .references(() => wsTeamHostEnrollments.enrollmentId),
+    teamId: uuid("team_id")
+      .notNull()
+      .references(() => wsConnectTeams.id),
+    approvalId: text("approval_id"),
+  },
+  (table) => [
+    primaryKey({ columns: [table.enrollmentId, table.teamId] }),
+    index("ws_team_host_enrollment_teams_team").on(table.teamId),
+  ],
+);
+
+export const wsTeamHostGrants = pgTable(
+  "ws_team_host_grants",
+  {
+    enrollmentId: text("enrollment_id").notNull(),
+    teamId: uuid("team_id").notNull(),
     accountId: text("account_id").notNull(),
     grantId: text("grant_id").notNull().unique(),
     version: integer("version").notNull(),
@@ -82,7 +96,11 @@ export const wsTeamHostGrants = pgTable(
     profile: text("profile").notNull().$type<TeamHostRelayProfile>(),
   },
   (table) => [
-    primaryKey({ columns: [table.enrollmentId, table.accountId] }),
+    primaryKey({ columns: [table.enrollmentId, table.teamId, table.accountId] }),
+    foreignKey({
+      columns: [table.enrollmentId, table.teamId],
+      foreignColumns: [wsTeamHostEnrollmentTeams.enrollmentId, wsTeamHostEnrollmentTeams.teamId],
+    }),
     index("ws_team_host_enabled_grants_by_account")
       .on(table.accountId)
       .where(sql`${table.enabled}`),

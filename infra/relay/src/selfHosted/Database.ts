@@ -41,7 +41,7 @@ export const migrate = Effect.gen(function* () {
   const path = yield* Path.Path;
   const directory = yield* path.fromFileUrl(new URL("../../migrations/postgres/", import.meta.url));
   const fs = yield* FileSystem.FileSystem;
-  yield* fs.access(path.join(directory, "20261120120000_ws_connect_auth", "migration.sql"));
+  yield* fs.access(path.join(directory, "20261122202431_ws_connect_teams", "migration.sql"));
   yield* db.$client.withTransaction(
     db.$client`SELECT pg_advisory_xact_lock(hashtextextended('ws-connect:migrations', 0))`.pipe(
       Effect.andThen(Effect.suspend(() => drizzleMigrate(db, { migrationsFolder: directory }))),

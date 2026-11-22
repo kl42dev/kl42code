@@ -1,7 +1,5 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Independently sign and verify host protocol fixtures.
 import * as NodeCrypto from "node:crypto";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- The PostgreSQL client requires a Node wire stream.
-import * as NodeStream from "node:stream";
 
 import { PGlite } from "@electric-sql/pglite";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
@@ -45,6 +43,8 @@ import * as TestClock from "effect/testing/TestClock";
 import { vi } from "vite-plus/test";
 
 import * as RelayDb from "../db.ts";
+import { lastSingleTeamMigration } from "../selfHosted/testDatabase.ts";
+import { pgliteStream } from "../testUtils/pgliteStream.ts";
 import * as TeamHostAccessApi from "./TeamHostAccessApi.ts";
 import * as TeamHostSigning from "./TeamHostSigning.ts";
 import { TeamHostAssertion, TeamHostChallenge } from "./teamHostProtocol.ts";
@@ -62,32 +62,6 @@ const decodeChallenge = Schema.decodeUnknownSync(TeamHostChallenge, { onExcessPr
 const decodeAssertion = Schema.decodeUnknownEffect(TeamHostAssertion, {
   onExcessProperty: "error",
 });
-
-const pgliteStream = (pg: PGlite) => () => {
-  let pending = Buffer.alloc(0);
-  let started = false;
-  let queue = Promise.resolve();
-  const connection = new NodeStream.Duplex({
-    read() {},
-    write(chunk: Buffer, _encoding, done) {
-      pending = Buffer.concat([pending, chunk]);
-      while (pending.length >= (started ? 5 : 4)) {
-        const size = started ? pending.readInt32BE(1) + 1 : pending.readInt32BE(0);
-        if (pending.length < size) break;
-        const message = pending.subarray(0, size);
-        pending = pending.subarray(size);
-        started = true;
-        queue = queue.then(async () => {
-          const reply = await pg.execProtocolRaw(message, { syncToFs: false });
-          if (reply.length > 0) connection.push(Buffer.from(reply));
-        });
-      }
-      done();
-    },
-  });
-  queueMicrotask(() => connection.emit("connect"));
-  return connection;
-};
 
 const makeFixtureClient = Effect.fn("TeamHostFixture.makeClient")(function* (
   port: number | undefined,
@@ -124,44 +98,24 @@ const makeFixtureClient = Effect.fn("TeamHostFixture.makeClient")(function* (
 
 const loadMigrations = Effect.fn("TeamHostFixture.loadMigrations")(function* (
   sql: PgClient.PgClient,
+  phase: "baseline" | "upgrade",
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const migrations = yield* path.fromFileUrl(
     new URL("../../migrations/postgres/", import.meta.url),
   );
-  const authPath = path.join(migrations, "20261120120000_ws_connect_auth/migration.sql");
-  const externalAuthMigration = yield* Config.option(
-    Config.String("TEAM_HOST_TEST_AUTH_MIGRATION"),
-  );
-  const auth = yield* Option.match(externalAuthMigration, {
-    onSome: fs.readFileString,
-    onNone: () =>
-      fs.exists(authPath).pipe(
-        Effect.flatMap((exists) =>
-          exists
-            ? fs.readFileString(authPath)
-            : Effect.succeed(
-                // Minimal local account tables until the accounts commit is composed.
-                `CREATE TABLE ws_connect_users (user_id uuid PRIMARY KEY, username text NOT NULL,
-            role text NOT NULL, enabled boolean NOT NULL, password_hash text NOT NULL);
-         --> statement-breakpoint
-         CREATE TABLE ws_connect_sessions (token_digest text PRIMARY KEY,
-            user_id uuid REFERENCES ws_connect_users(user_id), expires_at timestamptz NOT NULL);`,
-              ),
-        ),
+  const folders = yield* fs.readDirectory(migrations);
+  for (const folder of folders.toSorted()) {
+    if (folder <= lastSingleTeamMigration !== (phase === "baseline")) continue;
+    const migration = yield* fs.readFileString(path.join(migrations, folder, "migration.sql"));
+    yield* sql.withTransaction(
+      Effect.forEach(
+        migration.split("--> statement-breakpoint"),
+        (statement) => sql.unsafe(statement),
+        { discard: true },
       ),
-  });
-  const baseline = yield* fs.readFileString(
-    path.join(migrations, "20260527044716_baseline/migration.sql"),
-  );
-  const teamHosts = yield* fs.readFileString(
-    path.join(migrations, "20261120122000_team_host_grants/migration.sql"),
-  );
-  for (const migration of [baseline, auth, teamHosts]) {
-    for (const statement of migration.split("--> statement-breakpoint")) {
-      if (statement.trim()) yield* sql.unsafe(statement);
-    }
+    );
   }
 });
 
@@ -177,19 +131,45 @@ const keyFile = Effect.fn("TeamHostFixture.keyFile")(function* () {
   return file;
 });
 
-const fixture = Effect.fn("TeamHostFixture.make")(function* (beforeSign?: Effect.Effect<void>) {
+const fixture = Effect.fn("TeamHostFixture.make")(function* (
+  beforeSign?: Effect.Effect<void>,
+  migrateHosts = false,
+) {
   yield* TestClock.setTime(now * 1_000);
   const clock = yield* Clock.Clock;
   const port = Option.getOrUndefined(
     yield* Config.option(Config.Number("TEAM_HOST_TEST_POSTGRES_PORT")),
   );
   const sql = yield* makeFixtureClient(port);
-  yield* loadMigrations(sql);
+  yield* loadMigrations(sql, "baseline");
   const db = yield* PgDrizzle.makeWithDefaults({ paramsInErrors: false }).pipe(
     Effect.provideService(PgClient.PgClient, sql),
   );
   const signingKeyFile = yield* keyFile();
   const signingOptions = { issuer, signingKeyFile };
+  const createAccount = Effect.fn("TeamHostFixture.createAccount")(function* (
+    userId: string,
+    username: string,
+    role: "admin" | "member",
+  ) {
+    const token = NodeCrypto.randomBytes(32).toString("base64url");
+    yield* sql`
+      INSERT INTO ws_connect_users (user_id, username, role, enabled, password_hash)
+      VALUES (${userId}, ${username}, ${role}, true, 'inert-fixture')
+    `;
+    yield* sql`
+      INSERT INTO ws_connect_sessions (token_digest, user_id, expires_at)
+      VALUES (${accessTokenDigest(token)}, ${userId}, ${expiresAt(now + 3600)})
+    `;
+    return { token, headers: { authorization: `Bearer ${token}` } };
+  });
+  const admin = yield* createAccount(adminId, "admin-fixture", "admin");
+  const alice = yield* createAccount(aliceId, "alice-fixture", "member");
+  const bob = yield* createAccount(bobId, "bob-fixture", "member");
+
+  const legacy = migrateHosts ? yield* seedLegacyHosts(sql, signingOptions) : undefined;
+  yield* loadMigrations(sql, "upgrade");
+
   const routes =
     beforeSign === undefined
       ? TeamHostAccessApi.layerFromConfig.pipe(
@@ -246,26 +226,6 @@ const fixture = Effect.fn("TeamHostFixture.make")(function* (beforeSign?: Effect
     ),
   );
 
-  const createAccount = Effect.fn("TeamHostFixture.createAccount")(function* (
-    userId: string,
-    username: string,
-    role: "admin" | "member",
-  ) {
-    const token = NodeCrypto.randomBytes(32).toString("base64url");
-    yield* sql`
-      INSERT INTO ws_connect_users (user_id, username, role, enabled, password_hash)
-      VALUES (${userId}, ${username}, ${role}, true, 'inert-fixture')
-    `;
-    yield* sql`
-      INSERT INTO ws_connect_sessions (token_digest, user_id, expires_at)
-      VALUES (${accessTokenDigest(token)}, ${userId}, ${expiresAt(now + 3600)})
-    `;
-    return { token, headers: { authorization: `Bearer ${token}` } };
-  });
-  const admin = yield* createAccount(adminId, "admin-fixture", "admin");
-  const alice = yield* createAccount(aliceId, "alice-fixture", "member");
-  const bob = yield* createAccount(bobId, "bob-fixture", "member");
-
   const call = (method: string, path: string, token: string, body?: unknown, proof?: string) =>
     Effect.promise(() =>
       handle(
@@ -289,6 +249,7 @@ const fixture = Effect.fn("TeamHostFixture.make")(function* (beforeSign?: Effect
     call,
     sql,
     realPostgres: port !== undefined,
+    legacy,
     api: client.teamHosts,
   };
 });
@@ -381,6 +342,92 @@ function hostAcceptance(
   };
 }
 
+const seedLegacyHosts = Effect.fn("TeamHostFixture.seedLegacyHosts")(function* (
+  sql: PgClient.PgClient,
+  options: Parameters<typeof TeamHostSigning.layer>[0],
+) {
+  const signing = Context.get(
+    yield* Layer.build(TeamHostSigning.layer(options)),
+    TeamHostSigning.TeamHostSigning,
+  );
+  const [team] = yield* sql<{ readonly teamId: string }>`
+    SELECT team_id AS "teamId" FROM ws_team_host_team
+  `;
+  if (!team) return yield* Effect.die("No legacy team in the baseline fixture");
+  const { teamId } = team;
+
+  const seedHost = Effect.fn("TeamHostFixture.seedLegacyHost")(function* (
+    name: string,
+    active: boolean,
+  ) {
+    const environmentId = EnvironmentId.make(name);
+    const enrollmentId = NodeCrypto.randomUUID();
+    const challengeId = NodeCrypto.randomUUID();
+    const exp = now + 300;
+    const challenge = yield* signing.signChallenge({
+      iss: signing.issuer,
+      aud: `t3-env:${environmentId}`,
+      sub: adminId,
+      jti: challengeId,
+      iat: now,
+      exp,
+      teamId,
+      environmentId,
+      enrollmentId,
+    });
+    const started = {
+      teamId,
+      environmentId,
+      enrollmentId,
+      revision: 1,
+      challenge,
+      challengeExpiresAt: expiresAt(exp),
+      relayIssuer: signing.issuer,
+      relaySigningPublicKey: signing.publicKey,
+    };
+    const reviewed = hostAcceptance(started, "trusted-operator");
+    const proof = yield* signing.verifyAcceptance({ environmentId, proof: reviewed.proof });
+    const enrollment = {
+      teamId,
+      environmentId,
+      enrollmentId,
+      relayIssuer: signing.issuer,
+      relaySigningPublicKey: signing.publicKey,
+      hostKeyThumbprint: proof.hostKeyThumbprint,
+      environmentPublicKey: proof.environmentPublicKey,
+      origins: proof.origins,
+      profile: proof.profile,
+      permissions: proof.permissions,
+    };
+    const acceptanceDigest = active
+      ? NodeCrypto.createHash("sha256").update(Redacted.value(reviewed.proof)).digest("base64url")
+      : null;
+    yield* sql`
+      INSERT INTO ws_team_host_enrollments (
+        enrollment_id, environment_id, revision, current, status, initiating_account_id, challenge_id,
+        challenge_issued_at, challenge_expires_at, relay_issuer, relay_key_thumbprint, enrollment,
+        acceptance_digest
+      ) VALUES (
+        ${enrollmentId}, ${environmentId}, ${active ? 2 : 1}, true, ${active ? "active" : "pending"},
+        ${adminId}, ${challengeId}, ${now}, ${exp}, ${signing.issuer}, ${signing.thumbprint},
+        ${active ? JSON.stringify(enrollment) : null}::jsonb, ${acceptanceDigest}
+      )
+    `;
+    return { started, reviewed };
+  });
+
+  const active = yield* seedHost("legacy-active", true);
+  const pending = yield* seedHost("legacy-pending", false);
+  yield* sql`UPDATE ws_connect_users SET enabled = false WHERE user_id = ${bobId}`;
+  const grantId = NodeCrypto.randomUUID();
+  yield* sql`
+    INSERT INTO ws_team_host_grants (enrollment_id, account_id, grant_id, version, enabled, profile)
+    VALUES (${active.started.enrollmentId}, ${aliceId}, ${grantId}, 4, true, 'viewer'),
+      (${active.started.enrollmentId}, ${bobId}, ${NodeCrypto.randomUUID()}, 7, true, 'trusted-operator')
+  `;
+  return { active, pending, grantId };
+});
+
 function dpop(
   path: string,
   token: string,
@@ -424,6 +471,186 @@ const expectCode = Effect.fn("TeamHostFixture.expectCode")(function* (
 });
 
 it.layer(Layer.merge(NodeServices.layer, Reactivity.layer))("team host relay", (it) => {
+  it.effect("keeps signed legacy enrollments and grants usable after the team migration", () =>
+    Effect.gen(function* () {
+      const { admin, alice, bob, api, call, sql, legacy } = yield* fixture(undefined, true);
+      if (!legacy) return yield* Effect.die("No migrated hosts in the fixture");
+      const { active, pending, grantId } = legacy;
+      const { teamId, enrollmentId, environmentId } = active.started;
+      const adminAuth = { headers: admin.headers };
+      const activeRoute = `${TEAM_HOST_RELAY_PATH}/${enrollmentId}`;
+      const { enrollments } = yield* api.listEnrollments(adminAuth);
+      expect(
+        enrollments.map((entry) => [entry.enrollmentId, entry.status, entry.revision]),
+      ).toEqual([
+        [enrollmentId, "active", 2],
+        [pending.started.enrollmentId, "pending", 1],
+      ]);
+      expect(
+        yield* api.completeEnrollment({
+          ...adminAuth,
+          params: active.started,
+          payload: active.reviewed,
+        }),
+      ).toEqual(enrollments[0]);
+
+      const directory = yield* api.listHosts({ headers: alice.headers });
+      expect(directory).toEqual({
+        teamId,
+        hosts: [
+          {
+            enrollmentId,
+            environmentId,
+            origins: hostOrigins,
+            grantId,
+            grantVersion: 4,
+            profile: "viewer",
+            permissions: ["orchestration:read"],
+          },
+        ],
+      });
+      const path = issuePath(enrollmentId);
+      const device = dpop(path, alice.token);
+      const issued = yield* api.issueAssertion({
+        headers: { ...alice.headers, dpop: device.proof },
+        params: { enrollmentId },
+        payload: { environmentId },
+      });
+      const claims = yield* decodeAssertion(
+        signedPayload(issued.assertion, active.started.relaySigningPublicKey, "t3-team-host+jwt"),
+      );
+      expect(claims).toMatchObject({
+        teamId,
+        enrollmentId,
+        environmentId,
+        grantId,
+        grantVersion: 4,
+        profile: "viewer",
+        cnf: { jkt: device.thumbprint },
+      });
+      yield* expectCode(
+        yield* call("POST", path, bob.token, { environmentId }, dpop(path, bob.token).proof),
+        401,
+        "team_host_auth_invalid",
+      );
+
+      const listed = yield* api.listGrants({ ...adminAuth, params: { enrollmentId } });
+      expect(listed.grants[0]).toEqual({
+        enrollmentId,
+        accountId: aliceId,
+        grantId,
+        version: 4,
+        enabled: true,
+        profile: "viewer",
+        permissions: ["orchestration:read"],
+      });
+      expect(listed.grants[1]).toMatchObject({
+        accountId: bobId,
+        version: 7,
+        enabled: true,
+        profile: "trusted-operator",
+      });
+      expect(
+        yield* api.putGrant({
+          ...adminAuth,
+          params: { enrollmentId, accountId: aliceId },
+          payload: { expectedVersion: 4, enabled: true },
+        }),
+      ).toEqual({ ...listed.grants[0], version: 5 });
+      expect(
+        yield* api.completeEnrollment({
+          ...adminAuth,
+          params: pending.started,
+          payload: pending.reviewed,
+        }),
+      ).toMatchObject({ status: "active", revision: 2, enrollment: { teamId } });
+      expect(
+        yield* api.disableEnrollment({
+          ...adminAuth,
+          params: pending.started,
+          payload: { expectedRevision: 2 },
+        }),
+      ).toMatchObject({ status: "disabled", revision: 3 });
+
+      const otherTeam = NodeCrypto.randomUUID();
+      yield* sql`INSERT INTO ws_connect_teams (id, name) VALUES (${otherTeam}, 'Other Team')`;
+      yield* sql`
+        INSERT INTO ws_team_host_enrollment_teams (enrollment_id, team_id, approval_id)
+        VALUES (${enrollmentId}, ${otherTeam}, 'active-approval'),
+          (${pending.started.enrollmentId}, ${otherTeam}, 'disabled-approval')
+      `;
+      yield* sql`
+        INSERT INTO ws_team_host_grants (enrollment_id, team_id, account_id, grant_id, version, enabled, profile)
+        VALUES (${enrollmentId}, ${otherTeam}, ${aliceId}, ${NodeCrypto.randomUUID()}, 10, true, 'trusted-operator')
+      `;
+      const otherEnrollment = NodeCrypto.randomUUID();
+      const otherEnvironment = "another-anchor";
+      yield* sql`
+        INSERT INTO ws_team_host_enrollments (
+          enrollment_id, environment_id, anchor_team_id, revision, current, status, initiating_account_id,
+          challenge_id, challenge_issued_at, challenge_expires_at, relay_issuer, relay_key_thumbprint,
+          enrollment, acceptance_digest
+        )
+        SELECT ${otherEnrollment}, ${otherEnvironment}, ${otherTeam}, revision, true, status, initiating_account_id,
+          ${NodeCrypto.randomUUID()}, challenge_issued_at, challenge_expires_at, relay_issuer, relay_key_thumbprint,
+          enrollment || jsonb_build_object(
+            'teamId', ${otherTeam}::text, 'environmentId', ${otherEnvironment}::text, 'enrollmentId', ${otherEnrollment}::text
+          ), acceptance_digest
+        FROM ws_team_host_enrollments WHERE enrollment_id = ${enrollmentId}
+      `;
+      yield* sql`
+        INSERT INTO ws_team_host_enrollment_teams (enrollment_id, team_id, approval_id)
+        VALUES (${otherEnrollment}, ${otherTeam}, NULL), (${otherEnrollment}, ${teamId}, 'extra-approval')
+      `;
+      yield* sql`
+        INSERT INTO ws_team_host_grants (enrollment_id, team_id, account_id, grant_id, version, enabled, profile)
+        VALUES (${otherEnrollment}, ${teamId}, ${aliceId}, ${NodeCrypto.randomUUID()}, 8, true, 'viewer')
+      `;
+      expect(
+        (yield* api.listEnrollments(adminAuth)).enrollments.map((row) => row.enrollmentId),
+      ).toEqual([enrollmentId, pending.started.enrollmentId]);
+      expect((yield* api.listHosts({ headers: alice.headers })).hosts).toEqual([
+        { ...directory.hosts[0], grantVersion: 5 },
+      ]);
+      yield* expectCode(
+        yield* call(
+          "POST",
+          issuePath(otherEnrollment),
+          alice.token,
+          { environmentId: otherEnvironment },
+          dpop(issuePath(otherEnrollment), alice.token).proof,
+        ),
+        403,
+        "team_host_grant_required",
+      );
+      expect(
+        (yield* api.listGrants({ ...adminAuth, params: { enrollmentId } })).grants,
+      ).toHaveLength(2);
+      yield* expectCode(
+        yield* call("POST", `${activeRoute}/disable`, admin.token, { expectedRevision: 2 }),
+        409,
+        "team_host_conflict",
+      );
+      yield* expectCode(
+        yield* call("POST", `${TEAM_HOST_RELAY_PATH}/enrollments`, admin.token, {
+          environmentId: pending.started.environmentId,
+          expectedRevision: 3,
+        }),
+        409,
+        "team_host_conflict",
+      );
+      yield* sql`
+        DELETE FROM ws_connect_team_members WHERE user_id = ${aliceId} AND team_id = ${teamId}
+      `;
+      expect((yield* api.listHosts({ headers: alice.headers })).hosts).toEqual([]);
+      yield* expectCode(
+        yield* call("POST", path, alice.token, { environmentId }, dpop(path, alice.token).proof),
+        403,
+        "team_host_grant_required",
+      );
+    }),
+  );
+
   it.effect.each(["disable", "put grant"] as const)(
     "reports a missing enrollment when an admin requests %s",
     (operation) =>

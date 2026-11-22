@@ -9,6 +9,7 @@ import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
+import { isSqlError } from "effect/sql/SqlError";
 import {
   CONNECT_REGISTRY_LIMITS,
   CONNECT_REGISTRY_SCHEMA_VERSION,
@@ -23,6 +24,8 @@ import { LIBRARY_PORTABLE_SCHEMA_VERSION } from "@t3tools/contracts/libraryPorta
 import { RelayApi, RelayClientPrincipal, RelayInternalError } from "@t3tools/contracts/relay";
 
 import * as RelayConfiguration from "../Config.ts";
+import * as RelayDb from "../db.ts";
+import { findActiveMembership } from "../selfHosted/LegacyTeam.ts";
 import * as ConnectRegistry from "./ConnectRegistry.ts";
 
 const REGISTRY_PATH = /^\/v1\/registry(?:\/|$|\?)/;
@@ -72,39 +75,53 @@ const capabilities: ConnectRegistryCapabilities = {
   portableSchemaVersion: LIBRARY_PORTABLE_SCHEMA_VERSION,
   limits: CONNECT_REGISTRY_LIMITS,
 };
+const teamCapabilities = {
+  ...capabilities,
+  teamLibrary: true,
+} satisfies ConnectRegistryCapabilities;
 
-export const RegistryLocalPrincipal = Context.Reference<
-  { readonly userId: string; readonly role: "admin" | "member" } | undefined
->("t3code-relay/registry/RegistryLocalPrincipal", { defaultValue: () => undefined });
+export const RegistryLocalPrincipal = Context.Reference<{ readonly userId: string } | undefined>(
+  "t3code-relay/registry/RegistryLocalPrincipal",
+  { defaultValue: () => undefined },
+);
 
 type RegistryAccess = "member" | "admin";
 
-interface RegistryScopeRequest {
-  readonly userId: string;
-  readonly space: ConnectRegistrySpace;
-  readonly access: RegistryAccess;
+interface SelfHostedRegistryScope {
+  readonly membership: (
+    userId: string,
+  ) => Effect.Effect<
+    { readonly teamId: string; readonly role: RegistryAccess } | undefined,
+    ConnectRegistry.ConnectRegistryPersistenceError
+  >;
+  readonly withTransaction: RelayDb.RelayTransactions["Service"]["withTransaction"];
 }
 
-const RegistryScopePolicy = Context.Reference<
-  ((input: RegistryScopeRequest) => Effect.Effect<string | undefined>) | undefined
->("t3code-relay/registry/RegistryScopePolicy", { defaultValue: () => undefined });
+const RegistryScopePolicy = Context.Reference<SelfHostedRegistryScope | undefined>(
+  "t3code-relay/registry/RegistryScopePolicy",
+  { defaultValue: () => undefined },
+);
 
-export const layerSelfHostedRegistryScope = Layer.succeed(
+const scopePersistenceError = (cause: unknown) =>
+  new ConnectRegistry.ConnectRegistryPersistenceError({ operation: "authorize-space", cause });
+
+export const layerSelfHostedRegistryScope = Layer.effect(
   RegistryScopePolicy,
-  Effect.fn("relay.registry.authorize_space")(function* ({
-    userId,
-    space,
-    access,
-  }: RegistryScopeRequest) {
-    const account = yield* RegistryLocalPrincipal;
-    if (!account || account.userId !== userId) return undefined;
-    if (space === "private") return `ws-connect:private:${userId}`;
-    if (access === "admin" && account.role !== "admin") return undefined;
-    return "ws-connect:team";
+  Effect.gen(function* () {
+    const db = yield* RelayDb.RelayDb;
+    return {
+      membership: Effect.fn("relay.registry.authorize_space")(
+        (userId: string) => findActiveMembership(db, userId),
+        Effect.mapError(scopePersistenceError),
+      ),
+      withTransaction: db.$client.withTransaction,
+    };
   }),
 );
 
 const isRegistrySpace = Schema.is(ConnectRegistrySpace);
+const forbiddenSpace = () =>
+  new ConnectRegistrySpaceForbiddenError({ code: "registry_space_forbidden" });
 const preventRegistryCaching = HttpEffect.appendPreResponseHandler((_request, response) =>
   Effect.succeed(HttpServerResponse.setHeader(response, "cache-control", "no-store")),
 );
@@ -117,13 +134,14 @@ export const layerRegistryApi = HttpApiBuilder.group(
     const registry = yield* ConnectRegistry.ConnectRegistry;
     const scopePolicy = yield* RegistryScopePolicy;
     const enabled = config.registryEnabled === true;
-    const advertisedCapabilities: ConnectRegistryCapabilities =
-      scopePolicy === undefined ? capabilities : { ...capabilities, teamLibrary: true };
-
     // The handler's own span covers this helper.
     const forSpace = Effect.fnUntraced(function* <A, E, R>(
       access: RegistryAccess,
-      run: (storageKey: string, space: ConnectRegistrySpace) => Effect.Effect<A, E, R>,
+      run: (
+        storageKey: string,
+        space: ConnectRegistrySpace,
+        userId: string,
+      ) => Effect.Effect<A, E, R>,
     ) {
       if (scopePolicy) yield* preventRegistryCaching;
       if (!enabled) {
@@ -135,16 +153,33 @@ export const layerRegistryApi = HttpApiBuilder.group(
       if (!isRegistrySpace(space)) {
         return yield* new ConnectRegistryInvalidSpaceError({ code: "registry_invalid_space" });
       }
-      const storageKey = scopePolicy
-        ? yield* scopePolicy({ userId, space, access })
-        : space === "private"
-          ? userId
-          : undefined;
-      if (storageKey === undefined) {
-        return yield* new ConnectRegistrySpaceForbiddenError({ code: "registry_space_forbidden" });
-      }
+      const operation = Effect.gen(function* () {
+        if (!scopePolicy) {
+          if (space !== "private") return yield* forbiddenSpace();
+          return yield* run(userId, space, userId);
+        }
+        const account = yield* RegistryLocalPrincipal;
+        if (account?.userId !== userId) return yield* forbiddenSpace();
+        if (space === "private") return yield* run(`ws-connect:private:${userId}`, space, userId);
+        const membership = yield* scopePolicy.membership(userId);
+        if (!membership || (access === "admin" && membership.role !== "admin")) {
+          return yield* forbiddenSpace();
+        }
+        return yield* run(`ws-connect:team:${membership.teamId}`, space, userId);
+      });
+      // Hold the membership decision through the Team Library operation.
+      const scoped =
+        scopePolicy && space === "team"
+          ? scopePolicy
+              .withTransaction(operation)
+              .pipe(
+                Effect.mapError((error) =>
+                  isSqlError(error) ? scopePersistenceError(error) : error,
+                ),
+              )
+          : operation;
       const traceId = yield* currentTraceId;
-      return yield* run(storageKey, space).pipe(
+      return yield* scoped.pipe(
         Effect.tapError((error) =>
           isPersistenceError(error)
             ? Effect.logError("Connect registry persistence failed", {
@@ -160,7 +195,9 @@ export const layerRegistryApi = HttpApiBuilder.group(
                 reason: "persistence_failed",
                 traceId,
               })
-            : (error as Exclude<E, ConnectRegistry.ConnectRegistryPersistenceError>),
+            : (error as
+                | Exclude<E, ConnectRegistry.ConnectRegistryPersistenceError>
+                | ConnectRegistrySpaceForbiddenError),
         ),
       );
     });
@@ -169,7 +206,13 @@ export const layerRegistryApi = HttpApiBuilder.group(
       .handle(
         "getCapabilities",
         Effect.fn("relay.api.registry.getCapabilities")(function* () {
-          return yield* forSpace("member", () => Effect.succeed(advertisedCapabilities));
+          return yield* forSpace("member", (_storageKey, space, userId) =>
+            Effect.gen(function* () {
+              const teamLibrary =
+                scopePolicy && (space === "team" || (yield* scopePolicy.membership(userId)));
+              return teamLibrary ? teamCapabilities : capabilities;
+            }),
+          );
         }),
       )
       .handle(

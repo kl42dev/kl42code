@@ -43,6 +43,14 @@ describe("LocalAuth", () => {
         expect(
           attempts.flatMap((outcome) => (Result.isFailure(outcome) ? [outcome.failure] : [])),
         ).toMatchObject([{ code: "bootstrap_already_completed" }]);
+        const { $client: sql } = yield* RelayDb.RelayDb;
+        expect(
+          yield* sql`
+          SELECT teams.id, members.user_id, members.role FROM ws_connect_teams AS teams
+          JOIN ws_connect_team_members AS members ON members.team_id = teams.id
+          WHERE teams.legacy_default AND teams.archived_at IS NULL
+        `,
+        ).toEqual([{ id: expect.any(String), user_id: accounts[0]?.userId, role: "admin" }]);
       }),
     ),
   );
@@ -78,6 +86,11 @@ describe("LocalAuth", () => {
           created,
         ]);
         const db = yield* RelayDb.RelayDb;
+        expect(
+          yield* db.$client`
+          SELECT role FROM ws_connect_team_members WHERE user_id = ${created.userId}
+        `,
+        ).toEqual([{ role: "member" }]);
         const [row] = yield* db.$client<{ readonly matches: boolean }>`
           SELECT (count(*) = 2 AND bool_and(length(token_digest) = 64 AND token_digest <> ${Redacted.value(memberSession.accessToken)})) AS matches
           FROM ws_connect_sessions

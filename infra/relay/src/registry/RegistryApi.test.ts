@@ -36,9 +36,12 @@ import {
   ConnectRegistryListRevisionsResponse,
   ConnectRegistryNotFoundError,
   ConnectRegistryProjectResponse,
+  ConnectRegistryPublishRequest,
   ConnectRegistryPublishResponse,
   ConnectRegistryPullResponse,
+  ConnectRegistryPutPlacementRequest,
   ConnectRegistryPutPlacementResponse,
+  ConnectRegistryRegisterProjectRequest,
   ConnectRegistryRegisterProjectResponse,
   ConnectRegistryRemoveResponse,
 } from "@t3tools/contracts/connectRegistry";
@@ -53,6 +56,8 @@ import {
 import * as RelayConfiguration from "../Config.ts";
 import * as RelayDb from "../db.ts";
 import * as RelayHttpApi from "../http/Api.ts";
+import * as Database from "../selfHosted/Database.ts";
+import { layerTestDatabase, migrateBeforeTeams } from "../selfHosted/testDatabase.ts";
 import { pgliteStream } from "../testUtils/pgliteStream.ts";
 import * as ConnectRegistry from "./ConnectRegistry.ts";
 import * as RegistryApi from "./RegistryApi.ts";
@@ -102,6 +107,16 @@ const localAccounts = new Map<string, { userId: string; role: "member" | "admin"
   ["admin", { userId: "00000000-0000-4000-a000-000000000003", role: "admin" }],
 ]);
 
+const seedLocalAccounts = (db: RelayDb.RelayDb["Service"]) =>
+  Effect.forEach(
+    new Set(localAccounts.values()),
+    ({ userId, role }) => db.$client`
+      INSERT INTO ws_connect_users (user_id, username, role, password_hash)
+      VALUES (${userId}, ${`fixture-${userId}`}, ${role}, 'inert-fixture')
+    `,
+    { discard: true },
+  );
+
 const layerFixtureLocalClientAuth = Layer.succeed(RelayClientAuth, {
   clientBearer: (effect, { credential }) => {
     const token = Redacted.value(credential);
@@ -144,12 +159,20 @@ const relaySettings = (
 type RelayKind = "enabled" | "disabled" | "pre-registry" | "self-hosted";
 
 /** The relay registry HTTP stack, with fixture authentication for each host. */
-const makeRelay = (kind: RelayKind) =>
+const makeRelay = (kind: RelayKind, upgradedDb?: RelayDb.RelayDb["Service"]) =>
   Effect.gen(function* () {
     const db =
       kind === "pre-registry"
         ? null
-        : Context.get(yield* Layer.build(layerPgliteRelayDb), RelayDb.RelayDb);
+        : (upgradedDb ?? Context.get(yield* Layer.build(layerPgliteRelayDb), RelayDb.RelayDb));
+    if (db && kind === "self-hosted" && !upgradedDb) {
+      yield* seedLocalAccounts(db);
+      yield* db.$client`
+        INSERT INTO ws_connect_team_members (team_id, user_id, role)
+        SELECT teams.id, users.user_id, users.role FROM ws_connect_teams AS teams
+        CROSS JOIN ws_connect_users AS users WHERE teams.legacy_default
+      `;
+    }
     const routes =
       kind === "pre-registry" || db === null
         ? HttpApiBuilder.layer(HttpApi.make("RelayApi"))
@@ -291,6 +314,10 @@ const expectError = <S extends Schema.Top>(
   expect(response.status, JSON.stringify(response.json)).toBe(status);
   return Schema.decodeUnknownSync(schema as never)(response.json) as S["Type"];
 };
+
+const decodePublish = Schema.decodeEffect(ConnectRegistryPublishRequest);
+const decodeRegistration = Schema.decodeEffect(ConnectRegistryRegisterProjectRequest);
+const decodePlacement = Schema.decodeUnknownEffect(ConnectRegistryPutPlacementRequest);
 
 const sha = (bytes: Uint8Array | string) =>
   `sha256:${NodeCrypto.createHash("sha256").update(bytes).digest("hex")}`;
@@ -932,6 +959,131 @@ describe("account isolation", () => {
 });
 
 describe("Library spaces", () => {
+  it.effect(
+    "serves migrated Team Library records and continues the old revision clock through v1",
+    () =>
+      Effect.gen(function* () {
+        const db = yield* RelayDb.RelayDb;
+        yield* migrateBeforeTeams;
+        yield* seedLocalAccounts(db);
+        const registry = yield* registryOver(db);
+        const revision = envelope("demo-pack", demoFiles());
+        const legacy = { userId: "ws-connect:team" };
+        const publish = yield* decodePublish({ revision });
+        const { packageId, revisionId } = revision;
+        const pin = [{ packageId, revisionId }];
+        const registration = yield* decodeRegistration(project("demo", { desiredSelection: pin }));
+        const placement = yield* decodePlacement({
+          expectedRevision: 0,
+          kind: "checkout",
+          observation: { ...observation("applied"), appliedSelection: pin },
+        });
+        const published = yield* registry.publish({
+          ...legacy,
+          packageId: publish.revision.packageId,
+          request: publish,
+        });
+        const projectKey = { ...legacy, projectId: registration.projectId };
+        yield* registry.registerProject({
+          ...legacy,
+          request: registration,
+          requirePublishedSelection: true,
+        });
+        const linked = yield* registry.putPlacement({
+          ...projectKey,
+          environmentId: "env",
+          localProjectId: "local",
+          request: placement,
+          requirePublishedSelection: true,
+        });
+        const revisionKey = {
+          ...legacy,
+          packageId: published.revision.packageId,
+          revisionId: published.revision.revisionId,
+        };
+        const revisionPath = `${publishPath}/${revisionId}`;
+        const before = [
+          ["/v1/registry/packages", yield* registry.listPackages(legacy)],
+          [publishPath, yield* registry.listRevisions(revisionKey)],
+          [revisionPath, yield* registry.pull(revisionKey)],
+          ["/v1/registry/projects", yield* registry.listProjects(legacy)],
+          [projectPath, { project: yield* registry.getProject(projectKey) }],
+        ] as const;
+
+        yield* Database.migrate;
+
+        const { call } = yield* makeRelay("self-hosted", db);
+        for (const [path, json] of before) {
+          expect(yield* call("GET", path, { headers: teamHeaders }), path).toEqual({
+            status: 200,
+            json,
+            cacheControl: "no-store",
+          });
+        }
+        expect(yield* call("GET", revisionPath)).toMatchObject({ status: 404 });
+        expect(
+          expectOk(
+            ConnectRegistryPublishResponse,
+            yield* call("POST", publishPath, {
+              headers: teamHeaders,
+              body: { revision },
+            }),
+          ),
+        ).toEqual({ ...published, created: false });
+        expect(
+          expectOk(
+            ConnectRegistryRegisterProjectResponse,
+            yield* call("POST", "/v1/registry/projects", {
+              ...teamAdmin,
+              body: registration,
+            }),
+          ),
+        ).toEqual({ project: before[4][1].project, created: false });
+        expect(yield* call("DELETE", revisionPath, teamAdmin)).toMatchObject({
+          status: 409,
+          json: { code: "registry_conflict", reason: "revision_referenced" },
+        });
+        const updated = expectOk(
+          ConnectRegistryProjectResponse,
+          yield* call("POST", projectPath, {
+            ...teamAdmin,
+            body: { expectedRevision: 1, name: "Renamed" },
+          }),
+        ).project;
+        expect(updated.revision).toBe(linked.placement.revision + 1);
+        const placementPath = `${projectPath}/placements/env/local`;
+        const relinked = expectOk(
+          ConnectRegistryPutPlacementResponse,
+          yield* call("POST", placementPath, {
+            ...teamAdmin,
+            body: { ...placement, expectedRevision: linked.placement.revision },
+          }),
+        );
+        expect(relinked.placement.revision).toBe(updated.revision + 1);
+        for (const path of [
+          placementPath,
+          `${projectPath}?expectedRevision=${updated.revision}`,
+          revisionPath,
+        ]) {
+          expect(yield* call("DELETE", path, teamAdmin)).toMatchObject({
+            status: 200,
+            json: { removed: true },
+          });
+        }
+
+        yield* db.$client`DELETE FROM ws_connect_team_members WHERE user_id = ${alice.userId}`;
+        expect(yield* call("GET", "/v1/registry", { headers: teamHeaders })).toMatchObject({
+          status: 403,
+          json: { code: "registry_space_forbidden" },
+        });
+        const privateCapabilities = expectOk(
+          ConnectRegistryCapabilities,
+          yield* call("GET", "/v1/registry"),
+        );
+        expect(privateCapabilities.teamLibrary).toBeUndefined();
+      }).pipe(Effect.provide(layerTestDatabase)),
+  );
+
   it.live("shares team publications and keeps colliding package and revision IDs separate", () =>
     withRelay("self-hosted", ({ call, handle }) =>
       Effect.gen(function* () {
@@ -1038,6 +1190,7 @@ describe("Library spaces", () => {
         for (const headers of [
           { [CONNECT_REGISTRY_SPACE_HEADER]: "" },
           { [CONNECT_REGISTRY_SPACE_HEADER]: "Team" },
+          { [CONNECT_REGISTRY_SPACE_HEADER]: `team:${alice.userId}` },
           { [CONNECT_REGISTRY_SPACE_HEADER]: `private:${alice.userId}` },
           new Headers([
             [CONNECT_REGISTRY_SPACE_HEADER, "private"],
