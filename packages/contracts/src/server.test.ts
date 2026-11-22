@@ -188,7 +188,7 @@ describe("provider status deltas", () => {
       },
       { ...baseProviderSnapshot, instanceId: "legacy" },
     ];
-    const previous = snapshots.map(decodeServerProvider);
+    const previous = snapshots.map((snapshot) => decodeServerProvider(snapshot));
     const next = snapshots.map((snapshot, index) =>
       decodeServerProvider({
         ...snapshot,
@@ -197,11 +197,9 @@ describe("provider status deltas", () => {
     );
 
     const wire = encode(serverProviderDeltas(previous, next));
-    expect(wire.payload.providers).toHaveLength(next.length);
-    for (const provider of wire.payload.providers) {
-      expect(provider).not.toHaveProperty("capabilities");
-    }
+    expect(JSON.stringify(wire)).not.toContain('"capabilities":');
     const received = Schema.decodeSync(codec)(wire);
+    expect(received.payload.providers).toHaveLength(next.length);
     expect(applyServerProviderDeltas(previous, received.payload.providers)).toEqual(next);
   });
 });
