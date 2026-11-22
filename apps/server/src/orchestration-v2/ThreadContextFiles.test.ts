@@ -116,74 +116,69 @@ function makeServiceLayer(input: {
     Layer.provide(Layer.mergeAll(projectionLayer, projectLayer, registryLayer)),
     Layer.provide(NodeServices.layer),
     Layer.provide(Layer.succeed(HostProcess.HomeDirectory, input.homeDirectory)),
-    Layer.provide(Layer.succeed(HostProcess.Platform, "linux")),
   );
 }
 
 describe("ThreadContextFiles", () => {
-  it.effect(
-    "uses the worktree when present and falls back to the project root when the worktree is gone",
-    () =>
-      withTempFixture((root) =>
-        Effect.gen(function* () {
-          const home = NodePath.join(root, "home");
-          const projectRoot = NodePath.join(root, "project");
-          const worktree = NodePath.join(root, "worktree");
-          const customCodexHome = NodePath.join(home, "custom-codex");
+  it.effect("uses the worktree when present and falls back when it is missing or a link", () =>
+    withTempFixture((root) =>
+      Effect.gen(function* () {
+        const home = NodePath.join(root, "home");
+        const projectRoot = NodePath.join(root, "project");
+        const worktree = NodePath.join(root, "worktree");
+        const customCodexHome = NodePath.join(home, "custom-codex");
 
-          yield* Effect.promise(async () => {
-            await NodeFSP.mkdir(NodePath.join(projectRoot, ".git"), { recursive: true });
-            await NodeFSP.mkdir(NodePath.join(worktree, ".git"), { recursive: true });
-            await writeFixtureFile(NodePath.join(projectRoot, "AGENTS.md"), "project root agents");
-            await writeFixtureFile(NodePath.join(worktree, "AGENTS.md"), "worktree agents");
-            await writeFixtureFile(
-              NodePath.join(customCodexHome, "AGENTS.md"),
-              "custom home agents",
-            );
-          });
+        yield* Effect.promise(async () => {
+          await NodeFSP.mkdir(NodePath.join(projectRoot, ".git"), { recursive: true });
+          await NodeFSP.mkdir(NodePath.join(worktree, ".git"), { recursive: true });
+          await writeFixtureFile(NodePath.join(projectRoot, "AGENTS.md"), "project root agents");
+          await writeFixtureFile(NodePath.join(worktree, "AGENTS.md"), "worktree agents");
+          await writeFixtureFile(NodePath.join(customCodexHome, "AGENTS.md"), "custom home agents");
+        });
 
-          const instance = makeInstance({
-            driverKind: CodexDriver.driverKind,
-            contextFiles: CodexDriver.contextFiles,
-            userConfigDir: customCodexHome,
-          });
-          const thread = makeThread({ worktreePath: worktree });
-          const project = makeProject(projectRoot);
+        const instance = makeInstance({
+          driverKind: CodexDriver.driverKind,
+          contextFiles: CodexDriver.contextFiles,
+          userConfigDir: customCodexHome,
+        });
+        const thread = makeThread({ worktreePath: worktree });
+        const project = makeProject(projectRoot);
 
-          const liveWorktreeResult = yield* Effect.flatMap(
-            ThreadContextFiles.ThreadContextFiles,
-            (service) => service.list(threadId, { includeHostEntries: true }),
-          ).pipe(
-            Effect.provide(makeServiceLayer({ thread, project, instance, homeDirectory: home })),
-          );
+        const liveWorktreeResult = yield* Effect.flatMap(
+          ThreadContextFiles.ThreadContextFiles,
+          (service) => service.list(threadId, { includeHostEntries: true }),
+        ).pipe(
+          Effect.provide(makeServiceLayer({ thread, project, instance, homeDirectory: home })),
+        );
 
-          expect(liveWorktreeResult.driver).toBe("codex");
-          expect(liveWorktreeResult.cwd).toBe(worktree);
-          expect(liveWorktreeResult.ruleUnknown).toBe(true);
-          expect(liveWorktreeResult.files.map((file) => [file.scope, file.path])).toEqual([
-            ["user", "~/custom-codex/AGENTS.md"],
-            ["cwd", NodePath.join(worktree, "AGENTS.md")],
-          ]);
-          expect(liveWorktreeResult.hostEntriesWithheld).toBe(false);
-          expect(liveWorktreeResult.files.every((file) => !("sha256Prefix" in file))).toBe(true);
+        expect(liveWorktreeResult.driver).toBe("codex");
+        expect(liveWorktreeResult.cwd).toBe(worktree);
+        expect(liveWorktreeResult.ruleUnknown).toBe(true);
+        expect(liveWorktreeResult.files.map((file) => [file.scope, file.path])).toEqual([
+          ["user", "~/custom-codex/AGENTS.md"],
+          ["cwd", NodePath.join(worktree, "AGENTS.md")],
+        ]);
+        expect(liveWorktreeResult.hostEntriesWithheld).toBe(false);
+        expect(liveWorktreeResult.files.every((file) => !("sha256Prefix" in file))).toBe(true);
 
-          // Remove the worktree; listing must fall back to the project root.
-          yield* Effect.promise(() => NodeFSP.rm(worktree, { recursive: true, force: true }));
+        const listWithoutHostEntries = Effect.flatMap(
+          ThreadContextFiles.ThreadContextFiles,
+          (service) => service.list(threadId),
+        ).pipe(
+          Effect.provide(makeServiceLayer({ thread, project, instance, homeDirectory: home })),
+        );
+        yield* Effect.promise(() => NodeFSP.rm(worktree, { recursive: true, force: true }));
+        const fallbackResult = yield* listWithoutHostEntries;
 
-          const fallbackResult = yield* Effect.flatMap(
-            ThreadContextFiles.ThreadContextFiles,
-            (service) => service.list(threadId),
-          ).pipe(
-            Effect.provide(makeServiceLayer({ thread, project, instance, homeDirectory: home })),
-          );
-
-          expect(fallbackResult.cwd).toBe(projectRoot);
-          expect(fallbackResult.files.map((file) => [file.scope, file.path])).toEqual([
-            ["cwd", NodePath.join(projectRoot, "AGENTS.md")],
-          ]);
-          expect(fallbackResult.hostEntriesWithheld).toBe(true);
-        }),
-      ),
+        expect(fallbackResult.cwd).toBe(projectRoot);
+        expect(fallbackResult.files.map((file) => [file.scope, file.path])).toEqual([
+          ["cwd", NodePath.join(projectRoot, "AGENTS.md")],
+        ]);
+        expect(fallbackResult.hostEntriesWithheld).toBe(true);
+        yield* Effect.promise(() => NodeFSP.symlink(customCodexHome, worktree, "dir"));
+        expect(yield* listWithoutHostEntries).toEqual(fallbackResult);
+      }),
+    ),
   );
 
   it.effect("reads the declaration attached to the provider instance directly", () =>

@@ -4,13 +4,13 @@ import {
   type ThreadId,
 } from "@t3tools/contracts";
 import {
+  isContextFilesWorkspaceDirectory,
   resolveContextFiles,
   UNKNOWN_CONTEXT_FILES_DECLARATION,
 } from "@t3tools/provider-core/server/contextFiles";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
-import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
@@ -33,16 +33,12 @@ const make = Effect.gen(function* () {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const projects = yield* ProjectStore.ProjectStoreV2;
   const providerInstances = yield* ProviderInstanceRegistry;
-  const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const homeDirectory = yield* HostProcess.HomeDirectory;
   const platform = yield* HostProcess.Platform;
 
   const isExistingDirectory = (dir: string) =>
-    fileSystem.stat(dir).pipe(
-      Effect.map((info) => info.type === "Directory"),
-      Effect.orElseSucceed(() => false),
-    );
+    isContextFilesWorkspaceDirectory(dir, platform).pipe(Effect.provideService(Path.Path, path));
 
   const list = Effect.fn("ThreadContextFiles.list")(function* (
     threadId: ThreadId,

@@ -33,7 +33,7 @@ async function writeFixtureFile(filePath: string, content: string): Promise<void
   await NodeFSP.writeFile(filePath, content, "utf8");
 }
 
-function spyOnFilesystem<K extends "open" | "opendir">(method: K) {
+function spyOnFilesystem<K extends "lstat" | "open" | "opendir">(method: K) {
   const mutableFs: typeof NodeFSP = NodeModule.createRequire(import.meta.url)("node:fs/promises");
   const spy = vi.spyOn(mutableFs, method);
   NodeModule.syncBuiltinESMExports();
@@ -89,7 +89,7 @@ describe("resolveContextFiles", () => {
           const result = yield* resolveContextFiles({
             cwd: sub,
             homeDirectory: home,
-            platform: "linux",
+            platform: yield* HostProcess.Platform,
             declaration,
             systemRoots: [systemRoot],
             includeHostEntries: true,
@@ -210,7 +210,7 @@ describe("resolveContextFiles", () => {
           const result = yield* resolveContextFiles({
             cwd: repo,
             homeDirectory: home,
-            platform: "linux",
+            platform: yield* HostProcess.Platform,
             declaration,
             includeHostEntries: true,
           });
@@ -269,7 +269,7 @@ describe("resolveContextFiles", () => {
           const result = yield* resolveContextFiles({
             cwd: repo,
             homeDirectory: home,
-            platform: "linux",
+            platform: yield* HostProcess.Platform,
             declaration,
           });
 
@@ -297,6 +297,173 @@ describe("resolveContextFiles", () => {
       ).pipe(Effect.provide(NodeServices.layer)),
   );
 
+  it.effect("validates a linked parent before checking whether either candidate exists", () =>
+    withTempFixture((root) =>
+      Effect.gen(function* () {
+        const repo = NodePath.join(root, "repo");
+        const home = NodePath.join(root, "accounts", "home");
+        const sibling = NodePath.join(root, "accounts", "sibling");
+        yield* Effect.promise(async () => {
+          await NodeFSP.mkdir(NodePath.join(repo, ".git"), { recursive: true });
+          await NodeFSP.mkdir(home, { recursive: true });
+          await writeFixtureFile(NodePath.join(sibling, "nested", "present.md"), "fixture");
+          await NodeFSP.symlink(sibling, NodePath.join(repo, ".rules"), "dir");
+        });
+        using stats = spyOnFilesystem("lstat");
+        const result = yield* resolveContextFiles({
+          cwd: repo,
+          homeDirectory: home,
+          platform: yield* HostProcess.Platform,
+          declaration: {
+            status: "known",
+            rules: [
+              { scope: "cwd", pattern: { kind: "file", relativePath: ".rules/nested/present.md" } },
+              { scope: "cwd", pattern: { kind: "file", relativePath: ".rules/nested/absent.md" } },
+            ],
+            precedence: ["cwd"],
+            sizeLimit: { kind: "none" },
+          },
+        });
+        expect(
+          result.files.map(({ path, skipped, sizeBytes, skipReason }) => ({
+            path: NodePath.basename(path),
+            skipped,
+            sizeBytes,
+            skipReason,
+          })),
+        ).toEqual([
+          {
+            path: "present.md",
+            skipped: true,
+            sizeBytes: null,
+            skipReason: "outside-allowed-roots",
+          },
+          {
+            path: "absent.md",
+            skipped: true,
+            sizeBytes: null,
+            skipReason: "outside-allowed-roots",
+          },
+        ]);
+        expect(stats.spy.mock.calls.map(([file]) => NodePath.basename(String(file)))).not.toContain(
+          "present.md",
+        );
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("requires an explicit provider root for a config folder outside the home", () =>
+    withTempFixture((root) =>
+      Effect.gen(function* () {
+        const repo = NodePath.join(root, "repo");
+        const home = NodePath.join(root, "accounts", "home");
+        const providerDir = NodePath.join(root, "accounts", "config-volume");
+        yield* Effect.promise(async () => {
+          await NodeFSP.mkdir(NodePath.join(repo, ".git"), { recursive: true });
+          await NodeFSP.mkdir(home, { recursive: true });
+          await writeFixtureFile(NodePath.join(providerDir, "AGENTS.md"), "explicit context");
+          await NodeFSP.symlink(providerDir, NodePath.join(home, ".codex"), "dir");
+        });
+        const input = {
+          cwd: repo,
+          homeDirectory: home,
+          platform: yield* HostProcess.Platform,
+          includeHostEntries: true,
+          declaration: {
+            status: "known",
+            defaultUserConfigDir: ".codex",
+            rules: [
+              {
+                scope: "user",
+                base: "config-dir",
+                pattern: { kind: "file", relativePath: "AGENTS.md" },
+              },
+            ],
+            precedence: ["user"],
+            sizeLimit: { kind: "none" },
+          },
+        } as const;
+        const implicit = yield* resolveContextFiles(input);
+        expect(implicit.files).toMatchObject([
+          {
+            path: "~/.codex/AGENTS.md",
+            skipped: true,
+            sizeBytes: null,
+            skipReason: "outside-allowed-roots",
+          },
+        ]);
+        const explicit = yield* resolveContextFiles({ ...input, userConfigDir: providerDir });
+        expect(explicit.files).toMatchObject([
+          {
+            path: NodePath.join(providerDir, "AGENTS.md"),
+            skipped: false,
+            sizeBytes: 16,
+          },
+        ]);
+        const linkedWorkspace = yield* resolveContextFiles({
+          ...input,
+          cwd: NodePath.join(home, ".codex"),
+          includeHostEntries: false,
+          declaration: {
+            ...input.declaration,
+            rules: [{ scope: "cwd", pattern: { kind: "file", relativePath: "AGENTS.md" } }],
+          },
+        });
+        expect(linkedWorkspace.files).toEqual([]);
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("reports only matching unresolved links as unreadable in a rule glob", () =>
+    withTempFixture((root) =>
+      Effect.gen(function* () {
+        const repo = NodePath.join(root, "repo");
+        const rules = NodePath.join(repo, ".rules");
+        yield* Effect.promise(async () => {
+          await NodeFSP.mkdir(NodePath.join(repo, ".git"), { recursive: true });
+          await NodeFSP.mkdir(rules);
+          await NodeFSP.symlink("missing", NodePath.join(rules, "dangling.md"));
+          await NodeFSP.symlink("cyclic.md", NodePath.join(rules, "cyclic.md"));
+          await NodeFSP.symlink("missing", NodePath.join(rules, "ignore.txt"));
+          await writeFixtureFile(NodePath.join(rules, "regular.txt"), "regular file");
+          await NodeFSP.symlink("regular.txt/", NodePath.join(rules, "not-a-dir.md"));
+        });
+        const result = yield* resolveContextFiles({
+          cwd: repo,
+          homeDirectory: NodePath.join(root, "home"),
+          platform: yield* HostProcess.Platform,
+          declaration: {
+            status: "known",
+            rules: [
+              {
+                scope: "cwd",
+                pattern: {
+                  kind: "directory-glob",
+                  directory: ".rules",
+                  extensions: [".md"],
+                  recursive: true,
+                },
+              },
+            ],
+            precedence: ["cwd"],
+            sizeLimit: { kind: "none" },
+          },
+        });
+        expect(
+          result.files.map(({ path, skipReason, sizeBytes }) => [
+            NodePath.basename(path),
+            skipReason,
+            sizeBytes,
+          ]),
+        ).toEqual([
+          ["cyclic.md", "unreadable", null],
+          ["dangling.md", "unreadable", null],
+          ["not-a-dir.md", "unreadable", null],
+        ]);
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("marks oversized files as skipped or truncated and enforces file and depth caps", () =>
     withTempFixture((root) =>
       Effect.gen(function* () {
@@ -316,7 +483,7 @@ describe("resolveContextFiles", () => {
         const skipOversized = yield* resolveContextFiles({
           cwd: repo,
           homeDirectory: home,
-          platform: "linux",
+          platform: yield* HostProcess.Platform,
           declaration: {
             status: "known",
             rules: [{ scope: "cwd", pattern: { kind: "file", relativePath: "AGENTS.md" } }],
@@ -340,7 +507,7 @@ describe("resolveContextFiles", () => {
         const harnessTruncated = yield* resolveContextFiles({
           cwd: repo,
           homeDirectory: home,
-          platform: "linux",
+          platform: yield* HostProcess.Platform,
           declaration: {
             status: "known",
             rules: [{ scope: "cwd", pattern: { kind: "file", relativePath: "AGENTS.md" } }],
@@ -359,7 +526,7 @@ describe("resolveContextFiles", () => {
         const cappedByFiles = yield* resolveContextFiles({
           cwd: repo,
           homeDirectory: home,
-          platform: "linux",
+          platform: yield* HostProcess.Platform,
           declaration: {
             status: "known",
             rules: [
@@ -388,7 +555,7 @@ describe("resolveContextFiles", () => {
         const cappedByDepth = yield* resolveContextFiles({
           cwd: repo,
           homeDirectory: home,
-          platform: "linux",
+          platform: yield* HostProcess.Platform,
           declaration: {
             status: "known",
             rules: [
@@ -447,7 +614,7 @@ describe("resolveContextFiles", () => {
         const result = yield* resolveContextFiles({
           cwd: repo,
           homeDirectory: home,
-          platform: "linux",
+          platform: yield* HostProcess.Platform,
           declaration: {
             status: "known",
             rules: [
@@ -511,7 +678,7 @@ describe("resolveContextFiles", () => {
         const fiber = yield* resolveContextFiles({
           cwd: repo,
           homeDirectory: home,
-          platform: "linux",
+          platform: yield* HostProcess.Platform,
           declaration: {
             status: "known",
             rules: [{ scope: "cwd", pattern: { kind: "file", relativePath: "AGENTS.md" } }],
@@ -541,7 +708,7 @@ describe("resolveContextFiles", () => {
         const result = yield* resolveContextFiles({
           cwd: repo,
           homeDirectory: home,
-          platform: "linux",
+          platform: yield* HostProcess.Platform,
           declaration: UNKNOWN_CONTEXT_FILES_DECLARATION,
         });
 
@@ -573,7 +740,7 @@ describe("resolveContextFiles", () => {
           const result = yield* resolveContextFiles({
             cwd: repo,
             homeDirectory: home,
-            platform: "linux",
+            platform: yield* HostProcess.Platform,
             declaration: {
               status: "known",
               rules: [{ scope: "cwd", pattern: { kind: "file", relativePath: "AGENTS.md" } }],
@@ -586,7 +753,7 @@ describe("resolveContextFiles", () => {
             {
               path: filePath,
               scope: "cwd",
-              sizeBytes: 6,
+              sizeBytes: null,
               truncated: false,
               skipped: true,
               skipReason: "unreadable",

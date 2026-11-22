@@ -6,6 +6,7 @@ import * as NodePath from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import { resolveContextFiles } from "@t3tools/provider-core/server/contextFiles";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 
 import { BUILT_IN_DRIVERS } from "./builtInDrivers.ts";
@@ -111,7 +112,7 @@ describe("built-in driver contextFiles declarations", () => {
             const result = yield* resolveContextFiles({
               cwd,
               homeDirectory: home,
-              platform: "linux",
+              platform: yield* HostProcess.Platform,
               declaration: driver!.contextFiles!,
               systemRoots: [systemRoot],
               includeHostEntries: true,

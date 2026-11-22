@@ -1,9 +1,12 @@
-// @effect-diagnostics nodeBuiltinImport:off -- Bounded symlink-safe filesystem reads.
-import * as NodeFS from "node:fs";
-import * as NodeFSP from "node:fs/promises";
-
 import * as Effect from "effect/Effect";
 import * as Path from "effect/Path";
+
+import {
+  ContextFilePaths,
+  contextFilePathsSupported,
+  isWithinRoot,
+  type ContextFilePath,
+} from "./contextFilePaths.ts";
 
 const CONTEXT_FILES_MAX_FILES = 64;
 const CONTEXT_FILES_MAX_DIRECTORY_ENTRIES = 1024;
@@ -136,53 +139,6 @@ class ScanBudget {
 
 const DEFAULT_SCOPE_ORDER: ReadonlyArray<ContextFileScope> = ["system", "user", "ancestor", "cwd"];
 
-function isNodeErrno(error: unknown, codes: ReadonlyArray<string>): boolean {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    "code" in error &&
-    typeof error.code === "string" &&
-    codes.includes(error.code)
-  );
-}
-
-function isWithinRoot(path: Path.Path, candidate: string, root: string): boolean {
-  const relative = path.relative(root, candidate);
-  return (
-    relative === "" ||
-    (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
-  );
-}
-
-function isOtherUserHome(path: Path.Path, candidate: string, realHome: string): boolean {
-  const homeParent = path.dirname(realHome);
-  if (homeParent === realHome) return false;
-  const normalizedParent = homeParent.replaceAll("\\", "/");
-  const isStandardMultiUserParent =
-    normalizedParent === "/Users" ||
-    normalizedParent === "/home" ||
-    /^[a-zA-Z]:\/Users$/i.test(normalizedParent);
-  if (!isStandardMultiUserParent) return false;
-  return isWithinRoot(path, candidate, homeParent) && !isWithinRoot(path, candidate, realHome);
-}
-
-async function realpathOrNull(target: string): Promise<string | null> {
-  try {
-    return await NodeFSP.realpath(target);
-  } catch {
-    return null;
-  }
-}
-
-async function pathExists(target: string): Promise<boolean> {
-  try {
-    await NodeFSP.lstat(target);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 interface AncestorInfo {
   readonly dir: string;
   readonly depth: number;
@@ -197,37 +153,33 @@ interface WorkspaceWalk {
 async function walkWorkspaceAncestors(input: {
   readonly path: Path.Path;
   readonly cwd: string;
-  readonly realCwd: string;
-  readonly realProjectRoot: string | null;
-  readonly realHome: string;
+  readonly projectRoot: string | null;
+  readonly home: string;
+  readonly files: ContextFilePaths;
   readonly maxAncestorDepth: number;
   readonly signal: AbortSignal;
 }): Promise<WorkspaceWalk> {
-  const { path, realCwd, realProjectRoot, realHome, maxAncestorDepth, signal } = input;
-  const projectContainsCwd =
-    realProjectRoot !== null &&
-    !isOtherUserHome(path, realProjectRoot, realHome) &&
-    isWithinRoot(path, realCwd, realProjectRoot);
+  const { path, cwd, projectRoot, home, files, maxAncestorDepth, signal } = input;
+  const projectContainsCwd = projectRoot !== null && isWithinRoot(path, cwd, projectRoot);
 
   const walked: Array<AncestorInfo> = [];
-  let current = realCwd;
+  let current = cwd;
   let depth = 0;
   let repoRoot: string | null = null;
   let reachedProjectRoot = false;
   let hitDepthCap = false;
 
   while (!signal.aborted) {
-    if (isOtherUserHome(path, current, realHome)) break;
-    // Never treat the user's home directory itself as a project ancestor.
-    if (current === realHome && depth > 0) break;
+    if (current === home && depth > 0) break;
 
     walked.push({ dir: current, depth });
 
-    if (await pathExists(path.join(current, ".git"))) {
+    const git = await files.find(path.join(current, ".git"), [current]);
+    if (typeof git !== "string" && (git.stat.isDirectory() || git.stat.isFile())) {
       repoRoot = current;
       break;
     }
-    if (projectContainsCwd && current === realProjectRoot) {
+    if (projectContainsCwd && current === projectRoot) {
       reachedProjectRoot = true;
       break;
     }
@@ -245,15 +197,15 @@ async function walkWorkspaceAncestors(input: {
   if (repoRoot !== null) {
     return { ancestors: walked, workspaceRoot: repoRoot, hitDepthCap: false };
   }
-  if (reachedProjectRoot && realProjectRoot !== null) {
-    return { ancestors: walked, workspaceRoot: realProjectRoot, hitDepthCap: false };
+  if (reachedProjectRoot && projectRoot !== null) {
+    return { ancestors: walked, workspaceRoot: projectRoot, hitDepthCap: false };
   }
-  if (projectContainsCwd && realProjectRoot !== null) {
-    return { ancestors: walked, workspaceRoot: realProjectRoot, hitDepthCap };
+  if (projectContainsCwd && projectRoot !== null) {
+    return { ancestors: walked, workspaceRoot: projectRoot, hitDepthCap };
   }
   return {
-    ancestors: [{ dir: realCwd, depth: 0 }],
-    workspaceRoot: realCwd,
+    ancestors: [{ dir: cwd, depth: 0 }],
+    workspaceRoot: cwd,
     hitDepthCap: false,
   };
 }
@@ -267,215 +219,56 @@ interface CandidateRecord {
   readonly skipEmpty: boolean;
 }
 
-async function inspectCandidateFile(input: {
-  readonly path: Path.Path;
-  readonly candidatePath: string;
-  readonly scope: ContextFileScope;
-  readonly allowedRoots: ReadonlyArray<string>;
-  readonly realHome: string;
+function skippedFile(
+  path: string,
+  scope: ContextFileScope,
+  ruleUnknown: boolean,
+  skipReason: ContextFileSkipReason,
+  sizeBytes: number | null = null,
+): ResolvedContextFile {
+  return { path, scope, ruleUnknown, sizeBytes, truncated: false, skipped: true, skipReason };
+}
+
+interface ContextScan {
+  readonly files: ContextFilePaths;
+  readonly budget: ScanBudget;
   readonly ruleUnknown: boolean;
   readonly sizeLimit: ContextFileSizeLimit;
   readonly maxFileBytes: number;
-  readonly budget: ScanBudget;
-}): Promise<ResolvedContextFile | null> {
-  const {
-    path,
-    candidatePath,
-    scope,
-    allowedRoots,
-    realHome,
-    ruleUnknown,
-    sizeLimit,
-    maxFileBytes,
-    budget,
-  } = input;
+}
 
-  if (budget.signal.aborted) return null;
-  let linkStat: NodeFS.Stats;
-  try {
-    linkStat = await NodeFSP.lstat(candidatePath);
-  } catch (error) {
-    if (isNodeErrno(error, ["ENOENT", "ENOTDIR"])) return null;
-    return {
-      path: candidatePath,
-      scope,
-      sizeBytes: null,
-      truncated: false,
-      skipped: true,
-      skipReason: "unreadable",
-      ruleUnknown,
-    };
-  }
+async function inspectCandidateFile(
+  scan: ContextScan,
+  entry: ContextFilePath | "missing" | "unreadable" | "outside-allowed-roots",
+  candidatePath: string,
+  scope: ContextFileScope,
+): Promise<ResolvedContextFile | null> {
+  const { files, budget, ruleUnknown, sizeLimit, maxFileBytes } = scan;
+  if (budget.signal.aborted || entry === "missing") return null;
+  if (typeof entry === "string") return skippedFile(candidatePath, scope, ruleUnknown, entry);
+  if (!entry.stat.isFile() || budget.filesOpened >= budget.maxFiles) return null;
 
-  if (budget.signal.aborted) return null;
-  const isAllowed = (resolved: string) =>
-    !isOtherUserHome(path, resolved, realHome) &&
-    allowedRoots.some((root) => isWithinRoot(path, resolved, root));
-
-  let realTarget: string;
-  if (linkStat.isSymbolicLink()) {
-    try {
-      realTarget = await NodeFSP.realpath(candidatePath);
-    } catch (error) {
-      if (isNodeErrno(error, ["ENOENT", "ENOTDIR", "ELOOP"])) {
-        try {
-          if (budget.signal.aborted) return null;
-          const target = await NodeFSP.readlink(candidatePath);
-          const resolvedTarget = path.resolve(path.dirname(candidatePath), target);
-          if (!isAllowed(resolvedTarget)) {
-            return {
-              path: candidatePath,
-              scope,
-              sizeBytes: null,
-              truncated: false,
-              skipped: true,
-              skipReason: "outside-allowed-roots",
-              ruleUnknown,
-            };
-          }
-        } catch {
-          // Fall through to unreadable/missing handling.
-        }
-        return null;
-      }
-      return {
-        path: candidatePath,
-        scope,
-        sizeBytes: null,
-        truncated: false,
-        skipped: true,
-        skipReason: "unreadable",
-        ruleUnknown,
-      };
-    }
-  } else {
-    const resolvedParent = await realpathOrNull(path.dirname(candidatePath));
-    if (resolvedParent === null) {
-      return {
-        path: candidatePath,
-        scope,
-        sizeBytes: null,
-        truncated: false,
-        skipped: true,
-        skipReason: "unreadable",
-        ruleUnknown,
-      };
-    }
-    realTarget = path.join(resolvedParent, path.basename(candidatePath));
-  }
-
-  if (!isAllowed(realTarget)) {
-    return {
-      path: candidatePath,
-      scope,
-      sizeBytes: null,
-      truncated: false,
-      skipped: true,
-      skipReason: "outside-allowed-roots",
-      ruleUnknown,
-    };
-  }
-
-  if (budget.signal.aborted) return null;
-  let fileStat: NodeFS.Stats;
-  try {
-    fileStat = await NodeFSP.stat(realTarget);
-  } catch (error) {
-    if (isNodeErrno(error, ["ENOENT", "ENOTDIR"])) return null;
-    return {
-      path: candidatePath,
-      scope,
-      sizeBytes: null,
-      truncated: false,
-      skipped: true,
-      skipReason: "unreadable",
-      ruleUnknown,
-    };
-  }
-
-  if (!fileStat.isFile()) return null;
-
-  if (
-    fileStat.size > maxFileBytes ||
-    (sizeLimit.kind === "bytes" &&
-      sizeLimit.behavior === "skip" &&
-      fileStat.size > sizeLimit.maxBytes)
-  ) {
-    return {
-      path: candidatePath,
-      scope,
-      sizeBytes: fileStat.size,
-      truncated: false,
-      skipped: true,
-      skipReason: "too-large",
-      ruleUnknown,
-    };
-  }
-
-  if (budget.signal.aborted || budget.filesOpened >= budget.maxFiles) return null;
   budget.filesOpened += 1;
-  const openFlags = NodeFS.constants.O_RDONLY | (NodeFS.constants.O_NONBLOCK ?? 0);
-  let handle: NodeFSP.FileHandle;
-  try {
-    handle = await NodeFSP.open(realTarget, openFlags);
-  } catch {
-    return {
-      path: candidatePath,
-      scope,
-      sizeBytes: fileStat.size,
-      truncated: false,
-      skipped: true,
-      skipReason: "unreadable",
-      ruleUnknown,
-    };
+  const stat = await files.readFileStat(entry);
+  if (budget.signal.aborted) return null;
+  if (stat === null) return skippedFile(candidatePath, scope, ruleUnknown, "unreadable");
+  if (
+    stat.size > maxFileBytes ||
+    (sizeLimit.kind === "bytes" && sizeLimit.behavior === "skip" && stat.size > sizeLimit.maxBytes)
+  ) {
+    return skippedFile(candidatePath, scope, ruleUnknown, "too-large", stat.size);
   }
-
-  try {
-    if (budget.signal.aborted) return null;
-    const openedStat = await handle.stat();
-    if (!openedStat.isFile()) return null;
-    if (
-      openedStat.size > maxFileBytes ||
-      (sizeLimit.kind === "bytes" &&
-        sizeLimit.behavior === "skip" &&
-        openedStat.size > sizeLimit.maxBytes)
-    ) {
-      return {
-        path: candidatePath,
-        scope,
-        sizeBytes: openedStat.size,
-        truncated: false,
-        skipped: true,
-        skipReason: "too-large",
-        ruleUnknown,
-      };
-    }
-    const truncated =
+  return {
+    path: candidatePath,
+    scope,
+    sizeBytes: stat.size,
+    truncated:
       sizeLimit.kind === "bytes" &&
       sizeLimit.behavior === "truncate" &&
-      openedStat.size > sizeLimit.maxBytes;
-
-    return {
-      path: candidatePath,
-      scope,
-      sizeBytes: openedStat.size,
-      truncated,
-      skipped: false,
-      ruleUnknown,
-    };
-  } catch {
-    return {
-      path: candidatePath,
-      scope,
-      sizeBytes: fileStat.size,
-      truncated: false,
-      skipped: true,
-      skipReason: "unreadable",
-      ruleUnknown,
-    };
-  } finally {
-    await handle.close();
-  }
+      stat.size > sizeLimit.maxBytes,
+    skipped: false,
+    ruleUnknown,
+  };
 }
 
 async function scanDirectoryGlob(input: {
@@ -485,12 +278,8 @@ async function scanDirectoryGlob(input: {
   readonly recursive: boolean;
   readonly scope: ContextFileScope;
   readonly allowedRoots: ReadonlyArray<string>;
-  readonly realHome: string;
-  readonly ruleUnknown: boolean;
-  readonly sizeLimit: ContextFileSizeLimit;
-  readonly maxFileBytes: number;
+  readonly scan: ContextScan;
   readonly maxGlobDepth: number;
-  readonly budget: ScanBudget;
   readonly shouldStop: () => boolean;
   readonly onFile: (entry: ResolvedContextFile) => void;
   readonly onHitCap: () => void;
@@ -502,170 +291,72 @@ async function scanDirectoryGlob(input: {
     recursive,
     scope,
     allowedRoots,
-    realHome,
-    ruleUnknown,
-    sizeLimit,
-    maxFileBytes,
+    scan,
     maxGlobDepth,
-    budget,
     shouldStop,
     onFile,
     onHitCap,
   } = input;
-
-  const isAllowed = (resolved: string) =>
-    !isOtherUserHome(path, resolved, realHome) &&
-    allowedRoots.some((root) => isWithinRoot(path, resolved, root));
-
+  const { files, budget, ruleUnknown } = scan;
   const visitedDirs = new Set<string>();
   const normalizedExts = extensions.map((ext) => ext.toLowerCase());
 
-  const visit = async (dirPath: string, depth: number): Promise<void> => {
-    if (shouldStop()) return;
-    let dirLstat: NodeFS.Stats;
-    try {
-      dirLstat = await NodeFSP.lstat(dirPath);
-    } catch (error) {
-      if (isNodeErrno(error, ["ENOENT", "ENOTDIR"])) return;
-      onFile({
-        path: dirPath,
-        scope,
-        sizeBytes: null,
-        truncated: false,
-        skipped: true,
-        skipReason: "unreadable",
-        ruleUnknown,
-      });
-      return;
-    }
-
-    if (shouldStop()) return;
-    const realDir = await realpathOrNull(dirPath);
-    if (realDir === null) return;
-    if (!isAllowed(realDir)) {
-      onFile({
-        path: dirPath,
-        scope,
-        sizeBytes: null,
-        truncated: false,
-        skipped: true,
-        skipReason: "outside-allowed-roots",
-        ruleUnknown,
-      });
-      return;
-    }
-
-    if (shouldStop()) return;
-    let dirStat: NodeFS.Stats;
-    try {
-      dirStat = dirLstat.isSymbolicLink() ? await NodeFSP.stat(realDir) : dirLstat;
-    } catch {
-      return;
-    }
-    if (!dirStat.isDirectory()) return;
-    if (visitedDirs.has(realDir)) return;
-    visitedDirs.add(realDir);
-
-    if (shouldStop()) return;
-    let directory: NodeFS.Dir;
-    try {
-      directory = await NodeFSP.opendir(dirPath, { bufferSize: 1 });
-    } catch {
-      onFile({
-        path: dirPath,
-        scope,
-        sizeBytes: null,
-        truncated: false,
-        skipped: true,
-        skipReason: "unreadable",
-        ruleUnknown,
-      });
-      return;
-    }
+  const visit = async (
+    directory: ContextFilePath,
+    dirPath: string,
+    depth: number,
+  ): Promise<void> => {
+    if (shouldStop() || visitedDirs.has(directory.path)) return;
+    visitedDirs.add(directory.path);
 
     try {
-      while (!shouldStop()) {
-        const dirent = await directory.read();
-        if (dirent === null || budget.signal.aborted) break;
-        budget.directoryEntriesVisited += 1;
-        const childPath = path.join(dirPath, dirent.name);
-        if (dirent.isDirectory()) {
-          if (!recursive) continue;
-          if (depth >= maxGlobDepth) {
-            onHitCap();
+      await files.readDirectory(directory, async (stream) => {
+        while (!shouldStop()) {
+          const dirent = await stream.read();
+          if (dirent === null || budget.signal.aborted) break;
+          budget.directoryEntriesVisited += 1;
+
+          const name = dirent.name;
+          const matches = normalizedExts.some((ext) => name.toLowerCase().endsWith(ext));
+          if (!matches && (!recursive || !(dirent.isDirectory() || dirent.isSymbolicLink()))) {
             continue;
           }
-          await visit(childPath, depth + 1);
-          continue;
-        }
-
-        if (dirent.isSymbolicLink()) {
-          const realChild = await realpathOrNull(childPath);
-          if (realChild === null || !isAllowed(realChild)) {
-            onFile({
-              path: childPath,
-              scope,
-              sizeBytes: null,
-              truncated: false,
-              skipped: true,
-              skipReason: "outside-allowed-roots",
-              ruleUnknown,
-            });
-            continue;
-          }
-          if (budget.signal.aborted) break;
-          let targetStat: NodeFS.Stats | null = null;
-          try {
-            targetStat = await NodeFSP.stat(realChild);
-          } catch {
-            targetStat = null;
-          }
-          if (targetStat?.isDirectory()) {
+          const childPath = path.join(dirPath, name);
+          const child = await files.find(path.join(directory.path, name), allowedRoots);
+          if (typeof child !== "string" && child.stat.isDirectory()) {
             if (!recursive) continue;
             if (depth >= maxGlobDepth) {
               onHitCap();
-              continue;
+            } else {
+              await visit(child, childPath, depth + 1);
             }
-            await visit(childPath, depth + 1);
-            continue;
+          } else if (matches) {
+            const entry = await inspectCandidateFile(scan, child, childPath, scope);
+            if (entry !== null) onFile(entry);
           }
         }
-
-        const lowerName = dirent.name.toLowerCase();
-        if (!normalizedExts.some((ext) => lowerName.endsWith(ext))) continue;
-
-        const inspected = await inspectCandidateFile({
-          path,
-          candidatePath: childPath,
-          scope,
-          allowedRoots,
-          realHome,
-          ruleUnknown,
-          sizeLimit,
-          maxFileBytes,
-          budget,
-        });
-        if (inspected !== null) {
-          onFile(inspected);
-        }
-      }
-    } catch {
-      onFile({
-        path: dirPath,
-        scope,
-        sizeBytes: null,
-        truncated: false,
-        skipped: true,
-        skipReason: "unreadable",
-        ruleUnknown,
       });
-    } finally {
-      await directory.close();
+    } catch {
+      if (!shouldStop()) onFile(skippedFile(dirPath, scope, ruleUnknown, "unreadable"));
     }
   };
 
-  await visit(directory, 0);
+  const root = await files.find(directory, allowedRoots);
+  if (typeof root !== "string") {
+    if (root.stat.isDirectory()) await visit(root, directory, 0);
+  } else if (root !== "missing" && !shouldStop()) {
+    onFile(skippedFile(directory, scope, ruleUnknown, root));
+  }
 }
+
+export const isContextFilesWorkspaceDirectory = Effect.fn("contextFiles.isWorkspaceDirectory")(
+  function* (directory: string, platform: NodeJS.Platform) {
+    const path = yield* Path.Path;
+    return yield* Effect.promise((signal) =>
+      new ContextFilePaths(path, platform, signal).isWorkspaceDirectory(path.resolve(directory)),
+    );
+  },
+);
 
 export const resolveContextFiles = Effect.fn("contextFiles.resolve")(function* (
   input: ResolveContextFilesInput,
@@ -683,37 +374,34 @@ export const resolveContextFiles = Effect.fn("contextFiles.resolve")(function* (
   const maxGlobDepth = Math.max(0, input.limits?.maxGlobDepth ?? CONTEXT_FILES_MAX_GLOB_DEPTH);
   const maxFileBytes = Math.max(1, input.limits?.maxFileBytes ?? CONTEXT_FILES_MAX_FILE_BYTES);
 
-  const ruleUnknown = input.declaration.status !== "known";
+  const ruleUnknown =
+    input.declaration.status !== "known" || !contextFilePathsSupported(input.platform);
   const hostEntriesWithheld = input.includeHostEntries !== true;
-  if (input.declaration.rules.length === 0) {
-    return { ruleUnknown, truncated: false, hostEntriesWithheld, files: [] };
-  }
+  const empty = { ruleUnknown, truncated: false, hostEntriesWithheld, files: [] };
+  if (!contextFilePathsSupported(input.platform) || input.declaration.rules.length === 0)
+    return empty;
 
   return yield* Effect.promise(async (signal): Promise<ResolvedContextFilesResult> => {
     const budget = new ScanBudget(signal, maxFiles, maxDirectoryEntries);
-    const resolvedHome = path.resolve(input.homeDirectory);
-    const realHome = (await realpathOrNull(resolvedHome)) ?? resolvedHome;
+    const files = new ContextFilePaths(path, input.platform, signal);
+    const scan = {
+      files,
+      budget,
+      ruleUnknown,
+      sizeLimit: input.declaration.sizeLimit,
+      maxFileBytes,
+    };
+    const home = path.resolve(input.homeDirectory);
+    const cwd = path.resolve(input.cwd);
+    if (!(await files.isWorkspaceDirectory(cwd)) || signal.aborted) return empty;
 
-    if (signal.aborted) return { ruleUnknown, truncated: false, hostEntriesWithheld, files: [] };
-    const resolvedCwd = path.resolve(input.cwd);
-    const realCwd = await realpathOrNull(resolvedCwd);
-    if (signal.aborted || realCwd === null || isOtherUserHome(path, realCwd, realHome)) {
-      return { ruleUnknown, truncated: false, hostEntriesWithheld, files: [] };
-    }
-
-    const resolvedProjectRoot =
-      input.projectRoot !== undefined && input.projectRoot !== null && input.projectRoot.length > 0
-        ? path.resolve(input.projectRoot)
-        : null;
-    const realProjectRoot =
-      resolvedProjectRoot === null ? null : await realpathOrNull(resolvedProjectRoot);
-
+    const projectRoot = input.projectRoot ? path.resolve(input.projectRoot) : null;
     const walk = await walkWorkspaceAncestors({
       path,
-      cwd: resolvedCwd,
-      realCwd,
-      realProjectRoot,
-      realHome,
+      cwd,
+      projectRoot,
+      home,
+      files,
       maxAncestorDepth,
       signal,
     });
@@ -754,21 +442,9 @@ export const resolveContextFiles = Effect.fn("contextFiles.resolve")(function* (
           ? (input.declaration.systemRoots?.win32 ?? [])
           : (input.declaration.systemRoots?.linux ?? []));
 
-    const rawConfigDir =
-      input.userConfigDir?.trim() ||
-      (input.declaration.defaultUserConfigDir
-        ? path.join(realHome, input.declaration.defaultUserConfigDir)
-        : realHome);
-    const resolvedConfigDir = path.resolve(rawConfigDir);
-    const realConfigDir =
-      hostEntriesWithheld || signal.aborted
-        ? resolvedConfigDir
-        : ((await realpathOrNull(resolvedConfigDir)) ?? resolvedConfigDir);
-    const configDirAllowedRoots = isOtherUserHome(path, realConfigDir, realHome)
-      ? []
-      : isWithinRoot(path, realConfigDir, realHome)
-        ? [realConfigDir, realHome]
-        : [realConfigDir];
+    const defaultConfigDir = path.resolve(home, input.declaration.defaultUserConfigDir ?? ".");
+    const configDir = path.resolve(input.userConfigDir?.trim() || defaultConfigDir);
+    const configDirAllowedRoots = configDir === defaultConfigDir ? [home] : [configDir];
 
     const workspaceAllowedRoots = [walk.workspaceRoot];
 
@@ -797,27 +473,26 @@ export const resolveContextFiles = Effect.fn("contextFiles.resolve")(function* (
         for (const root of resolvedSystemRoots) {
           if (shouldStop()) break;
           const resolvedRoot = path.resolve(root);
-          const realRoot = (await realpathOrNull(resolvedRoot)) ?? resolvedRoot;
           targets.push({
             baseDir: resolvedRoot,
             scope: "system",
             depth: -1,
-            allowedRoots: [realRoot],
+            allowedRoots: [resolvedRoot],
             slotKey: rule.slot === "one-per-scope" ? "system" : null,
           });
         }
       } else if (rule.scope === "user") {
         const useConfigDir = rule.base === "config-dir";
         targets.push({
-          baseDir: useConfigDir ? resolvedConfigDir : realHome,
+          baseDir: useConfigDir ? configDir : home,
           scope: "user",
           depth: -1,
-          allowedRoots: useConfigDir ? configDirAllowedRoots : [realHome],
+          allowedRoots: useConfigDir ? configDirAllowedRoots : [home],
           slotKey: rule.slot === "one-per-scope" ? "user" : null,
         });
       } else if (rule.scope === "cwd") {
         targets.push({
-          baseDir: realCwd,
+          baseDir: cwd,
           scope: "cwd",
           depth: 0,
           allowedRoots: workspaceAllowedRoots,
@@ -837,21 +512,16 @@ export const resolveContextFiles = Effect.fn("contextFiles.resolve")(function* (
 
       for (const target of targets) {
         if (shouldStop()) break;
-        if (isOtherUserHome(path, target.baseDir, realHome)) continue;
         if (target.slotKey !== null && claimedSlots.has(target.slotKey)) continue;
         if (rule.pattern.kind === "file") {
           const candidatePath = path.join(target.baseDir, rule.pattern.relativePath);
-          const inspected = await inspectCandidateFile({
-            path,
+          const candidate = await files.find(candidatePath, target.allowedRoots);
+          const inspected = await inspectCandidateFile(
+            scan,
+            candidate,
             candidatePath,
-            scope: target.scope,
-            allowedRoots: target.allowedRoots,
-            realHome,
-            ruleUnknown,
-            sizeLimit: input.declaration.sizeLimit,
-            maxFileBytes,
-            budget,
-          });
+            target.scope,
+          );
           if (inspected === null) continue;
           const ok = pushRecord({
             entry: inspected,
@@ -875,12 +545,8 @@ export const resolveContextFiles = Effect.fn("contextFiles.resolve")(function* (
             recursive: rule.pattern.recursive,
             scope: target.scope,
             allowedRoots: target.allowedRoots,
-            realHome,
-            ruleUnknown,
-            sizeLimit: input.declaration.sizeLimit,
-            maxFileBytes,
+            scan,
             maxGlobDepth,
-            budget,
             shouldStop,
             onFile: (entry) => {
               if (!entry.skipped) matchedNonSkipped = true;
@@ -930,8 +596,8 @@ export const resolveContextFiles = Effect.fn("contextFiles.resolve")(function* (
       truncated: hitCap || reachedLimit(),
       hostEntriesWithheld,
       files: records.map(({ entry }) =>
-        isWithinRoot(path, entry.path, realHome)
-          ? { ...entry, path: `~/${path.relative(realHome, entry.path).split(path.sep).join("/")}` }
+        isWithinRoot(path, entry.path, home)
+          ? { ...entry, path: `~/${path.relative(home, entry.path).split(path.sep).join("/")}` }
           : entry,
       ),
     };
