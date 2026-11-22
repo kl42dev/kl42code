@@ -864,21 +864,21 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
   const probeResult = resolveCapabilities
     ? yield* resolveCapabilities(claudeSettings).pipe(Effect.result)
     : undefined;
-  const capabilities =
+  const observedCapabilities =
     probeResult && Result.isSuccess(probeResult) ? probeResult.success : undefined;
+  const capabilities =
+    (instanceCredentialAuth !== undefined) ===
+    (observedCapabilities?.usesInstanceEndpointCredential === true)
+      ? observedCapabilities
+      : undefined;
   const probeFailure =
     probeResult && Result.isFailure(probeResult) ? probeResult.failure : undefined;
-  const reportedModels =
-    (instanceCredentialAuth !== undefined) ===
-    (capabilities?.usesInstanceEndpointCredential === true)
-      ? capabilities?.models
-      : undefined;
   const models = capClaudeCatalogEffort(
     modelCatalog,
     claudeProviderModels(
       [
         ...resolveClaudeModelsForVersion(modelCatalog, parsedVersion),
-        ...claudeReportedModels(modelCatalog, claudeSettings.customModels, reportedModels),
+        ...claudeReportedModels(modelCatalog, claudeSettings.customModels, capabilities?.models),
       ],
       claudeSettings.customModels,
     ),
@@ -897,33 +897,36 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
     skills,
   };
 
-  if (instanceCredentialAuth) {
-    return buildServerProvider({
-      ...provider,
-      probe: {
-        installed: true,
-        version: parsedVersion,
-        status: capabilities ? "ready" : "warning",
-        auth: instanceCredentialAuth,
-        usageLimits: makeUnavailableUsageLimits({ checkedAt, reason: "unsupported" }),
-        ...(versionUpgradeMessage ? { message: versionUpgradeMessage } : {}),
-      },
-    });
-  }
-
-  if (!capabilities || capabilities.usesInstanceEndpointCredential) {
+  if (!capabilities) {
     return buildServerProvider({
       ...provider,
       probe: {
         installed: true,
         version: parsedVersion,
         status: "warning",
-        auth: { status: "unknown" },
+        auth: unknownAuth,
+        ...(instanceCredentialAuth
+          ? { usageLimits: makeUnavailableUsageLimits({ checkedAt, reason: "unsupported" }) }
+          : {}),
         message: probeFailure
           ? Cause.isTimeoutError(probeFailure)
             ? `Timed out after ${resolveProviderProbeTimeoutMs("claude", CAPABILITIES_PROBE_TIMEOUT_MS, resolvedEnvironment) / 1_000}s while checking Claude account status.`
             : "Claude Agent CLI failed while checking account status."
           : "Could not verify Claude authentication status from initialization result.",
+      },
+    });
+  }
+
+  if (instanceCredentialAuth) {
+    return buildServerProvider({
+      ...provider,
+      probe: {
+        installed: true,
+        version: parsedVersion,
+        status: "ready",
+        auth: instanceCredentialAuth,
+        usageLimits: makeUnavailableUsageLimits({ checkedAt, reason: "unsupported" }),
+        ...(versionUpgradeMessage ? { message: versionUpgradeMessage } : {}),
       },
     });
   }

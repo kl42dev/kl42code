@@ -8,6 +8,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import type { ModelInfo } from "@anthropic-ai/claude-agent-sdk";
 import { describe, it, assert, expect } from "@effect/vitest";
+import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -317,6 +318,7 @@ function booleanDescriptor(id: string, label: string) {
 }
 
 type TestClaudeCapabilities = {
+  readonly usesInstanceEndpointCredential?: true;
   readonly email: string | undefined;
   readonly subscriptionType: string | undefined;
   readonly tokenSource: string | undefined;
@@ -4850,7 +4852,6 @@ it.layer(
           subscriptionType: "pro",
           email: "different@example.test",
           workspaceId: "other-workspace",
-          models: [{ value: "account-model", displayName: "Account Model", description: "" }],
           usage: { rate_limits_available: true, rate_limits: {} },
         },
       },
@@ -4872,7 +4873,11 @@ it.layer(
             endpointCredentialKind: "apiKey",
             endpointCredential: Redacted.make("fake-instance-api-key"),
           },
-          claudeCapabilities({ apiProvider: "firstParty", ...account }),
+          claudeCapabilities({
+            usesInstanceEndpointCredential: true,
+            apiProvider: "firstParty",
+            ...account,
+          }),
           { HOME: configDir },
           configDir,
           undefined,
@@ -4889,11 +4894,59 @@ it.layer(
         assert.strictEqual(status.usageLimits?.unavailable?.reason, "unsupported");
         assert.deepStrictEqual(status.usageLimits?.windows, []);
         assert.isUndefined(status.usageLimits?.resetCredits);
-        assert.isFalse(status.models.some(({ slug }) => slug === "account-model"));
       }).pipe(
         Effect.provide(
           layerMockSpawner((args) => {
             if (args.join(" ") === "--version") return { stdout: "1.0.0\n", stderr: "", code: 0 };
+            throw new Error("Unexpected Claude probe");
+          }),
+        ),
+      ),
+    );
+
+    it.effect.each([
+      {
+        result: "a timeout",
+        probe: () => Effect.fail(new Cause.TimeoutError()),
+        message: "Timed out after 40s while checking Claude account status.",
+      },
+      {
+        result: "no initialization result",
+        probe: () => Effect.undefined,
+        message: "Could not verify Claude authentication status from initialization result.",
+      },
+      {
+        result: "a probe of the home sign-in",
+        probe: claudeCapabilities({ email: "home@example.test", tokenSource: "oauth" }),
+        message: "Could not verify Claude authentication status from initialization result.",
+      },
+    ])("leaves the Claude endpoint credential unverified after $result", ({ probe, message }) =>
+      Effect.gen(function* () {
+        const configDir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+        const status = yield* checkClaudeProviderStatus(
+          {
+            ...defaultClaudeSettings,
+            homePath: configDir,
+            endpointUrl: "https://gateway.example:8443/v1",
+            endpointCredential: Redacted.make("fake-unverified-endpoint-key"),
+          },
+          probe,
+          { HOME: configDir, T3CODE_CLAUDE_PROBE_TIMEOUT_MS: "40000" },
+          configDir,
+        );
+        assert.strictEqual(status.status, "warning");
+        assert.deepStrictEqual(status.auth, {
+          status: "unknown",
+          type: "instanceEndpoint",
+          label: "Uses the instance's credential",
+          endpoint: "https://gateway.example:8443",
+        });
+        assert.strictEqual(status.message, message);
+        assert.isFalse(JSON.stringify(status).includes("fake-unverified-endpoint-key"));
+      }).pipe(
+        Effect.provide(
+          layerMockSpawner((args) => {
+            if (args.join(" ") === "--version") return { stdout: "2.9.9\n", stderr: "", code: 0 };
             throw new Error("Unexpected Claude probe");
           }),
         ),
