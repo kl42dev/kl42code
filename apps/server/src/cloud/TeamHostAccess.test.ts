@@ -453,6 +453,23 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, TestClock.layer())
           assert.equal(member.subject, "team-host:host-enrollment:member-account");
           assert.deepEqual(result.scope, "orchestration:read");
           assert.equal(result.expires_at?.epochMilliseconds, clockStart + 300_000);
+
+          const renewal = yield* host.request("/oauth/token", {
+            method: "POST",
+            headers: { dpop: yield* host.proof() },
+            body: new URLSearchParams({
+              grant_type: AuthTokenExchangeGrantType,
+              subject_token: result.access_token,
+              subject_token_type: AuthAccessTokenType,
+              requested_token_type: AuthAccessTokenType,
+            }),
+          });
+          assert.equal(renewal.status, 401);
+          assert.include(yield* Effect.promise(() => renewal.json()), {
+            code: "auth_invalid",
+            reason: "invalid_credential",
+          });
+
           const next = yield* host.relay.assertion("next-grant", jkt);
           assert.equal((yield* host.exchange(valid, yield* host.proof())).status, 401);
           assert.equal((yield* host.exchange(next, dpop)).status, 401);

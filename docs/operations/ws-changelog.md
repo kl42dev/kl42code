@@ -23,6 +23,9 @@
 - Upstream `6927cfe2ad` supplies local workspace selection when the bundled desktop server is
   off. Folder activation and the command palette use the same selection, which finds the paired
   service sharing the desktop app's T3 home.
+- Desktop absolute and `~/` paths in the composer use the folder browser's search ranking.
+  Prefix matches come first, followed by partial and fuzzy matches. Dotfiles appear when the
+  name you type starts with a dot.
 - SQLite keeps `099_AuthTeamHostAccess` as shipped and records upstream migrations 099–102 as
   WS 106–109. Any following upstream migrations use the same +7 offset, so upstream 103–105
   advance WS databases at 109 to 110–112.
