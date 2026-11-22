@@ -128,7 +128,9 @@ export function makeThreadUsageTotals(sql: SqlClient.SqlClient) {
   });
 
   const read = Effect.fn("ProjectionStore.readThreadUsageTotals")(function* (threadId: ThreadId) {
-    const totals = (yield* readStored(threadId)) ?? (yield* sumTurns(threadId));
+    const stored = yield* readStored(threadId);
+    if (stored !== undefined) return stored;
+    const totals = yield* sumTurns(threadId);
     return Object.keys(totals).length === 0 ? undefined : totals;
   });
 

@@ -483,6 +483,76 @@ it.effect("records accepted billed turn usage once without billing the context w
   }).pipe(Effect.provide(layerTest.pipe(Layer.provide(Layer.merge(layerAnalytics, layerPricing)))));
 });
 
+it.effect("uses the same empty usage totals in a correction and its snapshots", () =>
+  Effect.gen(function* () {
+    const now = yield* DateTime.now;
+    const idAllocator = yield* IdAllocator.IdAllocatorV2;
+    const sink = yield* EventSink.EventSinkV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const created = yield* threadCreatedEvent(now);
+    const { threadId } = created;
+    yield* sink.write({ events: [created] });
+    assert.notProperty(yield* projections.getThreadProjection(threadId), "usageTotals");
+
+    const measured = {
+      id: yield* idAllocator.allocate.event({ threadId }),
+      type: "provider-turn.updated",
+      threadId,
+      occurredAt: now,
+      payload: {
+        id: ProviderTurnId.make("turn:clear-usage"),
+        providerThreadId: ProviderThreadId.make("provider-thread:clear-usage"),
+        nodeId: NodeId.make("node:clear-usage"),
+        runAttemptId: null,
+        nativeTurnRef: null,
+        ordinal: 1,
+        status: "completed",
+        startedAt: now,
+        completedAt: now,
+        turnTokenUsage: {
+          usageScope: "main_agent",
+          usageStatus: "complete",
+          hasSubagents: false,
+          inputTokens: 6,
+          outputTokens: 3,
+        },
+      },
+    } as const satisfies OrchestrationV2DomainEvent;
+    yield* sink.write({ events: [measured] });
+    const original = yield* projections.getThreadProjection(threadId);
+    const [cleared] = yield* sink.write({
+      events: [
+        {
+          ...measured,
+          id: yield* idAllocator.allocate.event({ threadId }),
+          payload: {
+            ...measured.payload,
+            turnTokenUsage: {
+              usageScope: "main_agent",
+              usageStatus: "unavailable",
+              hasSubagents: false,
+            },
+          },
+        },
+      ],
+    });
+    const correction = cleared?.event;
+    assert.isTrue(correction?.type === "provider-turn.updated");
+    if (correction?.type !== "provider-turn.updated") return;
+    assert.deepEqual(correction.usageTotals, {});
+    assert.deepEqual(
+      ProjectionStore.applyToProjection(original, correction).usageTotals,
+      correction.usageTotals,
+    );
+    assert.deepEqual(
+      (yield* projections.getThreadProjection(threadId)).usageTotals,
+      correction.usageTotals,
+    );
+    const window = yield* projections.getThreadSnapshotWindow(threadId, { rowLimit: 0 });
+    assert.deepEqual(window.projection.usageTotals, correction.usageTotals);
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect(
   "reports invalid provider questions as typed errors and still ingests valid questions",
   () =>
