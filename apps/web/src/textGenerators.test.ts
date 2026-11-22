@@ -33,6 +33,8 @@ describe("textGeneratorBrand", () => {
     ["openaiCompatible", "https://openrouter.ai/api/v1", "openrouter"],
     ["openaiCompatible", "https://api.openai.com/v1", "openai"],
     ["openaiCompatible", "http://localhost:11434/v1", "ollama"],
+    ["openaiCompatible", "http://127.0.0.1:8000/v1", "omlx"],
+    ["openaiCompatible", "http://omlx-studio.local:9000/v1", "omlx"],
     ["openaiCompatible", "http://localhost:1234/v1", "openaiCompatible"],
   ] as const)("%s at %s shows the %s icon", (kind, baseUrl, brand) => {
     expect(textGeneratorBrand({ kind, baseUrl })).toBe(brand);

@@ -2,6 +2,7 @@ import {
   AntigravitySettings,
   ClaudeSettings,
   CodexSettings,
+  OmlxSettings,
   defaultInstanceIdForDriver,
   disallowedProviderMessage,
   type ManagedProviderInstance,
@@ -67,6 +68,7 @@ const PIN_BYPASS_FIELDS: ReadonlyMap<
 > = new Map<ProviderDriverKind, Readonly<Record<string, unknown>>>([
   [ProviderDriverKind.make("codex"), { setupMode: "existing" }],
   [ProviderDriverKind.make("opencode"), { serverUrl: "" }],
+  [ProviderDriverKind.make("omlx"), { serverUrl: "" }],
 ]);
 
 /** Drivers this build knows, by the names users see; a policy naming any other is refused. */
@@ -74,6 +76,7 @@ const KNOWN_DRIVERS: ReadonlyMap<ProviderDriverKind, KnownDriver> = new Map([
   known("codex", "Codex", CodexSettings),
   known("claudeAgent", "Claude", ClaudeSettings),
   known("antigravity", "Antigravity", AntigravitySettings),
+  known("omlx", "oMLX", OmlxSettings),
   ...PACKAGED_CLIENTS.map((client) =>
     known(client.driverKind, client.label, client.settingsSchema, client.hasDefaultInstance),
   ),
@@ -196,6 +199,7 @@ const HOME_VARIABLES: ReadonlyMap<
   { readonly variable: string; readonly fields: ReadonlyArray<string> }
 > = new Map([
   [ProviderDriverKind.make("claudeAgent"), { variable: "CLAUDE_CONFIG_DIR", fields: ["homePath"] }],
+  [ProviderDriverKind.make("omlx"), { variable: "CLAUDE_CONFIG_DIR", fields: ["homePath"] }],
   [
     ProviderDriverKind.make("codex"),
     { variable: "CODEX_HOME", fields: ["homePath", "shadowHomePath"] },

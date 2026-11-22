@@ -2452,6 +2452,8 @@ export function makeClaudeQueryOptions(input: {
   readonly appendSystemPromptFileText?: string;
   // Flag settings, because a user's settings.json env beats the process env in Claude Code.
   readonly toolSearchOverride?: "true";
+  /** Route Claude Code's internal tier aliases (haiku/sonnet/opus/subagent) to the selected model. */
+  readonly pinTierModelsToSelected?: boolean;
 }): ClaudeAgentSdkQueryOptions {
   const compiledSelection = compileClaudeModelSelection(input.modelSelection, input.modelCatalog);
   const {
@@ -2529,10 +2531,34 @@ export function makeClaudeQueryOptions(input: {
           [`ANTHROPIC_DEFAULT_${compiledSelection.pinnedAlias.toUpperCase()}_MODEL`]:
             compiledSelection.pinnedAlias,
         };
+  // Local/custom backends (such as oMLX) do not serve Anthropic's default haiku/sonnet/opus ids,
+  // so pin any tier variable the user did not explicitly override to the selected model.
+  const tierOverrideEnv = (() => {
+    if (
+      input.pinTierModelsToSelected !== true ||
+      compiledSelection.apiModelId.length === 0 ||
+      compiledSelection.apiModelId === "default"
+    ) {
+      return undefined;
+    }
+    const env: Record<string, string> = {};
+    for (const key of [
+      "ANTHROPIC_DEFAULT_OPUS_MODEL",
+      "ANTHROPIC_DEFAULT_SONNET_MODEL",
+      "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+      "CLAUDE_CODE_SUBAGENT_MODEL",
+    ] as const) {
+      if (!input.environment?.[key]?.trim()) {
+        env[key] = compiledSelection.apiModelId;
+      }
+    }
+    return Object.keys(env).length === 0 ? undefined : env;
+  })();
   // A settings file path cannot take extra keys, so it goes through unchanged.
   const effectiveQuerySettings =
     (input.toolSearchOverride === undefined &&
       aliasOverrideEnv === undefined &&
+      tierOverrideEnv === undefined &&
       autoCompactWindow === undefined) ||
     typeof compactQuerySettings === "string"
       ? compactQuerySettings
@@ -2540,6 +2566,7 @@ export function makeClaudeQueryOptions(input: {
           ...compactQuerySettings,
           env: {
             ...compactQuerySettings?.env,
+            ...tierOverrideEnv,
             ...aliasOverrideEnv,
             // Claude Code ranks this env var above the autoCompactWindow setting.
             ...(autoCompactWindow === undefined
@@ -2807,6 +2834,7 @@ export function claudeMcpQueryOverrides(input: {
 }
 
 function providerSession(input: {
+  readonly driver?: ProviderDriverKind;
   readonly providerSessionId: OrchestrationV2ProviderSession["id"];
   readonly providerInstanceId: ProviderInstanceId;
   readonly cwd: string | null;
@@ -2815,7 +2843,7 @@ function providerSession(input: {
 }): OrchestrationV2ProviderSession {
   return {
     id: input.providerSessionId,
-    driver: CLAUDE_PROVIDER,
+    driver: input.driver ?? CLAUDE_PROVIDER,
     providerInstanceId: input.providerInstanceId,
     status: "ready",
     cwd: input.cwd ?? process.cwd(),
@@ -2947,6 +2975,7 @@ function normalizeClaudeSessionTitle(title: string | null | undefined): string |
 }
 
 function makeProviderThread(input: {
+  readonly driver?: ProviderDriverKind;
   readonly idAllocator: IdAllocator.IdAllocatorV2["Service"];
   readonly providerInstanceId: ProviderInstanceId;
   readonly appThreadId: OrchestrationV2ProviderThread["appThreadId"];
@@ -2957,18 +2986,19 @@ function makeProviderThread(input: {
   readonly nativeMetadata?: NonNullable<OrchestrationV2ProviderThread["nativeMetadata"]>;
   readonly now: DateTime.Utc;
 }): OrchestrationV2ProviderThread {
+  const driver = input.driver ?? CLAUDE_PROVIDER;
   return {
     id: input.idAllocator.derive.providerThread({
-      driver: CLAUDE_PROVIDER,
+      driver,
       nativeThreadId: input.nativeThreadId,
     }),
-    driver: CLAUDE_PROVIDER,
+    driver,
     providerInstanceId: input.providerInstanceId,
     providerSessionId: input.providerSessionId,
     appThreadId: input.appThreadId,
     ownerNodeId: input.ownerNodeId ?? null,
     nativeThreadRef: {
-      driver: CLAUDE_PROVIDER,
+      driver,
       nativeId: input.nativeThreadId,
       strength: "strong",
     },
@@ -2996,11 +3026,12 @@ const isClaudeConversationLine = (line: string): boolean =>
 
 const getNativeThreadId = Effect.fnUntraced(function* (
   providerThread: OrchestrationV2ProviderThread,
+  driver: ProviderDriverKind = CLAUDE_PROVIDER,
 ) {
   const nativeThreadId = providerThread.nativeThreadRef?.nativeId;
   if (nativeThreadId === undefined || nativeThreadId === null) {
     return yield* new ProviderAdapter.ProviderAdapterProtocolError({
-      driver: CLAUDE_PROVIDER,
+      driver,
       detail: `Provider thread ${providerThread.id} is missing a native Claude session id.`,
     });
   }
@@ -3009,10 +3040,13 @@ const getNativeThreadId = Effect.fnUntraced(function* (
 
 const isSyntheticClaudeTurnId = (nativeTurnId: string): boolean => nativeTurnId.startsWith("turn:");
 
-const claudeTurnCursor = (turn: OrchestrationV2ProviderTurn): string | null => {
+const claudeTurnCursor = (
+  turn: OrchestrationV2ProviderTurn,
+  driver: ProviderDriverKind = CLAUDE_PROVIDER,
+): string | null => {
   const ref = turn.nativeTurnRef;
   return ref !== null &&
-    ref.driver === CLAUDE_PROVIDER &&
+    ref.driver === driver &&
     ref.nativeId !== null &&
     !isSyntheticClaudeTurnId(ref.nativeId)
     ? ref.nativeId
@@ -3027,20 +3061,21 @@ const isTerminalProviderTurn = (turn: OrchestrationV2ProviderTurn): boolean =>
 
 const getNativeConversationHeadId = Effect.fnUntraced(function* (
   providerThread: OrchestrationV2ProviderThread,
+  driver: ProviderDriverKind = CLAUDE_PROVIDER,
 ) {
   const nativeHeadRef = providerThread.nativeConversationHeadRef;
   if (nativeHeadRef === null) {
     return undefined;
   }
-  if (nativeHeadRef.driver !== CLAUDE_PROVIDER) {
+  if (nativeHeadRef.driver !== driver) {
     return yield* new ProviderAdapter.ProviderAdapterProtocolError({
-      driver: CLAUDE_PROVIDER,
+      driver,
       detail: `Provider thread ${providerThread.id} has a non-Claude native conversation head reference.`,
     });
   }
   if (nativeHeadRef.nativeId === null) {
     return yield* new ProviderAdapter.ProviderAdapterProtocolError({
-      driver: CLAUDE_PROVIDER,
+      driver,
       detail: `Provider thread ${providerThread.id} has a Claude native conversation head reference without a native id.`,
     });
   }
@@ -3048,7 +3083,10 @@ const getNativeConversationHeadId = Effect.fnUntraced(function* (
 });
 
 const resolveClaudeForkUpToMessageId = Effect.fn("ClaudeAdapterV2.resolveForkUpToMessageId")(
-  function* (input: ProviderAdapter.ProviderAdapterV2ForkThreadInput) {
+  function* (
+    input: ProviderAdapter.ProviderAdapterV2ForkThreadInput,
+    driver: ProviderDriverKind = CLAUDE_PROVIDER,
+  ) {
     if (input.providerTurnId === undefined || input.sourceProviderTurns === undefined) {
       return undefined;
     }
@@ -3059,7 +3097,7 @@ const resolveClaudeForkUpToMessageId = Effect.fn("ClaudeAdapterV2.resolveForkUpT
     const boundaryIndex = sourceTurns.findIndex((turn) => turn.id === input.providerTurnId);
     if (boundaryIndex < 0) {
       return yield* new ProviderAdapter.ProviderAdapterForkThreadError({
-        driver: CLAUDE_PROVIDER,
+        driver,
         providerThreadId: input.sourceProviderThread.id,
         cause: `Cannot fork Claude thread from provider turn ${input.providerTurnId}: source turn was not found in provider thread ${input.sourceProviderThread.id}.`,
       });
@@ -3077,11 +3115,11 @@ const resolveClaudeForkUpToMessageId = Effect.fn("ClaudeAdapterV2.resolveForkUpT
     // The head only marks this boundary when no later turn, finished or still running, wrote after it.
     if (sourceTurns.length === boundaryIndex + 1) {
       // Rollback pins the head but leaves the rolled-back turns in Claude's transcript.
-      return yield* getNativeConversationHeadId(input.sourceProviderThread);
+      return yield* getNativeConversationHeadId(input.sourceProviderThread, driver);
     }
 
     return yield* new ProviderAdapter.ProviderAdapterForkThreadError({
-      driver: CLAUDE_PROVIDER,
+      driver,
       providerThreadId: input.sourceProviderThread.id,
       cause: `Cannot fork Claude thread from prior provider turn ${input.providerTurnId}: no SDK assistant message cursor was recorded for that turn.`,
     });
@@ -3090,7 +3128,10 @@ const resolveClaudeForkUpToMessageId = Effect.fn("ClaudeAdapterV2.resolveForkUpT
 
 const resolveClaudeRollbackResumeSessionAt = Effect.fn(
   "ClaudeAdapterV2.resolveRollbackResumeSessionAt",
-)(function* (input: ProviderAdapter.ProviderAdapterV2RollbackThreadInput) {
+)(function* (
+  input: ProviderAdapter.ProviderAdapterV2RollbackThreadInput,
+  driver: ProviderDriverKind = CLAUDE_PROVIDER,
+) {
   switch (input.target.type) {
     case "thread_start":
       return input.providerThread.nativeMetadata?.forkHeadMessageId ?? null;
@@ -3098,13 +3139,13 @@ const resolveClaudeRollbackResumeSessionAt = Effect.fn(
       const target = input.target;
       if (target.providerTurn.providerThreadId !== input.providerThread.id) {
         return yield* new ProviderAdapter.ProviderAdapterRollbackThreadError({
-          driver: CLAUDE_PROVIDER,
+          driver,
           providerThreadId: input.providerThread.id,
           cause: `Cannot roll back Claude thread ${input.providerThread.id} to provider turn ${target.providerTurn.id}: target turn belongs to provider thread ${target.providerTurn.providerThreadId}.`,
         });
       }
 
-      const cursor = claudeTurnCursor(target.providerTurn);
+      const cursor = claudeTurnCursor(target.providerTurn, driver);
       if (cursor !== null) {
         return cursor;
       }
@@ -3122,14 +3163,15 @@ const resolveClaudeRollbackResumeSessionAt = Effect.fn(
           .filter((turn) => turn.ordinal < target.providerTurn.ordinal)
           .toSorted((left, right) => left.ordinal - right.ordinal)
           .at(-1);
-        const earlierCursor = earlierTurn === undefined ? null : claudeTurnCursor(earlierTurn);
+        const earlierCursor =
+          earlierTurn === undefined ? null : claudeTurnCursor(earlierTurn, driver);
         if (earlierCursor != null) {
           return earlierCursor;
         }
       }
 
       return yield* new ProviderAdapter.ProviderAdapterRollbackThreadError({
-        driver: CLAUDE_PROVIDER,
+        driver,
         providerThreadId: input.providerThread.id,
         cause: `Cannot roll back Claude thread ${input.providerThread.id} to provider turn ${target.providerTurn.id}: no SDK assistant message cursor was recorded for that turn.`,
       });
@@ -3366,6 +3408,7 @@ const withClaudeAppContext = (
 };
 
 const makeClaudeUserMessageWithAttachments = Effect.fnUntraced(function* (input: {
+  readonly driver?: ProviderDriverKind;
   readonly text: string;
   readonly attachments: ReadonlyArray<ChatAttachment>;
   readonly priority?: SDKUserMessage["priority"];
@@ -3376,6 +3419,7 @@ const makeClaudeUserMessageWithAttachments = Effect.fnUntraced(function* (input:
   readonly skills?: ReadonlyMap<string, ClaudeSkillTarget>;
   readonly skillMentionsFrom?: number;
 }) {
+  const driver = input.driver ?? CLAUDE_PROVIDER;
   if (input.attachments.length === 0) {
     const message = makeClaudeUserMessage({
       text: input.text,
@@ -3437,7 +3481,7 @@ const makeClaudeUserMessageWithAttachments = Effect.fnUntraced(function* (input:
     if (attachment.type !== "image") continue;
     if (!isSupportedClaudeImageMimeType(attachment.mimeType)) {
       return yield* new ProviderAdapter.ProviderAdapterProtocolError({
-        driver: CLAUDE_PROVIDER,
+        driver,
         detail: `Unsupported Claude image attachment type '${attachment.mimeType}'`,
       });
     }
@@ -3447,7 +3491,7 @@ const makeClaudeUserMessageWithAttachments = Effect.fnUntraced(function* (input:
     });
     if (attachmentPath === null) {
       return yield* new ProviderAdapter.ProviderAdapterProtocolError({
-        driver: CLAUDE_PROVIDER,
+        driver,
         detail: `Invalid attachment id '${attachment.id}'`,
       });
     }
@@ -3455,7 +3499,7 @@ const makeClaudeUserMessageWithAttachments = Effect.fnUntraced(function* (input:
       Effect.mapError(
         (cause) =>
           new ProviderAdapter.ProviderAdapterProtocolError({
-            driver: CLAUDE_PROVIDER,
+            driver,
             detail: `Failed to read attachment '${attachment.id}'`,
             reason: "attachment_unreadable",
             payload: cause,
@@ -5170,6 +5214,7 @@ function providerFailureFromApiRetry(message: SDKAPIRetryMessage): Orchestration
 }
 
 function buildAssistantArtifacts(input: {
+  readonly driver?: ProviderDriverKind;
   readonly idAllocator: IdAllocator.IdAllocatorV2["Service"];
   readonly turnInput: ProviderAdapter.ProviderAdapterV2TurnInput;
   readonly providerTurnId: OrchestrationV2ProviderTurn["id"];
@@ -5187,20 +5232,21 @@ function buildAssistantArtifacts(input: {
   readonly message: OrchestrationV2ConversationMessage;
   readonly turnItem: OrchestrationV2TurnItem;
 } {
+  const driver = input.driver ?? CLAUDE_PROVIDER;
   const nodeId = input.idAllocator.derive.nodeFromProviderItem({
-    driver: CLAUDE_PROVIDER,
+    driver,
     nativeItemId: input.nativeItemId,
   });
   const messageId = input.idAllocator.derive.messageFromProviderItem({
-    driver: CLAUDE_PROVIDER,
+    driver,
     nativeItemId: input.nativeItemId,
   });
   const turnItemId = input.idAllocator.derive.turnItemFromProviderItem({
-    driver: CLAUDE_PROVIDER,
+    driver,
     nativeItemId: input.nativeItemId,
   });
   const nativeItemRef = {
-    driver: CLAUDE_PROVIDER,
+    driver,
     nativeId: input.nativeItemId,
     strength: "strong" as const,
   };
@@ -5885,11 +5931,13 @@ function claudeProposedPlan(input: unknown): string | null {
 
 export interface ClaudeAdapterV2Options {
   readonly inventoryIdentity?: Effect.Effect<string>;
+  readonly driver?: ProviderDriverKind;
   readonly instanceId: ProviderInstanceId;
   readonly settings: ClaudeSettings;
   readonly modelCatalog?: Effect.Effect<ClaudeModelCatalog>;
   readonly libraryCliVersion?: Effect.Effect<string | null>;
   readonly environment: NodeJS.ProcessEnv;
+  readonly pinTierModelsToSelected?: boolean;
   readonly attachmentsDir: string;
   readonly fileSystem: FileSystem.FileSystem;
   readonly path: Path.Path;
@@ -5923,6 +5971,7 @@ export interface ClaudeAdapterV2Options {
 export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
   adapterOptions: ClaudeAdapterV2Options,
 ) {
+  const CLAUDE_PROVIDER = adapterOptions.driver ?? ProviderDriverKind.make("claudeAgent");
   const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
@@ -6208,6 +6257,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         const sessionScope = yield* Effect.scope;
         const now = yield* DateTime.now;
         const session = providerSession({
+          driver: CLAUDE_PROVIDER,
           providerSessionId: input.providerSessionId,
           providerInstanceId: adapterOptions.instanceId,
           cwd: input.runtimePolicy.cwd,
@@ -9542,6 +9592,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         }) {
           const ordinal = yield* resolveItemOrdinal(input.context, input.nativeItemId);
           const artifacts = buildAssistantArtifacts({
+            driver: CLAUDE_PROVIDER,
             idAllocator,
             turnInput: input.context.input,
             providerTurnId: input.context.providerTurnId,
@@ -9857,6 +9908,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               input.context.assistant.fallbackNativeItemId,
             );
             const artifacts = buildAssistantArtifacts({
+              driver: CLAUDE_PROVIDER,
               idAllocator,
               turnInput: input.context.input,
               providerTurnId: input.context.providerTurnId,
@@ -13327,7 +13379,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             mcpOverrides,
             turnInput.runtimePolicy.workspace,
           );
-          const resumeSessionAt = yield* getNativeConversationHeadId(turnInput.providerThread);
+          const resumeSessionAt = yield* getNativeConversationHeadId(
+            turnInput.providerThread,
+            CLAUDE_PROVIDER,
+          );
           const existing = yield* Ref.get(queryContext);
           // Continuations drain existing output without prompting; retain the live process regardless of selection.
           if (
@@ -13514,6 +13569,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             supportedDialogKinds: ["resume_return"],
             ...(appendSystemPromptFileText === undefined ? {} : { appendSystemPromptFileText }),
             ...(toolSearchOverride === undefined ? {} : { toolSearchOverride }),
+            ...(adapterOptions.pinTierModelsToSelected === true
+              ? { pinTierModelsToSelected: true }
+              : {}),
           });
           const resolvedTurnCwd = yield* fileSystem
             .realPath(turnInput.runtimePolicy.cwd ?? ".")
@@ -13731,7 +13789,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           function* (turnInput: ProviderAdapter.ProviderAdapterV2TurnInput) {
             modelCatalog = yield* loadModelCatalog;
             const startedAt = yield* DateTime.now;
-            const nativeThreadId = yield* getNativeThreadId(turnInput.providerThread);
+            const nativeThreadId = yield* getNativeThreadId(
+              turnInput.providerThread,
+              CLAUDE_PROVIDER,
+            );
             const nativeTurnId = `turn:${turnInput.attemptId}`;
             // Use fresh uuids: native sessions can outlive this database, and Claude skips previously recorded prompts.
             const promptUuid = isClaudeProviderContinuationTurn(turnInput)
@@ -13832,6 +13893,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                       uuid: promptUuid,
                     }
                   : yield* makeClaudeUserMessageWithAttachments({
+                      driver: CLAUDE_PROVIDER,
                       text: promptText,
                       // Mentions in inline handoff history are history, not this turn's skill.
                       ...(turnInput.inlineContextLength === undefined
@@ -14397,6 +14459,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 ? steerSelection
                 : undefined;
             const steerMessage = yield* makeClaudeUserMessageWithAttachments({
+              driver: CLAUDE_PROVIDER,
               text: applyClaudePromptEffortPrefix(
                 turnInput.message.text,
                 (
@@ -14668,6 +14731,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 appliedSessionTitles.set(nativeThreadId, threadInput.title);
               }
               const providerThread = makeProviderThread({
+                driver: CLAUDE_PROVIDER,
                 idAllocator,
                 providerInstanceId: adapterOptions.instanceId,
                 appThreadId: threadInput.threadId,
@@ -15157,18 +15221,25 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 });
               }
 
-              const nativeThreadId = yield* getNativeThreadId(rollbackInput.providerThread);
+              const nativeThreadId = yield* getNativeThreadId(
+                rollbackInput.providerThread,
+                CLAUDE_PROVIDER,
+              );
               yield* closeLiveQueryForNativeThread(nativeThreadId);
               // The rewound history may no longer hold the turns that carried app notes.
               deliveredAppContext.delete(nativeThreadId);
               const now = yield* DateTime.now;
-              const resumeSessionAt = yield* resolveClaudeRollbackResumeSessionAt(rollbackInput);
+              const resumeSessionAt = yield* resolveClaudeRollbackResumeSessionAt(
+                rollbackInput,
+                CLAUDE_PROVIDER,
+              );
 
               if (rollbackInput.target.type === "thread_start" && resumeSessionAt === null) {
                 const resetNativeThreadId = yield* queryRunner.allocateSessionId;
                 return {
                   providerThread: {
                     ...makeProviderThread({
+                      driver: CLAUDE_PROVIDER,
                       idAllocator,
                       providerInstanceId: adapterOptions.instanceId,
                       appThreadId: rollbackInput.providerThread.appThreadId,
@@ -15234,9 +15305,15 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 });
               }
 
-              const sourceNativeThreadId = yield* getNativeThreadId(forkInput.sourceProviderThread);
+              const sourceNativeThreadId = yield* getNativeThreadId(
+                forkInput.sourceProviderThread,
+                CLAUDE_PROVIDER,
+              );
               yield* closeLiveQueryForNativeThread(sourceNativeThreadId);
-              const upToMessageId = yield* resolveClaudeForkUpToMessageId(forkInput);
+              const upToMessageId = yield* resolveClaudeForkUpToMessageId(
+                forkInput,
+                CLAUDE_PROVIDER,
+              );
               // A moved project still has its transcript under the original cwd.
               // Let the SDK find the session by ID within this Claude home.
               const forkOptions: ForkSessionOptions =
@@ -15259,6 +15336,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               const claudeAttachmentBudget =
                 forkInput.sourceProviderThread.nativeMetadata?.claudeAttachmentBudget;
               return makeProviderThread({
+                driver: CLAUDE_PROVIDER,
                 idAllocator,
                 providerInstanceId: adapterOptions.instanceId,
                 appThreadId: forkInput.targetThreadId,
@@ -15331,6 +15409,7 @@ export const createClaudeAdapterV2 = Effect.fn("ClaudeAdapterV2Driver.create")(
     input: ProviderAdapterDriverCreateInput<ClaudeSettings>,
     hooks: Pick<
       ClaudeAdapterV2Options,
+      | "driver"
       | "scopedLimitNames"
       | "onUsageLimits"
       | "onSessionInit"
@@ -15338,9 +15417,13 @@ export const createClaudeAdapterV2 = Effect.fn("ClaudeAdapterV2Driver.create")(
       | "routeModelCatalog"
       | "libraryCliVersion"
       | "inventoryIdentity"
-    > = {},
+      | "pinTierModelsToSelected"
+    > & {
+      readonly resolvedEnvironment?: NodeJS.ProcessEnv;
+    } = {},
   ) {
     const { instanceId, environment, enabled, config } = input;
+    const { resolvedEnvironment, ...adapterHooks } = hooks;
     const fileSystem = yield* FileSystem.FileSystem;
     const hostEnvironment = yield* HostProcess.Environment;
     const idAllocator = yield* IdAllocator.IdAllocatorV2;
@@ -15348,12 +15431,12 @@ export const createClaudeAdapterV2 = Effect.fn("ClaudeAdapterV2Driver.create")(
     const serverConfig = yield* ServerConfig.ServerConfig;
     const continuationRequests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
     const installationGate = yield* ProviderInstallationGate.ProviderInstallationGate;
-    const baseEnvironment = yield* mergeClaudeProcessEnvironment(
-      config,
-      environment,
-      hostEnvironment,
-    );
-    const claudeEnvironment = yield* makeClaudeEnvironment(config, baseEnvironment);
+    const claudeEnvironment =
+      resolvedEnvironment ??
+      (yield* makeClaudeEnvironment(
+        config,
+        yield* mergeClaudeProcessEnvironment(config, environment, hostEnvironment),
+      ));
     const path = yield* Path.Path;
     const random = yield* SecureRandom.SecureRandom;
     const binaryPath = yield* resolveClaudeSdkExecutablePath(
@@ -15372,15 +15455,15 @@ export const createClaudeAdapterV2 = Effect.fn("ClaudeAdapterV2Driver.create")(
       queryRunner,
       continuationRequests,
       installationGate,
-      ...hooks,
+      ...adapterHooks,
     });
   },
-  (effect, input, _hooks) =>
+  (effect, input, hooks) =>
     effect.pipe(
       Effect.mapError(
         (cause) =>
           new ProviderAdapterDriverCreateError({
-            driver: CLAUDE_PROVIDER,
+            driver: hooks?.driver ?? CLAUDE_PROVIDER,
             instanceId: input.instanceId,
             detail: "Failed to create Claude Agent SDK adapter.",
             cause,
