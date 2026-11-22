@@ -23,6 +23,9 @@ import { useMemo, useState } from "react";
 
 import { scopedProjectKey, scopedThreadKey } from "../../lib/scopedEntities";
 import { useOlderSettledShelf, useOlderSettledShelfGrowth } from "../../state/olderSettledShelf";
+import { homeThreadSearchInput } from "../home/homeThreadList";
+import { useThreadSearch } from "../../state/queries";
+import { useThreadListSearchMatches } from "./useThreadListSearchMatches";
 import { steadyThreadListShells } from "../../state/threads";
 import type { PendingNewTask } from "../../state/use-pending-new-tasks";
 import {
@@ -38,7 +41,7 @@ const EMPTY_THREADS_ATOM = Atom.make(EMPTY_THREADS);
 const EMPTY_PENDING: ReadonlyArray<PendingNewTask> = [];
 const EMPTY_ITEMS: ReadonlyArray<ThreadListV2ListItem> = [];
 const EMPTY_KEY_SET: ReadonlySet<string> = new Set();
-const EMPTY_MATCHES: ReadonlyMap<string, unknown> = new Map();
+const EMPTY_MATCHES: ReadonlyMap<string, never> = new Map();
 const EMPTY_DATE_GROUPS: ReadonlyArray<ChatDateGroup<EnvironmentThreadShell>> = [];
 
 export interface MobileThreadListFooter {
@@ -66,13 +69,7 @@ export function useMobileChatThreadList(input: {
   const [visibleCount, setVisibleCount] = useState(THREAD_LIST_V2_SETTLED_INITIAL_COUNT);
   const isSearching = input.searchQuery.trim().length > 0;
 
-  const chatThreads = useMemo(
-    () =>
-      input.enabled
-        ? filterChatViewThreads(input.threads, input.classificationContext)
-        : EMPTY_THREADS,
-    [input.classificationContext, input.enabled, input.threads],
-  );
+  const chatThreads = input.enabled ? input.threads : EMPTY_THREADS;
 
   const chatOlderSettledScopes = useMemo(
     () =>
@@ -224,7 +221,6 @@ export function useMobileModeThreadList(input: {
   readonly selectedEnvironmentId: EnvironmentId | null;
   readonly selectedProjectRefs: Parameters<typeof useThreadListV2>[0]["projectRefs"];
   readonly searchQuery: string;
-  readonly searchMatches: ReadonlyMap<string, unknown>;
   readonly settlementEnvironmentIds: ReadonlySet<EnvironmentId>;
   readonly snoozeEnvironmentIds: ReadonlySet<EnvironmentId>;
   readonly pinReorderEnvironmentIds: ReadonlySet<EnvironmentId>;
@@ -246,13 +242,27 @@ export function useMobileModeThreadList(input: {
 }) {
   const isChatMode = input.sidebarMode === "chat";
 
-  const codeThreads = useMemo(
+  const activeThreads = useMemo(
     () =>
       isChatMode
-        ? EMPTY_THREADS
+        ? filterChatViewThreads(input.threads, input.classificationContext)
         : input.threads.filter((thread) => isCodeViewThread(thread, input.classificationContext)),
     [input.classificationContext, input.threads, isChatMode],
   );
+  const searchInput = homeThreadSearchInput({
+    mode: input.sidebarMode,
+    query: input.searchQuery,
+    selectedEnvironmentId: input.selectedEnvironmentId,
+    selectedProjectRefs: input.selectedProjectRefs ?? null,
+    projects: input.projects,
+    context: input.classificationContext,
+  });
+  const threadSearch = useThreadSearch(
+    searchInput.environmentIds,
+    input.searchQuery,
+    searchInput.scope,
+  );
+  const searchMatches = useThreadListSearchMatches(activeThreads, threadSearch);
   const codePendingTasks = useMemo(
     () =>
       isChatMode
@@ -294,13 +304,13 @@ export function useMobileModeThreadList(input: {
   );
 
   const codeList = useThreadListV2({
-    threads: codeThreads,
+    threads: isChatMode ? EMPTY_THREADS : activeThreads,
     pendingTasks: codePendingTasks,
     environmentId: input.selectedEnvironmentId,
     projectRefs: input.selectedProjectRefs,
     olderSettledScopes: codeOlderSettledScopes,
     searchQuery: isChatMode ? "" : input.searchQuery,
-    searchMatches: isChatMode ? EMPTY_MATCHES : input.searchMatches,
+    searchMatches: isChatMode ? EMPTY_MATCHES : searchMatches,
     settlementEnvironmentIds: input.settlementEnvironmentIds,
     snoozeEnvironmentIds: input.snoozeEnvironmentIds,
     pinReorderEnvironmentIds: input.pinReorderEnvironmentIds,
@@ -326,21 +336,21 @@ export function useMobileModeThreadList(input: {
     );
     if (!drafts.some((task) => task.kind === "pending")) return drafts;
     const threadKeys = new Set(
-      input.threads.map((thread) => scopedThreadKey(thread.environmentId, thread.id)),
+      activeThreads.map((thread) => scopedThreadKey(thread.environmentId, thread.id)),
     );
     return drafts.filter(
       (task) =>
         task.kind === "draft" ||
         !threadKeys.has(scopedThreadKey(task.environmentId, task.message.threadId)),
     );
-  }, [input.classificationContext, input.pendingTasks, input.threads, isChatMode]);
+  }, [activeThreads, input.classificationContext, input.pendingTasks, isChatMode]);
   const chatMatchedThreadKeys = useMemo(
-    () => (isChatMode ? new Set(input.searchMatches.keys()) : EMPTY_KEY_SET),
-    [input.searchMatches, isChatMode],
+    () => (isChatMode && searchMatches.size > 0 ? new Set(searchMatches.keys()) : EMPTY_KEY_SET),
+    [searchMatches, isChatMode],
   );
   const chatList = useMobileChatThreadList({
     enabled: isChatMode,
-    threads: input.threads,
+    threads: activeThreads,
     pendingTasks: chatPendingTasks,
     projects: input.projects,
     classificationContext: input.classificationContext,
@@ -385,6 +395,8 @@ export function useMobileModeThreadList(input: {
       : null;
 
   return {
+    threadSearch,
+    searchMatches,
     items: isChatMode ? chatList.items : codeList.items,
     contentOnlyThreadKeys: isChatMode
       ? chatList.contentOnlyThreadKeys

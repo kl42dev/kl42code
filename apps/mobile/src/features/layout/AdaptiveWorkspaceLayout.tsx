@@ -58,7 +58,7 @@ import type { ThreadListFilters } from "../../persistence/mobile-preferences";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { useProjects } from "../../state/entities";
 import { environmentThreadShells } from "../../state/threads";
-import { getMobileSidebarMode, triggerMobileNewChat } from "../home/useChatMode";
+import { startMobileThreadForSidebarMode } from "../home/useChatMode";
 import { withKnownPullRequestSummary } from "../../state/use-thread-pr";
 import { mobilePreferencesAtom } from "../../state/preferences";
 import { savedConnectionsByIdAtom } from "../../state/use-remote-environment-registry";
@@ -588,7 +588,7 @@ function AdaptiveWorkspaceLayoutContent(
   const compactAndroidSettings =
     Platform.OS === "android" && androidSettingsOpen && !layout.usesSplitView;
   // Reads the open page when pressed, so the layout context doesn't change on every navigation.
-  const handleStartNewTask = () => {
+  const startCodeTask = () => {
     const state = rootStackState(navigation);
     const currentRoute = workspaceRoutesOf(
       state?.routes.slice(0, state.index + 1) ?? [],
@@ -612,10 +612,6 @@ function AdaptiveWorkspaceLayoutContent(
         : undefined;
     const preferences = appAtomRegistry.get(mobilePreferencesAtom);
     const saved = AsyncResult.isSuccess(preferences) ? preferences.value : undefined;
-    if (getMobileSidebarMode() === "chat") {
-      triggerMobileNewChat(handleSelectThreadRoute);
-      return;
-    }
     // Resolve the thread list's filter as useHomeListOptions does: a removed connection's filter reads as all.
     const listFilters = saved?.threadListFilters;
     const listEnvironmentId =
@@ -652,6 +648,8 @@ function AdaptiveWorkspaceLayoutContent(
       }),
     );
   };
+  const handleStartNewTask = () =>
+    startMobileThreadForSidebarMode(handleSelectThreadRoute, startCodeTask);
 
   useHardwareKeyboardCommand("newTask", () => {
     handleStartNewTask();

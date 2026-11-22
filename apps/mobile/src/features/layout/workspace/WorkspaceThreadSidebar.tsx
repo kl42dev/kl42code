@@ -8,7 +8,7 @@ import { useNavigation, useNavigationState } from "@react-navigation/native";
 import { scopedThreadKey } from "../../../lib/scopedEntities";
 import { uuidv4 } from "../../../lib/uuid";
 import { usePendingTaskListActions } from "../../home/usePendingTaskListActions";
-import { triggerMobileNewChat } from "../../home/useChatMode";
+import { startMobileThreadForSidebarMode, triggerMobileNewChat } from "../../home/useChatMode";
 import { useAdaptiveWorkspaceLayout, useWorkspacePaneState } from "../adaptive-workspace-context";
 import { openSettings } from "../../settings/settings-navigation";
 import { ThreadNavigationSidebar } from "../../threads/ThreadNavigationSidebar";
@@ -60,7 +60,7 @@ export function WorkspaceThreadSidebar() {
       selectedThreadKey={selectedThread}
       onOpenSettings={() => openWorkspaceTab("settings")}
       onOpenChatSettings={() => openSettings(navigation, "SettingsFollowUp")}
-      onStartNewChat={() => triggerMobileNewChat(selectThreadRoute)}
+      onStartNewChat={(resolution) => triggerMobileNewChat(selectThreadRoute, resolution)}
       onOpenEnvironmentSettings={() => openSettings(navigation, "SettingsEnvironments")}
       onNewThreadInProject={(project: EnvironmentProject) =>
         selectThreadRoute({
@@ -73,15 +73,17 @@ export function WorkspaceThreadSidebar() {
         })
       }
       onNewThreadOnBranch={(thread: EnvironmentThreadShell) =>
-        selectThreadRoute({
-          draft: {
-            requestId: uuidv4(),
-            environmentId: String(thread.environmentId),
-            projectId: String(thread.projectId),
-            branch: thread.branch,
-            worktreePath: thread.worktreePath,
-          },
-        })
+        startMobileThreadForSidebarMode(selectThreadRoute, () =>
+          selectThreadRoute({
+            draft: {
+              requestId: uuidv4(),
+              environmentId: String(thread.environmentId),
+              projectId: String(thread.projectId),
+              branch: thread.branch,
+              worktreePath: thread.worktreePath,
+            },
+          }),
+        )
       }
       onOpenPendingTask={openPendingTask}
       onSelectThread={(thread) =>

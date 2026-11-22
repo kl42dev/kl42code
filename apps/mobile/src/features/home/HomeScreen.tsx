@@ -10,11 +10,7 @@ import type { ThreadMoveDestination } from "../threads/threadOrder";
 import type { LegendListRef } from "@legendapp/list/react-native";
 import { AnimatedLegendList } from "@legendapp/list/reanimated";
 import { THREAD_LIST_ROW_LAYOUT } from "../threads/threadListAnimations";
-import {
-  filterChatViewThreads,
-  isCodeViewThread,
-  shouldHideScratchProjectInCodeView,
-} from "@t3tools/client-runtime/state/chat-mode";
+import { shouldHideScratchProjectInCodeView } from "@t3tools/client-runtime/state/chat-mode";
 import {
   type EnvironmentProject,
   type EnvironmentThreadShell,
@@ -69,9 +65,7 @@ import {
 } from "../../native/native-layout-metrics";
 import { useWorkspaceListEmptyTopInset } from "../layout/workspace/workspace-list-insets";
 import { useNativeWorkspaceColumnsSupported } from "../../native/NativeWorkspaceColumns";
-import { useThreadSearch } from "../../state/queries";
 import { requestThreadMessageJump } from "../threads/threadMessageJump";
-import { useThreadListSearchMatches } from "../threads/useThreadListSearchMatches";
 import { useMobileSidebarGroups } from "../../state/sidebar-groups";
 import { useSidebarRowThreadKey } from "../threads/useSidebarRowThreadKey";
 import { useThreadListNow } from "../threads/use-thread-list-now";
@@ -270,18 +264,6 @@ function HomeThreadList(props: HomeScreenProps) {
     24,
     workspace?.bottomClearance ?? 0,
   );
-  const searchEnvironmentIds =
-    props.selectedEnvironmentId === null
-      ? props.environments
-          .filter((environment) => environment.connectionState === "connected")
-          .map((environment) => environment.environmentId)
-      : props.environments.some(
-            (environment) =>
-              environment.environmentId === props.selectedEnvironmentId &&
-              environment.connectionState === "connected",
-          )
-        ? [props.selectedEnvironmentId]
-        : [];
   const handleSwipeableWillOpen = (methods: SwipeableMethods) => {
     if (openSwipeableRef.current !== methods) {
       openSwipeableRef.current?.close();
@@ -362,21 +344,6 @@ function HomeThreadList(props: HomeScreenProps) {
       ),
     [chatClassificationContext, projects],
   );
-  const codeThreads = useMemo(
-    () => props.threads.filter((thread) => isCodeViewThread(thread, chatClassificationContext)),
-    [chatClassificationContext, props.threads],
-  );
-  const chatThreads = useMemo(
-    () => filterChatViewThreads(props.threads, chatClassificationContext),
-    [chatClassificationContext, props.threads],
-  );
-  const chatScratchProjects = useMemo(
-    () =>
-      projects.filter((project) =>
-        shouldHideScratchProjectInCodeView(project, chatClassificationContext),
-      ),
-    [chatClassificationContext, projects],
-  );
   const projectScopes = useMemo(
     () =>
       buildHomeProjectScopes(
@@ -403,21 +370,6 @@ function HomeThreadList(props: HomeScreenProps) {
   const v2ScopedProjectGroup = findHomeProjectScope(
     pickableProjectGroups(projectScopes),
     v2ProjectScopeKey,
-  );
-  const threadSearch = useThreadSearch(
-    searchEnvironmentIds,
-    props.searchQuery,
-    isChatMode
-      ? chatScratchProjects.length === 0
-        ? {}
-        : { projectIds: chatScratchProjects.map((project) => project.id) }
-      : v2ScopedProjectGroup === null
-        ? {}
-        : { projectIds: v2ScopedProjectGroup.projectRefs.map((ref) => ref.projectId) },
-  );
-  const threadSearchMatchByKey = useThreadListSearchMatches(
-    isChatMode ? chatThreads : codeThreads,
-    threadSearch,
   );
   const v2ProjectTitleByProjectKey = new Map(
     projectScopes.flatMap((scope) =>
@@ -482,6 +434,8 @@ function HomeThreadList(props: HomeScreenProps) {
     contentOnlyThreadKeys,
     settledCount: activeModeSettledCount,
     footer: listFooter,
+    threadSearch,
+    searchMatches: threadSearchMatchByKey,
   } = useMobileModeThreadList({
     sidebarMode: props.sidebarMode,
     threads: props.threads,
@@ -491,7 +445,6 @@ function HomeThreadList(props: HomeScreenProps) {
     selectedEnvironmentId: props.selectedEnvironmentId,
     selectedProjectRefs: v2ScopedProjectGroup === null ? null : v2ScopedProjectGroup.projectRefs,
     searchQuery: props.searchQuery,
-    searchMatches: threadSearchMatchByKey,
     settlementEnvironmentIds,
     snoozeEnvironmentIds,
     pinReorderEnvironmentIds,

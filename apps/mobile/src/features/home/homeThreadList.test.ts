@@ -2,10 +2,20 @@ import type {
   EnvironmentProject,
   EnvironmentThreadShell,
 } from "@t3tools/client-runtime/state/shell";
-import { EnvironmentId, ProjectId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+import {
+  DEFAULT_SERVER_SETTINGS,
+  EnvironmentId,
+  ProjectId,
+  ProviderInstanceId,
+  ThreadId,
+} from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { buildHomeProjectScopes, findHomeProjectScope } from "./homeThreadList";
+import {
+  buildHomeProjectScopes,
+  findHomeProjectScope,
+  homeThreadSearchInput,
+} from "./homeThreadList";
 import { makeThreadShellFixture } from "../../test-fixtures";
 import { buildThreadListV2Items } from "../threads/threadListV2";
 
@@ -221,5 +231,53 @@ describe("home project scopes", () => {
     expect(findHomeProjectScope(scopes, "environment-local:project-target")).toBe(targetScope);
     expect(findHomeProjectScope(scopes, "environment-local:missing")).toBeNull();
     expect(findHomeProjectScope(scopes, null)).toBeNull();
+  });
+});
+
+describe("thread list search input", () => {
+  const local = EnvironmentId.make("local");
+  const remote = EnvironmentId.make("remote");
+  const dev = EnvironmentId.make("code-only");
+  const repo = makeProject({
+    environmentId: local,
+    id: ProjectId.make("repo"),
+    title: "Repository",
+  });
+  const scratch = (environmentId: EnvironmentId) =>
+    makeProject({
+      environmentId,
+      id: ProjectId.make(`scratch-${environmentId}`),
+      title: "Scratch",
+      isScratch: true,
+    });
+  const localScratch = scratch(local);
+  const remoteScratch = scratch(remote);
+  const shared = {
+    selectedEnvironmentId: local,
+    selectedProjectRefs: [{ environmentId: local, projectId: repo.id }],
+    projects: [repo, localScratch, remoteScratch, scratch(dev)],
+    context: {
+      connectedEnvironmentIds: new Set([local, remote, dev]),
+      serverConfigByEnvironmentId: new Map([
+        [dev, { settings: { ...DEFAULT_SERVER_SETTINGS, offerChat: false } }],
+      ]),
+      projectByKey: new Map(),
+    },
+  };
+  it("searches the offering Chat projects across hosts despite a saved Code filter", () => {
+    expect(homeThreadSearchInput({ ...shared, mode: "chat", query: "message" })).toEqual({
+      environmentIds: [local, remote],
+      scope: { projectIds: [localScratch.id, remoteScratch.id] },
+    });
+    expect(homeThreadSearchInput({ ...shared, mode: "code", query: "message" })).toEqual({
+      environmentIds: [local],
+      scope: { projectIds: [repo.id] },
+    });
+  });
+  it("leaves remote search idle until there is a query", () => {
+    expect(homeThreadSearchInput({ ...shared, mode: "chat", query: " " })).toEqual({
+      environmentIds: [],
+      scope: {},
+    });
   });
 });

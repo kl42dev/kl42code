@@ -1,3 +1,4 @@
+import { useMobileSidebarMode } from "../home/useChatMode";
 import { LegendList, type LegendListRef } from "@legendapp/list/react-native";
 import { useAtomValue } from "@effect/atom-react";
 import { uuidv4 } from "../../lib/uuid";
@@ -82,6 +83,7 @@ import { useSelectWorkspaceDetail } from "../layout/workspace/useSelectWorkspace
 
 const PALETTE_COMMANDS: ReadonlyArray<HardwareKeyboardCommand> = [
   "commandPalette",
+  "newTask",
   "paletteDismiss",
   "paletteNext",
   "palettePrevious",
@@ -229,6 +231,7 @@ export function CommandPalette(props: {
 }) {
   const navigation = useNavigation();
   const gt = useGT();
+  const [sidebarMode] = useMobileSidebarMode();
   const selectTab = useSelectWorkspaceTab();
   const { themeVariables } = useAppearancePreferences();
   const selectDetail = useSelectWorkspaceDetail();
@@ -303,8 +306,9 @@ export function CommandPalette(props: {
       {
         key: "newTask",
         kind: "action",
-        title: gt("New thread in…"),
-        searchTerms: ["new task", "chat", "create", "project"],
+        title: sidebarMode === "chat" ? gt("New chat") : gt("New thread in…"),
+        searchTerms:
+          sidebarMode === "chat" ? ["new chat", "create"] : ["new task", "create", "project"],
         run: () => runCommand("newTask"),
       },
       {
@@ -403,12 +407,12 @@ export function CommandPalette(props: {
     const activeProject = activeThread
       ? projectByKey.get(scopedProjectKey(activeThread.environmentId, activeThread.projectId))
       : null;
-    if (activeProject) {
+    if (activeProject && sidebarMode === "code") {
       actions.unshift({
         key: "newThread",
         kind: "action",
         title: gt("New thread in {project}", { project: activeProject.title }),
-        searchTerms: ["new task", "chat", "create"],
+        searchTerms: ["new task", "create"],
         run: () =>
           selectDetail({
             name: "Thread",
@@ -521,6 +525,7 @@ export function CommandPalette(props: {
     return [...actions, ...projectItems, ...threadItems];
   }, [
     selectTab,
+    sidebarMode,
     activeThread,
     activeThreadRef,
     environments.length,
@@ -648,6 +653,8 @@ export function CommandPalette(props: {
   function onCommand(command: HardwareKeyboardCommand) {
     if (command === "commandPalette" || command === "paletteDismiss") {
       close();
+    } else if (command === "newTask") {
+      close(() => runCommand("newTask"));
     } else if (command === "paletteNext" || command === "palettePrevious") {
       setSelection(
         results[nextPaletteIndex(selectedIndex, command === "paletteNext" ? 1 : -1, results.length)]

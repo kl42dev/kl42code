@@ -31,6 +31,9 @@ vi.mock("../../state/threads", () => ({
   steadyThreadListShells: { threadShellsAtom: Atom.make([]) },
 }));
 vi.mock("../../state/atom-registry", () => ({ appAtomRegistry: undefined }));
+vi.mock("../../state/queries", () => ({
+  useThreadSearch: () => ({ matches: [], query: "", isPending: false, failed: false }),
+}));
 
 function chatListHarness() {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -271,7 +274,6 @@ it("keeps Chat drafts and queued tasks in one list until their live row is prese
   const threads = [chatThread, codeThread];
   const envSet = new Set([envId]);
   const emptySet = new Set<string>();
-  const emptyMatches = new Map<string, unknown>();
   const classificationContext = {
     projectByKey: new Map([
       [`${envId}:${scratchId}`, scratchProject],
@@ -363,7 +365,6 @@ it("keeps Chat drafts and queued tasks in one list until their live row is prese
       selectedEnvironmentId: null,
       selectedProjectRefs: null,
       searchQuery: "",
-      searchMatches: emptyMatches,
       settlementEnvironmentIds: envSet,
       snoozeEnvironmentIds: envSet,
       pinReorderEnvironmentIds: envSet,

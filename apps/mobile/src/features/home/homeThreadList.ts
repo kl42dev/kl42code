@@ -1,4 +1,10 @@
 import {
+  buildModeOlderSettledScopes,
+  type ChatThreadClassificationContext,
+} from "@t3tools/client-runtime/state/chat-mode";
+import type { ThreadSearchScope } from "@t3tools/client-runtime/state/thread-search";
+import type { SidebarMode } from "@t3tools/contracts";
+import {
   buildProjectGroups,
   pickableProjectGroups,
   resolveScratchProjectScopeKey,
@@ -45,6 +51,39 @@ function getProjectSortTimestamp(
     : (toSortableTimestamp(project.updatedAt) ??
         toSortableTimestamp(project.createdAt) ??
         Number.NEGATIVE_INFINITY);
+}
+
+export function homeThreadSearchInput(input: {
+  readonly mode: SidebarMode;
+  readonly query: string;
+  readonly selectedEnvironmentId: EnvironmentId | null;
+  readonly selectedProjectRefs: ReadonlyArray<ScopedProjectRef> | null;
+  readonly projects: ReadonlyArray<EnvironmentProject>;
+  readonly context: ChatThreadClassificationContext;
+}): { readonly environmentIds: ReadonlyArray<EnvironmentId>; readonly scope: ThreadSearchScope } {
+  if (input.query.trim().length === 0) return { environmentIds: [], scope: {} };
+  const connected = [...input.context.connectedEnvironmentIds];
+  if (input.mode === "chat") {
+    const chatScopes = buildModeOlderSettledScopes({
+      mode: "chat",
+      environmentIds: connected,
+      projects: input.projects,
+      context: input.context,
+    });
+    return {
+      environmentIds: chatScopes.map((entry) => entry.environmentId),
+      scope: { projectIds: chatScopes.flatMap((entry) => entry.projectIds ?? []) },
+    };
+  }
+
+  const environmentIds = connected.filter(
+    (environmentId) =>
+      (input.selectedEnvironmentId === null || input.selectedEnvironmentId === environmentId) &&
+      (input.selectedProjectRefs === null ||
+        input.selectedProjectRefs.some((ref) => ref.environmentId === environmentId)),
+  );
+  const projectIds = input.selectedProjectRefs?.map((ref) => ref.projectId);
+  return { environmentIds, scope: projectIds?.length ? { projectIds } : {} };
 }
 
 export function buildHomeProjectScopes(

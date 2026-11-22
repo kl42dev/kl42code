@@ -292,6 +292,17 @@ function resolveCurrentMobileChatResolution(
   });
 }
 
+export function startMobileThreadForSidebarMode(
+  openThreadRoute: (params: ReactNavigation.RootParamList["Thread"]) => void,
+  startCodeThread: () => void,
+): void {
+  if (getMobileSidebarMode() === "chat") {
+    triggerMobileNewChat(openThreadRoute);
+  } else {
+    startCodeThread();
+  }
+}
+
 export function triggerMobileNewChat(
   openThreadRoute: (params: ReactNavigation.RootParamList["Thread"]) => void,
   displayedResolution?: PrimaryChatEnvironmentResolution,
