@@ -1276,7 +1276,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
           return ordinal;
         };
 
-        const emitProviderTurn = (
+        const emitProviderTurn = Effect.fn("OpenCodeAdapterV2.emitProviderTurn")((
           state: OpenCodeThreadState,
           turn: ActiveOpenCodeTurn,
           status: OrchestrationV2ProviderTurn["status"],
@@ -1335,7 +1335,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             threadId: turn.threadId,
             providerTurn,
           });
-        };
+        });
 
         const emitTextPart = Effect.fnUntraced(function* (
           state: OpenCodeThreadState,
