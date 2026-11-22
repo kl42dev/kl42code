@@ -200,11 +200,7 @@ it.effect.each(["viewer", "trusted-operator"] as const)(
             ),
             group.toLayerHandler(WS_METHODS.serverProbe, () => Effect.succeed({})),
             group.toLayerHandler(WS_METHODS.threadInstructionsRead, () =>
-              Effect.succeed({
-                driver: ProviderDriverKind.make("codex"),
-                source: "resolved-settings",
-                sections: [],
-              }),
+              Effect.die("Team access cannot read thread instructions."),
             ),
             RpcAuthorization.layer(TEAM_HOST_PERMISSIONS[profile], undefined, {
               profile,
@@ -271,8 +267,8 @@ it.effect.each(["viewer", "trusted-operator"] as const)(
       );
       expect(yield* client[WS_METHODS.serverProbe]({}).pipe(Effect.isSuccess)).toBe(true);
       expect(
-        yield* client[WS_METHODS.threadInstructionsRead]({ threadId }).pipe(Effect.isSuccess),
-      ).toBe(true);
+        yield* client[WS_METHODS.threadInstructionsRead]({ threadId }).pipe(Effect.flip),
+      ).toMatchObject({ _tag: "EnvironmentAuthorizationError" });
       active = false;
       expect(yield* client[WS_METHODS.serverProbe]({}).pipe(Effect.isSuccess)).toBe(false);
     }),

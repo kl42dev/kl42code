@@ -1747,7 +1747,7 @@ const WsProjectsReadFileRpc = Rpc.make(WS_METHODS.projectsReadFile, {
 const WsThreadInstructionsReadRpc = Rpc.make(WS_METHODS.threadInstructionsRead, {
   payload: ThreadInstructionsReadInput,
   success: ThreadInstructionsReadResult,
-  error: ThreadInstructionsReadError,
+  error: Schema.Union([ThreadInstructionsReadError, EnvironmentAuthorizationError]),
 });
 
 const WsActivePromptsReadSkillRpc = Rpc.make(WS_METHODS.activePromptsReadSkill, {
