@@ -1,5 +1,6 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  ClaudeSettings,
   defaultInstanceIdForDriver,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -7,11 +8,17 @@ import {
 } from "@t3tools/contracts";
 import { createModelCapabilities } from "@t3tools/shared/model";
 import { assert, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Schema from "effect/Schema";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 
+import { makePendingClaudeProvider } from "./ClaudeProvider.ts";
 import { hydrateCachedProvider, isCachedProviderCorrelated } from "./providerStatusCache.ts";
 
 const emptyCapabilities = createModelCapabilities({ optionDescriptors: [] });
 const CODEX_DRIVER = ProviderDriverKind.make("codex");
+const decodeClaudeSettings = Schema.decodeEffect(ClaudeSettings);
 
 const makeProvider = (
   provider: ProviderDriverKind,
@@ -144,6 +151,38 @@ it.layer(NodeServices.layer)("providerStatusCache", (it) => {
       disabledFallback,
     );
   });
+
+  it.effect("keeps a cached OAuth login out of a Claude endpoint snapshot at startup", () =>
+    Effect.gen(function* () {
+      const driver = ProviderDriverKind.make("claudeAgent");
+      const fs = yield* FileSystem.FileSystem;
+      const config = yield* decodeClaudeSettings({
+        homePath: yield* fs.makeTempDirectoryScoped(),
+        endpointUrl: "https://api.anthropic.com",
+        endpointCredential: "fake-claude-startup",
+      });
+      const pending = yield* makePendingClaudeProvider(config);
+      const fallbackProvider = makeProvider(driver, pending);
+      const cachedProvider = makeProvider(driver, {
+        auth: { status: "authenticated", type: "pro", email: "different@example.test" },
+        models: [
+          {
+            slug: "old-account-model",
+            name: "Old account model",
+            isCustom: false,
+            capabilities: null,
+          },
+        ],
+      });
+      const hydrated = hydrateCachedProvider({ cachedProvider, fallbackProvider });
+      assert.deepEqual(hydrated.auth, {
+        status: "unknown",
+        type: "instanceEndpoint",
+        label: "Uses the instance's credential",
+      });
+      assert.deepEqual(hydrated.models, fallbackProvider.models);
+    }).pipe(Effect.provideService(HostProcess.Platform, "win32")),
+  );
 
   it("rejects cached snapshots that are not correlated to the fallback instance", () => {
     const fallbackCodex = makeProvider(CODEX_DRIVER, {

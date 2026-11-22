@@ -216,6 +216,21 @@ function apiProviderAuthMetadata(
   return apiProvider === "bedrock" ? { type: "bedrock", label: "Amazon Bedrock" } : undefined;
 }
 
+function claudeInstanceCredentialAuth(
+  endpoint: Effect.Success<ReturnType<typeof resolveClaudeEndpointFlags>>,
+  status: ServerProvider["auth"]["status"],
+): ServerProvider["auth"] | undefined {
+  if (endpoint?.secretEnv === undefined) return undefined;
+  const baseUrl = endpoint.env.ANTHROPIC_BASE_URL;
+  const origin = customClaudeApiEndpointHost(baseUrl) ? URL.parse(baseUrl)?.origin : undefined;
+  return {
+    status,
+    type: "instanceEndpoint",
+    label: "Uses the instance's credential",
+    ...(origin ? { endpoint: origin } : {}),
+  };
+}
+
 /** Probe completion only proves Claude started. Only tokenSource: "none" disproves auth. */
 function claudeAuthStatus(
   capabilities: Pick<
@@ -765,6 +780,10 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
     });
   }
 
+  const endpointFlags = yield* resolveClaudeEndpointFlags(claudeSettings, resolvedEnvironment);
+  const instanceCredentialAuth = claudeInstanceCredentialAuth(endpointFlags, "authenticated");
+  const unknownAuth = { ...instanceCredentialAuth, status: "unknown" as const };
+
   const versionProbe = yield* runClaudeCommand(
     claudeSettings,
     ["--version"],
@@ -791,7 +810,7 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
         installed: !isCommandMissingCause(error),
         version: null,
         status: "error",
-        auth: { status: "unknown" },
+        auth: unknownAuth,
         message: isCommandMissingCause(error)
           ? "Claude Agent CLI (`claude`) was not found on PATH."
           : "Failed to execute Claude Agent CLI health check.",
@@ -809,7 +828,7 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
         installed: true,
         version: null,
         status: "error",
-        auth: { status: "unknown" },
+        auth: unknownAuth,
         message:
           "Claude Agent CLI is installed but failed to run. Timed out while running command.",
       },
@@ -833,7 +852,7 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
         installed: true,
         version: parsedVersion,
         status: "error",
-        auth: { status: "unknown" },
+        auth: unknownAuth,
         message: "Claude Agent CLI is installed but failed to run.",
       },
     });
@@ -849,10 +868,9 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
     probeResult && Result.isSuccess(probeResult) ? probeResult.success : undefined;
   const probeFailure =
     probeResult && Result.isFailure(probeResult) ? probeResult.failure : undefined;
-  const endpointFlags = yield* resolveClaudeEndpointFlags(claudeSettings, resolvedEnvironment);
-  const usesInstanceEndpointCredential = endpointFlags?.secretEnv !== undefined;
   const reportedModels =
-    usesInstanceEndpointCredential === (capabilities?.usesInstanceEndpointCredential === true)
+    (instanceCredentialAuth !== undefined) ===
+    (capabilities?.usesInstanceEndpointCredential === true)
       ? capabilities?.models
       : undefined;
   const models = capClaudeCatalogEffort(
@@ -879,21 +897,14 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
     skills,
   };
 
-  if (usesInstanceEndpointCredential) {
-    const baseUrl = endpointFlags.env.ANTHROPIC_BASE_URL;
-    const origin = customClaudeApiEndpointHost(baseUrl) ? URL.parse(baseUrl)?.origin : undefined;
+  if (instanceCredentialAuth) {
     return buildServerProvider({
       ...provider,
       probe: {
         installed: true,
         version: parsedVersion,
         status: capabilities ? "ready" : "warning",
-        auth: {
-          status: "authenticated",
-          type: "instanceEndpoint",
-          label: "Uses the instance's credential",
-          ...(origin ? { endpoint: origin } : {}),
-        },
+        auth: instanceCredentialAuth,
         usageLimits: makeUnavailableUsageLimits({ checkedAt, reason: "unsupported" }),
         ...(versionUpgradeMessage ? { message: versionUpgradeMessage } : {}),
       },
@@ -997,7 +1008,8 @@ export const makePendingClaudeProvider = Effect.fn("ClaudeProvider.makePendingCl
   function* (
     claudeSettings: ClaudeSettings,
     modelCatalog: ClaudeModelCatalog = BUNDLED_CLAUDE_MODEL_CATALOG,
-  ): Effect.fn.Return<ServerProviderDraft> {
+    environment: NodeJS.ProcessEnv = process.env,
+  ): Effect.fn.Return<ServerProviderDraft, never, FileSystem.FileSystem | Path.Path> {
     const checkedAt = yield* nowIso;
     const models = claudeProviderModels(
       modelCatalog.models.map((entry) => entry.model),
@@ -1020,6 +1032,7 @@ export const makePendingClaudeProvider = Effect.fn("ClaudeProvider.makePendingCl
       });
     }
 
+    const endpoint = yield* resolveClaudeEndpointFlags(claudeSettings, environment);
     return buildServerProvider({
       presentation: CLAUDE_PRESENTATION,
       enabled: true,
@@ -1029,7 +1042,7 @@ export const makePendingClaudeProvider = Effect.fn("ClaudeProvider.makePendingCl
         installed: false,
         version: null,
         status: "warning",
-        auth: { status: "unknown" },
+        auth: claudeInstanceCredentialAuth(endpoint, "unknown") ?? { status: "unknown" },
         message: "Claude provider status has not been checked in this session yet.",
       },
     });

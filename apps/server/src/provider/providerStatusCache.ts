@@ -70,9 +70,12 @@ export const hydrateCachedProvider = (input: {
     return input.fallbackProvider;
   }
 
+  // The instance ID is reused when its credential source changes.
   if (
     !input.fallbackProvider.enabled ||
-    input.cachedProvider.enabled !== input.fallbackProvider.enabled
+    input.cachedProvider.enabled !== input.fallbackProvider.enabled ||
+    input.fallbackProvider.auth.type === "instanceEndpoint" ||
+    input.cachedProvider.auth.type === "instanceEndpoint"
   ) {
     return input.fallbackProvider;
   }
