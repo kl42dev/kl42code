@@ -541,14 +541,6 @@ interface SharedStoreLoadInput {
   readonly mode: "ensure" | "refresh";
   readonly include: ConnectRegistryListOptions;
   readonly run: ConnectRegistryWorkflowOptions["run"];
-  readonly onCapabilities: (input: {
-    readonly origin: string;
-    readonly capabilities: ConnectRegistryCapabilities;
-    readonly teamAvailable: boolean;
-    readonly lostTeamSpace: boolean;
-  }) => boolean;
-  readonly onOriginChanged: () => void;
-  readonly onTerminalFailure: () => void;
 }
 
 const STALE = Symbol("connect-registry-stale");
@@ -561,6 +553,7 @@ const ORIGIN_CHANGED = Symbol("connect-registry-origin-changed");
 class ConnectRegistrySharedStore {
   private readonly registry: AtomRegistry.AtomRegistry;
   private account: RegistryAccount | null = null;
+  private version = 0;
   private readonly entries = new Map<string, SpaceSlot>();
   private readonly listeners = new Set<() => void>();
 
@@ -595,6 +588,7 @@ class ConnectRegistrySharedStore {
   }
 
   private invalidateAll() {
+    this.version += 1;
     for (const slot of this.entries.values()) {
       slot.generation += 1;
       slot.inFlight = null;
@@ -602,9 +596,21 @@ class ConnectRegistrySharedStore {
     this.entries.clear();
   }
 
-  clearAll(emitChange = true) {
+  get scopeVersion() {
+    return this.version;
+  }
+
+  applyOriginChanged(account: RegistryAccount): void {
     this.invalidateAll();
-    if (emitChange) this.emit();
+    const slot = this.getOrCreateSlot(account, "private");
+    slot.snapshot = { ...emptySpaceSnapshot, refreshError: { kind: "origin-changed" } };
+    this.registry.set(selectedRegistrySpaceAtom, {
+      account,
+      origin: account.origin,
+      space: "private",
+      teamAvailable: false,
+    });
+    this.emit();
   }
 
   private getOrCreateSlot(account: RegistryAccount, spaceKey: ConnectRegistrySpaceKey): SpaceSlot {
@@ -668,24 +674,27 @@ class ConnectRegistrySharedStore {
 
   applyTerminalFailure(
     account: RegistryAccount,
-    spaceKey: ConnectRegistrySpaceKey,
     status: AvailabilityFailure,
     failure: ConnectRegistryFailure,
   ): void {
+    const selection = this.registry.get(registrySelectionAtom);
+    const space = selection.teamAvailable ? "private" : selection.space;
     this.invalidateAll();
-    const slot = this.getOrCreateSlot(account, spaceKey);
-    slot.generation += 1;
-    slot.inFlight = null;
+    const slot = this.getOrCreateSlot(account, space);
     slot.snapshot = {
       ...emptySpaceSnapshot,
       availability: { status },
       refreshError: failure,
     };
+    if (selection.teamAvailable) {
+      this.registry.set(selectedRegistrySpaceAtom, { ...selection, space, teamAvailable: false });
+    }
     this.emit();
   }
 
   load(input: SharedStoreLoadInput): Promise<void> {
     const { account, spaceKey, mode, include } = input;
+    let expectedOrigin = input.expectedOrigin;
     const wantPackages = include.packages ?? true;
     const wantProjects = include.projects ?? true;
     const slot = this.getOrCreateSlot(account, spaceKey);
@@ -740,7 +749,7 @@ class ConnectRegistrySharedStore {
     };
     const currentRelay = Effect.gen(function* () {
       const relay = yield* ManagedRelay.ManagedRelayClient;
-      if (input.expectedOrigin !== null && relay.relayUrl !== input.expectedOrigin) {
+      if (expectedOrigin !== null && relay.relayUrl !== expectedOrigin) {
         return yield* Effect.fail(ORIGIN_CHANGED);
       }
       if (!relay.registry) return yield* Effect.fail(CLIENT_MISSING);
@@ -780,12 +789,6 @@ class ConnectRegistrySharedStore {
         }),
       );
 
-    this.updateSlot(slot, generation, {
-      refreshing: true,
-      refreshError: null,
-      ...(!wasReady ? { availability: { status: "checking" } } : {}),
-    });
-
     const execute = async () => {
       let fetchedPackages = false;
       let fetchedProjects = false;
@@ -796,15 +799,19 @@ class ConnectRegistrySharedStore {
             api.getCapabilities({ headers }),
           );
           guard();
+          expectedOrigin = origin;
           const teamAvailable = capabilities.teamLibrary === true;
           const lostTeamSpace = isTeamSpaceKey(spaceKey) && !teamAvailable;
-          const accepted = input.onCapabilities({
-            origin,
-            capabilities,
-            teamAvailable,
-            lostTeamSpace,
-          });
-          if (!accepted) return;
+          const selection = registry.get(registrySelectionAtom);
+          const space = lostTeamSpace ? "private" : selection.space;
+          if (
+            selection.origin !== origin ||
+            selection.teamAvailable !== teamAvailable ||
+            selection.space !== space
+          ) {
+            registry.set(selectedRegistrySpaceAtom, { ...selection, origin, teamAvailable, space });
+            guard();
+          }
           if (lostTeamSpace) {
             slot.generation += 1;
             slot.inFlight = null;
@@ -856,25 +863,13 @@ class ConnectRegistrySharedStore {
       } catch (error) {
         if (error === STALE || !this.isSlotCurrent(slot, generation)) return;
         if (error === ORIGIN_CHANGED) {
-          this.clearAll(false);
-          input.onOriginChanged();
-          const currentAccount = this.registry.get(registryAccountAtom);
-          if (currentAccount && sameAccountIdentity(currentAccount, account)) {
-            this.patchActiveSlot(currentAccount, "private", {
-              refreshError: { kind: "origin-changed" },
-            });
-          }
+          this.applyOriginChanged(account);
           return;
         }
         const failure = classifyConnectRegistryFailure(error);
         const status = availabilityFor(failure);
         if (status && status !== "offline") {
-          input.onTerminalFailure();
-          const currentAccount = this.registry.get(registryAccountAtom);
-          if (currentAccount && sameAccountIdentity(currentAccount, account)) {
-            const targetSpace = this.registry.get(registrySelectionAtom).space;
-            this.applyTerminalFailure(currentAccount, targetSpace, status, failure);
-          }
+          this.applyTerminalFailure(account, status, failure);
           return;
         }
         if (wasReady && previousCapabilities) {
@@ -902,7 +897,12 @@ class ConnectRegistrySharedStore {
       }
     };
 
-    inFlight.promise = execute();
+    inFlight.promise = Promise.resolve().then(execute);
+    this.updateSlot(slot, generation, {
+      refreshing: true,
+      refreshError: null,
+      ...(!wasReady ? { availability: { status: "checking" } } : {}),
+    });
     return inFlight.promise;
   }
 }
@@ -1001,6 +1001,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
   let selection = registry.get(registrySelectionAtom);
   sharedStore.syncAccount(selection.account);
   let panel = emptyPanelState(0);
+  let storeScopeVersion = sharedStore.scopeVersion;
   let lastSelection = selection;
   let lastShared = sharedStore.getSnapshot(selection.account, selection.space);
   let lastPanel = panel;
@@ -1035,11 +1036,11 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
   const sync = () => {
     const next = registry.get(registrySelectionAtom);
     sharedStore.syncAccount(next.account);
-    if (next !== selection) {
-      const bumped = scopeChanged(selection, next);
-      selection = next;
-      if (bumped) panel = emptyPanelState(panel.scopeVersion + 1);
+    if (storeScopeVersion !== sharedStore.scopeVersion || scopeChanged(selection, next)) {
+      panel = emptyPanelState(panel.scopeVersion + 1);
     }
+    storeScopeVersion = sharedStore.scopeVersion;
+    selection = next;
     if (rebuildIfChanged()) emit();
   };
   const setSelection = (next: RegistrySelection) => {
@@ -1202,30 +1203,13 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
     } catch (error) {
       if (error === STALE || !isCurrent(scopeVersion)) return;
       if (error === ORIGIN_CHANGED) {
-        sharedStore.clearAll(false);
-        const next = {
-          account: owner,
-          origin: owner.origin,
-          space: "private",
-          teamAvailable: false,
-        } as const;
-        setSelection(next);
-        if (selection.account && sameAccountIdentity(selection.account, owner)) {
-          sharedStore.patchActiveSlot(selection.account, "private", {
-            refreshError: { kind: "origin-changed" },
-          });
-        }
+        sharedStore.applyOriginChanged(owner);
         return;
       }
       const failure = classifyConnectRegistryFailure(error);
       const status = availabilityFor(failure);
       if (status && status !== "offline") {
-        if (selection.teamAvailable) {
-          const next = { ...selection, space: "private", teamAvailable: false } as const;
-          setSelection(next);
-        }
-        panel = emptyPanelState(panel.scopeVersion + 1);
-        sharedStore.applyTerminalFailure(owner, selection.space, status, failure);
+        sharedStore.applyTerminalFailure(owner, status, failure);
         sync();
       } else {
         updatePanel({ error: failure });
@@ -1295,42 +1279,6 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
       mode,
       include,
       run: options.run,
-      onCapabilities: ({ origin, teamAvailable, lostTeamSpace }) => {
-        if (!isCurrent(scopeVersion)) return false;
-        const nextSpace: ConnectRegistrySpace = lostTeamSpace ? "private" : selection.space;
-        if (
-          selection.origin !== origin ||
-          selection.teamAvailable !== teamAvailable ||
-          selection.space !== nextSpace
-        ) {
-          const next: RegistrySelection = {
-            ...selection,
-            origin,
-            space: nextSpace,
-            teamAvailable,
-          };
-          setSelection(next);
-          if (selection.space !== nextSpace || !sameAccountIdentity(selection.account, owner)) {
-            return false;
-          }
-        }
-        return true;
-      },
-      onOriginChanged: () => {
-        if (!isCurrent(scopeVersion)) return;
-        setSelection({
-          account: owner,
-          origin: owner.origin,
-          space: "private",
-          teamAvailable: false,
-        });
-      },
-      onTerminalFailure: () => {
-        if (selection.teamAvailable && sameAccountIdentity(selection.account, owner)) {
-          setSelection({ ...selection, space: "private", teamAvailable: false });
-        }
-        panel = emptyPanelState(panel.scopeVersion + 1);
-      },
     });
   };
 

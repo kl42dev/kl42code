@@ -523,6 +523,50 @@ describe("createConnectRegistryWorkflow", () => {
       ),
   );
 
+  it.effect("completes the first Team load even when the user switches to Private", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const probeStarted = Promise.withResolvers<void>();
+        const probeReply = Promise.withResolvers<Response>();
+        let probes = 0;
+        const { workflow, signIn, requests } = yield* harness({
+          ...teamRoutes,
+          "GET /v1/registry": () => {
+            probes += 1;
+            if (probes === 2) {
+              probeStarted.resolve();
+              return probeReply.promise;
+            }
+            return json(200, { ...capabilities, teamLibrary: true });
+          },
+        });
+        signIn("account-1");
+        yield* Effect.promise(() => workflow.ensureLoaded(workflow.getSnapshot().scopeVersion));
+
+        const team = workflow.selectSpace(workflow.getSnapshot().scopeVersion, "team");
+        yield* Effect.promise(() => probeStarted.promise);
+        yield* Effect.promise(() =>
+          workflow.selectSpace(workflow.getSnapshot().scopeVersion, "private"),
+        );
+        probeReply.resolve(json(200, { ...capabilities, teamLibrary: true }));
+        yield* Effect.promise(() => team);
+        yield* Effect.promise(() =>
+          workflow.selectSpace(workflow.getSnapshot().scopeVersion, "team"),
+        );
+
+        expect(workflow.getSnapshot()).toMatchObject({
+          space: "team",
+          availability: { status: "ready" },
+          refreshing: false,
+          packages: { items: [] },
+          projects: { items: [] },
+        });
+        expect(probes).toBe(2);
+        expect(requests.filter(({ space }) => space === "team")).toHaveLength(2);
+      }),
+    ),
+  );
+
   it.effect("returns to Private if a new capability probe loses Team Library", () =>
     Effect.scoped(
       Effect.gen(function* () {
