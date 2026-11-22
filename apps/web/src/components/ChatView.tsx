@@ -108,7 +108,10 @@ import {
   threadSteersDuringCompaction,
   threadSupportsProviderHandoff,
 } from "@t3tools/client-runtime/state/thread-workflows";
-import { compactionBlocksSteering } from "@t3tools/client-runtime/state/composer-dispatch";
+import {
+  captureComposerRestartTarget,
+  compactionBlocksSteering,
+} from "@t3tools/client-runtime/state/composer-dispatch";
 import { resolvePendingHandoff } from "@t3tools/client-runtime/handoff";
 import { HandoffRow } from "./chat/V2LifecycleRow";
 import {
@@ -3826,6 +3829,11 @@ export default function ChatView(props: ChatViewProps) {
                                 }
                                 activeRunIsMaintenance={compactCommandIsActive}
                                 activeRunStatus={activeActivityRun?.status ?? null}
+                                restartTarget={captureComposerRestartTarget(
+                                  serverProjection?.runs.find(
+                                    (run) => run.id === activeRunningTurnId,
+                                  ),
+                                )}
                                 canInterrupt={canInterruptRunningThread}
                                 isSendBusy={
                                   (isSendBusy && !sendQueuesBehindSetup) ||

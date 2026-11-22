@@ -273,6 +273,7 @@ import {
   type ActiveTurnComposerAction,
   type ComposerDeliveryTurnCapabilities,
   type ComposerDispatchMode,
+  type ComposerRestartTarget,
 } from "@t3tools/client-runtime/state/composer-dispatch";
 import {
   resolveProviderSkillsForCwd,
@@ -409,6 +410,7 @@ export interface ChatComposerProps {
   turnCapabilities?: ComposerDeliveryTurnCapabilities | null;
   activeRunIsMaintenance?: boolean;
   activeRunStatus?: string | null;
+  restartTarget?: ComposerRestartTarget | null;
   bannerItems: readonly ComposerBannerStackItem[];
   resumeCompactionTokens: number | null;
   keepFullHistory: boolean;
@@ -479,6 +481,8 @@ export interface ChatComposerProps {
     e?: { preventDefault: () => void },
     dispatchMode?: ComposerDispatchMode,
     submissionIntent?: ComposerSubmissionIntent,
+    directAnnotation?: undefined,
+    restartTarget?: ComposerRestartTarget | null,
   ) => void;
   onResume: () => void;
   onInterrupt: () => void;
@@ -549,6 +553,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     turnCapabilities = null,
     activeRunIsMaintenance = false,
     activeRunStatus = null,
+    restartTarget = null,
     environmentUnavailable,
     activePendingApproval: incomingPendingApproval,
     pendingApprovals,
@@ -2275,16 +2280,34 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   };
 
   const submitComposerRef = useRef<
-    (dispatchMode?: ComposerDispatchMode, submissionIntent?: ComposerSubmissionIntent) => void
+    (
+      dispatchMode: ComposerDispatchMode,
+      submissionIntent: ComposerSubmissionIntent | undefined,
+      target: ComposerRestartTarget | null,
+    ) => void
   >(() => {});
   const submitComposer = (
     event?: { preventDefault: () => void },
     dispatchMode?: ComposerDispatchMode,
     submissionIntent?: ComposerSubmissionIntent,
+    target = restartTarget,
   ) => {
+    const mode =
+      dispatchMode ??
+      resolveComposerDispatchMode({
+        running: phase === "running" || phase === "connecting",
+        alternateModifier: false,
+        activeTurnDefault: followUpBehavior,
+        threadOverride: deliveryModeOverride,
+        turnCapabilities,
+        canSteer,
+        canInterrupt,
+        activeRunIsMaintenance,
+        activeRunStatus,
+      });
     if (voiceInputActive) {
       event?.preventDefault();
-      submitAfterDictation(() => submitComposerRef.current(dispatchMode, submissionIntent));
+      submitAfterDictation(() => submitComposerRef.current(mode, submissionIntent, target));
       return false;
     }
     if (submissionBlocked || !readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)) {
@@ -2294,7 +2317,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     // Sending now would leave a still-compressing image out of the turn, so wait for it.
     if (
       activeThreadId &&
-      submitAfterPreparingImages(() => submitComposerRef.current(dispatchMode, submissionIntent))
+      submitAfterPreparingImages(() => submitComposerRef.current(mode, submissionIntent, target))
     ) {
       event?.preventDefault();
       return false;
@@ -2321,22 +2344,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       event,
       onSend: (sendEvent) => {
         providerInputRejectedRef.current = false;
-        onSend(
-          sendEvent,
-          dispatchMode ??
-            resolveComposerDispatchMode({
-              running: phase === "running" || phase === "connecting",
-              alternateModifier: false,
-              activeTurnDefault: followUpBehavior,
-              threadOverride: deliveryModeOverride,
-              turnCapabilities,
-              canSteer,
-              canInterrupt,
-              activeRunIsMaintenance,
-              activeRunStatus,
-            }),
-          submissionIntent,
-        );
+        onSend(sendEvent, mode, submissionIntent, undefined, mode === "restart" ? target : null);
         return !providerInputRejectedRef.current;
       },
     });
@@ -2351,7 +2359,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const submitComposerStable = useStableCallback(submitComposer);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- publishes the committed submission handler to the asynchronous dictation completion
   useLayoutEffect(() => {
-    submitComposerRef.current = (mode, intent) => submitComposerStable(undefined, mode, intent);
+    submitComposerRef.current = (mode, intent, target) =>
+      submitComposerStable(undefined, mode, intent, target);
   }, [submitComposerStable]);
   useDictationSubmissionShortcut({
     enabled: voiceInputActive && !speechInput.preparing,

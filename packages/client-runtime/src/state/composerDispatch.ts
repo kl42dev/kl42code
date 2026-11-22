@@ -1,3 +1,4 @@
+import type { OrchestrationV2Run, RunAttemptId, RunId } from "@t3tools/contracts";
 import { isClearComposerCommand, parseSideChatCommand } from "@t3tools/shared/composerTrigger";
 import { isUsageLimitsCommand } from "@t3tools/shared/usageLimits";
 
@@ -8,6 +9,17 @@ export type ActiveTurnComposerAction = Exclude<ComposerDispatchMode, "auto">;
 export type FollowUpBehavior = ActiveTurnComposerAction;
 
 export const DEFAULT_FOLLOW_UP_BEHAVIOR: FollowUpBehavior = "steer";
+
+export interface ComposerRestartTarget {
+  readonly runId: RunId;
+  readonly attemptId: RunAttemptId | null;
+}
+
+export function captureComposerRestartTarget(
+  run: Pick<OrchestrationV2Run, "id" | "activeAttemptId" | "status"> | null | undefined,
+): ComposerRestartTarget | null {
+  return run?.status === "running" ? { runId: run.id, attemptId: run.activeAttemptId } : null;
+}
 
 export interface ComposerDeliveryTurnCapabilities {
   readonly supportsActiveSteering: boolean;

@@ -11,6 +11,8 @@ import {
   OrchestrationDispatchCommandError,
   ProjectId,
   ProviderInstanceId,
+  RunAttemptId,
+  RunId,
   ThreadId,
 } from "@t3tools/contracts";
 import { AtomRegistry } from "effect/reactivity";
@@ -113,6 +115,17 @@ function queuedMessage(input: {
 }
 
 describe("thread outbox", () => {
+  it("retains the target of an offline Restart and stores Queue for older readers", () => {
+    const message: QueuedThreadMessage = {
+      ...queuedMessage({ messageId: "restart-message", createdAt: "2026-09-06T12:00:00.000Z" }),
+      dispatchMode: "restart",
+      restartTarget: { runId: RunId.make("run-1"), attemptId: RunAttemptId.make("attempt-1") },
+    };
+    const stored = JSON.parse(JSON.stringify(encodeQueuedThreadMessage(message)));
+    expect(stored.dispatchMode).toBe("queue");
+    expect(decodeQueuedThreadMessage(stored)).toEqual(message);
+  });
+
   it("retains structured context through a persisted offline queue round trip", () => {
     const message: QueuedThreadMessage = {
       ...queuedMessage({ messageId: "context-message", createdAt: "2026-09-06T12:00:00.000Z" }),

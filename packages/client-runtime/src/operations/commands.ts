@@ -49,6 +49,8 @@ import {
   request,
 } from "../rpc/client.ts";
 import { repositoryCheckpointScopeIds } from "../state/threadRepositories.ts";
+import type { ComposerRestartTarget } from "../state/composerDispatch.ts";
+import { resolveActiveThreadRun } from "../state/threadWorkflows.ts";
 
 interface CommandMetadata {
   readonly commandId?: CommandId;
@@ -213,6 +215,7 @@ export interface StartThreadTurnInput extends ThreadCommandInput {
   readonly bootstrap?: StartThreadBootstrap;
   readonly sourceProposedPlan?: { readonly threadId: ThreadId; readonly planId: PlanId };
   readonly dispatchMode?: "auto" | "queue" | "steer" | "restart" | "start";
+  readonly restartTarget?: ComposerRestartTarget;
   /** Start a new provider session; needs the server's `freshContext` capability. */
   readonly freshContext?: boolean;
   /** Defaults to true. Callers with their own retry queue opt out so a dead socket fails fast. */
@@ -324,9 +327,20 @@ const MESSAGE_DISPATCH_TIMEOUT = "60 seconds";
 const dispatchMessage = Effect.fn("EnvironmentCommands.dispatchMessage")(function* (
   command: Extract<OrchestrationV2Command, { type: "message.dispatch" }>,
   resendAfterSocketLoss: boolean,
+  restartTarget?: ComposerRestartTarget,
 ) {
   const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
-  const attempt = dispatch(command).pipe(
+  const attempt = Effect.gen(function* () {
+    if (restartTarget === undefined) return yield* dispatch(command);
+    const current = resolveActiveThreadRun(yield* getProjection(command.threadId));
+    const sameAttempt =
+      current?.status === "running" &&
+      current.id === restartTarget.runId &&
+      current.activeAttemptId === restartTarget.attemptId;
+    return yield* dispatch(
+      sameAttempt ? command : { ...command, dispatchMode: { type: "queue_after_active" } },
+    );
+  }).pipe(
     Effect.timeoutOrElse({
       duration: MESSAGE_DISPATCH_TIMEOUT,
       orElse: () =>
@@ -907,10 +921,13 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
     );
   }
 
+  const restartTarget = requestedMode === "restart" ? input.restartTarget : undefined;
   const dispatchMode =
-    requestedMode === "queue"
-      ? ({ type: "queue_after_active" } as const)
-      : ({ type: "start_immediately" } as const);
+    restartTarget !== undefined
+      ? ({ type: "restart_active", targetRunId: restartTarget.runId } as const)
+      : requestedMode === "queue" || requestedMode === "restart"
+        ? ({ type: "queue_after_active" } as const)
+        : ({ type: "start_immediately" } as const);
   return yield* dispatchMessage(
     {
       type: "message.dispatch",
@@ -932,10 +949,13 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
         ? {}
         : { sourcePlanRef: input.sourceProposedPlan }),
       ...(input.freshContext ? { freshContext: true } : {}),
-      ...(requestedMode !== "queue" ? { deliveryIntent: requestedMode } : {}),
+      ...(requestedMode === "auto" || requestedMode === "steer"
+        ? { deliveryIntent: requestedMode }
+        : {}),
       dispatchMode,
     },
     resendAfterSocketLoss,
+    restartTarget,
   );
 });
 
