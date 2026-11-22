@@ -160,6 +160,44 @@ describe("LocalAuth", () => {
       ),
   );
 
+  it.live("recovers only the administrator password and revokes every admin session", () =>
+    withDatabase(
+      Effect.gen(function* () {
+        const auth = yield* makeAuth;
+        const operator = yield* auth.bootstrapAdmin(admin);
+        const first = yield* auth.login(admin);
+        const second = yield* auth.login(admin);
+        const created = yield* auth.createUser(first.accessToken, member);
+        const signedInMember = yield* auth.login(member);
+
+        expect(
+          yield* Effect.result(auth.resetAdminPassword({ ...member, password: reset })),
+        ).toMatchObject({ failure: { code: "admin_required" } });
+        expect(
+          yield* Effect.result(
+            auth.resetAdminPassword({ ...admin, password: Redacted.make("too short") }),
+          ),
+        ).toMatchObject({ failure: { code: "invalid_input" } });
+        expect((yield* auth.session(first.accessToken)).account).toEqual(operator);
+
+        yield* auth.resetAdminPassword({ ...admin, password: reset });
+        for (const token of [first.accessToken, second.accessToken]) {
+          expect(yield* Effect.result(auth.session(token))).toMatchObject({
+            failure: { code: "invalid_session" },
+          });
+        }
+        expect(yield* Effect.result(auth.login(admin))).toMatchObject({
+          failure: { code: "invalid_credentials" },
+        });
+        expect((yield* auth.login({ ...admin, password: reset })).account).toEqual(operator);
+        expect((yield* auth.session(signedInMember.accessToken)).account.userId).toBe(
+          created.userId,
+        );
+        expect((yield* auth.login(member)).account.userId).toBe(created.userId);
+      }),
+    ),
+  );
+
   it.effect("bounds in-flight login work without holding the authenticated password capacity", () =>
     withDatabase(
       Effect.gen(function* () {
