@@ -97,12 +97,16 @@ export function SidebarChatHeader({
     ? chatDestinationUnavailableTitle(primaryResolution, messages)
     : null;
   const noChatEnvironments = primaryResolution.status === "none";
+  const unavailableSavedPrimary =
+    primary !== null &&
+    primary.environmentId === configuredPrimaryChatEnvironmentId &&
+    !selectableEnvironments.some((env) => env.environmentId === primary.environmentId);
   const selectedMenuValue =
     configuredPrimaryChatEnvironmentId !== null &&
     (selectableEnvironments.some(
       (env) => env.environmentId === configuredPrimaryChatEnvironmentId,
     ) ||
-      (primaryChatDisabled && primary?.environmentId === configuredPrimaryChatEnvironmentId))
+      unavailableSavedPrimary)
       ? configuredPrimaryChatEnvironmentId
       : AUTO_PRIMARY_VALUE;
 
@@ -166,7 +170,7 @@ export function SidebarChatHeader({
         </div>
       </div>
 
-      {selectableEnvironments.length > 0 || primaryChatDisabled ? (
+      {selectableEnvironments.length > 0 || primary !== null ? (
         <div className="flex items-center justify-between gap-1 px-1">
           <Menu>
             <MenuTrigger
@@ -230,7 +234,7 @@ export function SidebarChatHeader({
                       <CheckIcon className="size-3.5" />
                     </MenuRadioItemIndicator>
                   </MenuRadioItem>
-                  {primaryChatDisabled && primary ? (
+                  {unavailableSavedPrimary && primary ? (
                     <MenuRadioItem value={primary.environmentId} disabled>
                       <span className="flex min-w-0 flex-1 items-center gap-2">
                         <EnvironmentMachineIcon
@@ -240,7 +244,7 @@ export function SidebarChatHeader({
                         />
                         <span className="truncate">{primary.label}</span>
                         <span className="ms-auto shrink-0 text-2xs text-warning-foreground">
-                          {gt("Offer Chat off")}
+                          {primaryChatDisabled ? gt("Offer Chat off") : gt("Offline")}
                         </span>
                       </span>
                       <MenuRadioItemIndicator>

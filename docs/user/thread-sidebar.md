@@ -69,11 +69,11 @@ project on your primary chat environment and remembers its own default model and
 separately from Code threads. Promoting a chat with **Turn into project** moves it to **Code**.
 
 Choose where new chats start under **Settings → Chat → Primary chat environment** (or from the
-environment menu at the top of the **Chat** view). With **Automatic**, T3 Code keeps the first
-chat-offering environment in order as your primary regardless of connection timing. If your
-primary chat environment is offline or no longer offers Chat, **New chat** tells you and lets
-you pick another connected environment instead of silently starting elsewhere. To keep a
-machine development-only, turn off **Offer Chat on this environment** in **Settings → Chat**
+environment menu at the top of the **Chat** view). With **Automatic**, T3 Code uses the
+client's primary environment if it offers Chat, then checks the saved environment order.
+An environment stays eligible while its settings are loading. If the chosen destination
+cannot start a chat, **New chat** explains why and lists any other ready environments.
+To keep a machine development-only, turn off **Offer Chat on this environment** in **Settings → Chat**
 (or in that environment's settings on mobile): its project-less threads stay reachable in
 **Code**, and no new chats start there. Older servers that do not support the **Offer Chat**
 setting are treated as offering Chat until updated.

@@ -73,13 +73,14 @@ function makeEnvPresentation(
   label: string,
   phase: "connected" | "offline",
   serverConfig: EnvironmentServerConfig | null,
+  enabled = true,
 ): EnvironmentPresentation {
   return {
     environmentId,
     label,
     displayUrl: null,
     isPrimary: environmentId === ENV_A,
-    entry: { enabled: true },
+    entry: { enabled },
     connection: { phase, error: null, traceId: null },
     serverConfig,
     refusedRouteIds: [],
@@ -278,5 +279,22 @@ describe("Sidebar Code / Chat mode", () => {
     // Explicitly choosing the offered alternative starts the chat there.
     await userEvent.click(screen.getByRole("button", { name: "Workstation" }));
     expect(startScratchThread).toHaveBeenCalledWith(ENV_B);
+
+    // A sole disabled connection still has a configured destination.
+    const disabled = [makeEnvPresentation(ENV_A, "MacBook", "offline", null, false)];
+    vi.mocked(readEnvironments).mockReturnValue(disabled);
+    vi.mocked(useEnvironments).mockReturnValue({
+      environments: disabled,
+      isReady: true,
+    } as ReturnType<typeof useEnvironments>);
+    vi.mocked(useConnectedEnvironmentIds).mockReturnValue([]);
+    await screen.rerender(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+    );
+    await expect
+      .element(screen.getByRole("button", { name: "Primary chat environment: MacBook" }))
+      .toBeVisible();
   });
 });
