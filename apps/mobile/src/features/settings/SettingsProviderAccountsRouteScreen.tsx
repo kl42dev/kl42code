@@ -41,6 +41,7 @@ import { useSettingsEnvironmentFilter, type SettingsTarget } from "./settings-en
 
 import { OmpProviderSettings } from "./OmpProviderSettings";
 import { ProviderEndpointSettings } from "./ProviderEndpointSettings";
+import { AgentConfigFolderSettings } from "./AgentConfigFolderSettings";
 
 export function SettingsProviderAccountsRouteScreen() {
   const gt = useGT();
@@ -120,7 +121,17 @@ function EnvironmentProviders({
       {providers
         .filter((provider) => provider.driver === "omp")
         .map((provider) => (
-          <OmpProviderSettings
+          <View key={provider.instanceId}>
+            <OmpProviderSettings environment={environment} provider={provider} />
+            {provider.supportsAgentDirectory ? (
+              <AgentConfigFolderSettings environment={environment} provider={provider} />
+            ) : null}
+          </View>
+        ))}
+      {providers
+        .filter((provider) => provider.driver === "pi" && provider.supportsAgentDirectory)
+        .map((provider) => (
+          <AgentConfigFolderSettings
             key={provider.instanceId}
             environment={environment}
             provider={provider}

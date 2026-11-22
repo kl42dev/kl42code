@@ -3,7 +3,12 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
-import { ompUsageFormat, resolveOmpSessionsDir } from "./usage.ts";
+import * as Schema from "effect/Schema";
+import { ProviderInstanceId } from "@t3tools/contracts";
+import { OmpSettings } from "../settings.ts";
+import { ompUsageFormat, ompUsageReader, resolveOmpSessionsDir } from "./usage.ts";
+
+const decodeOmpSettings = Schema.decodeUnknownSync(OmpSettings);
 
 it("counts model calls OMP journals outside the transcript, such as title generation", () => {
   const state = { sessionId: "" };
@@ -63,5 +68,16 @@ it.effect("resolves profile roots, explicit session overrides and existing XDG d
         "--profile default",
       ),
     ).toBe(path.join(home, "custom/sessions"));
+    const directory = path.join(home, "field");
+    const scans = yield* ompUsageReader.directories(
+      {
+        instanceId: ProviderInstanceId.make("omp"),
+        config: decodeOmpSettings({ agentDirectory: directory, launchArgs: "--profile default" }),
+        environment: env,
+        configured: true,
+      },
+      { awaitRefresh: false },
+    );
+    expect(scans).toEqual([{ dir: path.join(directory, "sessions") }]);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

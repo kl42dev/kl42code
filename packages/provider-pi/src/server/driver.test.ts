@@ -127,9 +127,10 @@ it.layer(layerTest)("PiDriver workspace discovery", (it) => {
   it.effect("keeps each workspace's skills and commands separate from the machine catalog", () =>
     Effect.gen(function* () {
       const { spawner, launches } = yield* makePiSpawner();
-      const instance = yield* create({ launchArgs: '--approve --skill "extra skill"' }).pipe(
-        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-      );
+      const instance = yield* create({
+        launchArgs: '--approve --skill "extra skill"',
+        agentDirectory: "/explicit-pi",
+      }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
       yield* instance.snapshot.refresh;
       assert.isDefined(instance.snapshotForCwd);
       const [first, second] = yield* Effect.all(
@@ -168,7 +169,7 @@ it.layer(layerTest)("PiDriver workspace discovery", (it) => {
         [...workspaceLaunch!.args],
         ["--approve", "--skill", "extra skill", "--no-session"],
       );
-      assert.equal(workspaceLaunch!.options.env?.PI_CODING_AGENT_DIR, "/isolated-pi");
+      assert.equal(workspaceLaunch!.options.env?.PI_CODING_AGENT_DIR, "/explicit-pi");
       // Discovery processes are stopped as soon as they answer, so neither may start Pi's
       // network refresh at launch.
       assert.isFalse(launches.some((launch) => launch.options.cwd === "/machine"));

@@ -1,8 +1,9 @@
 import type { ProviderInstanceEnvironment } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
+import * as Path from "effect/Path";
 
-import { expandHomeVariable } from "./pathExpansion.ts";
+import { expandHomePath, expandHomeVariable } from "./pathExpansion.ts";
 
 export const mergeProviderInstanceEnvironment = Effect.fn(function* (
   environment: ProviderInstanceEnvironment | undefined,
@@ -30,4 +31,24 @@ export const mergeProviderInstanceEnvironment = Effect.fn(function* (
     next[name] = expandHomeVariable(name, variable.value, home);
   }
   return next;
+});
+
+export const withProviderAgentDirectory = Effect.fn("withProviderAgentDirectory")(function* (
+  environment: NodeJS.ProcessEnv,
+  agentDirectory: string | undefined,
+) {
+  const folder = agentDirectory?.trim();
+  if (!folder) return environment;
+  const path = yield* Path.Path;
+  const home = yield* HostProcess.HomeDirectory;
+  return yield* mergeProviderInstanceEnvironment(
+    [
+      {
+        name: "PI_CODING_AGENT_DIR",
+        value: path.resolve(expandHomePath(folder, home)),
+        sensitive: false,
+      },
+    ],
+    environment,
+  );
 });

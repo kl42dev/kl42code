@@ -9886,6 +9886,8 @@
   "b7e33c69bf8a50d0": "Leave blank to let T3 Code spawn the server when needed.",
   "ed42d531a626ffe4": "Stored separately on the host.",
   "41bf44b0cfbc4394": "Path to the Pi coding agent binary.",
+  "9f6ccb2c8c30e281": "Config folder",
+  "844ea59cacfb5b7d": "Folder on the server for this instance's models, sign-in, and sessions.",
   "af059d908bee1496": "Additional CLI arguments passed to pi --mode rpc on session start.",
   "3770de9ed9b3c704": "Scoped to one repository, project, or workspace. Create it in that item's Bitbucket settings.",
   "70752f3aba4894ff": "With an API token instead of an access token.",

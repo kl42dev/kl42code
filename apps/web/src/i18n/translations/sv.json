@@ -9884,6 +9884,8 @@
   "b7e33c69bf8a50d0": "Lämna tomt för att låta T3 Code starta servern vid behov.",
   "ed42d531a626ffe4": "Lagras separat på värden.",
   "41bf44b0cfbc4394": "Sökväg till binären för kodagenten Pi.",
+  "9f6ccb2c8c30e281": "Config folder",
+  "844ea59cacfb5b7d": "Folder on the server for this instance's models, sign-in, and sessions.",
   "af059d908bee1496": "Extra CLI-argument som skickas till pi --mode rpc när sessionen startar.",
   "3770de9ed9b3c704": "Begränsad till ett repo, projekt eller en arbetsyta. Skapa den i Bitbucket-inställningarna för det objektet.",
   "70752f3aba4894ff": "Med en API-token i stället för en åtkomsttoken.",

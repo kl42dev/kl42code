@@ -40,9 +40,13 @@ import * as ProcessRunner from "../processRunner.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ProviderSessionRuntime from "../persistence/ProviderSessionRuntime.ts";
 import { resolveCodexHomeLayout } from "../provider/Drivers/CodexHomeLayout.ts";
-import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
+import {
+  mergeProviderInstanceEnvironment,
+  withProviderAgentDirectory,
+} from "@t3tools/provider-core/server/instanceEnvironment";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import { OmpSettings } from "@t3tools/provider-omp/settings";
+import { PiSettings } from "@t3tools/provider-pi/settings";
 import { resolveOmpSessionsDir } from "@t3tools/provider-omp/server/usage";
 import { piHome, resolvePiSessionsDir } from "@t3tools/provider-pi/server/usage";
 import * as ServerSettings from "../serverSettings.ts";
@@ -163,6 +167,7 @@ const CodexSessionIndexEntry = Schema.Struct({
 
 const decodeClaudeSettings = Schema.decodeUnknownOption(ClaudeSettings);
 const decodeOmpSettings = Schema.decodeUnknownOption(OmpSettings);
+const decodePiSettings = Schema.decodeUnknownOption(PiSettings);
 const decodeCodexSettings = Schema.decodeUnknownOption(CodexSettings);
 const decodeTranscriptRecord = Schema.decodeUnknownOption(Schema.fromJsonString(TranscriptRecord));
 const decodeTranscriptValue = Schema.decodeUnknownOption(TranscriptRecord);
@@ -1848,11 +1853,31 @@ export const make = Effect.gen(function* () {
           if (source === "omp") {
             const config = decodeOmpSettings(instance.config ?? {});
             if (Option.isNone(config)) continue;
-            homePath = resolveOmpSessionsDir(environment, homeDir, path, config.value.launchArgs);
-          } else {
-            homePath = resolvePiSessionsDir(
+            const launchEnvironment = yield* withProviderAgentDirectory(
               environment,
-              piHome(environment, homeDir, platform),
+              config.value.agentDirectory,
+            ).pipe(
+              Effect.provideService(Path.Path, path),
+              Effect.provideService(HostProcess.HomeDirectory, homeDir),
+            );
+            homePath = resolveOmpSessionsDir(
+              launchEnvironment,
+              homeDir,
+              path,
+              config.value.launchArgs,
+            );
+          } else {
+            const config = Option.getOrUndefined(decodePiSettings(instance.config ?? {}));
+            const launchEnvironment = yield* withProviderAgentDirectory(
+              environment,
+              config?.agentDirectory,
+            ).pipe(
+              Effect.provideService(Path.Path, path),
+              Effect.provideService(HostProcess.HomeDirectory, homeDir),
+            );
+            homePath = resolvePiSessionsDir(
+              launchEnvironment,
+              piHome(launchEnvironment, homeDir, platform),
               path,
             );
           }

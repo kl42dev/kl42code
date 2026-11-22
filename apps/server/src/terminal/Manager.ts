@@ -68,7 +68,12 @@ import * as SynchronizedRef from "effect/SynchronizedRef";
 
 import packageJson from "../../package.json" with { type: "json" };
 import * as ServerConfig from "../config.ts";
-import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
+import { PiSettings } from "@t3tools/provider-pi/settings";
+import { OmpSettings } from "@t3tools/provider-omp/settings";
+import {
+  mergeProviderInstanceEnvironment,
+  withProviderAgentDirectory,
+} from "@t3tools/provider-core/server/instanceEnvironment";
 import { resolveCodexHomeLayout } from "../provider/Drivers/CodexHomeLayout.ts";
 import { makeClaudeEnvironment } from "../provider/Drivers/ClaudeHome.ts";
 import type { deriveProviderInstanceConfigMap } from "../provider/ProviderInstanceRegistryHydration.ts";
@@ -132,6 +137,8 @@ const TERMINAL_ENV_BLOCKLIST = new Set([
 ]);
 const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
 const MAX_TERMINAL_LABEL_LENGTH = 128;
+const decodePiSettings = Schema.decodeUnknownOption(PiSettings);
+const decodeOmpSettings = Schema.decodeUnknownOption(OmpSettings);
 const decodeClaudeSettings = Schema.decodeUnknownOption(ClaudeSettings);
 const decodeCodexSettings = Schema.decodeUnknownOption(CodexSettings);
 
@@ -1760,6 +1767,12 @@ export const resolveProviderInstanceTerminalEnvironment = Effect.fn(
         Effect.provideService(Path.Path, input.path),
       );
     }
+  } else if (instance.driver === "omp" || instance.driver === "pi") {
+    const decode = instance.driver === "omp" ? decodeOmpSettings : decodePiSettings;
+    const config = Option.getOrUndefined(decode(instance.config ?? {}));
+    resolved = yield* withProviderAgentDirectory(resolved, config?.agentDirectory).pipe(
+      Effect.provideService(Path.Path, input.path),
+    );
   }
 
   return Object.fromEntries(

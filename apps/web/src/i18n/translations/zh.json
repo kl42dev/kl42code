@@ -9895,6 +9895,8 @@
   "b7e33c69bf8a50d0": "留空则让 T3 Code 在需要时启动服务器。",
   "ed42d531a626ffe4": "单独存储在主机上。",
   "41bf44b0cfbc4394": "Pi 编码智能体可执行文件的路径。",
+  "9f6ccb2c8c30e281": "Config folder",
+  "844ea59cacfb5b7d": "Folder on the server for this instance's models, sign-in, and sessions.",
   "af059d908bee1496": "启动智能体会话时传给 pi --mode rpc 的额外 CLI 参数。",
   "3770de9ed9b3c704": "作用范围为一个仓库、项目或工作区。请在该项的 Bitbucket 设置中创建。",
   "70752f3aba4894ff": "使用 API token 而不是访问 token。",

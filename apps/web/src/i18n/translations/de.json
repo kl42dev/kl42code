@@ -9878,6 +9878,8 @@
   "b7e33c69bf8a50d0": "Leer lassen, damit T3 Code den Server bei Bedarf startet.",
   "ed42d531a626ffe4": "Wird separat auf dem Host gespeichert.",
   "41bf44b0cfbc4394": "Pfad zur Binärdatei des Pi-Coding-Agenten.",
+  "9f6ccb2c8c30e281": "Config folder",
+  "844ea59cacfb5b7d": "Folder on the server for this instance's models, sign-in, and sessions.",
   "af059d908bee1496": "Zusätzliche CLI-Argumente, die beim Sitzungsstart an pi --mode rpc übergeben werden.",
   "3770de9ed9b3c704": "Auf ein Repository, Projekt oder einen Arbeitsbereich beschränkt. Erstelle es in den Bitbucket-Einstellungen dieses Elements.",
   "70752f3aba4894ff": "Mit einem API-Token statt eines Zugriffstokens.",
