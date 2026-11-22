@@ -11,6 +11,7 @@ import * as Redacted from "effect/Redacted";
 import { expect } from "vite-plus/test";
 
 import { authenticateBackupArchive, writeBackupArchive } from "./backupCrypto.ts";
+import { backupMemberTotal } from "./backupLayout.ts";
 import { extractBackupTar, packBackupTar } from "./backupTar.ts";
 
 const metadata = {
@@ -59,8 +60,10 @@ it.effect("streams a backup with binary contents and a long member name", () =>
       const passphrase = Redacted.make(NodeCrypto.randomUUID());
       const contents = NodeCrypto.randomBytes(1024 * 1024 + 11);
       const file = NodePath.join(temp.path, "data");
+      const identity = NodePath.join(temp.path, "identity");
       const name = `userdata/secrets/${"a".repeat(140)}.bin`;
       await NodeFSP.writeFile(file, contents);
+      await NodeFSP.writeFile(identity, metadata.environmentId);
 
       await writeBackupArchive(
         archive,
@@ -68,7 +71,7 @@ it.effect("streams a backup with binary contents and a long member name", () =>
         packBackupTar(
           [
             { name: "userdata/statev2.sqlite", path: file },
-            { name: "userdata/environment-id", path: file },
+            { name: "userdata/environment-id", path: identity },
             { name, path: file },
           ],
           metadata,
@@ -163,4 +166,66 @@ it("rejects a member that disagrees with the authenticated manifest", async () =
   await expect(
     extractBackupTar(authenticated, NodePath.join(temp.path, "out")),
   ).rejects.toMatchObject({ reason: "manifest" });
+});
+
+it.each([
+  ["userdata/environment-id", 4096 + 1],
+  ["userdata/settings.json", 16 * 1024 ** 2 + 1],
+])("rejects oversized %s before writing the member", async (name, size) => {
+  await using temp = await temporaryDirectory();
+  const archive = NodePath.join(temp.path, "snapshot.t3backup");
+  const authenticated = NodePath.join(temp.path, "authenticated.gz");
+  const extracted = NodePath.join(temp.path, "out");
+  const passphrase = Redacted.make(NodeCrypto.randomUUID());
+  const files = new Map([
+    ["userdata/statev2.sqlite", Buffer.from("database fixture")],
+    ["userdata/environment-id", Buffer.from(metadata.environmentId)],
+    [name, NodeCrypto.randomBytes(size)],
+  ]);
+  const sha256 = Array.from(files, ([member, body]) => ({
+    name: member,
+    digest: NodeCrypto.createHash("sha256").update(body).digest("hex"),
+  }));
+  await writeBackupArchive(
+    archive,
+    passphrase,
+    fixtureTar(
+      ...Array.from(files, ([member, body]) => tarMember(member, "0", body)),
+      tarMember("manifest.json", "0", Buffer.from(JSON.stringify({ ...metadata, sha256 }))),
+    ),
+  );
+  await authenticateBackupArchive(archive, passphrase, authenticated);
+  await expect(extractBackupTar(authenticated, extracted)).rejects.toMatchObject({
+    reason: "entry",
+  });
+  await expect(NodeFSP.stat(NodePath.join(extracted, name))).rejects.toMatchObject({
+    code: "ENOENT",
+  });
+});
+
+it("refuses to pack an oversized configuration member", async () => {
+  await using temp = await temporaryDirectory();
+  const file = NodePath.join(temp.path, "settings");
+  await NodeFSP.writeFile(file, Buffer.alloc(16 * 1024 ** 2 + 1));
+  const tar = packBackupTar([{ name: "userdata/settings.json", path: file }], metadata);
+  try {
+    await expect(tar.next()).rejects.toMatchObject({ reason: "entry" });
+  } finally {
+    await tar.return(undefined);
+  }
+});
+
+it.each([
+  ["userdata/environment-id.recovery", 4096],
+  ["userdata/anonymous-id", 4096],
+  ["userdata/secrets/fixture.bin", 16 * 1024 ** 2],
+  ["userdata/themes/fixture.json", 16 * 1024 ** 2],
+  ["userdata/statev2.sqlite", 32 * 1024 ** 3],
+  ["userdata/attachments/fixture.bin", 32 * 1024 ** 3],
+  ["userdata/library/blobs/fixture", 32 * 1024 ** 3],
+])("enforces both byte budgets for %s", (name, limit) => {
+  const total = 64 * 1024 ** 3;
+  expect(backupMemberTotal(name, limit, total - limit)).toBe(total);
+  expect(backupMemberTotal(name, limit + 1, 0)).toBeUndefined();
+  expect(backupMemberTotal(name, 1, total)).toBeUndefined();
 });

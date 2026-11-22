@@ -8,7 +8,12 @@ import * as NodeZlib from "node:zlib";
 
 import * as Schema from "effect/Schema";
 
-import { BACKUP_DATABASE, BACKUP_IDENTITY, isBackupMemberName } from "./backupLayout.ts";
+import {
+  BACKUP_DATABASE,
+  BACKUP_IDENTITY,
+  backupMemberTotal,
+  isBackupMemberName,
+} from "./backupLayout.ts";
 
 const BLOCK_SIZE = 512;
 const MANIFEST_NAME = "manifest.json";
@@ -50,7 +55,7 @@ export class BackupTarError extends Schema.TaggedError<
   override get message() {
     switch (this.reason) {
       case "entry":
-        return "The backup contains an unsafe, unsupported, or duplicate member.";
+        return "The backup contains an unsafe, unsupported, or duplicate member, or exceeds its size limits.";
       case "manifest":
         return "The backup manifest is missing, invalid, or disagrees with its members.";
       case "tar":
@@ -124,6 +129,7 @@ export async function* packBackupTar(
   metadata: Omit<BackupManifest, "sha256">,
 ): AsyncGenerator<Buffer> {
   const sha256: Array<BackupManifest["sha256"][number]> = [];
+  let total = 0;
   for (const { name, path } of entries) {
     if (!isBackupMemberName(name)) throw new BackupTarError({ reason: "entry" });
     try {
@@ -133,6 +139,9 @@ export async function* packBackupTar(
         const stat = await file.stat();
         if (!stat.isFile()) throw new BackupTarError({ reason: "source" });
         const size = stat.size;
+        const next = backupMemberTotal(name, size, total);
+        if (next === undefined) throw new BackupTarError({ reason: "entry" });
+        total = next;
         yield* fileHeaders(name, size);
         const hash = NodeCrypto.createHash("sha256");
         let length = 0;
@@ -240,6 +249,8 @@ async function unpack(
 ): Promise<BackupManifest> {
   const reader = tarReader(source);
   const digests = new Map<string, string>();
+  // The authenticated V1 manifest is last and lists digests without sizes.
+  let total = 0;
   let extendedPath: string | undefined;
   let manifest: BackupManifest | undefined;
   for (;;) {
@@ -269,6 +280,9 @@ async function unpack(
       if (digests.size >= MAX_MANIFEST_BYTES / 86) {
         throw new BackupTarError({ reason: "manifest" });
       }
+      const next = backupMemberTotal(name, header.size, total);
+      if (next === undefined) throw new BackupTarError({ reason: "entry" });
+      total = next;
       const file = NodePath.join(destination, name);
       await NodeFSP.mkdir(NodePath.dirname(file), { recursive: true, mode: 0o700 });
       const hash = NodeCrypto.createHash("sha256");

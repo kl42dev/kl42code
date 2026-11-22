@@ -40,6 +40,7 @@ import {
   BACKUP_IDENTITY,
   BACKUP_RECOVERY_IDENTITY,
   BACKUP_SECRETS,
+  MAX_BACKUP_IDENTITY_BYTES,
   REPLACED_BACKUP_PATHS,
 } from "./backupLayout.ts";
 import {
@@ -220,8 +221,8 @@ const make = Effect.gen(function* () {
     return yield* Effect.scoped(
       Effect.gen(function* () {
         const file = yield* fs.open(target, { flag: "r" });
-        const bytes = yield* file.readAlloc(4097);
-        if (Option.isNone(bytes) || bytes.value.length > 4096) {
+        const bytes = yield* file.readAlloc(MAX_BACKUP_IDENTITY_BYTES + 1);
+        if (Option.isNone(bytes) || bytes.value.length > MAX_BACKUP_IDENTITY_BYTES) {
           return yield* new EnvironmentBackupError({ reason: "identity" });
         }
         const id = new TextDecoder().decode(bytes.value).trim();
