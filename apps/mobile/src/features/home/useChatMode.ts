@@ -220,9 +220,9 @@ export function triggerMobileNewChat(
       ? m(msg("{environment} no longer offers Chat", { environment: resolution.primary.label }))
       : m(msg("{environment} is offline", { environment: resolution.primary.label }));
     if (resolution.alternatives.length > 0) {
-      Dialog.alert(
+      Dialog.choose({
         title,
-        isChatDisabled
+        message: isChatDisabled
           ? m(
               msg(
                 "Offer Chat was turned off on your primary chat environment. Choose another connected environment to start this chat, or change your primary in Settings.",
@@ -233,15 +233,14 @@ export function triggerMobileNewChat(
                 "Your primary chat environment is offline. Choose another connected environment to start this chat, or reconnect it.",
               ),
             ),
-        [
-          ...resolution.alternatives.map((alternative) => ({
-            text: m(msg("Start on {environment}", { environment: alternative.label })),
-            onPress: () =>
-              void startMobileChatOnEnvironment(alternative.environmentId, openThreadRoute),
-          })),
-          { text: m(msg("Cancel")), style: "cancel" as const },
-        ],
-      );
+        options: resolution.alternatives.map((alternative) => ({
+          id: String(alternative.environmentId),
+          label: m(msg("Start on {environment}", { environment: alternative.label })),
+          onSelect: () =>
+            void startMobileChatOnEnvironment(alternative.environmentId, openThreadRoute),
+        })),
+        cancelText: m(msg("Cancel")),
+      });
     } else {
       Dialog.alert(
         title,
