@@ -73,7 +73,8 @@ vi.mock(import("../state/use-atom-command"), () => ({
     };
   }) as never,
 }));
-vi.mock(import("../state/query"), () => ({
+vi.mock(import("../state/query"), async (importOriginal) => ({
+  ...(await importOriginal()),
   useEnvironmentQuery: ((query: string) => ({
     data:
       query === "refs"
@@ -103,6 +104,7 @@ vi.mock(import("./chat/composerEventScope"), () => ({
   }),
 }));
 vi.mock(import("./chat/ThreadDetailsPrRows"), () => ({ ThreadDetailsThreadPrRows: () => <></> }));
+vi.mock(import("./chat/ThreadDetailsIssueRows"), () => ({ ThreadDetailsIssueRows: () => null }));
 vi.mock(import("./ThreadStatusIndicators"), () => ({
   useThreadDisplayedPullRequest: (() => ({
     currentLink: null,
