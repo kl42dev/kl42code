@@ -2877,7 +2877,37 @@ it.layer(
         )?.checkedAt;
         assert.isString(scannedAt);
         assert.equal(yield* h.rescannedAtOf, scannedAt);
+        // Another change in the same clock millisecond must still read as a change to clients.
+        yield* scanFresh("created-again");
+        assert.notEqual(yield* h.rescannedAtOf, scannedAt);
       }),
+    );
+
+    it.effect(
+      "drops every folder of an instance whose personal skills changed, scans in flight too",
+      () =>
+        Effect.gen(function* () {
+          const h = yield* makeWorkspaceRescanHarness;
+          const claude = h.first.instance.instanceId;
+          yield* h.seed("/a");
+          yield* h.seed("/b");
+          // A scan that read its folder before the change.
+          const stale = yield* h.refresh("/c").pipe(Effect.forkChild);
+          const staleScan = yield* h.nextScan("/c");
+          yield* h.registry.invalidateWorkspaceCatalogs(new Set([claude]));
+          assert.isString(yield* h.rescannedAtOf);
+          assert.isUndefined(yield* h.skillsOf("/a"));
+          assert.isUndefined(yield* h.skillsOf("/b"));
+          yield* staleScan("stale");
+          yield* Fiber.join(stale);
+          assert.isUndefined(yield* h.skillsOf("/c"));
+          // The next request for a folder scans it again.
+          const again = yield* h.refresh("/a").pipe(Effect.forkChild);
+          const complete = yield* h.nextScan("/a");
+          yield* complete("current");
+          yield* Fiber.join(again);
+          assert.deepEqual(yield* h.skillsOf("/a"), ["current"]);
+        }),
     );
 
     it.effect("tells other instances on the same checkout that a fresh scan dropped theirs", () =>

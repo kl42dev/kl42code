@@ -261,23 +261,6 @@ export const layer = Layer.effect(
       );
     });
 
-    const refreshAfterMutation = Effect.fn("ActivePrompts.refreshAfterMutation")(function* (
-      instanceId: ProviderInstanceId,
-      cwd: string | null,
-      scope: string | undefined,
-    ) {
-      if (Option.isNone(providerRegistry)) return;
-      const registry = providerRegistry.value;
-      if (scope === "user" || scope === "personal" || cwd === null) {
-        yield* registry.refreshInstance(instanceId).pipe(Effect.ignore);
-      }
-      if (cwd !== null) {
-        yield* registry
-          .refreshWorkspaceSnapshot({ instanceId, cwd, fresh: true })
-          .pipe(Effect.ignore);
-      }
-    });
-
     const realPathOrNull = (value: string) =>
       fileSystem.realPath(value).pipe(Effect.orElseSucceed(() => null));
 
@@ -377,6 +360,78 @@ export const layer = Layer.effect(
           cwd ?? undefined,
         ),
       ).pipe(Effect.provideService(Path.Path, path));
+    });
+
+    // Instances whose discovery reads this skills folder: they list a skill in it, or it is their
+    // personal folder as the creation roots and their own Claude config resolve it.
+    const instancesReadingFolder = Effect.fn("ActivePrompts.instancesReadingFolder")(function* (
+      skillsFolder: string,
+      initiator: ProviderInstanceId,
+    ) {
+      if (Option.isNone(providerRegistry)) return new Set([initiator]);
+      const readers = new Set([initiator]);
+      for (const provider of yield* providerRegistry.value.getProviders) {
+        if (readers.has(provider.instanceId) || !provider.enabled) continue;
+        const listed = [
+          ...provider.skills,
+          ...(provider.workspaceSnapshots ?? []).flatMap((snapshot) => snapshot.skills),
+        ].some(
+          (skill) => path.isAbsolute(skill.path) && isWithinRoot(path, skill.path, skillsFolder),
+        );
+        const roots = activePromptSkillCreationRoots(provider.driver);
+        const personal =
+          roots === null
+            ? null
+            : roots.claudeConfig
+              ? path.join(yield* claudeConfigDirectory(provider.instanceId, null), "skills")
+              : Option.isSome(homeDirectory)
+                ? path.join(homeDirectory.value, roots.user)
+                : null;
+        if (
+          listed ||
+          (personal !== null && (yield* realPathThroughExisting(personal)) === skillsFolder)
+        ) {
+          readers.add(provider.instanceId);
+        }
+      }
+      return readers;
+    });
+
+    // A project change stays with its checkout; a personal folder feeds every folder of each
+    // instance reading it, and their machine lists.
+    const refreshAfterMutation = Effect.fn("ActivePrompts.refreshAfterMutation")(function* (input: {
+      readonly instanceId: ProviderInstanceId;
+      readonly cwd: string | null;
+      readonly changedFile: string;
+      readonly workspace: { readonly real: string } | null;
+    }) {
+      if (Option.isNone(providerRegistry)) return;
+      const registry = providerRegistry.value;
+      if (
+        input.workspace === null ||
+        !isWithinRoot(path, input.changedFile, input.workspace.real)
+      ) {
+        const readers = yield* instancesReadingFolder(
+          path.dirname(path.dirname(input.changedFile)),
+          input.instanceId,
+        );
+        yield* Effect.forEach(readers, (id) => registry.refreshInstance(id).pipe(Effect.ignore), {
+          concurrency: 4,
+          discard: true,
+        });
+        yield* registry
+          .invalidateWorkspaceCatalogs(readers)
+          .pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Could not invalidate skill catalogs.", { cause }),
+            ),
+          );
+      }
+      if (input.cwd !== null) {
+        yield* registry
+          .refreshWorkspaceSnapshot({ instanceId: input.instanceId, cwd: input.cwd, fresh: true })
+          .pipe(Effect.ignore);
+      }
     });
 
     // Folders whose skill files T3 may change: the selected registered project and personal ones.
@@ -589,7 +644,7 @@ export const layer = Layer.effect(
             detail: `Skill '${skill.name}' ${refusal}, so it cannot be changed here.`,
           });
         }
-        return { skill, ...located, roots };
+        return { skill, ...located, roots, workspace };
       },
     );
 
@@ -678,7 +733,12 @@ export const layer = Layer.effect(
           .writeFile(target.real, bytes)
           .pipe(Effect.mapError(ioError(`Failed to save '${target.file}'`)));
       }).pipe(mutationLock.withPermits(1));
-      yield* refreshAfterMutation(input.instanceId, input.cwd, target.skill.scope);
+      yield* refreshAfterMutation({
+        instanceId: input.instanceId,
+        cwd: input.cwd,
+        changedFile: target.real,
+        workspace: target.workspace,
+      });
       return {
         filePath: target.file,
         body: stripSkillFrontmatter(input.content),
@@ -784,7 +844,12 @@ export const layer = Layer.effect(
           ),
         );
       }).pipe(mutationLock.withPermits(1));
-      yield* refreshAfterMutation(input.instanceId, input.cwd, input.scope);
+      yield* refreshAfterMutation({
+        instanceId: input.instanceId,
+        cwd: input.cwd,
+        changedFile: (yield* realPathThroughExisting(targetFile)) ?? targetFile,
+        workspace,
+      });
       const discovered = yield* resolveExistingSkill({
         instanceId: input.instanceId,
         cwd: input.cwd,
@@ -822,7 +887,12 @@ export const layer = Layer.effect(
           yield* fileSystem.remove(parentDirectory, { recursive: true }).pipe(Effect.ignore);
         }
       }).pipe(mutationLock.withPermits(1));
-      yield* refreshAfterMutation(input.instanceId, input.cwd, target.skill.scope);
+      yield* refreshAfterMutation({
+        instanceId: input.instanceId,
+        cwd: input.cwd,
+        changedFile: target.real,
+        workspace: target.workspace,
+      });
       return { deleted: true, filePath: target.file } satisfies ActivePromptDeleteSkillResult;
     });
 
