@@ -1131,6 +1131,7 @@ export const layer = Layer.effect(
         readonly instanceId: ProviderInstanceId;
         readonly cwd: string | null;
         readonly skillName: string;
+        readonly expectedFileId?: string | undefined;
       }) {
         const workspace = yield* requireRegisteredWorkspace(input.cwd);
         const skill = yield* resolveExistingSkill(input);
@@ -1162,6 +1163,12 @@ export const layer = Layer.effect(
         });
         const refusal = yield* changeRefusal({ real: located.real, scope: skill.scope, roots });
         if (refusal !== undefined) {
+          if (input.expectedFileId !== undefined && located.fileId !== input.expectedFileId) {
+            return yield* new ActivePromptSkillError({
+              code: "conflict",
+              detail: `Skill '${skill.name}' now resolves to a different file than the one shown. Reload it first.`,
+            });
+          }
           return yield* new ActivePromptSkillError({
             code: "not_editable",
             detail: `Skill '${skill.name}' ${refusal}, so it cannot be changed here.`,
@@ -1435,14 +1442,27 @@ export const layer = Layer.effect(
       input: ActivePromptDeleteSkillInput,
     ) {
       const target = yield* resolveSkillForChange(input);
-      if (!linkFreeWithinRoot(target, target.roots)) {
-        return yield* new ActivePromptSkillError({
-          code: "not_editable",
-          detail: `Skill '${target.skill.name}' is linked from elsewhere; remove the link or delete its source directly.`,
-        });
-      }
       yield* Effect.gen(function* () {
         yield* requireSameFile(target, input.expectedFileId);
+        if (!linkFreeWithinRoot(target, target.roots)) {
+          return yield* new ActivePromptSkillError({
+            code: "not_editable",
+            detail: `Skill '${target.skill.name}' is linked from elsewhere; remove the link or delete its source directly.`,
+          });
+        }
+        if (input.expectedRevision !== undefined) {
+          const current = decodeSkillBytes(
+            yield* readBytesBounded(target.real).pipe(
+              Effect.mapError(ioError(`Could not read '${target.file}'`)),
+            ),
+          );
+          if (current.truncated || current.revision !== input.expectedRevision) {
+            return yield* new ActivePromptSkillError({
+              code: "conflict",
+              detail: `'${target.file}' changed since it was opened. Reload it before deleting.`,
+            });
+          }
+        }
         yield* fileSystem
           .remove(target.real)
           .pipe(Effect.mapError(ioError(`Failed to delete '${target.file}'`)));

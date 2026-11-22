@@ -274,6 +274,7 @@ vi.mock(import("~/state/use-atom-command"), () => ({
           body: entry.body,
           truncated: false,
           revision: `rev:${name}`,
+          fileId: `fid:${name}`,
         },
       };
     }
@@ -307,6 +308,18 @@ vi.mock(import("~/state/use-atom-command"), () => ({
           discovered: true,
         },
       };
+    }
+    if (command === "deleteActivePromptSkill") {
+      state.deleteSkillCalls.push({
+        skillName: String(target.input.skillName),
+        ...(target.input.expectedFileId === undefined
+          ? {}
+          : { expectedFileId: String(target.input.expectedFileId) }),
+        ...(target.input.expectedRevision === undefined
+          ? {}
+          : { expectedRevision: String(target.input.expectedRevision) }),
+      });
+      return { _tag: "Success", value: { deleted: true, filePath: "" } };
     }
     return { _tag: "Success", value: { deleted: true, filePath: "" } };
   }) as never,
@@ -366,6 +379,17 @@ it("shows clear Off/On status, previews and edits content, and manages defaults 
       skillName: "review",
       expectedRevision: "rev:review",
       content: "Updated standing instructions.",
+    },
+  ]);
+
+  // Deleting sends the previewed fileId and updated revision so in-place edits fail with conflict.
+  await userEvent.click(page.getByRole("button", { name: "Delete prompt" }));
+  await userEvent.click(page.getByRole("button", { name: "Delete", exact: true }));
+  expect(state.deleteSkillCalls).toEqual([
+    {
+      skillName: "review",
+      expectedFileId: "fid:review",
+      expectedRevision: "rev:saved",
     },
   ]);
 

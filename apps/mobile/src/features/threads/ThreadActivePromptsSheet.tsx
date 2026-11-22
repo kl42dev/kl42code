@@ -579,6 +579,7 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
         cwd: props.cwd,
         skillName: selectedChoice.name,
         ...(detail?.fileId === undefined ? {} : { expectedFileId: detail.fileId }),
+        ...(detail?.revision === undefined ? {} : { expectedRevision: detail.revision }),
       },
     });
     setBusy(false);

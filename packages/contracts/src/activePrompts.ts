@@ -171,6 +171,8 @@ export const ActivePromptDeleteSkillInput = Schema.Struct({
   skillName: ActivePromptSkillName,
   /** The `fileId` the user confirmed; without it, the current file is deleted. */
   expectedFileId: Schema.optionalKey(Schema.String),
+  /** The `revision` the user confirmed; without it, in-place content edits are not checked. */
+  expectedRevision: Schema.optionalKey(Schema.String),
 });
 export type ActivePromptDeleteSkillInput = typeof ActivePromptDeleteSkillInput.Type;
 

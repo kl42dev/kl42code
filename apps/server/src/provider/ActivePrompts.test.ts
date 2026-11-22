@@ -2427,18 +2427,47 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
         assert.equal(yield* fs.readFileString(shown.file), "Shown.");
         assert.equal(yield* fs.readFileString(other.file), "Other.");
 
-        // Deleting the file shown lets the same provider's other copy surface, so the pin stays.
+        // Replacing the previewed file with a symlink fails with conflict, leaving the target untouched.
         listed = [listed[1]!, listed[0]!];
+        yield* fs.remove(shown.file);
+        yield* fs.symlink(other.file, shown.file);
+        const symlinkRemove = yield* service
+          .deleteSkill({
+            ...at,
+            expectedFileId: preview.fileId!,
+            expectedRevision: preview.revision!,
+          })
+          .pipe(Effect.flip);
+        assert.equal(symlinkRemove.code, "conflict");
+        assert.equal(yield* fs.readFileString(other.file), "Other.");
+
+        // Restoring the regular file and editing it in place fails delete with conflict when revision is sent.
+        yield* fs.remove(shown.file);
+        yield* fs.writeFileString(shown.file, "Shown.");
+        const beforeEdit = yield* service.readSkill(at);
+        yield* fs.writeFileString(shown.file, "Edited in place.");
+        const inPlaceRemove = yield* service
+          .deleteSkill({
+            ...at,
+            expectedFileId: beforeEdit.fileId!,
+            expectedRevision: beforeEdit.revision!,
+          })
+          .pipe(Effect.flip);
+        assert.equal(inPlaceRemove.code, "conflict");
+        assert.equal(yield* fs.readFileString(shown.file), "Edited in place.");
+
+        // Deleting the file shown lets the same provider's other copy surface, so the pin stays.
         const reread = yield* service.readSkill(at);
-        const deleted = yield* service.deleteSkill({ ...at, expectedFileId: reread.fileId! });
+        const deleted = yield* service.deleteSkill({
+          ...at,
+          expectedFileId: reread.fileId!,
+          expectedRevision: reread.revision!,
+        });
         assert.equal(deleted.remaining, "some");
         assert.isFalse(yield* fs.exists(shown.file));
         assert.equal((yield* service.readSkill(at)).body, "Other.");
-        const last = yield* service.readSkill(at);
-        assert.equal(
-          (yield* service.deleteSkill({ ...at, expectedFileId: last.fileId! })).remaining,
-          "none",
-        );
+        // An older client that sends no fileId or revision deletes the current file as before.
+        assert.equal((yield* service.deleteSkill(at)).remaining, "none");
       }).pipe(Effect.provide(layer));
     }),
   );

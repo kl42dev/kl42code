@@ -606,6 +606,7 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
         cwd: props.gitCwd,
         skillName: selectedChoice.name,
         ...(detail?.fileId === undefined ? {} : { expectedFileId: detail.fileId }),
+        ...(detail?.revision === undefined ? {} : { expectedRevision: detail.revision }),
       },
     });
     setDeleting(false);
