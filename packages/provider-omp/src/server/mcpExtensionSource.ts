@@ -3,7 +3,7 @@ import { T3_LINKED_ENVIRONMENTS_ENV } from "@t3tools/provider-core/server/mcpSes
 // No T3 imports inside the string; resolve Omp and typebox from the user's Omp install.
 import {
   T3_INSTRUCTION_DRIVERS,
-  t3InstructionSections,
+  t3ExtensionSystemPrompt,
 } from "@t3tools/provider-core/server/orchestrationInstructions";
 
 export const OMP_T3_MCP_EXTENSION_FILENAME = "omp-t3-mcp-extension.ts";
@@ -24,24 +24,8 @@ import { Type } from "@sinclair/typebox";
 const URL_ENV = ${JSON.stringify(T3_MCP_URL_ENV)};
 const TOKEN_ENV = ${JSON.stringify(T3_MCP_BEARER_ENV)};
 const RUNTIME_MODE_ENV = ${JSON.stringify(T3_OMP_RUNTIME_MODE_ENV)};
-const ORCHESTRATION_INSTRUCTIONS = ${JSON.stringify(
-  t3InstructionSections({
-    driver: T3_INSTRUCTION_DRIVERS.omp,
-    hasT3Mcp: true,
-    linkedEnvironmentsEnabled: false,
-  })
-    .map(({ text }) => text)
-    .join("\n\n"),
-)};
-const LINKED_ORCHESTRATION_INSTRUCTIONS = ${JSON.stringify(
-  t3InstructionSections({
-    driver: T3_INSTRUCTION_DRIVERS.omp,
-    hasT3Mcp: true,
-    linkedEnvironmentsEnabled: true,
-  })
-    .map(({ text }) => text)
-    .join("\n\n"),
-)};
+const ORCHESTRATION_INSTRUCTIONS = ${JSON.stringify(t3ExtensionSystemPrompt(T3_INSTRUCTION_DRIVERS.omp, false))};
+const LINKED_ORCHESTRATION_INSTRUCTIONS = ${JSON.stringify(t3ExtensionSystemPrompt(T3_INSTRUCTION_DRIVERS.omp, true))};
 const PROTOCOL = "2025-06-18";
 const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls"]);
 const FILE_CHANGE_TOOLS = new Set(${JSON.stringify(OMP_FILE_CHANGE_TOOLS)});

@@ -187,6 +187,7 @@ export function t3OrchestrationPrompt(input: {
   readonly deviceInstructionsDelivered: boolean;
   readonly providerInstructionsDelivered: boolean;
 }): string {
+  // Cursor tracks its background-wait guidance independently of the orchestration block.
   const instructions = input.sections
     .filter(
       ({ id, channel }) =>
@@ -210,6 +211,7 @@ export function t3OrchestrationSystemPrompt(
     .filter(({ id }) => id.startsWith("orchestration."))
     .map(({ text }) => text);
   if (orchestration.length === 0) return undefined;
+  // Claude appends its ToolSearch device guidance separately, after its own instructions.
   const devices = sections.find(
     ({ id, channel }) => id === "devices" && channel !== "system-prompt-append",
   );
@@ -339,8 +341,8 @@ export function t3InstructionSections(
     }
     if (input.driver !== T3_INSTRUCTION_DRIVERS.codex) workspace(channel);
   };
-  const acpHarness = input.acpHarness ?? acpHarnesses.get(input.driver);
-  if (acpHarness !== undefined) {
+  const defaultAcpHarness = acpHarnesses.get(input.driver);
+  if (defaultAcpHarness !== undefined) {
     if (input.sessionPullRequestLinking === true)
       linking("session-system-prompt-append", "provider");
     const channel = "wrapped-user-prompt";
@@ -358,7 +360,7 @@ export function t3InstructionSections(
       orchestration(channel);
       add("acp.mcp-fallback", channel, T3_CODE_ACP_MCP_FALLBACK_INSTRUCTIONS, "provider", "t3-mcp");
     }
-    runtime(acpHarness, "prompt-text-block");
+    runtime(input.acpHarness ?? defaultAcpHarness, "prompt-text-block");
     return sections;
   }
   switch (input.driver) {
@@ -453,4 +455,13 @@ export function t3InstructionSections(
       break;
   }
   return sections;
+}
+
+export function t3ExtensionSystemPrompt(
+  driver: typeof T3_INSTRUCTION_DRIVERS.omp | typeof T3_INSTRUCTION_DRIVERS.pi,
+  linkedEnvironmentsEnabled: boolean,
+): string {
+  return t3InstructionSections({ driver, hasT3Mcp: true, linkedEnvironmentsEnabled })
+    .map(({ text }) => text)
+    .join("\n\n");
 }
