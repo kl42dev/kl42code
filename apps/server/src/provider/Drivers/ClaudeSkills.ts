@@ -696,7 +696,7 @@ export const readClaudeSettingsEnv = Effect.fn("readClaudeSettingsEnv")(function
     const names = yield* fileSystem.readDirectory(directory).pipe(Effect.orElseSucceed(() => []));
     managedPaths.push(
       ...names
-        .filter((name) => name.endsWith(".json"))
+        .filter((name) => name.endsWith(".json") && !name.startsWith("."))
         .toSorted()
         .map((name) => path.join(directory, name)),
     );

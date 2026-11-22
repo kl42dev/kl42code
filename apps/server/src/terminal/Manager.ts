@@ -76,6 +76,7 @@ import {
 } from "@t3tools/provider-core/server/instanceEnvironment";
 import { resolveCodexHomeLayout } from "../provider/Drivers/CodexHomeLayout.ts";
 import { makeClaudeEnvironment } from "../provider/Drivers/ClaudeHome.ts";
+import { providerMachineEnvironmentUnsets } from "../provider/providerProcessEnvironment.ts";
 import type { deriveProviderInstanceConfigMap } from "../provider/ProviderInstanceRegistryHydration.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { increment, terminalSessionsTotal } from "../observability/Metrics.ts";
@@ -331,7 +332,7 @@ interface TerminalSessionState {
   unsubscribeExit: (() => void) | null;
   hasRunningSubprocess: boolean;
   childCommandLabel: string | null;
-  runtimeEnv: Record<string, string> | null;
+  runtimeEnv: NodeJS.ProcessEnv | null;
   stopOnSettle: boolean;
   startupError: string | null;
 }
@@ -1637,14 +1638,20 @@ function stripAppImageRuntimeEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 
 function createTerminalSpawnEnv(
   baseEnv: NodeJS.ProcessEnv,
-  runtimeEnv: Record<string, string> | null | undefined,
+  runtimeEnv: NodeJS.ProcessEnv | null | undefined,
   platform: NodeJS.Platform,
   home: string,
   threadId: string,
 ): NodeJS.ProcessEnv {
+  const overrides = Object.entries(runtimeEnv ?? {});
+  const unsets = new Set(
+    overrides.flatMap(([key, value]) =>
+      value === undefined ? [platform === "win32" ? key.toUpperCase() : key] : [],
+    ),
+  );
   const spawnEnv: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(baseEnv)) {
-    if (value === undefined) continue;
+    if (value === undefined || unsets.has(platform === "win32" ? key.toUpperCase() : key)) continue;
     if (shouldExcludeTerminalEnvKey(key)) continue;
     if (platform === "win32") {
       const normalizedKey = key.toUpperCase();
@@ -1656,18 +1663,17 @@ function createTerminalSpawnEnv(
   // and tools inside the integrated terminal should see T3 Code instead.
   spawnEnv.TERM_PROGRAM = "t3code";
   spawnEnv.TERM_PROGRAM_VERSION = packageJson.version;
-  if (runtimeEnv) {
-    for (const [key, value] of Object.entries(runtimeEnv)) {
-      const existingKey =
-        platform === "win32"
-          ? Object.keys(spawnEnv).find((candidate) => candidate.toLowerCase() === key.toLowerCase())
-          : undefined;
-      spawnEnv[existingKey ?? key] = expandHomeVariable(
-        platform === "win32" ? key.toUpperCase() : key,
-        value,
-        home,
-      );
-    }
+  for (const [key, value] of overrides) {
+    if (value === undefined) continue;
+    const existingKey =
+      platform === "win32"
+        ? Object.keys(spawnEnv).find((candidate) => candidate.toLowerCase() === key.toLowerCase())
+        : undefined;
+    spawnEnv[existingKey ?? key] = expandHomeVariable(
+      platform === "win32" ? key.toUpperCase() : key,
+      value,
+      home,
+    );
   }
   spawnEnv[PortScanner.AGENT_THREAD_ENV] = threadId;
   if (!spawnEnv.COLORTERM && runtimeEnv?.COLORTERM === undefined) {
@@ -1687,14 +1693,16 @@ function createTerminalSpawnEnv(
   return stripAppImageRuntimeEnv(spawnEnv);
 }
 
-function normalizedRuntimeEnv(
-  env: Record<string, string> | undefined,
-): Record<string, string> | null {
+function normalizedRuntimeEnv(env: NodeJS.ProcessEnv | undefined): NodeJS.ProcessEnv | null {
   if (!env) return null;
   const entries = Object.entries(env);
   if (entries.length === 0) return null;
   return Object.fromEntries(entries.toSorted(([left], [right]) => left.localeCompare(right)));
 }
+
+type TerminalLaunchInput = Omit<TerminalOpenInput, "env"> & {
+  readonly env?: NodeJS.ProcessEnv | undefined;
+};
 
 interface TerminalManagerOptions {
   logsDir: string;
@@ -1726,8 +1734,9 @@ interface TerminalManagerOptions {
   resolveProviderInstanceEnvironment?: (
     providerInstanceId: string,
     env: Record<string, string> | undefined,
+    hostEnvironment: NodeJS.ProcessEnv,
   ) => Effect.Effect<
-    Record<string, string>,
+    NodeJS.ProcessEnv,
     TerminalProviderInstanceNotFoundError | TerminalProviderEnvironmentError
   >;
 }
@@ -1740,6 +1749,7 @@ export const resolveProviderInstanceTerminalEnvironment = Effect.fn(
   readonly path: Path.Path;
   readonly rawProviderInstanceId: string;
   readonly env: Record<string, string> | undefined;
+  readonly hostEnvironment: NodeJS.ProcessEnv;
 }) {
   const providerInstanceId = ProviderInstanceId.make(input.rawProviderInstanceId);
   const settings = yield* input.serverSettings.getSettings.pipe(
@@ -1754,6 +1764,10 @@ export const resolveProviderInstanceTerminalEnvironment = Effect.fn(
   if (instance.driver === "codex") {
     const config = decodeCodexSettings(instance.config ?? {});
     if (Option.isSome(config)) {
+      resolved = {
+        ...providerMachineEnvironmentUnsets("codex", config.value, input.hostEnvironment),
+        ...resolved,
+      };
       const layout = yield* resolveCodexHomeLayout(config.value).pipe(
         Effect.provideService(Path.Path, input.path),
       );
@@ -1763,9 +1777,10 @@ export const resolveProviderInstanceTerminalEnvironment = Effect.fn(
   } else if (instance.driver === "claudeAgent") {
     const config = decodeClaudeSettings(instance.config ?? {});
     if (Option.isSome(config)) {
-      resolved = yield* makeClaudeEnvironment(config.value, resolved).pipe(
-        Effect.provideService(Path.Path, input.path),
-      );
+      resolved = yield* makeClaudeEnvironment(config.value, {
+        ...providerMachineEnvironmentUnsets("claudeAgent", config.value, input.hostEnvironment),
+        ...resolved,
+      }).pipe(Effect.provideService(Path.Path, input.path));
     }
   } else if (instance.driver === "omp" || instance.driver === "pi") {
     const decode = instance.driver === "omp" ? decodeOmpSettings : decodePiSettings;
@@ -1775,9 +1790,7 @@ export const resolveProviderInstanceTerminalEnvironment = Effect.fn(
     );
   }
 
-  return Object.fromEntries(
-    Object.entries(resolved).filter((entry): entry is [string, string] => entry[1] !== undefined),
-  );
+  return resolved;
 });
 
 /** @public */
@@ -1792,14 +1805,20 @@ export const make = Effect.fn("TerminalManager.make")(function* (
   const path = yield* Path.Path;
   const resolveProviderInstanceEnvironment = Effect.fn(
     "terminal.resolveProviderInstanceEnvironment",
-  )((rawProviderInstanceId: string, env: Record<string, string> | undefined) =>
-    resolveProviderInstanceTerminalEnvironment({
-      deriveProviderInstanceConfigMap: deriveConfigMap,
-      serverSettings,
-      path,
-      rawProviderInstanceId,
-      env,
-    }),
+  )(
+    (
+      rawProviderInstanceId: string,
+      env: Record<string, string> | undefined,
+      hostEnvironment: NodeJS.ProcessEnv,
+    ) =>
+      resolveProviderInstanceTerminalEnvironment({
+        deriveProviderInstanceConfigMap: deriveConfigMap,
+        serverSettings,
+        path,
+        rawProviderInstanceId,
+        env,
+        hostEnvironment,
+      }),
   );
   return yield* makeWithOptions({
     logsDir: terminalLogsDir,
@@ -1837,10 +1856,10 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
   const shellResolver = options.shellResolver ?? (() => defaultShellResolver(platform, baseEnv));
   const processRunner = yield* ProcessRunner.ProcessRunner;
   const resolveLaunchInputEnvironment = Effect.fn("terminal.resolveLaunchInputEnvironment")(
-    function* <Input extends TerminalOpenInput | TerminalAttachInput>(
-      input: Input,
+    function* (
+      input: TerminalOpenInput,
     ): Effect.fn.Return<
-      Input,
+      TerminalLaunchInput,
       TerminalProviderInstanceNotFoundError | TerminalProviderEnvironmentError
     > {
       if (input.providerInstanceId === undefined) return input;
@@ -1850,7 +1869,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
           providerInstanceId: ProviderInstanceId.make(input.providerInstanceId),
         });
       }
-      const env = yield* resolver(input.providerInstanceId, input.env);
+      const env = yield* resolver(input.providerInstanceId, input.env, baseEnv);
       return { ...input, env };
     },
   );
@@ -3296,7 +3315,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
   );
 
   const openWithWorkspaceLease = Effect.fn("terminal.openLocked")(function* (
-    requestedInput: TerminalOpenInput,
+    requestedInput: TerminalLaunchInput,
   ) {
     const terminalId = requestedInput.terminalId;
     yield* assertValidCwd(requestedInput.cwd);
@@ -3427,7 +3446,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     return snapshot(liveSession);
   });
 
-  const openLocked = (input: TerminalOpenInput) =>
+  const openLocked = (input: TerminalLaunchInput) =>
     withWorkspaceLease(
       path.resolve(input.worktreePath ?? input.cwd),
       openWithWorkspaceLease(input),

@@ -827,8 +827,9 @@ it.layer(
         const { binaryPath } = yield* writeFakeCodexCli(
           [
             `if [ "$1" = "--version" ]; then`,
-            // The fallback runs with the provider's environment and CODEX_HOME.
+            // The fallback uses the instance environment without credentials meant for app-server.
             `  [ "$CODEX_HOME" = "${codexHome}" ] && [ "$FAKE_CODEX_ENV" = "kept" ] || exit 2`,
+            '  [ -z "${T3CODE_CODEX_ENDPOINT_API_KEY+x}" ] || exit 3',
             `  echo 0.1.4161006; exit 0`,
             `fi`,
             OBSOLETE_CODEX_APP_SERVER,
@@ -839,6 +840,7 @@ it.layer(
         const status = yield* checkCodexProviderStatus(settings, undefined, {
           ...process.env,
           FAKE_CODEX_ENV: "kept",
+          T3CODE_CODEX_ENDPOINT_API_KEY: "fake-codex-endpoint",
         });
 
         assert.strictEqual(status.status, "error");

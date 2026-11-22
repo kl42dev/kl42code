@@ -2240,6 +2240,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
         path,
         rawProviderInstanceId: instanceId,
         env: undefined,
+        hostEnvironment: {},
       });
       const persisted = yield* fileSystem.readFileString(serverConfig.settingsPath);
 

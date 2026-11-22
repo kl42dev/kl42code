@@ -848,6 +848,7 @@ const probeCodexCliVersion = Effect.fn("probeCodexCliVersion")(
     readonly environment?: NodeJS.ProcessEnv | undefined;
   }) {
     const environment = yield* codexProcessEnvironment(input);
+    environment[CODEX_ENDPOINT_CREDENTIAL_VARIABLE] = undefined;
     const spawnCommand = yield* resolveSpawnCommand(input.binaryPath, ["--version"], {
       env: environment,
       extendEnv: false,

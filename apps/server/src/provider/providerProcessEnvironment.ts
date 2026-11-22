@@ -85,6 +85,29 @@ interface EndpointSettings {
   readonly endpointCredential?: Redacted.Redacted<string>;
 }
 
+interface ProviderIsolationSettings {
+  readonly ignoreMachineProviderVariables?: boolean;
+  readonly setupMode?: "managed" | "existing";
+}
+
+export function providerMachineEnvironmentUnsets(
+  driver: keyof typeof rules,
+  config: ProviderIsolationSettings,
+  host: NodeJS.ProcessEnv,
+): NodeJS.ProcessEnv {
+  if (!(config.ignoreMachineProviderVariables ?? config.setupMode === "managed")) return {};
+  const rule: EnvironmentRules = rules[driver];
+  const unsets: NodeJS.ProcessEnv = {};
+  for (const key of Object.keys(host)) {
+    const name = key.toUpperCase();
+    if (rule.names.includes(name) || rule.prefixes.some((prefix) => name.startsWith(prefix))) {
+      // Undefined also unsets a variable in helpers that extend the parent environment.
+      unsets[key] = undefined;
+    }
+  }
+  return unsets;
+}
+
 export function endpointCredentialValue(credential: Redacted.Redacted<string> | undefined) {
   const value = credential === undefined ? undefined : Redacted.value(credential);
   return value && value !== "••••••" ? value : undefined;
@@ -148,28 +171,20 @@ export function claudeEndpointFlagSettings(
 export const mergeProviderProcessEnvironment = Effect.fn("mergeProviderProcessEnvironment")(
   function* (
     driver: keyof typeof rules,
-    config: EndpointSettings & {
-      readonly ignoreMachineProviderVariables?: boolean;
-      readonly setupMode?: "managed" | "existing";
-    },
+    config: EndpointSettings & ProviderIsolationSettings,
     instanceEnvironment: ProviderInstanceEnvironment | undefined,
     hostEnvironment?: NodeJS.ProcessEnv,
   ) {
     const host = hostEnvironment ?? (yield* HostProcess.Environment);
     const rule: EnvironmentRules = rules[driver];
     const managed = config.setupMode === "managed";
-    const isolate = config.ignoreMachineProviderVariables ?? managed;
-    const base = { ...host, ...rule.defaults };
+    const base = {
+      ...host,
+      ...rule.defaults,
+      ...providerMachineEnvironmentUnsets(driver, config, host),
+    };
     for (const key of Object.keys(host)) {
-      const name = key.toUpperCase();
-      if (rule.removeFromHost?.includes(name)) delete base[key];
-      if (
-        isolate &&
-        (rule.names.includes(name) || rule.prefixes.some((prefix) => name.startsWith(prefix)))
-      ) {
-        // Undefined also unsets a variable in package-manager helpers with extendEnv enabled.
-        base[key] = undefined;
-      }
+      if (rule.removeFromHost?.includes(key.toUpperCase())) delete base[key];
     }
     const environment = yield* mergeProviderInstanceEnvironment(instanceEnvironment, base);
     if (managed && rule.managed !== undefined) {
