@@ -77,11 +77,15 @@ const makeFixtureClient = Effect.fn("TeamHostFixture.makeClient")(function* (
       prepare: false,
     });
   }
+  const password = Option.getOrUndefined(
+    yield* Config.option(Config.Redacted("TEAM_HOST_TEST_POSTGRES_PASSWORD")),
+  );
   const options = {
     host: "127.0.0.1",
     port,
     database: "team_host_fixture",
     username: "team_host_fixture",
+    password,
     connectTimeout: "3 seconds",
   } as const;
   const root = yield* PgClient.makeClient(options);
@@ -1204,7 +1208,7 @@ it.layer(Layer.merge(NodeServices.layer, Reactivity.layer))("team host relay", (
       }),
   );
 
-  it.effect("signs with the account, session, enrollment and grant decision locks held", () =>
+  it.effect("holds every decision row lock while signing an assertion", () =>
     Effect.gen(function* () {
       const reachedFence = yield* Deferred.make<void>();
       const release = yield* Deferred.make<void>();
@@ -1241,13 +1245,19 @@ it.layer(Layer.merge(NodeServices.layer, Reactivity.layer))("team host relay", (
           for (const competingWrite of [
             sql`SELECT 1 FROM ws_connect_users WHERE user_id = ${aliceId} FOR UPDATE NOWAIT`,
             sql`SELECT 1 FROM ws_connect_sessions WHERE user_id = ${aliceId} FOR UPDATE NOWAIT`,
+            sql`SELECT 1 FROM ws_connect_teams WHERE id = ${started.teamId} FOR UPDATE NOWAIT`,
+            sql`SELECT 1 FROM ws_connect_team_members WHERE team_id = ${started.teamId}
+              AND user_id = ${aliceId} FOR UPDATE NOWAIT`,
             sql`SELECT 1 FROM ws_team_host_enrollments WHERE enrollment_id = ${started.enrollmentId} FOR UPDATE NOWAIT`,
             sql`SELECT 1 FROM ws_team_host_grants WHERE enrollment_id = ${started.enrollmentId}
-              AND account_id = ${aliceId} FOR UPDATE NOWAIT`,
+              AND team_id = ${started.teamId} AND account_id = ${aliceId} FOR UPDATE NOWAIT`,
           ]) {
-            expect((yield* Effect.flip(competingWrite)).reason.cause).toMatchObject({
-              code: "55P03",
-            });
+            expect(yield* Effect.result(competingWrite), competingWrite.compile()[0]).toMatchObject(
+              {
+                _tag: "Failure",
+                failure: { reason: { cause: { code: "55P03" } } },
+              },
+            );
           }
         }
         yield* TestClock.setTime((now + 17) * 1_000);
