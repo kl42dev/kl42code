@@ -153,6 +153,13 @@ interface Page<A> {
   readonly nextCursor: string | null;
 }
 
+type PaginatedRegistryList = "packages" | "projects" | "revisions";
+
+interface RegistryPagination {
+  readonly cursor: string;
+  readonly isCurrent: () => boolean;
+}
+
 export type ConnectRegistrySpaceKey = ConnectRegistrySpace | `team:${string}`;
 
 export interface ConnectRegistryStoreKey {
@@ -532,6 +539,7 @@ interface SpaceSlot {
   generation: number;
   snapshot: ConnectRegistrySpaceSnapshot;
   inFlight: InFlightSpaceLoad | null;
+  readonly pendingPages: Set<string>;
 }
 
 interface SharedStoreLoadInput {
@@ -637,6 +645,7 @@ class ConnectRegistrySharedStore {
         generation: 0,
         snapshot: emptySpaceSnapshot,
         inFlight: null,
+        pendingPages: new Set(),
       };
       this.entries.set(key, slot);
     }
@@ -679,6 +688,31 @@ class ConnectRegistrySharedStore {
     const slot = this.getOrCreateSlot(account, spaceKey);
     slot.snapshot = { ...slot.snapshot, ...patch };
     this.emit();
+  }
+
+  async loadPage(
+    account: RegistryAccount,
+    space: ConnectRegistrySpace,
+    list: PaginatedRegistryList,
+    load: (pagination: RegistryPagination) => Promise<void>,
+  ): Promise<void> {
+    const slot = this.getOrCreateSlot(account, space);
+    const page = slot.snapshot[list];
+    const cursor = page?.nextCursor;
+    if (!page || !cursor) return;
+    const key = JSON.stringify([list, "packageId" in page ? page.packageId : null, cursor]);
+    if (slot.pendingPages.has(key)) return;
+
+    const generation = slot.generation;
+    const isCurrent = () => this.isSlotCurrent(slot, generation) && slot.snapshot[list] === page;
+    slot.pendingPages.add(key);
+    try {
+      await load({ cursor, isCurrent });
+    } catch (error) {
+      if (isCurrent()) throw error;
+    } finally {
+      slot.pendingPages.delete(key);
+    }
   }
 
   applyTerminalFailure(
@@ -1104,6 +1138,10 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
       request: (api: RegistryApi, headers: RegistryHeaders) => Effect.Effect<A, E>,
     ) => Promise<A>;
     readonly write: Context["call"];
+    readonly loadPage: (
+      list: PaginatedRegistryList,
+      load: (pagination: RegistryPagination) => Promise<void>,
+    ) => Promise<void>;
     readonly checkRelay: () => Promise<void>;
     readonly guard: () => void;
     readonly environment: <A, E>(
@@ -1190,6 +1228,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
     const context: Context = {
       call: scopedCall,
       write: (request) => scopedCall(request, "write"),
+      loadPage: (list, load) => sharedStore.loadPage(owner, space, list, load),
       checkRelay: async () => {
         await runEffect(currentRelay);
       },
@@ -1235,10 +1274,12 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
     }
   };
 
-  const listPackages = async (context: Context, cursor?: string) => {
+  const listPackages = async (context: Context, pagination?: RegistryPagination) => {
+    const cursor = pagination?.cursor;
     const page = await context.call((api, headers) =>
       api.listPackages({ headers, query: cursor ? { cursor } : {} }),
     );
+    if (pagination && !pagination.isCurrent()) return;
     context.updateShared({
       packages: {
         items: cursor ? [...(state.packages?.items ?? []), ...page.packages] : page.packages,
@@ -1246,21 +1287,28 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
       },
     });
   };
-  const listProjects = async (context: Context, cursor?: string) => {
+  const listProjects = async (context: Context, { cursor, isCurrent }: RegistryPagination) => {
     const page = await context.call((api, headers) =>
-      api.listProjects({ headers, query: cursor ? { cursor } : {} }),
+      api.listProjects({ headers, query: { cursor } }),
     );
+    if (!isCurrent()) return;
     context.updateShared({
       projects: {
-        items: cursor ? [...(state.projects?.items ?? []), ...page.projects] : page.projects,
+        items: [...(state.projects?.items ?? []), ...page.projects],
         nextCursor: page.nextCursor,
       },
     });
   };
-  const listRevisions = async (context: Context, packageId: LibraryPackageId, cursor?: string) => {
+  const listRevisions = async (
+    context: Context,
+    packageId: LibraryPackageId,
+    pagination?: RegistryPagination,
+  ) => {
+    const cursor = pagination?.cursor;
     const page = await context.call((api, headers) =>
       api.listRevisions({ headers, params: { packageId }, query: cursor ? { cursor } : {} }),
     );
+    if (pagination && !pagination.isCurrent()) return;
     context.updateShared({
       revisions: {
         packageId,
@@ -1349,13 +1397,15 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
     },
     loadMorePackages: (scopeVersion: number) =>
       run(scopeVersion, async (context) => {
-        const cursor = state.packages?.nextCursor;
-        if (ready() && cursor) await listPackages(context, cursor);
+        if (ready()) {
+          await context.loadPage("packages", (pagination) => listPackages(context, pagination));
+        }
       }),
     loadMoreProjects: (scopeVersion: number) =>
       run(scopeVersion, async (context) => {
-        const cursor = state.projects?.nextCursor;
-        if (ready() && cursor) await listProjects(context, cursor);
+        if (ready()) {
+          await context.loadPage("projects", (pagination) => listProjects(context, pagination));
+        }
       }),
     openPackage: (scopeVersion: number, packageId: LibraryPackageId) =>
       run(scopeVersion, async (context) => {
@@ -1364,11 +1414,9 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
     loadMoreRevisions: (scopeVersion: number) =>
       run(scopeVersion, async (context) => {
         const revisions = state.revisions;
-        if (ready() && revisions?.nextCursor) {
-          await listRevisions(
-            context,
-            revisions.packageId as LibraryPackageId,
-            revisions.nextCursor,
+        if (ready() && revisions) {
+          await context.loadPage("revisions", (pagination) =>
+            listRevisions(context, revisions.packageId as LibraryPackageId, pagination),
           );
         }
       }),

@@ -360,6 +360,115 @@ describe("createConnectRegistryWorkflow", () => {
       ),
   );
 
+  it.effect.each([
+    {
+      list: "packages",
+      loadMore: "loadMorePackages",
+      route: "GET /v1/registry/packages",
+      firstItem: { packageId, revisionCount: 1, latestPublishedAt: summary.publishedAt },
+      nextItem: {
+        packageId: "acme.other",
+        revisionCount: 1,
+        latestPublishedAt: summary.publishedAt,
+      },
+    },
+    {
+      list: "projects",
+      loadMore: "loadMoreProjects",
+      route: "GET /v1/registry/projects",
+      firstItem: project(1),
+      nextItem: project(1, { projectId: "p2" as ConnectRegistryProjectId }),
+    },
+    {
+      list: "revisions",
+      loadMore: "loadMoreRevisions",
+      route: `GET ${publishRoute}`,
+      firstItem: summary,
+      nextItem: { ...summary, revisionId: `sha256:${"c".repeat(64)}` },
+    },
+  ] as const)(
+    "loads a $list cursor only once across panels",
+    ({ list, loadMore, route, firstItem, nextItem }) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const pageStarted = Promise.withResolvers<void>();
+          const pageReply = Promise.withResolvers<Response>();
+          const cursor = "next-page";
+          const { workflow, makeWorkflow, signIn, requests } = yield* harness({
+            ...readyRoutes,
+            [route]: (_, url) => {
+              if (url.searchParams.has("cursor")) {
+                pageStarted.resolve();
+                return pageReply.promise;
+              }
+              return json(200, { [list]: [firstItem], nextCursor: cursor });
+            },
+          });
+          signIn("account-1");
+          yield* Effect.promise(() => workflow.ensureLoaded(workflow.getSnapshot().scopeVersion));
+          if (list === "revisions") {
+            yield* Effect.promise(() =>
+              workflow.openPackage(workflow.getSnapshot().scopeVersion, packageId),
+            );
+          }
+          const other = makeWorkflow();
+
+          const first = workflow[loadMore](workflow.getSnapshot().scopeVersion);
+          yield* Effect.promise(() => pageStarted.promise);
+          const second = other[loadMore](other.getSnapshot().scopeVersion);
+          pageReply.resolve(json(200, { [list]: [nextItem], nextCursor: null }));
+          yield* Effect.promise(() => Promise.all([first, second]));
+
+          expect(requests.filter((request) => request.cursor === cursor)).toHaveLength(1);
+          expect(workflow.getSnapshot()[list]).toMatchObject({
+            items: [firstItem, nextItem],
+            nextCursor: null,
+          });
+        }),
+      ),
+  );
+
+  it.effect("drops a page from before a refresh even when the response has the same cursor", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const pageStarted = Promise.withResolvers<void>();
+        const pageReply = Promise.withResolvers<Response>();
+        const cursor = "next-page";
+        let revision = 1;
+        const { workflow, makeWorkflow, signIn } = yield* harness({
+          ...readyRoutes,
+          "GET /v1/registry/projects": (_, url) => {
+            if (url.searchParams.has("cursor")) {
+              pageStarted.resolve();
+              return pageReply.promise;
+            }
+            return json(200, { projects: [project(revision)], nextCursor: cursor });
+          },
+        });
+        signIn("account-1");
+        yield* Effect.promise(() => workflow.ensureLoaded(workflow.getSnapshot().scopeVersion));
+        const more = workflow.loadMoreProjects(workflow.getSnapshot().scopeVersion);
+        yield* Effect.promise(() => pageStarted.promise);
+
+        revision += 1;
+        const other = makeWorkflow();
+        yield* Effect.promise(() => other.refresh(other.getSnapshot().scopeVersion));
+        pageReply.resolve(
+          json(200, {
+            projects: [project(1, { projectId: "p2" as ConnectRegistryProjectId })],
+            nextCursor: null,
+          }),
+        );
+        yield* Effect.promise(() => more);
+
+        expect(workflow.getSnapshot().projects).toMatchObject({
+          items: [project(2)],
+          nextCursor: cursor,
+        });
+      }),
+    ),
+  );
+
   it.effect("keeps a denied removal in Team when the typed HTTP client returns 403", () =>
     Effect.scoped(
       Effect.gen(function* () {
