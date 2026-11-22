@@ -2,7 +2,9 @@
 import * as NodeFS from "node:fs";
 import {
   AgentDoc,
+  CompactionTask,
   configure,
+  GenerationTask,
   Harness,
   LiveDoc,
   ROOT_CONVERSATION_ID,
@@ -32,6 +34,7 @@ import {
 } from "../paths.ts";
 import { HostError, sameRuntimePin } from "../protocol/management.ts";
 import { admitNativeInput, lookupNativeAdmission, nativeThreadId } from "./nativeBinding.ts";
+import { makeNativeFeed, type NativeFeed } from "./nativeState.ts";
 import type { acquireHostOwnership } from "./ownership.ts";
 
 const StorageRecord = Schema.Struct({
@@ -67,6 +70,8 @@ interface Storage {
   readonly harness: Harness;
   readonly db: NativeStorage;
   readonly graph: TaskGraphWatch;
+  readonly graphListeners: Set<(value: TaskGraph) => void>;
+  readonly feeds: Map<number, Promise<NativeFeed>>;
   readonly bound: Set<number>;
   requiresResume: boolean;
 }
@@ -149,6 +154,7 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
   const slots = new Map<string, Slot>();
   const listeners = new Set<() => void>();
   let closing: Promise<void> | undefined;
+  let feedSequence = 0;
 
   function notify() {
     for (const listener of listeners) listener();
@@ -165,6 +171,8 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
   }
 
   async function closeStorage(slot: Slot, storage: Storage) {
+    const feeds = await Promise.all(storage.feeds.values());
+    await Promise.all(feeds.map((feed) => feed.close()));
     await storage.graph.stop();
     await storage.harness.close(context);
     slot.storage = undefined;
@@ -209,12 +217,15 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
         harness,
         db,
         graph,
+        graphListeners: new Set<(graph: TaskGraph) => void>(),
+        feeds: new Map<number, Promise<NativeFeed>>(),
         bound: new Set<number>(),
         requiresResume: tasks.length > 0 || submissions.length > 0,
       };
       slot.storage = storage;
       graph.start(async (call) => {
         if (call.kind !== "value") return;
+        for (const listener of storage.graphListeners) listener(call.value);
         notify();
         if (
           closing === undefined &&
@@ -304,6 +315,31 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
     if (storage.requiresResume) throw new HostError({ code: "resume-required" });
   }
 
+  function observe(session: NativeSession, storage: Storage) {
+    const id = session.conversation.id;
+    const existing = storage.feeds.get(id);
+    if (existing !== undefined) return existing;
+    if (storage.feeds.size >= 64) throw new HostError({ code: "session-busy" });
+    const opening = makeNativeFeed(
+      session,
+      {
+        value: () => storage.graph.value,
+        subscribe(listener) {
+          storage.graphListeners.add(listener);
+          return () => {
+            storage.graphListeners.delete(listener);
+          };
+        },
+      },
+      () => ({ epoch: owner.record.epoch, sequence: ++feedSequence }),
+    ).catch((cause) => {
+      storage.feeds.delete(id);
+      throw cause;
+    });
+    storage.feeds.set(id, opening);
+    return opening;
+  }
+
   function interruptAndClose() {
     closing ??= Promise.allSettled(
       [...slots].map(([id, slot]) =>
@@ -339,18 +375,35 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
     create: (storageId: string, guard: Guard = unguarded) =>
       bind({ storageId, conversationId: ROOT_CONVERSATION_ID }, true, guard),
     open: (binding: PiDurableBinding, guard: Guard = unguarded) => bind(binding, false, guard),
-    async release(binding: PiDurableBinding) {
+    observe: (binding: PiDurableBinding, guard: Guard = unguarded) => use(binding, observe, guard),
+    detach() {
+      return Promise.all(
+        [...slots].map(([id, slot]) =>
+          enqueue(id, slot, async () => {
+            const storage = slot.storage;
+            if (storage === undefined) return;
+            storage.bound.clear();
+            await closeIfIdle(slot, storage);
+          }),
+        ),
+      );
+    },
+    async release(binding: PiDurableBinding, guard: Guard = unguarded) {
       const slot = slots.get(binding.storageId);
       if (slot === undefined) return;
       await enqueue(binding.storageId, slot, async () => {
+        guard();
         const storage = slot.storage;
         if (storage === undefined) return;
         storage.bound.delete(binding.conversationId);
         await closeIfIdle(slot, storage);
       });
     },
-    withSession: <T>(binding: PiDurableBinding, run: (session: NativeSession) => T | Promise<T>) =>
-      use(binding, run),
+    withSession: <T>(
+      binding: PiDurableBinding,
+      run: (session: NativeSession) => T | Promise<T>,
+      guard: Guard = unguarded,
+    ) => use(binding, run, guard),
     configure: (binding: PiDurableBinding, model: ModelRef, guard: Guard = unguarded) =>
       use(
         binding,
@@ -374,8 +427,10 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
     submit: (binding: PiDurableBinding, input: PiDurableInput, guard: Guard = unguarded) =>
       use(
         binding,
-        async ({ conversation, harness, instanceId }, storage) => {
+        async (session, storage) => {
+          const { conversation, harness, instanceId } = session;
           const model = (await harness.snapshot(AgentDoc, conversation.id, context))?.model;
+          await observe(session, storage);
           await conversation.commit(
             (tx) =>
               admitNativeInput(tx, conversation, binding, instanceId, input, () => {
@@ -394,9 +449,12 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
         },
         guard,
       ),
-    lookupAdmission: (binding: PiDurableBinding, deliveryId: string) =>
-      use(binding, ({ conversation }) =>
-        conversation.commit((tx) => lookupNativeAdmission(tx, conversation, deliveryId), context),
+    lookupAdmission: (binding: PiDurableBinding, deliveryId: string, guard: Guard = unguarded) =>
+      use(
+        binding,
+        ({ conversation }) =>
+          conversation.commit((tx) => lookupNativeAdmission(tx, conversation, deliveryId), context),
+        guard,
       ),
     abort: (binding: PiDurableBinding, background = false, guard: Guard = unguarded) =>
       use(
@@ -410,12 +468,14 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
     compact: (binding: PiDurableBinding, instructions?: string, guard: Guard = unguarded) =>
       use(
         binding,
-        async ({ conversation, harness }, storage) => {
+        async (session, storage) => {
+          const { conversation, harness } = session;
           assertReady(storage);
           const live = await harness.snapshot(LiveDoc, conversation.id, context);
           if (live?.run || live?.compactions?.length) throw new HostError({ code: "session-busy" });
           const model = (await harness.snapshot(AgentDoc, conversation.id, context))?.model;
           if (!acceptsModel(model)) throw new HostError({ code: "model-unavailable" });
+          await observe(session, storage);
           guard();
           return conversation.compact(instructions, context);
         },
@@ -424,10 +484,37 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
     resume: (binding: PiDurableBinding, guard: Guard = unguarded) =>
       use(
         binding,
-        async ({ conversation, harness }, storage) => {
+        async (session, storage) => {
           if (!storage.requiresResume) return false;
-          const model = (await harness.snapshot(AgentDoc, conversation.id, context))?.model;
-          if (!acceptsModel(model)) throw new HostError({ code: "model-unavailable" });
+          const { harness } = session;
+          const inspection = await harness.inspect(context);
+          const affected = new Set([
+            ...inspection.tasks.map(({ record }) => record.conversationId),
+            ...inspection.submissions.map(({ conversationId }) => conversationId),
+          ]);
+          if (!affected.has(session.conversation.id)) return false;
+          for (const id of affected) {
+            const conversation = await harness.conversation(id, context);
+            if (conversation === undefined) throw new HostError({ code: "binding-missing" });
+            const needsModel = inspection.tasks.some(
+              ({ record }) =>
+                record.conversationId === id &&
+                (record.kind === GenerationTask.definition.name ||
+                  record.kind === CompactionTask.definition.name),
+            );
+            if (needsModel) {
+              const model = (await harness.snapshot(AgentDoc, id, context))?.model;
+              if (!acceptsModel(model)) throw new HostError({ code: "model-unavailable" });
+            }
+            await observe(
+              {
+                ...session,
+                conversation,
+                binding: { storageId: binding.storageId, conversationId: id },
+              },
+              storage,
+            );
+          }
           guard();
           harness.resume();
           storage.requiresResume = false;

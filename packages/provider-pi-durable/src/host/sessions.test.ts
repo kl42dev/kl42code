@@ -31,6 +31,58 @@ async function waitForAnswer(
   return receipt;
 }
 
+live("finds a withdrawn steer by delivery identity after reopening its storage", () =>
+  Effect.promise(async () => {
+    using home = nativeHome();
+    const entered = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<string>();
+    const runtime = await offlineRuntime([
+      () => {
+        entered.resolve();
+        return finish.promise;
+      },
+    ]);
+    const owner = acquireHostOwnership(home.input, V1_OFFER);
+    const sessions = makeNativeSessions(owner, runtime);
+    try {
+      const { binding } = await sessions.create(fixtureStorageId);
+      await sessions.configure(binding, runtime.model);
+      const start = await sessions.submit(binding, fixtureInput);
+      await entered.promise;
+      const steer = {
+        ...fixtureInput,
+        mode: "steer",
+        identity: { ...fixtureInput.identity, deliveryId: "steer-2", messageId: "message-2" },
+        text: "Shorten the fixture answer.",
+      } as const;
+      const receipt = await sessions.submit(binding, steer);
+      expect(receipt.status).toBe("queued");
+      await sessions.withSession(binding, ({ harness, conversation, context }) =>
+        harness.abortSubmission(receipt.id, context, conversation.id),
+      );
+      finish.resolve("A settled answer.");
+      await sessions.withSession(binding, (session) => waitForAnswer(session, start.id));
+      await sessions.release(binding);
+      await sessions.open(binding);
+      expect(await sessions.submit(binding, steer)).toMatchObject({
+        id: receipt.id,
+        status: "unanswered",
+        reason: "aborted",
+      });
+      await expect(
+        sessions.submit(binding, { ...steer, text: "Different steer." }),
+      ).rejects.toMatchObject({
+        code: "admission-conflict",
+      });
+      expect(runtime.calls()).toBe(1);
+    } finally {
+      finish.resolve("Fixture released.");
+      await sessions.interruptAndClose();
+      owner.release();
+    }
+  }),
+);
+
 live(
   "shares one writer across concurrent root opens and reopens only the known native identity",
   () =>

@@ -171,6 +171,7 @@ export async function pageHistory(
   const { conversation, context } = session;
   const latest = await conversation.commit((tx) => tx.latestEntryId(conversation.id), context);
   if (latest === undefined) return { rows: [], barrier: 0 };
+  const barrier = Math.min(latest, query.through ?? latest) as EntryId;
   const order = query.order ?? "descending";
   const after = query.after;
   const from = Math.max(
@@ -178,9 +179,8 @@ export async function pageHistory(
     after !== undefined && order === "ascending" ? after + 1 : 1,
   );
   const through = Math.min(
-    latest,
-    query.through ?? latest,
-    after !== undefined && order === "descending" ? after - 1 : latest,
+    barrier,
+    after !== undefined && order === "descending" ? after - 1 : barrier,
   );
   const raw =
     from > through
@@ -196,7 +196,7 @@ export async function pageHistory(
           context,
         );
   const oldest = (order === "ascending" ? raw.items[0] : raw.items.at(-1))?.id ?? latest;
-  const { head, reset, complete } = await historyMarkers(session, latest, oldest);
+  const { head, reset, complete } = await historyMarkers(session, barrier, oldest);
   const activeFrom = head?.head;
   const terms = (query.text ?? "").toLowerCase().split(/\s+/).filter(Boolean);
   const tool = query.tool?.trim().toLowerCase();
@@ -247,7 +247,7 @@ export async function pageHistory(
     raw.next !== undefined || consumed < raw.items.length ? raw.items[consumed - 1]?.id : undefined;
   return {
     rows,
-    barrier: latest,
+    barrier,
     ...(next === undefined ? {} : { next }),
     ...(activeFrom === undefined ? {} : { activeFrom }),
   };

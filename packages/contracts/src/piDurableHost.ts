@@ -199,7 +199,109 @@ export const PiDurableUsage = Schema.Struct({
 });
 export type PiDurableUsage = typeof PiDurableUsage.Type;
 
-const FeedCursor = Schema.Struct({ epoch: UUID, sequence: Count });
+export const PiDurableFeedCursor = Schema.Struct({ epoch: UUID, sequence: Count });
+export type PiDurableFeedCursor = typeof PiDurableFeedCursor.Type;
+
+const Receipt = Schema.Struct({
+  id: Positive,
+  deliveryId: Schema.optionalKey(Id),
+  status: Schema.Literals(["queued", "placed", "done", "unanswered"]),
+  entry: Schema.optionalKey(Positive),
+  answer: Schema.optionalKey(Positive),
+  reason: Schema.optionalKey(shortText(128)),
+});
+const Admission = Schema.Struct({
+  ...Receipt.fields,
+  identity: PiDurableDeliveryIdentity,
+  mode: PiDurableInput.fields.mode,
+  afterEntry: Count,
+});
+const Task = Schema.Struct({
+  id: Positive,
+  kind: shortText(128),
+  status: shortText(40),
+  owner: Schema.optionalKey(Positive),
+  background: Schema.Boolean,
+  abortRequested: Schema.Boolean,
+  blocked: Schema.optionalKey(shortText(40)),
+  children: Schema.optionalKey(Schema.Array(Positive).check(Schema.isMaxLength(32))),
+});
+const TaskView = Schema.Struct({
+  tasks: Schema.Array(Task).check(Schema.isMaxLength(32)),
+  truncated: Schema.Boolean,
+});
+export type PiDurableTaskView = typeof TaskView.Type;
+const LiveView = Schema.Struct({
+  run: Schema.optionalKey(
+    Schema.Struct({
+      taskId: Positive,
+      inputs: Schema.Array(Positive).check(Schema.isMaxLength(33)),
+      first: Schema.optionalKey(Positive),
+      afterRun: Schema.Boolean,
+    }),
+  ),
+  failure: Schema.optionalKey(Schema.Struct({ taskId: Positive, reason: shortText(128) })),
+  generation: Schema.optionalKey(
+    Schema.Struct({
+      attempt: Positive,
+      blocks: Schema.Array(EntryBlock).check(Schema.isMaxLength(16)),
+      retryAt: Schema.optionalKey(safeNumber),
+      pollAt: Schema.optionalKey(safeNumber),
+    }),
+  ),
+  tools: Schema.Array(
+    Schema.Struct({
+      callId: shortText(128),
+      name: shortText(128),
+      taskId: Schema.optionalKey(Positive),
+      parentTaskId: Schema.optionalKey(Positive),
+      status: shortText(40),
+      output: Schema.optionalKey(shortText(512)),
+      entry: Schema.optionalKey(Positive),
+    }),
+  ).check(Schema.isMaxLength(12)),
+  compactions: Schema.Array(
+    Schema.Struct({
+      taskId: Positive,
+      trigger: shortText(40),
+      attempt: Positive,
+    }),
+  ).check(Schema.isMaxLength(12)),
+  inbox: Schema.Array(Positive).check(Schema.isMaxLength(33)),
+  truncated: Schema.Boolean,
+});
+export type PiDurableLiveView = typeof LiveView.Type;
+
+const FeedCommit = Schema.Struct({
+  type: Schema.Literal("commit"),
+  receipts: Schema.Array(Receipt).check(Schema.isMaxLength(48)),
+  tasks: Schema.Array(
+    Schema.Struct({
+      id: Positive,
+      kind: shortText(128),
+      status: shortText(40),
+      entry: Schema.optionalKey(Positive),
+      submission: Schema.optionalKey(Positive),
+    }),
+  ).check(Schema.isMaxLength(48)),
+  children: Schema.Array(
+    Schema.Struct({
+      conversationId: Positive,
+      taskId: Positive,
+    }),
+  ).check(Schema.isMaxLength(48)),
+});
+const FeedBody = Schema.Union([
+  Schema.Struct({
+    type: Schema.Literal("entries"),
+    entries: Schema.Array(PiDurableHistoryEntry).check(Schema.isMaxLength(4)),
+  }),
+  FeedCommit,
+  Schema.Struct({ type: Schema.Literal("view"), view: LiveView }),
+  Schema.Struct({ type: Schema.Literal("tasks"), graph: TaskView }),
+]);
+export type PiDurableFeedBody = typeof FeedBody.Type;
+
 export const PiDurableSessionRequest = Schema.Struct({
   kind: Schema.Literal("session"),
   id: Id,
@@ -207,18 +309,89 @@ export const PiDurableSessionRequest = Schema.Struct({
   method: Id,
   body: Schema.optionalKey(Schema.Unknown),
 });
+export type PiDurableSessionRequest = typeof PiDurableSessionRequest.Type;
+
+const bindingField = { binding: PiDurableBinding };
+const ModelRef = Schema.Struct({ provider: Id, modelId: shortText(256) });
+const command = <const Method extends string, const Fields extends Schema.Struct.Fields>(
+  method: Method,
+  fields: Fields,
+) => Schema.Struct({ method: Schema.Literal(method), body: Schema.Struct(fields) });
+
+export const PiDurableSessionCommand = Schema.Union([
+  command("create", { storageId: UUID }),
+  command("open", bindingField),
+  command("release", bindingField),
+  command("configure", { ...bindingField, model: ModelRef }),
+  command("submit", { ...bindingField, input: PiDurableInput }),
+  command("lookup-admission", { ...bindingField, deliveryId: Id }),
+  command("abort", { ...bindingField, background: Schema.optionalKey(Schema.Boolean) }),
+  command("compact", { ...bindingField, instructions: Schema.optionalKey(shortText(4096)) }),
+  command("resume", bindingField),
+  command("inspect", bindingField),
+  command("usage", {
+    ...bindingField,
+    scope: Schema.optionalKey(Schema.Literals(["conversation", "storage"])),
+  }),
+  command("history", { ...bindingField, query: PiDurableHistoryQuery }),
+  command("subscribe", {
+    ...bindingField,
+    subscriptionId: Id,
+    cursor: Schema.optionalKey(PiDurableFeedCursor),
+  }),
+  command("unsubscribe", { subscriptionId: Id }),
+]);
+export type PiDurableSessionCommand = typeof PiDurableSessionCommand.Type;
+
+const result = <const Method extends string, const Fields extends Schema.Struct.Fields>(
+  method: Method,
+  fields: Fields,
+) => Schema.Struct({ method: Schema.Literal(method), ...fields });
+const opened = { ...bindingField, nativeThreadId: shortText(64) };
+const barrier = { cursor: PiDurableFeedCursor, committedEntry: Count };
+const InstanceInspection = Schema.Struct({
+  scheduling: Schema.Literals(["paused", "running", "closing"]),
+  ...TaskView.fields,
+  submissions: Schema.Array(Receipt).check(Schema.isMaxLength(32)),
+});
+const SessionResult = Schema.Union([
+  result("create", opened),
+  result("open", opened),
+  result("release", {}),
+  result("configure", {}),
+  result("submit", { receipt: Admission }),
+  result("lookup-admission", { receipt: Schema.NullOr(Admission) }),
+  result("abort", {}),
+  result("compact", { taskId: Positive }),
+  result("resume", { resumed: Schema.Boolean }),
+  result("inspect", { inspection: InstanceInspection }),
+  result("usage", { usage: PiDurableUsage }),
+  result("history", { page: PiDurableHistoryPage }),
+  result("subscribe", { status: Schema.Literal("resync-required") }),
+  result("subscribe", { status: Schema.Literal("replay"), ...barrier }),
+  result("subscribe", {
+    status: Schema.Literal("snapshot"),
+    ...barrier,
+    view: LiveView,
+    graph: TaskView,
+    receipts: Schema.Array(Receipt).check(Schema.isMaxLength(48)),
+  }),
+  result("unsubscribe", {}),
+]);
+export type PiDurableSessionResult = typeof SessionResult.Type;
 
 export const PiDurableFeedFrame = Schema.Union([
   Schema.Struct({
     kind: Schema.Literal("feed"),
     subscriptionId: Id,
-    cursor: FeedCursor,
+    cursor: PiDurableFeedCursor,
     binding: PiDurableBinding,
     committedEntry: Count,
-    body: Schema.Unknown,
+    body: FeedBody,
   }),
   Schema.Struct({ kind: Schema.Literal("resync-required"), subscriptionId: Id }),
 ]);
+export type PiDurableFeedFrame = typeof PiDurableFeedFrame.Type;
 
 export const PiDurableRequest = Schema.Union([
   Schema.Struct({ kind: Schema.Literal("status"), id: Id }),
@@ -248,6 +421,9 @@ export const PiDurableProtocolErrorCode = Schema.Literals([
   "stopping",
   "replacement-blocked",
   "unsupported-operation",
+  "invalid-frame",
+  "identity-mismatch",
+  "unsafe-path",
   "binding-missing",
   "incompatible-storage",
   "admission-conflict",
@@ -277,6 +453,7 @@ export const PiDurableReply = Schema.Union([
     admission: Schema.Literals(["open", "existing-work-only"]),
   }),
   Schema.Struct({ kind: Schema.Literal("detach-reply"), id: Id }),
+  Schema.Struct({ kind: Schema.Literal("session-reply"), id: Id, result: SessionResult }),
   Schema.Struct({
     kind: Schema.Literal("error"),
     id: Id,

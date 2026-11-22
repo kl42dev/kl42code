@@ -21,7 +21,10 @@ export function decodeFrame<S extends Schema.ConstraintDecoder<unknown>>(
   }
 }
 
-export function makeJsonlPeer(socket: NodeNet.Socket) {
+export function makeJsonlPeer(
+  socket: NodeNet.Socket,
+  receiveUnsolicited?: (value: unknown) => boolean,
+) {
   const queued: Array<{ value: unknown; bytes: number }> = [];
   let queuedBytes = 0;
   let failure: HostError | undefined;
@@ -34,6 +37,7 @@ export function makeJsonlPeer(socket: NodeNet.Socket) {
   };
 
   const receive = makeJsonlFramer((value, bytes) => {
+    if (receiveUnsolicited?.(value)) return;
     if (pending !== undefined) {
       pending(undefined, value);
       return;

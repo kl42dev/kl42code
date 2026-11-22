@@ -4,6 +4,7 @@ import * as NodeNet from "node:net";
 
 import {
   PiDurableChallenge,
+  PiDurableFeedFrame,
   PiDurableReady,
   PiDurableReply,
   type PiDurableHello,
@@ -21,6 +22,7 @@ import {
   sameRuntimePin,
 } from "../protocol/management.ts";
 import { decodeFrame, makeJsonlPeer, MANAGEMENT_TIMEOUT_MS } from "../protocol/peer.ts";
+import { NATIVE_SESSIONS_FEATURE } from "../protocol/session.ts";
 
 export async function connectHost(
   paths: HostPaths,
@@ -32,7 +34,25 @@ export async function connectHost(
   const key = readPrivateFile(paths.key, 32);
   if (key === undefined || key.length !== 32) throw new HostError({ code: "auth-failed" });
 
-  const peer = makeJsonlPeer(NodeNet.createConnection(paths.socket));
+  const listeners = new Set<(frame: PiDurableFeedFrame) => void>();
+  let feedAllowed = false;
+  const peer = makeJsonlPeer(NodeNet.createConnection(paths.socket), (value) => {
+    if (
+      !feedAllowed ||
+      typeof value !== "object" ||
+      value === null ||
+      !("kind" in value) ||
+      (value.kind !== "feed" && value.kind !== "resync-required")
+    )
+      return false;
+    const frame = decodeFrame(PiDurableFeedFrame, value);
+    if (frame.kind === "feed" && frame.cursor.epoch !== record.epoch) {
+      throw new HostError({ code: "stale-epoch" });
+    }
+    for (const listener of listeners) listener(frame);
+    return true;
+  });
+  void peer.closed.then(() => listeners.clear());
   try {
     const hello = {
       kind: "hello",
@@ -61,6 +81,9 @@ export async function connectHost(
       throw new HostError({ code: "auth-failed" });
     }
     if (agreement.management === null) throw new HostError({ code: "incompatible-management" });
+    feedAllowed =
+      agreement.data.state === "compatible" &&
+      agreement.data.version.features.includes(NATIVE_SESSIONS_FEATURE);
 
     let inFlight = false;
     async function request(
@@ -82,6 +105,12 @@ export async function connectHost(
           throw cause;
         }
         if (reply.kind === "error") throw new HostError({ code: reply.code });
+        if (
+          message.kind === "session" &&
+          (reply.kind !== "session-reply" || reply.result.method !== message.method)
+        ) {
+          throw new HostError({ code: "invalid-frame" });
+        }
         return reply;
       } finally {
         inFlight = false;
@@ -101,7 +130,19 @@ export async function connectHost(
       return reply.status;
     }
 
-    return { agreement, status, request, close: peer.close, closed: peer.closed };
+    return {
+      agreement,
+      status,
+      request,
+      onFeed(listener: (frame: PiDurableFeedFrame) => void) {
+        listeners.add(listener);
+        return () => {
+          listeners.delete(listener);
+        };
+      },
+      close: peer.close,
+      closed: peer.closed,
+    };
   } catch (cause) {
     peer.close();
     throw cause;

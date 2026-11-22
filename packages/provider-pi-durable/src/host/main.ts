@@ -7,11 +7,11 @@ import {
   PiDurableAuthenticate,
   PiDurableHello,
   PiDurableHostRecord,
+  PiDurableProtocolErrorCode,
   PiDurableRequest,
   PiDurableRuntime,
   type PiDurableAgreement,
   type PiDurableHostStatus,
-  type PiDurableProtocolErrorCode,
   type PiDurableReply,
   type PiDurableVersionOffer,
   type PiDurableWorkCounts,
@@ -34,9 +34,12 @@ import {
   MANAGEMENT_TIMEOUT_MS,
   type JsonlPeer,
 } from "../protocol/peer.ts";
+import { NATIVE_SESSIONS_FEATURE } from "../protocol/session.ts";
 import type { HostLaunchInput } from "../server/hostSupervisor.ts";
 import { hasWork, makeIdleExit } from "./idle.ts";
 import { acquireHostOwnership, HOST_BUSY_EXIT } from "./ownership.ts";
+import type { SessionProtocol } from "./sessionProtocol.ts";
+import type { NativeRuntime } from "./sessions.ts";
 
 const MAX_PEERS = 16;
 const STOP_DRAIN_MS = 5_000;
@@ -57,14 +60,29 @@ interface Controller {
   readonly peer: JsonlPeer;
   readonly generation: number;
   readonly admission: "open" | "existing-work-only";
+  readonly data: ReturnType<SessionProtocol["controller"]> | undefined;
 }
+
+const nativeOffer: PiDurableVersionOffer = {
+  ...V1_OFFER,
+  data: [{ major: 1, minor: 1, features: [NATIVE_SESSIONS_FEATURE] }],
+};
+const isProtocolError = Schema.is(PiDurableProtocolErrorCode);
 
 export async function serveHost(
   input: HostLaunchInput,
-  { offer = V1_OFFER, work = idleWork }: { offer?: PiDurableVersionOffer; work?: HostWork } = {},
+  {
+    native,
+    offer = native === undefined ? V1_OFFER : nativeOffer,
+    work: suppliedWork,
+  }: { offer?: PiDurableVersionOffer; work?: HostWork; native?: NativeRuntime } = {},
 ) {
+  const nativeModule = native === undefined ? undefined : await import("./sessionProtocol.ts");
   const ownership = acquireHostOwnership(input, offer);
   const { paths, record, key } = ownership;
+  const nativeProtocol =
+    native === undefined ? undefined : nativeModule?.makeSessionProtocol(ownership, native);
+  const work = nativeProtocol?.work ?? suppliedWork ?? idleWork;
   const peers = new Set<JsonlPeer>();
   let controller: Controller | undefined;
   let generation = 0;
@@ -96,6 +114,14 @@ export async function serveHost(
   const refreshIdle = () => {
     if (stopPhase === undefined) idle.update(controller !== undefined, work.counts());
   };
+
+  function detach() {
+    const current = controller;
+    controller = undefined;
+    current?.data?.close();
+    if (current !== undefined) void nativeProtocol?.work.detach().catch(() => {});
+    refreshIdle();
+  }
 
   function fence() {
     if (stopPhase !== undefined) return;
@@ -144,7 +170,7 @@ export async function serveHost(
   };
   const idle = makeIdleExit(stop);
 
-  function handle(peer: JsonlPeer, agreement: PiDurableAgreement, request: PiDurableRequest) {
+  async function handle(peer: JsonlPeer, agreement: PiDurableAgreement, request: PiDurableRequest) {
     const error = (code: PiDurableProtocolErrorCode) =>
       peer.send({ kind: "error", id: request.id, code } satisfies PiDurableReply);
     switch (request.kind) {
@@ -186,7 +212,13 @@ export async function serveHost(
         if (request.mode === "existing-work" && !hasWork(work.counts()))
           return error("replacement-blocked");
         const admission = request.mode === "current" ? "open" : "existing-work-only";
-        controller = { peer, generation: ++generation, admission };
+        const supportsSessions = agreement.data.version.features.includes(NATIVE_SESSIONS_FEATURE);
+        controller = {
+          peer,
+          generation: ++generation,
+          admission,
+          data: supportsSessions ? nativeProtocol?.controller(peer) : undefined,
+        };
         refreshIdle();
         return peer.send({
           kind: "attach-reply",
@@ -201,9 +233,26 @@ export async function serveHost(
         if (controller?.peer !== peer || controller.generation !== request.generation) {
           return error("stale-controller");
         }
-        if (request.kind === "session") return error("unsupported-operation");
-        controller = undefined;
-        refreshIdle();
+        if (request.kind === "session") {
+          const attached = controller;
+          if (attached.data === undefined) return error("unsupported-operation");
+          try {
+            await attached.data.dispatch(
+              request,
+              () => {
+                if (stopPhase !== undefined) throw new HostError({ code: "stopping" });
+                if (controller !== attached) throw new HostError({ code: "stale-controller" });
+              },
+              attached.admission,
+            );
+          } catch (cause) {
+            return error(
+              isHostError(cause) && isProtocolError(cause.code) ? cause.code : "session-failed",
+            );
+          }
+          return;
+        }
+        detach();
         return peer.send({ kind: "detach-reply", id: request.id } satisfies PiDurableReply);
     }
   }
@@ -236,7 +285,7 @@ export async function serveHost(
     }
     for (;;) {
       const request = decodeFrame(PiDurableRequest, await peer.read());
-      handle(peer, agreement, request);
+      await handle(peer, agreement, request);
     }
   }
 
@@ -249,10 +298,7 @@ export async function serveHost(
     peers.add(peer);
     void peer.closed.then(() => {
       peers.delete(peer);
-      if (controller?.peer === peer) {
-        controller = undefined;
-        refreshIdle();
-      }
+      if (controller?.peer === peer) detach();
     });
     void servePeer(peer).catch(() => peer.close());
   });

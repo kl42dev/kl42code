@@ -64,7 +64,11 @@ export function publicReceipt(record: SubmissionRecord) {
     status: record.status,
     ...(record.entry === undefined ? {} : { entry: record.entry }),
     ...(record.answer === undefined ? {} : { answer: record.answer }),
-    ...(record.reason === undefined ? {} : { reason: record.reason.slice(0, 128) }),
+    ...(record.reason === undefined
+      ? {}
+      : {
+          reason: /^[a-z0-9_-]{1,64}$/.test(record.reason) ? record.reason : "other",
+        }),
   };
 }
 
