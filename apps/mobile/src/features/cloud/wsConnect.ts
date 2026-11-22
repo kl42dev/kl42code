@@ -14,8 +14,8 @@ const STORAGE_KEY = "t3code.ws-connect.session";
 const storageOptions = { keychainAccessible: SecureStore.WHEN_UNLOCKED_THIS_DEVICE_ONLY };
 const isAccessToken = Schema.is(WsConnectAccessToken);
 
-function sessionStorage(origin: string): WsConnectSessionStorage {
-  const load = async () => {
+function sessionStorage(): WsConnectSessionStorage {
+  const load = async (origin: string) => {
     const stored = await SecureStore.getItemAsync(STORAGE_KEY, storageOptions);
     if (stored === null) return null;
     const record: unknown = JSON.parse(stored);
@@ -32,8 +32,8 @@ function sessionStorage(origin: string): WsConnectSessionStorage {
     return record.token;
   };
   return {
-    load: async () => ({ status: "ready", token: await load() }),
-    save: async (token) => {
+    load: async (origin) => ({ status: "ready", token: await load(origin) }),
+    save: async (origin, token) => {
       await SecureStore.setItemAsync(
         STORAGE_KEY,
         JSON.stringify({ origin, token }),
@@ -41,8 +41,9 @@ function sessionStorage(origin: string): WsConnectSessionStorage {
       );
       return "saved";
     },
-    clear: async (token) => {
-      if ((await load()) === token) await SecureStore.deleteItemAsync(STORAGE_KEY, storageOptions);
+    clear: async (origin, token) => {
+      if ((await load(origin)) === token)
+        await SecureStore.deleteItemAsync(STORAGE_KEY, storageOptions);
       return "saved";
     },
   };
@@ -55,6 +56,6 @@ export const wsConnectController = origin
       origin,
       registry: appAtomRegistry,
       fetch: fetchWsConnect,
-      storage: sessionStorage(origin),
+      storage: sessionStorage(),
     })
   : null;

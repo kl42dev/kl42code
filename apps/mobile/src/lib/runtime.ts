@@ -3,6 +3,7 @@ import * as Layer from "effect/Layer";
 import * as ManagedRuntime from "effect/ManagedRuntime";
 
 import { layerRemoteHttpClient } from "@t3tools/client-runtime/rpc";
+import { wsConnectOriginAtom } from "@t3tools/client-runtime/relay";
 
 import * as Dpop from "../features/cloud/dpop";
 import * as ManagedRelayLayer from "../features/cloud/managedRelayLayer";
@@ -11,6 +12,7 @@ import { fetchWsConnect } from "../features/cloud/wsConnectFetch";
 import * as Tracing from "../features/observability/tracing";
 import * as NativeWebSocket from "../native/nativeWebSocket";
 import * as Persistence from "../persistence/layer";
+import { appAtomRegistry } from "../state/atom-registry";
 import { disposeOnFoundationReplace, type FoundationHotModule } from "./foundation-fast-refresh";
 import { whenProtectedDataAvailable } from "./protectedData";
 
@@ -19,7 +21,7 @@ declare const module: { readonly hot?: FoundationHotModule } | undefined;
 const layerHttpClient = layerRemoteHttpClient(fetch);
 const cloudConfig = resolveCloudPublicConfig();
 const layerManagedRelay = cloudConfig.wsConnect?.url
-  ? ManagedRelayLayer.layer(cloudConfig.wsConnect.url, "registry-only").pipe(
+  ? ManagedRelayLayer.layerRegistryOnly(() => appAtomRegistry.get(wsConnectOriginAtom)).pipe(
       Layer.provide(layerRemoteHttpClient(fetchWsConnect)),
     )
   : ManagedRelayLayer.layer(cloudConfig.relay.url ?? "http://relay.invalid");

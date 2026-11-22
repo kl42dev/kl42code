@@ -13,8 +13,8 @@ const validToken = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG";
 
 describe("createDesktopWsConnectSessionStorage", () => {
   it("returns undefined in browser environments without a desktop bridge", () => {
-    expect(createDesktopWsConnectSessionStorage(origin, undefined)).toBeUndefined();
-    expect(createDesktopWsConnectSessionStorage(origin, {})).toBeUndefined();
+    expect(createDesktopWsConnectSessionStorage(undefined)).toBeUndefined();
+    expect(createDesktopWsConnectSessionStorage({})).toBeUndefined();
   });
 
   it("loads valid tokens and forwards redacted storage outcomes", async () => {
@@ -29,19 +29,19 @@ describe("createDesktopWsConnectSessionStorage", () => {
       .mockResolvedValueOnce("launchOnly")
       .mockResolvedValueOnce("clearFailed");
 
-    const storage = createDesktopWsConnectSessionStorage(origin, {
+    const storage = createDesktopWsConnectSessionStorage({
       getWsConnectSession,
       setWsConnectSession,
     });
     expect(storage).toBeDefined();
 
-    expect(await storage!.load()).toEqual({ status: "ready", token: validToken });
-    expect(await storage!.load()).toEqual({ status: "ready", token: null });
-    expect(await storage!.load()).toEqual({ status: "clearFailed" });
+    expect(await storage!.load(origin)).toEqual({ status: "ready", token: validToken });
+    expect(await storage!.load(origin)).toEqual({ status: "ready", token: null });
+    expect(await storage!.load(origin)).toEqual({ status: "clearFailed" });
 
-    await expect(storage!.save(validToken)).resolves.toBe("saved");
-    await expect(storage!.save(validToken)).resolves.toBe("launchOnly");
-    await expect(storage!.clear(validToken)).resolves.toBe("clearFailed");
+    await expect(storage!.save(origin, validToken)).resolves.toBe("saved");
+    await expect(storage!.save(origin, validToken)).resolves.toBe("launchOnly");
+    await expect(storage!.clear(origin, validToken)).resolves.toBe("clearFailed");
 
     expect(getWsConnectSession).toHaveBeenCalledWith(origin);
     expect(setWsConnectSession).toHaveBeenNthCalledWith(1, {
@@ -74,7 +74,7 @@ describe("createDesktopWsConnectSessionStorage", () => {
       .mockResolvedValueOnce(
         Response.json({ accessToken: validToken, account, expiresAt: "2030-01-01T00:10:00.000Z" }),
       );
-    const storage = createDesktopWsConnectSessionStorage(origin, {
+    const storage = createDesktopWsConnectSessionStorage({
       getWsConnectSession: async () => ({ status: "ready", token: null }),
       setWsConnectSession: async () => "launchOnly",
     });

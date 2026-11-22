@@ -272,6 +272,9 @@ export const withConnectRegistry = Effect.fn("clientRuntime.connectRegistry.with
         message: "Sign in to T3 Connect before using the Connect registry.",
       });
     }
+    if (session.kind === "ws-connect" && session.registryOrigin !== relay.relayUrl) {
+      return yield* new ManagedRelaySessionError({ message: "The WS Connect relay changed." });
+    }
     const requireCurrentSession = () =>
       registry.get(managedRelaySessionAtom) === session
         ? Effect.void

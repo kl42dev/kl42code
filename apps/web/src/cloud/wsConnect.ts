@@ -12,20 +12,19 @@ import { resolveCloudPublicConfig } from "./publicConfig";
 const isAccessToken = Schema.is(WsConnectAccessToken);
 
 export function createDesktopWsConnectSessionStorage(
-  origin: string,
   bridge: Pick<DesktopBridge, "getWsConnectSession" | "setWsConnectSession"> | undefined,
 ): WsConnectSessionStorage | undefined {
   const getSession = bridge?.getWsConnectSession;
   const setSession = bridge?.setWsConnectSession;
   if (!getSession || !setSession) return undefined;
   return {
-    load: async () => {
+    load: async (origin) => {
       const result = await getSession(origin);
       if (result.status !== "ready") return result;
       return { status: "ready", token: isAccessToken(result.token) ? result.token : null };
     },
-    save: (token) => setSession({ operation: "save", origin, token }),
-    clear: (token) => setSession({ operation: "clear", origin, token }),
+    save: (origin, token) => setSession({ operation: "save", origin, token }),
+    clear: (origin, token) => setSession({ operation: "clear", origin, token }),
   };
 }
 
@@ -37,6 +36,6 @@ export const wsConnectController = origin
       origin,
       registry: appAtomRegistry,
       fetch: (input, init) => globalThis.fetch(input, init),
-      storage: createDesktopWsConnectSessionStorage(origin, desktopBridge),
+      storage: createDesktopWsConnectSessionStorage(desktopBridge),
     })
   : null;

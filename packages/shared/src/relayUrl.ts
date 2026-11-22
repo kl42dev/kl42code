@@ -1,3 +1,5 @@
+import { isLocalLoopbackHost } from "./hostClassification.ts";
+
 export function normalizeSecureRelayUrl(value: string): string | null {
   try {
     const url = new URL(value.trim());
@@ -19,4 +21,15 @@ export function normalizeSecureRelayUrl(value: string): string | null {
 
 export function isSecureRelayUrl(value: string): boolean {
   return normalizeSecureRelayUrl(value) !== null;
+}
+export function normalizeWsConnectUrl(value: string): string | null {
+  const raw = value.trim();
+  // URL parsing can discard empty credentials and query markers, and resolve dot paths.
+  if (!/^https?:\/\/[^/?#@\\\s]+\/*$/iu.test(raw)) return null;
+  try {
+    const url = new URL(raw);
+    return url.protocol === "https:" || isLocalLoopbackHost(url.hostname) ? url.origin : null;
+  } catch {
+    return null;
+  }
 }

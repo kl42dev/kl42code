@@ -27,6 +27,10 @@ import type { EnvironmentRegistry } from "../connection/registry.ts";
 import * as ManagedRelay from "../relay/managedRelay.ts";
 import { createManagedRelaySession, managedRelaySessionAtom } from "../relay/managedRelayState.ts";
 import {
+  createWsConnectSessionController,
+  wsConnectOriginAtom,
+} from "../relay/wsConnectSession.ts";
+import {
   connectRegistryStoreKey,
   createConnectRegistryWorkflow,
   describePlacementObservation,
@@ -114,10 +118,12 @@ function requestBody(request: HttpClientRequest.HttpClientRequest): unknown {
 
 const harness = Effect.fnUntraced(function* (
   routes: Record<string, (body: unknown, url: URL, space: string | undefined) => Reply>,
+  reactive = false,
 ) {
   const registry = AtomRegistry.make();
   const requests: Array<{
     route: string;
+    origin: string;
     body: unknown;
     authorization: string | undefined;
     space: string | undefined;
@@ -130,6 +136,7 @@ const harness = Effect.fnUntraced(function* (
     const space = request.headers[CONNECT_REGISTRY_SPACE_HEADER];
     requests.push({
       route,
+      origin: url.origin,
       body,
       authorization: request.headers.authorization,
       space,
@@ -148,12 +155,16 @@ const harness = Effect.fnUntraced(function* (
   const api = yield* HttpApiClient.make(RelayApi, { baseUrl: "https://relay.test" }).pipe(
     Effect.provideService(HttpClient.HttpClient, http),
   );
-  const relay = {
-    registry: api.registry,
-    relayUrl: "https://relay.test",
-  } as ManagedRelay.ManagedRelayClient["Service"];
+  const relayLayer = reactive
+    ? ManagedRelay.layerRegistryOnly(() => registry.get(wsConnectOriginAtom)).pipe(
+        Layer.provide(Layer.succeed(HttpClient.HttpClient, http)),
+      )
+    : Layer.succeed(ManagedRelay.ManagedRelayClient, {
+        registry: api.registry,
+        relayUrl: "https://relay.test",
+      } as ManagedRelay.ManagedRelayClient["Service"]);
   const runPromise = yield* FiberSet.makeRuntimePromise<ManagedRelay.ManagedRelayClient>().pipe(
-    Effect.provideService(ManagedRelay.ManagedRelayClient, relay),
+    Effect.provideContext(yield* Layer.build(relayLayer)),
   );
   const commands = createLibraryCommands(
     Atom.runtime(Layer.empty as Layer.Layer<EnvironmentRegistry>),
@@ -243,6 +254,80 @@ const teamRoutes = {
 };
 
 describe("createConnectRegistryWorkflow", () => {
+  it.effect("retargets a mounted registry and discards lists from the previous relay", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const first = "https://relay.test";
+        const next = "https://next.test";
+        const refreshStarted = Promise.withResolvers<void>();
+        const previousReply = Promise.withResolvers<Response>();
+        let reads = 0;
+        const { workflow, registry, requests } = yield* harness(
+          {
+            ...readyRoutes,
+            "GET /v1/registry/projects": (_, url) => {
+              if (url.origin === next)
+                return json(200, { projects: [project(2)], nextCursor: null });
+              if (++reads === 1) return json(200, { projects: [project(1)], nextCursor: null });
+              refreshStarted.resolve();
+              return previousReply.promise;
+            },
+          },
+          true,
+        );
+        const controller = createWsConnectSessionController({
+          registry,
+          origin: first,
+          fetch: async (input) => {
+            const url = new URL(String(input));
+            if (url.pathname.endsWith("/logout")) return new Response(null, { status: 204 });
+            return Response.json({
+              account: {
+                userId: "de77443d-b1c9-49a7-80cd-60a18e01c351",
+                username: "admin",
+                role: "admin",
+              },
+              accessToken: (url.origin === first ? "a" : "b").repeat(43),
+              expiresAt: "2099-01-01T00:00:00.000Z",
+            });
+          },
+        });
+        yield* Effect.addFinalizer(() => Effect.promise(controller.signOut));
+        const login = { username: "admin", password: "fixture-password" };
+        yield* Effect.promise(() => controller.signIn(login));
+        yield* Effect.promise(() => workflow.ensureLoaded(workflow.getSnapshot().scopeVersion));
+        expect(workflow.getSnapshot().projects?.items).toEqual([project(1)]);
+        const staleScope = workflow.getSnapshot().scopeVersion;
+        const oldRefresh = workflow.refresh(staleScope);
+        yield* Effect.promise(() => refreshStarted.promise);
+
+        yield* Effect.promise(() => controller.setOrigin(next));
+        expect(workflow.getSnapshot()).toMatchObject({
+          projects: null,
+          space: "private",
+          availability: { status: "signed-out" },
+        });
+        yield* Effect.promise(() => controller.signIn(login));
+        yield* Effect.promise(() => workflow.ensureLoaded(workflow.getSnapshot().scopeVersion));
+        previousReply.resolve(json(200, { projects: [project(3)], nextCursor: null }));
+        yield* Effect.promise(() => oldRefresh);
+        yield* Effect.promise(() => workflow.refresh(staleScope));
+
+        expect(workflow.getSnapshot().projects?.items).toEqual([project(2)]);
+        const projectRequests = requests.filter(
+          ({ route }) => route === "GET /v1/registry/projects",
+        );
+        expect(projectRequests.map(({ origin }) => origin)).toEqual([first, first, next]);
+        expect(
+          projectRequests.every(
+            ({ origin, authorization }) =>
+              authorization === `Bearer ${(origin === first ? "a" : "b").repeat(43)}`,
+          ),
+        ).toBe(true);
+      }),
+    ),
+  );
+
   it.effect.each<readonly [string, () => Reply]>([
     ["ready", () => json(200, capabilities)],
     ["unsupported", () => new Response(null, { status: 404 })],
