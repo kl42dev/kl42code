@@ -234,10 +234,11 @@ For argument or flag errors, use `t3 backup create --help`,
 
 1. **Relay.** Verify a recent archive offline, then restore it against a scratch
    PostgreSQL database and a separate signing-key path using the steps above.
-   Keep it isolated from real relay traffic. Compare the issuer and signing-key
-   thumbprint with the source and check accounts, Library revisions, enrollments
-   and grants against the snapshot. Compare session counts with the selected
-   purge policy. Record the archive, tool versions and result.
+   Keep it isolated from real relay traffic. Compare the issuer printed by
+   restore with the source issuer. Check accounts, Library revisions, enrollments
+   and grants against the snapshot. Check that session counts match the selected
+   purge policy. Record the archive, any PostgreSQL and `pg_dump` versions printed
+   by verify, and the result.
 2. **Environment.** Use a disposable source home and a scratch destination. Set
    `source_t3_home`, `target_t3_home`, and `environment_archive` to absolute
    paths. Set `environment_passphrase` to a private file holding the backup
@@ -270,6 +271,6 @@ compatible build for that archive.
 
 The environment procedure was checked with the source CLI on macOS. Windows,
 the packaged single-file executable, and restores across volumes remain
-unverified. Use a scratch location and destination on the same filesystem for
-the drill. Relay archives cover the current database and signing key. Vault
-escrow-key backup and recovery will need a separate procedure when the vault ships.
+unverified. Keep `TMPDIR` and the destination T3 home on the same filesystem for
+the environment drill. Relay archives cover the current database and signing key.
+Vault escrow-key backup and recovery will need a separate procedure when the vault ships.
