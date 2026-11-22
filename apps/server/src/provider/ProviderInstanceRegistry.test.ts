@@ -181,6 +181,14 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
     ),
     Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
     Layer.provideMerge(
+      Layer.effect(
+        HostProcess.HomeDirectory,
+        FileSystem.FileSystem.use((fileSystem) =>
+          fileSystem.makeTempDirectoryScoped({ prefix: "t3-provider-registry-home-" }),
+        ).pipe(Effect.orDie),
+      ).pipe(Layer.provide(NodeServices.layer)),
+    ),
+    Layer.provideMerge(
       Layer.mock(CodexInstallation.CodexInstallation)({
         managedDirectory: "unused-managed-installation",
       }),
