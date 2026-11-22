@@ -94,6 +94,13 @@ function resolveThreadProviderSession(projection: Projection): ProviderSession |
   );
 }
 
+export function resolveThreadTurnCapabilities(
+  projection: Projection | null | undefined,
+): OrchestrationV2ProviderCapabilities["turns"] | undefined {
+  if (projection == null) return undefined;
+  return resolveThreadProviderSession(projection)?.capabilities.turns;
+}
+
 export function threadSteersDuringCompaction(projection: Projection | null | undefined): boolean {
   if (projection == null) return false;
   return (

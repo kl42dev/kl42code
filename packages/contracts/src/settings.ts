@@ -65,6 +65,32 @@ import {
   SpeechPostProcessingPromptSettings,
 } from "./speech.ts";
 
+export const FollowUpBehavior = Schema.Literals(["queue", "steer", "restart"]);
+export type FollowUpBehavior = typeof FollowUpBehavior.Type;
+const DEFAULT_FOLLOW_UP_BEHAVIOR: FollowUpBehavior = "steer";
+
+const decodeFollowUpBehaviorOption = Schema.decodeUnknownOption(FollowUpBehavior);
+const ForwardCompatibleFollowUpBehavior = Schema.Unknown.pipe(
+  Schema.decodeTo(
+    FollowUpBehavior,
+    SchemaTransformation.transform<FollowUpBehavior, unknown>({
+      decode: (raw) =>
+        Option.getOrElse(decodeFollowUpBehaviorOption(raw), () => DEFAULT_FOLLOW_UP_BEHAVIOR),
+      encode: (value) => value,
+    }),
+  ),
+  Schema.withDecodingDefault(Effect.succeed(DEFAULT_FOLLOW_UP_BEHAVIOR)),
+);
+const ForwardCompatibleOptionalFollowUpBehavior = Schema.optionalKey(Schema.Unknown).pipe(
+  Schema.decodeTo(
+    Schema.optionalKey(FollowUpBehavior),
+    SchemaTransformation.transformOptional<FollowUpBehavior, unknown>({
+      decode: (raw) => Option.flatMap(raw, decodeFollowUpBehaviorOption),
+      encode: (value) => value,
+    }),
+  ),
+);
+
 export const TimestampFormat = Schema.Literals(["locale", "12-hour", "24-hour"]);
 export type TimestampFormat = typeof TimestampFormat.Type;
 const DEFAULT_TIMESTAMP_FORMAT: TimestampFormat = "locale";
@@ -537,9 +563,7 @@ export const ClientSettingsSchema = Schema.Struct({
   sendShortcut: Schema.Literals(["enter", "mod-enter-multiline", "mod-enter"]).pipe(
     Schema.withDecodingDefault(Effect.succeed("enter")),
   ),
-  followUpBehavior: Schema.Literals(["queue", "steer"]).pipe(
-    Schema.withDecodingDefault(Effect.succeed("steer")),
-  ),
+  followUpBehavior: ForwardCompatibleFollowUpBehavior,
   sideThreadOpenTarget: SideThreadOpenTarget.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_SIDE_THREAD_OPEN_TARGET)),
   ),
@@ -2209,7 +2233,7 @@ export const ClientSettingsPatch = Schema.Struct({
   pullRequestLinksOpenInApp: Schema.optionalKey(Schema.Boolean),
   composerRichTextEnabled: Schema.optionalKey(Schema.Boolean),
   sendShortcut: Schema.optionalKey(Schema.Literals(["enter", "mod-enter-multiline", "mod-enter"])),
-  followUpBehavior: Schema.optionalKey(Schema.Literals(["queue", "steer"])),
+  followUpBehavior: ForwardCompatibleOptionalFollowUpBehavior,
   sideThreadOpenTarget: Schema.optionalKey(SideThreadOpenTarget),
   proactivePanelsEnabled: Schema.optionalKey(Schema.Boolean),
   showSkillsInSlashMenu: Schema.optionalKey(Schema.Boolean),

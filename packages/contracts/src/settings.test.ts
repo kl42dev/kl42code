@@ -581,3 +581,18 @@ it("keeps trusted overlay suffixes in the settings file only", () => {
   );
   expect(decodeServerSettingsPatch(input)).toEqual({});
 });
+
+describe("followUpBehavior settings", () => {
+  it("accepts queue, steer, and restart, and falls back to steer on missing or unknown values", () => {
+    expect(decodeClientSettings({}).followUpBehavior).toBe("steer");
+    for (const value of ["queue", "steer", "restart"] as const) {
+      expect(decodeClientSettings({ followUpBehavior: value }).followUpBehavior).toBe(value);
+      expect(decodeClientSettingsPatch({ followUpBehavior: value })).toEqual({
+        followUpBehavior: value,
+      });
+    }
+    expect(decodeClientSettings({ followUpBehavior: "reject" }).followUpBehavior).toBe("steer");
+    expect(decodeClientSettings({ followUpBehavior: 42 }).followUpBehavior).toBe("steer");
+    expect(decodeClientSettingsPatch({ followUpBehavior: "reject" })).toEqual({});
+  });
+});
