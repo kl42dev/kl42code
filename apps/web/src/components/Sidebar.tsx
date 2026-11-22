@@ -284,9 +284,11 @@ import {
 } from "./ui/combobox";
 import { SidebarContent, SidebarGroup, useSidebar } from "./ui/sidebar";
 import {
+  buildModeOlderSettledScopes,
   filterChatViewThreads,
   groupChatThreadsByDate,
   isCodeViewThread,
+  isDraftInSidebarMode,
   resolveSidebarModeForThread,
   shouldHideScratchProjectInCodeView,
   type ChatThreadClassificationContext,
@@ -484,6 +486,7 @@ function routeThreadOnly(
 function useSidebarThreads(input: {
   readonly projectScopeKey: string | null;
   readonly scopedProjectKeys: ReadonlySet<string> | null;
+  readonly olderSettledScopes: ReadonlyArray<OlderSettledScope>;
   readonly serverConfigs: ReadonlyMap<EnvironmentId, EnvironmentServerConfig>;
   readonly connectedEnvironmentIds: readonly EnvironmentId[];
   readonly optimisticDrop: SidebarOptimisticDrop | null;
@@ -500,6 +503,7 @@ function useSidebarThreads(input: {
   const {
     projectScopeKey,
     scopedProjectKeys,
+    olderSettledScopes: codeOlderSettledScopes,
     serverConfigs,
     connectedEnvironmentIds,
     optimisticDrop,
@@ -580,7 +584,7 @@ function useSidebarThreads(input: {
   const workingThreads = grouping?.working.ungrouped ?? partition.workingThreads;
   // Older settled threads load in pages; the shelf lists them only as far as they are loaded.
   const olderSettledShelf = useOlderSettledShelf({
-    scopes: olderSettledScopes([...serverConfigs.keys()], scopedProjectKeys),
+    scopes: codeOlderSettledScopes,
     expanded: settledShelfExpanded,
     visibleCount: settledVisibleCount,
   });
@@ -900,23 +904,6 @@ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
   };
 }
 
-/** The sidebar's scope per environment: the scoped projects there, or every project. */
-function olderSettledScopes(
-  environmentIds: ReadonlyArray<EnvironmentId>,
-  scopedProjectKeys: ReadonlySet<string> | null,
-): ReadonlyArray<OlderSettledScope> {
-  if (scopedProjectKeys === null) {
-    return environmentIds.map((environmentId) => ({ environmentId, projectIds: null }));
-  }
-  return environmentIds.flatMap((environmentId) => {
-    const prefix = `${environmentId}:`;
-    const projectIds = [...scopedProjectKeys].flatMap((key) =>
-      key.startsWith(prefix) ? [ProjectId.make(key.slice(prefix.length))] : [],
-    );
-    return projectIds.length === 0 ? [] : [{ environmentId, projectIds }];
-  });
-}
-
 function isOptimisticDropReleased(input: {
   readonly optimisticDrop: SidebarOptimisticDrop;
   readonly threads: readonly EnvironmentThreadShell[];
@@ -996,22 +983,22 @@ function useChatSidebarThreads(input: {
   readonly threads: readonly EnvironmentThreadShell[];
   readonly context: ChatThreadClassificationContext;
   readonly delegatedUnderParent: ReadonlySet<string>;
-  readonly chatScratchProjectKeys: ReadonlySet<string>;
+  readonly olderSettledScopes: ReadonlyArray<OlderSettledScope>;
 }) {
-  const { enabled, threads, context, delegatedUnderParent, chatScratchProjectKeys } = input;
+  const {
+    enabled,
+    threads,
+    context,
+    delegatedUnderParent,
+    olderSettledScopes: chatOlderSettledScopes,
+  } = input;
   const messages = useMessages();
   const nowMinute = useNowMinute();
   const language = useClientSettings((s) => s.language);
   const [visibleCount, setVisibleCount] = useState(CHAT_INITIAL_VISIBLE_COUNT);
   const chatThreads = filterChatViewThreads(threads, context, delegatedUnderParent);
   const olderSettled = useOlderSettledShelf({
-    scopes:
-      chatScratchProjectKeys.size === 0
-        ? []
-        : olderSettledScopes(
-            [...context.serverConfigByEnvironmentId.keys()],
-            chatScratchProjectKeys,
-          ),
+    scopes: chatOlderSettledScopes,
     expanded: enabled,
     visibleCount,
   });
@@ -1478,9 +1465,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const chatScratchProjectRefs = projects
     .filter((project) => shouldHideScratchProjectInCodeView(project, chatClassificationContext))
     .map((project) => scopeProjectRef(project.environmentId, project.id));
-  const chatScratchProjectKeys = new Set(
-    chatScratchProjectRefs.map((ref) => `${ref.environmentId}:${ref.projectId}`),
-  );
   const codeListedThreads = listedThreads.filter((thread) =>
     isCodeViewThread(thread, chatClassificationContext),
   );
@@ -1511,7 +1495,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const scopedProjectGroups = revealWidensScope ? [] : chosenProjectGroups;
   const scopedProjectRefs = scopedProjectGroups.flatMap((project) => project.memberProjectRefs);
   const scopedProjectKeys = revealWidensScope ? null : chosenScopeProjectKeys;
-  const effectiveDraftScopeKeys = isChatMode ? chatScratchProjectKeys : scopedProjectKeys;
+  const effectiveDraftScopeKeys = isChatMode ? null : scopedProjectKeys;
+  const draftMatchesSidebarMode = (draft: {
+    readonly environmentId: EnvironmentId;
+    readonly projectId: ProjectId;
+  }) => isDraftInSidebarMode(draft, sidebarMode, chatClassificationContext);
   const threadSearch = useThreadSearch(
     connectedEnvironmentIds,
     threadSearchQuery,
@@ -1530,6 +1518,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         continue;
       }
       if (!composerDraftHasUserContent(store.draftsByThreadKey[draftKey])) {
+        continue;
+      }
+      if (!draftMatchesSidebarMode(session)) {
         continue;
       }
       if (
@@ -1711,6 +1702,20 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     }
   };
 
+  const codeOlderSettledScopes = buildModeOlderSettledScopes({
+    mode: "code",
+    environmentIds: [...serverConfigs.keys()],
+    projects,
+    selectedProjectKeys: scopedProjectKeys,
+    context: chatClassificationContext,
+  });
+  const chatOlderSettledScopes = buildModeOlderSettledScopes({
+    mode: "chat",
+    environmentIds: [...serverConfigs.keys()],
+    projects,
+    context: chatClassificationContext,
+  });
+
   const {
     workingShelfEnabled,
     pinnedThreads,
@@ -1753,6 +1758,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   } = useSidebarThreads({
     projectScopeKey,
     scopedProjectKeys,
+    olderSettledScopes: codeOlderSettledScopes,
     serverConfigs,
     connectedEnvironmentIds,
     optimisticDrop,
@@ -1781,7 +1787,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     threads: listedThreads,
     context: chatClassificationContext,
     delegatedUnderParent,
-    chatScratchProjectKeys,
+    olderSettledScopes: chatOlderSettledScopes,
   });
   const activeSearchableThreads = isChatMode ? chatSidebar.chatThreads : searchableThreads;
   const activeOrderedThreadKeys = isChatMode ? chatSidebar.orderedThreadKeys : orderedThreadKeys;
@@ -1869,6 +1875,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const { draftIds, routeDraftComposer } = useSidebarDrafts(
     effectiveDraftScopeKeys,
     routeDraftIdForRows,
+    draftMatchesSidebarMode,
   );
   // Draft rows sit above the threads, so jumps and traversal reach them first.
   // Search hides them, so they drop out while it is open.

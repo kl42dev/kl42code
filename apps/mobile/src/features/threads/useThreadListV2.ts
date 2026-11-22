@@ -70,6 +70,8 @@ export function useThreadListV2(input: {
   /** Labs groups, from `useMobileSidebarGroups().listGroups`; null keeps the plain list. */
   readonly sidebarGroups: SidebarGroupsState | null;
   readonly collapsedSidebarGroupIds: ReadonlyArray<string>;
+  /** Explicit older-settled scopes matching the caller's Code/Chat partition; defaults to projectRefs. */
+  readonly olderSettledScopes?: ReadonlyArray<OlderSettledScope>;
 }) {
   const { threads, workingShelfEnabled } = input;
   const layoutTime = useMemo(
@@ -124,12 +126,18 @@ export function useThreadListV2(input: {
   // Older settled threads load in pages; the shelf lists them only as far as they are loaded.
   const scopes = useMemo(
     () =>
+      input.olderSettledScopes ??
       olderSettledScopes({
         environmentId: input.environmentId,
         projectRefs: input.projectRefs,
         settlementEnvironmentIds: input.settlementEnvironmentIds,
       }),
-    [input.environmentId, input.projectRefs, input.settlementEnvironmentIds],
+    [
+      input.olderSettledScopes,
+      input.environmentId,
+      input.projectRefs,
+      input.settlementEnvironmentIds,
+    ],
   );
   const olderSettledShelf = useOlderSettledShelf({
     scopes,

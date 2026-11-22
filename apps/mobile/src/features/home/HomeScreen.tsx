@@ -11,11 +11,12 @@ import type { LegendListRef } from "@legendapp/list/react-native";
 import { AnimatedLegendList } from "@legendapp/list/reanimated";
 import { THREAD_LIST_ROW_LAYOUT } from "../threads/threadListAnimations";
 import {
+  buildModeOlderSettledScopes,
   filterChatViewThreads,
   isCodeViewThread,
+  isDraftInSidebarMode,
   shouldHideScratchProjectInCodeView,
 } from "@t3tools/client-runtime/state/chat-mode";
-import type { OlderSettledScope } from "@t3tools/client-runtime/state/threads";
 import {
   type EnvironmentProject,
   type EnvironmentThreadShell,
@@ -24,7 +25,6 @@ import { pickableProjectGroups } from "@t3tools/client-runtime/state/project-gro
 import { threadSearchMatchKey } from "@t3tools/client-runtime/state/thread-search";
 import {
   type EnvironmentId,
-  type ProjectId,
   type SidebarMode,
   type SidebarProjectGroupingMode,
 } from "@t3tools/contracts";
@@ -481,6 +481,40 @@ function HomeThreadList(props: HomeScreenProps) {
   const pendingOrder = usePendingThreadOrder();
   const sidebarGroups = useMobileSidebarGroups();
   const sidebarProjectScopes = useAtomValue(mobileSidebarProjectScopesAtom);
+  const codePendingTasks = useMemo(
+    () =>
+      props.pendingTasks.filter((task) =>
+        isDraftInSidebarMode(task, "code", props.chatEnvironments.classificationContext),
+      ),
+    [props.chatEnvironments.classificationContext, props.pendingTasks],
+  );
+  const codeOlderSettledScopes = useMemo(
+    () =>
+      buildModeOlderSettledScopes({
+        mode: "code",
+        environmentIds:
+          props.selectedEnvironmentId === null
+            ? [...settlementEnvironmentIds]
+            : [props.selectedEnvironmentId],
+        projects: props.projects,
+        selectedProjectKeys:
+          v2ScopedProjectGroup === null
+            ? null
+            : new Set(
+                v2ScopedProjectGroup.projectRefs.map((ref) =>
+                  scopedProjectKey(ref.environmentId, ref.projectId),
+                ),
+              ),
+        context: props.chatEnvironments.classificationContext,
+      }),
+    [
+      props.chatEnvironments.classificationContext,
+      props.projects,
+      props.selectedEnvironmentId,
+      settlementEnvironmentIds,
+      v2ScopedProjectGroup,
+    ],
+  );
   const {
     layout: threadListV2Layout,
     items: codeListItems,
@@ -488,9 +522,10 @@ function HomeThreadList(props: HomeScreenProps) {
     olderSettledShelf,
   } = useThreadListV2({
     threads: codeThreads,
-    pendingTasks: props.pendingTasks,
+    pendingTasks: codePendingTasks,
     environmentId: props.selectedEnvironmentId,
     projectRefs: v2ScopedProjectGroup === null ? null : v2ScopedProjectGroup.projectRefs,
+    olderSettledScopes: codeOlderSettledScopes,
     searchQuery: props.searchQuery,
     searchMatches: threadSearchMatchByKey,
     settlementEnvironmentIds,
@@ -510,19 +545,16 @@ function HomeThreadList(props: HomeScreenProps) {
     sidebarGroups: sidebarGroups.listGroups,
     collapsedSidebarGroupIds: sidebarGroups.collapsedIds,
   });
-  const chatOlderSettledScopes = useMemo((): ReadonlyArray<OlderSettledScope> => {
-    const byEnv = new Map<EnvironmentId, ProjectId[]>();
-    for (const project of chatScratchProjects) {
-      if (!settlementEnvironmentIds.has(project.environmentId)) continue;
-      const list = byEnv.get(project.environmentId);
-      if (list) list.push(project.id);
-      else byEnv.set(project.environmentId, [project.id]);
-    }
-    return [...byEnv.entries()].map(([environmentId, projectIds]) => ({
-      environmentId,
-      projectIds,
-    }));
-  }, [chatScratchProjects, settlementEnvironmentIds]);
+  const chatOlderSettledScopes = useMemo(
+    () =>
+      buildModeOlderSettledScopes({
+        mode: "chat",
+        environmentIds: [...settlementEnvironmentIds],
+        projects: props.projects,
+        context: props.chatEnvironments.classificationContext,
+      }),
+    [props.chatEnvironments.classificationContext, props.projects, settlementEnvironmentIds],
+  );
   useOlderSettledShelf({
     scopes: chatOlderSettledScopes,
     expanded: isChatMode,

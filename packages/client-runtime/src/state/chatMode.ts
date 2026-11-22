@@ -19,6 +19,7 @@ import {
 } from "../environment/scoped.ts";
 import { availableScratchWorkspaceRoot } from "../operations/projects.ts";
 import type { EnvironmentProject, EnvironmentThreadShell } from "./models.ts";
+import type { OlderSettledScope } from "./olderSettledThreads.ts";
 import { isScratchProject } from "./projects.ts";
 import { resolveThreadActivityTimestamp, toSortableTimestamp } from "./threadSort.ts";
 
@@ -315,6 +316,74 @@ export function resolveSidebarModeForThread(
   context: ChatThreadClassificationContext,
 ): SidebarMode {
   return isChatViewThread(thread, context) ? "chat" : "code";
+}
+
+export function isDraftInSidebarMode(
+  draft: { readonly environmentId: EnvironmentId; readonly projectId: ProjectId },
+  mode: SidebarMode,
+  context: ChatThreadClassificationContext,
+): boolean {
+  return mode === "chat" ? isChatViewThread(draft, context) : isCodeViewThread(draft, context);
+}
+
+/**
+ * Builds older-settled history scopes that match the exact Code/Chat project partition, so Code
+ * never counts or pages hidden Chat scratch projects and Chat pages only connected Chat projects.
+ */
+export function buildModeOlderSettledScopes(input: {
+  readonly mode: SidebarMode;
+  readonly environmentIds: ReadonlyArray<EnvironmentId>;
+  readonly projects: ReadonlyArray<
+    Pick<EnvironmentProject, "id" | "environmentId" | "workspaceRoot" | "isScratch">
+  >;
+  readonly selectedProjectKeys?: ReadonlySet<string> | null;
+  readonly context: Pick<
+    ChatThreadClassificationContext,
+    "serverConfigByEnvironmentId" | "connectedEnvironmentIds"
+  >;
+}): ReadonlyArray<OlderSettledScope> {
+  const projectsByEnv = new Map<
+    EnvironmentId,
+    Array<Pick<EnvironmentProject, "id" | "environmentId" | "workspaceRoot" | "isScratch">>
+  >();
+  for (const project of input.projects) {
+    const list = projectsByEnv.get(project.environmentId);
+    if (list) list.push(project);
+    else projectsByEnv.set(project.environmentId, [project]);
+  }
+
+  return input.environmentIds.flatMap((environmentId): ReadonlyArray<OlderSettledScope> => {
+    const envProjects = projectsByEnv.get(environmentId) ?? [];
+    if (input.mode === "chat") {
+      const chatProjectIds = envProjects
+        .filter((project) => shouldHideScratchProjectInCodeView(project, input.context))
+        .map((project) => project.id);
+      return chatProjectIds.length === 0 ? [] : [{ environmentId, projectIds: chatProjectIds }];
+    }
+
+    const selectedKeys = input.selectedProjectKeys ?? null;
+    if (selectedKeys !== null) {
+      const codeProjectIds = envProjects
+        .filter(
+          (project) =>
+            selectedKeys.has(scopedProjectKey(scopeProjectRef(environmentId, project.id))) &&
+            !shouldHideScratchProjectInCodeView(project, input.context),
+        )
+        .map((project) => project.id);
+      return codeProjectIds.length === 0 ? [] : [{ environmentId, projectIds: codeProjectIds }];
+    }
+
+    const hidesScratchOnEnv =
+      input.context.connectedEnvironmentIds.has(environmentId) &&
+      serverConfigOffersChat(input.context.serverConfigByEnvironmentId.get(environmentId));
+    if (!hidesScratchOnEnv) {
+      return [{ environmentId, projectIds: null }];
+    }
+    const codeProjectIds = envProjects
+      .filter((project) => !shouldHideScratchProjectInCodeView(project, input.context))
+      .map((project) => project.id);
+    return codeProjectIds.length === 0 ? [] : [{ environmentId, projectIds: codeProjectIds }];
+  });
 }
 
 export type ChatDateBucketKey = "today" | "yesterday" | "earlier-this-week" | `month:${string}`;

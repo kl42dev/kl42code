@@ -9,6 +9,7 @@ import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  buildModeOlderSettledScopes,
   canStartChatOnEnvironment,
   classifyChatDateBucket,
   environmentOffersChatSetting,
@@ -16,6 +17,7 @@ import {
   groupChatThreadsByDate,
   isChatViewThread,
   isCodeViewThread,
+  isDraftInSidebarMode,
   resolvePrimaryChatEnvironment,
   resolveSidebarModeForThread,
   selectablePrimaryChatEnvironments,
@@ -26,6 +28,7 @@ import {
   type ChatEnvironmentCandidate,
   type ChatThreadClassificationContext,
 } from "./chatMode.ts";
+import { unloadedOlderSettledCount } from "./olderSettledThreads.ts";
 import { scopedProjectKey, scopeProjectRef } from "../environment/scoped.ts";
 
 const ENV_A = EnvironmentId.make("env-a");
@@ -360,6 +363,94 @@ describe("chatMode", () => {
           context,
         ).map((t) => t.id),
       ).toEqual([chatThread.id]);
+    });
+
+    it("partitions drafts and older-settled scopes between Code and Chat without double counting", () => {
+      const chatDraft = { environmentId: ENV_A, projectId: scratchA };
+      const codeDraft = { environmentId: ENV_A, projectId: codeA };
+      const devOnlyScratchDraft = { environmentId: ENV_B, projectId: scratchB };
+
+      expect(isDraftInSidebarMode(chatDraft, "chat", context)).toBe(true);
+      expect(isDraftInSidebarMode(chatDraft, "code", context)).toBe(false);
+      expect(isDraftInSidebarMode(codeDraft, "code", context)).toBe(true);
+      expect(isDraftInSidebarMode(codeDraft, "chat", context)).toBe(false);
+      expect(isDraftInSidebarMode(devOnlyScratchDraft, "code", context)).toBe(true);
+      expect(isDraftInSidebarMode(devOnlyScratchDraft, "chat", context)).toBe(false);
+
+      const projects = [
+        { id: scratchA, environmentId: ENV_A, workspaceRoot: "/a/scratch", isScratch: true },
+        { id: codeA, environmentId: ENV_A, workspaceRoot: "/a/repo", isScratch: false },
+        { id: scratchB, environmentId: ENV_B, workspaceRoot: "/b/scratch", isScratch: true },
+        { id: scratchC, environmentId: ENV_C, workspaceRoot: "/c/scratch", isScratch: true },
+      ];
+      const olderByEnv = new Map([
+        [
+          ENV_A,
+          {
+            before: "2026-11-01T00:00:00.000Z",
+            beforeMs: Date.parse("2026-11-01T00:00:00.000Z"),
+            counts: new Map([
+              [scratchA, 5],
+              [codeA, 2],
+            ]),
+          },
+        ],
+        [
+          ENV_B,
+          {
+            before: "2026-11-01T00:00:00.000Z",
+            beforeMs: Date.parse("2026-11-01T00:00:00.000Z"),
+            counts: new Map([[scratchB, 3]]),
+          },
+        ],
+      ]);
+
+      const codeScopes = buildModeOlderSettledScopes({
+        mode: "code",
+        environmentIds: [ENV_A, ENV_B, ENV_C],
+        projects,
+        selectedProjectKeys: null,
+        context,
+      });
+      const chatScopes = buildModeOlderSettledScopes({
+        mode: "chat",
+        environmentIds: [ENV_A, ENV_B, ENV_C],
+        projects,
+        context,
+      });
+
+      // Code excludes the 5 hidden Chat scratch threads on ENV_A, keeping only codeA (2) + dev-only scratchB (3).
+      expect(
+        unloadedOlderSettledCount({
+          olderSettled: (id) => olderByEnv.get(id) ?? null,
+          scopes: codeScopes,
+          threads: [],
+        }),
+      ).toBe(5);
+      // Chat counts only the 5 hidden Chat scratch threads on ENV_A.
+      expect(
+        unloadedOlderSettledCount({
+          olderSettled: (id) => olderByEnv.get(id) ?? null,
+          scopes: chatScopes,
+          threads: [],
+        }),
+      ).toBe(5);
+
+      // When ENV_A has only a scratch project and no Code projects, Code reports 0 unloaded settled threads.
+      const scratchOnlyCodeScopes = buildModeOlderSettledScopes({
+        mode: "code",
+        environmentIds: [ENV_A],
+        projects: [projects[0]!],
+        selectedProjectKeys: null,
+        context,
+      });
+      expect(
+        unloadedOlderSettledCount({
+          olderSettled: (id) => olderByEnv.get(id) ?? null,
+          scopes: scratchOnlyCodeScopes,
+          threads: [],
+        }),
+      ).toBe(0);
     });
 
     it("hides scratch projects from Code only when their environment is connected and offers Chat", () => {
