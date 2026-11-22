@@ -454,9 +454,11 @@ export const ServerProvider = Schema.Struct({
 });
 export type ServerProvider = typeof ServerProvider.Type;
 
-/** A provider without the lists that equal the ones its reader already holds. */
+/** A provider without the lists and capabilities its reader already holds. */
 export const ServerProviderDelta = ServerProvider.mapFields((fields) => ({
   ...fields,
+  // Absence keeps the reader's record. Null clears it.
+  capabilities: Schema.optionalKey(Schema.NullOr(ServerProviderCapabilities)),
   models: Schema.optionalKey(fields.models),
   // Declared again without the decoding default, which would read as a change to an empty list.
   slashCommands: Schema.optionalKey(Schema.Array(ServerProviderSlashCommand)),
@@ -467,7 +469,7 @@ export type ServerProviderDelta = typeof ServerProviderDelta.Type;
 const sameJson = (left: unknown, right: unknown) =>
   left === right || JSON.stringify(left) === JSON.stringify(right);
 
-/** Leaves each provider's models, slash commands, and skills out when `previous` has the same. */
+/** Leaves reusable provider fields out when `previous` already has the same value. */
 export function serverProviderDeltas(
   previous: ReadonlyArray<ServerProvider>,
   next: ReadonlyArray<ServerProvider>,
@@ -476,9 +478,10 @@ export function serverProviderDeltas(
   return next.map((provider) => {
     const base = held.get(provider.instanceId);
     if (base === undefined) return provider;
-    const { models, slashCommands, skills, ...rest } = provider;
+    const { models, slashCommands, skills, capabilities, ...rest } = provider;
     return {
       ...rest,
+      ...(sameJson(base.capabilities, capabilities) ? {} : { capabilities: capabilities ?? null }),
       ...(sameJson(base.models, models) ? {} : { models }),
       ...(sameJson(base.slashCommands, slashCommands) ? {} : { slashCommands }),
       ...(sameJson(base.skills, skills) ? {} : { skills }),
@@ -494,11 +497,16 @@ export function applyServerProviderDeltas(
   const held = new Map(previous.map((provider) => [provider.instanceId, provider]));
   return deltas.flatMap((delta) => {
     const base = held.get(delta.instanceId);
+    const { capabilities: deltaCapabilities, ...rest } = delta;
+    const capabilities =
+      deltaCapabilities === null ? undefined : (deltaCapabilities ?? base?.capabilities);
     const models = delta.models ?? base?.models;
     const slashCommands = delta.slashCommands ?? base?.slashCommands;
     const skills = delta.skills ?? base?.skills;
     // A list this reader never held cannot be rebuilt; drop the provider like an unreadable one.
-    return models && slashCommands && skills ? [{ ...delta, models, slashCommands, skills }] : [];
+    return models && slashCommands && skills
+      ? [{ ...rest, models, slashCommands, skills, ...(capabilities && { capabilities }) }]
+      : [];
   });
 }
 
