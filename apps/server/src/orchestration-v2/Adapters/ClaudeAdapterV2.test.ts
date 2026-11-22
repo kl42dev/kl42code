@@ -151,6 +151,16 @@ beforeEach(() => {
   });
 });
 
+const ClaudeTestNodeServicesLayer = Layer.mergeAll(
+  Layer.effect(
+    HostProcess.HomeDirectory,
+    FileSystem.FileSystem.use((fileSystem) =>
+      fileSystem.makeTempDirectoryScoped({ prefix: "t3-claude-test-home-" }),
+    ).pipe(Effect.orDie),
+  ),
+  Layer.succeed(HostProcess.Environment, {}),
+).pipe(Layer.provideMerge(NodeServices.layer));
+
 const DEFAULT_CLAUDE_SETTINGS = Schema.decodeSync(ClaudeSettings)({});
 const AUTO_COMPACT_CLAUDE_SETTINGS = Schema.decodeSync(ClaudeSettings)({
   autoCompactWindow: "300000",
@@ -1308,7 +1318,7 @@ describe("ClaudeAdapterV2 Auto-accept edits", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -1440,7 +1450,7 @@ describe("ClaudeAdapterV2 Auto-accept edits", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -1551,7 +1561,7 @@ describe("ClaudeAdapterV2 append-system-prompt-file launch argument", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -1583,7 +1593,7 @@ describe("ClaudeAdapterV2 append-system-prompt-file launch argument", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -1614,7 +1624,7 @@ describe("ClaudeAdapterV2 append-system-prompt-file launch argument", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -1656,7 +1666,7 @@ describe("ClaudeAdapterV2 append-system-prompt-file launch argument", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -1723,7 +1733,7 @@ describe("ClaudeAdapterV2 append-system-prompt-file launch argument", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -1822,7 +1832,7 @@ describe("ClaudeAdapterV2 provider installation gate", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -2021,7 +2031,7 @@ describe("ClaudeAdapterV2 executable path", () => {
           IdAllocator.layer,
           McpProviderSessions.layer,
           ProviderInstallationGate.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -2125,7 +2135,7 @@ describe("ClaudeAdapterV2 resumeThread", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -2414,7 +2424,7 @@ describe("ClaudeAdapterV2 resume compaction", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -3020,7 +3030,7 @@ describe("ClaudeAdapterV2 attachments", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -3262,7 +3272,7 @@ describe("ClaudeAdapterV2 native fork", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -3379,7 +3389,7 @@ describe("ClaudeAdapterV2 MCP credential channel", () => {
         ...ProviderEventLoggers.NoOpProviderEventLoggers,
         native,
       }),
-      Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      Effect.provide(Layer.mergeAll(ClaudeTestNodeServicesLayer, NodeCrypto.layer)),
     );
 
   it.effect("commits queued delivery before interruptible protocol logging", () =>
@@ -3630,7 +3640,7 @@ describe("ClaudeAdapterV2 native session identity", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -4321,7 +4331,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             Layer.mergeAll(
               IdAllocator.layer,
               McpProviderSessions.layer,
-              NodeServices.layer,
+              ClaudeTestNodeServicesLayer,
               NodeCrypto.layer,
             ),
           ),
@@ -4347,7 +4357,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -4411,7 +4421,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -4455,7 +4465,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -4477,7 +4487,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -4516,7 +4526,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             Layer.mergeAll(
               IdAllocator.layer,
               McpProviderSessions.layer,
-              NodeServices.layer,
+              ClaudeTestNodeServicesLayer,
               NodeCrypto.layer,
             ),
           ),
@@ -4556,7 +4566,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -4617,7 +4627,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             Layer.mergeAll(
               IdAllocator.layer,
               McpProviderSessions.layer,
-              NodeServices.layer,
+              ClaudeTestNodeServicesLayer,
               NodeCrypto.layer,
             ),
           ),
@@ -4684,7 +4694,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -4758,7 +4768,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -4816,7 +4826,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -4991,7 +5001,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -5227,7 +5237,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -5325,7 +5335,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -5401,7 +5411,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -5694,7 +5704,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -5748,7 +5758,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             Layer.mergeAll(
               IdAllocator.layer,
               McpProviderSessions.layer,
-              NodeServices.layer,
+              ClaudeTestNodeServicesLayer,
               NodeCrypto.layer,
             ),
           ),
@@ -5839,7 +5849,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             Layer.mergeAll(
               IdAllocator.layer,
               McpProviderSessions.layer,
-              NodeServices.layer,
+              ClaudeTestNodeServicesLayer,
               NodeCrypto.layer,
             ),
           ),
@@ -5957,7 +5967,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -6064,7 +6074,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             Layer.mergeAll(
               IdAllocator.layer,
               McpProviderSessions.layer,
-              NodeServices.layer,
+              ClaudeTestNodeServicesLayer,
               NodeCrypto.layer,
             ),
           ),
@@ -6086,7 +6096,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -6146,7 +6156,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             Layer.mergeAll(
               IdAllocator.layer,
               McpProviderSessions.layer,
-              NodeServices.layer,
+              ClaudeTestNodeServicesLayer,
               NodeCrypto.layer,
             ),
           ),
@@ -6180,7 +6190,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -6262,7 +6272,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -6424,7 +6434,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -6572,7 +6582,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -6684,7 +6694,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -6755,7 +6765,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -6821,7 +6831,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -6870,7 +6880,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -7003,7 +7013,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -7187,7 +7197,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -7247,7 +7257,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -7437,7 +7447,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -7487,7 +7497,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -7526,7 +7536,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -7550,7 +7560,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -7578,7 +7588,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -7641,7 +7651,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -7743,7 +7753,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -7842,7 +7852,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -7910,7 +7920,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -7976,7 +7986,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -8100,7 +8110,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -8111,7 +8121,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     const testLayer = Layer.mergeAll(
       IdAllocator.layer,
       McpProviderSessions.layer,
-      NodeServices.layer,
+      ClaudeTestNodeServicesLayer,
       NodeCrypto.layer,
     );
     const approvalOnly: ElicitationRequest = {
@@ -8406,7 +8416,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -8459,7 +8469,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -8534,7 +8544,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -8613,7 +8623,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -8670,7 +8680,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -8731,7 +8741,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -8859,7 +8869,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -8947,7 +8957,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -9027,7 +9037,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -9093,7 +9103,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -9232,7 +9242,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -9306,7 +9316,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -9366,7 +9376,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -9512,7 +9522,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -9567,7 +9577,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -9615,7 +9625,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -9729,7 +9739,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -9795,7 +9805,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -9869,7 +9879,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -9937,7 +9947,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -10119,7 +10129,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -10286,7 +10296,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -10355,7 +10365,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -10439,7 +10449,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -10558,7 +10568,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -10630,7 +10640,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -10703,7 +10713,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -10804,7 +10814,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -10865,7 +10875,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -10960,7 +10970,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -11111,7 +11121,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -11193,7 +11203,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -11401,7 +11411,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -11488,7 +11498,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -11571,7 +11581,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -11633,7 +11643,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.scoped,
       Effect.provide(
         Layer.mergeAll(
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
           IdAllocator.layer,
           McpProviderSessions.layer,
@@ -11710,7 +11720,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.scoped,
       Effect.provide(
         Layer.mergeAll(
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
           IdAllocator.layer,
           McpProviderSessions.layer,
@@ -11815,7 +11825,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.scoped,
         Effect.provide(
           Layer.mergeAll(
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
             IdAllocator.layer,
             McpProviderSessions.layer,
@@ -12049,7 +12059,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -12162,7 +12172,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -12249,7 +12259,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.scoped,
       Effect.provide(
         Layer.mergeAll(
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
           IdAllocator.layer,
           McpProviderSessions.layer,
@@ -12343,7 +12353,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Effect.scoped,
       Effect.provide(
         Layer.mergeAll(
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
           IdAllocator.layer,
           McpProviderSessions.layer,
@@ -12415,7 +12425,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -12658,7 +12668,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -12935,7 +12945,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -12971,7 +12981,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -13031,7 +13041,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -13062,7 +13072,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -13109,7 +13119,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -13161,7 +13171,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -13196,7 +13206,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -13217,7 +13227,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -13313,7 +13323,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -13433,7 +13443,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -13477,7 +13487,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -13532,7 +13542,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -13600,7 +13610,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -13837,7 +13847,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -13965,7 +13975,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -14143,7 +14153,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -14343,7 +14353,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -14483,7 +14493,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -14522,7 +14532,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -14601,7 +14611,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -14684,7 +14694,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -14713,7 +14723,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -14768,7 +14778,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -14804,7 +14814,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -14839,7 +14849,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -14884,7 +14894,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -14920,7 +14930,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -15033,7 +15043,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -15179,7 +15189,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -15238,7 +15248,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -15315,7 +15325,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -15388,7 +15398,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -15582,7 +15592,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -15716,7 +15726,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -15761,7 +15771,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -15798,7 +15808,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -16077,7 +16087,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -16281,7 +16291,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -16371,7 +16381,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -16520,7 +16530,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -16639,7 +16649,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -16732,7 +16742,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -16807,7 +16817,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -16850,7 +16860,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -16970,7 +16980,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -17060,7 +17070,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -17138,7 +17148,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -17195,7 +17205,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -17244,7 +17254,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -17306,7 +17316,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -17382,7 +17392,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -17497,7 +17507,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -17567,7 +17577,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -17614,7 +17624,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -17683,7 +17693,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -17851,7 +17861,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -17929,7 +17939,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -17983,7 +17993,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -18057,7 +18067,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -18219,7 +18229,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -18334,7 +18344,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -18414,7 +18424,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -18558,7 +18568,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -18635,7 +18645,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -18723,7 +18733,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -18806,7 +18816,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -18870,7 +18880,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -18932,7 +18942,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -18965,7 +18975,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -19209,7 +19219,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -19410,7 +19420,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -19440,7 +19450,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -19519,7 +19529,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -19722,7 +19732,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -19943,7 +19953,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -20130,7 +20140,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -20259,7 +20269,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -20449,7 +20459,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -20532,7 +20542,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -20704,7 +20714,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -20856,7 +20866,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -21025,7 +21035,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -21122,7 +21132,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -21211,7 +21221,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -21326,7 +21336,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -21443,7 +21453,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -21569,7 +21579,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -21644,7 +21654,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -21712,7 +21722,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -21817,7 +21827,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -22001,7 +22011,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -22143,7 +22153,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -22207,7 +22217,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -22307,7 +22317,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -22567,7 +22577,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -22746,7 +22756,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -22934,7 +22944,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -23131,7 +23141,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -23274,7 +23284,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -23413,7 +23423,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -23539,7 +23549,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -23818,7 +23828,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -23905,7 +23915,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -24013,7 +24023,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -24262,7 +24272,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -24354,7 +24364,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -24585,7 +24595,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -24706,7 +24716,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -24815,7 +24825,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -24908,7 +24918,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -25140,7 +25150,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -25342,7 +25352,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -25392,7 +25402,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -25500,7 +25510,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -25571,7 +25581,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -25625,7 +25635,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -25677,7 +25687,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -25767,7 +25777,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -25840,7 +25850,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -25934,7 +25944,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             Layer.mergeAll(
               IdAllocator.layer,
               McpProviderSessions.layer,
-              NodeServices.layer,
+              ClaudeTestNodeServicesLayer,
               NodeCrypto.layer,
             ),
           ),
@@ -25982,7 +25992,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -26026,7 +26036,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -26080,7 +26090,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),
@@ -26137,7 +26147,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           Layer.mergeAll(
             IdAllocator.layer,
             McpProviderSessions.layer,
-            NodeServices.layer,
+            ClaudeTestNodeServicesLayer,
             NodeCrypto.layer,
           ),
         ),

@@ -896,6 +896,7 @@ export interface ClaudeAgentSdkQueryRunnerShape {
   readonly subagentModel: (
     input: ClaudeAgentSdkSubagentLookupInput,
   ) => Effect.Effect<string | null, ClaudeAgentSdkQueryRunnerError>;
+  readonly resolveSettings?: typeof resolveClaudeSettings;
   readonly assertComplete: Effect.Effect<void, ClaudeAgentSdkQueryRunnerError>;
 }
 
@@ -6021,10 +6022,14 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
   const continuationRequests = adapterOptions.continuationRequests ?? {
     offer: () => Effect.void,
   };
+  const homeDirectory = yield* HostProcess.HomeDirectory;
   const homePath = yield* resolveClaudeHomePath(
     adapterOptions.settings,
     adapterOptions.environment,
-  ).pipe(Effect.provideService(Path.Path, path));
+  ).pipe(
+    Effect.provideService(Path.Path, path),
+    Effect.provideService(HostProcess.HomeDirectory, homeDirectory),
+  );
   const hostEnvironment = yield* HostProcess.Environment;
   const hostPlatform = yield* HostProcess.Platform;
   const customHome =
@@ -6038,6 +6043,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         Effect.succeed({} as typeof ClaudeBypassSettings.Type),
       ),
     );
+  const resolveSettings = queryRunner.resolveSettings ?? resolveClaudeSettings;
   const resolveBypassAvailability = Effect.fn("ClaudeAdapterV2.resolveBypassAvailability")(
     function* (cwd: string | null) {
       // resolveSettings does not initialize remote-cache eligibility in the SDK host.
@@ -6048,7 +6054,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         : {};
       const resolved = yield* Effect.tryPromise({
         try: () =>
-          resolveClaudeSettings({
+          resolveSettings({
             ...(cwd === null ? {} : { cwd }),
             settingSources: customHome ? ["project", "local"] : ["user", "project", "local"],
             serverManagedSettings: claudeSdkBypassSettings(remote),
@@ -6060,7 +6066,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         cwd,
         fileSystem,
         path,
-      });
+      }).pipe(Effect.provideService(HostProcess.HomeDirectory, homeDirectory));
       const launch = yield* decodeClaudeLaunchArgBypassSettings(launchArgSettings ?? {});
       const sources = [resolved.effective, home, remote, launch].map(claudeBypassAvailability);
       return {
@@ -6081,7 +6087,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
       if (Option.isSome(fromEnvironment)) return fromEnvironment.value;
       const resolved = yield* Effect.tryPromise({
         try: () =>
-          resolveClaudeSettings({
+          resolveSettings({
             ...(cwd === null ? {} : { cwd }),
             settingSources: customHome ? ["project", "local"] : ["user", "project", "local"],
           }),
@@ -6114,6 +6120,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           : yield* claudeLocalSettingsDirectory(cwd).pipe(
               Effect.provideService(FileSystem.FileSystem, fileSystem),
               Effect.provideService(Path.Path, path),
+              Effect.provideService(HostProcess.HomeDirectory, homeDirectory),
+              Effect.provideService(HostProcess.Platform, hostPlatform),
             );
       return [
         ...(cwd === null || localDirectory === null
@@ -8307,7 +8315,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           const configured = adapterOptions.environment.CLAUDE_CONFIG_DIR?.trim();
           const configDir = configured ? path.resolve(cwd, configured) : undefined;
           const projectsDir = path.join(
-            configDir ?? path.join(yield* HostProcess.HomeDirectory, ".claude"),
+            configDir ?? path.join(homeDirectory, ".claude"),
             "projects",
           );
           // Claude names the project folder after the resolved, possibly hashed, cwd; find the session instead.
@@ -12270,6 +12278,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     }).pipe(
                       Effect.provideService(FileSystem.FileSystem, fileSystem),
                       Effect.provideService(Path.Path, path),
+                      Effect.provideService(HostProcess.HomeDirectory, homeDirectory),
                     )
                   : undefined;
               const taskList =
@@ -12517,6 +12526,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     ).pipe(
                       Effect.provideService(FileSystem.FileSystem, fileSystem),
                       Effect.provideService(Path.Path, path),
+                      Effect.provideService(HostProcess.HomeDirectory, homeDirectory),
                     )).ANTHROPIC_BASE_URL ?? adapterOptions.environment.ANTHROPIC_BASE_URL,
                   );
             const rewrittenVersionError =
@@ -13456,7 +13466,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             cwd: turnInput.runtimePolicy.cwd,
             fileSystem,
             path,
-          });
+          }).pipe(Effect.provideService(HostProcess.HomeDirectory, homeDirectory));
           let launchArgSettings = reuseLaunchSettings
             ? existing.launchArgSettings
             : yield* readLaunchSettings;
@@ -13536,7 +13546,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 cwd: turnInput.runtimePolicy.cwd,
                 fileSystem,
                 path,
-              }),
+              }).pipe(Effect.provideService(HostProcess.HomeDirectory, homeDirectory)),
               resolveToolSearchOverride(turnInput.runtimePolicy.cwd, launchArgSettings),
             ],
             { concurrency: "unbounded" },
@@ -14699,7 +14709,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           const projectsDir = path.join(
             configuredDir.length > 0
               ? path.resolve(session.cwd, configuredDir)
-              : path.join(yield* HostProcess.HomeDirectory, ".claude"),
+              : path.join(homeDirectory, ".claude"),
             "projects",
           );
           // Any message in any transcript copy means Claude may still resume it.
