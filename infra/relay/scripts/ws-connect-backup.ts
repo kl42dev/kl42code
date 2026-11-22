@@ -3,6 +3,7 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
+import * as NodeReadline from "node:readline";
 import * as NodeURL from "node:url";
 import * as NodeUtil from "node:util";
 
@@ -220,7 +221,7 @@ export async function verifyBackupMembers(directory: string) {
 
 async function verifyArchive(directory: string) {
   const manifest = await verifyBackupMembers(directory);
-  run(
+  await run(
     "pg_restore",
     ["--list", NodePath.join(directory, "database.pgdump")],
     "Could not list the PostgreSQL dump.",
@@ -282,6 +283,35 @@ function databaseEnvironment() {
   };
 }
 
+const activeChildren = new Set<NodeChildProcess.ChildProcess>();
+const execFile = NodeUtil.promisify(NodeChildProcess.execFile);
+let interrupted = false;
+
+function startCommand(
+  program: string,
+  args: ReadonlyArray<string>,
+  failure: string,
+  env: NodeJS.ProcessEnv,
+) {
+  requireBackup(!interrupted, failure);
+  const result = execFile(program, args, { env, encoding: "utf8", maxBuffer: 8 * 1024 * 1024 });
+  const { child } = result;
+  const done = result.then(
+    ({ stdout }) => {
+      requireBackup(!interrupted, failure);
+      return stdout.trim();
+    },
+    () => {
+      throw new BackupError(failure);
+    },
+  );
+  activeChildren.add(child);
+  child.once("close", () => activeChildren.delete(child));
+  // The process result reports failure if the child exits before reading stdin.
+  child.stdin!.on("error", () => {});
+  return { child, done };
+}
+
 function run(
   program: string,
   args: ReadonlyArray<string>,
@@ -289,19 +319,15 @@ function run(
   env = process.env,
   input?: string,
 ) {
-  const result = NodeChildProcess.spawnSync(program, args, {
-    env,
-    input,
-    encoding: "utf8",
-    maxBuffer: 8 * 1024 * 1024,
-    stdio: ["pipe", "pipe", "ignore"],
-  });
-  requireBackup(result.status === 0, failure);
-  return result.stdout.trim();
+  const { child, done } = startCommand(program, args, failure, env);
+  child.stdin!.end(input);
+  return done;
 }
 
+const psqlArgs = ["-X", "-w", "-qAt", "-v", "ON_ERROR_STOP=1"];
+
 function psql(env: NodeJS.ProcessEnv, sql: string, failure: string) {
-  return run("psql", ["-X", "-w", "-qAt", "-v", "ON_ERROR_STOP=1"], failure, env, sql);
+  return run("psql", psqlArgs, failure, env, sql);
 }
 
 const tables = String.raw`
@@ -327,6 +353,57 @@ function parseMetadata(text: string) {
   return databaseMetadata(migrationHashes, rowCounts);
 }
 
+async function dumpSnapshot(directory: string, env: NodeJS.ProcessEnv) {
+  const failure =
+    "Could not read the relay database snapshot. Check PostgreSQL connectivity and permissions.";
+  const { child, done } = startCommand("psql", psqlArgs, failure, env);
+  const lines = NodeReadline.createInterface({ input: child.stdout! });
+  const snapshotPrefix = "snapshot=";
+  const snapshot = new Promise<string>((resolve) => {
+    lines.on("line", (line) => {
+      if (line.startsWith(snapshotPrefix)) resolve(line.slice(snapshotPrefix.length));
+    });
+  });
+
+  // Keep the exported snapshot open until pg_dump has written the matching database.
+  child.stdin!.write(
+    String.raw`
+    BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+    ${metadataSql}
+    SELECT pg_catalog.pg_export_snapshot() AS snapshot \gset
+    \echo snapshot=:snapshot
+  ` + "\n",
+  );
+  try {
+    const id = await Promise.race([
+      snapshot,
+      done.then(() => {
+        throw new BackupError(failure);
+      }),
+    ]);
+    await run(
+      "pg_dump",
+      [
+        "-Fc",
+        "--no-owner",
+        "--no-privileges",
+        "--no-password",
+        `--snapshot=${id}`,
+        `--file=${NodePath.join(directory, "database.pgdump")}`,
+      ],
+      "pg_dump failed. Check PostgreSQL client compatibility and database permissions.",
+      env,
+    );
+  } catch (error) {
+    child.kill();
+    await done.catch(() => {});
+    throw error;
+  }
+  child.stdin!.end("ROLLBACK;\n");
+  const result = await done;
+  return parseMetadata(result.slice(0, result.lastIndexOf("\n")));
+}
+
 async function backup(directory: string) {
   const issuer = process.env[issuerVariable];
   requireBackup(isIssuer(issuer), `Set ${issuerVariable} to the relay's canonical HTTPS origin.`);
@@ -336,26 +413,7 @@ async function backup(directory: string) {
   NodeFS.writeFileSync(NodePath.join(directory, "config.env"), configFile(process.env), {
     mode: 0o600,
   });
-  const env = { ...databaseEnvironment(), WS_CONNECT_BACKUP_DIRECTORY: directory };
-
-  // Keep the exported snapshot open until pg_dump has written the matching database.
-  const result = psql(
-    env,
-    String.raw`
-    BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
-    SELECT pg_catalog.pg_export_snapshot() AS snapshot \gset
-    \setenv WS_CONNECT_BACKUP_SNAPSHOT :snapshot
-    ${metadataSql}
-    \! pg_dump -Fc --no-owner --no-privileges --no-password --snapshot="$WS_CONNECT_BACKUP_SNAPSHOT" --file="$WS_CONNECT_BACKUP_DIRECTORY/database.pgdump" && touch "$WS_CONNECT_BACKUP_DIRECTORY/dump-complete"
-    ROLLBACK;
-  `,
-    "Could not read the relay database snapshot. Check PostgreSQL connectivity and permissions.",
-  );
-  requireBackup(
-    NodeFS.existsSync(NodePath.join(directory, "dump-complete")),
-    "pg_dump failed. Check PostgreSQL client compatibility and database permissions.",
-  );
-  const metadata = parseMetadata(result);
+  const metadata = await dumpSnapshot(directory, databaseEnvironment());
   const sha = await Promise.all(
     members.map(async (name) => [name, await sha256(NodePath.join(directory, name))]),
   );
@@ -376,7 +434,7 @@ async function backup(directory: string) {
   );
 }
 
-function verifyDumpMigrations(dump: string, expected: ReadonlyArray<string>) {
+async function verifyDumpMigrations(dump: string, expected: ReadonlyArray<string>) {
   const migrations = NodePath.join(relayRoot, "migrations", "postgres");
   const known = new Set(
     NodeFS.readdirSync(migrations).flatMap((name) => {
@@ -391,7 +449,7 @@ function verifyDumpMigrations(dump: string, expected: ReadonlyArray<string>) {
     "The backup contains an unknown relay migration. Use matching or newer relay code.",
   );
 
-  const sql = run(
+  const sql = await run(
     "pg_restore",
     ["--data-only", "--schema=drizzle", "--table=__drizzle_migrations", "--file=-", dump],
     "Could not read the migration ledger from the database dump.",
@@ -423,8 +481,10 @@ function verifyDumpMigrations(dump: string, expected: ReadonlyArray<string>) {
   );
 }
 
-function verifyCounts(env: NodeJS.ProcessEnv, expected: DatabaseMetadata, migrated: boolean) {
-  const actual = parseMetadata(psql(env, metadataSql, "Could not read restored table row counts."));
+async function verifyCounts(env: NodeJS.ProcessEnv, expected: DatabaseMetadata, migrated: boolean) {
+  const actual = parseMetadata(
+    await psql(env, metadataSql, "Could not read restored table row counts."),
+  );
   const counts = new Map(actual.rowCounts.map((row) => [rowKey(row), row[2]]));
   const matchingCounts = expected.rowCounts.every(
     (row) =>
@@ -452,7 +512,7 @@ async function restore(directory: string, stagedKey: string, force: boolean, pur
   try {
     const manifest = await verifyArchive(directory);
     const dump = NodePath.join(directory, "database.pgdump");
-    verifyDumpMigrations(dump, manifest.migrationHashes);
+    await verifyDumpMigrations(dump, manifest.migrationHashes);
     requireBackup(NodePath.isAbsolute(targetKey), `Set ${keyVariable} to an absolute path.`);
     checkKeyTarget(targetKey, force);
     config = NodeFS.readFileSync(NodePath.join(directory, "config.env"), "utf8");
@@ -461,7 +521,7 @@ async function restore(directory: string, stagedKey: string, force: boolean, pur
     });
 
     const env = databaseEnvironment();
-    const state = psql(
+    const state = await psql(
       env,
       String.raw`
       SELECT EXISTS (
@@ -480,7 +540,7 @@ async function restore(directory: string, stagedKey: string, force: boolean, pur
       !state.endsWith("t"),
       "The target database already contains tables. Restore into an empty database.",
     );
-    run(
+    await run(
       "pg_restore",
       [
         "--dbname=application_name=ws-connect-backup",
@@ -495,15 +555,19 @@ async function restore(directory: string, stagedKey: string, force: boolean, pur
       env,
     );
     databaseRestored = true;
-    verifyCounts(env, manifest, false);
-    run(
+    await verifyCounts(env, manifest, false);
+    await run(
       process.execPath,
       [NodePath.join(relayRoot, "src", "selfHosted", "main.ts"), "migrate"],
       "Relay database migration failed.",
     );
-    verifyCounts(env, manifest, true);
+    await verifyCounts(env, manifest, true);
     if (purge) {
-      psql(env, "DELETE FROM public.ws_connect_sessions;", "Could not purge restored sessions.");
+      await psql(
+        env,
+        "DELETE FROM public.ws_connect_sessions;",
+        "Could not purge restored sessions.",
+      );
     }
   } catch (error) {
     const detail = error instanceof BackupError ? error.message : "Could not restore the archive.";
@@ -526,6 +590,11 @@ async function restore(directory: string, stagedKey: string, force: boolean, pur
 }
 
 if (import.meta.main) {
+  process.on("SIGTERM", () => {
+    interrupted = true;
+    process.exitCode = 143;
+    for (const child of activeChildren) child.kill();
+  });
   const [action, directory, path, force, purge] = process.argv.slice(2);
   try {
     requireBackup(directory, "Missing backup directory.");
@@ -562,7 +631,9 @@ if (import.meta.main) {
   } catch (error) {
     const message =
       error instanceof BackupError ? error.message : "Could not read or write the backup files.";
-    process.stderr.write(message + "\n");
-    process.exitCode = 1;
+    if (!interrupted) {
+      process.stderr.write(message + "\n");
+      process.exitCode = 1;
+    }
   }
 }

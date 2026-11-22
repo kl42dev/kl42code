@@ -161,8 +161,8 @@ it.for([
       directory,
     );
     expect(result.status).toBe(1);
-    expect(result.stderr.trim()).toBe(
-      refused ? "TMPDIR must not start with a dash." : "Could not list the PostgreSQL dump.",
+    expect(result.stderr).toBe(
+      refused ? "TMPDIR must not start with a dash.\n" : "Could not list the PostgreSQL dump.\n",
     );
     expect(NodeFS.readdirSync(scratch)).toEqual([]);
   } finally {
