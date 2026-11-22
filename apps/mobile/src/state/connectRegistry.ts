@@ -32,13 +32,13 @@ export function useConnectRegistryWorkflow(options?: {
     }),
   );
   const state = useSyncExternalStore(workflow.subscribe, workflow.getSnapshot);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads the shared Connect registry store when a panel is shown or the account or space changes
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers visible list demand and loads the current Connect registry space
   useEffect(() => {
     if (!enabled) return;
-    void workflow.ensureLoaded(state.scopeVersion, {
-      packages: wantPackages,
-      projects: wantProjects,
-    });
+    const include = { packages: wantPackages, projects: wantProjects };
+    const stop = workflow.observeLists(include);
+    void workflow.ensureLoaded(state.scopeVersion, include);
+    return stop;
   }, [enabled, workflow, state.scopeVersion, wantPackages, wantProjects]);
   return [workflow, state] as const;
 }

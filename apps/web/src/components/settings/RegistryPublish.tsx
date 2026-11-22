@@ -43,6 +43,7 @@ export function RegistryPublish(props: {
       <p className="text-sm font-medium">{gt("Publish to {space}", { space })}</p>
       <ConnectRegistryStatus
         state={state}
+        capabilitiesOnly
         onRefresh={() => void workflow.refresh(scopeVersion, PUBLISH_LISTS)}
       />
       <RegistrySpacePicker

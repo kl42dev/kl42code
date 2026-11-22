@@ -1454,6 +1454,49 @@ describe("createConnectRegistryWorkflow", () => {
       ),
   );
 
+  it.effect("restores the visible panels' lists when a publish-only panel retries", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        let online = false;
+        const { workflow, makeWorkflow, signIn, requests } = yield* harness({
+          ...readyRoutes,
+          "GET /v1/registry": () => (online ? json(200, capabilities) : "transport"),
+        });
+        const publish = makeWorkflow();
+        const capabilitiesOnly = { packages: false, projects: false };
+        const stop = workflow.observeLists({});
+        yield* Effect.addFinalizer(() => Effect.sync(stop));
+        signIn("account-1");
+        yield* Effect.promise(() => workflow.ensureLoaded(workflow.getSnapshot().scopeVersion));
+        expect(workflow.getSnapshot().availability.status).toBe("offline");
+
+        online = true;
+        yield* Effect.promise(() =>
+          publish.refresh(publish.getSnapshot().scopeVersion, capabilitiesOnly),
+        );
+
+        expect(requests.map(({ route }) => route)).toEqual([
+          "GET /v1/registry",
+          "GET /v1/registry",
+          "GET /v1/registry/packages",
+          "GET /v1/registry/projects",
+        ]);
+        expect(workflow.getSnapshot()).toMatchObject({
+          availability: { status: "ready" },
+          refreshError: null,
+          packages: { items: [] },
+          projects: { items: [] },
+        });
+        stop();
+        const before = requests.length;
+        yield* Effect.promise(() =>
+          publish.refresh(publish.getSnapshot().scopeVersion, capabilitiesOnly),
+        );
+        expect(requests.slice(before).map(({ route }) => route)).toEqual(["GET /v1/registry"]);
+      }),
+    ),
+  );
+
   it.effect("keeps earlier lists and reports failure when a refresh fails after a prior load", () =>
     Effect.scoped(
       Effect.gen(function* () {

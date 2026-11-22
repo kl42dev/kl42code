@@ -47,6 +47,7 @@ export function RegistryPublish(props: {
       </Text>
       <ConnectRegistryStatus
         state={state}
+        capabilitiesOnly
         onRefresh={() => void workflow.refresh(scopeVersion, PUBLISH_LISTS)}
       />
       <RegistrySpacePicker

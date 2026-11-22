@@ -556,6 +556,7 @@ class ConnectRegistrySharedStore {
   private version = 0;
   private readonly entries = new Map<string, SpaceSlot>();
   private readonly listeners = new Set<() => void>();
+  private readonly visibleLists = new Set<ConnectRegistryListOptions>();
 
   constructor(registry: AtomRegistry.AtomRegistry) {
     this.registry = registry;
@@ -577,6 +578,14 @@ class ConnectRegistrySharedStore {
     this.listeners.add(listener);
     return () => {
       this.listeners.delete(listener);
+    };
+  }
+
+  observeLists(include: ConnectRegistryListOptions): () => void {
+    const visible = { ...include };
+    this.visibleLists.add(visible);
+    return () => {
+      this.visibleLists.delete(visible);
     };
   }
 
@@ -695,8 +704,14 @@ class ConnectRegistrySharedStore {
   load(input: SharedStoreLoadInput): Promise<void> {
     const { account, spaceKey, mode, include } = input;
     let expectedOrigin = input.expectedOrigin;
-    const wantPackages = include.packages ?? true;
-    const wantProjects = include.projects ?? true;
+    let wantPackages = include.packages ?? true;
+    let wantProjects = include.projects ?? true;
+    if (mode === "refresh") {
+      for (const visible of this.visibleLists) {
+        wantPackages ||= visible.packages ?? true;
+        wantProjects ||= visible.projects ?? true;
+      }
+    }
     const slot = this.getOrCreateSlot(account, spaceKey);
 
     if (slot.inFlight) {
@@ -1310,6 +1325,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
         }
       };
     },
+    observeLists: (include: ConnectRegistryListOptions) => sharedStore.observeLists(include),
     ensureLoaded,
     refresh,
     selectSpace: async (

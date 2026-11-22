@@ -165,6 +165,7 @@ export function RegistryManagementNotice({ state }: { readonly state: ConnectReg
 export function ConnectRegistryStatus(props: {
   readonly state: ConnectRegistryState;
   readonly onRefresh: () => void;
+  readonly capabilitiesOnly?: boolean;
 }) {
   const gt = useGT();
   const navigation = useNavigation();
@@ -181,6 +182,16 @@ export function ConnectRegistryStatus(props: {
     props.state.refreshError !== null;
   const repeatsAvailability = props.state.error !== null && props.state.error.kind === status;
   const hasLoadedLists = props.state.packages !== null || props.state.projects !== null;
+  const waitingForLists =
+    status === "ready" &&
+    !props.capabilitiesOnly &&
+    (props.state.packages === null || props.state.projects === null);
+  const statusText =
+    status === "ready" && props.state.refreshing
+      ? gt("Refreshing the Connect registry…")
+      : waitingForLists && props.state.refreshError !== null
+        ? null
+        : availability(waitingForLists ? "unknown" : status);
   const refreshFailedWhileReady =
     status === "ready" &&
     hasLoadedLists &&
@@ -195,11 +206,7 @@ export function ConnectRegistryStatus(props: {
     );
   return (
     <View className="gap-2">
-      <Text className="text-xs text-foreground-muted">
-        {status === "ready" && props.state.refreshing
-          ? gt("Refreshing the Connect registry…")
-          : availability(status)}
-      </Text>
+      {statusText ? <Text className="text-xs text-foreground-muted">{statusText}</Text> : null}
       {props.state.error && !repeatsAvailability ? (
         <Text accessibilityRole="alert" className="text-sm text-danger-foreground">
           {refreshFailedWhileReady

@@ -156,6 +156,7 @@ export function RegistryManagementNotice({ state }: { readonly state: ConnectReg
 export function ConnectRegistryStatus(props: {
   readonly state: ConnectRegistryState;
   readonly onRefresh: () => void;
+  readonly capabilitiesOnly?: boolean;
 }) {
   const gt = useGT();
   const availability = useAvailabilityText();
@@ -171,6 +172,16 @@ export function ConnectRegistryStatus(props: {
     props.state.refreshError !== null;
   const repeatsAvailability = props.state.error !== null && props.state.error.kind === status;
   const hasLoadedLists = props.state.packages !== null || props.state.projects !== null;
+  const waitingForLists =
+    status === "ready" &&
+    !props.capabilitiesOnly &&
+    (props.state.packages === null || props.state.projects === null);
+  const statusText =
+    status === "ready" && props.state.refreshing
+      ? gt("Refreshing the Connect registry…")
+      : waitingForLists && props.state.refreshError !== null
+        ? null
+        : availability(waitingForLists ? "unknown" : status);
   const refreshFailedWhileReady =
     status === "ready" &&
     hasLoadedLists &&
@@ -182,11 +193,9 @@ export function ConnectRegistryStatus(props: {
     : "/settings/connections";
   return (
     <div className="min-w-0 space-y-2">
-      <p className="break-words text-xs text-muted-foreground">
-        {status === "ready" && props.state.refreshing
-          ? gt("Refreshing the Connect registry…")
-          : availability(status)}
-      </p>
+      {statusText ? (
+        <p className="break-words text-xs text-muted-foreground">{statusText}</p>
+      ) : null}
       {props.state.error && !repeatsAvailability ? (
         <p role="alert" className="break-words text-sm text-destructive">
           {refreshFailedWhileReady
