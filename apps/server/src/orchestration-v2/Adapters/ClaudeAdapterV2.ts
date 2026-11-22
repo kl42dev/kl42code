@@ -148,6 +148,7 @@ import {
 } from "@t3tools/contracts";
 
 import { FILE_HEADERS_ONLY, formatPatch, structuredPatch } from "diff";
+import * as Arr from "effect/Array";
 import * as Cause from "effect/Cause";
 import * as Predicate from "effect/Predicate";
 import * as Clock from "effect/Clock";
@@ -2482,13 +2483,16 @@ export function makeClaudeQueryOptions(input: {
     extraArgs["thinking-display"] = "summarized";
   }
   const libraryPlugins = input.library?.plugins ?? [];
-  const plugins = [
-    ...libraryPlugins.map((plugin) => ({ ...plugin })),
-    ...claudeLaunchArgPluginDirectories(input.settings?.launchArgs).map((path) => ({
-      type: "local" as const,
-      path,
-    })),
-  ];
+  const plugins = Arr.dedupeWith(
+    [
+      ...libraryPlugins.map((plugin) => ({ ...plugin })),
+      ...claudeLaunchArgPluginDirectories(input.settings?.launchArgs).map((path) => ({
+        type: "local" as const,
+        path,
+      })),
+    ],
+    (left, right) => left.path === right.path,
+  );
   // A bare --plugin-dir still reaches Claude, which reports the missing path.
   if (launchArgPluginDir === null) extraArgs["plugin-dir"] = null;
   const threadIdentity: ClaudeAgentSdkThreadIdentity = input.resume

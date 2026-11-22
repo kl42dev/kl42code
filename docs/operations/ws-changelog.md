@@ -26,6 +26,8 @@
 - Desktop absolute and `~/` paths in the composer use the folder browser's search ranking.
   Prefix matches come first, followed by partial and fuzzy matches. Dotfiles appear when the
   name you type starts with a dot.
+- Claude Code loads the checkout’s pinned Library plugins alongside configured `--plugin-dir`
+  entries. The Library copy takes precedence when the same path appears twice.
 - SQLite keeps `099_AuthTeamHostAccess` as shipped and records upstream migrations 099–102 as
   WS 106–109. Any following upstream migrations use the same +7 offset, so upstream 103–105
   advance WS databases at 109 to 110–112.

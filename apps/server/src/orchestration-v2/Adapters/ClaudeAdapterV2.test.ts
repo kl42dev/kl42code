@@ -401,7 +401,7 @@ describe("ClaudeAdapterV2 runtime query policy", () => {
       settings: {
         ...AUTO_COMPACT_CLAUDE_SETTINGS,
         launchArgs:
-          '--add-dir ../apps ../lib --verbose --add-dir=/shared --plugin-dir ./a --plugin-dir=./b.zip --append-system-prompt "--plugin-dir=./prompt"',
+          '--add-dir ../apps ../lib --verbose --add-dir=/shared --plugin-dir ./a --plugin-dir=./b.zip --plugin-dir=./a --append-system-prompt "--plugin-dir=./prompt"',
       },
     });
     assert.deepEqual(options.additionalDirectories, [
@@ -425,6 +425,7 @@ describe("ClaudeAdapterV2 runtime query policy", () => {
       { type: "local", path: "./a" },
       { type: "local", path: "./b.zip" },
     ]);
+    assert.isUndefined(options.pluginDelivery);
     assert.isUndefined(options.extraArgs?.["plugin-dir"]);
     const bare = ClaudeAdapterV2.makeClaudeQueryOptions({
       modelSelection: CLAUDE_TEST_MODEL_SELECTION,
@@ -3407,49 +3408,67 @@ describe("ClaudeAdapterV2 MCP credential channel", () => {
     }),
   );
 
-  it.effect("initializes Library and launch-argument plugins with their own MCP discovery", () =>
-    Effect.gen(function* () {
-      const cli = makeFakeClaudeCli();
-      const libraryPlugin = {
-        type: "local" as const,
-        path: "/verified/library-plugin",
-        skipMcpDiscovery: true as const,
-      };
-      const libraryServer = {
-        type: "stdio" as const,
-        command: "/fixture/connector",
-        env: { FIXTURE_TOKEN: "inert-library-token" },
-      };
-      const session = yield* openWith(cli, undefined, {
-        library: { harness: "claudeAgent", plugins: [libraryPlugin], mcpServers: [] },
-        libraryCliVersion: "2.1.261",
-        settings: {
-          ...DEFAULT_CLAUDE_SETTINGS,
-          launchArgs: '--plugin-dir ./user-plugin --plugin-dir="./more plugins"',
-        },
-        mcpServers: { "t3-code": t3McpServer, "t3lib-fixture": libraryServer },
-      });
-      yield* session.close;
-      const initialization = cli.controlRequests.find(
-        (request) => Reflect.get(request, "subtype") === "initialize",
-      );
-      assert.deepInclude(initialization, {
-        plugins: [
-          libraryPlugin,
-          { type: "local", path: "./user-plugin" },
-          { type: "local", path: "./more plugins" },
-        ],
-      });
-      assert.deepInclude(cli.controlRequests, {
-        subtype: "mcp_set_servers",
-        servers: { "t3-code": t3McpServer, "t3lib-fixture": libraryServer },
-      });
-      const spawned = JSON.stringify(cli.spawns);
-      assert.include(spawned, "--await-initialize");
-      assert.notInclude(spawned, "--plugin-dir");
-      assert.notInclude(spawned, "inert-library-token");
-      assert.notInclude(spawned, "--mcp-config");
-    }),
+  it.effect.each([
+    ["2.1.260", "argv"],
+    ["2.1.261", "initialize"],
+  ] as const)(
+    "delivers mixed Library and launch-argument plugins for Claude %s (%s)",
+    ([version, delivery]) =>
+      Effect.gen(function* () {
+        const cli = makeFakeClaudeCli();
+        const libraryPlugin = {
+          type: "local" as const,
+          path: "/verified/library-plugin",
+          skipMcpDiscovery: true as const,
+        };
+        const libraryServer = {
+          type: "stdio" as const,
+          command: "/fixture/connector",
+          env: { FIXTURE_TOKEN: "inert-library-token" },
+        };
+        const session = yield* openWith(cli, undefined, {
+          library: { harness: "claudeAgent", plugins: [libraryPlugin], mcpServers: [] },
+          libraryCliVersion: version,
+          settings: {
+            ...DEFAULT_CLAUDE_SETTINGS,
+            launchArgs:
+              '--plugin-dir ./user-plugin --plugin-dir=/verified/library-plugin --plugin-dir="./more plugins" --plugin-dir=./user-plugin',
+          },
+          mcpServers: { "t3-code": t3McpServer, "t3lib-fixture": libraryServer },
+        });
+        yield* session.close;
+        const initialization = cli.controlRequests.find(
+          (request) => Reflect.get(request, "subtype") === "initialize",
+        );
+        const args = cli.spawns[0]!.args;
+        const pluginArgs = args.filter((arg) => arg.startsWith("--plugin-dir"));
+        if (delivery === "initialize") {
+          assert.include(args, "--await-initialize");
+          assert.isEmpty(pluginArgs);
+          assert.deepInclude(initialization, {
+            plugins: [
+              libraryPlugin,
+              { type: "local", path: "./user-plugin" },
+              { type: "local", path: "./more plugins" },
+            ],
+          });
+        } else {
+          assert.notInclude(args, "--await-initialize");
+          assert.notProperty(initialization, "plugins");
+          assert.deepEqual(pluginArgs, [
+            "--plugin-dir-no-mcp=/verified/library-plugin",
+            "--plugin-dir=./user-plugin",
+            "--plugin-dir=./more plugins",
+          ]);
+        }
+        assert.deepInclude(cli.controlRequests, {
+          subtype: "mcp_set_servers",
+          servers: { "t3-code": t3McpServer, "t3lib-fixture": libraryServer },
+        });
+        const spawned = JSON.stringify(cli.spawns);
+        assert.notInclude(spawned, "inert-library-token");
+        assert.notInclude(spawned, "--mcp-config");
+      }),
   );
 
   it.effect("sends MCP servers over stdin, not argv or the environment", () =>
