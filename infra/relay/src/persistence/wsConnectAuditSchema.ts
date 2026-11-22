@@ -7,7 +7,7 @@ import * as Schema from "effect/Schema";
 
 const AuditState = Schema.Struct({
   username: Schema.optionalKey(Schema.String),
-  name: Schema.optionalKey(Schema.String),
+  name: Schema.optionalKey(Schema.NullOr(Schema.String)),
   role: Schema.optionalKey(WsConnectRole),
   enabled: Schema.optionalKey(Schema.Boolean),
   archivedAt: Schema.optionalKey(Schema.NullOr(Schema.String)),

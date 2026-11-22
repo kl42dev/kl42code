@@ -20,7 +20,7 @@ import {
 import { requireEligibleTeamAdmin, requireInstallationAdmin } from "./AdminGuard.ts";
 import { type Failure, LocalAuthError, persisted } from "./AuthErrors.ts";
 import { appendAuditEvent } from "./AuditRecord.ts";
-import { LocalAuth } from "./LocalAuth.ts";
+import * as LocalAuth from "./LocalAuth.ts";
 
 type Bearer = Redacted.Redacted<string>;
 type TeamRow = typeof teams.$inferSelect;
@@ -73,7 +73,7 @@ const memberKey = (teamId: string, userId: string) =>
 
 const make = Effect.gen(function* () {
   const db = yield* RelayDb.RelayDb;
-  const auth = yield* LocalAuth;
+  const auth = yield* LocalAuth.LocalAuth;
 
   const lockTeam = Effect.fn("wsConnect.teams.lockTeam")(function* (
     teamId: string,

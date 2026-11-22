@@ -46,7 +46,7 @@ export type AuditEvent = {
   readonly details?: AuditDetails;
 };
 
-const decodeDetails = Schema.decodeUnknownSync(AuditDetails);
+const decodeDetails = Schema.decodeUnknownEffect(AuditDetails);
 
 // Call inside the mutation's transaction so the action and its record commit together.
 export const appendAuditEvent = Effect.fn("wsConnect.audit.append")(function* (
@@ -58,6 +58,6 @@ export const appendAuditEvent = Effect.fn("wsConnect.audit.append")(function* (
     actorId: actor?.userId ?? null,
     actorName: actor?.username ?? "local operator",
     teamId: teamId ?? null,
-    details: decodeDetails(details ?? {}),
+    details: yield* decodeDetails(details ?? {}),
   });
 });

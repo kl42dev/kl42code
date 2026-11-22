@@ -16,14 +16,15 @@ import { layerNativeTeamDatabase, layerTestDatabase } from "./testDatabase.ts";
 const password = Redacted.make("fixture member passphrase");
 const installationAdmin = { username: "fixture-admin", password };
 const otherAccount = { username: "fixture-other", password };
+const realPostgres = process.env["TEAM_HOST_TEST_POSTGRES_PORT"] !== undefined;
 
-const withServices = <A, E, R>(effect: Effect.Effect<A, E, R>, native = false) =>
+const withServices = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   Database.migrate.pipe(
     Effect.andThen(effect),
     Effect.provide(
       Teams.layer.pipe(
         Layer.provideMerge(LocalAuth.layer),
-        Layer.provideMerge(native ? layerNativeTeamDatabase : layerTestDatabase),
+        Layer.provideMerge(realPostgres ? layerNativeTeamDatabase : layerTestDatabase),
       ),
     ),
   );
@@ -195,7 +196,78 @@ describe("WS Connect administrator guard", () => {
       ),
   );
 
-  if (process.env["TEAM_HOST_TEST_POSTGRES_PORT"] !== undefined) {
+  it.live(
+    "revokes only the affected team grants and preserves the archived anchor and Library",
+    () =>
+      withServices(
+        Effect.gen(function* () {
+          const { teams, first, second } = yield* fixture;
+          const { $client: sql } = yield* RelayDb.RelayDb;
+          const [legacy] = yield* teams.listMyTeams(first.accessToken);
+          if (!legacy?.legacyDefault) return yield* Effect.die("Expected the original team");
+          const extra = yield* teams.createTeam(first.accessToken, { name: "Extra team" });
+          const member = second.account.userId;
+          yield* teams.putMember(first.accessToken, extra.id, member, { role: "member" });
+          const enrollment = "fixture-enrollment";
+          const namespace = `ws-connect:team:${legacy.id}`;
+          yield* sql`
+          INSERT INTO ws_team_host_enrollments (
+            enrollment_id, environment_id, anchor_team_id, revision, current, status,
+            initiating_account_id, challenge_id, challenge_issued_at, challenge_expires_at,
+            relay_issuer, relay_key_thumbprint
+          )
+          VALUES (
+            ${enrollment}, 'fixture-environment', ${legacy.id}, 1, true, 'pending',
+            ${first.account.userId}, 'fixture-challenge', 1, 2, 'https://relay.example.test', 'fixture-key'
+          )
+        `;
+          yield* sql`
+          INSERT INTO ws_team_host_enrollment_teams (enrollment_id, team_id, approval_id)
+          VALUES (${enrollment}, ${legacy.id}, NULL), (${enrollment}, ${extra.id}, 'other-approval')
+        `;
+          yield* sql`
+          INSERT INTO ws_team_host_grants (enrollment_id, team_id, account_id, grant_id, version, enabled, profile)
+          VALUES
+            (${enrollment}, ${legacy.id}, ${member}, 'legacy-grant', 3, true, 'viewer'),
+            (${enrollment}, ${extra.id}, ${member}, 'other-grant', 5, true, 'viewer')
+        `;
+          yield* sql`
+          INSERT INTO relay_registry_accounts (user_id, revision_clock) VALUES (${namespace}, 17)
+        `;
+          const grantRows = sql`
+          SELECT grant_id, enabled, version FROM ws_team_host_grants
+          WHERE enrollment_id = ${enrollment} ORDER BY grant_id
+        `;
+          yield* teams.removeMember(first.accessToken, legacy.id, member);
+          yield* teams.putMember(first.accessToken, legacy.id, member, { role: "member" });
+          const otherGrant = { grant_id: "other-grant", enabled: true, version: 5 };
+          expect(yield* grantRows).toEqual([
+            { grant_id: "legacy-grant", enabled: false, version: 4 },
+            otherGrant,
+          ]);
+
+          yield* teams.setArchived(first.accessToken, legacy.id, true);
+          expect((yield* teams.listMyTeams(second.accessToken)).map(({ id }) => id)).toEqual([
+            extra.id,
+          ]);
+          yield* teams.setArchived(first.accessToken, legacy.id, false);
+          expect(yield* grantRows).toEqual([otherGrant]);
+          expect(
+            yield* sql`
+            SELECT team_id, approval_id FROM ws_team_host_enrollment_teams WHERE enrollment_id = ${enrollment}
+          `,
+          ).toEqual([{ team_id: extra.id, approval_id: "other-approval" }]);
+          expect(
+            yield* sql`SELECT anchor_team_id FROM ws_team_host_enrollments WHERE enrollment_id = ${enrollment}`,
+          ).toEqual([{ anchor_team_id: legacy.id }]);
+          expect(
+            yield* sql`SELECT revision_clock FROM relay_registry_accounts WHERE user_id = ${namespace}`,
+          ).toEqual([{ revision_clock: 17 }]);
+        }),
+      ),
+  );
+
+  if (realPostgres) {
     it.live.each(["installation demotion", "team demotion", "team removal"] as const)(
       "keeps one administrator after concurrent %s on separate PostgreSQL connections",
       (operation) =>
@@ -275,7 +347,6 @@ describe("WS Connect administrator guard", () => {
               `;
             expect(eligible).toHaveLength(1);
           }),
-          true,
         ),
     );
   }

@@ -116,15 +116,20 @@ describe("self-hosted HTTP routes", () => {
       const teams = "/v1/ws-connect/teams";
       const adminTeams = "/v1/ws-connect/admin/teams";
       expect((yield* send(teams)).status).toBe(401);
+      for (const headers of [actors.teamAdmin, actors.member]) {
+        expect((yield* send(adminTeams, json({ name: "Research" }, headers))).status).toBe(403);
+      }
       const created = yield* send(
         adminTeams,
         json({ name: "Research", initialAdminUserId: teamAdmin.userId }, actors.installationAdmin),
       );
       expect(created.status).toBe(201);
       const read = (response: Response) => Effect.promise(() => response.json());
-      const decodeCapabilities = Schema.decodeUnknownSync(WsConnectCapabilities);
-      expect(decodeCapabilities({})).toEqual({});
-      expect(decodeCapabilities({ teamsV1: true, futureFeature: true })).toEqual({ teamsV1: true });
+      const decodeCapabilities = Schema.decodeUnknownEffect(WsConnectCapabilities);
+      expect(yield* decodeCapabilities({})).toEqual({});
+      expect(yield* decodeCapabilities({ teamsV1: true, futureFeature: true })).toEqual({
+        teamsV1: true,
+      });
       const { team } = yield* read(created).pipe(
         Effect.flatMap(Schema.decodeUnknownEffect(WsConnectTeamResponse)),
       );
@@ -194,6 +199,17 @@ describe("self-hosted HTTP routes", () => {
       expect((yield* archive(actors.installationAdmin, false)).status).toBe(200);
       expect(yield* read(yield* list(actors.member, teams))).toEqual({
         teams: expect.arrayContaining([{ ...team, name: "Design", role: "admin" }]),
+      });
+      const promote = (headers: Record<string, string>) =>
+        send(WS_CONNECT_AUTH_PATHS.user.replace(":userId", member.userId), {
+          ...json({ role: "admin" }, headers),
+          method: "PATCH",
+        });
+      expect((yield* promote(actors.member)).status).toBe(403);
+      const promoted = yield* promote(actors.installationAdmin);
+      expect(promoted.status).toBe(200);
+      expect(yield* decodeUserResponse(yield* read(promoted))).toEqual({
+        user: { ...member, role: "admin" },
       });
       expect((yield* send(`${teams}/invalid/members`, { headers: actors.teamAdmin })).status).toBe(
         400,

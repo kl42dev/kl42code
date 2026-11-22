@@ -105,14 +105,23 @@ forwarding headers from all other peers.
 
 Pipe one UTF-8 password line to `vp run self-hosted:bootstrap-admin -- <username> --password-stdin`.
 Passwords require at least 12 Unicode characters and at most 256 UTF-8 bytes. Bootstrap creates
-one admin. The admin creates and manages members under `/v1/ws-connect/admin/users`. Members and
-the admin change their own passwords under `/v1/ws-connect/auth/password`. A password change issues
-a replacement token and revokes the account's previous tokens. Account and administration
-paths and JSON schemas are in [the WS Connect contract](../../packages/contracts/src/wsConnectAuth.ts).
+the first installation administrator and adds them as administrator of the initial team.
+Installation administrators manage accounts under `/v1/ws-connect/admin/users` and assign
+installation roles with `PATCH /v1/ws-connect/admin/users/:userId`. To recover a named
+administrator, pipe a new password to
+`vp run self-hosted:reset-admin-password -- <username> --password-stdin`. This revokes the
+selected account's sessions. Accounts can change their own passwords under
+`/v1/ws-connect/auth/password`, which issues a replacement token and revokes the previous tokens.
+
+Installation administrators create, archive and restore teams. Team administrators manage their
+team's name, roster and roles. The relay requires an enabled administrator for the installation
+and for each active team. Archival revokes the team's host links and grants and preserves its
+Library. Restored teams need fresh host approvals. The teams and account API paths and schemas
+are in [the WS Connect contract](../../packages/contracts/src/wsConnectAuth.ts).
 
 Web, desktop and mobile clients use this relay when `T3CODE_WS_CONNECT_URL` points to its
-HTTPS origin in their build configuration. Each account gets a private Library. Active
-accounts in the same database can also share the team Library.
+HTTPS origin in their build configuration. Each account gets a private Library. Members of
+the active first team can share its Library through the original Team Library route.
 
 For direct team server access, set `WS_CONNECT_TEAM_HOST_ISSUER` to the relay's canonical
 HTTPS origin and `WS_CONNECT_TEAM_HOST_SIGNING_KEY_FILE` to the absolute path of an

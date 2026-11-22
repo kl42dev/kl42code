@@ -218,7 +218,11 @@ export const layerRegistryApi = HttpApiBuilder.group(
           return yield* forSpace("member", (_storageKey, space, userId) =>
             Effect.gen(function* () {
               const teamLibrary =
-                scopePolicy && (space === "team" || (yield* scopePolicy.membership(userId)));
+                scopePolicy &&
+                (space === "team" ||
+                  (yield* scopePolicy
+                    .withTransaction(scopePolicy.membership(userId))
+                    .pipe(Effect.mapError(scopePersistenceError))));
               return teamLibrary ? teamCapabilities : capabilities;
             }),
           );

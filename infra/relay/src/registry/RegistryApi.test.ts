@@ -959,6 +959,31 @@ describe("account isolation", () => {
 });
 
 describe("Library spaces", () => {
+  it.effect("records a team administrator's project write once through the legacy route", () =>
+    Effect.gen(function* () {
+      const { call, db } = yield* makeRelay("self-hosted");
+      if (!db) return yield* Effect.die("Expected a self-hosted registry database");
+      const body = project("audit-demo", { name: "Audit demo" });
+      const register = call("POST", "/v1/registry/projects", { ...teamAdmin, body });
+      expect(expectOk(ConnectRegistryRegisterProjectResponse, yield* register).created).toBe(true);
+      expect(expectOk(ConnectRegistryRegisterProjectResponse, yield* register).created).toBe(false);
+      expect(
+        yield* db.$client`
+          SELECT event.actor_name, event.target_id, event.details
+          FROM ws_connect_audit_events event
+          JOIN ws_connect_teams team ON team.id = event.team_id
+          WHERE team.legacy_default AND event.action = 'library.project_create'
+        `,
+      ).toEqual([
+        {
+          actor_name: `fixture-${localAccounts.get("admin")?.userId}`,
+          target_id: "audit-demo",
+          details: { before: null, after: { name: "Audit demo", revision: 1 } },
+        },
+      ]);
+    }),
+  );
+
   it.effect(
     "serves migrated Team Library records and continues the old revision clock through v1",
     () =>
