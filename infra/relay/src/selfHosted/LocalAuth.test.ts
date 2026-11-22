@@ -175,6 +175,11 @@ describe("LocalAuth", () => {
         ).toMatchObject({ failure: { code: "admin_required" } });
         expect(
           yield* Effect.result(
+            auth.resetAdminPassword({ username: "test-unknown", password: reset }),
+          ),
+        ).toMatchObject({ failure: { code: "user_not_found" } });
+        expect(
+          yield* Effect.result(
             auth.resetAdminPassword({ ...admin, password: Redacted.make("too short") }),
           ),
         ).toMatchObject({ failure: { code: "invalid_input" } });
