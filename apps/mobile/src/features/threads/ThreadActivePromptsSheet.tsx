@@ -41,7 +41,13 @@ import type { MenuAction } from "@react-native-menu/menu";
 import { Atom } from "effect/reactivity";
 import { useGT } from "gt-react-native";
 import { useRef, useState } from "react";
-import { ActivityIndicator, Pressable, ScrollView, View } from "react-native";
+import {
+  ActivityIndicator,
+  Pressable,
+  ScrollView,
+  type ScrollViewInstance,
+  View,
+} from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { AppText as Text, AppTextInput as TextInput } from "../../components/ui/AppText";
@@ -236,6 +242,20 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
   const [activateOnCreate, setActivateOnCreate] = useState(true);
 
   const readRequestRef = useRef(0);
+  const scrollRef = useRef<ScrollViewInstance>(null);
+  const listScrollYRef = useRef(0);
+  const pendingScrollYRef = useRef<number | null>(null);
+
+  const openInstruction = (section: ThreadInstructionSection) => {
+    pendingScrollYRef.current = 0;
+    setInstructionSelection(section);
+    scrollRef.current?.scrollTo({ y: 0, animated: false });
+  };
+
+  const closeInstruction = () => {
+    pendingScrollYRef.current = listScrollYRef.current;
+    setInstructionSelection(null);
+  };
 
   const effectiveState = resolveEffectiveActivePrompts({
     threadPins: props.threadPins,
@@ -596,11 +616,25 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
   return (
     <Sheet title={sheetTitle} onClose={props.onClose} dismissDisabled={busy}>
       <ScrollView
-        key={selectedInstruction ? "t3-instruction" : "prompts"}
+        ref={scrollRef}
         className="flex-1 bg-sheet-solid"
         contentInsetAdjustmentBehavior="automatic"
         contentContainerClassName="gap-4 p-4"
         contentContainerStyle={{ paddingBottom: insets.bottom + 24 }}
+        scrollEventThrottle={16}
+        onScroll={(event) => {
+          if (selectedInstruction === null && view === "list") {
+            listScrollYRef.current = event.nativeEvent.contentOffset.y;
+          }
+        }}
+        onScrollBeginDrag={() => {
+          pendingScrollYRef.current = null;
+        }}
+        onContentSizeChange={() => {
+          if (pendingScrollYRef.current === null) return;
+          scrollRef.current?.scrollTo({ y: pendingScrollYRef.current, animated: false });
+          pendingScrollYRef.current = null;
+        }}
       >
         {actionError ? (
           <View className="rounded-xl border border-destructive/40 bg-destructive/10 p-3">
@@ -614,10 +648,7 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
         ) : null}
 
         {selectedInstruction ? (
-          <ThreadT3InstructionDetail
-            section={selectedInstruction}
-            onBack={() => setInstructionSelection(null)}
-          />
+          <ThreadT3InstructionDetail section={selectedInstruction} onBack={closeInstruction} />
         ) : view === "list" ? (
           <>
             {availableScopes.length > 1 ? (
@@ -830,7 +861,7 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
 
             <ThreadT3Instructions
               state={instructions}
-              onSelect={setInstructionSelection}
+              onSelect={openInstruction}
               onRefresh={refreshInstructions}
             />
 
