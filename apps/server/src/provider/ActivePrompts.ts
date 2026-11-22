@@ -52,6 +52,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import type { PlatformError } from "effect/PlatformError";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
@@ -61,6 +62,7 @@ import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import { ProjectService } from "../project/ProjectService.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { removeEmptyDirectory } from "../vcs/removeEmptyDirectory.ts";
 import { isWithinRoot, KnownWorkspaces } from "../workspace/KnownWorkspaces.ts";
 import { resolveClaudeConfigDirPath } from "./Drivers/ClaudeSkills.ts";
 import { ProviderInstanceRegistry } from "./ProviderInstanceRegistry.ts";
@@ -124,6 +126,18 @@ function formatNewActivePromptSkillMarkdown(input: {
 
 const revisionOf = (bytes: Uint8Array) =>
   NodeCrypto.createHash("sha256").update(bytes).digest("hex");
+
+// Opaque to clients, with the same identity format for previews and mutations.
+const skillFileId = (real: string, info: FileSystem.File.Info) =>
+  NodeCrypto.createHash("sha256")
+    .update(`${real}\0${Option.getOrElse(info.ino, () => "")}`)
+    .digest("hex")
+    .slice(0, 32);
+
+const sameSkillFile = (left: FileSystem.File.Info, right: FileSystem.File.Info) =>
+  right.type === "File" &&
+  left.dev === right.dev &&
+  Option.getOrUndefined(left.ino) === Option.getOrUndefined(right.ino);
 
 /**
  * Decodes at most the content cap without splitting a character. Partial or invalid UTF-8 reads
@@ -558,12 +572,7 @@ export const layer = Layer.effect(
       if (realInfo.type !== "File") {
         return yield* Effect.fail(`'${file}' is not a regular file.`);
       }
-      // Opaque to clients: the resolved file, and the inode a replacement under its name changes.
-      const fileId = NodeCrypto.createHash("sha256")
-        .update(`${real}\0${Option.getOrElse(realInfo.ino, () => "")}`)
-        .digest("hex")
-        .slice(0, 32);
-      return { file, real, fileId };
+      return { file, real, fileId: skillFileId(real, realInfo), info: realInfo };
     });
 
     const readBytesBounded = (file: string) =>
@@ -584,6 +593,19 @@ export const layer = Layer.effect(
       const located = yield* locateSkillFile(skillPath);
       const decoded = decodeSkillBytes(yield* readBytesBounded(located.real));
       return { ...located, ...decoded, body: stripSkillFrontmatter(decoded.rawContent) };
+    });
+
+    const readOpenedSkillBytes = Effect.fn("ActivePrompts.readOpenedSkillBytes")(function* (
+      file: FileSystem.File,
+    ) {
+      const buffer = new Uint8Array(ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES + 1);
+      let offset = 0;
+      while (offset < buffer.length) {
+        const read = yield* file.read(buffer.subarray(offset));
+        if (read === 0) break;
+        offset += read;
+      }
+      return buffer.subarray(0, offset);
     });
 
     /**
@@ -1179,6 +1201,12 @@ export const layer = Layer.effect(
       unavailableReason: reason,
     });
 
+    const fileConflict = (name: string) =>
+      new ActivePromptSkillError({
+        code: "conflict",
+        detail: `Skill '${name}' no longer resolves to the file shown. Reload it first.`,
+      });
+
     // The skill a file RPC names, with its file located and checked against trusted roots.
     const resolveSkillForChange = Effect.fn("ActivePrompts.resolveSkillForChange")(
       function* (input: {
@@ -1190,6 +1218,7 @@ export const layer = Layer.effect(
         const workspace = yield* requireRegisteredWorkspace(input.cwd);
         const skill = yield* resolveExistingSkill(input);
         if (skill === undefined) {
+          if (input.expectedFileId !== undefined) return yield* fileConflict(input.skillName);
           return yield* new ActivePromptSkillError({
             code: "not_found",
             detail: `Skill '${input.skillName}' was not found for this provider.`,
@@ -1202,12 +1231,15 @@ export const layer = Layer.effect(
           });
         }
         const located = yield* locateSkillFile(skill.path).pipe(
-          Effect.mapError(
-            (cause) =>
-              new ActivePromptSkillError({
-                code: "io_error",
-                detail: `Could not locate file for skill '${skill.name}': ${String(cause)}`,
-              }),
+          Effect.mapError((cause) =>
+            input.expectedFileId !== undefined &&
+            typeof cause !== "string" &&
+            cause.reason._tag === "NotFound"
+              ? fileConflict(skill.name)
+              : new ActivePromptSkillError({
+                  code: "io_error",
+                  detail: `Could not locate file for skill '${skill.name}': ${String(cause)}`,
+                }),
           ),
         );
         const roots = yield* trustedRoots({
@@ -1218,10 +1250,7 @@ export const layer = Layer.effect(
         const refusal = yield* changeRefusal({ real: located.real, scope: skill.scope, roots });
         if (refusal !== undefined) {
           if (input.expectedFileId !== undefined && located.fileId !== input.expectedFileId) {
-            return yield* new ActivePromptSkillError({
-              code: "conflict",
-              detail: `Skill '${skill.name}' now resolves to a different file than the one shown. Reload it first.`,
-            });
+            return yield* fileConflict(skill.name);
           }
           return yield* new ActivePromptSkillError({
             code: "not_editable",
@@ -1242,7 +1271,19 @@ export const layer = Layer.effect(
       const skill = yield* resolveExistingSkill(input);
       if (skill === undefined) return unavailableRead(undefined, input.skillName, "missing");
       if (!path.isAbsolute(skill.path)) return unavailableRead(skill, skill.name, "virtual");
-      const read = yield* readSkillFile(skill.path).pipe(Effect.result);
+      const read = yield* Effect.gen(function* () {
+        const located = yield* locateSkillFile(skill.path);
+        const handle = yield* fileSystem.open(located.real, { flag: "r" });
+        const info = yield* handle.stat;
+        if (!sameSkillFile(located.info, info)) return yield* fileConflict(skill.name);
+        const decoded = decodeSkillBytes(yield* readOpenedSkillBytes(handle));
+        return {
+          ...located,
+          ...decoded,
+          fileId: skillFileId(located.real, info),
+          body: stripSkillFrontmatter(decoded.rawContent),
+        };
+      }).pipe(Effect.scoped, Effect.result);
       if (read._tag === "Failure" || (yield* isInternalPath(read.success.real))) {
         return unavailableRead(skill, skill.name, "unreadable");
       }
@@ -1296,10 +1337,7 @@ export const layer = Layer.effect(
       if (expectedFileId === undefined) return;
       const current = yield* locateSkillFile(target.skill.path).pipe(Effect.option);
       if (Option.isNone(current) || current.value.fileId !== expectedFileId) {
-        return yield* new ActivePromptSkillError({
-          code: "conflict",
-          detail: `Skill '${target.skill.name}' now resolves to a different file than the one shown. Reload it first.`,
-        });
+        return yield* fileConflict(target.skill.name);
       }
     });
 
@@ -1497,18 +1535,35 @@ export const layer = Layer.effect(
     ) {
       const target = yield* resolveSkillForChange(input);
       yield* Effect.gen(function* () {
-        yield* requireSameFile(target, input.expectedFileId);
+        const conflict = fileConflict(target.skill.name);
         if (!linkFreeWithinRoot(target, target.roots)) {
+          if (input.expectedFileId !== undefined && target.fileId !== input.expectedFileId) {
+            return yield* conflict;
+          }
           return yield* new ActivePromptSkillError({
             code: "not_editable",
             detail: `Skill '${target.skill.name}' is linked from elsewhere; remove the link or delete its source directly.`,
           });
         }
+        const readError = ioError(`Could not read '${target.file}'`);
+        const removeError = ioError(`Failed to delete '${target.file}'`);
+        const entryError = (cause: PlatformError) =>
+          cause.reason._tag === "NotFound" ? conflict : removeError(cause);
+        let verified = target.info;
+        let fileId = target.fileId;
         if (input.expectedRevision !== undefined) {
+          const handle = yield* fileSystem
+            .open(target.real, { flag: "r" })
+            .pipe(
+              Effect.mapError((cause) =>
+                cause.reason._tag === "NotFound" ? conflict : readError(cause),
+              ),
+            );
+          verified = yield* handle.stat.pipe(Effect.mapError(readError));
+          if (!sameSkillFile(target.info, verified)) return yield* conflict;
+          fileId = skillFileId(target.real, verified);
           const current = decodeSkillBytes(
-            yield* readBytesBounded(target.real).pipe(
-              Effect.mapError(ioError(`Could not read '${target.file}'`)),
-            ),
+            yield* readOpenedSkillBytes(handle).pipe(Effect.mapError(readError)),
           );
           if (current.truncated || current.revision !== input.expectedRevision) {
             return yield* new ActivePromptSkillError({
@@ -1517,19 +1572,28 @@ export const layer = Layer.effect(
             });
           }
         }
-        yield* fileSystem
-          .remove(target.real)
-          .pipe(Effect.mapError(ioError(`Failed to delete '${target.file}'`)));
+        if (input.expectedFileId !== undefined && fileId !== input.expectedFileId) {
+          return yield* conflict;
+        }
+        const real = yield* fileSystem.realPath(target.file).pipe(Effect.mapError(entryError));
+        if (real !== target.real) return yield* conflict;
+        const entry = yield* fileSystem.lstat(target.real).pipe(Effect.mapError(entryError));
+        if (
+          !sameSkillFile(verified, entry) ||
+          (input.expectedRevision !== undefined &&
+            (verified.size !== entry.size ||
+              Option.getOrUndefined(verified.mtime)?.getTime() !==
+                Option.getOrUndefined(entry.mtime)?.getTime()))
+        ) {
+          return yield* conflict;
+        }
+        // An external change can still race the final stat and unlink.
+        yield* fileSystem.remove(target.real).pipe(Effect.mapError(entryError));
         const parentDirectory = path.dirname(target.real);
         // Only the `<skills>/<name>/` folder a skill owns, never a skills root itself.
         if (path.basename(path.dirname(parentDirectory)) !== "skills") return;
-        const remaining = yield* fileSystem
-          .readDirectory(parentDirectory)
-          .pipe(Effect.orElseSucceed(() => ["keep"]));
-        if (remaining.length === 0) {
-          yield* fileSystem.remove(parentDirectory, { recursive: true }).pipe(Effect.ignore);
-        }
-      }).pipe(mutationLock.withPermits(1));
+        yield* removeEmptyDirectory(parentDirectory).pipe(Effect.ignore);
+      }).pipe(Effect.scoped, mutationLock.withPermits(1));
       yield* refreshAfterMutation({
         instanceId: input.instanceId,
         cwd: input.cwd,

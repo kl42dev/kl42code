@@ -2479,21 +2479,56 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
       const home = yield* fs.makeTempDirectoryScoped({ prefix: "t3-active-prompts-bind-home-" });
       const shown = yield* writeSkill(path.join(workspace, ".claude/skills"), "rule", "Shown.");
       const other = yield* writeSkill(path.join(home, ".claude/skills"), "rule", "Other.");
+      const shownReal = yield* fs.realPath(shown.file);
       // The provider lists both under one name: the winner is the first it lists.
       let listed: ReadonlyArray<ServerProviderSkill> = [
         { name: "rule", path: shown.file, scope: "project", enabled: true },
         { name: "rule", path: other.file, scope: "user", enabled: true },
       ];
+      let retainMissing = false;
+      let replaceAfterRead = false;
+      const replaceShown = Effect.gen(function* () {
+        if (!replaceAfterRead) return;
+        replaceAfterRead = false;
+        yield* fs.rename(shown.file, path.join(workspace, "original.md"));
+        yield* fs.writeFileString(shown.file, "Shown.");
+      }).pipe(Effect.orDie);
+      const racingFs = FileSystem.make({
+        ...fs,
+        open: (file, options) =>
+          fs.open(file, options).pipe(
+            Effect.map((handle): FileSystem.File =>
+              file === shownReal
+                ? Object.create(handle, {
+                    read: {
+                      value: (buffer: Uint8Array) =>
+                        handle.read(buffer).pipe(Effect.tap(() => replaceShown)),
+                    },
+                  })
+                : handle,
+            ),
+          ),
+      });
+      const serviceFs = {
+        ...racingFs,
+        stream: (file: string, options?: Parameters<typeof fs.stream>[1]) =>
+          file === shownReal
+            ? fs.stream(file, options).pipe(Stream.onEnd(replaceShown))
+            : fs.stream(file, options),
+      };
       const current = () =>
         Effect.gen(function* () {
           const exists = (file: string) => fs.exists(file).pipe(Effect.orElseSucceed(() => false));
           const kept: Array<ServerProviderSkill> = [];
-          for (const skill of listed) if (yield* exists(skill.path)) kept.push(skill);
+          for (const skill of listed) {
+            if (retainMissing || (yield* exists(skill.path))) kept.push(skill);
+          }
           return [makeProvider({ skills: kept, workspace: { cwd: workspace, skills: kept } })];
         });
       const layer = ActivePrompts.layer.pipe(
         Layer.provide(
           Layer.mergeAll(
+            Layer.succeed(FileSystem.FileSystem, serviceFs),
             ServerSettings.layerTest({ activePromptsEnabled: true }),
             Layer.succeed(HostProcess.HomeDirectory, home),
             Layer.succeed(HostProcess.Environment, { HOME: home }),
@@ -2561,6 +2596,42 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
           .pipe(Effect.flip);
         assert.equal(symlinkRemove.code, "conflict");
         assert.equal(yield* fs.readFileString(other.file), "Other.");
+
+        yield* fs.remove(shown.file);
+        const allCopies = listed;
+        listed = [listed[0]!];
+        const removePreview = () =>
+          service.deleteSkill({
+            ...at,
+            expectedFileId: preview.fileId!,
+            expectedRevision: preview.revision!,
+          });
+        const vanished = yield* removePreview().pipe(Effect.result);
+        retainMissing = true;
+        yield* fs.symlink(path.join(workspace, "missing.md"), shown.file);
+        const dangling = yield* removePreview().pipe(Effect.result);
+        retainMissing = false;
+        listed = allCopies;
+
+        yield* fs.remove(shown.file);
+        yield* fs.writeFileString(shown.file, "Shown.");
+        const beforeReplace = yield* service.readSkill(at);
+        replaceAfterRead = true;
+        const replaced = yield* service
+          .deleteSkill({
+            ...at,
+            expectedFileId: beforeReplace.fileId!,
+            expectedRevision: beforeReplace.revision!,
+          })
+          .pipe(Effect.result);
+        assert.isFalse(replaceAfterRead);
+        assert.deepEqual(
+          [vanished, dangling, replaced].map((result) =>
+            result._tag === "Failure" ? result.failure.code : "deleted",
+          ),
+          ["conflict", "conflict", "conflict"],
+        );
+        assert.equal(yield* fs.readFileString(shown.file), "Shown.");
 
         // Restoring the regular file and editing it in place fails delete with conflict when revision is sent.
         yield* fs.remove(shown.file);
