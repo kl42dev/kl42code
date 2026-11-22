@@ -329,9 +329,10 @@ Missing evidence and unsupported inventory are shown separately from a verified 
 
 ## Local Library selections
 
-Select a project in **Settings → Project → Agent capabilities → Local Library**, or open
-**Settings → Connections → Library** and choose **Open project Library**, which keeps the selected
-project and checkout. Each checkout shows its destination environment and project. Refresh the Library, inspect an absolute package
+Select a project in **Settings → Projects → Agent capabilities → Local Library**. From
+**Settings → Connections → Library**, choose **Open project Library** on web or desktop, or
+**Local Library** on mobile. This keeps the selected project and checkout.
+Each checkout shows its destination environment and project. Refresh the Library, inspect an absolute package
 directory on that environment, then confirm its exact revision to import it. The directory must
 contain a valid `t3-package.json`. Re-importing the same revision checks and repairs stored files.
 Imported revisions are stored in that environment's Library, where every project on it can use
