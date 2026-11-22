@@ -160,53 +160,34 @@ async function walkWorkspaceAncestors(input: {
   readonly signal: AbortSignal;
 }): Promise<WorkspaceWalk> {
   const { path, cwd, projectRoot, home, files, maxAncestorDepth, signal } = input;
-  const projectContainsCwd = projectRoot !== null && isWithinRoot(path, cwd, projectRoot);
-
+  const fallbackRoot =
+    projectRoot !== null && isWithinRoot(path, cwd, projectRoot) ? projectRoot : cwd;
   const walked: Array<AncestorInfo> = [];
   let current = cwd;
-  let depth = 0;
-  let repoRoot: string | null = null;
-  let reachedProjectRoot = false;
   let hitDepthCap = false;
 
-  while (!signal.aborted) {
+  for (let depth = 0; !signal.aborted; depth += 1) {
     if (current === home && depth > 0) break;
-
     walked.push({ dir: current, depth });
 
     const git = await files.find(path.join(current, ".git"), [current]);
     if (typeof git !== "string" && (git.stat.isDirectory() || git.stat.isFile())) {
-      repoRoot = current;
-      break;
-    }
-    if (projectContainsCwd && current === projectRoot) {
-      reachedProjectRoot = true;
-      break;
+      return { ancestors: walked, workspaceRoot: current, hitDepthCap: false };
     }
 
     const parent = path.dirname(current);
-    if (parent === current) break;
+    if (parent === current || parent === home) break;
     if (depth >= maxAncestorDepth) {
-      hitDepthCap = projectContainsCwd;
+      hitDepthCap = true;
       break;
     }
     current = parent;
-    depth += 1;
   }
 
-  if (repoRoot !== null) {
-    return { ancestors: walked, workspaceRoot: repoRoot, hitDepthCap: false };
-  }
-  if (reachedProjectRoot && projectRoot !== null) {
-    return { ancestors: walked, workspaceRoot: projectRoot, hitDepthCap: false };
-  }
-  if (projectContainsCwd && projectRoot !== null) {
-    return { ancestors: walked, workspaceRoot: projectRoot, hitDepthCap };
-  }
   return {
-    ancestors: [{ dir: cwd, depth: 0 }],
-    workspaceRoot: cwd,
-    hitDepthCap: false,
+    ancestors: walked.filter(({ dir }) => isWithinRoot(path, dir, fallbackRoot)),
+    workspaceRoot: fallbackRoot,
+    hitDepthCap,
   };
 }
 

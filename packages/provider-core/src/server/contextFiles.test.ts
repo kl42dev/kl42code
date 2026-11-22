@@ -48,7 +48,7 @@ function spyOnFilesystem<K extends "lstat" | "open" | "opendir">(method: K) {
 
 describe("resolveContextFiles", () => {
   it.effect(
-    "walks ancestors up to repository root, includes user and system scopes, and applies precedence order",
+    "walks past a nested project registration to the repository root in precedence order",
     () =>
       withTempFixture((root) =>
         Effect.gen(function* () {
@@ -86,14 +86,16 @@ describe("resolveContextFiles", () => {
             sizeLimit: { kind: "none" },
           };
 
-          const result = yield* resolveContextFiles({
+          const list = resolveContextFiles({
             cwd: sub,
+            projectRoot: sub,
             homeDirectory: home,
             platform: yield* HostProcess.Platform,
             declaration,
             systemRoots: [systemRoot],
             includeHostEntries: true,
           });
+          const result = yield* list;
 
           expect(result.ruleUnknown).toBe(false);
           expect(result.truncated).toBe(false);
@@ -139,6 +141,10 @@ describe("resolveContextFiles", () => {
               ruleUnknown: false,
             },
           ]);
+
+          yield* Effect.promise(() => NodeFSP.rmdir(NodePath.join(repo, ".git")));
+          const noRepository = yield* list;
+          expect(noRepository.files.map((file) => file.scope)).toEqual(["system", "user", "cwd"]);
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
   );
