@@ -42,7 +42,9 @@ import {
 } from "../../lib/modelOptions";
 import { scopedProjectKey } from "../../lib/scopedEntities";
 import { useAtomValue } from "@effect/atom-react";
+import { AsyncResult } from "effect/reactivity";
 import { appAtomRegistry } from "../../state/atom-registry";
+import { mobilePreferencesAtom, saveMobilePreferences } from "../../state/preferences";
 import { resolveProviderInteractionMode } from "../../state/thread-outbox-model";
 import { projectEnvironment } from "../../state/projects";
 import { useLinkedEnvironments } from "../../state/peerLinks";
@@ -81,6 +83,7 @@ import {
 import { availableScratchWorkspaceRoot } from "@t3tools/client-runtime/operations/projects";
 import {
   isAtomCommandInterrupted,
+  runAtomCommand,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
@@ -370,6 +373,10 @@ export function NewTaskFlowProvider(
 
   const linkedEnvironments = useLinkedEnvironments(selectedProject?.environmentId ?? null);
   const storedStickyModelSelection = useStickyComposerModelSelection();
+  const preferencesResult = useAtomValue(mobilePreferencesAtom);
+  const storedChatDefaultModelSelection = AsyncResult.isSuccess(preferencesResult)
+    ? (preferencesResult.value.chatDefaultModelSelection ?? null)
+    : null;
   const modelSelectionNow = useNowMinuteMs();
   const projectDefaults = useNewTaskProjectDefaults(selectedProject);
   const isScratchDraft = projectDefaults.isScratch;
@@ -470,33 +477,47 @@ export function NewTaskFlowProvider(
     selectedProjectDraft.modelSelection ?? null,
     selectedProject?.id ?? null,
   );
-  const projectDefaultModelSelection = resolveDefaultableModelSelection(
-    selectedEnvironmentServerConfig,
-    projectSettings.settings.defaultModelSelection,
-    selectedProject?.id ?? null,
-  );
+  const projectDefaultModelSelection = isScratchDraft
+    ? null
+    : resolveDefaultableModelSelection(
+        selectedEnvironmentServerConfig,
+        projectSettings.settings.defaultModelSelection,
+        selectedProject?.id ?? null,
+      );
   const stickyModelSelection = resolveDefaultableModelSelection(
     selectedEnvironmentServerConfig,
-    storedStickyModelSelection,
+    isScratchDraft ? storedChatDefaultModelSelection : storedStickyModelSelection,
     selectedProject?.id ?? null,
   );
+  const scratchFallbackDefaultSelection = isScratchDraft
+    ? resolveDefaultableModelSelection(
+        selectedEnvironmentServerConfig,
+        projectSettings.settings.defaultModelSelection,
+        selectedProject?.id ?? null,
+      )
+    : null;
   const modelOptions = buildModelOptions(
     selectedEnvironmentServerConfig,
-    draftModelSelection ?? projectDefaultModelSelection ?? stickyModelSelection,
+    draftModelSelection ??
+      projectDefaultModelSelection ??
+      stickyModelSelection ??
+      scratchFallbackDefaultSelection,
     undefined,
     selectedProject?.id ?? null,
   );
 
   const selectedDefaultModel = resolveNewTaskModelSelection({
     draftSelection: draftModelSelection,
-    projectDefaultSelection: projectDefaultModelSelection,
+    projectDefaultSelection: isScratchDraft
+      ? (stickyModelSelection ?? scratchFallbackDefaultSelection)
+      : projectDefaultModelSelection,
     stickySelection: stickyModelSelection,
     modelOptions,
   });
   const selectedModel = resolveNewThreadModelSelection({
     defaultSelection: selectedDefaultModel,
     explicitSelection:
-      draftModelSelection ?? (projectDefaultModelSelection ? null : stickyModelSelection),
+      draftModelSelection ?? (projectDefaultModelSelection ? null : (stickyModelSelection ?? null)),
     fallbackSelection: selectedEnvironmentServerConfig?.settings.fallbackModelSelection ?? null,
     providers: selectedEnvironmentServerConfig?.providers ?? [],
     ...(selectedEnvironmentServerConfig
@@ -539,7 +560,13 @@ export function NewTaskFlowProvider(
       options ? { ...option.selection, options } : option.selection,
     );
     updateComposerDraftSettings(selectedProjectDraftKey, { modelSelection: selection });
-    setStickyComposerModelSelection(selection);
+    if (isScratchDraft) {
+      void runAtomCommand(appAtomRegistry, saveMobilePreferences, {
+        chatDefaultModelSelection: selection,
+      });
+    } else {
+      setStickyComposerModelSelection(selection);
+    }
   };
   const setSelectedModelOptions = (options: ReadonlyArray<ProviderOptionSelection> | undefined) => {
     if (!selectedModel || !selectedProjectDraftKey) {
@@ -555,7 +582,13 @@ export function NewTaskFlowProvider(
     updateComposerDraftSettings(selectedProjectDraftKey, {
       modelSelection: nextSelection,
     });
-    setStickyComposerModelSelection(nextSelection);
+    if (isScratchDraft) {
+      void runAtomCommand(appAtomRegistry, saveMobilePreferences, {
+        chatDefaultModelSelection: nextSelection,
+      });
+    } else {
+      setStickyComposerModelSelection(nextSelection);
+    }
   };
 
   const providerGroups = groupByProvider(modelOptions);

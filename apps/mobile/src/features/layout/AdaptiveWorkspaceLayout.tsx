@@ -58,6 +58,7 @@ import type { ThreadListFilters } from "../../persistence/mobile-preferences";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { useProjects } from "../../state/entities";
 import { environmentThreadShells } from "../../state/threads";
+import { triggerMobileNewChat } from "../home/useChatMode";
 import { withKnownPullRequestSummary } from "../../state/use-thread-pr";
 import { mobilePreferencesAtom } from "../../state/preferences";
 import { savedConnectionsByIdAtom } from "../../state/use-remote-environment-registry";
@@ -611,6 +612,10 @@ function AdaptiveWorkspaceLayoutContent(
         : undefined;
     const preferences = appAtomRegistry.get(mobilePreferencesAtom);
     const saved = AsyncResult.isSuccess(preferences) ? preferences.value : undefined;
+    if (saved?.sidebarMode === "chat") {
+      triggerMobileNewChat(handleSelectThreadRoute);
+      return;
+    }
     // Resolve the thread list's filter as useHomeListOptions does: a removed connection's filter reads as all.
     const listFilters = saved?.threadListFilters;
     const listEnvironmentId =

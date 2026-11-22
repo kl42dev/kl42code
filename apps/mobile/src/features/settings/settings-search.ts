@@ -20,6 +20,8 @@ const SETTINGS_SEARCH_TERMS = {
     msg("pair", { $context: "settings search keyword" }),
     msg("add environment", { $context: "settings search keyword" }),
     msg("remote", { $context: "settings search keyword" }),
+    msg("offer chat", { $context: "settings search keyword" }),
+    msg("chat mode", { $context: "settings search keyword" }),
     "tailscale",
   ],
   SettingsWsConnect: [
@@ -143,6 +145,9 @@ const SETTINGS_SEARCH_TERMS = {
     msg("queue", { $context: "settings search keyword" }),
     msg("steer", { $context: "settings search keyword" }),
     msg("while the agent is running", { $context: "settings search keyword" }),
+    msg("chat mode", { $context: "settings search keyword" }),
+    msg("primary chat environment", { $context: "settings search keyword" }),
+    msg("offer chat", { $context: "settings search keyword" }),
   ],
   SettingsArchive: [
     msg("archive", { $context: "settings search keyword" }),

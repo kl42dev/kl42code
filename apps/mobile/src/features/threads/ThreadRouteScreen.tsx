@@ -376,7 +376,10 @@ function ThreadRouteContent(
     selectedThreadProject,
     selectedEnvironmentConnection,
   } = useThreadSelection();
-  useRememberThreadProject(selectedThreadProject);
+  useRememberThreadProject(
+    selectedThreadProject,
+    selectedThread ? scopedThreadKey(selectedThread.environmentId, selectedThread.id) : null,
+  );
   const canOperateThread = useEnvironmentScope(
     selectedThread?.environmentId ?? null,
     AuthOrchestrationOperateScope,

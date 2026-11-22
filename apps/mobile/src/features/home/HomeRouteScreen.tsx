@@ -7,6 +7,7 @@ import { useMemo, useState } from "react";
 import { Platform } from "react-native";
 import { useGT, useMessages } from "gt-react-native";
 
+import { shouldHideScratchProjectInCodeView } from "@t3tools/client-runtime/state/chat-mode";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import { pickableProjectGroups } from "@t3tools/client-runtime/state/project-grouping";
 
@@ -41,6 +42,11 @@ import { useSelectWorkspaceDetail } from "../layout/workspace/useSelectWorkspace
 import { WorkspaceListEmptyDetail } from "../layout/workspace/WorkspaceListEmptyDetail";
 import { WorkspaceListHeader } from "../layout/workspace/WorkspaceListHeader";
 import { buildHomeListFilterMenuItems, homeListFilterEnvironments } from "./home-list-filter-menu";
+import {
+  triggerMobileNewChat,
+  useMobileChatEnvironments,
+  useMobileSidebarMode,
+} from "./useChatMode";
 
 export function HomeRouteScreen() {
   const gt = useGT();
@@ -109,6 +115,22 @@ export function HomeRouteScreen() {
   const pendingTasks = usePendingNewTasks();
   const { openPendingTask, confirmDeletePendingTask } =
     usePendingTaskListActions(selectThreadRoute);
+  const [sidebarMode, setSidebarMode] = useMobileSidebarMode();
+  const chatEnvironments = useMobileChatEnvironments();
+  const isChatMode = sidebarMode === "chat";
+  const codeProjects = useMemo(
+    () =>
+      projects.filter(
+        (project) =>
+          !shouldHideScratchProjectInCodeView(project, chatEnvironments.classificationContext),
+      ),
+    [chatEnvironments.classificationContext, projects],
+  );
+  const startNewChat = () => {
+    triggerMobileNewChat(selectThreadRoute, chatEnvironments.resolution);
+  };
+  const primaryStartAction = isChatMode ? startNewChat : startNewTask;
+
   const environments = homeListFilterEnvironments(workspaceEnvironments);
   const availableEnvironmentIds = useMemo(
     () => new Set(environments.map((environment) => environment.environmentId)),
@@ -124,13 +146,13 @@ export function HomeRouteScreen() {
     () =>
       buildHomeProjectScopes(
         {
-          projects,
+          projects: codeProjects,
           environmentId: selectedEnvironmentId,
           projectGroupingMode: listOptions.projectGroupingMode,
         },
         m,
       ),
-    [listOptions.projectGroupingMode, projects, selectedEnvironmentId, m],
+    [listOptions.projectGroupingMode, codeProjects, selectedEnvironmentId, m],
   );
   const projectFilterOptions = useMemo(
     () =>
@@ -148,20 +170,20 @@ export function HomeRouteScreen() {
     [projectScopes, threads],
   );
   const selectedProjectKey =
-    resolveHomeProjectFilterScope(projectScopes, projects, listOptions)?.key ?? null;
+    resolveHomeProjectFilterScope(projectScopes, codeProjects, listOptions)?.key ?? null;
 
   if (layout.usesSplitView && !nativePrimaryColumn) {
     return (
       <WorkspaceListEmptyDetail
         hasConnections={catalogState.hasConnections}
         onAddConnection={() => openSettings(navigation, "SettingsEnvironmentNew")}
-        onStartNewTask={startNewTask}
+        onStartNewTask={primaryStartAction}
       />
     );
   }
 
   return (
-    <AndroidHomeFabLayout onStartNewTask={startNewTask}>
+    <AndroidHomeFabLayout onStartNewTask={primaryStartAction}>
       <>
         <WorkspaceListHeader
           accessibilityLabel={gt("T3 Code, Threads")}
@@ -170,26 +192,34 @@ export function HomeRouteScreen() {
             value: searchQuery,
             onChangeText: setSearchQuery,
             placeholder: gt("Search", { $context: "search field placeholder" }),
-            accessibilityLabel: gt("Search threads"),
+            accessibilityLabel: isChatMode ? gt("Search chats") : gt("Search threads"),
           }}
           filter={{
-            customized: selectedEnvironmentId !== null || selectedProjectKey !== null,
-            items: buildHomeListFilterMenuItems(
-              {
-                environments,
-                projects: projectFilterOptions,
-                selectedEnvironmentId,
-                selectedProjectKey,
-                onEnvironmentChange: setSelectedEnvironmentId,
-                onProjectChange: setSelectedProjectKey,
-              },
-              m,
-            ),
+            customized:
+              !isChatMode && (selectedEnvironmentId !== null || selectedProjectKey !== null),
+            items: isChatMode
+              ? []
+              : buildHomeListFilterMenuItems(
+                  {
+                    environments,
+                    projects: projectFilterOptions,
+                    selectedEnvironmentId,
+                    selectedProjectKey,
+                    onEnvironmentChange: setSelectedEnvironmentId,
+                    onProjectChange: setSelectedProjectKey,
+                  },
+                  m,
+                ),
           }}
         />
 
         <HomeScreen
           catalogState={catalogState}
+          sidebarMode={sidebarMode}
+          onSidebarModeChange={setSidebarMode}
+          chatEnvironments={chatEnvironments}
+          onStartNewChat={startNewChat}
+          onOpenChatSettings={() => openSettings(navigation, "SettingsFollowUp")}
           environments={environments}
           onAddConnection={() => openSettings(navigation, "SettingsEnvironmentNew")}
           onArchiveThread={archiveThread}

@@ -11,6 +11,7 @@ import {
   IssueInvolvement,
   IssueListSort,
   IssueListState,
+  ModelSelection,
   PullRequestInvolvement,
   PullRequestListFilters,
   PullRequestListState,
@@ -21,6 +22,7 @@ import {
 import {
   SidebarGroup,
   SidebarGroupAssignments,
+  type SidebarMode,
   ToolCallVisibility,
 } from "@t3tools/contracts/settings";
 import type { AndroidNavigationStyle } from "../lib/androidNavigationStyle";
@@ -191,6 +193,9 @@ export interface Preferences {
   readonly threadListSnoozedShelfExpanded?: boolean;
   readonly threadListWorkingShelfExpanded?: boolean;
   readonly threadListFilters?: ThreadListFilters;
+  readonly sidebarMode?: SidebarMode;
+  readonly primaryChatEnvironmentId?: EnvironmentId | null;
+  readonly chatDefaultModelSelection?: ModelSelection | null;
   readonly pullRequestListFilters?: PullRequestListPreferences;
   readonly workspaceSelections?: WorkspaceSelections;
   readonly pullRequestSavedViews?: ReadonlyArray<PullRequestSavedView>;
@@ -240,6 +245,8 @@ const isToolCallVisibility = Schema.is(ToolCallVisibility);
 const isSidebarGroup = Schema.is(SidebarGroup);
 const isSidebarGroupAssignments = Schema.is(SidebarGroupAssignments);
 const isPullRequestMergeMethod = Schema.is(PullRequestMergeMethod);
+const isEnvironmentId = Schema.is(EnvironmentId);
+const isModelSelection = Schema.is(ModelSelection);
 
 function sanitizePreferences(parsed: Preferences): Preferences {
   const preferences: {
@@ -284,6 +291,9 @@ function sanitizePreferences(parsed: Preferences): Preferences {
     threadListSnoozedShelfExpanded?: boolean;
     threadListWorkingShelfExpanded?: boolean;
     threadListFilters?: ThreadListFilters;
+    sidebarMode?: SidebarMode;
+    primaryChatEnvironmentId?: EnvironmentId | null;
+    chatDefaultModelSelection?: ModelSelection | null;
     pullRequestListFilters?: PullRequestListPreferences;
     workspaceSelections?: WorkspaceSelections;
     pullRequestSavedViews?: ReadonlyArray<PullRequestSavedView>;
@@ -454,6 +464,21 @@ function sanitizePreferences(parsed: Preferences): Preferences {
   }
   if (isThreadListFilters(parsed.threadListFilters)) {
     preferences.threadListFilters = parsed.threadListFilters;
+  }
+  if (parsed.sidebarMode === "code" || parsed.sidebarMode === "chat") {
+    preferences.sidebarMode = parsed.sidebarMode;
+  }
+  if (
+    parsed.primaryChatEnvironmentId === null ||
+    isEnvironmentId(parsed.primaryChatEnvironmentId)
+  ) {
+    preferences.primaryChatEnvironmentId = parsed.primaryChatEnvironmentId;
+  }
+  if (
+    parsed.chatDefaultModelSelection === null ||
+    isModelSelection(parsed.chatDefaultModelSelection)
+  ) {
+    preferences.chatDefaultModelSelection = parsed.chatDefaultModelSelection;
   }
   if (isPullRequestListPreferences(parsed.pullRequestListFilters)) {
     preferences.pullRequestListFilters = parsed.pullRequestListFilters;

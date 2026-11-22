@@ -1,4 +1,4 @@
-import { useGT, useMessages } from "gt-react-native";
+import { useGT, useLocale, useMessages } from "gt-react-native";
 
 import { useContentTopInset } from "../../components/ui/useBarInset";
 import { usePaneRole } from "../../components/ui/Pane";
@@ -11,12 +11,23 @@ import type { LegendListRef } from "@legendapp/list/react-native";
 import { AnimatedLegendList } from "@legendapp/list/reanimated";
 import { THREAD_LIST_ROW_LAYOUT } from "../threads/threadListAnimations";
 import {
+  filterChatViewThreads,
+  isCodeViewThread,
+  shouldHideScratchProjectInCodeView,
+} from "@t3tools/client-runtime/state/chat-mode";
+import type { OlderSettledScope } from "@t3tools/client-runtime/state/threads";
+import {
   type EnvironmentProject,
   type EnvironmentThreadShell,
 } from "@t3tools/client-runtime/state/shell";
 import { pickableProjectGroups } from "@t3tools/client-runtime/state/project-grouping";
 import { threadSearchMatchKey } from "@t3tools/client-runtime/state/thread-search";
-import { type EnvironmentId, type SidebarProjectGroupingMode } from "@t3tools/contracts";
+import {
+  type EnvironmentId,
+  type ProjectId,
+  type SidebarMode,
+  type SidebarProjectGroupingMode,
+} from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
 import {
   use,
@@ -78,6 +89,7 @@ import { useQueuedThreadKeys } from "../../state/use-thread-outbox";
 import {
   ThreadListV2PendingRow,
   ThreadListV2Row,
+  ThreadListV2SectionDivider,
   ThreadListV2SettledShelfHeader,
   ThreadListV2ShowMoreRow,
   ThreadListV2SnoozedShelfHeader,
@@ -88,12 +100,16 @@ import { useThreadRowProviderInstanceResolver } from "../threads/thread-provider
 import { useOpenThreadPullRequests } from "../threads/use-open-thread-pull-requests";
 import type { ThreadPrPresentation } from "../../state/thread-pr-presentation";
 import {
+  buildChatThreadListV2Items,
   threadListV2ListItemsAreEqual,
   THREAD_LIST_V2_SETTLED_INITIAL_COUNT,
   THREAD_LIST_V2_SETTLED_PAGE_COUNT,
   type ThreadListV2ListItem,
 } from "../threads/threadListV2";
+import { useOlderSettledShelf } from "../../state/olderSettledShelf";
 import { useThreadListV2ShelfPreferences } from "../threads/use-thread-list-v2-shelf-preferences";
+import { HomeChatHeader } from "./HomeChatHeader";
+import type { useMobileChatEnvironments } from "./useChatMode";
 import type { HomeListFilterMenuEnvironment } from "./home-list-filter-menu";
 import {
   buildHomeProjectScopes,
@@ -113,6 +129,11 @@ import { I18nProvider } from "../../i18n/I18nProvider";
 interface HomeScreenProps {
   /** Whether this list is the one on screen; see `useHomeRouteVisible`. */
   readonly visible: boolean;
+  readonly sidebarMode: SidebarMode;
+  readonly onSidebarModeChange: (mode: SidebarMode) => void;
+  readonly chatEnvironments: ReturnType<typeof useMobileChatEnvironments>;
+  readonly onStartNewChat: () => void;
+  readonly onOpenChatSettings: () => void;
   readonly projects: ReadonlyArray<EnvironmentProject>;
   readonly threads: ReadonlyArray<EnvironmentThreadShell>;
   readonly pendingTasks: ReadonlyArray<PendingNewTask>;
@@ -208,7 +229,10 @@ export function HomeScreen(props: HomeScreenProps) {
 
 function HomeThreadList(props: HomeScreenProps) {
   const gt = useGT();
+  const locale = useLocale();
   const m = useMessages();
+  const isChatMode = props.sidebarMode === "chat";
+  const chatClassificationContext = props.chatEnvironments.classificationContext;
   const usesNativeWorkspaceColumns = useNativeWorkspaceColumnsSupported();
   const workspace = useWorkspaceTabs();
   const [initialScrollOffset] = useState(() => workspace?.getScrollOffset("threads") ?? 0);
@@ -335,17 +359,39 @@ function HomeThreadList(props: HomeScreenProps) {
   });
 
   const { projects, selectedEnvironmentId, projectGroupingMode } = props;
+  const codeProjects = useMemo(
+    () =>
+      projects.filter(
+        (project) => !shouldHideScratchProjectInCodeView(project, chatClassificationContext),
+      ),
+    [chatClassificationContext, projects],
+  );
+  const codeThreads = useMemo(
+    () => props.threads.filter((thread) => isCodeViewThread(thread, chatClassificationContext)),
+    [chatClassificationContext, props.threads],
+  );
+  const chatThreads = useMemo(
+    () => filterChatViewThreads(props.threads, chatClassificationContext),
+    [chatClassificationContext, props.threads],
+  );
+  const chatScratchProjects = useMemo(
+    () =>
+      projects.filter((project) =>
+        shouldHideScratchProjectInCodeView(project, chatClassificationContext),
+      ),
+    [chatClassificationContext, projects],
+  );
   const projectScopes = useMemo(
     () =>
       buildHomeProjectScopes(
         {
-          projects,
+          projects: codeProjects,
           environmentId: selectedEnvironmentId,
           projectGroupingMode,
         },
         m,
       ),
-    [projects, selectedEnvironmentId, projectGroupingMode, m],
+    [codeProjects, selectedEnvironmentId, projectGroupingMode, m],
   );
   const hasSearchQuery = props.searchQuery.trim().length > 0;
   const projectByKey = (() => {
@@ -365,11 +411,18 @@ function HomeThreadList(props: HomeScreenProps) {
   const threadSearch = useThreadSearch(
     searchEnvironmentIds,
     props.searchQuery,
-    v2ScopedProjectGroup === null
-      ? {}
-      : { projectIds: v2ScopedProjectGroup.projectRefs.map((ref) => ref.projectId) },
+    isChatMode
+      ? chatScratchProjects.length === 0
+        ? {}
+        : { projectIds: chatScratchProjects.map((project) => project.id) }
+      : v2ScopedProjectGroup === null
+        ? {}
+        : { projectIds: v2ScopedProjectGroup.projectRefs.map((ref) => ref.projectId) },
   );
-  const threadSearchMatchByKey = useThreadListSearchMatches(props.threads, threadSearch);
+  const threadSearchMatchByKey = useThreadListSearchMatches(
+    isChatMode ? chatThreads : codeThreads,
+    threadSearch,
+  );
   const v2ProjectTitleByProjectKey = new Map(
     projectScopes.flatMap((scope) =>
       scope.projectRefs.map(
@@ -430,11 +483,11 @@ function HomeThreadList(props: HomeScreenProps) {
   const sidebarProjectScopes = useAtomValue(mobileSidebarProjectScopesAtom);
   const {
     layout: threadListV2Layout,
-    items: threadListV2Items,
-    contentOnlyThreadKeys,
+    items: codeListItems,
+    contentOnlyThreadKeys: codeContentOnlyThreadKeys,
     olderSettledShelf,
   } = useThreadListV2({
-    threads: props.threads,
+    threads: codeThreads,
     pendingTasks: props.pendingTasks,
     environmentId: props.selectedEnvironmentId,
     projectRefs: v2ScopedProjectGroup === null ? null : v2ScopedProjectGroup.projectRefs,
@@ -457,6 +510,56 @@ function HomeThreadList(props: HomeScreenProps) {
     sidebarGroups: sidebarGroups.listGroups,
     collapsedSidebarGroupIds: sidebarGroups.collapsedIds,
   });
+  const chatOlderSettledScopes = useMemo((): ReadonlyArray<OlderSettledScope> => {
+    const byEnv = new Map<EnvironmentId, ProjectId[]>();
+    for (const project of chatScratchProjects) {
+      if (!settlementEnvironmentIds.has(project.environmentId)) continue;
+      const list = byEnv.get(project.environmentId);
+      if (list) list.push(project.id);
+      else byEnv.set(project.environmentId, [project.id]);
+    }
+    return [...byEnv.entries()].map(([environmentId, projectIds]) => ({
+      environmentId,
+      projectIds,
+    }));
+  }, [chatScratchProjects, settlementEnvironmentIds]);
+  useOlderSettledShelf({
+    scopes: chatOlderSettledScopes,
+    expanded: isChatMode,
+    visibleCount: hasSearchQuery ? 0 : 200,
+  });
+  const chatList = useMemo(
+    () =>
+      isChatMode
+        ? buildChatThreadListV2Items(
+            {
+              threads: chatThreads,
+              now,
+              locale,
+              searchQuery: props.searchQuery,
+              matchedThreadKeys: new Set(threadSearchMatchByKey.keys()),
+              queuedThreadKeys,
+              snoozeEnvironmentIds,
+            },
+            m,
+          )
+        : null,
+    [
+      chatThreads,
+      isChatMode,
+      locale,
+      m,
+      now,
+      props.searchQuery,
+      queuedThreadKeys,
+      snoozeEnvironmentIds,
+      threadSearchMatchByKey,
+    ],
+  );
+  const threadListV2Items = isChatMode ? (chatList?.items ?? []) : codeListItems;
+  const contentOnlyThreadKeys = isChatMode
+    ? (chatList?.contentOnlyThreadKeys ?? codeContentOnlyThreadKeys)
+    : codeContentOnlyThreadKeys;
   // Called as `props.onSelectThread(...)`, the compiler would cache this handler on the whole
   // props object, which is new on every render of Home's parent.
   const { onSelectThread } = props;
@@ -484,6 +587,14 @@ function HomeThreadList(props: HomeScreenProps) {
   }, [activateVisibleRows, swipeEnabled, threadListV2Items]);
 
   const renderV2Item = ({ item }: { readonly item: ThreadListV2ListItem }) => {
+    if (item.type === "v2-date-header") {
+      return (
+        <ThreadListV2SectionDivider
+          label={item.label}
+          pane={sidebarSurface ? "sidebar" : "screen"}
+        />
+      );
+    }
     if (item.type === "v2-pending") {
       const pendingScopeKey = scopedProjectKey(
         item.pendingTask.environmentId,
@@ -583,7 +694,11 @@ function HomeThreadList(props: HomeScreenProps) {
         providerInstance={resolveProviderInstance(thread)}
         providers={providersByEnvironmentId.get(thread.environmentId)}
         environmentLabel={
-          Object.keys(props.savedConnectionsById).length > 1
+          (
+            isChatMode
+              ? props.chatEnvironments.showEnvironmentBadge
+              : Object.keys(props.savedConnectionsById).length > 1
+          )
             ? (props.savedConnectionsById[thread.environmentId]?.environmentLabel ?? null)
             : null
         }
@@ -641,17 +756,20 @@ function HomeThreadList(props: HomeScreenProps) {
   // extraData changes invalidate every visible row; put the minute clock on items to limit updates.
   const v2ExtraData = {
     activeNewTask,
+    isChatMode,
     projectByKey,
     projectTitleByProjectKey: v2ProjectTitleByProjectKey,
     listEnvironments,
     savedConnectionsById: props.savedConnectionsById,
     searchQuery: props.searchQuery,
     selectedThreadKey,
+    showChatEnvironmentBadge: props.chatEnvironments.showEnvironmentBadge,
     threadSearchMatchByKey,
     workingShelfEnabled,
   };
 
   const hasThreadList =
+    props.catalogState.hasConnections ||
     sidebarGroups.listGroups !== null ||
     props.threads.some((thread) => thread.archivedAt === null) ||
     props.pendingTasks.length > 0 ||
@@ -722,14 +840,24 @@ function HomeThreadList(props: HomeScreenProps) {
   const v2ListHeader = (
     <>
       {listHeader}
-      {Platform.OS === "ios" && workspace ? (
+      <HomeChatHeader
+        mode={props.sidebarMode}
+        onModeChange={props.onSidebarModeChange}
+        primaryChatEnvironmentId={props.chatEnvironments.primaryChatEnvironmentId}
+        selectableEnvironments={props.chatEnvironments.selectable}
+        resolution={props.chatEnvironments.resolution}
+        onSelectPrimaryEnvironment={props.chatEnvironments.setPrimaryChatEnvironmentId}
+        onOpenChatSettings={props.onOpenChatSettings}
+        onStartNewChat={props.onStartNewChat}
+      />
+      {!isChatMode && Platform.OS === "ios" && workspace ? (
         <ThreadListFilters
           gutter={sidebarSurface ? 8 : 0}
           environments={props.environments}
           projects={pickableProjectGroups(
             sortHomeProjectScopes({
               scopes: projectScopes,
-              threads: props.threads,
+              threads: codeThreads,
               pendingTasks: [],
               projectSortOrder: "updated_at",
             }),
@@ -745,6 +873,17 @@ function HomeThreadList(props: HomeScreenProps) {
       ) : null}
     </>
   );
+
+  const chatEmptyDetail =
+    props.chatEnvironments.resolution.status === "ready"
+      ? gt("Start a new chat on {environment}.", {
+          environment: props.chatEnvironments.resolution.primary.label,
+        })
+      : props.chatEnvironments.resolution.status === "primary-offline"
+        ? gt("{environment} is offline. Tap New chat to choose another connected environment.", {
+            environment: props.chatEnvironments.resolution.primary.label,
+          })
+        : gt("Connect an environment with Offer Chat enabled in Settings to start a chat.");
 
   const v2ListEmpty =
     hasSearchQuery && threadSearch.isPending ? (
@@ -764,7 +903,17 @@ function HomeThreadList(props: HomeScreenProps) {
     ) : hasSearchQuery ? (
       <EmptyState
         title={gt("No results")}
-        detail={gt('No threads matching "{query}".', { query: props.searchQuery })}
+        detail={
+          isChatMode
+            ? gt('No chats matching "{query}".', { query: props.searchQuery })
+            : gt('No threads matching "{query}".', { query: props.searchQuery })
+        }
+        variant={Platform.OS === "android" ? "plain" : undefined}
+      />
+    ) : isChatMode ? (
+      <EmptyState
+        title={gt("No chats yet")}
+        detail={chatEmptyDetail}
         variant={Platform.OS === "android" ? "plain" : undefined}
       />
     ) : v2ScopedProjectGroup !== null ? (
@@ -791,10 +940,15 @@ function HomeThreadList(props: HomeScreenProps) {
     return (
       <ScreenContent surface="screen">
         <View
-          className="flex-1 items-center justify-center px-4"
-          style={{ paddingBottom: insets.bottom }}
+          className="flex-1"
+          style={{
+            paddingLeft: androidListGutter,
+            paddingRight: androidListGutter,
+            paddingBottom: insets.bottom,
+          }}
         >
-          {v2ListEmpty}
+          {v2ListHeader}
+          <View className="flex-1 items-center justify-center px-4">{v2ListEmpty}</View>
         </View>
       </ScreenContent>
     );
@@ -830,7 +984,9 @@ function HomeThreadList(props: HomeScreenProps) {
                 // Lifted above the rows so an iOS filter menu's dismissal morph is not covered.
                 ListHeaderComponentStyle={{ zIndex: 1 }}
                 ListFooterComponent={
-                  settledShelfExpanded && threadListV2Layout.hiddenSettledCount > 0 ? (
+                  !isChatMode &&
+                  settledShelfExpanded &&
+                  threadListV2Layout.hiddenSettledCount > 0 ? (
                     <ThreadListV2ShowMoreRow
                       hiddenCount={threadListV2Layout.hiddenSettledCount}
                       {...(olderSettledShelf.loading

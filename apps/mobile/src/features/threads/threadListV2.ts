@@ -13,6 +13,7 @@ import {
   hasUnseenRunFailure,
   type SnoozePreset,
 } from "@t3tools/client-runtime/state/thread-settled";
+import { groupChatThreadsByDate } from "@t3tools/client-runtime/state/chat-mode";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import { resolveThreadProviderStack } from "@t3tools/client-runtime/state/models";
 import {
@@ -514,7 +515,14 @@ export interface ThreadListV2SettledShelfListItem {
   readonly disabled: boolean;
 }
 
+export interface ThreadListV2DateHeaderListItem {
+  readonly type: "v2-date-header";
+  readonly key: string;
+  readonly label: string;
+}
+
 export type ThreadListV2ListItem =
+  | ThreadListV2DateHeaderListItem
   | ThreadListV2GroupListItem
   | ThreadListV2ThreadListItem
   | ThreadListV2PendingListItem
@@ -526,6 +534,7 @@ export function isThreadListV2ListItem(value: {
   readonly type: string;
 }): value is ThreadListV2ListItem {
   return (
+    value.type === "v2-date-header" ||
     value.type === "v2-group" ||
     value.type === "v2-thread" ||
     value.type === "v2-pending" ||
@@ -541,6 +550,12 @@ export function threadListV2ListItemsAreEqual(
   item: ThreadListV2ListItem,
 ): boolean {
   switch (item.type) {
+    case "v2-date-header":
+      return (
+        previous.type === "v2-date-header" &&
+        previous.key === item.key &&
+        previous.label === item.label
+      );
     case "v2-group":
       return (
         previous.type === "v2-group" &&
@@ -1130,4 +1145,93 @@ export function buildThreadListV2Items(input: {
     nextSnoozeWakeAt,
     contentOnlyThreadKeys,
   };
+}
+
+export function buildChatThreadListV2Items(
+  input: {
+    readonly threads: ReadonlyArray<EnvironmentThreadShell>;
+    readonly now: string;
+    readonly locale?: string;
+    readonly searchQuery: string;
+    readonly matchedThreadKeys?: ReadonlySet<string>;
+    readonly queuedThreadKeys?: ReadonlySet<string>;
+    readonly snoozeEnvironmentIds?: ReadonlySet<EnvironmentId>;
+  },
+  resolve: MessageResolver = m,
+): {
+  readonly items: ReadonlyArray<ThreadListV2ListItem>;
+  readonly contentOnlyThreadKeys: ReadonlySet<string>;
+} {
+  const query = foldSearchQuery(input.searchQuery);
+  const nowDate = new Date(input.now);
+  const nowMs = Number.isNaN(nowDate.getTime()) ? 0 : nowDate.getTime();
+  const contentOnlyThreadKeys = new Set<string>();
+  const matchingThreads =
+    query.length > 0
+      ? (() => {
+          const ranked = rankSearchItems(input.threads, (thread, options) =>
+            scoreThreadSearch(query, threadSearchSubject(thread, null), nowMs, {
+              ...options,
+              picks: false,
+            }),
+          ).map(({ item }) => item);
+          const rankedSet = new Set(ranked);
+          const threadByKey = new Map(
+            input.threads.map((thread) => [
+              threadSearchMatchKey({ environmentId: thread.environmentId, threadId: thread.id }),
+              thread,
+            ]),
+          );
+          const contentOnly: EnvironmentThreadShell[] = [];
+          for (const key of input.matchedThreadKeys ?? []) {
+            const thread = threadByKey.get(key);
+            if (thread && !rankedSet.has(thread)) {
+              contentOnlyThreadKeys.add(key);
+              contentOnly.push(thread);
+            }
+          }
+          return [...ranked, ...contentOnly];
+        })()
+      : input.threads;
+
+  const groups = groupChatThreadsByDate(matchingThreads, nowDate, {
+    ...(input.locale !== undefined ? { locale: input.locale } : {}),
+    resolve,
+  });
+  const snoozePresetMinute = `${input.now.slice(0, 16)}:00.000Z`;
+  const listItems: ThreadListV2ListItem[] = [];
+  for (const group of groups) {
+    listItems.push({
+      type: "v2-date-header",
+      key: `v2-date:${group.key}`,
+      label: group.label,
+    });
+    group.threads.forEach((thread, index) => {
+      const hasQueuedMessages =
+        input.queuedThreadKeys?.has(`${thread.environmentId}:${thread.id}`) === true;
+      const item: ThreadListV2Item = {
+        thread,
+        variant: "card",
+        snoozed: false,
+        pinned: thread.pinnedAt != null,
+        wokeAt: null,
+        isLast: index === group.threads.length - 1,
+      };
+      listItems.push({
+        type: "v2-thread",
+        key: `${thread.environmentId}:${thread.id}`,
+        item,
+        showTrailingDivider: index < group.threads.length - 1,
+        snoozePresetMinute: input.snoozeEnvironmentIds?.has(thread.environmentId)
+          ? snoozePresetMinute
+          : undefined,
+        snoozeWakeLabelText: undefined,
+        timeLabel: resolveThreadListV2ItemTimeLabel(item, false, resolve),
+        hasQueuedMessages,
+        canMoveUp: false,
+        canMoveDown: false,
+      });
+    });
+  }
+  return { items: listItems, contentOnlyThreadKeys };
 }
