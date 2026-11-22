@@ -7,6 +7,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import type { ProviderInstanceId } from "@t3tools/contracts";
 import {
   PI_DURABLE_CONTROL_DIRECTORY,
+  PiDurableBinding,
   PiDurableHostRecord,
 } from "@t3tools/contracts/piDurableHost";
 import * as Schema from "effect/Schema";
@@ -169,10 +170,34 @@ export function createStorageRoot(paths: HostPaths) {
   }
 }
 
+const isStorageId = Schema.is(PiDurableBinding.fields.storageId);
+
+export function resolveSessionPaths(paths: HostPaths, storageId: string, create: boolean) {
+  if (!isStorageId(storageId)) throw new HostError({ code: "invalid-frame" });
+  if (!checkPrivateTree(paths.storageParent, paths.storageRoot, false)) {
+    throw new HostError({ code: "binding-missing" });
+  }
+  const sessions = NodePath.join(paths.storageRoot, "sessions");
+  const directory = NodePath.join(sessions, storageId);
+  if (!checkPrivateTree(sessions, directory, create))
+    throw new HostError({ code: "binding-missing" });
+  return {
+    directory,
+    database: NodePath.join(directory, "agent.sqlite"),
+    metadata: NodePath.join(directory, "storage.json"),
+  };
+}
+
 function assertPrivateFile(stat: NodeFS.Stats) {
   if (!stat.isFile() || stat.uid !== uid() || stat.nlink !== 1 || (stat.mode & 0o777) !== 0o600) {
     throw new HostError({ code: "unsafe-path" });
   }
+}
+
+export function checkPrivateFile(path: string) {
+  const existing = statPath(path);
+  if (existing !== undefined) assertPrivateFile(existing);
+  return existing;
 }
 
 export function ensureLeaseFile(path: string) {

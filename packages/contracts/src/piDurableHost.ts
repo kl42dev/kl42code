@@ -100,6 +100,23 @@ export const PiDurableBinding = Schema.Struct({
   storageId: UUID,
   conversationId: Positive,
 });
+export type PiDurableBinding = typeof PiDurableBinding.Type;
+
+export const PiDurableDeliveryIdentity = Schema.Struct({
+  deliveryId: Id,
+  runId: Id,
+  attemptId: Id,
+  providerTurnId: Id,
+  messageId: Id,
+});
+export type PiDurableDeliveryIdentity = typeof PiDurableDeliveryIdentity.Type;
+
+export const PiDurableInput = Schema.Struct({
+  mode: Schema.Literals(["start", "steer"]),
+  identity: PiDurableDeliveryIdentity,
+  text: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(16_384)),
+});
+export type PiDurableInput = typeof PiDurableInput.Type;
 
 const FeedCursor = Schema.Struct({ epoch: UUID, sequence: Count });
 export const PiDurableSessionRequest = Schema.Struct({
@@ -150,6 +167,13 @@ export const PiDurableProtocolErrorCode = Schema.Literals([
   "stopping",
   "replacement-blocked",
   "unsupported-operation",
+  "binding-missing",
+  "incompatible-storage",
+  "admission-conflict",
+  "resume-required",
+  "session-busy",
+  "model-unavailable",
+  "session-failed",
 ]);
 export type PiDurableProtocolErrorCode = typeof PiDurableProtocolErrorCode.Type;
 
