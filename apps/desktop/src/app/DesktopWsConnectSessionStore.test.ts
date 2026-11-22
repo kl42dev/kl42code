@@ -237,6 +237,34 @@ describe("DesktopWsConnectSessionStore", () => {
     ),
   );
 
+  it.effect.each(["same", "symlinked"])(
+    "keeps the current session when the legacy directory is %s",
+    (directory) =>
+      withStore(() =>
+        Effect.gen(function* () {
+          const store = yield* DesktopWsConnectSessionStore.DesktopWsConnectSessionStore;
+          const environment = yield* DesktopEnvironment.DesktopEnvironment;
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const profile = yield* DesktopUserData.resolveUserDataPath(environment);
+          const stateDir = directory === "same" ? profile : environment.stateDir;
+          assert.equal(yield* store.set({ operation: "save", origin, token: validToken }), "saved");
+          if (directory === "symlinked") yield* fileSystem.symlink(profile, stateDir);
+
+          const reopened = yield* DesktopWsConnectSessionStore.make.pipe(
+            Effect.provideService(DesktopEnvironment.DesktopEnvironment, {
+              ...environment,
+              stateDir,
+            }),
+          );
+
+          assert.isTrue(yield* fileSystem.exists(path.join(profile, "ws-connect-session.json")));
+          const session = yield* reopened.get(origin);
+          assert.isTrue(session.status === "ready" && session.token === validToken);
+        }),
+      ),
+  );
+
   it.effect("keeps production and development sessions separate with a shared T3 home", () =>
     withStore((behavior) =>
       Effect.gen(function* () {

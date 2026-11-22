@@ -176,15 +176,33 @@ export const make = Effect.gen(function* () {
       Effect.orElseSucceed(() => "clearFailed" as const),
     );
   const legacyFile = path.join(environment.stateDir, sessionFileName);
+  const canonicalPath = (file: string) =>
+    fileSystem.realPath(file).pipe(
+      Effect.catchIf(
+        (error) => error.reason._tag === "NotFound",
+        () => Effect.succeed(path.resolve(file)),
+      ),
+    );
+  const removeLegacySession = Effect.fn("desktop.wsConnectSessionStore.removeLegacySession")(
+    function* (file: string) {
+      if (path.resolve(file) === path.resolve(legacyFile)) return "saved" as const;
+      const [active, legacy] = yield* Effect.all([canonicalPath(file), canonicalPath(legacyFile)]);
+      return active === legacy ? ("saved" as const) : yield* removeSession(legacyFile);
+    },
+    Effect.orElseSucceed(() => "clearFailed" as const),
+  );
   // The legacy file has no profile identity and can never be restored.
-  const legacyCleanup = yield* removeSession(legacyFile);
+  const legacyCleanup = yield* sessionPath.pipe(
+    Effect.flatMap(removeLegacySession),
+    Effect.orElseSucceed(() => "clearFailed" as const),
+  );
   if (legacyCleanup === "clearFailed")
     yield* Effect.logWarning("could not remove legacy WS Connect sign-in");
 
   const removeStaleSessions = Effect.fn("desktop.wsConnectSessionStore.removeStaleSessions")(
     function* (file: string) {
+      const legacy = yield* removeLegacySession(file);
       const result = yield* removeSession(file);
-      const legacy = yield* removeSession(legacyFile);
       return result === "clearFailed" || legacy === "clearFailed" ? "clearFailed" : "saved";
     },
   );
