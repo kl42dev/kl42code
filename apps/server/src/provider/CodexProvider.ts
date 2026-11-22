@@ -41,9 +41,14 @@ import {
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import {
   CODEX_ENDPOINT_CREDENTIAL_VARIABLE,
+  endpointCredentialValue,
   endpointDiagnosticRedactor,
 } from "./providerProcessEnvironment.ts";
-import { codexAppServerArgs, resolveCodexLaunchArgs } from "./codexLaunchArgs.ts";
+import {
+  codexAppServerArgs,
+  resolveCodexInstanceEndpoint,
+  resolveCodexLaunchArgs,
+} from "./codexLaunchArgs.ts";
 import {
   buildServerProvider,
   COMPACT_SLASH_COMMAND,
@@ -747,6 +752,7 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
   readonly cwd: string;
   readonly environment?: NodeJS.ProcessEnv;
   readonly skipNativeUsage?: boolean;
+  readonly instanceEndpoint?: boolean;
 }) {
   const spawnedAtMs = DateTime.toEpochMillis(yield* DateTime.now);
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -769,7 +775,9 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
   const versionMatch = initialize.userAgent.match(/\/([^\s]+)/);
   const version = versionMatch ? versionMatch[1] : undefined;
 
-  const accountResponse = yield* client.request("account/read", {});
+  const accountResponse = input.instanceEndpoint
+    ? { account: null, requiresOpenaiAuth: false }
+    : yield* client.request("account/read", {});
   if (!accountResponse.account && accountResponse.requiresOpenaiAuth) {
     return {
       account: accountResponse,
@@ -942,6 +950,18 @@ export const makeCodexSkillsProbe = Effect.fn("makeCodexSkillsProbe")(function* 
 const emptyCodexModelsFromSettings = (codexSettings: CodexSettings): ServerProvider["models"] =>
   appendCustomCodexModels([], codexSettings.customModels);
 
+function codexInstanceEndpointAuth(config: CodexSettings): ServerProvider["auth"] | undefined {
+  const endpoint = resolveCodexInstanceEndpoint(config);
+  if (!endpoint) return undefined;
+  const hasCredential = endpointCredentialValue(config.endpointCredential) !== undefined;
+  return {
+    status: "unknown",
+    type: hasCredential ? "instanceEndpoint" : "customEndpoint",
+    label: hasCredential ? "Uses the instance's credential" : "Custom API endpoint",
+    endpoint: new URL(endpoint.baseUrl).origin,
+  };
+}
+
 const makePendingCodexProvider = Effect.fn("CodexProvider.makePendingCodexProvider")(function* (
   codexSettings: CodexSettings,
 ): Effect.fn.Return<ServerProviderDraft> {
@@ -975,7 +995,7 @@ const makePendingCodexProvider = Effect.fn("CodexProvider.makePendingCodexProvid
       installed: false,
       version: null,
       status: "warning",
-      auth: { status: "unknown" },
+      auth: codexInstanceEndpointAuth(codexSettings) ?? { status: "unknown" },
       message: "Codex provider status has not been checked in this session yet.",
     },
   });
@@ -1033,6 +1053,7 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
     readonly cwd: string;
     readonly environment?: NodeJS.ProcessEnv;
     readonly skipNativeUsage?: boolean;
+    readonly instanceEndpoint?: boolean;
   }) => Effect.Effect<
     CodexAppServerProviderSnapshot,
     CodexErrors.CodexAppServerError,
@@ -1066,6 +1087,7 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
     });
   }
 
+  const instanceEndpointAuth = codexInstanceEndpointAuth(codexSettings);
   const probeTimeoutMs = resolveProviderProbeTimeoutMs(
     "codex",
     CODEX_AUTH_PROBE_TIMEOUT_MS,
@@ -1083,6 +1105,7 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
     cwd: process.cwd(),
     environment: resolvedEnvironment,
     ...(managedAuth ? { skipNativeUsage: true } : {}),
+    ...(instanceEndpointAuth ? { instanceEndpoint: true } : {}),
   }).pipe(
     // Process teardown can outlast the work budget without discarding a completed snapshot.
     Effect.timeoutOption(Duration.millis(probeTimeoutMs)),
@@ -1111,7 +1134,7 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
         installed,
         version,
         status: "error",
-        auth: { status: "unknown" },
+        auth: instanceEndpointAuth ?? { status: "unknown" },
         message: installed
           ? `Codex app-server provider probe failed: ${error.message}.`
           : `Could not start Codex CLI (\`${codexSettings.binaryPath}\`). Check Settings → Providers → Codex → Binary path on the server.` +
@@ -1133,15 +1156,16 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
         installed: true,
         version: null,
         status: "error",
-        auth: { status: "unknown" },
+        auth: instanceEndpointAuth ?? { status: "unknown" },
         message: "Timed out while checking Codex app-server provider status.",
       },
     });
   }
 
   const snapshot = probeResult.success.value;
-  const accountStatus = managedAuth
-    ? { status: "ready" as const, auth: managedAuth, message: undefined }
+  const scopedAuth = instanceEndpointAuth ?? managedAuth;
+  const accountStatus = scopedAuth
+    ? { status: "ready" as const, auth: scopedAuth, message: undefined }
     : accountProbeStatus(
         snapshot,
         codexSettings.homePath
@@ -1150,7 +1174,7 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
       );
   // Sign-in guidance still applies when Codex itself says it needs an OpenAI login.
   const usageLimits =
-    !snapshot.nativeUsage && !accountStatus.message
+    instanceEndpointAuth || (!snapshot.nativeUsage && !accountStatus.message)
       ? makeUnavailableUsageLimits({ checkedAt, reason: "unsupported" })
       : snapshot.rateLimits === undefined || "failure" in snapshot.rateLimits
         ? makeUnavailableUsageLimits({
@@ -1194,9 +1218,10 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
       installed: true,
       version: snapshot.version ?? null,
       status: snapshot.models === undefined ? "warning" : accountStatus.status,
-      auth: snapshot.endpoint
-        ? { ...accountStatus.auth, endpoint: snapshot.endpoint }
-        : accountStatus.auth,
+      auth:
+        !instanceEndpointAuth && snapshot.endpoint
+          ? { ...accountStatus.auth, endpoint: snapshot.endpoint }
+          : accountStatus.auth,
       ...(accountStatus.message
         ? { message: accountStatus.message }
         : snapshot.models === undefined

@@ -13,6 +13,7 @@ import type {
   ServerProviderUsageLimits,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -44,6 +45,18 @@ export const isWindowsCommandNotFound = Effect.fn("isWindowsCommandNotFound")(fu
 
 export const DEFAULT_TIMEOUT_MS = 4_000;
 export const AUTH_PROBE_TIMEOUT_MS = 10_000;
+
+export function sameProviderEndpoint(
+  previous: ServerProvider["endpointStatus"],
+  next: ServerProvider["endpointStatus"],
+): boolean {
+  return (
+    previous?.source === next?.source &&
+    // Codex learns the native default host from the account probe.
+    (next?.source === "vendorDefault" || previous?.hostname === next?.hostname) &&
+    Equal.equals(previous?.instanceEndpoint, next?.instanceEndpoint)
+  );
+}
 
 export const resolveProviderProbeTimeoutMs = (
   provider: string,

@@ -89,7 +89,11 @@ it.effect("attributes Codex config and launch overrides without opening an app-s
         { ...env, T3CODE_CODEX_LAUNCH_ARGS: "--ignored" },
         undefined,
       ),
-      { hostname: "instance.example.test", source: "instance" },
+      {
+        hostname: "instance.example.test",
+        source: "instance",
+        instanceEndpoint: { host: "instance.example.test", hasCredential: false },
+      },
     );
   }).pipe(Effect.provide(NodeServices.layer)),
 );

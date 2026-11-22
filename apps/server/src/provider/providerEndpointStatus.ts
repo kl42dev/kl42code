@@ -16,7 +16,10 @@ import {
   resolveCodexLaunchArgs,
 } from "./codexLaunchArgs.ts";
 import { readClaudeSettingsEnv } from "./Drivers/ClaudeSkills.ts";
-import { claudeEndpointFlagSettings } from "./providerProcessEnvironment.ts";
+import {
+  claudeEndpointFlagSettings,
+  endpointCredentialValue,
+} from "./providerProcessEnvironment.ts";
 
 const httpUrl = (value: string | undefined) => {
   const url = URL.parse(value?.trim() ?? "");
@@ -43,6 +46,23 @@ function describeEndpoint(
 function hasInstanceVariable(environment: ProviderInstanceEnvironment | undefined, name: string) {
   return environment?.some((variable) => variable.name.toUpperCase() === name) ?? false;
 }
+
+function withInstanceEndpointIdentity(
+  status: ProviderEndpointStatus,
+  baseUrl: string,
+  config: Pick<ClaudeSettings, "endpointCredential">,
+): ProviderEndpointStatus {
+  return {
+    ...status,
+    instanceEndpoint: {
+      host: new URL(baseUrl).host,
+      hasCredential: endpointCredentialValue(config.endpointCredential) !== undefined,
+    },
+  };
+}
+
+const instanceEndpointWins = (baseUrl: string, managedBaseUrl: string | undefined) =>
+  managedBaseUrl === undefined || httpUrl(managedBaseUrl)?.href === httpUrl(baseUrl)?.href;
 
 export function claudeEndpointStatus(input: {
   readonly endpointUrl?: string | undefined;
@@ -83,17 +103,21 @@ export const readClaudeEndpointStatus = Effect.fn("readClaudeEndpointStatus")(fu
     .ANTHROPIC_BASE_URL;
   const homeBaseUrl = (yield* readClaudeSettingsEnv(config, cwd, environment, "home"))
     .ANTHROPIC_BASE_URL;
-  return claudeEndpointStatus({
-    endpointUrl:
-      config.endpointUrl && parseProviderEndpointUrl(config.endpointUrl)
-        ? config.endpointUrl
-        : undefined,
+  const endpointUrl =
+    config.endpointUrl && parseProviderEndpointUrl(config.endpointUrl)
+      ? config.endpointUrl
+      : undefined;
+  const status = claudeEndpointStatus({
+    endpointUrl,
     launchBaseUrl,
     homeBaseUrl,
     managedBaseUrl,
     processBaseUrl: environment.ANTHROPIC_BASE_URL,
     instanceBaseUrl: hasInstanceVariable(instanceEnvironment, "ANTHROPIC_BASE_URL"),
   });
+  return endpointUrl && instanceEndpointWins(endpointUrl, managedBaseUrl)
+    ? withInstanceEndpointIdentity(status, endpointUrl, config)
+    : status;
 });
 
 export const resolveClaudeEndpointFlags = Effect.fn("resolveClaudeEndpointFlags")(function* (
@@ -105,10 +129,7 @@ export const resolveClaudeEndpointFlags = Effect.fn("resolveClaudeEndpointFlags"
   const managed = (yield* readClaudeSettingsEnv(config, undefined, environment, "managed"))
     .ANTHROPIC_BASE_URL;
   // Managed Claude policy can change the destination. Keep the supplied credential on its own route.
-  return managed === undefined ||
-    httpUrl(managed)?.href === httpUrl(flags.env.ANTHROPIC_BASE_URL)?.href
-    ? flags
-    : undefined;
+  return instanceEndpointWins(flags.env.ANTHROPIC_BASE_URL, managed) ? flags : undefined;
 });
 
 const codexDefaultHostname = "api.openai.com";
@@ -165,13 +186,18 @@ function codexRoute(config: TomlTable, processBaseUrl: string | undefined) {
 }
 
 export const readCodexEndpointStatus = Effect.fn("readCodexEndpointStatus")(function* (
-  config: Pick<CodexSettings, "endpointUrl" | "setupMode" | "launchArgs">,
+  config: Pick<CodexSettings, "endpointUrl" | "endpointCredential" | "setupMode" | "launchArgs">,
   homePath: string,
   environment: NodeJS.ProcessEnv,
   instanceEnvironment: ProviderInstanceEnvironment | undefined,
 ) {
   const endpoint = resolveCodexInstanceEndpoint(config);
-  if (endpoint) return describeEndpoint(endpoint.baseUrl, "instance", codexDefaultHostname);
+  if (endpoint)
+    return withInstanceEndpointIdentity(
+      describeEndpoint(endpoint.baseUrl, "instance", codexDefaultHostname),
+      endpoint.baseUrl,
+      config,
+    );
   if (config.setupMode === "managed")
     return describeEndpoint(undefined, "vendorDefault", codexDefaultHostname);
 

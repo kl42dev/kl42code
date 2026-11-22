@@ -57,6 +57,7 @@ import {
 } from "./CodexProvider.ts";
 import { BUNDLED_CLAUDE_MODEL_CATALOG } from "./ClaudeModelCatalog.ts";
 import { checkClaudeProviderStatus } from "./ClaudeProvider.ts";
+import { claudeEndpointStatus } from "./providerEndpointStatus.ts";
 import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
 import * as AntigravityInstallation from "./AntigravityInstallation.ts";
 import * as ModelManifest from "./ModelManifest.ts";
@@ -676,6 +677,30 @@ it.layer(
 
         const unknown = yield* statusWithUsagePlan("unknown");
         assert.strictEqual(unknown.auth.label, "ChatGPT Pro 200 Subscription");
+      }),
+    );
+
+    it.effect("does not label a configured Codex endpoint with the home account", () =>
+      Effect.gen(function* () {
+        const home = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+        const config = decodeCodexSettings({
+          homePath: home,
+          endpointUrl: "https://gateway.example.test/v1",
+          endpointCredential: "fake-codex-status-key",
+        });
+        const status = yield* checkCodexProviderStatus(
+          config,
+          () => Effect.succeed(makeCodexProbeSnapshot({ nativeUsage: true })),
+          { HOME: home },
+        );
+        assert.deepStrictEqual(status.auth, {
+          status: "unknown",
+          type: "instanceEndpoint",
+          label: "Uses the instance's credential",
+          endpoint: "https://gateway.example.test",
+        });
+        assert.strictEqual(status.usageLimits?.unavailable?.reason, "unsupported");
+        assert.isFalse(JSON.stringify(status).includes("fake-codex-status-key"));
       }),
     );
 
@@ -1473,6 +1498,62 @@ it.layer(
         [...previousProvider.models],
       );
     });
+
+    it.each([
+      { change: "set", nextUrl: "https://gateway.example.test" },
+      { change: "clear", previousUrl: "https://gateway.example.test" },
+      {
+        change: "switch",
+        previousUrl: "https://gateway.example.test",
+        nextUrl: "https://other.example.test",
+      },
+    ])(
+      "drops old Claude models when an instance endpoint changes ($change)",
+      ({ previousUrl, nextUrl }) => {
+        const model = {
+          slug: "previous-route-model",
+          name: "Previous route model",
+          isCustom: false,
+          capabilities: null,
+        };
+        const previousProvider = decodeServerProvider({
+          instanceId: "claudeAgent",
+          driver: "claudeAgent",
+          status: "ready",
+          enabled: true,
+          installed: true,
+          auth: { status: "authenticated" },
+          endpointStatus: claudeEndpointStatus({ endpointUrl: previousUrl }),
+          checkedAt: "2026-10-30T00:00:00.000Z",
+          version: "1.0.0",
+          models: [model],
+          workspaceSnapshots: [
+            {
+              cwd: "/workspace",
+              models: [model],
+              checkedAt: "2026-10-30T00:00:00.000Z",
+              slashCommands: [],
+              skills: [],
+            },
+          ],
+          slashCommands: [],
+          skills: [],
+        });
+        const { workspaceSnapshots: _, ...machineSnapshot } = previousProvider;
+        const pendingProvider = {
+          ...machineSnapshot,
+          installed: false,
+          status: "warning",
+          auth: { status: "unknown" },
+          endpointStatus: claudeEndpointStatus({ endpointUrl: nextUrl }),
+          models: [],
+        } satisfies ServerProvider;
+        assert.deepStrictEqual(
+          ProviderRegistry.mergeProviderSnapshot(previousProvider, pendingProvider),
+          pendingProvider,
+        );
+      },
+    );
 
     it("marks a ready catalog retained for one failed check", () => {
       const readyProvider = {

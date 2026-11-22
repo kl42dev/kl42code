@@ -10,11 +10,19 @@ import { createModelCapabilities } from "@t3tools/shared/model";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
+import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import { makePendingClaudeProvider } from "./ClaudeProvider.ts";
-import { hydrateCachedProvider, isCachedProviderCorrelated } from "./providerStatusCache.ts";
+import { readCodexEndpointStatus } from "./providerEndpointStatus.ts";
+import {
+  hydrateCachedProvider,
+  isCachedProviderCorrelated,
+  readProviderStatusCache,
+  writeProviderStatusCache,
+} from "./providerStatusCache.ts";
 
 const emptyCapabilities = createModelCapabilities({ optionDescriptors: [] });
 const CODEX_DRIVER = ProviderDriverKind.make("codex");
@@ -182,6 +190,73 @@ it.layer(NodeServices.layer)("providerStatusCache", (it) => {
       });
       assert.deepEqual(hydrated.models, fallbackProvider.models);
     }).pipe(Effect.provideService(HostProcess.Platform, "win32")),
+  );
+
+  const gateway = "https://gateway.example.test/v1";
+  const fakeCredential = "fake-codex-cache-key";
+  it.effect.each([
+    { change: "set", after: gateway },
+    { change: "clear", before: gateway },
+    { change: "switch host", before: gateway, after: "https://other.example.test/v1" },
+    { change: "switch port", before: gateway, after: "https://gateway.example.test:8443/v1" },
+    { change: "old cache", before: gateway, after: gateway, legacy: true },
+    { change: "add credential", before: gateway, after: gateway, afterKey: fakeCredential },
+    { change: "clear credential", before: gateway, after: gateway, beforeKey: fakeCredential },
+    {
+      change: "keep",
+      before: gateway,
+      after: gateway,
+      beforeKey: fakeCredential,
+      afterKey: fakeCredential,
+      matching: true,
+    },
+  ])("hydrates only the current Codex endpoint from disk ($change)", (fixture) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const home = yield* fs.makeTempDirectoryScoped();
+      const status = (endpointUrl?: string, credential?: string) =>
+        readCodexEndpointStatus(
+          {
+            setupMode: "managed",
+            launchArgs: "",
+            ...(endpointUrl ? { endpointUrl } : {}),
+            ...(credential ? { endpointCredential: Redacted.make(credential) } : {}),
+          },
+          home,
+          {},
+          undefined,
+        );
+      const cachedEndpoint = yield* status(fixture.before, fixture.beforeKey);
+      const cachedProvider = makeProvider(CODEX_DRIVER, {
+        endpointStatus: fixture.legacy
+          ? { source: cachedEndpoint.source, hostname: cachedEndpoint.hostname }
+          : cachedEndpoint,
+        auth: fixture.matching
+          ? { status: "unknown", type: "instanceEndpoint", label: "Uses the instance's credential" }
+          : { status: "authenticated", type: "chatgpt", email: "cached@example.test" },
+        models: [
+          { slug: "cached-model", name: "Cached model", isCustom: false, capabilities: null },
+        ],
+      });
+      const fallbackProvider = makeProvider(CODEX_DRIVER, {
+        endpointStatus: yield* status(fixture.after, fixture.afterKey),
+        installed: false,
+        status: "warning",
+        auth: { status: "unknown" },
+      });
+      const filePath = path.join(home, "status.json");
+      yield* writeProviderStatusCache({ filePath, provider: cachedProvider });
+      assert.isFalse((yield* fs.readFileString(filePath)).includes(fakeCredential));
+      const restored = yield* readProviderStatusCache(filePath);
+      assert.isDefined(restored);
+      const hydrated = hydrateCachedProvider({ cachedProvider: restored!, fallbackProvider });
+      assert.deepStrictEqual(
+        hydrated.auth,
+        fixture.matching ? cachedProvider.auth : fallbackProvider.auth,
+      );
+      assert.deepStrictEqual(hydrated.models, fixture.matching ? cachedProvider.models : []);
+    }),
   );
 
   it("rejects cached snapshots that are not correlated to the fallback instance", () => {

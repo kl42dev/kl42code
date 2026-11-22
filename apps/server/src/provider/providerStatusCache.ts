@@ -10,6 +10,7 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
+import { sameProviderEndpoint } from "@t3tools/provider-core/server/snapshotProbe";
 
 const decodeProviderStatusCache = Schema.decodeUnknownEffect(
   Schema.fromJsonString(ServerProviderSchema),
@@ -70,14 +71,23 @@ export const hydrateCachedProvider = (input: {
     return input.fallbackProvider;
   }
 
-  // The instance ID is reused when its credential source changes.
+  const { cachedProvider, fallbackProvider } = input;
+  const legacyDefault =
+    cachedProvider.endpointStatus === undefined &&
+    cachedProvider.auth.type !== "instanceEndpoint" &&
+    cachedProvider.auth.endpoint === undefined &&
+    fallbackProvider.endpointStatus?.source === "vendorDefault";
   if (
-    !input.fallbackProvider.enabled ||
-    input.cachedProvider.enabled !== input.fallbackProvider.enabled ||
-    input.fallbackProvider.auth.type === "instanceEndpoint" ||
-    input.cachedProvider.auth.type === "instanceEndpoint"
+    !fallbackProvider.enabled ||
+    cachedProvider.enabled !== fallbackProvider.enabled ||
+    (!legacyDefault &&
+      !sameProviderEndpoint(cachedProvider.endpointStatus, fallbackProvider.endpointStatus)) ||
+    (fallbackProvider.auth.type === "instanceEndpoint" &&
+      fallbackProvider.endpointStatus?.instanceEndpoint === undefined) ||
+    (cachedProvider.auth.type === "instanceEndpoint" &&
+      cachedProvider.endpointStatus?.instanceEndpoint === undefined)
   ) {
-    return input.fallbackProvider;
+    return fallbackProvider;
   }
 
   const { message: _fallbackMessage, ...fallbackWithoutMessage } = input.fallbackProvider;

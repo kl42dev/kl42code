@@ -79,6 +79,9 @@ const ProviderEndpointStatus = Schema.Struct({
   source: Schema.Literals(["instance", "harnessHome", "machine", "vendorDefault"]),
   hostname: TrimmedNonEmptyString,
   warning: Schema.optionalKey(Schema.Literal("overriddenByWiderSetting")),
+  instanceEndpoint: Schema.optionalKey(
+    Schema.Struct({ host: TrimmedNonEmptyString, hasCredential: Schema.Boolean }),
+  ),
 });
 export type ProviderEndpointStatus = typeof ProviderEndpointStatus.Type;
 
