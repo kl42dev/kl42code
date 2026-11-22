@@ -24,12 +24,8 @@ export function useConnectRegistryWorkflow(options?: {
   const focused = useIsFocused();
   const appActive = useAppActive();
   const tabActive = useContext(NativeWorkspaceTabActivityContext)?.active ?? true;
-  const enabled =
-    focused &&
-    appActive &&
-    tabActive &&
-    useHasConnectRegistryPublicConfig() &&
-    (options?.enabled ?? true);
+  const configured = useHasConnectRegistryPublicConfig();
+  const enabled = focused && appActive && tabActive && configured && (options?.enabled ?? true);
   const wantPackages = options?.include?.packages ?? true;
   const wantProjects = options?.include?.projects ?? true;
   const [workflow] = useState(() =>

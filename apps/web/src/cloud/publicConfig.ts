@@ -87,8 +87,8 @@ export function resolveRelayTracingConfig() {
   if (relayTelemetryEnabled() === false) {
     return null;
   }
-  const { relayTracing } = resolveCloudPublicConfig();
-  return !isWsConnectAvailable() &&
+  const { wsConnect, relayTracing } = resolveCloudPublicConfig();
+  return !wsConnect &&
     relayTracing.tracesUrl &&
     relayTracing.tracesDataset &&
     relayTracing.tracesToken

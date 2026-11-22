@@ -1,6 +1,10 @@
-import { RegistryContext } from "@effect/atom-react";
+import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import { expect, it } from "@effect/vitest";
-import { ManagedRelay, managedRelaySessionAtom } from "@t3tools/client-runtime/relay";
+import {
+  ManagedRelay,
+  managedRelaySessionAtom,
+  wsConnectOriginAtom,
+} from "@t3tools/client-runtime/relay";
 import * as Effect from "effect/Effect";
 import * as FiberSet from "effect/FiberSet";
 import { AtomRegistry } from "effect/reactivity";
@@ -18,7 +22,9 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock("@react-navigation/native", () => ({ useIsFocused: () => mocks.focused }));
-vi.mock("../features/cloud/wsConnect", () => ({ useHasConnectRegistryPublicConfig: () => true }));
+vi.mock("../features/cloud/wsConnect", () => ({
+  useHasConnectRegistryPublicConfig: () => useAtomValue(wsConnectOriginAtom) !== null,
+}));
 vi.mock("../lib/appState", () => ({ useAppActive: () => mocks.foreground }));
 vi.mock("../lib/runtime", () => ({ runtime: { runPromiseExit: mocks.run } }));
 vi.mock("../lib/uuid", () => ({ uuidv4: () => "unused" }));
@@ -36,6 +42,7 @@ const setup = Effect.fnUntraced(function* () {
   const container = document.createElement("div");
   const root = createRoot(container);
   const origin = "https://relay.test";
+  registry.set(wsConnectOriginAtom, origin);
   const getCapabilities = vi.fn(() =>
     Effect.succeed({
       schemaVersion: 1,

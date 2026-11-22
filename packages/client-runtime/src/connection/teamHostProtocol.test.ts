@@ -66,36 +66,35 @@ const transport = (fetch: typeof globalThis.fetch) =>
   );
 
 describe("team host wire transport", () => {
-  it("selects only a local account issued by the active relay", () =>
-    Effect.gen(function* () {
-      const registry = AtomRegistry.make();
-      const hosted = createManagedRelaySession({
-        accountId: "same-account",
-        readClerkToken: async () => null,
-      });
-      registry.set(wsConnectOriginAtom, RELAY);
-      registry.set(managedRelaySessionAtom, hosted);
-      const platform = teamHostPlatformFromAccount(registry, async () => {
-        throw new Error("Account selection must not make a request.");
-      });
-      expect(platform.currentOrigin()).toBe(RELAY);
-      expect(platform.currentSession()).toBeNull();
-      const local = {
-        ...hosted,
-        kind: "ws-connect" as const,
-        registryOrigin: RELAY,
-        readAccessToken: () => Effect.succeed(BEARER),
-        onUnauthorized: () => {},
-      };
-      registry.set(managedRelaySessionAtom, local);
-      expect(platform.currentSession()?.generation).toBe(local);
-      registry.set(managedRelaySessionAtom, { ...local });
-      expect(platform.currentSession()?.generation).not.toBe(local);
-      registry.set(wsConnectOriginAtom, "https://other.example.test");
-      expect(platform.currentSession()).toBeNull();
-      registry.set(managedRelaySessionAtom, null);
-      expect(platform.currentSession()).toBeNull();
-    }));
+  it("selects only a local account issued by the active relay", () => {
+    const registry = AtomRegistry.make();
+    const hosted = createManagedRelaySession({
+      accountId: "same-account",
+      readClerkToken: async () => null,
+    });
+    registry.set(wsConnectOriginAtom, RELAY);
+    registry.set(managedRelaySessionAtom, hosted);
+    const platform = teamHostPlatformFromAccount(registry, async () => {
+      throw new Error("Account selection must not make a request.");
+    });
+    expect(platform.currentOrigin()).toBe(RELAY);
+    expect(platform.currentSession()).toBeNull();
+    const local = {
+      ...hosted,
+      kind: "ws-connect" as const,
+      registryOrigin: RELAY,
+      readAccessToken: () => Effect.succeed(BEARER),
+      onUnauthorized: () => {},
+    };
+    registry.set(managedRelaySessionAtom, local);
+    expect(platform.currentSession()?.generation).toBe(local);
+    registry.set(managedRelaySessionAtom, { ...local });
+    expect(platform.currentSession()?.generation).not.toBe(local);
+    registry.set(wsConnectOriginAtom, "https://other.example.test");
+    expect(platform.currentSession()).toBeNull();
+    registry.set(managedRelaySessionAtom, null);
+    expect(platform.currentSession()).toBeNull();
+  });
 
   it.effect(
     "signs the typed relay path with ath and exchanges the assertion only at the approved origin",
