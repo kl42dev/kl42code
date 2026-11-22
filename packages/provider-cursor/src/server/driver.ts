@@ -61,10 +61,14 @@ export type CursorDriverEnv =
   | ProviderHost.ProviderHost;
 
 const CURSOR_CONTEXT_FILES: DriverContextFilesDeclaration = {
-  // @cursor/sdk docs confirm workspace AGENTS.md and .cursor/rules/**/*.mdc; user/team storage and limits are unconfirmed here.
+  // The SDK loads these rules only when the adapter enables the project settings source.
   status: "partial",
   rules: [
-    { scope: "cwd", pattern: { kind: "file", relativePath: "AGENTS.md" } },
+    {
+      scope: "cwd",
+      pattern: { kind: "file", relativePath: "AGENTS.md" },
+      applicability: "conditional",
+    },
     {
       scope: "cwd",
       pattern: {
@@ -73,6 +77,7 @@ const CURSOR_CONTEXT_FILES: DriverContextFilesDeclaration = {
         extensions: [".mdc"],
         recursive: true,
       },
+      applicability: "conditional",
     },
   ],
   precedence: "unknown",

@@ -95,18 +95,21 @@ export type ClaudeDriverEnv =
   | ServerConfig.ServerConfig;
 
 export const CLAUDE_CONTEXT_FILES: DriverContextFilesDeclaration = {
-  // SDK types confirm managed/user/project CLAUDE.md and .claude/rules/**, but not size limits or exact precedence.
+  // SDK memory exclusions and per-turn attachment policy can affect every candidate.
   status: "partial",
   defaultUserConfigDir: ".claude",
-  systemRoots: {
-    darwin: ["/Library/Application Support/ClaudeCode"],
-    linux: ["/etc/claude-code"],
-    win32: ["C:\\Program Files\\ClaudeCode"],
-  },
   rules: [
-    { scope: "system", pattern: { kind: "file", relativePath: "CLAUDE.md" } },
-    { scope: "user", base: "config-dir", pattern: { kind: "file", relativePath: "CLAUDE.md" } },
-    { scope: "ancestors", pattern: { kind: "file", relativePath: "CLAUDE.md" } },
+    {
+      scope: "user",
+      base: "config-dir",
+      pattern: { kind: "file", relativePath: "CLAUDE.md" },
+      applicability: "conditional",
+    },
+    {
+      scope: "ancestors",
+      pattern: { kind: "file", relativePath: "CLAUDE.md" },
+      applicability: "conditional",
+    },
     {
       scope: "ancestors",
       pattern: {
@@ -115,6 +118,7 @@ export const CLAUDE_CONTEXT_FILES: DriverContextFilesDeclaration = {
         extensions: [".md"],
         recursive: true,
       },
+      applicability: "conditional",
     },
   ],
   precedence: "unknown",

@@ -107,6 +107,7 @@ describe("resolveContextFiles", () => {
               truncated: false,
               skipped: false,
               ruleUnknown: false,
+              applicability: "expected",
             },
             {
               path: "~/.codex/AGENTS.md",
@@ -115,6 +116,7 @@ describe("resolveContextFiles", () => {
               truncated: false,
               skipped: false,
               ruleUnknown: false,
+              applicability: "expected",
             },
             {
               path: NodePath.join(repo, "AGENTS.md"),
@@ -123,6 +125,7 @@ describe("resolveContextFiles", () => {
               truncated: false,
               skipped: false,
               ruleUnknown: false,
+              applicability: "expected",
             },
             {
               path: NodePath.join(repo, "packages", "AGENTS.md"),
@@ -131,6 +134,7 @@ describe("resolveContextFiles", () => {
               truncated: false,
               skipped: false,
               ruleUnknown: false,
+              applicability: "expected",
             },
             {
               path: NodePath.join(sub, "AGENTS.md"),
@@ -139,6 +143,7 @@ describe("resolveContextFiles", () => {
               truncated: false,
               skipped: false,
               ruleUnknown: false,
+              applicability: "expected",
             },
           ]);
 
@@ -288,6 +293,7 @@ describe("resolveContextFiles", () => {
               truncated: false,
               skipped: false,
               ruleUnknown: true,
+              applicability: "expected",
             },
             {
               path: NodePath.join(repo, ".claude", "rules", "escape.md"),
@@ -297,6 +303,7 @@ describe("resolveContextFiles", () => {
               skipped: true,
               skipReason: "outside-allowed-roots",
               ruleUnknown: true,
+              applicability: "expected",
             },
           ]);
         }),
@@ -507,6 +514,7 @@ describe("resolveContextFiles", () => {
             skipped: true,
             skipReason: "too-large",
             ruleUnknown: false,
+            applicability: "expected",
           },
         ]);
 
@@ -764,6 +772,7 @@ describe("resolveContextFiles", () => {
               skipped: true,
               skipReason: "unreadable",
               ruleUnknown: false,
+              applicability: "expected",
             },
           ]);
         } finally {

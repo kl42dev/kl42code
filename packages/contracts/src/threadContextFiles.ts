@@ -14,10 +14,15 @@ export const THREAD_CONTEXT_FILE_SKIP_REASONS = [
 ] as const;
 export type ThreadContextFileSkipReason = (typeof THREAD_CONTEXT_FILE_SKIP_REASONS)[number];
 
+const ThreadContextFileApplicability = Schema.Literals(["expected", "conditional"]);
+export type ThreadContextFileApplicability = typeof ThreadContextFileApplicability.Type;
+
 const ThreadContextFileEntry = Schema.Struct({
   path: Schema.String,
   /** Open string on the wire so older clients accept scopes added by newer servers. */
   scope: Schema.String,
+  /** Conditional candidates depend on harness settings or runtime policy not evaluated here. */
+  applicability: ThreadContextFileApplicability,
   sizeBytes: Schema.NullOr(NonNegativeInt),
   truncated: Schema.Boolean,
   skipped: Schema.Boolean,
@@ -31,6 +36,7 @@ export type ThreadContextFileEntry = typeof ThreadContextFileEntry.Type;
 export const ThreadContextFilesListResult = Schema.Struct({
   driver: ProviderDriverKind,
   cwd: Schema.String,
+  /** True when the inventory may omit unverified rules or policies. */
   ruleUnknown: Schema.Boolean,
   /** True when the scan reached a file, directory entry, or depth limit. */
   truncated: Schema.Boolean,

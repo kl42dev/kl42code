@@ -1,3 +1,4 @@
+import type { ThreadContextFileApplicability } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Path from "effect/Path";
 
@@ -36,6 +37,7 @@ export interface ContextFileRule {
   /** For `user` rules: resolve relative to the user's home or the harness's config directory. */
   readonly base?: "home" | "config-dir";
   readonly pattern: ContextFilePattern;
+  readonly applicability?: ThreadContextFileApplicability;
   /** When set, only the highest-priority readable file claims the scope slot. */
   readonly slot?: "one-per-scope";
   readonly priority?: number;
@@ -85,6 +87,7 @@ export interface ResolvedContextFile {
   readonly path: string;
   readonly scope: ContextFileScope;
   readonly sizeBytes: number | null;
+  readonly applicability: ThreadContextFileApplicability;
   readonly truncated: boolean;
   readonly skipped: boolean;
   readonly skipReason?: ContextFileSkipReason;
@@ -202,19 +205,29 @@ interface CandidateRecord {
 }
 
 function skippedFile(
+  scan: ContextScan,
   path: string,
   scope: ContextFileScope,
-  ruleUnknown: boolean,
   skipReason: ContextFileSkipReason,
   sizeBytes: number | null = null,
 ): ResolvedContextFile {
-  return { path, scope, ruleUnknown, sizeBytes, truncated: false, skipped: true, skipReason };
+  return {
+    path,
+    scope,
+    ruleUnknown: scan.ruleUnknown,
+    applicability: scan.applicability,
+    sizeBytes,
+    truncated: false,
+    skipped: true,
+    skipReason,
+  };
 }
 
 interface ContextScan {
   readonly files: ContextFilePaths;
   readonly budget: ScanBudget;
   readonly ruleUnknown: boolean;
+  readonly applicability: ThreadContextFileApplicability;
   readonly sizeLimit: ContextFileSizeLimit;
   readonly maxFileBytes: number;
 }
@@ -225,25 +238,26 @@ async function inspectCandidateFile(
   candidatePath: string,
   scope: ContextFileScope,
 ): Promise<ResolvedContextFile | null> {
-  const { files, budget, ruleUnknown, sizeLimit, maxFileBytes } = scan;
+  const { files, budget, ruleUnknown, applicability, sizeLimit, maxFileBytes } = scan;
   if (budget.signal.aborted || entry === "missing") return null;
-  if (typeof entry === "string") return skippedFile(candidatePath, scope, ruleUnknown, entry);
+  if (typeof entry === "string") return skippedFile(scan, candidatePath, scope, entry);
   if (!entry.stat.isFile() || budget.filesOpened >= budget.maxFiles) return null;
 
   budget.filesOpened += 1;
   const stat = await files.readFileStat(entry);
   if (budget.signal.aborted) return null;
-  if (stat === null) return skippedFile(candidatePath, scope, ruleUnknown, "unreadable");
+  if (stat === null) return skippedFile(scan, candidatePath, scope, "unreadable");
   if (
     stat.size > maxFileBytes ||
     (sizeLimit.kind === "bytes" && sizeLimit.behavior === "skip" && stat.size > sizeLimit.maxBytes)
   ) {
-    return skippedFile(candidatePath, scope, ruleUnknown, "too-large", stat.size);
+    return skippedFile(scan, candidatePath, scope, "too-large", stat.size);
   }
   return {
     path: candidatePath,
     scope,
     sizeBytes: stat.size,
+    applicability,
     truncated:
       sizeLimit.kind === "bytes" &&
       sizeLimit.behavior === "truncate" &&
@@ -279,7 +293,7 @@ async function scanDirectoryGlob(input: {
     onFile,
     onHitCap,
   } = input;
-  const { files, budget, ruleUnknown } = scan;
+  const { files, budget } = scan;
   const visitedDirs = new Set<string>();
   const normalizedExts = extensions.map((ext) => ext.toLowerCase());
 
@@ -319,7 +333,7 @@ async function scanDirectoryGlob(input: {
         }
       });
     } catch {
-      if (!shouldStop()) onFile(skippedFile(dirPath, scope, ruleUnknown, "unreadable"));
+      if (!shouldStop()) onFile(skippedFile(scan, dirPath, scope, "unreadable"));
     }
   };
 
@@ -327,7 +341,7 @@ async function scanDirectoryGlob(input: {
   if (typeof root !== "string") {
     if (root.stat.isDirectory()) await visit(root, directory, 0);
   } else if (root !== "missing" && !shouldStop()) {
-    onFile(skippedFile(directory, scope, ruleUnknown, root));
+    onFile(skippedFile(scan, directory, scope, root));
   }
 }
 
@@ -366,13 +380,6 @@ export const resolveContextFiles = Effect.fn("contextFiles.resolve")(function* (
   return yield* Effect.promise(async (signal): Promise<ResolvedContextFilesResult> => {
     const budget = new ScanBudget(signal, maxFiles, maxDirectoryEntries);
     const files = new ContextFilePaths(path, input.platform, signal);
-    const scan = {
-      files,
-      budget,
-      ruleUnknown,
-      sizeLimit: input.declaration.sizeLimit,
-      maxFileBytes,
-    };
     const home = path.resolve(input.homeDirectory);
     const cwd = path.resolve(input.cwd);
     if (!(await files.isWorkspaceDirectory(cwd)) || signal.aborted) return empty;
@@ -443,6 +450,14 @@ export const resolveContextFiles = Effect.fn("contextFiles.resolve")(function* (
     for (const { rule, ruleIndex } of indexedRules) {
       if (shouldStop()) break;
       if (hostEntriesWithheld && (rule.scope === "user" || rule.scope === "system")) continue;
+      const scan: ContextScan = {
+        files,
+        budget,
+        ruleUnknown,
+        applicability: rule.applicability ?? "expected",
+        sizeLimit: input.declaration.sizeLimit,
+        maxFileBytes,
+      };
       const priority = rule.priority ?? 0;
       const skipEmpty = rule.skipEmpty === true;
 

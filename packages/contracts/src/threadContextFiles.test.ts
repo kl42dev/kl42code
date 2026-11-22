@@ -17,6 +17,7 @@ const decodeDescriptor = Schema.decodeUnknownSync(ExecutionEnvironmentDescriptor
 const knownFile = {
   path: "/repo/AGENTS.md",
   scope: THREAD_CONTEXT_FILE_SCOPES[3],
+  applicability: "expected",
   sizeBytes: 42,
   truncated: false,
   skipped: false,

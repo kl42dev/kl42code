@@ -28,10 +28,11 @@ const answer = {
   cwd: "/repo/sub",
   ruleUnknown: true,
   truncated: false,
-  hostEntriesWithheld: true,
+  hostEntriesWithheld: false,
   files: [
     {
-      path: "/home/.codex/AGENTS.md",
+      path: "~/.codex/AGENTS.md",
+      applicability: "conditional",
       scope: "user",
       sizeBytes: 120,
       truncated: false,
@@ -40,6 +41,7 @@ const answer = {
     },
     {
       path: "/repo/AGENTS.md",
+      applicability: "expected",
       scope: "ancestor",
       sizeBytes: 240,
       truncated: true,
@@ -48,6 +50,7 @@ const answer = {
     },
     {
       path: "/repo/sub/AGENTS.md",
+      applicability: "expected",
       scope: "cwd",
       sizeBytes: 2_000_000,
       truncated: false,
@@ -103,17 +106,18 @@ describe("thread context files", () => {
           cwd: answer.cwd,
           ruleUnknown: true,
           truncated: false,
-          hostEntriesWithheld: true,
+          hostEntriesWithheld: false,
           files: answer.files,
           refreshing: false,
         }),
       );
       expect(summarizeThreadContextFiles(answer.files)).toEqual({
         count: 3,
-        loadedCount: 2,
+        expectedCount: 1,
+        conditionalCount: 1,
         skippedCount: 1,
         truncatedCount: 1,
-        totalBytes: 360,
+        expectedBytes: 240,
       });
     }),
   );

@@ -11,45 +11,50 @@ import * as Effect from "effect/Effect";
 
 import { BUILT_IN_DRIVERS } from "./builtInDrivers.ts";
 
+const CLAUDE_ENTRIES = [
+  ["user", "~/.claude/CLAUDE.md", "conditional"],
+  ["ancestor", "repo/CLAUDE.md", "conditional"],
+  ["cwd", "repo/sub/CLAUDE.md", "conditional"],
+  ["cwd", "repo/sub/.claude/rules/style.md", "conditional"],
+] as const;
+
 const EXPECTED_DRIVERS = [
-  {
-    driverKind: "claudeAgent",
-    status: "partial",
-    ruleUnknown: true,
-    expectedBasenames: ["CLAUDE.md", "CLAUDE.md", "CLAUDE.md", "CLAUDE.md", "style.md"],
-  },
-  {
-    driverKind: "omlx",
-    status: "partial",
-    ruleUnknown: true,
-    expectedBasenames: ["CLAUDE.md", "CLAUDE.md", "CLAUDE.md", "CLAUDE.md", "style.md"],
-  },
+  { driverKind: "claudeAgent", status: "partial", expectedFiles: CLAUDE_ENTRIES },
+  { driverKind: "omlx", status: "partial", expectedFiles: CLAUDE_ENTRIES },
   {
     driverKind: "codex",
     status: "partial",
-    ruleUnknown: true,
-    expectedBasenames: ["AGENTS.md", "AGENTS.md", "AGENTS.md"],
+    expectedFiles: [
+      ["user", "~/.codex/AGENTS.md", "expected"],
+      ["ancestor", "repo/AGENTS.md", "expected"],
+      ["cwd", "repo/sub/AGENTS.md", "expected"],
+    ],
   },
   {
     driverKind: "omp",
     status: "known",
-    ruleUnknown: false,
-    expectedBasenames: ["AGENTS.md", "AGENTS.md", "AGENTS.md"],
+    expectedFiles: [
+      ["ancestor", "repo/AGENTS.md", "expected"],
+      ["cwd", "repo/sub/AGENTS.md", "expected"],
+      ["user", "~/.omp/agent/AGENTS.md", "expected"],
+    ],
   },
   {
     driverKind: "cursor",
     status: "partial",
-    ruleUnknown: true,
-    expectedBasenames: ["AGENTS.md", "team.mdc"],
+    expectedFiles: [
+      ["cwd", "repo/sub/AGENTS.md", "conditional"],
+      ["cwd", "repo/sub/.cursor/rules/team.mdc", "conditional"],
+    ],
   },
-  { driverKind: "antigravity", status: "unknown", ruleUnknown: true, expectedBasenames: [] },
-  { driverKind: "pi", status: "unknown", ruleUnknown: true, expectedBasenames: [] },
-  { driverKind: "opencode", status: "unknown", ruleUnknown: true, expectedBasenames: [] },
-  { driverKind: "grok", status: "unknown", ruleUnknown: true, expectedBasenames: [] },
-  { driverKind: "kiro", status: "unknown", ruleUnknown: true, expectedBasenames: [] },
-  { driverKind: "muse", status: "unknown", ruleUnknown: true, expectedBasenames: [] },
-  { driverKind: "fx", status: "unknown", ruleUnknown: true, expectedBasenames: [] },
-  { driverKind: "acpRegistry", status: "unknown", ruleUnknown: true, expectedBasenames: [] },
+  { driverKind: "antigravity", status: "unknown", expectedFiles: [] },
+  { driverKind: "pi", status: "unknown", expectedFiles: [] },
+  { driverKind: "opencode", status: "unknown", expectedFiles: [] },
+  { driverKind: "grok", status: "unknown", expectedFiles: [] },
+  { driverKind: "kiro", status: "unknown", expectedFiles: [] },
+  { driverKind: "muse", status: "unknown", expectedFiles: [] },
+  { driverKind: "fx", status: "unknown", expectedFiles: [] },
+  { driverKind: "acpRegistry", status: "unknown", expectedFiles: [] },
 ] as const;
 
 async function writeFixtureFile(filePath: string, content: string): Promise<void> {
@@ -73,7 +78,7 @@ describe("built-in driver contextFiles declarations", () => {
 
   it.effect.each(EXPECTED_DRIVERS)(
     "resolves context files directly from the $driverKind driver declaration",
-    ({ driverKind, status, ruleUnknown, expectedBasenames }) =>
+    ({ driverKind, status, expectedFiles }) =>
       Effect.acquireUseRelease(
         Effect.promise(async () => {
           const dir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-driver-ctx-"));
@@ -98,6 +103,10 @@ describe("built-in driver contextFiles declarations", () => {
               await writeFixtureFile(NodePath.join(repo, "CLAUDE.md"), "repo claude");
               await writeFixtureFile(NodePath.join(repo, "AGENTS.md"), "repo agents");
               await writeFixtureFile(NodePath.join(cwd, "CLAUDE.md"), "sub claude");
+              await writeFixtureFile(
+                NodePath.join(cwd, ".claude", "settings.json"),
+                JSON.stringify({ claudeMdExcludes: ["**/.claude/rules/style.md"] }),
+              );
               await writeFixtureFile(NodePath.join(cwd, "AGENTS.md"), "sub agents");
               await writeFixtureFile(
                 NodePath.join(cwd, ".claude", "rules", "style.md"),
@@ -118,10 +127,16 @@ describe("built-in driver contextFiles declarations", () => {
               includeHostEntries: true,
             });
 
-            expect(result.ruleUnknown).toBe(ruleUnknown);
-            expect(result.files.map((file) => NodePath.basename(file.path))).toEqual(
-              expectedBasenames,
-            );
+            expect(result.ruleUnknown).toBe(status !== "known");
+            expect(
+              result.files.map(({ scope, path, applicability }) => [
+                scope,
+                path.startsWith("~/")
+                  ? path
+                  : NodePath.relative(root, path).split(NodePath.sep).join("/"),
+                applicability,
+              ]),
+            ).toEqual(expectedFiles);
           }),
         (dir) =>
           Effect.promise(() => NodeFSP.rm(dir, { recursive: true, force: true })).pipe(

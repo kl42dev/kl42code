@@ -38,27 +38,33 @@ function readErrorReason(cause: Cause.Cause<unknown>): ThreadContextFilesErrorRe
 }
 
 export function summarizeThreadContextFiles(
-  files: ReadonlyArray<Pick<ThreadContextFileEntry, "sizeBytes" | "skipped" | "truncated">>,
+  files: ReadonlyArray<
+    Pick<ThreadContextFileEntry, "applicability" | "sizeBytes" | "skipped" | "truncated">
+  >,
 ) {
-  let loadedCount = 0;
+  let expectedCount = 0;
+  let conditionalCount = 0;
   let skippedCount = 0;
   let truncatedCount = 0;
-  let totalBytes = 0;
+  let expectedBytes = 0;
   for (const file of files) {
     if (file.skipped) {
       skippedCount += 1;
+    } else if (file.applicability === "conditional") {
+      conditionalCount += 1;
     } else {
-      loadedCount += 1;
-      if (file.sizeBytes !== null) totalBytes += file.sizeBytes;
+      expectedCount += 1;
+      if (file.sizeBytes !== null) expectedBytes += file.sizeBytes;
     }
     if (file.truncated) truncatedCount += 1;
   }
   return {
     count: files.length,
-    loadedCount,
+    expectedCount,
+    conditionalCount,
     skippedCount,
     truncatedCount,
-    totalBytes,
+    expectedBytes,
   };
 }
 
