@@ -1,4 +1,9 @@
-import type { ProviderInteractionMode, ThreadInstructionSection } from "@t3tools/contracts";
+import type {
+  ProviderInteractionMode,
+  ThreadInstructionChannel,
+  ThreadInstructionCondition,
+  ThreadInstructionId,
+} from "@t3tools/contracts";
 import {
   buildWorkspaceInstructions,
   PULL_REQUEST_LINKING_INSTRUCTIONS,
@@ -196,9 +201,12 @@ export function t3RuntimePrompt(sections: ReadonlyArray<InstructionSection>): st
     .join("\n\n");
 }
 
-type InstructionSection = Omit<ThreadInstructionSection, "utf8Bytes">;
-type InstructionChannel = InstructionSection["channel"];
-type InstructionCondition = InstructionSection["conditions"][number];
+interface InstructionSection {
+  readonly id: ThreadInstructionId;
+  readonly channel: ThreadInstructionChannel;
+  readonly conditions: ReadonlyArray<ThreadInstructionCondition>;
+  readonly text: string;
+}
 
 export interface T3InstructionOverrides {
   readonly openCodeGeneration?: "v1" | "v2";
@@ -240,12 +248,12 @@ export function t3InstructionSections(
   const mcp = input.hasT3Mcp === true && input.mcpUnavailable !== true;
   const devices = mcp && input.device === true;
   const add = (
-    id: InstructionSection["id"],
-    channel: InstructionChannel,
+    id: ThreadInstructionId,
+    channel: ThreadInstructionChannel,
     text: string,
-    ...conditions: Array<InstructionCondition>
+    ...conditions: Array<ThreadInstructionCondition>
   ) => sections.push({ id, channel, text, conditions });
-  const orchestration = (channel: InstructionChannel) => {
+  const orchestration = (channel: ThreadInstructionChannel) => {
     if (!mcp) return;
     t3OrchestrationSections(input.linkedEnvironmentsEnabled).forEach((text, index) => {
       const id = orchestrationIds[index]!;
@@ -260,7 +268,7 @@ export function t3InstructionSections(
       );
     });
   };
-  const device = (channel: InstructionChannel, toolSearch = false) => {
+  const device = (channel: ThreadInstructionChannel, toolSearch = false) => {
     if (devices) {
       add(
         "devices",
@@ -274,14 +282,16 @@ export function t3InstructionSections(
       );
     }
   };
-  const linking = (channel: InstructionChannel, ...conditions: Array<InstructionCondition>) =>
-    add("pull-request-linking", channel, PULL_REQUEST_LINKING_INSTRUCTIONS, ...conditions);
-  const workspace = (channel: InstructionChannel) => {
+  const linking = (
+    channel: ThreadInstructionChannel,
+    ...conditions: Array<ThreadInstructionCondition>
+  ) => add("pull-request-linking", channel, PULL_REQUEST_LINKING_INSTRUCTIONS, ...conditions);
+  const workspace = (channel: ThreadInstructionChannel) => {
     const text =
       input.runtimePolicy === undefined ? "" : buildWorkspaceInstructions(input.runtimePolicy);
     if (text !== "") add("workspace-folders", channel, text, "workspace-folders");
   };
-  const runtime = (harness: string, channel: InstructionChannel) => {
+  const runtime = (harness: string, channel: ThreadInstructionChannel) => {
     add(
       "runtime-info",
       channel,
