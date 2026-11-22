@@ -7117,11 +7117,19 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               const usageState = usageStateForThread(
                 nativeThreadId ?? String(input.context.providerThread.id),
               );
+              const usage = usageState.byTurnId.get(input.nativeTurnId);
+              const requests = usage?.requestTokenUsage;
               const completedTurn: CodexProviderTurnUpdate = {
                 type: "provider_turn.updated",
                 driver: CODEX_PROVIDER,
                 threadId: input.context.projectionThreadId,
-                usageSpeed: usageState.byTurnId.get(input.nativeTurnId)?.usageSpeed ?? null,
+                usageSpeed: usage?.usageSpeed ?? null,
+                ...(input.status === "completed" &&
+                requests !== undefined &&
+                requests !== null &&
+                requests.length > 0
+                  ? { requestTokenUsage: requests }
+                  : {}),
                 providerTurn: {
                   id: input.context.providerTurnId,
                   providerThreadId: input.context.providerThread.id,

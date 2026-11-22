@@ -541,6 +541,9 @@ export const layer: Layer.Layer<
                       ...(input.event.usageSpeed === undefined
                         ? {}
                         : { usageSpeed: input.event.usageSpeed }),
+                      ...(input.event.requestTokenUsage === undefined
+                        ? {}
+                        : { requestTokenUsage: input.event.requestTokenUsage }),
                     });
               return [
                 ...(terminal

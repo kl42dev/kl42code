@@ -116,6 +116,24 @@ describe("usage pricing", () => {
       outputTokens: 5_000,
     } as const;
     expect(priceProviderTurn(table, { model, turnTokenUsage: usage })).toBeUndefined();
+    const short = {
+      uncachedInputTokens: 20_000,
+      cachedInputTokens: 60_000,
+      cacheCreationTokens: 0,
+      outputTokens: 1_000,
+      reasoningTokens: 0,
+    };
+    const long = {
+      ...short,
+      uncachedInputTokens: 80_000,
+      cachedInputTokens: 240_000,
+      outputTokens: 4_000,
+    };
+    const priceRequests = (requestTokenUsage: ReadonlyArray<typeof short>) =>
+      priceProviderTurn(table, { model, turnTokenUsage: usage }, { requestTokenUsage });
+    expect(priceRequests([short, short, short, short, short])?.amount).toBeCloseTo(0.31);
+    expect(priceRequests([short, long])?.amount).toBeCloseTo(0.558);
+    expect(priceRequests([long])).toBeUndefined();
     expect(
       priceProviderTurn(table, {
         model,

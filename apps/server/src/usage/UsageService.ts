@@ -383,6 +383,7 @@ export const make = Effect.gen(function* () {
     turn,
     selection,
     usageSpeed,
+    requestTokenUsage,
   }: ProviderTurnPricingInput) {
     if (turn.cost !== undefined) return turn.cost;
     const speed = usageSpeed === undefined && driver !== "codex" ? "standard" : usageSpeed;
@@ -401,6 +402,7 @@ export const make = Effect.gen(function* () {
             : model;
         }),
       speed,
+      ...(requestTokenUsage === undefined ? {} : { requestTokenUsage }),
       ...(settings === undefined
         ? {}
         : {

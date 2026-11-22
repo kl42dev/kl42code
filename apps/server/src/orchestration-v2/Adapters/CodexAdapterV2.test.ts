@@ -2451,7 +2451,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
                 },
               },
               { type: "emit_inbound", frame: { id: 5, result: { turnId: nativeTurnId } } },
-              codexUsageUpdate(nativeThreadId, nativeTurnId, expectedSpeed === null ? 2 : 1),
+              codexUsageUpdate(nativeThreadId, nativeTurnId, codex === "accepts" ? 1 : 2),
               {
                 type: "emit_inbound",
                 frame: {
@@ -2503,6 +2503,17 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         assert.strictEqual(
           billed?.type === "provider_turn.updated" ? billed.usageSpeed : undefined,
           expectedSpeed,
+        );
+        const request = {
+          uncachedInputTokens: 8,
+          cachedInputTokens: 2,
+          cacheCreationTokens: 0,
+          outputTokens: 5,
+          reasoningTokens: 1,
+        };
+        assert.deepEqual(
+          billed?.type === "provider_turn.updated" ? billed.requestTokenUsage : undefined,
+          codex === "accepts" ? [request] : expectedSpeed === null ? [request, request] : undefined,
         );
       }).pipe(
         Effect.scoped,

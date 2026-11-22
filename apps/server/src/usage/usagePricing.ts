@@ -7,7 +7,11 @@ import type {
   UsageTokenTotals,
 } from "@t3tools/contracts";
 
-import type { UsageRecord, UsageSpeed } from "@t3tools/provider-core/server/usage";
+import {
+  EMPTY_TOTALS,
+  type UsageRecord,
+  type UsageSpeed,
+} from "@t3tools/provider-core/server/usage";
 
 export interface TokenRates {
   readonly inputCostPerToken: number;
@@ -414,6 +418,7 @@ export function priceProviderTurn(
     readonly speed?: UsageSpeed;
     readonly overrides?: RateTable;
     readonly aliases?: ReadonlyMap<string, string>;
+    readonly requestTokenUsage?: ReadonlyArray<UsageTokenTotals>;
   } = {},
 ): TurnCost | undefined {
   if (turn.cost !== undefined) return turn.cost;
@@ -447,14 +452,32 @@ export function priceProviderTurn(
     },
   };
   const rate = options.overrides?.get(record.model.trim()) ?? recordRate(table, record);
-  // Turn counters sum requests, so they only establish the base rate below every threshold.
-  if (rate === null || rate.contextTiers.some((tier) => usage.inputTokens > tier.thresholdTokens)) {
-    return undefined;
-  }
-  const amount = sumCategories(costByCategory(record, ratesAt(rate, record.speed, record.totals)));
-  return Number.isFinite(amount) && amount >= 0
+  if (rate === null) return undefined;
+  // A turn over the threshold needs request counts that cover every billed token.
+  const amount = rate.contextTiers.some((tier) => usage.inputTokens > tier.thresholdTokens)
+    ? priceTurnRequests(rate, record, options.requestTokenUsage)
+    : sumCategories(costByCategory(record, ratesAt(rate, record.speed, record.totals)));
+  return amount !== undefined && Number.isFinite(amount) && amount >= 0
     ? { amount, currency: "USD", source: "modelPriced" }
     : undefined;
+}
+
+function priceTurnRequests(
+  rate: ModelRate,
+  record: PricedRecord,
+  requests: ReadonlyArray<UsageTokenTotals> | undefined,
+) {
+  if (requests === undefined || requests.length === 0) return undefined;
+  const covered = { ...EMPTY_TOTALS };
+  const fields = Object.keys(covered) as Array<keyof UsageTokenTotals>;
+  let amount = 0;
+  for (const totals of requests) {
+    for (const field of fields) covered[field] += totals[field];
+    amount += sumCategories(
+      costByCategory({ ...record, totals }, ratesAt(rate, record.speed, totals)),
+    );
+  }
+  return fields.every((field) => covered[field] === record.totals[field]) ? amount : undefined;
 }
 
 export function cacheSavingsUsd(

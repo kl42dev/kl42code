@@ -1,4 +1,4 @@
-import type { TurnTokenUsage } from "@t3tools/contracts";
+import type { TurnTokenUsage, UsageTokenTotals } from "@t3tools/contracts";
 import type { UsageSpeed } from "@t3tools/provider-core/server/usage";
 import type * as EffectCodexSchema from "effect-codex-app-server/schema";
 
@@ -18,6 +18,7 @@ interface CodexTurnTokenUsageAccumulator {
   reasoningTokens: number;
   observed: boolean;
   usageSpeed?: UsageSpeed | null;
+  requestTokenUsage: Array<UsageTokenTotals> | null;
   hasSubagents: boolean;
 }
 
@@ -65,6 +66,7 @@ export function getCodexTurnAccumulator(
     reasoningTokens: 0,
     observed: false,
     hasSubagents: false,
+    requestTokenUsage: [],
   };
   state.byTurnId.set(turnId, created);
   return created;
@@ -74,8 +76,7 @@ export function getCodexTurnAccumulator(
 function codexTurnTokenUsageDelta(
   previous: CodexCumulativeTokenUsage | undefined,
   current: CodexCumulativeTokenUsage,
-  last: CodexCumulativeTokenUsage,
-): CodexCumulativeTokenUsage {
+): CodexCumulativeTokenUsage | undefined {
   if (
     previous === undefined ||
     current.inputTokens < previous.inputTokens ||
@@ -83,7 +84,7 @@ function codexTurnTokenUsageDelta(
     current.outputTokens < previous.outputTokens ||
     current.reasoningTokens < previous.reasoningTokens
   ) {
-    return last;
+    return undefined;
   }
   return {
     inputTokens: current.inputTokens - previous.inputTokens,
@@ -95,6 +96,32 @@ function codexTurnTokenUsageDelta(
       : {}),
     outputTokens: current.outputTokens - previous.outputTokens,
     reasoningTokens: current.reasoningTokens - previous.reasoningTokens,
+  };
+}
+
+function verifiedCodexRequestUsage(
+  change: CodexCumulativeTokenUsage | undefined,
+  last: CodexCumulativeTokenUsage,
+): UsageTokenTotals | undefined {
+  if (
+    change === undefined ||
+    change.inputTokens !== last.inputTokens ||
+    change.cachedInputTokens !== last.cachedInputTokens ||
+    change.cacheCreationTokens !== last.cacheCreationTokens ||
+    change.outputTokens !== last.outputTokens ||
+    change.reasoningTokens !== last.reasoningTokens
+  ) {
+    return undefined;
+  }
+  const cacheCreationTokens = last.cacheCreationTokens ?? 0;
+  const uncachedInputTokens = last.inputTokens - last.cachedInputTokens - cacheCreationTokens;
+  if (uncachedInputTokens < 0) return undefined;
+  return {
+    uncachedInputTokens,
+    cachedInputTokens: last.cachedInputTokens,
+    cacheCreationTokens,
+    outputTokens: last.outputTokens,
+    reasoningTokens: last.reasoningTokens,
   };
 }
 
@@ -111,11 +138,10 @@ export function accumulateCodexTurnTokenUsage(
   }
 
   const accumulator = getCodexTurnAccumulator(state, turnId);
-  const delta = codexTurnTokenUsageDelta(
-    state.baseline,
-    current,
-    codexTokenUsageBreakdown(usage.last),
-  );
+  const previous = state.baseline;
+  const last = codexTokenUsageBreakdown(usage.last);
+  const cumulativeDelta = codexTurnTokenUsageDelta(previous, current);
+  const delta = cumulativeDelta ?? last;
   state.baseline = current;
 
   if (
@@ -128,6 +154,15 @@ export function accumulateCodexTurnTokenUsage(
     const speed = state.pricing?.speed ?? null;
     accumulator.usageSpeed =
       accumulator.usageSpeed === undefined || accumulator.usageSpeed === speed ? speed : null;
+    if (accumulator.requestTokenUsage !== null) {
+      // The last response cannot explain a jump spanning multiple requests.
+      const request = verifiedCodexRequestUsage(
+        previous === undefined ? current : cumulativeDelta,
+        last,
+      );
+      if (request === undefined) accumulator.requestTokenUsage = null;
+      else accumulator.requestTokenUsage.push(request);
+    }
   }
   accumulator.inputTokens += delta.inputTokens;
   accumulator.cachedInputTokens += delta.cachedInputTokens;

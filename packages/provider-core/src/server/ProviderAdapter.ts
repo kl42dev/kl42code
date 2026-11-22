@@ -36,6 +36,7 @@ import {
   RunId,
   ThreadId,
   TurnItemId,
+  UsageTokenTotals,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Schema from "effect/Schema";
@@ -183,6 +184,8 @@ export const ProviderAdapterV2Event = Schema.Union([
     usageSpeed: Schema.optionalKey(
       Schema.NullOr(Schema.Literals(["standard", "fast", "ultrafast"])),
     ),
+    /** Per-request token counts when the adapter can account for every request in the turn. */
+    requestTokenUsage: Schema.optionalKey(Schema.Array(UsageTokenTotals)),
     /** Questions the adapter keeps open after this turn ends; the rest of the turn's are dismissed. */
     retainedRuntimeRequestIds: Schema.optional(Schema.Array(RuntimeRequestId)),
   }),
