@@ -517,7 +517,7 @@ export interface ChatComposerProps {
     submissionIntent?: ComposerSubmissionIntent,
   ) => void;
   onResume: () => void;
-  onInterrupt: () => void;
+  onInterrupt: () => Promise<boolean>;
   onSelectActivePendingUserInputOption: (questionId: string, optionValue: string) => void;
   onAdvanceActivePendingUserInput: () => void;
   onDismissActivePendingUserInput: (requestId: RuntimeRequestId) => void;
@@ -2020,11 +2020,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   // After /clear the next message starts a fresh session that cannot see what the suggestion refers to.
   const freshSessionArmed = useFreshSessionArmed(scopedThreadKey(routeThreadRef));
   const running = (phase === "running" || phase === "connecting") && !draftRunsLocally;
-  const [stopPhase, setStopPhase] = useStopPhase({
+  const [stopPhase, requestStop] = useStopPhase({
     threadKey: composerDraftTargetKey,
     runId: activeThread?.runtime?.activeRunId ?? null,
     canInterrupt,
     canOperateThread,
+    onInterrupt,
   });
   const pendingApproval =
     pendingApprovals.length === 0 ? undefined : hasVisiblePendingApproval ? "redirect" : "held";
@@ -3201,12 +3202,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     window.addEventListener("dragend", onWindowDragEnd);
     return () => window.removeEventListener("dragend", onWindowDragEnd);
   }, [isDragOverComposer]);
-  const handleInterruptPrimaryAction = () => {
-    if (!canInterrupt || stopPhase === "pending") return;
-    setStopPhase("pending");
-    void onInterrupt();
-  };
-  const handleInterruptPrimaryActionStable = useStableCallback(handleInterruptPrimaryAction);
+  const handleInterruptPrimaryActionStable = useStableCallback(requestStop);
   const scheduleComposerCollapseCheck = () => {
     if (!isMobileViewport || mobileComposerExpandInFlightRef.current) {
       return;

@@ -121,38 +121,55 @@ const preventPointerFocus: PointerEventHandler<HTMLElement> = (event) => {
 
 type StopPhase = "pending" | "timedOut" | "landed" | null;
 
+interface StopRequest {
+  readonly phase: NonNullable<StopPhase>;
+  readonly id: symbol;
+}
+
 export function useStopPhase(input: {
   threadKey: string;
   runId: string | null;
   canInterrupt: boolean;
   canOperateThread: boolean;
+  onInterrupt: () => Promise<boolean>;
 }) {
-  const { threadKey, runId, canInterrupt, canOperateThread } = input;
-  const [stopPhase, setStopPhase] = useState<StopPhase>(null);
+  const { threadKey, runId, canInterrupt, canOperateThread, onInterrupt } = input;
+  const [stop, setStop] = useState<StopRequest | null>(null);
+  const stopPhase = stop?.phase ?? null;
   const [stopRunId, setStopRunId] = useState(runId);
   const [stopThreadKey, setStopThreadKey] = useState(threadKey);
   if (stopThreadKey !== threadKey || (runId !== null && stopRunId !== runId)) {
     setStopThreadKey(threadKey);
     setStopRunId(runId);
-    setStopPhase(null);
-  } else if (canOperateThread) {
+    setStop(null);
+  } else if (canOperateThread && stop !== null) {
     // Losing permission also clears canInterrupt; it does not acknowledge the stop.
-    if ((stopPhase === "pending" || stopPhase === "timedOut") && !canInterrupt)
-      setStopPhase("landed");
-    else if (stopPhase === "landed" && canInterrupt) setStopPhase(null);
+    if (stop.phase !== "landed" && !canInterrupt) setStop({ ...stop, phase: "landed" });
+    else if (stop.phase === "landed" && canInterrupt) setStop(null);
   }
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- timers that re-enable an unsettled Stop and end the landed click guard
   useEffect(() => {
-    if (stopPhase === "pending") {
-      const timeout = setTimeout(() => setStopPhase("timedOut"), STOP_PENDING_MAX_MS);
-      return () => clearTimeout(timeout);
-    }
-    if (stopPhase === "landed") {
-      const timeout = setTimeout(() => setStopPhase(null), STOP_LANDED_CLICK_GUARD_MS);
-      return () => clearTimeout(timeout);
-    }
-  }, [stopPhase]);
-  return [stopPhase, setStopPhase] as const;
+    if (stop === null || stop.phase === "timedOut") return;
+    const pending = stop.phase === "pending";
+    const next: StopRequest | null = pending ? { ...stop, phase: "timedOut" } : null;
+    const timeout = setTimeout(
+      () => setStop((current) => (current === stop ? next : current)),
+      pending ? STOP_PENDING_MAX_MS : STOP_LANDED_CLICK_GUARD_MS,
+    );
+    return () => clearTimeout(timeout);
+  }, [stop]);
+
+  const requestStop = () => {
+    if (!canInterrupt || stopPhase === "pending") return;
+    const id = Symbol();
+    setStop({ id, phase: "pending" });
+    const clearFailedStop = () =>
+      setStop((current) => (current?.id === id && current.phase !== "landed" ? null : current));
+    void onInterrupt().then((succeeded) => {
+      if (!succeeded) clearFailedStop();
+    }, clearFailedStop);
+  };
+  return [stopPhase, requestStop] as const;
 }
 
 function StopGenerationButton({

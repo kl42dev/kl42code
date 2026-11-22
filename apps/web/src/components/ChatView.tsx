@@ -1959,7 +1959,7 @@ export default function ChatView(props: ChatViewProps) {
       !activeThread ||
       !readEnvironmentScope(activeThread.environmentId, AuthOrchestrationOperateScope)
     )
-      return;
+      return false;
     const result = await interruptThreadTurn({
       environmentId,
       input: { threadId: activeThread.id },
@@ -1971,6 +1971,7 @@ export default function ChatView(props: ChatViewProps) {
         thrownErrorMessage(error, m) ?? gt("Failed to interrupt the current turn."),
       );
     }
+    return result._tag === "Success";
   };
   const onInterruptStable = useStableCallback(onInterrupt);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- window listener for the desktop snapshot event that focuses the composer

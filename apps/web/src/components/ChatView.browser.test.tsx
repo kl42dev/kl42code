@@ -846,48 +846,69 @@ it.each(["visible", "held"] as const)(
   },
 );
 
-it.each(["button", "shortcut"] as const)("keeps the draft after Stop from the %s", async (stop) => {
-  const thread = withRunningProviderTurn(threadWithHistory(`stop-and-queue-${stop}`, 1));
-  const keybindings = mergeWithDefaultKeybindings(
-    compileResolvedKeybindingsConfig([{ key: "f8", command: "thread.stop" }]),
-  );
-  using _environment = installFakeEnvironment([thread], { acceptCommands: true, keybindings });
-  __setClientSettingsForTests({
-    ...DEFAULT_CLIENT_SETTINGS,
-    followUpBehavior: "restart",
-    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
-  });
-  await page.viewport(1200, 800);
-  const router = getRouter(
-    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
-  );
-  await router.load();
-  // AppRoot brings its own router.
-  await using screen = await render(<AppRoot router={router} />, { router: false });
-  if (stop === "shortcut") {
-    await act(() =>
-      appAtomRegistry.refresh(
-        serverEnvironment.configProjection({ environmentId: ENVIRONMENT_ID, input: {} }),
-      ),
+it.each(["button", "shortcut"] as const)(
+  "keeps the draft and recovers from a failed Stop via the %s",
+  async (stop) => {
+    const style = document.createElement("style");
+    style.textContent = stylesheet;
+    document.head.append(style);
+    using _style = { [Symbol.dispose]: () => style.remove() };
+    const thread = withRunningProviderTurn(threadWithHistory(`stop-and-queue-${stop}`, 1));
+    const keybindings = mergeWithDefaultKeybindings(
+      compileResolvedKeybindingsConfig([{ key: "f8", command: "thread.stop" }]),
     );
-    await vi.waitFor(() =>
-      expect(appAtomRegistry.get(primaryServerKeybindingsAtom)).toContainEqual(
-        expect.objectContaining({ command: "thread.stop" }),
-      ),
+    using _environment = installFakeEnvironment([thread], {
+      acceptCommands: true,
+      holdCommand: (command) => command.type === "run.interrupt" || command.type === "thread.stop",
+      keybindings,
+    });
+    __setClientSettingsForTests({
+      ...DEFAULT_CLIENT_SETTINGS,
+      followUpBehavior: "restart",
+      onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+    });
+    await page.viewport(1200, 800);
+    const router = getRouter(
+      createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
     );
-  }
-  const editor = screen.getByTestId("composer-editor");
-  await userEvent.click(editor);
-  await insertText("Retain this follow-up");
-  if (stop === "button")
-    await userEvent.click(screen.getByRole("button", { name: "Stop generation" }));
-  else await userEvent.keyboard("{F8}");
-  await expect.element(screen.getByRole("button", { name: "Queue message" })).toBeDisabled();
-  await userEvent.click(editor);
-  await userEvent.keyboard("{Enter}");
-  expect(editor.element().textContent).toContain("Retain this follow-up");
-  expect(dispatchedCommands().filter((command) => command.type === "message.dispatch")).toEqual([]);
-});
+    await router.load();
+    // AppRoot brings its own router.
+    await using screen = await render(<AppRoot router={router} />, { router: false });
+    if (stop === "shortcut") {
+      await act(() =>
+        appAtomRegistry.refresh(
+          serverEnvironment.configProjection({ environmentId: ENVIRONMENT_ID, input: {} }),
+        ),
+      );
+      await vi.waitFor(() =>
+        expect(appAtomRegistry.get(primaryServerKeybindingsAtom)).toContainEqual(
+          expect.objectContaining({ command: "thread.stop" }),
+        ),
+      );
+    }
+    const editor = screen.getByTestId("composer-editor");
+    await userEvent.click(editor);
+    await insertText("Retain this follow-up");
+    if (stop === "button")
+      await userEvent.click(screen.getByRole("button", { name: "Stop generation" }));
+    else await userEvent.keyboard("{F8}");
+    await expect.element(screen.getByRole("button", { name: "Queue message" })).toBeDisabled();
+    await userEvent.click(editor);
+    await userEvent.keyboard("{Enter}");
+    expect(editor.element().textContent).toContain("Retain this follow-up");
+    expect(dispatchedCommands().filter((command) => command.type === "message.dispatch")).toEqual(
+      [],
+    );
+    await act(() => rejectPendingCommand("Stop was rejected"));
+    await expect.element(screen.getByText("Stop was rejected", { exact: true })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Stopping", exact: true }).query()).toBeNull();
+    expect(screen.getByRole("button", { name: "Stop generation" }).element()).toBeEnabled();
+    expect(
+      screen.getByRole("button", { name: "Interrupt and send", exact: true }).element(),
+    ).toBeEnabled();
+    expect(editor.element().textContent).toContain("Retain this follow-up");
+  },
+);
 
 it("opening a thread or returning to the window on a touch tablet does not focus the composer", async () => {
   const realMatchMedia = window.matchMedia.bind(window);

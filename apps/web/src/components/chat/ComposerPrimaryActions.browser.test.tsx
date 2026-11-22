@@ -21,16 +21,17 @@ import { ComposerPrimaryActions, useStopPhase } from "./ComposerPrimaryActions";
 
 type FixtureProps = Omit<
   ComponentProps<typeof ComposerPrimaryActions>,
-  "deliveryState" | "stopPhase"
+  "deliveryState" | "stopPhase" | "onInterrupt"
 > &
-  ComposerDeliveryStateInput & { runId?: string | null };
+  ComposerDeliveryStateInput & { runId?: string | null; onInterrupt: () => Promise<boolean> };
 
 function ActionsFixture({ onInterrupt, runId = null, ...props }: FixtureProps) {
-  const [stopPhase, setStopPhase] = useStopPhase({
+  const [stopPhase, requestStop] = useStopPhase({
     threadKey: "thread",
     runId,
     canOperateThread: props.canOperateThread,
     canInterrupt: props.canInterrupt,
+    onInterrupt,
   });
   return (
     <ComposerPrimaryActions
@@ -40,10 +41,7 @@ function ActionsFixture({ onInterrupt, runId = null, ...props }: FixtureProps) {
         stopPending: stopPhase === "pending" || stopPhase === "timedOut",
       })}
       stopPhase={stopPhase}
-      onInterrupt={() => {
-        setStopPhase("pending");
-        onInterrupt();
-      }}
+      onInterrupt={requestStop}
     />
   );
 }
@@ -62,7 +60,7 @@ function setup() {
     isPreparingWorktree: false,
     hasSendableContent: false,
     onPreviousPendingQuestion: vi.fn(),
-    onInterrupt: vi.fn(),
+    onInterrupt: vi.fn(async () => true),
     onResume: vi.fn(),
     onSubmitMessage: vi.fn(),
   } satisfies FixtureProps;
@@ -139,8 +137,10 @@ it.each(["resume", "draft", "question"] as const)(
   },
 );
 
-it("allows retry after ten seconds and protects a late stop", async () => {
+it("allows retry after ten seconds and keeps a late failure from clearing the retry", async () => {
   const props = setup();
+  const firstStop = Promise.withResolvers<boolean>();
+  props.onInterrupt.mockReturnValueOnce(firstStop.promise);
   await using screen = await render(<ActionsFixture {...props} />);
   using _timers = fakeTimers();
   await act(() =>
@@ -156,6 +156,8 @@ it("allows retry after ten seconds and protects a late stop", async () => {
       screen.getByRole("button", { name: "Stop generation" }).element() as HTMLButtonElement
     ).click(),
   );
+  await act(() => firstStop.resolve(false));
+  expect(screen.getByRole("button", { name: "Stopping", exact: true }).element()).toBeDisabled();
   await screen.rerender(
     <ActionsFixture {...props} running={false} canInterrupt={false} canResume />,
   );
@@ -166,7 +168,7 @@ it("allows retry after ten seconds and protects a late stop", async () => {
   expect(props.onResume).not.toHaveBeenCalled();
 });
 
-it("keeps Stop pending across a permission failure", async () => {
+it("keeps Stop pending while permission is temporarily unavailable", async () => {
   const props = setup();
   await using screen = await render(<ActionsFixture {...props} />);
   await act(() =>
