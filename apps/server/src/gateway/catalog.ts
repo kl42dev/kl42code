@@ -1,12 +1,13 @@
+import * as Context from "effect/Context";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
 import type { GatewayCapabilities } from "./exchange.ts";
 
-export class GatewayRouteUnavailable extends Schema.TaggedError<GatewayRouteUnavailable>()(
-  "GatewayRouteUnavailable",
-  {},
-) {
+export class GatewayRouteUnavailable extends Schema.TaggedError<
+  GatewayRouteUnavailable,
+  { readonly brand: unique symbol }
+>()("GatewayRouteUnavailable", {}) {
   override get message(): string {
     return "The requested model is unavailable for this gateway preset.";
   }
@@ -112,6 +113,12 @@ export const gatewayRoutes = [
 
 export type GatewayRoute = (typeof gatewayRoutes)[number];
 export type GatewayVendor = GatewayRoute["vendor"];
+
+// Tests can substitute a loopback destination in the Effect context.
+export const GatewayUpstreamDestination = Context.Reference<(route: GatewayRoute) => URL>(
+  "t3/gateway/GatewayUpstreamDestination",
+  { defaultValue: () => (route) => new URL(route.path, route.origin) },
+);
 
 export function findGatewayRoute(
   preset: GatewayVendor,
