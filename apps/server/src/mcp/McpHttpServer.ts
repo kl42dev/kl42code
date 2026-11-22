@@ -1433,7 +1433,11 @@ const layerToolExposure = Layer.effect(
     const server = yield* McpServer.McpServer;
     return McpToolExposure.make(
       () =>
-        server.tools.map(({ tool }) => ({ name: tool.name, description: tool.description ?? "" })),
+        server.tools.map(({ tool, annotations }) => ({
+          name: tool.name,
+          description: tool.description ?? "",
+          annotations,
+        })),
       () => server.notifications["notifications/tools/list_changed"]({}),
     );
   }),
@@ -1442,20 +1446,31 @@ const layerToolExposure = Layer.effect(
 /**
  * A provider session that sends `MCP_TOOL_EXPOSURE_HEADER: deferred` lists only
  * the direct tools and what its `tool_search` calls loaded. Calls are never
- * gated, and every other client lists everything but `tool_search`.
+ * gated by deferral, and every other client lists everything but `tool_search`.
  */
 const layerDeferredListing = McpServer.visibility(
   Effect.gen(function* () {
+    const server = yield* McpServer.McpServer;
     const exposure = yield* McpToolExposure.McpToolExposure;
-    // Untraced: it runs once per tool on every list request.
-    return Effect.fnUntraced(function* ({ method, target, headers }: McpServer.MiddlewareOptions) {
-      if (method !== "tools/list") return true;
+    // Untraced: it runs once per tool on every list and call request.
+    return Effect.fnUntraced(function* ({
+      method,
+      target,
+      headers,
+      requestContext,
+    }: McpServer.MiddlewareOptions) {
+      if (method !== "tools/list" && method !== "tools/call") return true;
+      const entry = server.tools.find(({ tool }) => tool.name === target);
+      if (entry === undefined) return false;
       const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
-      const providerSessionId = Option.getOrUndefined(scope)?.thread?.providerSessionId;
-      if (headers[MCP_TOOL_EXPOSURE_HEADER] !== "deferred" || providerSessionId === undefined) {
-        return target !== McpToolExposure.TOOL_SEARCH;
-      }
-      return exposure.isListed(providerSessionId, target);
+      return McpToolExposure.isToolVisible({
+        method,
+        tool: { name: entry.tool.name, annotations: entry.annotations },
+        requestContext,
+        deferred: headers[MCP_TOOL_EXPOSURE_HEADER] === "deferred",
+        providerSessionId: Option.getOrUndefined(scope)?.thread?.providerSessionId,
+        isListed: exposure.isListed,
+      });
     });
   }),
   { global: true },

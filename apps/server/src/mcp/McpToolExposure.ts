@@ -1,5 +1,7 @@
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import { McpSchema } from "effect/ai";
 
 export const TOOL_SEARCH = "tool_search";
 
@@ -19,6 +21,53 @@ export interface ListedTool {
   readonly name: string;
   readonly description: string;
 }
+
+type ClientProfileContext = Pick<
+  McpSchema.McpRequestContext["Service"],
+  "protocolVersion" | "clientCapabilities" | "clientInfo"
+>;
+
+const isToolEnabled = (
+  annotations: Context.Context<never>,
+  requestContext?: ClientProfileContext,
+): boolean => {
+  const enabledWhen = Context.getOrUndefined(annotations, McpSchema.EnabledWhen);
+  return (
+    enabledWhen === undefined ||
+    enabledWhen({
+      protocolVersion: requestContext?.protocolVersion ?? "",
+      capabilities: requestContext?.clientCapabilities ?? {},
+      clientInfo: requestContext?.clientInfo,
+    })
+  );
+};
+
+/** Shared by `tools/list`, `tools/call`, and `tool_search` so visibility cannot drift. */
+export const isToolVisible = (options: {
+  readonly method: "tools/list" | "tools/call" | "tool_search";
+  readonly tool: {
+    readonly name: string;
+    readonly annotations: Context.Context<never>;
+  };
+  readonly requestContext?: ClientProfileContext | undefined;
+  readonly deferred?: boolean | undefined;
+  readonly providerSessionId?: string | undefined;
+  readonly isListed?: ((providerSessionId: string, tool: string) => boolean) | undefined;
+}): boolean => {
+  if (!isToolEnabled(options.tool.annotations, options.requestContext)) {
+    return false;
+  }
+  if (options.method === "tools/call") {
+    return true;
+  }
+  if (options.method === "tool_search") {
+    return options.tool.name !== TOOL_SEARCH;
+  }
+  if (options.deferred !== true || options.providerSessionId === undefined) {
+    return options.tool.name !== TOOL_SEARCH;
+  }
+  return options.isListed?.(options.providerSessionId, options.tool.name) ?? false;
+};
 
 export class McpToolExposure extends Context.Service<
   McpToolExposure,
@@ -45,7 +94,11 @@ const score = (tool: ListedTool, terms: ReadonlyArray<string>) => {
 };
 
 export const make = (
-  tools: () => ReadonlyArray<ListedTool>,
+  tools: () => ReadonlyArray<{
+    readonly name: string;
+    readonly description: string;
+    readonly annotations: Context.Context<never>;
+  }>,
   announceListChanged: () => Effect.Effect<void>,
 ) => {
   const loaded = new Map<string, Set<string>>();
@@ -61,13 +114,25 @@ export const make = (
   };
   return McpToolExposure.of({
     search: Effect.fn("McpToolExposure.search")(function* (providerSessionId, query) {
+      const requestContext = Option.getOrUndefined(
+        yield* Effect.serviceOption(McpSchema.McpRequestContext),
+      );
       const terms = query
         .toLowerCase()
         .split(/[^a-z0-9_]+/u)
         .filter(Boolean);
       const found = tools()
-        .filter((tool) => tool.name !== TOOL_SEARCH)
-        .map((tool) => ({ tool, score: score(tool, terms) }))
+        .filter((tool) =>
+          isToolVisible({
+            method: "tool_search",
+            tool,
+            requestContext,
+          }),
+        )
+        .map((tool) => ({
+          tool: { name: tool.name, description: tool.description },
+          score: score(tool, terms),
+        }))
         .filter((match) => match.score > 0)
         .sort((a, b) => b.score - a.score)
         .slice(0, MAX_RESULTS)
