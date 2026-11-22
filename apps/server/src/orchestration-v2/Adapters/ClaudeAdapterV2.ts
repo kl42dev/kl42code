@@ -10079,11 +10079,14 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   failure: null,
                   threadDisposition,
                 };
-          const segmentCosts = [...input.context.steeredSegmentCostsUsd];
-          if (input.result !== undefined) segmentCosts.push(resultCostsUsd.get(input.result));
+          const finalCost =
+            input.result === undefined ? undefined : resultCostsUsd.get(input.result);
+          const segmentCosts = input.context.steeredSegmentCostsUsd;
           const cost =
-            segmentCosts.length > 0 && segmentCosts.every((amount) => amount !== undefined)
-              ? providerReportedTurnCost(segmentCosts.reduce((sum, amount) => sum + amount, 0))
+            finalCost !== undefined && segmentCosts.every((amount) => amount !== undefined)
+              ? providerReportedTurnCost(
+                  segmentCosts.reduce((sum, amount) => sum + amount, finalCost),
+                )
               : undefined;
           yield* Effect.all(
             [

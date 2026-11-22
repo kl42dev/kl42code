@@ -9157,6 +9157,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           uuid: "00000000-0000-4000-8000-000000000901",
           result: "",
           terminalReason,
+          costUsd: 0.125,
           usage: {
             input_tokens: 600,
             output_tokens: 40,
@@ -9174,6 +9175,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           makeResultFrame({
             uuid: "00000000-0000-4000-8000-000000000902",
             result: "Audit finished after the steer.",
+            costUsd: 0.375,
             usage: {
               input_tokens: 3,
               output_tokens: 6,
@@ -9211,6 +9213,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         const completed = harness.events.findLast(
           (event) => event.type === "provider_turn.updated",
         );
+        assert.equal(completed?.providerTurn.cost?.amount, queryExits ? undefined : 0.375);
         assert.deepEqual(
           completed?.type === "provider_turn.updated"
             ? completed.providerTurn.turnTokenUsage
