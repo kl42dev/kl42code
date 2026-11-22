@@ -63,6 +63,9 @@ it("checks archive member digests and the signing key thumbprint offline", async
   try {
     const { config, manifest, manifestFile } = makeBackupMembers(directory);
     await expect(verifyBackupMembers(directory)).resolves.toEqual(manifest);
+    const versioned = { ...manifest, postgres: { serverMajor: 18, pgDumpMajor: 18 } };
+    NodeFS.writeFileSync(manifestFile, JSON.stringify(versioned));
+    await expect(verifyBackupMembers(directory)).resolves.toEqual(versioned);
 
     NodeFS.writeFileSync(
       NodePath.join(directory, "config.env"),
@@ -161,8 +164,8 @@ it.for([
       directory,
     );
     expect(result.status).toBe(1);
-    expect(result.stderr.trim()).toBe(
-      refused ? "TMPDIR must not start with a dash." : "Could not list the PostgreSQL dump.",
+    expect(result.stderr).toBe(
+      refused ? "TMPDIR must not start with a dash.\n" : "Could not list the PostgreSQL dump.\n",
     );
     expect(NodeFS.readdirSync(scratch)).toEqual([]);
   } finally {
@@ -223,6 +226,73 @@ it.for([
   }
 });
 
+it.for([
+  { operation: "backup", tool: "pg_dump" },
+  { operation: "restore", tool: "pg_restore" },
+  { operation: "backup", tool: "psql" },
+])("rejects mismatched $tool before staging a $operation", ({ operation, tool }) => {
+  const directory = NodeFS.mkdtempSync(NodePath.join("/tmp", "ws-connect-postgres-version-"));
+  try {
+    const marker = NodePath.join(directory, "mktemp-called");
+    const credential = NodePath.join(directory, "credential");
+    const archive = NodePath.join(directory, "archive");
+    NodeFS.writeFileSync(credential, "fixture credential\n", { mode: 0o600 });
+    NodeFS.writeFileSync(archive, "", { mode: 0o600 });
+    const key = NodePath.join(directory, "key.pem");
+    makeKey(key);
+    for (const program of ["psql", "pg_dump", "pg_restore"]) {
+      const major = program === tool ? 18 : 16;
+      NodeFS.writeFileSync(
+        NodePath.join(directory, program),
+        `#!/bin/sh
+if [ "$1" = --version ]; then
+  printf '%s (PostgreSQL) %s\\n' "${program}" "${major}.6"
+elif [ "${program}" = psql ]; then
+  sql=$(cat)
+  case "$sql" in
+    *server_version_num*) printf '16\\n' ;;
+    *) exit 1 ;;
+  esac
+else
+  exit 1
+fi
+`,
+        { mode: 0o700 },
+      );
+    }
+    NodeFS.writeFileSync(
+      NodePath.join(directory, "age"),
+      '#!/bin/sh\n[ "$1" = --recipients-file ]\n',
+      { mode: 0o700 },
+    );
+    NodeFS.writeFileSync(
+      NodePath.join(directory, "mktemp"),
+      '#!/bin/sh\n: > "$FIXTURE_MKTEMP"\nexit 1\n',
+      { mode: 0o700 },
+    );
+    const args =
+      operation === "backup"
+        ? ["backup", "--recipient-file", credential, "--output-dir", directory]
+        : ["restore", archive, "--identity-file", credential, "--force"];
+    const result = command(backupScript, args, {
+      ...fixtureEnv,
+      PATH: `${directory}${NodePath.delimiter}${fixtureEnv.PATH}`,
+      TMPDIR: directory,
+      FIXTURE_MKTEMP: marker,
+      WS_CONNECT_DATABASE_URL: "postgresql://relay_fixture@127.0.0.1/fixture",
+      WS_CONNECT_TEAM_HOST_ISSUER: "https://relay.example.test",
+      WS_CONNECT_TEAM_HOST_SIGNING_KEY_FILE: key,
+    });
+    expect(result.status).toBe(1);
+    expect(NodeFS.existsSync(marker)).toBe(false);
+    expect(result.stderr).toContain(`${tool} major version 18`);
+    expect(result.stderr).toContain("server major version 16");
+    expect(result.stderr).toContain("matching");
+  } finally {
+    NodeFS.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 it.for([true, false])("leaves the target key untouched on count mismatch (force=%s)", (force) => {
   const directory = NodeFS.mkdtempSync(NodePath.join("/tmp", "ws-connect-restore-order-"));
   try {
@@ -244,6 +314,7 @@ it.for([true, false])("leaves the target key untouched on count mismatch (force=
       NodePath.join(directory, "pg_restore"),
       `#!/bin/sh
 case "$1" in
+  --version) printf 'pg_restore (PostgreSQL) 18.6\\n' ;;
   --list) exit 0 ;;
   --data-only)
     printf 'COPY drizzle.__drizzle_migrations (id, hash) FROM stdin;\\n1\\t%s\\n\\\\.\\n' "$FIXTURE_MIGRATION"
@@ -257,6 +328,14 @@ esac
     NodeFS.writeFileSync(
       NodePath.join(directory, "psql"),
       `#!/bin/sh
+if [ "$1" = --version ]; then
+  printf 'psql (PostgreSQL) 18.6\\n'
+  exit 0
+fi
+sql=$(cat)
+case "$sql" in
+  *server_version_num*) printf '18\\n'; exit 0 ;;
+esac
 if [ -f "$FIXTURE_RESTORED" ]; then
   printf '["%s"]\\n["drizzle","__drizzle_migrations","2"]\\n' "$FIXTURE_MIGRATION"
 else
@@ -351,7 +430,7 @@ it("cleans private backup staging when only the script receives SIGTERM", async 
   }
   NodeFS.writeFileSync(
     NodePath.join(directory, "node"),
-    "#!/bin/sh\nprintf 'fixture helper started\\n'\nIFS= read -r ignored\n",
+    "#!/bin/sh\nif [ \"$2\" = check-postgres ]; then exit 0; fi\nprintf 'fixture helper started\\n'\nIFS= read -r ignored\n",
     { mode: 0o700 },
   );
   const script = NodeChildProcess.spawn(
@@ -585,11 +664,34 @@ if (available.length > 0) {
           );
         const archive = runBackup(backups);
         expect(NodeFS.lstatSync(archive).mode & 0o777).toBe(0o600);
-        output(command(backupScript, ["verify", archive, ...decryption]), "verify");
+        const verified = output(
+          command(backupScript, ["verify", archive, ...decryption]),
+          "verify",
+        );
+        const serverMajor = Math.floor(Number(sql("postgres", "SHOW server_version_num")) / 10_000);
+        expect(verified).toContain(`Archive created from PostgreSQL ${serverMajor}.`);
+        expect(verified).toContain(`with pg_dump ${serverMajor}.`);
         const restore = (env = targetEnv, ...options: string[]) =>
           command(backupScript, ["restore", archive, ...decryption, ...options], env);
 
         if (mode === "recipient") {
+          const decrypted = NodeChildProcess.spawnSync(
+            "age",
+            ["--decrypt", "--identity", decryption[1]!, "--", archive],
+            { env: fixtureEnv },
+          );
+          if (decrypted.status !== 0) throw new Error("Could not decrypt the fixture archive.");
+          const manifest = NodeChildProcess.spawnSync("tar", ["-xOzf", "-", "manifest.json"], {
+            env: fixtureEnv,
+            input: decrypted.stdout,
+            encoding: "utf8",
+          });
+          const archiveManifest: unknown = JSON.parse(output(manifest, "read archive manifest"));
+          expect(archiveManifest).toMatchObject({
+            formatVersion: 1,
+            postgres: { serverMajor, pgDumpMajor: serverMajor },
+          });
+
           const nonempty = restore({
             ...targetEnv,
             WS_CONNECT_DATABASE_URL: sourceEnv.WS_CONNECT_DATABASE_URL,

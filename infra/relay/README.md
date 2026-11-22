@@ -123,6 +123,9 @@ upgrades forwarded to T3. Members exchange relay assertions directly on that hos
 
 ### Backup and restore
 
+For backup, `psql` and `pg_dump` must match the server's PostgreSQL major version.
+For restore, `psql` and `pg_restore` must match the target server's major version.
+
 Use the [WS backup and restore runbook](../../docs/operations/backup-restore.md#ws-connect-relay)
 to schedule encrypted backups, restore a relay, or reset its administrator password.
 
