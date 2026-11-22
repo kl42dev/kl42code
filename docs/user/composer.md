@@ -346,6 +346,11 @@ creates a project or personal skill for Claude, Codex, Cursor, fx, Antigravity o
 name that provider lists, and turns it on once it lists it. Other providers' skills can be listed
 and turned on but not created here.
 
+On **This thread**, open a section under **T3** to read the built-in instructions for the running
+session or preview what the next session will get. These instructions are read-only. **Agent browser
+access**, **Device hub**, **Agent device access**, and **Linked environments** can affect which
+instructions apply.
+
 You can also set default active prompts for a project or the whole environment from the manager's
 scope tabs or from Settings, which needs one environment or project checkout selected. Threads
 inherit those defaults until you customize them, and **Reset to defaults** returns a thread to them.
