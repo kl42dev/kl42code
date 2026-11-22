@@ -1025,7 +1025,7 @@ it.layer(
   });
 
   describe("ProviderRegistry.layer", () => {
-    it("marks folder catalogs pending when a machine refresh changes the machine models", () => {
+    it("marks folder catalogs pending or rescans them when a machine refresh changes the machine catalog", () => {
       const machineModel = {
         slug: "opencode/big-pickle",
         name: "Big Pickle",
@@ -1090,6 +1090,17 @@ it.layer(
           // Its folder may define a model the machine catalog just dropped.
           { cwd: "/plain", models: undefined, modelsPending: true },
         ],
+      );
+      // Folder skill lists include the machine's, such as a personal skill just created or deleted.
+      const personal = {
+        name: "personal-rule",
+        path: "/home/.claude/skills/personal-rule/SKILL.md",
+        enabled: true,
+      };
+      assert.equal(
+        ProviderRegistry.mergeProviderSnapshot(withCatalog, { ...provider, skills: [personal] })
+          .workspaceSnapshots,
+        undefined,
       );
     });
 
@@ -2838,6 +2849,29 @@ it.layer(
         yield* h.drainRescans;
         assert.deepEqual(yield* h.skillsOf("/workspace"), ["initial"]);
         assert.equal(yield* h.rescannedAtOf, undefined);
+      }),
+    );
+
+    it.effect("stamps a fresh refresh only when it changed the cwd's skills", () =>
+      Effect.gen(function* () {
+        const h = yield* makeWorkspaceRescanHarness;
+        yield* h.seed("/workspace");
+        const scanFresh = Effect.fnUntraced(function* (name: string) {
+          const refreshing = yield* h.refresh("/workspace", true).pipe(Effect.forkChild);
+          const complete = yield* h.nextScan("/workspace");
+          yield* complete(name);
+          yield* Fiber.join(refreshing);
+        });
+        yield* scanFresh("initial");
+        assert.equal(yield* h.rescannedAtOf, undefined);
+        // A skill created through T3 is rescanned fresh; clients holding the old list fetch again.
+        yield* scanFresh("created");
+        assert.deepEqual(yield* h.skillsOf("/workspace"), ["created"]);
+        const scannedAt = (yield* h.registry.getProviders)[0]?.workspaceSnapshots?.find(
+          (snapshot) => snapshot.cwd === "/workspace",
+        )?.checkedAt;
+        assert.isString(scannedAt);
+        assert.equal(yield* h.rescannedAtOf, scannedAt);
       }),
     );
 

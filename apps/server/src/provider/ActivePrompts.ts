@@ -50,7 +50,10 @@ import { resolveClaudeConfigDirPath } from "./Drivers/ClaudeSkills.ts";
 import { ProviderRegistry } from "./ProviderRegistry.ts";
 
 interface ActivePromptsTurnInput {
-  readonly appThread: Pick<OrchestrationV2AppThread, "id" | "activePromptSkills"> & {
+  readonly appThread: Pick<
+    OrchestrationV2AppThread,
+    "id" | "activePromptSkills" | "activePromptsReset"
+  > & {
     readonly projectId?: ProjectId;
   };
   readonly instanceId: ProviderInstanceId;
@@ -201,12 +204,14 @@ export const layer = Layer.effect(
 
     /**
      * What applies to the thread now. With nothing to apply, a thread with an explicit override, or
-     * a resumed conversation on an environment where active prompts ever applied, is told earlier
-     * ones no longer apply. Both facts are durable, so a revocation survives restarts and retries.
+     * a resumed conversation whose thread was reset from one or whose environment ever applied
+     * active prompts, is told earlier ones no longer apply. These facts are durable, so a
+     * revocation survives restarts, retries and upgrades.
      */
     const resolveEffectivePins = Effect.fn("ActivePrompts.resolveEffectivePins")(function* (input: {
       readonly projectId?: ProjectId | undefined;
       readonly explicit: ReadonlyArray<string> | undefined;
+      readonly reset: boolean;
       readonly conversationHasEarlierTurns: boolean;
     }) {
       const resolvedSettings = yield* currentSettings;
@@ -220,7 +225,7 @@ export const layer = Layer.effect(
       const mayHoldEarlier =
         input.explicit !== undefined ||
         (!resolvedSettings.activePromptsEnabled && defaults.length > 0) ||
-        (appliedOnEnvironment && input.conversationHasEarlierTurns);
+        ((appliedOnEnvironment || input.reset) && input.conversationHasEarlierTurns);
       return mayHoldEarlier ? { kind: "revoke" as const } : { kind: "none" as const };
     });
 
@@ -446,6 +451,7 @@ export const layer = Layer.effect(
       const state = yield* resolveEffectivePins({
         projectId: input.appThread.projectId,
         explicit: input.appThread.activePromptSkills,
+        reset: input.appThread.activePromptsReset === true,
         conversationHasEarlierTurns: input.conversationHasEarlierTurns,
       });
       if (state.kind === "none") return undefined;
@@ -485,6 +491,7 @@ export const layer = Layer.effect(
         const state = yield* resolveEffectivePins({
           projectId: appThread.projectId,
           explicit: appThread.activePromptSkills,
+          reset: appThread.activePromptsReset === true,
           conversationHasEarlierTurns: false,
         });
         if (state.kind === "none") return undefined;

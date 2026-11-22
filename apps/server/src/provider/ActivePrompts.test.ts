@@ -570,6 +570,60 @@ it.layer(NodeServices.layer)("ActivePrompts.forThread", (it) => {
       }),
   );
 
+  it.effect(
+    "revokes pins delivered before an upgrade when the first action after it is a reset",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        // A T3 home as 900009.3 leaves it: pins delivered, no record that active prompts applied.
+        const upgradedHome = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-active-prompts-upgraded-",
+        });
+        let labsOn = true;
+        const turn = (appThread: { readonly activePromptsReset?: boolean }) =>
+          Effect.gen(function* () {
+            const service = yield* ActivePrompts.ActivePrompts;
+            return yield* service.forTurn({
+              appThread: { id: threadId, projectId, ...appThread },
+              instanceId,
+              cwd: "/repo",
+              conversationHasEarlierTurns: true,
+            });
+          }).pipe(
+            Effect.provide(
+              ActivePrompts.layer.pipe(
+                Layer.provide(
+                  Layer.mergeAll(
+                    Layer.mock(ServerSettings.ServerSettingsService)({
+                      getSettings: Effect.sync(() => ({
+                        ...DEFAULT_SERVER_SETTINGS,
+                        activePromptsEnabled: labsOn,
+                      })),
+                    }),
+                    Layer.mock(ProviderRegistry)({
+                      refreshWorkspaceSnapshot: ({ cwd }) =>
+                        Effect.succeed([makeProvider({ workspace: { cwd, skills: [] } })]),
+                    }),
+                    layerUnusedStores,
+                    ServerConfig.layerTest(upgradedHome, upgradedHome),
+                  ),
+                ),
+              ),
+            ),
+          );
+        for (const enabled of [true, false]) {
+          labsOn = enabled;
+          // The reset left no override; the thread itself records that it had one.
+          assert.include(
+            yield* turn({ activePromptsReset: true }),
+            "Earlier active prompts no longer apply.",
+          );
+          // A thread that never pinned on that install keeps its turns free of the block.
+          assert.isUndefined(yield* turn({}));
+        }
+      }),
+  );
+
   it.effect("reads, edits, creates, and deletes skill files inside trusted folders", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

@@ -354,13 +354,16 @@ export const mergeProviderSnapshot = (
   const savedAccount = carrySavedAntigravityAccount(previousProvider, nextProvider);
   const { message: _uncheckedMessage, ...nextWithoutMessage } = nextProvider;
   const models = mergeProviderModels(nextProvider, previousProvider.models, nextProvider.models);
-  // Folder catalogs were compared with the old machine catalog, so every folder rescans.
-  const previousWorkspaceSnapshots = Equal.equals(models, previousProvider.models)
-    ? previousProvider.workspaceSnapshots
-    : previousProvider.workspaceSnapshots?.map((snapshot) => ({
-        ...snapshot,
-        modelsPending: true,
-      }));
+  // Folder catalogs were compared with the old machine catalog, so every folder rescans. Folder
+  // skill lists include the machine's, so a changed one (a personal skill added) drops them.
+  const previousWorkspaceSnapshots = !Equal.equals(nextProvider.skills, previousProvider.skills)
+    ? undefined
+    : Equal.equals(models, previousProvider.models)
+      ? previousProvider.workspaceSnapshots
+      : previousProvider.workspaceSnapshots?.map((snapshot) => ({
+          ...snapshot,
+          modelsPending: true,
+        }));
   const nextWorkspaceSnapshots = nextProvider.workspaceSnapshots;
   // A provider reports only folders its own sessions saw, so registry scans of other folders stay.
   const workspaceSnapshots =
@@ -1246,10 +1249,11 @@ export const layer = Layer.effect(
                     slashCommandsPending:
                       scopedSnapshot.slashCommandsPending ?? scopedSnapshot.status === "error",
                   });
-                  // Clients keep fetched snapshots, so a changed rescan must tell them to fetch again.
+                  // Clients keep fetched snapshots, so a changed rescan, or a fresh scan after a
+                  // skill was created, edited or deleted, must tell them to fetch again.
                   const rescanned = workspaceSnapshotOf(scanned);
-                  const held = heldBeforeWait ?? scanBase;
-                  return input.rescan &&
+                  const held = heldBeforeWait ?? (input.fresh ? scannedFrom : scanBase);
+                  return (input.rescan || input.fresh) &&
                     !(
                       Equal.equals(rescanned?.skills, held?.skills) &&
                       Equal.equals(rescanned?.slashCommands, held?.slashCommands)

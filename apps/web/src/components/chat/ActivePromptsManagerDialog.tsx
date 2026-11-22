@@ -153,7 +153,7 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
     candidate.displayName ?? candidate.instanceId;
   const creationRoots = activePromptSkillCreationRoots(provider?.driver);
 
-  const { refresh, scanning } = useProviderWorkspaceSnapshotRefresh({
+  const { scanning } = useProviderWorkspaceSnapshotRefresh({
     environmentId: props.environmentId,
     gitCwd: props.gitCwd,
     instanceId: resolvedInstanceId,
@@ -180,6 +180,22 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
     "delete active prompt",
   );
   const readSkillStable = useStableCallback(readSkill);
+  // The kept snapshot stays within its TTL, so an explicit refresh scans the files again.
+  const refreshProviders = useAtomCommand(serverEnvironment.refreshProviders, "refresh skills");
+  const [rescanning, setRescanning] = useState(false);
+  const rescanSkills = async () => {
+    if (resolvedInstanceId === undefined) return;
+    setRescanning(true);
+    await refreshProviders({
+      environmentId: props.environmentId,
+      input: {
+        instanceId: resolvedInstanceId,
+        ...(props.gitCwd === null ? {} : { cwd: props.gitCwd, fresh: true }),
+      },
+    });
+    setRescanning(false);
+    setReloadNonce((n) => n + 1);
+  };
 
   const availableScopes: ReadonlyArray<ActivePromptsManagerScope> = [
     ...(props.threadId ? (["thread"] as const) : []),
@@ -737,12 +753,12 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
               size="icon-sm"
               variant="ghost"
               aria-label={gt("Refresh skills")}
-              onClick={() => {
-                refresh();
-                setReloadNonce((n) => n + 1);
-              }}
+              disabled={rescanning}
+              onClick={() => void rescanSkills()}
             >
-              <RefreshCwIcon className={cn("size-3.5", scanning && "animate-spin")} />
+              <RefreshCwIcon
+                className={cn("size-3.5", (scanning || rescanning) && "animate-spin")}
+              />
             </Button>
             {canManageCapability && canWriteFiles && creationRoots !== null ? (
               <Button

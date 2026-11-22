@@ -3944,6 +3944,8 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           step,
         );
       }
+      // The reset dropped an explicit override, so the stored thread keeps that fact for revocation.
+      assert.isTrue((yield* orchestrator.getThreadProjection(threadId)).thread.activePromptsReset);
       const taggedShell = shellOf(yield* orchestrator.getShellSnapshot());
       // Tags and pins are not activity, so the thread keeps its place in thread lists.
       assert.equal(
