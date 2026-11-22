@@ -267,22 +267,17 @@ function providerConfigRecord(config: unknown): Readonly<Record<string, unknown>
     : {};
 }
 
-function withoutRedirectedEndpointCredentials(
+function protectKeptEndpointCredentials(
   current: ServerSettings,
   next: ServerSettings,
 ): ServerSettings {
   let providerInstances: Record<string, ProviderInstanceConfig> | undefined;
   for (const [id, instance] of Object.entries(next.providerInstances)) {
     if (instance.driver !== "codex" && instance.driver !== "claudeAgent") continue;
-    const previous = providerConfigRecord(
-      current.providerInstances[ProviderInstanceId.make(id)]?.config,
-    );
-    const {
-      endpointUrl,
-      endpointCredential,
-      endpointCredentialKind: _kind,
-      ...rest
-    } = providerConfigRecord(instance.config);
+    const previousInstance = current.providerInstances[ProviderInstanceId.make(id)];
+    const previous = providerConfigRecord(previousInstance?.config);
+    const { endpointUrl, endpointCredential, endpointCredentialKind, ...rest } =
+      providerConfigRecord(instance.config);
     if (
       !endpointCredential ||
       (endpointCredential !== SECRET_REDACTED && endpointCredential !== previous.endpointCredential)
@@ -294,11 +289,26 @@ function withoutRedirectedEndpointCredentials(
         : undefined;
     const after =
       typeof endpointUrl === "string" ? parseProviderEndpointUrl(endpointUrl) : undefined;
-    if (before?.origin === after?.origin) continue;
+    const keepCredential =
+      previousInstance?.driver === instance.driver &&
+      after !== undefined &&
+      before?.origin === after.origin;
+    if (keepCredential && previous.endpointCredentialKind === endpointCredentialKind) continue;
     providerInstances ??= { ...next.providerInstances };
     providerInstances[id] = {
       ...instance,
-      config: { ...rest, ...(endpointUrl === undefined ? {} : { endpointUrl }) },
+      config: {
+        ...rest,
+        ...(endpointUrl === undefined ? {} : { endpointUrl }),
+        ...(keepCredential
+          ? {
+              endpointCredential,
+              ...(previous.endpointCredentialKind === undefined
+                ? {}
+                : { endpointCredentialKind: previous.endpointCredentialKind }),
+            }
+          : {}),
+      },
     };
   }
   return providerInstances === undefined ? next : { ...next, providerInstances };
@@ -798,7 +808,7 @@ const make = Effect.gen(function* () {
   // Locks are laid over every settings value that leaves this service, never persisted.
   const toEffective = (settings: ServerSettings) =>
     resolveTextGenerationProvider(
-      withoutRedirectedEndpointCredentials(
+      protectKeptEndpointCredentials(
         settings,
         managedProviders.applyLimits(managed.applyLocks(settings)),
       ),
@@ -1360,7 +1370,7 @@ const make = Effect.gen(function* () {
           current,
           withoutRemovedSecretProviderReferences(
             current,
-            withoutRedirectedEndpointCredentials(current, vettedProviders.settings),
+            protectKeptEndpointCredentials(current, vettedProviders.settings),
           ),
         );
         const next = yield* normalizeServerSettings(persisted.settings);

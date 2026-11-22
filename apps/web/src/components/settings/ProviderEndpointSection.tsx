@@ -4,12 +4,11 @@ import {
   providerEndpointSourceLabels,
   readProviderEndpointSettings,
 } from "@t3tools/client-runtime/provider-endpoint-settings";
-import {
-  parseProviderEndpointUrl,
-  type EnvironmentId,
-  type ProviderEndpointStatus,
-  type ProviderInstanceConfig,
-  type ProviderInstanceId,
+import type {
+  EnvironmentId,
+  ProviderEndpointStatus,
+  ProviderInstanceConfig,
+  ProviderInstanceId,
 } from "@t3tools/contracts";
 import { useGT, useMessages } from "gt-react";
 import { useState } from "react";
@@ -54,12 +53,9 @@ export function ProviderEndpointSection({
 
   async function save(action: "save" | "clearCredential" | "clearEndpoint") {
     if (disabled) return;
-    if (
-      action === "save" &&
-      (draft.baseUrl.trim() || draft.credential.trim()) &&
-      !parseProviderEndpointUrl(draft.baseUrl)
-    ) {
-      setError(gt("Enter an HTTP or HTTPS base URL without credentials, a query, or a fragment."));
+    const submission = providerEndpointMutation(instanceId, instance, draft, action);
+    if ("error" in submission) {
+      setError(m(submission.error));
       return;
     }
     setPending(true);
@@ -68,7 +64,7 @@ export function ProviderEndpointSection({
       environmentId,
       input: {
         patch: {},
-        providerInstanceMutation: providerEndpointMutation(instanceId, instance, draft, action),
+        providerInstanceMutation: submission.mutation,
       },
     });
     setPending(false);

@@ -7,7 +7,6 @@ import {
 } from "@t3tools/client-runtime/provider-endpoint-settings";
 import {
   isManagedSettingPath,
-  parseProviderEndpointUrl,
   type ProviderEndpointStatus,
   type ServerProvider,
 } from "@t3tools/contracts";
@@ -65,12 +64,9 @@ export function ProviderEndpointSettings({
 
   async function save(action: "save" | "clearCredential" | "clearEndpoint") {
     if (disabled) return;
-    if (
-      action === "save" &&
-      (draft.baseUrl.trim() || draft.credential.trim()) &&
-      !parseProviderEndpointUrl(draft.baseUrl)
-    ) {
-      setError(gt("Enter an HTTP or HTTPS base URL without credentials, a query, or a fragment."));
+    const submission = providerEndpointMutation(instanceId, instance, draft, action);
+    if ("error" in submission) {
+      setError(m(submission.error));
       return;
     }
     setPending(true);
@@ -79,7 +75,7 @@ export function ProviderEndpointSettings({
       environmentId,
       input: {
         patch: {},
-        providerInstanceMutation: providerEndpointMutation(instanceId, instance, draft, action),
+        providerInstanceMutation: submission.mutation,
       },
     });
     setPending(false);

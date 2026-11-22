@@ -1522,6 +1522,37 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
           (kept.providerInstances[instanceId]?.config as Record<string, unknown> | undefined)
             ?.endpointCredential === credential,
         );
+        const kindChange = yield* service.updateSettings({
+          providerInstances: {
+            [instanceId]: {
+              ...instance,
+              config: {
+                endpointUrl: "https://relay.example.test/v2",
+                endpointCredential: SECRET_REDACTED,
+                endpointCredentialKind: "token",
+              },
+            },
+          },
+        });
+        assert.propertyVal(
+          kindChange.providerInstances[instanceId]?.config,
+          "endpointCredentialKind",
+          "apiKey",
+        );
+        const replaced = yield* service.updateProviderInstance({
+          operation: "upsert",
+          instanceId,
+          instance,
+          endpointUpdate: {
+            baseUrl,
+            credential: { kind: "token", value: Redacted.make(credential) },
+          },
+        });
+        assert.propertyVal(
+          replaced.providerInstances[instanceId]?.config,
+          "endpointCredentialKind",
+          "token",
+        );
         const rejected = yield* service
           .updateProviderInstance({
             operation: "upsert",
