@@ -276,7 +276,9 @@ export function resolveSubagentStopTarget(
   }
   if (
     subagent.origin === "provider_native" &&
-    (subagent.driver === "claudeAgent" || subagent.driver === "omp") &&
+    (subagent.driver === "claudeAgent" ||
+      subagent.driver === "omp" ||
+      subagent.driver === "omlx") &&
     subagent.runId !== null &&
     subagent.nativeTaskRef?.strength === "strong" &&
     subagent.nativeTaskRef.nativeId !== null

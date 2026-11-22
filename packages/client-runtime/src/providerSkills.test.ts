@@ -132,16 +132,26 @@ describe("project capability observations", () => {
   it("retains each harness instance and explicitly represents an unreported harness", () => {
     const second = { ...provider, instanceId: ProviderInstanceId.make("codex-secondary") };
     const unsupported = { ...provider, driver: ProviderDriverKind.make("pi") };
+    // oMLX runs Claude Code and is opt-in, so it is listed only when configured.
+    const omlx = {
+      ...provider,
+      driver: ProviderDriverKind.make("omlx"),
+      instanceId: ProviderInstanceId.make("omlx_studio"),
+    };
     expect(
-      projectCapabilityProviders([provider, second, unsupported]).map(
+      projectCapabilityProviders([provider, second, unsupported, omlx]).map(
         ({ key, provider: entry }) => [key, entry?.driver],
       ),
     ).toEqual([
       [provider.instanceId, "codex"],
       [second.instanceId, "codex"],
       ["missing:claudeAgent", undefined],
+      [omlx.instanceId, "omlx"],
       ["missing:omp", undefined],
     ]);
+    expect(projectCapabilityProviders([provider]).map(({ key }) => key)).not.toContain(
+      "missing:omlx",
+    );
     expect(projectCapabilityProviders(null)).toEqual([]);
   });
 });

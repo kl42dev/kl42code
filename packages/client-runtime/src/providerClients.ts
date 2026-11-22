@@ -3,6 +3,7 @@ import {
   ClaudeSettings,
   CodexSettings,
   isProviderDriverKind,
+  OmlxSettings,
   ProviderDriverKind,
 } from "@t3tools/contracts";
 import { acpRegistryClient } from "@t3tools/provider-acp-registry/client";
@@ -58,6 +59,21 @@ export const providerClients = makeProviderClientRegistry([
   museClient,
   piClient,
   ompClient,
+  {
+    driverKind: ProviderDriverKind.make("omlx"),
+    label: "oMLX",
+    settingsSchema: OmlxSettings,
+    icon: {
+      viewBox: "0 0 24 24",
+      fill: { light: "#111827", dark: "#F3F4F6" },
+      paths: [
+        {
+          d: "M12 2.5C6.753 2.5 2.5 6.753 2.5 12S6.753 21.5 12 21.5 21.5 17.247 21.5 12 17.247 2.5 12 2.5ZM12 5.75A6.25 6.25 0 1 1 5.75 12 6.257 6.257 0 0 1 12 5.75ZM12 8.75A3.25 3.25 0 1 0 15.25 12 3.254 3.254 0 0 0 12 8.75Z",
+          fillRule: "evenodd",
+        },
+      ],
+    },
+  },
   acpRegistryClient,
 ]);
 

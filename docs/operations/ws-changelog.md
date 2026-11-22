@@ -19,6 +19,10 @@ First WS release candidate on `v0.1.12-nightly.20261121.5064`
 - Desktop folder selection can use the paired local service when the bundled server is off.
   The composer ranks path prefixes first. The stable upgrade also includes a timeout for Git
   cleanup fetches, live Codex speed changes and HEIC image support in the desktop client.
+- oMLX is a provider for local Apple Silicon models, on the same or another machine. It runs
+  coding sessions through Claude Code with your Claude settings and plugins. The oMLX URL and
+  API key still decide routing, and the chat picker lists only the chat models oMLX advertises.
+  [T3 PR #67](https://github.com/klukacin/t3code-ws/pull/67)
 - **WS Connect** and **Library** are separate pages under Settings → Connections on web, desktop
   and mobile instead of sections of Environments. Library lists Private and Team Library packages
   and opens a project's Library selection. Old links to those sections still open them.

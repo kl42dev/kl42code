@@ -1358,6 +1358,7 @@ it.effect.each([
     driver: CLAUDE_PROVIDER,
   })),
   { providerState: "cancelled" as const, driver: ProviderDriverKind.make("omp") },
+  { providerState: "cancelled" as const, driver: ProviderDriverKind.make("omlx") },
 ])(
   "a native child Stop only settles a confirmed $driver $providerState outcome and preserves its owner and sibling",
   ({ providerState, driver }) =>

@@ -309,11 +309,11 @@ function TextGeneratorWizard({
     apiKey,
     enabled: existing?.enabled ?? true,
   });
-  const keyRequired = existing === null && preset.id !== "custom";
-  // Presets know their URL; only a custom endpoint, or one already saved as such, asks for it.
+  const keyRequired = existing === null && preset.id !== "custom" && preset.id !== "omlx";
+  // Presets know their URL; only a custom or local-network endpoint asks for it.
   const showBaseUrl =
     existing === null
-      ? preset.id === "custom"
+      ? preset.id === "custom" || preset.id === "omlx"
       : !["openai", "anthropic", "openrouter"].includes(textGeneratorBrand(existing));
   const canConnect = keyValid && Option.isSome(config) && (!keyRequired || apiKey !== "");
   const name = Option.isSome(config)
