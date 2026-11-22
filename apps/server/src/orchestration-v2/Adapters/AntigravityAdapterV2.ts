@@ -57,6 +57,7 @@ import {
 } from "@t3tools/provider-acp/server/adapter";
 
 const ANTIGRAVITY_PROVIDER = T3_INSTRUCTION_DRIVERS.antigravity;
+export const ANTIGRAVITY_SESSION_SYSTEM_PROMPT_APPEND = PULL_REQUEST_LINKING_INSTRUCTIONS;
 
 const AntigravityProviderCapabilitiesV2 = {
   ...AcpProviderCapabilitiesV2,
@@ -157,7 +158,7 @@ export function makeAntigravityAcpAdapterFlavor(
           options.makeRuntime({
             ...input,
             clientFileReads: true,
-            sessionSystemPromptAppend: PULL_REQUEST_LINKING_INSTRUCTIONS,
+            sessionSystemPromptAppend: ANTIGRAVITY_SESSION_SYSTEM_PROMPT_APPEND,
           }),
         )
         .pipe(Effect.provideService(Scope.Scope, scope));

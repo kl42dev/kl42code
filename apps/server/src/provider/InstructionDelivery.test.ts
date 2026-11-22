@@ -8,7 +8,6 @@ import {
   t3ExtensionSystemPrompt,
 } from "@t3tools/provider-core/server/orchestrationInstructions";
 import type { ProviderAdapterV2RuntimePolicy } from "@t3tools/provider-core/server/ProviderAdapter";
-import { PULL_REQUEST_LINKING_INSTRUCTIONS } from "@t3tools/provider-core/server/runtimeInstructions";
 import { buildCursorPrompt } from "@t3tools/provider-cursor/testing";
 import { buildMuseRuntimePrompt } from "@t3tools/provider-muse/server";
 import {
@@ -20,6 +19,7 @@ import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
 import * as Hex from "effect/encoding/Hex";
 
+import { ANTIGRAVITY_SESSION_SYSTEM_PROMPT_APPEND } from "../orchestration-v2/Adapters/AntigravityAdapterV2.ts";
 import {
   CLAUDE_PROVIDER,
   makeClaudeQueryOptions,
@@ -162,7 +162,7 @@ const renderAcp = (
           protocolVersion: 1,
           agentCapabilities: { _meta: { antigravity: { systemPrompt: { append: true } } } },
         },
-        PULL_REQUEST_LINKING_INSTRUCTIONS,
+        ANTIGRAVITY_SESSION_SYSTEM_PROMPT_APPEND,
       )
     : undefined;
   return [nativeAppend, sent.promptText, sent.runtimeInstructions];
@@ -297,6 +297,7 @@ it("pins every registered production driver", () => {
 });
 
 // A failure means model-facing text changed and the evals named in evals/README.md apply.
+// After reviewing an intentional text change, copy the actual digest from the test failure.
 it.effect.each(cases)(
   "preserves the delivered instruction bytes for $driver/$name",
   ({ driver, name, render }) =>

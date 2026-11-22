@@ -2050,7 +2050,7 @@ export function buildAcpPromptInstructions(input: {
     sections,
   );
   const runtime = t3RuntimePrompt(sections);
-  // The agent retains its own history, so repeat the runtime block on compaction or when it changes.
+  // The agent keeps its own history, so resend only after compaction or when the text changes.
   const sendRuntime =
     !input.isNativeSlashCommand && (input.compacted || input.previousRuntime !== runtime);
   return {

@@ -3218,14 +3218,14 @@ it.effect("reports typed errors for unavailable thread instruction inputs", () =
 it.effect.each([
   {
     driver: T3_INSTRUCTION_DRIVERS.opencode,
-    adapter: { openCodeGeneration: "v1" },
+    adapter: { openCodeGeneration: "v2" },
     runtime: {
-      initial: { openCodeGeneration: "v2", mcpUnavailable: false },
+      initial: { openCodeGeneration: "v1", mcpUnavailable: false },
       changed: { openCodeGeneration: "v2", mcpUnavailable: true },
     },
     expected: {
-      initial: ["prompt-system", "orchestration.core"],
-      attached: ["session-instructions", "opencode.background-wait"],
+      initial: ["session-instructions", "opencode.background-wait"],
+      attached: ["prompt-system", "orchestration.core"],
       changed: ["session-instructions"],
     },
   },
