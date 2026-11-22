@@ -50,6 +50,10 @@
     "./teamHostAccess": {
       "types": "./src/teamHostAccess.ts",
       "import": "./src/teamHostAccess.ts"
+    },
+    "./piDurableHost": {
+      "types": "./src/piDurableHost.ts",
+      "import": "./src/piDurableHost.ts"
     }
   },
   "scripts": {
