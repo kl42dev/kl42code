@@ -3411,16 +3411,18 @@
   "00b1b3b0bf010b1d": "메시지가 대기했다가 현재 턴이 끝난 뒤 실행됩니다.",
   "79e87310525279f8": "방향 조정",
   "a1e23f7b109d5925": "메시지가 즉시 에이전트에 전달되어 진행 중인 작업을 바꿉니다.",
+  "6a14afcd2092997a": "Interrupt and send",
+  "eda408028923dfb4": "Stops the current turn and sends your message right away.",
   "683838755eb7fe37": "에이전트가 실행 중일 때",
   "afda415d2d75a5d3": "채팅",
-  "85163bc64c8c56a1": [
-    "보내기 버튼을 길게 누르면 메시지 하나에 대해 다른 옵션을 사용합니다. 하드웨어 키보드에서는 ",
+  "2f8ad93e5c457747": [
+    "Long-press the send button to choose another option for a single message. With a hardware keyboard, hold ",
     {
       "i": 1,
       "k": "_gt_value_1",
       "v": "v"
     },
-    "를 누른 채 보내세요."
+    " while sending."
   ],
   "95ee62a0d6968b89": "메시지 보내기",
   "1ad8b2750f0d2b17": "{returnKey}는 메시지를 보냅니다. {shiftReturn}은 새 줄을 넣습니다.",
@@ -4032,6 +4034,8 @@
   "dcc002d055e544b4": "후속 메시지",
   "4c2495d10dfbf72f": "대기열",
   "4ebe2aa17b91e168": "방향 조정",
+  "f688798e3ff7271a": "interrupt",
+  "1f1b06dd5896df8a": "다시 시작",
   "48f04bb3132077ef": "에이전트 실행 중",
   "ffb1ded95eb81974": "보관",
   "3d5aeb06f2128b12": "보관됨",
@@ -4061,7 +4065,6 @@
   "1c17afcab29fcfea": "복제 캐시",
   "9a7d63c1ed8ea2c2": "업데이트",
   "6cbbbfe7191d82d1": "제공자 업데이트",
-  "1f1b06dd5896df8a": "다시 시작",
   "2a98c0e2e1ea548e": "환경 관리",
   "088e97cc0c32f557": "버전",
   "9d1b71b9418a5e49": "진단",
@@ -4598,7 +4601,7 @@
   "9c9cd26db75cd251": "지금 방향 조정",
   "0489117cabb470ff": "턴 다시 시작",
   "13c68c5a9e9c7f6c": "현재 턴이 끝난 후 실행",
-  "a2698956314aba13": "에이전트가 하고 있는 작업 중단",
+  "68cff87dbb9d626b": "Send into the running turn",
   "edaec78745ee0de4": "이 메시지로 턴을 처음부터 다시 시작",
   "069e8b1c3ad7b75e": "이 메시지를 보낼 방법 선택",
   "548123cb74c4abcf": "사용량 한도를 사용할 수 없음",

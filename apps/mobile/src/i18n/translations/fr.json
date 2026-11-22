@@ -3411,16 +3411,18 @@
   "00b1b3b0bf010b1d": "Votre message attend et s’exécute une fois le tour actuel terminé.",
   "79e87310525279f8": "Réorienter",
   "a1e23f7b109d5925": "Votre message parvient immédiatement à l’agent et modifie ce sur quoi il travaille.",
+  "6a14afcd2092997a": "Interrupt and send",
+  "eda408028923dfb4": "Stops the current turn and sends your message right away.",
   "683838755eb7fe37": "Pendant que l’agent travaille",
   "afda415d2d75a5d3": "Discussion",
-  "85163bc64c8c56a1": [
-    "Appuyez longuement sur le bouton d’envoi pour utiliser l’autre option pour un seul message. Avec un clavier physique, maintenez ",
+  "2f8ad93e5c457747": [
+    "Long-press the send button to choose another option for a single message. With a hardware keyboard, hold ",
     {
       "i": 1,
       "k": "_gt_value_1",
       "v": "v"
     },
-    " pendant l’envoi."
+    " while sending."
   ],
   "95ee62a0d6968b89": "Envoyer le message",
   "1ad8b2750f0d2b17": "{returnKey} envoie le message. {shiftReturn} insère une nouvelle ligne.",
@@ -4032,6 +4034,8 @@
   "dcc002d055e544b4": "relances",
   "4c2495d10dfbf72f": "file d’attente",
   "4ebe2aa17b91e168": "réorienter",
+  "f688798e3ff7271a": "interrupt",
+  "1f1b06dd5896df8a": "redémarrer",
   "48f04bb3132077ef": "pendant que l’agent travaille",
   "ffb1ded95eb81974": "archiver",
   "3d5aeb06f2128b12": "archivés",
@@ -4061,7 +4065,6 @@
   "1c17afcab29fcfea": "cache de clonage",
   "9a7d63c1ed8ea2c2": "mises à jour",
   "6cbbbfe7191d82d1": "mises à jour des fournisseurs",
-  "1f1b06dd5896df8a": "redémarrer",
   "2a98c0e2e1ea548e": "gérer les environnements",
   "088e97cc0c32f557": "version",
   "9d1b71b9418a5e49": "diagnostics",
@@ -4613,7 +4616,7 @@
   "9c9cd26db75cd251": "Réorienter maintenant",
   "0489117cabb470ff": "Redémarrer le tour",
   "13c68c5a9e9c7f6c": "Exécuter après le tour actuel",
-  "a2698956314aba13": "Interrompre ce que fait l’agent",
+  "68cff87dbb9d626b": "Send into the running turn",
   "edaec78745ee0de4": "Recommencer le tour avec ce message",
   "069e8b1c3ad7b75e": "Choisissez comment envoyer ce message",
   "548123cb74c4abcf": "Limites d’utilisation indisponibles",

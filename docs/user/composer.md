@@ -62,19 +62,29 @@ See [images and videos](#images-and-videos-in-messages) for previewing and savin
 
 ## Send while the agent is working
 
-On web and desktop, choose **Settings → Chat → Follow-up behavior** to queue
-new messages for a later turn or steer the running turn immediately. The setting
-applies to this client; already queued messages keep their place. Queued messages
-are saved on the server and can be edited or removed before they send.
-When Enter sends, `Cmd+Enter` on macOS or `Ctrl+Enter` on Windows and Linux uses
-the opposite action: it steers when your default is Queue and queues when your
-default is Steer.
+On web and desktop, choose **Settings → Chat → Follow-up behavior** to set your default action
+while a turn is running: **Queue** (send after the current turn finishes), **Steer** (send into the
+running turn), or **Interrupt and send** (stop the current turn and send now). The setting applies
+to this client; already queued messages keep their place. Queued messages are saved on the server
+and can be edited or removed before they send.
+
+While a run is active, the send button includes a delivery menu to override the mode for the current
+thread, and **Stop** stays visible beside it. Open the delivery menu from the chevron on the send
+button, with `mod+shift+y` (**Composer: Delivery Mode**), or from the command palette (**Delivery
+mode: Queue**, **Steer**, or **Interrupt and send**). The override stays local to the thread on
+this client; picking your default returns the thread to the setting. Providers that do not support
+native steering offer **Queue** and **Interrupt and send** only, and fall back to **Queue** when
+the default is **Steer**.
+
+When Enter sends, `Cmd+Enter` on macOS or `Ctrl+Enter` on Windows and Linux switches for a single
+message: it queues when the active delivery mode is **Steer** or **Interrupt and send**, and steers
+when the active mode is **Queue** on a steering-capable provider.
 A slash command such as `/compact` or `/context` waits for the current turn to
 finish, because a command steered into a turn would replace the agent's task.
 Sending a queued command now moves it to the front of the queue. [Goal](#goals)
 commands are the exception: some can stop the current turn.
 If your **Send shortcut** requires `Cmd+Enter` or `Ctrl+Enter`, that shortcut uses
-your default follow-up behavior; add **Shift** to use the opposite action. This
+your active delivery mode; add **Shift** to switch for one message. This
 applies only to multiline messages when you choose the multiline send option.
 
 Use `Cmd+Shift+Enter` on macOS or `Ctrl+Shift+Enter` on Windows and Linux to send
@@ -97,12 +107,12 @@ Press `Option+Up` on macOS or `Alt+Up` on Windows and Linux with the cursor at t
 start of the composer to edit the most recently queued message. Change
 `thread.editQueuedMessage` to use another shortcut.
 
-Mobile has the same choice under **Settings → Chat**. While a turn is
-running the send button shows which action it will take. Long-press it to use the
-other action for a single message. From a hardware keyboard, `Cmd+Return`
-(`Ctrl+Return` on Android) uses the other action, or `Cmd+Shift+Return`
-(`Ctrl+Shift+Return`) when Return inserts a new line. The button only offers
-Steer when the running agent supports it.
+Mobile has the same three choices under **Settings → Chat**. While a turn is
+running the send button shows which action it will take. Long-press it to choose
+**Queue**, **Steer now**, or **Restart turn** for a single message. From a hardware
+keyboard, `Cmd+Return` (`Ctrl+Return` on Android) switches for one message, or
+`Cmd+Shift+Return` (`Ctrl+Shift+Return`) when Return inserts a new line. The menu
+only offers **Steer now** when the running agent supports native steering.
 
 ## Queue messages offline on mobile
 
@@ -266,12 +276,12 @@ cancellation. The transcript stays in your draft until you send the message to t
 
 ## Queued messages
 
-On web and desktop, the composer shows **Interrupt** while the agent is working and the draft is
-empty. Adding text or attachments replaces it with a send button that shows your
-[Follow-up behavior](#send-while-the-agent-is-working): a queue icon for Queue or a steer arrow for
-Steer. Click it or press your send shortcut to use that action. Hold `Cmd` on macOS or `Ctrl` on
-Windows and Linux to switch the button to the opposite action, then click, or use the opposite-action
-shortcut described above.
+On web and desktop, **Stop** stays visible beside the send button while the agent is working. The
+send button shows your active [Follow-up behavior](#send-while-the-agent-is-working) — a queue
+icon for Queue, a steer arrow for Steer, or a restart arrow for Interrupt and send — with a menu to
+switch the mode for this thread. Click it or press your send shortcut to use that action. Hold
+`Cmd` on macOS or `Ctrl` on Windows and Linux to switch the button for one message, then click, or
+use the alternate-action shortcut described above.
 
 On web and desktop, queued messages appear at the end of the thread as dashed messages that have
 not been sent yet. On mobile they appear above the composer. Each shows its text and any attached

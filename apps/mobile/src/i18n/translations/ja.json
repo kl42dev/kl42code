@@ -3407,16 +3407,18 @@
   "00b1b3b0bf010b1d": "メッセージは待機し、現在のターンが終わった後に実行されます。",
   "79e87310525279f8": "軌道修正",
   "a1e23f7b109d5925": "メッセージはすぐにエージェントに届き、作業内容を変更します。",
+  "6a14afcd2092997a": "Interrupt and send",
+  "eda408028923dfb4": "Stops the current turn and sends your message right away.",
   "683838755eb7fe37": "エージェントの実行中",
   "afda415d2d75a5d3": "チャット",
-  "85163bc64c8c56a1": [
-    "1 つのメッセージだけもう一方のオプションを使うには、送信ボタンを長押しします。ハードウェアキーボードでは、",
+  "2f8ad93e5c457747": [
+    "Long-press the send button to choose another option for a single message. With a hardware keyboard, hold ",
     {
       "i": 1,
       "k": "_gt_value_1",
       "v": "v"
     },
-    " を押しながら送信します。"
+    " while sending."
   ],
   "95ee62a0d6968b89": "メッセージを送信",
   "1ad8b2750f0d2b17": "{returnKey} でメッセージを送信し、{shiftReturn} で改行します。",
@@ -4028,6 +4030,8 @@
   "dcc002d055e544b4": "フォローアップ",
   "4c2495d10dfbf72f": "キュー",
   "4ebe2aa17b91e168": "軌道修正",
+  "f688798e3ff7271a": "interrupt",
+  "1f1b06dd5896df8a": "再起動",
   "48f04bb3132077ef": "エージェントの実行中",
   "ffb1ded95eb81974": "アーカイブ",
   "3d5aeb06f2128b12": "アーカイブ済み",
@@ -4057,7 +4061,6 @@
   "1c17afcab29fcfea": "クローンのキャッシュ",
   "9a7d63c1ed8ea2c2": "更新",
   "6cbbbfe7191d82d1": "プロバイダーの更新",
-  "1f1b06dd5896df8a": "再起動",
   "2a98c0e2e1ea548e": "環境を管理",
   "088e97cc0c32f557": "バージョン",
   "9d1b71b9418a5e49": "診断",
@@ -4593,7 +4596,7 @@
   "9c9cd26db75cd251": "今すぐ軌道修正",
   "0489117cabb470ff": "ターンをやり直す",
   "13c68c5a9e9c7f6c": "現在のターンの後に実行",
-  "a2698956314aba13": "エージェントの作業を中断",
+  "68cff87dbb9d626b": "Send into the running turn",
   "edaec78745ee0de4": "このメッセージでターンを最初からやり直す",
   "069e8b1c3ad7b75e": "このメッセージの送信方法を選択",
   "548123cb74c4abcf": "使用量の上限を利用できません",

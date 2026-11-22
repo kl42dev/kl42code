@@ -3411,16 +3411,18 @@
   "00b1b3b0bf010b1d": "Tu mensaje espera y se ejecuta cuando termina el turno actual.",
   "79e87310525279f8": "Redirigir",
   "a1e23f7b109d5925": "Tu mensaje llega al agente al instante y cambia aquello en lo que está trabajando.",
+  "6a14afcd2092997a": "Interrupt and send",
+  "eda408028923dfb4": "Stops the current turn and sends your message right away.",
   "683838755eb7fe37": "Mientras el agente trabaja",
   "afda415d2d75a5d3": "Chat",
-  "85163bc64c8c56a1": [
-    "Mantén pulsado el botón de enviar para usar la otra opción con un solo mensaje. Con un teclado físico, mantén ",
+  "2f8ad93e5c457747": [
+    "Long-press the send button to choose another option for a single message. With a hardware keyboard, hold ",
     {
       "i": 1,
       "k": "_gt_value_1",
       "v": "v"
     },
-    " al enviar."
+    " while sending."
   ],
   "95ee62a0d6968b89": "Enviar mensaje",
   "1ad8b2750f0d2b17": "{returnKey} envía el mensaje. {shiftReturn} inserta una línea nueva.",
@@ -4032,6 +4034,8 @@
   "dcc002d055e544b4": "seguimientos",
   "4c2495d10dfbf72f": "cola",
   "4ebe2aa17b91e168": "redirigir",
+  "f688798e3ff7271a": "interrupt",
+  "1f1b06dd5896df8a": "reiniciar",
   "48f04bb3132077ef": "mientras el agente trabaja",
   "ffb1ded95eb81974": "archivar",
   "3d5aeb06f2128b12": "archivados",
@@ -4061,7 +4065,6 @@
   "1c17afcab29fcfea": "caché de clones",
   "9a7d63c1ed8ea2c2": "actualizaciones",
   "6cbbbfe7191d82d1": "actualizaciones de proveedores",
-  "1f1b06dd5896df8a": "reiniciar",
   "2a98c0e2e1ea548e": "gestionar entornos",
   "088e97cc0c32f557": "versión",
   "9d1b71b9418a5e49": "diagnóstico",
@@ -4612,7 +4615,7 @@
   "9c9cd26db75cd251": "Redirigir ahora",
   "0489117cabb470ff": "Reiniciar turno",
   "13c68c5a9e9c7f6c": "Se ejecuta tras el turno actual",
-  "a2698956314aba13": "Interrumpe lo que está haciendo el agente",
+  "68cff87dbb9d626b": "Send into the running turn",
   "edaec78745ee0de4": "Empieza el turno de nuevo con este mensaje",
   "069e8b1c3ad7b75e": "Elige cómo enviar este mensaje",
   "548123cb74c4abcf": "Límites de uso no disponibles",

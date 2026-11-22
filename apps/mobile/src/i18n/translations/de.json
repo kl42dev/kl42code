@@ -3416,16 +3416,18 @@
   "00b1b3b0bf010b1d": "Deine Nachricht wartet und wird nach der aktuellen Runde ausgeführt.",
   "79e87310525279f8": "Umlenken",
   "a1e23f7b109d5925": "Deine Nachricht erreicht den Agenten sofort und ändert, woran er arbeitet.",
+  "6a14afcd2092997a": "Interrupt and send",
+  "eda408028923dfb4": "Stops the current turn and sends your message right away.",
   "683838755eb7fe37": "Während der Agent läuft",
   "afda415d2d75a5d3": "Chat",
-  "85163bc64c8c56a1": [
-    "Drücke lange auf die Senden-Schaltfläche, um für eine einzelne Nachricht die andere Option zu verwenden. Mit einer Hardware-Tastatur halte beim Senden ",
+  "2f8ad93e5c457747": [
+    "Long-press the send button to choose another option for a single message. With a hardware keyboard, hold ",
     {
       "i": 1,
       "k": "_gt_value_1",
       "v": "v"
     },
-    " gedrückt."
+    " while sending."
   ],
   "95ee62a0d6968b89": "Nachricht senden",
   "1ad8b2750f0d2b17": "{returnKey} sendet die Nachricht. {shiftReturn} fügt eine neue Zeile ein.",
@@ -4037,6 +4039,8 @@
   "dcc002d055e544b4": "folgenachrichten",
   "4c2495d10dfbf72f": "warteschlange",
   "4ebe2aa17b91e168": "umlenken",
+  "f688798e3ff7271a": "interrupt",
+  "1f1b06dd5896df8a": "neustart",
   "48f04bb3132077ef": "während der agent läuft",
   "ffb1ded95eb81974": "archivieren",
   "3d5aeb06f2128b12": "archiviert",
@@ -4066,7 +4070,6 @@
   "1c17afcab29fcfea": "klon-cache",
   "9a7d63c1ed8ea2c2": "updates",
   "6cbbbfe7191d82d1": "anbieter-updates",
-  "1f1b06dd5896df8a": "neustart",
   "2a98c0e2e1ea548e": "umgebungen verwalten",
   "088e97cc0c32f557": "version",
   "9d1b71b9418a5e49": "diagnose",
@@ -4619,7 +4622,7 @@
   "9c9cd26db75cd251": "Jetzt umlenken",
   "0489117cabb470ff": "Runde neu starten",
   "13c68c5a9e9c7f6c": "Nach der aktuellen Runde ausführen",
-  "a2698956314aba13": "Unterbrechen, was der Agent gerade tut",
+  "68cff87dbb9d626b": "Send into the running turn",
   "edaec78745ee0de4": "Die Runde mit dieser Nachricht neu beginnen",
   "069e8b1c3ad7b75e": "Wähle, wie diese Nachricht gesendet wird",
   "548123cb74c4abcf": "Nutzungslimits nicht verfügbar",
