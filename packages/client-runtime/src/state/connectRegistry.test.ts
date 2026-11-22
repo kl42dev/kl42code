@@ -676,7 +676,7 @@ describe("createConnectRegistryWorkflow", () => {
     ),
   );
 
-  it.effect("returns to Private if a new capability probe loses Team Library", () =>
+  it.effect("returns to the cached Private Library when the relay loses Team Library", () =>
     Effect.scoped(
       Effect.gen(function* () {
         let advertisesTeam = true;
@@ -684,6 +684,8 @@ describe("createConnectRegistryWorkflow", () => {
           ...teamRoutes,
           "GET /v1/registry": () =>
             json(200, advertisesTeam ? { ...capabilities, teamLibrary: true } : capabilities),
+          "GET /v1/registry/projects": (_, __, space) =>
+            json(200, { projects: [project(space === "team" ? 2 : 1)], nextCursor: null }),
         });
         signIn("account-1", { registryRole: "admin" });
         yield* Effect.promise(() => workflow.refresh(workflow.getSnapshot().scopeVersion));
@@ -702,13 +704,64 @@ describe("createConnectRegistryWorkflow", () => {
         expect(workflow.getSnapshot()).toMatchObject({
           space: "private",
           teamAvailable: false,
-          packages: null,
+          packages: { items: [] },
+          projects: { items: [project(1)] },
           removal: null,
           error: { kind: "team-unavailable" },
         });
         expect(requests.slice(before)).toMatchObject([
           { route: "GET /v1/registry", space: undefined },
         ]);
+      }),
+    ),
+  );
+
+  it.effect("keeps a pending Private load when a newer probe loses Team Library", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const privateProbeStarted = Promise.withResolvers<void>();
+        const privateProbeReply = Promise.withResolvers<Response>();
+        let probes = 0;
+        const { workflow, signIn, registry } = yield* harness({
+          ...teamRoutes,
+          "GET /v1/registry": () => {
+            probes += 1;
+            if (probes === 2) {
+              privateProbeStarted.resolve();
+              return privateProbeReply.promise;
+            }
+            return json(200, probes === 1 ? { ...capabilities, teamLibrary: true } : capabilities);
+          },
+          "GET /v1/registry/projects": () =>
+            json(200, { projects: [project(probes === 1 ? 1 : 2)], nextCursor: null }),
+        });
+        signIn("account-1");
+        yield* Effect.promise(() => workflow.refresh(workflow.getSnapshot().scopeVersion));
+        const refreshingPrivate = workflow.refresh(workflow.getSnapshot().scopeVersion);
+        yield* Effect.promise(() => privateProbeStarted.promise);
+        yield* Effect.promise(() =>
+          workflow.selectSpace(workflow.getSnapshot().scopeVersion, "team"),
+        );
+
+        expect(workflow.getSnapshot()).toMatchObject({
+          space: "private",
+          teamAvailable: false,
+          refreshing: true,
+          projects: { items: [project(1)] },
+          refreshError: { kind: "team-unavailable" },
+        });
+
+        privateProbeReply.resolve(json(200, { ...capabilities, teamLibrary: true }));
+        yield* Effect.promise(() => refreshingPrivate);
+        expect(workflow.getSnapshot()).toMatchObject({
+          space: "private",
+          teamAvailable: false,
+          refreshing: false,
+          projects: { items: [project(2)] },
+          refreshError: { kind: "team-unavailable" },
+        });
+        const team = getConnectRegistryStore(registry).getSpaceSnapshot("team");
+        expect(team).toMatchObject({ availability: { status: "unknown" }, projects: null });
       }),
     ),
   );

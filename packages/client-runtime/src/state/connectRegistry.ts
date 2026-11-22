@@ -562,6 +562,11 @@ class ConnectRegistrySharedStore {
   private readonly registry: AtomRegistry.AtomRegistry;
   private account: RegistryAccount | null = null;
   private version = 0;
+  private probeSequence = 0;
+  private latestProbe: {
+    readonly sequence: number;
+    readonly capabilities: ConnectRegistryCapabilities;
+  } | null = null;
   private readonly entries = new Map<string, SpaceSlot>();
   private readonly listeners = new Set<() => void>();
   private readonly visibleLists = new Set<ConnectRegistryListOptions>();
@@ -606,6 +611,7 @@ class ConnectRegistrySharedStore {
 
   private invalidateAll() {
     this.version += 1;
+    this.latestProbe = null;
     for (const slot of this.entries.values()) {
       slot.generation += 1;
       slot.inFlight = null;
@@ -842,41 +848,54 @@ class ConnectRegistrySharedStore {
       try {
         guard();
         if (needProbe) {
+          const sequence = ++this.probeSequence;
           const { origin, value: capabilities } = await withRegistry((api, headers) =>
             api.getCapabilities({ headers }),
           );
           guard();
           probed = true;
           expectedOrigin = origin;
-          const teamAvailable = capabilities.teamLibrary === true;
-          const lostTeamSpace = isTeamSpaceKey(spaceKey) && !teamAvailable;
-          const selection = registry.get(registrySelectionAtom);
-          const space = lostTeamSpace ? "private" : selection.space;
-          if (
-            selection.origin !== origin ||
-            selection.teamAvailable !== teamAvailable ||
-            selection.space !== space
-          ) {
-            registry.set(selectedRegistrySpaceAtom, { ...selection, origin, teamAvailable, space });
-            guard();
-          }
-          if (lostTeamSpace) {
-            slot.generation += 1;
-            slot.inFlight = null;
-            slot.snapshot = emptySpaceSnapshot;
-            const privateSlot = this.getOrCreateSlot(account, "private");
-            privateSlot.generation += 1;
-            privateSlot.inFlight = null;
-            privateSlot.snapshot = {
-              ...emptySpaceSnapshot,
-              availability: { status: "ready", capabilities },
-              refreshError: { kind: "team-unavailable" },
-            };
-            this.emit();
-            return;
+          const latest = this.latestProbe;
+          const isLatest = latest === null || sequence > latest.sequence;
+          if (isLatest) {
+            this.latestProbe = { sequence, capabilities };
+            const selection = registry.get(registrySelectionAtom);
+            const teamAvailable = capabilities.teamLibrary === true;
+            const lostTeam = !teamAvailable && (selection.teamAvailable || headerSpace === "team");
+            const space = lostTeam ? "private" : selection.space;
+            if (lostTeam) {
+              for (const [key, entry] of this.entries) {
+                if (isTeamSpaceKey(entry.spaceKey)) this.entries.delete(key);
+              }
+              const privateSlot = this.getOrCreateSlot(account, "private");
+              privateSlot.snapshot = {
+                ...privateSlot.snapshot,
+                availability: { status: "ready", capabilities },
+                refreshError: { kind: "team-unavailable" },
+              };
+            }
+            if (
+              selection.origin !== origin ||
+              selection.teamAvailable !== teamAvailable ||
+              selection.space !== space
+            ) {
+              registry.set(selectedRegistrySpaceAtom, {
+                ...selection,
+                origin,
+                teamAvailable,
+                space,
+              });
+            }
+            if (lostTeam && headerSpace === "team") {
+              this.emit();
+              return;
+            }
           }
           this.updateSlot(slot, generation, {
-            availability: { status: "ready", capabilities },
+            availability: {
+              status: "ready",
+              capabilities: isLatest ? capabilities : latest.capabilities,
+            },
           });
         }
 
