@@ -33,6 +33,7 @@ import {
   type PullRequestComment,
   PullRequestOperationError,
   type PullRequestWatchUntil,
+  type ServerProvider,
   ProviderDriverKind,
   ProviderInstanceId,
   ProviderSessionId,
@@ -14420,12 +14421,13 @@ it.layer(NodeServices.layer)("RuntimeLayer shared ActivePrompts service", (it) =
         const cursorInstanceId = ProviderInstanceId.make("cursor");
         const startedTurn = yield* Deferred.make<ProviderAdapter.ProviderAdapterV2TurnInput>();
         let listInstancesCalls = 0;
-        let providers = [
+        let providers: ReadonlyArray<ServerProvider> = [
           {
             instanceId: modelSelection.instanceId,
             driver,
             enabled: true,
             installed: true,
+            version: null,
             status: "ready" as const,
             auth: { status: "authenticated" as const },
             checkedAt: "1970-01-01T00:00:00.000Z",
@@ -14438,23 +14440,14 @@ it.layer(NodeServices.layer)("RuntimeLayer shared ActivePrompts service", (it) =
             driver: ProviderDriverKind.make("cursor"),
             enabled: true,
             installed: true,
+            version: null,
             status: "ready" as const,
             auth: { status: "authenticated" as const },
             checkedAt: "1970-01-01T00:00:00.000Z",
             models: [],
             slashCommands: [],
             skills: [],
-            workspaceSnapshots: [] as Array<{
-              readonly cwd: string;
-              readonly checkedAt: string;
-              readonly slashCommands: ReadonlyArray<never>;
-              readonly skills: ReadonlyArray<{
-                readonly name: string;
-                readonly path: string;
-                readonly scope: string;
-                readonly enabled: boolean;
-              }>;
-            }>,
+            workspaceSnapshots: [],
           },
         ];
 
@@ -14473,7 +14466,7 @@ it.layer(NodeServices.layer)("RuntimeLayer shared ActivePrompts service", (it) =
                   driver,
                   providerInstanceId: modelSelection.instanceId,
                   status: "ready",
-                  cwd: input.cwd ?? goneWorktree,
+                  cwd: input.runtimePolicy.cwd ?? goneWorktree,
                   model: modelSelection.model,
                   capabilities: CodexProviderCapabilitiesV2,
                   extensionStatuses: [],
@@ -14603,7 +14596,7 @@ it.layer(NodeServices.layer)("RuntimeLayer shared ActivePrompts service", (it) =
           ),
           Layer.provide(
             Layer.mock(ProjectService.ProjectService)({
-              getById: () => Effect.succeed(Option.none()),
+              getById: () => Effect.succeedNone,
               workspaceScanDirectory: (cwd) =>
                 Effect.succeed(cwd === goneWorktree ? projectRoot : cwd),
             }),
@@ -14661,7 +14654,7 @@ it.layer(NodeServices.layer)("RuntimeLayer shared ActivePrompts service", (it) =
             messageId: MessageId.make(`${tid}:message`),
             text: "Hello",
             attachments: [],
-            dispatchMode: { type: "start_now" },
+            dispatchMode: { type: "start_immediately" },
           });
           yield* worker.drain();
           const outbox = yield* EffectOutbox.EffectOutboxV2;
