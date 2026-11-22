@@ -164,13 +164,15 @@ const threadConfiguration = Schema.Struct({
 const ThreadConfigureTool = Tool.make("t3_thread_configure", {
   ...commandTool,
   description:
-    "Read a thread's provider, model, and modes, or set its provider, model, and options with `modelSelection`. Omit `threadId` for this thread. Permission modes stay. Values from `orchestrator_capabilities`. `activePromptSkills`: skills pinned as standing instructions ([] unpins); only when asked.",
+    'Read thread settings. Change active prompts only when asked. Send {"activePromptSkills":[]} for off, {"activePromptSkills":null} to inherit project or environment defaults, or a list of skill names to pin. Omitting the field keeps the selection. Reads omit inherited pins. Set provider, model and options with `modelSelection` from `orchestrator_capabilities`. Permission modes stay. Omit `threadId` for this thread.',
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
     threadId: Schema.optional(ThreadId),
     modelSelection: Schema.optional(ModelSelection),
     activePromptSkills: Schema.optional(
-      Schema.Array(ActivePromptSkillName).check(Schema.isMaxLength(MAX_ACTIVE_PROMPT_SKILLS)),
+      Schema.NullOr(
+        Schema.Array(ActivePromptSkillName).check(Schema.isMaxLength(MAX_ACTIVE_PROMPT_SKILLS)),
+      ),
     ),
   }),
   success: Schema.Union([threadConfiguration, OrchestrationV2DispatchCommandResult]),

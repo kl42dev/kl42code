@@ -5207,8 +5207,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             updatedAt: thread.updatedAt,
           };
         }
-        case "thread.active-prompts.set":
+        case "thread.active-prompts.set": {
+          if (command.skillNames === null) {
+            const { activePromptSkills, ...rest } = thread;
+            return activePromptSkills === undefined ? rest : { ...rest, activePromptsReset: true };
+          }
           return { ...thread, activePromptSkills: [...new Set(command.skillNames)] };
+        }
         case "thread.tag.set": {
           const current = thread.tags ?? [];
           return {

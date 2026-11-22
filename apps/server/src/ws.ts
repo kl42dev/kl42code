@@ -2,6 +2,7 @@ import * as LibraryTransfer from "./library/LibraryTransfer.ts";
 import * as LibraryManagement from "./library/LibraryManagement.ts";
 import * as LibrarySources from "./library/LibrarySources.ts";
 import * as ProjectSetupService from "./project/ProjectSetupService.ts";
+import * as ActivePrompts from "./provider/ActivePrompts.ts";
 import { GitCommandError, OrchestrationDispatchCommandError } from "@t3tools/contracts";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- A synchronous digest inside the pure provider mapping.
 import * as NodeCrypto from "node:crypto";
@@ -1493,6 +1494,7 @@ export const layerWsRpc = (
       const libraryTransfer = yield* LibraryTransfer.LibraryTransfer;
       const librarySources = yield* LibrarySources.LibrarySources;
       const projectSetup = yield* ProjectSetupService.ProjectSetupService;
+      const activePrompts = yield* ActivePrompts.ActivePrompts;
       const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
       const scratchThreadPromotion = yield* ScratchThreadPromotion.ScratchThreadPromotion;
       const eventLoopMonitor = yield* EventLoopMonitor.EventLoopMonitor;
@@ -3094,6 +3096,10 @@ export const layerWsRpc = (
         [WS_METHODS.projectSetupPreview]: (input) => projectSetup.preview(input),
         [WS_METHODS.projectSetupApply]: (input) => projectSetup.apply(input),
         [WS_METHODS.projectSetupAdvise]: (input) => projectSetup.advise(input),
+        [WS_METHODS.activePromptsReadSkill]: (input) => activePrompts.readSkill(input),
+        [WS_METHODS.activePromptsWriteSkill]: (input) => activePrompts.writeSkill(input),
+        [WS_METHODS.activePromptsCreateSkill]: (input) => activePrompts.createSkill(input),
+        [WS_METHODS.activePromptsDeleteSkill]: (input) => activePrompts.deleteSkill(input),
         [WS_METHODS.projectsCreateNew]: (input) =>
           managedFolders
             .createNamedProject(input)
@@ -3858,6 +3864,7 @@ export const layer = Layer.unwrap(
     const peerLinkRequests = yield* PeerLinkRequests.PeerLinkRequests;
     const peerThreadRelay = yield* PeerThreadRelay.PeerThreadRelay;
     const peerClientPairing = yield* PeerClientPairing.PeerClientPairing;
+    const activePrompts = yield* ActivePrompts.ActivePrompts;
     const sql = yield* SqlClient.SqlClient;
     return HttpRouter.add(
       "GET",
@@ -3979,6 +3986,7 @@ export const layer = Layer.unwrap(
               Layer.provide(Layer.succeed(PeerLinkRequests.PeerLinkRequests, peerLinkRequests)),
               Layer.provide(Layer.succeed(PeerThreadRelay.PeerThreadRelay, peerThreadRelay)),
               Layer.provide(Layer.succeed(PeerClientPairing.PeerClientPairing, peerClientPairing)),
+              Layer.provide(Layer.succeed(ActivePrompts.ActivePrompts, activePrompts)),
               Layer.provide(
                 SourceControlDiscovery.layer.pipe(
                   Layer.provide(

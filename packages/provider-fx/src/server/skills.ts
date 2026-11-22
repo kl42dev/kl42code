@@ -220,6 +220,15 @@ function validSkillName(name: string): boolean {
   );
 }
 
+/** The home folders fx reads skills from; none without a set HOME, as discovery. */
+export function fxPersonalSkillRoots(
+  path: Path.Path,
+  environment: NodeJS.ProcessEnv,
+): ReadonlyArray<string> {
+  const home = environment.HOME?.trim();
+  return home ? FX_HOME_ROOTS.map((root) => path.join(home, root.relative)) : [];
+}
+
 /**
  * fx scans the workspace roots of each directory from the workspace up to,
  * not including, HOME, then its managed root, then the home roots.

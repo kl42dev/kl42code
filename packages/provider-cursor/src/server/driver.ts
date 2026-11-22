@@ -34,7 +34,7 @@ import {
   makeProviderSnapshotSettingsSource,
   type ProviderSnapshotSettings,
 } from "@t3tools/provider-core/server/snapshotSettings";
-import { probeCursorSkills } from "./skills.ts";
+import { cursorPersonalSkillRoots, probeCursorSkills } from "./skills.ts";
 import { makeCursorAuth } from "./auth.ts";
 import * as CursorCredentialStore from "./credentialStore.ts";
 import * as CursorAgentSdk from "./CursorAgentSdk.ts";
@@ -321,6 +321,9 @@ export const CursorDriver: ProviderDriver<
                 ),
               ),
             ]).pipe(Effect.map(([machineSnapshot, skills]) => ({ ...machineSnapshot, skills }))),
+      personalSkillRoots: cursorPersonalSkillRoots(processEnv).pipe(
+        Effect.provideService(Path.Path, path),
+      ),
       orchestrationAdapter,
       textGeneration,
     } satisfies ProviderInstance;

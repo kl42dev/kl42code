@@ -16,6 +16,8 @@ const makeProviderRegistryMock = (
   refreshAfterUpdate: () => Effect.succeed(providers),
   readCapabilityInventory: () => Effect.succeed(null),
   refreshWorkspaceSnapshot: () => Effect.succeed(providers),
+  invalidateWorkspaceCatalogs: () => Effect.void,
+  personalSkillReaders: () => Effect.succeed(new Set()),
   invalidateModelCaches: () => Effect.void,
   refreshModelCatalog: Effect.void,
   getProviderMaintenanceCapabilitiesForInstance: (_instanceId, provider) =>

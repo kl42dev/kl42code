@@ -1,8 +1,11 @@
 import {
+  DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
+  ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
   type ServerProvider,
+  type ServerSettings,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import { Atom, AtomRegistry } from "effect/reactivity";
@@ -17,6 +20,8 @@ import {
   observedProjectSkills,
   observedProjectCapabilities,
   projectCapabilityProviders,
+  resolveActivePromptsManagerProviders,
+  resolveEffectiveActivePrompts,
   resolveProviderSkillsForCwd,
   resolveProviderSlashCommandsForCwd,
   resolveProvidersForCwd,
@@ -527,12 +532,20 @@ describe("provider workspace snapshot refresh atom", () => {
     unmount();
   });
 
-  it("stops reporting skills loading once a pending snapshot exhausts its retries", async () => {
+  it("stops retrying a pending snapshot until the server drops its catalog", async () => {
     vi.useFakeTimers({ now: Date.parse("2026-01-01T00:00:00.000Z") });
-    const { registry, atom, run, unmount } = setup(withSnapshot("2026-01-01T00:00:00.000Z", true));
+    const { registry, atom, providersAtom, responses, run, unmount } = setup(
+      withSnapshot("2026-01-01T00:00:00.000Z", true),
+    );
     await vi.advanceTimersByTimeAsync(60_000);
     expect(run).toHaveBeenCalledTimes(3);
     expect(isProviderWorkspaceSnapshotScanning(registry.get(atom))).toBe(false);
+    const updated = withSnapshot("2026-01-01T00:01:00.000Z");
+    responses.push(() => updated);
+    registry.set(providersAtom, noSnapshot);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(registry.get(providersAtom)).toEqual(updated);
+    expect(run).toHaveBeenCalledTimes(4);
     unmount();
   });
 
@@ -622,5 +635,161 @@ describe("native capability inventory", () => {
     expect(observedProjectCapabilities(undefined, true, now)[0]?.coverage).toBe("unknown");
     expect(observedProjectCapabilities(inventory, false, now)[0]?.stale).toBe(true);
     expect(observedProjectCapabilities(inventory, true, now + 300_000)[0]?.stale).toBe(true);
+  });
+});
+
+describe("resolveEffectiveActivePrompts", () => {
+  const projectA = ProjectId.make("project-a");
+  const projectB = ProjectId.make("project-b");
+  const serverSettings = {
+    ...DEFAULT_SERVER_SETTINGS,
+    defaultActivePromptSkills: ["env-rule"],
+    projectSettingsOverrides: {
+      [projectA]: { defaultActivePromptSkills: ["project-rule"] },
+    },
+  };
+
+  it("distinguishes thread overrides, empty overrides, project defaults, and environment defaults", () => {
+    expect(
+      resolveEffectiveActivePrompts({
+        threadPins: undefined,
+        serverSettings,
+        projectId: projectA,
+      }),
+    ).toMatchObject({
+      effective: ["project-rule"],
+      hasThreadOverride: false,
+      source: "project",
+      defaultSource: "project",
+    });
+
+    expect(
+      resolveEffectiveActivePrompts({
+        threadPins: undefined,
+        serverSettings,
+        projectId: projectB,
+      }),
+    ).toMatchObject({
+      effective: ["env-rule"],
+      hasThreadOverride: false,
+      source: "environment",
+      defaultSource: "environment",
+    });
+
+    expect(
+      resolveEffectiveActivePrompts({
+        threadPins: [],
+        serverSettings,
+        projectId: projectA,
+      }),
+    ).toMatchObject({
+      effective: [],
+      hasThreadOverride: true,
+      source: "thread",
+    });
+
+    expect(
+      resolveEffectiveActivePrompts({
+        threadPins: ["custom"],
+        serverSettings,
+        projectId: projectA,
+      }),
+    ).toMatchObject({
+      effective: ["custom"],
+      hasThreadOverride: true,
+      source: "thread",
+    });
+  });
+
+  it("opens Settings managers on the project's default provider, never a disabled one", () => {
+    const provider = (instanceId: string, enabled = true) =>
+      ({ instanceId: ProviderInstanceId.make(instanceId), enabled }) as ServerProvider;
+    const providers = [provider("codex"), provider("claudeAgent"), provider("cursor", false)];
+    const settings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      defaultModelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt" },
+      projectSettingsOverrides: {
+        [projectA]: {
+          defaultModelSelection: {
+            instanceId: ProviderInstanceId.make("claudeAgent"),
+            model: "sonnet",
+          },
+        },
+        [projectB]: {
+          providerInstances: { [ProviderInstanceId.make("codex")]: { enabled: false } },
+        },
+      },
+    } as ServerSettings;
+    const resolve = (input: {
+      readonly projectId: ProjectId | null;
+      readonly chosen?: string;
+      readonly thread?: string;
+    }) =>
+      resolveActivePromptsManagerProviders({
+        threadInstanceId:
+          input.thread === undefined ? undefined : ProviderInstanceId.make(input.thread),
+        chosenInstanceId:
+          input.chosen === undefined ? undefined : ProviderInstanceId.make(input.chosen),
+        providers,
+        serverSettings: settings,
+        projectId: input.projectId,
+      });
+    expect(resolve({ projectId: projectA }).provider?.instanceId).toBe("claudeAgent");
+    expect(resolve({ projectId: null }).provider?.instanceId).toBe("codex");
+    // Disabled for this project: the environment default is skipped, not offered.
+    const disabledHere = resolve({ projectId: projectB });
+    expect(disabledHere.provider?.instanceId).toBe("claudeAgent");
+    expect(disabledHere.available.map((entry) => entry.instanceId)).toEqual(["claudeAgent"]);
+    expect(resolve({ projectId: projectA, chosen: "codex" }).provider?.instanceId).toBe("codex");
+    expect(resolve({ projectId: projectA, chosen: "cursor" }).provider?.instanceId).toBe(
+      "claudeAgent",
+    );
+    expect(resolve({ projectId: projectA, thread: "cursor" }).provider?.instanceId).toBe("cursor");
+  });
+
+  it("includes path and scope on activePromptChoices", () => {
+    const choices = activePromptChoices(
+      ["review", "missing"],
+      [
+        {
+          name: "review",
+          path: "/repo/.claude/skills/review/SKILL.md",
+          scope: "project",
+          enabled: true,
+        },
+        {
+          name: "style",
+          path: "/home/.claude/skills/style/SKILL.md",
+          scope: "user",
+          enabled: true,
+        },
+      ],
+    );
+    expect(choices).toEqual([
+      {
+        name: "review",
+        description: undefined,
+        path: "/repo/.claude/skills/review/SKILL.md",
+        scope: "project",
+        pinned: true,
+        available: true,
+      },
+      {
+        name: "missing",
+        description: undefined,
+        path: undefined,
+        scope: undefined,
+        pinned: true,
+        available: false,
+      },
+      {
+        name: "style",
+        description: undefined,
+        path: "/home/.claude/skills/style/SKILL.md",
+        scope: "user",
+        pinned: false,
+        available: true,
+      },
+    ]);
   });
 });

@@ -2068,5 +2068,26 @@ export function createServerEnvironmentAtoms<R, E>(
         key: ({ environmentId }) => environmentId,
       },
     }),
+    readActivePromptSkill: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:active-prompts:read-skill",
+      tag: WS_METHODS.activePromptsReadSkill,
+      concurrency: {
+        mode: "singleFlight",
+        key: ({ environmentId, input }) =>
+          JSON.stringify([environmentId, input.instanceId, input.cwd, input.skillName]),
+      },
+    }),
+    writeActivePromptSkill: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:active-prompts:write-skill",
+      tag: WS_METHODS.activePromptsWriteSkill,
+    }),
+    createActivePromptSkill: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:active-prompts:create-skill",
+      tag: WS_METHODS.activePromptsCreateSkill,
+    }),
+    deleteActivePromptSkill: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:active-prompts:delete-skill",
+      tag: WS_METHODS.activePromptsDeleteSkill,
+    }),
   };
 }

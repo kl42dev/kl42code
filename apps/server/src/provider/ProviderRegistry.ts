@@ -96,6 +96,19 @@ export class ProviderRegistry extends Context.Service<
       readonly fresh?: boolean;
     }) => Effect.Effect<ReadonlyArray<ServerProvider>>;
 
+    /**
+     * Drops every folder catalog of these instances and tells their clients to fetch again, for a
+     * change to a skill folder outside any one checkout, such as a personal folder they read.
+     */
+    readonly invalidateWorkspaceCatalogs: (
+      instanceIds: ReadonlySet<ProviderInstanceId>,
+    ) => Effect.Effect<void>;
+
+    /** Instances whose driver reports this real skills folder among its personal ones. */
+    readonly personalSkillReaders: (
+      skillsFolder: string,
+    ) => Effect.Effect<ReadonlySet<ProviderInstanceId>>;
+
     readonly readCapabilityInventory: (input: {
       readonly instanceId: ProviderInstanceId;
       readonly cwd: string;
@@ -159,6 +172,23 @@ const hasModelCapabilities = (model: ServerProvider["models"][number]): boolean 
   (model.capabilities?.optionDescriptors?.length ?? 0) > 0;
 
 const MAX_WORKSPACE_SNAPSHOTS_PER_PROVIDER = 16;
+
+/**
+ * Clients compare this marker for equality, so each stamp must differ from the last, even within
+ * one clock millisecond.
+ */
+function stampWorkspaceRescan(provider: ServerProvider, at: string): ServerProvider {
+  const previous = provider.workspaceRescannedAt;
+  const atMs = Date.parse(at);
+  const previousMs = previous === undefined ? Number.NaN : Date.parse(previous);
+  return {
+    ...provider,
+    workspaceRescannedAt:
+      atMs > previousMs || Number.isNaN(previousMs)
+        ? at
+        : DateTime.formatIso(DateTime.makeUnsafe(previousMs + 1)),
+  };
+}
 
 function dropProviderWorkspaceSnapshot(provider: ServerProvider, cwd: string): ServerProvider {
   return provider.workspaceSnapshots?.some((snapshot) => snapshot.cwd === cwd)
@@ -354,13 +384,16 @@ export const mergeProviderSnapshot = (
   const savedAccount = carrySavedAntigravityAccount(previousProvider, nextProvider);
   const { message: _uncheckedMessage, ...nextWithoutMessage } = nextProvider;
   const models = mergeProviderModels(nextProvider, previousProvider.models, nextProvider.models);
-  // Folder catalogs were compared with the old machine catalog, so every folder rescans.
-  const previousWorkspaceSnapshots = Equal.equals(models, previousProvider.models)
-    ? previousProvider.workspaceSnapshots
-    : previousProvider.workspaceSnapshots?.map((snapshot) => ({
-        ...snapshot,
-        modelsPending: true,
-      }));
+  // Folder catalogs were compared with the old machine catalog, so every folder rescans. Folder
+  // skill lists include the machine's, so a changed one (a personal skill added) drops them.
+  const previousWorkspaceSnapshots = !Equal.equals(nextProvider.skills, previousProvider.skills)
+    ? undefined
+    : Equal.equals(models, previousProvider.models)
+      ? previousProvider.workspaceSnapshots
+      : previousProvider.workspaceSnapshots?.map((snapshot) => ({
+          ...snapshot,
+          modelsPending: true,
+        }));
   const nextWorkspaceSnapshots = nextProvider.workspaceSnapshots;
   // A provider reports only folders its own sessions saw, so registry scans of other folders stay.
   const workspaceSnapshots =
@@ -1000,7 +1033,7 @@ export const layer = Layer.effect(
               const providers = previousProviders.map((provider) => {
                 if (!rebuiltInstanceIds.has(provider.instanceId)) return provider;
                 const { workspaceSnapshots: _workspaceSnapshots, ...machineSnapshot } = provider;
-                return { ...machineSnapshot, workspaceRescannedAt: invalidatedAt };
+                return stampWorkspaceRescan(machineSnapshot, invalidatedAt);
               });
               return [[previousProviders, providers] as const, providers];
             },
@@ -1170,11 +1203,32 @@ export const layer = Layer.effect(
         : undefined;
       if (runningScan) yield* Deferred.await(runningScan);
       if (input.fresh) {
+        // Other instances reading this checkout hold, or are scanning, a list from before the
+        // change: their scans may not publish, and their clients must fetch again.
+        const released = yield* Ref.modify(workspaceRefreshesRef, (refreshes) => {
+          const ids = new Set<ProviderInstanceId>();
+          const next = new Map(refreshes);
+          for (const [instance, cwds] of refreshes) {
+            if (instance.instanceId === input.instanceId || !cwds.has(input.cwd)) continue;
+            const kept = new Map(cwds);
+            kept.delete(input.cwd);
+            if (kept.size) next.set(instance, kept);
+            else next.delete(instance);
+            ids.add(instance.instanceId);
+          }
+          return [ids, ids.size === 0 ? refreshes : next] as const;
+        });
+        const invalidatedAt = DateTime.formatIso(yield* DateTime.now);
         yield* updateProviders((providers) =>
           providers.map((candidate) =>
-            candidate.instanceId === input.instanceId
-              ? candidate
-              : dropProviderWorkspaceSnapshot(candidate, input.cwd),
+            candidate.instanceId !== input.instanceId &&
+            (released.has(candidate.instanceId) ||
+              candidate.workspaceSnapshots?.some((snapshot) => snapshot.cwd === input.cwd))
+              ? stampWorkspaceRescan(
+                  dropProviderWorkspaceSnapshot(candidate, input.cwd),
+                  invalidatedAt,
+                )
+              : candidate,
           ),
         );
       }
@@ -1246,15 +1300,16 @@ export const layer = Layer.effect(
                     slashCommandsPending:
                       scopedSnapshot.slashCommandsPending ?? scopedSnapshot.status === "error",
                   });
-                  // Clients keep fetched snapshots, so a changed rescan must tell them to fetch again.
+                  // Clients keep fetched snapshots, so a changed rescan, or a fresh scan after a
+                  // skill was created, edited or deleted, must tell them to fetch again.
                   const rescanned = workspaceSnapshotOf(scanned);
-                  const held = heldBeforeWait ?? scanBase;
-                  return input.rescan &&
+                  const held = heldBeforeWait ?? (input.fresh ? scannedFrom : scanBase);
+                  return (input.rescan || input.fresh) &&
                     !(
                       Equal.equals(rescanned?.skills, held?.skills) &&
                       Equal.equals(rescanned?.slashCommands, held?.slashCommands)
                     )
-                    ? { ...scanned, workspaceRescannedAt: scannedAt }
+                    ? stampWorkspaceRescan(scanned, scannedAt)
                     : scanned;
                 });
               });
@@ -1304,6 +1359,44 @@ export const layer = Layer.effect(
         Effect.ignoreCause({ log: true }),
       ),
     ).pipe(Effect.forkScoped);
+
+    const personalSkillReaders = Effect.fn("ProviderRegistry.personalSkillReaders")(function* (
+      skillsFolder: string,
+    ) {
+      const resolve = (folder: string) =>
+        fileSystem.realPath(folder).pipe(Effect.orElseSucceed(() => path.resolve(folder)));
+      const readers = new Set<ProviderInstanceId>();
+      for (const instance of yield* instanceRegistry.listInstances) {
+        if (!instance.enabled || instance.personalSkillRoots === undefined) continue;
+        for (const root of yield* instance.personalSkillRoots) {
+          if ((yield* resolve(root)) === skillsFolder) readers.add(instance.instanceId);
+        }
+      }
+      return readers;
+    });
+
+    // A changed personal skill folder feeds every folder these instances list, so all of them go.
+    const invalidateWorkspaceCatalogs = Effect.fn("ProviderRegistry.invalidateWorkspaceCatalogs")(
+      function* (instanceIds: ReadonlySet<ProviderInstanceId>) {
+        if (instanceIds.size === 0) return;
+        // Scans in flight may have read the folder before the change, so they may not publish.
+        yield* Ref.update(workspaceRefreshesRef, (refreshes) => {
+          const next = new Map(refreshes);
+          for (const instance of refreshes.keys()) {
+            if (instanceIds.has(instance.instanceId)) next.delete(instance);
+          }
+          return next.size === refreshes.size ? refreshes : next;
+        });
+        const invalidatedAt = DateTime.formatIso(yield* DateTime.now);
+        yield* updateProviders((providers) =>
+          providers.map((candidate) => {
+            if (!instanceIds.has(candidate.instanceId)) return candidate;
+            const { workspaceSnapshots: _dropped, ...machine } = candidate;
+            return stampWorkspaceRescan(machine, invalidatedAt);
+          }),
+        );
+      },
+    );
 
     const invalidateModelCaches = Effect.fn("ProviderRegistry.invalidateModelCaches")(function* (
       input: Parameters<ProviderRegistry["Service"]["invalidateModelCaches"]>[0],
@@ -1357,6 +1450,8 @@ export const layer = Layer.effect(
       readCapabilityInventory,
       refreshWorkspaceSnapshot: (input) =>
         refreshWorkspaceSnapshot(input).pipe(Effect.catchCause(recoverRefreshFailure)),
+      invalidateWorkspaceCatalogs,
+      personalSkillReaders,
       refreshAfterUpdate,
       invalidateModelCaches,
       refreshModelCatalog: refreshModelCatalog().pipe(

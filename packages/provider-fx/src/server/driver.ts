@@ -27,7 +27,7 @@ import {
 import { withInstanceIdentity } from "@t3tools/provider-core/server/instanceIdentity";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
-import { discoverFxSkills } from "./skills.ts";
+import { discoverFxSkills, fxPersonalSkillRoots } from "./skills.ts";
 import {
   enrichProviderSnapshotWithVersionAdvisory,
   makeCachedProviderMaintenanceResolution,
@@ -206,6 +206,7 @@ export const FxDriver: ProviderDriver<FxSettings, FxDriverEnv> = {
                 Effect.provideService(Path.Path, path),
               ),
             ]).pipe(Effect.map(([machineSnapshot, skills]) => ({ ...machineSnapshot, skills }))),
+      personalSkillRoots: Effect.sync(() => fxPersonalSkillRoots(path, processEnv)),
       orchestrationAdapter,
       textGeneration: unsupportedTextGeneration,
     } satisfies ProviderInstance;

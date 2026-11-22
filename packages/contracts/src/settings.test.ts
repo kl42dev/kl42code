@@ -478,6 +478,24 @@ describe("ServerSettings project overrides across versions", () => {
   });
 });
 
+describe("default active prompts", () => {
+  it("holds project and environment writes to the same pin limit while stored lists stay lenient", () => {
+    const projectId = ProjectId.make("project-a");
+    const names = (count: number) => Array.from({ length: count }, (_, index) => `skill-${index}`);
+    expect(
+      decodeServerSettingsPatch({
+        projectSettingsOverrides: { [projectId]: { defaultActivePromptSkills: names(16) } },
+      }).projectSettingsOverrides?.[projectId]?.defaultActivePromptSkills,
+    ).toHaveLength(16);
+    expect(() =>
+      decodeServerSettingsPatch({
+        projectSettingsOverrides: { [projectId]: { defaultActivePromptSkills: names(17) } },
+      }),
+    ).toThrow();
+    expect(() => decodeServerSettingsPatch({ defaultActivePromptSkills: names(17) })).toThrow();
+  });
+});
+
 describe("resolveProjectProviderInstanceEnabled", () => {
   const projectId = "project-a" as ProjectId;
   const instanceId = ProviderInstanceId.make("codex_work");

@@ -2,6 +2,7 @@ import * as LibraryTransfer from "./library/LibraryTransfer.ts";
 import * as LibraryManagement from "./library/LibraryManagement.ts";
 import * as LibrarySources from "./library/LibrarySources.ts";
 import * as ProjectSetupService from "./project/ProjectSetupService.ts";
+import * as ActivePrompts from "./provider/ActivePrompts.ts";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import { WebSocket } from "@effect/platform-node/NodeWS";
@@ -884,6 +885,7 @@ const layerUnusedConfigRpcServices = Layer.mergeAll(
   Layer.mock(ProjectService.ProjectService)({}),
   Layer.mock(ProjectSetupScriptRunner.ProjectSetupScriptRunner)({}),
   Layer.mock(ProjectSetupService.ProjectSetupService)({}),
+  ActivePrompts.layerEmpty,
   Layer.mock(LibraryManagement.LibraryManagement)({}),
   Layer.mock(LibraryTransfer.LibraryTransfer)({}),
   Layer.mock(LibrarySources.LibrarySources)({}),

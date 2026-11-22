@@ -91,6 +91,11 @@ function formatValue(
     return value === "" ? resolve(msg("Empty")) : value;
   }
   if (Array.isArray(value)) {
+    if (key === "defaultActivePromptSkills") {
+      return value.length === 0
+        ? resolve(msg("Off", { $context: "setting value" }))
+        : value.join(", ");
+    }
     return resolve(
       msg("{count, plural, one {{count} item} other {{count} items}}", { count: value.length }),
     );

@@ -920,14 +920,18 @@ const layerMakeRoutes = Layer.mergeAll(
     Layer.provide(McpOAuth.layerMcpClientAuthenticator),
     Layer.provide(ProjectionStoreV2.layer),
   ),
-  McpHttpServer.layerActivePromptsRoute.pipe(
-    Layer.provide(ActivePrompts.layer.pipe(Layer.provide(ProjectionStoreV2.layer))),
-  ),
+  McpHttpServer.layerActivePromptsRoute,
   // Follows delegated tasks running in linked environments, including after a restart.
   Layer.effectDiscard(
     RemoteDelegation.RemoteDelegation.pipe(Effect.flatMap((remote) => remote.start())),
   ),
 ).pipe(
+  // File management checks project folders against the shared KnownWorkspaces instance.
+  Layer.provide(
+    ActivePrompts.layer.pipe(
+      Layer.provide(Layer.merge(ProjectionStoreV2.layer, layerKnownWorkspaces)),
+    ),
+  ),
   Layer.provide(
     PullRequestReviewGuideService.layer.pipe(Layer.provide(PullRequestReviewGuides.layer)),
   ),

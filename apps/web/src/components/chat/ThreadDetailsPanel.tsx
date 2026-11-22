@@ -269,6 +269,8 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
                       <ActivePromptsControl
                         environmentId={props.environmentId}
                         threadId={props.threadId}
+                        projectId={props.projectId}
+                        projectName={props.activeProjectName}
                         gitCwd={props.gitCwd}
                       />
                     ) : null}

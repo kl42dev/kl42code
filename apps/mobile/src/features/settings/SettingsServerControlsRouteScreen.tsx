@@ -47,6 +47,7 @@ import { AutoSettleSettingsRows } from "./ThreadSettingsSections";
 import { supportsSharedSettingsSync } from "@t3tools/client-runtime/state/shared-settings";
 
 import { SessionImportSection } from "./SessionImportSection";
+import { ThreadActivePromptsSheet } from "../threads/ThreadActivePromptsSheet";
 
 type SettingsPage = "threads" | "source-control" | "worktrees" | "maintenance";
 
@@ -61,6 +62,7 @@ const PAGE_PROJECT_KEYS: Record<SettingsPage, readonly ProjectScopedServerSettin
   threads: [
     "defaultThreadEnvMode",
     "defaultRuntimeMode",
+    "defaultActivePromptSkills",
     "responseStreamingMode",
     "enableAgentBrowserAccess",
     "sidebarAutoSettleOnMerge",
@@ -200,6 +202,7 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
     projectSelected ? selectedProjectMembers : null,
   );
   const [pendingWrites, setPendingWrites] = useState(0);
+  const [activePromptsSheetOpen, setActivePromptsSheetOpen] = useState(false);
   const writeInFlight = useRef(false);
   // Closing views can save after controls disable; queue those patches behind the pending write.
   const queuedPatch = useRef<{ key: string; patch: ServerSettingsPatch } | null>(null);
@@ -411,6 +414,27 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
                   />
                 </SettingsSection>
                 <AutoSettleSettingsRows write={write} pending={pendingWrites > 0} />
+                {reference !== null &&
+                reference.environment.serverConfig?.environment.capabilities.activePromptsManage ===
+                  true &&
+                reference.environment.serverConfig.settings.activePromptsEnabled === true ? (
+                  <SettingsSection title={gt("Active prompts")}>
+                    {/* Edits one environment and one checkout's files, so it needs one target. */}
+                    <SettingsRow
+                      icon="pin"
+                      label={gt("Default active prompts")}
+                      disabled={displayTargets.length !== 1}
+                      value={
+                        displayTargets.length !== 1
+                          ? gt("Select one environment or project checkout to manage.")
+                          : reference.settings.defaultActivePromptSkills.length > 0
+                            ? reference.settings.defaultActivePromptSkills.join(", ")
+                            : gt("Off")
+                      }
+                      onPress={() => setActivePromptsSheetOpen(true)}
+                    />
+                  </SettingsSection>
+                ) : null}
               </>
             ) : null}
 
@@ -604,6 +628,21 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
           </>
         )}
       </ScrollView>
+      {activePromptsSheetOpen && reference !== null && displayTargets.length === 1 ? (
+        <ThreadActivePromptsSheet
+          environmentId={reference.environment.environmentId}
+          environmentLabel={reference.environment.label}
+          projectId={reference.projectId}
+          projectName={selectedProjectGroup?.label}
+          defaultInstanceId={reference.settings.defaultModelSelection?.instanceId}
+          cwd={
+            selectedProjectMembers.find((project) => project.id === reference.projectId)
+              ?.workspaceRoot ?? null
+          }
+          initialScope={reference.projectId !== null ? "project" : "environment"}
+          onClose={() => setActivePromptsSheetOpen(false)}
+        />
+      ) : null}
     </SettingsScreen>
   );
 }

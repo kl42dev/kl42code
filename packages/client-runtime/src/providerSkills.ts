@@ -4,13 +4,17 @@ import {
   type EnvironmentId,
   isProviderWorkspaceSnapshotCurrent,
   isProviderWorkspaceSnapshotPending,
+  type ProjectId,
   PROVIDER_WORKSPACE_SNAPSHOT_TTL_MS,
   type ProviderInstanceId,
   type ProviderCapabilityInventory,
   type ServerProvider,
   type ServerProviderSkill,
   type ServerProviderSlashCommand,
+  type ServerSettings,
+  resolveProjectProviderInstanceEnabled,
 } from "@t3tools/contracts";
+import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { Atom } from "effect/reactivity";
 
 import { deadlineStore } from "./clock.ts";
@@ -274,7 +278,7 @@ function planProviderWorkspaceSnapshotRefresh(
   const pending = Boolean(snapshot && isProviderWorkspaceSnapshotPending(snapshot));
   // Losing a snapshot (the server dropped it) lifts both the TTL and the retry
   // cooldown so the scan happens at once.
-  const lost = previous.hadSnapshot && !hasSnapshot;
+  const lost = (previous.hadSnapshot && !hasSnapshot) || (previous.snapshotPending && !snapshot);
   const requestedAt = lost ? null : previous.requestedAt;
   const retryNotBefore =
     lost || (previous.retryNotBefore !== null && now >= previous.retryNotBefore)
@@ -461,9 +465,112 @@ export function createProviderWorkspaceSnapshotRefreshAtomFamily(input: {
 export interface ActivePromptChoice {
   readonly name: string;
   readonly description: string | undefined;
+  readonly path: string | undefined;
+  readonly scope: string | undefined;
   readonly pinned: boolean;
   /** False for a pinned name the provider no longer lists here; the server skips it. */
   readonly available: boolean;
+}
+
+export type ActivePromptsInheritanceSource = "thread" | "project" | "environment" | "none";
+
+export interface EffectiveActivePrompts {
+  readonly effective: ReadonlyArray<string>;
+  readonly hasThreadOverride: boolean;
+  readonly source: ActivePromptsInheritanceSource;
+  readonly inheritedDefaults: ReadonlyArray<string>;
+  readonly defaultSource: "project" | "environment";
+  readonly projectOverride: ReadonlyArray<string> | undefined;
+  readonly environmentDefaults: ReadonlyArray<string>;
+}
+
+const EMPTY_ACTIVE_PROMPTS: ReadonlyArray<string> = [];
+
+/**
+ * Resolves the active prompts effective on a thread together with where they come from
+ * (custom thread override vs inherited project default vs inherited environment default).
+ */
+export function resolveEffectiveActivePrompts(input: {
+  readonly threadPins: ReadonlyArray<string> | undefined;
+  readonly serverSettings: ServerSettings | undefined;
+  readonly projectId: ProjectId | null;
+}): EffectiveActivePrompts {
+  const environmentDefaults =
+    input.serverSettings?.defaultActivePromptSkills ?? EMPTY_ACTIVE_PROMPTS;
+  const projectOverride =
+    input.serverSettings !== undefined && input.projectId !== null
+      ? input.serverSettings.projectSettingsOverrides[input.projectId]?.defaultActivePromptSkills
+      : undefined;
+  const resolved =
+    input.serverSettings !== undefined
+      ? resolveProjectSettings(input.serverSettings, input.projectId)
+      : null;
+  const inheritedDefaults = resolved?.settings.defaultActivePromptSkills ?? environmentDefaults;
+  const defaultSource: "project" | "environment" =
+    resolved?.sources.defaultActivePromptSkills === "project" ? "project" : "environment";
+  const hasThreadOverride = input.threadPins !== undefined;
+  const effective = hasThreadOverride ? input.threadPins : inheritedDefaults;
+  const source: ActivePromptsInheritanceSource = hasThreadOverride
+    ? "thread"
+    : inheritedDefaults.length === 0
+      ? "none"
+      : defaultSource;
+  return {
+    effective,
+    hasThreadOverride,
+    source,
+    inheritedDefaults,
+    defaultSource,
+    projectOverride,
+    environmentDefaults,
+  };
+}
+
+/**
+ * The providers an active prompts manager can list skills for, and the one it opens on: a
+ * thread's own provider, else the provider new threads in the project start with, as launch picks it.
+ */
+export function resolveActivePromptsManagerProviders(input: {
+  readonly threadInstanceId: ProviderInstanceId | undefined;
+  readonly chosenInstanceId: ProviderInstanceId | undefined;
+  readonly providers: ReadonlyArray<ServerProvider>;
+  readonly serverSettings: ServerSettings | undefined;
+  readonly projectId: ProjectId | null;
+}): {
+  readonly available: ReadonlyArray<ServerProvider>;
+  readonly provider: ServerProvider | undefined;
+} {
+  const available = input.providers.filter(
+    (candidate) =>
+      candidate.enabled &&
+      (input.serverSettings === undefined ||
+        resolveProjectProviderInstanceEnabled(
+          input.serverSettings,
+          input.projectId,
+          candidate.instanceId,
+        )),
+  );
+  if (input.threadInstanceId !== undefined) {
+    return {
+      available,
+      provider: input.providers.find(
+        (candidate) => candidate.instanceId === input.threadInstanceId,
+      ),
+    };
+  }
+  const projectDefault =
+    input.serverSettings === undefined
+      ? undefined
+      : resolveProjectSettings(input.serverSettings, input.projectId).settings.defaultModelSelection
+          ?.instanceId;
+  const find = (instanceId: ProviderInstanceId | undefined) =>
+    instanceId === undefined
+      ? undefined
+      : available.find((candidate) => candidate.instanceId === instanceId);
+  return {
+    available,
+    provider: find(input.chosenInstanceId) ?? find(projectDefault) ?? available[0],
+  };
 }
 
 /** Pinned skills first, in pin order and including ones the provider dropped, then the rest. */
@@ -479,13 +586,22 @@ export function activePromptChoices(
   return [
     ...pinned.map((name) => {
       const skill = byName.get(activePromptSkillKey(name));
-      return { name, description: describe(skill), pinned: true, available: skill !== undefined };
+      return {
+        name,
+        description: describe(skill),
+        path: skill?.path,
+        scope: skill?.scope,
+        pinned: true,
+        available: skill !== undefined,
+      };
     }),
     ...enabled
       .filter((skill) => !pinnedKeys.has(activePromptSkillKey(skill.name)))
       .map((skill) => ({
         name: skill.name,
         description: describe(skill),
+        path: skill.path,
+        scope: skill.scope,
         pinned: false,
         available: true,
       })),

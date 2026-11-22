@@ -2218,6 +2218,10 @@ export const layer: Layer.Layer<
           appThread: input.appThread,
           instanceId: input.modelSelection.instanceId,
           cwd: input.runtimePolicy.cwd ?? null,
+          // As the Claude adapter decides whether to resume; a fork carries its source's history.
+          conversationHasEarlierTurns:
+            (input.nativeThreadHasTurns ?? input.providerTurnOrdinal > 1) ||
+            input.providerThread.forkedFrom !== null,
         });
         const turnInput = {
           appThread: input.appThread,

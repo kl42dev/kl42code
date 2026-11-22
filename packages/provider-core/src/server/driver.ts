@@ -63,6 +63,11 @@ export interface ProviderInstance {
   readonly workspaceRescans?: Stream.Stream<string>;
   readonly refreshModels?: () => Effect.Effect<void, ProviderDriverError>;
   readonly invalidateCaches?: Effect.Effect<void>;
+  /**
+   * Skill folders outside any checkout that `snapshotForCwd` reads, missing ones included. A skill
+   * T3 changes in one of them invalidates this instance's folder catalogs.
+   */
+  readonly personalSkillRoots?: Effect.Effect<ReadonlyArray<string>>;
   /** Moves a long-lived service onto a newly updated binary before its version is read back. */
   readonly afterUpdate?: Effect.Effect<void, ProviderDriverError>;
   readonly consumeResetCredit?: (

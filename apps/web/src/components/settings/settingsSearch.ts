@@ -597,6 +597,14 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: ["beta pin skill standing instructions every turn thread prompt"],
   },
   {
+    id: "default-active-prompts",
+    title: msg("Default active prompts"),
+    to: "/settings/projects",
+    scope: "project",
+    activePromptsOnly: true,
+    searchTerms: [msg("active prompts default skills standing instructions project environment")],
+  },
+  {
     id: "simlock-hosts",
     title: msg("Simlock device hosts (alpha)"),
     to: "/settings/labs",

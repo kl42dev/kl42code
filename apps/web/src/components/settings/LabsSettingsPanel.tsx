@@ -257,7 +257,7 @@ function ActivePromptsRow() {
       {...searchableSetting("active-prompts-beta")}
       settingKeys={["activePromptsEnabled"]}
       description={gt(
-        "Pin skills to a thread from its details panel so their instructions apply to every turn until you unpin them. Off keeps pins and tells agents they no longer apply.",
+        "Manage and inspect skills pinned as standing instructions for threads, projects, or the whole environment. Off keeps pins and tells agents they no longer apply.",
       )}
       control={
         <ScopedSwitch

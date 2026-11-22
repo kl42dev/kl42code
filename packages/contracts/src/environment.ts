@@ -122,6 +122,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   fastWorktreeCheckout: Schema.optionalKey(Schema.Boolean),
   /** Honors the activePromptsEnabled Labs setting and `thread.active-prompts.set`. */
   activePrompts: Schema.optionalKey(Schema.Boolean),
+  /** Serves `activePrompts.*` skill inspection/edit/create/delete RPCs, project/env defaults, and `null` thread reset. */
+  activePromptsManage: Schema.optionalKey(Schema.Boolean),
   threadAutoSettlementScope: Schema.optionalKey(Schema.Boolean),
   threadRestartContinuation: Schema.optionalKey(Schema.Boolean),
   projectSettingsOverrides: Schema.optionalKey(Schema.Boolean),

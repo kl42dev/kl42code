@@ -11013,6 +11013,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           appThread: { id: harness.threadId, activePromptSkills: ["review"] },
           instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
           cwd: null,
+          conversationHasEarlierTurns: true,
         };
         const hooks = (event: "UserPromptSubmit" | "SessionStart") => {
           const hook = harness.getOpenedOptions()?.hooks?.[event]?.[0]?.hooks[0];
