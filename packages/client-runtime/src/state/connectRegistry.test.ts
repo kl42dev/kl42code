@@ -1674,6 +1674,86 @@ describe("createConnectRegistryWorkflow", () => {
     ),
   );
 
+  it.effect.each([
+    { failure: "incompatible", reply: () => json(200, { projects: {}, nextCursor: null }) },
+    { failure: "unsupported", reply: () => new Response(null, { status: 404 }) },
+  ] as const)(
+    "keeps the last good lists after an $failure projects response",
+    ({ failure, reply }) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          let failing = false;
+          const { workflow, signIn } = yield* harness({
+            ...readyRoutes,
+            "GET /v1/registry/packages": () =>
+              json(200, {
+                packages: [
+                  {
+                    packageId,
+                    revisionCount: failing ? 2 : 1,
+                    latestPublishedAt: summary.publishedAt,
+                  },
+                ],
+                nextCursor: null,
+              }),
+            "GET /v1/registry/projects": () =>
+              failing ? reply() : json(200, { projects: [project(1)], nextCursor: null }),
+          });
+          signIn("account-1");
+          yield* Effect.promise(() => workflow.ensureLoaded(workflow.getSnapshot().scopeVersion));
+
+          failing = true;
+          yield* Effect.promise(() => workflow.refresh(workflow.getSnapshot().scopeVersion));
+
+          expect(workflow.getSnapshot()).toMatchObject({
+            availability: { status: "ready" },
+            refreshing: false,
+            refreshError: { kind: failure },
+            packages: { items: [{ revisionCount: 1 }] },
+            projects: { items: [project(1)] },
+          });
+        }),
+      ),
+  );
+
+  it.effect("clears the selected lists when the relay refuses access to that space", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        let denyTeam = false;
+        const { workflow, signIn, registry } = yield* harness({
+          ...teamRoutes,
+          "GET /v1/registry/projects": (_, __, space) =>
+            space === "team" && denyTeam
+              ? json(403, {
+                  _tag: "ConnectRegistrySpaceForbiddenError",
+                  code: "registry_space_forbidden",
+                })
+              : json(200, { projects: [project(1)], nextCursor: null }),
+        });
+        signIn("account-1");
+        yield* Effect.promise(() => workflow.ensureLoaded(workflow.getSnapshot().scopeVersion));
+        yield* Effect.promise(() =>
+          workflow.selectSpace(workflow.getSnapshot().scopeVersion, "team"),
+        );
+        const { scopeVersion } = workflow.getSnapshot();
+
+        denyTeam = true;
+        yield* Effect.promise(() => workflow.refresh(scopeVersion));
+
+        expect(workflow.getSnapshot()).toMatchObject({
+          space: "team",
+          refreshError: { kind: "space-forbidden" },
+          projects: null,
+          packages: null,
+        });
+        expect(workflow.getSnapshot().scopeVersion).not.toBe(scopeVersion);
+        expect(
+          getConnectRegistryStore(registry).getSpaceSnapshot("private").projects?.items,
+        ).toEqual([project(1)]);
+      }),
+    ),
+  );
+
   it.effect(
     "separates shared store keys per account, origin, and space including named teams",
     () =>

@@ -780,11 +780,7 @@ class ConnectRegistrySharedStore {
     }
 
     const generation = slot.generation;
-    const previousCapabilities =
-      slot.snapshot.availability.status === "ready"
-        ? slot.snapshot.availability.capabilities
-        : null;
-    const wasReady = previousCapabilities !== null;
+    const wasReady = slot.snapshot.availability.status === "ready";
     const headerSpace = headerSpaceForKey(spaceKey);
     const inFlight: InFlightSpaceLoad = {
       promise: Promise.resolve(),
@@ -839,8 +835,10 @@ class ConnectRegistrySharedStore {
       );
 
     const execute = async () => {
-      let fetchedPackages = false;
-      let fetchedProjects = false;
+      let probed = !needProbe;
+      let packages: ConnectRegistrySpaceSnapshot["packages"] = null;
+      let projects: ConnectRegistrySpaceSnapshot["projects"] = null;
+      let loadedLists: Pick<Partial<ConnectRegistrySpaceSnapshot>, "packages" | "projects"> = {};
       try {
         guard();
         if (needProbe) {
@@ -848,6 +846,7 @@ class ConnectRegistrySharedStore {
             api.getCapabilities({ headers }),
           );
           guard();
+          probed = true;
           expectedOrigin = origin;
           const teamAvailable = capabilities.teamLibrary === true;
           const lostTeamSpace = isTeamSpaceKey(spaceKey) && !teamAvailable;
@@ -882,33 +881,23 @@ class ConnectRegistrySharedStore {
         }
 
         // Loop once more if a second panel joined mid-flight and requested the other list.
-        while (
-          (inFlight.needPackages && !fetchedPackages) ||
-          (inFlight.needProjects && !fetchedProjects)
-        ) {
-          if (inFlight.needPackages && !fetchedPackages) {
-            fetchedPackages = true;
+        while ((inFlight.needPackages && !packages) || (inFlight.needProjects && !projects)) {
+          if (inFlight.needPackages && !packages) {
             const { value: page } = await withRegistry(
               (api, headers) => api.listPackages({ headers, query: {} }),
               headerSpace,
             );
-            guard();
-            this.updateSlot(slot, generation, {
-              packages: { items: page.packages, nextCursor: page.nextCursor },
-            });
+            packages = { items: page.packages, nextCursor: page.nextCursor };
           }
-          if (inFlight.needProjects && !fetchedProjects) {
-            fetchedProjects = true;
+          if (inFlight.needProjects && !projects) {
             const { value: page } = await withRegistry(
               (api, headers) => api.listProjects({ headers, query: {} }),
               headerSpace,
             );
-            guard();
-            this.updateSlot(slot, generation, {
-              projects: { items: page.projects, nextCursor: page.nextCursor },
-            });
+            projects = { items: page.projects, nextCursor: page.nextCursor };
           }
         }
+        loadedLists = { ...(packages ? { packages } : {}), ...(projects ? { projects } : {}) };
       } catch (error) {
         if (error === STALE || !this.isSlotCurrent(slot, generation)) return;
         if (error === ORIGIN_CHANGED) {
@@ -917,31 +906,31 @@ class ConnectRegistrySharedStore {
         }
         const failure = classifyConnectRegistryFailure(error);
         const status = availabilityFor(failure);
-        if (status && status !== "offline") {
+        if (
+          status === "disabled" ||
+          status === "unauthorized" ||
+          (status === "unsupported" && (!probed || error === CLIENT_MISSING))
+        ) {
           this.applyTerminalFailure(account, status, failure);
           return;
         }
-        if (wasReady && previousCapabilities) {
+        if (probed && failure.kind === "space-forbidden") {
+          if (registry.get(registrySelectionAtom).space === headerSpace) this.version += 1;
           this.updateSlot(slot, generation, {
-            availability: { status: "ready", capabilities: previousCapabilities },
+            ...emptySpaceSnapshot,
+            refreshing: true,
             refreshError: failure,
           });
-        } else {
-          const failedStatus =
-            status ??
-            (slot.snapshot.availability.status === "checking" ||
-            (slot.snapshot.packages === null && slot.snapshot.projects === null)
-              ? "offline"
-              : null);
-          this.updateSlot(slot, generation, {
-            refreshError: failure,
-            ...(failedStatus ? { availability: { status: failedStatus } } : {}),
-          });
+          return;
         }
+        this.updateSlot(slot, generation, {
+          refreshError: failure,
+          ...(!wasReady ? { availability: { status: status ?? "offline" } } : {}),
+        });
       } finally {
-        if (slot.inFlight === inFlight) slot.inFlight = null;
-        if (this.isSlotCurrent(slot, generation)) {
-          this.updateSlot(slot, generation, { refreshing: false });
+        if (slot.inFlight === inFlight) {
+          slot.inFlight = null;
+          this.updateSlot(slot, generation, { ...loadedLists, refreshing: false });
         }
       }
     };
@@ -1262,7 +1251,11 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
       }
       const failure = classifyConnectRegistryFailure(error);
       const status = availabilityFor(failure);
-      if (status && status !== "offline") {
+      if (
+        status === "disabled" ||
+        status === "unauthorized" ||
+        (status === "unsupported" && error === CLIENT_MISSING)
+      ) {
         sharedStore.applyTerminalFailure(owner, status, failure);
         sync();
       } else {
