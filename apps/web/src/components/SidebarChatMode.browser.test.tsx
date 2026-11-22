@@ -6,11 +6,13 @@ import {
   ProjectId,
   ThreadId,
 } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 
 import { render } from "../../test/render";
 import { makeThreadFixture } from "../test-fixtures";
+import { __resetWindowSidebarModeForTests } from "../hooks/useChatMode";
 import { useHandleNewThread } from "../hooks/useHandleNewThread";
 import { useNowMinute } from "../hooks/useNowMinute";
 import { useScratchProject } from "../hooks/useScratchProject";
@@ -55,7 +57,7 @@ function makeConfig(
       label: "Local",
       platform: { os: "darwin", arch: "arm64" },
       serverVersion: "1.0.0",
-      capabilities: {},
+      capabilities: { offerChatSetting: true },
     },
     cwd: "/",
     keybindingsConfigPath: "",
@@ -103,11 +105,19 @@ function makeProject(
   };
 }
 
+function localIso(localDateTime: string): string {
+  return DateTime.toDate(DateTime.makeUnsafe(Date.parse(localDateTime))).toISOString();
+}
+
 describe("Sidebar Code / Chat mode", () => {
   it("switches between Code and Chat views, groups chats by date, and handles an offline primary", async () => {
     using stack = new DisposableStack();
     const previousSettings = getClientSettings();
-    stack.defer(() => __setClientSettingsForTests(previousSettings));
+    stack.defer(() => {
+      __resetWindowSidebarModeForTests();
+      __setClientSettingsForTests(previousSettings);
+    });
+    __resetWindowSidebarModeForTests();
     __setClientSettingsForTests({
       ...DEFAULT_CLIENT_SETTINGS,
       sidebarMode: "code",
@@ -125,38 +135,44 @@ describe("Sidebar Code / Chat mode", () => {
       makeProject(ENV_DEV, "scratch-dev", "/dev/scratch", true),
     ];
 
+    const nowLocalIso = localIso("2026-11-22T12:00:00");
+    const codeCreatedAt = localIso("2026-11-22T10:00:00");
+    const chatTodayAt = localIso("2026-11-22T11:30:00");
+    const chatYesterdayAt = localIso("2026-11-21T15:00:00");
+    const devScratchAt = localIso("2026-11-22T09:00:00");
+
     const threads = [
       makeThreadFixture({
         environmentId: ENV_A,
         projectId: ProjectId.make("repo-a"),
         id: ThreadId.make("code-thread"),
         title: "Refactor parser",
-        createdAt: "2026-11-22T10:00:00.000Z",
-        updatedAt: "2026-11-22T10:00:00.000Z",
+        createdAt: codeCreatedAt,
+        updatedAt: codeCreatedAt,
       }),
       makeThreadFixture({
         environmentId: ENV_A,
         projectId: ProjectId.make("scratch-a"),
         id: ThreadId.make("chat-today"),
         title: "Explain SQLite WAL",
-        createdAt: "2026-11-22T11:30:00.000Z",
-        updatedAt: "2026-11-22T11:30:00.000Z",
+        createdAt: chatTodayAt,
+        updatedAt: chatTodayAt,
       }),
       makeThreadFixture({
         environmentId: ENV_B,
         projectId: ProjectId.make("scratch-b"),
         id: ThreadId.make("chat-yesterday"),
         title: "Compare travel routes",
-        createdAt: "2026-11-21T15:00:00.000Z",
-        updatedAt: "2026-11-21T15:00:00.000Z",
+        createdAt: chatYesterdayAt,
+        updatedAt: chatYesterdayAt,
       }),
       makeThreadFixture({
         environmentId: ENV_DEV,
         projectId: ProjectId.make("scratch-dev"),
         id: ThreadId.make("dev-only-scratch"),
         title: "Dev scratch note",
-        createdAt: "2026-11-22T09:00:00.000Z",
-        updatedAt: "2026-11-22T09:00:00.000Z",
+        createdAt: devScratchAt,
+        updatedAt: devScratchAt,
       }),
     ];
 
@@ -167,7 +183,7 @@ describe("Sidebar Code / Chat mode", () => {
       openScratchProject: vi.fn().mockResolvedValue(null),
       startScratchThread,
     });
-    vi.mocked(useNowMinute).mockReturnValue("2026-11-22T12:00");
+    vi.mocked(useNowMinute).mockReturnValue(nowLocalIso.slice(0, 16));
     vi.mocked(useProjects).mockReturnValue(projects);
     vi.mocked(useQuietThreadShells).mockReturnValue(threads);
     vi.mocked(useThreadRouteTarget).mockReturnValue(null);
