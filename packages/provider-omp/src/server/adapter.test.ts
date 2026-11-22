@@ -30,6 +30,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import { knownProviderFailureMessage } from "@t3tools/provider-core/server/failure";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -1465,13 +1466,13 @@ describe("OmpAdapterV2", () => {
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
-  it.effect("reports a nonzero exit code instead of an unexplained stdout close", () =>
+  it.effect.each([1, 75])("reports exit code %i without exposing unrelated stderr", (exitCode) =>
     Effect.gen(function* () {
       const secret = "API_KEY=super-secret\n";
       const spawner = ChildProcessSpawner.make(() =>
         Effect.succeed(
           makeHandle({
-            exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(1)),
+            exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(exitCode)),
             stderr: Stream.fromIterable([new TextEncoder().encode(secret)]),
           }),
         ),
@@ -1486,11 +1487,47 @@ describe("OmpAdapterV2", () => {
       const error = yield* Queue.take(connection.events).pipe(Effect.flip);
       assert.equal(error._tag, "OmpRpcError");
       assert.equal(error.operation, "read");
-      assert.equal(error.detail, "omp process exited with code 1");
+      assert.equal(error.detail, `omp process exited with code ${exitCode}`);
       assert.isFalse((error.detail ?? "").includes("API_KEY"));
       assert.isFalse((error.detail ?? "").includes("super-secret"));
       assert.isFalse(error.message.includes("API_KEY"));
       assert.isFalse(error.message.includes("super-secret"));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("surfaces the mixed-major launcher refusal when stderr arrives after exit", () =>
+    Effect.gen(function* () {
+      const stderr = yield* Deferred.make<Uint8Array>();
+      const message =
+        "A different major version of WS OMP is still in use. Close its sessions and wait for its daemon to exit, then retry. Use Update on each managed OMP instance you want to move to the same major.";
+      const spawner = ChildProcessSpawner.make(() =>
+        Effect.succeed(
+          makeHandle({
+            exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(75)),
+            stderr: Stream.fromEffect(Deferred.await(stderr)),
+          }),
+        ),
+      );
+      const connection = yield* makeOmpRpcConnection({
+        command: "omp-bridge",
+        args: ["--mode", "rpc"],
+        cwd: undefined,
+        env: {},
+      }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
+
+      const waiting = yield* Effect.all(
+        [
+          Effect.flip(connection.ready),
+          connection.request({ type: "get_state" }).pipe(Effect.asVoid, Effect.flip),
+          Queue.take(connection.events).pipe(Effect.asVoid, Effect.flip),
+        ],
+        { concurrency: "unbounded" },
+      ).pipe(Effect.forkScoped);
+      yield* connection.exited;
+      yield* Deferred.succeed(stderr, new TextEncoder().encode(`${message}\n`));
+      for (const error of yield* Fiber.join(waiting)) {
+        assert.equal(knownProviderFailureMessage(error), message);
+      }
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });

@@ -24,6 +24,7 @@ import {
   makeOmpRpcConnection,
   OmpRpcError,
   OmpRpcTimeoutError,
+  ompLaunchFailureMessage,
   ompRecordField as recordField,
   ompRecordString as recordString,
 } from "./rpc.ts";
@@ -435,6 +436,11 @@ export const checkOmpProviderStatus = Effect.fn("checkOmpProviderStatus")(functi
     cwd,
   ).pipe(Effect.exit);
   if (Exit.isFailure(discoveryExit)) {
+    const error = Cause.squash(discoveryExit.cause);
+    const guidance = ompLaunchFailureMessage(error);
+    const message =
+      guidance ??
+      `Omp is available, but T3 Code could not refresh its models and commands. ${isOmpRpcTimeoutError(error) ? error.message : "The live session will retry startup."}`;
     yield* Effect.logWarning("Omp RPC discovery failed.", {
       errorTag: causeErrorTag(discoveryExit.cause),
     });
@@ -448,7 +454,7 @@ export const checkOmpProviderStatus = Effect.fn("checkOmpProviderStatus")(functi
         version,
         status: "ready",
         auth: { status: "unknown" },
-        message: `Omp is available, but T3 Code could not refresh its models and commands. ${isOmpRpcTimeoutError(Cause.squash(discoveryExit.cause)) ? String(Cause.squash(discoveryExit.cause)) : "The live session will retry startup."}`,
+        message,
       },
     });
   }

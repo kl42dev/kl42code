@@ -68,6 +68,7 @@ import {
 import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
 import {
   makeOmpRpcConnection,
+  ompLaunchFailureMessage,
   parseOmpModelSlug,
   ompRecordField as recordField,
   ompRecordNumber as recordNumber,
@@ -3129,7 +3130,10 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
               } else {
                 yield* updateProviderSession(
                   "error",
-                  interrupted ? "Omp process was stopped." : "Omp process exited unexpectedly.",
+                  interrupted
+                    ? "Omp process was stopped."
+                    : (ompLaunchFailureMessage(Cause.squash(cause)) ??
+                        "Omp process exited unexpectedly."),
                 );
                 yield* Queue.fail(
                   events,

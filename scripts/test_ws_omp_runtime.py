@@ -71,6 +71,13 @@ else:
         import os
         print(json.dumps({{"args": args, "home": os.environ["HOME"], "agent": os.environ["PI_CODING_AGENT_DIR"], "cwd": os.getcwd()}}))
     else:
+        if '--detach' in args:
+            import subprocess
+            subprocess.Popen(
+                [sys.executable, '-c', 'import socket, sys; s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.sendall(b"ready"); s.recv(1); s.sendall(b"done")', args[args.index('--detach') + 1]],
+                close_fds=False, start_new_session=True, stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
         print('started-{major}', flush=True)
         sys.stdin.read()
 ''')
@@ -105,8 +112,8 @@ else:
         return subprocess.run(argv, cwd=self.base, env=env, input='', timeout=30,
                               text=True, capture_output=True)
 
-    def hold(self, launcher):
-        return subprocess.Popen([str(self.root / launcher), '--mode', 'rpc-ui'],
+    def hold(self, launcher, *args):
+        return subprocess.Popen([str(self.root / launcher), '--mode', 'rpc-ui', *args],
                                 cwd=self.base, env={**self.env, 'T3CODE_OMP_FORM_BRIDGE': '1'},
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 
@@ -212,15 +219,48 @@ class BridgeRuntimeTests(unittest.TestCase):
         new = f.publish(19)
         self.succeeds(f.command('update'))
         self.succeeds(f.command('update', channel=19))
-        with f.hold('omp-bridge') as running:
-            try:
-                self.assertEqual(running.stdout.readline().strip(), 'started-19')
-                self.fails(f.command('rollback', launcher='omp-bridge'), 'still in use')
-                self.assertEqual(self.succeeds(f.command('--version', launcher='omp-bridge')), new)
-                self.fails(f.command('--mode', 'rpc-ui', launcher='omp'), 'still in use')
-            finally:
-                running.communicate(timeout=20)
-        self.succeeds(f.command('rollback', launcher='omp-bridge'))
+        rendezvous = f.base / 'ready.sock'
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.bind(str(rendezvous))
+            listener.listen()
+            listener.settimeout(10)
+            with f.hold('omp-bridge', '--detach', str(rendezvous)) as running:
+                try:
+                    detached, _ = listener.accept()
+                    with detached:
+                        detached.settimeout(10)
+                        self.assertEqual(detached.recv(5, socket.MSG_WAITALL), b'ready')
+                        self.assertEqual(running.stdout.readline().strip(), 'started-19')
+                        self.fails(f.command('rollback', launcher='omp-bridge'), 'still in use')
+                        self.assertEqual(self.succeeds(f.command('--version', launcher='omp-bridge')), new)
+                        running.communicate(timeout=20)
+                        self.assertEqual(running.returncode, 0)
+                        self.succeeds(f.command('rollback', launcher='omp-bridge'))
+                        detached.sendall(b'x')
+                        self.assertEqual(detached.recv(4, socket.MSG_WAITALL), b'done')
+                finally:
+                    if not running.stdin.closed:
+                        running.communicate(timeout=20)
+
+    def test_mixed_managed_instances_report_how_to_retry(self):
+        f = self.fixture
+        old = f.publish(18)
+        new = f.publish(19)
+        self.succeeds(f.command('update'))
+        self.succeeds(f.command('update', channel=19))
+        for major, holder, contender in [(18, 'omp', 'omp-bridge'), (19, 'omp-bridge', 'omp')]:
+            with self.subTest(major=major), f.hold(holder) as running:
+                try:
+                    self.assertEqual(running.stdout.readline().strip(), f'started-{major}')
+                    blocked = f.command('--mode', 'rpc-ui', launcher=contender, bridge=True)
+                    self.fails(blocked, 'different major version')
+                    self.assertIn('sessions and wait for its daemon to exit', blocked.stderr)
+                    self.assertIn('Use Update on each managed OMP instance', blocked.stderr)
+                    self.succeeds(f.command('--mode', 'rpc-ui', launcher=holder, bridge=True))
+                finally:
+                    running.communicate(timeout=20)
+        self.assertEqual(self.succeeds(f.command('--version', launcher='omp')), old)
+        self.assertEqual(self.succeeds(f.command('--version', launcher='omp-bridge')), new)
 
     def test_legacy_rollback_keeps_working_after_a_same_major_update(self):
         f = self.fixture
@@ -251,6 +291,8 @@ class BridgeRuntimeTests(unittest.TestCase):
         with (daemon / 'daemon.lock').open('wb') as handle:
             hold_native_lock(handle)
             self.fails(f.command('rollback', launcher='omp-bridge'), 'still in use')
+            self.fails(f.command('--mode', 'rpc-ui', launcher='omp'), 'different major version')
+            self.succeeds(f.command('--mode', 'rpc-ui', launcher='omp-bridge', bridge=True))
         handover = daemon / 'handover.json'
         handover.write_text(json.dumps({'pid': os.getpid()}))
         self.fails(f.command('rollback', launcher='omp-bridge'), 'still in use')

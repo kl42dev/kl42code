@@ -7,7 +7,12 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { TextGenerationError } from "@t3tools/contracts";
 import type { OmpSettings } from "../settings.ts";
 
-import { makeOmpRpcConnection, parseOmpModelSlug, ompRecordString } from "./rpc.ts";
+import {
+  makeOmpRpcConnection,
+  ompLaunchFailureMessage,
+  parseOmpModelSlug,
+  ompRecordString,
+} from "./rpc.ts";
 import { buildOmpRpcLaunch, resolveOmpLaunchArgs } from "./mcpInjection.ts";
 import * as TextGenerationOperations from "@t3tools/provider-core/server/textGenerationOperations";
 
@@ -135,7 +140,7 @@ export const makeOmpTextGeneration = Effect.fn("makeOmpTextGeneration")(function
             ? cause
             : new TextGenerationError({
                 operation,
-                detail: "Omp text generation failed.",
+                detail: ompLaunchFailureMessage(cause) ?? "Omp text generation failed.",
                 cause,
               }),
         ),

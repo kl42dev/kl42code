@@ -1,5 +1,5 @@
 export const WS_OMP_RUNTIME_SOURCE = String.raw`
-import fcntl,hashlib,json,os,platform,re,stat,struct,subprocess,sys,tarfile,tempfile
+import errno,fcntl,hashlib,json,os,platform,re,stat,struct,subprocess,sys,tarfile,tempfile
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 REPOSITORY='klukacin/t3code-ws-releases'
@@ -8,6 +8,10 @@ VERSION=re.compile(r'^\d+\.\d+\.\d+-ws\.[1-9]\d*\.[1-9]\d*$')
 TAG=re.compile(r'^\d+\.\d+\.\d+-nightly\.\d{8}\.ws-\d{6}\.[1-9]\d*$')
 SHA=re.compile(r'^[0-9a-f]{64}$')
 COMMIT=re.compile(r'^[0-9a-f]{40}$')
+
+class MixedMajorError(RuntimeError):
+    pass
+
 
 def major(record):
     return int(record['version'].split('.', 1)[0])
@@ -186,11 +190,14 @@ def activation_lock(root):
         yield
 
 
-def lock_runtime(handle):
+def try_lock_runtime(handle):
     try:
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        raise RuntimeError('WS OMP runtime is still in use. Close its sessions and retry.') from None
+        fcntl.lockf(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as error:
+        if error.errno not in (errno.EACCES, errno.EAGAIN):
+            raise
+        return False
+    return True
 
 
 def native_lock_held(path):
@@ -244,9 +251,10 @@ def daemon_busy(directory):
         return False
 
 
-def untracked_runtime_running(root):
+def untracked_runtime_running(root, runtime_major=None):
     # Old launchers and detached daemons can run without the launcher's lifetime lock.
-    binaries = {str(path.resolve()) for path in (root / 'versions').glob('*/dist/omp')}
+    version = '*' if runtime_major is None else f'{runtime_major}.*-ws.*'
+    binaries = {str(path.resolve()) for path in (root / 'versions').glob(f'{version}/dist/omp')}
     if not binaries:
         return False
     if sys.platform == 'darwin':
@@ -273,19 +281,27 @@ def untracked_runtime_running(root):
     return False
 
 
-def verify_native_idle(root):
-    if os.environ.get('OMP_DAEMON_TCP'):
-        raise RuntimeError('Could not verify that the configured OMP TCP daemon is idle.')
+def runtime_state_dirs():
     config_dir = (os.environ.get('PI_CONFIG_DIR') or '.omp').lstrip('/')
     state = {Path.home() / config_dir / 'run'}
     if xdg := os.environ.get('XDG_STATE_HOME'):
         state.add(Path(xdg) / 'omp' / 'run')
-    owners = {path / 'session-owners' for path in state}
-    if override := os.environ.get('PI_TEST_SESSION_OWNERS_DIR'):
-        owners.add(Path(override))
-    daemons = {path / 'daemon' for path in state}
+    return state
+
+
+def daemon_running():
+    daemons = {path / 'daemon' for path in runtime_state_dirs()}
     if override := os.environ.get('OMP_DAEMON_DIR'):
         daemons.add(Path(override))
+    return any(daemon_busy(directory) for directory in daemons)
+
+
+def verify_native_idle(root):
+    if os.environ.get('OMP_DAEMON_TCP'):
+        raise RuntimeError('Could not verify that the configured OMP TCP daemon is idle.')
+    owners = {path / 'session-owners' for path in runtime_state_dirs()}
+    if override := os.environ.get('PI_TEST_SESSION_OWNERS_DIR'):
+        owners.add(Path(override))
     try:
         # On Linux the legacy socket name is a hash, including when there is no sidecar.
         old_lease = sys.platform == 'linux' and any(
@@ -294,7 +310,7 @@ def verify_native_idle(root):
         )
         busy = (old_lease or untracked_runtime_running(root)
                 or any(native_lock_held(path) for directory in owners for path in owner_files(directory))
-                or any(daemon_busy(directory) for directory in daemons))
+                or daemon_running())
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError) as error:
         raise RuntimeError('Could not verify that OMP session and daemon ownership is idle.') from error
     if busy:
@@ -314,9 +330,9 @@ def activate(root, channel_major, candidate, active, previous, source):
         initial_bridge = channel_major == 19 and active is None
         crossing = initial_bridge or (active is not None and major(active) != major(candidate))
         if crossing:
-            with (root / 'run-18.lock').open('a') as old, (root / 'run-19.lock').open('a') as new:
-                lock_runtime(old)
-                lock_runtime(new)
+            with (root / 'run-18.lock').open('a+') as old, (root / 'run-19.lock').open('a+') as new:
+                if not (try_lock_runtime(old) and try_lock_runtime(new)):
+                    raise RuntimeError('WS OMP runtime is still in use. Close its sessions and let its daemon exit before retrying.')
                 verify_native_idle(root)
         if channel_major == 19:
             if initial_bridge:
@@ -348,10 +364,16 @@ def launch(root, channel_major, args):
                          or any((flag, value) == ('--mode', 'rpc-ui') for flag, value in zip(args, args[1:])))):
                 raise RuntimeError('WS OMP 19 rpc-ui requires a host with OMP form support.')
             other_major = 18 if runtime_major == 19 else 19
-            with (root / f'run-{other_major}.lock').open('a') as other:
-                lock_runtime(other)
-            own = lifetime.enter_context((root / f'run-{runtime_major}.lock').open('a'))
-            fcntl.flock(own, fcntl.LOCK_SH)
+            with (root / f'run-{other_major}.lock').open('a+') as other:
+                # OMP 19 can leave its per-user daemon running after the session exits.
+                if (not try_lock_runtime(other) or untracked_runtime_running(root, other_major)
+                        or (other_major == 19 and (root / 'active-bridge.json').is_file() and daemon_running())):
+                    raise MixedMajorError(
+                        'A different major version of WS OMP is still in use. Close its sessions and wait for its '
+                        'daemon to exit, then retry. Use Update on each managed OMP instance you want to move to the same major.')
+            own = lifetime.enter_context((root / f'run-{runtime_major}.lock').open('a+'))
+            # The process keeps the record lock across exec. Forked children do not own it.
+            fcntl.lockf(own, fcntl.LOCK_SH)
             os.set_inheritable(own.fileno(), True)
         binary = runtime(root, active)
         os.execv(str(binary), [str(binary), *args])
@@ -412,5 +434,8 @@ def main():
 
 if __name__=='__main__':
     try: main()
+    except MixedMajorError as error:
+        print(str(error), file=sys.stderr)
+        sys.exit(os.EX_TEMPFAIL)
     except Exception as error: print(str(error),file=sys.stderr);sys.exit(1)
 `;

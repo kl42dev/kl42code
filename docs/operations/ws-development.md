@@ -95,8 +95,13 @@ before compilation and record its output. The overlay disables the raw
 executable's public update paths and makes Linux OMP 19 reserve the legacy
 socket for the lifetime of its OFD lock.
 
-Wait for OMP sessions and the daemon to exit before a major switch. A verified
-archive can be staged while activation is deferred. To revert a bridge provider
+Wait for OMP sessions and the daemon to exit before switching majors. On a host
+with multiple OMP instances, use **Settings → Providers → Update** on each
+managed instance you want to move to 19 before opening new sessions. Review
+custom executable paths separately. Either managed major can start once the
+other is idle. A verified archive can be staged while activation is deferred.
+
+To revert a bridge provider
 to 18, run `<T3 home>/runtime/ws-omp/omp-bridge rollback --legacy` on the server
 host. It uses the installed OMP 18 receipt, even after a second 19 update makes
 the previous bridge receipt another 19 version. The plain `rollback` command
