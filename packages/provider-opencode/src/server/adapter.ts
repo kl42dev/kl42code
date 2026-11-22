@@ -1282,8 +1282,10 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
           status: OrchestrationV2ProviderTurn["status"],
           completedAt: DateTime.Utc | null,
         ) => {
+          const hasAllSteps =
+            turn.usage.complete && turn.usage.unresolvedStepsByMessageId.size === 0;
           const cost =
-            completedAt === null || turn.usage.partIds.size === 0
+            completedAt === null || turn.usage.partIds.size === 0 || !hasAllSteps
               ? undefined
               : providerReportedTurnCost(turn.usage.costUsd);
           const providerTurn: OrchestrationV2ProviderTurn = {
@@ -1308,9 +1310,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                       : {
                           usageScope: "main_agent" as const,
                           usageStatus:
-                            status === "completed" &&
-                            turn.usage.complete &&
-                            turn.usage.unresolvedStepsByMessageId.size === 0
+                            status === "completed" && hasAllSteps
                               ? ("complete" as const)
                               : ("partial" as const),
                           inputTokens: turn.usage.inputTokens,
