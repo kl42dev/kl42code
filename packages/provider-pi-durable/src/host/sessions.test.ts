@@ -1,6 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off -- storage fixtures use local files and a captured child PID.
 import * as NodeChildProcess from "node:child_process";
-import * as NodeEvents from "node:events";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
@@ -157,13 +156,18 @@ live("reopens a killed host's unfinished input paused until explicit resume", ()
       },
     );
     const pid = child.pid;
-    const exited = NodeEvents.once(child, "exit");
+    const exited = new Promise((resolve) => {
+      child.once("exit", (code, signal) => resolve([code, signal]));
+      child.once("error", () => resolve([null, null]));
+    });
     if (pid === undefined) throw new Error("Fixture could not start");
     try {
       const binding = await Promise.race([
-        NodeEvents.once(child, "message").then(
-          ([value]) => value as { storageId: string; conversationId: number },
-        ),
+        new Promise<{ storageId: string; conversationId: number }>((resolve) => {
+          child.once("message", (message: { storageId: string; conversationId: number }) =>
+            resolve(message),
+          );
+        }),
         exited.then(() =>
           Promise.reject(new Error("Fixture ended before its first model request")),
         ),

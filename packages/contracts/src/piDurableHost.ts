@@ -118,6 +118,87 @@ export const PiDurableInput = Schema.Struct({
 });
 export type PiDurableInput = typeof PiDurableInput.Type;
 
+const shortText = (length: number) => Schema.String.check(Schema.isMaxLength(length));
+const safeNumber = Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0));
+
+export const PiDurableUsageCounters = Schema.Struct({
+  input: safeNumber,
+  output: safeNumber,
+  cacheRead: safeNumber,
+  cacheWrite: safeNumber,
+  totalTokens: safeNumber,
+  reasoning: Schema.optionalKey(safeNumber),
+  estimatedCost: Schema.optionalKey(safeNumber),
+});
+export type PiDurableUsageCounters = typeof PiDurableUsageCounters.Type;
+
+const EntryKind = Schema.Literals(["user", "assistant", "tool-result", "reset", "compaction"]);
+const EntryBlock = Schema.Union([
+  Schema.Struct({ type: Schema.Literals(["text", "thinking"]), text: shortText(4096) }),
+  Schema.Struct({
+    type: Schema.Literal("tool-call"),
+    id: shortText(128),
+    name: shortText(128),
+    arguments: Schema.optionalKey(shortText(4096)),
+  }),
+  Schema.Struct({ type: Schema.Literal("image"), mimeType: shortText(64) }),
+]);
+export const PiDurableHistoryEntry = Schema.Struct({
+  id: Positive,
+  conversationId: Positive,
+  kind: EntryKind,
+  head: Schema.optionalKey(Positive),
+  taskId: Schema.optionalKey(Positive),
+  identity: Schema.optionalKey(PiDurableDeliveryIdentity),
+  blocks: Schema.Array(EntryBlock).check(Schema.isMaxLength(16)),
+  stopReason: Schema.optionalKey(shortText(64)),
+  usage: Schema.optionalKey(PiDurableUsageCounters),
+  toolResult: Schema.optionalKey(
+    Schema.Struct({
+      id: shortText(128),
+      name: shortText(128),
+      isError: Schema.Boolean,
+      diagnostics: Schema.Array(shortText(128)).check(Schema.isMaxLength(8)),
+    }),
+  ),
+  truncated: Schema.optionalKey(Schema.Literal(true)),
+});
+export type PiDurableHistoryEntry = typeof PiDurableHistoryEntry.Type;
+
+export const PiDurableHistoryQuery = Schema.Struct({
+  order: Schema.optionalKey(Schema.Literals(["ascending", "descending"])),
+  after: Schema.optionalKey(Count),
+  from: Schema.optionalKey(Positive),
+  through: Schema.optionalKey(Positive),
+  limit: Schema.optionalKey(Positive.check(Schema.isLessThanOrEqualTo(24))),
+  kind: Schema.optionalKey(Schema.Union([EntryKind, Schema.Literal("tool-call")])),
+  tool: Schema.optionalKey(shortText(128)),
+  text: Schema.optionalKey(shortText(256)),
+});
+export type PiDurableHistoryQuery = typeof PiDurableHistoryQuery.Type;
+
+export const PiDurableHistoryPage = Schema.Struct({
+  rows: Schema.Array(
+    Schema.Struct({
+      entry: PiDurableHistoryEntry,
+      context: Schema.Literals(["active", "compacted", "before-reset", "inactive"]),
+      snippet: Schema.optionalKey(shortText(360)),
+    }),
+  ).check(Schema.isMaxLength(24)),
+  next: Schema.optionalKey(Positive),
+  activeFrom: Schema.optionalKey(Positive),
+  barrier: Count,
+});
+export type PiDurableHistoryPage = typeof PiDurableHistoryPage.Type;
+
+const UsageRow = Schema.Struct({ key: shortText(256), usage: PiDurableUsageCounters });
+export const PiDurableUsage = Schema.Struct({
+  models: Schema.Array(UsageRow).check(Schema.isMaxLength(24)),
+  tools: Schema.Array(UsageRow).check(Schema.isMaxLength(24)),
+  truncated: Schema.Boolean,
+});
+export type PiDurableUsage = typeof PiDurableUsage.Type;
+
 const FeedCursor = Schema.Struct({ epoch: UUID, sequence: Count });
 export const PiDurableSessionRequest = Schema.Struct({
   kind: Schema.Literal("session"),

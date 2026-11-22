@@ -1,0 +1,297 @@
+import {
+  AssistantEntry,
+  CompactionEntry,
+  ResetEntry,
+  ToolResultEntry,
+  UsageDoc,
+  UserEntry,
+  type EntryId,
+  type EntryRecord,
+  type UsageState,
+} from "@earendil-works/pi-durable";
+import type {
+  PiDurableHistoryEntry,
+  PiDurableHistoryPage,
+  PiDurableHistoryQuery,
+  PiDurableUsage,
+  PiDurableUsageCounters,
+} from "@t3tools/contracts/piDurableHost";
+
+import { NativeUserEntry, publicReceipt } from "./nativeBinding.ts";
+import type { NativeSession } from "./sessions.ts";
+
+const ENTRY_BYTES = 8 * 1024;
+const PAGE_BYTES = 28 * 1024;
+const MAX_SCAN = 64;
+const MAX_HEAD_MARKERS = 32;
+const MAX_USAGE_ROWS = 16;
+type Block = PiDurableHistoryEntry["blocks"][number];
+type HistoryRow = PiDurableHistoryPage["rows"][number];
+type Usage = UsageState["models"][string];
+
+export const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
+
+export function usageCounters(usage: Usage): PiDurableUsageCounters {
+  const cost = usage.cost.total;
+  return {
+    input: usage.input,
+    output: usage.output,
+    cacheRead: usage.cacheRead,
+    cacheWrite: usage.cacheWrite,
+    totalTokens: usage.totalTokens,
+    ...(usage.reasoning === undefined ? {} : { reasoning: usage.reasoning }),
+    ...(Number.isFinite(cost) && cost > 0 ? { estimatedCost: cost } : {}),
+  };
+}
+
+export function historyEntry(
+  entry: EntryRecord,
+  search = false,
+): PiDurableHistoryEntry | undefined {
+  const kind =
+    NativeUserEntry.is(entry) || UserEntry.is(entry)
+      ? "user"
+      : AssistantEntry.is(entry)
+        ? "assistant"
+        : ToolResultEntry.is(entry)
+          ? "tool-result"
+          : CompactionEntry.is(entry)
+            ? "compaction"
+            : ResetEntry.is(entry)
+              ? "reset"
+              : undefined;
+  if (kind === undefined) return undefined;
+
+  const message = entry.model?.[0];
+  const blocks: Block[] = [];
+  const row = {
+    id: entry.id,
+    conversationId: entry.conversationId,
+    kind,
+    ...(entry.head === undefined ? {} : { head: entry.head }),
+    ...(entry.byTaskId === undefined ? {} : { taskId: entry.byTaskId }),
+    ...(NativeUserEntry.is(entry) ? { identity: entry.data.identity } : {}),
+    ...(message?.role === "assistant"
+      ? {
+          stopReason: message.stopReason,
+          usage: usageCounters(message.usage),
+        }
+      : {}),
+    ...(message?.role === "toolResult"
+      ? {
+          toolResult: {
+            id: message.toolCallId.slice(0, 128),
+            name: message.toolName.slice(0, 128),
+            isError: message.isError,
+            diagnostics: ToolResultEntry.is(entry)
+              ? (entry.data?.diagnostics ?? [])
+                  .slice(0, 8)
+                  .flatMap(({ code }) => (code === undefined ? [] : [code.slice(0, 128)]))
+              : [],
+          },
+        }
+      : {}),
+    blocks,
+  } satisfies PiDurableHistoryEntry;
+  let truncated = false;
+  let bytes = jsonBytes(row);
+
+  function clip(value: string, limit: number) {
+    if (value.length > limit) truncated = true;
+    return value.slice(0, limit);
+  }
+
+  const content = message?.role !== "system" ? message?.content : undefined;
+  for (const block of typeof content === "string"
+    ? [{ type: "text" as const, text: content }]
+    : (content ?? [])) {
+    let shown: Block | undefined;
+    switch (block.type) {
+      case "text":
+        shown = { type: "text", text: clip(block.text, 1024) };
+        break;
+      case "thinking":
+        if (!search) shown = { type: "thinking", text: clip(block.thinking, 1024) };
+        break;
+      case "toolCall":
+        shown = {
+          type: "tool-call",
+          id: clip(block.id, 128),
+          name: clip(block.name, 128),
+          ...(search ? {} : { arguments: clip(JSON.stringify(block.arguments), 1024) }),
+        };
+        break;
+      case "image":
+        shown = { type: "image", mimeType: clip(block.mimeType, 64) };
+        break;
+    }
+    if (shown === undefined) continue;
+    const added = jsonBytes(shown) + 1;
+    if (blocks.length === 16 || bytes + added + 20 > ENTRY_BYTES) {
+      truncated = true;
+      break;
+    }
+    bytes += added;
+    blocks.push(shown);
+  }
+  return truncated ? { ...row, truncated: true } : row;
+}
+
+function searchText(entry: PiDurableHistoryEntry) {
+  return entry.blocks
+    .map((block) =>
+      block.type === "text" ? block.text : block.type === "tool-call" ? block.name : "",
+    )
+    .filter(Boolean)
+    .join("\n");
+}
+
+function snippet(text: string, term: string | undefined) {
+  const start = term === undefined ? 0 : Math.max(0, text.toLowerCase().indexOf(term) - 96);
+  const prefix = start > 0 ? "…" : "";
+  const slice = text.slice(start, start + 360 - prefix.length);
+  return prefix + (start + slice.length < text.length ? slice.slice(0, -1) + "…" : slice);
+}
+
+async function historyMarkers(session: NativeSession, barrier: EntryId, oldest: number) {
+  const head = await session.findHead(barrier);
+  if (head === undefined || oldest >= head.head) return { head, reset: undefined, complete: true };
+  let marker: typeof head | undefined = head;
+  for (let i = 0; i < MAX_HEAD_MARKERS && marker !== undefined; i++) {
+    if (ResetEntry.is(marker)) return { head, reset: marker.id, complete: true };
+    marker = await session.findHead((marker.id - 1) as EntryId);
+  }
+  return { head, reset: undefined, complete: marker === undefined };
+}
+
+export async function pageHistory(
+  session: NativeSession,
+  query: PiDurableHistoryQuery,
+): Promise<PiDurableHistoryPage> {
+  const { conversation, context } = session;
+  const latest = await conversation.commit((tx) => tx.latestEntryId(conversation.id), context);
+  if (latest === undefined) return { rows: [], barrier: 0 };
+  const order = query.order ?? "descending";
+  const after = query.after;
+  const from = Math.max(
+    query.from ?? 1,
+    after !== undefined && order === "ascending" ? after + 1 : 1,
+  );
+  const through = Math.min(
+    latest,
+    query.through ?? latest,
+    after !== undefined && order === "descending" ? after - 1 : latest,
+  );
+  const raw =
+    from > through
+      ? { items: [], next: undefined }
+      : await conversation.entries(
+          {
+            order,
+            minEntryId: from as EntryId,
+            maxEntryId: through as EntryId,
+          },
+          MAX_SCAN,
+          undefined,
+          context,
+        );
+  const oldest = (order === "ascending" ? raw.items[0] : raw.items.at(-1))?.id ?? latest;
+  const { head, reset, complete } = await historyMarkers(session, latest, oldest);
+  const activeFrom = head?.head;
+  const terms = (query.text ?? "").toLowerCase().split(/\s+/).filter(Boolean);
+  const tool = query.tool?.trim().toLowerCase();
+  const searching = query.kind !== undefined || tool !== undefined || terms.length > 0;
+  const rows: HistoryRow[] = [];
+  let consumed = 0;
+  let bytes = 0;
+  for (const item of raw.items) {
+    const entry = historyEntry(item, searching);
+    if (entry !== undefined) {
+      const tools = entry.blocks.flatMap((block) =>
+        block.type === "tool-call" ? [block.name.toLowerCase()] : [],
+      );
+      if (entry.toolResult) tools.push(entry.toolResult.name.toLowerCase());
+      const text = searching ? searchText(entry) : "";
+      const matchesKind =
+        query.kind === undefined ||
+        (query.kind === "tool-call"
+          ? entry.kind === "assistant" && tools.length > 0
+          : entry.kind === query.kind);
+      if (
+        matchesKind &&
+        (tool === undefined || tools.includes(tool)) &&
+        terms.every((term) => text.toLowerCase().includes(term))
+      ) {
+        const classification =
+          activeFrom === undefined || item.id >= activeFrom
+            ? "active"
+            : reset !== undefined && item.id < reset
+              ? "before-reset"
+              : complete
+                ? "compacted"
+                : "inactive";
+        const row = {
+          entry,
+          context: classification,
+          ...(searching ? { snippet: snippet(text, terms[0]) } : {}),
+        } satisfies HistoryRow;
+        const added = jsonBytes(row) + 1;
+        if (rows.length >= (query.limit ?? 12) || bytes + added > PAGE_BYTES) break;
+        rows.push(row);
+        bytes += added;
+      }
+    }
+    consumed++;
+  }
+  const next =
+    raw.next !== undefined || consumed < raw.items.length ? raw.items[consumed - 1]?.id : undefined;
+  return {
+    rows,
+    barrier: latest,
+    ...(next === undefined ? {} : { next }),
+    ...(activeFrom === undefined ? {} : { activeFrom }),
+  };
+}
+
+export async function readUsage(
+  { context, conversation, harness }: NativeSession,
+  scope: "conversation" | "storage",
+): Promise<PiDurableUsage> {
+  const state =
+    scope === "storage"
+      ? await harness.usage(context)
+      : await harness.snapshot(UsageDoc, conversation.id, context);
+  const models = Object.entries(state?.models ?? {});
+  const tools = Object.entries(state?.tools ?? {});
+  const rows = (items: typeof models) =>
+    items
+      .slice(0, MAX_USAGE_ROWS)
+      .map(([key, usage]) => ({ key: key.slice(0, 128), usage: usageCounters(usage) }));
+  return {
+    models: rows(models),
+    tools: rows(tools),
+    truncated: models.length > MAX_USAGE_ROWS || tools.length > MAX_USAGE_ROWS,
+  };
+}
+
+export async function inspectSession({ harness, conversation, context }: NativeSession) {
+  const inspection = await harness.inspect(context);
+  const tasks = inspection.tasks.filter(({ record }) => record.conversationId === conversation.id);
+  const submissions = inspection.submissions.filter(
+    (record) => record.conversationId === conversation.id,
+  );
+  return {
+    scheduling: inspection.scheduling,
+    tasks: tasks.slice(0, 32).map(({ record, state }) => ({
+      id: record.id,
+      kind: record.kind.slice(0, 128),
+      status: state.kind,
+      background: record.background,
+      abortRequested: record.abortRequested,
+      ...(record.owner === undefined ? {} : { owner: record.owner }),
+      ...(state.kind === "blocked" ? { blocked: state.reason } : {}),
+    })),
+    submissions: submissions.slice(0, 32).map(publicReceipt),
+    truncated: tasks.length > 32 || submissions.length > 32,
+  };
+}

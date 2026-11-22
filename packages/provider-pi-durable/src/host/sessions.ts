@@ -10,6 +10,7 @@ import {
   type ConversationId,
   type HarnessOptions,
   type ModelRef,
+  type Storage as NativeStorage,
   type TaskGraph,
   type TaskGraphWatch,
 } from "@earendil-works/pi-durable";
@@ -57,10 +58,14 @@ export interface NativeSession {
   readonly harness: Harness;
   readonly conversation: Conversation;
   readonly context: Context;
+  readonly findHead: (
+    at: Parameters<NativeStorage["findLatestHeadMarker"]>[1],
+  ) => ReturnType<NativeStorage["findLatestHeadMarker"]>;
 }
 
 interface Storage {
   readonly harness: Harness;
+  readonly db: NativeStorage;
   readonly graph: TaskGraphWatch;
   readonly bound: Set<number>;
   requiresResume: boolean;
@@ -202,6 +207,7 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
       const graph = await harness.watchTaskGraph(context);
       const storage = {
         harness,
+        db,
         graph,
         bound: new Set<number>(),
         requiresResume: tasks.length > 0 || submissions.length > 0,
@@ -282,6 +288,7 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
           conversation,
           harness: storage.harness,
           context,
+          findHead: (at) => storage.db.findLatestHeadMarker(conversation.id, at, context),
         },
         storage,
       );
