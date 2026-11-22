@@ -104,6 +104,7 @@ function fieldAcceptsString(
 // also imports. Keyed by that English; text not listed here shows as authored.
 const PACKAGE_FIELD_TEXT: ReadonlyMap<string, string> = new Map([
   ["Binary path", msg("Binary path")],
+  ["Claude binary path", msg("Claude binary path")],
   ["CODEX_HOME path", msg("CODEX_HOME path")],
   ["Shadow home path", msg("Shadow home path")],
   ["Launch arguments", msg("Launch arguments")],
@@ -142,6 +143,20 @@ const PACKAGE_FIELD_TEXT: ReadonlyMap<string, string> = new Map([
   [
     "Path to the Claude binary used by this instance.",
     msg("Path to the Claude binary used by this instance."),
+  ],
+  [
+    "Path to the Claude Code binary used as the agent harness for oMLX.",
+    msg("Path to the Claude Code binary used as the agent harness for oMLX."),
+  ],
+  [
+    "oMLX server URL, local or on another Mac over LAN or Tailscale (for example http://mac-studio.local:8000).",
+    msg(
+      "oMLX server URL, local or on another Mac over LAN or Tailscale (for example http://mac-studio.local:8000).",
+    ),
+  ],
+  [
+    "Optional oMLX server API key. Stored separately on the host.",
+    msg("Optional oMLX server API key. Stored separately on the host."),
   ],
   [
     "Custom Claude home and config directory. Keeps .claude.json and .claude separate.",
