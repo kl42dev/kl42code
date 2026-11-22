@@ -368,7 +368,12 @@ export const discoverFxSkills = Effect.fn("discoverFxSkills")(function* (input: 
     for (;;) {
       const real = yield* fileSystem.realPath(current).pipe(Effect.option);
       if (Option.isSome(real)) {
-        return missing.length === 0 ? real.value : path.join(real.value, ...missing);
+        if (missing.length === 0) return real.value;
+        // Missing segments can only hang below a directory; a link to a file is not an ancestor.
+        const info = yield* fileSystem.stat(real.value).pipe(Effect.option);
+        if (Option.isSome(info) && info.value.type === "Directory") {
+          return path.join(real.value, ...missing);
+        }
       }
       const parent = path.dirname(current);
       if (parent === current) return resolved;

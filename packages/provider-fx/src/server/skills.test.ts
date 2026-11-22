@@ -208,6 +208,26 @@ describe("discoverFxSkills", () => {
             ["compat"],
           );
         }
+
+        // A cwd below a link to a regular file is not a directory anywhere: nothing beside that file is a workspace.
+        const outside = path.join(tempRoot, "outside");
+        yield* fileSystem.makeDirectory(path.join(outside, ".claude/skills/external"), {
+          recursive: true,
+        });
+        yield* fileSystem.writeFileString(
+          path.join(outside, ".claude/skills/external/SKILL.md"),
+          "---\nname: external\n---\n",
+        );
+        yield* fileSystem.writeFileString(path.join(outside, "plain-file"), "");
+        yield* fileSystem.symlink(path.join(outside, "plain-file"), path.join(home, "file-link"));
+        const belowFileLink = yield* discoverFxSkills({
+          cwd: path.join(home, "file-link", "missing"),
+          environment: { HOME: home },
+        });
+        assert.deepEqual(
+          belowFileLink.map((skill) => skill.name),
+          ["compat"],
+        );
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 });
