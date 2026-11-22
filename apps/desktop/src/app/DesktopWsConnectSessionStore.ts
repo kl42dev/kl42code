@@ -174,12 +174,17 @@ export const make = Effect.gen(function* () {
       Effect.as("saved" as const),
       Effect.orElseSucceed(() => "clearFailed" as const),
     );
+  const legacyFile = path.join(environment.stateDir, sessionFileName);
+  // The legacy file has no profile identity and can never be restored.
+  const legacyCleanup = yield* removeSession(legacyFile);
+  if (legacyCleanup === "clearFailed")
+    yield* Effect.logWarning("could not remove legacy WS Connect sign-in");
+
   const removeStaleSessions = Effect.fn("desktop.wsConnectSessionStore.removeStaleSessions")(
     function* (file: string) {
       const result = yield* removeSession(file);
-      // Earlier builds used a shared file with no profile identity.
-      const legacy = yield* removeSession(path.join(environment.stateDir, sessionFileName));
-      return result === "clearFailed" || legacy === "clearFailed" ? "clearFailed" : "launchOnly";
+      const legacy = yield* removeSession(legacyFile);
+      return result === "clearFailed" || legacy === "clearFailed" ? "clearFailed" : "saved";
     },
   );
   const storageProtection = Effect.fn("desktop.wsConnectSessionStore.checkStorage")(function* () {
@@ -233,7 +238,10 @@ export const make = Effect.gen(function* () {
     ): Effect.fn.Return<WsConnectSessionLoadResult, DesktopWsConnectSessionStoreError> {
       const file = yield* sessionPath;
       const protection = yield* storageProtection();
-      if (protection === "unprotected") return { status: yield* removeStaleSessions(file) };
+      if (protection === "unprotected") {
+        const result = yield* removeStaleSessions(file);
+        return { status: result === "saved" ? "launchOnly" : result };
+      }
       if (protection === "locked") return { status: "launchOnly" };
       return yield* loadToken(file, origin);
     }, lock.withPermit),
@@ -246,6 +254,10 @@ export const make = Effect.gen(function* () {
       }
       const file = yield* sessionPath;
       const protection = yield* storageProtection();
+      if (protection === "unprotected") {
+        const result = yield* removeStaleSessions(file);
+        return result === "saved" && input.operation === "save" ? "launchOnly" : result;
+      }
       if (input.operation === "clear") {
         if (protection !== "ready") {
           const exists = yield* fileSystem.exists(file).pipe(Effect.orElseSucceed(() => true));
@@ -255,7 +267,6 @@ export const make = Effect.gen(function* () {
         if (current.status !== "ready") return "clearFailed";
         return current.token === input.token ? yield* removeSession(file) : "saved";
       }
-      if (protection === "unprotected") return yield* removeStaleSessions(file);
       if (protection === "locked") return "launchOnly";
       const payload = yield* encodeStoredWsConnectSessionPayloadJson({
         origin: input.origin,

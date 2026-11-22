@@ -245,7 +245,12 @@ export function createWsConnectSessionController({
         },
       });
     }
-    update({ account, restoreStatus: null, ...(account.role === "member" ? { users: null } : {}) });
+    update({
+      account,
+      restoreStatus: null,
+      ...(previousAccount === null ? { error: null } : {}),
+      ...(account.role === "member" ? { users: null } : {}),
+    });
     expiry?.interruptUnsafe();
     expiry = Effect.runFork(
       Effect.sleep(expiresAtMillis - now).pipe(

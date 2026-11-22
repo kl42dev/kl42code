@@ -428,17 +428,19 @@ describe("createConnectRegistryWorkflow", () => {
       ),
   );
 
-  it.effect("drops a page from before a refresh even when the response has the same cursor", () =>
+  it.effect("loads the refreshed page's cursor while the previous request is still pending", () =>
     Effect.scoped(
       Effect.gen(function* () {
         const pageStarted = Promise.withResolvers<void>();
         const pageReply = Promise.withResolvers<Response>();
         const cursor = "next-page";
+        const newProject = project(2, { projectId: "p3" as ConnectRegistryProjectId });
         let revision = 1;
         const { workflow, makeWorkflow, signIn } = yield* harness({
           ...readyRoutes,
           "GET /v1/registry/projects": (_, url) => {
             if (url.searchParams.has("cursor")) {
+              if (revision === 2) return json(200, { projects: [newProject], nextCursor: null });
               pageStarted.resolve();
               return pageReply.promise;
             }
@@ -453,6 +455,7 @@ describe("createConnectRegistryWorkflow", () => {
         revision += 1;
         const other = makeWorkflow();
         yield* Effect.promise(() => other.refresh(other.getSnapshot().scopeVersion));
+        yield* Effect.promise(() => other.loadMoreProjects(other.getSnapshot().scopeVersion));
         pageReply.resolve(
           json(200, {
             projects: [project(1, { projectId: "p2" as ConnectRegistryProjectId })],
@@ -462,8 +465,8 @@ describe("createConnectRegistryWorkflow", () => {
         yield* Effect.promise(() => more);
 
         expect(workflow.getSnapshot().projects).toMatchObject({
-          items: [project(2)],
-          nextCursor: cursor,
+          items: [project(2), newProject],
+          nextCursor: null,
         });
       }),
     ),

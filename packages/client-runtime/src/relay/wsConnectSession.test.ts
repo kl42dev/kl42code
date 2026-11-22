@@ -470,6 +470,7 @@ describe("WS Connect account session", () => {
     const { controller, fetch, state, relaySession } = fixture(storage);
     fetch
       .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce(error(401))
       .mockResolvedValueOnce(Response.json({ account: admin, expiresAt }))
       .mockResolvedValueOnce(auth(admin, secondToken));
 
@@ -479,9 +480,11 @@ describe("WS Connect account session", () => {
     expect(relaySession()).toBeNull();
     expect(storage.save).not.toHaveBeenCalled();
 
-    // Once reachable, restore signs in.
+    await controller.signIn(credentials);
+    expect(state().error).toBe("invalidCredentials");
+
     await controller.refreshSession();
-    expect(state()).toMatchObject({ account: admin, restoreStatus: null });
+    expect(state()).toMatchObject({ account: admin, restoreStatus: null, error: null });
     expect(relaySession()?.accountId).toBe(admin.userId);
 
     // Password change replaces the persisted token with the rotated token.

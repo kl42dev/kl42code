@@ -539,7 +539,7 @@ interface SpaceSlot {
   generation: number;
   snapshot: ConnectRegistrySpaceSnapshot;
   inFlight: InFlightSpaceLoad | null;
-  readonly pendingPages: Set<string>;
+  readonly pendingPages: WeakSet<object>;
 }
 
 interface SharedStoreLoadInput {
@@ -651,7 +651,7 @@ class ConnectRegistrySharedStore {
         generation: 0,
         snapshot: emptySpaceSnapshot,
         inFlight: null,
-        pendingPages: new Set(),
+        pendingPages: new WeakSet(),
       };
       this.entries.set(key, slot);
     }
@@ -706,18 +706,17 @@ class ConnectRegistrySharedStore {
     const page = slot.snapshot[list];
     const cursor = page?.nextCursor;
     if (!page || !cursor) return;
-    const key = JSON.stringify([list, "packageId" in page ? page.packageId : null, cursor]);
-    if (slot.pendingPages.has(key)) return;
+    if (slot.pendingPages.has(page)) return;
 
     const generation = slot.generation;
     const isCurrent = () => this.isSlotCurrent(slot, generation) && slot.snapshot[list] === page;
-    slot.pendingPages.add(key);
+    slot.pendingPages.add(page);
     try {
       await load({ cursor, isCurrent });
     } catch (error) {
       if (isCurrent()) throw error;
     } finally {
-      slot.pendingPages.delete(key);
+      slot.pendingPages.delete(page);
     }
   }
 

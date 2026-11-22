@@ -172,36 +172,68 @@ describe("DesktopWsConnectSessionStore", () => {
     ),
   );
 
-  it.effect("refuses Linux basic_text even when Electron reports encryption available", () =>
-    withStore(
-      (behavior) =>
-        Effect.gen(function* () {
-          const store = yield* DesktopWsConnectSessionStore.DesktopWsConnectSessionStore;
-          const environment = yield* DesktopEnvironment.DesktopEnvironment;
-          const fileSystem = yield* FileSystem.FileSystem;
-          const path = yield* Path.Path;
-          const sessionPath = path.join(
-            yield* DesktopUserData.resolveUserDataPath(environment),
-            "ws-connect-session.json",
-          );
+  it.effect.each(["get", "clear"] as const)(
+    "removes stale files on %s in Linux basic_text",
+    (operation) =>
+      withStore(
+        (behavior) =>
+          Effect.gen(function* () {
+            const store = yield* DesktopWsConnectSessionStore.DesktopWsConnectSessionStore;
+            const environment = yield* DesktopEnvironment.DesktopEnvironment;
+            const fileSystem = yield* FileSystem.FileSystem;
+            const path = yield* Path.Path;
+            const sessionPath = path.join(
+              yield* DesktopUserData.resolveUserDataPath(environment),
+              "ws-connect-session.json",
+            );
 
-          assert.equal(yield* store.set({ operation: "save", origin, token: validToken }), "saved");
-          const legacyPath = path.join(environment.stateDir, "ws-connect-session.json");
-          yield* fileSystem.makeDirectory(environment.stateDir, { recursive: true });
-          yield* fileSystem.copyFile(sessionPath, legacyPath);
-          yield* Ref.update(behavior, (state) => ({ ...state, backend: "basic_text" }));
+            assert.equal(
+              yield* store.set({ operation: "save", origin, token: validToken }),
+              "saved",
+            );
+            const legacyPath = path.join(environment.stateDir, "ws-connect-session.json");
+            yield* fileSystem.makeDirectory(environment.stateDir, { recursive: true });
+            yield* fileSystem.copyFile(sessionPath, legacyPath);
+            yield* Ref.update(behavior, (state) => ({ ...state, backend: "basic_text" }));
 
-          assert.deepStrictEqual(yield* store.get(origin), { status: "launchOnly" });
-          assert.isFalse(yield* fileSystem.exists(sessionPath));
-          assert.isFalse(yield* fileSystem.exists(legacyPath));
-          assert.equal(
-            yield* store.set({ operation: "save", origin, token: validToken }),
-            "launchOnly",
-          );
-          assert.isFalse(yield* fileSystem.exists(sessionPath));
-        }),
-      { backend: "gnome_libsecret" },
-      "linux",
+            if (operation === "get") {
+              assert.deepStrictEqual(yield* store.get(origin), { status: "launchOnly" });
+            } else {
+              assert.equal(
+                yield* store.set({ operation: "clear", origin, token: validToken }),
+                "saved",
+              );
+            }
+            assert.isFalse(yield* fileSystem.exists(sessionPath));
+            assert.isFalse(yield* fileSystem.exists(legacyPath));
+            assert.equal(
+              yield* store.set({ operation: "save", origin, token: validToken }),
+              "launchOnly",
+            );
+            assert.isFalse(yield* fileSystem.exists(sessionPath));
+          }),
+        { backend: "gnome_libsecret" },
+        "linux",
+      ),
+  );
+
+  it.effect("removes the legacy file at startup with protected storage", () =>
+    withStore((behavior) =>
+      Effect.gen(function* () {
+        const environment = yield* DesktopEnvironment.DesktopEnvironment;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const legacyPath = path.join(environment.stateDir, "ws-connect-session.json");
+        yield* fileSystem.makeDirectory(environment.stateDir, { recursive: true });
+        yield* fileSystem.writeFileString(legacyPath, "legacy document");
+
+        yield* DesktopWsConnectSessionStore.DesktopWsConnectSessionStore.pipe(
+          Effect.provide(
+            Layer.fresh(layerFor(environment.baseDir, behavior, environment.platform)),
+          ),
+        );
+        assert.isFalse(yield* fileSystem.exists(legacyPath));
+      }),
     ),
   );
 
