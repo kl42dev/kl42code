@@ -823,18 +823,6 @@ function normalizeForWorktreeMatch(value: string, caseFold: boolean): string {
   return caseFold ? normalized.toLowerCase() : normalized;
 }
 
-function isT3ManagedWorktree(
-  candidatePath: string,
-  worktreesDir: string,
-  caseFold: boolean,
-): boolean {
-  const normalized = normalizeForWorktreeMatch(candidatePath, caseFold);
-  return (
-    normalized.startsWith(normalizeForWorktreeMatch(worktreesDir, caseFold)) ||
-    normalized.includes("/.t3/worktrees/")
-  );
-}
-
 // false stops metadata scanning for an excluded rollout, even if later records contain a cwd.
 function extractCwd(line: string, source: AgentSessionSource): string | null | false {
   let parsed: unknown;
@@ -921,8 +909,6 @@ export const make = Effect.gen(function* () {
   const projectStore = yield* ProjectStore.ProjectStoreV2;
   const runtimes = yield* ProviderSessionRuntime.ProviderSessionRuntimeRepository;
   const resolveWsWorktreeOwners = yield* makeResolveWsWorktreeOwners;
-  const baseDir = path.resolve(serverConfig.baseDir);
-  const worktreesDir = path.resolve(serverConfig.worktreesDir);
   const platform = yield* HostProcess.Platform;
   const isWindows = platform === "win32";
   const foldWorktreeCase = isWindows;
@@ -934,22 +920,27 @@ export const make = Effect.gen(function* () {
       normalizeProjectPathForComparison(path.resolve(directory)),
     ),
   );
+  const t3Directories = [serverConfig.baseDir, serverConfig.worktreesDir].map((directory) =>
+    path.resolve(directory),
+  );
+  const realT3Directories = yield* Effect.forEach(t3Directories, (directory) =>
+    fileSystem.realPath(directory).pipe(Effect.orElseSucceed(() => directory)),
+  );
   const excludedProjectAncestors = [
     path.join(homeDir, "Downloads"),
     path.join(homeDir, "Documents", "Codex"),
-  ];
+    ...t3Directories,
+    ...realT3Directories,
+  ].map((directory) => normalizeForWorktreeMatch(directory, foldWorktreeCase));
 
-  const isExcludedProjectPath = (candidatePath: string) =>
-    excludedProjectRoots.has(normalizeProjectPathForComparison(candidatePath)) ||
-    excludedProjectAncestors.some((ancestor) =>
-      normalizeForWorktreeMatch(candidatePath, foldWorktreeCase).startsWith(
-        normalizeForWorktreeMatch(ancestor, foldWorktreeCase),
-      ),
-    ) ||
-    normalizeForWorktreeMatch(candidatePath, foldWorktreeCase).startsWith(
-      normalizeForWorktreeMatch(baseDir, foldWorktreeCase),
-    ) ||
-    isT3ManagedWorktree(candidatePath, worktreesDir, foldWorktreeCase);
+  const isExcludedProjectPath = (candidatePath: string) => {
+    const normalized = normalizeForWorktreeMatch(candidatePath, foldWorktreeCase);
+    return (
+      excludedProjectRoots.has(normalizeProjectPathForComparison(candidatePath)) ||
+      excludedProjectAncestors.some((ancestor) => normalized.startsWith(ancestor)) ||
+      normalized.includes("/.t3/worktrees/")
+    );
+  };
 
   const listDirectory = (directory: string) =>
     fileSystem.readDirectory(directory).pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []));
