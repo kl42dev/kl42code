@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Temporary fixture setup and symlink creation.
 import * as NodeFSP from "node:fs/promises";
+import * as NodeModule from "node:module";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
@@ -7,6 +8,8 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import { vi } from "vite-plus/test";
 
 import {
   resolveContextFiles,
@@ -28,6 +31,19 @@ const withTempFixture = <A, E, R>(fn: (root: string) => Effect.Effect<A, E, R>) 
 async function writeFixtureFile(filePath: string, content: string): Promise<void> {
   await NodeFSP.mkdir(NodePath.dirname(filePath), { recursive: true });
   await NodeFSP.writeFile(filePath, content, "utf8");
+}
+
+function spyOnFilesystem<K extends "open" | "opendir">(method: K) {
+  const mutableFs: typeof NodeFSP = NodeModule.createRequire(import.meta.url)("node:fs/promises");
+  const spy = vi.spyOn(mutableFs, method);
+  NodeModule.syncBuiltinESMExports();
+  return {
+    spy,
+    [Symbol.dispose]() {
+      spy.mockRestore();
+      NodeModule.syncBuiltinESMExports();
+    },
+  };
 }
 
 describe("resolveContextFiles", () => {
@@ -339,6 +355,7 @@ describe("resolveContextFiles", () => {
           skipped: false,
         });
 
+        using opens = spyOnFilesystem("open");
         const cappedByFiles = yield* resolveContextFiles({
           cwd: repo,
           homeDirectory: home,
@@ -363,6 +380,10 @@ describe("resolveContextFiles", () => {
         });
         expect(cappedByFiles.truncated).toBe(true);
         expect(cappedByFiles.files).toHaveLength(2);
+        const attemptedRuleFiles = opens.spy.mock.calls
+          .map(([file]) => NodePath.basename(String(file)))
+          .filter((file) => file.endsWith(".md"));
+        expect(attemptedRuleFiles).toHaveLength(2);
 
         const cappedByDepth = yield* resolveContextFiles({
           cwd: repo,
@@ -392,6 +413,117 @@ describe("resolveContextFiles", () => {
           "02.md",
           "03.md",
         ]);
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("bounds directory entries even when no filename matches a rule", () =>
+    withTempFixture((root) =>
+      Effect.gen(function* () {
+        const repo = NodePath.join(root, "repo");
+        const home = NodePath.join(root, "home");
+        const rules = NodePath.join(repo, ".rules");
+        yield* Effect.promise(async () => {
+          await NodeFSP.mkdir(home);
+          await NodeFSP.mkdir(NodePath.join(repo, ".git"), { recursive: true });
+          await writeFixtureFile(NodePath.join(rules, "first.txt"), "not a rule");
+          await writeFixtureFile(NodePath.join(rules, "second.txt"), "not a rule");
+          await writeFixtureFile(NodePath.join(rules, "third.txt"), "not a rule");
+        });
+
+        let entriesVisited = 0;
+        const opendir = NodeFSP.opendir;
+        using directoryOpens = spyOnFilesystem("opendir");
+        directoryOpens.spy.mockImplementation(async (directory, options) => {
+          const dir = await opendir(directory, options);
+          const read = dir.read.bind(dir);
+          vi.spyOn(dir, "read").mockImplementation((async () => {
+            const entry = await read();
+            if (entry !== null) entriesVisited += 1;
+            return entry;
+          }) as typeof dir.read);
+          return dir;
+        });
+        const result = yield* resolveContextFiles({
+          cwd: repo,
+          homeDirectory: home,
+          platform: "linux",
+          declaration: {
+            status: "known",
+            rules: [
+              {
+                scope: "cwd",
+                pattern: {
+                  kind: "directory-glob",
+                  directory: ".rules",
+                  extensions: [".md"],
+                  recursive: true,
+                },
+              },
+            ],
+            precedence: ["cwd"],
+            sizeLimit: { kind: "none" },
+          },
+          limits: { maxDirectoryEntries: 2 },
+        });
+        expect(entriesVisited).toBe(2);
+        expect(result.truncated).toBe(true);
+        expect(result.files).toEqual([]);
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("closes an in-flight file open on interruption without inspecting the file", () =>
+    withTempFixture((root) =>
+      Effect.gen(function* () {
+        const repo = NodePath.join(root, "repo");
+        const home = NodePath.join(root, "home");
+        yield* Effect.promise(async () => {
+          await NodeFSP.mkdir(home);
+          await NodeFSP.mkdir(NodePath.join(repo, ".git"), { recursive: true });
+          await writeFixtureFile(NodePath.join(repo, "AGENTS.md"), "fixture rules");
+        });
+
+        const opened = Promise.withResolvers<void>();
+        const resume = Promise.withResolvers<void>();
+        const closed = Promise.withResolvers<void>();
+        let inspected = false;
+        const open = NodeFSP.open;
+        using fileOpens = spyOnFilesystem("open");
+        fileOpens.spy.mockImplementation(async (...args) => {
+          const handle = await open(...args);
+          if (NodePath.basename(String(args[0])) !== "AGENTS.md") return handle;
+          const stat = handle.stat.bind(handle);
+          vi.spyOn(handle, "stat").mockImplementation(async (options) => {
+            inspected = true;
+            return stat(options);
+          });
+          const close = handle.close.bind(handle);
+          vi.spyOn(handle, "close").mockImplementation(async () => {
+            await close();
+            closed.resolve();
+          });
+          opened.resolve();
+          await resume.promise;
+          return handle;
+        });
+
+        const fiber = yield* resolveContextFiles({
+          cwd: repo,
+          homeDirectory: home,
+          platform: "linux",
+          declaration: {
+            status: "known",
+            rules: [{ scope: "cwd", pattern: { kind: "file", relativePath: "AGENTS.md" } }],
+            precedence: ["cwd"],
+            sizeLimit: { kind: "none" },
+          },
+        }).pipe(Effect.forkScoped);
+        yield* Effect.promise(() => opened.promise);
+        yield* Fiber.interrupt(fiber);
+        resume.resolve();
+        yield* Effect.promise(() => closed.promise);
+        expect(inspected).toBe(false);
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
   );

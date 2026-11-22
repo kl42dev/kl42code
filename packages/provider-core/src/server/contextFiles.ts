@@ -6,6 +6,7 @@ import * as Effect from "effect/Effect";
 import * as Path from "effect/Path";
 
 const CONTEXT_FILES_MAX_FILES = 64;
+const CONTEXT_FILES_MAX_DIRECTORY_ENTRIES = 1024;
 const CONTEXT_FILES_MAX_ANCESTOR_DEPTH = 32;
 const CONTEXT_FILES_MAX_GLOB_DEPTH = 8;
 const CONTEXT_FILES_MAX_FILE_BYTES = 1024 * 1024;
@@ -94,6 +95,7 @@ export interface ResolvedContextFilesResult {
 
 export interface ResolveContextFilesLimits {
   readonly maxFiles?: number;
+  readonly maxDirectoryEntries?: number;
   readonly maxAncestorDepth?: number;
   readonly maxGlobDepth?: number;
   readonly maxFileBytes?: number;
@@ -110,6 +112,26 @@ export interface ResolveContextFilesInput {
   /** Overrides `declaration.systemRoots[platform]` when provided (for isolated testing). */
   readonly systemRoots?: ReadonlyArray<string> | undefined;
   readonly limits?: ResolveContextFilesLimits | undefined;
+}
+
+class ScanBudget {
+  filesOpened = 0;
+  directoryEntriesVisited = 0;
+  readonly signal: AbortSignal;
+  readonly maxFiles: number;
+  readonly maxDirectoryEntries: number;
+
+  constructor(signal: AbortSignal, maxFiles: number, maxDirectoryEntries: number) {
+    this.signal = signal;
+    this.maxFiles = maxFiles;
+    this.maxDirectoryEntries = maxDirectoryEntries;
+  }
+
+  get exhausted() {
+    return (
+      this.filesOpened >= this.maxFiles || this.directoryEntriesVisited >= this.maxDirectoryEntries
+    );
+  }
 }
 
 const DEFAULT_SCOPE_ORDER: ReadonlyArray<ContextFileScope> = ["system", "user", "ancestor", "cwd"];
@@ -179,8 +201,9 @@ async function walkWorkspaceAncestors(input: {
   readonly realProjectRoot: string | null;
   readonly realHome: string;
   readonly maxAncestorDepth: number;
+  readonly signal: AbortSignal;
 }): Promise<WorkspaceWalk> {
-  const { path, realCwd, realProjectRoot, realHome, maxAncestorDepth } = input;
+  const { path, realCwd, realProjectRoot, realHome, maxAncestorDepth, signal } = input;
   const projectContainsCwd =
     realProjectRoot !== null &&
     !isOtherUserHome(path, realProjectRoot, realHome) &&
@@ -193,7 +216,7 @@ async function walkWorkspaceAncestors(input: {
   let reachedProjectRoot = false;
   let hitDepthCap = false;
 
-  while (true) {
+  while (!signal.aborted) {
     if (isOtherUserHome(path, current, realHome)) break;
     // Never treat the user's home directory itself as a project ancestor.
     if (current === realHome && depth > 0) break;
@@ -253,6 +276,7 @@ async function inspectCandidateFile(input: {
   readonly ruleUnknown: boolean;
   readonly sizeLimit: ContextFileSizeLimit;
   readonly maxFileBytes: number;
+  readonly budget: ScanBudget;
 }): Promise<ResolvedContextFile | null> {
   const {
     path,
@@ -263,8 +287,10 @@ async function inspectCandidateFile(input: {
     ruleUnknown,
     sizeLimit,
     maxFileBytes,
+    budget,
   } = input;
 
+  if (budget.signal.aborted) return null;
   let linkStat: NodeFS.Stats;
   try {
     linkStat = await NodeFSP.lstat(candidatePath);
@@ -281,6 +307,7 @@ async function inspectCandidateFile(input: {
     };
   }
 
+  if (budget.signal.aborted) return null;
   const isAllowed = (resolved: string) =>
     !isOtherUserHome(path, resolved, realHome) &&
     allowedRoots.some((root) => isWithinRoot(path, resolved, root));
@@ -292,6 +319,7 @@ async function inspectCandidateFile(input: {
     } catch (error) {
       if (isNodeErrno(error, ["ENOENT", "ENOTDIR", "ELOOP"])) {
         try {
+          if (budget.signal.aborted) return null;
           const target = await NodeFSP.readlink(candidatePath);
           const resolvedTarget = path.resolve(path.dirname(candidatePath), target);
           if (!isAllowed(resolvedTarget)) {
@@ -348,6 +376,7 @@ async function inspectCandidateFile(input: {
     };
   }
 
+  if (budget.signal.aborted) return null;
   let fileStat: NodeFS.Stats;
   try {
     fileStat = await NodeFSP.stat(realTarget);
@@ -383,6 +412,8 @@ async function inspectCandidateFile(input: {
     };
   }
 
+  if (budget.signal.aborted || budget.filesOpened >= budget.maxFiles) return null;
+  budget.filesOpened += 1;
   const openFlags = NodeFS.constants.O_RDONLY | (NodeFS.constants.O_NONBLOCK ?? 0);
   let handle: NodeFSP.FileHandle;
   try {
@@ -400,6 +431,7 @@ async function inspectCandidateFile(input: {
   }
 
   try {
+    if (budget.signal.aborted) return null;
     const openedStat = await handle.stat();
     if (!openedStat.isFile()) return null;
     if (
@@ -458,9 +490,11 @@ async function scanDirectoryGlob(input: {
   readonly sizeLimit: ContextFileSizeLimit;
   readonly maxFileBytes: number;
   readonly maxGlobDepth: number;
-  readonly remainingFiles: () => number;
+  readonly budget: ScanBudget;
+  readonly shouldStop: () => boolean;
+  readonly onFile: (entry: ResolvedContextFile) => void;
   readonly onHitCap: () => void;
-}): Promise<ReadonlyArray<ResolvedContextFile>> {
+}): Promise<void> {
   const {
     path,
     directory,
@@ -473,7 +507,9 @@ async function scanDirectoryGlob(input: {
     sizeLimit,
     maxFileBytes,
     maxGlobDepth,
-    remainingFiles,
+    budget,
+    shouldStop,
+    onFile,
     onHitCap,
   } = input;
 
@@ -482,20 +518,16 @@ async function scanDirectoryGlob(input: {
     allowedRoots.some((root) => isWithinRoot(path, resolved, root));
 
   const visitedDirs = new Set<string>();
-  const results: Array<ResolvedContextFile> = [];
   const normalizedExts = extensions.map((ext) => ext.toLowerCase());
 
   const visit = async (dirPath: string, depth: number): Promise<void> => {
+    if (shouldStop()) return;
     let dirLstat: NodeFS.Stats;
     try {
       dirLstat = await NodeFSP.lstat(dirPath);
     } catch (error) {
       if (isNodeErrno(error, ["ENOENT", "ENOTDIR"])) return;
-      if (remainingFiles() <= 0) {
-        onHitCap();
-        return;
-      }
-      results.push({
+      onFile({
         path: dirPath,
         scope,
         sizeBytes: null,
@@ -507,14 +539,11 @@ async function scanDirectoryGlob(input: {
       return;
     }
 
+    if (shouldStop()) return;
     const realDir = await realpathOrNull(dirPath);
     if (realDir === null) return;
     if (!isAllowed(realDir)) {
-      if (remainingFiles() <= 0) {
-        onHitCap();
-        return;
-      }
-      results.push({
+      onFile({
         path: dirPath,
         scope,
         sizeBytes: null,
@@ -526,6 +555,7 @@ async function scanDirectoryGlob(input: {
       return;
     }
 
+    if (shouldStop()) return;
     let dirStat: NodeFS.Stats;
     try {
       dirStat = dirLstat.isSymbolicLink() ? await NodeFSP.stat(realDir) : dirLstat;
@@ -536,17 +566,12 @@ async function scanDirectoryGlob(input: {
     if (visitedDirs.has(realDir)) return;
     visitedDirs.add(realDir);
 
-    let entries: ReadonlyArray<NodeFS.Dirent>;
+    if (shouldStop()) return;
+    let directory: NodeFS.Dir;
     try {
-      entries = (await NodeFSP.readdir(dirPath, { withFileTypes: true })).toSorted((a, b) =>
-        a.name.localeCompare(b.name),
-      );
+      directory = await NodeFSP.opendir(dirPath, { bufferSize: 1 });
     } catch {
-      if (remainingFiles() <= 0) {
-        onHitCap();
-        return;
-      }
-      results.push({
+      onFile({
         path: dirPath,
         scope,
         sizeBytes: null,
@@ -558,43 +583,13 @@ async function scanDirectoryGlob(input: {
       return;
     }
 
-    for (const dirent of entries) {
-      const childPath = path.join(dirPath, dirent.name);
-      if (dirent.isDirectory()) {
-        if (!recursive) continue;
-        if (depth >= maxGlobDepth) {
-          onHitCap();
-          continue;
-        }
-        await visit(childPath, depth + 1);
-        continue;
-      }
-
-      if (dirent.isSymbolicLink()) {
-        const realChild = await realpathOrNull(childPath);
-        if (realChild === null || !isAllowed(realChild)) {
-          if (remainingFiles() <= 0) {
-            onHitCap();
-            return;
-          }
-          results.push({
-            path: childPath,
-            scope,
-            sizeBytes: null,
-            truncated: false,
-            skipped: true,
-            skipReason: "outside-allowed-roots",
-            ruleUnknown,
-          });
-          continue;
-        }
-        let targetStat: NodeFS.Stats | null = null;
-        try {
-          targetStat = await NodeFSP.stat(realChild);
-        } catch {
-          targetStat = null;
-        }
-        if (targetStat?.isDirectory()) {
+    try {
+      while (!shouldStop()) {
+        const dirent = await directory.read();
+        if (dirent === null || budget.signal.aborted) break;
+        budget.directoryEntriesVisited += 1;
+        const childPath = path.join(dirPath, dirent.name);
+        if (dirent.isDirectory()) {
           if (!recursive) continue;
           if (depth >= maxGlobDepth) {
             onHitCap();
@@ -603,40 +598,83 @@ async function scanDirectoryGlob(input: {
           await visit(childPath, depth + 1);
           continue;
         }
+
+        if (dirent.isSymbolicLink()) {
+          const realChild = await realpathOrNull(childPath);
+          if (realChild === null || !isAllowed(realChild)) {
+            onFile({
+              path: childPath,
+              scope,
+              sizeBytes: null,
+              truncated: false,
+              skipped: true,
+              skipReason: "outside-allowed-roots",
+              ruleUnknown,
+            });
+            continue;
+          }
+          if (budget.signal.aborted) break;
+          let targetStat: NodeFS.Stats | null = null;
+          try {
+            targetStat = await NodeFSP.stat(realChild);
+          } catch {
+            targetStat = null;
+          }
+          if (targetStat?.isDirectory()) {
+            if (!recursive) continue;
+            if (depth >= maxGlobDepth) {
+              onHitCap();
+              continue;
+            }
+            await visit(childPath, depth + 1);
+            continue;
+          }
+        }
+
+        const lowerName = dirent.name.toLowerCase();
+        if (!normalizedExts.some((ext) => lowerName.endsWith(ext))) continue;
+
+        const inspected = await inspectCandidateFile({
+          path,
+          candidatePath: childPath,
+          scope,
+          allowedRoots,
+          realHome,
+          ruleUnknown,
+          sizeLimit,
+          maxFileBytes,
+          budget,
+        });
+        if (inspected !== null) {
+          onFile(inspected);
+        }
       }
-
-      const lowerName = dirent.name.toLowerCase();
-      if (!normalizedExts.some((ext) => lowerName.endsWith(ext))) continue;
-
-      if (remainingFiles() <= 0) {
-        onHitCap();
-        return;
-      }
-
-      const inspected = await inspectCandidateFile({
-        path,
-        candidatePath: childPath,
+    } catch {
+      onFile({
+        path: dirPath,
         scope,
-        allowedRoots,
-        realHome,
+        sizeBytes: null,
+        truncated: false,
+        skipped: true,
+        skipReason: "unreadable",
         ruleUnknown,
-        sizeLimit,
-        maxFileBytes,
       });
-      if (inspected !== null) {
-        results.push(inspected);
-      }
+    } finally {
+      await directory.close();
     }
   };
 
   await visit(directory, 0);
-  return results;
 }
 
 export const resolveContextFiles = Effect.fn("contextFiles.resolve")(function* (
   input: ResolveContextFilesInput,
 ): Effect.fn.Return<ResolvedContextFilesResult, never, Path.Path> {
   const path = yield* Path.Path;
+  const maxDirectoryEntries = Math.max(
+    1,
+    input.limits?.maxDirectoryEntries ?? CONTEXT_FILES_MAX_DIRECTORY_ENTRIES,
+  );
   const maxFiles = Math.max(1, input.limits?.maxFiles ?? CONTEXT_FILES_MAX_FILES);
   const maxAncestorDepth = Math.max(
     0,
@@ -651,13 +689,15 @@ export const resolveContextFiles = Effect.fn("contextFiles.resolve")(function* (
     return { ruleUnknown, truncated: false, hostEntriesWithheld, files: [] };
   }
 
-  return yield* Effect.promise(async (): Promise<ResolvedContextFilesResult> => {
+  return yield* Effect.promise(async (signal): Promise<ResolvedContextFilesResult> => {
+    const budget = new ScanBudget(signal, maxFiles, maxDirectoryEntries);
     const resolvedHome = path.resolve(input.homeDirectory);
     const realHome = (await realpathOrNull(resolvedHome)) ?? resolvedHome;
 
+    if (signal.aborted) return { ruleUnknown, truncated: false, hostEntriesWithheld, files: [] };
     const resolvedCwd = path.resolve(input.cwd);
     const realCwd = await realpathOrNull(resolvedCwd);
-    if (realCwd === null || isOtherUserHome(path, realCwd, realHome)) {
+    if (signal.aborted || realCwd === null || isOtherUserHome(path, realCwd, realHome)) {
       return { ruleUnknown, truncated: false, hostEntriesWithheld, files: [] };
     }
 
@@ -675,6 +715,7 @@ export const resolveContextFiles = Effect.fn("contextFiles.resolve")(function* (
       realProjectRoot,
       realHome,
       maxAncestorDepth,
+      signal,
     });
 
     let hitCap = walk.hitDepthCap;
@@ -682,7 +723,8 @@ export const resolveContextFiles = Effect.fn("contextFiles.resolve")(function* (
     const claimedSlots = new Set<string>();
     const records: Array<CandidateRecord> = [];
 
-    const remainingFiles = () => maxFiles - records.length;
+    const reachedLimit = () => budget.exhausted || records.length >= maxFiles;
+    const shouldStop = () => signal.aborted || reachedLimit();
     const pushRecord = (record: CandidateRecord): boolean => {
       const normalized = path.resolve(record.entry.path);
       if (seenPaths.has(normalized)) return true;
@@ -718,9 +760,10 @@ export const resolveContextFiles = Effect.fn("contextFiles.resolve")(function* (
         ? path.join(realHome, input.declaration.defaultUserConfigDir)
         : realHome);
     const resolvedConfigDir = path.resolve(rawConfigDir);
-    const realConfigDir = hostEntriesWithheld
-      ? resolvedConfigDir
-      : ((await realpathOrNull(resolvedConfigDir)) ?? resolvedConfigDir);
+    const realConfigDir =
+      hostEntriesWithheld || signal.aborted
+        ? resolvedConfigDir
+        : ((await realpathOrNull(resolvedConfigDir)) ?? resolvedConfigDir);
     const configDirAllowedRoots = isOtherUserHome(path, realConfigDir, realHome)
       ? []
       : isWithinRoot(path, realConfigDir, realHome)
@@ -737,6 +780,7 @@ export const resolveContextFiles = Effect.fn("contextFiles.resolve")(function* (
       );
 
     for (const { rule, ruleIndex } of indexedRules) {
+      if (shouldStop()) break;
       if (hostEntriesWithheld && (rule.scope === "user" || rule.scope === "system")) continue;
       const priority = rule.priority ?? 0;
       const skipEmpty = rule.skipEmpty === true;
@@ -751,6 +795,7 @@ export const resolveContextFiles = Effect.fn("contextFiles.resolve")(function* (
 
       if (rule.scope === "system") {
         for (const root of resolvedSystemRoots) {
+          if (shouldStop()) break;
           const resolvedRoot = path.resolve(root);
           const realRoot = (await realpathOrNull(resolvedRoot)) ?? resolvedRoot;
           targets.push({
@@ -791,6 +836,7 @@ export const resolveContextFiles = Effect.fn("contextFiles.resolve")(function* (
       }
 
       for (const target of targets) {
+        if (shouldStop()) break;
         if (isOtherUserHome(path, target.baseDir, realHome)) continue;
         if (target.slotKey !== null && claimedSlots.has(target.slotKey)) continue;
         if (rule.pattern.kind === "file") {
@@ -804,6 +850,7 @@ export const resolveContextFiles = Effect.fn("contextFiles.resolve")(function* (
             ruleUnknown,
             sizeLimit: input.declaration.sizeLimit,
             maxFileBytes,
+            budget,
           });
           if (inspected === null) continue;
           const ok = pushRecord({
@@ -820,7 +867,8 @@ export const resolveContextFiles = Effect.fn("contextFiles.resolve")(function* (
           }
         } else {
           const globDir = path.join(target.baseDir, rule.pattern.directory);
-          const found = await scanDirectoryGlob({
+          let matchedNonSkipped = false;
+          await scanDirectoryGlob({
             path,
             directory: globDir,
             extensions: rule.pattern.extensions,
@@ -832,27 +880,23 @@ export const resolveContextFiles = Effect.fn("contextFiles.resolve")(function* (
             sizeLimit: input.declaration.sizeLimit,
             maxFileBytes,
             maxGlobDepth,
-            remainingFiles,
-            onHitCap: () => {
-              hitCap = true;
-            },
-          });
-          let matchedNonSkipped = false;
-          for (const entry of found) {
-            if (!entry.skipped) matchedNonSkipped = true;
-            if (
-              !pushRecord({
+            budget,
+            shouldStop,
+            onFile: (entry) => {
+              if (!entry.skipped) matchedNonSkipped = true;
+              pushRecord({
                 entry,
                 depth: target.depth,
                 ruleIndex,
                 priority,
                 slotKey: target.slotKey,
                 skipEmpty,
-              })
-            ) {
-              break;
-            }
-          }
+              });
+            },
+            onHitCap: () => {
+              hitCap = true;
+            },
+          });
           if (rule.scope === "nearest-ancestor" && matchedNonSkipped) {
             break;
           }
@@ -883,7 +927,7 @@ export const resolveContextFiles = Effect.fn("contextFiles.resolve")(function* (
 
     return {
       ruleUnknown,
-      truncated: hitCap,
+      truncated: hitCap || reachedLimit(),
       hostEntriesWithheld,
       files: records.map(({ entry }) =>
         isWithinRoot(path, entry.path, realHome)

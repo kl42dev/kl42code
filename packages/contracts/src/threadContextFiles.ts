@@ -32,7 +32,7 @@ export const ThreadContextFilesListResult = Schema.Struct({
   driver: ProviderDriverKind,
   cwd: Schema.String,
   ruleUnknown: Schema.Boolean,
-  /** True when the listing hit the file-count or directory-depth cap. */
+  /** True when the scan reached a file, directory entry, or depth limit. */
   truncated: Schema.Boolean,
   /** True when user and system scopes were omitted from lookup for this session. */
   hostEntriesWithheld: Schema.Boolean,
