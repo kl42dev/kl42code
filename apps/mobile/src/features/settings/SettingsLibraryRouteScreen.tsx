@@ -8,7 +8,7 @@ import { SettingsRow } from "./components/SettingsRow";
 import { SettingsScreen } from "./components/SettingsScreen";
 import { SettingsSection } from "./components/SettingsSection";
 
-/** Account-wide Library: points to each checkout's own Library and lists published packages. */
+/** Account-wide Library: points to project Library selections and lists published packages. */
 export function SettingsLibraryRouteScreen() {
   const gt = useGT();
   const insets = useSafeAreaInsets();
@@ -28,10 +28,10 @@ export function SettingsLibraryRouteScreen() {
           footer={
             hasConnectRegistryPublicConfig()
               ? gt(
-                  "Each project checkout keeps its own imports, selections and pins under Projects → Agent capabilities. Packages published to your Private Library or Team Library are listed under Connect registry.",
+                  "Imported revisions are stored in each environment's Library. Choose a project's revisions under Projects → Agent capabilities; a checkout's t3.json can pin its own. Packages published to your Private Library or Team Library are listed under Connect registry.",
                 )
               : gt(
-                  "Each project checkout keeps its own imports, selections and pins under Projects → Agent capabilities.",
+                  "Imported revisions are stored in each environment's Library. Choose a project's revisions under Projects → Agent capabilities; a checkout's t3.json can pin its own.",
                 )
           }
         >

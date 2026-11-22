@@ -7,7 +7,7 @@ import { ConnectRegistrySettings } from "./ConnectRegistrySettings";
 import { SettingsPageContainer, SettingsRow, SettingsSection } from "./settingsLayout";
 import { useSearchableSetting } from "./settingsSearch";
 
-/** Account-wide Library: points to each checkout's own Library and lists published packages. */
+/** Account-wide Library: points to project Library selections and lists published packages. */
 export function LibrarySettings() {
   const gt = useGT();
   const searchableSetting = useSearchableSetting();
@@ -18,7 +18,7 @@ export function LibrarySettings() {
         <SettingsRow
           title={gt("Local Library")}
           description={gt(
-            "Each project checkout keeps its own imports, selections and pins under Projects → Agent capabilities.",
+            "Imported revisions are stored in each environment's Library. Choose a project's revisions under Projects → Agent capabilities; a checkout's t3.json can pin its own.",
           )}
           control={
             <Button

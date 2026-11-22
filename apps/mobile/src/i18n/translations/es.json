@@ -5924,8 +5924,6 @@
   "29ea79cb3aeabe1a": "Respuesta",
   "569571a2b12ca3fe": "Biblioteca",
   "b853b52965361081": "Biblioteca del proyecto",
-  "f816d920b334a020": "Cada copia de trabajo del proyecto guarda sus propias importaciones, selecciones y fijaciones en Proyectos → Capacidades del agente. Los paquetes publicados en tu Biblioteca privada o Biblioteca del equipo aparecen en Registro de Connect.",
-  "f554e71872ac5c23": "Cada copia de trabajo del proyecto guarda sus propias importaciones, selecciones y fijaciones en Proyectos → Capacidades del agente.",
   "0b6150626ecc26d4": "contraseña",
   "d0151fc76afe11af": "usuarios",
   "18a3fecbcbc0a4ec": "hosts del equipo",
@@ -5937,5 +5935,8 @@
   "47a10dc497025da7": "proyectos registrados",
   "32ae7332b79a0788": "biblioteca local",
   "3bca360a3da81777": "importar paquete",
-  "d10d01458520c295": "fijación de la copia de trabajo"
+  "d10d01458520c295": "fijación de la copia de trabajo",
+  "b24758f4d7fd2d93": "Las revisiones importadas se guardan en la Biblioteca de cada entorno. Elige las revisiones de un proyecto en Proyectos → Capacidades del agente; el t3.json de una copia de trabajo puede fijar las suyas. Los paquetes publicados en tu Biblioteca privada o Biblioteca del equipo aparecen en Registro de Connect.",
+  "15a6942a08f2a3d8": "Las revisiones importadas se guardan en la Biblioteca de cada entorno. Elige las revisiones de un proyecto en Proyectos → Capacidades del agente; el t3.json de una copia de trabajo puede fijar las suyas.",
+  "24adf508b4c5d6b5": "Ajustes del proyecto"
 }

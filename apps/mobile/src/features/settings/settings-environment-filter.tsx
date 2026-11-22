@@ -158,6 +158,11 @@ export function useSettingsEnvironmentFilter() {
       selectProject,
       getSelectedProjectKey,
       selectAll: () => setSelectedIds(null),
+      /** One project on one machine, such as the project of the thread Settings was opened from. */
+      selectProjectOnEnvironment: (projectKey: string, environmentId: EnvironmentId) => {
+        selectProject(projectKey);
+        setSelectedIds(new Set([environmentId]));
+      },
       toggleEnvironment: (environmentId: EnvironmentId) =>
         setSelectedIds((current) =>
           toggleSettingsEnvironment(current, availableTargets, environmentId, environments),

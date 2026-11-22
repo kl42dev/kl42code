@@ -5,7 +5,7 @@ import { AppText as Text, AppTextInput } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
 import { ProjectFavicon } from "../../components/ProjectFavicon";
 import * as Dialog from "../../components/ui/Dialog";
-import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
+import { AuthOrchestrationOperateScope, EnvironmentId } from "@t3tools/contracts";
 import { planProjectRemoval } from "@t3tools/client-runtime/state/projects";
 import { resolveSidebarProjectGroupId } from "@t3tools/client-runtime/state/sidebar-groups";
 import {
@@ -17,9 +17,9 @@ import {
   type ProjectGroup,
 } from "@t3tools/client-runtime/state/project-grouping";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
-import { useNavigation } from "@react-navigation/native";
+import { CommonActions, useNavigation, type StaticScreenProps } from "@react-navigation/native";
 import { useAtomValue } from "@effect/atom-react";
-import { useRef, useState } from "react";
+import { useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { Platform, Pressable, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
@@ -64,7 +64,11 @@ import { ListRowLayout } from "../../components/ui/ListRowLayout";
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { m } from "../../i18n/messages";
 
-export function SettingsProjectOverviewRouteScreen() {
+export function SettingsProjectOverviewRouteScreen({
+  route,
+}: StaticScreenProps<
+  { readonly project?: string | undefined; readonly environment?: string | undefined } | undefined
+>) {
   const gt = useGT();
   const environmentMenu = useSettingsEnvironmentMenu();
   const insets = useSafeAreaInsets();
@@ -87,7 +91,19 @@ export function SettingsProjectOverviewRouteScreen() {
     selectedProjectKey,
     selectProject,
     getSelectedProjectKey,
+    selectProjectOnEnvironment,
   } = useSettingsEnvironmentFilter();
+  const linkedProject = route.params?.project;
+  const linkedEnvironment = route.params?.environment;
+  const applyLinkedScope = useEffectEvent((project: string, environment: string) => {
+    selectProjectOnEnvironment(project, EnvironmentId.make(environment));
+    // Consumed, so later filter changes stay the user's and the same link applies again.
+    navigation.dispatch(CommonActions.setParams({ project: undefined, environment: undefined }));
+  });
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- a link's project and machine go into the Settings scope that every Settings page shares
+  useLayoutEffect(() => {
+    if (linkedProject && linkedEnvironment) applyLinkedScope(linkedProject, linkedEnvironment);
+  }, [linkedProject, linkedEnvironment]);
   // The filter can move to another project while a removal is still running.
   const finishProjectRemoval = (projectKey: string | null) => {
     if (getSelectedProjectKey() !== projectKey) return;

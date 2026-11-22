@@ -5924,8 +5924,6 @@
   "29ea79cb3aeabe1a": "Resposta",
   "569571a2b12ca3fe": "Biblioteca",
   "b853b52965361081": "Biblioteca do projeto",
-  "f816d920b334a020": "Cada checkout do projeto mantém suas próprias importações, seleções e fixações em Projetos → Recursos do agente. Os pacotes publicados na sua Biblioteca privada ou Biblioteca da equipe aparecem em Registro do Connect.",
-  "f554e71872ac5c23": "Cada checkout do projeto mantém suas próprias importações, seleções e fixações em Projetos → Recursos do agente.",
   "0b6150626ecc26d4": "senha",
   "d0151fc76afe11af": "usuários",
   "18a3fecbcbc0a4ec": "hosts da equipe",
@@ -5937,5 +5935,8 @@
   "47a10dc497025da7": "projetos registrados",
   "32ae7332b79a0788": "biblioteca local",
   "3bca360a3da81777": "importar pacote",
-  "d10d01458520c295": "fixação do checkout"
+  "d10d01458520c295": "fixação do checkout",
+  "b24758f4d7fd2d93": "As revisões importadas ficam armazenadas na Biblioteca de cada ambiente. Escolha as revisões de um projeto em Projetos → Recursos do agente; o t3.json de um checkout pode fixar as suas próprias. Os pacotes publicados na sua Biblioteca privada ou Biblioteca da equipe aparecem em Registro do Connect.",
+  "15a6942a08f2a3d8": "As revisões importadas ficam armazenadas na Biblioteca de cada ambiente. Escolha as revisões de um projeto em Projetos → Recursos do agente; o t3.json de um checkout pode fixar as suas próprias.",
+  "24adf508b4c5d6b5": "Configurações do projeto"
 }

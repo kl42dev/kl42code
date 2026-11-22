@@ -34,3 +34,22 @@ export function settingsTargetsForProject<T extends { readonly environmentId: En
     group?.members.some((member) => member.project.environmentId === target.environmentId),
   );
 }
+
+/** Matched by ref, never by name: same-named projects and grouped checkouts stay apart. */
+export function settingsProjectSelectionFor(
+  groups: readonly {
+    readonly key: string;
+    readonly members: readonly {
+      readonly project: { readonly environmentId: EnvironmentId; readonly id: string };
+    }[];
+  }[],
+  ref: { readonly environmentId: EnvironmentId; readonly projectId: string },
+): { readonly projectKey: string; readonly environmentId: EnvironmentId } | null {
+  const group = groups.find((candidate) =>
+    candidate.members.some(
+      (member) =>
+        member.project.environmentId === ref.environmentId && member.project.id === ref.projectId,
+    ),
+  );
+  return group ? { projectKey: group.key, environmentId: ref.environmentId } : null;
+}

@@ -5932,8 +5932,6 @@
   "29ea79cb3aeabe1a": "Answer",
   "569571a2b12ca3fe": "Library",
   "b853b52965361081": "Project Library",
-  "f816d920b334a020": "Each project checkout keeps its own imports, selections and pins under Projects → Agent capabilities. Packages published to your Private Library or Team Library are listed under Connect registry.",
-  "f554e71872ac5c23": "Each project checkout keeps its own imports, selections and pins under Projects → Agent capabilities.",
   "0b6150626ecc26d4": "password",
   "d0151fc76afe11af": "users",
   "18a3fecbcbc0a4ec": "team hosts",
@@ -5945,5 +5943,8 @@
   "47a10dc497025da7": "registered projects",
   "32ae7332b79a0788": "local library",
   "3bca360a3da81777": "import package",
-  "d10d01458520c295": "checkout pin"
+  "d10d01458520c295": "checkout pin",
+  "b24758f4d7fd2d93": "Imported revisions are stored in each environment's Library. Choose a project's revisions under Projects → Agent capabilities; a checkout's t3.json can pin its own. Packages published to your Private Library or Team Library are listed under Connect registry.",
+  "15a6942a08f2a3d8": "Imported revisions are stored in each environment's Library. Choose a project's revisions under Projects → Agent capabilities; a checkout's t3.json can pin its own.",
+  "24adf508b4c5d6b5": "Project settings"
 }

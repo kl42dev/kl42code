@@ -5930,8 +5930,6 @@
   "29ea79cb3aeabe1a": "Svar",
   "569571a2b12ca3fe": "Bibliotek",
   "b853b52965361081": "Projektbibliotek",
-  "f816d920b334a020": "Varje arbetskopia av projektet har egna importer, val och fästningar under Projekt → Agentfunktioner. Paket som publicerats i ditt privata bibliotek eller teambibliotek visas under Connect-registret.",
-  "f554e71872ac5c23": "Varje arbetskopia av projektet har egna importer, val och fästningar under Projekt → Agentfunktioner.",
   "0b6150626ecc26d4": "lösenord",
   "d0151fc76afe11af": "användare",
   "18a3fecbcbc0a4ec": "teamvärdar",
@@ -5943,5 +5941,8 @@
   "47a10dc497025da7": "registrerade projekt",
   "32ae7332b79a0788": "lokalt bibliotek",
   "3bca360a3da81777": "importera paket",
-  "d10d01458520c295": "fästning för arbetskopia"
+  "d10d01458520c295": "fästning för arbetskopia",
+  "b24758f4d7fd2d93": "Importerade revisioner lagras i varje miljös bibliotek. Välj ett projekts revisioner under Projekt → Agentfunktioner; en arbetskopias t3.json kan fästa egna. Paket som publicerats i ditt privata bibliotek eller teambibliotek visas under Connect-registret.",
+  "15a6942a08f2a3d8": "Importerade revisioner lagras i varje miljös bibliotek. Välj ett projekts revisioner under Projekt → Agentfunktioner; en arbetskopias t3.json kan fästa egna.",
+  "24adf508b4c5d6b5": "Projektinställningar"
 }

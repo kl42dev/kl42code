@@ -5924,8 +5924,6 @@
   "29ea79cb3aeabe1a": "Réponse",
   "569571a2b12ca3fe": "Bibliothèque",
   "b853b52965361081": "Bibliothèque du projet",
-  "f816d920b334a020": "Chaque copie de travail du projet conserve ses propres imports, sélections et épinglages dans Projets → Capacités de l’agent. Les paquets publiés dans votre Bibliothèque privée ou Bibliothèque d’équipe figurent dans Registre Connect.",
-  "f554e71872ac5c23": "Chaque copie de travail du projet conserve ses propres imports, sélections et épinglages dans Projets → Capacités de l’agent.",
   "0b6150626ecc26d4": "mot de passe",
   "d0151fc76afe11af": "utilisateurs",
   "18a3fecbcbc0a4ec": "hôtes d’équipe",
@@ -5937,5 +5935,8 @@
   "47a10dc497025da7": "projets enregistrés",
   "32ae7332b79a0788": "bibliothèque locale",
   "3bca360a3da81777": "importer un paquet",
-  "d10d01458520c295": "épinglage de la copie de travail"
+  "d10d01458520c295": "épinglage de la copie de travail",
+  "b24758f4d7fd2d93": "Les révisions importées sont stockées dans la Bibliothèque de chaque environnement. Choisissez les révisions d’un projet dans Projets → Capacités de l’agent ; le t3.json d’une copie de travail peut épingler les siennes. Les paquets publiés dans votre Bibliothèque privée ou Bibliothèque d’équipe figurent dans Registre Connect.",
+  "15a6942a08f2a3d8": "Les révisions importées sont stockées dans la Bibliothèque de chaque environnement. Choisissez les révisions d’un projet dans Projets → Capacités de l’agent ; le t3.json d’une copie de travail peut épingler les siennes.",
+  "24adf508b4c5d6b5": "Paramètres du projet"
 }

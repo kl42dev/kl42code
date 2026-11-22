@@ -48,6 +48,11 @@ Settings that are environment-wide stay read-only while a project is selected. W
 targets disagree, a control shows **Mixed** until you choose one value. Appearance, keyboard,
 and other phone-only settings ignore the filter.
 
+To change the settings of the project a thread belongs to, select the project row at the top of
+the thread details card on web and desktop, or **Project → Project settings** in the thread's top
+bar on mobile. Settings opens on that project and the thread's environment, and on web and desktop
+also on its checkout, even when other projects share its name.
+
 ## Projects with several repositories
 
 A project covers every repository inside its folder, and any folder you add under **Settings →
@@ -329,6 +334,8 @@ Select a project in **Settings → Project → Agent capabilities → Local Libr
 project and checkout. Each checkout shows its destination environment and project. Refresh the Library, inspect an absolute package
 directory on that environment, then confirm its exact revision to import it. The directory must
 contain a valid `t3-package.json`. Re-importing the same revision checks and repairs stored files.
+Imported revisions are stored in that environment's Library, where every project on it can use
+them. The selection belongs to the project; a checkout's `t3.json` pin replaces it in that checkout.
 
 Select an imported package or individual components, preview the dependency lock and conflicts,
 then save the reviewed selection. Imports retain older revisions and never update a project's
