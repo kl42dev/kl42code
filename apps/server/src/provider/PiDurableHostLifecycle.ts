@@ -37,6 +37,9 @@ interface StagedRuntime {
 
 type Supervisor = ReturnType<typeof makeHostSupervisor>;
 
+// D2 will let hosts survive detach and update once a replacement server can adopt them.
+const STOP_HOSTS_ON_ALL_CLEAN_SHUTDOWNS = true;
+
 export class PiDurableHostLifecycle extends Context.Service<
   PiDurableHostLifecycle,
   {
@@ -59,11 +62,11 @@ export class PiDurableHostLifecycle extends Context.Service<
 function spawnHost(
   command: string,
   args: ReadonlyArray<string>,
-  cwd: string,
+  input: HostLaunchInput,
   env: NodeJS.ProcessEnv,
 ): HostLaunchHandle {
-  const child = NodeChildProcess.spawn(command, args, {
-    cwd,
+  const child = NodeChildProcess.spawn(command, [...args, JSON.stringify(input)], {
+    cwd: input.paths.baseDir,
     env,
     detached: true,
     stdio: "ignore",
@@ -96,8 +99,15 @@ const make = Effect.gen(function* () {
       : { XDG_RUNTIME_DIR: environment.XDG_RUNTIME_DIR }),
   };
   const controllers = new Set<HostController>();
+  const supervisors = new Map<ProviderInstanceId, Supervisor>();
   let closing = false;
-  const supervisor = (instanceId: ProviderInstanceId) => makeHostSupervisor(paths, instanceId);
+  function supervisor(instanceId: ProviderInstanceId) {
+    const current = supervisors.get(instanceId);
+    if (current !== undefined) return current;
+    const created = makeHostSupervisor(paths, instanceId);
+    supervisors.set(instanceId, created);
+    return created;
+  }
 
   const launchHost = Effect.fn("PiDurableHostLifecycle.launchHost")(function* (
     staged: StagedRuntime,
@@ -118,13 +128,7 @@ const make = Effect.gen(function* () {
     }
     if (closing || signal.aborted) return yield* new HostError({ code: "stopping" });
     return yield* Effect.try({
-      try: () =>
-        spawnHost(
-          launch.command,
-          [...launch.args, JSON.stringify(input)],
-          input.paths.baseDir,
-          env,
-        ),
+      try: () => spawnHost(launch.command, launch.args, input, env),
       catch: () => new HostError({ code: "launch-failed" }),
     });
   });
@@ -185,7 +189,9 @@ const make = Effect.gen(function* () {
       const hasState = yield* fs
         .exists(path.join(paths.stateDir, PI_DURABLE_CONTROL_DIRECTORY))
         .pipe(Effect.orElseSucceed(() => false));
-      if (!hasState || (yield* intent) !== "quit") return;
+      if (!hasState) return;
+      const disposition = yield* intent;
+      if (disposition !== "quit" && !STOP_HOSTS_ON_ALL_CLEAN_SHUTDOWNS) return;
       yield* Effect.tryPromise({
         try: async () => {
           const deadline = AbortSignal.timeout(4000);
@@ -203,10 +209,10 @@ const make = Effect.gen(function* () {
       }).pipe(
         Effect.tap((failures) =>
           failures > 0
-            ? Effect.logWarning("Pi Durable hosts did not acknowledge quit", { failures })
+            ? Effect.logWarning("Pi Durable hosts did not acknowledge shutdown", { failures })
             : Effect.void,
         ),
-        Effect.catch(() => Effect.logWarning("Pi Durable host discovery failed during quit")),
+        Effect.catch(() => Effect.logWarning("Pi Durable host discovery failed during shutdown")),
       );
     },
     Effect.ensuring(

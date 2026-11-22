@@ -7,6 +7,7 @@ import { ProviderInstanceId } from "@t3tools/contracts";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import {
   hostSupported,
+  isHostError,
   makeHostSupervisor,
   type HostLaunchHandle,
   type HostLaunchInput,
@@ -205,3 +206,40 @@ live("attaches to a running Linux host without preparing a scope", () =>
     );
   }).pipe(Effect.provide(NodeServices.layer)),
 );
+for (const intent of ["quit", "detach", "update"] as const) {
+  live(`stops a reachable host on clean ${intent} shutdown`, () =>
+    Effect.gen(function* () {
+      const paths = yield* makeTestPaths();
+      const executable = yield* HostProcess.ExecutablePath;
+      const fixture = yield* Effect.acquireRelease(
+        Effect.sync(() => hostFixture(executable)),
+        (child) => Effect.promise(() => child.close()),
+      );
+      const supervisor = makeHostSupervisor(paths, instanceId);
+      const controller = yield* Effect.promise(() =>
+        supervisor.startOrAttach({ enabled: true, runtime }, fixture.launch),
+      );
+      expect(controller).toBeDefined();
+
+      yield* Effect.gen(function* () {
+        const lifecycle = yield* PiDurableHostLifecycle.PiDurableHostLifecycle;
+        yield* lifecycle.shutdown(Effect.succeed(intent));
+        const found = yield* Effect.promise(() =>
+          supervisor.status().catch((cause: unknown) => {
+            if (isHostError(cause) && (cause.code === "closed" || cause.code === "unreachable"))
+              return undefined;
+            throw cause;
+          }),
+        );
+        expect(found === undefined || found.status.phase === "stopping").toBe(true);
+        expect(yield* Effect.promise(async () => fixture.childExit)).toMatchObject({ code: 0 });
+        yield* Effect.promise(() => controller!.closed);
+      }).pipe(
+        Effect.provide(PiDurableHostLifecycle.layer),
+        Effect.provideService(ProviderHost.ProviderHost, {
+          paths,
+        } as ProviderHost.ProviderHost["Service"]),
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+}

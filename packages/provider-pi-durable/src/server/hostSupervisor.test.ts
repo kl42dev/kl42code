@@ -11,6 +11,7 @@ import * as Effect from "effect/Effect";
 import { vi } from "vite-plus/test";
 
 import { makeIdleExit, IDLE_EXIT_MS } from "../host/idle.ts";
+import * as HostPaths from "../paths.ts";
 import { hostSupported, readHostRecord, resolveHostPaths } from "../paths.ts";
 import { V1_OFFER } from "../protocol/management.ts";
 import { makeJsonlPeer } from "../protocol/peer.ts";
@@ -231,6 +232,30 @@ live("refuses a stale record with a different instance even if the schema is unr
       code: "identity-mismatch",
     });
     expect(test.handles).toHaveLength(0);
+  }),
+);
+
+live("retains the spawned PID without reading discovery when a ready host exits", () =>
+  Effect.promise(async () => {
+    await using test = fixture();
+    const reportedExit = Promise.withResolvers<Awaited<HostLaunchHandle["exit"]>>();
+    const controller = await test.supervisor.startOrAttach(start, async (input) => {
+      const handle = await test.launch(input);
+      return { pid: handle.pid, exit: reportedExit.promise };
+    });
+    expect(controller).toBeDefined();
+    const child = test.handles[0]!;
+    await test.supervisor.stop(controller!.epoch);
+    const result = await child.exit;
+
+    using discovery = vi.spyOn(HostPaths, "readHostRecord");
+    reportedExit.resolve(result);
+    await reportedExit.promise;
+    await Promise.resolve();
+    expect({
+      spawnedPid: test.supervisor.lastSpawnedPid,
+      lateReads: discovery.mock.calls.length,
+    }).toEqual({ spawnedPid: child.pid, lateReads: 0 });
   }),
 );
 

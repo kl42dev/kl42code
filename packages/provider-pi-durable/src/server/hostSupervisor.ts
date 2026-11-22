@@ -131,6 +131,8 @@ async function sendStop(
 }
 
 export function makeHostSupervisor(roots: HostRootPaths, instanceId: ProviderInstanceId) {
+  let lastSpawnedPid: number | undefined;
+
   async function status(offer = V1_OFFER, signal = AbortSignal.timeout(MANAGEMENT_TIMEOUT_MS)) {
     const paths = resolveHostPaths(roots, instanceId);
     const record = readHostRecord(paths);
@@ -237,24 +239,43 @@ export function makeHostSupervisor(roots: HostRootPaths, instanceId: ProviderIns
     const published = (record: PiDurableHostRecord | undefined) =>
       record?.epoch !== previous?.epoch ? record : undefined;
     const watcher = watchHostRecord(paths, published);
+    let record = watcher.initial;
     try {
-      if (watcher.initial !== undefined) return await attachPublished(watcher.initial);
-      const earlyExit = launch({ paths: paths.roots, instanceId, runtime: input.runtime })
-        .then((handle) => handle.exit)
-        .then(({ code }) => {
-          const record = published(discoverHost(paths).record);
-          if (record !== undefined) return record;
-          if (recovering && code === HOST_BUSY_EXIT) return watcher.promise;
-          throw new HostError({
-            code: code === HOST_BUSY_EXIT ? "starting-or-busy" : "launch-failed",
-          });
-        });
-      const record = await Promise.race([watcher.promise, earlyExit]);
-      return await attachPublished(record);
+      if (record === undefined) {
+        const earlyExit = launch({ paths: paths.roots, instanceId, runtime: input.runtime }).then(
+          (handle) => {
+            lastSpawnedPid = handle.pid;
+            return handle.exit;
+          },
+        );
+        const first = await Promise.race([watcher.promise, earlyExit]);
+        if ("epoch" in first) {
+          record = first;
+        } else {
+          record = published(discoverHost(paths).record);
+          if (record === undefined) {
+            if (!recovering || first.code !== HOST_BUSY_EXIT) {
+              throw new HostError({
+                code: first.code === HOST_BUSY_EXIT ? "starting-or-busy" : "launch-failed",
+              });
+            }
+            record = await watcher.promise;
+          }
+        }
+      }
     } finally {
       watcher.close();
     }
+    return attachPublished(record);
   }
 
-  return { status, stop, startOrAttach, attachExisting };
+  return {
+    status,
+    stop,
+    startOrAttach,
+    attachExisting,
+    get lastSpawnedPid() {
+      return lastSpawnedPid;
+    },
+  };
 }
