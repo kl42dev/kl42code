@@ -163,22 +163,28 @@ const harness = Effect.fnUntraced(function* (
     preview: inspection([manifest]),
     portable: new Set([source, destination]),
     duringImport: () => {},
+    beforeExport: Effect.void,
     readToken: (accountId: string) => Promise.resolve(`token-${accountId}`),
   };
   function fake<W extends { environmentId: EnvironmentId; input: unknown }, A, E, Extra>(
     command: AtomCommand<W, A, E> & Extra,
     result: () => AtomCommandResult<A, E>,
+    before = () => Effect.void,
   ): AtomCommand<W, A, E> & Extra {
     return {
       ...command,
       run: (_, input) =>
-        Effect.suspend(() => {
-          commandCalls.push({ method: command.label, ...input });
-          const outcome = result();
-          return outcome._tag === "Success"
-            ? Effect.succeed(outcome.value)
-            : Effect.failCause(outcome.cause);
-        }),
+        Effect.suspend(before).pipe(
+          Effect.andThen(
+            Effect.suspend(() => {
+              commandCalls.push({ method: command.label, ...input });
+              const outcome = result();
+              return outcome._tag === "Success"
+                ? Effect.succeed(outcome.value)
+                : Effect.failCause(outcome.cause);
+            }),
+          ),
+        ),
     };
   }
   let ids = 0;
@@ -190,7 +196,11 @@ const harness = Effect.fnUntraced(function* (
       newProjectId: () => `00000000-0000-4000-8000-00000000000${(ids += 1)}`,
       commands: {
         previewExport: fake(commands.previewExport, () => AsyncResult.success(behavior.preview)),
-        exportRevision: fake(commands.exportRevision, () => AsyncResult.success(behavior.exported)),
+        exportRevision: fake(
+          commands.exportRevision,
+          () => AsyncResult.success(behavior.exported),
+          () => behavior.beforeExport,
+        ),
         importRevision: fake(commands.importRevision, () => {
           behavior.duringImport();
           return AsyncResult.success({ ...inspection([manifest]), repairedFileCount: 0 });
@@ -208,9 +218,18 @@ const harness = Effect.fnUntraced(function* (
     };
     registry.set(managedRelaySessionAtom, session);
   };
-  // Keeps the session subscription attached, as a mounted component would.
-  workflow.subscribe(() => {});
-  return { workflow, makeWorkflow, registry, requests, commandCalls, behavior, signIn };
+  const unsubscribe = workflow.subscribe(() => {});
+  yield* Effect.addFinalizer(() => Effect.sync(unsubscribe));
+  return {
+    workflow,
+    makeWorkflow,
+    registry,
+    requests,
+    commandCalls,
+    behavior,
+    signIn,
+    unsubscribe,
+  };
 });
 
 const readyRoutes = {
@@ -712,6 +731,67 @@ describe("createConnectRegistryWorkflow", () => {
         yield* Effect.promise(() => workflow.confirmPublish(stale.scopeVersion, stale.publish!));
         expect(requests.length).toBe(before);
         expect(commandCalls.map((call) => call.method)).toEqual(["library:previewExport"]);
+      }),
+    ),
+  );
+
+  it.effect("reloads Private when the same account signs back in with every panel closed", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { workflow, makeWorkflow, registry, requests, signIn, unsubscribe } =
+          yield* harness(teamRoutes);
+        signIn("account-1");
+        yield* Effect.promise(() => workflow.ensureLoaded(workflow.getSnapshot().scopeVersion));
+        yield* Effect.promise(() =>
+          workflow.selectSpace(workflow.getSnapshot().scopeVersion, "team"),
+        );
+        const before = requests.length;
+
+        unsubscribe();
+        registry.set(managedRelaySessionAtom, null);
+        signIn("account-1");
+        const reopened = makeWorkflow();
+        yield* Effect.promise(() => reopened.ensureLoaded(reopened.getSnapshot().scopeVersion));
+
+        expect(reopened.getSnapshot().space).toBe("private");
+        expect(requests.slice(before).map(({ route, space }) => [route, space])).toEqual([
+          ["GET /v1/registry", undefined],
+          ["GET /v1/registry/packages", undefined],
+          ["GET /v1/registry/projects", undefined],
+        ]);
+      }),
+    ),
+  );
+
+  it.effect("drops an undispatched publish after a same-account sign-in while unmounted", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const exportStarted = Promise.withResolvers<void>();
+        const finishExport = Promise.withResolvers<void>();
+        const { workflow, registry, requests, signIn, unsubscribe, behavior } = yield* harness({
+          ...readyRoutes,
+          [`POST ${publishRoute}`]: () => json(200, { revision: summary, created: true }),
+        });
+        signIn("account-1");
+        yield* Effect.promise(() => workflow.ensureLoaded(workflow.getSnapshot().scopeVersion));
+        const { scopeVersion } = workflow.getSnapshot();
+        yield* Effect.promise(() =>
+          workflow.previewPublish(scopeVersion, { environmentId: source, packageId, revisionId }),
+        );
+        behavior.beforeExport = Effect.promise(() => {
+          exportStarted.resolve();
+          return finishExport.promise;
+        });
+
+        const confirming = workflow.confirmPublish(scopeVersion, workflow.getSnapshot().publish!);
+        yield* Effect.promise(() => exportStarted.promise);
+        unsubscribe();
+        registry.set(managedRelaySessionAtom, null);
+        signIn("account-1");
+        finishExport.resolve();
+        yield* Effect.promise(() => confirming);
+
+        expect(requests.some(({ route }) => route === `POST ${publishRoute}`)).toBe(false);
       }),
     ),
   );

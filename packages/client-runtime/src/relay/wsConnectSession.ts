@@ -121,7 +121,11 @@ export function createWsConnectSessionController({
   readonly storage?: WsConnectSessionStorage | undefined;
 }) {
   const client = createWsConnectAuthClient(origin, fetch);
-  let active: { readonly token: string; readonly expiresAtMillis: number } | null = null;
+  let active: {
+    readonly token: string;
+    readonly expiresAtMillis: number;
+    readonly lifetime: symbol;
+  } | null = null;
   let revision = 0;
   let rejectedDuringChange = false;
   let expiry: Fiber.Fiber<void> | undefined;
@@ -213,7 +217,8 @@ export function createWsConnectSessionController({
     if (expiresAtMillis <= now) throw new WsConnectRequestError({ status: 401 });
 
     const changedToken = token !== active?.token;
-    active = { token, expiresAtMillis };
+    const lifetime = active?.lifetime ?? Symbol();
+    active = { token, expiresAtMillis, lifetime };
     canRestore = false;
     if (changedToken) rejectedDuringChange = false;
     if (changedToken || previousAccount?.role !== account.role) {
@@ -223,6 +228,7 @@ export function createWsConnectSessionController({
         accountId: account.userId,
         registryOrigin: origin,
         registryRole: account.role,
+        registryLifetime: lifetime,
         readAccessToken: () =>
           Clock.currentTimeMillis.pipe(
             Effect.map((now) => {

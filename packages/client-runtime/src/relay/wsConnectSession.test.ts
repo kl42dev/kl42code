@@ -138,6 +138,13 @@ describe("WS Connect account session", () => {
         );
         expect(state()).toMatchObject({ notice: "passwordChanged", account: admin, error: null });
         const next = relaySession();
+        expect(previous).toMatchObject({
+          kind: "ws-connect",
+          registryLifetime: expect.any(Symbol),
+        });
+        if (previous?.kind === "ws-connect") {
+          expect(next).toMatchObject({ registryLifetime: previous.registryLifetime });
+        }
         expect(
           yield* next?.kind === "ws-connect" ? next.readAccessToken() : Effect.succeed(null),
         ).toBe(secondToken);

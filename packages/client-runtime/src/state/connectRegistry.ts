@@ -446,6 +446,7 @@ interface RegistryAccount {
   readonly id: string;
   readonly origin: string | null;
   readonly teamAdmin: boolean;
+  readonly lifetime: ManagedRelaySession | symbol;
 }
 
 interface RegistrySelection {
@@ -455,12 +456,15 @@ interface RegistrySelection {
   readonly teamAvailable: boolean;
 }
 
-function accountIdentityKey(account: RegistryAccount): string {
-  return JSON.stringify([account.id, account.origin ?? ""]);
-}
-
 function sameAccountIdentity(left: RegistryAccount | null, right: RegistryAccount | null): boolean {
-  return left !== null && right !== null && left.id === right.id && left.origin === right.origin;
+  return (
+    left === right ||
+    (left !== null &&
+      right !== null &&
+      left.id === right.id &&
+      left.origin === right.origin &&
+      left.lifetime === right.lifetime)
+  );
 }
 
 export function connectRegistryStoreKey(key: ConnectRegistryStoreKey): string {
@@ -484,6 +488,7 @@ const registryAccountAtom = Atom.make((get): RegistryAccount | null => {
       id: session.accountId,
       origin: session.registryOrigin ?? null,
       teamAdmin: session.registryRole === "admin",
+      lifetime: (session.kind === "ws-connect" ? session.registryLifetime : undefined) ?? session,
     }
   );
 }).pipe(Atom.keepAlive);
@@ -497,23 +502,23 @@ const registrySelectionAtom = Atom.make((get): RegistrySelection => {
   return { account, origin: account?.origin ?? null, space: "private", teamAvailable: false };
 }).pipe(Atom.keepAlive);
 
-const registryWritesAtom = Atom.make<ReadonlyMap<string, number>>(new Map()).pipe(Atom.keepAlive);
+const registryWritesAtom = Atom.make<ReadonlyMap<RegistryAccount["lifetime"], number>>(
+  new Map(),
+).pipe(Atom.keepAlive);
 
 export const registrySpaceLockedAtom = Atom.make((get) => {
   const account = get(registryAccountAtom);
-  return account !== null && get(registryWritesAtom).has(accountIdentityKey(account));
+  return account !== null && get(registryWritesAtom).has(account.lifetime);
 });
 
-function emptySpaceSnapshot(): ConnectRegistrySpaceSnapshot {
-  return {
-    availability: { status: "unknown" },
-    refreshing: false,
-    refreshError: null,
-    packages: null,
-    revisions: null,
-    projects: null,
-  };
-}
+const emptySpaceSnapshot: ConnectRegistrySpaceSnapshot = {
+  availability: { status: "unknown" },
+  refreshing: false,
+  refreshError: null,
+  packages: null,
+  revisions: null,
+  projects: null,
+};
 
 interface InFlightSpaceLoad {
   promise: Promise<void>;
@@ -523,7 +528,6 @@ interface InFlightSpaceLoad {
 
 interface SpaceSlot {
   readonly key: string;
-  readonly accountIdentity: string;
   readonly spaceKey: ConnectRegistrySpaceKey;
   generation: number;
   snapshot: ConnectRegistrySpaceSnapshot;
@@ -556,12 +560,20 @@ const ORIGIN_CHANGED = Symbol("connect-registry-origin-changed");
  */
 class ConnectRegistrySharedStore {
   private readonly registry: AtomRegistry.AtomRegistry;
-  private accountIdentity: string | null = null;
+  private account: RegistryAccount | null = null;
   private readonly entries = new Map<string, SpaceSlot>();
   private readonly listeners = new Set<() => void>();
 
   constructor(registry: AtomRegistry.AtomRegistry) {
     this.registry = registry;
+    // The account can change while every registry panel is closed.
+    registry.subscribe(
+      registryAccountAtom,
+      (account) => {
+        if (this.syncAccount(account)) this.emit();
+      },
+      { immediate: true },
+    );
   }
 
   private emit() {
@@ -576,9 +588,8 @@ class ConnectRegistrySharedStore {
   }
 
   syncAccount(account: RegistryAccount | null): boolean {
-    const nextIdentity = account ? accountIdentityKey(account) : null;
-    if (nextIdentity === this.accountIdentity) return false;
-    this.accountIdentity = nextIdentity;
+    if (sameAccountIdentity(this.account, account)) return false;
+    this.account = account;
     this.invalidateAll();
     return true;
   }
@@ -607,10 +618,9 @@ class ConnectRegistrySharedStore {
     if (!slot) {
       slot = {
         key,
-        accountIdentity: accountIdentityKey(account),
         spaceKey,
         generation: 0,
-        snapshot: emptySpaceSnapshot(),
+        snapshot: emptySpaceSnapshot,
         inFlight: null,
       };
       this.entries.set(key, slot);
@@ -623,7 +633,7 @@ class ConnectRegistrySharedStore {
     spaceKey: ConnectRegistrySpaceKey,
   ): ConnectRegistrySpaceSnapshot {
     this.syncAccount(account);
-    if (!account) return emptySpaceSnapshot();
+    if (!account) return emptySpaceSnapshot;
     return this.getOrCreateSlot(account, spaceKey).snapshot;
   }
 
@@ -632,11 +642,7 @@ class ConnectRegistrySharedStore {
   }
 
   private isSlotCurrent(slot: SpaceSlot, generation: number): boolean {
-    return (
-      this.accountIdentity === slot.accountIdentity &&
-      this.entries.get(slot.key) === slot &&
-      slot.generation === generation
-    );
+    return this.entries.get(slot.key) === slot && slot.generation === generation;
   }
 
   private updateSlot(
@@ -671,7 +677,7 @@ class ConnectRegistrySharedStore {
     slot.generation += 1;
     slot.inFlight = null;
     slot.snapshot = {
-      ...emptySpaceSnapshot(),
+      ...emptySpaceSnapshot,
       availability: { status },
       refreshError: failure,
     };
@@ -802,12 +808,12 @@ class ConnectRegistrySharedStore {
           if (lostTeamSpace) {
             slot.generation += 1;
             slot.inFlight = null;
-            slot.snapshot = emptySpaceSnapshot();
+            slot.snapshot = emptySpaceSnapshot;
             const privateSlot = this.getOrCreateSlot(account, "private");
             privateSlot.generation += 1;
             privateSlot.inFlight = null;
             privateSlot.snapshot = {
-              ...emptySpaceSnapshot(),
+              ...emptySpaceSnapshot,
               availability: { status: "ready", capabilities },
               refreshError: { kind: "team-unavailable" },
             };
@@ -1099,7 +1105,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
       updatePanel({ error: { kind: "signed-out" } });
       return;
     }
-    const ownerKey = accountIdentityKey(owner);
+    const ownerKey = owner.lifetime;
     let writeStarted = false;
     const changeWriteCount = (delta: 1 | -1) => {
       const writes = new Map(registry.get(registryWritesAtom));

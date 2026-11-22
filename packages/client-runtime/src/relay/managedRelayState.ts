@@ -38,6 +38,7 @@ interface WsConnectManagedRelaySession {
   readonly accountId: string;
   readonly registryOrigin?: string;
   readonly registryRole?: WsConnectAccount["role"];
+  readonly registryLifetime?: symbol;
   readonly readAccessToken: () => Effect.Effect<string | null>;
   readonly onUnauthorized: (token: string) => void;
 }
