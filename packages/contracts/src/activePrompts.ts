@@ -47,8 +47,13 @@ export function activePromptSkillSlug(name: string): string | null {
 /** Where T3 creates a new skill that the provider then discovers, relative to the project or home. */
 export interface ActivePromptSkillCreationRoots {
   readonly project: string;
-  /** Under the home folder; Claude's follows a configured config directory instead. */
+  /** Under the home folder, unless `claudeConfig`. */
   readonly user: string;
+  /**
+   * The personal root is `skills` in the Claude config folder (`homePath`, else
+   * `CLAUDE_CONFIG_DIR`, else `~/.claude`), as Claude skill discovery reads it.
+   */
+  readonly claudeConfig: boolean;
 }
 
 /**
@@ -59,16 +64,21 @@ export function activePromptSkillCreationRoots(
   driver: string | undefined,
 ): ActivePromptSkillCreationRoots | null {
   switch (driver) {
+    // Every driver that discovers skills with Claude's discovery belongs here.
     case "claudeAgent":
-      return { project: ".claude/skills", user: ".claude/skills" };
+      return { project: ".claude/skills", user: ".claude/skills", claudeConfig: true };
     case "antigravity":
-      return { project: ".agents/skills", user: ".gemini/config/skills" };
+      return { project: ".agents/skills", user: ".gemini/config/skills", claudeConfig: false };
     case "opencode":
-      return { project: ".opencode/skills", user: ".config/opencode/skills" };
+      return {
+        project: ".opencode/skills",
+        user: ".config/opencode/skills",
+        claudeConfig: false,
+      };
     case "codex":
     case "cursor":
     case "fx":
-      return { project: ".agents/skills", user: ".agents/skills" };
+      return { project: ".agents/skills", user: ".agents/skills", claudeConfig: false };
     default:
       return null;
   }

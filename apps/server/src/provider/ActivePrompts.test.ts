@@ -729,6 +729,77 @@ it.layer(NodeServices.layer)("ActivePrompts.forThread", (it) => {
     }),
   );
 
+  it.effect("creates and edits personal Claude skills in the configured Claude folder", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const home = yield* fs.makeTempDirectoryScoped({ prefix: "t3-active-prompts-home-" });
+      // A custom Claude home outside the home folder, as `homePath` sets it.
+      const claudeHome = yield* fs.makeTempDirectoryScoped({ prefix: "t3-active-prompts-claude-" });
+      const existing = yield* writeSkill(path.join(claudeHome, "skills"), "mine", "Mine.");
+      // Discovery reads `<Claude home>/skills/<folder>/SKILL.md`.
+      const discovered = fs.readDirectory(path.join(claudeHome, "skills")).pipe(
+        Effect.orElseSucceed(() => []),
+        Effect.map((names) =>
+          names.map((name): ServerProviderSkill => ({
+            name,
+            path: path.join(claudeHome, "skills", name, "SKILL.md"),
+            scope: "user",
+            enabled: true,
+          })),
+        ),
+      );
+      const layer = ActivePrompts.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            ServerSettings.layerTest({
+              activePromptsEnabled: true,
+              providerInstances: {
+                [instanceId]: {
+                  driver: ProviderDriverKind.make("claudeAgent"),
+                  config: { homePath: claudeHome },
+                },
+              },
+            }),
+            Layer.succeed(HostProcess.HomeDirectory, home),
+            Layer.mock(ProviderRegistry)({
+              getProviders: discovered.pipe(Effect.map((skills) => [makeProvider({ skills })])),
+              refreshInstance: () =>
+                discovered.pipe(Effect.map((skills) => [makeProvider({ skills })])),
+            }),
+            layerUnusedStores,
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* ActivePrompts.ActivePrompts;
+        const read = yield* service.readSkill({ instanceId, cwd: null, skillName: "mine" });
+        assert.isTrue(read.editable);
+        yield* service.writeSkill({
+          instanceId,
+          cwd: null,
+          skillName: "mine",
+          expectedRevision: read.revision!,
+          content: "Mine, edited.",
+        });
+        assert.equal(yield* fs.readFileString(existing.file), "Mine, edited.");
+        const created = yield* service.createSkill({
+          instanceId,
+          cwd: null,
+          scope: "user",
+          name: "Personal Rule",
+          body: "Be brief.",
+        });
+        assert.equal(
+          created.filePath,
+          path.join(claudeHome, "skills", "personal-rule", "SKILL.md"),
+        );
+        assert.isTrue(created.discovered);
+        assert.isFalse(yield* fs.exists(path.join(home, ".claude")));
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
   it.effect("never changes an unrelated file a project skill links to", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

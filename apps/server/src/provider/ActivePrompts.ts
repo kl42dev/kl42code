@@ -23,7 +23,7 @@ import {
   type ServerProviderSkill,
   type ThreadId,
 } from "@t3tools/contracts";
-import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
+import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import {
   renderActivePromptsBlock,
   type ResolvedActivePrompt,
@@ -46,6 +46,7 @@ import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { isWithinRoot, KnownWorkspaces } from "../workspace/KnownWorkspaces.ts";
+import { resolveClaudeConfigDirPath } from "./Drivers/ClaudeSkills.ts";
 import { ProviderRegistry } from "./ProviderRegistry.ts";
 
 interface ActivePromptsTurnInput {
@@ -309,29 +310,40 @@ export const layer = Layer.effect(
       },
     );
 
+    // The same folder Claude skill discovery reads for this instance.
     const claudeConfigDirectory = Effect.fn("ActivePrompts.claudeConfigDirectory")(function* (
       instanceId: ProviderInstanceId,
-      home: string,
+      cwd: string | null,
     ) {
-      const resolvedSettings = yield* currentSettings;
-      const instanceConfig = resolvedSettings.providerInstances[instanceId]?.config as
-        | { readonly configDir?: string }
-        | undefined;
-      return typeof instanceConfig?.configDir === "string" && instanceConfig.configDir.trim() !== ""
-        ? expandHomePath(instanceConfig.configDir.trim(), home)
-        : path.join(home, ".claude");
+      const instance = (yield* currentSettings).providerInstances[instanceId];
+      const homePath = (instance?.config as { readonly homePath?: unknown } | undefined)?.homePath;
+      const environment = yield* mergeProviderInstanceEnvironment(
+        instance?.environment,
+        process.env,
+      );
+      return yield* resolveClaudeConfigDirPath(
+        { homePath: typeof homePath === "string" ? homePath : "" },
+        environment,
+        cwd ?? undefined,
+      ).pipe(Effect.provideService(Path.Path, path));
     });
 
     // Folders whose skill files T3 may change: the selected registered project and personal ones.
     const trustedRoots = Effect.fn("ActivePrompts.trustedRoots")(function* (input: {
       readonly instanceId: ProviderInstanceId;
+      readonly cwd: string | null;
       readonly workspace: { readonly lexical: string; readonly real: string } | null;
     }) {
       const roots: Array<{ readonly lexical: string; readonly real: string }> = [];
       if (input.workspace !== null) roots.push(input.workspace);
       if (Option.isSome(homeDirectory)) {
         const home = homeDirectory.value;
-        for (const candidate of [home, yield* claudeConfigDirectory(input.instanceId, home)]) {
+        const provider = yield* providerFor(input.instanceId, input.cwd);
+        const claudeConfig =
+          activePromptSkillCreationRoots(provider?.driver)?.claudeConfig === true
+            ? [yield* claudeConfigDirectory(input.instanceId, input.workspace?.lexical ?? null)]
+            : [];
+        for (const candidate of [home, ...claudeConfig]) {
           const real = yield* realPathOrNull(candidate);
           if (real !== null) roots.push({ lexical: path.resolve(candidate), real });
         }
@@ -512,7 +524,11 @@ export const layer = Layer.effect(
               }),
           ),
         );
-        const roots = yield* trustedRoots({ instanceId: input.instanceId, workspace });
+        const roots = yield* trustedRoots({
+          instanceId: input.instanceId,
+          cwd: input.cwd,
+          workspace,
+        });
         const refusal = yield* changeRefusal({ real: located.real, scope: skill.scope, roots });
         if (refusal !== undefined) {
           return yield* new ActivePromptSkillError({
@@ -543,7 +559,7 @@ export const layer = Layer.effect(
       const refusal = yield* changeRefusal({
         real: file.real,
         scope: skill.scope,
-        roots: yield* trustedRoots({ instanceId: input.instanceId, workspace }),
+        roots: yield* trustedRoots({ instanceId: input.instanceId, cwd: input.cwd, workspace }),
       });
       const editable = refusal === undefined && file.revision !== undefined;
       return {
@@ -666,10 +682,9 @@ export const layer = Layer.effect(
           });
         }
         const home = homeDirectory.value;
-        const base =
-          provider?.driver === "claudeAgent"
-            ? yield* claudeConfigDirectory(input.instanceId, home)
-            : home;
+        const base = creationRoots.claudeConfig
+          ? yield* claudeConfigDirectory(input.instanceId, workspace?.lexical ?? null)
+          : home;
         const realBase = yield* realPathOrNull(base);
         if (realBase === null) {
           return yield* new ActivePromptSkillError({
@@ -678,10 +693,9 @@ export const layer = Layer.effect(
           });
         }
         root = { lexical: path.resolve(base), real: realBase };
-        skillsDirectory =
-          provider?.driver === "claudeAgent"
-            ? path.join(base, "skills")
-            : path.join(home, creationRoots.user);
+        skillsDirectory = creationRoots.claudeConfig
+          ? path.join(base, "skills")
+          : path.join(home, creationRoots.user);
       }
       const targetDirectory = path.join(skillsDirectory, name);
       const targetFile = path.join(targetDirectory, "SKILL.md");
