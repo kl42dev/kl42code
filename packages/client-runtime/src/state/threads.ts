@@ -37,7 +37,7 @@ import * as ManagedRelay from "../relay/managedRelay.ts";
 import {
   isAuthorizationFailure,
   request,
-  subscribeDynamic,
+  subscribeDynamicWithInput,
   subscriptionRetryDelay,
 } from "../rpc/client.ts";
 import { parseThreadKey, threadKey } from "./entities.ts";
@@ -572,7 +572,14 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
     { kind: "event" | "unknown-event" }
   >;
   // Per-batch streaming spans add trace volume without a useful timing boundary.
-  const applyEventsLocked = Effect.fnUntraced(function* (items: ReadonlyArray<SequencedItem>) {
+  const applyEventsLocked = Effect.fnUntraced(function* (
+    items: ReadonlyArray<SequencedItem>,
+    marker?: Extract<OrchestrationV2ThreadStreamItem, { kind: "synchronized" }>,
+  ) {
+    if (marker !== undefined) {
+      yield* Ref.set(awaitingCompletion, false);
+      yield* Ref.set(currentSocketSynchronized, true);
+    }
     const appliedSequence = yield* SubscriptionRef.get(lastSequence);
     let sequence = appliedSequence;
     const fresh: EventItem[] = [];
@@ -592,9 +599,8 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
         }),
       );
     }
-    if (sequence === appliedSequence) return;
-    yield* SubscriptionRef.set(lastSequence, sequence);
-    if (fresh.length === 0) return;
+    if (sequence !== appliedSequence) yield* SubscriptionRef.set(lastSequence, sequence);
+    if (fresh.length === 0 && marker === undefined) return;
 
     const waiting = yield* Ref.get(awaitingCompletion);
     const synced = yield* Ref.get(currentSocketSynchronized);
@@ -668,9 +674,10 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
 
     const appliedThreadRowSequence = yield* Ref.get(lastThreadRowSequence);
     let nextThreadRowSequence = appliedThreadRowSequence;
-    const result = yield* SubscriptionRef.modify(
+    const result = yield* SubscriptionRef.modifySome(
       state,
-      (current): readonly [EventApplyResult, EnvironmentThreadState] => {
+      (initial): readonly [EventApplyResult, Option.Option<EnvironmentThreadState>] => {
+        let current = initial;
         let result: EventApplyResult = { _tag: "noop" };
         let rowSequence = appliedThreadRowSequence;
         for (const item of fresh) {
@@ -685,13 +692,34 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
           if (applied._tag === "delete") break;
         }
         nextThreadRowSequence = rowSequence;
-        // A batch that changed nothing keeps its state object, so readers do not re-render.
-        return [
-          result,
-          result._tag === "noop"
-            ? current
-            : { ...current, sequence, threadRowSequence: rowSequence },
-        ];
+        if (result._tag !== "noop") {
+          current = { ...current, sequence, threadRowSequence: rowSequence };
+        }
+        if (
+          marker !== undefined &&
+          result._tag !== "delete" &&
+          current.status !== "deleted" &&
+          Option.isSome(current.data) &&
+          Option.isNone(current.error)
+        ) {
+          const existing = current.data.value;
+          const projection = applyEffectiveContextPolicyUpdate(
+            existing,
+            marker.contextPolicyUpdate,
+          );
+          if (projection !== existing) {
+            result = { _tag: "applied", projection, history: current.history };
+          }
+          if (projection !== existing || current.status !== "live" || !current.synchronized) {
+            current = {
+              ...current,
+              data: Option.some(projection),
+              status: "live",
+              synchronized: true,
+            };
+          }
+        }
+        return [result, current === initial ? Option.none() : Option.some(current)];
       },
     );
     if (nextThreadRowSequence !== appliedThreadRowSequence) {
@@ -716,46 +744,8 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
   });
 
   const applyItemLocked = Effect.fn("EnvironmentThreadState.applyItemLocked")(function* (
-    item: OrchestrationV2ThreadStreamItem,
+    item: Exclude<OrchestrationV2ThreadStreamItem, { kind: "synchronized" }>,
   ) {
-    if (item.kind === "synchronized") {
-      yield* Ref.set(awaitingCompletion, false);
-      yield* Ref.set(currentSocketSynchronized, true);
-      const refreshed = yield* SubscriptionRef.modify(state, (current) => {
-        if (
-          Option.isNone(current.data) ||
-          current.status === "deleted" ||
-          Option.isSome(current.error)
-        ) {
-          return [null, current] as const;
-        }
-        const existing = current.data.value;
-        const projection = applyEffectiveContextPolicyUpdate(existing, item.contextPolicyUpdate);
-        return [
-          projection === existing ? null : { projection, history: current.history },
-          current.status === "live" && current.synchronized === true && projection === existing
-            ? current
-            : {
-                ...current,
-                status: "live" as const,
-                synchronized: true,
-                data: Option.some(projection),
-              },
-        ] as const;
-      });
-      if (refreshed !== null && shouldPersistThread(refreshed.projection, refreshed.history)) {
-        yield* queuePersist(
-          snapshotToPersist(
-            yield* SubscriptionRef.get(lastSequence),
-            refreshed.projection,
-            refreshed.history,
-            yield* Ref.get(acceptsBoundedSocketSnapshots),
-          ),
-        );
-      }
-      return;
-    }
-
     if (item.kind === "snapshot") {
       yield* Ref.set(forceSnapshot, false);
       yield* SubscriptionRef.set(lastSequence, item.snapshotSequence);
@@ -785,12 +775,41 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
     yield* applyEventsLocked([item]);
   });
 
+  // Items held until the completion marker apply together, so a replay-only resume renders once.
+  // A new attempt drops the previous attempt's held and late items (unapplied, so its cursor
+  // replays them). Both run under applyLock: each batch lands wholly before or after an attempt.
+  let attempt: unknown;
+  let catchUp: OrchestrationV2ThreadStreamItem[] = [];
+  const startAttempt = applyLock.withPermits(1)(
+    Effect.sync(() => {
+      attempt = undefined;
+      catchUp = [];
+    }),
+  );
   // Keep this per-batch streaming path untraced for the same reason as applyEventsLocked.
-  const applyItems = Effect.fnUntraced(function* (
-    items: ReadonlyArray<OrchestrationV2ThreadStreamItem>,
+  const receiveItems = Effect.fnUntraced(function* (
+    received: ReadonlyArray<readonly [input: unknown, item: OrchestrationV2ThreadStreamItem]>,
   ) {
     yield* applyLock.withPermits(1)(
       Effect.gen(function* () {
+        let completes = false;
+        for (const [input, item] of received) {
+          if (input !== attempt) continue;
+          catchUp.push(item);
+          if (item.kind === "synchronized") completes = true;
+        }
+        if (catchUp.length === 0) return;
+        if (!completes && (yield* Ref.get(awaitingCompletion))) {
+          // A warm resume keeps its "live" status until it learns it is behind.
+          yield* SubscriptionRef.updateSome(state, (current) =>
+            current.status === "live"
+              ? Option.some({ ...current, status: "synchronizing" as const })
+              : Option.none(),
+          );
+          return;
+        }
+        const items = catchUp;
+        catchUp = [];
         let events: SequencedItem[] = [];
         for (const item of items) {
           if (
@@ -800,9 +819,9 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
             events.push(item);
             continue;
           }
-          yield* applyEventsLocked(events);
+          yield* applyEventsLocked(events, item.kind === "synchronized" ? item : undefined);
           events = [];
-          yield* applyItemLocked(item);
+          if (item.kind !== "synchronized") yield* applyItemLocked(item);
         }
         yield* applyEventsLocked(events);
         yield* remember;
@@ -1122,9 +1141,10 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
     never,
     EnvironmentSupervisor.EnvironmentSupervisor
   > =>
-    subscribeDynamic(
+    subscribeDynamicWithInput(
       ORCHESTRATION_V2_WS_METHODS.subscribeThread,
       Effect.fn("EnvironmentThreadState.makeSubscribeInput")(function* (session) {
+        yield* startAttempt;
         let current = yield* SubscriptionRef.get(state);
         // A delete event already cleared this thread. Park without opening the socket.
         if (current.status === "deleted" && httpMisses === 0) {
@@ -1215,7 +1235,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
         yield* Ref.set(resuming, canResume);
         const acceptBoundedSnapshot = yield* Ref.get(acceptsBoundedSocketSnapshots);
 
-        return {
+        const input = {
           threadId,
           ...(canResume ? { afterSequence: sequence } : {}),
           requestCompletionMarker: true as const,
@@ -1229,6 +1249,8 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
             : {}),
           acceptDedupedBodies: true as const,
         };
+        attempt = input;
+        return input;
       }),
       {
         // A socket-only open that fails retries over HTTP, which tells a
@@ -1257,7 +1279,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
       },
     ).pipe(
       Stream.runForEachArray((items) =>
-        applyItems(items).pipe(
+        receiveItems(items).pipe(
           Effect.andThen(
             Effect.sync(() => {
               defectRetries = 0;
