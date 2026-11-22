@@ -2132,6 +2132,133 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
     }),
   );
 
+  it.effect("skips stalled foreign reads once an own read uses 1500 ms of the pull deadline", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-active-prompts-pull-cap-" });
+      const cwd = path.join(root, "repo");
+      const slow = yield* writeSkill(path.join(root, "home/.agents/skills"), "slow", "Slow.");
+      const slowReal = yield* fs.realPath(slow.file);
+      const fixture = registryFixture({
+        discovering: ["omp", "cursor"],
+        providers: [
+          withSnapshot(providerOf("omp", {}), cwd, [
+            { name: "own", path: "omp:skill:own", enabled: true },
+          ]),
+          withSnapshot(providerOf("cursor", {}), cwd, [
+            { name: "slow", path: slow.file, enabled: true },
+          ]),
+        ],
+        onScan: (id) => (id === "omp" ? Effect.sleep("1500 millis") : undefined),
+        thread: {
+          id: threadId,
+          projectId,
+          worktreePath: cwd,
+          activePromptSkills: ["own", "slow"],
+        },
+      });
+      const stalling = Layer.succeed(FileSystem.FileSystem, {
+        ...fs,
+        stream: (file, options) =>
+          file === slowReal ? Stream.unwrap(Effect.never) : fs.stream(file, options),
+      });
+      yield* Effect.gen(function* () {
+        const service = yield* ActivePrompts.ActivePrompts;
+        const pull = yield* Effect.forkChild(
+          service.forThread({ threadId, instanceId: ProviderInstanceId.make("omp") }),
+        );
+        const client = yield* Effect.forkChild(
+          Effect.race(
+            Fiber.join(pull),
+            Effect.sleep("2 seconds").pipe(Effect.as("pull timed out" as const)),
+          ),
+        );
+        yield* TestClock.adjust("1500 millis");
+        yield* TestClock.adjust("500 millis");
+        assert.deepEqual(yield* Fiber.join(client), ["own"]);
+      }).pipe(Effect.provide(layerFixture(fixture, stalling)));
+    }),
+  );
+
+  it.effect(
+    "warms a cold pull-only provider once in the background on a pinned turn, never for warm or unpinned",
+    () =>
+      Effect.gen(function* () {
+        const cwd = "/repo";
+        const releaseWarm = yield* Deferred.make<void>();
+        const warmDone = yield* Deferred.make<void>();
+        const omp = ProviderInstanceId.make("omp");
+        const pi = ProviderInstanceId.make("pi");
+        const fixture = registryFixture({
+          discovering: ["omp", "pi"],
+          providers: [
+            // Cold: holds no workspace snapshot for cwd yet.
+            providerOf("omp", {}),
+            // Warm: already holds a workspace snapshot for cwd.
+            withSnapshot(providerOf("pi", {}), cwd, [
+              { name: "own", path: "pi:skill:own", enabled: true },
+            ]),
+          ],
+          onScan: (id) =>
+            id === "omp"
+              ? Deferred.await(releaseWarm).pipe(
+                  Effect.tap(() =>
+                    Effect.sync(() => {
+                      fixture.providers = fixture.providers.map((provider) =>
+                        provider.instanceId === omp
+                          ? withSnapshot(provider, cwd, [
+                              { name: "own", path: "omp:skill:own", enabled: true },
+                            ])
+                          : provider,
+                      );
+                    }),
+                  ),
+                  Effect.tap(() => Deferred.succeed(warmDone, undefined)),
+                )
+              : undefined,
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* ActivePrompts.ActivePrompts;
+          const turn = (pins: ReadonlyArray<string> | undefined, id: ProviderInstanceId) =>
+            service.forTurn({
+              appThread: {
+                id: threadId,
+                ...(pins === undefined ? {} : { activePromptSkills: pins }),
+              },
+              instanceId: id,
+              cwd,
+              conversationHasEarlierTurns: false,
+            });
+
+          // No pins: starts nothing even for a cold pull-only provider.
+          assert.isUndefined(yield* turn(undefined, omp));
+          assert.lengthOf(fixture.scans, 0);
+
+          // Warm pull-only provider: starts nothing.
+          assert.isUndefined(yield* turn(["own"], pi));
+          assert.lengthOf(fixture.scans, 0);
+
+          // Cold pull-only provider with pins: starts background warm-up without waiting or returning a block.
+          assert.isUndefined(yield* turn(["own"], omp));
+          assert.deepEqual(
+            fixture.scans.map((scan) => scan.instanceId),
+            ["omp"],
+          );
+
+          // A second turn while warm-up is in flight does not start a second refresh.
+          assert.isUndefined(yield* turn(["own"], omp));
+          assert.lengthOf(fixture.scans, 1);
+
+          // Once warm, subsequent turns do not start another refresh.
+          yield* Deferred.succeed(releaseWarm, undefined);
+          yield* Deferred.await(warmDone);
+          assert.isUndefined(yield* turn(["own"], omp));
+          assert.lengthOf(fixture.scans, 1);
+        }).pipe(Effect.provide(layerFixture(fixture)));
+      }),
+  );
+
   it.effect(
     "keeps foreign lookup off the turn unless a pin is absent, and scans at most once",
     () =>

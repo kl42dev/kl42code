@@ -71,6 +71,8 @@ const CATALOG_SCAN_WAIT = Duration.seconds(4);
  * reads together. The extension's whole pull gives up after 2 s, its own names included.
  */
 const FOREIGN_RESOLUTION_BUDGET = Duration.millis(600);
+/** Total elapsed time from a pull's start after which foreign lookup is skipped to keep own names. */
+const PULL_FOREIGN_DEADLINE_MS = 1500;
 /** The part of that budget spent waiting for an instance's first list of the folder. */
 const FIRST_LIST_WAIT = Duration.millis(300);
 /** Drivers whose extensions pull active prompts themselves and ignore the turn's block. */
@@ -217,6 +219,8 @@ export const layer = Layer.effect(
     const backgroundRefreshes = new Map<string, number>();
     // The rescan marker an instance had when a pin lookup last waited for its first list there.
     const coldWaits = new Map<string, string>();
+    // Background warm-ups started by a pull-only provider's turn, by instance and folder.
+    const warmUpsInFlight = new Set<string>();
     // Copy identities of the skill objects a registry snapshot holds, reused while it lasts.
     const copyIdentities = new WeakMap<ServerProviderSkill, string>();
 
@@ -589,12 +593,20 @@ export const layer = Layer.effect(
       readonly instanceId: ProviderInstanceId;
       readonly cwd: string | null;
       readonly names: ReadonlyArray<string>;
+      readonly budget?: Duration.Duration;
     }) {
       const resolved = new Map<string, ResolvedActivePrompt>();
       const reasons = new Map<string, string>();
       if (input.names.length === 0 || Option.isNone(providerRegistry)) {
         for (const name of input.names) {
           reasons.set(activePromptSkillKey(name), "missing or disabled");
+        }
+        return { resolved, reasons };
+      }
+      const budget = input.budget ?? FOREIGN_RESOLUTION_BUDGET;
+      if (Duration.toMillis(budget) <= 0) {
+        for (const name of input.names) {
+          reasons.set(activePromptSkillKey(name), "not resolved in time");
         }
         return { resolved, reasons };
       }
@@ -682,7 +694,7 @@ export const layer = Layer.effect(
           else reasons.set(key, read.reason);
         }
       });
-      const finished = yield* resolveAll.pipe(Effect.timeoutOption(FOREIGN_RESOLUTION_BUDGET));
+      const finished = yield* resolveAll.pipe(Effect.timeoutOption(budget));
       const inventory = inventoryOf(providers, cwd);
       for (const key of lookup) {
         const reason = reasons.get(key);
@@ -923,6 +935,54 @@ export const layer = Layer.effect(
       return provider !== undefined && PULL_ONLY_DRIVERS.has(provider.driver);
     });
 
+    // Warms a cold pull-only provider in the background so its own 2 s pull does not scan cold.
+    const warmPullProvider = Effect.fn("ActivePrompts.warmPullProvider")(function* (
+      instanceId: ProviderInstanceId,
+      cwd: string,
+    ) {
+      if (Option.isNone(providerRegistry)) return;
+      const key = `${instanceId}\0${cwd}`;
+      if (warmUpsInFlight.has(key)) return;
+      const registry = providerRegistry.value;
+      const provider = (yield* registry.getProviders).find(
+        (candidate) => candidate.instanceId === instanceId,
+      );
+      if (
+        provider === undefined ||
+        !provider.enabled ||
+        provider.workspaceSnapshots?.some((snapshot) => snapshot.cwd === cwd)
+      ) {
+        return;
+      }
+      const inventory = yield* registry.workspaceSkillInventory({ instanceId, cwd });
+      if (
+        inventory.outcome === "unsupported" ||
+        inventory.outcome === "scanning" ||
+        inventory.snapshot !== undefined
+      ) {
+        return;
+      }
+      if (warmUpsInFlight.has(key)) return;
+      warmUpsInFlight.add(key);
+      const run = Effect.gen(function* () {
+        const scanCwd = yield* scanDirectory(cwd);
+        yield* registry
+          .refreshWorkspaceSnapshot({
+            instanceId,
+            cwd,
+            ...(scanCwd === cwd ? {} : { scanCwd }),
+          })
+          .pipe(Effect.ignore);
+      }).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            warmUpsInFlight.delete(key);
+          }),
+        ),
+      );
+      yield* Effect.forkIn(run, serviceScope, { startImmediately: true });
+    });
+
     const forTurn = Effect.fn("ActivePrompts.forTurn")(function* (input: ActivePromptsTurnInput) {
       const state = yield* resolveEffectivePins({
         projectId: input.appThread.projectId,
@@ -932,7 +992,12 @@ export const layer = Layer.effect(
       });
       if (state.kind === "none") return undefined;
       // Their extensions pull the full picture at each agent start; a block here would go unread.
-      if (yield* pullsItself(input.instanceId)) return undefined;
+      if (yield* pullsItself(input.instanceId)) {
+        if (state.kind === "active" && input.cwd !== null) {
+          yield* warmPullProvider(input.instanceId, input.cwd);
+        }
+        return undefined;
+      }
       if (state.kind === "revoke") return renderActivePromptsBlock([]);
       const own = yield* ownListing(input.instanceId, input.cwd, state.pinned);
       const foreign = yield* resolveForeign({
@@ -973,6 +1038,7 @@ export const layer = Layer.effect(
 
     const forThread = Effect.fn("ActivePrompts.forThread")(
       function* (input: { readonly threadId: ThreadId; readonly instanceId: ProviderInstanceId }) {
+        const startedAt = yield* Clock.currentTimeMillis;
         const appThread = yield* projections.getThread(input.threadId);
         // The extensions rebuild the system prompt at each agent start, so nothing stale remains.
         const state = yield* resolveEffectivePins({
@@ -989,10 +1055,16 @@ export const layer = Layer.effect(
           Option.getOrUndefined(yield* projects.get(appThread.projectId))?.workspaceRoot ??
           null;
         const own = yield* ownListing(input.instanceId, cwd, state.pinned);
+        const elapsedMs = Math.max(0, (yield* Clock.currentTimeMillis) - startedAt);
+        const foreignBudgetMs = Math.min(
+          Duration.toMillis(FOREIGN_RESOLUTION_BUDGET),
+          Math.max(0, PULL_FOREIGN_DEADLINE_MS - elapsedMs),
+        );
         const foreign = yield* resolveForeign({
           instanceId: input.instanceId,
           cwd,
           names: own.absent,
+          budget: Duration.millis(foreignBudgetMs),
         });
         const entries: Array<string | ResolvedActivePrompt> = [];
         const unavailable: Array<{ readonly skill: string; readonly reason: string }> = [];
