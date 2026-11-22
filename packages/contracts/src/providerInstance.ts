@@ -101,11 +101,14 @@ export const ProviderEndpointUpdate = Schema.NullOr(
 export type ProviderEndpointUpdate = typeof ProviderEndpointUpdate.Type;
 
 export function parseProviderEndpointUrl(value: string): URL | undefined {
-  if (!URL.canParse(value) || /[?#]/u.test(value)) return undefined;
-  const url = new URL(value);
-  return (url.protocol === "https:" || url.protocol === "http:") && !url.username && !url.password
-    ? url
-    : undefined;
+  const trimmed = value.trim();
+  if (!/^https?:\/\//iu.test(trimmed) || /[\s?#\\]/u.test(trimmed)) return undefined;
+  try {
+    const url = new URL(trimmed);
+    return url.hostname && !url.username && !url.password ? url : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 export const ProviderInstanceMutation = Schema.Union([

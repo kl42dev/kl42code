@@ -50,7 +50,11 @@ import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { Switch } from "../ui/switch";
 import { ManagedControl, ManagedNotice } from "../ManagedPolicy";
 import { managedInstanceLocks, useManagedPolicy } from "../../state/managedPolicy";
-import { disallowedProviderMessage, isManagedDriverAllowed } from "@t3tools/contracts";
+import {
+  disallowedProviderMessage,
+  isManagedDriverAllowed,
+  isManagedSettingPath,
+} from "@t3tools/contracts";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import type {
@@ -64,6 +68,8 @@ import {
   seedRowsDraft,
 } from "./ProviderSettingsForm";
 import { ProviderModelsSection } from "./ProviderModelsSection";
+import { ProviderEndpointSection } from "./ProviderEndpointSection";
+import { providerEndpointSettingKeys } from "@t3tools/client-runtime/provider-endpoint-settings";
 import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
 import { ProviderAccentColorPicker } from "./ProviderAccentColorPicker";
 import { RedactedSensitiveText } from "./RedactedSensitiveText";
@@ -1423,6 +1429,30 @@ export function ProviderInstanceCard({
             </div>
           ) : null}
         </SettingsSection>
+      ) : null}
+
+      {environmentId && liveProvider?.endpointStatus ? (
+        <ProviderEndpointSection
+          key={instanceId}
+          environmentId={environmentId}
+          instanceId={instanceId}
+          instance={instance}
+          status={liveProvider.endpointStatus}
+          readOnly={readOnly === true}
+          managed={
+            managedPolicy &&
+            providerEndpointSettingKeys.some(
+              (key) =>
+                instanceLocks?.configKeys.has(key) ||
+                isManagedSettingPath(
+                  managedPolicy,
+                  `providerInstances.${instanceId}.config.${key}`,
+                ),
+            )
+              ? gt("Managed by {organization}.", { organization: managedPolicy.organization })
+              : undefined
+          }
+        />
       ) : null}
 
       {instance.driver === "codex" && readCodexSetupMode(instance.config) === "managed" ? (
