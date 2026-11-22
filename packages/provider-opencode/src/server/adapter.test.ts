@@ -3477,10 +3477,6 @@ describe("OpenCodeAdapterV2", () => {
       );
       yield* Fiber.join(start);
       assert.equal(promptCalls, 0);
-      assert.equal(
-        getOpenCodeStaticCapabilities(OPEN_CODE_TEST_SETTINGS).context?.manualCompaction,
-        summarizeCalls.length > 0,
-      );
       release.resolve();
     }).pipe(Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer))),
   );
@@ -3601,6 +3597,10 @@ describe("OpenCodeAdapterV2", () => {
           auto: false,
         },
       ]);
+      assert.equal(
+        getOpenCodeStaticCapabilities(OPEN_CODE_TEST_SETTINGS).context?.manualCompaction,
+        summarizeCalls.length > 0,
+      );
       assert.equal(promptCalls, 0);
       assert.equal(
         events.filter(

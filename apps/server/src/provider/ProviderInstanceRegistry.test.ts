@@ -431,10 +431,16 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
           Layer.mergeAll(
             layerTest,
             Layer.mock(AcpRegistrySupport.AcpRegistryCatalog)({}),
-            Layer.mock(AntigravityInstallation)({}),
-            Layer.mock(OpenCodeRuntime)({}),
+            Layer.mock(AntigravityInstallation)({
+              managedDirectory: "unused-managed-installation",
+            }),
+            Layer.mock(OpenCodeRuntime)({
+              createOpenCodeSdkClient: () => {
+                throw new Error("Unexpected OpenCode SDK client");
+              },
+            }),
             Layer.mock(ModelCatalog)({
-              current: () => Effect.succeed(undefined),
+              current: () => Effect.undefined,
               bundled: () => undefined,
               refreshInBackground: Effect.void,
             }),

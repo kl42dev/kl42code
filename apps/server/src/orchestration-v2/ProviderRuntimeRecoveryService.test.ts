@@ -947,20 +947,15 @@ it.effect.each(BUILT_IN_DRIVERS)(
       const stoppedSession = events.find((event) => event.type === "provider-session.updated");
       const recoveredTurn = events.find((event) => event.type === "provider-turn.updated");
       const durability = driver.getStaticCapabilities?.(driver.defaultConfig())?.durability;
-      assert.isDefined(recoveredTurn);
-      assert.isDefined(stoppedSession);
+      assert(recoveredTurn?.type === "provider-turn.updated");
+      assert(stoppedSession?.type === "provider-session.updated");
       expect
         .soft(durability?.turnsSurviveRestart)
-        .toBe(recoveredTurn?.payload.status !== "cancelled");
+        .toBe(recoveredTurn.payload.status !== "cancelled");
       expect
         .soft(durability?.resumesInFlightTurns)
-        .toBe(stoppedSession?.payload.status !== "stopped");
-      assert.deepEqual(
-        stoppedSession?.type === "provider-session.updated"
-          ? stoppedSession.payload.extensionStatuses
-          : undefined,
-        [],
-      );
+        .toBe(stoppedSession.payload.status !== "stopped");
+      assert.deepEqual(stoppedSession.payload.extensionStatuses, []);
       assert.deepEqual(
         events.flatMap((event) =>
           event.type === "turn-item.updated" && "streaming" in event.payload
