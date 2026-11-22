@@ -27,7 +27,7 @@ const baseProviderSnapshot = {
   auth: { status: "authenticated" },
   checkedAt: "2026-04-10T00:00:00.000Z",
   models: [],
-};
+} as const;
 
 describe("ServerProvider", () => {
   it("preserves installed-version presence through the provider wire codec", () => {
@@ -44,7 +44,7 @@ describe("ServerProvider", () => {
   });
 
   it.each([
-    ["legacy", {}],
+    ["legacy", { reportsContextWindow: true }],
     ["partial", { capabilities: { delivery: { steer: false }, skills: {} } }],
     [
       "advertised",
@@ -90,7 +90,8 @@ describe("ServerProvider", () => {
     ],
   ] as const)("preserves %s capabilities on the provider wire", (_, fields) => {
     const codec = Schema.toCodecJson(ServerProvider);
-    const decoded = Schema.decodeSync(codec)({ ...baseProviderSnapshot, ...fields });
+    const serverPayload = { ...baseProviderSnapshot, ...fields };
+    const decoded = Schema.decodeSync(codec)(serverPayload);
     const wire = Schema.encodeSync(codec)(decoded);
     if ("capabilities" in fields) {
       expect(decoded.capabilities).toEqual(fields.capabilities);
@@ -99,6 +100,9 @@ describe("ServerProvider", () => {
       expect(decoded).not.toHaveProperty("capabilities");
       expect(wire).not.toHaveProperty("capabilities");
     }
+    const legacyCodec = ServerProvider.mapFields(({ capabilities: _, ...legacy }) => legacy);
+    const legacy = Schema.decodeSync(legacyCodec)(serverPayload);
+    expect(legacy).toEqual(decodeServerProvider(baseProviderSnapshot));
   });
 });
 

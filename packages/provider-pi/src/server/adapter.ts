@@ -197,6 +197,26 @@ const PiProviderCapabilitiesV2 = {
   },
 } satisfies OrchestrationV2ProviderCapabilities;
 
+export const piStaticCapabilities = ProviderAdapter.makeStaticProviderCapabilities(
+  PiProviderCapabilitiesV2,
+  {
+    context: { usageReporting: "live", manualCompaction: true, autoCompaction: { mode: "native" } },
+    usage: {
+      tokens: {
+        input: false,
+        output: false,
+        cacheRead: false,
+        cacheWrite: false,
+        reasoning: false,
+      },
+      costSource: "none",
+    },
+    instructions: { channel: "system" },
+    contextFiles: { names: ["AGENTS.md"] },
+    skills: {},
+  },
+);
+
 export interface PiAdapterV2Options {
   readonly instanceId: ProviderInstanceId;
   readonly settings: PiSettings;

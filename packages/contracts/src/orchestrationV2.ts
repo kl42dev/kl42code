@@ -290,6 +290,7 @@ export type OrchestrationV2SessionCapabilities = typeof OrchestrationV2SessionCa
 export const OrchestrationV2ThreadCapabilities = Schema.Struct({
   canCreateEmptyThread: Schema.Boolean,
   canReadThreadSnapshot: Schema.Boolean,
+  // Adapter opt-in for conversation rollback, including rollback by retaining and replaying history.
   canRollbackThread: Schema.Boolean,
   canForkThread: Schema.Boolean,
   canForkFromTurn: Schema.Boolean,
@@ -335,6 +336,7 @@ export const OrchestrationV2ToolCapabilities = Schema.Struct({
   emitsToolStarted: Schema.Boolean,
   emitsToolCompleted: Schema.Boolean,
   emitsToolOutput: Schema.Boolean,
+  // The adapter can deliver T3 MCP servers; a particular agent may require MCP negotiation.
   supportsMcpTools: Schema.Boolean,
   supportsDynamicToolCallbacks: Schema.Boolean,
   /** The agent can mark background work it resumes from, so the thread holds as waiting. */
@@ -387,6 +389,7 @@ export type OrchestrationV2ContextCapabilities = typeof OrchestrationV2ContextCa
 export const OrchestrationV2CheckpointCapabilities = Schema.Struct({
   appCanCheckpointFilesystem: Schema.Boolean,
   supportsNestedCheckpointScopes: Schema.Boolean,
+  // Native history truncation. Replay rollback instead needs the synthetic handoff channel.
   providerCanRollbackConversation: Schema.Boolean,
   providerRollbackReturnsSnapshot: Schema.Boolean,
   providerCanReadConversationSnapshot: Schema.Boolean,

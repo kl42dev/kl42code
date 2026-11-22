@@ -375,6 +375,28 @@ export const CodexProviderCapabilitiesV2 = {
   },
 } satisfies OrchestrationV2ProviderCapabilities;
 
+export const codexStaticCapabilities = ProviderAdapter.makeStaticProviderCapabilities(
+  CodexProviderCapabilitiesV2,
+  {
+    context: { usageReporting: "live", manualCompaction: true, autoCompaction: { mode: "native" } },
+    usage: {
+      tokens: { input: true, output: true, cacheRead: true, cacheWrite: true, reasoning: true },
+      costSource: "none",
+    },
+    instructions: { channel: "additional-context" },
+    tools: { introspection: "mcp" },
+    skills: {
+      projectRoots: [".agents/skills"],
+      personalRoots: ["~/.agents/skills"],
+      extraRoots: [{ mechanism: "skills/extraRoots/set", scope: "app-server" }],
+      nativeDisable: "skills/config/write",
+      builtInRecognition: "scope: system",
+      pluginRecognition: "path under .codex/plugins",
+      nameRules: "frontmatter name, plugin:name for plugin skills",
+    },
+  },
+);
+
 function toProtocolError(
   detail: string,
   payload?: unknown,

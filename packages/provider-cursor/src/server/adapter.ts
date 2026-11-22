@@ -182,6 +182,29 @@ export const CursorProviderCapabilitiesV2 = {
   },
 } satisfies OrchestrationV2ProviderCapabilities;
 
+export const cursorStaticCapabilities = ProviderAdapter.makeStaticProviderCapabilities(
+  CursorProviderCapabilitiesV2,
+  {
+    context: { usageReporting: "per-turn", manualCompaction: true },
+    usage: {
+      tokens: { input: true, output: true, cacheRead: true, cacheWrite: true, reasoning: true },
+      costSource: "none",
+    },
+    instructions: { channel: "prompt-suffix" },
+    skills: {
+      projectRoots: [".cursor/skills", ".agents/skills", ".codex/skills", ".claude/skills"],
+      personalRoots: [
+        "~/.cursor/skills",
+        "~/.agents/skills",
+        "~/.codex/skills",
+        "~/.claude/skills",
+      ],
+      builtInRecognition: "scope: system for ~/.cursor/skills-cursor",
+      nameRules: "folder name, scans recursively to depth 10",
+    },
+  },
+);
+
 export interface CursorRuntimeAgentPolicy {
   readonly autoReview: boolean;
   readonly sandboxEnabled: boolean;

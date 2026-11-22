@@ -663,6 +663,38 @@ export const ClaudeProviderCapabilitiesV2 = {
   },
 } satisfies OrchestrationV2ProviderCapabilities;
 
+export const claudeStaticCapabilities = ProviderAdapter.makeStaticProviderCapabilities(
+  ClaudeProviderCapabilitiesV2,
+  {
+    context: {
+      usageReporting: "live",
+      manualCompaction: true,
+      autoCompaction: { mode: "native", scope: "instance" },
+    },
+    usage: {
+      tokens: { input: true, output: true, cacheRead: true, cacheWrite: true, reasoning: true },
+      costSource: "none",
+    },
+    instructions: { channel: "system" },
+    contextFiles: { names: ["CLAUDE.md"] },
+    tools: { introspection: "mcp" },
+    skills: {
+      projectRoots: [".claude/skills"],
+      personalRoots: ["~/.claude/skills"],
+      extraRoots: [
+        { mechanism: "SDK plugins", scope: "session" },
+        { mechanism: "--plugin-dir", scope: "session" },
+        { mechanism: "--add-dir", scope: "session" },
+        { mechanism: "CLAUDE_CODE_PLUGIN_DIRS", scope: "session" },
+      ],
+      nativeDisable: "skillOverrides for non-plugin skills",
+      builtInRecognition: "advertised as slash commands only",
+      pluginRecognition: "plugin:name",
+      nameRules: "folder name, one level per root, plugin:name for plugin skills",
+    },
+  },
+);
+
 const CLAUDE_CODE_PRESET_TOOLS = {
   type: "preset",
   preset: "claude_code",

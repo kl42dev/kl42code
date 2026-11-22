@@ -34,6 +34,7 @@ import {
   RuntimeRequestId,
   RunAttemptId,
   RunId,
+  type ServerProviderCapabilities,
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts";
@@ -940,6 +941,7 @@ export class ProviderAdapterV2 extends Context.Service<
     /** The environment this instance launches its provider with, when it is not the server's. */
     readonly launchEnvironment?: NodeJS.ProcessEnv;
     readonly readCapabilityInventory?: (cwd: string) => Effect.Effect<ProviderCapabilityInventory>;
+    /** Session policy, which can depend on a health probe or a provider handshake. */
     readonly getCapabilities: () => Effect.Effect<
       OrchestrationV2ProviderCapabilities,
       ProviderAdapterV2Error
@@ -952,3 +954,51 @@ export class ProviderAdapterV2 extends Context.Service<
     ) => Effect.Effect<ProviderAdapterV2SessionRuntime, ProviderAdapterV2Error, Scope.Scope>;
   }
 >()("@t3tools/provider-core/server/ProviderAdapter/ProviderAdapterV2") {}
+
+export function providerConversationRollbackSupport(
+  capabilities: OrchestrationV2ProviderCapabilities,
+) {
+  if (
+    !capabilities.threads.canRollbackThread ||
+    (!capabilities.checkpointing.providerCanRollbackConversation &&
+      !capabilities.context.canConsumeHandoffSummaries)
+  ) {
+    return "unsupported";
+  }
+  return capabilities.checkpointing.providerRollbackReturnsSnapshot
+    ? "supported"
+    : "missing_snapshot";
+}
+
+export function makeStaticProviderCapabilities(
+  sessionPolicy: OrchestrationV2ProviderCapabilities,
+  details: ServerProviderCapabilities & Required<Pick<ServerProviderCapabilities, "skills">>,
+): ServerProviderCapabilities {
+  return {
+    tools: { introspection: "none" },
+    memory: { mode: "none" },
+    ...details,
+    delivery: details.delivery ?? {
+      steer: sessionPolicy.turns.supportsActiveSteering,
+      restart: sessionPolicy.turns.supportsSteeringByInterruptRestart,
+      queue: sessionPolicy.turns.supportsQueuedMessages,
+    },
+    instructions: { userSections: false, ...details.instructions },
+    durability: details.durability ?? {
+      turnsSurviveRestart: false,
+      resumesInFlightTurns: false,
+      pendingRequestsSurviveRestart: sessionPolicy.sessions.pendingRequestsSurviveRestart,
+    },
+    skills: {
+      projectRoots: "unknown",
+      personalRoots: "unknown",
+      extraRoots: "unknown",
+      nativeDisable: "unknown",
+      builtInRecognition: "unknown",
+      pluginRecognition: "unknown",
+      nameRules: "unknown",
+      ...details.skills,
+    },
+    conversationRollback: providerConversationRollbackSupport(sessionPolicy) === "supported",
+  };
+}

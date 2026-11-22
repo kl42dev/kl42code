@@ -258,6 +258,7 @@ export const OpenCodeDriver: ProviderDriver<
   },
   configSchema: OpenCodeSettings,
   defaultConfig: (): OpenCodeSettings => decodeOpenCodeSettings({}),
+  getStaticCapabilities: OpenCodeAdapterV2.getOpenCodeStaticCapabilities,
   usage: openCodeUsageReader,
   create: Effect.fn("OpencodeDriver.create")(function* ({
     instanceId,

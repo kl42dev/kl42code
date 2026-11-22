@@ -55,7 +55,6 @@ const OMP_PRESENTATION = {
   displayName: "OMP",
   showInteractionModeToggle: false,
   supportedRuntimeModes: ["approval-required", "auto-accept-edits", "full-access"],
-  reportsContextWindow: true,
 } as const;
 
 const VERSION_PROBE_TIMEOUT_MS = 10_000;

@@ -267,13 +267,14 @@ const ProviderSkillRoots = Schema.Union([
 ]);
 
 const ProviderSkillsCapabilities = Schema.Struct({
+  // Folder names are relative to the project root or the provider's effective home.
   projectRoots: Schema.optionalKey(ProviderSkillRoots),
   personalRoots: Schema.optionalKey(ProviderSkillRoots),
   extraRoots: Schema.optionalKey(
     Schema.Union([
       Schema.Array(
         Schema.Struct({
-          mechanism: TrimmedNonEmptyString,
+          mechanism: Schema.optionalKey(TrimmedNonEmptyString),
           scope: Schema.optionalKey(
             Schema.Literals(["session", "instance", "app-server", "configuration"]),
           ),
@@ -293,6 +294,7 @@ export const ServerProviderCapabilities = Schema.Struct({
   delivery: Schema.optionalKey(
     Schema.Struct({
       steer: Schema.optionalKey(Schema.Boolean),
+      // Restart with the new message in the replacement attempt.
       restart: Schema.optionalKey(Schema.Boolean),
       queue: Schema.optionalKey(Schema.Boolean),
     }),
@@ -354,6 +356,7 @@ export const ServerProviderCapabilities = Schema.Struct({
     Schema.Struct({ introspection: Schema.optionalKey(Schema.Literals(["mcp", "all", "none"])) }),
   ),
   memory: Schema.optionalKey(
+    // Memory integration exposed through T3 for this provider.
     Schema.Struct({ mode: Schema.optionalKey(Schema.Literals(["native", "t3", "none"])) }),
   ),
   durability: Schema.optionalKey(
@@ -381,8 +384,8 @@ export const ServerProvider = Schema.Struct({
   continuation: Schema.optional(ServerProviderContinuation),
   capabilities: Schema.optionalKey(ServerProviderCapabilities),
   showInteractionModeToggle: Schema.optional(Schema.Boolean),
-  reportsContextWindow: Schema.optional(Schema.Boolean),
   supportedRuntimeModes: Schema.optional(ForwardCompatibleArray(RuntimeMode)),
+  /** @deprecated Legacy client presentation. Use capabilities.conversationRollback for support. */
   supportsConversationRollback: Schema.optional(Schema.Boolean),
   supportsTextGeneration: Schema.optional(Schema.Boolean),
   setup: Schema.optional(

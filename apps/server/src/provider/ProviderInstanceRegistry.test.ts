@@ -55,6 +55,7 @@ import * as ProviderHostLive from "./ProviderHostLive.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 import type { AnyProviderDriver, ProviderInstance } from "@t3tools/provider-core/server/driver";
+import { BUILT_IN_DRIVERS } from "./builtInDrivers.ts";
 
 vi.mock("@anthropic-ai/claude-agent-sdk", { spy: true });
 
@@ -347,6 +348,73 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
       }).pipe(Effect.provide(layerTest)),
   );
 
+  it.effect("publishes static capabilities for every production driver without a session", () =>
+    Effect.gen(function* () {
+      // Steering and compaction reflect the adapter paths. Undefined requires a live handshake.
+      const expected = [
+        // Driver, native steer, interrupt/restart, manual compact, conversation rollback
+        ["codex", true, true, true, true],
+        ["claudeAgent", true, false, true, true],
+        ["cursor", true, true, true, true],
+        ["grok", true, false, true, true],
+        ["fx", false, true, false, true],
+        ["opencode", true, true, true, true],
+        ["antigravity", undefined, true, undefined, true],
+        ["kiro", true, true, undefined, true],
+        ["pi", true, false, true, true],
+        ["omp", true, false, true, true],
+        ["muse", true, false, true, false],
+        ["omlx", true, false, true, true],
+        ["acpRegistry", false, undefined, undefined, true],
+      ] as const;
+      const drivers = BUILT_IN_DRIVERS.map((driver) => ({
+        ...driver,
+        create: () => Effect.die("a blocked provider must not start"),
+      }));
+      expect(drivers.map((driver) => driver.driverKind).sort()).toEqual(
+        expected.map(([driver]) => driver).sort(),
+      );
+      const { registry } = yield* makeProviderInstanceRegistry({
+        drivers,
+        configMap: Object.fromEntries(
+          drivers.map(({ driverKind }) => [driverKind, { driver: driverKind }]),
+        ),
+        blockedReason: () => "Test policy disables runtime creation.",
+      });
+      const snapshots = yield* registry.listUnavailable;
+      for (const [kind, steer, restart, manualCompaction, rollback] of expected) {
+        const capabilities = snapshots.find((snapshot) => snapshot.driver === kind)?.capabilities;
+        expect(capabilities?.delivery?.queue, kind).toBe(true);
+        expect(capabilities?.delivery?.steer, kind).toBe(steer);
+        expect(capabilities?.delivery?.restart, kind).toBe(restart);
+        expect(capabilities?.context?.manualCompaction, kind).toBe(manualCompaction);
+        expect(capabilities?.conversationRollback, kind).toBe(rollback);
+        expect(Object.keys(capabilities?.skills ?? {}).sort(), kind).toEqual([
+          "builtInRecognition",
+          "extraRoots",
+          "nameRules",
+          "nativeDisable",
+          "personalRoots",
+          "pluginRecognition",
+          "projectRoots",
+        ]);
+      }
+
+      const acpRegistry = drivers.find((driver) => driver.driverKind === "acpRegistry")!;
+      const decodeAcpRegistry = Schema.decodeEffect(acpRegistry.configSchema);
+      for (const [config, restart, billedInput] of [
+        [{ agentId: "github-copilot-cli" }, false, false],
+        [{ source: "local", commandPath: "/tools/copilot" }, false, false],
+        [{ agentId: "glm-acp-agent" }, true, true],
+      ] as const) {
+        const settings = yield* decodeAcpRegistry(config);
+        const capabilities = acpRegistry.getStaticCapabilities?.(settings);
+        expect(capabilities?.delivery?.restart).toBe(restart);
+        expect(capabilities?.usage?.tokens?.input).toBe(billedInput);
+      }
+    }).pipe(Effect.provide(Layer.mock(SecretResolver.SecretResolver)({}))),
+  );
+
   it.effect("treats an explicit in-config enabled:false as disabling despite the envelope", () =>
     Effect.gen(function* () {
       const staleId = ProviderInstanceId.make("codex_stale");
@@ -368,6 +436,8 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
       expect(instance!.enabled).toBe(false);
       const snapshot = yield* instance!.snapshot.getSnapshot;
       expect(snapshot.enabled).toBe(false);
+      expect(snapshot.capabilities?.delivery).toEqual({ steer: true, restart: true, queue: true });
+      expect((yield* instance!.snapshot.refresh).capabilities).toEqual(snapshot.capabilities);
     }).pipe(Effect.provide(layerTest)),
   );
 

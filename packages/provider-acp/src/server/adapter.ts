@@ -850,7 +850,7 @@ export const AcpProviderCapabilitiesV2 = {
     emitsToolStarted: true,
     emitsToolCompleted: true,
     emitsToolOutput: true,
-    supportsMcpTools: false,
+    supportsMcpTools: true,
     supportsDynamicToolCallbacks: false,
   },
   approvals: {
@@ -905,6 +905,31 @@ export const AcpProviderCapabilitiesV2 = {
     enforcement: "client-boundary",
   },
 } satisfies OrchestrationV2ProviderCapabilities;
+
+export function makeAcpStaticProviderCapabilities(
+  sessionPolicy: OrchestrationV2ProviderCapabilities,
+  details: Parameters<typeof ProviderAdapter.makeStaticProviderCapabilities>[1] & {
+    readonly reportsPerTurnPromptUsage?: boolean;
+  },
+) {
+  const { reportsPerTurnPromptUsage = false, ...snapshot } = details;
+  return ProviderAdapter.makeStaticProviderCapabilities(sessionPolicy, {
+    ...snapshot,
+    context: { usageReporting: "conditional", ...snapshot.context },
+    instructions: { channel: "prompt-prefix", ...snapshot.instructions },
+    usage: {
+      tokens: {
+        input: reportsPerTurnPromptUsage,
+        output: reportsPerTurnPromptUsage,
+        cacheRead: reportsPerTurnPromptUsage,
+        cacheWrite: reportsPerTurnPromptUsage,
+        reasoning: reportsPerTurnPromptUsage,
+      },
+      costSource: "provider-reported",
+      ...snapshot.usage,
+    },
+  });
+}
 
 function canSwitchModelInSession(
   configOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption> | null | undefined,
@@ -985,10 +1010,6 @@ function negotiatedCapabilities(
     turns: {
       ...base.turns,
       supportsActiveSteering: base.turns.supportsActiveSteering || steersWithPrompt,
-    },
-    tools: {
-      ...base.tools,
-      supportsMcpTools: true,
     },
     checkpointing: {
       ...base.checkpointing,
