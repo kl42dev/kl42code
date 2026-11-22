@@ -91,7 +91,6 @@ if [[ "$operation" != backup ]]; then
 fi
 if [[ -n "$passphrase_file" ]]; then
   [[ -z "$age_key_file" ]] || die "Choose either an age key file or a passphrase file."
-  [[ -f "$passphrase_file" && ! -L "$passphrase_file" ]] || die "Supply a regular passphrase file."
   command -v expect >/dev/null || die "Passphrase files require expect."
 else
   [[ -n "$age_key_file" && -f "$age_key_file" ]] || die "Supply an age key file or a passphrase file."
@@ -110,6 +109,19 @@ else
 fi
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+backup_helper() {
+  node "$script_dir/ws-connect-backup.ts" "$@"
+}
+
+if [[ -n "$passphrase_file" ]]; then
+  backup_helper check-passphrase "$passphrase_file"
+elif [[ "$operation" == backup ]]; then
+  [[ -r "$recipient_file" && -s "$recipient_file" ]] ||
+    die "Supply a readable, nonempty age recipient file."
+  age --recipients-file "$recipient_file" </dev/null >/dev/null 2>&1 ||
+    die "Invalid age recipient file."
+fi
+
 work=
 stage=
 tar_pid=
@@ -127,32 +139,16 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 work=$(mktemp -d "${TMPDIR:-/tmp}/ws-connect-backup.XXXXXXXX")
 
-backup_helper() {
-  node "$script_dir/ws-connect-backup.ts" "$@"
-}
-
 age_with_passphrase() {
-  WS_CONNECT_BACKUP_AGE_FLAG=$1 \
-    WS_CONNECT_BACKUP_AGE_INPUT=$2 \
-    WS_CONNECT_BACKUP_AGE_OUTPUT=$3 \
-    WS_CONNECT_BACKUP_PASSPHRASE_FILE=$passphrase_file \
-    expect -N -n 2>/dev/null <<'EXPECT'
+  backup_helper read-passphrase "$passphrase_file" |
+    WS_CONNECT_BACKUP_AGE_FLAG=$1 \
+      WS_CONNECT_BACKUP_AGE_INPUT=$2 \
+      WS_CONNECT_BACKUP_AGE_OUTPUT=$3 \
+      expect -N -n /dev/fd/3 2>/dev/null 3<<'EXPECT'
 log_user 0
-set path $env(WS_CONNECT_BACKUP_PASSPHRASE_FILE)
-if {[catch {
-  file lstat $path info
-  if {$info(type) ne "file" || ($info(mode) & 0077) != 0 || $info(size) > 514} {
-    error "invalid passphrase file"
-  }
-  set fd [open $path r]
-  fconfigure $fd -encoding utf-8 -translation lf
-  set passphrase [read $fd 515]
-  close $fd
-  regsub {\r?\n$} $passphrase {} passphrase
-  if {$passphrase eq "" || [string bytelength $passphrase] > 512 || [regexp {[\x00-\x1f\x7f]} $passphrase]} {
-    error "invalid passphrase line"
-  }
-}]} {exit 1}
+fconfigure stdin -encoding utf-8 -translation lf
+set passphrase [read stdin]
+if {$passphrase eq ""} {exit 1}
 
 set stty_init "-echo"
 set flag $env(WS_CONNECT_BACKUP_AGE_FLAG)

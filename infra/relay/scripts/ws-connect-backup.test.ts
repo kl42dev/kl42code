@@ -90,6 +90,63 @@ function output(result: ReturnType<typeof command>, stage: string) {
   return result.stdout.trim();
 }
 
+function hasTool(program: string) {
+  return command("sh", ["-c", 'command -v "$1"', "sh", program]).status === 0;
+}
+
+it.for([
+  { name: "an empty recipient file", flag: "--recipient-file", contents: "" },
+  { name: "a malformed recipient file", flag: "--recipient-file", contents: "invalid\n" },
+  { name: "an empty passphrase file", flag: "--passphrase-file", contents: "" },
+  { name: "a multi-line passphrase file", flag: "--passphrase-file", contents: "first\nsecond\n" },
+  { name: "an oversized passphrase file", flag: "--passphrase-file", contents: "x".repeat(513) },
+  { name: "a group-writable passphrase file", flag: "--passphrase-file", mode: 0o620 },
+  { name: "a world-writable passphrase file", flag: "--passphrase-file", mode: 0o602 },
+])("rejects $name before connecting to PostgreSQL", ({ flag, contents, mode }, context) => {
+  const tools = flag === "--recipient-file" ? ["age"] : ["age", "expect"];
+  if (!tools.every(hasTool)) return context.skip(`Requires ${tools.join(" and ")}.`);
+
+  const directory = NodeFS.mkdtempSync(NodePath.join("/tmp", "ws-connect-preflight-"));
+  try {
+    const key = NodePath.join(directory, "key.pem");
+    makeKey(key);
+    const credential = NodePath.join(directory, "credential");
+    NodeFS.writeFileSync(credential, contents ?? NodeCrypto.randomBytes(24).toString("hex"));
+    NodeFS.chmodSync(credential, mode ?? 0o600);
+    const marker = NodePath.join(directory, "psql-called");
+    NodeFS.writeFileSync(
+      NodePath.join(directory, "psql"),
+      '#!/bin/sh\n: > "$PSQL_MARKER"\nexit 1\n',
+      { mode: 0o700 },
+    );
+    NodeFS.writeFileSync(NodePath.join(directory, "pg_dump"), "#!/bin/sh\nexit 1\n", {
+      mode: 0o700,
+    });
+    const result = command(backupScript, ["backup", flag, credential, "--output-dir", directory], {
+      ...fixtureEnv,
+      PATH: `${directory}${NodePath.delimiter}${fixtureEnv.PATH}`,
+      TMPDIR: directory,
+      PSQL_MARKER: marker,
+      WS_CONNECT_DATABASE_URL: "postgresql://relay_fixture@127.0.0.1/fixture",
+      WS_CONNECT_TEAM_HOST_ISSUER: "https://relay.example.test",
+      WS_CONNECT_TEAM_HOST_SIGNING_KEY_FILE: key,
+    });
+    expect(result.status).toBe(1);
+    expect(NodeFS.existsSync(marker), result.stderr).toBe(false);
+    expect(result.stderr).toContain(
+      flag === "--recipient-file" ? "recipient file" : "passphrase file",
+    );
+    expect(NodeFS.readdirSync(directory).sort()).toEqual([
+      "credential",
+      "key.pem",
+      "pg_dump",
+      "psql",
+    ]);
+  } finally {
+    NodeFS.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 function startPostgres(cluster: string, directory: string) {
   const server = NodeChildProcess.spawn(
     "postgres",

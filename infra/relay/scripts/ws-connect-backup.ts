@@ -78,6 +78,38 @@ function readSigningKey(path: string) {
   }
 }
 
+function readPassphrase(path: string) {
+  const message =
+    "Supply an owner-only regular passphrase file containing one UTF-8 passphrase line of up to 512 bytes.";
+  try {
+    const fd = NodeFS.openSync(
+      path,
+      NodeFS.constants.O_RDONLY | NodeFS.constants.O_NOFOLLOW | NodeFS.constants.O_NONBLOCK,
+    );
+    try {
+      const stat = NodeFS.fstatSync(fd);
+      requireBackup(stat.isFile() && (stat.mode & 0o077) === 0 && stat.size <= 514, message);
+      const buffer = Buffer.alloc(515);
+      const bytes = NodeFS.readSync(fd, buffer);
+      requireBackup(bytes <= 514, message);
+      const passphrase = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
+        .decode(buffer.subarray(0, bytes))
+        .replace(/\r?\n$/u, "");
+      requireBackup(
+        passphrase.length > 0 &&
+          Buffer.byteLength(passphrase) <= 512 &&
+          ![...passphrase].some((character) => character < " " || character === "\x7f"),
+        message,
+      );
+      return passphrase;
+    } finally {
+      NodeFS.closeSync(fd);
+    }
+  } catch {
+    throw new BackupError(message);
+  }
+}
+
 function thumbprint(pem: Buffer) {
   const text = pem.toString("utf8").replaceAll("\\n", "\n").trim();
   const message = "The signing key must be an Ed25519 PKCS#8 PEM.";
@@ -509,6 +541,12 @@ if (import.meta.main) {
           );
         }
         break;
+      case "check-passphrase":
+      case "read-passphrase": {
+        const passphrase = readPassphrase(directory);
+        if (action === "read-passphrase") process.stdout.write(passphrase);
+        break;
+      }
       default:
         throw new BackupError("Unknown backup helper action.");
     }
