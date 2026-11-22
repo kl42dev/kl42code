@@ -163,7 +163,7 @@ def stage_release(root, channel_major):
         record = receipt(destination / 'receipt.json')
         if record is None or any(record.get(key) != value for key, value in release_record.items()):
             raise RuntimeError('Published WS OMP version changed; refusing overwrite')
-        smoke(runtime(root, record), version)
+        return record, runtime(root, record)
     else:
         with tempfile.TemporaryDirectory(prefix='.staging-',dir=versions) as tmp:
             stage=Path(tmp);download(release['releaseTag'],artifact['file'],stage);archive=stage/artifact['file']
@@ -180,7 +180,7 @@ def stage_release(root, channel_major):
             write_json(stage / 'receipt.json', record)
             archive.unlink()
             stage.rename(destination)
-    return record
+    return record, None
 
 
 @contextmanager
@@ -251,6 +251,23 @@ def daemon_busy(directory):
         return False
 
 
+def lsof_inspection_failed(stderr, binaries):
+    # lsof can report a mount lookup failure outside the inspected executables.
+    mount_warning = re.compile(
+        rb"lsof: WARNING: can't stat\(\) [^\n]+? file system (/[^\n]*)\n"
+        rb"[ \t]+Output information may be incomplete\.\n"
+    )
+    while stderr:
+        warning = mount_warning.match(stderr)
+        if warning is None:
+            return True
+        mount = Path(os.fsdecode(warning[1]))
+        if any(Path(binary).is_relative_to(mount) for binary in binaries):
+            return True
+        stderr = stderr[warning.end():]
+    return False
+
+
 def untracked_runtime_running(root, runtime_major=None):
     # Old launchers and detached daemons can run without the launcher's lifetime lock.
     version = '*' if runtime_major is None else f'{runtime_major}.*-ws.*'
@@ -258,9 +275,9 @@ def untracked_runtime_running(root, runtime_major=None):
     if not binaries:
         return False
     if sys.platform == 'darwin':
-        result = subprocess.run(['/usr/sbin/lsof', '-nP', '-t', '-a', '-d', 'txt', '--',
+        result = subprocess.run(['/usr/sbin/lsof', '-nP', '-t', '+w', '-a', '-d', 'txt', '--',
                                  *sorted(binaries)], capture_output=True, timeout=10)
-        if result.stderr or result.returncode not in (0, 1):
+        if result.returncode not in (0, 1) or lsof_inspection_failed(result.stderr, binaries):
             raise RuntimeError('Could not inspect running WS OMP executables')
         return bool(result.stdout)
     for entry in Path('/proc').iterdir():
@@ -326,27 +343,27 @@ def write_launcher(root, name, source):
 
 
 def activate(root, channel_major, candidate, active, previous, source):
-    with activation_lock(root):
-        initial_bridge = channel_major == 19 and active is None
-        crossing = initial_bridge or (active is not None and major(active) != major(candidate))
-        if crossing:
-            with (root / 'run-18.lock').open('a+') as old, (root / 'run-19.lock').open('a+') as new:
-                if not (try_lock_runtime(old) and try_lock_runtime(new)):
-                    raise RuntimeError('WS OMP runtime is still in use. Close its sessions and let its daemon exit before retrying.')
-                verify_native_idle(root)
-        if channel_major == 19:
-            if initial_bridge:
-                previous, _ = activation(root, 18)
-                if previous is not None:
-                    runtime(root, previous)
-                    write_launcher(root, 'omp', source)
-            write_launcher(root, 'omp-bridge', source)
-            write_json(root / 'active-bridge.json', {'active': candidate, 'previous': previous})
-        else:
-            write_launcher(root, 'omp', source)
+    # The caller holds launch.lock through the installed executable's probe and activation.
+    initial_bridge = channel_major == 19 and active is None
+    crossing = initial_bridge or (active is not None and major(active) != major(candidate))
+    if crossing:
+        with (root / 'run-18.lock').open('a+') as old, (root / 'run-19.lock').open('a+') as new:
+            if not (try_lock_runtime(old) and try_lock_runtime(new)):
+                raise RuntimeError('WS OMP runtime is still in use. Close its sessions and let its daemon exit before retrying.')
+            verify_native_idle(root)
+    if channel_major == 19:
+        if initial_bridge:
+            previous, _ = activation(root, 18)
             if previous is not None:
-                write_json(root / 'previous.json', previous)
-            write_json(root / 'active.json', candidate)
+                runtime(root, previous)
+                write_launcher(root, 'omp', source)
+        write_launcher(root, 'omp-bridge', source)
+        write_json(root / 'active-bridge.json', {'active': candidate, 'previous': previous})
+    else:
+        write_launcher(root, 'omp', source)
+        if previous is not None:
+            write_json(root / 'previous.json', previous)
+        write_json(root / 'active.json', candidate)
 
 
 def launch(root, channel_major, args):
@@ -416,20 +433,25 @@ def main():
             target = activation(root, 18)[0] if args[1:] else previous
             if active is None or target is None:
                 raise RuntimeError('No previous WS OMP receipt for rollback')
-            smoke(runtime(root, target), target['version'])
-            if target == active:
-                print('WS OMP ' + target['version'] + ' is already active')
-                return
-            activate(root, channel_major, target, active, active, source)
+            binary = runtime(root, target)
+            with activation_lock(root):
+                smoke(binary, target['version'])
+                if target == active:
+                    print('WS OMP ' + target['version'] + ' is already active')
+                    return
+                activate(root, channel_major, target, active, active, source)
             print('WS OMP rolled back to ' + target['version'])
             return
-        candidate = stage_release(root, channel_major)
+        candidate, installed_binary = stage_release(root, channel_major)
         if active is not None and active != candidate:
             previous = active
-        try:
-            activate(root, channel_major, candidate, active, previous, source)
-        except RuntimeError as error:
-            raise RuntimeError(f"WS OMP {candidate['version']} was staged. {error}") from error
+        with activation_lock(root):
+            if installed_binary is not None:
+                smoke(installed_binary, candidate['version'])
+            try:
+                activate(root, channel_major, candidate, active, previous, source)
+            except RuntimeError as error:
+                raise RuntimeError(f"WS OMP {candidate['version']} was staged. {error}") from error
         print('WS OMP ' + candidate['version'] + ' verified and activated', flush=True)
 
 if __name__=='__main__':
