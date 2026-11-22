@@ -6,6 +6,7 @@ import * as NodePath from "node:path";
 import * as NodeStreamPromises from "node:stream/promises";
 import * as NodeZlib from "node:zlib";
 
+import { checkLibraryFileNamespace } from "@t3tools/contracts/library";
 import * as Schema from "effect/Schema";
 
 import {
@@ -68,6 +69,12 @@ export class BackupTarError extends Schema.TaggedError<
 
 const isBackupTarError = Schema.is(BackupTarError);
 
+function checkMemberNamespace(members: ReadonlyArray<{ readonly name: string }>) {
+  if (checkLibraryFileNamespace(members.map(({ name }) => ({ path: name }))) !== null) {
+    throw new BackupTarError({ reason: "entry" });
+  }
+}
+
 function padding(size: number) {
   return (BLOCK_SIZE - (size % BLOCK_SIZE)) % BLOCK_SIZE;
 }
@@ -128,6 +135,7 @@ export async function* packBackupTar(
   entries: ReadonlyArray<{ readonly name: string; readonly path: string }>,
   metadata: Omit<BackupManifest, "sha256">,
 ): AsyncGenerator<Buffer> {
+  checkMemberNamespace(entries);
   const sha256: Array<BackupManifest["sha256"][number]> = [];
   let total = 0;
   for (const { name, path } of entries) {
@@ -205,23 +213,30 @@ function readHeader(header: Buffer) {
 function tarReader(source: AsyncIterable<Buffer>) {
   const iterator = source[Symbol.asyncIterator]();
   let remaining: Buffer = Buffer.alloc(0);
+  async function chunk(size: number) {
+    if (remaining.length === 0) {
+      const next = await iterator.next();
+      if (next.done) throw new BackupTarError({ reason: "tar" });
+      remaining = next.value;
+    }
+    const bytes = remaining.subarray(0, size);
+    remaining = remaining.subarray(bytes.length);
+    return bytes;
+  }
   async function* take(size: number) {
     while (size > 0) {
-      if (remaining.length === 0) {
-        const next = await iterator.next();
-        if (next.done) throw new BackupTarError({ reason: "tar" });
-        remaining = next.value;
-      }
-      const length = Math.min(size, remaining.length);
-      yield remaining.subarray(0, length);
-      remaining = remaining.subarray(length);
-      size -= length;
+      const bytes = await chunk(size);
+      yield bytes;
+      size -= bytes.length;
     }
   }
   return {
     take,
     async read(size: number) {
       return Buffer.concat(await Array.fromAsync(take(size)), size);
+    },
+    async skip(size: number) {
+      while (size > 0) size -= (await chunk(size)).length;
     },
     async end() {
       if (remaining.length !== 0 || !(await iterator.next()).done) {
@@ -242,13 +257,13 @@ async function readPaxPath(reader: ReturnType<typeof tarReader>, size: number) {
   return match[2]!;
 }
 
-async function unpack(
+async function readTar(
   source: AsyncIterable<Buffer>,
-  destination: string,
+  destination: string | undefined,
   signal?: AbortSignal,
 ): Promise<BackupManifest> {
   const reader = tarReader(source);
-  const digests = new Map<string, string>();
+  const digests = new Map<string, string | undefined>();
   // The authenticated V1 manifest is last and lists digests without sizes.
   let total = 0;
   let extendedPath: string | undefined;
@@ -283,23 +298,28 @@ async function unpack(
       const next = backupMemberTotal(name, header.size, total);
       if (next === undefined) throw new BackupTarError({ reason: "entry" });
       total = next;
-      const file = NodePath.join(destination, name);
-      await NodeFSP.mkdir(NodePath.dirname(file), { recursive: true, mode: 0o700 });
-      const hash = NodeCrypto.createHash("sha256");
-      await NodeStreamPromises.pipeline(
-        reader.take(header.size),
-        async function* (chunks: AsyncIterable<Buffer>) {
-          for await (const chunk of chunks) {
-            hash.update(chunk);
-            yield chunk;
-          }
-        },
-        NodeFS.createWriteStream(file, { flags: "wx", mode: 0o600 }),
-        { signal },
-      );
-      digests.set(name, hash.digest("hex"));
+      if (destination === undefined) {
+        await reader.skip(header.size);
+        digests.set(name, undefined);
+      } else {
+        const file = NodePath.join(destination, name);
+        await NodeFSP.mkdir(NodePath.dirname(file), { recursive: true, mode: 0o700 });
+        const hash = NodeCrypto.createHash("sha256");
+        await NodeStreamPromises.pipeline(
+          reader.take(header.size),
+          async function* (chunks: AsyncIterable<Buffer>) {
+            for await (const chunk of chunks) {
+              hash.update(chunk);
+              yield chunk;
+            }
+          },
+          NodeFS.createWriteStream(file, { flags: "wx", mode: 0o600 }),
+          { signal },
+        );
+        digests.set(name, hash.digest("hex"));
+      }
     }
-    await reader.read(padding(header.size));
+    await reader.skip(padding(header.size));
   }
   if (extendedPath !== undefined || !(await reader.read(BLOCK_SIZE)).every((byte) => byte === 0)) {
     throw new BackupTarError({ reason: "tar" });
@@ -311,11 +331,13 @@ async function unpack(
     !digests.has(BACKUP_IDENTITY) ||
     manifest.sha256.length !== digests.size ||
     manifest.sha256.some(
-      ({ name, digest }) => digests.get(name) !== digest || !digests.delete(name),
+      ({ name, digest }) =>
+        (destination !== undefined && digests.get(name) !== digest) || !digests.delete(name),
     )
   ) {
     throw new BackupTarError({ reason: "manifest" });
   }
+  if (destination === undefined) checkMemberNamespace(manifest.sha256);
   return manifest;
 }
 
@@ -324,13 +346,17 @@ export async function extractBackupTar(
   destination: string,
   signal?: AbortSignal,
 ): Promise<BackupManifest> {
-  try {
-    return await NodeStreamPromises.pipeline(
+  const read = (output: string | undefined) =>
+    NodeStreamPromises.pipeline(
       NodeFS.createReadStream(compressedPath),
       NodeZlib.createGunzip(),
-      (source: AsyncIterable<Buffer>) => unpack(source, destination, signal),
+      (source: AsyncIterable<Buffer>) => readTar(source, output, signal),
       { signal },
     );
+  try {
+    // The manifest follows the files. Check the whole namespace before materializing any of it.
+    await read(undefined);
+    return await read(destination);
   } catch (cause) {
     if (isBackupTarError(cause)) throw cause;
     if (cause instanceof Schema.SchemaError)

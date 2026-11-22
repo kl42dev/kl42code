@@ -50,6 +50,17 @@ async function* fixtureTar(...entries: ReadonlyArray<Buffer[]>) {
   yield Buffer.alloc(1024);
 }
 
+function inventoriedTar(files: ReadonlyMap<string, Buffer>) {
+  const sha256 = Array.from(files, ([name, body]) => ({
+    name,
+    digest: NodeCrypto.createHash("sha256").update(body).digest("hex"),
+  }));
+  return fixtureTar(
+    ...Array.from(files, ([name, body]) => tarMember(name, "0", body)),
+    tarMember("manifest.json", "0", Buffer.from(JSON.stringify({ ...metadata, sha256 }))),
+  );
+}
+
 it.effect("streams a backup with binary contents and a long member name", () =>
   Effect.flatMap(HostProcess.Platform, (platform) =>
     Effect.promise(async () => {
@@ -182,18 +193,7 @@ it.each([
     ["userdata/environment-id", Buffer.from(metadata.environmentId)],
     [name, NodeCrypto.randomBytes(size)],
   ]);
-  const sha256 = Array.from(files, ([member, body]) => ({
-    name: member,
-    digest: NodeCrypto.createHash("sha256").update(body).digest("hex"),
-  }));
-  await writeBackupArchive(
-    archive,
-    passphrase,
-    fixtureTar(
-      ...Array.from(files, ([member, body]) => tarMember(member, "0", body)),
-      tarMember("manifest.json", "0", Buffer.from(JSON.stringify({ ...metadata, sha256 }))),
-    ),
-  );
+  await writeBackupArchive(archive, passphrase, inventoriedTar(files));
   await authenticateBackupArchive(archive, passphrase, authenticated);
   await expect(extractBackupTar(authenticated, extracted)).rejects.toMatchObject({
     reason: "entry",
@@ -228,4 +228,51 @@ it.each([
   expect(backupMemberTotal(name, limit, total - limit)).toBe(total);
   expect(backupMemberTotal(name, limit + 1, 0)).toBeUndefined();
   expect(backupMemberTotal(name, 1, total)).toBeUndefined();
+});
+
+it.each([
+  ["case-folded file names", "Example.txt", "example.txt"],
+  ["case-folded parent directories", "Reports/first.txt", "reports/second.txt"],
+  ["a file also used as a directory", "reports", "reports/nested.txt"],
+])("refuses %s before creating any extracted file", async (_kind, first, second) => {
+  await using temp = await temporaryDirectory();
+  const archive = NodePath.join(temp.path, "snapshot.t3backup");
+  const authenticated = NodePath.join(temp.path, "authenticated.gz");
+  const extracted = NodePath.join(temp.path, "out");
+  const passphrase = Redacted.make(NodeCrypto.randomUUID());
+  await writeBackupArchive(
+    archive,
+    passphrase,
+    inventoriedTar(
+      new Map([
+        ["userdata/statev2.sqlite", Buffer.from("database fixture")],
+        ["userdata/environment-id", Buffer.from(metadata.environmentId)],
+        [`userdata/attachments/${first}`, Buffer.from("first fixture")],
+        [`userdata/attachments/${second}`, Buffer.from("second fixture")],
+      ]),
+    ),
+  );
+  await authenticateBackupArchive(archive, passphrase, authenticated);
+  const error = await extractBackupTar(authenticated, extracted).catch((error: unknown) => error);
+  expect(error).toMatchObject({ reason: "entry" });
+  await expect(NodeFSP.stat(extracted)).rejects.toMatchObject({ code: "ENOENT" });
+});
+
+it("refuses to pack names that collide on case-insensitive volumes", async () => {
+  await using temp = await temporaryDirectory();
+  const file = NodePath.join(temp.path, "fixture");
+  await NodeFSP.writeFile(file, "fixture");
+  const tar = packBackupTar(
+    ["Example.txt", "example.txt"].map((name) => ({
+      name: `userdata/attachments/${name}`,
+      path: file,
+    })),
+    metadata,
+  );
+  try {
+    const error = await tar.next().catch((error: unknown) => error);
+    expect(error).toMatchObject({ reason: "entry" });
+  } finally {
+    await tar.return(undefined);
+  }
 });
