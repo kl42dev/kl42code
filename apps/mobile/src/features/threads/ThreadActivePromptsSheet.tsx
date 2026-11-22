@@ -240,12 +240,14 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
   const [searchQuery, setSearchQuery] = useState("");
   // The detail is bound to the name, copy and instance it was opened for, not to the latest catalog.
   const [opened, setOpened] = useState<{
+    readonly requestId: number;
     readonly key: string;
     readonly name: string;
     readonly copyId: string | null;
     readonly instanceId: ProviderInstanceId | undefined;
+    readonly detail: ActivePromptReadSkillResult | null;
   } | null>(null);
-  const [detail, setDetail] = useState<ActivePromptReadSkillResult | null>(null);
+  const detail = opened?.detail ?? null;
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
   const [editing, setEditing] = useState(false);
@@ -272,6 +274,14 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
   const scrollRef = useRef<ScrollViewInstance>(null);
   const listScrollYRef = useRef(0);
   const pendingScrollYRef = useRef<number | null>(null);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- invalidates file responses when the sheet unmounts
+  useEffect(
+    () => () => {
+      readRequestRef.current++;
+    },
+    [],
+  );
 
   const openInstruction = (section: ThreadInstructionSection) => {
     pendingScrollYRef.current = 0;
@@ -350,12 +360,20 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
       : selectedChoice?.copies.find((copy) => copy.id === opened.copyId);
   const detailInstanceId = opened?.instanceId;
 
+  const backToList = () => {
+    readRequestRef.current++;
+    setOpened(null);
+    setPendingReopen(null);
+    setView("list");
+  };
+
   /** `copyId` picks one copy; without it, the one a turn would use. */
   const openDetail = (
     skillName: string,
     copyId?: string,
     options?: { readonly preserveActionError?: boolean },
   ) => {
+    const requestId = ++readRequestRef.current;
     setPendingReopen(null);
     pendingReopenSawLoadingRef.current = false;
     const key = activePromptSkillKey(skillName);
@@ -365,19 +383,23 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
     const instanceId = catalogCapability
       ? activePromptCopyInstance(copy, props.instanceId)
       : resolvedInstanceId;
-    setOpened({ key, name: choice?.name ?? skillName, copyId: copy?.id ?? null, instanceId });
+    setOpened({
+      requestId,
+      key,
+      name: choice?.name ?? skillName,
+      copyId: copy?.id ?? null,
+      instanceId,
+      detail: null,
+    });
     setView("detail");
     if (!options?.preserveActionError) setActionError(null);
     setConfirmDelete(false);
     setEditing(false);
     setDetailError(null);
     if (!canManageCapability || !canReadFiles || !instanceId) {
-      setDetail(null);
       setDetailLoading(false);
       return;
     }
-    const requestId = ++readRequestRef.current;
-    setDetail(null);
     setDetailLoading(true);
     void readSkill({
       environmentId: props.environmentId,
@@ -389,22 +411,20 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
     }).then((result) => {
       if (readRequestRef.current !== requestId) return;
       if (result._tag === "Success") {
-        setDetail(result.value);
         setEditDraft(result.value.rawContent ?? "");
-        // Marked as the copy actually read, which an older catalog may have named differently.
-        const read = result.value.filePath;
-        if (read !== null && copy !== undefined) {
-          const holds = (candidate: NonNullable<typeof copy>) =>
-            activePromptCopyMatchesFilePath(candidate, read);
-          if (!holds(copy)) {
-            const match = choice?.copies.find(holds);
-            setOpened((prev) =>
-              prev === null || prev.key !== key ? prev : { ...prev, copyId: match?.id ?? null },
-            );
-          }
-        }
+        const filePath = result.value.filePath;
+        const readCopy =
+          filePath === null || copy === undefined || activePromptCopyMatchesFilePath(copy, filePath)
+            ? copy
+            : choice?.copies.find((candidate) =>
+                activePromptCopyMatchesFilePath(candidate, filePath),
+              );
+        setOpened((current) =>
+          current?.requestId === requestId
+            ? { ...current, copyId: readCopy?.id ?? null, detail: result.value }
+            : current,
+        );
       } else {
-        setDetail(null);
         setDetailError(thrownErrorMessage(result.cause));
       }
       setDetailLoading(false);
@@ -417,7 +437,7 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
     if (catalogCapability && canListSkills) {
       readRequestRef.current++;
       pendingReopenSawLoadingRef.current = false;
-      setDetail(null);
+      setOpened({ ...opened, detail: null });
       setDetailError(null);
       setDetailLoading(true);
       setPendingReopen({
@@ -509,7 +529,7 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
   };
 
   const handleSaveEdit = async () => {
-    if (!selectedChoice || !detailInstanceId || !detail?.editable) return;
+    if (!opened || !detailInstanceId || !detail?.editable) return;
     setBusy(true);
     setActionError(null);
     const result = await writeSkill({
@@ -517,24 +537,28 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
       input: {
         instanceId: detailInstanceId,
         cwd: props.cwd,
-        skillName: selectedChoice.name,
+        skillName: opened.name,
         expectedRevision: detail.revision ?? "",
         ...(detail.fileId === undefined ? {} : { expectedFileId: detail.fileId }),
         content: editDraft,
       },
     });
     setBusy(false);
+    if (readRequestRef.current !== opened.requestId) return;
     if (result._tag === "Success") {
-      setDetail((prev) =>
-        prev
+      setOpened((current) =>
+        current?.requestId === opened.requestId && current.detail
           ? {
-              ...prev,
-              filePath: result.value.filePath,
-              rawContent: editDraft,
-              body: result.value.body,
-              revision: result.value.revision,
+              ...current,
+              detail: {
+                ...current.detail,
+                filePath: result.value.filePath,
+                rawContent: editDraft,
+                body: result.value.body,
+                revision: result.value.revision,
+              },
             }
-          : prev,
+          : current,
       );
       setEditing(false);
       if (catalogCapability) reloadCatalog();
@@ -590,7 +614,7 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
   };
 
   const handleDelete = async () => {
-    if (!selectedChoice || !detailInstanceId) return;
+    if (!opened || !selectedChoice || !detailInstanceId || !detail?.deletable) return;
     setBusy(true);
     setActionError(null);
     const result = await deleteSkill({
@@ -598,12 +622,13 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
       input: {
         instanceId: detailInstanceId,
         cwd: props.cwd,
-        skillName: selectedChoice.name,
-        ...(detail?.fileId === undefined ? {} : { expectedFileId: detail.fileId }),
-        ...(detail?.revision === undefined ? {} : { expectedRevision: detail.revision }),
+        skillName: opened.name,
+        ...(detail.fileId === undefined ? {} : { expectedFileId: detail.fileId }),
+        ...(detail.revision === undefined ? {} : { expectedRevision: detail.revision }),
       },
     });
     setBusy(false);
+    if (readRequestRef.current !== opened.requestId) return;
     if (result._tag === "Success") {
       // Another copy may still deliver the pin, so it goes only when the server saw none left.
       if (
@@ -614,9 +639,7 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
         saveScopePins(toggleActivePrompt(currentScopePins, selectedChoice.name));
       }
       setConfirmDelete(false);
-      setOpened(null);
-      setDetail(null);
-      setView("list");
+      backToList();
       if (catalogCapability) reloadCatalog();
     } else {
       setActionError(thrownErrorMessage(result.cause));
@@ -686,7 +709,14 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
   );
 
   return (
-    <Sheet title={sheetTitle} onClose={props.onClose} dismissDisabled={busy}>
+    <Sheet
+      title={sheetTitle}
+      onClose={() => {
+        readRequestRef.current++;
+        props.onClose();
+      }}
+      dismissDisabled={busy}
+    >
       <ScrollView
         ref={scrollRef}
         className="flex-1 bg-sheet-solid"
@@ -961,15 +991,7 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
           </>
         ) : view === "create" ? (
           <View className="gap-3.5">
-            <Button
-              size="compact"
-              tone="text"
-              label={gt("Back to list")}
-              onPress={() => {
-                setPendingReopen(null);
-                setView("list");
-              }}
-            />
+            <Button size="compact" tone="text" label={gt("Back to list")} onPress={backToList} />
 
             {catalogCapability && creatableProviders.length > 1 && createProvider ? (
               <Menu
@@ -1078,15 +1100,7 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
           </View>
         ) : view === "detail" && selectedChoice === null ? (
           <View className="gap-3.5">
-            <Button
-              size="compact"
-              tone="text"
-              label={gt("Back to list")}
-              onPress={() => {
-                setPendingReopen(null);
-                setView("list");
-              }}
-            />
+            <Button size="compact" tone="text" label={gt("Back to list")} onPress={backToList} />
             {catalogState.loading ? (
               <Text className="text-sm text-foreground-muted">{gt("Looking for skills…")}</Text>
             ) : (
@@ -1100,15 +1114,7 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
         ) : view === "detail" && selectedChoice !== null ? (
           <View className="gap-3.5">
             <View className="flex-row items-center justify-between gap-2">
-              <Button
-                size="compact"
-                tone="text"
-                label={gt("Back to list")}
-                onPress={() => {
-                  setPendingReopen(null);
-                  setView("list");
-                }}
-              />
+              <Button size="compact" tone="text" label={gt("Back to list")} onPress={backToList} />
               <View className="flex-row items-center gap-2">
                 <Text className="text-xs font-semibold text-foreground-muted">
                   {selectedChoice.pinned ? gt("ON") : gt("OFF")}
