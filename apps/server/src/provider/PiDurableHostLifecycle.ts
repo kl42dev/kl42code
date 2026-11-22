@@ -16,6 +16,7 @@ import {
   V1_OFFER,
   type HostController,
   type HostLaunchHandle,
+  type HostLaunchInput,
 } from "@t3tools/provider-pi-durable/server";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -98,6 +99,36 @@ const make = Effect.gen(function* () {
   let closing = false;
   const supervisor = (instanceId: ProviderInstanceId) => makeHostSupervisor(paths, instanceId);
 
+  const launchHost = Effect.fn("PiDurableHostLifecycle.launchHost")(function* (
+    staged: StagedRuntime,
+    input: HostLaunchInput,
+    signal: AbortSignal,
+  ) {
+    if (closing || signal.aborted) return yield* new HostError({ code: "stopping" });
+    const launch = yield* agentScope.wrap({
+      command: staged.executable,
+      args: [staged.entry],
+      name: "pi-durable",
+      survivesRestart: true,
+      shared: true,
+      env,
+    });
+    if (requiresScope && launch.unit === undefined) {
+      return yield* new HostError({ code: "independent-scope-unavailable" });
+    }
+    if (closing || signal.aborted) return yield* new HostError({ code: "stopping" });
+    return yield* Effect.try({
+      try: () =>
+        spawnHost(
+          launch.command,
+          [...launch.args, JSON.stringify(input)],
+          input.paths.baseDir,
+          env,
+        ),
+      catch: () => new HostError({ code: "launch-failed" }),
+    });
+  });
+
   const startOrAttach = Effect.fn("PiDurableHostLifecycle.startOrAttach")(function* ({
     instanceId,
     enabled,
@@ -109,31 +140,12 @@ const make = Effect.gen(function* () {
     if (!path.isAbsolute(staged.executable) || !path.isAbsolute(staged.entry)) {
       return yield* new HostError({ code: "launch-failed" });
     }
-    const launch = yield* agentScope.wrap({
-      command: staged.executable,
-      args: [staged.entry],
-      name: "pi-durable",
-      survivesRestart: true,
-      env,
-    });
+    const runLaunch = Effect.runPromiseWith(yield* Effect.context<never>());
     return yield* Effect.tryPromise({
       try: async (signal) => {
         const controller = await supervisor(instanceId).startOrAttach(
           { enabled, runtime: staged.runtime },
-          (input) => {
-            if (closing) throw new HostError({ code: "stopping" });
-            if (requiresScope && launch.unit === undefined) {
-              throw new HostError({ code: "independent-scope-unavailable" });
-            }
-            return Promise.resolve(
-              spawnHost(
-                launch.command,
-                [...launch.args, JSON.stringify(input)],
-                input.paths.baseDir,
-                env,
-              ),
-            );
-          },
+          (input) => runLaunch(launchHost(staged, input, signal), { signal }),
         );
         if (controller === undefined) return undefined;
         if (closing || signal.aborted) {
