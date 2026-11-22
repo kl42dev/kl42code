@@ -32,6 +32,10 @@ import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ActivePrompts from "./ActivePrompts.ts";
 import { KnownWorkspaces } from "../workspace/KnownWorkspaces.ts";
+import {
+  cursorPersonalSkillRoots,
+  discoverCursorSkills,
+} from "@t3tools/provider-cursor/server/skills";
 import { discoverClaudeSkills } from "./Drivers/ClaudeSkills.ts";
 import * as ModelManifest from "./ModelManifest.ts";
 import * as ProviderInstanceRegistry from "./ProviderInstanceRegistry.ts";
@@ -1343,6 +1347,231 @@ it.layer(NodeServices.layer)("ActivePrompts shared personal folders", (it) => {
                   Layer.mock(KnownWorkspaces)({
                     contains: (real) =>
                       Effect.succeed([projectA, projectB, projectC].includes(real)),
+                  }),
+                  layerUnusedStores,
+                ),
+              ),
+            ),
+          ),
+          Effect.provideService(HostProcess.HomeDirectory, home),
+          Effect.provideService(HostProcess.Environment, environment),
+        );
+      }),
+  );
+
+  // A shipped reader whose personal roots differ from its creation roots: Cursor reads
+  // `~/.claude/skills`, empty until another instance creates its first skill there.
+  it.effect(
+    "invalidates Cursor folder catalogs for a first personal skill in a root it reads",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const scratch = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "t3-active-prompts-cursor-" }),
+        );
+        const under = (...parts: ReadonlyArray<string>) => {
+          const target = path.join(scratch, ...parts);
+          assert.isTrue(target.startsWith(`${scratch}${path.sep}`));
+          return target;
+        };
+        const home = under("home");
+        const separate = under("separate-claude");
+        const projectA = under("project-a");
+        const projectB = under("project-b");
+        for (const folder of [home, separate, projectA, projectB]) {
+          yield* fs.makeDirectory(folder, { recursive: true });
+        }
+        const environment = { HOME: home };
+        const asProvider = (id: string, driver: string) =>
+          Effect.map((skills: ReadonlyArray<ServerProviderSkill>): ServerProvider => ({
+            ...makeProvider({ skills }),
+            instanceId: ProviderInstanceId.make(id),
+            driver: ProviderDriverKind.make(driver),
+          }));
+        const withFiles = <A, E>(effect: Effect.Effect<A, E, FileSystem.FileSystem | Path.Path>) =>
+          effect.pipe(
+            Effect.provideService(FileSystem.FileSystem, fs),
+            Effect.provideService(Path.Path, path),
+          );
+        // Cursor lists no machine skills; folders carry its personal ones, as the shipped driver does.
+        const cursorSnapshot = (cwd?: string) =>
+          withFiles(
+            cwd === undefined
+              ? Effect.succeed([] as ReadonlyArray<ServerProviderSkill>)
+              : discoverCursorSkills(cwd, environment),
+          ).pipe(asProvider("cursor", "cursor"));
+        const claudeSnapshot = (id: string, claudeHome: string | undefined, cwd?: string) =>
+          withFiles(discoverClaudeSkills({ homePath: claudeHome ?? "" }, cwd, environment)).pipe(
+            asProvider(id, id === "omlx" ? "omlx" : "claudeAgent"),
+          );
+        const instance = (
+          id: string,
+          driver: string,
+          machine: Effect.Effect<ServerProvider>,
+          forCwd: (cwd: string) => Effect.Effect<ServerProvider>,
+          personalSkillRoots?: Effect.Effect<ReadonlyArray<string>>,
+        ): ProviderInstance => ({
+          instanceId: ProviderInstanceId.make(id),
+          driverKind: ProviderDriverKind.make(driver),
+          continuationIdentity: {
+            driverKind: ProviderDriverKind.make(driver),
+            continuationKey: id,
+          },
+          displayName: undefined,
+          enabled: true,
+          snapshot: {
+            resolveMaintenance: () =>
+              Effect.succeed(
+                makeManualOnlyProviderMaintenanceCapabilities({
+                  provider: ProviderDriverKind.make(driver),
+                  packageName: null,
+                }),
+              ),
+            getSnapshot: machine,
+            refresh: machine,
+            streamChanges: Stream.empty,
+            applyUsageLimits: () => Effect.void,
+          },
+          snapshotForCwd: forCwd,
+          ...(personalSkillRoots === undefined ? {} : { personalSkillRoots }),
+          orchestrationAdapter: {} as ProviderInstance["orchestrationAdapter"],
+          textGeneration: {} as ProviderInstance["textGeneration"],
+        });
+        const instances = [
+          // oMLX writes to its default Claude folder, `~/.claude/skills`.
+          instance("omlx", "omlx", claudeSnapshot("omlx", undefined), (cwd) =>
+            claudeSnapshot("omlx", undefined, cwd),
+          ),
+          instance(
+            "cursor",
+            "cursor",
+            cursorSnapshot(),
+            (cwd) => cursorSnapshot(cwd),
+            withFiles(cursorPersonalSkillRoots(environment)),
+          ),
+          // A separate Claude home never reads that folder.
+          instance(
+            "claude-separate",
+            "claudeAgent",
+            claudeSnapshot("claude-separate", separate),
+            (cwd) => claudeSnapshot("claude-separate", separate, cwd),
+          ),
+        ];
+        const changes = yield* PubSub.unbounded<void>();
+        const registryLayer = layerProviderRegistry.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, {
+                getInstance: (id) => Effect.succeed(instances.find((i) => i.instanceId === id)),
+                listInstances: Effect.succeed(instances),
+                listUnavailable: Effect.succeed([]),
+                streamChanges: Stream.fromPubSub(changes),
+                subscribeChanges: PubSub.subscribe(changes),
+              }),
+              Layer.mock(ProviderInstanceRegistryMutator.ProviderInstanceRegistryMutator)({}),
+              ServerConfig.layerTest(scratch, under("t3-home")),
+              ModelManifest.layerTest,
+              ProviderLatestVersions.layer,
+              NodeCrypto.layer,
+            ),
+          ),
+        );
+        const settings = {
+          activePromptsEnabled: true,
+          providerInstances: {
+            omlx: { driver: ProviderDriverKind.make("omlx") },
+            cursor: { driver: ProviderDriverKind.make("cursor") },
+            "claude-separate": {
+              driver: ProviderDriverKind.make("claudeAgent"),
+              config: { homePath: separate },
+            },
+          },
+        };
+        yield* Effect.gen(function* () {
+          const registry = yield* ProviderRegistry;
+          const service = yield* ActivePrompts.ActivePrompts;
+          const omlx = ProviderInstanceId.make("omlx");
+          const cursor = ProviderInstanceId.make("cursor");
+          const separateClaude = ProviderInstanceId.make("claude-separate");
+          const providerOf = (id: ProviderInstanceId) =>
+            Effect.map(registry.getProviders, (all) => all.find((p) => p.instanceId === id)!);
+          const listed = (id: ProviderInstanceId, cwd: string, fresh = false) =>
+            registry.refreshWorkspaceSnapshot({ instanceId: id, cwd, fresh }).pipe(
+              Effect.map(
+                (all) =>
+                  all
+                    .find((p) => p.instanceId === id)
+                    ?.workspaceSnapshots?.find((s) => s.cwd === cwd)
+                    ?.skills.map((s) => `${s.name}:${s.description ?? ""}`) ?? [],
+              ),
+            );
+
+          // Warm: Cursor holds project B, with no `~/.claude` folder yet.
+          assert.isFalse(yield* fs.exists(under("home", ".claude")));
+          assert.deepEqual(yield* listed(cursor, projectB), []);
+          yield* listed(separateClaude, projectB);
+          yield* listed(omlx, projectA);
+          const separateBefore = yield* providerOf(separateClaude);
+          const cursorStamp = (yield* providerOf(cursor)).workspaceRescannedAt;
+
+          yield* service.createSkill({
+            instanceId: omlx,
+            cwd: projectA,
+            scope: "user",
+            name: "First Cursor",
+            description: "One",
+            body: "Shared by every reader of the folder.",
+          });
+          assert.isTrue(
+            yield* fs.exists(under("home", ".claude", "skills", "first-cursor", "SKILL.md")),
+          );
+          assert.notEqual((yield* providerOf(cursor)).workspaceRescannedAt, cursorStamp);
+          assert.include(yield* listed(cursor, projectB), "first-cursor:One");
+
+          // Edit, then delete: Cursor follows, and a pin on it is then genuinely missing.
+          const read = yield* service.readSkill({
+            instanceId: omlx,
+            cwd: projectA,
+            skillName: "first-cursor",
+          });
+          yield* service.writeSkill({
+            instanceId: omlx,
+            cwd: projectA,
+            skillName: "first-cursor",
+            expectedRevision: read.revision!,
+            content: "---\nname: first-cursor\ndescription: Two\n---\n\nShared.\n",
+          });
+          assert.include(yield* listed(cursor, projectB), "first-cursor:Two");
+          yield* service.deleteSkill({
+            instanceId: omlx,
+            cwd: projectA,
+            skillName: "first-cursor",
+          });
+          assert.notInclude(yield* listed(cursor, projectB), "first-cursor:Two");
+
+          // A project registered at the home folder: its `.claude/skills` is also a personal root.
+          yield* service.createSkill({
+            instanceId: omlx,
+            cwd: home,
+            scope: "project",
+            name: "Home Project",
+            body: "Lives in the home folder's project skills.",
+          });
+          assert.include(yield* listed(cursor, projectB), "home-project:");
+
+          const separateAfter = yield* providerOf(separateClaude);
+          assert.deepEqual(separateAfter.workspaceSnapshots, separateBefore.workspaceSnapshots);
+          assert.equal(separateAfter.workspaceRescannedAt, separateBefore.workspaceRescannedAt);
+        }).pipe(
+          Effect.provide(
+            ActivePrompts.layer.pipe(
+              Layer.provideMerge(registryLayer),
+              Layer.provide(
+                Layer.mergeAll(
+                  ServerSettings.layerTest(settings),
+                  Layer.mock(KnownWorkspaces)({
+                    contains: (real) => Effect.succeed([projectA, projectB, home].includes(real)),
                   }),
                   layerUnusedStores,
                 ),

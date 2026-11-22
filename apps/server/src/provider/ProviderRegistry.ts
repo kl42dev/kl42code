@@ -104,6 +104,11 @@ export class ProviderRegistry extends Context.Service<
       instanceIds: ReadonlySet<ProviderInstanceId>,
     ) => Effect.Effect<void>;
 
+    /** Instances whose driver reports this real skills folder among its personal ones. */
+    readonly personalSkillReaders: (
+      skillsFolder: string,
+    ) => Effect.Effect<ReadonlySet<ProviderInstanceId>>;
+
     readonly readCapabilityInventory: (input: {
       readonly instanceId: ProviderInstanceId;
       readonly cwd: string;
@@ -1355,6 +1360,21 @@ export const layer = Layer.effect(
       ),
     ).pipe(Effect.forkScoped);
 
+    const personalSkillReaders = Effect.fn("ProviderRegistry.personalSkillReaders")(function* (
+      skillsFolder: string,
+    ) {
+      const resolve = (folder: string) =>
+        fileSystem.realPath(folder).pipe(Effect.orElseSucceed(() => path.resolve(folder)));
+      const readers = new Set<ProviderInstanceId>();
+      for (const instance of yield* instanceRegistry.listInstances) {
+        if (!instance.enabled || instance.personalSkillRoots === undefined) continue;
+        for (const root of yield* instance.personalSkillRoots) {
+          if ((yield* resolve(root)) === skillsFolder) readers.add(instance.instanceId);
+        }
+      }
+      return readers;
+    });
+
     // A changed personal skill folder feeds every folder these instances list, so all of them go.
     const invalidateWorkspaceCatalogs = Effect.fn("ProviderRegistry.invalidateWorkspaceCatalogs")(
       function* (instanceIds: ReadonlySet<ProviderInstanceId>) {
@@ -1431,6 +1451,7 @@ export const layer = Layer.effect(
       refreshWorkspaceSnapshot: (input) =>
         refreshWorkspaceSnapshot(input).pipe(Effect.catchCause(recoverRefreshFailure)),
       invalidateWorkspaceCatalogs,
+      personalSkillReaders,
       refreshAfterUpdate,
       invalidateModelCaches,
       refreshModelCatalog: refreshModelCatalog().pipe(

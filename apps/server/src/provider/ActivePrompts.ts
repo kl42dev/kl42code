@@ -362,16 +362,20 @@ export const layer = Layer.effect(
       ).pipe(Effect.provideService(Path.Path, path));
     });
 
-    // Instances whose discovery reads this skills folder: they list a skill in it, or it is their
-    // personal folder as the creation roots and their own Claude config resolve it.
+    /**
+     * Instances whose discovery reads this skills folder. `listing` lists a skill in it or has it
+     * as the personal folder its creation roots and own Claude config resolve, so its machine list
+     * may change too; `personal` is also every instance whose driver reports it as a personal root.
+     */
     const instancesReadingFolder = Effect.fn("ActivePrompts.instancesReadingFolder")(function* (
       skillsFolder: string,
-      initiator: ProviderInstanceId,
     ) {
-      if (Option.isNone(providerRegistry)) return new Set([initiator]);
-      const readers = new Set([initiator]);
-      for (const provider of yield* providerRegistry.value.getProviders) {
-        if (readers.has(provider.instanceId) || !provider.enabled) continue;
+      const listing = new Set<ProviderInstanceId>();
+      const personal = new Set<ProviderInstanceId>();
+      if (Option.isNone(providerRegistry)) return { listing, personal };
+      const registry = providerRegistry.value;
+      for (const provider of yield* registry.getProviders) {
+        if (!provider.enabled) continue;
         const listed = [
           ...provider.skills,
           ...(provider.workspaceSnapshots ?? []).flatMap((snapshot) => snapshot.skills),
@@ -379,7 +383,7 @@ export const layer = Layer.effect(
           (skill) => path.isAbsolute(skill.path) && isWithinRoot(path, skill.path, skillsFolder),
         );
         const roots = activePromptSkillCreationRoots(provider.driver);
-        const personal =
+        const root =
           roots === null
             ? null
             : roots.claudeConfig
@@ -387,18 +391,18 @@ export const layer = Layer.effect(
               : Option.isSome(homeDirectory)
                 ? path.join(homeDirectory.value, roots.user)
                 : null;
-        if (
-          listed ||
-          (personal !== null && (yield* realPathThroughExisting(personal)) === skillsFolder)
-        ) {
-          readers.add(provider.instanceId);
-        }
+        const ownRoot = root !== null && (yield* realPathThroughExisting(root)) === skillsFolder;
+        if (ownRoot) personal.add(provider.instanceId);
+        if (listed || ownRoot) listing.add(provider.instanceId);
       }
-      return readers;
+      for (const id of yield* registry.personalSkillReaders(skillsFolder)) personal.add(id);
+      return { listing, personal };
     });
 
-    // A project change stays with its checkout; a personal folder feeds every folder of each
-    // instance reading it, and their machine lists.
+    /**
+     * A project change stays with its checkout. A personal folder, even one inside a project such
+     * as a home registered as one, feeds every folder of each instance reading it.
+     */
     const refreshAfterMutation = Effect.fn("ActivePrompts.refreshAfterMutation")(function* (input: {
       readonly instanceId: ProviderInstanceId;
       readonly cwd: string | null;
@@ -407,20 +411,29 @@ export const layer = Layer.effect(
     }) {
       if (Option.isNone(providerRegistry)) return;
       const registry = providerRegistry.value;
-      if (
-        input.workspace === null ||
-        !isWithinRoot(path, input.changedFile, input.workspace.real)
-      ) {
-        const readers = yield* instancesReadingFolder(
-          path.dirname(path.dirname(input.changedFile)),
-          input.instanceId,
-        );
-        yield* Effect.forEach(readers, (id) => registry.refreshInstance(id).pipe(Effect.ignore), {
+      const outside =
+        input.workspace === null || !isWithinRoot(path, input.changedFile, input.workspace.real);
+      const { listing, personal } = yield* instancesReadingFolder(
+        path.dirname(path.dirname(input.changedFile)),
+      ).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("Could not find instances reading a skill folder.", { cause }).pipe(
+            Effect.as({
+              listing: new Set<ProviderInstanceId>(),
+              personal: new Set<ProviderInstanceId>(),
+            }),
+          ),
+        ),
+      );
+      if (outside || personal.size > 0) {
+        if (outside) listing.add(input.instanceId);
+        // Drivers that only report the root keep personal skills in folder catalogs alone.
+        yield* Effect.forEach(listing, (id) => registry.refreshInstance(id).pipe(Effect.ignore), {
           concurrency: 4,
           discard: true,
         });
         yield* registry
-          .invalidateWorkspaceCatalogs(readers)
+          .invalidateWorkspaceCatalogs(new Set([...listing, ...personal]))
           .pipe(
             Effect.catchCause((cause) =>
               Effect.logWarning("Could not invalidate skill catalogs.", { cause }),

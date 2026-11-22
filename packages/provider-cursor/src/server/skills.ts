@@ -224,9 +224,9 @@ const discoverSkillsInRoot = Effect.fn("discoverCursorSkillsInRoot")(function* (
   return skills;
 });
 
-const inspectCursorSkills = Effect.fn("inspectCursorSkills")(function* (
-  cwd?: string,
-  environment: NodeJS.ProcessEnv = process.env,
+const cursorSkillRoots = Effect.fn("cursorSkillRoots")(function* (
+  cwd: string | undefined,
+  environment: NodeJS.ProcessEnv,
 ) {
   const path = yield* Path.Path;
   const userHome =
@@ -239,12 +239,27 @@ const inspectCursorSkills = Effect.fn("inspectCursorSkills")(function* (
     { directory: path.join(base, ".codex", "skills"), scope },
     { directory: path.join(base, ".claude", "skills"), scope },
   ];
-  const roots = [
+  return [
     ...(cwd ? rootsBelow(cwd, "project") : []),
     ...rootsBelow(userHome, "user"),
     // Cursor syncs its built-in skills here; same-named user and project skills win.
     { directory: path.join(userHome, ".cursor", "skills-cursor"), scope: "system" as const },
   ];
+});
+
+/** The personal folders discovery reads, missing ones included, as T3 may create the first skill. */
+export const cursorPersonalSkillRoots = (environment: NodeJS.ProcessEnv = process.env) =>
+  cursorSkillRoots(undefined, environment).pipe(
+    Effect.map((roots) =>
+      roots.filter((root) => root.scope === "user").map((root) => root.directory),
+    ),
+  );
+
+const inspectCursorSkills = Effect.fn("inspectCursorSkills")(function* (
+  cwd?: string,
+  environment: NodeJS.ProcessEnv = process.env,
+) {
+  const roots = yield* cursorSkillRoots(cwd, environment);
 
   const skillsByName = new Map<string, ServerProviderSkill>();
   const budget: CursorSkillScanBudget = {
