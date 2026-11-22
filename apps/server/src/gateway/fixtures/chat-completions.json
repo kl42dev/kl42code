@@ -1,0 +1,263 @@
+{
+  "pin": {
+    "omp": "5430519b0512809d6486a9584e0d5923d325d7ab"
+  },
+  "request": {
+    "method": "POST",
+    "path": "/api/coding/paas/v4/chat/completions",
+    "headerNames": ["authorization", "content-type"]
+  },
+  "exchanges": [
+    {
+      "body": {
+        "model": "glm-5.3-flash",
+        "stream": true,
+        "stream_options": {
+          "include_usage": true
+        },
+        "max_tokens": 128,
+        "messages": [
+          {
+            "role": "user",
+            "content": "Request a fixture value."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "fixture_echo",
+              "description": "Return a fixture value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "value": {
+                    "type": "string"
+                  }
+                },
+                "required": ["value"],
+                "additionalProperties": false
+              }
+            }
+          }
+        ]
+      },
+      "events": [
+        {
+          "id": "chatcmpl-fixture-1",
+          "object": "chat.completion.chunk",
+          "created": 1,
+          "model": "glm-5.3-flash",
+          "choices": [
+            {
+              "index": 0,
+              "delta": {
+                "role": "assistant",
+                "content": ""
+              },
+              "finish_reason": null
+            }
+          ]
+        },
+        {
+          "id": "chatcmpl-fixture-1",
+          "object": "chat.completion.chunk",
+          "created": 1,
+          "model": "glm-5.3-flash",
+          "choices": [
+            {
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 0,
+                    "id": "call_fixture",
+                    "type": "function",
+                    "function": {
+                      "name": "fixture_echo",
+                      "arguments": "{\"value\":"
+                    }
+                  }
+                ]
+              },
+              "finish_reason": null
+            }
+          ]
+        },
+        {
+          "id": "chatcmpl-fixture-1",
+          "object": "chat.completion.chunk",
+          "created": 1,
+          "model": "glm-5.3-flash",
+          "choices": [
+            {
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 0,
+                    "function": {
+                      "arguments": "\"seed\"}"
+                    }
+                  }
+                ]
+              },
+              "finish_reason": null
+            }
+          ]
+        },
+        {
+          "id": "chatcmpl-fixture-1",
+          "object": "chat.completion.chunk",
+          "created": 1,
+          "model": "glm-5.3-flash",
+          "choices": [
+            {
+              "index": 0,
+              "delta": {},
+              "finish_reason": "tool_calls"
+            }
+          ]
+        },
+        {
+          "id": "chatcmpl-fixture-1",
+          "object": "chat.completion.chunk",
+          "created": 1,
+          "model": "glm-5.3-flash",
+          "choices": [],
+          "usage": {
+            "prompt_tokens": 13,
+            "completion_tokens": 5,
+            "total_tokens": 18,
+            "prompt_tokens_details": {
+              "cached_tokens": 2
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 1
+            }
+          }
+        },
+        "[DONE]"
+      ]
+    },
+    {
+      "body": {
+        "model": "glm-5.3-flash",
+        "stream": true,
+        "stream_options": {
+          "include_usage": true
+        },
+        "max_tokens": 128,
+        "messages": [
+          {
+            "role": "user",
+            "content": "Request a fixture value."
+          },
+          {
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [
+              {
+                "id": "call_fixture",
+                "type": "function",
+                "function": {
+                  "name": "fixture_echo",
+                  "arguments": "{\"value\":\"seed\"}"
+                }
+              }
+            ]
+          },
+          {
+            "role": "tool",
+            "tool_call_id": "call_fixture",
+            "content": "fixture-result-42"
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "fixture_echo",
+              "description": "Return a fixture value.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "value": {
+                    "type": "string"
+                  }
+                },
+                "required": ["value"],
+                "additionalProperties": false
+              }
+            }
+          }
+        ]
+      },
+      "events": [
+        {
+          "id": "chatcmpl-fixture-2",
+          "object": "chat.completion.chunk",
+          "created": 1,
+          "model": "glm-5.3-flash",
+          "choices": [
+            {
+              "index": 0,
+              "delta": {
+                "role": "assistant",
+                "content": ""
+              },
+              "finish_reason": null
+            }
+          ]
+        },
+        {
+          "id": "chatcmpl-fixture-2",
+          "object": "chat.completion.chunk",
+          "created": 1,
+          "model": "glm-5.3-flash",
+          "choices": [
+            {
+              "index": 0,
+              "delta": {
+                "content": "Fixture result is 42."
+              },
+              "finish_reason": null
+            }
+          ]
+        },
+        {
+          "id": "chatcmpl-fixture-2",
+          "object": "chat.completion.chunk",
+          "created": 1,
+          "model": "glm-5.3-flash",
+          "choices": [
+            {
+              "index": 0,
+              "delta": {},
+              "finish_reason": "stop"
+            }
+          ]
+        },
+        {
+          "id": "chatcmpl-fixture-2",
+          "object": "chat.completion.chunk",
+          "created": 1,
+          "model": "glm-5.3-flash",
+          "choices": [],
+          "usage": {
+            "prompt_tokens": 17,
+            "completion_tokens": 4,
+            "total_tokens": 21,
+            "prompt_tokens_details": {
+              "cached_tokens": 2
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 1
+            }
+          }
+        },
+        "[DONE]"
+      ]
+    }
+  ]
+}
