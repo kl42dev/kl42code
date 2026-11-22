@@ -378,69 +378,76 @@ describe("V2 environment commands", () => {
       status: "completed",
       restart: false,
     },
-  ] as const)(
-    "rechecks a delayed Restart before dispatch ($label)",
-    ({ run, attempt, status, restart }) =>
-      Effect.gen(function* () {
-        const originalRunId = RunId.make("original");
-        const commands: OrchestrationV2Command[] = [];
-        const projectionRequests: ThreadId[] = [];
-        const supervisor = yield* makeSupervisor({
-          commands,
-          projects: [],
-          projectionRequests,
-          advertiseMessageInteractionMode: false,
-          projection: {
-            ...v2Projection,
-            runs: [
-              {
-                id: RunId.make(run),
-                threadId: v2ThreadId,
-                ordinal: 1,
-                providerInstanceId: v2Projection.thread.providerInstanceId,
-                modelSelection: v2Projection.thread.modelSelection,
-                providerThreadId: null,
-                userMessageId: MessageId.make("first-message"),
-                rootNodeId: null,
-                activeAttemptId: RunAttemptId.make(attempt),
-                status,
-                requestedAt: v2Now,
-                startedAt: v2Now,
-                completedAt: status === "completed" ? v2Now : null,
-                checkpointId: null,
-                contextHandoffId: null,
-              },
-            ],
-          },
-        });
-        yield* startThreadTurn({
-          commandId: CommandId.make("replacement-command"),
-          threadId: v2ThreadId,
-          message: {
-            messageId: MessageId.make("replacement-message"),
-            role: "user",
-            text: "Send after settings are saved",
-            attachments: [],
-          },
-          runtimeMode: "full-access",
-          interactionMode: "default",
-          dispatchMode: "restart",
-          restartTarget: { runId: originalRunId, attemptId: RunAttemptId.make("first") },
-        }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
-
-        expect(projectionRequests).toEqual([v2ThreadId]);
-        expect(commands.map((command) => command.type)).toEqual([
-          "thread.interaction-mode.set",
-          "message.dispatch",
-        ]);
-        expect(commands[1]).toMatchObject({
+    {
+      label: "late Steer whose provider turn finished before its run",
+      run: "original",
+      attempt: "first",
+      status: "running",
+      restart: false,
+      steer: true,
+    },
+  ] as const)("rechecks delayed active delivery before dispatch ($label)", (fixture) =>
+    Effect.gen(function* () {
+      const { run, attempt, status, restart } = fixture;
+      const originalRunId = RunId.make("original");
+      const commands: OrchestrationV2Command[] = [];
+      const projectionRequests: ThreadId[] = [];
+      const supervisor = yield* makeSupervisor({
+        commands,
+        projects: [],
+        projectionRequests,
+        advertiseMessageInteractionMode: false,
+        projection: {
+          ...v2Projection,
+          runs: [
+            {
+              id: RunId.make(run),
+              threadId: v2ThreadId,
+              ordinal: 1,
+              providerInstanceId: v2Projection.thread.providerInstanceId,
+              modelSelection: v2Projection.thread.modelSelection,
+              providerThreadId: null,
+              userMessageId: MessageId.make("first-message"),
+              rootNodeId: null,
+              activeAttemptId: RunAttemptId.make(attempt),
+              status,
+              requestedAt: v2Now,
+              startedAt: v2Now,
+              completedAt: status === "completed" ? v2Now : null,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          ],
+        },
+      });
+      yield* startThreadTurn({
+        commandId: CommandId.make("replacement-command"),
+        threadId: v2ThreadId,
+        message: {
+          messageId: MessageId.make("replacement-message"),
+          role: "user",
           text: "Send after settings are saved",
-          dispatchMode: restart
-            ? { type: "restart_active", targetRunId: originalRunId }
-            : { type: "queue_after_active" },
-        });
-        expect(commands[1]).not.toHaveProperty("deliveryIntent");
-      }).pipe(Effect.provide(layerTestRandom)),
+          attachments: [],
+        },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        dispatchMode: "steer" in fixture ? "steer" : "restart",
+        activeRunTarget: { runId: originalRunId, attemptId: RunAttemptId.make("first") },
+      }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
+
+      expect(projectionRequests).toEqual([v2ThreadId]);
+      expect(commands.map((command) => command.type)).toEqual([
+        "thread.interaction-mode.set",
+        "message.dispatch",
+      ]);
+      expect(commands[1]).toMatchObject({
+        text: "Send after settings are saved",
+        dispatchMode: restart
+          ? { type: "restart_active", targetRunId: originalRunId }
+          : { type: "queue_after_active" },
+      });
+      expect(commands[1]).not.toHaveProperty("deliveryIntent");
+    }).pipe(Effect.provide(layerTestRandom)),
   );
 
   it.effect.each([

@@ -1014,10 +1014,12 @@ export function createThreadOutboxDelivery(): {
         runtimeMode: sendSettings.runtimeMode,
         interactionMode: sendSettings.interactionMode,
         createdAt: queuedMessage.createdAt,
-        dispatchMode: queuedMessage.dispatchMode ?? "start",
-        ...(queuedMessage.restartTarget === undefined
+        // Earlier builds represented an unbound steer as auto, which could retarget on reconnect.
+        dispatchMode:
+          queuedMessage.dispatchMode === "auto" ? "queue" : (queuedMessage.dispatchMode ?? "start"),
+        ...(queuedMessage.activeRunTarget === undefined
           ? {}
-          : { restartTarget: queuedMessage.restartTarget }),
+          : { activeRunTarget: queuedMessage.activeRunTarget }),
         ...(queuedMessage.freshContext ? { freshContext: true } : {}),
         resendAfterSocketLoss: false,
       },

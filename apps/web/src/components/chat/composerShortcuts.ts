@@ -1,17 +1,25 @@
-import type { ComposerHandleRef } from "../../composerHandleContext";
+import type { RefObject } from "react";
 import type { BranchToolbarHandle } from "../BranchToolbar";
 import type { ChatComposerHandle } from "./ChatComposer";
 import type { ChatShortcutCommands } from "./useChatShortcuts";
 
+type ComposerShortcutHandle = Pick<
+  ChatComposerHandle,
+  "openControl" | "toggleModelPicker" | "stepReasoningEffort"
+>;
+
 const openControl =
-  (composerRef: ComposerHandleRef, control: Parameters<ChatComposerHandle["openControl"]>[0]) =>
+  (
+    composerRef: RefObject<ComposerShortcutHandle | null>,
+    control: Parameters<ChatComposerHandle["openControl"]>[0],
+  ) =>
   ({ event }: { readonly event: KeyboardEvent }) => {
     if (!event.repeat) composerRef.current?.openControl(control);
   };
 
 /** Chords that open or step the composer's controls and its branch toolbar. Held keys do not repeat them. */
 export function composerShortcutCommands(
-  composerRef: ComposerHandleRef,
+  composerRef: RefObject<ComposerShortcutHandle | null>,
   branchToolbarRef: { readonly current: BranchToolbarHandle | null },
 ): ChatShortcutCommands {
   return {
@@ -27,7 +35,8 @@ export function composerShortcutCommands(
     "composer.host": openControl(composerRef, "composer.host"),
     "composer.effort": openControl(composerRef, "composer.effort"),
     "composer.mode": openControl(composerRef, "composer.mode"),
-    "composer.delivery": openControl(composerRef, "composer.delivery"),
+    "composer.delivery": ({ event }) =>
+      !event.repeat && composerRef.current?.openControl("composer.delivery") === true,
     "composer.workspace": openControl(composerRef, "composer.workspace"),
     "composer.branch": ({ event }) => {
       if (!event.repeat) branchToolbarRef.current?.openBranchPicker();

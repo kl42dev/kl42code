@@ -99,9 +99,12 @@ import { Menu } from "../../components/ui/Menu";
 import {
   composerRunsDraftLocally,
   type ActiveTurnComposerAction,
-  type ComposerDeliveryTurnCapabilities,
+  resolveComposerDeliveryState,
+  type ComposerDeliveryDraft,
+  type ComposerDeliveryState,
+  type ComposerRunTarget,
+  type ComposerTargetedDelivery,
 } from "@t3tools/client-runtime/state/composer-dispatch";
-import type { FollowUpBehavior } from "../../lib/followUpBehavior";
 import {
   resolveComposerSendPresentation,
   type ComposerSendPresentation,
@@ -158,7 +161,6 @@ export interface ThreadComposerProps {
   readonly offersSideChat?: boolean;
   readonly serverConfig: T3ServerConfig | null;
   readonly queueCount: number;
-  readonly activeThreadBusy: boolean;
   /** Sending declines a pending approval and redirects the agent, so `/side` is plain text. */
   readonly redirectsApproval: boolean;
   readonly canStopThread: boolean;
@@ -172,11 +174,13 @@ export interface ThreadComposerProps {
     readonly saving: boolean;
     readonly onRemoveExistingAttachment: (attachmentId: string) => void;
   } | null;
-  readonly followUpBehavior: FollowUpBehavior;
-  readonly canSteerActiveTurn: boolean;
-  readonly turnCapabilities?: ComposerDeliveryTurnCapabilities | null;
-  readonly activeRunIsMaintenance?: boolean;
-  readonly activeRunStatus?: string | null;
+  readonly resolveDelivery?: (
+    draft: ComposerDeliveryDraft,
+    runsLocally?: boolean,
+  ) => ComposerDeliveryState;
+  readonly activeRunTarget?: ComposerRunTarget | null;
+  readonly stopPending?: boolean;
+  readonly approvalSubmitLabel?: string | undefined;
   readonly hidden: boolean;
   readonly editorRef?: RefObject<ComposerEditorHandle | null>;
   readonly onChangeDraftMessage: (value: string) => void;
@@ -190,8 +194,9 @@ export interface ThreadComposerProps {
   readonly onResumeQueue: (() => Promise<void>) | null;
   /** `stillSendable` reports whether the draft is unchanged after any wait before sending. */
   readonly onSendMessage: (
-    followUp?: ActiveTurnComposerAction,
+    oneShotDelivery?: ActiveTurnComposerAction,
     stillSendable?: () => boolean,
+    submittedDelivery?: ComposerTargetedDelivery | null,
   ) => Promise<MessageId | null>;
   readonly onShowUsageLimits: (report: UsageLimitsReport | null) => void;
   readonly canSwitchProvider: boolean;
@@ -215,7 +220,9 @@ const FOLLOW_UP_ACTION_LABEL = {
 const FOLLOW_UP_ACTION_SUBTITLE = {
   queue: msg("Run after the current turn"),
   steer: msg("Send into the running turn"),
-  restart: msg("Start the turn over with this message"),
+  restart: msg(
+    "Stop the agent's current work, including work running in the background, and send now",
+  ),
 } as const;
 
 function SendActionButton(props: {
@@ -390,13 +397,17 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
   const sendPresentation = resolveComposerSendPresentation(
     {
       editingQueuedMessage: queuedEdit !== null,
-      running: props.activeThreadBusy && !draftRunsLocally,
-      canSteer: props.canSteerActiveTurn,
-      canInterrupt: props.canStopThread,
-      turnCapabilities: props.turnCapabilities ?? null,
-      activeRunIsMaintenance: props.activeRunIsMaintenance === true,
-      activeRunStatus: props.activeRunStatus ?? null,
-      followUpBehavior: props.followUpBehavior,
+      delivery:
+        props.resolveDelivery?.(
+          {
+            text: draftMessage,
+            attachmentCount: draftAttachments.length,
+            modelSelection: currentModelSelection,
+            interactionMode: props.selectedThread.interactionMode,
+          },
+          draftRunsLocally,
+        ) ?? resolveComposerDeliveryState({ running: false }),
+      approvalSubmitLabel: props.approvalSubmitLabel,
       deliveryDeferred:
         !draftRunsLocally &&
         (props.connectionState !== "connected" || props.queueCount > 0 || attachmentsUploading),
@@ -503,6 +514,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
   const sendBlockedReason =
     (queuedEdit?.saving === true ? gt("Saving…") : null) ??
     props.sendBlockedReason ??
+    (props.stopPending ? gt("Stopping…") : null) ??
     (pendingPastedTextAttachmentCount > 0 ? gt("Attaching pasted text") : null) ??
     attachmentBlockReason;
   const canSend =
@@ -557,10 +569,26 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     settingsSheetPresentation.onEditorFocusChange(false);
     onEditorFocusChange?.(false);
   };
-  const handleSend = async (followUp?: ActiveTurnComposerAction) => {
+  const handleSend = async (
+    oneShotDelivery?: ActiveTurnComposerAction,
+    heldDelivery?: ComposerTargetedDelivery | null,
+  ) => {
     if (isSubmissionLocked || sendBlockedReason !== null) return;
-    // Sending now would leave a still-converting pasted image out of the turn, so wait for it.
-    if (nativeImageSubmit.deferSend(followUp)) return;
+    if (
+      heldDelivery === undefined &&
+      oneShotDelivery !== undefined &&
+      !sendPresentation.availableActions.includes(oneShotDelivery)
+    )
+      return;
+    const mode = oneShotDelivery ?? sendPresentation.action;
+    const submittedDelivery =
+      heldDelivery !== undefined
+        ? heldDelivery
+        : props.activeRunTarget != null && (mode === "steer" || mode === "restart")
+          ? ({ mode, runTarget: props.activeRunTarget } as const)
+          : null;
+    // Let native image conversion join the draft before resolving its final delivery.
+    if (nativeImageSubmit.deferSend(oneShotDelivery, submittedDelivery)) return;
     if (pendingPastedTextAttachmentCountRef.current > 0) return;
     if (usageLimitsOffered && isUsageLimitsCommand(draftMessage) && draftAttachments.length === 0) {
       if (openUsageLimits()) onChangeDraftMessage("");
@@ -583,7 +611,9 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
         )
       );
     };
-    const sent = await settlePromise(() => onSendMessage(followUp, stillSendable));
+    const sent = await settlePromise(() =>
+      onSendMessage(oneShotDelivery, stillSendable, submittedDelivery),
+    );
     inFlightThreadIdsRef.current.delete(threadKey);
     if (AsyncResult.isFailure(sent)) {
       console.error("[composer] send failed", squashAtomCommandFailure(sent));
@@ -603,7 +633,8 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     readResetGeneration,
     blocked: isSubmissionLocked || sendBlockedReason !== null,
     onPasteImages: props.onNativePasteImages,
-    onSubmit: (followUp) => void handleSend(followUp),
+    onSubmit: (oneShotDelivery, submittedDelivery) =>
+      void handleSend(oneShotDelivery, submittedDelivery),
   });
 
   const lockedProviderInstanceId = props.canSwitchProvider
@@ -1007,13 +1038,11 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                   placeholder={props.placeholder}
                   onFocus={handleFocus}
                   onBlur={handleBlur}
-                  onSubmit={(alternate) =>
-                    void handleSend(
-                      alternate && sendPresentation.alternate !== null
-                        ? sendPresentation.alternate
-                        : undefined,
-                    )
-                  }
+                  onSubmit={(alternate) => {
+                    if (!alternate) void handleSend();
+                    else if (sendPresentation.alternate !== null)
+                      void handleSend(sendPresentation.alternate);
+                  }}
                   submitTitle={sendPresentation.label}
                   alternateSubmitTitle={
                     sendPresentation.alternate === null

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
+import { ProviderInstanceId } from "@t3tools/contracts";
 
 import {
   compactionBlocksSteering,
@@ -6,7 +7,7 @@ import {
   isActiveTurnComposerAction,
   resolveComposerDeliveryOverride,
   resolveComposerDeliveryState,
-  resolveComposerDispatchMode,
+  selectComposerDispatchMode,
   type ComposerDeliveryTurnCapabilities,
 } from "./composerDispatch.ts";
 
@@ -120,20 +121,20 @@ describe("composer delivery options and dispatch resolution", () => {
       ],
     },
     {
-      label: "preparing or starting run allows queue and steer, but not restart",
+      label: "a starting run with no provider turn only offers Queue",
       input: { turnCapabilities: FULL_NATIVE, activeRunStatus: "starting" },
       expected: [
         { mode: "queue", available: true },
-        { mode: "steer", available: true },
+        { mode: "steer", available: false },
         { mode: "restart", available: false },
       ],
     },
     {
-      label: "waiting run blocks restart while keeping steer when allowed",
+      label: "a waiting run with a finished provider turn only offers Queue",
       input: { turnCapabilities: STEER_AND_STOP_QUEUE, activeRunStatus: "waiting" },
       expected: [
         { mode: "queue", available: true },
-        { mode: "steer", available: true },
+        { mode: "steer", available: false },
         { mode: "restart", available: false },
       ],
     },
@@ -146,9 +147,105 @@ describe("composer delivery options and dispatch resolution", () => {
         { mode: "restart", available: false },
       ],
     },
-  ])("derives availability for $label", ({ input, expected }) => {
-    expect(resolveComposerDeliveryState(input).options).toEqual(expected);
+  ] as const)("derives availability for $label", ({ input, expected }) => {
+    expect(
+      resolveComposerDeliveryState({
+        ...input,
+        running: true,
+        providerTurnRunning: input.activeRunStatus === "running",
+      }).options,
+    ).toEqual(expected);
   });
+
+  const working = {
+    running: true,
+    activeRunStatus: "running",
+    providerTurnRunning: true,
+    turnCapabilities: FULL_NATIVE,
+  } as const;
+  const selection = { instanceId: ProviderInstanceId.make("cursor"), model: "model-a" };
+
+  it.each([
+    [
+      "text-only steering with an attachment",
+      {
+        turnCapabilities: { ...FULL_NATIVE, activeSteeringAcceptsAttachments: false },
+        draft: { text: "", attachmentCount: 1 },
+      },
+    ],
+    [
+      "an immediate provider switch",
+      {
+        activeModelSelection: selection,
+        draft: {
+          text: "follow up",
+          attachmentCount: 0,
+          modelSelection: {
+            ...selection,
+            instanceId: ProviderInstanceId.make("other"),
+          },
+        },
+      },
+    ],
+    [
+      "a different model selection",
+      {
+        activeModelSelection: selection,
+        draft: {
+          text: "follow up",
+          attachmentCount: 0,
+          modelSelection: { ...selection, model: "model-b" },
+        },
+      },
+    ],
+    ["a non-maintenance slash command", { draft: { text: "/context", attachmentCount: 0 } }],
+  ] as const)("keeps Steer from interrupting or queueing for %s", (_label, overrides) => {
+    const state = resolveComposerDeliveryState({ ...working, ...overrides });
+    expect(state.availableOptions).toEqual(["queue", "restart"]);
+    expect(state.primaryAction).toBe("queue");
+    expect(state.alternateAction).toBeNull();
+  });
+
+  it.each([
+    { draft: { text: "/compact", attachmentCount: 0 } },
+    { draft: { text: " /LOGOUT ", attachmentCount: 0 } },
+    { draft: { text: "follow up", attachmentCount: 0, freshContext: true } },
+    {
+      activeInteractionMode: "default" as const,
+      draft: { text: "follow up", attachmentCount: 0, interactionMode: "plan" as const },
+    },
+    { stopPending: true },
+    { providerTurnRunning: false },
+    { turnCapabilities: undefined },
+  ])("offers Queue alone when the available turn cannot take this draft (%j)", (overrides) => {
+    const state = resolveComposerDeliveryState({
+      ...working,
+      threadOverride: "restart",
+      ...overrides,
+    });
+    expect(state.availableOptions).toEqual(["queue"]);
+    expect(state.primaryAction).toBe("queue");
+    expect(state.alternateAction).toBeNull();
+  });
+
+  it.each([
+    { pendingApproval: "redirect" as const, expected: "steer" },
+    { pendingApproval: "held" as const, expected: "queue" },
+    { pendingQuestion: true, expected: "auto" },
+    { running: false, expected: "auto" },
+  ])(
+    "keeps delivery choices out of idle and request-owned composers (%j)",
+    ({ expected, ...overrides }) => {
+      const state = resolveComposerDeliveryState({
+        ...working,
+        threadOverride: "restart",
+        ...overrides,
+      });
+      expect(state.availableOptions).toEqual([]);
+      expect(state.primaryAction).toBe(expected);
+      expect(state.alternateAction).toBeNull();
+    },
+  );
 
   it.each([
     {
@@ -273,11 +370,18 @@ describe("composer delivery options and dispatch resolution", () => {
       expected: "queue",
     },
   ])("resolves dispatch mode: $label", ({ input, expected }) => {
-    expect(resolveComposerDispatchMode(input)).toBe(expected);
+    const state = resolveComposerDeliveryState({ ...working, ...input });
+    expect(
+      selectComposerDispatchMode(
+        state,
+        input.alternateModifier ? (state.alternateAction ?? undefined) : undefined,
+      ),
+    ).toBe(expected);
   });
 
   it("reports available options, primary/alternate actions, and override status", () => {
     const state = resolveComposerDeliveryState({
+      ...working,
       activeTurnDefault: "queue",
       threadOverride: "restart",
       turnCapabilities: INTERRUPT_RESTART_ONLY,

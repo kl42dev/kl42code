@@ -109,10 +109,7 @@ import {
 } from "./composerSend.logic";
 import { useMultipleModelSend } from "./useMultipleModelSend";
 import type { SideChatMessage } from "./useSideChat";
-import type {
-  ComposerDispatchMode,
-  ComposerRestartTarget,
-} from "@t3tools/client-runtime/state/composer-dispatch";
+import type { ComposerSubmissionDelivery } from "./ChatComposer";
 import {
   getUploadedAttachments,
   refreshExpiredAttachmentUploads,
@@ -419,13 +416,12 @@ export function useComposerSend(input: ComposerSendInput) {
 
   const onSend = async (
     e?: { preventDefault: () => void },
-    dispatchMode: ComposerDispatchMode = "auto",
+    submittedDelivery?: ComposerSubmissionDelivery,
     submissionIntent: ComposerSubmissionIntent = "foreground",
     directAnnotation?: {
       annotation: PreviewAnnotationPayload;
       image: ComposerImageAttachment | null;
     },
-    restartTarget?: ComposerRestartTarget | null,
   ) => {
     e?.preventDefault();
     // What the user pressed send on; uploads below can take a while, and a redirect must not
@@ -446,7 +442,21 @@ export function useComposerSend(input: ComposerSendInput) {
       return;
     }
 
-    const sendCtx = composerRef.current?.getSendContext();
+    const sendCtx = composerRef.current?.getSendContext(directAnnotation?.image ? 1 : 0);
+    if (submittedDelivery !== undefined) {
+      const shownApprovalIds = sendCtx?.shownPendingApprovalIds ?? [];
+      if (
+        submittedDelivery.pendingQuestionId !== (sendCtx?.pendingQuestionId ?? null) ||
+        shownApprovalIds.length !== submittedDelivery.approvalIds.length ||
+        shownApprovalIds.some((id, index) => submittedDelivery.approvalIds[index] !== id)
+      )
+        return;
+    }
+    const dispatchMode = submittedDelivery?.mode ?? sendCtx?.deliveryMode ?? "auto";
+    const target =
+      submittedDelivery === undefined
+        ? sendCtx?.activeRunTarget
+        : submittedDelivery.activeRunTarget;
     // `/side` beats an open question and a plan follow-up, which would send the text to main.
     const sideChatCommand =
       sendCtx && !directAnnotation && !queuedRunEdit.isEditing
@@ -477,6 +487,13 @@ export function useComposerSend(input: ComposerSendInput) {
         }),
       );
     };
+    if (
+      sendCtx?.stopPending ||
+      (directAnnotation && (pendingApprovalsRef.current.length > 0 || answeringQuestion))
+    ) {
+      notifyDirectAnnotationAttached();
+      return;
+    }
     if (
       !readEnvironmentScope(environmentId, AuthOrchestrationOperateScope) ||
       !activeThread ||
@@ -1512,7 +1529,11 @@ export function useComposerSend(input: ComposerSendInput) {
           runtimeMode,
           interactionMode: sendInteractionMode,
           dispatchMode: turnDispatchMode,
-          ...(turnDispatchMode === "restart" && restartTarget != null ? { restartTarget } : {}),
+          ...((turnDispatchMode === "restart" ||
+            (turnDispatchMode === "steer" && sendCtx.shownPendingApprovalIds.length === 0)) &&
+          target != null
+            ? { activeRunTarget: target }
+            : {}),
           ...(freshArm === undefined ? {} : { freshContext: true }),
           ...(bootstrap ? { bootstrap } : {}),
           createdAt: messageCreatedAt,

@@ -104,13 +104,12 @@ import {
 } from "@t3tools/client-runtime/state/subagentRuntime";
 import {
   getUserQueuedThreadRuns,
-  resolveThreadTurnCapabilities,
   threadSteersDuringCompaction,
   threadSupportsProviderHandoff,
 } from "@t3tools/client-runtime/state/thread-workflows";
 import {
-  captureComposerRestartTarget,
   compactionBlocksSteering,
+  resolveComposerDeliveryRun,
 } from "@t3tools/client-runtime/state/composer-dispatch";
 import { resolvePendingHandoff } from "@t3tools/client-runtime/handoff";
 import { HandoffRow } from "./chat/V2LifecycleRow";
@@ -885,6 +884,7 @@ export default function ChatView(props: ChatViewProps) {
   const supportsProviderSwitchingViaHandoff = threadSupportsProviderHandoff(serverProjection);
   const activeLatestRun = isServerThread ? serverLatestRun : (activeThread?.latestRun ?? null);
   const activeActivityRun = isServerThread ? serverActivityRun : (activeThread?.latestRun ?? null);
+  const composerDeliveryRun = resolveComposerDeliveryRun(serverProjection);
   const activeRuntime = isServerThread ? serverRuntime : (activeThread?.runtime ?? null);
   const hasHeldQueuedRuns =
     isServerThread &&
@@ -2909,7 +2909,9 @@ export default function ChatView(props: ChatViewProps) {
         queuedRunsControlRef.current?.editLatest(event.repeat) === true,
       "thread.stop": ({ event }) => {
         if (!canInterruptRunningThread) return false;
-        if (!event.repeat) void onInterruptStable();
+        if (event.repeat) return;
+        if (composerRef.current) composerRef.current.requestStop();
+        else void onInterruptStable();
       },
     },
     fallback: (command) => {
@@ -3165,7 +3167,7 @@ export default function ChatView(props: ChatViewProps) {
     annotation: PreviewAnnotationPayload,
     image: ComposerImageAttachment | null,
   ) => {
-    void onSend(undefined, "auto", "foreground", { annotation, image });
+    void onSend(undefined, undefined, "foreground", { annotation, image });
   };
   const sendPreviewAnnotationStable = useStableCallback(sendPreviewAnnotation);
   const onComposerResumeStable = useStableCallback(onResume);
@@ -3824,16 +3826,7 @@ export default function ChatView(props: ChatViewProps) {
                                 }
                                 phase={phase}
                                 canSteer={!compactionBlocksSteer}
-                                turnCapabilities={
-                                  resolveThreadTurnCapabilities(serverProjection) ?? null
-                                }
-                                activeRunIsMaintenance={compactCommandIsActive}
-                                activeRunStatus={activeActivityRun?.status ?? null}
-                                restartTarget={captureComposerRestartTarget(
-                                  serverProjection?.runs.find(
-                                    (run) => run.id === activeRunningTurnId,
-                                  ),
-                                )}
+                                deliveryRun={composerDeliveryRun}
                                 canInterrupt={canInterruptRunningThread}
                                 isSendBusy={
                                   (isSendBusy && !sendQueuesBehindSetup) ||

@@ -4,6 +4,7 @@ import {
   EnvironmentId,
   IssueTrackerKind,
   ORCHESTRATION_V2_WS_METHODS,
+  ProviderSessionId,
   RunId,
   ThreadId,
   WS_METHODS,
@@ -25,6 +26,7 @@ import { AppRoot } from "~/AppRoot";
 // The route loads ChatView lazily, and its first transform (React Compiler over ~4k lines)
 // takes 6-11s; importing it here keeps that out of the test's timeout.
 import "~/components/ChatView";
+import { openCommandPalette } from "~/commandPaletteBus";
 import { DraftId, useComposerDraftStore } from "~/composerDraftStore";
 import { selectThreadDiffPanelSelection, useDiffPanelStore } from "~/diffPanelStore";
 import { __setClientSettingsForTests } from "~/hooks/useSettings";
@@ -50,6 +52,7 @@ import {
   rejectPendingCommand,
   threadWithHistory,
   threadWithQuestion,
+  withRunningProviderTurn,
   type FakeDriver,
 } from "../../test/fakeEnvironment";
 import { act, fakeTimers, render } from "../../test/render";
@@ -625,6 +628,168 @@ it("Enter on an empty prompt resumes an interrupted thread", async () => {
       expect.objectContaining({ manualContinuationOfRunId: interruptedRun.id }),
     ),
   );
+});
+
+it("selects the active composer's delivery mode from the palette and follows draft availability", async () => {
+  const style = document.createElement("style");
+  style.textContent = stylesheet;
+  document.head.append(style);
+  using _style = { [Symbol.dispose]: () => style.remove() };
+  const thread = withRunningProviderTurn(threadWithHistory("palette-delivery", 1));
+  using _environment = installFakeEnvironment([thread], { acceptCommands: true });
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  await page.viewport(1200, 800);
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+  );
+  await router.load();
+  // AppRoot brings its own router.
+  await using screen = await render(<AppRoot router={router} />, { router: false });
+  const editor = screen.getByTestId("composer-editor");
+  await userEvent.click(editor);
+  await insertText("Send this next");
+  await expect.element(screen.getByRole("button", { name: /^Delivery mode:/ })).toBeVisible();
+  await act(() => openCommandPalette({ query: "delivery mode" }));
+  const restart = page.getByText("Delivery mode: Interrupt and send", { exact: true });
+  await expect.element(restart).toBeVisible();
+  await userEvent.click(restart);
+  await expect
+    .element(screen.getByRole("button", { name: "Interrupt and send", exact: true }))
+    .toBeVisible();
+
+  await userEvent.click(editor);
+  await userEvent.keyboard("{ControlOrMeta>}a{/ControlOrMeta}");
+  await insertText("/compact");
+  await expect.element(screen.getByRole("button", { name: "Queue message" })).toBeVisible();
+  await act(() => openCommandPalette({ query: "delivery mode" }));
+  await expect
+    .element(page.getByPlaceholder("Search commands, projects, and threads..."))
+    .toBeVisible();
+  expect(restart.query()).toBeNull();
+  expect(page.getByText("Delivery mode: Queue", { exact: true }).query()).toBeNull();
+  await userEvent.keyboard("{Escape}");
+  await userEvent.click(editor);
+  await userEvent.keyboard("{ControlOrMeta>}a{/ControlOrMeta}");
+  await insertText("Replace this run");
+  await userEvent.click(screen.getByRole("button", { name: "Interrupt and send", exact: true }));
+  await vi.waitFor(() =>
+    expect(dispatchedCommands().filter((command) => command.type === "message.dispatch")).toEqual([
+      expect.objectContaining({
+        text: "Replace this run",
+        dispatchMode: { type: "restart_active", targetRunId: thread.runs[0]!.id },
+      }),
+    ]),
+  );
+});
+
+it("keeps a delivery override and ignores the alternate chord while an approval owns Send", async () => {
+  const baseline = withRunningProviderTurn(
+    threadWithQuestion("delivery-approval", "Allow command?"),
+  );
+  const thread = {
+    ...baseline,
+    items: baseline.items.map((item) =>
+      item.type === "user_input_request"
+        ? {
+            ...item,
+            type: "approval_request" as const,
+            status: "waiting" as const,
+            requestKind: "command" as const,
+            prompt: "Run the command?",
+          }
+        : item,
+    ),
+    runtimeRequests:
+      baseline.runtimeRequests?.map((request) => ({
+        ...request,
+        kind: "command" as const,
+        responseCapability: {
+          type: "live" as const,
+          providerSessionId: ProviderSessionId.make("approval-session"),
+        },
+      })) ?? [],
+  };
+  using _environment = installFakeEnvironment([thread], { acceptCommands: true });
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const ref = scopeThreadRef(ENVIRONMENT_ID, thread.id);
+  const store = useComposerDraftStore.getState();
+  store.setDeliveryMode(ref, "restart");
+  using _draft = { [Symbol.dispose]: () => store.setDeliveryMode(ref, null) };
+  await page.viewport(1200, 800);
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+  );
+  await router.load();
+  // AppRoot brings its own router.
+  await using screen = await render(<AppRoot router={router} />, { router: false });
+  await expect.element(screen.getByText("Run the command?", { exact: true })).toBeVisible();
+  await userEvent.click(screen.getByTestId("composer-editor"));
+  await insertText("Use a read-only command instead");
+  const redirect = screen.getByRole("button", { name: "Decline and redirect", exact: true });
+  await expect.element(redirect).toBeEnabled();
+  expect(screen.getByRole("button", { name: /^Delivery mode:/ }).query()).toBeNull();
+  await userEvent.keyboard("{ControlOrMeta>}{Enter}{/ControlOrMeta}");
+  await userEvent.click(redirect, { modifiers: ["Control"] });
+  expect(dispatchedCommands()).toEqual([]);
+  expect(store.getComposerDraft(ref)?.deliveryMode).toBe("restart");
+  await act(() =>
+    emitThreadEvent(thread.id, {
+      type: "runtime-request.updated",
+      payload: { ...thread.runtimeRequests[0]!, status: "resolved", decision: "accept" },
+    }),
+  );
+  await expect
+    .element(screen.getByRole("button", { name: "Delivery mode: Interrupt and send" }))
+    .toBeVisible();
+});
+
+it.each(["button", "shortcut"] as const)("keeps the draft after Stop from the %s", async (stop) => {
+  const thread = withRunningProviderTurn(threadWithHistory(`stop-and-queue-${stop}`, 1));
+  const keybindings = mergeWithDefaultKeybindings(
+    compileResolvedKeybindingsConfig([{ key: "f8", command: "thread.stop" }]),
+  );
+  using _environment = installFakeEnvironment([thread], { acceptCommands: true, keybindings });
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    followUpBehavior: "restart",
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  await page.viewport(1200, 800);
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+  );
+  await router.load();
+  // AppRoot brings its own router.
+  await using screen = await render(<AppRoot router={router} />, { router: false });
+  if (stop === "shortcut") {
+    await act(() =>
+      appAtomRegistry.refresh(
+        serverEnvironment.configProjection({ environmentId: ENVIRONMENT_ID, input: {} }),
+      ),
+    );
+    await vi.waitFor(() =>
+      expect(appAtomRegistry.get(primaryServerKeybindingsAtom)).toContainEqual(
+        expect.objectContaining({ command: "thread.stop" }),
+      ),
+    );
+  }
+  const editor = screen.getByTestId("composer-editor");
+  await userEvent.click(editor);
+  await insertText("Retain this follow-up");
+  if (stop === "button")
+    await userEvent.click(screen.getByRole("button", { name: "Stop generation" }));
+  else await userEvent.keyboard("{F8}");
+  await expect.element(screen.getByRole("button", { name: "Queue message" })).toBeDisabled();
+  await userEvent.click(editor);
+  await userEvent.keyboard("{Enter}");
+  expect(editor.element().textContent).toContain("Retain this follow-up");
+  expect(dispatchedCommands().filter((command) => command.type === "message.dispatch")).toEqual([]);
 });
 
 it("opening a thread or returning to the window on a touch tablet does not focus the composer", async () => {

@@ -1,4 +1,4 @@
-import { assert, describe, it } from "vite-plus/test";
+import { assert, describe, it, vi } from "vite-plus/test";
 import {
   compileResolvedKeybindingsConfig,
   DEFAULT_RESOLVED_KEYBINDINGS,
@@ -25,6 +25,20 @@ import {
   terminalNavigationShortcutData,
   type ShortcutEventLike,
 } from "./keybindings";
+import type { ChatComposerHandle } from "./components/chat/ChatComposer";
+import { composerShortcutCommands } from "./components/chat/composerShortcuts";
+
+it("leaves delivery unbound and only consumes a rebind that opens a menu", () => {
+  assert.isFalse(DEFAULT_RESOLVED_KEYBINDINGS.some((rule) => rule.command === "composer.delivery"));
+  const openControl = vi.fn<ChatComposerHandle["openControl"]>();
+  const current = { openControl, toggleModelPicker: vi.fn(), stepReasoningEffort: vi.fn() };
+  const handler = composerShortcutCommands({ current }, { current: null })["composer.delivery"]!;
+  const context = { event: { repeat: false } as KeyboardEvent, terminalFocusOwner: null };
+  openControl.mockReturnValueOnce(false);
+  assert.isFalse(handler(context));
+  openControl.mockReturnValueOnce(true);
+  assert.isTrue(handler(context));
+});
 
 function event(overrides: Partial<ShortcutEventLike> = {}): ShortcutEventLike {
   return {

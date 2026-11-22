@@ -79,10 +79,10 @@ import {
 import { formatModelSlugName, resolveSelectableModel } from "@t3tools/shared/model";
 import { isProviderNativeSubagentThread } from "@t3tools/contracts";
 import type { QueuedRunEdit } from "../../state/queued-run-edit";
-import type { FollowUpBehavior } from "../../lib/followUpBehavior";
 import type {
   ActiveTurnComposerAction,
-  ComposerDeliveryTurnCapabilities,
+  ComposerRunTarget,
+  ComposerTargetedDelivery,
 } from "@t3tools/client-runtime/state/composer-dispatch";
 import * as Haptics from "expo-haptics";
 import {
@@ -285,11 +285,9 @@ export interface ThreadDetailScreenProps {
   readonly canStopThread: boolean;
   readonly queuedRunEdit: QueuedRunEdit | null;
   readonly composerDraftKey: string | null;
-  readonly followUpBehavior: FollowUpBehavior;
-  readonly canSteerActiveTurn: boolean;
-  readonly turnCapabilities?: ComposerDeliveryTurnCapabilities | null;
-  readonly activeRunIsMaintenance?: boolean;
-  readonly activeRunStatus?: string | null;
+  readonly resolveDelivery?: ThreadComposerProps["resolveDelivery"];
+  readonly activeRunTarget?: ComposerRunTarget | null;
+  readonly stopPending?: boolean;
   readonly isSavingQueuedEdit: boolean;
   readonly onCancelQueuedRunEdit: () => void;
   readonly onRemoveQueuedEditAttachment: (attachmentId: string) => void;
@@ -315,12 +313,13 @@ export interface ThreadDetailScreenProps {
   readonly onResumeQueue: (() => Promise<void>) | null;
   readonly offersSideChat: boolean;
   readonly onSendMessage: (
-    followUp?: ActiveTurnComposerAction,
+    oneShotDelivery?: ActiveTurnComposerAction,
     beforeDispatch?: (
       text: string,
       hasAttachmentsOrContext: boolean,
     ) => Promise<boolean | "responded">,
     onWillEnqueue?: () => void,
+    submittedDelivery?: ComposerTargetedDelivery | null,
   ) => Promise<MessageId | null>;
   /** Queues a standalone text command, such as `/goal clear`, without touching the draft. */
   readonly onSendCommand: (text: string) => Promise<MessageId | null>;
@@ -1304,9 +1303,16 @@ function ThreadDetailBody(
           environmentThreadDetails.pendingRequestsAtom(props.selectedThreadDetailRef),
         )?.approvals ?? []);
   const handleSendMessage = async (
-    followUp?: ActiveTurnComposerAction,
+    oneShotDelivery?: ActiveTurnComposerAction,
     stillSendable?: () => boolean,
+    submittedDelivery?: ComposerTargetedDelivery | null,
   ) => {
+    if (props.stopPending || props.activePendingUserInput !== null) return null;
+    if (
+      (oneShotDelivery !== undefined || submittedDelivery != null) &&
+      (props.activePendingApprovals.length > 0 || currentPendingApprovals().length > 0)
+    )
+      return null;
     const scope = threadScope.current.signal;
     const targetThreadKey = selectedThreadKey;
     const hasUserMessage = selectedThreadFeed.some(
@@ -1349,17 +1355,22 @@ function ThreadDetailBody(
           }
         : undefined;
     let dismissingKeyboard = false;
-    const messageId = await props.onSendMessage(followUp, declineBeforeDispatch, () => {
-      if (
-        scope.aborted ||
-        Platform.OS !== "ios" ||
-        !hasUserMessage ||
-        !KeyboardController.isVisible()
-      )
-        return;
-      setSendingWithKeyboard(true);
-      dismissingKeyboard = true;
-    });
+    const messageId = await props.onSendMessage(
+      oneShotDelivery,
+      declineBeforeDispatch,
+      () => {
+        if (
+          scope.aborted ||
+          Platform.OS !== "ios" ||
+          !hasUserMessage ||
+          !KeyboardController.isVisible()
+        )
+          return;
+        setSendingWithKeyboard(true);
+        dismissingKeyboard = true;
+      },
+      submittedDelivery,
+    );
     if (messageId === null || scope.aborted) {
       return messageId;
     }
@@ -1958,7 +1969,6 @@ function ThreadDetailBody(
                         }
                         serverConfig={props.serverConfig}
                         queueCount={props.selectedThreadQueueCount}
-                        activeThreadBusy={props.activeThreadBusy}
                         redirectsApproval={
                           props.activePendingApprovals.length > 0 &&
                           props.activePendingUserInput === null
@@ -1977,16 +1987,18 @@ function ThreadDetailBody(
                         }
                         interactionLocked={props.draftMode?.interactionLocked}
                         draftKey={props.composerDraftKey ?? undefined}
-                        followUpBehavior={
-                          props.activePendingApprovals.length > 0 &&
-                          props.activePendingUserInput === null
-                            ? "steer"
-                            : props.followUpBehavior
+                        {...(props.resolveDelivery === undefined
+                          ? {}
+                          : { resolveDelivery: props.resolveDelivery })}
+                        activeRunTarget={props.activeRunTarget ?? null}
+                        stopPending={props.stopPending === true}
+                        approvalSubmitLabel={
+                          props.activePendingApprovals[0]?.supportsFeedback
+                            ? gt("Send approval feedback")
+                            : props.activePendingApprovals.length > 0
+                              ? gt("Decline and redirect")
+                              : undefined
                         }
-                        canSteerActiveTurn={props.canSteerActiveTurn}
-                        turnCapabilities={props.turnCapabilities ?? null}
-                        activeRunIsMaintenance={props.activeRunIsMaintenance === true}
-                        activeRunStatus={props.activeRunStatus ?? null}
                         hidden={composerSlotHidden}
                         queuedEdit={
                           props.queuedRunEdit === null

@@ -1,11 +1,5 @@
 import type { ChatComposerProps } from "./ChatComposer";
 import { type ComposerCommandItem } from "./ComposerCommandMenu";
-import {
-  type ActiveTurnComposerAction,
-  type ComposerDeliveryTurnCapabilities,
-  type ComposerDispatchMode,
-  resolveComposerDispatchMode,
-} from "@t3tools/client-runtime/state/composer-dispatch";
 import { type ComposerPromptEditorHandle } from "../ComposerPromptEditorTiptap";
 import {
   type ComposerPromptHistoryMentions,
@@ -56,13 +50,7 @@ export function composerCommandKeyHandler(input: {
   readonly sendShortcut: ChatComposerProps["settings"]["sendShortcut"];
   readonly routeKind: ChatComposerProps["routeKind"];
   readonly phase: ChatComposerProps["phase"];
-  readonly canSteer: boolean;
-  readonly canInterrupt: boolean;
-  readonly turnCapabilities: ComposerDeliveryTurnCapabilities | null;
-  readonly activeRunIsMaintenance: boolean;
-  readonly activeRunStatus: string | null;
-  readonly followUpBehavior: ChatComposerProps["settings"]["followUpBehavior"];
-  readonly deliveryModeOverride: ActiveTurnComposerAction | null;
+  readonly hasAlternateAction: boolean;
   readonly isSoftwareKeyboardOpen: boolean;
   readonly planModeUiEnabled: boolean;
   readonly isLiteralPendingAnswer: boolean;
@@ -109,11 +97,7 @@ export function composerCommandKeyHandler(input: {
     replacement: string,
     options?: { expandedCursorAfterReplace?: number },
   ) => boolean;
-  readonly submitComposer: (
-    event: undefined,
-    dispatchMode: ComposerDispatchMode,
-    submissionIntent: ComposerSubmissionIntent,
-  ) => void;
+  readonly submitComposer: (event: undefined, submissionIntent: ComposerSubmissionIntent) => void;
   /** Predicted next prompt that Tab fills into an empty composer; Escape dismisses it. */
   readonly promptSuggestion: string | null;
   readonly dismissPromptSuggestion: () => void;
@@ -124,13 +108,7 @@ export function composerCommandKeyHandler(input: {
     sendShortcut,
     routeKind,
     phase,
-    canSteer,
-    canInterrupt,
-    turnCapabilities,
-    activeRunIsMaintenance,
-    activeRunStatus,
-    followUpBehavior,
-    deliveryModeOverride,
+    hasAlternateAction,
     isSoftwareKeyboardOpen,
     planModeUiEnabled,
     isLiteralPendingAnswer,
@@ -320,21 +298,8 @@ export function composerCommandKeyHandler(input: {
       return navigatePromptHistory(key === "ArrowUp" ? "backward" : "forward", event);
     }
     if (submissionIntent) {
-      submitComposer(
-        undefined,
-        resolveComposerDispatchMode({
-          running: phase === "running" || phase === "connecting",
-          alternateModifier: submissionIntent === "alternate",
-          activeTurnDefault: followUpBehavior,
-          threadOverride: deliveryModeOverride,
-          turnCapabilities,
-          canSteer,
-          canInterrupt,
-          activeRunIsMaintenance,
-          activeRunStatus,
-        }),
-        submissionIntent,
-      );
+      if (submissionIntent === "alternate" && !hasAlternateAction) return false;
+      submitComposer(undefined, submissionIntent);
       return true;
     }
     if (key === "Enter" && isTaskItem) return false;

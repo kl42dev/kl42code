@@ -393,10 +393,15 @@ function ThreadRouteContent(
   const selectedThreadDetail = Option.getOrNull(selectedThreadDetailState.data);
   const { selectedThreadCwd } = useSelectedThreadWorktree();
   const startSideChat = useStartSideChat();
-  const composer = useThreadComposerState({ startSideChat });
+  const requests = useSelectedThreadRequests();
+  const composer = useThreadComposerState({
+    startSideChat,
+    hasPendingApproval: requests.activePendingApprovals.length > 0,
+    hasPendingQuestion:
+      requests.activePendingUserInput !== null || selectedThread?.hasPendingUserInput === true,
+  });
   const gitState = useSelectedThreadGitState();
   const gitActions = useSelectedThreadGitActions();
-  const requests = useSelectedThreadRequests();
   useThreadStatusAnnouncements({
     threadKey:
       selectedThread === null || isProviderNativeSubagentThread(selectedThread.source)
@@ -687,7 +692,7 @@ function ThreadRouteContent(
   const handleOpenConnectionEditor = () => {
     void navigation.navigate("Connections");
   };
-  const handleStopThread = () => {
+  const handleStopThread = async () => {
     if (
       !selectedThread ||
       !readEnvironmentScope(selectedThread.environmentId, AuthOrchestrationOperateScope) ||
@@ -695,13 +700,13 @@ function ThreadRouteContent(
     ) {
       return;
     }
-    return interruptThreadTurn({
+    const runId = composer.interruptibleRunId;
+    composer.setStopPending(runId, true);
+    const result = await interruptThreadTurn({
       environmentId: selectedThread.environmentId,
-      input: {
-        threadId: selectedThread.id,
-        runId: composer.interruptibleRunId,
-      },
+      input: { threadId: selectedThread.id, runId },
     });
+    if (result._tag === "Failure") composer.setStopPending(runId, false);
   };
 
   const handleResumeQueue = async () => {
@@ -1109,11 +1114,9 @@ function ThreadRouteContent(
           canStopThread={awaitingBootstrapTurn || composer.interruptibleRunId !== null}
           queuedRunEdit={composer.queuedRunEdit}
           composerDraftKey={composer.composerDraftKey}
-          followUpBehavior={composer.followUpBehavior}
-          canSteerActiveTurn={composer.canSteerActiveTurn}
-          turnCapabilities={composer.turnCapabilities}
-          activeRunIsMaintenance={composer.activeRunIsMaintenance}
-          activeRunStatus={composer.activeRunStatus}
+          resolveDelivery={composer.resolveDelivery}
+          activeRunTarget={composer.activeRunTarget}
+          stopPending={composer.stopPending}
           isSavingQueuedEdit={composer.isSavingQueuedEdit}
           onCancelQueuedRunEdit={composer.cancelQueuedRunEdit}
           onRemoveQueuedEditAttachment={composer.onRemoveQueuedEditAttachment}

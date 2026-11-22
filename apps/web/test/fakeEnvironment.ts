@@ -13,7 +13,12 @@ import {
   ORCHESTRATION_PROTOCOL_VERSION,
   ORCHESTRATION_V2_WS_METHODS,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
+  ProviderSessionId,
+  ProviderThreadId,
+  ProviderTurnId,
+  RunAttemptId,
   RunId,
   RuntimeRequestId,
   ServerConfig,
@@ -237,6 +242,8 @@ export interface FakeThread {
   readonly modelSelection?: ModelSelection;
   /** The first is the thread's active provider thread. */
   readonly providerThreads?: ReadonlyArray<OrchestrationV2ProviderThread>;
+  readonly providerSessions?: OrchestrationV2ThreadProjection["providerSessions"];
+  readonly providerTurns?: OrchestrationV2ThreadProjection["providerTurns"];
   readonly issues?: OrchestrationV2ThreadShell["issues"];
   readonly runs: ReadonlyArray<OrchestrationV2Run>;
   readonly items: ReadonlyArray<OrchestrationV2TurnItem>;
@@ -396,9 +403,9 @@ function projectionOf(thread: FakeThread): OrchestrationV2ThreadProjection {
     attempts: [],
     nodes: [],
     subagents: [],
-    providerSessions: [],
+    providerSessions: [...(thread.providerSessions ?? [])],
     providerThreads: [...(thread.providerThreads ?? [])],
-    providerTurns: [],
+    providerTurns: [...(thread.providerTurns ?? [])],
     runtimeRequests: [...(thread.runtimeRequests ?? [])],
     messages: [],
     plans: [],
@@ -446,6 +453,14 @@ const subscribe = <A>(first: ReadonlyArray<A>, register?: (queue: Queue.Queue<A>
   );
 
 const handlers: Record<string, (input: never) => unknown> = {
+  [ORCHESTRATION_V2_WS_METHODS.getThreadProjection]: ({
+    threadId,
+  }: {
+    readonly threadId: ThreadId;
+  }) => {
+    const thread = threads.find((candidate) => candidate.id === threadId);
+    return thread ? Effect.succeed(projectionOf(thread)) : Effect.never;
+  },
   // Recorded, and accepted only when the scenario asks, since a pending command holds every
   // later command on its thread. Accepted commands' events never arrive.
   [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command: OrchestrationV2Command) =>
@@ -742,6 +757,171 @@ export function runningRun(threadId: ThreadId, id: string, ordinal: number, user
     ...run(threadId, RunId.make(id), ordinal, userMessageId),
     status: "running" as const,
     completedAt: null,
+  };
+}
+
+export function withRunningProviderTurn(thread: FakeThread): FakeThread {
+  const prior = thread.runs.at(-1)!;
+  const providerThreadId = ProviderThreadId.make(`${thread.id}-provider-thread`);
+  const providerSessionId = ProviderSessionId.make(`${thread.id}-provider-session`);
+  const activeAttemptId = RunAttemptId.make(`${thread.id}-attempt`);
+  const nodeId = NodeId.make(`${thread.id}-node`);
+  const driver = ProviderDriverKind.make("codex");
+  const providerInstanceId = prior.modelSelection.instanceId;
+  return {
+    ...thread,
+    runs: [
+      ...thread.runs.slice(0, -1),
+      {
+        ...prior,
+        status: "running",
+        completedAt: null,
+        providerThreadId,
+        rootNodeId: nodeId,
+        activeAttemptId,
+      },
+    ],
+    providerThreads: [
+      {
+        id: providerThreadId,
+        appThreadId: thread.id,
+        providerSessionId,
+        providerInstanceId,
+        driver,
+        status: "active",
+        createdAt: AT,
+        updatedAt: AT,
+        firstRunOrdinal: prior.ordinal,
+        lastRunOrdinal: prior.ordinal,
+        ownerNodeId: null,
+        nativeThreadRef: null,
+        nativeConversationHeadRef: null,
+        forkedFrom: null,
+        handoffIds: [],
+        pendingBackgroundTasks: [],
+        goal: null,
+        contextUsage: null,
+        nativeMetadata: null,
+      },
+    ],
+    providerSessions: [
+      {
+        id: providerSessionId,
+        driver,
+        providerInstanceId,
+        status: "running",
+        cwd: "/workspace/render",
+        model: prior.modelSelection.model,
+        createdAt: AT,
+        updatedAt: AT,
+        lastError: null,
+        extensionStatuses: [],
+        capabilities: {
+          sessions: {
+            supportsMultipleProviderThreadsPerSession: false,
+            supportsModelSwitchInSession: false,
+            supportsProviderSwitchingViaHandoff: true,
+            supportsRuntimeModeSwitchInSession: false,
+            pendingRequestsSurviveRestart: false,
+          },
+          threads: {
+            canCreateEmptyThread: true,
+            canReadThreadSnapshot: false,
+            canRollbackThread: true,
+            canForkThread: false,
+            canForkFromTurn: false,
+            canForkFromSubagentThread: false,
+            exposesNativeThreadId: true,
+          },
+          turns: {
+            exposesNativeTurnId: false,
+            emitsTurnStarted: true,
+            emitsTurnCompleted: true,
+            supportsInterrupt: true,
+            supportsActiveSteering: true,
+            supportsSteeringByInterruptRestart: true,
+            supportsQueuedMessages: true,
+            terminalStatusQuality: "strong",
+          },
+          streaming: {
+            streamsAssistantText: true,
+            streamsReasoning: true,
+            streamsToolOutput: true,
+            streamsPlanText: false,
+            emitsMessageCompleted: true,
+          },
+          tools: {
+            exposesToolItemIds: true,
+            emitsToolStarted: true,
+            emitsToolCompleted: true,
+            emitsToolOutput: true,
+            supportsMcpTools: false,
+            supportsDynamicToolCallbacks: false,
+          },
+          approvals: {
+            supportsCommandApproval: true,
+            supportsFileReadApproval: true,
+            supportsFileChangeApproval: true,
+            supportsApplyPatchApproval: false,
+            approvalsHaveNativeRequestIds: false,
+            approvalCallbacksAreLiveOnly: true,
+            approvalsCanOriginateFromSubagents: false,
+          },
+          planning: {
+            emitsPlanUpdated: true,
+            emitsTodoList: true,
+            emitsProposedPlan: false,
+            supportsStructuredQuestions: true,
+            planDeltasHaveItemIds: false,
+          },
+          subagents: {
+            supportsSubagents: false,
+            exposesSubagentThreadIds: false,
+            emitsSubagentLifecycle: false,
+            canWaitForSubagents: false,
+            canCloseSubagents: false,
+            canForkSubagentThread: false,
+          },
+          context: {
+            acceptsSystemContext: false,
+            acceptsDeveloperContext: false,
+            acceptsSyntheticUserContext: true,
+            canGenerateSummaries: true,
+            canConsumeHandoffSummaries: true,
+            supportsDeltaHandoff: true,
+            supportsFullThreadHandoff: true,
+            maxRecommendedHandoffChars: null,
+          },
+          checkpointing: {
+            appCanCheckpointFilesystem: true,
+            supportsNestedCheckpointScopes: true,
+            providerCanRollbackConversation: true,
+            providerRollbackReturnsSnapshot: true,
+            providerCanReadConversationSnapshot: false,
+          },
+          identity: {
+            nativeThreadIds: "strong",
+            nativeTurnIds: "weak",
+            nativeItemIds: "weak",
+            nativeRequestIds: "weak",
+          },
+          runtimePolicy: { enforcement: "client-boundary" },
+        },
+      },
+    ],
+    providerTurns: [
+      {
+        id: ProviderTurnId.make(`${thread.id}-provider-turn`),
+        providerThreadId,
+        nodeId,
+        runAttemptId: activeAttemptId,
+        nativeTurnRef: null,
+        ordinal: 1,
+        status: "running",
+        startedAt: AT,
+        completedAt: null,
+      },
+    ],
   };
 }
 

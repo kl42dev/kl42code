@@ -1,6 +1,10 @@
 import "~/index.css";
 
 import type { ComponentProps } from "react";
+import {
+  resolveComposerDeliveryState,
+  type ComposerDeliveryStateInput,
+} from "@t3tools/client-runtime/state/composer-dispatch";
 import { expect, it, vi } from "vite-plus/test";
 import { act, fakeTimers, render } from "../../../test/render";
 
@@ -13,14 +17,43 @@ vi.mock("../SidebarStageBackdrop", () => ({
   useSidebarStageBackdropVariant: () => null,
 }));
 
-import { CollapsedComposerStopAction, ComposerPrimaryActions } from "./ComposerPrimaryActions";
+import { ComposerPrimaryActions, useStopPhase } from "./ComposerPrimaryActions";
+
+type FixtureProps = Omit<
+  ComponentProps<typeof ComposerPrimaryActions>,
+  "deliveryState" | "stopPhase"
+> &
+  ComposerDeliveryStateInput & { runId?: string | null };
+
+function ActionsFixture({ onInterrupt, runId = null, ...props }: FixtureProps) {
+  const [stopPhase, setStopPhase] = useStopPhase({
+    threadKey: "thread",
+    runId,
+    canOperateThread: props.canOperateThread,
+    canInterrupt: props.canInterrupt,
+  });
+  return (
+    <ComposerPrimaryActions
+      {...props}
+      deliveryState={resolveComposerDeliveryState({
+        ...props,
+        stopPending: stopPhase === "pending" || stopPhase === "timedOut",
+      })}
+      stopPhase={stopPhase}
+      onInterrupt={() => {
+        setStopPhase("pending");
+        onInterrupt();
+      }}
+    />
+  );
+}
 
 function setup() {
   return {
     compact: true,
     canOperateThread: true,
     pendingAction: null,
-    isRunning: true,
+    running: true,
     canInterrupt: true,
     canResume: false,
     isSendBusy: false,
@@ -32,7 +65,7 @@ function setup() {
     onInterrupt: vi.fn(),
     onResume: vi.fn(),
     onSubmitMessage: vi.fn(),
-  } satisfies ComponentProps<typeof ComposerPrimaryActions>;
+  } satisfies FixtureProps;
 }
 
 it.each(["resume", "draft", "question"] as const)(
@@ -50,7 +83,7 @@ it.each(["resume", "draft", "question"] as const)(
             isComplete: true,
           }
         : null;
-    const view = (overrides: Partial<ComponentProps<typeof ComposerPrimaryActions>> = {}) => (
+    const view = (overrides: Partial<FixtureProps> = {}) => (
       <form
         style={{ display: "flex", justifyContent: "flex-end", width: "400px" }}
         onSubmit={(event) => {
@@ -58,7 +91,7 @@ it.each(["resume", "draft", "question"] as const)(
           submit();
         }}
       >
-        <ComposerPrimaryActions {...props} pendingAction={pendingAction} {...overrides} />
+        <ActionsFixture {...props} pendingAction={pendingAction} {...overrides} />
       </form>
     );
     await using screen = await render(view());
@@ -79,7 +112,7 @@ it.each(["resume", "draft", "question"] as const)(
     expect(props.onInterrupt).toHaveBeenCalledTimes(1);
     await screen.rerender(
       view({
-        isRunning: false,
+        running: false,
         canInterrupt: false,
         canResume: true,
         hasSendableContent: mode === "draft",
@@ -108,7 +141,7 @@ it.each(["resume", "draft", "question"] as const)(
 
 it("allows retry after ten seconds and protects a late stop", async () => {
   const props = setup();
-  await using screen = await render(<ComposerPrimaryActions {...props} />);
+  await using screen = await render(<ActionsFixture {...props} />);
   using _timers = fakeTimers();
   await act(() =>
     (
@@ -124,7 +157,7 @@ it("allows retry after ten seconds and protects a late stop", async () => {
     ).click(),
   );
   await screen.rerender(
-    <ComposerPrimaryActions {...props} isRunning={false} canInterrupt={false} canResume />,
+    <ActionsFixture {...props} running={false} canInterrupt={false} canResume />,
   );
   await act(() =>
     (screen.getByRole("button", { name: "Resume thread" }).element() as HTMLButtonElement).click(),
@@ -135,16 +168,16 @@ it("allows retry after ten seconds and protects a late stop", async () => {
 
 it("keeps Stop pending across a permission failure", async () => {
   const props = setup();
-  await using screen = await render(<ComposerPrimaryActions {...props} />);
+  await using screen = await render(<ActionsFixture {...props} />);
   await act(() =>
     (
       screen.getByRole("button", { name: "Stop generation" }).element() as HTMLButtonElement
     ).click(),
   );
   await screen.rerender(
-    <ComposerPrimaryActions {...props} canOperateThread={false} canInterrupt={false} />,
+    <ActionsFixture {...props} canOperateThread={false} canInterrupt={false} />,
   );
-  await screen.rerender(<ComposerPrimaryActions {...props} />);
+  await screen.rerender(<ActionsFixture {...props} />);
   await expect
     .element(screen.getByRole("button", { name: "Stopping", exact: true }))
     .toBeDisabled();
@@ -153,46 +186,16 @@ it("keeps Stop pending across a permission failure", async () => {
 
 it("keeps a pending stop when the run id clears and resets it for a different run", async () => {
   const props = setup();
-  await using screen = await render(<ComposerPrimaryActions {...props} runId="first" />);
+  await using screen = await render(<ActionsFixture {...props} runId="first" />);
   await act(() =>
     (
       screen.getByRole("button", { name: "Stop generation" }).element() as HTMLButtonElement
     ).click(),
   );
-  await screen.rerender(<ComposerPrimaryActions {...props} runId={null} />);
+  await screen.rerender(<ActionsFixture {...props} runId={null} />);
   expect(screen.getByRole("button", { name: "Stopping", exact: true }).element()).toBeDisabled();
-  await screen.rerender(<ComposerPrimaryActions {...props} runId="second" />);
+  await screen.rerender(<ActionsFixture {...props} runId="second" />);
   expect(screen.getByRole("button", { name: "Stop generation" }).element()).toBeEnabled();
-});
-
-it("swaps the collapsed composer's send button for Stop while a turn can be stopped", async () => {
-  const onInterrupt = vi.fn();
-  const collapsed = (overrides: { canInterrupt?: boolean; hasSendableContent?: boolean } = {}) => (
-    <CollapsedComposerStopAction
-      canOperateThread
-      canInterrupt={overrides.canInterrupt ?? true}
-      runId="run"
-      hasSendableContent={overrides.hasSendableContent ?? false}
-      isEditingQueuedMessage={false}
-      onInterrupt={onInterrupt}
-    >
-      <button type="button">Send message</button>
-    </CollapsedComposerStopAction>
-  );
-  await using screen = await render(collapsed({ hasSendableContent: true }));
-  await expect.element(screen.getByRole("button", { name: "Send message" })).toBeVisible();
-  await screen.rerender(collapsed());
-  await act(() =>
-    (
-      screen.getByRole("button", { name: "Stop generation" }).element() as HTMLButtonElement
-    ).click(),
-  );
-  expect(onInterrupt).toHaveBeenCalledTimes(1);
-  await expect
-    .element(screen.getByRole("button", { name: "Stopping", exact: true }))
-    .toBeDisabled();
-  await screen.rerender(collapsed({ canInterrupt: false }));
-  await expect.element(screen.getByRole("button", { name: "Send message" })).toBeVisible();
 });
 
 it("keeps Stop beside Send while running and filters the delivery menu by provider capabilities", async () => {
@@ -200,8 +203,9 @@ it("keeps Stop beside Send while running and filters the delivery menu by provid
   const base = {
     ...setup(),
     hasSendableContent: true,
-    followUpBehavior: "steer" as const,
-    activeRunStatus: "running",
+    activeTurnDefault: "steer" as const,
+    activeRunStatus: "running" as const,
+    providerTurnRunning: true,
     onSelectDeliveryMode,
   };
   const nativeSteeringCaps = {
@@ -218,7 +222,7 @@ it("keeps Stop beside Send while running and filters the delivery menu by provid
   };
 
   await using screen = await render(
-    <ComposerPrimaryActions {...base} turnCapabilities={nativeSteeringCaps} />,
+    <ActionsFixture {...base} turnCapabilities={nativeSteeringCaps} />,
   );
 
   // Stop stays visible beside Send while a run is active and the composer has content.
@@ -247,19 +251,13 @@ it("keeps Stop beside Send while running and filters the delivery menu by provid
 
   // Applying the override updates the send button to Interrupt and send while Stop stays visible.
   await screen.rerender(
-    <ComposerPrimaryActions
-      {...base}
-      turnCapabilities={nativeSteeringCaps}
-      deliveryModeOverride="restart"
-    />,
+    <ActionsFixture {...base} turnCapabilities={nativeSteeringCaps} threadOverride="restart" />,
   );
   await expect.element(screen.getByRole("button", { name: "Interrupt and send" })).toBeVisible();
   await expect.element(screen.getByRole("button", { name: "Stop generation" })).toBeVisible();
 
   // Without native steering (e.g. fx / ACP Registry), Steer is omitted and default falls back to Queue.
-  await screen.rerender(
-    <ComposerPrimaryActions {...base} turnCapabilities={noNativeSteeringCaps} />,
-  );
+  await screen.rerender(<ActionsFixture {...base} turnCapabilities={noNativeSteeringCaps} />);
   await expect.element(screen.getByRole("button", { name: "Queue message" })).toBeVisible();
   await act(() =>
     (

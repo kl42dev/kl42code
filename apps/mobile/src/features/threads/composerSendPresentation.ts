@@ -1,13 +1,10 @@
 import {
-  resolveComposerDeliveryState,
   type ActiveTurnComposerAction,
-  type ComposerDeliveryTurnCapabilities,
+  type ComposerDeliveryState,
 } from "@t3tools/client-runtime/state/composer-dispatch";
 import { msg } from "gt-react-native";
 
 import { m, type MessageResolver } from "../../i18n/messages";
-
-import type { FollowUpBehavior } from "../../lib/followUpBehavior";
 
 export interface ComposerSendPresentation {
   readonly label: string;
@@ -33,13 +30,8 @@ const ACTION_LABEL: Record<ActiveTurnComposerAction, string> = {
 export function resolveComposerSendPresentation(
   input: {
     readonly editingQueuedMessage: boolean;
-    readonly running: boolean;
-    readonly canSteer: boolean;
-    readonly canInterrupt?: boolean;
-    readonly turnCapabilities?: ComposerDeliveryTurnCapabilities | null;
-    readonly activeRunIsMaintenance?: boolean;
-    readonly activeRunStatus?: string | null;
-    readonly followUpBehavior: FollowUpBehavior;
+    readonly delivery: ComposerDeliveryState;
+    readonly approvalSubmitLabel?: string | undefined;
     readonly deliveryDeferred: boolean;
   },
   resolve: MessageResolver = m,
@@ -54,11 +46,14 @@ export function resolveComposerSendPresentation(
       offersFollowUpChoice: false,
     };
   }
-  if (!input.running) {
+  const { delivery } = input;
+  if (delivery.primaryAction === "auto" || input.approvalSubmitLabel !== undefined) {
     return {
-      label: input.deliveryDeferred
-        ? resolve(ACTION_LABEL.queue)
-        : resolve(msg("Send", { $context: "verb, sends the message" })),
+      label:
+        input.approvalSubmitLabel ??
+        (input.deliveryDeferred
+          ? resolve(ACTION_LABEL.queue)
+          : resolve(msg("Send", { $context: "verb, sends the message" }))),
       icon: input.deliveryDeferred ? "tray.and.arrow.up" : "arrow.up",
       action: null,
       alternate: null,
@@ -66,14 +61,6 @@ export function resolveComposerSendPresentation(
       offersFollowUpChoice: false,
     };
   }
-  const delivery = resolveComposerDeliveryState({
-    activeTurnDefault: input.followUpBehavior,
-    turnCapabilities: input.turnCapabilities ?? null,
-    canSteer: input.canSteer,
-    canInterrupt: input.canInterrupt ?? input.canSteer,
-    activeRunIsMaintenance: input.activeRunIsMaintenance === true,
-    activeRunStatus: input.activeRunStatus ?? null,
-  });
   const action = delivery.primaryAction;
   return {
     label: resolve(ACTION_LABEL[action]),

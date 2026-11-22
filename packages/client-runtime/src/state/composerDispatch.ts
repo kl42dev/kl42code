@@ -1,8 +1,21 @@
-import type { OrchestrationV2Run, RunAttemptId, RunId } from "@t3tools/contracts";
-import { isClearComposerCommand, parseSideChatCommand } from "@t3tools/shared/composerTrigger";
+import type {
+  ModelSelection,
+  OrchestrationV2Run,
+  ProviderInteractionMode,
+  RunAttemptId,
+  RunId,
+} from "@t3tools/contracts";
+import {
+  isClearComposerCommand,
+  isSlashCommand,
+  parseSideChatCommand,
+} from "@t3tools/shared/composerTrigger";
+import { modelSelectionsEqual } from "@t3tools/shared/model";
 import { isUsageLimitsCommand } from "@t3tools/shared/usageLimits";
 
+import type { ThreadStructure } from "./models.ts";
 import { parseCodexFeedbackCommand } from "./threadFeedback.ts";
+import { hasRunningProviderTurn, resolveActiveThreadRun } from "./threadWorkflows.ts";
 
 export type ComposerDispatchMode = "auto" | "queue" | "steer" | "restart";
 export type ActiveTurnComposerAction = Exclude<ComposerDispatchMode, "auto">;
@@ -10,19 +23,25 @@ export type FollowUpBehavior = ActiveTurnComposerAction;
 
 export const DEFAULT_FOLLOW_UP_BEHAVIOR: FollowUpBehavior = "steer";
 
-export interface ComposerRestartTarget {
+export interface ComposerRunTarget {
   readonly runId: RunId;
   readonly attemptId: RunAttemptId | null;
 }
 
-export function captureComposerRestartTarget(
+export interface ComposerTargetedDelivery {
+  readonly mode: "steer" | "restart";
+  readonly runTarget: ComposerRunTarget;
+}
+
+function captureComposerRunTarget(
   run: Pick<OrchestrationV2Run, "id" | "activeAttemptId" | "status"> | null | undefined,
-): ComposerRestartTarget | null {
+): ComposerRunTarget | null {
   return run?.status === "running" ? { runId: run.id, attemptId: run.activeAttemptId } : null;
 }
 
 export interface ComposerDeliveryTurnCapabilities {
   readonly supportsActiveSteering: boolean;
+  readonly activeSteeringAcceptsAttachments?: boolean | undefined;
   readonly supportsInterrupt: boolean;
   readonly supportsSteeringByInterruptRestart: boolean;
   readonly supportsQueuedMessages: boolean;
@@ -33,27 +52,78 @@ export interface ComposerDeliveryOption {
   readonly available: boolean;
 }
 
-export interface ComposerDeliveryOptionsInput {
+export interface ComposerDeliveryRun {
   readonly turnCapabilities?: ComposerDeliveryTurnCapabilities | null | undefined;
-  /** False while the active turn cannot take steering input, such as compaction blocking steer. */
-  readonly canSteer?: boolean;
-  /** False while the active run cannot be interrupted. */
-  readonly canInterrupt?: boolean;
-  /** True while an explicit maintenance command (such as /compact) owns the active run. */
   readonly activeRunIsMaintenance?: boolean;
-  /** Active run status when known; restart only applies while a turn is actively running. */
-  readonly activeRunStatus?: string | null | undefined;
+  readonly activeRunStatus?: OrchestrationV2Run["status"] | null | undefined;
+  readonly providerTurnRunning?: boolean;
+  readonly activeModelSelection?: ModelSelection | undefined;
+  readonly activeInteractionMode?: ProviderInteractionMode | undefined;
+  readonly runtimeModeChangePending?: boolean;
+  readonly activeRunTarget?: ComposerRunTarget | null;
 }
 
-export interface ComposerDeliveryStateInput extends ComposerDeliveryOptionsInput {
+function isMaintenanceCommand(text: string) {
+  return /^\/(compact|logout)$/i.test(text.trim());
+}
+
+export function resolveComposerDeliveryRun(projection: ThreadStructure | null | undefined) {
+  const run = projection == null ? null : resolveActiveThreadRun(projection);
+  if (projection == null || run === null) return null;
+  const providerThread = projection.providerThreads.find(
+    (thread) => thread.id === run.providerThreadId,
+  );
+  const session = projection.providerSessions.find(
+    (session) => session.id === providerThread?.providerSessionId,
+  );
+  const userItem = projection.turnItems.find(
+    (item) => item.type === "user_message" && item.messageId === run.userMessageId,
+  );
+  const message =
+    projection.messages.find((message) => message.id === run.userMessageId) ??
+    (userItem?.type === "user_message" ? userItem : undefined);
+  const runtimeModeChange = projection.thread.runtimeModeChange;
+  return {
+    turnCapabilities: session?.capabilities.turns,
+    activeRunIsMaintenance:
+      message !== undefined &&
+      message.attachments.length === 0 &&
+      isMaintenanceCommand(message.text),
+    activeRunStatus: run.status,
+    providerTurnRunning: hasRunningProviderTurn(projection, run),
+    activeModelSelection: run.modelSelection,
+    activeInteractionMode: run.interactionMode ?? projection.thread.interactionMode,
+    runtimeModeChangePending: runtimeModeChange != null && runtimeModeChange.status !== "applied",
+    activeRunTarget: captureComposerRunTarget(run),
+  } satisfies ComposerDeliveryRun;
+}
+
+export interface ComposerDeliveryStateInput extends ComposerDeliveryRun {
+  readonly running: boolean;
+  /** False while the active turn cannot take steering input, such as compaction blocking steer. */
+  readonly canSteer?: boolean;
+  readonly canInterrupt?: boolean;
+  readonly draft?: ComposerDeliveryDraft;
+  readonly pendingApproval?: "redirect" | "held";
+  readonly pendingQuestion?: boolean;
+  readonly holdsPendingQuestion?: boolean;
+  readonly stopPending?: boolean;
   readonly activeTurnDefault?: ActiveTurnComposerAction;
   readonly threadOverride?: ActiveTurnComposerAction | null | undefined;
+}
+
+export interface ComposerDeliveryDraft {
+  readonly text: string;
+  readonly attachmentCount: number;
+  readonly freshContext?: boolean;
+  readonly modelSelection?: ModelSelection | undefined;
+  readonly interactionMode?: ProviderInteractionMode | undefined;
 }
 
 export interface ComposerDeliveryState {
   readonly options: ReadonlyArray<ComposerDeliveryOption>;
   readonly availableOptions: ReadonlyArray<ActiveTurnComposerAction>;
-  readonly primaryAction: ActiveTurnComposerAction;
+  readonly primaryAction: ComposerDispatchMode;
   readonly alternateAction: ActiveTurnComposerAction | null;
   readonly hasOverride: boolean;
 }
@@ -74,35 +144,53 @@ export function resolveComposerDeliveryOverride(
  * Returns every delivery option with its availability for the thread's provider and turn state.
  * Steer requires native steering; restart uses native interrupt-restart or stop-and-queue-first.
  */
-function resolveComposerDeliveryOptions(
-  input: ComposerDeliveryOptionsInput = {},
-): ReadonlyArray<ComposerDeliveryOption> {
-  const capabilities = input.turnCapabilities;
-  const maintenance = input.activeRunIsMaintenance === true;
-  const canQueue = capabilities == null ? true : capabilities.supportsQueuedMessages;
-  const canSteer =
-    input.canSteer !== false &&
-    !maintenance &&
-    (capabilities == null ? true : capabilities.supportsActiveSteering);
-  const runAcceptsRestart = input.activeRunStatus == null || input.activeRunStatus === "running";
-  const canRestart =
-    input.canInterrupt !== false &&
-    !maintenance &&
-    runAcceptsRestart &&
-    (capabilities == null
-      ? true
-      : capabilities.supportsInterrupt &&
-        (capabilities.supportsSteeringByInterruptRestart || capabilities.supportsQueuedMessages));
+function resolveComposerDeliveryOptions(input: ComposerDeliveryStateInput) {
+  const { running, pendingApproval, pendingQuestion, draft, turnCapabilities } = input;
+  const hasDelivery = running && pendingApproval === undefined && !pendingQuestion;
+  const hasAttachments = (draft?.attachmentCount ?? 0) > 0;
+  const acceptsFollowUp =
+    hasDelivery &&
+    input.activeRunStatus === "running" &&
+    input.providerTurnRunning === true &&
+    !input.activeRunIsMaintenance &&
+    !input.stopPending &&
+    !input.runtimeModeChangePending &&
+    !draft?.freshContext &&
+    !(!hasAttachments && isMaintenanceCommand(draft?.text ?? "")) &&
+    (draft?.interactionMode === undefined || draft.interactionMode === input.activeInteractionMode);
+  const selectionChanged =
+    draft?.modelSelection !== undefined &&
+    (input.activeModelSelection === undefined ||
+      !modelSelectionsEqual(input.activeModelSelection, draft.modelSelection));
+  const slashCommand =
+    !hasAttachments && isSlashCommand({ text: draft?.text ?? "", attachments: [] });
 
   return [
-    { mode: "queue", available: canQueue },
-    { mode: "steer", available: canSteer },
-    { mode: "restart", available: canRestart },
-  ];
+    { mode: "queue", available: hasDelivery && turnCapabilities?.supportsQueuedMessages !== false },
+    {
+      mode: "steer",
+      available:
+        acceptsFollowUp &&
+        input.canSteer !== false &&
+        turnCapabilities?.supportsActiveSteering === true &&
+        (!hasAttachments || turnCapabilities.activeSteeringAcceptsAttachments !== false) &&
+        !selectionChanged &&
+        !slashCommand,
+    },
+    {
+      mode: "restart",
+      available:
+        acceptsFollowUp &&
+        input.canInterrupt !== false &&
+        turnCapabilities?.supportsInterrupt === true &&
+        (turnCapabilities.supportsSteeringByInterruptRestart ||
+          turnCapabilities.supportsQueuedMessages),
+    },
+  ] satisfies ReadonlyArray<ComposerDeliveryOption>;
 }
 
 export function resolveComposerDeliveryState(
-  input: ComposerDeliveryStateInput = {},
+  input: ComposerDeliveryStateInput,
 ): ComposerDeliveryState {
   const options = resolveComposerDeliveryOptions(input);
   const isAvailable = (mode: ActiveTurnComposerAction) =>
@@ -114,11 +202,13 @@ export function resolveComposerDeliveryState(
   const defaultAction = input.activeTurnDefault ?? DEFAULT_FOLLOW_UP_BEHAVIOR;
   const override = isActiveTurnComposerAction(input.threadOverride) ? input.threadOverride : null;
   const desired = override ?? defaultAction;
-  const primaryAction = isAvailable(desired)
-    ? desired
-    : isAvailable("queue")
-      ? "queue"
-      : (availableOptions[0] ?? "queue");
+  let primaryAction: ComposerDispatchMode = "auto";
+  if (!input.pendingQuestion) {
+    if (input.pendingApproval === "redirect" && !input.stopPending) primaryAction = "steer";
+    else if (input.running) primaryAction = isAvailable(desired) ? desired : "queue";
+  } else if (input.holdsPendingQuestion && input.running) {
+    primaryAction = "queue";
+  }
 
   const alternateCandidate: ActiveTurnComposerAction =
     primaryAction === "queue" ? "steer" : "queue";
@@ -136,24 +226,15 @@ export function resolveComposerDeliveryState(
   };
 }
 
-export function resolveComposerDispatchMode(input: {
-  readonly running: boolean;
-  readonly alternateModifier: boolean;
-  readonly activeTurnDefault?: ActiveTurnComposerAction;
-  readonly threadOverride?: ActiveTurnComposerAction | null | undefined;
-  readonly turnCapabilities?: ComposerDeliveryTurnCapabilities | null | undefined;
-  /** False while the active turn cannot take steering input, such as an explicit /compact. */
-  readonly canSteer?: boolean;
-  readonly canInterrupt?: boolean;
-  readonly activeRunIsMaintenance?: boolean;
-  readonly activeRunStatus?: string | null | undefined;
-}): ComposerDispatchMode {
-  if (!input.running) return "auto";
-  const state = resolveComposerDeliveryState(input);
-  if (input.alternateModifier && state.alternateAction !== null) {
-    return state.alternateAction;
-  }
-  return state.primaryAction;
+export function selectComposerDispatchMode(
+  state: ComposerDeliveryState,
+  oneShotAction?: ActiveTurnComposerAction,
+): ComposerDispatchMode | null {
+  return oneShotAction === undefined
+    ? state.primaryAction
+    : state.availableOptions.includes(oneShotAction)
+      ? oneShotAction
+      : null;
 }
 
 // Automatic compaction takes steers only where the provider says a steer leaves it running.

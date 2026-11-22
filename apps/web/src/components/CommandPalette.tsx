@@ -150,22 +150,16 @@ import {
   useHiddenThreadKeys,
   useEnvironmentThreadRefs,
   useProjects,
-  useQuietThreadProjection,
   useServerConfigs,
   useVisibleThreadShells,
   waitForProject,
 } from "../state/entities";
+import { composerTargetKey } from "../composerDraftStore";
+import type { ActiveTurnComposerAction } from "@t3tools/client-runtime/state/composer-dispatch";
 import {
-  useComposerDeliveryMode,
-  useComposerDraftStore,
-  type ComposerThreadTarget,
-} from "../composerDraftStore";
-import {
-  resolveComposerDeliveryOverride,
-  resolveComposerDeliveryState,
-  type ActiveTurnComposerAction,
-} from "@t3tools/client-runtime/state/composer-dispatch";
-import { resolveThreadTurnCapabilities } from "@t3tools/client-runtime/state/thread-workflows";
+  focusedComposerDeliveryKey,
+  useComposerDeliveryControl,
+} from "./chat/composerDeliveryControl";
 import { isShownUnderParent, visibleLinkedThreads } from "@t3tools/client-runtime/state/threads";
 import {
   resolveThreadActionProjectRef,
@@ -187,6 +181,7 @@ import {
 import { resolvePastedPath } from "@t3tools/shared/path";
 import {
   dispatchCommandPalette,
+  getCommandPaletteOpenElement,
   getCommandPaletteReturnFocus,
   useCommandPaletteMount,
   useCommandPaletteStore,
@@ -533,13 +528,10 @@ function OpenCommandPaletteDialog(props: {
   const activeThreadServerConfig = useServerConfigs().get(
     activeThread?.environmentId ?? ("" as EnvironmentId),
   );
-  const activeThreadRef = activeThread
-    ? scopeThreadRef(activeThread.environmentId, activeThread.id)
-    : null;
-  const activeDeliveryTarget: ComposerThreadTarget | null =
-    activeThreadRef ?? (paletteRouteTarget?.kind === "draft" ? paletteRouteTarget.draftId : null);
-  const activeThreadProjection = useQuietThreadProjection(activeThreadRef);
-  const activeDeliveryOverride = useComposerDeliveryMode(activeDeliveryTarget);
+  const focusedDeliveryKey = focusedComposerDeliveryKey(getCommandPaletteOpenElement());
+  const routeDeliveryKey =
+    paletteRouteTarget?.kind === "server" ? composerTargetKey(paletteRouteTarget.threadRef) : null;
+  const deliveryControl = useComposerDeliveryControl(focusedDeliveryKey ?? routeDeliveryKey);
   const canShareActiveThreadWithGuest = useAtomValue(
     canShareWithGuestAtom(activeThread?.environmentId ?? ("" as EnvironmentId)),
   );
@@ -1577,13 +1569,7 @@ function OpenCommandPaletteDialog(props: {
     });
   }
 
-  if (activeDeliveryTarget !== null) {
-    const target = activeDeliveryTarget;
-    const deliveryState = resolveComposerDeliveryState({
-      activeTurnDefault: clientSettings.followUpBehavior,
-      threadOverride: activeDeliveryOverride,
-      turnCapabilities: resolveThreadTurnCapabilities(activeThreadProjection?.projection) ?? null,
-    });
+  if (deliveryControl !== undefined) {
     const deliveryItemCopy: Record<
       ActiveTurnComposerAction,
       {
@@ -1608,24 +1594,19 @@ function OpenCommandPaletteDialog(props: {
         icon: <RotateCcwIcon className={ITEM_ICON_CLASS} />,
       },
     };
-    for (const mode of deliveryState.availableOptions) {
+    for (const mode of deliveryControl.availableOptions) {
       const entry = deliveryItemCopy[mode];
       actionItems.push({
         kind: "action",
         value: `action:composer-delivery:${mode}`,
         searchTerms: entry.searchTerms,
         title: entry.title,
-        ...(deliveryState.primaryAction === mode
+        ...(deliveryControl.primaryAction === mode
           ? { description: gt("Active for this thread") }
           : {}),
         icon: entry.icon,
         run: async () => {
-          useComposerDraftStore
-            .getState()
-            .setDeliveryMode(
-              target,
-              resolveComposerDeliveryOverride(mode, clientSettings.followUpBehavior),
-            );
+          deliveryControl.selectMode(mode);
         },
       });
     }

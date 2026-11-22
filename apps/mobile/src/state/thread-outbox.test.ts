@@ -115,16 +115,19 @@ function queuedMessage(input: {
 }
 
 describe("thread outbox", () => {
-  it("retains the target of an offline Restart and stores Queue for older readers", () => {
-    const message: QueuedThreadMessage = {
-      ...queuedMessage({ messageId: "restart-message", createdAt: "2026-09-06T12:00:00.000Z" }),
-      dispatchMode: "restart",
-      restartTarget: { runId: RunId.make("run-1"), attemptId: RunAttemptId.make("attempt-1") },
-    };
-    const stored = JSON.parse(JSON.stringify(encodeQueuedThreadMessage(message)));
-    expect(stored.dispatchMode).toBe("queue");
-    expect(decodeQueuedThreadMessage(stored)).toEqual(message);
-  });
+  it.each(["restart", "steer"] as const)(
+    "retains the target of an offline %s and stores Queue for older readers",
+    (dispatchMode) => {
+      const message: QueuedThreadMessage = {
+        ...queuedMessage({ messageId: "restart-message", createdAt: "2026-09-06T12:00:00.000Z" }),
+        dispatchMode,
+        activeRunTarget: { runId: RunId.make("run-1"), attemptId: RunAttemptId.make("attempt-1") },
+      };
+      const stored = JSON.parse(JSON.stringify(encodeQueuedThreadMessage(message)));
+      expect(stored.dispatchMode).toBe("queue");
+      expect(decodeQueuedThreadMessage(stored)).toEqual(message);
+    },
+  );
 
   it("retains structured context through a persisted offline queue round trip", () => {
     const message: QueuedThreadMessage = {
