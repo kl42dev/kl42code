@@ -746,6 +746,20 @@ it("opens the Agent surface from the panel menu, command palette, and a configur
     router: false,
   });
 
+  await act(() =>
+    appAtomRegistry.refresh(
+      serverEnvironment.configProjection({ environmentId: ENVIRONMENT_ID, input: {} }),
+    ),
+  );
+  await vi.waitFor(() =>
+    expect(appAtomRegistry.get(primaryServerKeybindingsAtom)).toContainEqual(
+      expect.objectContaining({
+        command: "rightPanel.openAgent",
+        shortcut: expect.objectContaining({ ctrlKey: true, shiftKey: true, key: "g" }),
+      }),
+    ),
+  );
+
   await page.getByRole("button", { name: "Toggle right panel", exact: true }).click();
   await page.getByRole("button", { name: "Add panel surface" }).click();
   await page.getByRole("menuitem", { name: "Agent", exact: true }).click();
