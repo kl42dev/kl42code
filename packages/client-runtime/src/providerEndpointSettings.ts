@@ -39,7 +39,7 @@ export function readProviderEndpointSettings(instance: ProviderInstanceConfig) {
   };
 }
 
-type ProviderEndpointDraft = {
+export type ProviderEndpointDraft = {
   readonly baseUrl: string;
   readonly credential: string;
   readonly credentialKind: ProviderEndpointCredentialKind;

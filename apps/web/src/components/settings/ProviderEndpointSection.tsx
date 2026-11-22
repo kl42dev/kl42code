@@ -3,6 +3,7 @@ import {
   providerEndpointMutation,
   providerEndpointSourceLabels,
   readProviderEndpointSettings,
+  type ProviderEndpointDraft,
 } from "@t3tools/client-runtime/provider-endpoint-settings";
 import type {
   EnvironmentId,
@@ -37,10 +38,29 @@ export function ProviderEndpointSection({
 }) {
   const gt = useGT();
   const m = useMessages();
-  const saved = readProviderEndpointSettings(instance);
-  const [draft, setDraft] = useState(() => ({ ...saved, credential: "" }));
+  const stored = readProviderEndpointSettings(instance);
+  const settingsKey = (value: ReturnType<typeof readProviderEndpointSettings>) =>
+    JSON.stringify([environmentId, instanceId, instance.driver, value]);
+  const storedKey = settingsKey(stored);
+  const [form, setForm] = useState<{
+    readonly storedKey: string;
+    readonly draft?: ProviderEndpointDraft;
+    readonly saved?: { readonly key: string; readonly instance: ProviderInstanceConfig };
+    readonly error?: string | undefined;
+  }>({ storedKey });
+  if (form.storedKey !== storedKey) {
+    setForm({
+      storedKey,
+      ...(form.saved?.key === storedKey && form.draft ? { draft: form.draft } : {}),
+    });
+  }
+  const savedInstance = form.saved?.instance ?? instance;
+  const saved = form.saved ? readProviderEndpointSettings(savedInstance) : stored;
+  const draft = form.draft ?? { ...saved, credential: "" };
+  const setDraft = (draft: ProviderEndpointDraft) => setForm({ ...form, draft });
+  const setError = (error: string | undefined) =>
+    setForm((current) => (current.storedKey === storedKey ? { ...current, error } : current));
   const [pending, setPending] = useState(false);
-  const [error, setError] = useState<string>();
   const allowed = useAtomValue(
     serverEnvironment.mutateProviderInstance.permissionAtom(environmentId),
   );
@@ -53,7 +73,7 @@ export function ProviderEndpointSection({
 
   async function save(action: "save" | "clearCredential" | "clearEndpoint") {
     if (disabled) return;
-    const submission = providerEndpointMutation(instanceId, instance, draft, action);
+    const submission = providerEndpointMutation(instanceId, savedInstance, draft, action);
     if ("error" in submission) {
       setError(m(submission.error));
       return;
@@ -69,11 +89,15 @@ export function ProviderEndpointSection({
     });
     setPending(false);
     if (result._tag === "Success") {
-      setDraft((current) => ({
-        ...current,
-        ...(action === "clearEndpoint" ? { baseUrl: "" } : {}),
-        credential: "",
-      }));
+      const updated = result.value.providerInstances[instanceId];
+      const saved = updated
+        ? { key: settingsKey(readProviderEndpointSettings(updated)), instance: updated }
+        : undefined;
+      setForm((current) =>
+        current.storedKey === storedKey
+          ? { storedKey, ...(saved && saved.key !== storedKey ? { saved } : {}) }
+          : current,
+      );
     } else {
       setError(gt("Could not save the endpoint settings."));
     }
@@ -194,9 +218,9 @@ export function ProviderEndpointSection({
             </div>
           }
         />
-        {error ? (
+        {form.error ? (
           <p role="alert" className="px-4 py-2 text-sm text-destructive">
-            {error}
+            {form.error}
           </p>
         ) : null}
       </form>
