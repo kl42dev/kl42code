@@ -20,7 +20,7 @@ export function ThreadDetailsAgentCost(props: {
   const locale = useLocale();
   const resolve = useMessages();
   const costs = useWebAgentPanelThreadCosts(props.threadRef, props.config);
-  const value = formatAgentPanelCosts(costs, locale, resolve);
+  const { value, coverageNote } = formatAgentPanelCosts(costs, locale, resolve);
   return (
     <Tooltip>
       <TooltipTrigger
@@ -33,7 +33,9 @@ export function ThreadDetailsAgentCost(props: {
         </span>
       </TooltipTrigger>
       <TooltipPopup side="left">
-        <span className="whitespace-pre-line">{value}</span>
+        <span className="whitespace-pre-line">
+          {coverageNote === null ? value : `${value}\n${coverageNote}`}
+        </span>
       </TooltipPopup>
     </Tooltip>
   );

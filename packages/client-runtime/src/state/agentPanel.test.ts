@@ -9,6 +9,8 @@ import {
   type OrchestrationV2ProviderTurn,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
+  type ServerProviderCapabilities,
+  type ThreadUsageTotals,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import { mFallback } from "gt-i18n";
@@ -285,6 +287,91 @@ describe("selectAgentPanel", () => {
       id: "limit:weekly",
       label: "Weekly",
       value: "70% left",
+    });
+  });
+
+  const recordedCosts = {
+    costs: [
+      { amount: 0.1256789, currency: "EUR", source: "modelPriced" },
+      { amount: 0, currency: "USD", source: "providerReported" },
+    ],
+  } satisfies ThreadUsageTotals;
+  it.each([
+    {
+      name: "some finished turns have unknown cost",
+      totals: { ...recordedCosts, hasUnpricedTurns: true },
+      value: "At least 0.125678 EUR · Estimated by T3\nAt least 0 USD · Reported by the provider",
+      note: "Cost is unknown for some finished turns.",
+    },
+    {
+      name: "every included turn has a cost",
+      totals: { ...recordedCosts, hasUnpricedTurns: false },
+      value: "0.125679 EUR · Estimated by T3\n0 USD · Reported by the provider",
+      note: "Cost is available for every included turn.",
+    },
+    {
+      name: "the server does not state coverage",
+      totals: recordedCosts,
+      value: "0.125679 EUR · Estimated by T3\n0 USD · Reported by the provider",
+      note: null,
+    },
+    {
+      name: "all costs are unknown",
+      totals: { hasUnpricedTurns: true },
+      value: "Unknown",
+      note: "Cost is unknown for some finished turns.",
+    },
+    {
+      name: "the totals were cleared",
+      totals: {},
+      value: "Unknown",
+      note: null,
+    },
+  ])("describes recorded costs when $name", ({ totals, value, note }) => {
+    const panel = select({ ...projection, usageTotals: totals })!;
+    const { statsRows, statsNotes } = presentAgentPanel(panel, "en", mFallback);
+    expect(statsRows.find(({ id }) => id === "cost")?.total).toBe(value);
+    expect(statsNotes).toEqual([
+      "Totals cover recorded measurements. Input includes cache tokens and output includes reasoning tokens.",
+      ...(note === null ? [] : [note]),
+    ]);
+  });
+
+  it.each([
+    { name: "no capabilities record", capabilities: undefined },
+    { name: "omitted capabilities groups", capabilities: {} },
+    {
+      name: "a cost declaration with no token group",
+      capabilities: { usage: { costSource: "provider-reported" } },
+    },
+    {
+      name: "legacy unknown skill markers",
+      capabilities: { skills: { projectRoots: "unknown", nativeDisable: "unknown" } },
+    },
+  ] satisfies Array<{
+    name: string;
+    capabilities: ServerProviderCapabilities | undefined;
+  }>)("treats missing ACP context and tokens as unknown with $name", ({ capabilities }) => {
+    const [provider] = config.providers;
+    const { capabilities: _previous, ...configuredProvider } = provider!;
+    const driver = ProviderDriverKind.make("acpRegistry");
+    const panel = select(
+      { ...projection, providerThreads: [{ ...providerThread, driver, nativeThreadRef: null }] },
+      {
+        ...config,
+        providers: [
+          {
+            ...configuredProvider,
+            driver,
+            ...(capabilities === undefined ? {} : { capabilities }),
+          },
+        ],
+      },
+    );
+    expect(panel?.context.window).toEqual({ kind: "unknown" });
+    expect(panel?.context.manualCompaction).toBe(false);
+    expect(panel?.stats.totals.tokens.find(({ key }) => key === "input")?.measurement).toEqual({
+      kind: "unknown",
     });
   });
 

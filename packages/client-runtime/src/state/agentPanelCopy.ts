@@ -10,7 +10,7 @@ import { limitsNotice } from "@t3tools/shared/usageLimitsCopy";
 import { msg } from "gt-i18n";
 import type { MFunctionType } from "gt-i18n/types";
 
-import type { AgentPanel } from "./agentPanel.ts";
+import type { AgentPanel, AgentPanelCostReading } from "./agentPanel.ts";
 
 type Reading<Value> =
   | { readonly kind: "known"; readonly value: Value }
@@ -58,27 +58,41 @@ function formatReading<Value>(
 }
 
 export function formatAgentPanelCosts(
-  costs: Reading<Costs>,
+  costs: AgentPanelCostReading,
   locale: string,
   resolve: MFunctionType,
 ) {
-  return formatReading(
+  const hasUnpricedTurns = costs.hasUnpricedTurns;
+  const value = formatReading(
     costs,
     (values) =>
       values
         .map(({ amount, currency, source }) => {
-          const value = amount.toLocaleString(locale, { maximumSignificantDigits: 6 });
-          return resolve(
+          const value = amount.toLocaleString(locale, {
+            maximumSignificantDigits: 6,
+            roundingMode: hasUnpricedTurns === true ? "floor" : "halfExpand",
+          });
+          const cost = resolve(
             msg("{value} {currency} · {source}", {
               value,
               currency,
               source: resolve(COST_SOURCES[source]),
             }),
           );
+          return hasUnpricedTurns === true ? resolve(msg("At least {cost}", { cost })) : cost;
         })
         .join("\n"),
     resolve,
   );
+  const coverageNote =
+    hasUnpricedTurns === undefined
+      ? null
+      : resolve(
+          hasUnpricedTurns
+            ? msg("Cost is unknown for some finished turns.")
+            : msg("Cost is available for every included turn."),
+        );
+  return { value, coverageNote };
 }
 
 export function presentAgentPanel(panel: AgentPanel, locale: string, resolve: MFunctionType) {
@@ -221,6 +235,7 @@ export function presentAgentPanel(panel: AgentPanel, locale: string, resolve: MF
         : [],
   };
 
+  const totalCost = formatAgentPanelCosts(stats.totals.cost, locale, resolve);
   const statsRows = [
     ...stats.totals.tokens.map(({ key, measurement }, index) => ({
       id: key,
@@ -231,8 +246,8 @@ export function presentAgentPanel(panel: AgentPanel, locale: string, resolve: MF
     {
       id: "cost",
       label: resolve(msg("Cost")),
-      total: formatAgentPanelCosts(stats.totals.cost, locale, resolve),
-      last: formatAgentPanelCosts(stats.lastTurn.cost, locale, resolve),
+      total: totalCost.value,
+      last: formatAgentPanelCosts(stats.lastTurn.cost, locale, resolve).value,
     },
     {
       id: "tools",
@@ -258,6 +273,7 @@ export function presentAgentPanel(panel: AgentPanel, locale: string, resolve: MF
         "Totals cover recorded measurements. Input includes cache tokens and output includes reasoning tokens.",
       ),
     ),
+    ...(totalCost.coverageNote === null ? [] : [totalCost.coverageNote]),
     ...(stats.lastTurn.usageStatus === "partial"
       ? [resolve(msg("The last turn reported partial token usage."))]
       : []),

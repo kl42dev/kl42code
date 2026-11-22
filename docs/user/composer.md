@@ -339,6 +339,7 @@ wide screens and in a sheet on narrower screens.
 shows the window and last compaction when the provider reports them. **Compact now** sends
 `/compact` to the current session and keeps your draft. **Stats** shows recorded totals and the
 last finished turn. Costs stay in their reported currencies, and T3 labels its own estimates.
+A total marked **At least** excludes finished turns whose costs are unknown.
 
 ## Active prompts
 

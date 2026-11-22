@@ -56,6 +56,7 @@ type PanelShell = Pick<
 type ContextCompaction = Extract<ThreadStructureTurnItem, { readonly type: "compaction" }>;
 type TokenCapabilities = NonNullable<NonNullable<ServerProviderCapabilities["usage"]>["tokens"]>;
 type Costs = NonNullable<ThreadUsageTotals["costs"]>;
+export type AgentPanelCostReading = Reading<Costs> & Pick<ThreadUsageTotals, "hasUnpricedTurns">;
 
 const TOKEN_ROWS = {
   input: { field: "inputTokens" },
@@ -157,12 +158,17 @@ function observedToolUses(
 export function selectAgentPanelThreadCosts(
   config: Pick<AgentPanelConfig, "environment"> | null,
   projection: Pick<ThreadStructure, "usageTotals"> | null,
-): Reading<Costs> {
-  const costs =
+): AgentPanelCostReading {
+  const totals =
     config?.environment.capabilities.threadUsageTotals === true
-      ? projection?.usageTotals?.costs
+      ? projection?.usageTotals
       : undefined;
-  return reading(costs?.length ? costs : undefined);
+  const costs = totals?.costs;
+  const hasUnpricedTurns = totals?.hasUnpricedTurns;
+  return {
+    ...reading(costs?.length ? costs : undefined),
+    ...(hasUnpricedTurns === undefined ? {} : { hasUnpricedTurns }),
+  };
 }
 
 export function selectAgentPanel(input: {

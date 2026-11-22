@@ -6,6 +6,7 @@ import {
   type OrchestrationV2ProviderThread,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
+  type ThreadUsageTotals,
   MessageId,
   ProjectId,
   ProviderInstanceId,
@@ -175,8 +176,7 @@ describe("applyOrchestrationV2ProjectionEvent", () => {
   });
 
   it("replaces thread usage totals on terminal events and retains them when omitted", () => {
-    const initial = { inputTokens: 400, cachedInputTokens: 40 };
-    const corrected = { inputTokens: 375 };
+    const initial = { inputTokens: 400, cachedInputTokens: 40, hasUnpricedTurns: true };
     const projection = { ...emptyProjection, usageTotals: initial };
     const event = {
       id: "event-usage-totals",
@@ -194,14 +194,18 @@ describe("applyOrchestrationV2ProjectionEvent", () => {
         startedAt: now,
         completedAt: now,
       },
-    } as OrchestrationV2DomainEvent;
+    } as Extract<OrchestrationV2DomainEvent, { type: "provider-turn.updated" }>;
     expect(applyOrchestrationV2ProjectionEvent(projection, event)?.usageTotals).toBe(initial);
-    expect(
-      applyOrchestrationV2ProjectionEvent(projection, {
-        ...event,
-        usageTotals: corrected,
-      } as OrchestrationV2DomainEvent)?.usageTotals,
-    ).toBe(corrected);
+    const corrections: ReadonlyArray<ThreadUsageTotals> = [
+      { inputTokens: 375, hasUnpricedTurns: false },
+      { hasUnpricedTurns: true },
+      {},
+    ];
+    for (const usageTotals of corrections) {
+      expect(
+        applyOrchestrationV2ProjectionEvent(projection, { ...event, usageTotals })?.usageTotals,
+      ).toBe(usageTotals);
+    }
   });
 
   it("applies thread lifecycle payloads instead of leaving stale metadata", () => {
