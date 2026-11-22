@@ -218,9 +218,9 @@ const make = Effect.gen(function* () {
       eq(grants.teamId, teamId),
       eq(grants.accountId, accountId),
     );
-  const isLegacyMember = (userId: string) =>
+  const findLegacyMembership = (userId: string) =>
     findActiveMembership(db, userId).pipe(
-      Effect.map((membership) => membership?.teamId === teamId),
+      Effect.map((membership) => (membership?.teamId === teamId ? membership : undefined)),
     );
 
   const hasAdditionalTeamLinks = Effect.fn("wsConnect.teamHosts.hasAdditionalTeamLinks")(function* (
@@ -243,10 +243,9 @@ const make = Effect.gen(function* () {
     const session = yield* accounts.lockSession(bearer);
     if (!session) return yield* denied("team_host_auth_invalid");
     yield* decisionTime(session);
-    if (admin && session.role !== "admin") return yield* denied("team_host_admin_required");
-    const member = yield* isLegacyMember(session.userId);
-    if (admin && !member) return yield* denied("team_host_admin_required");
-    return { ...session, member };
+    const membership = yield* findLegacyMembership(session.userId);
+    if (admin && membership?.role !== "admin") return yield* denied("team_host_admin_required");
+    return { ...session, member: membership !== undefined };
   });
 
   const hasCurrentSigningKey = (row: EnrollmentRow) =>
@@ -627,7 +626,7 @@ const make = Effect.gen(function* () {
       const admin = yield* authenticate(bearer, true);
       const accountEnabled = yield* accounts.lockAccount(accountId);
       if (accountEnabled === undefined) return yield* denied("team_host_not_found");
-      if (input.enabled && (!accountEnabled || !(yield* isLegacyMember(accountId)))) {
+      if (input.enabled && (!accountEnabled || !(yield* findLegacyMembership(accountId)))) {
         return yield* denied("team_host_grant_required");
       }
 

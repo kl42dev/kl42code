@@ -623,9 +623,8 @@ it.layer(Layer.merge(NodeServices.layer, Reactivity.layer))("team host relay", (
         403,
         "team_host_grant_required",
       );
-      expect(
-        (yield* api.listGrants({ ...adminAuth, params: { enrollmentId } })).grants,
-      ).toHaveLength(2);
+      const migratedGrants = yield* api.listGrants({ ...adminAuth, params: { enrollmentId } });
+      expect(migratedGrants.grants).toHaveLength(2);
       yield* expectCode(
         yield* call("POST", `${activeRoute}/disable`, admin.token, { expectedRevision: 2 }),
         409,
@@ -638,6 +637,22 @@ it.layer(Layer.merge(NodeServices.layer, Reactivity.layer))("team host relay", (
         }),
         409,
         "team_host_conflict",
+      );
+      yield* sql`
+        UPDATE ws_connect_team_members SET role = 'member'
+        WHERE team_id = ${teamId} AND user_id = ${adminId}
+      `;
+      yield* expectCode(
+        yield* call("GET", `${activeRoute}/grants`, admin.token),
+        403,
+        "team_host_admin_required",
+      );
+      yield* sql`
+        UPDATE ws_connect_team_members SET role = 'admin'
+        WHERE team_id = ${teamId} AND user_id = ${aliceId}
+      `;
+      expect(yield* api.listGrants({ headers: alice.headers, params: { enrollmentId } })).toEqual(
+        migratedGrants,
       );
       yield* sql`
         DELETE FROM ws_connect_team_members WHERE user_id = ${aliceId} AND team_id = ${teamId}

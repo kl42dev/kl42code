@@ -18,19 +18,13 @@ export class TeamHostAccountLookupError extends Schema.TaggedError<
   }
 }
 
-interface LocalAccount {
-  readonly userId: string;
-  readonly role: "admin" | "member";
-  readonly enabled: boolean;
-}
-
 export class TeamHostAccounts extends Context.Service<
   TeamHostAccounts,
   {
     readonly lockSession: (
       bearer: Redacted.Redacted<string>,
     ) => Effect.Effect<
-      (Pick<LocalAccount, "userId" | "role"> & { readonly expiresAtEpochMs: number }) | undefined,
+      { readonly userId: string; readonly expiresAtEpochMs: number } | undefined,
       TeamHostAccountLookupError
     >;
     readonly lockAccount: (
@@ -47,9 +41,8 @@ const make = Effect.gen(function* () {
   const { $client: sql } = yield* RelayDb.RelayDb;
 
   const lockUser = Effect.fn("wsConnect.teamHosts.lockUser")(function* (userId: string) {
-    const [account] = yield* sql<LocalAccount>`
-      SELECT user_id AS "userId", role, enabled
-      FROM ws_connect_users WHERE user_id = ${userId} FOR SHARE
+    const [account] = yield* sql<{ readonly enabled: boolean }>`
+      SELECT enabled FROM ws_connect_users WHERE user_id = ${userId} FOR SHARE
     `.pipe(Effect.mapError(lookupFailed));
     return account;
   });
@@ -71,10 +64,10 @@ const make = Effect.gen(function* () {
     const [session] = yield* sql<{ readonly expiresAtEpochMs: number }>`
       SELECT (extract(epoch FROM expires_at) * 1000)::double precision AS "expiresAtEpochMs"
       FROM ws_connect_sessions
-      WHERE token_digest = ${digest} AND user_id = ${account.userId}
+      WHERE token_digest = ${digest} AND user_id = ${candidate.userId}
       FOR SHARE
     `.pipe(Effect.mapError(lookupFailed));
-    return session && { userId: account.userId, role: account.role, ...session };
+    return session && { userId: candidate.userId, ...session };
   });
 
   const lockAccount = Effect.fn("wsConnect.teamHosts.lockAccount")(function* (userId: string) {
