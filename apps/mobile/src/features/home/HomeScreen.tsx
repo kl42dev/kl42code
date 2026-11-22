@@ -532,6 +532,16 @@ function HomeThreadList(props: HomeScreenProps) {
     threadListV2Items,
     (index) => void listRef.current?.scrollToIndex({ index, viewPosition: 0.5, animated: true }),
     props.visible && sidebarSurface,
+    primaryColumn?.selectedThreadKey && selectedThreadKey !== null
+      ? {
+          routeKey: JSON.stringify([
+            primaryColumn.selectedThreadKey,
+            selectedThreadKey,
+            props.sidebarMode,
+          ]),
+          rowKey: selectedThreadKey,
+        }
+      : undefined,
   );
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reads the list's visible range after commit to enable swipe gestures on those rows
   useEffect(() => {

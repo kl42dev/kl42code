@@ -379,7 +379,7 @@ export function resolveSidebarModeForListedThread(
     >
   >,
   context: ChatThreadClassificationContext,
-): { readonly listedThreadKey: string; readonly expectedMode: SidebarMode } | null {
+): (SidebarRouteSyncState & { readonly listedThreadKey: string }) | null {
   const ancestorRef = resolveListedAncestorThreadRef(ref, threads);
   const ancestor = threads.find(
     (candidate) =>
@@ -395,6 +395,7 @@ export function resolveSidebarModeForListedThread(
     return null;
   }
   return {
+    routeKey: scopedThreadKey(ref),
     listedThreadKey: scopedThreadKey(ancestorRef),
     expectedMode: resolveSidebarModeForThread(ancestor, context),
   };

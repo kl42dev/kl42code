@@ -1,5 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
-import { useEffect, useRef, useSyncExternalStore } from "react";
+import { useLayoutEffect, useSyncExternalStore } from "react";
 import {
   chatDestinationUnavailableTitle,
   createLastKnownOfferChatByEnvironmentAtom,
@@ -47,6 +47,7 @@ export interface WebChatEnvironmentCandidate extends ChatEnvironmentCandidate {
 
 const windowSidebarModeListeners = new Set<() => void>();
 let windowSidebarMode: SidebarMode | null = null;
+let windowSidebarRoute: SidebarRouteSyncState | null = null;
 
 function emitWindowSidebarModeChange(): void {
   for (const listener of windowSidebarModeListeners) {
@@ -118,24 +119,30 @@ export function useSidebarMode(): readonly [SidebarMode, (mode: SidebarMode) => 
 
 export function __resetWindowSidebarModeForTests(): void {
   windowSidebarMode = null;
+  windowSidebarRoute = null;
 }
 
-export function useSyncSidebarModeForRoute(
-  routeKey: string | null,
-  expectedMode: SidebarMode | null,
-): void {
-  const lastSyncedRef = useRef<SidebarRouteSyncState | null>(null);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- switches this window's sidebar view when opening a thread or when an open thread's Code/Chat partition changes, without writing to persisted settings
-  useEffect(() => {
-    const decision = nextSidebarRouteSyncDecision(lastSyncedRef.current, {
-      routeKey,
-      expectedMode,
-    });
-    lastSyncedRef.current = decision.nextSynced;
-    if (decision.action === "switch-window") {
-      setWindowSidebarMode(decision.mode);
-    }
-  }, [routeKey, expectedMode]);
+export function useSyncSidebarModeForRoute(route: SidebarRouteSyncState | null): SidebarMode {
+  const [windowMode] = useSidebarMode();
+  const lastSynced = useSyncExternalStore(
+    subscribeWindowSidebarMode,
+    () => windowSidebarRoute,
+    () => null,
+  );
+  const decision = nextSidebarRouteSyncDecision(lastSynced, {
+    routeKey: route?.routeKey ?? null,
+    expectedMode: route?.expectedMode ?? null,
+  });
+  const synced = decision.nextSynced;
+  const followedMode = decision.action === "switch-window" ? decision.mode : null;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- commits the view already used by this render to the window store before other controls can act
+  useLayoutEffect(() => {
+    if (synced === lastSynced) return;
+    windowSidebarRoute = synced;
+    if (followedMode !== null) windowSidebarMode = followedMode;
+    emitWindowSidebarModeChange();
+  }, [followedMode, lastSynced, synced]);
+  return followedMode ?? windowMode;
 }
 
 function buildChatEnvironmentCandidates(

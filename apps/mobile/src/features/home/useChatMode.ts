@@ -1,9 +1,14 @@
+import { createContext, use, useLayoutEffect } from "react";
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentConnectionPhase } from "@t3tools/client-runtime/connection";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import {
   chatDestinationUnavailableTitle,
   createLastKnownOfferChatByEnvironmentAtom,
+  isDraftInSidebarMode,
+  nextSidebarRouteSyncDecision,
+  resolveSidebarModeForListedThread,
+  type SidebarRouteSyncState,
   resolvePrimaryChatEnvironment,
   selectablePrimaryChatEnvironments,
   shouldShowChatEnvironmentBadge,
@@ -16,8 +21,17 @@ import {
   runAtomCommand,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
-import type { EnvironmentId, ServerConfig, SidebarMode } from "@t3tools/contracts";
+import type {
+  EnvironmentProject,
+  EnvironmentThreadShell,
+} from "@t3tools/client-runtime/state/shell";
+import {
+  EnvironmentId,
+  ProjectId,
+  ThreadId,
+  type ServerConfig,
+  type SidebarMode,
+} from "@t3tools/contracts";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { msg } from "gt-react-native";
 
@@ -34,11 +48,20 @@ import { environmentServerConfigsAtom, serverEnvironment } from "../../state/ser
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useWorkspaceEnvironments, workspaceConnections } from "../../state/workspace";
 import type { WorkspaceEnvironment } from "../../state/workspaceModel";
+import { steadyThreadListShells } from "../../state/threads";
+import { draftRouteIdentity } from "../threads/thread-route-state";
 
 const lastKnownOfferChatAtom = createLastKnownOfferChatByEnvironmentAtom({
   catalogValueAtom: environmentCatalog.catalogValueAtom,
   serverConfigValueAtom: serverEnvironment.configValueAtom,
 });
+
+export const MobileSidebarRouteModeContext = createContext<SidebarMode | null>(null);
+const NO_ROUTE_SHELLS = Atom.make<ReadonlyArray<EnvironmentThreadShell>>([]);
+const mobileSidebarRouteSyncAtom = Atom.make<SidebarRouteSyncState | null>(null).pipe(
+  Atom.keepAlive,
+  Atom.withLabel("mobile:sidebar-route-sync"),
+);
 
 function toConnectionPhase(
   connectionState: WorkspaceEnvironment["connectionState"],
@@ -88,19 +111,74 @@ export function setMobileSessionSidebarMode(mode: SidebarMode): void {
 }
 
 export function useMobileSidebarMode(): readonly [SidebarMode, (mode: SidebarMode) => void] {
+  const routeMode = use(MobileSidebarRouteModeContext);
   const sessionMode = useAtomValue(mobileSessionSidebarModeAtom);
   const preferencesResult = useAtomValue(mobilePreferencesAtom);
   const savePreferences = useAtomCommand(saveMobilePreferences, { reportFailure: false });
   const savedMode: SidebarMode = AsyncResult.isSuccess(preferencesResult)
     ? (preferencesResult.value.sidebarMode ?? "code")
     : "code";
-  const mode: SidebarMode = sessionMode ?? savedMode;
+  const mode: SidebarMode = routeMode ?? sessionMode ?? savedMode;
   const setMode = (nextMode: SidebarMode) => {
     setMobileSessionSidebarMode(nextMode);
     if (savedMode === nextMode) return;
     void savePreferences({ sidebarMode: nextMode });
   };
   return [mode, setMode] as const;
+}
+
+export function useMobileRouteSidebarMode(
+  params: ReactNavigation.RootParamList["Thread"] | undefined,
+): SidebarMode {
+  const [mode] = useMobileSidebarMode();
+  const { classificationContext } = useMobileChatEnvironments();
+  const threadRef =
+    params?.environmentId && params.threadId
+      ? {
+          environmentId: EnvironmentId.make(params.environmentId),
+          threadId: ThreadId.make(params.threadId),
+        }
+      : null;
+  const threads = useAtomValue(
+    threadRef === null ? NO_ROUTE_SHELLS : steadyThreadListShells.quietThreadShellsAtom,
+  );
+  const resolved =
+    threadRef === null
+      ? null
+      : resolveSidebarModeForListedThread(threadRef, threads, classificationContext);
+  const draft = params?.draft;
+  const first = (value: string | string[] | undefined) => (Array.isArray(value) ? value[0] : value);
+  const draftEnvironmentId = first(draft?.environmentId);
+  const draftProjectId = first(draft?.projectId);
+  const project =
+    draftEnvironmentId &&
+    draftProjectId &&
+    classificationContext.projectByKey.has(`${draftEnvironmentId}:${draftProjectId}`)
+      ? {
+          environmentId: EnvironmentId.make(draftEnvironmentId),
+          projectId: ProjectId.make(draftProjectId),
+        }
+      : null;
+  const expectedMode =
+    resolved?.expectedMode ??
+    (project === null
+      ? null
+      : isDraftInSidebarMode(project, "chat", classificationContext)
+        ? "chat"
+        : "code");
+  const lastSynced = useAtomValue(mobileSidebarRouteSyncAtom);
+  const decision = nextSidebarRouteSyncDecision(lastSynced, {
+    routeKey: resolved?.routeKey ?? (draft ? draftRouteIdentity(draft) : null),
+    expectedMode,
+  });
+  const synced = decision.nextSynced;
+  const followedMode = decision.action === "switch-window" ? decision.mode : null;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- updates the imperative New action to match the view already rendered for the active route
+  useLayoutEffect(() => {
+    if (followedMode !== null) setMobileSessionSidebarMode(followedMode);
+    if (synced !== lastSynced) appAtomRegistry.set(mobileSidebarRouteSyncAtom, synced);
+  }, [followedMode, lastSynced, synced]);
+  return followedMode ?? mode;
 }
 
 export function useMobileChatEnvironments() {

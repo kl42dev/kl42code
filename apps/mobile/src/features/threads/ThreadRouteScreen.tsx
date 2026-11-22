@@ -370,18 +370,13 @@ function ThreadRouteContent(
   const { connectionState } = useRemoteConnectionStatus();
   const { onReconnectEnvironment } = useRemoteConnections();
   const {
-    selectedThreadRef,
     selectedThread,
     selectedThreadCreation,
     selectedThreadDetailRef,
     selectedThreadProject,
     selectedEnvironmentConnection,
   } = useThreadSelection();
-  useRememberThreadProject(
-    selectedThreadProject,
-    selectedThread ? scopedThreadKey(selectedThread.environmentId, selectedThread.id) : null,
-    selectedThreadRef,
-  );
+  useRememberThreadProject(selectedThreadProject);
   const canOperateThread = useEnvironmentScope(
     selectedThread?.environmentId ?? null,
     AuthOrchestrationOperateScope,

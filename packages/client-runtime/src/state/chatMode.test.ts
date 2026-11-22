@@ -472,8 +472,32 @@ describe("chatMode", () => {
           context,
         ),
       ).toEqual({
+        routeKey: `${ENV_A}:${delegatedScratchChild.id}`,
         listedThreadKey: `${ENV_A}:${codeParent.id}`,
         expectedMode: "code",
+      });
+
+      const anotherChild = {
+        ...delegatedScratchChild,
+        id: ThreadId.make("another-child"),
+      };
+      const shells = [codeParent, delegatedScratchChild, anotherChild];
+      const first = resolveSidebarModeForListedThread(
+        scopeThreadRef(ENV_A, delegatedScratchChild.id),
+        shells,
+        context,
+      )!;
+      const next = resolveSidebarModeForListedThread(
+        scopeThreadRef(ENV_A, anotherChild.id),
+        shells,
+        context,
+      )!;
+      expect(first.listedThreadKey).toBe(next.listedThreadKey);
+      const followFirst = nextSidebarRouteSyncDecision(null, first);
+      expect(nextSidebarRouteSyncDecision(followFirst.nextSynced, next)).toMatchObject({
+        action: "switch-window",
+        mode: "code",
+        nextSynced: { routeKey: `${ENV_A}:${anotherChild.id}` },
       });
 
       // Route sync keeps manual overrides while target & expectedMode are unchanged,

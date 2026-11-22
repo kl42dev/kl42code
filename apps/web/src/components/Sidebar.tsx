@@ -293,14 +293,12 @@ import {
   isDraftInSidebarMode,
   localCalendarDayKey,
   resolveSidebarModeForListedThread,
-  resolveSidebarModeForThread,
   shouldHideScratchProjectInCodeView,
   type ChatDateGroup,
   type ChatThreadClassificationContext,
 } from "@t3tools/client-runtime/state/chat-mode";
 import {
   getSidebarMode,
-  useSidebarMode,
   useStartChat,
   useSyncSidebarModeForRoute,
   type UnavailableWebChatDestination,
@@ -1187,8 +1185,6 @@ function readRouteThreadKey(router: AnyRouter): string | null {
 export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReveal }) {
   const gt = useGT();
   const messages = useMessages();
-  const [sidebarMode] = useSidebarMode();
-  const isChatMode = sidebarMode === "chat";
   const {
     primaryResolution: chatPrimaryResolution,
     lastKnownOfferChat,
@@ -1431,10 +1427,47 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             ? asLaunchingThread(thread)
             : thread,
         );
+  const connectedEnvironmentIdSet = new Set(connectedEnvironmentIds);
+  const chatClassificationContext: ChatThreadClassificationContext = {
+    projectByKey,
+    serverConfigByEnvironmentId: serverConfigs,
+    connectedEnvironmentIds: connectedEnvironmentIdSet,
+    lastKnownOfferChatByEnvironmentId: lastKnownOfferChat,
+  };
+  const listedRoute =
+    routeThreadRef !== null && (routeTarget?.kind === "server" || routeDraftThread === null)
+      ? resolveSidebarModeForListedThread(routeThreadRef, threads, chatClassificationContext)
+      : null;
+  const routeModeResolution =
+    listedRoute ??
+    (routeDraftThread !== null &&
+    routeDraftIdForRows !== null &&
+    projectByKey.has(`${routeDraftThread.environmentId}:${routeDraftThread.projectId}`)
+      ? {
+          routeKey: `draft:${routeDraftIdForRows}`,
+          expectedMode: isDraftInSidebarMode(routeDraftThread, "chat", chatClassificationContext)
+            ? ("chat" as const)
+            : ("code" as const),
+        }
+      : null);
+  const sidebarMode = useSyncSidebarModeForRoute(routeModeResolution);
+  const isChatMode = sidebarMode === "chat";
+  const chatScratchProjectRefs =
+    isChatMode && threadSearchQuery.trim().length > 0
+      ? projects
+          .filter((project) =>
+            shouldHideScratchProjectInCodeView(project, chatClassificationContext),
+          )
+          .map((project) => scopeProjectRef(project.environmentId, project.id))
+      : [];
+  const codeListedThreads = isChatMode
+    ? EMPTY_THREADS
+    : listedThreads.filter((thread) => isCodeViewThread(thread, chatClassificationContext));
   const routeRowThreadKey =
     routeThreadRef === null
       ? null
-      : scopedThreadKey(resolveListedAncestorThreadRef(routeThreadRef, threads));
+      : (listedRoute?.listedThreadKey ??
+        scopedThreadKey(resolveListedAncestorThreadRef(routeThreadRef, threads)));
   const isSearchingThreads = threadSearchQuery.trim().length > 0;
   // The open draft's first send names its thread in place; a finalized draft reached by
   // navigation resolves through its redirect instead, and still reveals.
@@ -1447,6 +1480,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const { widensScope: revealWidensScope } = resolveSidebarRouteReveal({
     reveal: routeReveal,
     routeKey: routeRowThreadKey,
+    routeIdentity: JSON.stringify([
+      routeThreadKey,
+      routeRowThreadKey,
+      routeModeResolution?.expectedMode,
+    ]),
     routeKeyInPlace,
     isSearching: isSearchingThreads,
     scopedProjectKeys: chosenScopeProjectKeys,
@@ -1471,7 +1509,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     clearSelection();
     setPersistedProjectScopeKeys([]);
   }, [clearSelection, revealWidensScope, setPersistedProjectScopeKeys]);
-  const revealActiveRow = useActiveRowReveal(routeReveal, routeRowThreadKey, routeKeyInPlace);
+  const revealActiveRow = useActiveRowReveal(routeReveal);
   const showProjectEnvironments = projectGroupsSpanEnvironments(projectGroups);
   const scratchMachineLabelFor = (
     thread: Pick<SidebarThreadSummary, "environmentId" | "projectId">,
@@ -1503,40 +1541,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     matches: (item, query) =>
       projectScopeFilter.contains(item, query, (candidate) => candidate.label),
   });
-  const connectedEnvironmentIdSet = new Set(connectedEnvironmentIds);
-  const chatClassificationContext: ChatThreadClassificationContext = {
-    projectByKey,
-    serverConfigByEnvironmentId: serverConfigs,
-    connectedEnvironmentIds: connectedEnvironmentIdSet,
-    lastKnownOfferChatByEnvironmentId: lastKnownOfferChat,
-  };
-  const chatScratchProjectRefs = projects
-    .filter((project) => shouldHideScratchProjectInCodeView(project, chatClassificationContext))
-    .map((project) => scopeProjectRef(project.environmentId, project.id));
-  const codeListedThreads = isChatMode
-    ? EMPTY_THREADS
-    : listedThreads.filter((thread) => isCodeViewThread(thread, chatClassificationContext));
-  const routeModeResolution =
-    routeTarget?.kind === "server" && routeThreadRef !== null
-      ? resolveSidebarModeForListedThread(routeThreadRef, threads, chatClassificationContext)
-      : routeDraftThread !== null &&
-          projectByKey.has(`${routeDraftThread.environmentId}:${routeDraftThread.projectId}`)
-        ? {
-            listedThreadKey: `draft:${routeDraftIdForRows ?? ""}`,
-            expectedMode: resolveSidebarModeForThread(
-              {
-                environmentId: routeDraftThread.environmentId,
-                projectId: routeDraftThread.projectId,
-              },
-              chatClassificationContext,
-            ),
-          }
-        : null;
-  useSyncSidebarModeForRoute(
-    routeModeResolution?.listedThreadKey ?? null,
-    routeModeResolution?.expectedMode ?? null,
-  );
-
   const scopedProjectGroups = revealWidensScope ? [] : chosenProjectGroups;
   const scopedProjectRefs = scopedProjectGroups.flatMap((project) => project.memberProjectRefs);
   const scopedProjectKeys = revealWidensScope ? null : chosenScopeProjectKeys;

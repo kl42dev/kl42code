@@ -385,6 +385,12 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     listItems,
     (index) => void listRef.current?.scrollToIndex({ index, viewPosition: 0.5, animated: true }),
     props.visible,
+    props.selectedThreadKey !== null && activeNewTask === null && selectedThreadKey !== null
+      ? {
+          routeKey: JSON.stringify([props.selectedThreadKey, selectedThreadKey, sidebarMode]),
+          rowKey: selectedThreadKey,
+        }
+      : undefined,
   );
 
   const handleSwipeableWillOpen = (methods: SwipeableMethods) => {
