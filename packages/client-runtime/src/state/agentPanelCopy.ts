@@ -112,13 +112,11 @@ export function formatAgentPanelCosts(
     resolve,
   );
   const coverageNote =
-    hasUnpricedTurns === undefined
-      ? null
-      : resolve(
-          hasUnpricedTurns
-            ? msg("Cost is unknown for some finished turns.")
-            : msg("Cost is available for every included turn."),
-        );
+    hasUnpricedTurns === true
+      ? resolve(msg("Cost is unknown for some finished turns."))
+      : hasUnpricedTurns === false && costs.kind === "known" && costs.value.length > 0
+        ? resolve(msg("Cost is available for every included turn."))
+        : null;
   return { value, coverageNote };
 }
 

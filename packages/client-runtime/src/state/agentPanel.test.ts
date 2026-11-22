@@ -417,6 +417,12 @@ describe("selectAgentPanel", () => {
       value: "Unknown",
       note: null,
     },
+    {
+      name: "coverage is declared without a recorded cost",
+      totals: { hasUnpricedTurns: false },
+      value: "Unknown",
+      note: null,
+    },
   ])("describes recorded costs when $name", ({ totals, value, note }) => {
     const panel = select({ ...projection, usageTotals: totals })!;
     const { statsRows, statsNotes } = presentAgentPanel(panel, "en", mFallback);
