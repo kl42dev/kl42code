@@ -8,6 +8,7 @@ import {
   type WsConnectAuthResponse,
   WsConnectNewPassword,
   WsConnectPassword,
+  WsConnectRole,
   type WsConnectSessionResponse,
   WsConnectUserId,
   WsConnectUsername,
@@ -26,7 +27,14 @@ import { isSqlError } from "effect/sql/SqlError";
 import * as RelayDb from "../db.ts";
 import { wsConnectSessions, wsConnectUsers } from "../persistence/wsConnectAuthSchema.ts";
 import { wsConnectTeamMembers, wsConnectTeams } from "../persistence/wsConnectTeamSchema.ts";
-import { type LockedAccount, lockAccounts, lockInstallation } from "./AdminGuard.ts";
+import {
+  type LockedAccount,
+  lockAccounts,
+  lockInstallation,
+  requireAccountCanLoseAdminAccess,
+  requireInstallationAdmin,
+  requireOtherInstallationAdmin,
+} from "./AdminGuard.ts";
 import { type Failure, LocalAuthError, LocalAuthSystemError, persisted } from "./AuthErrors.ts";
 import { activeLegacyTeam } from "./LegacyTeam.ts";
 
@@ -51,6 +59,7 @@ export class LocalAuth extends Context.Service<
   LocalAuth,
   {
     readonly bootstrapAdmin: (input: PasswordLogin) => Effect.Effect<WsConnectAccount, Failure>;
+    readonly resetAdminPassword: (input: PasswordLogin) => Effect.Effect<void, Failure>;
     readonly login: (input: PasswordLogin) => Effect.Effect<SessionGrant, Failure>;
     readonly session: (token: Secret) => Effect.Effect<WsConnectSessionResponse, Failure>;
     readonly withAccountSession: <A, E, R>(
@@ -80,6 +89,11 @@ export class LocalAuth extends Context.Service<
       userId: string,
       enabled: boolean,
     ) => Effect.Effect<WsConnectAdminUser, Failure>;
+    readonly setUserRole: (
+      token: Secret,
+      userId: string,
+      role: WsConnectRole,
+    ) => Effect.Effect<WsConnectAdminUser, Failure>;
     readonly pruneExpiredSessions: Effect.Effect<void, LocalAuthSystemError>;
   }
 >()("t3code-relay/selfHosted/LocalAuth") {}
@@ -89,6 +103,7 @@ const isPassword = Schema.is(WsConnectPassword);
 const isNewPassword = Schema.is(WsConnectNewPassword);
 const isAccessToken = Schema.is(WsConnectAccessToken);
 const isUserId = Schema.is(WsConnectUserId);
+const isRole = Schema.is(WsConnectRole);
 
 const { userId, username, role, enabled } = wsConnectUsers;
 const accountColumns = { userId, username, role };
@@ -99,6 +114,10 @@ const accountView = ({ userId, username, role }: WsConnectAccount): WsConnectAcc
   userId,
   username,
   role,
+});
+const userView = (account: WsConnectAdminUser): WsConnectAdminUser => ({
+  ...accountView(account),
+  enabled: account.enabled,
 });
 
 const digestToken = (token: string) => NodeCrypto.createHash("sha256").update(token).digest("hex");
@@ -200,12 +219,11 @@ const make = Effect.gen(function* () {
     return { ...result.value, digest };
   });
 
-  const withAccountSession = Effect.fn("wsConnect.auth.withAccountSession")(function* <A, E, R>(
-    token: Secret,
+  const withLockedAccounts = Effect.fn("wsConnect.auth.withLockedAccounts")(function* <A, E, R>(
+    identity: { readonly account: WsConnectAccount; readonly digest: string },
     options: AccountLock,
     use: (accounts: LockedSessionAccounts) => Effect.Effect<A, E, R>,
   ) {
-    const identity = yield* authenticate(token).pipe(persisted("accountSession"));
     const actorId = identity.account.userId;
     const subjectId = options.subjectId?.toLowerCase();
     if (subjectId !== undefined && !isUserId(subjectId)) {
@@ -238,6 +256,15 @@ const make = Effect.gen(function* () {
       );
   });
 
+  const withAccountSession = Effect.fn("wsConnect.auth.withAccountSession")(function* <A, E, R>(
+    token: Secret,
+    options: AccountLock,
+    use: (accounts: LockedSessionAccounts) => Effect.Effect<A, E, R>,
+  ) {
+    const identity = yield* authenticate(token).pipe(persisted("accountSession"));
+    return yield* withLockedAccounts(identity, options, use);
+  });
+
   const lockUser = Effect.fn("wsConnect.auth.lockUser")(function* (id: string) {
     const [account] = yield* db
       .select()
@@ -264,31 +291,8 @@ const make = Effect.gen(function* () {
 
   const requireAdmin = Effect.fn("wsConnect.auth.requireAdmin")(function* (token: Secret) {
     const identity = yield* authenticate(token);
-    if (identity.account.role !== "admin") {
-      return yield* new LocalAuthError({ code: "admin_required" });
-    }
+    yield* requireInstallationAdmin(identity.account);
     return identity;
-  });
-
-  const withAdminMutation = Effect.fn("wsConnect.auth.withAdminMutation")(function* <A, E, R>(
-    admin: { readonly account: WsConnectAccount; readonly digest: string },
-    operation: Effect.Effect<A, E, R>,
-  ) {
-    return yield* withLockedSession(admin, (current): Effect.Effect<A, E | LocalAuthError, R> =>
-      current.role === "admin"
-        ? operation
-        : Effect.fail(new LocalAuthError({ code: "admin_required" })),
-    );
-  });
-
-  const lockMember = Effect.fn("wsConnect.auth.lockMember")(function* (id: string) {
-    if (!isUserId(id)) return yield* new LocalAuthError({ code: "invalid_input" });
-    const account = yield* lockUser(id);
-    if (!account) return yield* new LocalAuthError({ code: "user_not_found" });
-    if (account.role === "admin") {
-      return yield* new LocalAuthError({ code: "admin_account_required" });
-    }
-    return account;
   });
 
   const revokeSessions = (id: string) =>
@@ -339,6 +343,13 @@ const make = Effect.gen(function* () {
     const passwordHash = yield* withPasswordAttempt("bootstrap", hashPassword(input.password));
     return yield* db.$client.withTransaction(
       Effect.gen(function* () {
+        yield* lockInstallation(db);
+        const [existing] = yield* db
+          .select({ userId })
+          .from(wsConnectUsers)
+          .where(eq(role, "admin"))
+          .limit(1);
+        if (existing) return yield* new LocalAuthError({ code: "bootstrap_already_completed" });
         const [account] = yield* db
           .insert(wsConnectUsers)
           .values({
@@ -347,9 +358,9 @@ const make = Effect.gen(function* () {
             role: "admin",
             passwordHash,
           })
-          .onConflictDoNothing()
+          .onConflictDoNothing({ target: username })
           .returning(accountColumns);
-        if (!account) return yield* new LocalAuthError({ code: "bootstrap_already_completed" });
+        if (!account) return yield* new LocalAuthError({ code: "username_taken" });
         if (!(yield* joinLegacyTeam(account))) {
           return yield* new LocalAuthSystemError({
             operation: "bootstrapAdmin",
@@ -360,6 +371,30 @@ const make = Effect.gen(function* () {
       }),
     );
   }, persisted("bootstrapAdmin"));
+
+  const resetAdminPassword = Effect.fn("wsConnect.auth.resetAdminPassword")(function* (
+    input: PasswordLogin,
+  ) {
+    if (!isUsername(input.username) || !isNewPassword(Redacted.value(input.password))) {
+      return yield* new LocalAuthError({ code: "invalid_input" });
+    }
+    const passwordHash = yield* withPasswordAttempt("recovery", hashPassword(input.password));
+    yield* db.$client.withTransaction(
+      Effect.gen(function* () {
+        yield* lockInstallation(db);
+        const [account] = yield* db
+          .select({ userId, role })
+          .from(wsConnectUsers)
+          .where(eq(username, input.username))
+          .for("update");
+        if (!account || account.role !== "admin") {
+          return yield* new LocalAuthError({ code: "user_not_found" });
+        }
+        yield* db.update(wsConnectUsers).set({ passwordHash }).where(eq(userId, account.userId));
+        yield* revokeSessions(account.userId);
+      }),
+    );
+  }, persisted("resetAdminPassword"));
 
   const login = Effect.fn("wsConnect.auth.login")(
     function* (input: PasswordLogin) {
@@ -448,8 +483,12 @@ const make = Effect.gen(function* () {
   }, persisted("changePassword"));
 
   const listUsers = Effect.fn("wsConnect.auth.listUsers")(function* (token: Secret) {
-    yield* requireAdmin(token);
-    return yield* db.select(userColumns).from(wsConnectUsers).orderBy(asc(wsConnectUsers.username));
+    return yield* withAccountSession(token, { lock: "share" }, ({ actor }) =>
+      Effect.gen(function* () {
+        yield* requireInstallationAdmin(actor);
+        return yield* db.select(userColumns).from(wsConnectUsers).orderBy(asc(username));
+      }),
+    );
   }, persisted("listUsers"));
 
   const createUser = Effect.fn("wsConnect.auth.createUser")(function* (
@@ -464,9 +503,9 @@ const make = Effect.gen(function* () {
       `admin:${admin.account.userId}`,
       hashPassword(input.password),
     );
-    return yield* withAdminMutation(
-      admin,
+    return yield* withLockedAccounts(admin, { lock: "update" }, ({ actor }) =>
       Effect.gen(function* () {
+        yield* requireInstallationAdmin(actor);
         const [user] = yield* db
           .insert(wsConnectUsers)
           .values({
@@ -497,10 +536,12 @@ const make = Effect.gen(function* () {
       `admin:${admin.account.userId}`,
       hashPassword(newPassword),
     );
-    yield* withAdminMutation(
-      admin,
+    yield* withLockedAccounts(admin, { lock: "update", subjectId: id }, ({ actor, subject }) =>
       Effect.gen(function* () {
-        yield* lockMember(id);
+        yield* requireInstallationAdmin(actor);
+        if (!subject) return yield* new LocalAuthError({ code: "user_not_found" });
+        if (subject.role === "admin")
+          return yield* new LocalAuthError({ code: "admin_account_required" });
         yield* db.update(wsConnectUsers).set({ passwordHash }).where(eq(wsConnectUsers.userId, id));
         yield* revokeSessions(id);
       }),
@@ -512,22 +553,57 @@ const make = Effect.gen(function* () {
     id: string,
     enable: boolean,
   ) {
-    const admin = yield* requireAdmin(token);
-    return yield* withAdminMutation(
-      admin,
-      Effect.gen(function* () {
-        const account = yield* lockMember(id);
-        const consumeLegacyJoin = enable && account.legacyTeamJoinOnEnable;
-        if (consumeLegacyJoin) yield* joinLegacyTeam(account);
-        yield* db
-          .update(wsConnectUsers)
-          .set({ enabled: enable, ...(consumeLegacyJoin ? { legacyTeamJoinOnEnable: false } : {}) })
-          .where(eq(wsConnectUsers.userId, id));
-        if (!enable) yield* revokeSessions(id);
-        return { ...accountView(account), enabled: enable };
-      }),
+    return yield* withAccountSession(
+      token,
+      { lock: "update", subjectId: id },
+      ({ actor, subject: account }) =>
+        Effect.gen(function* () {
+          yield* requireInstallationAdmin(actor);
+          if (!account) return yield* new LocalAuthError({ code: "user_not_found" });
+          if (!enable) yield* requireAccountCanLoseAdminAccess(db, account);
+          const consumeLegacyJoin = enable && account.legacyTeamJoinOnEnable;
+          if (consumeLegacyJoin) yield* joinLegacyTeam(account);
+          yield* db
+            .update(wsConnectUsers)
+            .set({
+              enabled: enable,
+              ...(consumeLegacyJoin ? { legacyTeamJoinOnEnable: false } : {}),
+            })
+            .where(eq(wsConnectUsers.userId, id));
+          if (!enable) yield* revokeSessions(id);
+          return userView({ ...account, enabled: enable });
+        }),
     );
   }, persisted("setUserStatus"));
+
+  const setUserRole = Effect.fn("wsConnect.auth.setUserRole")(function* (
+    token: Secret,
+    id: string,
+    nextRole: WsConnectRole,
+  ) {
+    if (!isRole(nextRole)) return yield* new LocalAuthError({ code: "invalid_input" });
+    return yield* withAccountSession(
+      token,
+      { lock: "update", subjectId: id },
+      ({ actor, subject }) =>
+        Effect.gen(function* () {
+          yield* requireInstallationAdmin(actor);
+          if (!subject) return yield* new LocalAuthError({ code: "user_not_found" });
+          if (subject.role === nextRole) return userView(subject);
+          if (nextRole === "admin" && !subject.enabled) {
+            return yield* new LocalAuthError({ code: "user_disabled" });
+          }
+          if (subject.enabled && subject.role === "admin") {
+            yield* requireOtherInstallationAdmin(db, subject.userId);
+          }
+          yield* db
+            .update(wsConnectUsers)
+            .set({ role: nextRole })
+            .where(eq(userId, subject.userId));
+          return userView({ ...subject, role: nextRole });
+        }),
+    );
+  }, persisted("setUserRole"));
 
   const pruneExpiredSessions = db.$client`
     DELETE FROM ws_connect_sessions
@@ -547,6 +623,7 @@ const make = Effect.gen(function* () {
 
   return LocalAuth.of({
     bootstrapAdmin,
+    resetAdminPassword,
     login,
     session,
     withAccountSession,
@@ -556,6 +633,7 @@ const make = Effect.gen(function* () {
     createUser,
     resetPassword,
     setUserStatus,
+    setUserRole,
     pruneExpiredSessions,
   });
 });

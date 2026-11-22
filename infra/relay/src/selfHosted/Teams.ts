@@ -21,7 +21,7 @@ import {
   wsTeamHostEnrollmentTeams as links,
   wsTeamHostGrants as grants,
 } from "../persistence/wsTeamHostSchema.ts";
-import { requireEligibleTeamAdmin } from "./AdminGuard.ts";
+import { requireEligibleTeamAdmin, requireInstallationAdmin } from "./AdminGuard.ts";
 import { type Failure, LocalAuthError, persisted } from "./AuthErrors.ts";
 import { LocalAuth } from "./LocalAuth.ts";
 
@@ -123,7 +123,7 @@ const make = Effect.gen(function* () {
   const listAdminTeams = Effect.fn("wsConnect.teams.listAdminTeams")(function* (token: Bearer) {
     return yield* auth.withAccountSession(token, { lock: "share" }, ({ actor }) =>
       Effect.gen(function* () {
-        if (actor.role !== "admin") return yield* new LocalAuthError({ code: "admin_required" });
+        yield* requireInstallationAdmin(actor);
         const rows = yield* db.select().from(teams).orderBy(asc(teams.name), asc(teams.id));
         return rows.map(teamView);
       }),
@@ -139,7 +139,7 @@ const make = Effect.gen(function* () {
       { lock: "update", ...(input.initialAdminUserId && { subjectId: input.initialAdminUserId }) },
       ({ actor, subject }) =>
         Effect.gen(function* () {
-          if (actor.role !== "admin") return yield* new LocalAuthError({ code: "admin_required" });
+          yield* requireInstallationAdmin(actor);
           const admin = input.initialAdminUserId === undefined ? actor : subject;
           if (!admin) return yield* new LocalAuthError({ code: "user_not_found" });
           if (!admin.enabled) return yield* new LocalAuthError({ code: "user_disabled" });
@@ -160,7 +160,7 @@ const make = Effect.gen(function* () {
   ) {
     return yield* auth.withAccountSession(token, { lock: "update" }, ({ actor }) =>
       Effect.gen(function* () {
-        if (actor.role !== "admin") return yield* new LocalAuthError({ code: "admin_required" });
+        yield* requireInstallationAdmin(actor);
         const team = yield* lockTeam(teamId, "update");
         if ((team.archivedAt !== null) === archived) return teamView(team);
         if (archived) {
@@ -229,8 +229,7 @@ const make = Effect.gen(function* () {
       ({ actor, subject }) =>
         Effect.gen(function* () {
           if (input.recovery) {
-            if (actor.role !== "admin")
-              return yield* new LocalAuthError({ code: "admin_required" });
+            yield* requireInstallationAdmin(actor);
             yield* lockTeam(teamId, "update");
           } else {
             yield* requireTeamAdmin(teamId, actor.userId, "update");

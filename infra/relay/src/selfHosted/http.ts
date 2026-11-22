@@ -11,6 +11,7 @@ import {
   WsConnectLoginRequest,
   WsConnectResetPasswordRequest,
   WsConnectSetUserStatusRequest,
+  WsConnectSetUserRoleRequest,
   WsConnectUserId,
   WsConnectCreateTeamRequest,
   WsConnectPutTeamMemberRequest,
@@ -121,6 +122,7 @@ const createUserBody = body(jsonDecoder(WsConnectCreateUserRequest));
 const changePasswordBody = body(jsonDecoder(WsConnectChangePasswordRequest));
 const resetPasswordBody = body(jsonDecoder(WsConnectResetPasswordRequest));
 const setUserStatusBody = body(jsonDecoder(WsConnectSetUserStatusRequest));
+const setUserRoleBody = body(jsonDecoder(WsConnectSetUserRoleRequest));
 
 const routeUserId = HttpRouter.schemaParams(Schema.Struct({ userId: WsConnectUserId })).pipe(
   Effect.map(({ userId }) => userId),
@@ -300,6 +302,17 @@ const layerIdentityRoutes = HttpRouter.use(
         const id = yield* routeUserId;
         const { enabled } = yield* setUserStatusBody;
         const user = yield* auth.setUserStatus(token, id, enabled);
+        return HttpServerResponse.jsonUnsafe({ user } satisfies WsConnectUserResponse);
+      }).pipe(mapAuthErrors),
+    );
+    yield* router.add(
+      "PATCH",
+      WS_CONNECT_AUTH_PATHS.user,
+      Effect.gen(function* () {
+        const token = yield* readBearer;
+        const id = yield* routeUserId;
+        const { role } = yield* setUserRoleBody;
+        const user = yield* auth.setUserRole(token, id, role);
         return HttpServerResponse.jsonUnsafe({ user } satisfies WsConnectUserResponse);
       }).pipe(mapAuthErrors),
     );

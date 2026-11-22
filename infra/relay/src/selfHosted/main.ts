@@ -29,7 +29,8 @@ import * as Database from "./Database.ts";
 import { makeSelfHostedRoutes } from "./http.ts";
 import * as LocalAuth from "./LocalAuth.ts";
 
-const usage = "Usage: serve | migrate | bootstrap-admin <username> --password-stdin";
+const usage =
+  "Usage: serve | migrate | (bootstrap-admin | reset-admin-password) <username> --password-stdin";
 const stdinContract = "Pass one UTF-8 password line on stdin from a pipe or redirected input.";
 const databaseUrlError =
   "Set WS_CONNECT_DATABASE_URL to an explicit postgres:// or postgresql:// URL.";
@@ -70,7 +71,7 @@ const migrate = Database.migrate.pipe(
   ),
 );
 
-const readBootstrapPassword = Effect.fn("wsConnect.cli.readBootstrapPassword")(function* () {
+const readAdminPassword = Effect.fn("wsConnect.cli.readAdminPassword")(function* () {
   const stdio = yield* Stdio.Stdio;
   if (yield* stdio.stdinIsTerminal) return yield* new CommandError({ message: stdinContract });
   const limit = WS_CONNECT_PASSWORD_MAX_BYTES + 2;
@@ -102,30 +103,41 @@ const readBootstrapPassword = Effect.fn("wsConnect.cli.readBootstrapPassword")(f
   return Redacted.make(password);
 });
 
-const bootstrapAdmin = Effect.fn("wsConnect.cli.bootstrapAdmin")(function* (username: string) {
+const manageAdmin = Effect.fn("wsConnect.cli.manageAdmin")(function* (
+  action: "bootstrap-admin" | "reset-admin-password",
+  username: string,
+) {
   if (!isUsername(username)) {
     return yield* new CommandError({
       message: "Use a lowercase WS Connect username of 3 to 64 characters.",
     });
   }
   const url = yield* databaseUrl;
-  const password = yield* readBootstrapPassword();
+  const password = yield* readAdminPassword();
+  const bootstrap = action === "bootstrap-admin";
   yield* migrate.pipe(
     Effect.andThen(
       Effect.gen(function* () {
         const auth = yield* LocalAuth.LocalAuth;
-        yield* auth.bootstrapAdmin({ username, password }).pipe(
+        const update = bootstrap
+          ? auth.bootstrapAdmin({ username, password }).pipe(Effect.asVoid)
+          : auth.resetAdminPassword({ username, password });
+        yield* update.pipe(
           Effect.mapError(
             (error) =>
               new CommandError({
                 message:
                   error._tag === "LocalAuthError" && error.code === "bootstrap_already_completed"
                     ? "WS Connect already has a bootstrap admin."
-                    : "WS Connect admin bootstrap failed.",
+                    : bootstrap
+                      ? "WS Connect admin bootstrap failed."
+                      : "WS Connect administrator password reset failed.",
               }),
           ),
         );
-        yield* Effect.logInfo("WS Connect admin created");
+        yield* Effect.logInfo(
+          bootstrap ? "WS Connect admin created" : "WS Connect administrator password reset",
+        );
       }),
     ),
     Effect.provide(LocalAuth.layer.pipe(Layer.provideMerge(Database.layer(url)))),
@@ -210,15 +222,16 @@ const command = Effect.gen(function* () {
     yield* migrate.pipe(Effect.provide(Database.layer(url)));
     return yield* Effect.logInfo("WS Connect database migrations applied");
   }
-  const bootstrapArgs = args[1] === "--" ? args.slice(2) : args.slice(1);
-  const [username, passwordFlag] = bootstrapArgs;
+  const action = args[0];
+  const adminArgs = args[1] === "--" ? args.slice(2) : args.slice(1);
+  const [username, passwordFlag] = adminArgs;
   if (
-    args[0] === "bootstrap-admin" &&
-    bootstrapArgs.length === 2 &&
+    (action === "bootstrap-admin" || action === "reset-admin-password") &&
+    adminArgs.length === 2 &&
     username &&
     passwordFlag === "--password-stdin"
   ) {
-    return yield* bootstrapAdmin(username);
+    return yield* manageAdmin(action, username);
   }
   return yield* new CommandError({ message: usage });
 });

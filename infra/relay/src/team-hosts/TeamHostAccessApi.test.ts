@@ -687,6 +687,24 @@ it.layer(Layer.merge(NodeServices.layer, Reactivity.layer))("team host relay", (
       }),
   );
 
+  it.effect("requires installation authority for legacy host enrollment", () =>
+    Effect.gen(function* () {
+      const { alice, call, sql } = yield* fixture();
+      yield* sql`
+        UPDATE ws_connect_team_members SET role = 'admin'
+        WHERE user_id = ${aliceId}
+      `;
+      yield* expectCode(
+        yield* call("POST", `${TEAM_HOST_RELAY_PATH}/enrollments`, alice.token, {
+          environmentId: "role-check-environment",
+          expectedRevision: 0,
+        }),
+        403,
+        "team_host_admin_required",
+      );
+    }),
+  );
+
   it.effect(
     "isolates the active grant directory and signs only the approved profile without outbound HTTP",
     () =>

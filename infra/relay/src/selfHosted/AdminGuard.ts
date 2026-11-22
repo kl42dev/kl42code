@@ -1,9 +1,12 @@
-import { and, asc, eq, inArray, ne } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, ne } from "drizzle-orm";
 import * as Effect from "effect/Effect";
 
 import type * as RelayDb from "../db.ts";
 import { wsConnectUsers as users } from "../persistence/wsConnectAuthSchema.ts";
-import { wsConnectTeamMembers as members } from "../persistence/wsConnectTeamSchema.ts";
+import {
+  wsConnectTeamMembers as members,
+  wsConnectTeams as teams,
+} from "../persistence/wsConnectTeamSchema.ts";
 import { LocalAuthError } from "./AuthErrors.ts";
 
 // Count-changing writes acquire this lock first in a READ COMMITTED transaction.
@@ -22,6 +25,11 @@ const accountColumns = {
 };
 
 export type LockedAccount = Pick<typeof users.$inferSelect, keyof typeof accountColumns>;
+
+export const requireInstallationAdmin = (account: Pick<LockedAccount, "role">) =>
+  account.role === "admin"
+    ? Effect.void
+    : Effect.fail(new LocalAuthError({ code: "admin_required" }));
 
 export const lockAccounts = Effect.fn("wsConnect.adminGuard.lockAccounts")(function* (
   db: RelayDb.RelayDb["Service"],
@@ -54,3 +62,39 @@ export const requireEligibleTeamAdmin = Effect.fn("wsConnect.adminGuard.requireE
     if (!eligible) return yield* new LocalAuthError({ code: "last_team_admin" });
   },
 );
+
+export const requireOtherInstallationAdmin = Effect.fn(
+  "wsConnect.adminGuard.requireOtherInstallationAdmin",
+)(function* (db: RelayDb.RelayDb["Service"], userId: string) {
+  const [eligible] = yield* db
+    .select({ userId: users.userId })
+    .from(users)
+    .where(and(eq(users.role, "admin"), eq(users.enabled, true), ne(users.userId, userId)))
+    .limit(1);
+  if (!eligible) return yield* new LocalAuthError({ code: "last_installation_admin" });
+});
+
+// Disabling or closing an account must preserve both counts under the installation and account locks.
+export const requireAccountCanLoseAdminAccess = Effect.fn(
+  "wsConnect.adminGuard.requireAccountCanLoseAdminAccess",
+)(function* (
+  db: RelayDb.RelayDb["Service"],
+  account: Pick<LockedAccount, "userId" | "enabled" | "role">,
+) {
+  if (!account.enabled) return;
+  if (account.role === "admin") yield* requireOtherInstallationAdmin(db, account.userId);
+  const affected = yield* db
+    .select({ teamId: teams.id })
+    .from(teams)
+    .innerJoin(members, eq(teams.id, members.teamId))
+    .where(
+      and(isNull(teams.archivedAt), eq(members.userId, account.userId), eq(members.role, "admin")),
+    )
+    .orderBy(asc(teams.id))
+    .for("update", { of: teams });
+  yield* Effect.forEach(
+    affected,
+    ({ teamId }) => requireEligibleTeamAdmin(db, teamId, account.userId),
+    { discard: true },
+  );
+});

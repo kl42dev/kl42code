@@ -1,0 +1,210 @@
+import { describe, expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
+import * as Redacted from "effect/Redacted";
+import * as Result from "effect/Result";
+
+import * as RelayDb from "../db.ts";
+import * as Database from "./Database.ts";
+import * as LocalAuth from "./LocalAuth.ts";
+import * as Teams from "./Teams.ts";
+import { layerNativeTeamDatabase, layerTestDatabase } from "./testDatabase.ts";
+
+const password = Redacted.make("fixture member passphrase");
+const installationAdmin = { username: "fixture-admin", password };
+const otherAccount = { username: "fixture-other", password };
+
+const withServices = <A, E, R>(effect: Effect.Effect<A, E, R>, native = false) =>
+  Database.migrate.pipe(
+    Effect.andThen(effect),
+    Effect.provide(
+      Teams.layer.pipe(
+        Layer.provideMerge(LocalAuth.layer),
+        Layer.provideMerge(native ? layerNativeTeamDatabase : layerTestDatabase),
+      ),
+    ),
+  );
+
+const fixture = Effect.gen(function* () {
+  const auth = yield* LocalAuth.LocalAuth;
+  const teams = yield* Teams.Teams;
+  yield* auth.bootstrapAdmin(installationAdmin);
+  const first = yield* auth.login(installationAdmin);
+  yield* auth.createUser(first.accessToken, otherAccount);
+  const second = yield* auth.login(otherAccount);
+  return { auth, teams, first, second };
+});
+
+describe("WS Connect administrator guard", () => {
+  it.live("protects each active team when an account loses access", () =>
+    withServices(
+      Effect.gen(function* () {
+        const { auth, teams, first, second } = yield* fixture;
+        const target = second.account.userId;
+        const team = yield* teams.createTeam(first.accessToken, {
+          name: "Protected team",
+          initialAdminUserId: target,
+        });
+        const disable = auth.setUserStatus(first.accessToken, target, false);
+        for (const change of [
+          teams.removeMember(second.accessToken, team.id, target),
+          teams.putMember(second.accessToken, team.id, target, { role: "member" }),
+          disable,
+        ]) {
+          expect(yield* Effect.result(change.pipe(Effect.asVoid))).toMatchObject({
+            failure: { code: "last_team_admin" },
+          });
+        }
+        const another = yield* teams.createTeam(first.accessToken, {
+          name: "Another protected team",
+          initialAdminUserId: target,
+        });
+        yield* teams.setArchived(first.accessToken, team.id, true);
+        expect(yield* Effect.result(disable)).toMatchObject({
+          failure: { code: "last_team_admin" },
+        });
+        yield* teams.setArchived(first.accessToken, another.id, true);
+        yield* disable;
+        expect(yield* Effect.result(auth.session(second.accessToken))).toMatchObject({
+          failure: { code: "invalid_session" },
+        });
+        expect(
+          yield* Effect.result(teams.setArchived(first.accessToken, team.id, false)),
+        ).toMatchObject({ failure: { code: "last_team_admin" } });
+        yield* teams.putMember(first.accessToken, team.id, first.account.userId, {
+          role: "admin",
+          recovery: true,
+        });
+        expect((yield* teams.setArchived(first.accessToken, team.id, false)).archivedAt).toBeNull();
+      }),
+    ),
+  );
+
+  it.live("allows explicit installation promotion and recovers only the named administrator", () =>
+    withServices(
+      Effect.gen(function* () {
+        const { auth, first, second } = yield* fixture;
+        const firstId = first.account.userId;
+        const secondId = second.account.userId;
+        expect(
+          yield* Effect.result(auth.setUserRole(second.accessToken, secondId, "admin")),
+        ).toMatchObject({ failure: { code: "admin_required" } });
+        expect(yield* auth.setUserRole(first.accessToken, secondId, "admin")).toMatchObject({
+          userId: secondId,
+          role: "admin",
+        });
+        expect(
+          yield* Effect.result(auth.bootstrapAdmin({ username: "fixture-extra", password })),
+        ).toMatchObject({ failure: { code: "bootstrap_already_completed" } });
+        expect((yield* auth.session(second.accessToken)).account.role).toBe("admin");
+
+        const newPassword = Redacted.make("fixture replacement passphrase");
+        yield* auth.resetAdminPassword({
+          username: second.account.username,
+          password: newPassword,
+        });
+        expect(yield* Effect.result(auth.session(second.accessToken))).toMatchObject({
+          failure: { code: "invalid_session" },
+        });
+        expect((yield* auth.session(first.accessToken)).account.userId).toBe(firstId);
+        const afterRecovery = yield* auth.login({ ...otherAccount, password: newPassword });
+        expect(afterRecovery.account.userId).toBe(secondId);
+        yield* auth.setUserStatus(first.accessToken, secondId, false);
+        expect(
+          yield* Effect.result(auth.setUserStatus(first.accessToken, firstId, false)),
+        ).toMatchObject({ failure: { code: "last_installation_admin" } });
+        expect(
+          yield* Effect.result(auth.setUserRole(first.accessToken, firstId, "member")),
+        ).toMatchObject({ failure: { code: "last_installation_admin" } });
+      }),
+    ),
+  );
+
+  if (process.env["TEAM_HOST_TEST_POSTGRES_PORT"] !== undefined) {
+    it.live.each(["installation demotion", "team demotion", "team removal"] as const)(
+      "keeps one administrator after concurrent %s on separate PostgreSQL connections",
+      (operation) =>
+        withServices(
+          Effect.gen(function* () {
+            const { auth, teams, first, second } = yield* fixture;
+            const { $client: sql } = yield* RelayDb.RelayDb;
+            const users = [first, second];
+            const team = yield* teams.createTeam(first.accessToken, { name: "Race team" });
+            yield* teams.putMember(first.accessToken, team.id, second.account.userId, {
+              role: "admin",
+            });
+            yield* auth.setUserRole(first.accessToken, second.account.userId, "admin");
+
+            const ready = yield* Queue.unbounded<number>();
+            const start = yield* Deferred.make<void>();
+            const decided = yield* Deferred.make<number>();
+            const commit = yield* Deferred.make<void>();
+            const contenders = yield* Effect.forEach(users, ({ accessToken, account }) => {
+              const change =
+                operation === "installation demotion"
+                  ? auth.setUserRole(accessToken, account.userId, "member").pipe(Effect.asVoid)
+                  : operation === "team demotion"
+                    ? teams
+                        .putMember(accessToken, team.id, account.userId, { role: "member" })
+                        .pipe(Effect.asVoid)
+                    : teams.removeMember(accessToken, team.id, account.userId);
+              return sql
+                .withTransaction(
+                  Effect.gen(function* () {
+                    const [connection] = yield* sql<{
+                      pid: number;
+                    }>`SELECT pg_backend_pid() AS pid`;
+                    if (!connection) return yield* Effect.die("Expected a PostgreSQL backend ID");
+                    yield* Queue.offer(ready, connection.pid);
+                    yield* Deferred.await(start);
+                    const result = yield* Effect.result(change);
+                    yield* Deferred.succeed(decided, connection.pid);
+                    if (Result.isSuccess(result)) yield* Deferred.await(commit);
+                    return result;
+                  }),
+                )
+                .pipe(Effect.forkScoped);
+            });
+            const firstPid = yield* Queue.take(ready);
+            const secondPid = yield* Queue.take(ready);
+            expect(firstPid).not.toBe(secondPid);
+            yield* Deferred.succeed(start, undefined);
+            const locks = yield* Effect.gen(function* () {
+              const pid = yield* Deferred.await(decided);
+              return yield* sql`
+                SELECT mode FROM pg_locks WHERE pid = ${pid} AND locktype = 'advisory' AND granted
+              `;
+            }).pipe(Effect.ensuring(Deferred.succeed(commit, undefined)));
+            const results = yield* Effect.forEach(contenders, Fiber.join, {
+              concurrency: "unbounded",
+            });
+            expect(locks).toEqual([{ mode: "ExclusiveLock" }]);
+            expect(results.filter(Result.isSuccess)).toHaveLength(1);
+            expect(results.filter(Result.isFailure)).toMatchObject([
+              {
+                failure: {
+                  code:
+                    operation === "installation demotion"
+                      ? "last_installation_admin"
+                      : "last_team_admin",
+                },
+              },
+            ]);
+            const eligible =
+              operation === "installation demotion"
+                ? yield* sql`SELECT user_id FROM ws_connect_users WHERE role = 'admin' AND enabled`
+                : yield* sql`
+                SELECT users.user_id FROM ws_connect_users users
+                JOIN ws_connect_team_members members ON members.user_id = users.user_id
+                WHERE members.team_id = ${team.id} AND members.role = 'admin' AND users.enabled
+              `;
+            expect(eligible).toHaveLength(1);
+          }),
+          true,
+        ),
+    );
+  }
+});

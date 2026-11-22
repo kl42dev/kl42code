@@ -25,6 +25,7 @@ const statuses: Record<WsConnectError["code"], number> = {
   user_disabled: 409,
   team_not_found: 404,
   team_admin_required: 403,
+  last_installation_admin: 409,
   last_team_admin: 409,
   rate_limited: 429,
   internal_error: 500,

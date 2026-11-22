@@ -1,4 +1,5 @@
 import { sha256 } from "@noble/hashes/sha2";
+import type { WsConnectRole } from "@t3tools/contracts/wsConnectAuth";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Hex from "effect/encoding/Hex";
@@ -27,6 +28,7 @@ export class TeamHostAccounts extends Context.Service<
     ) => Effect.Effect<
       | {
           readonly userId: string;
+          readonly role: WsConnectRole;
           readonly expiresAtEpochMs: number;
           readonly subjectEnabled: boolean | undefined;
         }
@@ -71,7 +73,14 @@ const make = Effect.gen(function* () {
       FOR SHARE
     `;
     const subjectEnabled = accounts.find(({ userId }) => userId === subjectId)?.enabled;
-    return session && { userId: candidate.userId, ...session, subjectEnabled };
+    return (
+      session && {
+        userId: account.userId,
+        role: account.role,
+        ...session,
+        subjectEnabled,
+      }
+    );
   }, Effect.mapError(lookupFailed));
 
   return TeamHostAccounts.of({ lockSession });

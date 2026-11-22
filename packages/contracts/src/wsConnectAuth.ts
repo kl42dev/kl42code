@@ -15,6 +15,7 @@ export const WS_CONNECT_AUTH_PATHS = {
   logout: "/v1/ws-connect/auth/logout",
   password: "/v1/ws-connect/auth/password",
   users: usersPath,
+  user: `${usersPath}/:userId`,
   userPassword: `${usersPath}/:userId/password`,
   userStatus: `${usersPath}/:userId/status`,
 } as const;
@@ -129,6 +130,8 @@ export type WsConnectResetPasswordRequest = typeof WsConnectResetPasswordRequest
 
 export const WsConnectSetUserStatusRequest = Schema.Struct({ enabled: Schema.Boolean });
 export type WsConnectSetUserStatusRequest = typeof WsConnectSetUserStatusRequest.Type;
+export const WsConnectSetUserRoleRequest = Schema.Struct({ role: WsConnectRole });
+export type WsConnectSetUserRoleRequest = typeof WsConnectSetUserRoleRequest.Type;
 
 export const WsConnectTeamId = Schema.String.check(Schema.isUUID(4));
 export const WsConnectTeamName = TrimmedNonEmptyString.check(
@@ -205,6 +208,7 @@ export const WsConnectErrorCode = Schema.Literals([
   "user_disabled",
   "team_not_found",
   "team_admin_required",
+  "last_installation_admin",
   "last_team_admin",
   "rate_limited",
   "internal_error",

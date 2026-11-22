@@ -238,14 +238,19 @@ const make = Effect.gen(function* () {
 
   const authenticate = Effect.fn("wsConnect.teamHosts.authenticate")(function* (
     bearer: Bearer,
-    admin = false,
+    admin?: "installation" | "team",
     subjectId?: string,
   ) {
     const session = yield* accounts.lockSession(bearer, subjectId);
     if (!session) return yield* denied("team_host_auth_invalid");
     yield* decisionTime(session);
     const membership = yield* findLegacyMembership(session.userId);
-    if (admin && membership?.role !== "admin") return yield* denied("team_host_admin_required");
+    if (
+      (admin === "installation" && (session.role !== "admin" || !membership)) ||
+      (admin === "team" && membership?.role !== "admin")
+    ) {
+      return yield* denied("team_host_admin_required");
+    }
     return { ...session, member: membership !== undefined };
   });
 
@@ -403,7 +408,7 @@ const make = Effect.gen(function* () {
 
   const listEnrollments = Effect.fn("wsConnect.teamHosts.listEnrollments")(
     function* (bearer: Bearer) {
-      const admin = yield* authenticate(bearer, true);
+      const admin = yield* authenticate(bearer, "installation");
       const rows = yield* db
         .select()
         .from(enrollments)
@@ -421,7 +426,7 @@ const make = Effect.gen(function* () {
       bearer: Bearer,
       { environmentId, expectedRevision }: TeamHostStartEnrollmentRequest,
     ) {
-      const admin = yield* authenticate(bearer, true);
+      const admin = yield* authenticate(bearer, "installation");
       const [current] = yield* db
         .select()
         .from(enrollments)
@@ -500,7 +505,7 @@ const make = Effect.gen(function* () {
 
   const completeEnrollment = Effect.fn("wsConnect.teamHosts.completeEnrollment")(
     function* (bearer: Bearer, enrollmentId: string, input: TeamHostCompleteEnrollmentRequest) {
-      const admin = yield* authenticate(bearer, true);
+      const admin = yield* authenticate(bearer, "installation");
       const row = yield* enrollmentById(enrollmentId, "update");
       if (!row) return yield* denied("team_host_not_found");
       if (
@@ -584,7 +589,7 @@ const make = Effect.gen(function* () {
 
   const disableEnrollment = Effect.fn("wsConnect.teamHosts.disableEnrollment")(
     function* (bearer: Bearer, enrollmentId: string, expectedRevision: number) {
-      const admin = yield* authenticate(bearer, true);
+      const admin = yield* authenticate(bearer, "installation");
       const row = yield* enrollmentById(enrollmentId, "update");
       if (!row) return yield* denied("team_host_not_found");
       if (!row.current || row.status === "disabled" || row.revision !== expectedRevision) {
@@ -602,7 +607,7 @@ const make = Effect.gen(function* () {
 
   const listGrants = Effect.fn("wsConnect.teamHosts.listGrants")(
     function* (bearer: Bearer, enrollmentId: string) {
-      const admin = yield* authenticate(bearer, true);
+      const admin = yield* authenticate(bearer, "team");
       const row = yield* enrollmentById(enrollmentId, "share");
       if (!row?.current) return yield* denied("team_host_not_found");
       const rows = yield* db
@@ -624,7 +629,7 @@ const make = Effect.gen(function* () {
       accountId: string,
       input: TeamHostPutGrantRequest,
     ) {
-      const admin = yield* authenticate(bearer, true, accountId);
+      const admin = yield* authenticate(bearer, "team", accountId);
       const accountEnabled = admin.subjectEnabled;
       if (accountEnabled === undefined) return yield* denied("team_host_not_found");
       if (input.enabled && (!accountEnabled || !(yield* findLegacyMembership(accountId)))) {

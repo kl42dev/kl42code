@@ -7,7 +7,6 @@ import {
   pgTable,
   text,
   timestamp,
-  uniqueIndex,
   uuid,
   varchar,
 } from "drizzle-orm/pg-core";
@@ -22,13 +21,7 @@ export const wsConnectUsers = pgTable(
     legacyTeamJoinOnEnable: boolean("legacy_team_join_on_enable").notNull().default(false),
     passwordHash: text("password_hash").notNull(),
   },
-  (table) => [
-    check("ws_connect_users_role", sql`${table.role} in ('admin', 'member')`),
-    check("ws_connect_users_active_admin", sql`${table.role} <> 'admin' or ${table.enabled}`),
-    uniqueIndex("ws_connect_users_one_admin")
-      .on(table.role)
-      .where(sql`${table.role} = 'admin'`),
-  ],
+  (table) => [check("ws_connect_users_role", sql`${table.role} in ('admin', 'member')`)],
 );
 
 export const wsConnectSessions = pgTable(

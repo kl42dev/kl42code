@@ -216,8 +216,11 @@ describe("self-hosted teams migration", () => {
         { old_table: null },
       ]);
       const afterJournal = yield* journal(sql);
-      expect(afterJournal.slice(0, -1)).toEqual(beforeJournal);
-      expect(afterJournal).toHaveLength(beforeJournal.length + 1);
+      expect(afterJournal.slice(0, beforeJournal.length)).toEqual(beforeJournal);
+      expect(afterJournal.slice(beforeJournal.length).map(({ name }) => name)).toEqual([
+        "20261122202431_ws_connect_teams",
+        "20261122222600_ws_connect_administrators",
+      ]);
       yield* Database.migrate;
       expect(yield* journal(sql)).toEqual(afterJournal);
 

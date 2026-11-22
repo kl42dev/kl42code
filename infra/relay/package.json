@@ -10,6 +10,7 @@
     "self-hosted:serve": "node src/selfHosted/main.ts serve",
     "self-hosted:migrate": "node src/selfHosted/main.ts migrate",
     "self-hosted:bootstrap-admin": "node src/selfHosted/main.ts bootstrap-admin",
+    "self-hosted:reset-admin-password": "node src/selfHosted/main.ts reset-admin-password",
     "destroy": "alchemy destroy",
     "test": "vp test run --config ../../vite.config.ts --dir .",
     "typecheck": "effect-tsgo tsrs --noEmit"

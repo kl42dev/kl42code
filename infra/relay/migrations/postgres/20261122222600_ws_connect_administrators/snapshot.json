@@ -1,0 +1,51 @@
+{
+  "type": "diff",
+  "version": "9",
+  "dialect": "postgres",
+  "id": "0349cf2f-ff12-40e0-b3dd-23d7bd1f7cf3",
+  "prevIds": ["904d0d9e-3082-4865-abff-ba38078e3557"],
+  "footprints": [
+    {
+      "statementType": "drop_check",
+      "statementTarget": ["table", "public", "ws_connect_users"],
+      "writes": [
+        "s|ck|public.ws_connect_users.ws_connect_users_active_admin",
+        "n|ck|public.ws_connect_users.ws_connect_users_active_admin",
+        "e|ck|public.ws_connect_users.ws_connect_users_active_admin",
+        "n|con|public.ws_connect_users.ws_connect_users_active_admin"
+      ],
+      "reads": [
+        "n|tbl|public.ws_connect_users",
+        "n|sch|public",
+        "e|col|public.ws_connect_users.role",
+        "e|col|public.ws_connect_users.enabled"
+      ]
+    },
+    {
+      "statementType": "drop_index",
+      "statementTarget": ["index", "public", "ws_connect_users", "ws_connect_users_one_admin"],
+      "writes": [
+        "s|idx|public.ws_connect_users_one_admin",
+        "n|idx|public.ws_connect_users_one_admin",
+        "e|idx|public.ws_connect_users_one_admin",
+        "n|rel|public.ws_connect_users_one_admin"
+      ],
+      "reads": [
+        "e|tbl|public.ws_connect_users",
+        "n|sch|public",
+        "e|col|public.ws_connect_users.role"
+      ],
+      "sharedWrites": []
+    }
+  ],
+  "deltas": [
+    {
+      "op": "drop",
+      "key": "indexes\u0000[\"public\",\"ws_connect_users_one_admin\"]"
+    },
+    {
+      "op": "drop",
+      "key": "checks\u0000[\"public\",\"ws_connect_users\",\"ws_connect_users_active_admin\"]"
+    }
+  ]
+}
