@@ -2,6 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
 import { ProviderInstanceId } from "@t3tools/contracts";
 
 import {
+  classifyComposerDeliveryCommand,
   compactionBlocksSteering,
   composerRunsDraftLocally,
   isActiveTurnComposerAction,
@@ -164,13 +165,14 @@ describe("composer delivery options and dispatch resolution", () => {
     turnCapabilities: FULL_NATIVE,
   } as const;
   const selection = { instanceId: ProviderInstanceId.make("cursor"), model: "model-a" };
+  const plainDraft = { commandKind: "plain", hasAttachments: false } as const;
 
   it.each([
     [
       "text-only steering with an attachment",
       {
         turnCapabilities: { ...FULL_NATIVE, activeSteeringAcceptsAttachments: false },
-        draft: { text: "", attachmentCount: 1 },
+        draft: { ...plainDraft, hasAttachments: true },
       },
     ],
     [
@@ -178,8 +180,7 @@ describe("composer delivery options and dispatch resolution", () => {
       {
         activeModelSelection: selection,
         draft: {
-          text: "follow up",
-          attachmentCount: 0,
+          ...plainDraft,
           modelSelection: {
             ...selection,
             instanceId: ProviderInstanceId.make("other"),
@@ -192,13 +193,15 @@ describe("composer delivery options and dispatch resolution", () => {
       {
         activeModelSelection: selection,
         draft: {
-          text: "follow up",
-          attachmentCount: 0,
+          ...plainDraft,
           modelSelection: { ...selection, model: "model-b" },
         },
       },
     ],
-    ["a non-maintenance slash command", { draft: { text: "/context", attachmentCount: 0 } }],
+    [
+      "a non-maintenance slash command",
+      { draft: { ...plainDraft, commandKind: classifyComposerDeliveryCommand("/context", false) } },
+    ],
   ] as const)("keeps Steer from interrupting or queueing for %s", (_label, overrides) => {
     const state = resolveComposerDeliveryState({ ...working, ...overrides });
     expect(state.availableOptions).toEqual(["queue", "restart"]);
@@ -207,12 +210,12 @@ describe("composer delivery options and dispatch resolution", () => {
   });
 
   it.each([
-    { draft: { text: "/compact", attachmentCount: 0 } },
-    { draft: { text: " /LOGOUT ", attachmentCount: 0 } },
-    { draft: { text: "follow up", attachmentCount: 0, freshContext: true } },
+    { draft: { ...plainDraft, commandKind: classifyComposerDeliveryCommand("/compact", false) } },
+    { draft: { ...plainDraft, commandKind: classifyComposerDeliveryCommand(" /LOGOUT ", false) } },
+    { draft: { ...plainDraft, freshContext: true } },
     {
       activeInteractionMode: "default" as const,
-      draft: { text: "follow up", attachmentCount: 0, interactionMode: "plan" as const },
+      draft: { ...plainDraft, interactionMode: "plan" as const },
     },
     { stopPending: true },
     { providerTurnRunning: false },
@@ -226,6 +229,17 @@ describe("composer delivery options and dispatch resolution", () => {
     expect(state.availableOptions).toEqual(["queue"]);
     expect(state.primaryAction).toBe("queue");
     expect(state.alternateAction).toBeNull();
+  });
+
+  it("keeps every delivery mode available for command text with an attachment", () => {
+    const state = resolveComposerDeliveryState({
+      ...working,
+      draft: {
+        commandKind: classifyComposerDeliveryCommand("/compact", true),
+        hasAttachments: true,
+      },
+    });
+    expect(state.availableOptions).toEqual(["queue", "steer", "restart"]);
   });
 
   it.each([

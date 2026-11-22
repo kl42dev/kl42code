@@ -111,6 +111,7 @@ import { resolveComposerInteractionMode } from "./thread-outbox-model";
 import { isClearComposerCommand, parseSideChatCommand } from "@t3tools/shared/composerTrigger";
 import { orchestrationV2WorktreePending } from "@t3tools/shared/orchestrationV2ThreadError";
 import {
+  classifyComposerDeliveryCommand,
   compactionBlocksSteering,
   resolveComposerDeliveryRun,
   resolveComposerDeliveryState,
@@ -927,8 +928,8 @@ export function useThreadComposerState(input: {
     const freshContext = beforeDispatch === undefined && isFreshSessionPending(threadKey);
     const deliveryState = resolveDelivery(
       {
-        text,
-        attachmentCount: attachments.length,
+        commandKind: classifyComposerDeliveryCommand(text, attachments.length > 0),
+        hasAttachments: attachments.length > 0,
         freshContext,
         modelSelection,
         interactionMode: interactionModeForSend,

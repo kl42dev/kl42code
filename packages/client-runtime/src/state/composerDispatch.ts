@@ -113,11 +113,20 @@ export interface ComposerDeliveryStateInput extends ComposerDeliveryRun {
 }
 
 export interface ComposerDeliveryDraft {
-  readonly text: string;
-  readonly attachmentCount: number;
+  readonly commandKind: "plain" | "slash" | "maintenance";
+  readonly hasAttachments: boolean;
   readonly freshContext?: boolean;
   readonly modelSelection?: ModelSelection | undefined;
   readonly interactionMode?: ProviderInteractionMode | undefined;
+}
+
+export function classifyComposerDeliveryCommand(
+  text: string,
+  hasAttachments: boolean,
+): ComposerDeliveryDraft["commandKind"] {
+  if (hasAttachments) return "plain";
+  if (isMaintenanceCommand(text)) return "maintenance";
+  return isSlashCommand({ text, attachments: [] }) ? "slash" : "plain";
 }
 
 export interface ComposerDeliveryState {
@@ -147,7 +156,6 @@ export function resolveComposerDeliveryOverride(
 function resolveComposerDeliveryOptions(input: ComposerDeliveryStateInput) {
   const { running, pendingApproval, pendingQuestion, draft, turnCapabilities } = input;
   const hasDelivery = running && pendingApproval === undefined && !pendingQuestion;
-  const hasAttachments = (draft?.attachmentCount ?? 0) > 0;
   const acceptsFollowUp =
     hasDelivery &&
     input.activeRunStatus === "running" &&
@@ -156,14 +164,12 @@ function resolveComposerDeliveryOptions(input: ComposerDeliveryStateInput) {
     !input.stopPending &&
     !input.runtimeModeChangePending &&
     !draft?.freshContext &&
-    !(!hasAttachments && isMaintenanceCommand(draft?.text ?? "")) &&
+    draft?.commandKind !== "maintenance" &&
     (draft?.interactionMode === undefined || draft.interactionMode === input.activeInteractionMode);
   const selectionChanged =
     draft?.modelSelection !== undefined &&
     (input.activeModelSelection === undefined ||
       !modelSelectionsEqual(input.activeModelSelection, draft.modelSelection));
-  const slashCommand =
-    !hasAttachments && isSlashCommand({ text: draft?.text ?? "", attachments: [] });
 
   return [
     { mode: "queue", available: hasDelivery && turnCapabilities?.supportsQueuedMessages !== false },
@@ -173,9 +179,9 @@ function resolveComposerDeliveryOptions(input: ComposerDeliveryStateInput) {
         acceptsFollowUp &&
         input.canSteer !== false &&
         turnCapabilities?.supportsActiveSteering === true &&
-        (!hasAttachments || turnCapabilities.activeSteeringAcceptsAttachments !== false) &&
+        (!draft?.hasAttachments || turnCapabilities.activeSteeringAcceptsAttachments !== false) &&
         !selectionChanged &&
-        !slashCommand,
+        draft?.commandKind !== "slash",
     },
     {
       mode: "restart",

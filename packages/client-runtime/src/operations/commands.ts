@@ -50,6 +50,7 @@ import {
 } from "../rpc/client.ts";
 import { repositoryCheckpointScopeIds } from "../state/threadRepositories.ts";
 import {
+  classifyComposerDeliveryCommand,
   compactionBlocksSteering,
   resolveComposerDeliveryRun,
   resolveComposerDeliveryState,
@@ -366,8 +367,11 @@ const dispatchMessage = Effect.fn("EnvironmentCommands.dispatchMessage")(functio
           messages: projection.messages,
         }),
         draft: {
-          text: command.text,
-          attachmentCount: command.attachments.length,
+          commandKind: classifyComposerDeliveryCommand(
+            command.text,
+            command.attachments.length > 0,
+          ),
+          hasAttachments: command.attachments.length > 0,
           freshContext: command.freshContext === true,
           interactionMode: command.interactionMode,
           modelSelection: command.modelSelection ?? projection.thread.modelSelection,

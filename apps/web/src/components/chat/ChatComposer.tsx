@@ -266,13 +266,16 @@ import { type ComposerPromptHistoryPosition } from "./composerPromptHistory";
 import { usePendingUserInputDraft } from "./usePendingThreadRequests";
 import type { PendingApproval, PendingUserInput, TimelineEntry } from "../../session-logic";
 import {
+  classifyComposerDeliveryCommand,
   composerRunsDraftLocally,
   isActiveTurnComposerAction,
   resolveComposerDeliveryOverride,
   resolveComposerDeliveryState,
   selectComposerDispatchMode,
   type ActiveTurnComposerAction,
+  type ComposerDeliveryDraft,
   type ComposerDeliveryRun,
+  type ComposerDeliveryStateInput,
   type ComposerDispatchMode,
   type ComposerRunTarget,
 } from "@t3tools/client-runtime/state/composer-dispatch";
@@ -387,6 +390,24 @@ export interface ComposerSubmissionDelivery {
   readonly activeRunTarget: ComposerRunTarget | null;
   readonly approvalIds: readonly RuntimeRequestId[];
   readonly pendingQuestionId: RuntimeRequestId | null;
+}
+
+function useComposerDelivery(
+  input: Omit<ComposerDeliveryStateInput, "draft">,
+  draft: ComposerDeliveryDraft,
+) {
+  const deliveryState = resolveComposerDeliveryState({ ...input, draft });
+  const resolveDelivery = useStableCallback((text: string, hasAttachments: boolean) =>
+    resolveComposerDeliveryState({
+      ...input,
+      draft: {
+        ...draft,
+        commandKind: classifyComposerDeliveryCommand(text, hasAttachments),
+        hasAttachments,
+      },
+    }),
+  );
+  return { deliveryState, resolveDelivery };
 }
 
 export interface ChatComposerProps {
@@ -1977,10 +1998,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   // A compact footer gives the dictation capsule the whole row beside the send button.
   const dictationTakesFooter = isComposerFooterCompact && speechInput.state.phase !== "idle";
   const replyTo = composerDraft?.replyTo ?? null;
+  const hasAttachments = composerImages.length > 0 || composerFiles.length > 0;
+  const draftCommandKind = classifyComposerDeliveryCommand(prompt, hasAttachments);
   const draftRunsLocally = composerRunsDraftLocally({
     text: prompt,
     holdsOnlyText:
-      composerImages.length + composerFiles.length === 0 &&
+      !hasAttachments &&
       composerSendState.sendableTerminalContexts.length === 0 &&
       composerPreviewAnnotations.length === 0 &&
       composerReviewComments.length === 0 &&
@@ -2003,8 +2026,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   });
   const pendingApproval =
     pendingApprovals.length === 0 ? undefined : hasVisiblePendingApproval ? "redirect" : "held";
-  const resolveDelivery = (text: string, attachmentCount: number) =>
-    resolveComposerDeliveryState({
+  const { deliveryState, resolveDelivery } = useComposerDelivery(
+    {
       ...deliveryRun,
       running: running && !isEditingQueuedMessage,
       activeTurnDefault: settings.followUpBehavior,
@@ -2015,16 +2038,15 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       holdsPendingQuestion: holdingUserInput,
       ...(pendingApproval === undefined ? {} : { pendingApproval }),
       stopPending: stopPhase === "pending" || stopPhase === "timedOut",
-      draft: {
-        text,
-        attachmentCount,
-        freshContext: freshSessionArmed && props.onFreshSession !== undefined,
-        modelSelection: selectedModelSelection,
-        interactionMode,
-      },
-    });
-  const deliveryState = resolveDelivery(prompt, composerImages.length + composerFiles.length);
-  const resolveDeliveryStable = useStableCallback(resolveDelivery);
+    },
+    {
+      commandKind: draftCommandKind,
+      hasAttachments,
+      freshContext: freshSessionArmed && props.onFreshSession !== undefined,
+      modelSelection: selectedModelSelection,
+      interactionMode,
+    },
+  );
   const canChooseDelivery =
     deliveryState.availableOptions.length > 1 &&
     canOperateThread &&
@@ -3429,45 +3451,50 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           composerEditorRef.current?.focusAt(nextCollapsedCursor);
         });
       },
-      getSendContext: (extraAttachmentCount = 0) => ({
-        answeringPendingUserInput: activePendingProgress !== null,
-        pendingQuestionId,
-        deliveryMode: resolveDeliveryStable(
-          promptRef.current,
-          composerImagesRef.current.length + composerFilesRef.current.length + extraAttachmentCount,
-        ).primaryAction,
-        activeRunTarget: deliveryRun?.activeRunTarget ?? null,
-        stopPending: stopPhase === "pending",
-        shownPendingApprovalIds: pendingApprovals
-          .map((approval) => approval.requestId)
-          .filter((requestId) => !heldRequestIds.has(requestId)),
-        prompt: promptRef.current,
-        images: composerImagesRef.current,
-        files: composerFilesRef.current,
-        terminalContexts: composerTerminalContextsRef.current,
-        previewAnnotations: composerPreviewAnnotations,
-        reviewComments: composerReviewComments,
-        threadContexts: composerThreadContexts,
-        environmentContexts: composerEnvironmentContexts,
-        selectedPromptEffort,
-        selectedModelSelection,
-        multipleModelSelections:
-          routeKind === "draft" && multipleModelSelections !== null
-            ? multipleModelSelections.map((selection) =>
-                selection.instanceId === selectedModelSelection.instanceId &&
-                selection.model === selectedModelSelection.model
-                  ? selectedModelSelection
-                  : selection,
-              )
-            : null,
-        providerAvailable:
-          multipleModelSelections !== null ||
-          (!noProviderAvailable && providerSendBlockReason === null),
-        selectedProvider,
-        selectedModel,
-        selectedProviderModels,
-        interactionMode,
-      }),
+      getSendContext: (extraAttachmentCount = 0) => {
+        const text = promptRef.current;
+        const hasAttachments =
+          composerImagesRef.current.length +
+            composerFilesRef.current.length +
+            extraAttachmentCount >
+          0;
+        return {
+          answeringPendingUserInput: activePendingProgress !== null,
+          pendingQuestionId,
+          deliveryMode: resolveDelivery(text, hasAttachments).primaryAction,
+          activeRunTarget: deliveryRun?.activeRunTarget ?? null,
+          stopPending: stopPhase === "pending",
+          shownPendingApprovalIds: pendingApprovals
+            .map((approval) => approval.requestId)
+            .filter((requestId) => !heldRequestIds.has(requestId)),
+          prompt: text,
+          images: composerImagesRef.current,
+          files: composerFilesRef.current,
+          terminalContexts: composerTerminalContextsRef.current,
+          previewAnnotations: composerPreviewAnnotations,
+          reviewComments: composerReviewComments,
+          threadContexts: composerThreadContexts,
+          environmentContexts: composerEnvironmentContexts,
+          selectedPromptEffort,
+          selectedModelSelection,
+          multipleModelSelections:
+            routeKind === "draft" && multipleModelSelections !== null
+              ? multipleModelSelections.map((selection) =>
+                  selection.instanceId === selectedModelSelection.instanceId &&
+                  selection.model === selectedModelSelection.model
+                    ? selectedModelSelection
+                    : selection,
+                )
+              : null,
+          providerAvailable:
+            multipleModelSelections !== null ||
+            (!noProviderAvailable && providerSendBlockReason === null),
+          selectedProvider,
+          selectedModel,
+          selectedProviderModels,
+          interactionMode,
+        };
+      },
       setMultipleModelSelections,
       validateProviderInput: (providerInput: string) => {
         const validationMessage = getComposerSubmissionValidationMessage({
@@ -3494,7 +3521,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       handleInterruptPrimaryActionStable,
       deliveryRun?.activeRunTarget,
       stopPhase,
-      resolveDeliveryStable,
+      resolveDelivery,
       pendingApprovals,
       heldRequestIds,
       composerTerminalContexts,
@@ -3595,6 +3622,15 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     : pendingApprovals.find((approval) => !heldRequestIds.has(approval.requestId))?.supportsFeedback
       ? gt("Send feedback to decline this request")
       : gt("Decline and redirect");
+  const requiresSendModifier = composerRequiresModifier(settings.sendShortcut, prompt);
+  const alternateShortcutLabel = shortcutLabelForCommand(keybindings, "composer.sendAlternate", {
+    context: {
+      composerFocus: true,
+      draftThreadRoute: routeKind === "draft",
+      turnRunning: true,
+      composerRequiresModifier: requiresSendModifier,
+    },
+  });
   const primaryActionProps = {
     canOperateThread,
     deliveryState,
@@ -4017,21 +4053,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     {...primaryActionProps}
                     compact={isComposerPrimaryActionsCompact}
                     pendingAction={pendingPrimaryAction}
-                    alternateShortcutLabel={shortcutLabelForCommand(
-                      keybindings,
-                      "composer.sendAlternate",
-                      {
-                        context: {
-                          composerFocus: true,
-                          draftThreadRoute: routeKind === "draft",
-                          turnRunning: true,
-                          composerRequiresModifier: composerRequiresModifier(
-                            settings.sendShortcut,
-                            prompt,
-                          ),
-                        },
-                      },
-                    )}
+                    alternateShortcutLabel={alternateShortcutLabel}
                     onSubmitMessage={handleSubmitMessageStable}
                     hideCompactToggle={dictationTakesFooter}
                   >

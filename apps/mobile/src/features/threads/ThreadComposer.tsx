@@ -28,7 +28,7 @@ import {
 import { StackActions, useFocusEffect, useNavigation } from "@react-navigation/native";
 import { msg, T, useGT, useMessages } from "gt-react-native";
 import type { ReactNode } from "react";
-import { useEffect, useEffectEvent, useRef, useState, type RefObject } from "react";
+import { useEffect, useEffectEvent, useMemo, useRef, useState, type RefObject } from "react";
 import { Keyboard, Platform, View } from "react-native";
 import { composerImageGallery } from "../../lib/composerImageGallery";
 import { filePreviewGallery } from "../../lib/filePreviewGallery";
@@ -97,6 +97,7 @@ import { useComposerTextRole } from "../settings/appearance/useScaledTextRole";
 import type { RemoteClientConnectionState } from "../../lib/connection";
 import { Menu } from "../../components/ui/Menu";
 import {
+  classifyComposerDeliveryCommand,
   composerRunsDraftLocally,
   type ActiveTurnComposerAction,
   resolveComposerDeliveryState,
@@ -316,9 +317,10 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     context: draftContext,
   } = useComposerDraft(composerDraftKey);
   const queuedEdit = props.queuedEdit ?? null;
+  const hasAttachments = draftAttachments.length > 0;
   const hasContent =
     draftMessage.trim().length > 0 ||
-    draftAttachments.length > 0 ||
+    hasAttachments ||
     (queuedEdit?.existingAttachments.length ?? 0) > 0;
   const showStopAction = !hasContent && props.canStopThread && queuedEdit === null;
   const onResumeQueue = props.onResumeQueue;
@@ -387,32 +389,52 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     );
   const draftRunsLocally = composerRunsDraftLocally({
     text: draftMessage,
-    holdsOnlyText: draftAttachments.length === 0,
+    holdsOnlyText: !hasAttachments,
     // A redirect's text answers its approval, so `/side` there is that text.
     sideChat: !props.redirectsApproval,
     usageLimits: usageLimitsOffered,
     codexFeedback: selectedProviderStatus?.driver === "codex",
     freshSession: props.onFreshSession !== undefined && draftContext === undefined,
   });
-  const sendPresentation = resolveComposerSendPresentation(
-    {
-      editingQueuedMessage: queuedEdit !== null,
-      delivery:
-        props.resolveDelivery?.(
-          {
-            text: draftMessage,
-            attachmentCount: draftAttachments.length,
-            modelSelection: currentModelSelection,
-            interactionMode: props.selectedThread.interactionMode,
-          },
-          draftRunsLocally,
-        ) ?? resolveComposerDeliveryState({ running: false }),
-      approvalSubmitLabel: props.approvalSubmitLabel,
-      deliveryDeferred:
-        !draftRunsLocally &&
-        (props.connectionState !== "connected" || props.queueCount > 0 || attachmentsUploading),
-    },
-    messages,
+  const draftCommandKind = classifyComposerDeliveryCommand(draftMessage, hasAttachments);
+  const { resolveDelivery, approvalSubmitLabel } = props;
+  const { interactionMode } = props.selectedThread;
+  const editingQueuedMessage = queuedEdit !== null;
+  const deliveryDeferred =
+    !draftRunsLocally &&
+    (props.connectionState !== "connected" || props.queueCount > 0 || attachmentsUploading);
+  const sendPresentation = useMemo(
+    () =>
+      resolveComposerSendPresentation(
+        {
+          editingQueuedMessage,
+          delivery:
+            resolveDelivery?.(
+              {
+                commandKind: draftCommandKind,
+                hasAttachments,
+                modelSelection: currentModelSelection,
+                interactionMode,
+              },
+              draftRunsLocally,
+            ) ?? resolveComposerDeliveryState({ running: false }),
+          approvalSubmitLabel,
+          deliveryDeferred,
+        },
+        messages,
+      ),
+    [
+      editingQueuedMessage,
+      resolveDelivery,
+      draftCommandKind,
+      hasAttachments,
+      currentModelSelection,
+      interactionMode,
+      draftRunsLocally,
+      approvalSubmitLabel,
+      deliveryDeferred,
+      messages,
+    ],
   );
   const sendLabel = sendPresentation.label;
   const openUsageLimits = () => {

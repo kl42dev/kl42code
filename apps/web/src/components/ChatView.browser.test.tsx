@@ -1,3 +1,4 @@
+import { startCounting, stopCounting } from "../../test/renderCounter";
 import { createMemoryHistory } from "@tanstack/react-router";
 import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
@@ -27,6 +28,7 @@ import { AppRoot } from "~/AppRoot";
 // takes 6-11s; importing it here keeps that out of the test's timeout.
 import "~/components/ChatView";
 import { openCommandPalette } from "~/commandPaletteBus";
+import { publishComposerDeliveryControl } from "~/components/chat/composerDeliveryControl";
 import { DraftId, useComposerDraftStore } from "~/composerDraftStore";
 import { selectThreadDiffPanelSelection, useDiffPanelStore } from "~/diffPanelStore";
 import { __setClientSettingsForTests } from "~/hooks/useSettings";
@@ -120,6 +122,8 @@ vi.mock(import("~/rpc/requestLatencyState"), async (original) => ({
   ...(await original()),
   trackRpcRequestSent: () => {},
 }));
+
+vi.mock(import("~/components/chat/composerDeliveryControl"), { spy: true });
 
 it("opens a linked Linear issue from an inactive thread's sidebar badge", async () => {
   const style = document.createElement("style");
@@ -652,6 +656,19 @@ it("selects the active composer's delivery mode from the palette and follows dra
   await userEvent.click(editor);
   await insertText("Send this next");
   await expect.element(screen.getByRole("button", { name: /^Delivery mode:/ })).toBeVisible();
+
+  const publish = vi.mocked(publishComposerDeliveryControl);
+  publish.mockClear();
+  startCounting();
+  await act(() => insertText("!"));
+  const { components } = stopCounting();
+  expect(editor.element().textContent).toContain("Send this next!");
+  expect(components.ChatComposer).toBeGreaterThan(0);
+  expect({
+    actions: components.ComposerPrimaryActions ?? 0,
+    publications: publish.mock.calls.length,
+  }).toEqual({ actions: 0, publications: 0 });
+
   await act(() => openCommandPalette({ query: "delivery mode" }));
   const restart = page.getByText("Delivery mode: Interrupt and send", { exact: true });
   await expect.element(restart).toBeVisible();
