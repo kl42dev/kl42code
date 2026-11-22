@@ -66,7 +66,7 @@ const state = vi.hoisted(() => ({
     | undefined,
   catalogResponses: [] as Array<
     | { readonly ok: true; readonly value: ActivePromptListSkillsResult }
-    | { readonly ok: false; readonly error: unknown }
+    | { readonly ok: false; readonly error: Error }
   >,
   instructionsResponses: [] as Array<ThreadInstructionsReadResult | ThreadInstructionsReadError>,
 }));
