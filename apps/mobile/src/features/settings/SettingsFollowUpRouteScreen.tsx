@@ -65,8 +65,17 @@ export function SettingsFollowUpRouteScreen() {
     ? (preferencesResult.value.followUpBehavior ?? DEFAULT_FOLLOW_UP_BEHAVIOR)
     : null;
   const autoPrimaryLabel =
-    chatEnvironments.resolution.status !== "none"
+    chatEnvironments.resolution.status !== "none" && !chatEnvironments.resolution.isExplicit
       ? chatEnvironments.resolution.primary.label
+      : null;
+  const unavailableSavedPrimary =
+    chatEnvironments.resolution.status === "primary-chat-disabled" ||
+    (chatEnvironments.resolution.status === "primary-offline" &&
+      chatEnvironments.resolution.isExplicit &&
+      !chatEnvironments.selectable.some(
+        (env) => env.environmentId === chatEnvironments.resolution.primary.environmentId,
+      ))
+      ? chatEnvironments.resolution
       : null;
 
   async function toggleOfferChat(environmentId: EnvironmentId, nextValue: boolean) {
@@ -103,12 +112,37 @@ export function SettingsFollowUpRouteScreen() {
           description={
             autoPrimaryLabel
               ? gt("Uses {environment} when available.", { environment: autoPrimaryLabel })
-              : gt("Uses the first connected environment that offers Chat.")
+              : gt("Uses the first environment that offers Chat.")
           }
           selected={chatEnvironments.primaryChatEnvironmentId === null}
           disabled={!preferencesReady}
           onPress={() => chatEnvironments.setPrimaryChatEnvironmentId(null)}
         />
+        {unavailableSavedPrimary ? (
+          <SettingsChoiceRow
+            key={unavailableSavedPrimary.primary.environmentId}
+            label={
+              unavailableSavedPrimary.status === "primary-chat-disabled"
+                ? gt("{environment} (Offer Chat off)", {
+                    environment: unavailableSavedPrimary.primary.label,
+                  })
+                : gt("{environment} (offline)", {
+                    environment: unavailableSavedPrimary.primary.label,
+                  })
+            }
+            description={
+              unavailableSavedPrimary.status === "primary-chat-disabled"
+                ? gt(
+                    "Offer Chat is turned off on this environment. New chat asks where to start instead of switching silently.",
+                  )
+                : gt("Offline. New chat asks where to start instead of switching silently.")
+            }
+            selected
+            separated
+            disabled
+            onPress={() => undefined}
+          />
+        ) : null}
         {chatEnvironments.selectable.map((environment) => (
           <SettingsChoiceRow
             key={environment.environmentId}

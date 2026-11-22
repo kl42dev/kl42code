@@ -299,6 +299,7 @@ import { threadRecentUse } from "@t3tools/shared/paletteSearch";
 const EMPTY_BROWSE_ENTRIES: FilesystemBrowseResult["entries"] = [];
 const ADD_PROJECT_ENTRY_GROUP = "add-project";
 const NEW_THREAD_IN_GROUP = "projects";
+const NEW_CHAT_ALTERNATIVES_GROUP = "new-chat-alternatives";
 
 /** The submenu an open intent starts in; its groups resolve while rendering. */
 function openIntentView(
@@ -315,6 +316,13 @@ function openIntentView(
       return {
         addonIcon: <SquarePenIcon className={ADDON_ICON_CLASS} />,
         groups: [{ value: NEW_THREAD_IN_GROUP, label: resolve(msg("Projects")), items: [] }],
+      };
+    case "new-chat":
+      return {
+        addonIcon: <MessageSquareIcon className={ADDON_ICON_CLASS} />,
+        groups: [
+          { value: NEW_CHAT_ALTERNATIVES_GROUP, label: resolve(msg("New chat")), items: [] },
+        ],
       };
     case "change-theme":
       return {
@@ -1392,6 +1400,36 @@ function OpenCommandPaletteDialog(props: {
     });
   }
 
+  const newChatUnavailableTitle =
+    chatPrimaryResolution.status === "primary-chat-disabled"
+      ? gt("{environment} no longer offers Chat", {
+          environment: chatPrimaryResolution.primary.label,
+        })
+      : chatPrimaryResolution.status === "primary-offline"
+        ? gt("{environment} is offline", {
+            environment: chatPrimaryResolution.primary.label,
+          })
+        : gt("No environment offers Chat");
+
+  const newChatAlternativeGroups: ReadonlyArray<CommandPaletteGroup> =
+    chatPrimaryResolution.status === "primary-offline" ||
+    chatPrimaryResolution.status === "primary-chat-disabled"
+      ? [
+          {
+            value: NEW_CHAT_ALTERNATIVES_GROUP,
+            label: newChatUnavailableTitle,
+            items: chatPrimaryResolution.alternatives.map((alternative) => ({
+              kind: "action" as const,
+              value: `action:new-chat:${alternative.environmentId}`,
+              searchTerms: ["new chat", alternative.label],
+              title: alternative.label,
+              icon: <MessageSquareIcon className={ITEM_ICON_CLASS} />,
+              run: () => startChatOnEnvironment(alternative.environmentId),
+            })),
+          },
+        ]
+      : [];
+
   if (chatPrimaryResolution.status === "ready") {
     actionItems.push({
       kind: "action",
@@ -1402,36 +1440,31 @@ function OpenCommandPaletteDialog(props: {
         environment: chatPrimaryResolution.primary.label,
       }),
       icon: <MessageSquareIcon className={ITEM_ICON_CLASS} />,
+      ...(sidebarMode === "chat" ? { shortcutCommand: "chat.new" as const } : {}),
       run: () => startChatOnEnvironment(chatPrimaryResolution.primary.environmentId),
     });
-  } else if (chatPrimaryResolution.status === "primary-offline") {
+  } else if (
+    chatPrimaryResolution.status === "primary-offline" ||
+    chatPrimaryResolution.status === "primary-chat-disabled"
+  ) {
     if (chatPrimaryResolution.alternatives.length > 0) {
       actionItems.push({
         kind: "submenu",
         value: "action:new-chat",
         searchTerms: ["new chat", "chat", "no project", "scratch", "ask"],
         title: gt("New chat"),
-        description: gt("{environment} is offline. Choose another environment.", {
-          environment: chatPrimaryResolution.primary.label,
-        }),
+        description:
+          chatPrimaryResolution.status === "primary-chat-disabled"
+            ? gt("{environment} no longer offers Chat. Choose another environment.", {
+                environment: chatPrimaryResolution.primary.label,
+              })
+            : gt("{environment} is offline. Choose another environment.", {
+                environment: chatPrimaryResolution.primary.label,
+              }),
         icon: <MessageSquareIcon className={ITEM_ICON_CLASS} />,
         addonIcon: <MessageSquareIcon className={ADDON_ICON_CLASS} />,
-        groups: [
-          {
-            value: "new-chat-alternatives",
-            label: gt("{environment} is offline", {
-              environment: chatPrimaryResolution.primary.label,
-            }),
-            items: chatPrimaryResolution.alternatives.map((alternative) => ({
-              kind: "action" as const,
-              value: `action:new-chat:${alternative.environmentId}`,
-              searchTerms: ["new chat", alternative.label],
-              title: alternative.label,
-              icon: <MessageSquareIcon className={ITEM_ICON_CLASS} />,
-              run: () => startChatOnEnvironment(alternative.environmentId),
-            })),
-          },
-        ],
+        ...(sidebarMode === "chat" ? { shortcutCommand: "chat.new" as const } : {}),
+        groups: newChatAlternativeGroups,
       });
     } else {
       actionItems.push({
@@ -1439,17 +1472,14 @@ function OpenCommandPaletteDialog(props: {
         value: "action:new-chat",
         searchTerms: ["new chat", "chat", "no project", "scratch", "ask"],
         title: gt("New chat"),
-        description: gt("{environment} is offline", {
-          environment: chatPrimaryResolution.primary.label,
-        }),
+        description: newChatUnavailableTitle,
         icon: <MessageSquareIcon className={ITEM_ICON_CLASS} />,
+        ...(sidebarMode === "chat" ? { shortcutCommand: "chat.new" as const } : {}),
         run: async () => {
           toastManager.add(
             stackedThreadToast({
               type: "warning",
-              title: gt("{environment} is offline", {
-                environment: chatPrimaryResolution.primary.label,
-              }),
+              title: newChatUnavailableTitle,
               description: gt("No other environment offering Chat is connected."),
             }),
           );
@@ -1486,7 +1516,7 @@ function OpenCommandPaletteDialog(props: {
     actionItems.push({
       kind: "action",
       value: "action:new-thread-without-project",
-      searchTerms: ["new thread", "no project", "without project", "none", "chat"],
+      searchTerms: ["new thread", "no project", "without project", "none"],
       title: gt("New thread without a project"),
       icon: <MessageSquareDashedIcon className={ITEM_ICON_CLASS} />,
       shortcutCommand: "chat.newWithoutProject",
@@ -2003,13 +2033,15 @@ function OpenCommandPaletteDialog(props: {
                 items: projectThreadItems.length > 0 ? projectThreadItems : [addProjectAction],
               },
             ]
-          : currentView?.groups[0]?.value.startsWith(PORT_FORWARD_GROUP_PREFIX) && portForwardItem
-            ? portForwardItem.groups
-            : currentView?.groups[0]?.value === "themes"
-              ? changeThemeItem.groups
-              : currentView?.groups[0]?.value === "appearance"
-                ? changeAppearanceItem.groups
-                : (currentView?.groups ?? rootGroups);
+          : currentView?.groups[0]?.value === NEW_CHAT_ALTERNATIVES_GROUP
+            ? newChatAlternativeGroups
+            : currentView?.groups[0]?.value.startsWith(PORT_FORWARD_GROUP_PREFIX) && portForwardItem
+              ? portForwardItem.groups
+              : currentView?.groups[0]?.value === "themes"
+                ? changeThemeItem.groups
+                : currentView?.groups[0]?.value === "appearance"
+                  ? changeAppearanceItem.groups
+                  : (currentView?.groups ?? rootGroups);
 
   const isLinkedThreadSearch =
     linkedThreadSearch?.linkedThreads !== undefined && deferredQuery === linkedThreadSearch.query;

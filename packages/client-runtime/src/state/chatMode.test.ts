@@ -209,7 +209,39 @@ describe("chatMode", () => {
       });
     });
 
-    it("never keeps an environment with offerChat disabled as the primary", () => {
+    it("keeps Automatic on the first offering environment in catalog order even while it is connecting or offline", () => {
+      const envAConnecting = makeEnv(ENV_A, { connectionPhase: "connecting", serverConfig: null });
+      const envAOffline = makeEnv(ENV_A, { connectionPhase: "offline", serverConfig: null });
+      const envBReady = makeEnv(ENV_B);
+
+      expect(
+        resolvePrimaryChatEnvironment({
+          environments: [envAConnecting, envBReady],
+          configuredPrimaryChatEnvironmentId: null,
+          clientPrimaryEnvironmentId: null,
+        }),
+      ).toEqual({
+        status: "primary-offline",
+        primary: envAConnecting,
+        alternatives: [envBReady],
+        isExplicit: false,
+      });
+
+      expect(
+        resolvePrimaryChatEnvironment({
+          environments: [envAOffline, envBReady],
+          configuredPrimaryChatEnvironmentId: null,
+          clientPrimaryEnvironmentId: null,
+        }),
+      ).toEqual({
+        status: "primary-offline",
+        primary: envAOffline,
+        alternatives: [envBReady],
+        isExplicit: false,
+      });
+    });
+
+    it("reports primary-chat-disabled when an explicit primary turns Offer Chat off", () => {
       const devOnly = makeEnv(ENV_A, { offerChat: false });
       const chatHost = makeEnv(ENV_B);
       expect(selectablePrimaryChatEnvironments([devOnly, chatHost])).toEqual([chatHost]);
@@ -219,10 +251,34 @@ describe("chatMode", () => {
         clientPrimaryEnvironmentId: ENV_A,
       });
       expect(result).toEqual({
-        status: "ready",
-        primary: chatHost,
-        alternatives: [],
-        isExplicit: false,
+        status: "primary-chat-disabled",
+        primary: devOnly,
+        alternatives: [chatHost],
+        isExplicit: true,
+      });
+    });
+
+    it("keeps a disabled explicit primary visible as primary-offline instead of silently switching", () => {
+      const disabledPrimary = makeEnv(ENV_A, {
+        isEnabled: false,
+        connectionPhase: "offline",
+        serverConfig: null,
+      });
+      const readyOther = makeEnv(ENV_B);
+      expect(selectablePrimaryChatEnvironments([disabledPrimary, readyOther])).toEqual([
+        readyOther,
+      ]);
+      expect(
+        resolvePrimaryChatEnvironment({
+          environments: [disabledPrimary, readyOther],
+          configuredPrimaryChatEnvironmentId: ENV_A,
+          clientPrimaryEnvironmentId: null,
+        }),
+      ).toEqual({
+        status: "primary-offline",
+        primary: disabledPrimary,
+        alternatives: [readyOther],
+        isExplicit: true,
       });
     });
 

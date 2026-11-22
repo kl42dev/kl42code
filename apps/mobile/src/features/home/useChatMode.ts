@@ -48,14 +48,15 @@ function buildMobileChatEnvironmentCandidates(
   environments: ReadonlyArray<WorkspaceEnvironment>,
   serverConfigs: ReadonlyMap<EnvironmentId, ServerConfig>,
 ): ChatEnvironmentCandidate[] {
-  return environments
-    .filter((environment) => environment.isEnabled)
-    .map((environment) => ({
-      environmentId: environment.environmentId,
-      label: environment.environmentLabel,
-      connectionPhase: toConnectionPhase(environment.connectionState),
-      serverConfig: serverConfigs.get(environment.environmentId) ?? null,
-    }));
+  return environments.map((environment) => ({
+    environmentId: environment.environmentId,
+    label: environment.environmentLabel,
+    isEnabled: environment.isEnabled,
+    connectionPhase: environment.isEnabled
+      ? toConnectionPhase(environment.connectionState)
+      : "offline",
+    serverConfig: serverConfigs.get(environment.environmentId) ?? null,
+  }));
 }
 
 export function useMobileSidebarMode(): readonly [SidebarMode, (mode: SidebarMode) => void] {
@@ -213,16 +214,25 @@ export function triggerMobileNewChat(
     void startMobileChatOnEnvironment(resolution.primary.environmentId, openThreadRoute);
     return;
   }
-  if (resolution.status === "primary-offline") {
-    const title = m(msg("{environment} is offline", { environment: resolution.primary.label }));
+  if (resolution.status === "primary-offline" || resolution.status === "primary-chat-disabled") {
+    const isChatDisabled = resolution.status === "primary-chat-disabled";
+    const title = isChatDisabled
+      ? m(msg("{environment} no longer offers Chat", { environment: resolution.primary.label }))
+      : m(msg("{environment} is offline", { environment: resolution.primary.label }));
     if (resolution.alternatives.length > 0) {
       Dialog.alert(
         title,
-        m(
-          msg(
-            "Your primary chat environment is offline. Choose another connected environment to start this chat, or reconnect it.",
-          ),
-        ),
+        isChatDisabled
+          ? m(
+              msg(
+                "Offer Chat was turned off on your primary chat environment. Choose another connected environment to start this chat, or change your primary in Settings.",
+              ),
+            )
+          : m(
+              msg(
+                "Your primary chat environment is offline. Choose another connected environment to start this chat, or reconnect it.",
+              ),
+            ),
         [
           ...resolution.alternatives.map((alternative) => ({
             text: m(msg("Start on {environment}", { environment: alternative.label })),
@@ -235,11 +245,17 @@ export function triggerMobileNewChat(
     } else {
       Dialog.alert(
         title,
-        m(
-          msg(
-            "Your primary chat environment is offline and no other connected environment offers Chat.",
-          ),
-        ),
+        isChatDisabled
+          ? m(
+              msg(
+                "Offer Chat was turned off on your primary chat environment and no other connected environment offers Chat.",
+              ),
+            )
+          : m(
+              msg(
+                "Your primary chat environment is offline and no other connected environment offers Chat.",
+              ),
+            ),
       );
     }
     return;

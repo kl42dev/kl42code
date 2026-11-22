@@ -85,10 +85,15 @@ export function SidebarChatHeader({
   const activeResultExists = resultsVisible && activeSearchResultIndex < searchResultCount;
   const primary = primaryResolution.primary;
   const primaryOffline = primaryResolution.status === "primary-offline";
+  const primaryChatDisabled = primaryResolution.status === "primary-chat-disabled";
+  const primaryUnavailable = primaryOffline || primaryChatDisabled;
   const noChatEnvironments = primaryResolution.status === "none";
   const selectedMenuValue =
     configuredPrimaryChatEnvironmentId !== null &&
-    selectableEnvironments.some((env) => env.environmentId === configuredPrimaryChatEnvironmentId)
+    (selectableEnvironments.some(
+      (env) => env.environmentId === configuredPrimaryChatEnvironmentId,
+    ) ||
+      (primaryChatDisabled && primary?.environmentId === configuredPrimaryChatEnvironmentId))
       ? configuredPrimaryChatEnvironmentId
       : AUTO_PRIMARY_VALUE;
 
@@ -139,11 +144,15 @@ export function SidebarChatHeader({
             tooltip={
               noChatEnvironments
                 ? gt("No connected environment offers Chat")
-                : primaryOffline && primary
-                  ? gt("New chat ({environment} is offline)", { environment: primary.label })
-                  : primary
-                    ? gt("New chat on {environment}", { environment: primary.label })
-                    : gt("New chat")
+                : primaryChatDisabled && primary
+                  ? gt("New chat ({environment} no longer offers Chat)", {
+                      environment: primary.label,
+                    })
+                  : primaryOffline && primary
+                    ? gt("New chat ({environment} is offline)", { environment: primary.label })
+                    : primary
+                      ? gt("New chat on {environment}", { environment: primary.label })
+                      : gt("New chat")
             }
             disabled={noChatEnvironments}
             onClick={onNewChat}
@@ -153,7 +162,7 @@ export function SidebarChatHeader({
         </div>
       </div>
 
-      {selectableEnvironments.length > 0 ? (
+      {selectableEnvironments.length > 0 || primaryChatDisabled ? (
         <div className="flex items-center justify-between gap-1 px-1">
           <Menu>
             <MenuTrigger
@@ -169,7 +178,7 @@ export function SidebarChatHeader({
                   }
                   className={cn(
                     "inline-flex h-6 min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-md px-1.5 text-xs text-sidebar-muted-foreground transition-colors hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-ring focus-visible:ring-inset",
-                    primaryOffline && "text-warning-foreground",
+                    primaryUnavailable && "text-warning-foreground",
                   )}
                 />
               }
@@ -184,7 +193,11 @@ export function SidebarChatHeader({
               <span className="truncate">
                 {primary ? primary.label : gt("No chat environment")}
               </span>
-              {primaryOffline ? (
+              {primaryChatDisabled ? (
+                <span className="shrink-0 text-2xs text-warning-foreground">
+                  {gt("Offer Chat off")}
+                </span>
+              ) : primaryOffline ? (
                 <span className="shrink-0 text-2xs text-warning-foreground">{gt("Offline")}</span>
               ) : null}
               <ChevronDownIcon aria-hidden className="size-3 shrink-0 opacity-70" />
@@ -213,6 +226,24 @@ export function SidebarChatHeader({
                       <CheckIcon className="size-3.5" />
                     </MenuRadioItemIndicator>
                   </MenuRadioItem>
+                  {primaryChatDisabled && primary ? (
+                    <MenuRadioItem value={primary.environmentId} disabled>
+                      <span className="flex min-w-0 flex-1 items-center gap-2">
+                        <EnvironmentMachineIcon
+                          aria-hidden
+                          kind={environmentMachineKindOf(primary)}
+                          className="size-3.5 shrink-0"
+                        />
+                        <span className="truncate">{primary.label}</span>
+                        <span className="ms-auto shrink-0 text-2xs text-warning-foreground">
+                          {gt("Offer Chat off")}
+                        </span>
+                      </span>
+                      <MenuRadioItemIndicator>
+                        <CheckIcon className="size-3.5" />
+                      </MenuRadioItemIndicator>
+                    </MenuRadioItem>
+                  ) : null}
                   {selectableEnvironments.map((env) => (
                     <MenuRadioItem key={env.environmentId} value={env.environmentId} closeOnClick>
                       <span className="flex min-w-0 flex-1 items-center gap-2">
@@ -245,7 +276,9 @@ export function SidebarChatHeader({
         </div>
       ) : null}
 
-      {offlinePromptOpen && primaryResolution.status === "primary-offline" ? (
+      {offlinePromptOpen &&
+      (primaryResolution.status === "primary-offline" ||
+        primaryResolution.status === "primary-chat-disabled") ? (
         <div
           role="alert"
           className="mx-1 flex flex-col gap-2 rounded-md border border-border bg-card p-2.5 text-xs"
@@ -254,14 +287,24 @@ export function SidebarChatHeader({
             <div className="flex items-start gap-1.5 min-w-0">
               <AlertCircleIcon className="mt-0.5 size-3.5 shrink-0 text-warning-foreground" />
               <p className="text-foreground">
-                {primaryResolution.alternatives.length > 0
-                  ? gt("{environment} is offline. Start a new chat on another environment:", {
-                      environment: primaryResolution.primary.label,
-                    })
-                  : gt(
-                      "{environment} is offline and no other environment offering Chat is connected.",
-                      { environment: primaryResolution.primary.label },
-                    )}
+                {primaryResolution.status === "primary-chat-disabled"
+                  ? primaryResolution.alternatives.length > 0
+                    ? gt(
+                        "{environment} no longer offers Chat. Start a new chat on another environment:",
+                        { environment: primaryResolution.primary.label },
+                      )
+                    : gt(
+                        "{environment} no longer offers Chat and no other environment offering Chat is connected.",
+                        { environment: primaryResolution.primary.label },
+                      )
+                  : primaryResolution.alternatives.length > 0
+                    ? gt("{environment} is offline. Start a new chat on another environment:", {
+                        environment: primaryResolution.primary.label,
+                      })
+                    : gt(
+                        "{environment} is offline and no other environment offering Chat is connected.",
+                        { environment: primaryResolution.primary.label },
+                      )}
               </p>
             </div>
             <Button

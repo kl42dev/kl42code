@@ -16,6 +16,7 @@ import {
   readLastUsedProjectKey,
   resolveDefaultProjectRef,
 } from "../hooks/useHandleNewThread";
+import { resolveCurrentWebChatEnvironment } from "../hooks/useChatMode";
 import { createScratchProjectActions } from "../hooks/useScratchProject";
 import { getClientSettings } from "../hooks/useSettings";
 import { startNewThreadFromContext } from "../lib/chatThreadActions";
@@ -113,7 +114,50 @@ export function installChatRouteCommands(router: AnyRouter): () => void {
     event.stopPropagation();
   };
 
+  const startNewChatFromShortcut: CommandHandler = (event) => {
+    claim(event);
+    const resolution = resolveCurrentWebChatEnvironment();
+    if (resolution.status === "ready") {
+      void scratch.startScratchThread(resolution.primary.environmentId);
+      return;
+    }
+    if (resolution.status === "primary-offline" || resolution.status === "primary-chat-disabled") {
+      if (resolution.alternatives.length > 0) {
+        openCommandPalette({ open: "new-chat" });
+        return;
+      }
+      toastManager.add(
+        stackedThreadToast({
+          type: "warning",
+          title:
+            resolution.status === "primary-chat-disabled"
+              ? m(
+                  msg("{environment} no longer offers Chat", {
+                    environment: resolution.primary.label,
+                  }),
+                )
+              : m(msg("{environment} is offline", { environment: resolution.primary.label })),
+          description: m(msg("No other environment offering Chat is connected.")),
+        }),
+      );
+      return;
+    }
+    toastManager.add(
+      stackedThreadToast({
+        type: "warning",
+        title: m(msg("No environment offers Chat")),
+        description: m(
+          msg("Connect an environment with Offer Chat enabled in Settings to start a chat."),
+        ),
+      }),
+    );
+  };
+
   const startNewLocal: CommandHandler = (event) => {
+    if (getClientSettings().sidebarMode === "chat") {
+      startNewChatFromShortcut(event);
+      return;
+    }
     claim(event);
     // With no current or open project, such as when every project is archived, pick one.
     void startNewThreadFromContext(readThreadContext()).then((started) => {
@@ -149,6 +193,10 @@ export function installChatRouteCommands(router: AnyRouter): () => void {
         void scratch.startScratchThread(environmentId);
       },
       "chat.new": (event) => {
+        if (getClientSettings().sidebarMode === "chat") {
+          startNewChatFromShortcut(event);
+          return;
+        }
         const groups = readProjectGroups();
         if (
           !shouldCreateNewThreadInCurrentProject(

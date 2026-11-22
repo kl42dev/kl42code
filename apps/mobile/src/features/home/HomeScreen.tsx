@@ -879,11 +879,16 @@ function HomeThreadList(props: HomeScreenProps) {
       ? gt("Start a new chat on {environment}.", {
           environment: props.chatEnvironments.resolution.primary.label,
         })
-      : props.chatEnvironments.resolution.status === "primary-offline"
-        ? gt("{environment} is offline. Tap New chat to choose another connected environment.", {
-            environment: props.chatEnvironments.resolution.primary.label,
-          })
-        : gt("Connect an environment with Offer Chat enabled in Settings to start a chat.");
+      : props.chatEnvironments.resolution.status === "primary-chat-disabled"
+        ? gt(
+            "{environment} no longer offers Chat. Tap New chat to choose another connected environment.",
+            { environment: props.chatEnvironments.resolution.primary.label },
+          )
+        : props.chatEnvironments.resolution.status === "primary-offline"
+          ? gt("{environment} is offline. Tap New chat to choose another connected environment.", {
+              environment: props.chatEnvironments.resolution.primary.label,
+            })
+          : gt("Connect an environment with Offer Chat enabled in Settings to start a chat.");
 
   const v2ListEmpty =
     hasSearchQuery && threadSearch.isPending ? (

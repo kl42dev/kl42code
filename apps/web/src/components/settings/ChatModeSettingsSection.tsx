@@ -54,17 +54,27 @@ export function ChatModeSettingsSection() {
     reportFailure: false,
   });
 
+  const primaryChatDisabled = primaryResolution.status === "primary-chat-disabled";
   const selectedValue =
     configuredPrimaryChatEnvironmentId !== null &&
-    selectableEnvironments.some((env) => env.environmentId === configuredPrimaryChatEnvironmentId)
+    (selectableEnvironments.some(
+      (env) => env.environmentId === configuredPrimaryChatEnvironmentId,
+    ) ||
+      (primaryChatDisabled &&
+        primaryResolution.primary.environmentId === configuredPrimaryChatEnvironmentId))
       ? configuredPrimaryChatEnvironmentId
       : AUTO_PRIMARY_CHAT_ENV;
 
-  const selectedEnvironment = selectableEnvironments.find(
-    (env) => env.environmentId === configuredPrimaryChatEnvironmentId,
-  );
+  const selectedEnvironment =
+    selectableEnvironments.find(
+      (env) => env.environmentId === configuredPrimaryChatEnvironmentId,
+    ) ??
+    (primaryChatDisabled &&
+    primaryResolution.primary.environmentId === configuredPrimaryChatEnvironmentId
+      ? primaryResolution.primary
+      : undefined);
   const automaticLabel =
-    primaryResolution.primary !== null
+    primaryResolution.primary !== null && !primaryResolution.isExplicit
       ? gt("Automatic ({environment})", { environment: primaryResolution.primary.label })
       : gt("Automatic");
 
@@ -97,14 +107,19 @@ export function ChatModeSettingsSection() {
       <SettingsRow
         {...setting("primary-chat-environment")}
         description={
-          primaryResolution.status === "primary-offline"
+          primaryResolution.status === "primary-chat-disabled"
             ? gt(
-                "Where new chats start. {environment} is currently offline; New chat will ask before using another environment.",
+                "Where new chats start. {environment} no longer offers Chat; New chat will ask before using another environment.",
                 { environment: primaryResolution.primary.label },
               )
-            : gt(
-                "Where new chats start. Only environments that offer Chat can be chosen. When offline, New chat asks before using another environment.",
-              )
+            : primaryResolution.status === "primary-offline"
+              ? gt(
+                  "Where new chats start. {environment} is currently offline; New chat will ask before using another environment.",
+                  { environment: primaryResolution.primary.label },
+                )
+              : gt(
+                  "Where new chats start. Only environments that offer Chat can be chosen. When offline, New chat asks before using another environment.",
+                )
         }
         resetAction={
           configuredPrimaryChatEnvironmentId !== null ? (
@@ -117,7 +132,7 @@ export function ChatModeSettingsSection() {
         control={
           <Select
             value={selectedValue}
-            disabled={selectableEnvironments.length === 0}
+            disabled={selectableEnvironments.length === 0 && !primaryChatDisabled}
             onValueChange={(value) => {
               if (value === AUTO_PRIMARY_CHAT_ENV) {
                 setPrimaryChatEnvironmentId(null);
@@ -143,7 +158,13 @@ export function ChatModeSettingsSection() {
                       className="size-3.5 shrink-0"
                     />
                     <span className="truncate">{selectedEnvironment.label}</span>
-                    {selectedEnvironment.connectionPhase !== "connected" ? (
+                    {primaryChatDisabled &&
+                    selectedEnvironment.environmentId ===
+                      primaryResolution.primary.environmentId ? (
+                      <span className="shrink-0 text-xs text-warning-foreground">
+                        {gt("Offer Chat off")}
+                      </span>
+                    ) : selectedEnvironment.connectionPhase !== "connected" ? (
                       <span className="shrink-0 text-xs text-muted-foreground">
                         {gt("Offline")}
                       </span>
@@ -163,6 +184,28 @@ export function ChatModeSettingsSection() {
                   {selectedValue === AUTO_PRIMARY_CHAT_ENV && <CheckIcon aria-hidden="true" />}
                 </span>
               </SelectItem>
+              {primaryChatDisabled ? (
+                <SelectItem value={primaryResolution.primary.environmentId} disabled>
+                  <span className="flex items-center justify-between gap-4">
+                    <span className="inline-flex min-w-0 items-center gap-1.5">
+                      <EnvironmentMachineIcon
+                        aria-hidden
+                        kind={resolveEnvironmentMachineKind(
+                          primaryResolution.primary.presentation.serverConfig,
+                        )}
+                        className="size-3.5 shrink-0"
+                      />
+                      <span className="truncate">{primaryResolution.primary.label}</span>
+                      <span className="text-xs text-warning-foreground">
+                        {gt("Offer Chat off")}
+                      </span>
+                    </span>
+                    {selectedValue === primaryResolution.primary.environmentId && (
+                      <CheckIcon aria-hidden="true" />
+                    )}
+                  </span>
+                </SelectItem>
+              ) : null}
               {selectableEnvironments.map((env) => (
                 <SelectItem key={env.environmentId} value={env.environmentId}>
                   <span className="flex items-center justify-between gap-4">

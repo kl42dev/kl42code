@@ -18,6 +18,8 @@ import { useScratchProject } from "./useScratchProject";
 import {
   type EnvironmentPresentation,
   readEnvironment,
+  readEnvironments,
+  readPrimaryEnvironmentId,
   useEnvironments,
   usePrimaryEnvironmentId,
 } from "../state/environments";
@@ -98,13 +100,22 @@ export function useChatEnvironments() {
   };
 }
 
+export function resolveCurrentWebChatEnvironment(): PrimaryChatEnvironmentResolution<WebChatEnvironmentCandidate> {
+  const candidates = buildChatEnvironmentCandidates(readEnvironments());
+  return resolvePrimaryChatEnvironment({
+    environments: candidates,
+    configuredPrimaryChatEnvironmentId: getClientSettings().primaryChatEnvironmentId,
+    clientPrimaryEnvironmentId: readPrimaryEnvironmentId(),
+  });
+}
+
 export type NewChatRequestResult =
   | { readonly started: true }
   | {
       readonly started: false;
       readonly resolution: Extract<
         PrimaryChatEnvironmentResolution<WebChatEnvironmentCandidate>,
-        { readonly status: "primary-offline" | "none" }
+        { readonly status: "primary-offline" | "primary-chat-disabled" | "none" }
       >;
     };
 

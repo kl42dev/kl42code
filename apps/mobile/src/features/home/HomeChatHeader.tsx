@@ -25,9 +25,20 @@ export function HomeChatHeader(props: {
   const primaryLabel =
     props.resolution.status === "ready"
       ? props.resolution.primary.label
-      : props.resolution.status === "primary-offline"
-        ? gt("{environment} (offline)", { environment: props.resolution.primary.label })
-        : gt("No chat host");
+      : props.resolution.status === "primary-chat-disabled"
+        ? gt("{environment} (Offer Chat off)", { environment: props.resolution.primary.label })
+        : props.resolution.status === "primary-offline"
+          ? gt("{environment} (offline)", { environment: props.resolution.primary.label })
+          : gt("No chat host");
+  const unavailableSavedPrimary =
+    props.resolution.status === "primary-chat-disabled" ||
+    (props.resolution.status === "primary-offline" &&
+      props.resolution.isExplicit &&
+      !props.selectableEnvironments.some(
+        (env) => env.environmentId === props.resolution.primary.environmentId,
+      ))
+      ? props.resolution.primary
+      : null;
 
   return (
     <View className="gap-2 px-5 pt-1 pb-2">
@@ -47,13 +58,32 @@ export function HomeChatHeader(props: {
             <ListFilterMenu
               label={primaryLabel}
               accessibilityLabel={gt("Primary chat environment")}
-              active={props.resolution.status === "primary-offline"}
+              active={
+                props.resolution.status === "primary-offline" ||
+                props.resolution.status === "primary-chat-disabled"
+              }
               actions={[
                 {
                   id: "auto",
                   title: gt("Automatic"),
                   state: props.primaryChatEnvironmentId === null ? "on" : "off",
                 },
+                ...(unavailableSavedPrimary
+                  ? [
+                      {
+                        id: JSON.stringify(unavailableSavedPrimary.environmentId),
+                        title:
+                          props.resolution.status === "primary-chat-disabled"
+                            ? gt("{environment} (Offer Chat off)", {
+                                environment: unavailableSavedPrimary.label,
+                              })
+                            : gt("{environment} (offline)", {
+                                environment: unavailableSavedPrimary.label,
+                              }),
+                        state: "on" as const,
+                      },
+                    ]
+                  : []),
                 ...props.selectableEnvironments.map((environment) => ({
                   id: JSON.stringify(environment.environmentId),
                   title:

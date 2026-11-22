@@ -26,6 +26,8 @@ export interface ChatEnvironmentCandidate {
   readonly environmentId: EnvironmentId;
   readonly label: string;
   readonly connectionPhase: EnvironmentConnectionPhase;
+  /** False for disabled connections on mobile; defaults to enabled when omitted. */
+  readonly isEnabled?: boolean;
   readonly serverConfig:
     | (Pick<ServerConfig, "scratchWorkspaceRoot" | "settings"> & {
         readonly environment?: {
@@ -51,6 +53,12 @@ export type PrimaryChatEnvironmentResolution<
       readonly primary: T;
       readonly alternatives: readonly T[];
       readonly isExplicit: boolean;
+    }
+  | {
+      readonly status: "primary-chat-disabled";
+      readonly primary: T;
+      readonly alternatives: readonly T[];
+      readonly isExplicit: true;
     }
   | {
       readonly status: "none";
@@ -100,15 +108,17 @@ export function serverConfigOffersChat(
 }
 
 function isConnectedChatEnvironment(
-  environment: Pick<ChatEnvironmentCandidate, "connectionPhase" | "serverConfig">,
+  environment: Pick<ChatEnvironmentCandidate, "connectionPhase" | "serverConfig" | "isEnabled">,
 ): boolean {
   return (
-    environment.connectionPhase === "connected" && serverConfigOffersChat(environment.serverConfig)
+    environment.isEnabled !== false &&
+    environment.connectionPhase === "connected" &&
+    serverConfigOffersChat(environment.serverConfig)
   );
 }
 
 export function canStartChatOnEnvironment(
-  environment: Pick<ChatEnvironmentCandidate, "connectionPhase" | "serverConfig">,
+  environment: Pick<ChatEnvironmentCandidate, "connectionPhase" | "serverConfig" | "isEnabled">,
 ): boolean {
   return (
     isConnectedChatEnvironment(environment) &&
@@ -117,8 +127,9 @@ export function canStartChatOnEnvironment(
 }
 
 function environmentEligibleForPrimaryChat(
-  environment: Pick<ChatEnvironmentCandidate, "connectionPhase" | "serverConfig">,
+  environment: Pick<ChatEnvironmentCandidate, "connectionPhase" | "serverConfig" | "isEnabled">,
 ): boolean {
+  if (environment.isEnabled === false) return false;
   if (!serverConfigOffersChat(environment.serverConfig)) return false;
   if (environment.connectionPhase === "connected" && environment.serverConfig !== null) {
     return canStartChatOnEnvironment(environment);
@@ -133,7 +144,9 @@ export function selectablePrimaryChatEnvironments<T extends ChatEnvironmentCandi
 }
 
 export function shouldShowChatEnvironmentBadge(
-  environments: ReadonlyArray<Pick<ChatEnvironmentCandidate, "connectionPhase" | "serverConfig">>,
+  environments: ReadonlyArray<
+    Pick<ChatEnvironmentCandidate, "connectionPhase" | "serverConfig" | "isEnabled">
+  >,
 ): boolean {
   return environments.filter(isConnectedChatEnvironment).length > 1;
 }
@@ -152,7 +165,23 @@ export function resolvePrimaryChatEnvironment<T extends ChatEnvironmentCandidate
     const configured = input.environments.find(
       (candidate) => candidate.environmentId === input.configuredPrimaryChatEnvironmentId,
     );
-    if (configured !== undefined && environmentEligibleForPrimaryChat(configured)) {
+    if (configured !== undefined) {
+      if (configured.isEnabled === false) {
+        return {
+          status: "primary-offline",
+          primary: configured,
+          alternatives: ready,
+          isExplicit: true,
+        };
+      }
+      if (!serverConfigOffersChat(configured.serverConfig)) {
+        return {
+          status: "primary-chat-disabled",
+          primary: configured,
+          alternatives: ready,
+          isExplicit: true,
+        };
+      }
       return canStartChatOnEnvironment(configured)
         ? {
             status: "ready",
@@ -169,45 +198,25 @@ export function resolvePrimaryChatEnvironment<T extends ChatEnvironmentCandidate
     }
   }
 
-  if (input.clientPrimaryEnvironmentId !== null) {
-    const clientPrimary = input.environments.find(
-      (candidate) => candidate.environmentId === input.clientPrimaryEnvironmentId,
-    );
-    if (clientPrimary !== undefined && environmentEligibleForPrimaryChat(clientPrimary)) {
-      return canStartChatOnEnvironment(clientPrimary)
-        ? {
-            status: "ready",
-            primary: clientPrimary,
-            alternatives: others(clientPrimary.environmentId),
-            isExplicit: false,
-          }
-        : {
-            status: "primary-offline",
-            primary: clientPrimary,
-            alternatives: ready,
-            isExplicit: false,
-          };
-    }
-  }
-
-  const firstReady = ready[0];
-  if (firstReady !== undefined) {
-    return {
-      status: "ready",
-      primary: firstReady,
-      alternatives: ready.slice(1),
-      isExplicit: false,
-    };
-  }
-
-  const firstEligible = eligible[0];
-  if (firstEligible !== undefined) {
-    return {
-      status: "primary-offline",
-      primary: firstEligible,
-      alternatives: [],
-      isExplicit: false,
-    };
+  const clientPrimary =
+    input.clientPrimaryEnvironmentId !== null
+      ? eligible.find((candidate) => candidate.environmentId === input.clientPrimaryEnvironmentId)
+      : undefined;
+  const automaticPrimary = clientPrimary ?? eligible[0];
+  if (automaticPrimary !== undefined) {
+    return canStartChatOnEnvironment(automaticPrimary)
+      ? {
+          status: "ready",
+          primary: automaticPrimary,
+          alternatives: others(automaticPrimary.environmentId),
+          isExplicit: false,
+        }
+      : {
+          status: "primary-offline",
+          primary: automaticPrimary,
+          alternatives: ready,
+          isExplicit: false,
+        };
   }
 
   return { status: "none", primary: null, alternatives: [], isExplicit: false };

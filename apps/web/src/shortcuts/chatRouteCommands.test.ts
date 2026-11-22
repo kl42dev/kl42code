@@ -1,4 +1,9 @@
-import { DEFAULT_CLIENT_SETTINGS, EnvironmentId, ProjectId } from "@t3tools/contracts";
+import {
+  DEFAULT_CLIENT_SETTINGS,
+  DEFAULT_SERVER_SETTINGS,
+  EnvironmentId,
+  ProjectId,
+} from "@t3tools/contracts";
 import type { AnyRouter } from "@tanstack/react-router";
 import { describe, expect, it, vi } from "vite-plus/test";
 
@@ -7,8 +12,10 @@ import { DraftId, useComposerDraftStore } from "../composerDraftStore";
 import * as previewActions from "../components/preview/previewActionBus";
 import * as settings from "../hooks/useSettings";
 import * as storage from "../hooks/useLocalStorage";
+import * as scratchProject from "../hooks/useScratchProject";
 import * as threadActions from "../lib/chatThreadActions";
 import * as entities from "../state/entities";
+import * as environmentsState from "../state/environments";
 import * as projectsState from "../state/projects";
 import * as session from "../state/session";
 import { Atom } from "effect/reactivity";
@@ -74,6 +81,67 @@ describe("new thread commands", () => {
         projectId: scenario.count === 1 ? "active" : "idle",
       });
     }
+  });
+
+  it("routes chat.new and chat.newLocal through the Chat resolver while Chat is shown", () => {
+    const envPrimary = EnvironmentId.make("env-primary");
+    const envOther = EnvironmentId.make("env-other");
+    using _settings = vi.spyOn(settings, "getClientSettings").mockReturnValue({
+      ...DEFAULT_CLIENT_SETTINGS,
+      sidebarMode: "chat",
+      primaryChatEnvironmentId: envPrimary,
+    });
+    using _readEnvs = vi.spyOn(environmentsState, "readEnvironments").mockReturnValue([
+      {
+        environmentId: envPrimary,
+        label: "Primary",
+        connection: { phase: "offline", error: null, traceId: null },
+        serverConfig: null,
+      } as unknown as environmentsState.EnvironmentPresentation,
+      {
+        environmentId: envOther,
+        label: "Other",
+        connection: { phase: "connected", error: null, traceId: null },
+        serverConfig: {
+          scratchWorkspaceRoot: "/scratch",
+          settings: { ...DEFAULT_SERVER_SETTINGS, offerChat: true },
+          environment: { capabilities: { offerChatSetting: true } },
+        },
+      } as unknown as environmentsState.EnvironmentPresentation,
+    ]);
+    using openPicker = vi.spyOn(commandPalette, "openCommandPalette").mockImplementation(() => {});
+    using startLocal = vi.spyOn(threadActions, "startNewThreadFromContext").mockResolvedValue(true);
+    const startScratchThread = vi.fn().mockResolvedValue(undefined);
+    using _scratch = vi.spyOn(scratchProject, "createScratchProjectActions").mockReturnValue({
+      scratchWorkspaceRootFor: () => "/scratch",
+      scratchEnvironmentId: () => envOther,
+      openScratchProject: vi.fn(),
+      startScratchThread,
+    });
+    using register = vi.spyOn(dispatcher, "registerCommands").mockReturnValue(() => {});
+    const router = { state: { matches: [] } } as unknown as AnyRouter;
+    using stack = new DisposableStack();
+    stack.defer(installChatRouteCommands(router));
+    const commands = register.mock.calls[0]![0];
+    const event = {
+      preventDefault: vi.fn(),
+      stopPropagation: vi.fn(),
+    } as unknown as KeyboardEvent;
+
+    commands["chat.new"]!(event);
+    expect(openPicker).toHaveBeenCalledWith({ open: "new-chat" });
+    expect(startLocal).not.toHaveBeenCalled();
+    expect(startScratchThread).not.toHaveBeenCalled();
+
+    openPicker.mockClear();
+    commands["chat.newLocal"]!(event);
+    expect(openPicker).toHaveBeenCalledWith({ open: "new-chat" });
+    expect(startLocal).not.toHaveBeenCalled();
+    expect(startScratchThread).not.toHaveBeenCalled();
+
+    // Legacy "new without project" keeps its own target.
+    commands["chat.newWithoutProject"]!(event);
+    expect(startScratchThread).toHaveBeenCalledWith(envOther);
   });
 });
 
