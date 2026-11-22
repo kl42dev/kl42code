@@ -1639,7 +1639,6 @@ interface RegistryFixture {
     instanceId: string,
     input: { readonly cwd: string; readonly scanCwd?: string },
   ) => Effect.Effect<void> | undefined;
-  readonly onMachineRefresh?: (instanceId: string) => Effect.Effect<void> | undefined;
   readonly inventory?: (instanceId: string) => WorkspaceSkillInventory | undefined;
   readonly discovering: ReadonlyArray<string>;
   thread?: Pick<
@@ -1649,10 +1648,7 @@ interface RegistryFixture {
 }
 
 const registryFixture = (
-  input: Pick<
-    RegistryFixture,
-    "providers" | "discovering" | "onScan" | "onMachineRefresh" | "inventory" | "thread"
-  >,
+  input: Pick<RegistryFixture, "providers" | "discovering" | "onScan" | "inventory" | "thread">,
 ): RegistryFixture => ({ ...input, scans: [], machineRefreshes: [], instanceLists: 0 });
 
 // A held list is current until a test says otherwise; none held and no scan is `missing`.
@@ -1681,12 +1677,9 @@ const layerFixture = <E = never>(
         ServerSettings.layerTest({ activePromptsEnabled: true }),
         Layer.mock(ProviderRegistry)({
           getProviders: Effect.sync(() => fixture.providers),
-          refreshInstance: (id) =>
-            Effect.suspend(() => {
-              fixture.machineRefreshes.push(id);
-              return (fixture.onMachineRefresh?.(id) ?? Effect.void).pipe(
-                Effect.andThen(Effect.sync(() => fixture.providers)),
-              );
+          refreshMachineSkills: (id, refresh) =>
+            Effect.sync(() => {
+              if (refresh) fixture.machineRefreshes.push(id);
             }),
           refreshWorkspaceSnapshot: ({ instanceId: id, cwd, ...rest }) =>
             Effect.suspend(() => {
@@ -1944,34 +1937,128 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
 
   it.effect("reports failed and timed-out machine refreshes as stale, failed, or pending", () =>
     Effect.gen(function* () {
-      const fixture = registryFixture({
-        discovering: ["claudeAgent", "codex", "cursor", "opencode"],
-        providers: [
-          providerOf("claudeAgent", {}),
-          providerOf("codex", {
-            skills: [{ name: "held", path: "/home/.codex/skills/held/SKILL.md", enabled: true }],
-          }),
-          providerOf("cursor", {}),
-          providerOf("opencode", {}),
-        ],
-        onMachineRefresh: (id) => {
-          if (id === "codex" || id === "cursor") return Effect.die("probe failed");
-          if (id === "opencode") return Effect.never;
-          return undefined;
-        },
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-active-prompts-machine-" });
+      const held = { name: "held", path: path.join(root, "held.md"), enabled: true };
+      const old = { name: "old", path: path.join(root, "old.md"), enabled: true };
+      const fresh = { name: "fresh", path: path.join(root, "fresh.md"), enabled: true };
+      const started = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      let slowRefreshes = 0;
+      const instances = [
+        providerOf("claudeAgent", {}),
+        providerOf("codex", { skills: [held] }),
+        providerOf("cursor", {}),
+        providerOf("opencode", { skills: [old] }),
+      ].map((provider): ProviderInstance => {
+        const { instanceId, driver } = provider;
+        let snapshot = provider;
+        return {
+          instanceId,
+          driverKind: driver,
+          continuationIdentity: { driverKind: driver, continuationKey: instanceId },
+          displayName: undefined,
+          enabled: true,
+          snapshot: {
+            resolveMaintenance: () =>
+              Effect.succeed(
+                makeManualOnlyProviderMaintenanceCapabilities({
+                  provider: driver,
+                  packageName: null,
+                }),
+              ),
+            getSnapshot: Effect.sync(() => snapshot),
+            refresh: Effect.gen(function* () {
+              if (instanceId === "codex" || instanceId === "cursor")
+                yield* Effect.die("probe failed");
+              if (instanceId === "opencode") {
+                slowRefreshes++;
+                yield* Deferred.succeed(started, undefined);
+                yield* Deferred.await(release);
+                snapshot = { ...provider, skills: [fresh] };
+              }
+              return snapshot;
+            }),
+            streamChanges: Stream.empty,
+            applyUsageLimits: () => Effect.void,
+          },
+          snapshotForCwd: () => Effect.succeed(provider),
+          orchestrationAdapter: {} as ProviderInstance["orchestrationAdapter"],
+          textGeneration: {} as ProviderInstance["textGeneration"],
+        };
       });
+      const registryLayer = layerProviderRegistry.pipe(
+        Layer.provideMerge(
+          Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+            getInstance: (id) =>
+              Effect.succeed(instances.find((instance) => instance.instanceId === id)),
+            listInstances: Effect.succeed(instances),
+            listUnavailable: Effect.succeed([]),
+            subscribeChanges: Effect.flatMap(PubSub.unbounded<void>(), PubSub.subscribe),
+          }),
+        ),
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.mock(ProviderInstanceRegistryMutator.ProviderInstanceRegistryMutator)({}),
+            ServerConfig.layerTest(root, path.join(root, "t3-home")),
+            ModelManifest.layerTest,
+            ProviderLatestVersions.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      );
       yield* Effect.gen(function* () {
         const service = yield* ActivePrompts.ActivePrompts;
         const fiber = yield* Effect.forkChild(service.listSkills({ cwd: null, refresh: true }));
+        yield* Deferred.await(started);
         yield* TestClock.adjust("4 seconds");
         const catalog = yield* Fiber.join(fiber);
-        assert.deepEqual(catalog.instances, [
-          { instanceId: ProviderInstanceId.make("claudeAgent"), status: "ready" },
-          { instanceId: ProviderInstanceId.make("codex"), status: "stale" },
-          { instanceId: ProviderInstanceId.make("cursor"), status: "failed" },
-          { instanceId: ProviderInstanceId.make("opencode"), status: "pending" },
-        ]);
-      }).pipe(Effect.provide(layerFixture(fixture)));
+        assert.deepEqual(
+          Object.fromEntries(
+            catalog.instances.map(({ instanceId, status }) => [instanceId, status]),
+          ),
+          { claudeAgent: "ready", codex: "stale", cursor: "failed", opencode: "pending" },
+        );
+        assert.deepEqual(
+          catalog.skills.map((skill) => skill.name),
+          ["held", "old"],
+        );
+
+        const followUp = yield* Effect.forkChild(service.listSkills({ cwd: null }), {
+          startImmediately: true,
+        });
+        yield* TestClock.adjust("4 seconds");
+        assert.deepEqual(yield* Fiber.join(followUp), catalog);
+        assert.equal(slowRefreshes, 1);
+
+        const waiting = yield* Effect.forkChild(service.listSkills({ cwd: null }), {
+          startImmediately: true,
+        });
+        yield* Deferred.succeed(release, undefined);
+        const completed = yield* Fiber.join(waiting);
+        assert.equal(
+          completed.instances.find((instance) => instance.instanceId === "opencode")?.status,
+          "ready",
+        );
+        assert.deepEqual(
+          completed.skills.map((skill) => skill.name),
+          ["fresh", "held"],
+        );
+        assert.equal(slowRefreshes, 1);
+      }).pipe(
+        Effect.provide(
+          ActivePrompts.layer.pipe(
+            Layer.provide(registryLayer),
+            Layer.provide(
+              Layer.mergeAll(
+                ServerSettings.layerTest({ activePromptsEnabled: true }),
+                layerUnusedStores,
+              ),
+            ),
+          ),
+        ),
+      );
     }),
   );
 

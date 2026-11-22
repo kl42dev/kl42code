@@ -207,6 +207,7 @@ function makeRegistry(
       refresh: () => Ref.get(providersRef),
       refreshInstance: () => Ref.get(providersRef),
       workspaceSkillInventory: () => Effect.succeed({ outcome: "missing", snapshot: undefined }),
+      refreshMachineSkills: () => Effect.void,
       invalidateWorkspaceCatalogs: () => Effect.void,
       personalSkillReaders: () => Effect.succeed(new Set()),
       reloadSecretsAndRefresh: () => Ref.get(providersRef),

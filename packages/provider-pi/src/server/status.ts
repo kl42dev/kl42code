@@ -599,6 +599,7 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
       enabled: piSettings.enabled,
       checkedAt,
       models: fallbackModels,
+      skillsUnread: true,
       probe: {
         installed: true,
         version,
@@ -615,6 +616,7 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
       enabled: piSettings.enabled,
       checkedAt,
       models: fallbackModels,
+      skillsUnread: true,
       probe: {
         installed: true,
         version,

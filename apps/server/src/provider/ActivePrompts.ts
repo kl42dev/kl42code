@@ -42,12 +42,10 @@ import {
 } from "@t3tools/provider-core/server/activePrompts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
-import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
-import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -355,36 +353,28 @@ export const layer = Layer.effect(
       readonly discovers: boolean | undefined;
       readonly wait: Duration.Input;
       readonly refresh: boolean;
-      readonly machineRefresh?: "ready" | "pending" | "failed" | undefined;
     }): Effect.fn.Return<ActivePromptCatalogInstanceList<ServerProviderSkill>> {
       const { provider, cwd } = input;
       const machine = (skills: ReadonlyArray<ServerProviderSkill>) =>
         skills.length === 0 && input.discovers === false ? "unsupported" : "ready";
       if (cwd === null) {
-        if (input.machineRefresh === "pending") {
-          return {
-            instanceId: provider.instanceId,
-            status: "pending",
-            skills: provider.skills,
-          };
-        }
-        if (input.machineRefresh === "failed") {
-          return {
-            instanceId: provider.instanceId,
-            status: provider.skills.length > 0 ? "stale" : "failed",
-            skills: provider.skills,
-          };
-        }
         if (Option.isSome(providerRegistry)) {
           const inventory = yield* providerRegistry.value.workspaceSkillInventory({
             instanceId: provider.instanceId,
             cwd: null,
           });
-          if (inventory.outcome === "stale" || inventory.outcome === "failed") {
+          if (inventory.outcome !== "unsupported") {
+            const skills = inventory.machineSkills ?? provider.skills;
+            const status =
+              inventory.outcome === "scanning"
+                ? "pending"
+                : inventory.outcome === "stale" || inventory.outcome === "failed"
+                  ? inventory.outcome
+                  : machine(skills);
             return {
               instanceId: provider.instanceId,
-              status: inventory.outcome,
-              skills: provider.skills,
+              status,
+              skills,
             };
           }
         }
@@ -465,28 +455,13 @@ export const layer = Layer.effect(
       const refresh = input.refresh === true;
       const enabled = (providers: ReadonlyArray<ServerProvider>) =>
         providers.filter((provider) => provider.enabled);
-      const machineRefreshOutcome = new Map<ProviderInstanceId, "ready" | "pending" | "failed">();
-      if (refresh && cwd === null) {
-        // Each machine list once; a slow one keeps refreshing in the registry.
+      if (cwd === null) {
         yield* Effect.forEach(
           enabled(yield* registry.getProviders),
           (provider) =>
-            registry.refreshInstance(provider.instanceId).pipe(
-              Effect.timeoutOption(input.wait),
-              Effect.exit,
-              Effect.flatMap((exit) => {
-                if (Exit.isFailure(exit)) {
-                  if (Cause.hasInterruptsOnly(exit.cause)) return Effect.interrupt;
-                  machineRefreshOutcome.set(provider.instanceId, "failed");
-                  return Effect.void;
-                }
-                machineRefreshOutcome.set(
-                  provider.instanceId,
-                  Option.isSome(exit.value) ? "ready" : "pending",
-                );
-                return Effect.void;
-              }),
-            ),
+            registry
+              .refreshMachineSkills(provider.instanceId, refresh)
+              .pipe(Effect.timeoutOption(input.wait)),
           { concurrency: 4, discard: true },
         );
       }
@@ -503,7 +478,6 @@ export const layer = Layer.effect(
             discovers: discovering?.has(provider.instanceId),
             wait: input.wait,
             refresh,
-            machineRefresh: machineRefreshOutcome.get(provider.instanceId),
           }),
         { concurrency: "unbounded" },
       );

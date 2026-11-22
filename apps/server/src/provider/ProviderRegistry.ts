@@ -49,6 +49,7 @@ import type {
   ProviderInstance,
   ProviderWorkspaceSnapshot,
 } from "@t3tools/provider-core/server/driver";
+import type { ProviderSnapshot } from "@t3tools/provider-core/server/snapshot";
 import {
   makeManualOnlyProviderMaintenanceCapabilities,
   type ProviderMaintenanceCapabilities,
@@ -68,6 +69,7 @@ export type WorkspaceSkillInventory =
   | {
       readonly outcome: "current" | "stale" | "scanning" | "failed" | "missing";
       readonly snapshot: ServerProviderWorkspaceSnapshot | undefined;
+      readonly machineSkills?: ServerProvider["skills"];
     };
 
 export class ProviderRegistry extends Context.Service<
@@ -83,6 +85,12 @@ export class ProviderRegistry extends Context.Service<
     readonly refreshInstance: (
       instanceId: ProviderInstanceId,
     ) => Effect.Effect<ReadonlyArray<ServerProvider>>;
+
+    /** Starts or joins a machine skill refresh. A plain read only joins work already running. */
+    readonly refreshMachineSkills: (
+      instanceId: ProviderInstanceId,
+      refresh: boolean,
+    ) => Effect.Effect<void>;
 
     /** Re-reads secret-backed environments first, so a fixed secret applies without a restart. */
     readonly reloadSecretsAndRefresh: (
@@ -174,7 +182,7 @@ export class ProviderRegistry extends Context.Service<
 
 const loadProviders = (
   providerSources: ReadonlyArray<ProviderSnapshotSource>,
-): Effect.Effect<ReadonlyArray<ServerProvider>> =>
+): Effect.Effect<ReadonlyArray<ProviderSnapshot>> =>
   Effect.forEach(
     providerSources,
     (providerSource) =>
@@ -466,10 +474,10 @@ const haveProvidersChanged = (
   nextProviders: ReadonlyArray<ServerProvider>,
 ): boolean => !Equal.equals(previousProviders, nextProviders);
 
-const correlateSnapshotWithSource = (
+const correlateSnapshotWithSource = <A extends ServerProvider>(
   source: ProviderSnapshotSource,
-  snapshot: ServerProvider,
-): Effect.Effect<ServerProvider> => {
+  snapshot: A,
+): Effect.Effect<A> => {
   if (snapshot.instanceId !== source.instanceId) {
     return Effect.die(
       new Error(
@@ -490,6 +498,9 @@ const correlateSnapshotWithSource = (
 const snapshotInstanceKey = (provider: ServerProvider): ProviderInstanceId => {
   return provider.instanceId;
 };
+
+const withoutSkillReadStatus = ({ skillsUnread: _skillsUnread, ...provider }: ProviderSnapshot) =>
+  provider;
 
 // Rebuilt instances have new PubSubs; capture their fresh closures instead of a closed source.
 const buildSnapshotSource = (instance: ProviderInstance): ProviderSnapshotSource => ({
@@ -528,7 +539,7 @@ export const layer = Layer.effect(
       if (provider === undefined || source === undefined) {
         continue;
       }
-      fallbackByInstance.set(source.instanceId, provider);
+      fallbackByInstance.set(source.instanceId, withoutSkillReadStatus(provider));
     }
     // Read after the snapshots: a snapshot read as awaiting is the pre-check placeholder.
     const awaitingBootInstances = new Set<ProviderInstance>();
@@ -601,11 +612,13 @@ export const layer = Layer.effect(
     const workspaceRefreshesRef = yield* Ref.make<
       ReadonlyMap<ProviderInstance, ReadonlyMap<string, Deferred.Deferred<void>>>
     >(new Map());
-    // Folders (or machine lists, keyed by null) whose last scan failed; a later published scan clears its entry.
+    // Machine refreshes and their failures belong to the current driver object, even across a rebuild.
+    const machineRefreshes = new WeakMap<ProviderInstance, Deferred.Deferred<void>>();
+    const machineSkillFailures = new WeakSet<ProviderInstance>();
     const workspaceScanFailuresRef = yield* Ref.make<ReadonlySet<string>>(new Set());
-    const scanFailureKey = (instanceId: ProviderInstanceId, cwd: string | null) =>
+    const scanFailureKey = (instanceId: ProviderInstanceId, cwd: string) =>
       JSON.stringify([instanceId, cwd]);
-    const setScanFailure = (instanceId: ProviderInstanceId, cwd: string | null, failed: boolean) =>
+    const setScanFailure = (instanceId: ProviderInstanceId, cwd: string, failed: boolean) =>
       Ref.update(workspaceScanFailuresRef, (failures) => {
         const key = scanFailureKey(instanceId, cwd);
         if (failures.has(key) === failed) return failures;
@@ -672,6 +685,7 @@ export const layer = Layer.effect(
         readonly publish?: boolean;
         readonly persist?: boolean;
         readonly replace?: boolean;
+        readonly machineSkills?: { readonly instance: ProviderInstance; readonly unread: boolean };
       },
     ) {
       const manifest = yield* manifestService.current;
@@ -692,12 +706,16 @@ export const layer = Layer.effect(
 
           for (const provider of nextProvidersWithUpdateState) {
             const key = snapshotInstanceKey(provider);
+            const previous = mergedProviders.get(key);
+            const skillRead = options?.machineSkills;
+            if (skillRead?.unread) machineSkillFailures.add(skillRead.instance);
+            else if (skillRead) machineSkillFailures.delete(skillRead.instance);
+            const next =
+              skillRead?.unread && previous ? { ...provider, skills: previous.skills } : provider;
             updatedKeys.add(key);
             mergedProviders.set(
               key,
-              options?.replace === true
-                ? provider
-                : mergeProviderSnapshot(mergedProviders.get(key), provider),
+              options?.replace === true ? next : mergeProviderSnapshot(previous, next),
             );
           }
 
@@ -741,11 +759,14 @@ export const layer = Layer.effect(
       }
     });
     const syncProvider = Effect.fn("syncProvider")(function* (
-      provider: ServerProvider,
+      instance: ProviderInstance,
+      snapshot: ProviderSnapshot,
       options?: {
         readonly publish?: boolean;
       },
     ) {
+      if (!(yield* isCurrentInstance(instance))) return yield* Ref.get(providersRef);
+      const provider = withoutSkillReadStatus(snapshot);
       // Latest-version status cannot resolve a failed recommended-version install.
       if (provider.versionAdvisory?.status === "current") {
         yield* Ref.update(maintenanceActionStatesRef, (previous) => {
@@ -761,7 +782,15 @@ export const layer = Layer.effect(
           return next;
         });
       }
-      const providers = yield* upsertProviders([provider], options);
+      const unread =
+        snapshot.skillsUnread === true ||
+        (instance.snapshotForCwd !== undefined &&
+          provider.status === "error" &&
+          provider.skills.length === 0);
+      const providers = yield* upsertProviders([provider], {
+        ...options,
+        machineSkills: { instance, unread },
+      });
       yield* refreshCompatibility;
       return providers;
     });
@@ -816,13 +845,12 @@ export const layer = Layer.effect(
       }
       if (probe._tag === "Failure") {
         if (!Cause.hasInterruptsOnly(probe.cause)) {
-          yield* setScanFailure(instance.instanceId, null, true);
+          machineSkillFailures.add(instance);
         }
         return yield* Effect.failCause(probe.cause);
       }
-      yield* setScanFailure(instance.instanceId, null, false);
       return yield* correlateSnapshotWithSource(providerSource, probe.value).pipe(
-        Effect.flatMap(syncProvider),
+        Effect.flatMap((snapshot) => syncProvider(instance, snapshot)),
       );
     });
 
@@ -905,16 +933,19 @@ export const layer = Layer.effect(
       return yield* refreshInstance(defaultInstanceIdForDriver(provider));
     });
 
-    const refreshInstance = Effect.fn("refreshInstance")(function* (
+    const instanceToRefresh = Effect.fn("ProviderRegistry.instanceToRefresh")(function* (
       instanceId: ProviderInstanceId,
     ) {
       yield* refreshHostPath;
       yield* syncLiveSourcesAndContinue;
-      const instance = (yield* Ref.get(liveSubsRef)).get(instanceId);
-      if (!instance) {
-        return yield* Ref.get(providersRef);
-      }
-      return yield* refreshOneSource(instance);
+      return (yield* Ref.get(liveSubsRef)).get(instanceId);
+    });
+
+    const refreshInstance = Effect.fn("refreshInstance")(function* (
+      instanceId: ProviderInstanceId,
+    ) {
+      const instance = yield* instanceToRefresh(instanceId);
+      return yield* instance ? refreshOneSource(instance) : Ref.get(providersRef);
     });
 
     const reloadSecretsAndRefresh = Effect.fn("reloadSecretsAndRefresh")(function* (
@@ -1090,7 +1121,9 @@ export const layer = Layer.effect(
         for (const [, instance] of newlyAdded) {
           const source = buildSnapshotSource(instance);
           yield* Stream.runForEach(source.streamChanges, (provider) =>
-            correlateSnapshotWithSource(source, provider).pipe(Effect.flatMap(syncProvider)),
+            correlateSnapshotWithSource(source, provider).pipe(
+              Effect.flatMap((snapshot) => syncProvider(instance, snapshot)),
+            ),
           ).pipe(Effect.forkScoped);
           if (instance.workspaceRescans) {
             yield* Stream.runForEach(instance.workspaceRescans, (cwd) =>
@@ -1114,7 +1147,7 @@ export const layer = Layer.effect(
                 return yield* refreshCompatibility;
               }
               yield* correlateSnapshotWithSource(source, provider).pipe(
-                Effect.flatMap(syncProvider),
+                Effect.flatMap((snapshot) => syncProvider(instance, snapshot)),
               );
             }).pipe(Effect.ignoreCause({ log: true })),
           { concurrency: "unbounded", discard: true },
@@ -1170,9 +1203,15 @@ export const layer = Layer.effect(
       Scope.provide(serviceScope),
     );
 
-    yield* upsertProviders(
-      fallbackProviders.filter((_, index) => !awaitingBootInstances.has(bootInstances[index]!)),
-      { publish: false },
+    yield* Effect.forEach(
+      bootInstances,
+      (instance, index) => {
+        const snapshot = fallbackProviders[index];
+        return snapshot === undefined || awaitingBootInstances.has(instance)
+          ? Effect.void
+          : syncProvider(instance, snapshot, { publish: false });
+      },
+      { discard: true },
     );
     const instanceChanges = yield* instanceRegistry.subscribeChanges;
     yield* syncLiveSources;
@@ -1191,6 +1230,36 @@ export const layer = Layer.effect(
         cause: Cause.pretty(cause),
       });
       return yield* Ref.get(providersRef);
+    });
+
+    const refreshMachineSkills = Effect.fn("ProviderRegistry.refreshMachineSkills")(function* (
+      instanceId: ProviderInstanceId,
+      refresh: boolean,
+    ) {
+      const instance = yield* refresh
+        ? instanceToRefresh(instanceId)
+        : instanceRegistry.getInstance(instanceId);
+      if (!instance) return;
+      yield* Effect.uninterruptibleMask((restore) =>
+        Effect.gen(function* () {
+          let completion = machineRefreshes.get(instance);
+          if (completion === undefined && refresh) {
+            const claim = Deferred.makeUnsafe<void>();
+            completion = claim;
+            machineRefreshes.set(instance, claim);
+            const finish = Effect.sync(() => machineRefreshes.delete(instance)).pipe(
+              Effect.andThen(Deferred.succeed(claim, undefined)),
+            );
+            yield* refreshOneSource(instance).pipe(
+              Effect.catchCause(recoverRefreshFailure),
+              Effect.interruptible,
+              Effect.ensuring(finish),
+              Effect.forkIn(serviceScope, { startImmediately: true }),
+            );
+          }
+          if (completion !== undefined) yield* restore(Deferred.await(completion));
+        }),
+      );
     });
 
     const updateProviders = (
@@ -1411,22 +1480,21 @@ export const layer = Layer.effect(
       }): Effect.fn.Return<WorkspaceSkillInventory> {
         const instance = yield* instanceRegistry.getInstance(input.instanceId);
         if (input.cwd === null) {
-          const provider = (yield* Ref.get(providersRef)).find(
+          const provider = Ref.getUnsafe(providersRef).find(
             (candidate) => candidate.instanceId === input.instanceId,
           );
-          const failed = (yield* Ref.get(workspaceScanFailuresRef)).has(
-            scanFailureKey(input.instanceId, null),
-          );
-          if (failed) {
-            return {
-              outcome: (provider?.skills.length ?? 0) > 0 ? "stale" : "failed",
-              snapshot: undefined,
-            };
+          const machineSkills = provider?.skills ?? [];
+          const inventory = { snapshot: undefined, machineSkills };
+          if (instance && machineRefreshes.has(instance)) {
+            return { ...inventory, outcome: "scanning" };
           }
-          if (instance?.snapshotForCwd === undefined && (provider?.skills.length ?? 0) === 0) {
+          if (instance && machineSkillFailures.has(instance)) {
+            return { ...inventory, outcome: machineSkills.length > 0 ? "stale" : "failed" };
+          }
+          if (instance?.snapshotForCwd === undefined && machineSkills.length === 0) {
             return { outcome: "unsupported" };
           }
-          return { outcome: "current", snapshot: undefined };
+          return { ...inventory, outcome: "current" };
         }
         if (instance?.snapshotForCwd === undefined) return { outcome: "unsupported" };
         // Claims first: a scan publishes before it releases its claim.
@@ -1539,6 +1607,7 @@ export const layer = Layer.effect(
         refresh(provider).pipe(Effect.catchCause(recoverRefreshFailure)),
       refreshInstance: (instanceId: ProviderInstanceId) =>
         refreshInstance(instanceId).pipe(Effect.catchCause(recoverRefreshFailure)),
+      refreshMachineSkills,
       reloadSecretsAndRefresh: (instanceId?: ProviderInstanceId) =>
         reloadSecretsAndRefresh(instanceId).pipe(Effect.catchCause(recoverRefreshFailure)),
       applySecretAndRefresh: (reference: SecretReference, value: string) =>

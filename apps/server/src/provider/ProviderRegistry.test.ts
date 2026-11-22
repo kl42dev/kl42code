@@ -3087,6 +3087,7 @@ it.layer(
       "tells current, stale, failed and running skill lists apart and rereads one instance alone",
       () =>
         Effect.gen(function* () {
+          const machineChanges = yield* PubSub.unbounded<ServerProvider>();
           const makeInstance = (
             id: string,
             scan: (cwd: string) => Effect.Effect<string>,
@@ -3132,7 +3133,7 @@ it.layer(
                       ),
                     )
                   : Effect.succeed(provider),
-                streamChanges: Stream.empty,
+                streamChanges: id === "codex" ? Stream.fromPubSub(machineChanges) : Stream.empty,
                 applyUsageLimits: () => Effect.void,
               },
               snapshotForCwd: (directory) =>
@@ -3148,7 +3149,7 @@ it.layer(
             return instance;
           };
           let mode: "ok" | "fail" | "hang" = "fail";
-          let machineMode: "ok" | "fail" = "ok";
+          let machineMode: "ok" | "fail" | "error" | "skills-unread" = "ok";
           let machineSkills: ReadonlyArray<ServerProvider["skills"][number]> = [];
           let codexScans = 0;
           const scanStarted = yield* Deferred.make<void>();
@@ -3168,23 +3169,28 @@ it.layer(
                 return Effect.succeed(`skill-${codexScans}`);
               }),
             (base) =>
-              Effect.suspend(() =>
-                machineMode === "fail"
-                  ? Effect.die("machine refresh failed")
-                  : Effect.succeed({ ...base, skills: machineSkills }),
-              ),
+              Effect.suspend(() => {
+                if (machineMode === "fail") return Effect.die("machine refresh failed");
+                if (machineMode === "error")
+                  return Effect.succeed({ ...base, status: "error", skills: [] });
+                if (machineMode === "skills-unread") {
+                  return Effect.succeed({ ...base, skills: [], skillsUnread: true });
+                }
+                return Effect.succeed({ ...base, skills: machineSkills });
+              }),
           );
           const cursor = makeInstance("cursor", () => Effect.succeed("cursor-skill"));
-          const instances = [codex, cursor];
+          let instances = [codex, cursor];
+          const instanceChanges = yield* PubSub.unbounded<void>();
           const layerInstanceRegistry = Layer.succeed(
             ProviderInstanceRegistry.ProviderInstanceRegistry,
             {
               getInstance: (requestedId) =>
                 Effect.succeed(instances.find((instance) => instance.instanceId === requestedId)),
-              listInstances: Effect.succeed(instances),
+              listInstances: Effect.sync(() => instances),
               listUnavailable: Effect.succeed([]),
               streamChanges: Stream.empty,
-              subscribeChanges: Effect.flatMap(PubSub.unbounded<void>(), PubSub.subscribe),
+              subscribeChanges: PubSub.subscribe(instanceChanges),
             },
           );
           const scope = yield* Scope.make();
@@ -3278,6 +3284,66 @@ it.layer(
             machineMode = "ok";
             yield* registry.refreshInstance(codex.instanceId);
             assert.equal((yield* registry.workspaceSkillInventory(machineAt)).outcome, "current");
+
+            const good = yield* codex.snapshot.getSnapshot;
+            const results = [];
+            for (const failure of ["skills-unread", "error"] as const) {
+              machineMode = failure;
+              const providers = yield* registry.refreshInstance(codex.instanceId);
+              results.push({
+                outcome: (yield* registry.workspaceSkillInventory(machineAt)).outcome,
+                skills: providers.find((provider) => provider.instanceId === codex.instanceId)
+                  ?.skills,
+              });
+            }
+
+            const later = { ...good, skills: [{ ...machineSkills[0]!, name: "published" }] };
+            const publishedMachine = yield* Effect.forkChild(
+              registry.streamChanges.pipe(
+                Stream.filter((providers) =>
+                  providers.some((provider) => provider.skills[0]?.name === "published"),
+                ),
+                Stream.runHead,
+              ),
+              { startImmediately: true },
+            );
+            yield* PubSub.publish(machineChanges, later);
+            yield* Fiber.join(publishedMachine);
+            const afterPublication = (yield* registry.workspaceSkillInventory(machineAt)).outcome;
+
+            machineMode = "fail";
+            yield* registry.refreshInstance(codex.instanceId);
+            const replacement = {
+              ...codex,
+              snapshot: { ...codex.snapshot, getSnapshot: Effect.succeed(good) },
+            };
+            const rebuilt = yield* Effect.forkChild(
+              registry.streamChanges.pipe(
+                Stream.filter((providers) =>
+                  providers.some((provider) => provider.skills[0]?.name === "machine"),
+                ),
+                Stream.runHead,
+              ),
+              { startImmediately: true },
+            );
+            instances = [replacement, cursor];
+            yield* PubSub.publish(instanceChanges, undefined);
+            yield* Fiber.join(rebuilt);
+            assert.deepEqual(
+              {
+                results,
+                afterPublication,
+                afterRebuild: (yield* registry.workspaceSkillInventory(machineAt)).outcome,
+              },
+              {
+                results: [
+                  { outcome: "stale", skills: machineSkills },
+                  { outcome: "stale", skills: machineSkills },
+                ],
+                afterPublication: "current",
+                afterRebuild: "current",
+              },
+            );
           }).pipe(Effect.provide(runtimeServices));
         }),
     );

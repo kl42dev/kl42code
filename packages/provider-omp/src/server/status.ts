@@ -449,6 +449,7 @@ export const checkOmpProviderStatus = Effect.fn("checkOmpProviderStatus")(functi
       enabled: ompSettings.enabled,
       checkedAt,
       models: fallbackModels,
+      skillsUnread: true,
       probe: {
         installed: true,
         version,
