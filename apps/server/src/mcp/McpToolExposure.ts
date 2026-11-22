@@ -42,32 +42,11 @@ const isToolEnabled = (
   );
 };
 
-/** Shared by `tools/list`, `tools/call`, and `tool_search` so visibility cannot drift. */
-export const isToolVisible = (options: {
-  readonly method: "tools/list" | "tools/call" | "tool_search";
-  readonly tool: {
-    readonly name: string;
-    readonly annotations: Context.Context<never>;
-  };
-  readonly requestContext?: ClientProfileContext | undefined;
-  readonly deferred?: boolean | undefined;
-  readonly providerSessionId?: string | undefined;
-  readonly isListed?: ((providerSessionId: string, tool: string) => boolean) | undefined;
-}): boolean => {
-  if (!isToolEnabled(options.tool.annotations, options.requestContext)) {
-    return false;
-  }
-  if (options.method === "tools/call") {
-    return true;
-  }
-  if (options.method === "tool_search") {
-    return options.tool.name !== TOOL_SEARCH;
-  }
-  if (options.deferred !== true || options.providerSessionId === undefined) {
-    return options.tool.name !== TOOL_SEARCH;
-  }
-  return options.isListed?.(options.providerSessionId, options.tool.name) ?? false;
-};
+/** The MCP library applies `EnabledWhen` to `tools/list` and `tools/call`; search reads the same annotation. */
+const isSearchable = (
+  tool: { readonly name: string; readonly annotations: Context.Context<never> },
+  requestContext?: ClientProfileContext,
+): boolean => tool.name !== TOOL_SEARCH && isToolEnabled(tool.annotations, requestContext);
 
 export class McpToolExposure extends Context.Service<
   McpToolExposure,
@@ -122,13 +101,7 @@ export const make = (
         .split(/[^a-z0-9_]+/u)
         .filter(Boolean);
       const found = tools()
-        .filter((tool) =>
-          isToolVisible({
-            method: "tool_search",
-            tool,
-            requestContext,
-          }),
-        )
+        .filter((tool) => isSearchable(tool, requestContext))
         .map((tool) => ({
           tool: { name: tool.name, description: tool.description },
           score: score(tool, terms),
