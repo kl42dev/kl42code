@@ -122,6 +122,17 @@ const registrySnapshot = (sql: PgClient.PgClient, teamNamespace: string) =>
 const journal = (sql: PgClient.PgClient) =>
   sql`SELECT * FROM drizzle.__drizzle_migrations ORDER BY id`;
 
+const seedAdminSession = Effect.fn("TeamsUpgradeFixture.seedAdminSession")(function* (
+  sql: PgClient.PgClient,
+) {
+  const token = Redacted.make("a".repeat(43));
+  yield* sql`
+    INSERT INTO ws_connect_sessions (token_digest, user_id, expires_at)
+    VALUES (encode(sha256(convert_to(${Redacted.value(token)}, 'UTF8')), 'hex'), ${admin}, '2100-01-01T00:00:00Z')
+  `;
+  return token;
+});
+
 describe("self-hosted teams migration", () => {
   it.effect("disables the statement timeout only while applying the migration", () =>
     Effect.gen(function* () {
@@ -151,11 +162,7 @@ describe("self-hosted teams migration", () => {
   it.effect("preserves the legacy team, every host and grant, and every Library row", () =>
     Effect.gen(function* () {
       const sql = yield* seedBaseline();
-      const token = Redacted.make("a".repeat(43));
-      yield* sql`
-        INSERT INTO ws_connect_sessions (token_digest, user_id, expires_at)
-        VALUES (encode(sha256(convert_to(${Redacted.value(token)}, 'UTF8')), 'hex'), ${admin}, '2100-01-01T00:00:00Z')
-      `;
+      const token = yield* seedAdminSession(sql);
       const beforeRegistry = yield* registrySnapshot(sql, oldNamespace);
       const beforeEnrollments =
         yield* sql`SELECT to_jsonb(e) AS row FROM ws_team_host_enrollments e ORDER BY enrollment_id`;
@@ -235,6 +242,28 @@ describe("self-hosted teams migration", () => {
       ).toEqual([{ team_id: teamId, role: "member", legacy_team_join_on_enable: false }]);
       yield* auth.setUserStatus(token, disabled, false);
       yield* sql`DELETE FROM ws_connect_team_members WHERE user_id = ${disabled}`;
+      yield* auth.setUserStatus(token, disabled, true);
+      expect(yield* sql`SELECT 1 FROM ws_connect_team_members WHERE user_id = ${disabled}`).toEqual(
+        [],
+      );
+    }).pipe(Effect.provide(layerTestDatabase)),
+  );
+
+  it.effect("consumes the migrated membership carry-over when enabling during an archive", () =>
+    Effect.gen(function* () {
+      const sql = yield* seedBaseline();
+      const token = yield* seedAdminSession(sql);
+      yield* Database.migrate;
+      const auth = yield* LocalAuth.LocalAuth.pipe(Effect.provide(LocalAuth.layer));
+
+      yield* sql`UPDATE ws_connect_teams SET archived_at = statement_timestamp() WHERE id = ${teamId}`;
+      yield* auth.setUserStatus(token, disabled, true);
+      expect(
+        yield* sql`SELECT enabled, legacy_team_join_on_enable FROM ws_connect_users WHERE user_id = ${disabled}`,
+      ).toEqual([{ enabled: true, legacy_team_join_on_enable: false }]);
+
+      yield* sql`UPDATE ws_connect_teams SET archived_at = NULL WHERE id = ${teamId}`;
+      yield* auth.setUserStatus(token, disabled, false);
       yield* auth.setUserStatus(token, disabled, true);
       expect(yield* sql`SELECT 1 FROM ws_connect_team_members WHERE user_id = ${disabled}`).toEqual(
         [],

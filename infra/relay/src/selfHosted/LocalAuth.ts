@@ -497,10 +497,11 @@ const make = Effect.gen(function* () {
       admin,
       Effect.gen(function* () {
         const account = yield* lockMember(id);
-        const joined = enable && account.legacyTeamJoinOnEnable && (yield* joinLegacyTeam(account));
+        const consumeLegacyJoin = enable && account.legacyTeamJoinOnEnable;
+        if (consumeLegacyJoin) yield* joinLegacyTeam(account);
         yield* db
           .update(wsConnectUsers)
-          .set({ enabled: enable, ...(joined ? { legacyTeamJoinOnEnable: false } : {}) })
+          .set({ enabled: enable, ...(consumeLegacyJoin ? { legacyTeamJoinOnEnable: false } : {}) })
           .where(eq(wsConnectUsers.userId, id));
         if (!enable) yield* revokeSessions(id);
         return { ...accountView(account), enabled: enable };
