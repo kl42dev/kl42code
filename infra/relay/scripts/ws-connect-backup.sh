@@ -14,6 +14,7 @@ Backup also requires WS_CONNECT_TEAM_HOST_ISSUER. Verify works without database 
 Use an age recipient file for unattended backups and the matching identity file for recovery.
 Passphrase mode requires expect and an owner-only regular file containing one passphrase line
 of up to 512 bytes.
+Put all options before -- when passing an archive name that starts with a dash.
 
 Stop the relay before restoring into an empty database and keep it stopped until restore succeeds.
 --force permits replacing an existing signing key.
@@ -47,41 +48,46 @@ identity_file=
 passphrase_file=
 force=false
 purge=false
+parse_options=true
 while (( $# > 0 )); do
-  case "$1" in
-    -h|--help) usage; exit 0 ;;
-    --recipient-file|--identity-file|--passphrase-file|--output-dir)
-      [[ $# -ge 2 && -n "$2" ]] || die "Missing file or directory argument."
-      value=$(absolute_path "$2")
-      case "$1" in
-        --recipient-file)
-          [[ "$operation" == backup ]] || die "--recipient-file is for backup."
-          recipient_file=$value
-          ;;
-        --identity-file)
-          [[ "$operation" != backup ]] || die "--identity-file is for verify or restore."
-          identity_file=$value
-          ;;
-        --passphrase-file) passphrase_file=$value ;;
-        --output-dir)
-          [[ "$operation" == backup ]] || die "--output-dir is for backup."
-          output_dir=$value
-          ;;
-      esac
-      shift 2
-      ;;
-    --force|--purge-sessions)
-      [[ "$operation" == restore ]] || die "$1 is for restore."
-      if [[ "$1" == --force ]]; then force=true; else purge=true; fi
-      shift
-      ;;
-    -*) die "Unknown option. See --help." ;;
-    *)
-      [[ "$operation" != backup && -z "$archive" ]] || die "Unexpected archive argument. See --help."
-      archive=$(absolute_path "$1")
-      shift
-      ;;
-  esac
+  if [[ "$parse_options" == true ]]; then
+    case "$1" in
+      --) parse_options=false; shift; continue ;;
+      -h|--help) usage; exit 0 ;;
+      --recipient-file|--identity-file|--passphrase-file|--output-dir)
+        [[ $# -ge 2 && -n "$2" && "$2" != -* ]] ||
+          die "Missing file or directory argument for $1."
+        value=$(absolute_path "$2")
+        case "$1" in
+          --recipient-file)
+            [[ "$operation" == backup ]] || die "--recipient-file is for backup."
+            recipient_file=$value
+            ;;
+          --identity-file)
+            [[ "$operation" != backup ]] || die "--identity-file is for verify or restore."
+            identity_file=$value
+            ;;
+          --passphrase-file) passphrase_file=$value ;;
+          --output-dir)
+            [[ "$operation" == backup ]] || die "--output-dir is for backup."
+            output_dir=$value
+            ;;
+        esac
+        shift 2
+        continue
+        ;;
+      --force|--purge-sessions)
+        [[ "$operation" == restore ]] || die "$1 is for restore."
+        if [[ "$1" == --force ]]; then force=true; else purge=true; fi
+        shift
+        continue
+        ;;
+      -*) die "Unknown option. See --help." ;;
+    esac
+  fi
+  [[ "$operation" != backup && -z "$archive" ]] || die "Unexpected archive argument. See --help."
+  archive=$(absolute_path "$1")
+  shift
 done
 
 age_key_file=$recipient_file
@@ -137,7 +143,10 @@ trap cleanup EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
-work=$(mktemp -d "${TMPDIR:-/tmp}/ws-connect-backup.XXXXXXXX")
+tmp_root=${TMPDIR:-/tmp}
+[[ "$tmp_root" != -* ]] || die "TMPDIR must not start with a dash."
+tmp_root=$(absolute_path "$tmp_root")
+work=$(mktemp -d "$tmp_root/ws-connect-backup.XXXXXXXX")
 
 age_with_passphrase() {
   backup_helper read-passphrase "$passphrase_file" |
@@ -152,7 +161,7 @@ if {$passphrase eq ""} {exit 1}
 
 set stty_init "-echo"
 set flag $env(WS_CONNECT_BACKUP_AGE_FLAG)
-spawn -noecho age $flag --output $env(WS_CONNECT_BACKUP_AGE_OUTPUT) $env(WS_CONNECT_BACKUP_AGE_INPUT)
+spawn -noecho age $flag --output $env(WS_CONNECT_BACKUP_AGE_OUTPUT) -- $env(WS_CONNECT_BACKUP_AGE_INPUT)
 set prompts [expr {$flag eq "--passphrase" ? 2 : 1}]
 set timeout 30
 for {set i 0} {$i < $prompts} {incr i} {
@@ -176,7 +185,7 @@ pack_archive() {
 
 encrypt_with_passphrase() {
   local stream="$work/archive-stream" tar_status=0
-  mkfifo "$stream"
+  mkfifo -- "$stream"
   pack_archive "$stream" &
   tar_pid=$!
   age_with_passphrase --passphrase "$stream" "$1" ||
@@ -192,7 +201,7 @@ decrypt_and_check_members() {
     age_with_passphrase --decrypt "$archive" "$payload" ||
       die "Could not decrypt the archive. Check the backup and the owner-only passphrase file."
   else
-    age --decrypt --identity "$identity_file" --output "$payload" "$archive" 2>/dev/null ||
+    age --decrypt --identity "$identity_file" --output "$payload" -- "$archive" 2>/dev/null ||
       die "Could not decrypt the archive with the age identity file."
   fi
 
@@ -204,7 +213,7 @@ decrypt_and_check_members() {
   COPYFILE_DISABLE=1 tar -xzf "$payload" --no-same-owner --no-same-permissions --no-acls --no-xattrs \
     -C "$work" -- manifest.json database.pgdump signing-key.pem config.env 2>/dev/null ||
     die "Could not extract the verified archive members."
-  chmod 600 "$work/manifest.json" "$work/database.pgdump" "$work/signing-key.pem" "$work/config.env"
+  chmod -- 600 "$work/manifest.json" "$work/database.pgdump" "$work/signing-key.pem" "$work/config.env"
   rm -- "$payload"
 }
 
@@ -220,7 +229,7 @@ case "$operation" in
       pack_archive - | age --recipients-file "$recipient_file" --output "$encrypted" 2>/dev/null ||
         die "Could not encrypt the archive with the age recipient file."
     fi
-    chmod 600 "$encrypted"
+    chmod -- 600 "$encrypted"
     archive="$output_dir/ws-connect-$(date -u +%Y%m%dT%H%M%SZ).tar.gz.age"
     backup_helper publish "$encrypted" "$archive"
     printf '%s\n' "$archive"

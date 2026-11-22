@@ -25,39 +25,43 @@ function makeKey(path: string) {
   return key.publicKey.export({ format: "jwk" });
 }
 
+function makeBackupMembers(directory: string) {
+  const publicKey = makeKey(NodePath.join(directory, "signing-key.pem"));
+  const config = "WS_CONNECT_TEAM_HOST_ISSUER='https://relay.example.test'\n";
+  NodeFS.writeFileSync(NodePath.join(directory, "config.env"), config, { mode: 0o600 });
+  NodeFS.writeFileSync(NodePath.join(directory, "database.pgdump"), "payload for manifest checks", {
+    mode: 0o600,
+  });
+  const sha256 = Object.fromEntries(
+    ["config.env", "database.pgdump", "signing-key.pem"].map((name) => [
+      name,
+      NodeCrypto.createHash("sha256")
+        .update(NodeFS.readFileSync(NodePath.join(directory, name)))
+        .digest("hex"),
+    ]),
+  );
+  const migration = "a".repeat(64);
+  const signingKeyThumbprint = NodeCrypto.createHash("sha256")
+    .update(`{"crv":"Ed25519","kty":"OKP","x":"${publicKey.x}"}`)
+    .digest("base64url");
+  const manifest = {
+    formatVersion: 1,
+    issuer: "https://relay.example.test",
+    signingKeyThumbprint,
+    latestMigrationHash: migration,
+    migrationHashes: [migration],
+    rowCounts: [["drizzle", "__drizzle_migrations", "1"]],
+    sha256,
+  };
+  const manifestFile = NodePath.join(directory, "manifest.json");
+  NodeFS.writeFileSync(manifestFile, JSON.stringify(manifest), { mode: 0o600 });
+  return { config, manifest, manifestFile };
+}
+
 it("checks archive member digests and the signing key thumbprint offline", async () => {
   const directory = NodeFS.mkdtempSync(NodePath.join("/tmp", "ws-connect-manifest-"));
   try {
-    const publicKey = makeKey(NodePath.join(directory, "signing-key.pem"));
-    const config = "WS_CONNECT_TEAM_HOST_ISSUER='https://relay.example.test'\n";
-    NodeFS.writeFileSync(NodePath.join(directory, "config.env"), config);
-    NodeFS.writeFileSync(
-      NodePath.join(directory, "database.pgdump"),
-      "payload for manifest checks",
-    );
-    const sha256 = Object.fromEntries(
-      ["config.env", "database.pgdump", "signing-key.pem"].map((name) => [
-        name,
-        NodeCrypto.createHash("sha256")
-          .update(NodeFS.readFileSync(NodePath.join(directory, name)))
-          .digest("hex"),
-      ]),
-    );
-    const migration = "a".repeat(64);
-    const signingKeyThumbprint = NodeCrypto.createHash("sha256")
-      .update(`{"crv":"Ed25519","kty":"OKP","x":"${publicKey.x}"}`)
-      .digest("base64url");
-    const manifest = {
-      formatVersion: 1,
-      issuer: "https://relay.example.test",
-      signingKeyThumbprint,
-      latestMigrationHash: migration,
-      migrationHashes: [migration],
-      rowCounts: [["drizzle", "__drizzle_migrations", "1"]],
-      sha256,
-    };
-    const manifestFile = NodePath.join(directory, "manifest.json");
-    NodeFS.writeFileSync(manifestFile, JSON.stringify(manifest));
+    const { config, manifest, manifestFile } = makeBackupMembers(directory);
     await expect(verifyBackupMembers(directory)).resolves.toEqual(manifest);
 
     NodeFS.writeFileSync(
@@ -81,8 +85,14 @@ const fixtureEnv = Object.fromEntries(
   Object.entries(process.env).filter(([name]) => !/^(?:PG|WS_CONNECT_)/u.test(name)),
 );
 
-function command(program: string, args: ReadonlyArray<string>, env = fixtureEnv, input?: string) {
-  return NodeChildProcess.spawnSync(program, args, { env, input, encoding: "utf8" });
+function command(
+  program: string,
+  args: ReadonlyArray<string>,
+  env = fixtureEnv,
+  input?: string,
+  cwd?: string,
+) {
+  return NodeChildProcess.spawnSync(program, args, { env, input, cwd, encoding: "utf8" });
 }
 
 function output(result: ReturnType<typeof command>, stage: string) {
@@ -93,6 +103,72 @@ function output(result: ReturnType<typeof command>, stage: string) {
 function hasTool(program: string) {
   return command("sh", ["-c", 'command -v "$1"', "sh", program]).status === 0;
 }
+
+it("names the option whose value is missing before the next flag", () => {
+  const result = command(backupScript, ["verify", "--identity-file", "--help"]);
+  expect(result.status).toBe(1);
+  expect(result.stderr).toContain("Missing file or directory argument for --identity-file");
+});
+
+it.for([
+  { name: "a relative TMPDIR", tmpdir: "relative scratch" },
+  { name: "an archive name after --", endOptions: true },
+  { name: "a dash-prefixed TMPDIR", tmpdir: "-scratch", refused: true },
+])("handles $name when verifying an archive", ({ tmpdir, endOptions, refused }, context) => {
+  if (!["age", "age-keygen", "pg_restore"].every(hasTool)) {
+    return context.skip("Requires age, age-keygen and pg_restore.");
+  }
+
+  const directory = NodeFS.mkdtempSync(NodePath.join("/tmp", "ws-connect-paths-"));
+  try {
+    const scratch = NodePath.join(directory, tmpdir ?? "scratch");
+    NodeFS.mkdirSync(scratch);
+    makeBackupMembers(directory);
+    const identity = NodePath.join(directory, "identity");
+    output(command("age-keygen", ["-o", identity]), "fixture identity generation");
+    const recipient = output(
+      command("age-keygen", ["-y", identity]),
+      "fixture recipient derivation",
+    );
+    const packed = NodeChildProcess.spawnSync(
+      "tar",
+      [
+        "-czf",
+        "-",
+        "-C",
+        directory,
+        "manifest.json",
+        "database.pgdump",
+        "signing-key.pem",
+        "config.env",
+      ],
+      { env: { ...fixtureEnv, COPYFILE_DISABLE: "1" } },
+    );
+    if (packed.status !== 0) throw new Error("Could not pack fixture members.");
+    const archiveName = "-fixture.tar.gz.age";
+    const archive = NodePath.join(directory, archiveName);
+    const encrypted = NodeChildProcess.spawnSync("age", ["-r", recipient, "-o", archive], {
+      env: fixtureEnv,
+      input: packed.stdout,
+    });
+    if (encrypted.status !== 0) throw new Error("Could not encrypt fixture members.");
+
+    const result = command(
+      backupScript,
+      ["verify", "--identity-file", identity, ...(endOptions ? ["--", archiveName] : [archive])],
+      { ...fixtureEnv, TMPDIR: tmpdir ?? scratch },
+      undefined,
+      directory,
+    );
+    expect(result.status).toBe(1);
+    expect(result.stderr.trim()).toBe(
+      refused ? "TMPDIR must not start with a dash." : "Could not list the PostgreSQL dump.",
+    );
+    expect(NodeFS.readdirSync(scratch)).toEqual([]);
+  } finally {
+    NodeFS.rmSync(directory, { recursive: true, force: true });
+  }
+});
 
 it.for([
   { name: "an empty recipient file", flag: "--recipient-file", contents: "" },
