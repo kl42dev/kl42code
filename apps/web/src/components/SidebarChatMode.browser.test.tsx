@@ -1,0 +1,253 @@
+import type { EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
+import {
+  DEFAULT_CLIENT_SETTINGS,
+  DEFAULT_SERVER_SETTINGS,
+  EnvironmentId,
+  ProjectId,
+  ThreadId,
+} from "@t3tools/contracts";
+import { describe, expect, it, vi } from "vite-plus/test";
+import { userEvent } from "vite-plus/test/browser";
+
+import { render } from "../../test/render";
+import { makeThreadFixture } from "../test-fixtures";
+import { useHandleNewThread } from "../hooks/useHandleNewThread";
+import { useNowMinute } from "../hooks/useNowMinute";
+import { useScratchProject } from "../hooks/useScratchProject";
+import { __setClientSettingsForTests, getClientSettings } from "../hooks/useSettings";
+import { useThreadRouteTarget } from "../hooks/useThreadRouteTarget";
+import { useProjects, useQuietThreadShells, useServerConfigs } from "../state/entities";
+import {
+  type EnvironmentPresentation,
+  useConnectedEnvironmentIds,
+  useEnvironmentIdentities,
+  useEnvironments,
+  usePrimaryEnvironmentId,
+} from "../state/environments";
+import type { Project } from "../types";
+import Sidebar from "./Sidebar";
+import { SidebarProvider } from "./ui/sidebar";
+
+vi.mock("../state/entities", { spy: true });
+vi.mock("../state/environments", { spy: true });
+vi.mock("../hooks/useHandleNewThread", { spy: true });
+vi.mock("../hooks/useNowMinute", { spy: true });
+vi.mock("../hooks/useThreadRouteTarget", { spy: true });
+vi.mock("../hooks/useScratchProject", { spy: true });
+vi.mock("../commandPaletteBus", () => ({
+  openCommandPalette: vi.fn(),
+  isCommandPaletteOpen: () => false,
+}));
+
+const ENV_A = EnvironmentId.make("env-a");
+const ENV_B = EnvironmentId.make("env-b");
+const ENV_DEV = EnvironmentId.make("env-dev");
+
+function makeConfig(
+  offerChat: boolean,
+  scratchWorkspaceRoot = "/scratch",
+): EnvironmentServerConfig {
+  return {
+    scratchWorkspaceRoot,
+    settings: { ...DEFAULT_SERVER_SETTINGS, offerChat },
+    environment: {
+      environmentId: ENV_A,
+      label: "Local",
+      platform: { os: "darwin", arch: "arm64" },
+      serverVersion: "1.0.0",
+      capabilities: {},
+    },
+    cwd: "/",
+    keybindingsConfigPath: "",
+    keybindings: [],
+    issues: [],
+    availableEditors: [],
+  } as unknown as EnvironmentServerConfig;
+}
+
+function makeEnvPresentation(
+  environmentId: EnvironmentId,
+  label: string,
+  phase: "connected" | "offline",
+  serverConfig: EnvironmentServerConfig | null,
+): EnvironmentPresentation {
+  return {
+    environmentId,
+    label,
+    displayUrl: null,
+    isPrimary: environmentId === ENV_A,
+    isEnabled: true,
+    connection: { phase, error: null, traceId: null },
+    serverConfig,
+    refusedRouteIds: [],
+  } as unknown as EnvironmentPresentation;
+}
+
+function makeProject(
+  environmentId: EnvironmentId,
+  id: string,
+  workspaceRoot: string,
+  isScratch = false,
+): Project {
+  return {
+    id: ProjectId.make(id),
+    environmentId,
+    title: id,
+    workspaceRoot,
+    repositoryIdentity: null,
+    defaultModelSelection: null,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+    scripts: [],
+    ...(isScratch ? { isScratch: true as const } : {}),
+  };
+}
+
+describe("Sidebar Code / Chat mode", () => {
+  it("switches between Code and Chat views, groups chats by date, and handles an offline primary", async () => {
+    using stack = new DisposableStack();
+    const previousSettings = getClientSettings();
+    stack.defer(() => __setClientSettingsForTests(previousSettings));
+    __setClientSettingsForTests({
+      ...DEFAULT_CLIENT_SETTINGS,
+      sidebarMode: "code",
+      primaryChatEnvironmentId: null,
+    });
+
+    const configA = makeConfig(true, "/a/scratch");
+    const configB = makeConfig(true, "/b/scratch");
+    const configDev = makeConfig(false, "/dev/scratch");
+
+    const projects = [
+      makeProject(ENV_A, "repo-a", "/a/repo"),
+      makeProject(ENV_A, "scratch-a", "/a/scratch", true),
+      makeProject(ENV_B, "scratch-b", "/b/scratch", true),
+      makeProject(ENV_DEV, "scratch-dev", "/dev/scratch", true),
+    ];
+
+    const threads = [
+      makeThreadFixture({
+        environmentId: ENV_A,
+        projectId: ProjectId.make("repo-a"),
+        id: ThreadId.make("code-thread"),
+        title: "Refactor parser",
+        createdAt: "2026-11-22T10:00:00.000Z",
+        updatedAt: "2026-11-22T10:00:00.000Z",
+      }),
+      makeThreadFixture({
+        environmentId: ENV_A,
+        projectId: ProjectId.make("scratch-a"),
+        id: ThreadId.make("chat-today"),
+        title: "Explain SQLite WAL",
+        createdAt: "2026-11-22T11:30:00.000Z",
+        updatedAt: "2026-11-22T11:30:00.000Z",
+      }),
+      makeThreadFixture({
+        environmentId: ENV_B,
+        projectId: ProjectId.make("scratch-b"),
+        id: ThreadId.make("chat-yesterday"),
+        title: "Compare travel routes",
+        createdAt: "2026-11-21T15:00:00.000Z",
+        updatedAt: "2026-11-21T15:00:00.000Z",
+      }),
+      makeThreadFixture({
+        environmentId: ENV_DEV,
+        projectId: ProjectId.make("scratch-dev"),
+        id: ThreadId.make("dev-only-scratch"),
+        title: "Dev scratch note",
+        createdAt: "2026-11-22T09:00:00.000Z",
+        updatedAt: "2026-11-22T09:00:00.000Z",
+      }),
+    ];
+
+    const startScratchThread = vi.fn().mockResolvedValue(undefined);
+    vi.mocked(useScratchProject).mockReturnValue({
+      scratchWorkspaceRootFor: () => "/a/scratch",
+      scratchEnvironmentId: () => ENV_A,
+      openScratchProject: vi.fn().mockResolvedValue(null),
+      startScratchThread,
+    });
+    vi.mocked(useNowMinute).mockReturnValue("2026-11-22T12:00");
+    vi.mocked(useProjects).mockReturnValue(projects);
+    vi.mocked(useQuietThreadShells).mockReturnValue(threads);
+    vi.mocked(useThreadRouteTarget).mockReturnValue(null);
+    vi.mocked(usePrimaryEnvironmentId).mockReturnValue(ENV_A);
+    vi.mocked(useConnectedEnvironmentIds).mockReturnValue([ENV_A, ENV_B, ENV_DEV]);
+    vi.mocked(useEnvironmentIdentities).mockReturnValue([
+      { environmentId: ENV_A, label: "MacBook" },
+      { environmentId: ENV_B, label: "Workstation" },
+      { environmentId: ENV_DEV, label: "BuildBox" },
+    ]);
+    vi.mocked(useEnvironments).mockReturnValue({
+      environments: [
+        makeEnvPresentation(ENV_A, "MacBook", "connected", configA),
+        makeEnvPresentation(ENV_B, "Workstation", "connected", configB),
+        makeEnvPresentation(ENV_DEV, "BuildBox", "connected", configDev),
+      ],
+      isReady: true,
+    } as ReturnType<typeof useEnvironments>);
+    vi.mocked(useServerConfigs).mockReturnValue(
+      new Map([
+        [ENV_A, configA],
+        [ENV_B, configB],
+        [ENV_DEV, configDev],
+      ]),
+    );
+    vi.mocked(useHandleNewThread).mockReturnValue({
+      activeDraftThread: null,
+      activeThread: null,
+      defaultProjectRef: { environmentId: ENV_A, projectId: ProjectId.make("repo-a") },
+      defaultProjectFallbackReady: true,
+      handleNewThread: vi.fn().mockResolvedValue(null),
+      routeDraftId: null,
+      routeThreadRef: null,
+    });
+
+    await using screen = await render(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+    );
+
+    // Code mode shows the code thread and the dev-only scratch thread, not offered chats.
+    await expect.element(screen.getByText("Refactor parser")).toBeInTheDocument();
+    await expect.element(screen.getByText("Dev scratch note")).toBeInTheDocument();
+    await expect.element(screen.getByText("Explain SQLite WAL")).not.toBeInTheDocument();
+
+    // Switch to Chat mode from the sidebar header.
+    await userEvent.click(screen.getByRole("button", { name: "Chat", exact: true }));
+
+    await expect.element(screen.getByText("Today")).toBeInTheDocument();
+    await expect.element(screen.getByText("Yesterday")).toBeInTheDocument();
+    await expect.element(screen.getByText("Explain SQLite WAL")).toBeInTheDocument();
+    await expect.element(screen.getByText("Compare travel routes")).toBeInTheDocument();
+    await expect.element(screen.getByText("Refactor parser")).not.toBeInTheDocument();
+    await expect.element(screen.getByText("Dev scratch note")).not.toBeInTheDocument();
+
+    // Primary offline: clicking New chat never silently starts on Workstation.
+    vi.mocked(useConnectedEnvironmentIds).mockReturnValue([ENV_B, ENV_DEV]);
+    vi.mocked(useEnvironments).mockReturnValue({
+      environments: [
+        makeEnvPresentation(ENV_A, "MacBook", "offline", null),
+        makeEnvPresentation(ENV_B, "Workstation", "connected", configB),
+        makeEnvPresentation(ENV_DEV, "BuildBox", "connected", configDev),
+      ],
+      isReady: true,
+    } as ReturnType<typeof useEnvironments>);
+
+    await screen.rerender(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+    );
+
+    await userEvent.click(screen.getByRole("button", { name: "New chat", exact: true }));
+    expect(startScratchThread).not.toHaveBeenCalled();
+    await expect.element(screen.getByRole("alert")).toBeInTheDocument();
+    await expect.element(screen.getByText(/MacBook is offline/)).toBeInTheDocument();
+
+    // Explicitly choosing the offered alternative starts the chat there.
+    await userEvent.click(screen.getByRole("button", { name: "Workstation" }));
+    expect(startScratchThread).toHaveBeenCalledWith(ENV_B);
+  });
+});

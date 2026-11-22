@@ -105,6 +105,7 @@ import { localEnvironmentIdAtom } from "../state/primaryEnvironment";
 import { isDesktopLocalConnectionTarget } from "../connection/desktopLocal";
 import { useDesktopLocalBootstraps } from "../connection/useDesktopLocalBootstraps";
 import { useHandleNewThread } from "../hooks/useHandleNewThread";
+import { setSidebarMode, useSidebarMode, useStartChat } from "../hooks/useChatMode";
 import { useOpenPanelPullRequestUrl } from "../hooks/useOpenPanelPullRequestUrl";
 import { copyThreadReference } from "../lib/copyThreadReference";
 import {
@@ -481,6 +482,8 @@ function OpenCommandPaletteDialog(props: {
     label: "project unarchive",
   });
   const { scratchEnvironmentId, scratchWorkspaceRootFor, startScratchThread } = useScratchProject();
+  const [sidebarMode] = useSidebarMode();
+  const { primaryResolution: chatPrimaryResolution, startChatOnEnvironment } = useStartChat();
   const startTriage = useStartTriage();
   const lookupRepository = useAtomQueryRunner(sourceControlEnvironment.repository, {
     reportFailure: false,
@@ -1388,6 +1391,96 @@ function OpenCommandPaletteDialog(props: {
       groups: [{ value: NEW_THREAD_IN_GROUP, label: gt("Projects"), items: projectThreadItems }],
     });
   }
+
+  if (chatPrimaryResolution.status === "ready") {
+    actionItems.push({
+      kind: "action",
+      value: "action:new-chat",
+      searchTerms: ["new chat", "chat", "no project", "scratch", "ask"],
+      title: gt("New chat"),
+      description: gt("Start a chat on {environment}", {
+        environment: chatPrimaryResolution.primary.label,
+      }),
+      icon: <MessageSquareIcon className={ITEM_ICON_CLASS} />,
+      run: () => startChatOnEnvironment(chatPrimaryResolution.primary.environmentId),
+    });
+  } else if (chatPrimaryResolution.status === "primary-offline") {
+    if (chatPrimaryResolution.alternatives.length > 0) {
+      actionItems.push({
+        kind: "submenu",
+        value: "action:new-chat",
+        searchTerms: ["new chat", "chat", "no project", "scratch", "ask"],
+        title: gt("New chat"),
+        description: gt("{environment} is offline. Choose another environment.", {
+          environment: chatPrimaryResolution.primary.label,
+        }),
+        icon: <MessageSquareIcon className={ITEM_ICON_CLASS} />,
+        addonIcon: <MessageSquareIcon className={ADDON_ICON_CLASS} />,
+        groups: [
+          {
+            value: "new-chat-alternatives",
+            label: gt("{environment} is offline", {
+              environment: chatPrimaryResolution.primary.label,
+            }),
+            items: chatPrimaryResolution.alternatives.map((alternative) => ({
+              kind: "action" as const,
+              value: `action:new-chat:${alternative.environmentId}`,
+              searchTerms: ["new chat", alternative.label],
+              title: alternative.label,
+              icon: <MessageSquareIcon className={ITEM_ICON_CLASS} />,
+              run: () => startChatOnEnvironment(alternative.environmentId),
+            })),
+          },
+        ],
+      });
+    } else {
+      actionItems.push({
+        kind: "action",
+        value: "action:new-chat",
+        searchTerms: ["new chat", "chat", "no project", "scratch", "ask"],
+        title: gt("New chat"),
+        description: gt("{environment} is offline", {
+          environment: chatPrimaryResolution.primary.label,
+        }),
+        icon: <MessageSquareIcon className={ITEM_ICON_CLASS} />,
+        run: async () => {
+          toastManager.add(
+            stackedThreadToast({
+              type: "warning",
+              title: gt("{environment} is offline", {
+                environment: chatPrimaryResolution.primary.label,
+              }),
+              description: gt("No other environment offering Chat is connected."),
+            }),
+          );
+        },
+      });
+    }
+  }
+
+  actionItems.push({
+    kind: "action",
+    value: "action:switch-to-chat",
+    searchTerms: ["chat", "mode", "sidebar", "switch", "conversations"],
+    title: gt("Switch to Chat"),
+    icon: <MessageSquareIcon className={ITEM_ICON_CLASS} />,
+    ...(sidebarMode === "code" ? { shortcutCommand: "sidebar.switchMode" as const } : {}),
+    run: async () => {
+      setSidebarMode("chat");
+    },
+  });
+
+  actionItems.push({
+    kind: "action",
+    value: "action:switch-to-code",
+    searchTerms: ["code", "mode", "sidebar", "switch", "projects"],
+    title: gt("Switch to Code"),
+    icon: <FolderGit2Icon className={ITEM_ICON_CLASS} />,
+    ...(sidebarMode === "chat" ? { shortcutCommand: "sidebar.switchMode" as const } : {}),
+    run: async () => {
+      setSidebarMode("code");
+    },
+  });
 
   if (scratchTargetEnvironmentId !== null) {
     actionItems.push({

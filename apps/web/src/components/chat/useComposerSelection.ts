@@ -3,6 +3,7 @@ import type { UnifiedSettings } from "@t3tools/contracts";
 import { useMessages } from "gt-react";
 import type { Dispatch } from "react";
 import type { ComposerThreadTarget, DraftSessionState } from "../../composerDraftStore";
+import { persistClientSettingsPatch } from "../../hooks/useSettings";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { useApplyThreadModelPick } from "./useApplyThreadModelPick";
 import {
@@ -60,6 +61,7 @@ interface ComposerSelectionInput {
   readonly interactionMode: ProviderInteractionMode;
   readonly interactionModeEnabled: boolean;
   readonly isLocalDraftThread: boolean;
+  readonly isScratchProject?: boolean;
   readonly canOverrideServerThreadEnvMode: boolean;
   readonly setPendingServerThreadEnvModeEntry: Dispatch<
     SetStateAction<{ readonly threadId: ThreadId; readonly mode: DraftThreadEnvMode } | null>
@@ -91,6 +93,7 @@ export function useComposerSelection(input: ComposerSelectionInput) {
     interactionMode,
     interactionModeEnabled,
     isLocalDraftThread,
+    isScratchProject,
     canOverrideServerThreadEnvMode,
     setPendingServerThreadEnvModeEntry,
     setPendingServerThreadStartFromOriginByThreadId,
@@ -285,7 +288,11 @@ export function useComposerSelection(input: ComposerSelectionInput) {
       explicit: true,
       replaceOptions: true,
     });
-    setStickyComposerModelSelection(nextModelSelection);
+    if (isScratchProject) {
+      void persistClientSettingsPatch({ chatDefaultModelSelection: nextModelSelection });
+    } else {
+      setStickyComposerModelSelection(nextModelSelection);
+    }
     if (!isLocalDraftThread) applyThreadModelPick(threadRef);
     if (options?.focusComposer !== false) scheduleComposerFocus();
   };

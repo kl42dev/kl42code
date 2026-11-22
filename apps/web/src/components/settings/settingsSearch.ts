@@ -840,6 +840,18 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [msg("command menu dollar $ slash /")],
   },
   {
+    id: "primary-chat-environment",
+    title: msg("Primary chat environment"),
+    to: "/settings/chat",
+    searchTerms: [msg("chat mode default environment machine new chat")],
+  },
+  {
+    id: "offer-chat",
+    title: msg("Offer Chat on this environment"),
+    to: "/settings/chat",
+    searchTerms: [msg("chat mode offer chat enable disable development machine")],
+  },
+  {
     id: "composer-rich-text",
     title: msg("Rich text composer"),
     to: "/settings/chat",
