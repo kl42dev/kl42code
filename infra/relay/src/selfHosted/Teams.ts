@@ -1,4 +1,5 @@
 import {
+  type WsConnectAccount,
   type WsConnectCreateTeamRequest,
   type WsConnectMyTeam,
   type WsConnectPutTeamMemberRequest,
@@ -23,6 +24,8 @@ import { appendAuditEvent } from "./AuditRecord.ts";
 import * as LocalAuth from "./LocalAuth.ts";
 
 type Bearer = Redacted.Redacted<string>;
+type TeamActor = Pick<WsConnectAccount, "userId" | "role">;
+type TeamWrite = "rename" | "roster";
 type TeamRow = typeof teams.$inferSelect;
 const teamView = (row: TeamRow): WsConnectTeam => ({
   ...row,
@@ -45,6 +48,11 @@ export class Teams extends Context.Service<
       teamId: string,
       archived: boolean,
     ) => Effect.Effect<WsConnectTeam, Failure>;
+    readonly authorizeWrite: (
+      actor: TeamActor,
+      teamId: string,
+      operation: TeamWrite,
+    ) => Effect.Effect<void, Failure>;
     readonly rename: (
       token: Bearer,
       teamId: string,
@@ -104,6 +112,19 @@ const make = Effect.gen(function* () {
     }
     return team;
   });
+
+  const authorizeWrite = Effect.fn("wsConnect.teams.authorizeWrite")(
+    function* (actor: TeamActor, teamId: string, operation: TeamWrite) {
+      // Roster recovery uses installation authority and can run on archived teams.
+      if (operation === "roster" && actor.role === "admin") {
+        yield* lockTeam(teamId, "share");
+      } else {
+        yield* requireTeamAdmin(teamId, actor.userId, "share");
+      }
+    },
+    db.$client.withTransaction,
+    persisted("authorizeTeamWrite"),
+  );
 
   const listMyTeams = Effect.fn("wsConnect.teams.listMyTeams")(function* (token: Bearer) {
     return yield* auth.withAccountSession(token, { lock: "share" }, ({ actor }) =>
@@ -360,6 +381,7 @@ const make = Effect.gen(function* () {
     listAdminTeams,
     createTeam,
     setArchived,
+    authorizeWrite,
     rename,
     listMembers,
     putMember,

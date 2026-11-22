@@ -11,6 +11,7 @@ import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
+import * as HttpApiMiddleware from "effect/http-api/HttpApiMiddleware";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import * as Schedule from "effect/Schedule";
@@ -55,7 +56,7 @@ const mapErrors = <A, R>(operation: Effect.Effect<A, Failure, R>) =>
     }),
   );
 
-const bearer = ({ authorization }: { readonly authorization?: string }) =>
+const bearer = (authorization: string | undefined) =>
   Redacted.make(/^Bearer +([A-Za-z0-9_-]{43})$/iu.exec(authorization ?? "")?.[1] ?? "");
 
 const requestPath = (url: string) => url.split("?", 1)[0] ?? "";
@@ -83,14 +84,44 @@ const policy = HttpRouter.middleware(
   { global: true },
 );
 
-const handlers = HttpApiBuilder.group(TeamHostRelayApi, "teamHosts", (routes) =>
+class TeamHostBodyAccess extends HttpApiMiddleware.Service<TeamHostBodyAccess>()(
+  "t3code-relay/team-hosts/TeamHostBodyAccess",
+) {}
+
+const layerBodyAccess = Layer.effect(
+  TeamHostBodyAccess,
+  Effect.gen(function* () {
+    const access = yield* TeamHostAccess.TeamHostAccess;
+    return Effect.fn("wsConnect.teamHosts.authorizeBodyRequest")(function* (handle, { endpoint }) {
+      if (endpoint.payload.size === 0) return yield* handle;
+      const admin =
+        endpoint.identifier === "issueAssertion"
+          ? undefined
+          : endpoint.identifier === "putGrant"
+            ? "team"
+            : "installation";
+      const { headers } = yield* HttpServerRequest.HttpServerRequest;
+      const rejection = yield* mapErrors(
+        access.authorizeBody(bearer(headers.authorization), admin),
+      );
+      if (rejection) return rejection;
+      return yield* handle;
+    });
+  }),
+);
+
+const teamHostServerApi = TeamHostRelayApi.middleware(TeamHostBodyAccess);
+
+const handlers = HttpApiBuilder.group(teamHostServerApi, "teamHosts", (routes) =>
   Effect.gen(function* () {
     const access = yield* TeamHostAccess.TeamHostAccess;
     return routes
-      .handle("listHosts", ({ headers }) => mapErrors(access.listHosts(bearer(headers))))
+      .handle("listHosts", ({ headers }) =>
+        mapErrors(access.listHosts(bearer(headers.authorization))),
+      )
       .handle("issueAssertion", ({ headers, params, payload, request }) =>
         mapErrors(
-          access.issueAssertion(bearer(headers), {
+          access.issueAssertion(bearer(headers.authorization), {
             ...params,
             ...payload,
             proof: headers.dpop,
@@ -99,30 +130,44 @@ const handlers = HttpApiBuilder.group(TeamHostRelayApi, "teamHosts", (routes) =>
         ),
       )
       .handle("listEnrollments", ({ headers }) =>
-        mapErrors(access.listEnrollments(bearer(headers))),
+        mapErrors(access.listEnrollments(bearer(headers.authorization))),
       )
       .handle("startEnrollment", ({ headers, payload }) =>
-        mapErrors(access.startEnrollment(bearer(headers), payload)),
+        mapErrors(access.startEnrollment(bearer(headers.authorization), payload)),
       )
       .handle("completeEnrollment", ({ headers, params, payload }) =>
-        mapErrors(access.completeEnrollment(bearer(headers), params.enrollmentId, payload)),
+        mapErrors(
+          access.completeEnrollment(bearer(headers.authorization), params.enrollmentId, payload),
+        ),
       )
       .handle("disableEnrollment", ({ headers, params, payload }) =>
         mapErrors(
-          access.disableEnrollment(bearer(headers), params.enrollmentId, payload.expectedRevision),
+          access.disableEnrollment(
+            bearer(headers.authorization),
+            params.enrollmentId,
+            payload.expectedRevision,
+          ),
         ),
       )
       .handle("listGrants", ({ headers, params }) =>
-        mapErrors(access.listGrants(bearer(headers), params.enrollmentId)),
+        mapErrors(access.listGrants(bearer(headers.authorization), params.enrollmentId)),
       )
       .handle("putGrant", ({ headers, params, payload }) =>
-        mapErrors(access.putGrant(bearer(headers), params.enrollmentId, params.accountId, payload)),
+        mapErrors(
+          access.putGrant(
+            bearer(headers.authorization),
+            params.enrollmentId,
+            params.accountId,
+            payload,
+          ),
+        ),
       );
   }),
 );
 
-const layerRoutes = HttpApiBuilder.layer(TeamHostRelayApi).pipe(
+const layerRoutes = HttpApiBuilder.layer(teamHostServerApi).pipe(
   Layer.provide(handlers),
+  Layer.provide(layerBodyAccess),
   Layer.provide(TeamHostAccess.layer),
   Layer.provide(TeamHostAccounts.layer),
   Layer.provide(RelayDb.RelayTransactions.layer),

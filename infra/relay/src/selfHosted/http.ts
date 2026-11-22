@@ -62,6 +62,7 @@ import * as LocalAuth from "./LocalAuth.ts";
 import * as Teams from "./Teams.ts";
 
 const AUTH_BODY_LIMIT = 4 * 1024;
+const LOGIN_BODY_DEADLINE = "2 seconds";
 const LOGIN_BODY_READERS = 8;
 const LOGIN_WINDOW_MS = 60_000;
 const LOGIN_ATTEMPTS_PER_SOURCE = 8;
@@ -119,12 +120,12 @@ const body = Effect.fn("wsConnect.http.identityBody")(
     ),
 );
 
-const loginBody = body(jsonDecoder(WsConnectLoginRequest), "2 seconds");
+const loginBody = body(jsonDecoder(WsConnectLoginRequest), LOGIN_BODY_DEADLINE);
 const createUserBody = body(jsonDecoder(WsConnectCreateUserRequest));
 const changePasswordBody = body(jsonDecoder(WsConnectChangePasswordRequest));
 const resetPasswordBody = body(jsonDecoder(WsConnectResetPasswordRequest));
 const setUserStatusBody = body(jsonDecoder(WsConnectSetUserStatusRequest));
-const setUserRoleBody = body(jsonDecoder(WsConnectSetUserRoleRequest));
+const setUserRoleBody = body(jsonDecoder(WsConnectSetUserRoleRequest), LOGIN_BODY_DEADLINE);
 
 const routeUserId = HttpRouter.schemaParams(Schema.Struct({ userId: WsConnectUserId })).pipe(
   Effect.map(({ userId }) => userId),
@@ -141,7 +142,7 @@ const sessionGrantResponse = (
     accessToken: Redacted.value(grant.accessToken),
   } satisfies WsConnectAuthResponse);
 
-const authenticatedBearer = Effect.fn("wsConnect.http.authenticatedBody")(function* (
+const authenticatedRequest = Effect.fn("wsConnect.http.authenticatedBody")(function* (
   auth: LocalAuth.LocalAuth["Service"],
   admin = false,
 ) {
@@ -149,7 +150,7 @@ const authenticatedBearer = Effect.fn("wsConnect.http.authenticatedBody")(functi
   const { account } = yield* auth.session(token);
   if (admin && account.role !== "admin")
     return yield* new LocalAuth.LocalAuthError({ code: "admin_required" });
-  return token;
+  return { token, account };
 });
 
 const parseIp = (value: string | undefined) => {
@@ -230,8 +231,8 @@ const layerLoginRoute = (trustedProxy: NetAddress.IpAddress | undefined) =>
 const layerIdentityRoutes = HttpRouter.use(
   Effect.fnUntraced(function* (router) {
     const auth = yield* LocalAuth.LocalAuth;
-    const authenticated = authenticatedBearer(auth);
-    const authenticatedAdmin = authenticatedBearer(auth, true);
+    const authenticated = authenticatedRequest(auth);
+    const authenticatedAdmin = authenticatedRequest(auth, true);
     yield* router.add(
       "GET",
       WS_CONNECT_AUTH_PATHS.session,
@@ -253,7 +254,7 @@ const layerIdentityRoutes = HttpRouter.use(
       "POST",
       WS_CONNECT_AUTH_PATHS.password,
       Effect.gen(function* () {
-        const token = yield* authenticated;
+        const { token } = yield* authenticated;
         const { currentPassword, newPassword } = yield* changePasswordBody;
         return sessionGrantResponse(
           yield* auth.changePassword(token, {
@@ -277,7 +278,7 @@ const layerIdentityRoutes = HttpRouter.use(
       "POST",
       WS_CONNECT_AUTH_PATHS.users,
       Effect.gen(function* () {
-        const token = yield* authenticatedAdmin;
+        const { token } = yield* authenticatedAdmin;
         const { username, password } = yield* createUserBody;
         const user = yield* auth.createUser(token, { username, password: Redacted.make(password) });
         return HttpServerResponse.jsonUnsafe({ user } satisfies WsConnectUserResponse, {
@@ -289,7 +290,7 @@ const layerIdentityRoutes = HttpRouter.use(
       "POST",
       WS_CONNECT_AUTH_PATHS.userPassword,
       Effect.gen(function* () {
-        const token = yield* authenticatedAdmin;
+        const { token } = yield* authenticatedAdmin;
         const id = yield* routeUserId;
         const { newPassword } = yield* resetPasswordBody;
         yield* auth.resetPassword(token, id, Redacted.make(newPassword));
@@ -300,7 +301,7 @@ const layerIdentityRoutes = HttpRouter.use(
       "POST",
       WS_CONNECT_AUTH_PATHS.userStatus,
       Effect.gen(function* () {
-        const token = yield* authenticatedAdmin;
+        const { token } = yield* authenticatedAdmin;
         const id = yield* routeUserId;
         const { enabled } = yield* setUserStatusBody;
         const user = yield* auth.setUserStatus(token, id, enabled);
@@ -311,7 +312,7 @@ const layerIdentityRoutes = HttpRouter.use(
       "PATCH",
       WS_CONNECT_AUTH_PATHS.user,
       Effect.gen(function* () {
-        const token = yield* readBearer;
+        const { token } = yield* authenticatedAdmin;
         const id = yield* routeUserId;
         const { role } = yield* setUserRoleBody;
         const user = yield* auth.setUserRole(token, id, role);
@@ -328,14 +329,17 @@ const teamMemberParams = HttpRouter.schemaParams(
   Schema.Struct({ teamId: WsConnectTeamId, userId: WsConnectUserId }),
 ).pipe(Effect.mapError(() => new LocalAuth.LocalAuthError({ code: "invalid_input" })));
 
-const createTeamBody = body(jsonDecoder(WsConnectCreateTeamRequest));
-const renameTeamBody = body(jsonDecoder(WsConnectRenameTeamRequest));
-const archiveTeamBody = body(jsonDecoder(WsConnectSetTeamArchiveRequest));
-const putTeamMemberBody = body(jsonDecoder(WsConnectPutTeamMemberRequest));
+const createTeamBody = body(jsonDecoder(WsConnectCreateTeamRequest), LOGIN_BODY_DEADLINE);
+const renameTeamBody = body(jsonDecoder(WsConnectRenameTeamRequest), LOGIN_BODY_DEADLINE);
+const archiveTeamBody = body(jsonDecoder(WsConnectSetTeamArchiveRequest), LOGIN_BODY_DEADLINE);
+const putTeamMemberBody = body(jsonDecoder(WsConnectPutTeamMemberRequest), LOGIN_BODY_DEADLINE);
 
 const layerTeamRoutes = HttpRouter.use(
   Effect.fnUntraced(function* (router) {
     const teams = yield* Teams.Teams;
+    const auth = yield* LocalAuth.LocalAuth;
+    const authenticated = authenticatedRequest(auth);
+    const authenticatedAdmin = authenticatedRequest(auth, true);
     const paths = WS_CONNECT_TEAM_PATHS;
     yield* router.add(
       "GET",
@@ -366,7 +370,7 @@ const layerTeamRoutes = HttpRouter.use(
       "POST",
       paths.adminTeams,
       Effect.gen(function* () {
-        const token = yield* readBearer;
+        const { token } = yield* authenticatedAdmin;
         const input = yield* createTeamBody;
         const team = yield* teams.createTeam(token, input);
         return HttpServerResponse.jsonUnsafe({ team } satisfies WsConnectTeamResponse, {
@@ -378,7 +382,7 @@ const layerTeamRoutes = HttpRouter.use(
       "PATCH",
       paths.adminTeam,
       Effect.gen(function* () {
-        const token = yield* readBearer;
+        const { token } = yield* authenticatedAdmin;
         const { teamId } = yield* teamParams;
         const { archived } = yield* archiveTeamBody;
         const team = yield* teams.setArchived(token, teamId, archived);
@@ -389,8 +393,9 @@ const layerTeamRoutes = HttpRouter.use(
       "PATCH",
       paths.team,
       Effect.gen(function* () {
-        const token = yield* readBearer;
+        const { token, account } = yield* authenticated;
         const { teamId } = yield* teamParams;
+        yield* teams.authorizeWrite(account, teamId, "rename");
         const { name } = yield* renameTeamBody;
         const team = yield* teams.rename(token, teamId, name);
         return HttpServerResponse.jsonUnsafe({ team } satisfies WsConnectTeamResponse);
@@ -411,8 +416,9 @@ const layerTeamRoutes = HttpRouter.use(
       "PUT",
       paths.member,
       Effect.gen(function* () {
-        const token = yield* readBearer;
+        const { token, account } = yield* authenticated;
         const { teamId, userId } = yield* teamMemberParams;
+        yield* teams.authorizeWrite(account, teamId, "roster");
         const input = yield* putTeamMemberBody;
         const member = yield* teams.putMember(token, teamId, userId, input);
         return HttpServerResponse.jsonUnsafe({ member } satisfies WsConnectTeamMemberResponse);
@@ -473,13 +479,12 @@ const layerRegistryConfiguration = RelayConfiguration.layer({
 });
 
 const layerRegistryRoutes = HttpApiBuilder.layer(routerApi).pipe(
-  Layer.provide(
-    RegistryApi.layerRegistryApi.pipe(Layer.provide(RegistryApi.layerSelfHostedRegistryScope)),
-  ),
+  Layer.provide(RegistryApi.layerRegistryApi),
   Layer.provide(ConnectRegistry.layer),
   Layer.provide(RelayDb.RelayTransactions.layer),
   Layer.provide(layerRegistryConfiguration),
   Layer.provide(layerRegistryClientAuth),
+  Layer.provide(RegistryApi.layerSelfHostedRegistryScope),
   Layer.provide(RegistryApi.layerRegistryBodyLimit),
 );
 

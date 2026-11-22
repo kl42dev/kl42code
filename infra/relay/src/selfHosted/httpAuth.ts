@@ -91,8 +91,12 @@ export const layerRegistryClientAuth = Layer.effect(
   RelayClientAuth,
   Effect.gen(function* () {
     const auth = yield* LocalAuth.LocalAuth;
+    const authorizeBody = yield* RegistryApi.makeRegistryBodyAuthorization;
     return {
-      clientBearer: Effect.fn("wsConnect.http.registryBearer")(function* (handler, { credential }) {
+      clientBearer: Effect.fn("wsConnect.http.registryBearer")(function* (
+        handler,
+        { credential, endpoint },
+      ) {
         const resolved = yield* Effect.result(auth.session(credential));
         if (resolved._tag === "Failure") {
           const error = resolved.failure;
@@ -111,6 +115,10 @@ export const layerRegistryClientAuth = Layer.effect(
           });
         }
         const { account } = resolved.success;
+        if (endpoint.payload.size > 0) {
+          const rejection = yield* authorizeBody(endpoint.identifier, account.userId);
+          if (rejection) return rejection;
+        }
         return yield* handler.pipe(
           Effect.provideService(RelayClientPrincipal, {
             userId: account.userId,

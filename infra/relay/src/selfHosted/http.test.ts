@@ -1,9 +1,12 @@
 import { describe, expect, it } from "@effect/vitest";
+import { CONNECT_REGISTRY_SPACE_HEADER } from "@t3tools/contracts/connectRegistry";
 import {
   WS_CONNECT_AUTH_PATHS,
   WS_CONNECT_CAPABILITIES_PATH,
+  WS_CONNECT_TEAM_PATHS,
   WsConnectAuthResponse,
   WsConnectCapabilities,
+  WsConnectListMyTeamsResponse,
   WsConnectTeamResponse,
   WsConnectUserResponse,
 } from "@t3tools/contracts/wsConnectAuth";
@@ -147,6 +150,7 @@ describe("self-hosted HTTP routes", () => {
       const putMember = (headers: Record<string, string>, role = "member", recovery = false) =>
         send(memberPath, { ...json({ role, recovery }, headers), method: "PUT" });
       expect((yield* putMember(actors.teamAdmin)).status).toBe(200);
+      expect((yield* putMember(actors.teamAdmin, "admin", true)).status).toBe(403);
 
       const list = (headers: Record<string, string>, path: string) => send(path, { headers });
       const rename = (headers: Record<string, string>) =>
@@ -193,7 +197,6 @@ describe("self-hosted HTTP routes", () => {
           },
         ],
       });
-      expect((yield* putMember(actors.teamAdmin, "admin", true)).status).toBe(403);
       expect((yield* putMember(actors.installationAdmin, "member", true)).status).toBe(400);
       expect((yield* putMember(actors.installationAdmin, "admin", true)).status).toBe(200);
       expect((yield* archive(actors.installationAdmin, false)).status).toBe(200);
@@ -420,6 +423,171 @@ describe("self-hosted HTTP routes", () => {
       expect((yield* send("/v1/registry/projects/demo", { headers: memberHeaders })).status).toBe(
         404,
       );
+    }).pipe(withDatabase),
+  );
+
+  it.effect("rejects unauthorized writes before pulling their bodies", () =>
+    Effect.gen(function* () {
+      const { send } = yield* makeFixture();
+      const admin = yield* readAuth(yield* send(WS_CONNECT_AUTH_PATHS.login, json(credentials)));
+      const memberCredentials = { username: "test-member", password: "test member passphrase" };
+      const adminHeaders = { authorization: `Bearer ${admin.accessToken}` };
+      const memberResponse = yield* send(
+        WS_CONNECT_AUTH_PATHS.users,
+        json(memberCredentials, adminHeaders),
+      );
+      const { user } = yield* Effect.promise(() => memberResponse.json()).pipe(
+        Effect.flatMap(decodeUserResponse),
+      );
+      const member = yield* readAuth(
+        yield* send(WS_CONNECT_AUTH_PATHS.login, json(memberCredentials)),
+      );
+      const teams = yield* send(WS_CONNECT_TEAM_PATHS.teams, { headers: adminHeaders });
+      const {
+        teams: [team],
+      } = yield* Effect.promise(() => teams.json()).pipe(
+        Effect.flatMap(Schema.decodeUnknownEffect(WsConnectListMyTeamsResponse)),
+      );
+      if (!team) return yield* Effect.die("Expected the original team");
+      const roster = `${WS_CONNECT_TEAM_PATHS.teams}/${team.id}`;
+      const routes = [
+        ["PATCH", WS_CONNECT_AUTH_PATHS.user.replace(":userId", user.userId), "admin_required"],
+        ["POST", WS_CONNECT_TEAM_PATHS.adminTeams, "admin_required"],
+        ["PATCH", `${WS_CONNECT_TEAM_PATHS.adminTeams}/${team.id}`, "admin_required"],
+        ["PATCH", roster, "team_admin_required"],
+        ["PUT", `${roster}/members/${user.userId}`, "team_admin_required"],
+        ["POST", "/v1/registry/projects", "registry_space_forbidden"],
+        ["POST", "/v1/registry/projects/demo", "registry_space_forbidden"],
+        ["POST", "/v1/registry/projects/demo/placements/env/local", "registry_space_forbidden"],
+      ] as const;
+      const check = Effect.fnUntraced(function* (
+        method: string,
+        path: string,
+        credential: string,
+        status: number,
+        code: string,
+      ) {
+        let pulled = false;
+        const result = yield* send(path, {
+          method,
+          headers: {
+            authorization: `Bearer ${credential}`,
+            "content-type": "application/json",
+            [CONNECT_REGISTRY_SPACE_HEADER]: "team",
+          },
+          body: new ReadableStream<Uint8Array>(
+            {
+              pull(controller) {
+                pulled = true;
+                controller.enqueue(Uint8Array.of(0x7b));
+                controller.close();
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+          duplex: "half",
+        }).pipe(Effect.exit);
+        const response = result._tag === "Success" ? result.value : undefined;
+        expect
+          .soft([response?.status, pulled], `${method} ${path} with expected ${code}`)
+          .toEqual([status, false]);
+        if (response?.status === status) {
+          expect.soft(yield* Effect.promise(() => response.json())).toMatchObject({ code });
+        }
+      });
+      for (const [method, path, forbidden] of routes) {
+        const authCode =
+          forbidden === "registry_space_forbidden" ? "auth_invalid" : "invalid_session";
+        yield* check(method, path, "A".repeat(43), 401, authCode);
+        yield* check(method, path, member.accessToken, 403, forbidden);
+      }
+
+      const archive = yield* send(`${WS_CONNECT_TEAM_PATHS.adminTeams}/${team.id}`, {
+        ...json({ archived: true }, adminHeaders),
+        method: "PATCH",
+      });
+      expect(archive.status).toBe(200);
+      yield* check(
+        "POST",
+        "/v1/registry/packages/demo/revisions",
+        member.accessToken,
+        403,
+        "registry_space_forbidden",
+      );
+    }).pipe(withDatabase),
+  );
+
+  it.effect("keeps health and session checks available during rejected writes", () =>
+    Effect.gen(function* () {
+      const { send } = yield* makeFixture();
+      const admin = yield* readAuth(yield* send(WS_CONNECT_AUTH_PATHS.login, json(credentials)));
+      const requests = yield* Effect.forEach(Array.from({ length: 32 }), () =>
+        Effect.gen(function* () {
+          const reading = yield* Deferred.make<void>();
+          const body = new ReadableStream<Uint8Array>(
+            {
+              pull() {
+                Deferred.doneUnsafe(reading, Effect.void);
+              },
+            },
+            { highWaterMark: 0 },
+          );
+          const request = yield* send(WS_CONNECT_TEAM_PATHS.adminTeams, {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${"A".repeat(43)}`,
+              "content-type": "application/json",
+            },
+            body,
+            duplex: "half",
+          }).pipe(Effect.forkScoped);
+          const pulled = yield* Effect.raceFirst(
+            Fiber.await(request).pipe(Effect.as(false)),
+            Deferred.await(reading).pipe(Effect.as(true)),
+          );
+          return { request, pulled };
+        }),
+      );
+      const health = yield* send("/health");
+      const session = yield* send(WS_CONNECT_AUTH_PATHS.session, {
+        headers: { authorization: `Bearer ${admin.accessToken}` },
+      });
+      expect([health.status, session.status]).toEqual([200, 200]);
+      expect(requests.some(({ pulled }) => pulled)).toBe(false);
+      const responses = yield* Effect.forEach(requests, ({ request }) => Fiber.join(request));
+      expect(responses.map(({ status }) => status)).toEqual(Array(32).fill(401));
+    }).pipe(withDatabase),
+  );
+
+  it.effect("uses the login body deadline and byte limit for team writes", () =>
+    Effect.gen(function* () {
+      const { send } = yield* makeFixture();
+      const admin = yield* readAuth(yield* send(WS_CONNECT_AUTH_PATHS.login, json(credentials)));
+      const reading = yield* Deferred.make<void>();
+      const headers = {
+        authorization: `Bearer ${admin.accessToken}`,
+        "content-type": "application/json",
+      };
+      const path = WS_CONNECT_TEAM_PATHS.adminTeams;
+      expect((yield* send(path, { method: "POST", headers, body: "x".repeat(4097) })).status).toBe(
+        413,
+      );
+      const request = yield* send(path, {
+        method: "POST",
+        headers,
+        body: new ReadableStream<Uint8Array>(
+          {
+            pull() {
+              Deferred.doneUnsafe(reading, Effect.void);
+            },
+          },
+          { highWaterMark: 0 },
+        ),
+        duplex: "half",
+      }).pipe(Effect.forkScoped);
+      yield* Deferred.await(reading);
+      yield* TestClock.adjust("2 seconds");
+      expect(request.pollUnsafe()).toMatchObject({ _tag: "Success", value: { status: 400 } });
     }).pipe(withDatabase),
   );
 });

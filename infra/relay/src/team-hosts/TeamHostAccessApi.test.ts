@@ -251,6 +251,7 @@ const fixture = Effect.fn("TeamHostFixture.make")(function* (
     alice,
     bob,
     call,
+    handle,
     sql,
     realPostgres: port !== undefined,
     legacy,
@@ -702,6 +703,53 @@ it.layer(Layer.merge(NodeServices.layer, Reactivity.layer))("team host relay", (
         403,
         "team_host_admin_required",
       );
+    }),
+  );
+
+  it.effect("checks Team Host session and route authority before decoding a write", () =>
+    Effect.gen(function* () {
+      const { alice, handle } = yield* fixture();
+      const enrollmentId = "fixture-enrollment";
+      const entry = `${TEAM_HOST_RELAY_PATH}/${enrollmentId}`;
+      const enrollments = `${TEAM_HOST_RELAY_PATH}/enrollments`;
+      const routes = [
+        ["POST", issuePath(enrollmentId), null],
+        ["POST", enrollments, "team_host_admin_required"],
+        ["POST", `${enrollments}/${enrollmentId}/complete`, "team_host_admin_required"],
+        ["POST", `${entry}/disable`, "team_host_admin_required"],
+        ["PUT", `${entry}/grants/${aliceId}`, "team_host_admin_required"],
+      ] as const;
+      for (const [method, path, forbidden] of routes) {
+        const cases = [{ token: "A".repeat(43), status: 401, code: "team_host_auth_invalid" }];
+        if (forbidden) cases.push({ token: alice.token, status: 403, code: forbidden });
+        for (const { token, status, code } of cases) {
+          let read = false;
+          const request: RequestInit & { duplex: "half" } = {
+            method,
+            headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+            body: new ReadableStream<Uint8Array>(
+              {
+                pull(controller) {
+                  read = true;
+                  controller.enqueue(new TextEncoder().encode("{"));
+                  controller.close();
+                },
+              },
+              { highWaterMark: 0 },
+            ),
+            duplex: "half",
+          };
+          const response = yield* Effect.promise(() =>
+            handle(new Request(`${issuer}${path}`, request)),
+          );
+          expect
+            .soft([response.status, read], `${method} ${path} with expected ${code}`)
+            .toEqual([status, false]);
+          if (response.status === status) {
+            expect.soft(yield* Effect.promise(() => response.json())).toEqual({ code });
+          }
+        }
+      }
     }),
   );
 

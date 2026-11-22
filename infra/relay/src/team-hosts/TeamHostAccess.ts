@@ -44,6 +44,7 @@ import {
 import * as TeamHostSigning from "./TeamHostSigning.ts";
 
 type DecisionCode = Exclude<TeamHostRelayErrorCode, "team_host_internal">;
+type AdminAuthority = "installation" | "team";
 class TeamHostDecisionError extends Schema.TaggedError<
   TeamHostDecisionError,
   { readonly brand: unique symbol }
@@ -54,6 +55,7 @@ class TeamHostDecisionError extends Schema.TaggedError<
 }
 
 const Operation = Schema.Literals([
+  "authorize-body",
   "load-team",
   "list-hosts",
   "issue-assertion",
@@ -85,6 +87,10 @@ type GrantRow = typeof grants.$inferSelect;
 export class TeamHostAccess extends Context.Service<
   TeamHostAccess,
   {
+    readonly authorizeBody: (
+      bearer: Bearer,
+      admin?: AdminAuthority,
+    ) => Effect.Effect<void, Failure>;
     readonly listHosts: (bearer: Bearer) => Effect.Effect<
       {
         readonly teamId: string;
@@ -239,7 +245,7 @@ const make = Effect.gen(function* () {
 
   const authenticate = Effect.fn("wsConnect.teamHosts.authenticate")(function* (
     bearer: Bearer,
-    admin?: "installation" | "team",
+    admin?: AdminAuthority,
     subjectId?: string,
   ) {
     const session = yield* accounts.lockSession(bearer, subjectId);
@@ -254,6 +260,14 @@ const make = Effect.gen(function* () {
     }
     return { ...session, member: membership !== undefined };
   });
+
+  const authorizeBody = Effect.fn("wsConnect.teamHosts.authorizeBody")(
+    function* (bearer: Bearer, admin?: AdminAuthority) {
+      yield* authenticate(bearer, admin);
+    },
+    withTransaction,
+    persisted("authorize-body"),
+  );
 
   const hasCurrentSigningKey = (row: EnrollmentRow) =>
     row.relayIssuer === signing.issuer && row.relayKeyThumbprint === signing.thumbprint;
@@ -715,6 +729,7 @@ const make = Effect.gen(function* () {
   );
 
   return TeamHostAccess.of({
+    authorizeBody,
     listHosts,
     issueAssertion,
     listEnrollments,

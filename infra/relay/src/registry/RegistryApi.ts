@@ -127,6 +127,87 @@ const preventRegistryCaching = HttpEffect.appendPreResponseHandler((_request, re
   Effect.succeed(HttpServerResponse.setHeader(response, "cache-control", "no-store")),
 );
 
+const requestedSpace = Effect.gen(function* () {
+  const { headers } = yield* HttpServerRequest.HttpServerRequest;
+  const space = headers[CONNECT_REGISTRY_SPACE_HEADER] ?? "private";
+  if (!isRegistrySpace(space)) {
+    return yield* new ConnectRegistryInvalidSpaceError({ code: "registry_invalid_space" });
+  }
+  return space;
+});
+
+const requireTeamMembership = Effect.fn("relay.registry.requireTeamMembership")(function* (
+  scopePolicy: SelfHostedRegistryScope,
+  userId: string,
+  access: RegistryAccess,
+) {
+  const membership = yield* scopePolicy.membership(userId);
+  if (!membership || (access === "admin" && membership.role !== "admin")) {
+    return yield* forbiddenSpace();
+  }
+  return membership;
+});
+
+const bodyAccess = {
+  publishRevision: "member",
+  registerProject: "admin",
+  updateProject: "admin",
+  putPlacement: "admin",
+} as const satisfies Record<string, RegistryAccess>;
+
+export const makeRegistryBodyAuthorization = Effect.gen(function* () {
+  const scopePolicy = yield* RegistryScopePolicy;
+  const accessByEndpoint: Readonly<Record<string, RegistryAccess | undefined>> = bodyAccess;
+  return Effect.fn("relay.registry.authorizeBody")(
+    function* (endpoint: string, userId: string) {
+      const space = yield* requestedSpace;
+      if (space === "private") return;
+      if (!scopePolicy) return yield* forbiddenSpace();
+      yield* scopePolicy
+        .withTransaction(
+          requireTeamMembership(scopePolicy, userId, accessByEndpoint[endpoint] ?? "admin"),
+        )
+        .pipe(
+          Effect.mapError((error) => (isSqlError(error) ? scopePersistenceError(error) : error)),
+        );
+    },
+    (check) =>
+      check.pipe(
+        Effect.catchTags({
+          ConnectRegistryInvalidSpaceError: (error) =>
+            Effect.succeed(
+              HttpServerResponse.jsonUnsafe(
+                { _tag: error._tag, code: error.code },
+                { status: 400 },
+              ),
+            ),
+          ConnectRegistrySpaceForbiddenError: (error) =>
+            Effect.succeed(
+              HttpServerResponse.jsonUnsafe(
+                { _tag: error._tag, code: error.code },
+                { status: 403 },
+              ),
+            ),
+          ConnectRegistryPersistenceError: Effect.fn("relay.registry.bodyAuthorizationFailed")(
+            function* ({ operation }: ConnectRegistry.ConnectRegistryPersistenceError) {
+              yield* Effect.logError("Connect registry persistence failed", { operation });
+              const traceId = yield* currentTraceId;
+              return HttpServerResponse.jsonUnsafe(
+                {
+                  _tag: "RelayInternalError",
+                  code: "internal_error",
+                  reason: "persistence_failed",
+                  traceId,
+                },
+                { status: 500 },
+              );
+            },
+          ),
+        }),
+      ),
+  );
+});
+
 export const layerRegistryApi = HttpApiBuilder.group(
   RelayApi,
   "registry",
@@ -149,11 +230,7 @@ export const layerRegistryApi = HttpApiBuilder.group(
         return yield* new ConnectRegistryDisabledError({ code: "registry_disabled" });
       }
       const { userId } = yield* RelayClientPrincipal;
-      const { headers } = yield* HttpServerRequest.HttpServerRequest;
-      const space = headers[CONNECT_REGISTRY_SPACE_HEADER] ?? "private";
-      if (!isRegistrySpace(space)) {
-        return yield* new ConnectRegistryInvalidSpaceError({ code: "registry_invalid_space" });
-      }
+      const space = yield* requestedSpace;
       const operation = Effect.gen(function* () {
         if (!scopePolicy) {
           if (space !== "private") return yield* forbiddenSpace();
@@ -162,10 +239,7 @@ export const layerRegistryApi = HttpApiBuilder.group(
         const account = yield* RegistryLocalPrincipal;
         if (account?.userId !== userId) return yield* forbiddenSpace();
         if (space === "private") return yield* run(`ws-connect:private:${userId}`, space, userId);
-        const membership = yield* scopePolicy.membership(userId);
-        if (!membership || (access === "admin" && membership.role !== "admin")) {
-          return yield* forbiddenSpace();
-        }
+        const membership = yield* requireTeamMembership(scopePolicy, userId, access);
         const action = run(`ws-connect:team:${membership.teamId}`, space, userId);
         return yield* access === "admin"
           ? action.pipe(
@@ -245,7 +319,7 @@ export const layerRegistryApi = HttpApiBuilder.group(
       .handle(
         "publishRevision",
         Effect.fn("relay.api.registry.publishRevision")(function* ({ params, payload }) {
-          return yield* forSpace("member", (userId) =>
+          return yield* forSpace(bodyAccess.publishRevision, (userId) =>
             registry.publish({ userId, packageId: params.packageId, request: payload }),
           );
         }),
@@ -273,7 +347,7 @@ export const layerRegistryApi = HttpApiBuilder.group(
       .handle(
         "registerProject",
         Effect.fn("relay.api.registry.registerProject")(function* ({ payload }) {
-          return yield* forSpace("admin", (userId, space) =>
+          return yield* forSpace(bodyAccess.registerProject, (userId, space) =>
             registry.registerProject({
               userId,
               request: payload,
@@ -295,7 +369,7 @@ export const layerRegistryApi = HttpApiBuilder.group(
       .handle(
         "updateProject",
         Effect.fn("relay.api.registry.updateProject")(function* ({ params, payload }) {
-          return yield* forSpace("admin", (userId, space) =>
+          return yield* forSpace(bodyAccess.updateProject, (userId, space) =>
             registry
               .updateProject({
                 userId,
@@ -322,7 +396,7 @@ export const layerRegistryApi = HttpApiBuilder.group(
       .handle(
         "putPlacement",
         Effect.fn("relay.api.registry.putPlacement")(function* ({ params, payload }) {
-          return yield* forSpace("admin", (userId, space) =>
+          return yield* forSpace(bodyAccess.putPlacement, (userId, space) =>
             registry.putPlacement({
               ...params,
               userId,
