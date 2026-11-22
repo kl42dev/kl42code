@@ -146,6 +146,7 @@ import {
 } from "@t3tools/contracts";
 
 import { FILE_HEADERS_ONLY, formatPatch, structuredPatch } from "diff";
+import * as Arr from "effect/Array";
 import * as Cause from "effect/Cause";
 import * as Predicate from "effect/Predicate";
 import * as Clock from "effect/Clock";
@@ -2442,8 +2443,17 @@ export function makeClaudeQueryOptions(input: {
   if (requestThinkingSummaries && extraArgs["thinking-display"] === undefined) {
     extraArgs["thinking-display"] = "summarized";
   }
-  const pluginDirectories =
-    input.settings === undefined ? [] : claudeLaunchArgPluginDirectories(input.settings.launchArgs);
+  const libraryPlugins = input.library?.plugins ?? [];
+  const plugins = Arr.dedupeWith(
+    [
+      ...libraryPlugins.map((plugin) => ({ ...plugin })),
+      ...claudeLaunchArgPluginDirectories(input.settings?.launchArgs ?? "").map((path) => ({
+        type: "local" as const,
+        path,
+      })),
+    ],
+    (left, right) => left.path === right.path,
+  );
   // A bare --plugin-dir still reaches Claude, which reports the missing path.
   if (launchArgPluginDir === null) extraArgs["plugin-dir"] = null;
   const threadIdentity: ClaudeAgentSdkThreadIdentity = input.resume
@@ -2552,10 +2562,10 @@ export function makeClaudeQueryOptions(input: {
       : {}),
     ...(input.environment === undefined ? {} : { env: input.environment }),
     ...(input.mcpServers === undefined ? {} : { mcpServers: input.mcpServers }),
-    ...(input.library === undefined || input.library.plugins.length === 0
+    ...(plugins.length === 0 ? {} : { plugins }),
+    ...(libraryPlugins.length === 0
       ? {}
       : {
-          plugins: input.library.plugins.map((plugin) => ({ ...plugin })),
           pluginDelivery:
             input.libraryCliVersion &&
             parseSemver(input.libraryCliVersion) &&
@@ -2595,9 +2605,6 @@ export function makeClaudeQueryOptions(input: {
           },
         }
       : {}),
-    ...(pluginDirectories.length === 0
-      ? {}
-      : { plugins: pluginDirectories.map((path) => ({ type: "local" as const, path })) }),
     ...(Object.keys(extraArgs).length === 0 ? {} : { extraArgs }),
   };
   const additionalDirectories = [

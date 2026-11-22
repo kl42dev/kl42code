@@ -397,7 +397,7 @@ describe("ClaudeAdapterV2 runtime query policy", () => {
       settings: {
         ...AUTO_COMPACT_CLAUDE_SETTINGS,
         launchArgs:
-          '--add-dir ../apps ../lib --verbose --add-dir=/shared --plugin-dir ./a --plugin-dir=./b.zip --append-system-prompt "--plugin-dir=./prompt"',
+          '--add-dir ../apps ../lib --verbose --add-dir=/shared --plugin-dir ./a --plugin-dir=./b.zip --plugin-dir=./a --append-system-prompt "--plugin-dir=./prompt"',
       },
     });
     assert.deepEqual(options.additionalDirectories, [
@@ -412,6 +412,7 @@ describe("ClaudeAdapterV2 runtime query policy", () => {
       { type: "local", path: "./a" },
       { type: "local", path: "./b.zip" },
     ]);
+    assert.isUndefined(options.pluginDelivery);
     assert.isUndefined(options.extraArgs?.["plugin-dir"]);
     const bare = ClaudeAdapterV2.makeClaudeQueryOptions({
       modelSelection: CLAUDE_TEST_MODEL_SELECTION,
@@ -3162,8 +3163,8 @@ describe("ClaudeAdapterV2 MCP credential channel", () => {
     cli: ReturnType<typeof makeFakeClaudeCli>,
     native?: ProviderEventLoggers.EventNdjsonLogger,
     queryOverrides?: Pick<
-      ClaudeAdapterV2.ClaudeAgentSdkQueryOptions,
-      "plugins" | "pluginDelivery" | "mcpServers"
+      Parameters<typeof ClaudeAdapterV2.makeClaudeQueryOptions>[0],
+      "library" | "libraryCliVersion" | "mcpServers" | "settings"
     >,
   ) =>
     Effect.gen(function* () {
@@ -3180,10 +3181,10 @@ describe("ClaudeAdapterV2 MCP credential channel", () => {
             cwd: null,
             environment: { PATH: "/usr/bin" },
             mcpServers: { "t3-code": t3McpServer },
+            ...queryOverrides,
           }),
           pathToClaudeCodeExecutable: "/opt/claude/cli.js",
           spawnClaudeCodeProcess: cli.spawn,
-          ...queryOverrides,
         },
       });
     }).pipe(
@@ -3221,37 +3222,67 @@ describe("ClaudeAdapterV2 MCP credential channel", () => {
     }),
   );
 
-  it.effect("sends Library plugins through native initialize without duplicate MCP discovery", () =>
-    Effect.gen(function* () {
-      const cli = makeFakeClaudeCli();
-      const plugins = [
-        { type: "local" as const, path: "/verified/library-plugin", skipMcpDiscovery: true },
-      ];
-      const libraryServer = {
-        type: "stdio" as const,
-        command: "/fixture/connector",
-        env: { FIXTURE_TOKEN: "inert-library-token" },
-      };
-      const session = yield* openWith(cli, undefined, {
-        plugins,
-        pluginDelivery: "initialize",
-        mcpServers: { "t3-code": t3McpServer, "t3lib-fixture": libraryServer },
-      });
-      yield* session.close;
-      const initialization = cli.controlRequests.find(
-        (request) => Reflect.get(request, "subtype") === "initialize",
-      );
-      assert.deepInclude(initialization, { plugins });
-      assert.deepInclude(cli.controlRequests, {
-        subtype: "mcp_set_servers",
-        servers: { "t3-code": t3McpServer, "t3lib-fixture": libraryServer },
-      });
-      const spawned = JSON.stringify(cli.spawns);
-      assert.include(spawned, "--await-initialize");
-      assert.notInclude(spawned, "/verified/library-plugin");
-      assert.notInclude(spawned, "inert-library-token");
-      assert.notInclude(spawned, "--mcp-config");
-    }),
+  it.effect.each([
+    ["2.1.260", "argv"],
+    ["2.1.261", "initialize"],
+  ] as const)(
+    "delivers mixed Library and launch-argument plugins for Claude %s (%s)",
+    ([version, delivery]) =>
+      Effect.gen(function* () {
+        const cli = makeFakeClaudeCli();
+        const libraryPlugin = {
+          type: "local" as const,
+          path: "/verified/library-plugin",
+          skipMcpDiscovery: true as const,
+        };
+        const libraryServer = {
+          type: "stdio" as const,
+          command: "/fixture/connector",
+          env: { FIXTURE_TOKEN: "inert-library-token" },
+        };
+        const session = yield* openWith(cli, undefined, {
+          library: { harness: "claudeAgent", plugins: [libraryPlugin], mcpServers: [] },
+          libraryCliVersion: version,
+          settings: {
+            ...DEFAULT_CLAUDE_SETTINGS,
+            launchArgs:
+              '--plugin-dir ./user-plugin --plugin-dir=/verified/library-plugin --plugin-dir="./more plugins" --plugin-dir=./user-plugin',
+          },
+          mcpServers: { "t3-code": t3McpServer, "t3lib-fixture": libraryServer },
+        });
+        yield* session.close;
+        const initialization = cli.controlRequests.find(
+          (request) => Reflect.get(request, "subtype") === "initialize",
+        );
+        const args = cli.spawns[0]!.args;
+        const pluginArgs = args.filter((arg) => arg.startsWith("--plugin-dir"));
+        if (delivery === "initialize") {
+          assert.include(args, "--await-initialize");
+          assert.isEmpty(pluginArgs);
+          assert.deepInclude(initialization, {
+            plugins: [
+              libraryPlugin,
+              { type: "local", path: "./user-plugin" },
+              { type: "local", path: "./more plugins" },
+            ],
+          });
+        } else {
+          assert.notInclude(args, "--await-initialize");
+          assert.notProperty(initialization, "plugins");
+          assert.deepEqual(pluginArgs, [
+            "--plugin-dir-no-mcp=/verified/library-plugin",
+            "--plugin-dir=./user-plugin",
+            "--plugin-dir=./more plugins",
+          ]);
+        }
+        assert.deepInclude(cli.controlRequests, {
+          subtype: "mcp_set_servers",
+          servers: { "t3-code": t3McpServer, "t3lib-fixture": libraryServer },
+        });
+        const spawned = JSON.stringify(cli.spawns);
+        assert.notInclude(spawned, "inert-library-token");
+        assert.notInclude(spawned, "--mcp-config");
+      }),
   );
 
   it.effect("sends MCP servers over stdin, not argv or the environment", () =>
@@ -4031,8 +4062,10 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       () =>
         Effect.gen(function* () {
           const selected = library("r1");
+          const launchPlugin = { type: "local", path: "./user-plugin" };
           const first = yield* makeWakeHarnessWithOptions({
             library: selected,
+            settings: { ...DEFAULT_CLAUDE_SETTINGS, launchArgs: "--plugin-dir ./user-plugin" },
             freshQueueOnReopen: true,
           });
           const parallel = yield* makeWakeHarnessWithOptions({ library: library("r2") });
@@ -4040,7 +4073,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           yield* begin(first, 1);
           yield* begin(parallel, 1);
           yield* begin(control, 1);
-          assert.deepEqual(first.getOpenedOptions()?.plugins, selected.plugins);
+          assert.deepEqual(first.getOpenedOptions()?.plugins, [...selected.plugins, launchPlugin]);
           assert.equal(first.getOpenedOptions()?.pluginDelivery, "argv");
           assert.deepEqual(parallel.getOpenedOptions()?.plugins, library("r2").plugins);
           assert.isUndefined(control.getOpenedOptions()?.plugins);
@@ -4072,7 +4105,10 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           yield* first.runtime.resumeThread({ providerThread: first.providerThread });
           yield* begin(first, 3, true);
           assert.lengthOf(first.openedQueries, 2);
-          assert.deepEqual(first.openedQueries[1]?.plugins, library("r1").plugins);
+          assert.deepEqual(first.openedQueries[1]?.plugins, [
+            ...library("r1").plugins,
+            launchPlugin,
+          ]);
           assert.deepEqual(first.openedQueries[1]?.mcpServers, first.openedQueries[0]?.mcpServers);
           assert.equal(first.openedQueries[1]?.resume, WAKE_NATIVE_SESSION);
           const reopened = yield* makeWakeHarnessWithOptions({ library: library("r3") });
