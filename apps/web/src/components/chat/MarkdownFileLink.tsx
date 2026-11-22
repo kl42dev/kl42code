@@ -7,11 +7,20 @@ import {
   type AtomCommandResult,
 } from "@t3tools/client-runtime/state/runtime";
 import type { ContextMenuSource, EnvironmentId, ScopedThreadRef } from "@t3tools/contracts";
-import { memo, useState, type MouseEvent as ReactMouseEvent } from "react";
+import {
+  memo,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
+} from "react";
 import { useGT } from "gt-react";
 import { FolderIcon } from "lucide-react";
 
-import { contextMenuSourceOf } from "../../contextMenuSource";
+import {
+  contextMenuSourceOf,
+  isContextMenuKey,
+  keyboardContextMenuPosition,
+} from "../../contextMenuSource";
 import { readLocalApi } from "../../localApi";
 import { cn } from "../../lib/utils";
 import { shouldOpenMarkdownFileLinkInEditor } from "../../markdown-links";
@@ -308,12 +317,16 @@ export const MarkdownFileLink = memo(function MarkdownFileLink({
     event.stopPropagation();
     const position =
       event.clientX === 0 && event.clientY === 0
-        ? (() => {
-            const bounds = event.currentTarget.getBoundingClientRect();
-            return { x: bounds.left, y: bounds.bottom };
-          })()
+        ? keyboardContextMenuPosition(event.currentTarget)
         : { x: event.clientX, y: event.clientY };
     void showFileContextMenu(position, contextMenuSourceOf(event));
+  };
+
+  const handleContextMenuKey = (event: ReactKeyboardEvent<HTMLElement>) => {
+    if (event.defaultPrevented || !isContextMenuKey(event)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    void showFileContextMenu(keyboardContextMenuPosition(event.currentTarget), "keyboard");
   };
 
   const canOpenInEditor = onOpen !== undefined;
@@ -358,6 +371,7 @@ export const MarkdownFileLink = memo(function MarkdownFileLink({
                 handleOpenInFilePreview();
               }}
               onContextMenu={handleContextMenu}
+              onKeyDown={handleContextMenuKey}
             >
               <FileTagChipContent
                 icon={
@@ -383,6 +397,7 @@ export const MarkdownFileLink = memo(function MarkdownFileLink({
               data-markdown-copy={copyMarkdown}
               onClick={handleContextMenu}
               onContextMenu={handleContextMenu}
+              onKeyDown={handleContextMenuKey}
             >
               <FileTagChipContent
                 icon={

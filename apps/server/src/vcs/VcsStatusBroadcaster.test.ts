@@ -1974,11 +1974,8 @@ describe("VcsStatusBroadcaster", () => {
 
   it.effect("a terminal checkout updates the branch before pending detailed status completes", () =>
     Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const gitDir = yield* fs.makeTempDirectoryScoped({ prefix: "vcs-head-watch-" });
-      const headPath = path.join(gitDir, "HEAD");
-      yield* fs.writeFileString(headPath, "ref: refs/heads/main\n");
+      const events = yield* Queue.unbounded<FileSystem.WatchEvent>();
+      const headPath = "/repo/.git/HEAD";
       const state: Parameters<typeof layerTestFor>[0] = {
         currentLocalStatus: { ...baseLocalStatus, refName: "main" },
         currentRemoteStatus: null,
@@ -1987,6 +1984,12 @@ describe("VcsStatusBroadcaster", () => {
         localInvalidationCalls: 0,
         remoteInvalidationCalls: 0,
         headPath,
+        fileSystem: FileSystem.makeNoop({
+          realPath: (target) => Effect.succeed(target),
+          exists: () => Effect.succeed(true),
+          watch: (_target, options) =>
+            Stream.fromQueue(events).pipe(Stream.onStart(Effect.sync(() => options?.onReady?.()))),
+        }),
       };
 
       yield* Effect.gen(function* () {
@@ -1999,20 +2002,21 @@ describe("VcsStatusBroadcaster", () => {
         yield* details;
 
         const resume = yield* Deferred.make<void>();
-        state.beforeLocalStatus = Deferred.await(resume);
+        const reading = yield* Deferred.make<void>();
+        state.beforeLocalStatus = Deferred.succeed(reading, undefined).pipe(
+          Effect.andThen(Deferred.await(resume)),
+        );
         state.currentLocalStatus = { ...baseLocalStatus, refName: "repro" };
-        const lockPath = path.join(gitDir, "HEAD.lock");
-        yield* fs.writeFileString(lockPath, "ref: refs/heads/repro\n");
-        yield* fs.rename(lockPath, headPath);
-
+        yield* Queue.offer(events, { _tag: "Update", path: "HEAD" });
         assert.deepEqual(yield* branches, [{ refName: "repro", isRepo: true }]);
+        yield* Deferred.await(reading);
+
         state.currentLocalStatus = { ...baseLocalStatus, refName: "second" };
-        yield* fs.writeFileString(lockPath, "ref: refs/heads/second\n");
-        yield* fs.rename(lockPath, headPath);
+        yield* Queue.offer(events, { _tag: "Update", path: "HEAD" });
         assert.deepEqual(yield* branches, [{ refName: "second", isRepo: true }]);
         yield* Deferred.succeed(resume, undefined);
       }).pipe(Effect.provide(layerTestFor(state)), Effect.scoped);
-    }).pipe(Effect.provide(NodeServices.layer)),
+    }),
   );
 
   it.effect("a checkout read that fails while index.lock is held retries until it succeeds", () =>
