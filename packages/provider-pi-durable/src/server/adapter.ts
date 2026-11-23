@@ -1288,8 +1288,12 @@ export const makePiDurableSessionRuntime = Object.assign(
             scanHistory(resource.peer, resource.binding, 0, undefined, (rows) => {
               for (const row of rows) {
                 if (row.conversationId !== resource.binding.conversationId) continue;
-                if (row.kind === "user" && row.identity !== undefined) {
-                  if (row.identity.providerTurnId !== identity?.providerTurnId) position = 0;
+                if (
+                  row.kind === "user" &&
+                  row.identity !== undefined &&
+                  row.identity.providerTurnId !== identity?.providerTurnId
+                ) {
+                  position = 0;
                   identity = row.identity;
                 }
                 if (row.kind !== "assistant" || identity === undefined) continue;

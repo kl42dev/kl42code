@@ -297,3 +297,39 @@ it.effect.each(["host resync", "local overflow"] as const)(
       expect(Option.getOrThrow(yield* terminal(2))).toMatchObject({ status: "completed" });
     }),
 );
+
+it.effect.each([false, true])(
+  "uses live message IDs in the snapshot (placed steer: %s)",
+  (placedSteer) =>
+    Effect.gen(function* () {
+      const { connect, complete } = fixture();
+      const { runtime, input, turn } = yield* openFixtureSession(connect);
+      const providerThread = yield* runtime.ensureThread(input);
+      const root = turn(providerThread);
+      yield* runtime.startTurn(root);
+      const accepted = Option.getOrThrow(
+        yield* runtime.events.pipe(
+          Stream.filter((entry) => entry.type === "provider_turn.updated"),
+          Stream.runHead,
+        ),
+      );
+      if (placedSteer) {
+        yield* runtime.steerTurn({
+          ...root,
+          providerTurnId: accepted.providerTurn.id,
+          deliveryRequestId: "placed-steer",
+          message: { ...root.message, messageId: MessageId.make("placed-steer-message") },
+        });
+      }
+      complete(root.deliveryRequestId!, placedSteer ? "placed-steer" : undefined);
+      const live = yield* runtime.events.pipe(
+        Stream.takeUntil((event) => event.type === "turn.terminal"),
+        Stream.filter((event) => event.type === "message.updated"),
+        Stream.map((event) => event.message.id),
+        Stream.runCollect,
+      );
+      expect(live).toHaveLength(1);
+      const snapshot = yield* runtime.readThreadSnapshot({ providerThread });
+      expect(snapshot.messages.map(({ id }) => id)).toEqual(live);
+    }),
+);
