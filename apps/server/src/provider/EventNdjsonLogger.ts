@@ -87,11 +87,9 @@ const OPAQUE_BASE64_KEYS = new Set(["dataBase64", "deltaBase64"]);
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const MIGHT_CONTAIN_MEDIA_JSON_HINT =
   /image|base64|data:|inlinedata|inline_data|b64_json|b64json|buffer|blob|\\u/i;
-const MALFORMED_IMAGE_JSON_HINT =
-  /\\?"(?:type|mimeType|mime_type|media_type|mediaType|mime|contentType|content_type)\\?"\s*:\s*\\?"image|\\?"(?:inlineData|inline_data|b64_json|b64Json|base64Data|base64_data|imageData|image_data)\\?"\s*:/i;
-const INLINE_SVG_DATA_URL_PATTERN =
-  /data:image\/svg\+xml[^,\s"'`<>]*,\s*(?:<\?xml[\s\S]*?\?>\s*|<!--[\s\S]*?-->\s*|<!doctype[^>]*>\s*){0,4}<svg\b[\s\S]*?<\/svg>/gi;
-const UNCLOSED_INLINE_SVG_DATA_URL_PATTERN = /data:image\/svg\+xml[^,\s"'`<>]*,\s*</i;
+const OPAQUE_JSON_MEDIA_HINT =
+  /"(?:type|mimeType|mime_type|media_type|mediaType|mime|contentType|content_type)\\*"(?:\s|\\+[nrt])*:(?:\s|\\+[nrt])*\\*"(?:image|input_?image|content_?image|local_?image|generateImage|Buffer)|"(?:images|inlineData|inline_data|b64_json|b64Json|base64Data|base64_data|imageData|image_data|blob|dataBase64|deltaBase64)\\*"(?:\s|\\+[nrt])*:(?:\s|\\+[nrt])*\\*["[{]|data:image\\*\/|\\u00(?:22|5b|7b)/i;
+const INLINE_SVG_DATA_URL_START = /data:image\/svg\+xml[^,\s"' `<>]{0,256},\s*</i;
 const EMBEDDED_IMAGE_DATA_URL_PATTERN =
   /data:(image\/[a-z0-9.+-]{1,64})((?:;[^,\s"'`<>()[\]{}]{0,64}){0,4}),([^\s"'`<>()[\]{}]*)/gi;
 const OPAQUE_IMAGE_DATA_URL_PATTERN = /data:image\/[^\s"'`<>()[\]{}]*/gi;
@@ -699,13 +697,21 @@ function parseStandaloneImageDataUrl(trimmed: string): OmittedMediaMetadata | nu
 
 function replaceEmbeddedImageDataUrls(value: string): string | OmittedMediaMetadata {
   if (!/data:image\//i.test(value)) return value;
-  let replaced = value.replace(INLINE_SVG_DATA_URL_PATTERN, (match) => {
-    const commaIndex = match.indexOf(",");
-    const approxBytes =
-      commaIndex === -1 ? match.length : Math.max(0, match.length - commaIndex - 1);
-    return `[omittedMedia mimeType=image/svg+xml approxBytes=${approxBytes}]`;
-  });
-  if (UNCLOSED_INLINE_SVG_DATA_URL_PATTERN.test(replaced)) {
+  let replaced = value;
+  const inlineSvg = INLINE_SVG_DATA_URL_START.exec(value);
+  if (inlineSvg !== null) {
+    const close = value.toLowerCase().lastIndexOf("</svg>");
+    if (close < inlineSvg.index + inlineSvg[0].length) return OPAQUE_OMITTED_MEDIA;
+    const end = close + "</svg>".length;
+    const tail = value.slice(end);
+    const bodyStart = inlineSvg.index + inlineSvg[0].indexOf(",") + 1;
+    const metadata = makeOmittedMedia("image/svg+xml", end - bodyStart);
+    replaced = value.slice(0, inlineSvg.index) + formatOmittedMediaPlaceholder(metadata) + tail;
+  }
+  if (
+    /data:image\/svg\+xml/i.test(replaced) &&
+    /<(?:svg\b|\?xml\b|!--|!doctype\b)/i.test(replaced)
+  ) {
     return OPAQUE_OMITTED_MEDIA;
   }
   replaced = replaced.replace(
@@ -802,11 +808,11 @@ function sanitizeString(
         if (sanitized === parsed) return value;
         return fitsRecordNodes(sanitized) ? JSON.stringify(sanitized) : OPAQUE_OMITTED_MEDIA;
       } catch {
-        if (MALFORMED_IMAGE_JSON_HINT.test(trimmed)) return OPAQUE_OMITTED_MEDIA;
+        if (OPAQUE_JSON_MEDIA_HINT.test(trimmed)) return OPAQUE_OMITTED_MEDIA;
       }
     } else if (
       (!complete || jsonDepth >= MAX_EMBEDDED_JSON_DEPTH) &&
-      MALFORMED_IMAGE_JSON_HINT.test(trimmed)
+      OPAQUE_JSON_MEDIA_HINT.test(trimmed)
     ) {
       return OPAQUE_OMITTED_MEDIA;
     }
