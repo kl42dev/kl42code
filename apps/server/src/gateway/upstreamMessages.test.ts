@@ -1,0 +1,628 @@
+import { describe, expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
+import * as Redacted from "effect/Redacted";
+import * as Result from "effect/Result";
+import * as Scope from "effect/Scope";
+import * as Stream from "effect/Stream";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Tests run loopback HTTP/TLS stubs to verify fixed-origin upstream behavior.
+import * as NodeHttp from "node:http";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Tests run a loopback HTTPS stub with a self-signed certificate to verify TLS refusal.
+import * as NodeHttps from "node:https";
+import * as NodeStreamConsumers from "node:stream/consumers";
+
+import { findGatewayRoute, GatewayUpstreamDestination } from "./catalog.ts";
+import type { GatewayEvent, GatewayFailure, GatewayRequest } from "./exchange.ts";
+import messagesFixture from "./fixtures/messages.json" with { type: "json" };
+import {
+  DEFAULT_GATEWAY_UPSTREAM_LIMITS,
+  GatewayUpstreamLimitsRef,
+  decodeJsonValue,
+  parseRetryAfterSeconds,
+} from "./upstreamHttp.ts";
+import {
+  KIMI_CODING_CLIENT_HEADERS,
+  callUpstreamMessages,
+  encodeUpstreamMessagesBody,
+} from "./upstreamMessages.ts";
+
+const FIXTURE_KEY = Redacted.make("fixture-only-messages-key");
+
+// Non-secret self-signed 127.0.0.1 test certificate; rejected by bundled root CAs.
+const SELF_SIGNED_TEST_KEY = `-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg3EwCztQysKTvzdcR
+g0LWq+axzUd4tHi9PyMdqh7PlGShRANCAARfQpoLgv/tOsHWCLriDza7Ruaey2b7
+mR/nS6mLu6W7+agkEqDm0mE3F/ngpPjL4Jj0IGadeMcKNKFRSBgiLdfn
+-----END PRIVATE KEY-----
+`;
+const SELF_SIGNED_TEST_CERT = `-----BEGIN CERTIFICATE-----
+MIIBsDCCAVagAwIBAgIUWbn2Wt5kTxii1UU57NJMt/wTaUgwCgYIKoZIzj0EAwIw
+JDEiMCAGA1UEAwwZdDNjb2RlIG91dGJvdW5kIGh0dHAgdGVzdDAgFw0yNjEwMTEy
+MjQyMzZaGA8yMTI2MDkxNzIyNDIzNlowJDEiMCAGA1UEAwwZdDNjb2RlIG91dGJv
+dW5kIGh0dHAgdGVzdDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABF9CmguC/+06
+wdYIuuIPNrtG5p7LZvuZH+dLqYu7pbv5qCQSoObSYTcX+eCk+MvgmPQgZp14xwo0
+oVFIGCIt1+ejZDBiMB0GA1UdDgQWBBSsekAc30Q/zdIE/tvVDQKJL5oiCDAfBgNV
+HSMEGDAWgBSsekAc30Q/zdIE/tvVDQKJL5oiCDAPBgNVHRMBAf8EBTADAQH/MA8G
+A1UdEQQIMAaHBH8AAAEwCgYIKoZIzj0EAwIDSAAwRQIgebUrkyP56242EJB7nCV7
+A+Ke/q0rNPya3fjQa9O5B+kCIQC1SfmdNaFcNJ4JINlus4FfrRnfKiADS2MIJR9f
+99BN0A==
+-----END CERTIFICATE-----
+`;
+
+const glmRoute = Result.getOrThrow(findGatewayRoute("glm", "glm-5.3"));
+if (glmRoute.wire !== "messages") throw new Error("Expected GLM-5.3 Messages route");
+const kimiRoute = Result.getOrThrow(findGatewayRoute("kimi", "kimi-k3.1-pro"));
+const flashRoute = Result.getOrThrow(findGatewayRoute("glm", "glm-5.3-flash"));
+
+const fixtureTool = {
+  name: "fixture_echo",
+  description: "Return a fixture value.",
+  inputSchema: {
+    type: "object",
+    properties: { value: { type: "string" } },
+    required: ["value"],
+    additionalProperties: false,
+  },
+} as const;
+
+const firstRoundRequest: GatewayRequest = {
+  input: [{ role: "user", content: [{ type: "text", text: "Request a fixture value." }] }],
+  tools: [fixtureTool],
+  maxOutputTokens: 128,
+};
+
+const secondRoundRequest: GatewayRequest = {
+  input: [
+    { role: "user", content: [{ type: "text", text: "Request a fixture value." }] },
+    {
+      role: "assistant",
+      content: [
+        {
+          type: "tool-call",
+          callId: "call_fixture",
+          name: "fixture_echo",
+          argumentsJson: '{"value":"seed"}',
+        },
+      ],
+    },
+    {
+      role: "user",
+      content: [{ type: "tool-result", callId: "call_fixture", text: "fixture-result-42" }],
+    },
+  ],
+  tools: [fixtureTool],
+  maxOutputTokens: 128,
+};
+
+const startHttpStub = Effect.fn("UpstreamMessagesTest.startHttpStub")(function* (
+  handler: NodeHttp.RequestListener,
+) {
+  const server = yield* Effect.acquireDisposable(
+    Effect.promise(
+      () =>
+        new Promise<NodeHttp.Server>((resolve, reject) => {
+          const s = NodeHttp.createServer(handler);
+          s.once("error", reject);
+          s.listen(0, "127.0.0.1", () => {
+            s.off("error", reject);
+            resolve(s);
+          });
+        }),
+    ),
+  );
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("Stub port unavailable");
+  return `http://127.0.0.1:${address.port}`;
+});
+
+const startHttpsStub = Effect.fn("UpstreamMessagesTest.startHttpsStub")(function* (
+  handler: NodeHttp.RequestListener,
+) {
+  const server = yield* Effect.acquireDisposable(
+    Effect.promise(
+      () =>
+        new Promise<NodeHttps.Server>((resolve, reject) => {
+          const s = NodeHttps.createServer(
+            { key: SELF_SIGNED_TEST_KEY, cert: SELF_SIGNED_TEST_CERT },
+            handler,
+          );
+          s.once("error", reject);
+          s.listen(0, "127.0.0.1", () => {
+            s.off("error", reject);
+            resolve(s);
+          });
+        }),
+    ),
+  );
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("Stub port unavailable");
+  return `https://127.0.0.1:${address.port}`;
+});
+
+function writeSsePayloads(
+  response: NodeHttp.ServerResponse,
+  payloads: readonly Readonly<Record<string, unknown>>[],
+): void {
+  response.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
+  for (const payload of payloads) {
+    const eventName = typeof payload.type === "string" ? payload.type : "message";
+    response.write(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`);
+  }
+  response.end();
+}
+
+describe("upstreamMessages", () => {
+  it.effect("rejects non-messages routes and unsupported continuation input before I/O", () =>
+    Effect.gen(function* () {
+      const wrongWire = yield* callUpstreamMessages(
+        flashRoute,
+        FIXTURE_KEY,
+        firstRoundRequest,
+      ).pipe(Effect.flip);
+      expect(wrongWire).toEqual({ code: "route-unavailable" });
+
+      const emptyKey = yield* callUpstreamMessages(
+        glmRoute,
+        Redacted.make("   "),
+        firstRoundRequest,
+      ).pipe(Effect.flip);
+      expect(emptyKey).toEqual({ code: "missing-credential" });
+
+      const overLimit = encodeUpstreamMessagesBody(glmRoute, {
+        ...firstRoundRequest,
+        maxOutputTokens: glmRoute.maxOutputTokens + 1,
+      });
+      expect(Result.isFailure(overLimit) && overLimit.failure).toEqual({
+        code: "unsupported-input",
+      });
+
+      const withContinuation = encodeUpstreamMessagesBody(glmRoute, {
+        input: [
+          { role: "user", content: [{ type: "text", text: "hi" }] },
+          {
+            role: "assistant",
+            content: [{ type: "continuation", bytes: Redacted.make(new Uint8Array([1, 2, 3])) }],
+          },
+        ],
+        tools: [],
+      });
+      expect(Result.isFailure(withContinuation) && withContinuation.failure).toEqual({
+        code: "unsupported-input",
+      });
+
+      const overBodyBytes = yield* callUpstreamMessages(
+        glmRoute,
+        FIXTURE_KEY,
+        firstRoundRequest,
+      ).pipe(
+        Effect.provideService(GatewayUpstreamLimitsRef, {
+          ...DEFAULT_GATEWAY_UPSTREAM_LIMITS,
+          maxRequestBytes: 32,
+        }),
+        Effect.flip,
+      );
+      expect(overBodyBytes).toEqual({ code: "invalid-input" });
+
+      expect(parseRetryAfterSeconds("120", 1_000, 60)).toBe(60);
+      expect(
+        parseRetryAfterSeconds(
+          "Mon, 23 Nov 2026 00:01:00 GMT",
+          Date.parse("Mon, 23 Nov 2026 00:00:15 GMT"),
+          3_600,
+        ),
+      ).toBe(45);
+      expect(parseRetryAfterSeconds("-5", 1_000, 60)).toBeUndefined();
+    }).pipe(Effect.scoped),
+  );
+
+  it.live(
+    "streams a multi-message text and tool exchange with cached usage and fixed GLM headers",
+    () =>
+      Effect.gen(function* () {
+        const receivedBodies: unknown[] = [];
+        const receivedHeaders: NodeHttp.IncomingHttpHeaders[] = [];
+        const receivedPaths: string[] = [];
+
+        const origin = yield* startHttpStub(async (req, res) => {
+          const exchange = messagesFixture.exchanges[receivedBodies.length];
+          if (!exchange) {
+            res.writeHead(500).end();
+            return;
+          }
+          receivedPaths.push(req.url ?? "");
+          receivedHeaders.push(req.headers);
+          receivedBodies.push(decodeJsonValue(await NodeStreamConsumers.text(req)));
+          writeSsePayloads(res, exchange.events);
+        });
+
+        const runRound = (request: GatewayRequest) =>
+          Effect.scoped(
+            callUpstreamMessages(glmRoute, FIXTURE_KEY, request).pipe(
+              Effect.flatMap(Stream.runCollect),
+            ),
+          ).pipe(
+            Effect.provideService(
+              GatewayUpstreamDestination,
+              (route) => new URL(route.path, origin),
+            ),
+          );
+
+        const round1 = yield* runRound(firstRoundRequest);
+        const round2 = yield* runRound(secondRoundRequest);
+
+        expect(receivedPaths).toEqual(["/api/anthropic/v1/messages", "/api/anthropic/v1/messages"]);
+        expect(receivedHeaders[0]?.authorization).toBe(`Bearer ${Redacted.value(FIXTURE_KEY)}`);
+        expect(receivedHeaders[0]?.["anthropic-version"]).toBe("2023-06-01");
+        expect(receivedHeaders[0]?.["x-msh-platform"]).toBeUndefined();
+        expect(receivedBodies).toEqual(messagesFixture.exchanges.map((e) => e.body));
+
+        expect(round1).toEqual([
+          { type: "tool-call-start", index: 0, callId: "call_fixture", name: "fixture_echo" },
+          { type: "tool-arguments-delta", index: 0, partialJson: '{"value":' },
+          { type: "tool-arguments-delta", index: 0, partialJson: '"seed"}' },
+          { type: "block-end", index: 0 },
+          {
+            type: "completed",
+            stopReason: "tool-calls",
+            usage: {
+              inputTokens: 13,
+              outputTokens: 5,
+              cachedInputTokens: 2,
+              cacheCreationTokens: 1,
+            },
+          },
+        ] satisfies readonly GatewayEvent[]);
+
+        expect(round2).toEqual([
+          { type: "text-start", index: 0 },
+          { type: "text-delta", index: 0, text: "Fixture result is 42." },
+          { type: "block-end", index: 0 },
+          {
+            type: "completed",
+            stopReason: "end-turn",
+            usage: {
+              inputTokens: 17,
+              outputTokens: 4,
+              cachedInputTokens: 2,
+              cacheCreationTokens: 1,
+            },
+          },
+        ] satisfies readonly GatewayEvent[]);
+      }),
+  );
+
+  it.live(
+    "sends fixed Kimi coding headers and upstream model ID, and preserves uncached usage and unknown fields",
+    () =>
+      Effect.gen(function* () {
+        let seenHeaders: NodeHttp.IncomingHttpHeaders | undefined;
+        let seenBody: unknown;
+        let seenPath = "";
+
+        const origin = yield* startHttpStub(async (req, res) => {
+          seenPath = req.url ?? "";
+          seenHeaders = req.headers;
+          seenBody = decodeJsonValue(await NodeStreamConsumers.text(req));
+          writeSsePayloads(res, [
+            {
+              type: "message_start",
+              extra_envelope_field: "ignored",
+              message: {
+                id: "msg_kimi_1",
+                type: "message",
+                role: "assistant",
+                model: "k3.1-pro",
+                service_tier: "standard",
+                content: [],
+                stop_reason: null,
+                stop_sequence: null,
+                usage: { input_tokens: 20, output_tokens: 0, extra_counter: 99 },
+              },
+            },
+            { type: "ping" },
+            {
+              type: "content_block_start",
+              index: 0,
+              content_block: { type: "text", text: "Hello", vendor_note: true },
+            },
+            {
+              type: "content_block_delta",
+              index: 0,
+              delta: { type: "text_delta", text: " world", obfuscation: "abc" },
+            },
+            { type: "content_block_stop", index: 0 },
+            {
+              type: "message_delta",
+              delta: { stop_reason: "stop_sequence", stop_sequence: "END" },
+              usage: { output_tokens: 7 },
+            },
+            { type: "message_stop" },
+          ]);
+        });
+
+        const events = yield* Effect.scoped(
+          callUpstreamMessages(kimiRoute, FIXTURE_KEY, {
+            ...firstRoundRequest,
+            stopSequences: ["END"],
+          }).pipe(Effect.flatMap(Stream.runCollect)),
+        ).pipe(
+          Effect.provideService(GatewayUpstreamDestination, (route) => new URL(route.path, origin)),
+        );
+
+        expect(seenPath).toBe("/coding/v1/messages");
+        expect(seenBody).toMatchObject({ model: "k3.1-pro", stop_sequences: ["END"] });
+        expect(seenHeaders?.authorization).toBe(`Bearer ${Redacted.value(FIXTURE_KEY)}`);
+        expect(seenHeaders?.["anthropic-version"]).toBe("2023-06-01");
+        for (const [headerName, expectedValue] of Object.entries(KIMI_CODING_CLIENT_HEADERS)) {
+          expect(seenHeaders?.[headerName]).toBe(expectedValue);
+        }
+
+        expect(events).toEqual([
+          { type: "text-start", index: 0 },
+          { type: "text-delta", index: 0, text: "Hello" },
+          { type: "text-delta", index: 0, text: " world" },
+          { type: "block-end", index: 0 },
+          {
+            type: "completed",
+            stopReason: "stop-sequence",
+            stopSequence: "END",
+            usage: { inputTokens: 20, outputTokens: 7 },
+          },
+        ]);
+        // Absent cache counters remain absent rather than zero.
+        const completed = events.at(-1);
+        expect(completed?.type === "completed" && completed.usage).not.toHaveProperty(
+          "cachedInputTokens",
+        );
+        expect(completed?.type === "completed" && completed.usage).not.toHaveProperty(
+          "cacheCreationTokens",
+        );
+      }),
+  );
+
+  it.live.each([
+    {
+      name: "401 authentication without reflecting body",
+      status: 401,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ error: { message: "secret-upstream-detail-401" } }),
+      expected: { code: "authentication" } satisfies GatewayFailure,
+    },
+    {
+      name: "403 entitlement without reflecting body",
+      status: 403,
+      headers: { "content-type": "application/json" },
+      body: "forbidden-secret-plan-body",
+      expected: { code: "entitlement" } satisfies GatewayFailure,
+    },
+    {
+      name: "429 rate-limited with numeric Retry-After",
+      status: 429,
+      headers: { "content-type": "application/json", "retry-after": "42" },
+      body: "rate-limit-upstream-body",
+      expected: { code: "rate-limited", retryAfterSeconds: 42 } satisfies GatewayFailure,
+    },
+    {
+      name: "429 rate-limited ignores malformed Retry-After",
+      status: 429,
+      headers: { "content-type": "application/json", "retry-after": "not-a-date" },
+      body: "rate-limit-garbage",
+      expected: { code: "rate-limited" } satisfies GatewayFailure,
+    },
+    {
+      name: "200 non-SSE content-type is rejected",
+      status: 200,
+      headers: { "content-type": "application/json" },
+      body: '{"error":"unexpected json"}',
+      expected: { code: "invalid-upstream-response" } satisfies GatewayFailure,
+    },
+    {
+      name: "503 upstream-unavailable without reflecting body",
+      status: 503,
+      headers: { "content-type": "text/plain" },
+      body: "internal-stack-trace-503",
+      expected: { code: "upstream-unavailable" } satisfies GatewayFailure,
+    },
+    {
+      name: "302 redirect is refused and never followed",
+      status: 302,
+      headers: { location: "http://127.0.0.1:1/steal-key" },
+      body: "redirect-body",
+      expected: { code: "upstream-unavailable" } satisfies GatewayFailure,
+    },
+  ])("maps synthetic HTTP $name", ({ status, headers, body, expected }) =>
+    Effect.gen(function* () {
+      let requestCount = 0;
+      const origin = yield* startHttpStub((_req, res) => {
+        requestCount += 1;
+        res.writeHead(status, headers).end(body);
+      });
+
+      const failure = yield* Effect.scoped(
+        callUpstreamMessages(glmRoute, FIXTURE_KEY, firstRoundRequest),
+      ).pipe(
+        Effect.provideService(GatewayUpstreamDestination, (route) => new URL(route.path, origin)),
+        Effect.flip,
+      );
+
+      expect(requestCount).toBe(1);
+      expect(failure).toEqual(expected);
+      const serialized = JSON.stringify(failure);
+      expect(serialized).not.toContain(body);
+      expect(serialized).not.toContain(Redacted.value(FIXTURE_KEY));
+    }),
+  );
+
+  it.live("refuses an untrusted TLS certificate without leaking credentials", () =>
+    Effect.gen(function* () {
+      let handlerCalled = false;
+      const origin = yield* startHttpsStub((_req, res) => {
+        handlerCalled = true;
+        res.writeHead(200).end();
+      });
+
+      const failure = yield* Effect.scoped(
+        callUpstreamMessages(glmRoute, FIXTURE_KEY, firstRoundRequest),
+      ).pipe(
+        Effect.provideService(GatewayUpstreamDestination, (route) => new URL(route.path, origin)),
+        Effect.flip,
+      );
+
+      expect(handlerCalled).toBe(false);
+      expect(failure).toEqual({ code: "upstream-unavailable" });
+    }),
+  );
+
+  it.live(
+    "emits sanitized failures for malformed JSON, unsupported stop reason, and truncated streams",
+    () =>
+      Effect.gen(function* () {
+        let scenario = 0;
+        const origin = yield* startHttpStub((_req, res) => {
+          scenario += 1;
+          if (scenario === 1) {
+            res.writeHead(200, { "content-type": "text/event-stream" });
+            res.write("event: message_start\ndata: {not-valid-json\n\n");
+            res.end();
+          } else if (scenario === 2) {
+            // Truncated after tool call start and partial args — never completes.
+            writeSsePayloads(res, messagesFixture.exchanges[0]!.events.slice(0, 3));
+          } else if (scenario === 3) {
+            writeSsePayloads(res, [
+              {
+                type: "message_start",
+                message: { id: "m1", type: "message", role: "assistant", content: [], usage: {} },
+              },
+              { type: "message_delta", delta: { stop_reason: "refusal" }, usage: {} },
+              { type: "message_stop" },
+            ]);
+          } else {
+            res.writeHead(200, { "content-type": "text/event-stream" });
+            res.write(
+              `event: error\ndata: ${JSON.stringify({ type: "error", error: { type: "rate_limit_error", message: "do-not-echo-this-secret-error" } })}\n\n`,
+            );
+            res.end();
+          }
+        });
+
+        const run = () =>
+          Effect.scoped(
+            callUpstreamMessages(glmRoute, FIXTURE_KEY, firstRoundRequest).pipe(
+              Effect.flatMap(Stream.runCollect),
+            ),
+          ).pipe(
+            Effect.provideService(
+              GatewayUpstreamDestination,
+              (route) => new URL(route.path, origin),
+            ),
+          );
+
+        const malformed = yield* run();
+        expect(malformed).toEqual([
+          { type: "failed", failure: { code: "invalid-upstream-response" } },
+        ]);
+
+        const truncated = yield* run();
+        expect(truncated.at(-1)).toEqual({
+          type: "failed",
+          failure: { code: "invalid-upstream-response" },
+        });
+        expect(truncated.some((e) => e.type === "completed")).toBe(false);
+
+        const unsupportedStop = yield* run();
+        expect(unsupportedStop).toEqual([
+          { type: "failed", failure: { code: "invalid-upstream-response" } },
+        ]);
+
+        const streamError = yield* run();
+        expect(streamError).toEqual([{ type: "failed", failure: { code: "rate-limited" } }]);
+        expect(JSON.stringify(streamError)).not.toContain("do-not-echo-this-secret-error");
+      }),
+  );
+
+  it.live(
+    "enforces SSE frame size limits and cancels slow upstream streams when scope closes",
+    () =>
+      Effect.gen(function* () {
+        const firstChunkSent = yield* Deferred.make<void>();
+        const serverObservedClose = yield* Deferred.make<void>();
+        let mode: "oversized" | "slow" = "oversized";
+
+        const origin = yield* startHttpStub((req, res) => {
+          if (mode === "oversized") {
+            res.writeHead(200, { "content-type": "text/event-stream" });
+            res.write(
+              `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "x".repeat(512) } })}\n\n`,
+            );
+            res.end();
+            return;
+          }
+          req.on("close", () => {
+            Deferred.doneUnsafe(serverObservedClose, Exit.void);
+          });
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          res.write(
+            `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { id: "m_slow", type: "message", role: "assistant", content: [], usage: {} } })}\n\n`,
+          );
+          res.write(
+            `event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } })}\n\n`,
+          );
+          res.write(
+            `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "slow-part" } })}\n\n`,
+          );
+          Deferred.doneUnsafe(firstChunkSent, Exit.void);
+        });
+
+        const oversizedEvents = yield* Effect.scoped(
+          callUpstreamMessages(glmRoute, FIXTURE_KEY, firstRoundRequest).pipe(
+            Effect.flatMap(Stream.runCollect),
+          ),
+        ).pipe(
+          Effect.provideService(GatewayUpstreamDestination, (route) => new URL(route.path, origin)),
+          Effect.provideService(GatewayUpstreamLimitsRef, {
+            ...DEFAULT_GATEWAY_UPSTREAM_LIMITS,
+            maxSseEventBytes: 128,
+          }),
+        );
+        expect(oversizedEvents).toEqual([
+          { type: "failed", failure: { code: "invalid-upstream-response" } },
+        ]);
+
+        mode = "slow";
+        const scope = yield* Scope.make();
+        const gotFirstDelta = yield* Deferred.make<GatewayEvent>();
+        const consumer = yield* Effect.forkDetach(
+          Effect.gen(function* () {
+            const stream = yield* callUpstreamMessages(
+              glmRoute,
+              FIXTURE_KEY,
+              firstRoundRequest,
+            ).pipe(
+              Scope.provide(scope),
+              Effect.provideService(
+                GatewayUpstreamDestination,
+                (route) => new URL(route.path, origin),
+              ),
+            );
+            yield* stream.pipe(
+              Stream.runForEach((event) =>
+                event.type === "text-delta"
+                  ? Deferred.succeed(gotFirstDelta, event).pipe(Effect.andThen(Effect.never))
+                  : Effect.void,
+              ),
+            );
+          }),
+        );
+
+        yield* Deferred.await(firstChunkSent);
+        const delta = yield* Deferred.await(gotFirstDelta);
+        expect(delta).toEqual({ type: "text-delta", index: 0, text: "slow-part" });
+
+        yield* Fiber.interrupt(consumer);
+        yield* Scope.close(scope, Exit.void);
+        yield* Deferred.await(serverObservedClose);
+      }),
+  );
+});

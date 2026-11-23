@@ -1,0 +1,421 @@
+import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Redacted from "effect/Redacted";
+import * as Schema from "effect/Schema";
+import * as Sse from "effect/encoding/Sse";
+import * as Stream from "effect/Stream";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Gateway upstreams require direct HTTP/TLS requests with no ambient proxy or extra CA certificates.
+import * as NodeHttp from "node:http";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Gateway upstreams require direct TLS certificate verification against bundled root CAs only.
+import * as NodeHttps from "node:https";
+import * as NodeTls from "node:tls";
+
+import { GatewayUpstreamDestination, type GatewayRoute } from "./catalog.ts";
+import type { GatewayEvent, GatewayFailure } from "./exchange.ts";
+
+interface GatewayUpstreamLimits {
+  readonly maxRequestBytes: number;
+  readonly maxSseEventBytes: number;
+  readonly maxOutputBytes: number;
+  readonly connectTimeoutMs: number;
+  readonly inactivityTimeoutMs: number;
+  readonly maxRetryAfterSeconds: number;
+}
+
+export const DEFAULT_GATEWAY_UPSTREAM_LIMITS: GatewayUpstreamLimits = {
+  maxRequestBytes: 4 * 1024 * 1024,
+  maxSseEventBytes: 1024 * 1024,
+  maxOutputBytes: 8 * 1024 * 1024,
+  connectTimeoutMs: 30_000,
+  inactivityTimeoutMs: 120_000,
+  maxRetryAfterSeconds: 3_600,
+};
+
+// Tests can override upstream size and timeout limits in the Effect context.
+export const GatewayUpstreamLimitsRef = Context.Reference<GatewayUpstreamLimits>(
+  "t3/gateway/GatewayUpstreamLimits",
+  { defaultValue: () => DEFAULT_GATEWAY_UPSTREAM_LIMITS },
+);
+
+export interface SseEventDecoder {
+  readonly onEvent: (event: Sse.Event) => {
+    readonly events: readonly GatewayEvent[];
+    readonly done: boolean;
+  };
+  readonly onEof: () => readonly GatewayEvent[];
+}
+
+export const decodeJsonValue = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Json));
+export const encodeJsonValue = Schema.encodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
+
+const BUNDLED_ROOT_CA_CERTS: string[] = [...NodeTls.rootCertificates];
+
+export function isPlainObject(value: unknown): value is Readonly<Record<string, unknown>> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function isNonNegativeInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0;
+}
+
+const HTTP_DATE_PATTERN =
+  /^(?:[A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2} GMT|[A-Za-z]+, \d{2}-[A-Za-z]{3}-\d{2} \d{2}:\d{2}:\d{2} GMT|[A-Za-z]{3} [A-Za-z]{3} [ \d]\d \d{2}:\d{2}:\d{2} \d{4})$/u;
+
+export function parseRetryAfterSeconds(
+  headerValue: string | readonly string[] | undefined,
+  nowMs: number,
+  maxSeconds: number,
+): number | undefined {
+  const raw = Array.isArray(headerValue) ? headerValue[0] : headerValue;
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return undefined;
+  if (/^\d+$/u.test(trimmed)) {
+    const seconds = Number.parseInt(trimmed, 10);
+    if (!Number.isSafeInteger(seconds) || seconds < 0) return undefined;
+    return Math.min(seconds, maxSeconds);
+  }
+  if (!HTTP_DATE_PATTERN.test(trimmed)) return undefined;
+  const parsedDateMs = Date.parse(trimmed);
+  if (!Number.isFinite(parsedDateMs)) return undefined;
+  const deltaSeconds = Math.ceil((parsedDateMs - nowMs) / 1_000);
+  return Math.min(Math.max(0, deltaSeconds), maxSeconds);
+}
+
+function classifyHttpStatusFailure(
+  statusCode: number,
+  retryAfterHeader: string | readonly string[] | undefined,
+  nowMs: number,
+  maxRetryAfterSeconds: number,
+): GatewayFailure {
+  if (statusCode === 401) return { code: "authentication" };
+  if (statusCode === 403 || statusCode === 404) return { code: "entitlement" };
+  if (statusCode === 429) {
+    const retryAfterSeconds = parseRetryAfterSeconds(retryAfterHeader, nowMs, maxRetryAfterSeconds);
+    return retryAfterSeconds !== undefined
+      ? { code: "rate-limited", retryAfterSeconds }
+      : { code: "rate-limited" };
+  }
+  if ((statusCode >= 300 && statusCode < 400) || statusCode >= 500) {
+    return { code: "upstream-unavailable" };
+  }
+  return { code: "invalid-upstream-response" };
+}
+
+function isLoopbackHost(hostname: string): boolean {
+  return (
+    hostname === "127.0.0.1" ||
+    hostname === "::1" ||
+    hostname === "[::1]" ||
+    hostname === "localhost"
+  );
+}
+
+function isAllowedDestination(destination: URL): boolean {
+  if (destination.protocol === "https:") return true;
+  if (destination.protocol === "http:") return isLoopbackHost(destination.hostname);
+  return false;
+}
+
+function isEventStreamContentType(contentType: string | readonly string[] | undefined): boolean {
+  const raw = Array.isArray(contentType) ? contentType[0] : contentType;
+  if (typeof raw !== "string") return false;
+  const mediaType = raw.split(";", 1)[0]?.trim().toLowerCase();
+  return mediaType === "text/event-stream";
+}
+
+function failEvent(failure: GatewayFailure): GatewayEvent {
+  return { type: "failed", failure };
+}
+
+type ChunkReadResult =
+  | { readonly kind: "chunk"; readonly bytes: Uint8Array }
+  | { readonly kind: "eof" }
+  | { readonly kind: "error" };
+
+// Pull-based chunk reader keeps the socket paused between pulls for linear backpressure.
+const readNextResponseChunk = Effect.fnUntraced(function* (
+  response: NodeHttp.IncomingMessage,
+  inactivityTimeoutMs: number,
+) {
+  const pulled = yield* Effect.callback<ChunkReadResult>((resume) => {
+    let settled = false;
+    const finish = (result: ChunkReadResult) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resume(Effect.succeed(result));
+    };
+    const tryRead = () => {
+      const chunk: unknown = response.read();
+      if (chunk !== null) {
+        const bytes =
+          typeof chunk === "string"
+            ? Buffer.from(chunk, "utf8")
+            : chunk instanceof Uint8Array
+              ? chunk
+              : Buffer.from(String(chunk), "utf8");
+        finish({ kind: "chunk", bytes });
+        return true;
+      }
+      if (response.readableEnded) {
+        finish({ kind: "eof" });
+        return true;
+      }
+      if (response.destroyed || response.errored !== null) {
+        finish({ kind: "error" });
+        return true;
+      }
+      return false;
+    };
+    const onReadable = () => {
+      tryRead();
+    };
+    const onEnd = () => {
+      if (!tryRead()) finish({ kind: "eof" });
+    };
+    const onError = () => {
+      finish({ kind: "error" });
+    };
+    const onClose = () => {
+      if (!tryRead()) {
+        finish(response.complete ? { kind: "eof" } : { kind: "error" });
+      }
+    };
+    const cleanup = () => {
+      response.off("readable", onReadable);
+      response.off("end", onEnd);
+      response.off("error", onError);
+      response.off("close", onClose);
+    };
+
+    if (tryRead()) return;
+    response.on("readable", onReadable);
+    response.on("end", onEnd);
+    response.on("error", onError);
+    response.on("close", onClose);
+    return Effect.sync(cleanup);
+  }).pipe(Effect.timeoutOption(Duration.millis(inactivityTimeoutMs)));
+
+  return Option.isSome(pulled) ? pulled.value : ({ kind: "timeout" } as const);
+});
+
+export const openUpstreamSseStream = Effect.fn("GatewayUpstream.openSseStream")(
+  function* (options: {
+    readonly route: GatewayRoute;
+    readonly apiKey: Redacted.Redacted<string>;
+    readonly body: unknown;
+    readonly extraHeaders?: Readonly<Record<string, string>>;
+    readonly decoder: SseEventDecoder;
+  }) {
+    const key = Redacted.value(options.apiKey).trim();
+    if (key.length === 0) {
+      return yield* Effect.fail<GatewayFailure>({ code: "missing-credential" });
+    }
+
+    const limits = yield* GatewayUpstreamLimitsRef;
+    const serializedBody = encodeJsonValue(options.body);
+    const bodyBytes = Buffer.from(serializedBody, "utf8");
+    if (bodyBytes.byteLength > limits.maxRequestBytes) {
+      return yield* Effect.fail<GatewayFailure>({ code: "invalid-input" });
+    }
+
+    const resolveDestination = yield* GatewayUpstreamDestination;
+    const destination = resolveDestination(options.route);
+    if (!isAllowedDestination(destination)) {
+      return yield* Effect.fail<GatewayFailure>({ code: "upstream-unavailable" });
+    }
+
+    const headers: Record<string, string> = {
+      [options.route.authHeader]: `${options.route.authScheme} ${key}`,
+      "content-type": "application/json",
+      "content-length": String(bodyBytes.byteLength),
+      accept: "text/event-stream",
+      ...options.extraHeaders,
+    };
+
+    let outgoing: NodeHttp.ClientRequest | undefined;
+    let incoming: NodeHttp.IncomingMessage | undefined;
+
+    const destroyHandles = () => {
+      if (incoming !== undefined && !incoming.destroyed) {
+        incoming.destroy();
+      }
+      if (outgoing !== undefined && !outgoing.destroyed) {
+        outgoing.destroy();
+      }
+    };
+
+    yield* Effect.addFinalizer(() => Effect.sync(destroyHandles));
+
+    const responseOption = yield* Effect.callback<NodeHttp.IncomingMessage, GatewayFailure>(
+      (resume) => {
+        let settled = false;
+        const onResponse = (response: NodeHttp.IncomingMessage) => {
+          if (settled) {
+            response.destroy();
+            return;
+          }
+          settled = true;
+          incoming = response;
+          response.pause();
+          resume(Effect.succeed(response));
+        };
+        const onError = () => {
+          if (settled) return;
+          settled = true;
+          resume(Effect.fail({ code: "upstream-unavailable" }));
+        };
+
+        const request =
+          destination.protocol === "https:"
+            ? NodeHttps.request(
+                destination,
+                {
+                  method: "POST",
+                  headers,
+                  agent: false,
+                  rejectUnauthorized: true,
+                  ca: BUNDLED_ROOT_CA_CERTS,
+                },
+                onResponse,
+              )
+            : NodeHttp.request(
+                destination,
+                {
+                  method: "POST",
+                  headers,
+                  agent: false,
+                },
+                onResponse,
+              );
+        outgoing = request;
+        request.once("error", onError);
+        request.end(bodyBytes);
+
+        return Effect.sync(() => {
+          request.off("error", onError);
+          if (!settled) {
+            settled = true;
+            destroyHandles();
+          }
+        });
+      },
+    ).pipe(Effect.timeoutOption(Duration.millis(limits.connectTimeoutMs)));
+
+    if (Option.isNone(responseOption)) {
+      destroyHandles();
+      return yield* Effect.fail<GatewayFailure>({ code: "timeout" });
+    }
+
+    const response = responseOption.value;
+    const statusCode = response.statusCode ?? 0;
+    if (statusCode !== 200) {
+      const retryAfter = response.headers["retry-after"];
+      destroyHandles();
+      const nowMs = yield* Clock.currentTimeMillis;
+      return yield* Effect.fail(
+        classifyHttpStatusFailure(statusCode, retryAfter, nowMs, limits.maxRetryAfterSeconds),
+      );
+    }
+
+    if (!isEventStreamContentType(response.headers["content-type"])) {
+      destroyHandles();
+      return yield* Effect.fail<GatewayFailure>({ code: "invalid-upstream-response" });
+    }
+
+    const textDecoder = new TextDecoder("utf-8", { fatal: false });
+    const pendingEvents: Sse.Event[] = [];
+    const parser = Sse.makeParser(
+      (event) => {
+        if (event._tag === "Event") pendingEvents.push(event);
+      },
+      { maxEventSize: limits.maxSseEventBytes },
+    );
+
+    interface PumpState {
+      readonly totalBytes: number;
+    }
+
+    const drainPending = (): { readonly events: GatewayEvent[]; readonly done: boolean } => {
+      const emitted: GatewayEvent[] = [];
+      while (pendingEvents.length > 0) {
+        const next = pendingEvents.shift()!;
+        const step = options.decoder.onEvent(next);
+        emitted.push(...step.events);
+        if (step.done) {
+          pendingEvents.length = 0;
+          destroyHandles();
+          return { events: emitted, done: true };
+        }
+      }
+      return { events: emitted, done: false };
+    };
+
+    // Per-chunk pump stays untraced; the enclosing openSseStream operation already owns the span.
+    const pullChunk = Effect.fnUntraced(function* (state: PumpState) {
+      const next = yield* readNextResponseChunk(response, limits.inactivityTimeoutMs);
+      if (next.kind === "timeout") {
+        destroyHandles();
+        return [[failEvent({ code: "timeout" })], Option.none<PumpState>()] as const;
+      }
+      if (next.kind === "error") {
+        destroyHandles();
+        return [[failEvent({ code: "upstream-unavailable" })], Option.none<PumpState>()] as const;
+      }
+      if (next.kind === "eof") {
+        if (!response.complete) {
+          destroyHandles();
+          return [[failEvent({ code: "upstream-unavailable" })], Option.none<PumpState>()] as const;
+        }
+        const trailingText = textDecoder.decode();
+        if (trailingText.length > 0) {
+          const parseError = parser.feed(trailingText);
+          if (parseError !== undefined) {
+            destroyHandles();
+            return [
+              [failEvent({ code: "invalid-upstream-response" })],
+              Option.none<PumpState>(),
+            ] as const;
+          }
+        }
+        const drained = drainPending();
+        if (drained.done) {
+          return [drained.events, Option.none<PumpState>()] as const;
+        }
+        destroyHandles();
+        return [[...drained.events, ...options.decoder.onEof()], Option.none<PumpState>()] as const;
+      }
+
+      const totalBytes = state.totalBytes + next.bytes.byteLength;
+      if (totalBytes > limits.maxOutputBytes) {
+        destroyHandles();
+        return [
+          [failEvent({ code: "invalid-upstream-response" })],
+          Option.none<PumpState>(),
+        ] as const;
+      }
+
+      const text = textDecoder.decode(next.bytes, { stream: true });
+      const parseError = parser.feed(text);
+      if (parseError !== undefined) {
+        destroyHandles();
+        return [
+          [failEvent({ code: "invalid-upstream-response" })],
+          Option.none<PumpState>(),
+        ] as const;
+      }
+
+      const drained = drainPending();
+      return [
+        drained.events,
+        drained.done ? Option.none<PumpState>() : Option.some<PumpState>({ totalBytes }),
+      ] as const;
+    });
+
+    return Stream.paginate<PumpState, GatewayEvent>({ totalBytes: 0 }, pullChunk);
+  },
+);
