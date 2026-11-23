@@ -701,10 +701,14 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
             throw new HostError({ code: "attachment-missing" });
           }
           const result = entry.model?.[0];
-          const block = result?.role === "toolResult" ? result.content[imageIndex] : undefined;
+          if (result?.role !== "toolResult") throw new HostError({ code: "attachment-missing" });
+          const block = result.content[imageIndex];
           if (block?.type !== "image") throw new HostError({ code: "attachment-missing" });
+          const preceding = result.content
+            .slice(0, imageIndex)
+            .filter((item) => item.type === "image");
           guard();
-          return runtime.images.stageToolImage(attachmentId, block, guard);
+          return runtime.images.stageToolImage(attachmentId, block, guard, preceding);
         },
         guard,
       ),

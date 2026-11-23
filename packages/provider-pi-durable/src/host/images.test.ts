@@ -57,6 +57,43 @@ it.live.skipIf(!hostSupported)("stages tool images up to the exact decoded byte 
   }),
 );
 
+it.live.skipIf(!hostSupported)("keeps staged tool images within the per-result byte limit", () =>
+  Effect.promise(async () => {
+    using home = nativeHome();
+    const { stateDir } = home.input.paths;
+    const images = makeImageRuntime(stateDir);
+    const mimeType = "image/png";
+    const bytes = Buffer.alloc(PROVIDER_SEND_TURN_MAX_IMAGE_BYTES);
+    Buffer.from(png, "base64").copy(bytes);
+    const large = { data: bytes.toString("base64"), mimeType };
+    const small = { data: png, mimeType };
+    const preceding = Array.from({ length: 7 }, () => large);
+    const guard = () => {};
+    try {
+      await expect(images.stageToolImage("eighth", large, guard, preceding)).resolves.toMatchObject(
+        {
+          sizeBytes: PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
+        },
+      );
+      await expect
+        .soft(images.stageToolImage("ninth", large, guard, [...preceding, large]))
+        .rejects.toMatchObject({ code: "attachment-too-large" });
+      await expect
+        .soft(images.stageToolImage("tenth", small, guard, [...preceding, large, large]))
+        .rejects.toMatchObject({ code: "attachment-too-large" });
+      await expect(images.stageToolImage("next-result", small, guard)).resolves.toMatchObject({
+        sizeBytes: Buffer.from(png, "base64").length,
+      });
+      expect(NodeFS.readdirSync(NodePath.join(stateDir, "attachments")).toSorted()).toEqual([
+        "eighth.png",
+        "next-result.png",
+      ]);
+    } finally {
+      await images.close();
+    }
+  }),
+);
+
 it.live.skipIf(!hostSupported)(
   "admits only verified images and projects attachment references for user and read-tool images",
   () =>

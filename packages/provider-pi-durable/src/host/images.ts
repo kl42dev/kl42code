@@ -10,6 +10,7 @@ import {
   getProviderAttachmentLimitError,
   isProviderSendTurnSupportedImageMimeType,
   PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
+  PROVIDER_SEND_TURN_MAX_TOTAL_IMAGE_BYTES,
   type ChatImageAttachment,
 } from "@t3tools/contracts";
 import type { PiDurableImageAttachment, PiDurableInput } from "@t3tools/contracts/piDurableHost";
@@ -22,6 +23,7 @@ type Prepared = Awaited<ReturnType<ImageProcessor["prepare"]>>;
 type Model = Parameters<typeof imageLimits>[0];
 type WorkerReply = { id: number; result?: Prepared; error?: unknown };
 type Pending = ReturnType<typeof Promise.withResolvers<Prepared>>;
+type ToolImage = { data: string; mimeType: string };
 const extensions = new Map([
   ["image/png", "png"],
   ["image/jpeg", "jpg"],
@@ -36,6 +38,12 @@ const imageTools = () =>
       mimeType: string,
     ): { width: number; height: number } | undefined;
   }>;
+
+function decodeToolImage(data: string) {
+  if (data.length > Math.ceil(PROVIDER_SEND_TURN_MAX_IMAGE_BYTES / 3) * 4) return;
+  const bytes = Buffer.from(data, "base64");
+  if (bytes.length <= PROVIDER_SEND_TURN_MAX_IMAGE_BYTES) return bytes;
+}
 
 function createWorker() {
   const wasm = pinnedPackageFile("@silvia-odwyer/photon", "photon_rs_bg.wasm");
@@ -174,22 +182,37 @@ export function makeImageRuntime(stateDir: string) {
     },
     async stageToolImage(
       attachmentId: string,
-      block: { data: string; mimeType: string },
+      block: ToolImage,
       guard: () => void,
+      preceding: ReadonlyArray<ToolImage> = [],
     ): Promise<ChatImageAttachment> {
       const extension = extensions.get(block.mimeType);
       if (extension === undefined || !/^[a-z0-9_-]+$/i.test(attachmentId)) {
         throw new HostError({ code: "attachment-unsupported" });
       }
-      if (block.data.length > Math.ceil(PROVIDER_SEND_TURN_MAX_IMAGE_BYTES / 3) * 4) {
-        throw new HostError({ code: "attachment-too-large" });
-      }
-      const bytes = Buffer.from(block.data, "base64");
-      if (bytes.length > PROVIDER_SEND_TURN_MAX_IMAGE_BYTES) {
-        throw new HostError({ code: "attachment-too-large" });
-      }
-      if ((await imageTools()).detectSupportedImageMimeType(bytes) !== block.mimeType) {
+      const bytes = decodeToolImage(block.data);
+      if (bytes === undefined) throw new HostError({ code: "attachment-too-large" });
+      const { detectSupportedImageMimeType } = await imageTools();
+      if (detectSupportedImageMimeType(bytes) !== block.mimeType) {
         throw new HostError({ code: "attachment-unsupported" });
+      }
+      let total = bytes.length;
+      const upperBound = preceding.reduce(
+        (sum, { data }) =>
+          sum + Math.min(PROVIDER_SEND_TURN_MAX_IMAGE_BYTES, Buffer.byteLength(data, "base64")),
+        total,
+      );
+      if (upperBound > PROVIDER_SEND_TURN_MAX_TOTAL_IMAGE_BYTES) {
+        for (const image of preceding) {
+          if (!extensions.has(image.mimeType)) continue;
+          const decoded = decodeToolImage(image.data);
+          if (decoded === undefined || detectSupportedImageMimeType(decoded) !== image.mimeType)
+            continue;
+          total += decoded.length;
+          if (total > PROVIDER_SEND_TURN_MAX_TOTAL_IMAGE_BYTES) {
+            throw new HostError({ code: "attachment-too-large" });
+          }
+        }
       }
       await NodeFSP.mkdir(root, { mode: 0o700, recursive: true });
       if (!(await NodeFSP.lstat(root)).isDirectory()) throw new HostError({ code: "unsafe-path" });
