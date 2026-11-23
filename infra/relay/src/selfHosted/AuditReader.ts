@@ -1,10 +1,12 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Cursor binding uses a SHA-256 digest of the canonical filter set.
+import * as NodeCrypto from "node:crypto";
+
 import {
   type WsConnectAuditAdminQuery,
   type WsConnectAuditEntry,
   type WsConnectAuditPage,
   WsConnectAuditTimestamp,
 } from "@t3tools/contracts/wsConnectAudit";
-import { WsConnectTeamId } from "@t3tools/contracts/wsConnectAuth";
 import { and, desc, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -39,16 +41,36 @@ const Cursor = Schema.StringFromBase64Url.pipe(
       Schema.Struct({
         occurredAt: WsConnectAuditTimestamp,
         id: Schema.String.check(Schema.isUUID(4)),
-        teamId: Schema.NullOr(WsConnectTeamId),
+        scope: Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{43}$/u)),
       }),
     ),
   ),
 );
-const decodeCursor = Schema.decodeUnknownOption(Cursor);
+const decodeCursor = Schema.decodeUnknownOption(Cursor, { onExcessProperty: "error" });
 const encodeCursor = Schema.encodeSync(Cursor);
 
 const normalizedTime = (value: string) =>
   `${value.slice(0, 19)}.${value.slice(20, -1).padEnd(6, "0")}Z`;
+
+const cursorScope = (teamId: string | undefined, query: WsConnectAuditAdminQuery) =>
+  NodeCrypto.createHash("sha256")
+    .update(
+      JSON.stringify([
+        teamId ?? null,
+        query.teamId?.toLowerCase() ?? null,
+        query.from === undefined ? null : normalizedTime(query.from),
+        query.to === undefined ? null : normalizedTime(query.to),
+        query.action ?? null,
+        query.targetType ?? null,
+        query.targetId ?? null,
+        query.actorId === undefined
+          ? null
+          : query.actorId === "system"
+            ? "system"
+            : query.actorId.toLowerCase(),
+      ]),
+    )
+    .digest("base64url");
 
 const isDestination = (
   teamId: string | undefined,
@@ -100,10 +122,11 @@ const make = Effect.gen(function* () {
       else yield* teams.authorizeAdminRead(account, teamId);
 
       const { from, to, action, limit = 50, actorId } = query;
+      const scope = cursorScope(teamId, query);
       const cursor =
         query.cursor === undefined ? undefined : Option.getOrUndefined(decodeCursor(query.cursor));
       if (
-        (query.cursor !== undefined && cursor?.teamId !== (teamId ?? null)) ||
+        (query.cursor !== undefined && cursor?.scope !== scope) ||
         (from !== undefined && to !== undefined && normalizedTime(from) >= normalizedTime(to))
       ) {
         return yield* new LocalAuthError({ code: "invalid_input" });
@@ -154,7 +177,7 @@ const make = Effect.gen(function* () {
         events,
         nextCursor:
           last && rows.length > limit
-            ? encodeCursor({ occurredAt: last.occurredAt, id: last.id, teamId: teamId ?? null })
+            ? encodeCursor({ occurredAt: last.occurredAt, id: last.id, scope })
             : null,
       };
     },

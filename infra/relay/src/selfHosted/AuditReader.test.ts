@@ -400,6 +400,141 @@ describe("WS Connect audit reads", () => {
   );
 
   it.effect(
+    "binds pagination cursors to the route scope, canonical filter set, and rejects excess cursor keys",
+    () =>
+      Effect.gen(function* () {
+        const { send, append } = yield* fixture();
+        yield* append("team.rename", "team", teamA, {
+          teamId: teamA,
+          eventId: id(60),
+          occurredAt: "2026-01-10T00:10:00.000000Z",
+        });
+        yield* append("team.rename", "team", teamA, {
+          teamId: teamA,
+          eventId: id(61),
+          occurredAt: "2026-01-10T00:05:00.000000Z",
+        });
+        const baseFilters = {
+          teamId: teamA,
+          from: "2026-01-10T00:00:00Z",
+          to: "2026-01-10T01:00:00Z",
+          action: "team.rename",
+          targetType: "team",
+          targetId: teamA,
+          actorId: installationAdmin,
+        } as const;
+        const first = yield* page(
+          yield* send(
+            `${installationPath}?${new URLSearchParams({ ...baseFilters, limit: "1" })}`,
+            installationAdmin,
+          ),
+        );
+        expect(first.events.map(({ id }) => id)).toEqual([id(60)]);
+        const cursor = first.nextCursor;
+        if (cursor === null) return yield* Effect.die("Expected a cursor");
+
+        // Canonical timestamp precision and a changed limit remain valid with the same cursor.
+        const second = yield* page(
+          yield* send(
+            `${installationPath}?${new URLSearchParams({
+              ...baseFilters,
+              from: "2026-01-10T00:00:00.000000Z",
+              limit: "2",
+              cursor,
+            })}`,
+            installationAdmin,
+          ),
+        );
+        expect(second.events.map(({ id }) => id)).toEqual([id(61)]);
+        expect(second.nextCursor).toBeNull();
+
+        // Changing or removing any single filter invalidates the cursor.
+        const mutations: ReadonlyArray<Record<string, string | undefined>> = [
+          { ...baseFilters, teamId: teamB },
+          { ...baseFilters, teamId: undefined },
+          { ...baseFilters, from: "2026-01-10T00:00:00.000001Z" },
+          { ...baseFilters, from: undefined },
+          { ...baseFilters, to: "2026-01-10T02:00:00Z" },
+          { ...baseFilters, to: undefined },
+          { ...baseFilters, action: "team.restore" },
+          { ...baseFilters, action: undefined },
+          { ...baseFilters, targetType: "account" },
+          { ...baseFilters, targetType: undefined },
+          { ...baseFilters, targetId: teamB },
+          { ...baseFilters, targetId: undefined },
+          { ...baseFilters, actorId: "system" },
+          { ...baseFilters, actorId: adminA },
+          { ...baseFilters, actorId: undefined },
+        ];
+        for (const mutated of mutations) {
+          const params = new URLSearchParams({ cursor });
+          for (const [key, value] of Object.entries(mutated)) {
+            if (value !== undefined) params.set(key, value);
+          }
+          const response = yield* send(`${installationPath}?${params}`, installationAdmin);
+          expect(response.status).toBe(400);
+          expect(yield* read(response)).toEqual({ code: "invalid_input" });
+        }
+
+        // Cross-route reuse (admin cursor on team route) and team filter changes fail closed.
+        const adminCursorOnTeam = yield* send(
+          `${teamPath(teamA)}?${new URLSearchParams({
+            from: baseFilters.from,
+            to: baseFilters.to,
+            action: baseFilters.action,
+            targetType: baseFilters.targetType,
+            targetId: baseFilters.targetId,
+            actorId: baseFilters.actorId,
+            cursor,
+          })}`,
+          adminA,
+        );
+        expect(adminCursorOnTeam.status).toBe(400);
+        expect(yield* read(adminCursorOnTeam)).toEqual({ code: "invalid_input" });
+
+        const teamFirst = yield* page(
+          yield* send(`${teamPath(teamA)}?action=team.rename&limit=1`, adminA),
+        );
+        const teamCursor = teamFirst.nextCursor;
+        if (teamCursor === null) return yield* Effect.die("Expected a team cursor");
+        for (const [path, actor] of [
+          [
+            `${teamPath(teamA)}?action=team.restore&cursor=${encodeURIComponent(teamCursor)}`,
+            adminA,
+          ],
+          [`${teamPath(teamA)}?cursor=${encodeURIComponent(teamCursor)}`, adminA],
+          [
+            `${teamPath(teamB)}?action=team.rename&cursor=${encodeURIComponent(teamCursor)}`,
+            adminB,
+          ],
+          [
+            `${installationPath}?action=team.rename&cursor=${encodeURIComponent(teamCursor)}`,
+            installationAdmin,
+          ],
+        ] as const) {
+          const response = yield* send(path, actor);
+          expect(response.status).toBe(400);
+          expect(yield* read(response)).toEqual({ code: "invalid_input" });
+        }
+
+        // Injecting an unknown key into an otherwise valid cursor is rejected.
+        const tampered = Buffer.from(
+          JSON.stringify({
+            ...(JSON.parse(Buffer.from(cursor, "base64url").toString("utf8")) as object),
+            extra: "injected",
+          }),
+          "utf8",
+        ).toString("base64url");
+        const tamperedResponse = yield* send(
+          `${installationPath}?${new URLSearchParams({ ...baseFilters, cursor: tampered })}`,
+          installationAdmin,
+        );
+        expect(tamperedResponse.status).toBe(400);
+        expect(yield* read(tamperedResponse)).toEqual({ code: "invalid_input" });
+      }).pipe(withDatabase),
+  );
+
+  it.effect(
     "strips non-allowlisted keys in before, after and top-level details for every contract action",
     () =>
       Effect.gen(function* () {
