@@ -1,6 +1,12 @@
 import * as Schema from "effect/Schema";
 
+import {
+  ChatAttachmentId,
+  ChatImageAttachment,
+  PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
+} from "./chatAttachment.ts";
 import { ProviderInstanceId } from "./providerInstance.ts";
+import { ProviderInteractionMode, RuntimeMode } from "./providerPolicy.ts";
 
 export const PI_DURABLE_CONTROL_DIRECTORY = "pd";
 
@@ -117,11 +123,27 @@ const ModelRef = Schema.Struct({
   modelId: Schema.String.check(Schema.isMaxLength(256)),
 });
 
+export const PiDurableImageAttachment = Schema.Struct({
+  id: ChatAttachmentId,
+  fileName: Schema.String.check(
+    Schema.isPattern(/^[a-zA-Z0-9_-]+\.[a-zA-Z0-9]{1,10}$/),
+    Schema.isMaxLength(255),
+  ),
+  mimeType: Schema.String.check(Schema.isMaxLength(100)),
+  sizeBytes: Count,
+});
+export type PiDurableImageAttachment = typeof PiDurableImageAttachment.Type;
+
 export const PiDurableInput = Schema.Struct({
   mode: Schema.Literals(["start", "steer"]),
   identity: PiDurableDeliveryIdentity,
   text: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(16_384)),
   model: Schema.optionalKey(ModelRef),
+  attachments: Schema.optionalKey(
+    Schema.Array(PiDurableImageAttachment).check(
+      Schema.isMaxLength(PROVIDER_SEND_TURN_MAX_ATTACHMENTS),
+    ),
+  ),
 });
 export type PiDurableInput = typeof PiDurableInput.Type;
 
@@ -148,7 +170,12 @@ const EntryBlock = Schema.Union([
     name: shortText(128),
     arguments: Schema.optionalKey(shortText(4096)),
   }),
-  Schema.Struct({ type: Schema.Literal("image"), mimeType: shortText(64) }),
+  Schema.Struct({
+    type: Schema.Literal("image"),
+    mimeType: shortText(64),
+    attachmentId: Schema.optionalKey(ChatAttachmentId),
+    imageIndex: Schema.optionalKey(Count),
+  }),
 ]);
 export const PiDurableHistoryEntry = Schema.Struct({
   id: Positive,
@@ -341,17 +368,188 @@ const MaintenanceInput = Schema.Struct({
 export type PiDurableMaintenanceInput = typeof MaintenanceInput.Type;
 
 const bindingField = { binding: PiDurableBinding };
+const ModelId = Schema.String.check(Schema.isPattern(/^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,191}$/));
+const ModelName = shortText(96).check(
+  Schema.isMinLength(1),
+  Schema.isPattern(/^[^\p{Cc}\s][^\p{Cc}]*$/u),
+);
+const ThinkingLevels = Schema.Array(
+  Schema.Literals(["off", "minimal", "low", "medium", "high", "xhigh", "max"]),
+).check(Schema.isMaxLength(7), Schema.isUnique());
+const ModelMetadata = Schema.Struct({
+  modelId: ModelId,
+  name: ModelName,
+  images: Schema.Boolean,
+  thinking: ThinkingLevels,
+  contextWindow: Positive,
+  maxOutputTokens: Positive,
+}).check(
+  Schema.makeFilter(
+    ({ contextWindow, maxOutputTokens }) =>
+      maxOutputTokens <= contextWindow || "Output token limit exceeds the context window.",
+  ),
+);
+const HttpsEndpoint = shortText(512).check(
+  Schema.makeFilter((value) => {
+    if (/\s|[?#\\]/u.test(value)) return false;
+    try {
+      const url = new URL(value);
+      return (
+        url.protocol === "https:" &&
+        /^https:\/\//i.test(value) &&
+        url.username === "" &&
+        url.password === ""
+      );
+    } catch {
+      return false;
+    }
+  }),
+);
+export const PiDurableModelConfig = Schema.Union([
+  Schema.Struct({ vendor: Schema.Literal("openai"), endpoint: Schema.optionalKey(HttpsEndpoint) }),
+  Schema.Struct({
+    vendor: Schema.Literal("openai-compatible"),
+    endpoint: HttpsEndpoint,
+    models: Schema.Array(ModelMetadata).check(
+      Schema.isMinLength(1),
+      Schema.isMaxLength(32),
+      Schema.makeFilter(
+        (models) => new Set(models.map(({ modelId }) => modelId)).size === models.length,
+      ),
+    ),
+  }),
+]);
+export type PiDurableModelConfig = typeof PiDurableModelConfig.Type;
+
+export const PiDurableModelCatalog = Schema.Array(
+  Schema.Struct({
+    ...ModelMetadata.fields,
+    vendor: Schema.Literals(["openai", "openai-compatible"]),
+    slug: shortText(256),
+    isCustom: Schema.Boolean,
+  }),
+).check(Schema.isMaxLength(128));
+export type PiDurableModelCatalog = typeof PiDurableModelCatalog.Type;
+
+export const PiDurableApiKey = shortText(4096).check(Schema.isPattern(/^[!-~]+$/));
+const InstanceModelConfig = Schema.Struct({ model: PiDurableModelConfig, apiKey: PiDurableApiKey });
+export type PiDurableInstanceModelConfig = typeof InstanceModelConfig.Type;
+export const PiDurableExecutionPolicy = Schema.Struct({
+  runtimeMode: RuntimeMode,
+  interactionMode: ProviderInteractionMode,
+  maxRuntimeMode: Schema.optionalKey(RuntimeMode),
+  fullAccessOptIn: Schema.Boolean,
+});
+export type PiDurableExecutionPolicy = typeof PiDurableExecutionPolicy.Type;
+
+const EnvironmentValue = shortText(4096).check(Schema.isPattern(/^[^\u0000]*$/u));
+export const PiDurableToolEnvironment = Schema.Struct({
+  PATH: Schema.optionalKey(EnvironmentValue),
+  HOME: Schema.optionalKey(EnvironmentValue),
+  USER: Schema.optionalKey(EnvironmentValue),
+  LOGNAME: Schema.optionalKey(EnvironmentValue),
+  TMPDIR: Schema.optionalKey(EnvironmentValue),
+  LANG: Schema.optionalKey(EnvironmentValue),
+  LC_ALL: Schema.optionalKey(EnvironmentValue),
+  LC_CTYPE: Schema.optionalKey(EnvironmentValue),
+  T3CODE_THREAD_ID: Schema.optionalKey(Id),
+});
+export type PiDurableToolEnvironment = typeof PiDurableToolEnvironment.Type;
+
+const PiDurableExecution = Schema.Struct({
+  cwd: EnvironmentValue.check(Schema.isPattern(/^\//)),
+  environment: PiDurableToolEnvironment,
+  policy: PiDurableExecutionPolicy,
+});
+export type PiDurableExecution = typeof PiDurableExecution.Type;
+const execution = { execution: Schema.optionalKey(PiDurableExecution) };
+const policy = { policy: Schema.optionalKey(PiDurableExecutionPolicy) };
+const modelRevision = { modelRevision: Schema.optionalKey(UUID) };
+export const PI_DURABLE_INSTRUCTION_NAMES = [
+  "role",
+  "runtime",
+  "workspace",
+  "execution",
+  "interaction",
+  "project-rules",
+  "orchestration",
+  "pull-request-linking",
+  "browser",
+  "app-context",
+  "active-prompts",
+] as const;
+export const PiDurableInstructionSections = Schema.Array(
+  Schema.Struct({
+    name: Schema.Literals(PI_DURABLE_INSTRUCTION_NAMES),
+    text: shortText(64_000).check(Schema.isMinLength(1)),
+  }),
+).check(
+  Schema.isMaxLength(PI_DURABLE_INSTRUCTION_NAMES.length),
+  Schema.makeFilter(
+    (sections) => new Set(sections.map(({ name }) => name)).size === sections.length,
+  ),
+);
+export type PiDurableInstructionSections = typeof PiDurableInstructionSections.Type;
+export const PI_DURABLE_INSTRUCTION_PART_CHARS = 8_192;
+export const PI_DURABLE_INSTRUCTION_MAX_PARTS = 32;
+const InstructionPart = Schema.Struct({
+  ...bindingField,
+  revision: UUID,
+  index: Count.check(Schema.isLessThan(PI_DURABLE_INSTRUCTION_MAX_PARTS)),
+  count: Positive.check(Schema.isLessThanOrEqualTo(PI_DURABLE_INSTRUCTION_MAX_PARTS)),
+  text: shortText(PI_DURABLE_INSTRUCTION_PART_CHARS).check(Schema.isMinLength(1)),
+});
+export type PiDurableInstructionPart = typeof InstructionPart.Type;
+const ApprovalAuthority = {
+  threadId: Id,
+  authorityId: UUID,
+  permissionRevision: UUID,
+};
+export const PiDurableThreadCapabilities = Schema.Struct({
+  ...ApprovalAuthority,
+  mcp: Schema.Boolean,
+  approvals: Schema.Boolean,
+  tools: Features,
+});
+export type PiDurableThreadCapabilities = typeof PiDurableThreadCapabilities.Type;
+
+export const PiDurableApprovalIntent = Schema.Struct({
+  ...ApprovalAuthority,
+  taskId: Positive,
+  callId: shortText(128).check(Schema.isMinLength(1)),
+  tool: Id,
+});
+export type PiDurableApprovalIntent = typeof PiDurableApprovalIntent.Type;
+const ParkedApproval = Schema.Struct({ ...bindingField, ...PiDurableApprovalIntent.fields });
+export type PiDurableParkedApproval = typeof ParkedApproval.Type;
+const ApprovalDecision = Schema.Literals(["approve", "deny"]);
+export type PiDurableApprovalDecision = typeof ApprovalDecision.Type;
 const command = <const Method extends string, const Fields extends Schema.Struct.Fields>(
   method: Method,
   fields: Fields,
 ) => Schema.Struct({ method: Schema.Literal(method), body: Schema.Struct(fields) });
 
 export const PiDurableSessionCommand = Schema.Union([
-  command("create", { storageId: UUID }),
-  command("open", bindingField),
+  command("create", { storageId: UUID, ...execution }),
+  command("open", { ...bindingField, ...execution }),
   command("release", bindingField),
-  command("configure", { ...bindingField, model: ModelRef }),
-  command("submit", { ...bindingField, input: PiDurableInput }),
+  command("set-model-config", { config: Schema.NullOr(InstanceModelConfig) }),
+  command("set-execution-policy", { ...bindingField, policy: PiDurableExecutionPolicy }),
+  command("configure", { ...bindingField, ...modelRevision, model: ModelRef }),
+  command("stage-instructions", InstructionPart.fields),
+  command("set-thread-capabilities", {
+    ...bindingField,
+    capabilities: Schema.NullOr(PiDurableThreadCapabilities),
+  }),
+  command("pending-approvals", bindingField),
+  command("resolve-approval", { approval: ParkedApproval, decision: ApprovalDecision }),
+  command("submit", {
+    ...bindingField,
+    ...modelRevision,
+    ...policy,
+    input: PiDurableInput,
+    instructionRevision: Schema.optionalKey(UUID),
+  }),
   command("lookup-admission", { ...bindingField, deliveryId: DeliveryId }),
   command("abort", {
     ...bindingField,
@@ -360,6 +558,8 @@ export const PiDurableSessionCommand = Schema.Union([
   }),
   command("compact", {
     ...bindingField,
+    ...modelRevision,
+    ...policy,
     instructions: Schema.optionalKey(shortText(4096)),
     maintenance: Schema.optionalKey(MaintenanceInput),
   }),
@@ -374,6 +574,12 @@ export const PiDurableSessionCommand = Schema.Union([
     scope: Schema.optionalKey(Schema.Literals(["conversation", "storage"])),
   }),
   command("history", { ...bindingField, query: PiDurableHistoryQuery }),
+  command("stage-tool-image", {
+    ...bindingField,
+    entryId: Positive,
+    imageIndex: Count,
+    attachmentId: ChatAttachmentId,
+  }),
   command("subscribe", {
     ...bindingField,
     subscriptionId: Id,
@@ -400,7 +606,16 @@ const SessionResult = Schema.Union([
   result("create", opened),
   result("open", opened),
   result("release", {}),
+  result("set-model-config", { revision: Schema.NullOr(UUID) }),
+  result("set-execution-policy", {}),
   result("configure", {}),
+  result("stage-instructions", {}),
+  result("set-thread-capabilities", {}),
+  result("pending-approvals", {
+    approvals: Schema.Array(ParkedApproval).check(Schema.isMaxLength(24)),
+    truncated: Schema.Boolean,
+  }),
+  result("resolve-approval", { state: Schema.Literals(["delivered", "duplicate", "closed"]) }),
   result("submit", { receipt: Admission }),
   result("lookup-admission", { receipt: Schema.NullOr(Admission) }),
   result("abort", { confirmed: Schema.optionalKey(Schema.Boolean) }),
@@ -409,6 +624,7 @@ const SessionResult = Schema.Union([
   result("inspect", { inspection: InstanceInspection }),
   result("usage", { usage: PiDurableUsage }),
   result("history", { page: PiDurableHistoryPage }),
+  result("stage-tool-image", { attachment: ChatImageAttachment }),
   result("subscribe", { status: Schema.Literal("resync-required") }),
   result("subscribe", { status: Schema.Literal("replay"), ...barrier }),
   result("subscribe", {
@@ -472,6 +688,17 @@ export const PiDurableProtocolErrorCode = Schema.Literals([
   "resume-required",
   "session-busy",
   "model-unavailable",
+  "credential-unavailable",
+  "model-config-busy",
+  "stale-model-config",
+  "unsupported-runtime-mode",
+  "attachment-missing",
+  "attachment-unsupported",
+  "attachment-too-large",
+  "image-runtime-unavailable",
+  "instruction-unavailable",
+  "approval-authority-unavailable",
+  "approval-stale",
   "session-failed",
 ]);
 export type PiDurableProtocolErrorCode = typeof PiDurableProtocolErrorCode.Type;

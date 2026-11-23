@@ -9,6 +9,7 @@ import { HostError } from "../protocol/management.ts";
 import { decodeFrame, type JsonlPeer } from "../protocol/peer.ts";
 import { PiDurableSessionCommand as Command } from "../protocol/session.ts";
 import { inspectSession, pageHistory, readUsage } from "./history.ts";
+import { makeInstructionStaging } from "./instructions.ts";
 import type { NativeFeed } from "./nativeState.ts";
 import { makeNativeSessions, type NativeRuntime } from "./sessions.ts";
 
@@ -23,9 +24,13 @@ const MAX_SUBSCRIPTIONS = 32;
 
 export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
   const sessions = makeNativeSessions(owner, runtime);
+  const { configuration } = runtime;
+  const clearRevokedConfig = () => configuration?.clearIfIdle(sessions.isIdle);
 
-  function controller(peer: JsonlPeer) {
+  function controller(peer: JsonlPeer, instanceModels: boolean) {
     const subscriptions = new Map<string, Subscription>();
+    const instructions = makeInstructionStaging();
+    const authority = new AbortController();
     let writing = Promise.resolve();
 
     async function unsubscribe(id: string) {
@@ -37,6 +42,8 @@ export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
     }
 
     function close() {
+      authority.abort();
+      instructions.clear();
       void Promise.all([...subscriptions.keys()].map(unsubscribe)).catch(() => peer.close());
     }
     void peer.closed.then(close);
@@ -98,19 +105,35 @@ export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
         const assertAdmission = () => {
           if (admission !== "open") throw new HostError({ code: "replacement-blocked" });
         };
+        const authorizeModel = (revision: string | undefined) => {
+          if (configuration !== undefined && !instanceModels) {
+            throw new HostError({ code: "unsupported-operation" });
+          }
+          configuration?.authorize(revision);
+        };
         switch (command.method) {
+          case "set-model-config":
+            assertAdmission();
+            if (configuration === undefined || !instanceModels) {
+              throw new HostError({ code: "unsupported-operation" });
+            }
+            return {
+              method: command.method,
+              revision: await configuration.sync(command.body.config, sessions.isIdle, guard),
+            };
           case "create":
             assertAdmission();
             return {
               method: command.method,
-              ...(await sessions.create(command.body.storageId, guard)),
+              ...(await sessions.create(command.body.storageId, guard, command.body.execution)),
             };
           case "open":
             return {
               method: command.method,
-              ...(await sessions.open(command.body.binding, guard)),
+              ...(await sessions.open(command.body.binding, guard, command.body.execution)),
             };
           case "release":
+            instructions.release(command.body.binding);
             for (const [id, { binding }] of subscriptions) {
               if (
                 binding.storageId === command.body.binding.storageId &&
@@ -122,18 +145,62 @@ export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
             return { method: command.method };
           case "configure":
             assertAdmission();
+            authorizeModel(command.body.modelRevision);
             await sessions.configure(command.body.binding, command.body.model, guard);
             return { method: command.method };
-          case "submit":
+          case "set-execution-policy":
+            await sessions.updatePolicy(command.body.binding, command.body.policy, guard);
+            return { method: command.method };
+          case "stage-instructions":
+            assertAdmission();
+            instructions.add(command.body);
+            return { method: command.method };
+          case "set-thread-capabilities": {
+            const { binding, capabilities } = command.body;
+            await sessions.withApprovals(
+              binding,
+              (approvals, session) =>
+                approvals.setCapabilities(session, capabilities, authority.signal, guard),
+              guard,
+            );
+            return { method: command.method };
+          }
+          case "pending-approvals":
             return {
               method: command.method,
-              receipt: await sessions.submit(
+              ...(await sessions.withApprovals(
                 command.body.binding,
-                command.body.input,
+                (approvals, session) => approvals.pending(session),
                 guard,
-                admission,
+              )),
+            };
+          case "resolve-approval": {
+            const { approval, decision } = command.body;
+            return {
+              method: command.method,
+              state: await sessions.withApprovals(
+                approval.binding,
+                (approvals, session) => approvals.resolve(session, approval, decision, guard),
+                guard,
               ),
             };
+          }
+          case "submit": {
+            const { binding, input, modelRevision, policy, instructionRevision } = command.body;
+            const receipt = await sessions.submit(
+              binding,
+              input,
+              guard,
+              admission,
+              () => authorizeModel(modelRevision),
+              policy,
+              instructions.get(binding, instructionRevision),
+            );
+            if (input.mode === "start" && instructionRevision !== undefined) {
+              instructions.release(binding, instructionRevision);
+            }
+            return { method: command.method, receipt };
+          }
           case "lookup-admission":
             return {
               method: command.method,
@@ -169,19 +236,24 @@ export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
                   command.body.maintenance,
                   guard,
                   admission,
+                  () => authorizeModel(command.body.modelRevision),
+                  command.body.policy,
                 )),
               };
             }
             assertAdmission();
+            authorizeModel(command.body.modelRevision);
             return {
               method: command.method,
               taskId: await sessions.compact(
                 command.body.binding,
                 command.body.instructions,
                 guard,
+                command.body.policy,
               ),
             };
           case "resume":
+            if (configuration !== undefined) throw new HostError({ code: "unsupported-operation" });
             return {
               method: command.method,
               resumed: await sessions.resume(command.body.binding, guard),
@@ -213,6 +285,17 @@ export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
                 guard,
               ),
             };
+          case "stage-tool-image":
+            return {
+              method: command.method,
+              attachment: await sessions.stageToolImage(
+                command.body.binding,
+                command.body.entryId,
+                command.body.imageIndex,
+                command.body.attachmentId,
+                guard,
+              ),
+            };
           case "subscribe": {
             const { binding, subscriptionId, cursor } = command.body;
             if (subscriptions.has(subscriptionId) || subscriptions.size >= MAX_SUBSCRIPTIONS) {
@@ -237,10 +320,20 @@ export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
       }
     }
 
-    return { dispatch, close };
+    return { dispatch, close, revokeAuthority: () => authority.abort() };
   }
 
-  return { work: sessions, controller };
+  return {
+    work: sessions,
+    controller,
+    onIdle() {
+      void clearRevokedConfig()?.catch(() => {});
+    },
+    async clearConfiguration() {
+      configuration?.invalidate();
+      await clearRevokedConfig();
+    },
+  };
 }
 
 export type SessionProtocol = ReturnType<typeof makeSessionProtocol>;

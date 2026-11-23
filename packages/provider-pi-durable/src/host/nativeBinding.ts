@@ -12,9 +12,11 @@ import {
   type SubmissionId,
   type SubmissionRecord,
   type Tx,
+  type UserInput,
 } from "@earendil-works/pi-durable";
 import {
   PiDurableDeliveryIdentity,
+  PiDurableImageAttachment,
   type PiDurableBinding,
   type PiDurableInput,
   type PiDurableMaintenanceInput,
@@ -22,6 +24,7 @@ import {
 import * as Schema from "effect/Schema";
 
 import { HostError } from "../protocol/management.ts";
+import { replaceInstructions, type InstructionRevision } from "./instructions.ts";
 
 const MAX_STEERS_PER_RUN = 32;
 
@@ -31,6 +34,7 @@ const StoredAdmission = Schema.Struct({
   identity: PiDurableDeliveryIdentity,
   fingerprint: Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/)),
   afterEntry: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  attachments: Schema.optionalKey(Schema.mutable(Schema.Array(PiDurableImageAttachment.fields.id))),
 });
 type StoredAdmission = typeof StoredAdmission.Type;
 const isStoredAdmission = Schema.is(StoredAdmission);
@@ -121,6 +125,8 @@ export async function admitNativeInput(
   instanceId: string,
   input: PiDurableInput,
   authorizeAdmission: () => void,
+  content: UserInput = input.text,
+  instructions?: InstructionRevision,
 ) {
   const { identity, mode, text, model } = input;
   const fingerprint = NodeCrypto.createHash("sha256")
@@ -137,6 +143,7 @@ export async function admitNativeInput(
         identity.messageId,
         text,
         ...(model === undefined ? [] : [[model.provider, model.modelId]]),
+        ...(input.attachments?.length ? [input.attachments] : []),
       ]),
     )
     .digest("hex");
@@ -178,14 +185,18 @@ export async function admitNativeInput(
     mode,
     fingerprint,
     afterEntry: (await tx.latestEntryId(conversation.id)) ?? 0,
+    ...(input.attachments?.length ? { attachments: input.attachments.map(({ id }) => id) } : {}),
   };
+  if (mode === "start" && instructions !== undefined) {
+    await replaceInstructions(tx, conversation.id, instructions, authorizeAdmission);
+  }
   authorizeAdmission();
   let id;
   try {
     id = await conversation.submit(tx, {
       type: "input",
       requestId: inputKey(identity.deliveryId),
-      content: text,
+      content,
       entry: { kind: NativeUserEntry.kind, data: admission },
       ...(mode === "start"
         ? { whenBusy: "reject" }

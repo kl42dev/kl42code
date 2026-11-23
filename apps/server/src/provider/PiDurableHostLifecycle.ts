@@ -15,8 +15,7 @@ import {
   listHostInstances,
   makeHostSupervisor,
   makePiDurableHostPeer,
-  NATIVE_SESSION_OFFER,
-  TURN_DELIVERY_FEATURE,
+  PI_DURABLE_CODING_OFFER,
   type PiDurablePeer,
   V1_OFFER,
   type HostController,
@@ -197,7 +196,7 @@ const make = Effect.gen(function* () {
         if (expectedEpoch === undefined || expectedEpoch === current.epoch) return current;
         return yield* new HostError({ code: "stale-epoch" });
       }
-      const offer = { ...NATIVE_SESSION_OFFER, requiredFeatures: [TURN_DELIVERY_FEATURE] };
+      const offer = PI_DURABLE_CODING_OFFER;
       const controller =
         expectedEpoch === undefined
           ? yield* startOrAttach({ instanceId, enabled, staged, offer, requireIdle: true })

@@ -8,18 +8,23 @@ import {
   Harness,
   LiveDoc,
   ROOT_CONVERSATION_ID,
+  ToolResultEntry,
   type Conversation,
   type ConversationId,
+  type EntryId,
   type HarnessOptions,
   type ModelRef,
   type Storage as NativeStorage,
   type TaskGraph,
   type TaskGraphWatch,
+  type UserInput,
 } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import {
   PiDurableRuntime,
   type PiDurableBinding,
+  type PiDurableExecution,
+  type PiDurableExecutionPolicy,
   type PiDurableInput,
   type PiDurableMaintenanceInput,
   type PiDurableWorkCounts,
@@ -33,7 +38,13 @@ import {
   resolveSessionPaths,
   writePrivateFile,
 } from "../paths.ts";
+import { allowsPiDurableExecution } from "../executionPolicy.ts";
 import { HostError, sameRuntimePin } from "../protocol/management.ts";
+import type { ManagedModelConfiguration } from "./models.ts";
+import type { CodingExecutionFactory } from "./codingTools.ts";
+import { pageHistory } from "./history.ts";
+import type { ImageRuntime } from "./images.ts";
+import type { InstructionRevision } from "./instructions.ts";
 import {
   admitNativeCompaction,
   admitNativeInput,
@@ -62,6 +73,9 @@ const unguarded = () => {};
 export interface NativeRuntime {
   readonly context: Context;
   readonly options: HarnessOptions;
+  readonly configuration?: ManagedModelConfiguration;
+  readonly execution?: CodingExecutionFactory;
+  readonly images?: ImageRuntime;
 }
 
 export interface NativeSession {
@@ -87,6 +101,7 @@ interface Storage {
   readonly graphListeners: Set<(value: TaskGraph) => void>;
   readonly feeds: Map<number, ObservedFeed>;
   readonly bound: Set<number>;
+  readonly execution: ReturnType<CodingExecutionFactory> | undefined;
   requiresResume: boolean;
 }
 
@@ -209,6 +224,7 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
     await closeFeeds(storage);
     await storage.graph.stop();
     await storage.harness.close(context);
+    await storage.execution?.close();
     slot.storage = undefined;
     slot.opening = undefined;
     notify();
@@ -226,11 +242,29 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
     const db = await openNodeSqliteStorage(files.database);
     const { settings } = options;
     let harness: Harness | undefined;
+    const execution = runtime.execution?.(async (conversationId, query, toolContext) => {
+      const conversation = await harness?.conversation(conversationId, toolContext);
+      if (conversation === undefined || harness === undefined) {
+        throw new HostError({ code: "binding-missing" });
+      }
+      return pageHistory(
+        {
+          binding: { storageId, conversationId },
+          instanceId: owner.record.instanceId,
+          harness,
+          conversation,
+          context: toolContext,
+          findHead: (at) => db.findLatestHeadMarker(conversationId, at, toolContext),
+        },
+        query,
+      );
+    }, context);
     try {
       harness = await Harness.open(
         db,
         {
           ...options,
+          ...execution?.options,
           settings: () => ({
             ...(typeof settings === "function" ? settings() : settings),
             afterFailedRun: "withdraw",
@@ -254,6 +288,7 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
         graphListeners: new Set<(graph: TaskGraph) => void>(),
         feeds: new Map<number, ObservedFeed>(),
         bound: new Set<number>(),
+        execution,
         requiresResume: tasks.length > 0 || submissions.length > 0,
       };
       slot.storage = storage;
@@ -278,8 +313,16 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
     }
   }
 
-  async function bind(binding: PiDurableBinding, create: boolean, guard: Guard) {
+  async function bind(
+    binding: PiDurableBinding,
+    create: boolean,
+    guard: Guard,
+    execution?: PiDurableExecution,
+  ) {
     if (closing) throw new HostError({ code: "stopping" });
+    if (runtime.execution !== undefined && !allowsPiDurableExecution(execution?.policy)) {
+      throw new HostError({ code: "unsupported-runtime-mode" });
+    }
     const { storageId, conversationId } = binding;
     const slot = slots.get(storageId) ?? { tail: Promise.resolve(), pending: 0 };
     slots.set(storageId, slot);
@@ -296,6 +339,20 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
           context,
         );
         if (conversation === undefined) throw new HostError({ code: "binding-missing" });
+        guard();
+        if (execution !== undefined) {
+          await storage.execution?.bind(
+            conversationId,
+            execution,
+            async () => {
+              const live = await storage.harness.snapshot(LiveDoc, conversation.id, context);
+              return (
+                !storage.requiresResume && live?.run === undefined && !live?.compactions?.length
+              );
+            },
+            guard,
+          );
+        }
         guard();
         storage.bound.add(conversationId);
         return { binding, nativeThreadId: nativeThreadId(binding) };
@@ -340,9 +397,9 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
     });
   }
 
-  function acceptsModel(model: ModelRef | undefined) {
+  function resolveModel(model: ModelRef | undefined) {
     const models = typeof options.models === "function" ? options.models() : options.models;
-    return model !== undefined && models.getModel(model.provider, model.modelId) !== undefined;
+    return model === undefined ? undefined : models.getModel(model.provider, model.modelId);
   }
 
   function assertReady(storage: Storage) {
@@ -396,17 +453,63 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
           }
         }),
       ),
-    ).then((results) => {
-      const failure = results.find((result) => result.status === "rejected");
-      if (failure !== undefined) throw failure.reason;
-    });
+    )
+      .then((results) => {
+        const failure = results.find((result) => result.status === "rejected");
+        if (failure !== undefined) throw failure.reason;
+      })
+      .finally(() => runtime.images?.close());
     return closing;
   }
 
   return {
-    create: (storageId: string, guard: Guard = unguarded) =>
-      bind({ storageId, conversationId: ROOT_CONVERSATION_ID }, true, guard),
-    open: (binding: PiDurableBinding, guard: Guard = unguarded) => bind(binding, false, guard),
+    async isIdle() {
+      const idle = await Promise.all(
+        [...slots].map(([id, slot]) =>
+          enqueue(id, slot, async () => {
+            if (slot.storage === undefined) return true;
+            const { tasks, submissions } = await slot.storage.harness.inspect(context);
+            return tasks.length === 0 && submissions.length === 0;
+          }),
+        ),
+      );
+      return idle.every(Boolean);
+    },
+    create: (storageId: string, guard: Guard = unguarded, execution?: PiDurableExecution) =>
+      bind({ storageId, conversationId: ROOT_CONVERSATION_ID }, true, guard, execution),
+    open: (binding: PiDurableBinding, guard: Guard = unguarded, execution?: PiDurableExecution) =>
+      bind(binding, false, guard, execution),
+    updatePolicy: (
+      binding: PiDurableBinding,
+      policy: PiDurableExecutionPolicy,
+      guard: Guard = unguarded,
+    ) =>
+      use(
+        binding,
+        (_session, storage) => {
+          if (storage.execution === undefined)
+            throw new HostError({ code: "unsupported-operation" });
+          return storage.execution.updatePolicy(binding.conversationId, policy);
+        },
+        guard,
+      ),
+    withApprovals: <T>(
+      binding: PiDurableBinding,
+      operation: (
+        approvals: NonNullable<ReturnType<CodingExecutionFactory>["approvals"]>,
+        session: NativeSession,
+      ) => Promise<T>,
+      guard: Guard,
+    ) =>
+      use(
+        binding,
+        (session, storage) => {
+          const approvals = storage.execution?.approvals;
+          if (approvals === undefined) throw new HostError({ code: "unsupported-operation" });
+          return operation(approvals, session);
+        },
+        guard,
+      ),
     observe: (binding: PiDurableBinding, guard: Guard = unguarded) =>
       use(
         binding,
@@ -472,7 +575,8 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
               model.modelId === current.model.modelId
             )
               return;
-            if (!acceptsModel(model)) throw new HostError({ code: "model-unavailable" });
+            if (resolveModel(model) === undefined)
+              throw new HostError({ code: "model-unavailable" });
             assertReady(storage);
             const live = await tx.doc(LiveDoc, conversation.id);
             if (live.run || live.compactions?.length) throw new HostError({ code: "session-busy" });
@@ -486,11 +590,48 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
       input: PiDurableInput,
       guard: Guard = unguarded,
       admission: "open" | "existing-work-only" = "open",
+      authorize: Guard = unguarded,
+      policy?: PiDurableExecutionPolicy,
+      instructions?: InstructionRevision,
     ) =>
       use(
         binding,
-        async ({ conversation, instanceId }, storage) => {
+        async ({ conversation, harness, instanceId }, storage) => {
           const allowNewWork = admission === "open";
+          const authorizeAdmission = (model: ModelRef | undefined) => {
+            guard();
+            if (!allowNewWork) throw new HostError({ code: "replacement-blocked" });
+            authorize();
+            storage.execution?.authorize(binding.conversationId, policy);
+            if (
+              runtime.configuration !== undefined &&
+              input.mode === "start" &&
+              instructions === undefined
+            ) {
+              throw new HostError({ code: "instruction-unavailable" });
+            }
+            assertReady(storage);
+            if (input.mode === "steer" && input.model !== undefined) {
+              throw new HostError({ code: "session-busy" });
+            }
+            if (resolveModel(model) === undefined)
+              throw new HostError({ code: "model-unavailable" });
+          };
+          let content: UserInput | undefined;
+          if (input.attachments?.length && allowNewWork) {
+            const previous = await conversation.commit(
+              (tx) => lookupNativeAdmission(tx, conversation, input.identity.deliveryId),
+              context,
+            );
+            if (previous === undefined) {
+              const model =
+                input.model ?? (await harness.snapshot(AgentDoc, conversation.id, context))?.model;
+              authorizeAdmission(model);
+              if (runtime.images === undefined)
+                throw new HostError({ code: "attachment-unsupported" });
+              content = await runtime.images.prepareContent(input, resolveModel(model));
+            }
+          }
           await conversation.commit(async (tx) => {
             const current = await tx.doc(AgentDoc, conversation.id);
             const model = input.model ?? current.model;
@@ -500,15 +641,9 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
               binding,
               instanceId,
               input,
-              () => {
-                guard();
-                if (!allowNewWork) throw new HostError({ code: "replacement-blocked" });
-                assertReady(storage);
-                if (input.mode === "steer" && input.model !== undefined) {
-                  throw new HostError({ code: "session-busy" });
-                }
-                if (!acceptsModel(model)) throw new HostError({ code: "model-unavailable" });
-              },
+              () => authorizeAdmission(model),
+              content,
+              instructions,
             );
             if (admitted && input.model !== undefined) {
               await configure(tx, conversation.id, { model: input.model });
@@ -520,6 +655,34 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
           );
           if (receipt === undefined) throw new HostError({ code: "session-failed" });
           return receipt;
+        },
+        guard,
+      ),
+    stageToolImage: (
+      binding: PiDurableBinding,
+      entryId: number,
+      imageIndex: number,
+      attachmentId: string,
+      guard: Guard = unguarded,
+    ) =>
+      use(
+        binding,
+        async ({ conversation }) => {
+          if (runtime.images === undefined) throw new HostError({ code: "unsupported-operation" });
+          if (imageIndex >= 16) throw new HostError({ code: "attachment-missing" });
+          const entry = await conversation.commit((tx) => tx.entry(entryId as EntryId), context);
+          if (
+            entry === undefined ||
+            entry.conversationId !== conversation.id ||
+            !ToolResultEntry.is(entry)
+          ) {
+            throw new HostError({ code: "attachment-missing" });
+          }
+          const result = entry.model?.[0];
+          const block = result?.role === "toolResult" ? result.content[imageIndex] : undefined;
+          if (block?.type !== "image") throw new HostError({ code: "attachment-missing" });
+          guard();
+          return runtime.images.stageToolImage(attachmentId, block, guard);
         },
         guard,
       ),
@@ -566,6 +729,8 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
       input: PiDurableMaintenanceInput,
       guard: Guard = unguarded,
       admission: "open" | "existing-work-only" = "open",
+      authorize: Guard = unguarded,
+      policy?: PiDurableExecutionPolicy,
     ) =>
       use(
         binding,
@@ -574,8 +739,11 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
             const result = await admitNativeCompaction(tx, conversation, input, () => {
               guard();
               if (admission !== "open") throw new HostError({ code: "replacement-blocked" });
+              authorize();
+              storage.execution?.authorize(binding.conversationId, policy);
               assertReady(storage);
-              if (!acceptsModel(input.model)) throw new HostError({ code: "model-unavailable" });
+              if (resolveModel(input.model) === undefined)
+                throw new HostError({ code: "model-unavailable" });
             });
             if (result.admitted) await configure(tx, conversation.id, { model: input.model });
             return result;
@@ -585,15 +753,21 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
         },
         guard,
       ),
-    compact: (binding: PiDurableBinding, instructions?: string, guard: Guard = unguarded) =>
+    compact: (
+      binding: PiDurableBinding,
+      instructions?: string,
+      guard: Guard = unguarded,
+      policy?: PiDurableExecutionPolicy,
+    ) =>
       use(
         binding,
         async ({ conversation, harness }, storage) => {
           assertReady(storage);
+          storage.execution?.authorize(binding.conversationId, policy);
           const live = await harness.snapshot(LiveDoc, conversation.id, context);
           if (live?.run || live?.compactions?.length) throw new HostError({ code: "session-busy" });
           const model = (await harness.snapshot(AgentDoc, conversation.id, context))?.model;
-          if (!acceptsModel(model)) throw new HostError({ code: "model-unavailable" });
+          if (resolveModel(model) === undefined) throw new HostError({ code: "model-unavailable" });
           guard();
           return conversation.compact(instructions, context);
         },
@@ -622,7 +796,8 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
             );
             if (needsModel) {
               const model = (await harness.snapshot(AgentDoc, id, context))?.model;
-              if (!acceptsModel(model)) throw new HostError({ code: "model-unavailable" });
+              if (resolveModel(model) === undefined)
+                throw new HostError({ code: "model-unavailable" });
             }
           }
           guard();

@@ -88,6 +88,7 @@ async function attach(
     if (reply.kind !== "attach-reply") throw new HostError({ code: "invalid-frame" });
     const { generation, admission } = reply;
     return {
+      instanceId: record.instanceId,
       epoch: record.epoch,
       generation,
       admission,
