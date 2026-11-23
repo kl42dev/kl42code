@@ -630,7 +630,11 @@ function snapshotProviderEvent(event: unknown, read: ReadProperty) {
   }
 
   const value = copy(event, "", 0) ?? null;
-  return { value: summarize ? restoreDiagnosticEnvelope(value, envelope) : value, summarize };
+  return {
+    value: summarize ? restoreDiagnosticEnvelope(value, envelope) : value,
+    envelope,
+    summarize,
+  };
 }
 
 function formatOmittedMediaPlaceholder(meta: OmittedMediaMetadata): string {
@@ -1028,7 +1032,11 @@ function prepareProviderEvent(event: unknown, stream?: EventNdjsonStream) {
     const payload = JSON.stringify(value);
     if (Buffer.byteLength(payload) <= MAX_RECORD_BYTES) return { value, payload };
   }
-  const summary = summarizeProviderEvent(value);
+  // The JSON copy can leave out non-enumerable error details needed by a summary.
+  const reserved = snapshot.summarize ? undefined : sanitizePlainValue(snapshot.envelope);
+  const summary = summarizeProviderEvent(
+    isLogRecord(reserved) ? restoreDiagnosticEnvelope(value, reserved) : value,
+  );
   return { value: summary, payload: JSON.stringify(summary) };
 }
 
