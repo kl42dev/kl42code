@@ -1,3 +1,5 @@
+import * as GatewayCredentials from "../gateway/GatewayCredentials.ts";
+import * as ModelGateway from "../gateway/ModelGateway.ts";
 import * as CodexErrors from "effect-codex-app-server/errors";
 import { vi } from "vite-plus/test";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
@@ -457,6 +459,7 @@ function makeMutableServerSettingsService(
           yield* PubSub.publish(changes, next);
           return next;
         }),
+      updateGatewayPreset: () => Effect.die("Unexpected gateway mutation"),
       withSettingsSnapshot: (use) => Ref.get(settingsRef).pipe(Effect.flatMap(use)),
       get streamChanges() {
         return Stream.fromPubSub(changes);
@@ -4455,6 +4458,12 @@ it.layer(
           Layer.provideMerge(
             ProviderInstanceRegistryHydration.layer.pipe(
               Layer.provide(
+                Layer.merge(
+                  ModelGateway.layer,
+                  Layer.mock(GatewayCredentials.GatewayCredentials)({}),
+                ),
+              ),
+              Layer.provide(
                 Layer.mergeAll(
                   PortScanner.layerTest,
                   ProviderInstallationGate.layer,
@@ -4580,6 +4589,12 @@ it.layer(
         const layerProviderRegistry = ProviderRegistry.layer.pipe(
           Layer.provideMerge(
             ProviderInstanceRegistryHydration.layer.pipe(
+              Layer.provide(
+                Layer.merge(
+                  ModelGateway.layer,
+                  Layer.mock(GatewayCredentials.GatewayCredentials)({}),
+                ),
+              ),
               Layer.provide(
                 Layer.mergeAll(
                   PortScanner.layerTest,
@@ -4723,6 +4738,9 @@ it.layer(
       readSeed = false;
       const services = yield* Layer.build(
         ProviderInstanceRegistryHydration.layer.pipe(
+          Layer.provide(
+            Layer.merge(ModelGateway.layer, Layer.mock(GatewayCredentials.GatewayCredentials)({})),
+          ),
           Layer.provide(
             Layer.mergeAll(
               PortScanner.layerTest,

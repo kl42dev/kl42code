@@ -9,7 +9,11 @@ import {
   ActivePromptWriteSkillInput,
   ActivePromptWriteSkillResult,
 } from "./activePrompts.ts";
-import { GatewayConfigurationError, GatewayMutation } from "./modelGateway.ts";
+import {
+  GatewayConfigurationError,
+  GatewayMutation,
+  GatewayMutationResult,
+} from "./modelGateway.ts";
 import { LibraryPortableRevision } from "./libraryPortable.ts";
 import * as LibraryRpc from "./libraryRpc.ts";
 import * as LibrarySource from "./librarySource.ts";
@@ -1093,6 +1097,7 @@ const WsServerUpdateSettingsRpc = Rpc.make(WS_METHODS.serverUpdateSettings, {
 
 const WsServerConfigureModelGatewayRpc = Rpc.make(WS_METHODS.serverConfigureModelGateway, {
   payload: GatewayMutation,
+  success: GatewayMutationResult,
   error: Schema.Union([GatewayConfigurationError, EnvironmentAuthorizationError]),
 });
 

@@ -152,6 +152,8 @@ export class ServerSecretStore extends Context.Service<
   ServerSecretStore,
   {
     readonly directory?: string;
+    /** The disk store can check presence without materializing a secret's bytes. */
+    readonly has?: (name: string) => Effect.Effect<boolean, SecretStoreError>;
     readonly get: (name: string) => Effect.Effect<Option.Option<Uint8Array>, SecretStoreError>;
     readonly set: (name: string, value: Uint8Array) => Effect.Effect<void, SecretStoreError>;
     readonly create: (name: string, value: Uint8Array) => Effect.Effect<void, SecretStoreError>;
@@ -209,6 +211,18 @@ export const make = Effect.gen(function* () {
       ),
       Effect.withSpan("ServerSecretStore.get"),
     );
+
+  const has = Effect.fn("ServerSecretStore.has")(function* (name: string) {
+    const secretPath = yield* resolveSecretPath(name);
+    return yield* fileSystem.stat(secretPath).pipe(
+      Effect.map((info) => info.type === "File" && info.size > 0n),
+      Effect.catch((cause) =>
+        cause.reason._tag === "NotFound"
+          ? Effect.succeed(false)
+          : Effect.fail(new SecretStoreReadError({ resource: `secret ${name}`, cause })),
+      ),
+    );
+  });
 
   const set: ServerSecretStore["Service"]["set"] = (name, value) =>
     resolveSecretPath(name).pipe(
@@ -365,6 +379,7 @@ export const make = Effect.gen(function* () {
 
   return ServerSecretStore.of({
     directory: serverConfig.secretsDir,
+    has,
     get,
     set,
     create,

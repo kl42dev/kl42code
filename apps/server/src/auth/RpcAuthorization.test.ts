@@ -1146,6 +1146,7 @@ it.effect("requires provider management and settings write to configure the mode
     const handlers = group.toLayerHandler(method, () =>
       Effect.sync(() => {
         handled++;
+        return {};
       }),
     );
     const input = {

@@ -1,5 +1,6 @@
 import {
   defaultInstanceIdForDriver,
+  MODEL_GATEWAY_DRIVER,
   ProviderDriverKind,
   ProviderInstanceId,
   providerInstanceConfigEnabledFlag,
@@ -19,6 +20,9 @@ import type * as SqlClient from "effect/sql/SqlClient";
 import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 
+import * as GatewayCredentials from "../gateway/GatewayCredentials.ts";
+import * as GatewayProviderInstance from "../gateway/gatewayProviderInstance.ts";
+import * as ModelGateway from "../gateway/ModelGateway.ts";
 import * as ManagedProviders from "../policy/managedProviders.ts";
 import * as Settings from "../serverSettings.ts";
 import * as SecretResolver from "../secrets/SecretResolver.ts";
@@ -41,6 +45,8 @@ type ProviderInstanceRegistryHydrationEnv =
       | ProviderHost.ProviderHost
     >
   | Settings.ServerSettingsService
+  | GatewayCredentials.GatewayCredentials
+  | ModelGateway.ModelGateway
   | BackgroundPolicy.BackgroundPolicy
   | ServerConfig.ServerConfig
   | Path.Path
@@ -72,7 +78,12 @@ export const deriveProviderInstanceConfigMap = (
       if (projectOverride.enabled !== true) continue;
       const instanceId = rawInstanceId as ProviderInstanceId;
       const existing = merged[instanceId];
-      if (existing === undefined || resolveProviderInstanceEnabled(existing)) continue;
+      if (
+        existing === undefined ||
+        existing.driver === MODEL_GATEWAY_DRIVER ||
+        resolveProviderInstanceEnabled(existing)
+      )
+        continue;
       merged[instanceId] = {
         ...existing,
         enabled: true,
@@ -199,9 +210,15 @@ export const layer: Layer.Layer<
     );
     // Instances of drivers the policy leaves out stay listed, as unavailable, so their threads
     // explain why instead of losing their provider.
-    const layerMutable = ProviderInstanceRegistry.layer({
+    const layerMutable = ProviderInstanceRegistry.layer<
+      | BuiltInDriversEnv
+      | Settings.ServerSettingsService
+      | GatewayCredentials.GatewayCredentials
+      | ModelGateway.ModelGateway
+    >({
       drivers: BUILT_IN_DRIVERS,
       configMap: initialConfigMap,
+      buildGateway: GatewayProviderInstance.create,
       blockedReason: (driver) =>
         ManagedProviders.disallowedDriverReason(serverSettings.managedPolicy, driver),
     }).pipe(

@@ -1,5 +1,8 @@
+import * as Option from "effect/Option";
 import {
   AntigravitySettings,
+  decodeGatewayPresetEntry,
+  MODEL_GATEWAY_DRIVER,
   ClaudeSettings,
   CodexSettings,
   OmlxSettings,
@@ -548,15 +551,22 @@ export function makeManagedProviders(
         stored !== undefined
           ? stored.driver === instance.driver && resolveProviderInstanceEnabled(stored)
           : instanceId === defaultInstanceIdForDriver(instance.driver);
+      const gateway =
+        instance.driver === MODEL_GATEWAY_DRIVER
+          ? decodeGatewayPresetEntry(instance)
+          : Option.none();
+      const effectiveDriver = Option.isSome(gateway)
+        ? ProviderDriverKind.make(gateway.value.config.harness)
+        : instance.driver;
       if (
-        !isDriverAllowed(instance.driver) &&
+        !isDriverAllowed(effectiveDriver) &&
         resolveProviderInstanceEnabled(instance) &&
         !wasEnabled
       ) {
         return {
           _tag: "Disallowed",
           instanceId: instanceId as ProviderInstanceId,
-          label: labelFor(instance.driver),
+          label: labelFor(effectiveDriver),
         };
       }
       const rule = rules.get(instance.driver);

@@ -1,3 +1,8 @@
+import * as ModelGatewayConfiguration from "./gateway/ModelGatewayConfiguration.ts";
+import * as ModelGatewayExchange from "./gateway/ModelGatewayExchange.ts";
+import * as GatewayCredentials from "./gateway/GatewayCredentials.ts";
+import { ModelGateway } from "./gateway/ModelGateway.ts";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import { deriveProviderInstanceConfigMap } from "./provider/ProviderInstanceRegistryHydration.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -144,6 +149,85 @@ function strictSecretReferencePaths(
 }
 
 it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings", (it) => {
+  it.effect(
+    "creates, disables, re-enables and removes an opaque gateway preset with a shared key",
+    () =>
+      Effect.gen(function* () {
+        const settings = yield* ServerSettingsModule.ServerSettingsService;
+        const store = yield* ServerSecretStore.ServerSecretStore;
+        const gateway = yield* ModelGateway;
+        const key = SecureRandom.uuidV4Unsafe();
+        const create = {
+          operation: "createPreset",
+          preset: "glm",
+          harness: "codex",
+          label: "Work GLM",
+        } as const;
+        const created = yield* ModelGatewayConfiguration.configure({
+          ...create,
+          key: Redacted.make(key),
+        });
+        const instanceId = created.instanceId;
+        assert.isDefined(instanceId);
+        if (!instanceId) throw new Error("Missing gateway instance ID.");
+        const another = yield* ModelGatewayConfiguration.configure({
+          ...create,
+          label: "Claude GLM",
+          harness: "claudeAgent",
+        });
+        assert.notEqual(instanceId, another.instanceId);
+        assert.isTrue(Option.isSome(yield* store.get("model-gateway-glm")));
+        const initial = (yield* settings.getSettings).providerInstances[instanceId];
+        assert.deepEqual(initial, {
+          driver: ProviderDriverKind.make("modelGateway"),
+          displayName: "Work GLM",
+          enabled: true,
+          config: { version: 1, preset: "glm", harness: "codex" },
+        });
+        assert.isFalse(
+          (yield* encodeServerSettingsJson(yield* settings.getSettings)).includes(key),
+        );
+        assert.isUndefined(gateway.boundPort());
+
+        const duplicateKey = yield* ModelGatewayConfiguration.configure({
+          ...create,
+          key: Redacted.make(SecureRandom.uuidV4Unsafe()),
+        }).pipe(Effect.flip);
+        assert.equal(duplicateKey.reason, "key-already-configured");
+        const overwrite = yield* settings
+          .updateProviderInstance({
+            operation: "upsert",
+            instanceId,
+            instance: { driver: ProviderDriverKind.make("codex") },
+          })
+          .pipe(Effect.flip);
+        assert.equal(overwrite.operation, "write-gateway-provider");
+        yield* ModelGatewayConfiguration.configure({
+          operation: "setPresetEnabled",
+          instanceId,
+          enabled: false,
+        });
+        assert.isFalse((yield* settings.getSettings).providerInstances[instanceId]?.enabled);
+        yield* ModelGatewayConfiguration.configure({
+          operation: "setPresetEnabled",
+          instanceId,
+          enabled: true,
+        });
+        assert.isTrue((yield* settings.getSettings).providerInstances[instanceId]?.enabled);
+        yield* ModelGatewayConfiguration.configure({ operation: "removePreset", instanceId });
+        assert.isUndefined((yield* settings.getSettings).providerInstances[instanceId]);
+        assert.isTrue(Option.isSome(yield* store.get("model-gateway-glm")));
+        assert.isUndefined(gateway.boundPort());
+      }).pipe(
+        Effect.provide(
+          ModelGatewayExchange.layer.pipe(
+            Layer.provideMerge(GatewayCredentials.layer),
+            Layer.provideMerge(layerServerSettingsWithSecrets()),
+          ),
+        ),
+      ),
+  );
+
   it.effect("serializes concurrent model preference edits without cancelling duplicate adds", () =>
     Effect.gen(function* () {
       const service = yield* ServerSettingsModule.ServerSettingsService;

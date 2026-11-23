@@ -1,9 +1,33 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SchemaIssue from "effect/SchemaIssue";
+import { TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
 
 const GatewayPreset = Schema.Literals(["kimi", "glm"]);
 export type GatewayPreset = typeof GatewayPreset.Type;
+
+const GatewayHarness = Schema.Literals(["codex", "claudeAgent"]);
+export const MODEL_GATEWAY_DRIVER = ProviderDriverKind.make("modelGateway");
+export const MODEL_GATEWAY_INSTANCE_PREFIX = "model-gateway-";
+export const isModelGatewayInstanceId = (id: ProviderInstanceId): boolean =>
+  id.startsWith(MODEL_GATEWAY_INSTANCE_PREFIX);
+
+const GatewayLabel = TrimmedNonEmptyString.check(Schema.isMaxLength(128));
+const GatewayPresetEntry = Schema.Struct({
+  driver: Schema.Literal("modelGateway"),
+  displayName: GatewayLabel,
+  enabled: Schema.Boolean,
+  config: Schema.Struct({
+    version: Schema.Literal(1),
+    harness: GatewayHarness,
+    preset: GatewayPreset,
+  }),
+});
+export const decodeGatewayPresetEntry = Schema.decodeUnknownOption(GatewayPresetEntry, {
+  onExcessProperty: "error",
+});
+export type GatewayPresetEntry = typeof GatewayPresetEntry.Type;
 
 const VendorKey = Schema.RedactedFromValue(
   Schema.Trim.check(Schema.isPattern(/^[\x21-\x7e]{1,4096}$/u)),
@@ -14,6 +38,22 @@ const invalidGatewayMutation = () =>
 
 // RPC schema failures are formatted before authorization or handler execution.
 export const GatewayMutation = Schema.Union([
+  Schema.Struct({
+    operation: Schema.Literal("createPreset"),
+    preset: GatewayPreset,
+    harness: GatewayHarness,
+    label: GatewayLabel,
+    key: Schema.optionalKey(VendorKey),
+  }),
+  Schema.Struct({
+    operation: Schema.Literal("setPresetEnabled"),
+    instanceId: ProviderInstanceId,
+    enabled: Schema.Boolean,
+  }),
+  Schema.Struct({
+    operation: Schema.Literal("removePreset"),
+    instanceId: ProviderInstanceId,
+  }),
   Schema.Struct({
     operation: Schema.Literal("replaceVendorKey"),
     vendor: GatewayPreset,
@@ -26,6 +66,11 @@ export const GatewayMutation = Schema.Union([
 ]).pipe(Schema.catchDecoding(invalidGatewayMutation), Schema.catchEncoding(invalidGatewayMutation));
 export type GatewayMutation = typeof GatewayMutation.Type;
 
+export const GatewayMutationResult = Schema.Struct({
+  instanceId: Schema.optionalKey(ProviderInstanceId),
+});
+export type GatewayMutationResult = typeof GatewayMutationResult.Type;
+
 export class GatewayConfigurationError extends Schema.TaggedError<
   GatewayConfigurationError,
   { readonly brand: unique symbol }
@@ -34,6 +79,9 @@ export class GatewayConfigurationError extends Schema.TaggedError<
     "credential-store-unavailable",
     "credential-write-failed",
     "settings-unavailable",
+    "key-already-configured",
+    "preset-not-found",
+    "preset-policy-blocked",
   ]),
 }) {
   override get message() {

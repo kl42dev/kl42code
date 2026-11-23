@@ -15,6 +15,7 @@ export const resolveCodexLaunchArgs = (
   launchArgs?: string,
   environment: NodeJS.ProcessEnv = process.env,
   config?: Pick<CodexSettings, "endpointUrl" | "endpointCredentialKind">,
+  gatewayEndpoint?: true,
 ) => {
   const endpoint = resolveCodexInstanceEndpoint(config);
   if (endpoint) {
@@ -22,11 +23,12 @@ export const resolveCodexLaunchArgs = (
     const auth = config?.endpointCredentialKind
       ? `,env_key="${CODEX_ENDPOINT_CREDENTIAL_VARIABLE}"`
       : "";
+    const retries = gatewayEndpoint ? ",request_max_retries=0,stream_max_retries=0" : "";
     return [
       launchArgs?.trim(),
       ...[
         `model_provider="${modelProvider}"`,
-        `model_providers.${modelProvider}={name="T3 instance",base_url=${JSON.stringify(baseUrl)},wire_api="responses",requires_openai_auth=false,supports_websockets=false${auth}}`,
+        `model_providers.${modelProvider}={name="T3 instance",base_url=${JSON.stringify(baseUrl)},wire_api="responses",requires_openai_auth=false,supports_websockets=false${auth}${retries}}`,
       ].map((value) => `-c ${JSON.stringify(value)}`),
     ]
       .filter(Boolean)

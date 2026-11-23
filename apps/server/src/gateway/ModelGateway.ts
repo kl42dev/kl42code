@@ -7,6 +7,7 @@ import type { ProviderInstanceId } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as ErrorReporter from "effect/ErrorReporter";
 import * as FiberSet from "effect/FiberSet";
 import * as Layer from "effect/Layer";
@@ -75,6 +76,7 @@ interface GrantRecord {
   readonly identity: GrantIdentity;
   readonly protocol: Protocol;
   readonly sockets: Map<NodeNet.Socket, AbortController>;
+  readonly revoked: Deferred.Deferred<void>;
   inFlight: number;
 }
 
@@ -100,10 +102,12 @@ interface ListenerOptions {
 export class ModelGateway extends Context.Service<
   ModelGateway,
   {
-    readonly acquireGrant: (
-      input: GrantSelection,
-    ) => Effect.Effect<
-      { readonly baseUrl: string; readonly credential: Redacted.Redacted<string> },
+    readonly acquireGrant: (input: GrantSelection) => Effect.Effect<
+      {
+        readonly baseUrl: string;
+        readonly credential: Redacted.Redacted<string>;
+        readonly revoked: Effect.Effect<void>;
+      },
       ModelGatewayGrantError,
       Scope.Scope
     >;
@@ -325,6 +329,7 @@ const make = Effect.fn("ModelGateway.make")(function* (options: ListenerOptions)
       socket.destroy();
       controller.abort();
     }
+    Deferred.doneUnsafe(grant.revoked, Exit.void);
   }
 
   function onRequest(request: NodeHttp.IncomingMessage, response: NodeHttp.ServerResponse) {
@@ -524,13 +529,18 @@ const make = Effect.fn("ModelGateway.make")(function* (options: ListenerOptions)
           identity: Object.freeze({ instanceId, generation: ++generation, routeIds }),
           protocol,
           sockets: new Map(),
+          revoked: yield* Deferred.make<void>(),
           inFlight: 0,
         };
         grants.add(grant);
         // The scope finalizer retains the digest record only.
         yield* Scope.addFinalizer(scope, releaseGrant(grant));
         if (!grants.has(grant)) return yield* new ModelGatewayGrantError({ reason: "closed" });
-        return { baseUrl: `http://${endpoint}`, credential };
+        return {
+          baseUrl: `http://${endpoint}`,
+          credential,
+          revoked: Deferred.await(grant.revoked),
+        };
       }),
     );
   });

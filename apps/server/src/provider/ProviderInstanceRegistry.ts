@@ -1,5 +1,9 @@
 import {
   providerInstanceConfigEnabledFlag,
+  decodeGatewayPresetEntry,
+  isModelGatewayInstanceId,
+  MODEL_GATEWAY_DRIVER,
+  type GatewayPresetEntry,
   ProviderInstanceId,
   type ProviderInstanceConfig,
   type ProviderInstanceConfigMap,
@@ -20,6 +24,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
 import * as Ref from "effect/Ref";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
@@ -29,6 +34,7 @@ import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretReso
 
 import { buildUnavailableProviderSnapshot } from "./unavailableProviderSnapshot.ts";
 import * as ProviderInstanceRegistryMutator from "./ProviderInstanceRegistryMutator.ts";
+import type { ProviderAdapterDriverCreateError } from "@t3tools/provider-core/server/adapterDriver";
 import type { AnyProviderDriver, ProviderInstance } from "@t3tools/provider-core/server/driver";
 
 export class ProviderInstanceRegistry extends Context.Service<
@@ -201,9 +207,15 @@ const isEntryEnabled = Effect.fn("ProviderInstanceRegistry.isEntryEnabled")(func
   return Option.isSome(decoded) && resolveEntryEnabled(entry, decoded.value);
 });
 
+type BuildGateway<R> = (
+  instanceId: ProviderInstanceId,
+  entry: GatewayPresetEntry,
+) => Effect.Effect<ProviderInstance, ProviderAdapterDriverCreateError, R | Scope.Scope>;
+
 const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R>(input: {
   readonly driversById: ReadonlyMap<ProviderDriverKind, AnyProviderDriver<R>>;
   readonly blockedReason: BlockedReason;
+  readonly buildGateway?: BuildGateway<R> | undefined;
   readonly parentScope: Scope.Scope;
   readonly instanceId: ProviderInstanceId;
   readonly rawInstanceId: string;
@@ -229,6 +241,39 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
     deferSecrets,
     carriedSecrets,
   } = input;
+  if (
+    input.buildGateway !== undefined &&
+    (entry.driver === MODEL_GATEWAY_DRIVER || isModelGatewayInstanceId(instanceId))
+  ) {
+    const saved = decodeGatewayPresetEntry(entry);
+    const driver = Option.isSome(saved) ? saved.value.config.harness : MODEL_GATEWAY_DRIVER;
+    if (isModelGatewayInstanceId(instanceId) && Option.isSome(saved)) {
+      const scope = yield* Scope.fork(parentScope);
+      const result = yield* input
+        .buildGateway(instanceId, saved.value)
+        .pipe(Effect.provideService(Scope.Scope, scope), Effect.result);
+      if (Result.isSuccess(result))
+        return {
+          kind: "live",
+          live: {
+            scope,
+            instance: result.success,
+            entry,
+            secrets: { environment: [], config: [] },
+          },
+        };
+      yield* Scope.close(scope, Exit.void);
+    }
+    return {
+      kind: "unavailable",
+      snapshot: yield* buildUnavailableProviderSnapshot({
+        driverKind: driver,
+        instanceId,
+        displayName: entry.displayName,
+        reason: "The model gateway preset could not be loaded.",
+      }),
+    };
+  }
   const blocked = input.blockedReason(entry.driver);
   if (blocked !== undefined) {
     return {
@@ -365,6 +410,7 @@ const makeReconcile = <R>(input: {
   readonly state: RegistryState;
   readonly driversById: ReadonlyMap<ProviderDriverKind, AnyProviderDriver<R>>;
   readonly blockedReason: BlockedReason;
+  readonly buildGateway?: BuildGateway<R> | undefined;
   readonly parentScope: Scope.Scope;
 }): ((
   configMap: ProviderInstanceConfigMap,
@@ -372,7 +418,7 @@ const makeReconcile = <R>(input: {
   deferSecrets?: boolean,
   carried?: ReadonlyMap<ProviderInstanceId, InstanceSecrets>,
 ) => Effect.Effect<void, never, R | SecretResolver.SecretResolver>) => {
-  const { state, driversById, blockedReason, parentScope } = input;
+  const { state, driversById, blockedReason, buildGateway, parentScope } = input;
   return (configMap, rebuild = new Set(), deferSecrets = false, carried = new Map()) =>
     Effect.gen(function* () {
       const previousEntries = yield* Ref.get(state.entries);
@@ -462,6 +508,7 @@ const makeReconcile = <R>(input: {
         const result = yield* buildEntry({
           driversById,
           blockedReason,
+          buildGateway,
           parentScope,
           instanceId,
           rawInstanceId,
@@ -518,6 +565,7 @@ export const makeProviderInstanceRegistry = Effect.fn(
   readonly configMap: ProviderInstanceConfigMap;
   /** A reason to show instead of running a driver, such as an administrator's policy. */
   readonly blockedReason?: BlockedReason | undefined;
+  readonly buildGateway?: BuildGateway<R> | undefined;
 }): Effect.fn.Return<
   {
     readonly registry: ProviderInstanceRegistry["Service"];
@@ -551,6 +599,7 @@ export const makeProviderInstanceRegistry = Effect.fn(
     state,
     driversById,
     blockedReason: input.blockedReason ?? (() => undefined),
+    buildGateway: input.buildGateway,
     parentScope,
   });
   const configMapRef = yield* Ref.make(input.configMap);
@@ -717,6 +766,7 @@ export const layer = <R>(input: {
   readonly drivers: ReadonlyArray<AnyProviderDriver<R>>;
   readonly configMap: ProviderInstanceConfigMap;
   readonly blockedReason?: BlockedReason | undefined;
+  readonly buildGateway?: BuildGateway<R> | undefined;
 }): Layer.Layer<
   ProviderInstanceRegistry | ProviderInstanceRegistryMutator.ProviderInstanceRegistryMutator,
   never,

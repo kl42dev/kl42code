@@ -1,6 +1,10 @@
 import {
   DEFAULT_SERVER_SETTINGS,
   ModelSelection,
+  MODEL_GATEWAY_DRIVER,
+  decodeGatewayPresetEntry,
+  isModelGatewayInstanceId,
+  type GatewayMutation,
   ProjectId,
   ProjectScript,
   keepUnknownOverrideKeys,
@@ -56,6 +60,7 @@ import {
   fallbackTextGenerationModelSelection,
   isModelSelectionProviderEnabled,
 } from "@t3tools/shared/serverSettings";
+import { gatewayCredentialSlot } from "./gateway/GatewayCredentials.ts";
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import * as ManagedPolicy from "./policy/ManagedPolicy.ts";
 import { secretProviderDefinitions } from "./secrets/secretProviderDefinitions.ts";
@@ -368,6 +373,89 @@ function ensureProviderInstanceMutationAllowed(
   return Effect.void;
 }
 
+type PresetMutation = Extract<
+  GatewayMutation,
+  { operation: "createPreset" | "setPresetEnabled" | "removePreset" }
+>;
+
+const applyGatewayPresetMutation = Effect.fn("serverSettings.applyGatewayPresetMutation")(
+  function* (
+    settings: ServerSettings,
+    instanceId: ProviderInstanceId,
+    mutation: PresetMutation,
+    settingsPath: string,
+  ) {
+    const existing = settings.providerInstances[instanceId];
+    if (mutation.operation === "createPreset") {
+      const { preset, harness, label } = mutation;
+      return yield* ensureProviderInstanceMutationAllowed(
+        settings,
+        { operation: "create", instanceId, instance: { driver: MODEL_GATEWAY_DRIVER } },
+        settingsPath,
+      ).pipe(
+        Effect.as(
+          applyProviderInstanceMutation(settings, {
+            operation: "create",
+            instanceId,
+            instance: {
+              driver: MODEL_GATEWAY_DRIVER,
+              displayName: label,
+              enabled: true,
+              config: { version: 1, preset, harness },
+            },
+          }),
+        ),
+      );
+    }
+    if (
+      existing === undefined ||
+      !isModelGatewayInstanceId(instanceId) ||
+      (mutation.operation === "setPresetEnabled" &&
+        Option.isNone(decodeGatewayPresetEntry(existing))) ||
+      existing.driver !== MODEL_GATEWAY_DRIVER
+    )
+      return yield* new ServerSettingsError({
+        settingsPath,
+        operation: "gateway-preset-not-found",
+        providerInstanceId: instanceId,
+      });
+    return applyProviderInstanceMutation(
+      settings,
+      mutation.operation === "removePreset"
+        ? { operation: "remove", instanceId }
+        : { operation: "upsert", instanceId, instance: { ...existing, enabled: mutation.enabled } },
+    );
+  },
+);
+
+const ensureGatewayRowsUnchanged = Effect.fn("serverSettings.ensureGatewayRowsUnchanged")(
+  function* (current: ServerSettings, next: ServerSettings, settingsPath: string) {
+    if (current.providerInstances === next.providerInstances) return next;
+    const ids = new Set([
+      ...Object.keys(current.providerInstances),
+      ...Object.keys(next.providerInstances),
+    ]);
+    for (const rawId of ids) {
+      const id = ProviderInstanceId.make(rawId);
+      const before = current.providerInstances[id];
+      const after = next.providerInstances[id];
+      if (
+        (isModelGatewayInstanceId(id) ||
+          before?.driver === MODEL_GATEWAY_DRIVER ||
+          after?.driver === MODEL_GATEWAY_DRIVER) &&
+        !Equal.equals(before, after)
+      ) {
+        return yield* new ServerSettingsError({
+          settingsPath,
+          operation: "write-gateway-provider",
+          providerInstanceId: id,
+        });
+      }
+    }
+    return next;
+  },
+);
+
 export class ServerSettingsService extends Context.Service<
   ServerSettingsService,
   {
@@ -389,6 +477,12 @@ export class ServerSettingsService extends Context.Service<
     readonly updateProviderInstance: (
       mutation: ProviderInstanceMutation,
       patch?: ServerSettingsPatch,
+    ) => Effect.Effect<ServerSettings, ServerSettingsError>;
+
+    readonly updateGatewayPreset: (
+      instanceId: ProviderInstanceId,
+      mutation: PresetMutation,
+      afterCommit: Effect.Effect<void>,
     ) => Effect.Effect<ServerSettings, ServerSettingsError>;
 
     readonly withSettingsSnapshot: <A, E, R>(
@@ -450,19 +544,31 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
           ? Effect.fail(
               new ServerSettingsError({ settingsPath: "test settings", operation: "write-file" }),
             )
-          : Effect.succeed(applyServerSettingsPatch(currentSettings, patch)),
+          : ensureGatewayRowsUnchanged(
+              currentSettings,
+              applyServerSettingsPatch(currentSettings, patch),
+              "test settings",
+            ),
       ),
     updateProviderInstance: (mutation, patch = {}) =>
       updateTestSettings((currentSettings) =>
         Effect.gen(function* () {
           yield* ensureProviderInstanceMutationAllowed(currentSettings, mutation, "test settings");
           const patched = applyServerSettingsPatch(currentSettings, patch);
-          return applyProviderInstanceMutation(
-            patched,
-            yield* updateProviderEndpoint(mutation, currentSettings, "<memory>"),
+          return yield* ensureGatewayRowsUnchanged(
+            currentSettings,
+            applyProviderInstanceMutation(
+              patched,
+              yield* updateProviderEndpoint(mutation, currentSettings, "<memory>"),
+            ),
+            "test settings",
           );
         }),
       ),
+    updateGatewayPreset: (id, mutation, afterCommit) =>
+      updateTestSettings((current) =>
+        applyGatewayPresetMutation(current, id, mutation, "test settings"),
+      ).pipe(Effect.tap(() => afterCommit)),
     withSettingsSnapshot: (use) =>
       writeSemaphore.withPermits(1)(getSettings.pipe(Effect.flatMap(use))),
     streamChanges: Stream.empty,
@@ -639,6 +745,7 @@ function resolveTextGenerationProvider(
   isDriverAllowed: DriverAllowed = anyDriver,
 ): ServerSettings {
   const selection = settings.textGenerationModelSelection;
+  if (isModelGatewayInstanceId(selection.instanceId)) return settings;
   return isModelSelectionProviderEnabled(settings, selection) &&
     selectionSupportsTextGeneration(settings, selection) &&
     isDriverAllowed(
@@ -1260,7 +1367,10 @@ const make = Effect.gen(function* () {
             Effect.logWarning("failed to roll back settings secret", {
               providerInstanceId: write.providerInstanceId,
               environmentVariable: write.environmentVariable,
-              cause,
+              ...(write.secretName === gatewayCredentialSlot("kimi") ||
+              write.secretName === gatewayCredentialSlot("glm")
+                ? {}
+                : { cause }),
             }),
           ),
         ),
@@ -1320,6 +1430,7 @@ const make = Effect.gen(function* () {
   const updateAndPersistSettings = (
     patch: ServerSettingsPatch,
     update: (current: ServerSettings) => Effect.Effect<ServerSettings, ServerSettingsError>,
+    gateway?: { readonly mutation: PresetMutation; readonly afterCommit: Effect.Effect<void> },
   ): Effect.Effect<ServerSettings, ServerSettingsError> =>
     writeSemaphore.withPermits(1)(
       Effect.gen(function* () {
@@ -1333,9 +1444,12 @@ const make = Effect.gen(function* () {
         }
         // An older client echoes a reference as the redacted marker; restore it before vetting so
         // a removed provider's reference is cleared below rather than restored by persistence.
+        const candidate = yield* update(current);
+        if (gateway === undefined)
+          yield* ensureGatewayRowsUnchanged(current, candidate, settingsPath);
         const updated = withoutRedirectedSimlockTokens(
           current,
-          withEchoedSecretReferences(current, yield* update(current)),
+          withEchoedSecretReferences(current, candidate),
         );
         // Vet before secrets: a variable the policy hides from clients is not one they removed.
         const vetted = managed.vetWrite(current, yield* normalizeServerSettings(updated), patch);
@@ -1377,7 +1491,30 @@ const make = Effect.gen(function* () {
         const materializedNext = yield* Effect.uninterruptibleMask(() =>
           Effect.gen(function* () {
             yield* invalidateMaterialized;
-            const rollbackSecretChanges = yield* applySettingsSecretChanges(persisted.changes);
+            const changes = [...persisted.changes];
+            const mutation = gateway?.mutation;
+            if (mutation?.operation === "createPreset" && mutation.key !== undefined) {
+              const secretName = gatewayCredentialSlot(mutation.preset);
+              const previous = yield* secretStore
+                .get(secretName)
+                .pipe(
+                  Effect.mapError(
+                    () => new ServerSettingsError({ settingsPath, operation: "read-secret" }),
+                  ),
+                );
+              if (Option.isSome(previous) && previous.value.byteLength > 0) {
+                return yield* new ServerSettingsError({
+                  settingsPath,
+                  operation: "gateway-key-already-configured",
+                });
+              }
+              changes.push({
+                kind: "write",
+                secretName,
+                value: textEncoder.encode(Redacted.value(mutation.key)),
+              });
+            }
+            const rollbackSecretChanges = yield* applySettingsSecretChanges(changes);
             const materializedExit = yield* Effect.exit(materializeSettingsSecrets(next));
             if (Exit.isFailure(materializedExit)) {
               yield* rollbackSecretChanges;
@@ -1388,6 +1525,7 @@ const make = Effect.gen(function* () {
               yield* rollbackSecretChanges;
               return yield* Effect.failCause(writeExit.cause);
             }
+            if (gateway !== undefined) yield* gateway.afterCommit;
             return materializedExit.value;
           }).pipe(Effect.ensuring(invalidateMaterialized)),
         );
@@ -1573,6 +1711,12 @@ const make = Effect.gen(function* () {
             yield* updateProviderEndpoint(mutation, current, settingsPath),
           );
         }),
+      ),
+    updateGatewayPreset: (instanceId, mutation, afterCommit) =>
+      updateAndPersistSettings(
+        {},
+        (current) => applyGatewayPresetMutation(current, instanceId, mutation, settingsPath),
+        { mutation, afterCommit },
       ),
     withSettingsSnapshot,
     get streamChanges() {
