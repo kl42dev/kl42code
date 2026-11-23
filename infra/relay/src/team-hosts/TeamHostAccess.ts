@@ -54,6 +54,7 @@ import {
   lockActiveLegacyMembership,
   lockActiveMembership,
 } from "../selfHosted/LegacyTeam.ts";
+import { revokeTeamHostGrants } from "./revokeTeamHostGrants.ts";
 import * as TeamHostAccounts from "./TeamHostAccounts.ts";
 import {
   TEAM_HOST_CHALLENGE_SECONDS,
@@ -1303,15 +1304,11 @@ const make = Effect.gen(function* () {
         ),
       )
       .returning({ enrollmentId: linkChallenges.enrollmentId })).length;
-    const grantsRevoked = (yield* db
-      .delete(grants)
-      .where(
-        and(
-          eq(grants.enrollmentId, enrollmentId),
-          team === undefined ? undefined : eq(grants.teamId, team),
-        ),
-      )
-      .returning({ grantId: grants.grantId })).length;
+    const grantsRevoked = yield* revokeTeamHostGrants(
+      db,
+      eq(grants.enrollmentId, enrollmentId),
+      team === undefined ? undefined : eq(grants.teamId, team),
+    );
     const linksRevoked = (yield* db
       .delete(enrollmentTeams)
       .where(
@@ -1471,7 +1468,10 @@ const make = Effect.gen(function* () {
       }
       yield* decisionTime(actor);
       const disabled = { status: "disabled" as const, revision: row.revision + 1 };
-      yield* db.update(enrollments).set(disabled).where(eq(enrollments.enrollmentId, enrollmentId));
+      yield* db
+        .update(enrollments)
+        .set({ ...disabled, current: false })
+        .where(eq(enrollments.enrollmentId, enrollmentId));
       const revoked = yield* revokeLinks(enrollmentId, { keepAnchorTeamId: row.anchorTeamId });
       yield* appendAuditEvent(db, {
         actor,
