@@ -217,6 +217,35 @@ describe("upstreamMessages", () => {
         code: "unsupported-input",
       });
 
+      const preservedOrder = encodeUpstreamMessagesBody(glmRoute.id, {
+        input: [
+          { role: "user", content: [{ type: "text", text: "run tool" }] },
+          {
+            role: "assistant",
+            content: [
+              { type: "tool-call", callId: "call_1", name: "fixture_echo", argumentsJson: "{}" },
+            ],
+          },
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "before" },
+              { type: "tool-result", callId: "call_1", text: "res" },
+              { type: "text", text: "after" },
+            ],
+          },
+        ],
+        tools: [fixtureTool],
+      });
+      expect(Result.isSuccess(preservedOrder)).toBe(true);
+      if (Result.isSuccess(preservedOrder)) {
+        expect(preservedOrder.success.messages.at(-1)?.content).toEqual([
+          { type: "text", text: "before" },
+          { type: "tool_result", tool_use_id: "call_1", content: "res" },
+          { type: "text", text: "after" },
+        ]);
+      }
+
       const overBodyBytes = yield* callUpstreamMessages(
         glmRoute.id,
         FIXTURE_KEY,

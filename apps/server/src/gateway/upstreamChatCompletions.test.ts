@@ -184,8 +184,8 @@ describe("upstreamChatCompletions", () => {
             {
               role: "user",
               content: [
-                { type: "text", text: "follow up" },
                 { type: "tool-result", callId: "call_1", text: "denied", isError: true },
+                { type: "text", text: "follow up" },
               ],
             },
           ],
@@ -193,12 +193,36 @@ describe("upstreamChatCompletions", () => {
         });
         expect(Result.isSuccess(withErrorToolResult)).toBe(true);
         if (Result.isSuccess(withErrorToolResult)) {
-          // Tool message immediately follows assistant tool_calls, before sibling user text.
+          // Tool results first, then trailing user text preserves order on Chat wire.
           expect(withErrorToolResult.success.messages.slice(-2)).toEqual([
             { role: "tool", tool_call_id: "call_1", content: "Error: denied" },
             { role: "user", content: "follow up" },
           ]);
         }
+
+        const textBeforeToolResult = encodeUpstreamChatCompletionsBody(flashRoute.id, {
+          input: [
+            { role: "user", content: [{ type: "text", text: "run tool" }] },
+            {
+              role: "assistant",
+              content: [
+                { type: "tool-call", callId: "call_1", name: "fixture_echo", argumentsJson: "{}" },
+              ],
+            },
+            {
+              role: "user",
+              content: [
+                { type: "text", text: "text before result" },
+                { type: "tool-result", callId: "call_1", text: "ok" },
+                { type: "text", text: "text after result" },
+              ],
+            },
+          ],
+          tools: [fixtureTool],
+        });
+        expect(Result.isFailure(textBeforeToolResult) && textBeforeToolResult.failure).toEqual({
+          code: "unsupported-input",
+        });
 
         const withContinuation = encodeUpstreamChatCompletionsBody(flashRoute.id, {
           input: [

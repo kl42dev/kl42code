@@ -98,10 +98,14 @@ export function encodeUpstreamChatCompletionsBody(
     }
 
     if (message.role === "user") {
-      // Emit tool results before sibling user text so role:"tool" always directly follows assistant tool_calls.
+      // Chat wire only represents tool results directly followed by user text; refuse text before a tool result.
+      let seenText = false;
       const textParts: string[] = [];
       for (const part of message.content) {
         if (part.type === "tool-result") {
+          if (seenText) {
+            return Result.fail({ code: "unsupported-input" });
+          }
           const content =
             part.isError === true
               ? part.text.length > 0
@@ -110,6 +114,7 @@ export function encodeUpstreamChatCompletionsBody(
               : part.text;
           messages.push({ role: "tool", tool_call_id: part.callId, content });
         } else {
+          seenText = true;
           textParts.push(part.text);
         }
       }
