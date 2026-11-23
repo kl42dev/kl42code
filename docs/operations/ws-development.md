@@ -184,3 +184,34 @@ Start those contributions from the selected upstream base and target the
 original repository. Keep upstream licenses in the submodule. Retire a WS
 patch once its upstream equivalent is integrated. Binary publication and
 channel activation follow the separate release process. [OMP contribution fork](https://github.com/klukacin/oh-my-pi)
+
+## Model gateway operations
+
+The model gateway lets pinned Codex and Claude Code harnesses use Kimi and GLM
+coding plans through a loopback listener inside the T3 server. It runs under the
+server's own OS user with the same host trust boundary described in
+[Security](../../SECURITY.md): an agent with full access on that machine can
+reach the stored vendor keys.
+
+Each environment stores at most one coding-plan key per vendor in
+`<T3 home>/userdata/secrets/model-gateway-kimi.bin` and
+`<T3 home>/userdata/secrets/model-gateway-glm.bin` (owner-only files managed by
+`ServerSecretStore`, never written to `settings.json` or SQLite). Save, replace,
+or clear keys only through **Settings → Providers** over loopback, direct TLS,
+Tailscale Serve HTTPS, or T3 Connect; plaintext non-loopback connections are
+refused for key writes. Keep a pre-gateway backup of `settings.json` before
+rolling a server binary back to a release that predates gateway presets.
+
+To verify readiness on an environment, open **Settings → Providers → Gateway
+presets** for that environment. Each vendor row reports whether a key is set and
+each preset reports whether it is ready or why it cannot launch (disabled,
+missing key, missing or unpinned harness version, managed endpoint override, or
+policy block).
+
+Real-key qualification and the per-host inventory/cutover procedures live in the
+maintainer's project notes at `notes/roadmap-accounts/g8-runbook/QUALIFICATION.md`
+and `notes/roadmap-accounts/g8-runbook/CUTOVER.md`. Retiring the existing proxy
+is a separate, later maintainer decision per host and at the shared proxy; it
+remains blocked until real-key qualification passes and the remaining
+prerequisites (images through the gateway, Claude inside Codex, and account
+rotation) are built and qualified.
