@@ -67,8 +67,11 @@ import * as OpenCode2Server from "./OpenCode2Server.ts";
 import * as OpenCodeRuntime from "../OpenCodeRuntime.ts";
 import { readableProviderErrorMessage } from "../providerErrorMessage.ts";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
-import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
-import { t3OrchestrationSystemPrompt } from "@t3tools/provider-core/server/orchestrationInstructions";
+import {
+  t3InstructionSections,
+  t3OrchestrationSystemPrompt,
+  t3RuntimePrompt,
+} from "@t3tools/provider-core/server/orchestrationInstructions";
 import { SKILL_MENTION_PATTERN } from "@t3tools/shared/composerInlineTokens";
 import { HTML_RENDER_TOOL_NAME } from "@t3tools/shared/htmlRender";
 import { htmlRenderFromToolItem } from "@t3tools/shared/toolOutput";
@@ -394,6 +397,7 @@ interface ThreadState {
   mcp:
     | { readonly name: string; readonly directory: string; readonly credential: string }
     | undefined;
+  mcpRegistrationFailed: boolean;
   instructions: string | undefined;
 }
 
@@ -703,6 +707,30 @@ const CLEAR_PROMPT_REJECTIONS: ReadonlySet<string> = new Set([
   "SkillNotFoundError",
 ]);
 
+export function buildOpenCode2Instructions(input: {
+  readonly hasT3Mcp: boolean;
+  readonly device: boolean;
+  readonly linkedEnvironmentsEnabled: boolean | undefined;
+  readonly model: string;
+  readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
+  readonly activePrompts: string | undefined;
+}): string {
+  const { activePrompts, ...context } = input;
+  const sections = t3InstructionSections({
+    driver: OPENCODE_PROVIDER,
+    openCodeGeneration: "v2",
+    ...context,
+  });
+  return [
+    t3RuntimePrompt(sections),
+    t3OrchestrationSystemPrompt(sections),
+    sections.find(({ id }) => id === "opencode.background-wait")?.text,
+    activePrompts,
+  ]
+    .filter((part) => part !== undefined && part.length > 0)
+    .join("\n\n");
+}
+
 export const OPENCODE_2_STILL_STOPPING =
   "OpenCode is still stopping the previous turn. Send the message again in a moment.";
 const REQUEST_REPLY_TIMEOUT = "10 seconds";
@@ -959,6 +987,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       stoppedChildren: new Set(),
       strandedSteers: new Set(),
       externalPrompts: new Map(),
+      mcpRegistrationFailed: false,
       mcp: undefined,
       instructions: undefined,
     });
@@ -4456,24 +4485,15 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           yield* Effect.sleep(MCP_TOOL_RELOAD_SETTLE);
         }
       }
-      const instructions = [
-        buildRuntimeInstructions({
-          harness: "OpenCode",
-          model: turnInput.modelSelection.model,
-          runtimePolicy: turnInput.runtimePolicy,
-        }),
-        t3OrchestrationSystemPrompt(
-          mcpAvailable,
-          mcpSession?.capabilities?.has("device") === true,
-          mcpSession?.linkedEnvironmentsEnabled ?? false,
-        ),
-        mcpAvailable
-          ? "To wait for a background shell you started (tests, a build), call `t3_background_wait` with its shell ID before you end your turn. Do not mark work you leave running, or PRs."
-          : undefined,
-        turnInput.activePrompts,
-      ]
-        .filter((part) => part !== undefined && part.length > 0)
-        .join("\n\n");
+      state.mcpRegistrationFailed = wanted !== undefined && !mcpAvailable;
+      const instructions = buildOpenCode2Instructions({
+        hasT3Mcp: mcpAvailable,
+        device: mcpSession?.capabilities?.has("device") === true,
+        linkedEnvironmentsEnabled: mcpSession?.linkedEnvironmentsEnabled,
+        model: turnInput.modelSelection.model,
+        runtimePolicy: turnInput.runtimePolicy,
+        activePrompts: turnInput.activePrompts,
+      });
       if (instructions !== state.instructions) {
         yield* client.session.instructions.entry.put({
           sessionID: Session.ID.make(sessionId),
@@ -4797,6 +4817,16 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       instanceId,
       driver,
       providerSessionId: input.providerSessionId,
+      readInstructionOverrides: (_selection, threadId) =>
+        Effect.sync(() => {
+          const state = [...threads.values()].find(
+            ({ providerThread }) => providerThread.appThreadId === threadId,
+          );
+          return {
+            openCodeGeneration: "v2",
+            mcpUnavailable: connection.external || state?.mcpRegistrationFailed === true,
+          };
+        }),
       get providerSession() {
         return session;
       },

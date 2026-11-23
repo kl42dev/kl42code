@@ -1,7 +1,6 @@
 import { MspError, type ProcessExit, type SendUserTurnOptions } from "@muse-code/sdk";
 import {
   MUSE_DEFAULT_MODEL,
-  ProviderDriverKind,
   type ModelSelection,
   type OrchestrationV2AppThread,
   type OrchestrationV2ConversationMessage,
@@ -42,7 +41,11 @@ import * as Stream from "effect/Stream";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
-import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
+import {
+  T3_INSTRUCTION_DRIVERS,
+  t3InstructionSections,
+  t3RuntimePrompt,
+} from "@t3tools/provider-core/server/orchestrationInstructions";
 import { museModelCapabilities, resolveMuseReasoningEffort } from "./modelCatalog.ts";
 import {
   MuseApproval,
@@ -103,7 +106,7 @@ import {
 import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
 import { museItemStatus, museToolPresentation } from "./itemPresentation.ts";
 
-const MUSE_PROVIDER = ProviderDriverKind.make("muse");
+const MUSE_PROVIDER = T3_INSTRUCTION_DRIVERS.muse;
 const isOpenSessionError = Schema.is(ProviderAdapter.ProviderAdapterOpenSessionError);
 const isProtocolError = Schema.is(ProviderAdapter.ProviderAdapterProtocolError);
 
@@ -301,6 +304,14 @@ const TOOLS_WITH_NATIVE_ROWS = new Set(["write_todos", "request_user_input", "wo
 const MODEL_OUTPUT_KINDS = new Set(["agentMessage", "reasoning", "toolCall"]);
 const responseAnswerSchema = Schema.Union([Schema.String, Schema.Array(Schema.String)]);
 
+export function buildMuseRuntimePrompt(input: {
+  readonly model: string | undefined;
+  readonly reasoningEffort: string | undefined;
+  readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
+}): string {
+  return t3RuntimePrompt(t3InstructionSections({ driver: MUSE_PROVIDER, ...input }));
+}
+
 export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
   options: MuseAdapterV2Options,
 ) {
@@ -316,9 +327,33 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
       detail,
       ...(payload === undefined ? {} : { payload }),
     });
+  // The turn or instruction read already supplies a span for these catalog lookups.
+  const resolveModel = Effect.fnUntraced(function* (selection: ModelSelection) {
+    if (selection.model !== MUSE_DEFAULT_MODEL) return selection.model;
+    const catalog = options.modelCatalog ? yield* options.modelCatalog : [];
+    return catalog.find((model) => model.isDefault && !model.isCustom)?.slug;
+  });
+  const selectionEffort = Effect.fnUntraced(function* (selection: ModelSelection) {
+    const catalog = options.modelCatalog ? yield* options.modelCatalog : [];
+    const model = yield* resolveModel(selection);
+    const selected = getModelSelectionStringOptionValue(selection, "reasoningEffort");
+    return resolveMuseReasoningEffort(
+      catalog.find((entry) => entry.slug === model)?.capabilities ?? museModelCapabilities(),
+      selected,
+    );
+  });
+  const readInstructionOverrides = Effect.fn("MuseAdapter.readInstructionOverrides")(function* (
+    selection: ModelSelection,
+  ) {
+    return {
+      model: yield* resolveModel(selection),
+      reasoningEffort: yield* selectionEffort(selection),
+    };
+  });
   return ProviderAdapter.ProviderAdapterV2.of({
     instanceId: options.instanceId,
     driver: MUSE_PROVIDER,
+    readInstructionOverrides,
     getCapabilities: Effect.fn("MuseAdapter.getCapabilities")(function () {
       return Effect.succeed(MuseProviderCapabilitiesV2);
     }),
@@ -374,11 +409,6 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
       let lastProviderTurn: OrchestrationV2ProviderTurn | undefined;
       let latestSubscriptionUsage: MuseSubscriptionUsage | undefined;
       const agentEndedAt = new Map<string, DateTime.Utc>();
-      const resolveModel = Effect.fnUntraced(function* (selection: ModelSelection) {
-        if (selection.model !== MUSE_DEFAULT_MODEL) return selection.model;
-        const catalog = options.modelCatalog ? yield* options.modelCatalog : [];
-        return catalog.find((model) => model.isDefault && !model.isCustom)?.slug;
-      });
       const pending = new Map<RuntimeRequestId, PendingRequest>();
       const seenTerminals = new Set<string>();
       const observedChildren = new Map<string, ActiveTurn>();
@@ -2076,17 +2106,6 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         candidate.providerInstanceId === options.instanceId &&
         candidate.appThreadId === thread.appThreadId &&
         candidate.nativeThreadRef?.nativeId === nativeSessionId;
-      const selectionEffort = Effect.fnUntraced(function* (selection: ModelSelection) {
-        if (selection.instanceId !== options.instanceId)
-          return yield* protocolError("Model selection belongs to another Muse instance");
-        const catalog = options.modelCatalog ? yield* options.modelCatalog : [];
-        const model = yield* resolveModel(selection);
-        const selected = getModelSelectionStringOptionValue(selection, "reasoningEffort");
-        return resolveMuseReasoningEffort(
-          catalog.find((entry) => entry.slug === model)?.capabilities ?? museModelCapabilities(),
-          selected,
-        );
-      });
       const start = Effect.fnUntraced(function* (
         turnInput: ProviderAdapter.ProviderAdapterV2TurnInput,
         compact = false,
@@ -2107,6 +2126,8 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           turnInput.message.createdBy === "agent" &&
           turnInput.message.creationSource === "provider";
         const adopted = continuation ? wake : undefined;
+        if (!continuation && turnInput.modelSelection.instanceId !== options.instanceId)
+          return yield* protocolError("Model selection belongs to another Muse instance");
         const effort = continuation ? undefined : yield* selectionEffort(turnInput.modelSelection);
         const parts = compact || continuation ? [] : yield* prompt(turnInput.message);
         const targetModel = continuation
@@ -2207,8 +2228,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
                 input: [
                   {
                     type: "text",
-                    text: buildRuntimeInstructions({
-                      harness: "Muse Code",
+                    text: buildMuseRuntimePrompt({
                       model: session.model ?? undefined,
                       reasoningEffort: effort,
                       runtimePolicy: turnInput.runtimePolicy,
@@ -2298,6 +2318,13 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         driver: MUSE_PROVIDER,
         providerSessionId: input.providerSessionId,
         providerSession: session,
+        readInstructionOverrides: (selection) =>
+          readInstructionOverrides(selection).pipe(
+            Effect.map((overrides) => ({
+              ...overrides,
+              model: overrides.model ?? session.model ?? undefined,
+            })),
+          ),
         events: Stream.fromQueue(events),
         backgroundTasksEndWithProcess: true,
         // A running workflow or a held Muse turn keeps the host: idle release must wait.

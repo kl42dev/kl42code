@@ -20,6 +20,7 @@ import {
   ThreadId,
   type OrchestrationV2TurnItem,
   type ProviderDriverKind,
+  type ThreadInstructionsSource,
   type ProviderThreadId,
   type ProviderTurnId,
 } from "@t3tools/contracts";
@@ -56,6 +57,7 @@ import { ProviderWorkspaceMissingError } from "../provider/Errors.ts";
 import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as LibrarySessionPreparation from "../library/LibrarySessionPreparation.ts";
+import type { T3InstructionOverrides } from "@t3tools/provider-core/server/orchestrationInstructions";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ServerSettings from "../serverSettings.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
@@ -243,7 +245,22 @@ export const ProviderSessionManagerV2Error = Schema.Union([
 ]);
 export type ProviderSessionManagerV2Error = typeof ProviderSessionManagerV2Error.Type;
 
+interface InstructionSessionContext {
+  readonly source: ThreadInstructionsSource;
+  readonly hasT3Mcp: boolean;
+  readonly browser: boolean;
+  readonly device: boolean;
+  readonly linkedEnvironmentsEnabled: boolean;
+  readonly overrides?: T3InstructionOverrides;
+}
+
 export interface ProviderSessionManagerV2Shape {
+  readonly readInstructionSessionContext: (
+    threadId: ThreadId,
+    selection: ModelSelection,
+    providerSessionId: ProviderSessionId | undefined,
+  ) => Effect.Effect<InstructionSessionContext>;
+
   readonly shutdown: Effect.Effect<void>;
   readonly open: (input: {
     readonly threadId: ThreadId;
@@ -636,6 +653,54 @@ export const layerWithOptions = (
       };
       const isMcpCredentialReserved = (threadId: ThreadId, mcpCredentialId: string) =>
         (mcpCredentialReservations.get(mcpReservationKey(threadId, mcpCredentialId)) ?? 0) > 0;
+      const resolveMcpAvailability = Effect.fn("ProviderSessionManagerV2.resolveMcpAvailability")(
+        function* (threadId: ThreadId) {
+          const linkedEnvironmentsEnabled = (yield* readLinkedEnvironments) === true;
+          const { browser: browserToolsAvailable, device: deviceToolsAvailable } =
+            yield* agentAccessSettings(threadId);
+          return { linkedEnvironmentsEnabled, browserToolsAvailable, deviceToolsAvailable };
+        },
+      );
+      const readInstructionSessionContext: ProviderSessionManagerV2Shape["readInstructionSessionContext"] =
+        Effect.fn("ProviderSessionManagerV2.readInstructionSessionContext")(
+          function* (
+            threadId,
+            selection,
+            providerSessionId,
+          ): Effect.fn.Return<InstructionSessionContext> {
+            const configured = yield* mcpSessions.read(threadId);
+            const liveMcp =
+              configured?.providerInstanceId === selection.instanceId ? configured : undefined;
+            const runtime =
+              providerSessionId === undefined
+                ? undefined
+                : (yield* Ref.get(sessions)).get(sessionKey(providerSessionId))?.exposedRuntime;
+            const overrides =
+              runtime?.instanceId === selection.instanceId
+                ? yield* runtime.readInstructionOverrides?.(selection, threadId) ?? Effect.undefined
+                : undefined;
+            if (liveMcp !== undefined) {
+              return {
+                source: "live-mcp-session",
+                hasT3Mcp: true,
+                browser: liveMcp.browserToolsAvailable,
+                device: liveMcp.capabilities?.has("device") === true,
+                linkedEnvironmentsEnabled: liveMcp.linkedEnvironmentsEnabled === true,
+                ...(overrides === undefined ? {} : { overrides }),
+              };
+            }
+            const settings =
+              options.configureMcp === false ? undefined : yield* resolveMcpAvailability(threadId);
+            return {
+              source: "resolved-settings",
+              hasT3Mcp: settings !== undefined,
+              browser: settings?.browserToolsAvailable ?? false,
+              device: settings?.deviceToolsAvailable ?? false,
+              linkedEnvironmentsEnabled: settings?.linkedEnvironmentsEnabled ?? false,
+              ...(overrides === undefined ? {} : { overrides }),
+            };
+          },
+        );
       const mcpPrepareLock = yield* KeyedLock.make<ThreadId>();
       /** Serialize prepares per thread so concurrent rotations cannot revoke each other's credentials. */
       const prepareMcpSession = (
@@ -650,9 +715,8 @@ export const layerWithOptions = (
               threadId,
               Effect.gen(function* () {
                 // Live providers build MCP clients once; reuse credentials across workspace handoffs.
-                const linkedEnvironmentsEnabled = (yield* readLinkedEnvironments) === true;
-                const { browser: browserToolsAvailable, device: deviceToolsAvailable } =
-                  yield* agentAccessSettings(threadId);
+                const { linkedEnvironmentsEnabled, browserToolsAvailable, deviceToolsAvailable } =
+                  yield* resolveMcpAvailability(threadId);
                 const capabilities = new Set<
                   import("../mcp/McpInvocationContext.ts").McpCapability
                 >(["orchestration", "worktree", "pull-requests", "issues"]);
@@ -3305,6 +3369,7 @@ export const layerWithOptions = (
       );
 
       return ProviderSessionManagerV2.of({
+        readInstructionSessionContext,
         shutdown,
         open: (input) =>
           sessionOpen.withLock(

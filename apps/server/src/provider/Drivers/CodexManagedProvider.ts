@@ -20,15 +20,16 @@ import { ProviderDriverError } from "../Errors.ts";
 import { createCodexAdapterV2 } from "../../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import {
   checkCodexProviderStatus,
+  makeCodexSkillsProbe,
   makePendingCodexProvider,
-  probeCodexSkillsForCwd,
 } from "../CodexProvider.ts";
 import { makeManagedServerProvider } from "@t3tools/provider-core/server/managedProvider";
+import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/snapshotProbe";
 import {
   type ProviderDriverCreateInput,
   type ProviderInstance,
 } from "@t3tools/provider-core/server/driver";
-import { codexContinuationIdentity } from "./CodexHomeLayout.ts";
+import { codexContinuationIdentity, codexManagedSkillRoots } from "./CodexHomeLayout.ts";
 import { withInstanceIdentity } from "@t3tools/provider-core/server/instanceIdentity";
 import { HttpClient } from "effect/http";
 const DRIVER = ProviderDriverKind.make("codex");
@@ -271,6 +272,9 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
     ? runtime.resolve
     : runtime.auth.controller.withAccess!(runtime.resolve);
   const { withAccess: _withAccess, ...endpointAuth } = runtime.auth.controller;
+  const probeSkills = yield* makeCodexSkillsProbe(
+    runtime.customEndpoint ? undefined : runtime.auth.controller.withAccess,
+  );
   // Launch settings bind the refresh command to the signed-in profile. The registry
   // already wraps openSession in withAccess, so resolve without re-entering it.
   const models = snapshot.getSnapshot.pipe(Effect.map((value) => value.models));
@@ -340,6 +344,9 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
     orchestrationAdapter,
     textGeneration,
     auth: runtime.customEndpoint ? endpointAuth : runtime.auth.controller,
+    machineSkillDiscovery: "neutral-directory",
+    workspaceSkillChanges: probeSkills.changes,
+    managedSkillRoots: () => Effect.succeed(codexManagedSkillRoots(path, runtime.homeLayout)),
     snapshotForCwd: (cwd: string) =>
       enabled
         ? resolveRuntime.pipe(
@@ -353,21 +360,32 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
                   ),
                 ),
               onSuccess: (effective) =>
-                probeCodexSkillsForCwd({
-                  binaryPath: effective.config.binaryPath,
-                  homePath: effective.config.homePath,
-                  launchArgs: resolveCodexLaunchArgs(
-                    effective.config.launchArgs,
-                    effective.environment,
-                    effective.config,
+                probeSkills
+                  .read({
+                    binaryPath: effective.config.binaryPath,
+                    homePath: effective.config.homePath,
+                    launchArgs: resolveCodexLaunchArgs(
+                      effective.config.launchArgs,
+                      effective.environment,
+                      effective.config,
+                    ),
+                    cwd,
+                    environment: effective.environment,
+                  })
+                  .pipe(
+                    Effect.timeout(
+                      resolveProviderProbeTimeoutMs("codex", 20_000, effective.environment),
+                    ),
+                    Effect.flatMap(({ skills, startedAt }) =>
+                      snapshot.getSnapshot.pipe(
+                        Effect.map((draft) => ({
+                          ...draft,
+                          skills,
+                          workspaceSkillDiscoveryStartedAt: startedAt,
+                        })),
+                      ),
+                    ),
                   ),
-                  cwd,
-                  environment: effective.environment,
-                }).pipe(
-                  Effect.flatMap((skills) =>
-                    snapshot.getSnapshot.pipe(Effect.map((draft) => ({ ...draft, skills }))),
-                  ),
-                ),
             }),
             Effect.scoped,
             Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),

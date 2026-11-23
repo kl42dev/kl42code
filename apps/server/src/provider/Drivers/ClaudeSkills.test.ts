@@ -163,12 +163,14 @@ it.layer(NodeServices.layer)("discoverClaudeSkills", (it) => {
           path: path.join(plugin, "skills", "plain", "SKILL.md"),
           enabled: true,
           scope: "user",
+          managed: "plugin",
         },
         {
           name: "manifest-plugin:review-alias",
           path: path.join(plugin, "engineering", "review", "SKILL.md"),
           enabled: true,
           scope: "user",
+          managed: "plugin",
           description: "Review changes.",
           userInvocationOnly: true,
           userInvocable: false,
@@ -1011,6 +1013,7 @@ it.layer(NodeServices.layer)("discoverClaudeSkills", (it) => {
           enabled: true,
           scope: "user",
           description: "Managed deploy.",
+          managed: "builtIn",
         },
       ]);
       assert.deepEqual(

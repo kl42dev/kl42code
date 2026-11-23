@@ -1,8 +1,15 @@
 import {
+  ThreadInstructionsReadInput,
+  ThreadInstructionsReadResult,
+  ThreadInstructionsReadError,
+} from "./threadInstructions.ts";
+import {
   ActivePromptCreateSkillInput,
   ActivePromptCreateSkillResult,
   ActivePromptDeleteSkillInput,
   ActivePromptDeleteSkillResult,
+  ActivePromptListSkillsInput,
+  ActivePromptListSkillsResult,
   ActivePromptReadSkillInput,
   ActivePromptReadSkillResult,
   ActivePromptSkillError,
@@ -528,10 +535,12 @@ export const WS_METHODS = {
   projectSetupPreview: "projectSetup.preview",
   projectSetupApply: "projectSetup.apply",
   projectSetupAdvise: "projectSetup.advise",
+  activePromptsListSkills: "activePrompts.listSkills",
   activePromptsReadSkill: "activePrompts.readSkill",
   activePromptsWriteSkill: "activePrompts.writeSkill",
   activePromptsCreateSkill: "activePrompts.createSkill",
   activePromptsDeleteSkill: "activePrompts.deleteSkill",
+  threadInstructionsRead: "thread.instructions.read",
   projectsListEntries: "projects.listEntries",
   projectsListIgnoredFiles: "projects.listIgnoredFiles",
   projectsReadFile: "projects.readFile",
@@ -1738,6 +1747,18 @@ const WsProjectsReadFileRpc = Rpc.make(WS_METHODS.projectsReadFile, {
   error: Schema.Union([ProjectReadFileError, EnvironmentAuthorizationError]),
 });
 
+const WsActivePromptsListSkillsRpc = Rpc.make(WS_METHODS.activePromptsListSkills, {
+  payload: ActivePromptListSkillsInput,
+  success: ActivePromptListSkillsResult,
+  error: Schema.Union([ActivePromptSkillError, EnvironmentAuthorizationError]),
+});
+
+const WsThreadInstructionsReadRpc = Rpc.make(WS_METHODS.threadInstructionsRead, {
+  payload: ThreadInstructionsReadInput,
+  success: ThreadInstructionsReadResult,
+  error: Schema.Union([ThreadInstructionsReadError, EnvironmentAuthorizationError]),
+});
+
 const WsActivePromptsReadSkillRpc = Rpc.make(WS_METHODS.activePromptsReadSkill, {
   payload: ActivePromptReadSkillInput,
   success: ActivePromptReadSkillResult,
@@ -2797,10 +2818,12 @@ export const WsRpcGroup = RpcGroup.make(
   WsProjectSetupPreviewRpc,
   WsProjectSetupApplyRpc,
   WsProjectSetupAdviseRpc,
+  WsActivePromptsListSkillsRpc,
   WsActivePromptsReadSkillRpc,
   WsActivePromptsWriteSkillRpc,
   WsActivePromptsCreateSkillRpc,
   WsActivePromptsDeleteSkillRpc,
+  WsThreadInstructionsReadRpc,
   WsProjectsCreateNewRpc,
   WsProjectsCreateFromThreadRpc,
   WsProjectsWriteFileRpc,

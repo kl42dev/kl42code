@@ -643,6 +643,7 @@ export const readSettledOpenCode2Catalog = <E>(
   );
 
 export interface OpenCode2Workspace {
+  readonly skillsUnread?: true;
   readonly skills: ReadonlyArray<{
     readonly id: string;
     readonly name: string;
@@ -666,17 +667,20 @@ export const loadOpenCode2Workspace = Effect.fn("OpencodeProviderStatus.loadOpen
     read: Effect.Effect<OpenCode2Workspace, E>,
     scanned: Effect.Effect<void>,
     loaded: Effect.Effect<boolean>,
-    settled: Effect.Effect<void> = Effect.void,
+    settled: Effect.Effect<boolean> = Effect.succeed(true),
     environment?: NodeJS.ProcessEnv,
-  ) {
+  ): Effect.fn.Return<OpenCode2Workspace, E> {
     const wasLoaded = yield* loaded;
-    yield* settled;
+    const ready = yield* settled;
     const first = yield* read;
-    if (wasLoaded && first.commands.length > 0) return first;
-    yield* scanned.pipe(
+    if (wasLoaded && first.commands.length > 0) {
+      return ready ? first : { ...first, skillsUnread: true };
+    }
+    const completed = yield* scanned.pipe(
       Effect.timeoutOption(resolveProviderProbeTimeoutMs("opencode", 10_000, environment)),
     );
-    return yield* read;
+    const workspace = yield* read;
+    return ready || Option.isSome(completed) ? workspace : { ...workspace, skillsUnread: true };
   },
 );
 

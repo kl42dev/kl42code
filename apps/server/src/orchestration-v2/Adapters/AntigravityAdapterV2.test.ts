@@ -2410,9 +2410,9 @@ describe("AntigravityAdapterV2 runtime mode ceiling", () => {
 });
 
 describe("AntigravityAdapterV2 session system prompt", () => {
-  it.effect.each(["1.5.0"])(
-    "carries PR linking once per turn on %s, which does not advertise a system prompt append",
-    (agentVersion) =>
+  it.effect.each([false, true])(
+    "uses the negotiated session system prompt append when supported=%s",
+    (supportsAppend) =>
       Effect.gen(function* () {
         const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
         const fileSystem = yield* FileSystem.FileSystem;
@@ -2439,7 +2439,7 @@ describe("AntigravityAdapterV2 session system prompt", () => {
                 cwd: input.cwd,
                 env: {
                   T3_ACP_ANTIGRAVITY: "1",
-                  T3_ACP_AGENT_VERSION: agentVersion,
+                  T3_ACP_AGENT_VERSION: "1.5.0",
                   T3_ACP_REQUEST_LOG_PATH: requestLog,
                   T3_ACP_HANG_PROMPT_FOREVER: "1",
                 },
@@ -2448,6 +2448,23 @@ describe("AntigravityAdapterV2 session system prompt", () => {
               Effect.provideService(SecureRandom.SecureRandom, crypto),
               Effect.map((runtime): RuntimeService => ({
                 ...runtime,
+                start: () =>
+                  runtime.start().pipe(
+                    Effect.map((setup) =>
+                      supportsAppend
+                        ? {
+                            ...setup,
+                            initializeResult: {
+                              ...setup.initializeResult,
+                              agentCapabilities: {
+                                ...setup.initializeResult.agentCapabilities,
+                                _meta: { antigravity: { systemPrompt: { append: true } } },
+                              },
+                            },
+                          }
+                        : setup,
+                    ),
+                  ),
                 prompt: (request) =>
                   Deferred.succeed(promptReceived, request).pipe(
                     Effect.andThen(runtime.prompt(request)),
@@ -2476,6 +2493,10 @@ describe("AntigravityAdapterV2 session system prompt", () => {
           modelSelection,
           runtimePolicy,
         });
+        assert.deepEqual(
+          yield* session.readInstructionOverrides?.(modelSelection, threadId) ?? Effect.undefined,
+          { acpHarness: "Antigravity", sessionPullRequestLinking: supportsAppend },
+        );
         const now = yield* DateTime.now;
         yield* session
           .startTurn({
@@ -2521,16 +2542,17 @@ describe("AntigravityAdapterV2 session system prompt", () => {
           })
           .pipe(Effect.forkScoped);
         const sent = JSON.stringify((yield* Deferred.await(promptReceived)).prompt);
-        const sessionNew = (yield* fileSystem.readFileString(requestLog))
-          .trim()
-          .split("\n")
-          .map((line) => JSON.parse(line) as { method?: string; params?: { _meta?: unknown } })
-          .find((request) => request.method === "session/new");
-        const append = JSON.stringify(sessionNew?.params?._meta ?? null);
+        if (!supportsAppend) {
+          const sessionNew = (yield* fileSystem.readFileString(requestLog))
+            .trim()
+            .split("\n")
+            .map((line) => JSON.parse(line) as { method?: string; params?: { _meta?: unknown } })
+            .find((request) => request.method === "session/new");
+          assert.notInclude(JSON.stringify(sessionNew?.params?._meta ?? null), "systemPrompt");
+        }
         // Identity stays per turn either way.
         assert.include(sent, "through the Antigravity harness, as gemini-test-low");
-        assert.notInclude(append, "systemPrompt");
-        assert.include(sent, "<pull_request_linking>");
+        assert.equal(sent.includes("<pull_request_linking>"), !supportsAppend);
       }).pipe(Effect.provide(layerSession)),
   );
 });

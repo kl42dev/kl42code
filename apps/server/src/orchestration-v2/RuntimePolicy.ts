@@ -68,11 +68,20 @@ export const RuntimePolicyV2Override = Schema.Struct({
 });
 export type RuntimePolicyV2Override = typeof RuntimePolicyV2Override.Type;
 
+type RuntimePolicyInput = {
+  readonly thread: OrchestrationV2AppThread;
+  readonly modelSelection: ModelSelection;
+};
+
+type RuntimeWorkspace = Pick<ProviderAdapter.ProviderAdapterV2RuntimePolicy, "cwd" | "workspace">;
+
 export interface RuntimePolicyV2Shape {
-  readonly resolve: (input: {
-    readonly thread: OrchestrationV2AppThread;
-    readonly modelSelection: ModelSelection;
-  }) => Effect.Effect<ProviderAdapter.ProviderAdapterV2RuntimePolicy, RuntimePolicyV2Error>;
+  readonly resolveWorkspace: (
+    input: RuntimePolicyInput,
+  ) => Effect.Effect<RuntimeWorkspace, RuntimePolicyResolveError>;
+  readonly resolve: (
+    input: RuntimePolicyInput,
+  ) => Effect.Effect<ProviderAdapter.ProviderAdapterV2RuntimePolicy, RuntimePolicyV2Error>;
 }
 
 export class RuntimePolicyV2 extends Context.Service<RuntimePolicyV2, RuntimePolicyV2Shape>()(
@@ -80,6 +89,9 @@ export class RuntimePolicyV2 extends Context.Service<RuntimePolicyV2, RuntimePol
 ) {}
 
 export const layer: Layer.Layer<RuntimePolicyV2> = Layer.succeed(RuntimePolicyV2, {
+  resolveWorkspace: Effect.fn("RuntimePolicyV2.resolveWorkspace")(function (input) {
+    return Effect.succeed({ cwd: input.thread.worktreePath });
+  }),
   resolve: Effect.fn("RuntimePolicyV2.resolve")(function (input) {
     return Effect.succeed({
       runtimeMode: input.thread.runtimeMode,
@@ -130,6 +142,7 @@ export const layerEnforcingCeiling: Layer.Layer<
     const base = yield* RuntimePolicyV2;
     const { managedPolicy } = yield* ServerSettings.ServerSettingsService;
     return RuntimePolicyV2.of({
+      resolveWorkspace: base.resolveWorkspace,
       resolve: Effect.fn("RuntimePolicyV2.resolveWithinCeiling")(function* (input) {
         yield* refuseAboveCeiling(managedPolicy, input.thread);
         return yield* base.resolve(input);
@@ -154,7 +167,54 @@ export const layerFromProjectStore: Layer.Layer<
     // The same ceiling the orchestrator enforces, fixed for the server's life.
     const { managedPolicy } = yield* ServerSettings.ServerSettingsService;
     const maxRuntimeMode = managedPolicy?.limits?.maxRuntimeMode;
+    const resolveWorkspace = Effect.fn("RuntimePolicyV2.resolveWorkspace")(function* (
+      input: RuntimePolicyInput,
+    ) {
+      const cwd =
+        input.thread.worktreePath ??
+        (yield* projects.get(input.thread.projectId).pipe(
+          Effect.mapError(
+            (cause) =>
+              new RuntimePolicyResolveError({
+                projectId: input.thread.projectId,
+                providerInstanceId: input.modelSelection.instanceId,
+                cause,
+              }),
+          ),
+          Effect.flatMap(
+            Option.match({
+              onNone: () =>
+                Effect.fail(
+                  new RuntimePolicyResolveError({
+                    projectId: input.thread.projectId,
+                    providerInstanceId: input.modelSelection.instanceId,
+                    cause: "Project not found.",
+                  }),
+                ),
+              onSome: (project) => Effect.succeed(project.workspaceRoot),
+            }),
+          ),
+        ));
+      // The turn can still run in its own cwd, as a single-folder thread does.
+      const workspace = yield* workspaceFolders
+        .forThread({
+          projectId: input.thread.projectId,
+          worktreePath: input.thread.worktreePath,
+        })
+        .pipe(
+          Effect.catch((cause) =>
+            Effect.logWarning("Could not resolve the thread's tracked folders.", cause).pipe(
+              Effect.as(undefined),
+            ),
+          ),
+        );
+      return {
+        cwd,
+        ...(workspace === undefined || workspace.folders.length === 0 ? {} : { workspace }),
+      };
+    });
     return RuntimePolicyV2.of({
+      resolveWorkspace,
       resolve: Effect.fn("RuntimePolicyV2.resolve")(function* (input) {
         yield* refuseAboveCeiling(managedPolicy, input.thread);
         const instance = yield* providerInstances.getInstance(input.modelSelection.instanceId);
@@ -162,50 +222,12 @@ export const layerFromProjectStore: Layer.Layer<
           instance === undefined
             ? undefined
             : (yield* instance.snapshot.getSnapshot).supportedRuntimeModes;
-        const cwd =
-          input.thread.worktreePath ??
-          (yield* projects.get(input.thread.projectId).pipe(
-            Effect.mapError(
-              (cause) =>
-                new RuntimePolicyResolveError({
-                  projectId: input.thread.projectId,
-                  providerInstanceId: input.modelSelection.instanceId,
-                  cause,
-                }),
-            ),
-            Effect.flatMap(
-              Option.match({
-                onNone: () =>
-                  Effect.fail(
-                    new RuntimePolicyResolveError({
-                      projectId: input.thread.projectId,
-                      providerInstanceId: input.modelSelection.instanceId,
-                      cause: "Project not found.",
-                    }),
-                  ),
-                onSome: (project) => Effect.succeed(project.workspaceRoot),
-              }),
-            ),
-          ));
-        // The turn can still run in its own cwd, as a single-folder thread does.
-        const workspace = yield* workspaceFolders
-          .forThread({
-            projectId: input.thread.projectId,
-            worktreePath: input.thread.worktreePath,
-          })
-          .pipe(
-            Effect.catch((cause) =>
-              Effect.logWarning("Could not resolve the thread's tracked folders.", cause).pipe(
-                Effect.as(undefined),
-              ),
-            ),
-          );
+        const workspace = yield* resolveWorkspace(input);
         return ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
           runtimeMode: providerRuntimeMode(input.thread.runtimeMode, supportedRuntimeModes),
           interactionMode: input.thread.interactionMode,
-          cwd,
+          ...workspace,
           ...(maxRuntimeMode === undefined ? {} : { maxRuntimeMode }),
-          ...(workspace === undefined || workspace.folders.length === 0 ? {} : { workspace }),
         });
       }),
     });
@@ -220,6 +242,12 @@ export function layerWithOverride(
     Effect.gen(function* () {
       const base = yield* RuntimePolicyV2;
       return {
+        resolveWorkspace: Effect.fn("RuntimePolicyV2.resolveWorkspaceWithOverride")(function* (
+          input: RuntimePolicyInput,
+        ) {
+          const workspace = yield* base.resolveWorkspace(input);
+          return override.cwd === undefined ? workspace : { ...workspace, cwd: override.cwd };
+        }),
         resolve: (input) =>
           base.resolve(input).pipe(
             Effect.map((policy) =>

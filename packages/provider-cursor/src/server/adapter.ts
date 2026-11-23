@@ -60,8 +60,11 @@ import {
   rewriteCursorSkillMentions,
 } from "./skills.ts";
 import { cursorWorkspaceMcpServers } from "./workspaceMcpServers.ts";
-import { t3OrchestrationPrompt } from "@t3tools/provider-core/server/orchestrationInstructions";
-import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
+import {
+  t3InstructionSections,
+  t3OrchestrationPrompt,
+  t3RuntimePrompt,
+} from "@t3tools/provider-core/server/orchestrationInstructions";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
@@ -1022,9 +1025,6 @@ interface ActiveCursorTurn {
 
 type CursorTurnUsage = NonNullable<Extract<InteractionUpdate, { type: "turn-ended" }>["usage"]>;
 
-const CURSOR_BACKGROUND_WAIT_INSTRUCTIONS =
-  "To wait for a background shell you started (tests, a build), call `t3_background_wait` with its shell ID or pid before you end your turn. It returns at once, and T3 wakes you when the shell exits. Do not mark work you leave running, or PRs.";
-
 const BACKGROUND_SHELL_DETAIL_COMMAND_MAX_LENGTH = 200;
 
 function cursorBackgroundShellDetail(exit: {
@@ -1071,6 +1071,68 @@ export interface CursorAdapterV2Options {
   readonly environment: NodeJS.ProcessEnv;
   readonly getModels?: () => ReadonlyArray<ServerProviderModel>;
   readonly getSdkModels?: () => ReadonlyArray<SDKModel>;
+}
+
+interface CursorPromptDelivery {
+  readonly orchestration: boolean;
+  readonly device: boolean;
+  readonly backgroundWait: boolean;
+  readonly activePrompts?: string;
+  readonly runtime: string | undefined;
+}
+
+export function buildCursorPrompt(input: {
+  readonly prompt: string;
+  readonly hasT3Mcp: boolean;
+  readonly hasDeviceTools: boolean;
+  readonly linkedEnvironmentsEnabled: boolean;
+  readonly model: string;
+  readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
+  readonly activePrompts: string | undefined;
+  readonly interrupted: string | undefined;
+  readonly delivered: CursorPromptDelivery;
+}) {
+  const { delivered, interrupted } = input;
+  const sections = t3InstructionSections({
+    driver: CURSOR_DRIVER_KIND,
+    hasT3Mcp: input.hasT3Mcp,
+    device: input.hasDeviceTools,
+    linkedEnvironmentsEnabled: input.linkedEnvironmentsEnabled,
+    model: input.model,
+    runtimePolicy: input.runtimePolicy,
+  });
+  const newText = t3OrchestrationPrompt({
+    prompt: input.prompt,
+    sections,
+    orchestrationDelivered: delivered.orchestration,
+    deviceInstructionsDelivered: delivered.device,
+    providerInstructionsDelivered: delivered.backgroundWait,
+  });
+  // The conversation keeps what it was told, so the block goes only when it changes.
+  // A leading slash command must stay first, so the block waits for the next message.
+  const sendsActivePrompts =
+    input.activePrompts !== undefined &&
+    input.activePrompts !== delivered.activePrompts &&
+    !newText.trimStart().startsWith("/");
+  const withActivePrompts = sendsActivePrompts ? `${input.activePrompts}\n\n${newText}` : newText;
+  const userText =
+    interrupted === undefined
+      ? withActivePrompts
+      : `Your previous turn was interrupted and is missing from your history. Some of its work may already be done. Its request was:\n\n${interrupted}\n\nThe new message, which may continue or change that request:\n\n${withActivePrompts}`;
+  const runtimeInstructions = t3RuntimePrompt(sections);
+  // Resend only on a new/compacted/rewound conversation or when the model changes.
+  const sendRuntimeInstructions = delivered.runtime !== runtimeInstructions;
+  const text = sendRuntimeInstructions
+    ? userText.length === 0
+      ? runtimeInstructions
+      : `${userText}\n\n${runtimeInstructions}`
+    : userText;
+  return {
+    text,
+    userText,
+    activePrompts: sendsActivePrompts ? input.activePrompts : delivered.activePrompts,
+    runtimeInstructions: sendRuntimeInstructions ? runtimeInstructions : undefined,
+  };
 }
 
 export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
@@ -2844,13 +2906,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
           turnInput: ProviderAdapter.ProviderAdapterV2TurnInput,
           mcpServers: Record<string, McpServerConfig> | undefined,
           hasDeviceTools: boolean,
-          delivered: {
-            readonly orchestration: boolean;
-            readonly device: boolean;
-            readonly backgroundWait: boolean;
-            readonly activePrompts?: string;
-            readonly runtime: string | undefined;
-          },
+          delivered: CursorPromptDelivery,
           interrupted: string | undefined,
         ) {
           const rawText = turnInput.message.text;
@@ -2862,38 +2918,24 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               activePrompts: undefined,
             };
           }
-          const newText = t3OrchestrationPrompt({
-            prompt: yield* providerMessageTextWithAttachmentPaths({
-              text: yield* resolveCursorSkillText(
-                rawText,
-                turnInput.runtimePolicy.cwd ?? undefined,
-              ),
-              attachments: turnInput.message.attachments,
-              resolveAttachmentPath: host.resolveAttachmentPath,
-              resolveExtractedTextPath: host.resolveExtractedTextPath,
-            }),
+          const messageText = yield* providerMessageTextWithAttachmentPaths({
+            text: yield* resolveCursorSkillText(rawText, turnInput.runtimePolicy.cwd ?? undefined),
+            attachments: turnInput.message.attachments,
+            resolveAttachmentPath: host.resolveAttachmentPath,
+            resolveExtractedTextPath: host.resolveExtractedTextPath,
+          });
+          const { text, userText, activePrompts, runtimeInstructions } = buildCursorPrompt({
+            prompt: messageText,
             hasT3Mcp: mcpServers !== undefined,
             hasDeviceTools,
             linkedEnvironmentsEnabled:
               (yield* mcpSessions.read(turnInput.threadId))?.linkedEnvironmentsEnabled ?? false,
-            orchestrationDelivered: delivered.orchestration,
-            deviceInstructionsDelivered: delivered.device,
-            providerInstructions: CURSOR_BACKGROUND_WAIT_INSTRUCTIONS,
-            providerInstructionsDelivered: delivered.backgroundWait,
+            model: turnInput.modelSelection.model,
+            runtimePolicy: turnInput.runtimePolicy,
+            activePrompts: turnInput.activePrompts,
+            interrupted,
+            delivered,
           });
-          // The conversation keeps what it was told, so the block goes only when it changes.
-          // A leading slash command must stay first, so the block waits for the next message.
-          const sendsActivePrompts =
-            turnInput.activePrompts !== undefined &&
-            turnInput.activePrompts !== delivered.activePrompts &&
-            !newText.trimStart().startsWith("/");
-          const withActivePrompts = sendsActivePrompts
-            ? `${turnInput.activePrompts}\n\n${newText}`
-            : newText;
-          const userText =
-            interrupted === undefined
-              ? withActivePrompts
-              : `Your previous turn was interrupted and is missing from your history. Some of its work may already be done. Its request was:\n\n${interrupted}\n\nThe new message, which may continue or change that request:\n\n${withActivePrompts}`;
           const images = yield* Effect.forEach(
             turnInput.message.attachments.filter(isProviderNativeImageAttachment),
             (attachment: ChatAttachment) =>
@@ -2929,23 +2971,11 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               detail: "Cursor turn requires non-empty text or attachments.",
             });
           }
-          const runtimeInstructions = buildRuntimeInstructions({
-            harness: "Cursor",
-            model: turnInput.modelSelection.model,
-            runtimePolicy: turnInput.runtimePolicy,
-          });
-          // Resend only on a new/compacted/rewound conversation or when the model changes.
-          const sendRuntimeInstructions = delivered.runtime !== runtimeInstructions;
-          const text = sendRuntimeInstructions
-            ? userText.length === 0
-              ? runtimeInstructions
-              : `${userText}\n\n${runtimeInstructions}`
-            : userText;
           return {
             message: images.length === 0 ? text : ({ text, images } satisfies SDKUserMessage),
             prompt: userText,
-            activePrompts: sendsActivePrompts ? turnInput.activePrompts : delivered.activePrompts,
-            runtimeInstructions: sendRuntimeInstructions ? runtimeInstructions : undefined,
+            activePrompts,
+            runtimeInstructions,
           };
         });
 

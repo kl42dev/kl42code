@@ -279,4 +279,39 @@ it.layer(layerTest)("GrokDriver", (it) => {
       expect((yield* instance.snapshot.resolveMaintenance()).update).toBeNull();
     }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawner)),
   );
+
+  it.effect.each(["default data home", "configured data home"] as const)(
+    "declares Grok's installed plugins and bundled skills before discovery (%s)",
+    (scenario) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const home = yield* fs.makeTempDirectoryScoped({ prefix: "t3-grok-managed-" });
+        const grokHome = path.join(home, "grok-config");
+        const configuredData = scenario === "configured data home" ? path.join(home, "data") : "";
+        const instance = yield* GrokDriver.create({
+          instanceId: ProviderInstanceId.make("grok-plugins"),
+          displayName: "Grok plugins",
+          enabled: false,
+          environment: [
+            { name: "HOME", value: home, sensitive: false },
+            { name: "GROK_HOME", value: grokHome, sensitive: false },
+            { name: "XDG_DATA_HOME", value: configuredData, sensitive: false },
+          ],
+          config: GrokDriver.defaultConfig(),
+        });
+        expect(yield* instance.managedSkillRoots?.(null) ?? Effect.succeed([])).toEqual([
+          { directory: path.join(grokHome, "installed-plugins"), kind: "plugin" },
+          {
+            directory: path.join(
+              configuredData || path.join(home, ".local", "share"),
+              "grok",
+              "bundled",
+              "skills",
+            ),
+            kind: "builtIn",
+          },
+        ]);
+      }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawner)),
+  );
 });

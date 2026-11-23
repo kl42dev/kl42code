@@ -1,3 +1,4 @@
+import { T3_INSTRUCTION_DRIVERS } from "@t3tools/provider-core/server/orchestrationInstructions";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import {
   XAiPromptFailureText,
@@ -9,7 +10,6 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveSelfInvocation, type SelfInvocation } from "@t3tools/shared/nodeRuntime";
 import {
   defaultInstanceIdForDriver,
-  ProviderDriverKind,
   type OrchestrationV2ProviderCapabilities,
   type RuntimeMode,
 } from "@t3tools/contracts";
@@ -85,7 +85,7 @@ import {
 
 const isXAiPromptFailureText = Schema.is(XAiPromptFailureText);
 
-export const GROK_PROVIDER = ProviderDriverKind.make("grok");
+export const GROK_PROVIDER = T3_INSTRUCTION_DRIVERS.grok;
 const GROK_DRIVER_KIND = GROK_PROVIDER;
 export const GROK_DEFAULT_INSTANCE_ID = defaultInstanceIdForDriver(GROK_DRIVER_KIND);
 const DEFAULT_GROK_SETTINGS = Schema.decodeSync(GrokSettings)({});

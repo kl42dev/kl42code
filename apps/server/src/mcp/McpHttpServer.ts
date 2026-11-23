@@ -377,7 +377,8 @@ const layerMcpAuthMiddleware = HttpRouter.middleware<{
 
 /**
  * OMP and Pi extensions pull at each turn a user or T3 starts, so a pin or Labs change reaches it.
- * The answer names skills only; the agent reads them from its own files, so no caller picks a path.
+ * The answer names the pinned skills the agent lists, for it to read from its own files, and
+ * carries the text T3 read for those only another provider lists. No caller picks a path.
  */
 export const layerActivePromptsRoute = Layer.unwrap(
   Effect.gen(function* () {

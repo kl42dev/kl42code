@@ -1,10 +1,7 @@
+import { T3_INSTRUCTION_DRIVERS } from "@t3tools/provider-core/server/orchestrationInstructions";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveSelfInvocation, type SelfInvocation } from "@t3tools/shared/nodeRuntime";
-import {
-  type ModelSelection,
-  ProviderDriverKind,
-  type OrchestrationV2ProviderCapabilities,
-} from "@t3tools/contracts";
+import { type ModelSelection, type OrchestrationV2ProviderCapabilities } from "@t3tools/contracts";
 import { KiroSettings } from "../settings.ts";
 import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
 import type * as SecureRandom from "effect/crypto/SecureRandom";
@@ -52,7 +49,7 @@ import {
   makeKiroAcpRuntime,
 } from "./acpSupport.ts";
 
-export const KIRO_PROVIDER = ProviderDriverKind.make("kiro");
+export const KIRO_PROVIDER = T3_INSTRUCTION_DRIVERS.kiro;
 /** T3's slug for "Kiro default", and Kiro's documented default model id. */
 const KIRO_DEFAULT_MODEL = "default";
 const KIRO_COMPACT_METHOD = "_kiro/session/compact";

@@ -164,6 +164,7 @@ function workspaceModelsFor(
 // Hot reads use the last successful probe; session opens await it to select the correct protocol.
 function selectOpenCodeRuntimeAdapter(input: {
   readonly probe: OpenCodeRuntimeProbe;
+  readonly external: boolean;
   readonly resolve: Effect.Effect<ProbedOpenCode, OpenCodeRuntime.OpenCodeRuntimeError>;
   readonly v1: ProviderAdapter.ProviderAdapterV2["Service"];
   readonly v2: ProviderAdapter.ProviderAdapterV2["Service"];
@@ -174,6 +175,11 @@ function selectOpenCodeRuntimeAdapter(input: {
   return {
     instanceId: input.v1.instanceId,
     driver: DRIVER_KIND,
+    readInstructionOverrides: () =>
+      Effect.map(input.probe.lastSuccess, (probe) => ({
+        openCodeGeneration: Option.getOrUndefined(probe)?.generation ?? "v1",
+        mcpUnavailable: input.external,
+      })),
     getCapabilities: Effect.fn("OpenCodeDriver.getCapabilities")(function* () {
       const probed = Option.getOrUndefined(yield* input.probe.lastSuccess);
       const adapter = yield* pick(Effect.succeed(probed));
@@ -392,6 +398,7 @@ export const OpenCodeDriver: ProviderDriver<
     );
     const orchestrationAdapter = selectOpenCodeRuntimeAdapter({
       probe: runtimeProbe,
+      external: effectiveConfig.serverUrl.trim().length > 0,
       resolve: resolveRuntime,
       v1: openCodeV1Adapter,
       v2: yield* OpenCode2AdapterV2.make(instanceId).pipe(
@@ -446,7 +453,11 @@ export const OpenCodeDriver: ProviderDriver<
                   Effect.orElseSucceed(() => true),
                 ),
             // OpenCode answers provider.list for a location only once its skill scan has ended.
-            client.provider.list({ location }).pipe(Effect.timeout("10 seconds"), Effect.ignore),
+            client.provider.list({ location }).pipe(
+              Effect.as(true),
+              Effect.timeout("10 seconds"),
+              Effect.orElseSucceed(() => false),
+            ),
             processEnv,
           );
         }).pipe(Effect.scoped),
@@ -693,6 +704,7 @@ export const OpenCodeDriver: ProviderDriver<
       accentColor,
       enabled,
       snapshot,
+      machineSkillDiscovery: "neutral-directory",
       // A scan never installs OpenCode: without an offline probe result it fails and keeps the
       // last inventory rather than guessing 1.x.
       snapshotForCwd: (cwd) =>
@@ -744,15 +756,18 @@ export const OpenCodeDriver: ProviderDriver<
                     ],
                     { concurrency: "unbounded" },
                   ).pipe(
-                    Effect.map(([machineSnapshot, cwdModels, { skills, commands }]) => ({
-                      ...machineSnapshot,
-                      ...workspaceModelsFor(machineSnapshot.models, cwdModels),
-                      skills: openCode2SkillsToServerProviderSkills(skills),
-                      slashCommands: openCode2CommandsToServerProviderSlashCommands(commands),
-                      // A finished scan lists at least the built-ins. None means it
-                      // timed out, so the registry decides from the provider's health.
-                      slashCommandsPending: commands.length > 0 ? false : undefined,
-                    })),
+                    Effect.map(
+                      ([machineSnapshot, cwdModels, { skills, commands, skillsUnread }]) => ({
+                        ...machineSnapshot,
+                        ...workspaceModelsFor(machineSnapshot.models, cwdModels),
+                        skills: openCode2SkillsToServerProviderSkills(skills),
+                        ...(skillsUnread ? { workspaceSkillsUnread: true as const } : {}),
+                        slashCommands: openCode2CommandsToServerProviderSlashCommands(commands),
+                        // A finished scan lists at least the built-ins. None means it
+                        // timed out, so the registry decides from the provider's health.
+                        slashCommandsPending: commands.length > 0 ? false : undefined,
+                      }),
+                    ),
                   ),
                   v1: Effect.all([
                     snapshot.getSnapshot,

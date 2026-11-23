@@ -233,14 +233,14 @@ export function fxPersonalSkillRoots(
  * fx scans the workspace roots of each directory from the workspace up to,
  * not including, HOME, then its managed root, then the home roots.
  */
-function skillRoots(path: Path.Path, cwd: string, home: string) {
+function skillRoots(path: Path.Path, cwd: string | undefined, home: string) {
   const roots: Array<{
     readonly directory: string;
     readonly scope: string;
     readonly rank: number;
     readonly followsLinks: boolean;
   }> = [];
-  for (let current = cwd; current !== home;) {
+  for (let current = cwd; current !== undefined && current !== home;) {
     for (const root of FX_WORKSPACE_ROOTS) {
       roots.push({
         directory: path.join(current, root.relative),
@@ -351,7 +351,7 @@ const discoverSkillsInRoot = Effect.fn("discoverFxSkillsInRoot")(function* (inpu
  * takes the first copy, so that is the one listed here.
  */
 export const discoverFxSkills = Effect.fn("discoverFxSkills")(function* (input: {
-  readonly cwd: string;
+  readonly cwd?: string | undefined;
   readonly environment: NodeJS.ProcessEnv;
 }): Effect.fn.Return<ReadonlyArray<ServerProviderSkill>, never, FileSystem.FileSystem | Path.Path> {
   // fx reads skills only under a set HOME, and compares HOME and the
@@ -382,7 +382,7 @@ export const discoverFxSkills = Effect.fn("discoverFxSkills")(function* (input: 
     }
   });
   const home = yield* canonicalPath(configuredHome);
-  const cwd = yield* canonicalPath(input.cwd);
+  const cwd = input.cwd === undefined ? undefined : yield* canonicalPath(input.cwd);
   const seenFolders = new Set<string>();
   // `$review` and `$Review` each load the skill whose name matches the typed
   // case, so only an exact repeat of a name is dropped.

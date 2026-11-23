@@ -132,6 +132,16 @@ describe("Pi active prompts", () => {
           { name: "canary-signoff", path: canary, body: "Sign off on the canary." },
         ])}`,
       );
+      // A skill Pi lacks arrives as text T3 read; its path is shown, never opened here.
+      const foreign = { name: "review", path: "/nowhere/review/SKILL.md", body: "Check tests." };
+      answer = () => ({ skills: [foreign, "canary-signoff"] });
+      assert.equal(
+        (await start())!.systemPrompt,
+        `${none}\n\n${renderActivePromptsBlock([
+          foreign,
+          { name: "canary-signoff", path: canary, body: "Sign off on the canary." },
+        ])}`,
+      );
       answer = () => ({ skills: [] });
       assert.equal((await start())!.systemPrompt, `${none}\n\n${renderActivePromptsBlock([])}`);
       answer = () => {
@@ -139,7 +149,7 @@ describe("Pi active prompts", () => {
       };
       using _quiet = vi.spyOn(console, "error").mockImplementation(() => {});
       assert.equal((await start())!.systemPrompt, none);
-      assert.lengthOf(bridge.activePromptPulls, 4);
+      assert.lengthOf(bridge.activePromptPulls, 5);
       assert.deepEqual(bridge.activePromptPulls.at(-1), {
         url: "http://fixture.invalid/mcp/active-prompts",
         authorization: "Bearer fixture-token",

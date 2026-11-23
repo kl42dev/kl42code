@@ -251,6 +251,8 @@ export const make = Effect.gen(function* () {
       ...(hostPlatform === "darwin" ? { fastWorktreeCheckout: true } : {}),
       activePrompts: true,
       activePromptsManage: true,
+      activePromptsCatalog: true,
+      threadInstructionsRead: true,
       threadAutoSettlementScope: true,
       threadRestartContinuation: true,
       projectSettingsOverrides: true,

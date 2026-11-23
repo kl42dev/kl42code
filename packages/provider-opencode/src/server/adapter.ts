@@ -29,7 +29,6 @@ import {
   type OrchestrationV2Subagent,
   type OrchestrationV2TurnItem,
   type PlanId,
-  ProviderDriverKind,
   ProviderSetupError,
   type ProviderInstanceId,
   type ProviderRequestKind,
@@ -65,8 +64,12 @@ import {
   summarizeNativeProtocolPayload,
 } from "@t3tools/provider-core/server/nativeProtocolLogging";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
-import { t3OrchestrationSystemPrompt } from "@t3tools/provider-core/server/orchestrationInstructions";
-import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
+import {
+  T3_INSTRUCTION_DRIVERS,
+  t3InstructionSections,
+  t3OrchestrationSystemPrompt,
+  t3RuntimePrompt,
+} from "@t3tools/provider-core/server/orchestrationInstructions";
 import * as OpenCodeRuntime from "./OpenCodeRuntime.ts";
 import { readableProviderErrorMessage } from "./providerErrorMessage.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -87,7 +90,7 @@ import {
 } from "@t3tools/provider-core/server/subagentProjection";
 import { openCodeCommandFailed, openCodeToolOutput, openCodeToolTurnItem } from "./toolItems.ts";
 
-export const OPENCODE_PROVIDER = ProviderDriverKind.make("opencode");
+export const OPENCODE_PROVIDER = T3_INSTRUCTION_DRIVERS.opencode;
 export const OPENCODE_DEFAULT_INSTANCE_ID = defaultInstanceIdForDriver(OPENCODE_PROVIDER);
 export const OPENCODE_SDK_PROTOCOL = "opencode-sdk.sse" as const;
 const DEFAULT_OPENCODE_SETTINGS = Schema.decodeSync(OpenCodeSettings)({});
@@ -1065,6 +1068,37 @@ function unwrapData<A>(operation: string, result: { readonly data?: A }): NonNul
   return result.data as NonNullable<A>;
 }
 
+export function buildOpenCodeOrchestrationSystemPrompt(input: {
+  readonly hasT3Mcp: boolean;
+  readonly device: boolean;
+  readonly linkedEnvironmentsEnabled: boolean | undefined;
+}): string | undefined {
+  return t3OrchestrationSystemPrompt(
+    t3InstructionSections({ driver: OPENCODE_PROVIDER, ...input }),
+  );
+}
+
+export function buildOpenCodePromptSystem(input: {
+  readonly orchestrationSystemPrompt: string | undefined;
+  readonly model: string;
+  readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
+  readonly activePrompts: string | undefined;
+}): string {
+  return [
+    input.orchestrationSystemPrompt,
+    t3RuntimePrompt(
+      t3InstructionSections({
+        driver: OPENCODE_PROVIDER,
+        model: input.model,
+        runtimePolicy: input.runtimePolicy,
+      }),
+    ),
+    input.activePrompts,
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+}
+
 export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function* (
   options: OpenCodeAdapterV2Options,
 ) {
@@ -1120,11 +1154,11 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
 
         const mcpSession = yield* mcpSessions.read(input.threadId);
         const hasT3Mcp = mcpSession !== undefined && !connection.external;
-        const orchestrationSystemPrompt = t3OrchestrationSystemPrompt(
+        const orchestrationSystemPrompt = buildOpenCodeOrchestrationSystemPrompt({
           hasT3Mcp,
-          mcpSession?.capabilities?.has("device") === true,
-          mcpSession?.linkedEnvironmentsEnabled ?? false,
-        );
+          device: mcpSession?.capabilities?.has("device") === true,
+          linkedEnvironmentsEnabled: mcpSession?.linkedEnvironmentsEnabled,
+        });
         if (hasT3Mcp) {
           yield* OpenCodeRuntime.runOpenCodeSdk("mcp.add", () =>
             client.mcp.add({
@@ -3544,17 +3578,12 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
           return {
             ...(agent === undefined ? {} : { agent }),
             ...(variant === undefined ? {} : { variant }),
-            system: [
+            system: buildOpenCodePromptSystem({
               orchestrationSystemPrompt,
-              buildRuntimeInstructions({
-                harness: "OpenCode",
-                model: turn.modelSelection.model,
-                runtimePolicy: turn.runtimePolicy,
-              }),
-              turn.activePrompts,
-            ]
-              .filter(Boolean)
-              .join("\n\n"),
+              model: turn.modelSelection.model,
+              runtimePolicy: turn.runtimePolicy,
+              activePrompts: turn.activePrompts,
+            }),
           };
         };
 
@@ -3662,6 +3691,11 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
           instanceId: options.instanceId,
           driver: OPENCODE_PROVIDER,
           providerSessionId: input.providerSessionId,
+          readInstructionOverrides: () =>
+            Effect.succeed({
+              openCodeGeneration: "v1",
+              mcpUnavailable: connection.external,
+            }),
           providerSession: sessionEntity,
           events: Stream.fromEffectRepeat(Queue.take(events)),
           hasPendingBackgroundWork: Effect.sync(

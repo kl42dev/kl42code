@@ -6,8 +6,7 @@ Link each PR you create, take over, or push to: link_pull_request, or link_pull_
 If available, call link_issue for each issue you take on or file, even via CLI; skip issues you only read.
 </pull_request_linking>`;
 
-/** Omit model and effort when the harness manages them dynamically. */
-export function buildRuntimeInstructions(runtime: {
+export interface T3RuntimeInstructionInput {
   readonly harness: string;
   readonly model?: string | undefined;
   readonly modelName?: string | undefined;
@@ -16,7 +15,22 @@ export function buildRuntimeInstructions(runtime: {
   readonly pullRequestLinking?: boolean;
   /** Adds the folder list of a multi-folder thread. */
   readonly runtimePolicy?: Pick<ProviderAdapterV2RuntimePolicy, "cwd" | "workspace"> | undefined;
-}): string {
+}
+
+/** Omit model and effort when the harness manages them dynamically. */
+export function buildRuntimeInstructions(runtime: T3RuntimeInstructionInput): string {
+  return [
+    runtimeInfoText(runtime),
+    ...(runtime.pullRequestLinking === false ? [] : [PULL_REQUEST_LINKING_INSTRUCTIONS]),
+    ...(runtime.runtimePolicy === undefined
+      ? []
+      : [buildWorkspaceInstructions(runtime.runtimePolicy)]),
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+}
+
+export function runtimeInfoText(runtime: T3RuntimeInstructionInput): string {
   const harness = toSingleLine(runtime.harness);
   const model = toSingleLine(runtime.model ?? "");
   const modelName = toSingleLine(runtime.modelName ?? "");
@@ -25,14 +39,7 @@ export function buildRuntimeInstructions(runtime: {
     modelName && modelName !== model ? `${modelName} (model slug: ${model})` : model;
   const modelInfo = model && model !== "auto" && model !== "default" ? `, as ${modelLabel}` : "";
   const effortInfo = effort ? ` with ${effort} reasoning effort` : "";
-  const runtimeInfo = `<runtime_info>In case you're asked: you are running in T3 Code through the ${harness} harness${modelInfo}${effortInfo}. No need to mention this otherwise. You can embed images, video, and audio using Markdown image syntax with absolute file paths. Link every other file you cite or produce by its absolute path, as in [http.ts:42](/abs/path/http.ts:42), so the user can open it in T3 Code's files viewer.</runtime_info>`;
-  const workspace =
-    runtime.runtimePolicy === undefined ? "" : buildWorkspaceInstructions(runtime.runtimePolicy);
-  return [
-    runtimeInfo,
-    ...(runtime.pullRequestLinking === false ? [] : [PULL_REQUEST_LINKING_INSTRUCTIONS]),
-    ...(workspace === "" ? [] : [workspace]),
-  ].join("\n\n");
+  return `<runtime_info>In case you're asked: you are running in T3 Code through the ${harness} harness${modelInfo}${effortInfo}. No need to mention this otherwise. You can embed images, video, and audio using Markdown image syntax with absolute file paths. Link every other file you cite or produce by its absolute path, as in [http.ts:42](/abs/path/http.ts:42), so the user can open it in T3 Code's files viewer.</runtime_info>`;
 }
 
 function toSingleLine(value: string): string {

@@ -79,7 +79,11 @@ import {
 } from "@t3tools/provider-core/server/driver";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import { withInstanceIdentity } from "@t3tools/provider-core/server/instanceIdentity";
-import { discoverAntigravitySkills, resolveAntigravityUserHome } from "./AntigravitySkills.ts";
+import {
+  antigravityPluginSkillRoot,
+  discoverAntigravitySkills,
+  resolveAntigravityUserHome,
+} from "./AntigravitySkills.ts";
 
 const DRIVER = ProviderDriverKind.make("antigravity");
 const decodeSettings = Schema.decodeSync(AntigravitySettings);
@@ -683,6 +687,23 @@ export const AntigravityDriver: ProviderDriver<
       ),
     );
 
+    const readSkills = (cwd?: string) =>
+      !enabled
+        ? provider.snapshot.getSnapshot
+        : discoverAntigravitySkills({ cwd, userHome, profileDirectory }).pipe(
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(Path.Path, path),
+            Effect.flatMap((skills) => provider.snapshotForCwd(cwd, skills)),
+            Effect.mapError(
+              (cause) =>
+                new ProviderDriverError({
+                  driver: DRIVER,
+                  instanceId,
+                  detail: "Could not read Antigravity skills.",
+                  cause,
+                }),
+            ),
+          );
     return {
       instanceId,
       driverKind: DRIVER,
@@ -691,23 +712,9 @@ export const AntigravityDriver: ProviderDriver<
       accentColor,
       enabled,
       snapshot: provider.snapshot,
-      snapshotForCwd: (cwd) =>
-        !enabled
-          ? provider.snapshot.getSnapshot
-          : discoverAntigravitySkills({ cwd, userHome, profileDirectory }).pipe(
-              Effect.provideService(FileSystem.FileSystem, fileSystem),
-              Effect.provideService(Path.Path, path),
-              Effect.flatMap((skills) => provider.snapshotForCwd(cwd, skills)),
-              Effect.mapError(
-                (cause) =>
-                  new ProviderDriverError({
-                    driver: DRIVER,
-                    instanceId,
-                    detail: "Could not read Antigravity workspace skills.",
-                    cause,
-                  }),
-              ),
-            ),
+      machineSkillDiscovery: () => readSkills(),
+      managedSkillRoots: () => Effect.succeed([antigravityPluginSkillRoot(path, profileDirectory)]),
+      snapshotForCwd: readSkills,
       orchestrationAdapter,
       textGeneration,
       auth: authFlow.controller,

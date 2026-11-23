@@ -1,4 +1,5 @@
 export {
+  buildCursorPrompt,
   CURSOR_DEFAULT_INSTANCE_ID,
   CursorProviderCapabilitiesV2,
   cursorSdkModelSelection,

@@ -243,10 +243,11 @@ import {
 } from "../../provider/claudeUsageLimits.ts";
 import type { ManagedServerProvider } from "@t3tools/provider-core/server/snapshot";
 import {
-  T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH,
-  t3OrchestrationInstructions,
+  T3_INSTRUCTION_DRIVERS,
+  t3InstructionSections,
+  t3OrchestrationSystemPrompt,
+  t3RuntimePrompt,
 } from "@t3tools/provider-core/server/orchestrationInstructions";
-import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
 import {
   mcpToolPresentation,
   normalizeMcpText,
@@ -279,7 +280,7 @@ import {
   subagentThreadTitle,
 } from "@t3tools/provider-core/server/subagentProjection";
 
-export const CLAUDE_PROVIDER = ProviderDriverKind.make("claudeAgent");
+export const CLAUDE_PROVIDER = T3_INSTRUCTION_DRIVERS.claudeAgent;
 /** The query exited before the turn attached, so the prompt was never offered. */
 export const CLAUDE_QUERY_ENDED_BEFORE_TURN_DETAIL =
   "Claude provider query ended before the turn could start.";
@@ -2450,32 +2451,6 @@ function parseClaudeInteger(text: string): number {
   return Number.parseInt(value, 10);
 }
 
-// Claude Code defers MCP tools behind ToolSearch, so the agent only finds
-// t3_background_wait when the system prompt says when to reach for it.
-const CLAUDE_BACKGROUND_WAIT_INSTRUCTIONS = `
-
-### Background work you wait on
-
-To wait for a background command or Monitor you started (tests, a build), call \`t3_background_wait\` with its task ID before you end your turn. Do not mark work you leave running, or PRs. T3 MCP tools are deferred: load one with ToolSearch before you call it.
-`;
-
-// Claude 5.1+ returns text written before a tool call as a progress update, which the API
-// returns only as a summary.
-const CLAUDE_SEND_TO_USER_INSTRUCTIONS = `
-### Text the user must read mid-turn
-
-Text you write before a tool call may reach the user only as a one-line summary. When the user must read something in full before your turn ends, such as a draft, a code block, or what a question you're about to ask refers to, send it with \`send_to_user\`. Put everything else in your final reply.
-`;
-
-// Native subagents start from their task, not this session's system prompt.
-const subagentDeviceInstructions: HookCallback = () =>
-  Promise.resolve({
-    hookSpecificOutput: {
-      hookEventName: "SubagentStart",
-      additionalContext: T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH,
-    },
-  });
-
 /** Labs Active prompts for one Claude process; the hook reads it at each prompt. */
 interface ClaudeActivePromptsState {
   /** The block for the turn being sent; undefined sends nothing. */
@@ -2507,7 +2482,10 @@ function makeClaudeActivePromptsHook(state: ClaudeActivePromptsState): HookCallb
   };
 }
 
+type ClaudeInstructionDriver = typeof CLAUDE_PROVIDER | typeof T3_INSTRUCTION_DRIVERS.omlx;
+
 export function makeClaudeQueryOptions(input: {
+  readonly driver?: ClaudeInstructionDriver;
   readonly modelSelection: ModelSelection;
   readonly modelCatalog?: ClaudeModelCatalog;
   readonly nativeThreadId: string;
@@ -2655,8 +2633,23 @@ export function makeClaudeQueryOptions(input: {
               : { ENABLE_TOOL_SEARCH: input.toolSearchOverride }),
           },
         } as ClaudeSdkSettings);
-  const hasT3Mcp = input.mcpServers?.["t3-code"] !== undefined;
-  const deviceInstructions = hasT3Mcp && input.deviceToolsAvailable === true;
+  const sections = t3InstructionSections({
+    driver: input.driver ?? CLAUDE_PROVIDER,
+    hasT3Mcp: input.mcpServers?.["t3-code"] !== undefined,
+    device: input.deviceToolsAvailable ?? false,
+    linkedEnvironmentsEnabled: input.linkedEnvironmentsEnabled,
+    runtimePolicy: { cwd: input.cwd, workspace: input.workspace },
+  });
+  const subagentDevices = sections.find(({ channel }) => channel === "subagent-context");
+  const runtimeText = t3RuntimePrompt(sections);
+  const orchestration = t3OrchestrationSystemPrompt(sections) ?? "";
+  const providerText = sections
+    .filter(
+      ({ id }) =>
+        id === "claude.background-wait" || id === "claude.send-to-user" || id === "devices",
+    )
+    .map(({ id, text }) => (id === "devices" ? `\n${text}\n` : text))
+    .join("");
   const options: ClaudeAgentSdkQueryOptions = {
     model: compiledSelection.apiModelId,
     // T3 names threads; a supplied title skips Claude's redundant naming request.
@@ -2720,27 +2713,31 @@ export function makeClaudeQueryOptions(input: {
     systemPrompt: {
       type: "preset" as const,
       preset: "claude_code" as const,
-      append: [
-        buildRuntimeInstructions({
-          harness: "Claude Code",
-          runtimePolicy: { cwd: input.cwd, workspace: input.workspace },
-        }) +
-          (!hasT3Mcp
-            ? ""
-            : t3OrchestrationInstructions(input.linkedEnvironmentsEnabled) +
-              CLAUDE_BACKGROUND_WAIT_INSTRUCTIONS +
-              CLAUDE_SEND_TO_USER_INSTRUCTIONS +
-              (deviceInstructions
-                ? `\n${T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH}\n`
-                : "")),
-        ...launchAppendSystemPrompt,
-      ].join("\n\n"),
+      append: [runtimeText + orchestration + providerText, ...launchAppendSystemPrompt].join(
+        "\n\n",
+      ),
     },
-    ...(deviceInstructions || input.onStop !== undefined || input.activePromptsHook !== undefined
+    ...(subagentDevices !== undefined ||
+    input.onStop !== undefined ||
+    input.activePromptsHook !== undefined
       ? {
           hooks: {
-            ...(deviceInstructions
-              ? { SubagentStart: [{ hooks: [subagentDeviceInstructions] }] }
+            ...(subagentDevices !== undefined
+              ? {
+                  SubagentStart: [
+                    {
+                      hooks: [
+                        () =>
+                          Promise.resolve({
+                            hookSpecificOutput: {
+                              hookEventName: "SubagentStart" as const,
+                              additionalContext: subagentDevices.text,
+                            },
+                          }),
+                      ],
+                    },
+                  ],
+                }
               : {}),
             ...(input.onStop === undefined ? {} : { Stop: [{ hooks: [input.onStop] }] }),
             ...(input.activePromptsHook === undefined
@@ -6014,7 +6011,7 @@ function claudeProposedPlan(input: unknown): string | null {
 
 export interface ClaudeAdapterV2Options {
   readonly inventoryIdentity?: Effect.Effect<string>;
-  readonly driver?: ProviderDriverKind;
+  readonly driver?: ClaudeInstructionDriver;
   readonly instanceId: ProviderInstanceId;
   readonly settings: ClaudeSettings;
   readonly modelCatalog?: Effect.Effect<ClaudeModelCatalog>;
@@ -6072,7 +6069,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
     adapterOptions.settings,
     adapterOptions.environment,
   );
-  const CLAUDE_PROVIDER = adapterOptions.driver ?? ProviderDriverKind.make("claudeAgent");
+  const CLAUDE_PROVIDER = adapterOptions.driver ?? T3_INSTRUCTION_DRIVERS.claudeAgent;
   const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
@@ -13691,6 +13688,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             injected: undefined,
           };
           const queryOptions = makeClaudeQueryOptions({
+            driver: CLAUDE_PROVIDER,
             activePromptsHook: makeClaudeActivePromptsHook(activePrompts),
             modelSelection: turnInput.modelSelection,
             modelCatalog: catalog,

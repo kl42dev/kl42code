@@ -3,7 +3,6 @@ import type {
   ProviderDriverKind,
   ModelCapabilities,
   RuntimeMode,
-  ServerProvider,
   ServerProviderAuth,
   ServerProviderSkill,
   ServerProviderSlashCommand,
@@ -23,6 +22,7 @@ import { readCustomModelEntries } from "@t3tools/shared/model";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { createProviderVersionAdvisory } from "./maintenanceResolver.ts";
 import { collectUint8StreamText } from "./collectStreamText.ts";
+import type { ProviderSnapshot } from "./snapshot.ts";
 
 const WINDOWS_COMMAND_NOT_FOUND_PATTERNS = [
   /is not recognized as an internal or external command/i,
@@ -127,7 +127,7 @@ export interface ServerProviderPresentation {
   readonly supportsConversationRollback?: boolean;
 }
 
-export type ServerProviderDraft = Omit<ServerProvider, "instanceId" | "driver">;
+export type ServerProviderDraft = Omit<ProviderSnapshot, "instanceId" | "driver">;
 
 export function nonEmptyTrimmed(value: string | undefined): string | undefined {
   if (!value) return undefined;
@@ -308,6 +308,7 @@ export function buildServerProvider(input: {
   updateRequiredModels?: ReadonlyArray<ServerProviderUpdateRequiredModel>;
   slashCommands?: ReadonlyArray<ServerProviderSlashCommand>;
   skills?: ReadonlyArray<ServerProviderSkill>;
+  skillsUnread?: true;
   probe: ProviderProbeResult;
 }): ServerProviderDraft {
   const versionAdvisory = input.driver
@@ -344,6 +345,7 @@ export function buildServerProvider(input: {
       : {}),
     slashCommands: [...(input.slashCommands ?? [])],
     skills: [...(input.skills ?? [])],
+    ...(input.skillsUnread ? { skillsUnread: true } : {}),
     ...(input.probe.usageLimits ? { usageLimits: input.probe.usageLimits } : {}),
     ...(versionAdvisory ? { versionAdvisory } : {}),
   };

@@ -1,3 +1,4 @@
+import { T3_INSTRUCTION_DRIVERS } from "@t3tools/provider-core/server/orchestrationInstructions";
 import {
   codexConfigInventory,
   unknownCapabilityInventory,
@@ -49,7 +50,6 @@ import {
   type OrchestrationV2GoalCommand,
   OrchestrationV2ProviderGoal,
   parseGoalCommand,
-  ProviderDriverKind,
   ProviderMcpSignInError,
   ProviderSetupError,
   type ServerProviderCompatibilityAdvisory,
@@ -188,9 +188,8 @@ import {
 } from "@t3tools/provider-core/server/subagentProjection";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
-import { buildWorkspaceInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
 
-const CODEX_PROVIDER = ProviderDriverKind.make("codex");
+const CODEX_PROVIDER = T3_INSTRUCTION_DRIVERS.codex;
 const CODEX_CAPACITY_MAX_RETRIES = 5;
 // How long Stop waits for Codex to end the turn before the user is offered Force stop.
 const CODEX_STOP_CONFIRM_TIMEOUT_MS = 10_000;
@@ -855,6 +854,17 @@ function codexCyberAccess(
   return descriptor?.type === "select" ? { defaultProgram: descriptor.currentValue } : undefined;
 }
 
+const codexInstructionReasoningEffort = Effect.fn("CodexAdapterV2.instructionReasoningEffort")(
+  function* (modelSelection: ModelSelection) {
+    const selectedEffort =
+      getModelSelectionStringOptionValue(modelSelection, "reasoningEffort") ??
+      codexDefaultReasoningEffortOverride(modelSelection.model);
+    return selectedEffort === undefined
+      ? undefined
+      : yield* decodeTurnReasoningEffort(selectedEffort);
+  },
+);
+
 export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTurnStartParams")(
   function* (input: {
     readonly nativeThreadId: string;
@@ -897,11 +907,7 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
             ],
           }
         : baseSandboxPolicy;
-    const selectedEffort =
-      getModelSelectionStringOptionValue(input.modelSelection, "reasoningEffort") ??
-      codexDefaultReasoningEffortOverride(input.modelSelection.model);
-    const effort =
-      selectedEffort === undefined ? undefined : yield* decodeTurnReasoningEffort(selectedEffort);
+    const effort = yield* codexInstructionReasoningEffort(input.modelSelection);
     const serviceTier =
       input.omitServiceTier === true
         ? undefined
@@ -921,34 +927,26 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
         { kind: "untrusted" as const, value: entry.text },
       ]),
     );
-    const t3Context =
-      input.hasT3Mcp === true
-        ? buildCodexAdditionalContext(
-            { model: input.modelSelection.model, reasoningEffort: effort ?? undefined },
-            {
-              browser: input.browserToolsAvailable ?? true,
-              device: input.deviceToolsAvailable ?? false,
-              linkedEnvironmentsEnabled: input.linkedEnvironmentsEnabled ?? false,
-            },
-          )
-        : undefined;
-    // Its own entry, so the folder list reaches the model without T3 Code's MCP tools too.
-    const workspaceInstructions = buildWorkspaceInstructions(input.runtimePolicy);
-    const workspaceContext =
-      workspaceInstructions === ""
-        ? undefined
-        : { t3_code_workspace: { kind: "application" as const, value: workspaceInstructions } };
+    const t3Context = buildCodexAdditionalContext(
+      { model: input.modelSelection.model, reasoningEffort: effort ?? undefined },
+      {
+        browser: input.browserToolsAvailable ?? true,
+        device: input.deviceToolsAvailable ?? false,
+        linkedEnvironmentsEnabled: input.linkedEnvironmentsEnabled ?? false,
+      },
+      input.runtimePolicy,
+      input.hasT3Mcp === true,
+    );
     const activePromptsContext =
       input.activePrompts === undefined
         ? undefined
         : buildCodexActivePromptsContext(input.activePrompts, input.previousAdditionalContext);
     const additionalContext =
-      t3Context === undefined &&
-      workspaceContext === undefined &&
+      Object.keys(t3Context).length === 0 &&
       activePromptsContext === undefined &&
       Object.keys(appContext).length === 0
         ? undefined
-        : { ...t3Context, ...workspaceContext, ...activePromptsContext, ...appContext };
+        : { ...t3Context, ...activePromptsContext, ...appContext };
     return yield* decodeCodexTurnStartParams({
       threadId: input.nativeThreadId,
       input: input.codexInput,
@@ -9511,6 +9509,14 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
 
   return ProviderAdapter.ProviderAdapterV2.of({
     ...appServerAdapter,
+    readInstructionOverrides: Effect.fn("CodexAdapterV2.readInstructionOverrides")(function* (
+      selection: ModelSelection,
+    ) {
+      const effort = yield* codexInstructionReasoningEffort(selection).pipe(
+        Effect.orElseSucceed(() => undefined),
+      );
+      return { reasoningEffort: effort ?? undefined };
+    }),
     // Untraced: the router and each app-server open already carry spans.
     openSession: Effect.fnUntraced(function* (input) {
       return yield* makeLibraryRoutedCodexRuntime({

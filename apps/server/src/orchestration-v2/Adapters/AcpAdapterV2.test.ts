@@ -1,3 +1,4 @@
+import { T3_INSTRUCTION_DRIVERS } from "@t3tools/provider-core/server/orchestrationInstructions";
 import {
   extractCopilotSubagentUpdate,
   makeCopilotSubagentRouting,
@@ -22,7 +23,6 @@ import {
   CheckpointId,
   EnvironmentId,
   type ModelSelection,
-  ProviderDriverKind,
   ProviderInstanceId,
   ProviderSessionId,
   ThreadId,
@@ -177,7 +177,7 @@ const bundleAgents = Effect.gen(function* () {
   });
 }).pipe(Effect.provide(NodeServices.layer));
 
-const ACP_TEST_DRIVER = ProviderDriverKind.make("acp-test");
+const ACP_TEST_DRIVER = T3_INSTRUCTION_DRIVERS.acpRegistry;
 const decodeUnknownJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
 
 describe("acpPerTurnPromptUsage", () => {
@@ -2327,7 +2327,7 @@ describe("AcpAdapterV2", () => {
           },
         });
       }
-      const driver = ProviderDriverKind.make("acpRegistry");
+      const driver = T3_INSTRUCTION_DRIVERS.acpRegistry;
       const transcript = yield* decodeAcpReplayTranscript(
         {
           provider: driver,
@@ -2477,7 +2477,7 @@ describe("AcpAdapterV2", () => {
           instanceId,
           selfInvocation: yield* resolveSelfInvocation(),
           flavor: {
-            driver: ProviderDriverKind.make("acpRegistry"),
+            driver: T3_INSTRUCTION_DRIVERS.acpRegistry,
             capabilities: AcpProviderCapabilitiesV2,
             registerExtensions: registerMistralVibeAcpExtensions,
             promptFailure: (cause) => acpRegistryPromptFailure("mistral-vibe", cause),

@@ -1,5 +1,6 @@
 // Context tags are runtime singletons; drivers need multiple instances.
 import type {
+  ActivePromptManagedSkillKind,
   ProviderConsumeResetCreditOutcome,
   AcpRegistryListSessionsResult,
   AcpRegistryListProvidersResult,
@@ -43,7 +44,16 @@ export type ProviderWorkspaceSnapshot = ServerProvider &
     readonly workspaceModels?: ServerProviderWorkspaceSnapshot["models"];
     /** The directory's catalog could not be read, so keep the models found before. */
     readonly workspaceModelsPending?: boolean;
+    /** A skill list was available, but there was no confirmation that discovery completed. */
+    readonly workspaceSkillsUnread?: true;
+    /** When a discovery process that can initially return a partial skill list started. */
+    readonly workspaceSkillDiscoveryStartedAt?: number;
   };
+
+export interface ProviderManagedSkillRoot {
+  readonly directory: string;
+  readonly kind: ActivePromptManagedSkillKind;
+}
 
 export interface ProviderInstance {
   readonly instanceId: ProviderInstanceId;
@@ -56,12 +66,20 @@ export interface ProviderInstance {
   readonly snapshotForCwd?: (
     cwd: string,
   ) => Effect.Effect<ProviderWorkspaceSnapshot, ProviderDriverError>;
+  /** Use a dedicated machine read when the health snapshot cannot supply a personal skill list. */
+  readonly machineSkillDiscovery?:
+    | "neutral-directory"
+    | (() => Effect.Effect<ProviderWorkspaceSnapshot, ProviderDriverError>);
+  /** A machine-only status read can report an authoritative empty skill list. */
+  readonly machineSkillsFromStatus?: true;
   readonly capabilityInventoryForCwd?: (cwd: string) => Effect.Effect<ProviderCapabilityInventory>;
   /**
    * Cwds whose workspace skills may have changed. The registry rescans only cwds already
    * requested. The stream must end when the instance is torn down.
    */
   readonly workspaceRescans?: Stream.Stream<string>;
+  /** Native invalidation for the instance's skill lists, without an associated cwd. */
+  readonly workspaceSkillChanges?: Stream.Stream<void>;
   readonly refreshModels?: () => Effect.Effect<void, ProviderDriverError>;
   readonly invalidateCaches?: Effect.Effect<void>;
   /**
@@ -69,6 +87,10 @@ export interface ProviderInstance {
    * T3 changes in one of them invalidates this instance's folder catalogs.
    */
   readonly personalSkillRoots?: Effect.Effect<ReadonlyArray<string>>;
+  /** Provider-owned plugin or built-in folders, including those reached through another driver. */
+  readonly managedSkillRoots?: (
+    cwd: string | null,
+  ) => Effect.Effect<ReadonlyArray<ProviderManagedSkillRoot>>;
   /** Moves a long-lived service onto a newly updated binary before its version is read back. */
   readonly afterUpdate?: Effect.Effect<void, ProviderDriverError>;
   readonly consumeResetCredit?: (

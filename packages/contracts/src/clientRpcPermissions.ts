@@ -43,10 +43,13 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.projectSetupPreview]: AuthFilesystemReadScope,
   [WS_METHODS.projectSetupApply]: AuthFilesystemWriteScope,
   [WS_METHODS.projectSetupAdvise]: AuthSettingsWriteScope,
+  // Lists what `server.refreshProviders` already shows per provider, for every provider at once.
+  [WS_METHODS.activePromptsListSkills]: AuthOrchestrationReadScope,
   [WS_METHODS.activePromptsReadSkill]: AuthFilesystemReadScope,
   [WS_METHODS.activePromptsWriteSkill]: AuthFilesystemWriteScope,
   [WS_METHODS.activePromptsCreateSkill]: AuthFilesystemWriteScope,
   [WS_METHODS.activePromptsDeleteSkill]: AuthFilesystemWriteScope,
+  [WS_METHODS.threadInstructionsRead]: AuthOrchestrationReadScope,
   [WS_METHODS.providerAuthRemoveMethod]: AuthProvidersManageScope,
   // An MCP sign-in stores a credential for the agent, as an account sign-in does.
   [WS_METHODS.providerMcpSignInStart]: AuthProvidersManageScope,

@@ -209,6 +209,7 @@ export const OmpDriver: ProviderDriver<OmpSettings, OmpDriverEnv, Path.Path> = {
       accentColor,
       enabled,
       snapshot,
+      machineSkillDiscovery: "neutral-directory",
       capabilityInventoryForCwd: (workspaceCwd) =>
         readOmpCapabilityInventory(workspaceCwd, effectiveConfig.launchArgs).pipe(
           Effect.provideService(Path.Path, pathService),

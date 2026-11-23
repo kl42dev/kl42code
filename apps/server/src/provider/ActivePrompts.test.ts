@@ -1,3 +1,5 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off - Tests simulate native case-distinct paths.
+import * as NodeFSP from "node:fs/promises";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
@@ -6,6 +8,8 @@ import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderL
 import { assert, it } from "@effect/vitest";
 import {
   DEFAULT_SERVER_SETTINGS,
+  activePromptCopyListing,
+  type ActivePromptListSkillsResult,
   type OrchestrationV2AppThread,
   ProjectId,
   ProviderDriverKind,
@@ -16,6 +20,7 @@ import {
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Deferred from "effect/Deferred";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -25,6 +30,9 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PubSub from "effect/PubSub";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
+import { vi } from "vite-plus/test";
+import { renderActivePromptsBlock } from "@t3tools/provider-core/server/activePrompts";
 
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
@@ -33,14 +41,25 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as ActivePrompts from "./ActivePrompts.ts";
 import { KnownWorkspaces } from "../workspace/KnownWorkspaces.ts";
 import {
+  cursorManagedSkillRoots,
   cursorPersonalSkillRoots,
   discoverCursorSkills,
 } from "@t3tools/provider-cursor/server/skills";
-import { discoverClaudeSkills } from "./Drivers/ClaudeSkills.ts";
+import { discoverAntigravitySkills } from "./Drivers/AntigravitySkills.ts";
+import { claudeManagedSkillRoots, discoverClaudeSkills } from "./Drivers/ClaudeSkills.ts";
+import { codexManagedSkillRoots } from "./Drivers/CodexHomeLayout.ts";
 import * as ModelManifest from "./ModelManifest.ts";
 import * as ProviderInstanceRegistry from "./ProviderInstanceRegistry.ts";
 import * as ProviderInstanceRegistryMutator from "./ProviderInstanceRegistryMutator.ts";
-import { layer as layerProviderRegistry, ProviderRegistry } from "./ProviderRegistry.ts";
+import {
+  layer as layerProviderRegistry,
+  ProviderRegistry,
+  type WorkspaceSkillInventory,
+  upsertProviderWorkspaceSnapshot,
+} from "./ProviderRegistry.ts";
+import { ProjectService } from "../project/ProjectService.ts";
+
+vi.mock("node:fs/promises", { spy: true });
 
 const instanceId = ProviderInstanceId.make("claudeAgent");
 const threadId = ThreadId.make("thread:active-prompts");
@@ -98,6 +117,7 @@ const forTurn = (input: {
   readonly providers: ReadonlyArray<ServerProvider>;
   readonly refreshed?: ReadonlyArray<ServerProvider>;
   readonly onRefresh?: (cwd: string) => void;
+  readonly blockRefresh?: Effect.Effect<void>;
   readonly pins: ReadonlyArray<string> | undefined;
   readonly cwd: string | null;
   readonly conversationHasEarlierTurns?: boolean;
@@ -122,10 +142,10 @@ const forTurn = (input: {
             Layer.mock(ProviderRegistry)({
               getProviders: Effect.succeed(input.providers),
               refreshWorkspaceSnapshot: ({ cwd }) =>
-                Effect.sync(() => {
-                  input.onRefresh?.(cwd);
-                  return input.refreshed ?? input.providers;
-                }),
+                Effect.sync(() => input.onRefresh?.(cwd)).pipe(
+                  Effect.andThen(input.blockRefresh ?? Effect.void),
+                  Effect.as(input.refreshed ?? input.providers),
+                ),
             }),
             layerUnusedStores,
           ),
@@ -233,10 +253,14 @@ it.layer(NodeServices.layer)("ActivePrompts.forTurn", (it) => {
 
   it.effect.each([
     { case: "no snapshot", snapshot: undefined },
-    { case: "expired snapshot", snapshot: { checkedAt: "2000-01-01T00:00:00.000Z" } },
+    { case: "expired snapshot", snapshot: { checkedAt: "1969-12-31T23:50:00.000Z" } },
     {
       case: "pending snapshot",
       snapshot: { checkedAt: "2026-11-17T00:00:00.000Z", slashCommandsPending: true },
+    },
+    {
+      case: "skills pending after session start",
+      snapshot: { checkedAt: "1970-01-01T00:00:00.000Z", skillsPending: true as const },
     },
   ])("asks the registry for the cwd's current skills: $case", ({ snapshot }) =>
     Effect.gen(function* () {
@@ -281,9 +305,52 @@ it.layer(NodeServices.layer)("ActivePrompts.forTurn", (it) => {
         pins: ["repo-only", "fresh"],
         cwd: "/repo",
       });
-      assert.deepEqual(refreshCwds, ["/repo"]);
       assert.include(block!, "Newly installed rule.");
       assert.notInclude(block!, "Project rule.");
+      assert.deepEqual(refreshCwds, ["/repo"]);
+    }),
+  );
+
+  it.effect("uses held files and other providers if a provisional turn scan takes too long", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-active-prompts-pending-" });
+      const own = yield* writeSkill(root, "held", "Held personal file.");
+      const foreign = yield* writeSkill(root, "foreign", "Other provider file.");
+      const held = makeProvider({
+        skills: [{ name: "held", path: own.file, enabled: true }],
+        workspace: { cwd: "/repo", skills: [] },
+      });
+      const providers = [
+        {
+          ...held,
+          workspaceSnapshots: [{ ...held.workspaceSnapshots![0]!, skillsPending: true as const }],
+        },
+        {
+          ...makeProvider({
+            workspace: {
+              cwd: "/repo",
+              skills: [{ name: "foreign", path: foreign.file, enabled: true }],
+            },
+          }),
+          instanceId: ProviderInstanceId.make("cursor"),
+          driver: ProviderDriverKind.make("cursor"),
+        },
+      ];
+      const turn = yield* Effect.forkChild(
+        forTurn({
+          enabled: true,
+          providers,
+          blockRefresh: Effect.never,
+          pins: ["held", "foreign"],
+          cwd: "/repo",
+        }),
+        { startImmediately: true },
+      );
+      yield* TestClock.adjust("300 millis");
+      const block = yield* Fiber.join(turn);
+      assert.include(block!, "Held personal file.");
+      assert.include(block!, "Other provider file.");
     }),
   );
 
@@ -438,6 +505,7 @@ it.layer(NodeServices.layer)("ActivePrompts.forThread", (it) => {
           Layer.mergeAll(
             ServerSettings.layerTest({ activePromptsEnabled: true }),
             Layer.mock(ProviderRegistry)({
+              getProviders: Effect.succeed([makeProvider({})]),
               refreshWorkspaceSnapshot: ({ cwd }) =>
                 Effect.succeed([makeProvider({ workspace: { cwd, skills } })]),
             }),
@@ -508,6 +576,7 @@ it.layer(NodeServices.layer)("ActivePrompts.forThread", (it) => {
                   getSettings: Effect.sync(() => currentSettings),
                 }),
                 Layer.mock(ProviderRegistry)({
+                  getProviders: Effect.succeed([makeProvider({})]),
                   refreshWorkspaceSnapshot: ({ cwd }) =>
                     Effect.succeed([makeProvider({ workspace: { cwd, skills } })]),
                 }),
@@ -615,6 +684,7 @@ it.layer(NodeServices.layer)("ActivePrompts.forThread", (it) => {
                       })),
                     }),
                     Layer.mock(ProviderRegistry)({
+                      getProviders: Effect.succeed([makeProvider({})]),
                       refreshWorkspaceSnapshot: ({ cwd }) =>
                         Effect.succeed([makeProvider({ workspace: { cwd, skills: [] } })]),
                     }),
@@ -650,6 +720,10 @@ it.layer(NodeServices.layer)("ActivePrompts.forThread", (it) => {
         "---\nname: review\ndescription: Review code\n---\n\nCheck edge cases.\n",
       );
       const systemSkill = yield* writeSkill(workspace, "sys", "System prompt.");
+      const unrelated = yield* writeSkill(home, "unrelated-plugin", "Plugin prompt.");
+      const managedRoot = path.join(home, ".claude", "plugins", "cache");
+      yield* fs.makeDirectory(managedRoot, { recursive: true });
+      yield* fs.symlink(managedRoot, path.join(home, ".claude", "skills"));
       // A genuine personal skill shared into the project through a folder link.
       const shared = yield* writeSkill(path.join(home, "shared-skills"), "shared", "Shared rule.");
       yield* fs.symlink(shared.directory, path.join(workspace, ".claude", "skills", "shared"));
@@ -694,7 +768,16 @@ it.layer(NodeServices.layer)("ActivePrompts.forThread", (it) => {
                 ),
             }),
             Layer.mock(ProviderRegistry)({
-              getProviders: discovered.pipe(Effect.map((all) => [makeProvider({ skills: all })])),
+              getProviders: discovered.pipe(
+                Effect.map((all) => [
+                  makeProvider({ skills: all }),
+                  providerOf("grok", {
+                    skills: [
+                      { name: "unrelated", path: unrelated.file, enabled: true, managed: "plugin" },
+                    ],
+                  }),
+                ]),
+              ),
               refreshInstance: () =>
                 discovered.pipe(
                   Effect.map((all) => {
@@ -709,7 +792,12 @@ it.layer(NodeServices.layer)("ActivePrompts.forThread", (it) => {
                     return [makeProvider({ workspace: { cwd, skills: all } })];
                   }),
                 ),
+              personalSkillReaders: () => Effect.succeed(new Set()),
+              invalidateWorkspaceCatalogs: () => Effect.void,
             }),
+            layerInstances(["claudeAgent"], () =>
+              Effect.succeed([{ directory: managedRoot, kind: "plugin" }]),
+            ),
             layerUnusedStores,
           ),
         ),
@@ -814,6 +902,18 @@ it.layer(NodeServices.layer)("ActivePrompts.forThread", (it) => {
           .pipe(Effect.flip);
         assert.equal(unregistered.code, "missing_workspace");
         assert.isFalse(yield* fs.exists(path.join(outside, ".claude")));
+
+        const redirected = yield* service
+          .createSkill({
+            instanceId,
+            cwd: null,
+            scope: "user",
+            name: "managed-copy",
+            body: "Rule.",
+          })
+          .pipe(Effect.flip);
+        assert.equal(redirected.code, "not_editable");
+        assert.isFalse(yield* fs.exists(path.join(managedRoot, "managed-copy")));
 
         // Deleting removes SKILL.md and its empty directory.
         const removed = yield* service.deleteSkill({ ...at, skillName: "strict-review" });
@@ -1047,6 +1147,7 @@ it.layer(NodeServices.layer)("ActivePrompts.forThread", (it) => {
             Layer.succeed(HostProcess.Environment, { HOME: home }),
             Layer.mock(KnownWorkspaces)({ contains: () => Effect.succeed(true) }),
             Layer.mock(ProviderRegistry)({
+              getProviders: Effect.succeed([makeProvider({ skills })]),
               refreshWorkspaceSnapshot: ({ cwd }) =>
                 Effect.succeed([makeProvider({ workspace: { cwd, skills } })]),
             }),
@@ -1102,6 +1203,7 @@ it.layer(NodeServices.layer)("ActivePrompts.forThread", (it) => {
             Layer.succeed(HostProcess.Environment, { HOME: home }),
             Layer.mock(KnownWorkspaces)({ contains: () => Effect.succeed(true) }),
             Layer.mock(ProviderRegistry)({
+              getProviders: Effect.succeed([makeProvider({ skills })]),
               refreshWorkspaceSnapshot: ({ cwd }) =>
                 Effect.succeed([makeProvider({ workspace: { cwd, skills } })]),
             }),
@@ -1582,5 +1684,2650 @@ it.layer(NodeServices.layer)("ActivePrompts shared personal folders", (it) => {
           Effect.provideService(HostProcess.Environment, environment),
         );
       }),
+  );
+});
+
+const providerOf = (
+  id: string,
+  input: {
+    readonly enabled?: boolean;
+    readonly skills?: ReadonlyArray<ServerProviderSkill>;
+    readonly workspace?: {
+      readonly cwd: string;
+      readonly skills: ReadonlyArray<ServerProviderSkill>;
+    };
+  },
+): ServerProvider => ({
+  ...makeProvider(input),
+  instanceId: ProviderInstanceId.make(id),
+  driver: ProviderDriverKind.make(id),
+  enabled: input.enabled ?? true,
+});
+
+// Instances whose driver scans folders; the rest discover no skills.
+const layerInstances = (
+  discovering: ReadonlyArray<string>,
+  managedSkillRoots?: ProviderInstance["managedSkillRoots"],
+) =>
+  Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+    listInstances: Effect.succeed(
+      discovering.map(
+        (id) =>
+          ({
+            instanceId: ProviderInstanceId.make(id),
+            snapshotForCwd: () => Effect.die("not scanned in tests"),
+            managedSkillRoots,
+          }) as unknown as ProviderInstance,
+      ),
+    ),
+  });
+
+interface RegistryFixture {
+  providers: ReadonlyArray<ServerProvider>;
+  readonly scans: Array<{
+    readonly instanceId: string;
+    readonly cwd: string;
+    readonly input: object;
+  }>;
+  readonly machineRefreshes: Array<string>;
+  instanceLists: number;
+  readonly onScan?: (
+    instanceId: string,
+    input: { readonly cwd: string; readonly scanCwd?: string },
+  ) => Effect.Effect<void> | undefined;
+  readonly inventory?: (
+    instanceId: string,
+    cwd: string | null,
+  ) => WorkspaceSkillInventory | undefined;
+  readonly discovering: ReadonlyArray<string>;
+  thread?: Pick<
+    OrchestrationV2AppThread,
+    "id" | "projectId" | "worktreePath" | "activePromptSkills"
+  >;
+}
+
+const registryFixture = (
+  input: Pick<RegistryFixture, "providers" | "discovering" | "onScan" | "inventory" | "thread">,
+): RegistryFixture => ({ ...input, scans: [], machineRefreshes: [], instanceLists: 0 });
+
+// A held list is current until a test says otherwise; none held and no scan is `missing`.
+const heldInventory = (
+  fixture: RegistryFixture,
+  id: string,
+  cwd: string | null,
+): WorkspaceSkillInventory => {
+  const custom = fixture.inventory?.(id, cwd);
+  if (custom !== undefined) return custom;
+  if (!fixture.discovering.includes(id)) return { outcome: "unsupported" };
+  if (cwd === null) return { outcome: "current", snapshot: undefined };
+  const snapshot = fixture.providers
+    .find((provider) => provider.instanceId === id)
+    ?.workspaceSnapshots?.find((candidate) => candidate.cwd === cwd);
+  return { outcome: snapshot === undefined ? "missing" : "current", snapshot };
+};
+
+const layerFixture = <E = never>(
+  fixture: RegistryFixture,
+  extra: Layer.Layer<never, E, FileSystem.FileSystem | Path.Path> = Layer.empty,
+) =>
+  ActivePrompts.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        ServerSettings.layerTest({ activePromptsEnabled: true }),
+        Layer.mock(ProviderRegistry)({
+          getProviders: Effect.sync(() => fixture.providers),
+          refreshInstance: () => Effect.sync(() => fixture.providers),
+          refreshMachineSkills: (id, refresh) =>
+            Effect.sync(() => {
+              if (refresh) fixture.machineRefreshes.push(id);
+            }),
+          refreshWorkspaceSnapshot: ({ instanceId: id, cwd, ...rest }) =>
+            Effect.suspend(() => {
+              fixture.scans.push({ instanceId: id, cwd, input: rest });
+              return (
+                fixture.onScan?.(id, {
+                  cwd,
+                  ...(rest.scanCwd === undefined ? {} : { scanCwd: rest.scanCwd }),
+                }) ?? Effect.void
+              ).pipe(Effect.andThen(Effect.sync(() => fixture.providers)));
+            }),
+          workspaceSkillInventory: ({ instanceId: id, cwd }) =>
+            Effect.sync(() => heldInventory(fixture, id, cwd)),
+          invalidateWorkspaceCatalogs: () => Effect.void,
+          personalSkillReaders: () => Effect.succeed(new Set()),
+        }),
+        Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+          listInstances: Effect.sync(() => {
+            fixture.instanceLists++;
+            return fixture.discovering.map(
+              (id) =>
+                ({
+                  instanceId: ProviderInstanceId.make(id),
+                  snapshotForCwd: () => Effect.die("not scanned in tests"),
+                }) as unknown as ProviderInstance,
+            );
+          }),
+        }),
+        Layer.mock(ProjectionStore.ProjectionStoreV2)({
+          getThread: () => Effect.sync(() => fixture.thread as OrchestrationV2AppThread),
+        }),
+        Layer.mock(ProjectStore.ProjectStoreV2)({}),
+        extra,
+      ),
+    ),
+  );
+
+const CURRENT = "1970-01-01T00:00:00.000Z";
+// Older than the snapshot TTL at the test clock's start.
+const STALE = "1969-12-31T23:50:00.000Z";
+
+const withSnapshot = (
+  provider: ServerProvider,
+  cwd: string,
+  skills: ReadonlyArray<ServerProviderSkill>,
+  checkedAt = CURRENT,
+): ServerProvider => ({
+  ...provider,
+  workspaceSnapshots: [{ cwd, checkedAt, slashCommands: [], skills: [...skills] }],
+});
+
+it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
+  it.effect.each([
+    {
+      driver: "antigravity",
+      project: ".gemini/skills",
+      personal: ".gemini/antigravity-cli/skills",
+    },
+    { driver: "codex", project: ".agents/skills", personal: ".codex/skills" },
+    { driver: "cursor", project: ".cursor/skills", personal: ".cursor/skills" },
+    { driver: "fx", project: ".fx/skills", personal: ".claude/skills" },
+    { driver: "grok", project: ".grok/skills", personal: ".grok/skills" },
+    { driver: "opencode", project: ".opencode/skills", personal: ".config/opencode/skills" },
+    { driver: "omp", project: ".omp/skills", personal: ".omp/skills" },
+  ])("separates the $driver machine catalog from the server's launch project", (roots) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "t3-machine-catalog-" }),
+      );
+      const cwd = path.join(root, "launch-project");
+      const home = path.join(root, "home");
+      const frontmatter = (name: string) => `---\nname: ${name}\n---\n`;
+      const personal = yield* writeSkill(
+        path.join(home, roots.personal),
+        "shared",
+        frontmatter("shared"),
+      );
+      const project = yield* writeSkill(
+        path.join(cwd, roots.project),
+        "shared",
+        frontmatter("shared"),
+      );
+      const projectOnly = yield* writeSkill(
+        path.join(cwd, roots.project),
+        "project-only",
+        frontmatter("project-only"),
+      );
+      const nativeSkill = (name: string, file: string, scope: "user" | "project") => ({
+        name,
+        path: file,
+        enabled: true,
+        ...(roots.driver === "opencode" ? {} : { scope }),
+      });
+      const launchSkills = [
+        nativeSkill("shared", project.file, "project"),
+        nativeSkill("project-only", projectOnly.file, "project"),
+      ];
+      const base = providerOf(roots.driver, { skills: launchSkills });
+      const read = (directory?: string) =>
+        Effect.gen(function* () {
+          const skills =
+            roots.driver === "cursor"
+              ? yield* discoverCursorSkills(directory, { HOME: home })
+              : roots.driver === "antigravity"
+                ? yield* discoverAntigravitySkills({
+                    cwd: directory,
+                    userHome: home,
+                    profileDirectory: home,
+                  }).pipe(Effect.orDie)
+                : directory === cwd
+                  ? launchSkills
+                  : [nativeSkill("shared", personal.file, "user")];
+          return { ...base, skills };
+        }).pipe(
+          Effect.provideService(FileSystem.FileSystem, fs),
+          Effect.provideService(Path.Path, path),
+          Effect.provideService(HostProcess.HomeDirectory, home),
+        );
+      const instance: ProviderInstance = {
+        instanceId: base.instanceId,
+        driverKind: base.driver,
+        continuationIdentity: { driverKind: base.driver, continuationKey: base.instanceId },
+        displayName: undefined,
+        enabled: true,
+        machineSkillDiscovery:
+          roots.driver === "antigravity" || roots.driver === "cursor"
+            ? () => read()
+            : "neutral-directory",
+        snapshotForCwd: read,
+        snapshot: {
+          resolveMaintenance: () =>
+            Effect.succeed(
+              makeManualOnlyProviderMaintenanceCapabilities({
+                provider: base.driver,
+                packageName: null,
+              }),
+            ),
+          getSnapshot: Effect.succeed(base),
+          refresh: Effect.succeed(base),
+          streamChanges: Stream.empty,
+          applyUsageLimits: () => Effect.void,
+        },
+        orchestrationAdapter: {} as ProviderInstance["orchestrationAdapter"],
+        textGeneration: {} as ProviderInstance["textGeneration"],
+      };
+      const registryLayer = layerProviderRegistry.pipe(
+        Layer.provideMerge(
+          Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+            getInstance: () => Effect.succeed(instance),
+            listInstances: Effect.succeed([instance]),
+            listUnavailable: Effect.succeed([]),
+            subscribeChanges: Effect.flatMap(PubSub.unbounded<void>(), PubSub.subscribe),
+          }),
+        ),
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.mock(ProviderInstanceRegistryMutator.ProviderInstanceRegistryMutator)({}),
+            ServerConfig.layerTest(cwd, path.join(root, "t3-home")),
+            ModelManifest.layerTest,
+            ProviderLatestVersions.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* ActivePrompts.ActivePrompts;
+        const folder = yield* service.listSkills({ cwd });
+        assert.equal(
+          folder.skills.find(({ name }) => name === "shared")?.copies[0]?.path,
+          project.file,
+        );
+        const machine = yield* service.listSkills({ cwd: null });
+        assert.deepEqual(
+          machine.skills.flatMap(({ name, copies }) =>
+            copies.map(({ path, scope }) => [name, path, scope]),
+          ),
+          [["shared", personal.file, "personal"]],
+        );
+        assert.deepEqual(yield* service.listSkills({ cwd }), folder);
+      }).pipe(
+        Effect.provide(
+          ActivePrompts.layer.pipe(
+            Layer.provide(registryLayer),
+            Layer.provide(Layer.mergeAll(ServerSettings.layerTest({}), layerUnusedStores)),
+          ),
+        ),
+      );
+    }),
+  );
+
+  it.effect("rechecks a cold Codex catalog that lists only local skills for three minutes", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const home = yield* fs.makeTempDirectoryScoped({ prefix: "t3-codex-settling-" });
+      const folder = yield* fs.makeTempDirectoryScoped({ directory: home });
+      const localFile = yield* writeSkill(home, "local", "Local skill.");
+      const codexOnly = yield* writeSkill(home, "codex-only", "Read from Codex's file.");
+      const heldFile = yield* writeSkill(home, "held", "Read from a held machine listing.");
+      const pluginName = "fixture:review";
+      const plugin = yield* writeSkill(home, "review", "Read from Codex's plugin.");
+      const other = yield* writeSkill(home, "review-copy", "Read from the other provider.");
+      const early = { name: "local", enabled: true, path: localFile.file };
+      const base = providerOf("codex", {
+        skills: [
+          early,
+          { name: "held", enabled: true, path: heldFile.file, scope: "user", managed: "plugin" },
+        ],
+      });
+      const foreign = providerOf("claudeAgent", {
+        skills: [{ name: pluginName, enabled: true, path: other.file }],
+      });
+      const requests: Array<string> = [];
+      const nativeChanges = yield* PubSub.unbounded<void>();
+      const warnings: Array<unknown> = [];
+      const logger = Logger.make(({ message }) => {
+        if (
+          Array.isArray(message) &&
+          message[0] === "Active prompt skills are not available; skipping them."
+        ) {
+          warnings.push(message[1]);
+        }
+      });
+      const fixtureInstance = (provider: ServerProvider): ProviderInstance => ({
+        instanceId: provider.instanceId,
+        driverKind: provider.driver,
+        continuationIdentity: {
+          driverKind: provider.driver,
+          continuationKey: provider.instanceId,
+        },
+        displayName: undefined,
+        enabled: true,
+        snapshot: {
+          resolveMaintenance: () =>
+            Effect.succeed(
+              makeManualOnlyProviderMaintenanceCapabilities({
+                provider: provider.driver,
+                packageName: null,
+              }),
+            ),
+          getSnapshot: Effect.succeed(provider),
+          refresh: Effect.succeed(provider),
+          streamChanges: Stream.empty,
+          applyUsageLimits: () => Effect.void,
+        },
+        orchestrationAdapter: {} as ProviderInstance["orchestrationAdapter"],
+        textGeneration: {} as ProviderInstance["textGeneration"],
+      });
+      const instances: ReadonlyArray<ProviderInstance> = [
+        {
+          ...fixtureInstance(base),
+          machineSkillDiscovery: "neutral-directory",
+          workspaceSkillChanges: Stream.fromPubSub(nativeChanges),
+          snapshotForCwd: (cwd) =>
+            Effect.gen(function* () {
+              requests.push(cwd);
+              const now = yield* Clock.currentTimeMillis;
+              return {
+                ...base,
+                workspaceSkillDiscoveryStartedAt: 0,
+                skills:
+                  now < 180_000
+                    ? [early]
+                    : [
+                        early,
+                        { name: pluginName, path: plugin.file, enabled: true, managed: "plugin" },
+                        {
+                          name: "codex-only",
+                          path: codexOnly.file,
+                          enabled: true,
+                          managed: "plugin",
+                        },
+                      ],
+              };
+            }),
+        },
+        fixtureInstance(foreign),
+      ];
+      const registryLayer = layerProviderRegistry.pipe(
+        Layer.provideMerge(
+          Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+            getInstance: (id) =>
+              Effect.succeed(instances.find(({ instanceId }) => instanceId === id)),
+            listInstances: Effect.succeed(instances),
+            listUnavailable: Effect.succeed([]),
+            subscribeChanges: Effect.flatMap(PubSub.unbounded<void>(), PubSub.subscribe),
+          }),
+        ),
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.mock(ProviderInstanceRegistryMutator.ProviderInstanceRegistryMutator)({}),
+            ServerConfig.layerTest(folder, path.join(home, "t3-home")),
+            ModelManifest.layerTest,
+            ProviderLatestVersions.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* ActivePrompts.ActivePrompts;
+        const registry = yield* ProviderRegistry;
+        const list = (refresh = false) => service.listSkills({ cwd: folder, refresh });
+        const codexStatus = (catalog: ActivePromptListSkillsResult) =>
+          catalog.instances.find(({ instanceId }) => instanceId === base.instanceId)?.status;
+        const turn = service.forTurn({
+          appThread: { id: threadId, activePromptSkills: [pluginName, "codex-only", "held"] },
+          instanceId: base.instanceId,
+          cwd: folder,
+          conversationHasEarlierTurns: false,
+        });
+        const first = yield* list();
+        assert.equal(requests.length, 1);
+        assert.equal(codexStatus(first), "pending");
+        assert.equal(
+          first.instances.find(({ instanceId }) => instanceId === base.instanceId)?.retryAfterMs,
+          2_000,
+        );
+
+        // No catalog consumer during this interval, and the turn starts at t=30s.
+        yield* TestClock.adjust("30 seconds");
+        assert.equal(requests.length, 1);
+        const earlyBlock = yield* turn;
+        assert.include(earlyBlock!, "Read from the other provider.");
+        assert.include(earlyBlock!, "Read from a held machine listing.");
+        assert.notInclude(earlyBlock!, "Read from Codex's plugin.");
+        assert.equal(requests.length, 1);
+        assert.deepInclude(warnings[0] as object, {
+          unavailable: [{ skill: "codex-only", reason: "provider still discovering skills" }],
+        });
+
+        const manual = yield* list(true);
+        assert.equal(codexStatus(manual), "pending");
+        assert.equal(requests.length, 2);
+        assert.deepEqual(yield* list(), manual);
+        assert.equal(requests.length, 2);
+
+        yield* TestClock.adjust("2 minutes");
+        const stillSmall = yield* list();
+        assert.equal(codexStatus(stillSmall), "pending");
+        assert.isFalse(stillSmall.skills.some(({ name }) => name === "codex-only"));
+        assert.equal(requests.length, 3);
+        yield* TestClock.adjust("35 seconds");
+        const grown = yield* list();
+        assert.equal(codexStatus(grown), "pending");
+        assert.isTrue(grown.skills.some(({ name }) => name === "codex-only"));
+
+        yield* TestClock.adjust("15 seconds");
+        const ready = yield* list();
+        assert.equal(codexStatus(ready), "ready");
+        assert.deepEqual(yield* list(), ready);
+        assert.equal(requests.length, 5);
+        assert.include((yield* turn)!, "Read from Codex's plugin.");
+        assert.include((yield* turn)!, "Read from Codex's file.");
+        assert.equal(requests.length, 5);
+
+        const stamp = (providers: ReadonlyArray<ServerProvider>) =>
+          providers.find(({ instanceId }) => instanceId === base.instanceId)?.workspaceRescannedAt;
+        const before = stamp(yield* registry.getProviders);
+        const invalidation = yield* Effect.forkChild(
+          registry.streamChanges.pipe(
+            Stream.filter((providers) => stamp(providers) !== before),
+            Stream.runHead,
+          ),
+          { startImmediately: true },
+        );
+        yield* PubSub.publish(nativeChanges, undefined);
+        assert.isTrue(Option.isSome(yield* Fiber.join(invalidation)));
+        assert.equal(requests.length, 5);
+        assert.equal(codexStatus(yield* list()), "ready");
+        assert.equal(requests.length, 6);
+      }).pipe(
+        Effect.provide(
+          Layer.merge(
+            ActivePrompts.layer.pipe(
+              Layer.provideMerge(registryLayer),
+              Layer.provide(
+                Layer.mergeAll(
+                  ServerSettings.layerTest({ activePromptsEnabled: true }),
+                  layerUnusedStores,
+                ),
+              ),
+            ),
+            Logger.layer([logger], { mergeWithExisting: false }),
+          ),
+        ),
+        Effect.provideService(HostProcess.HomeDirectory, home),
+      );
+    }),
+  );
+
+  it.effect.each([
+    {
+      driver: "codex",
+      listing: "codex",
+      directory: ".codex/plugins/cache",
+      managed: "plugin",
+      linked: false,
+      caseVariant: false,
+    },
+    {
+      driver: "codex",
+      listing: "cursor",
+      directory: ".codex/skills/.system",
+      managed: "builtIn",
+      linked: false,
+      caseVariant: false,
+    },
+    {
+      driver: "codex",
+      listing: "cursor",
+      directory: ".codex/skills/.system",
+      managed: "builtIn",
+      linked: true,
+      caseVariant: true,
+    },
+    {
+      driver: "grok",
+      listing: "grok",
+      directory: ".grok/installed-plugins",
+      managed: "plugin",
+      linked: false,
+      caseVariant: true,
+    },
+    {
+      driver: "claudeAgent",
+      listing: "fx",
+      directory: ".claude/plugins/synced",
+      managed: "plugin",
+      linked: true,
+      caseVariant: false,
+    },
+    {
+      driver: "claudeAgent",
+      listing: "fx",
+      directory: ".claude/plugins/marketplaces",
+      managed: "plugin",
+      linked: true,
+      caseVariant: false,
+    },
+    {
+      driver: "claudeAgent",
+      listing: "claudeAgent",
+      directory: ".claude/plugins/marketplaces",
+      managed: "plugin",
+      linked: false,
+      caseVariant: true,
+    },
+    {
+      driver: "cursor",
+      listing: "cursor",
+      directory: ".cursor/skills-cursor",
+      managed: "builtIn",
+      linked: false,
+      caseVariant: false,
+    },
+    {
+      driver: "codex",
+      listing: "cursor",
+      directory: ".codex/skills/.system-user",
+      managed: undefined,
+      linked: false,
+      caseVariant: false,
+    },
+  ] as const)(
+    "enforces skill permissions under $directory (case variant: $caseVariant)",
+    ({ driver, listing, directory, managed, linked, caseVariant }, context) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "t3-managed-skill-" }),
+        );
+        const home = path.join(root, "home");
+        const workspace = path.join(root, "repo");
+        yield* fs.makeDirectory(home);
+        if (caseVariant && !(yield* fs.exists(path.join(root, "HOME")))) {
+          return context.skip("The temporary directory is on a case-sensitive file system.");
+        }
+        yield* fs.makeDirectory(workspace);
+        const managedRoot = path.join(home, directory);
+        if (managed === undefined) {
+          yield* fs.makeDirectory(path.join(home, ".codex/skills/.system"), { recursive: true });
+        }
+        const skill = yield* writeSkill(
+          path.join(managedRoot, "bundle/skills"),
+          "rule",
+          "Managed.",
+        );
+        const alias = path.join(workspace, "rule");
+        const listedRoot = caseVariant ? path.join(home, directory.toUpperCase()) : managedRoot;
+        const listedDirectory = path.join(listedRoot, "bundle/skills/rule");
+        if (linked) yield* fs.symlink(listedDirectory, alias);
+        const locator = linked ? alias : path.join(listedDirectory, "SKILL.md");
+        if (driver === "claudeAgent" && caseVariant) {
+          yield* fs.symlink(
+            path.join(home, ".claude", "plugins", "MARKETPLACES"),
+            path.join(home, ".claude", "skills"),
+          );
+        }
+        const environment = { HOME: home, ProgramFiles: path.join(root, "program-files") };
+        const skills =
+          listing === "cursor" && driver === "codex" && !linked && managed !== undefined
+            ? yield* discoverCursorSkills(workspace, environment)
+            : [{ name: "rule", path: locator, enabled: true }];
+        const provider = withSnapshot(providerOf(listing, {}), workspace, skills);
+        const ownerRoots = (cwd: string | null) =>
+          driver === "codex"
+            ? Effect.succeed(
+                codexManagedSkillRoots(path, {
+                  mode: "direct",
+                  sharedHomePath: path.join(home, ".codex"),
+                  effectiveHomePath: undefined,
+                  continuationKey: "fixture",
+                }),
+              )
+            : driver === "grok"
+              ? Effect.succeed([{ directory: managedRoot, kind: "plugin" as const }])
+              : (driver === "claudeAgent"
+                  ? claudeManagedSkillRoots(
+                      { homePath: path.join(home, ".claude") },
+                      cwd,
+                      environment,
+                    )
+                  : cursorManagedSkillRoots(environment)
+                ).pipe(
+                  Effect.provideService(Path.Path, path),
+                  Effect.provideService(HostProcess.Platform, "win32"),
+                );
+        const instances = [...new Set([driver, listing])].map((id) => ({
+          instanceId: ProviderInstanceId.make(id),
+          snapshotForCwd: () => Effect.succeed(provider),
+          ...(id === driver
+            ? {
+                managedSkillRoots: ownerRoots,
+              }
+            : {}),
+        })) as unknown as ReadonlyArray<ProviderInstance>;
+        const layer = ActivePrompts.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              ServerSettings.layerTest({ activePromptsEnabled: true }),
+              Layer.succeed(HostProcess.HomeDirectory, home),
+              Layer.succeed(HostProcess.Environment, { HOME: home }),
+              Layer.mock(KnownWorkspaces)({
+                contains: (real) => Effect.succeed(real === workspace),
+              }),
+              Layer.mock(ProviderRegistry)({
+                getProviders: Effect.succeed([provider]),
+                refreshInstance: () => Effect.succeed([provider]),
+                refreshWorkspaceSnapshot: () => Effect.succeed([provider]),
+                invalidateWorkspaceCatalogs: () => Effect.void,
+                personalSkillReaders: () => Effect.succeed(new Set()),
+                workspaceSkillInventory: () =>
+                  Effect.succeed({
+                    outcome: "current",
+                    snapshot: provider.workspaceSnapshots?.[0],
+                  }),
+              }),
+              Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+                listInstances: Effect.succeed(instances),
+              }),
+              layerUnusedStores,
+            ),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const service = yield* ActivePrompts.ActivePrompts;
+          const at = { instanceId: provider.instanceId, cwd: workspace, skillName: "rule" };
+          const catalog = yield* service.listSkills({ cwd: workspace });
+          const preview = yield* service.readSkill(at);
+          const save = yield* service
+            .writeSkill({
+              ...at,
+              expectedRevision: preview.revision!,
+              content: "Changed.",
+            })
+            .pipe(Effect.result);
+          const edited = yield* fs.readFileString(skill.file);
+          const remove = yield* service.deleteSkill(at).pipe(Effect.result);
+          const create =
+            driver === "claudeAgent" && caseVariant
+              ? yield* service
+                  .createSkill({
+                    instanceId: provider.instanceId,
+                    cwd: null,
+                    scope: "user",
+                    name: "managed-copy",
+                    description: "A fixture skill.",
+                    body: "New skill.",
+                  })
+                  .pipe(Effect.result)
+              : undefined;
+          const mutation = (result: typeof save | typeof remove) =>
+            result._tag === "Failure" ? [result.failure.code, result.failure.detail] : "changed";
+          const refusal = [
+            "not_editable",
+            "Skill 'rule' is managed by its provider, so it cannot be changed here.",
+          ];
+          assert.deepEqual(
+            {
+              management: catalog.skills[0]?.copies[0]?.managed,
+              preview: [
+                preview.body,
+                preview.filePath,
+                preview.managed,
+                preview.editable,
+                preview.deletable,
+              ],
+              save: mutation(save),
+              edited,
+              remove: mutation(remove),
+              exists: yield* fs.exists(skill.file),
+              ...(create === undefined
+                ? {}
+                : {
+                    create: create._tag === "Failure" ? create.failure.code : "created",
+                    createdDirectory: yield* fs.exists(path.join(managedRoot, "managed-copy")),
+                  }),
+            },
+            {
+              management: linked || caseVariant ? undefined : managed,
+              preview: [
+                "Managed.",
+                linked ? path.join(alias, "SKILL.md") : locator,
+                managed,
+                managed === undefined,
+                managed === undefined,
+              ],
+              save: managed === undefined ? "changed" : refusal,
+              edited: managed === undefined ? "Changed." : "Managed.",
+              remove: managed === undefined ? "changed" : refusal,
+              exists: managed !== undefined,
+              ...(create === undefined ? {} : { create: "not_editable", createdDirectory: false }),
+            },
+          );
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect("keeps case-distinct native skill roots editable", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "t3-case-distinct-skill-" }),
+      );
+      const managedRoot = path.join(root, ".system");
+      const skill = yield* writeSkill(path.join(root, ".SYSTEM"), "rule", "Personal.");
+      const { realpath } = yield* Effect.promise(() =>
+        vi.importActual<typeof NodeFSP>("node:fs/promises"),
+      );
+      using _native = vi
+        .spyOn(NodeFSP, "realpath")
+        .mockImplementation((async (target: string) =>
+          target === managedRoot ? managedRoot : realpath(target)) as typeof NodeFSP.realpath);
+      const provider = withSnapshot(providerOf("cursor", {}), root, [
+        { name: "rule", path: skill.file, enabled: true },
+      ]);
+      const fixture = registryFixture({
+        discovering: ["cursor"],
+        providers: [provider],
+      });
+      yield* Effect.gen(function* () {
+        const service = yield* ActivePrompts.ActivePrompts;
+        const catalog = yield* service.listSkills({ cwd: root });
+        const read = yield* service.readSkill({
+          instanceId: provider.instanceId,
+          cwd: root,
+          skillName: "rule",
+        });
+        assert.deepEqual(
+          [catalog.skills[0]?.copies[0]?.managed, read.managed, read.editable],
+          [undefined, undefined, true],
+        );
+      }).pipe(
+        Effect.provide(
+          layerFixture(
+            fixture,
+            Layer.mergeAll(
+              Layer.succeed(HostProcess.HomeDirectory, root),
+              Layer.succeed(HostProcess.Environment, { HOME: root }),
+              Layer.succeed(HostProcess.Platform, "darwin"),
+              Layer.mock(KnownWorkspaces)({
+                contains: (real) => Effect.succeed(real === root),
+              }),
+              layerInstances(["cursor"], () =>
+                Effect.succeed([{ directory: managedRoot, kind: "builtIn" }]),
+              ),
+            ),
+          ),
+        ),
+      );
+    }),
+  );
+
+  it.effect.each(["file", "link"] as const)(
+    "keeps a Grok bundled skill listed by its $0 read-only through Cursor across refreshes",
+    (locator) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "t3-bundled-skill-" }),
+        );
+        const home = path.join(root, "home");
+        const cwd = path.join(root, "repo");
+        const bundled = yield* writeSkill(
+          path.join(home, ".local/share/grok/bundled/skills"),
+          "internal-helper",
+          "Grok bundled instructions.",
+        );
+        const cursorFolder = path.join(cwd, ".cursor/skills");
+        const cursorLink = path.join(cursorFolder, "internal-helper");
+        const grokLink = path.join(home, "grok-bundled-link");
+        yield* fs.makeDirectory(cursorFolder, { recursive: true });
+        yield* fs.symlink(bundled.directory, cursorLink);
+        if (locator === "link") yield* fs.symlink(bundled.directory, grokLink);
+        const cursor = ProviderInstanceId.make("cursor");
+        const cursorProvider = withSnapshot(providerOf("cursor", {}), cwd, [
+          { name: "internal-helper", path: cursorLink, scope: "project", enabled: true },
+        ]);
+        const grok = providerOf("grok", {});
+        const grokSkill = {
+          name: "internal-helper",
+          path: locator === "file" ? bundled.file : grokLink,
+          scope: "bundled",
+          enabled: false,
+        };
+        const fixture = registryFixture({
+          discovering: ["cursor", "grok"],
+          providers: [cursorProvider, withSnapshot(grok, cwd, [grokSkill])],
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* ActivePrompts.ActivePrompts;
+          const at = { instanceId: cursor, cwd, skillName: "internal-helper" };
+          const coldPreview = yield* service.readSkill(at);
+          const catalog = yield* service.listSkills({ cwd });
+          const copies = catalog.skills[0]?.copies ?? [];
+          assert.lengthOf(copies, 1);
+          const copy = copies[0]!;
+          assert.equal(copy.managed, "builtIn");
+          const listing = activePromptCopyListing(copy, ProviderInstanceId.make("grok"));
+          assert.equal(listing?.instanceId, cursor);
+
+          // A refreshed snapshot holds a new skill object for the same locator.
+          fixture.providers = [cursorProvider, withSnapshot(grok, cwd, [{ ...grokSkill }])];
+          const preview = yield* service.readSkill(at);
+          fixture.providers = [
+            cursorProvider,
+            withSnapshot(grok, cwd, [
+              {
+                ...grokSkill,
+                name: "grok-internal-helper",
+                path: locator === "file" ? bundled.file : `${grokLink}${path.sep}`,
+              },
+            ]),
+          ];
+          const renamedPreview = yield* service.readSkill(at);
+          const save = yield* service
+            .writeSkill({ ...at, expectedRevision: preview.revision!, content: "Edited." })
+            .pipe(Effect.result);
+          const remove = yield* service.deleteSkill(at).pipe(Effect.result);
+          const refusal = (result: typeof save | typeof remove) =>
+            result._tag === "Failure" ? [result.failure.code, result.failure.detail] : "changed";
+          const managed = [
+            "not_editable",
+            "Skill 'internal-helper' is managed by its provider, so it cannot be changed here.",
+          ];
+          assert.deepEqual(
+            {
+              coldPreview: [coldPreview.managed, coldPreview.editable],
+              preview: [preview.managed, preview.editable, preview.deletable],
+              renamedPreview: [renamedPreview.managed, renamedPreview.editable],
+              save: refusal(save),
+              remove: refusal(remove),
+              contents: yield* fs.readFileString(bundled.file),
+            },
+            {
+              coldPreview: ["builtIn", false],
+              preview: ["builtIn", false, false],
+              renamedPreview: ["builtIn", false],
+              save: managed,
+              remove: managed,
+              contents: "Grok bundled instructions.",
+            },
+          );
+        }).pipe(
+          Effect.provide(
+            layerFixture(
+              fixture,
+              Layer.mergeAll(
+                Layer.succeed(HostProcess.HomeDirectory, home),
+                Layer.succeed(HostProcess.Environment, { HOME: home }),
+                Layer.mock(KnownWorkspaces)({
+                  contains: (real) => Effect.succeed(real === cwd),
+                }),
+              ),
+            ),
+          ),
+        );
+      }),
+  );
+
+  it.effect.each(["crowded catalog", "disabled owner", "missing managed file"] as const)(
+    "keeps an ordinary skill editable and deletable with a %s",
+    (scenario) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const home = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "t3-user-skill-" }),
+        );
+        const cwd = path.join(home, "project");
+        const user = yield* writeSkill(cwd, "personal-rule", "Original.");
+        const ownerPath =
+          scenario === "missing managed file"
+            ? path.join(home, "absent", "SKILL.md")
+            : (yield* writeSkill(home, "managed", "Provider-owned.")).file;
+        const managed = {
+          name: scenario === "crowded catalog" ? "managed-rule" : "personal-rule",
+          path: ownerPath,
+          scope: "bundled",
+          enabled: true,
+        };
+        const others =
+          scenario === "crowded catalog"
+            ? yield* Effect.forEach(
+                Array.from({ length: 5_000 }, (_, index) => `filler-${index}`),
+                (name) => {
+                  const file = path.join(cwd, `${name}.md`);
+                  return fs
+                    .writeFileString(file, name)
+                    .pipe(Effect.as({ name, path: file, enabled: true }));
+                },
+                { concurrency: 16 },
+              )
+            : [];
+        const cursor = withSnapshot(providerOf("cursor", {}), cwd, [
+          { name: "personal-rule", path: user.file, enabled: true },
+          ...others,
+        ]);
+        const grok = providerOf("grok", {
+          enabled: scenario === "missing managed file",
+          skills: [managed],
+        });
+        const fixture = registryFixture({
+          discovering: ["cursor"],
+          providers: [cursor, grok],
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* ActivePrompts.ActivePrompts;
+          const catalog = yield* service.listSkills({ cwd });
+          assert.lengthOf(catalog.skills, others.length + 1);
+          const at = { instanceId: cursor.instanceId, cwd, skillName: "personal-rule" };
+          const read = yield* service.readSkill(at);
+          assert.deepEqual([read.managed, read.editable, read.deletable], [undefined, true, true]);
+          yield* service.writeSkill({ ...at, expectedRevision: read.revision!, content: "Saved." });
+          assert.equal(yield* fs.readFileString(user.file), "Saved.");
+          assert.isTrue((yield* service.deleteSkill(at)).deleted);
+        }).pipe(
+          Effect.provide(
+            layerFixture(
+              fixture,
+              Layer.mergeAll(
+                Layer.succeed(HostProcess.HomeDirectory, home),
+                Layer.succeed(HostProcess.Environment, { HOME: home }),
+                Layer.mock(KnownWorkspaces)({
+                  contains: (real) => Effect.succeed(real === cwd),
+                }),
+              ),
+            ),
+          ),
+        );
+      }),
+  );
+
+  it.effect.each([
+    { held: "status", enabled: true, nested: false },
+    { held: "other workspace", enabled: false, nested: false },
+    { held: "machine", enabled: false, nested: true },
+  ] as const)(
+    "refuses edits through a differently named alias using the $held inventory",
+    ({ held, enabled, nested }) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const home = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "t3-managed-alias-" }),
+        );
+        const cwd = path.join(home, "repo");
+        const bundled = yield* writeSkill(home, "managed", "Provider-owned.");
+        const target = nested
+          ? yield* writeSkill(bundled.directory, "nested", "Provider-owned.")
+          : bundled;
+        const installLink = path.join(home, "provider-install");
+        yield* fs.symlink(bundled.directory, installLink);
+        yield* fs.makeDirectory(cwd);
+        const alias = path.join(cwd, "my-alias");
+        yield* fs.symlink(target.directory, alias);
+        const cursor = withSnapshot(providerOf("cursor", {}), cwd, [
+          { name: "my-alias", path: alias, enabled: true },
+        ]);
+        const managed = {
+          name: "provider-rule",
+          path: `${installLink}${path.sep}`,
+          enabled: false,
+          managed: "builtIn",
+        } satisfies ServerProviderSkill;
+        const grokId = ProviderInstanceId.make("grok");
+        const owner = () => {
+          const provider = providerOf("grok", {
+            enabled,
+            skills: held === "status" ? [{ ...managed }] : [],
+          });
+          return held === "other workspace"
+            ? withSnapshot(provider, home, [{ ...managed }])
+            : provider;
+        };
+        const fixture = registryFixture({
+          discovering: ["cursor"],
+          providers: [cursor, owner()],
+          inventory: (id, directory) =>
+            held === "machine" && id === grokId && directory === null
+              ? { outcome: "current", snapshot: undefined, machineSkills: [{ ...managed }] }
+              : undefined,
+        });
+        const at = { instanceId: cursor.instanceId, cwd, skillName: "my-alias" };
+        yield* Effect.gen(function* () {
+          const service = yield* ActivePrompts.ActivePrompts;
+          const check = Effect.gen(function* () {
+            const read = yield* service.readSkill(at);
+            const write = yield* service
+              .writeSkill({ ...at, expectedRevision: read.revision!, content: "Changed." })
+              .pipe(Effect.result);
+            const remove = yield* service.deleteSkill(at).pipe(Effect.result);
+            const refusal = (result: typeof write | typeof remove) =>
+              result._tag === "Failure" ? [result.failure.code, result.failure.detail] : "changed";
+            const managedRefusal = [
+              "not_editable",
+              "Skill 'my-alias' is managed by its provider, so it cannot be changed here.",
+            ];
+            assert.deepEqual(
+              [
+                [read.managed, read.editable, read.deletable],
+                refusal(write),
+                refusal(remove),
+                yield* fs.readFileString(target.file),
+              ],
+              [["builtIn", false, false], managedRefusal, managedRefusal, "Provider-owned."],
+            );
+          });
+          yield* check;
+          for (const _refresh of [1, 2, 3]) {
+            fixture.providers = [cursor, owner()];
+            yield* service.listSkills({ cwd, refresh: true });
+            yield* check;
+          }
+          yield* fs.remove(installLink);
+          assert.isTrue((yield* service.readSkill(at)).editable);
+          yield* fs.symlink(bundled.directory, installLink);
+          assert.isFalse((yield* service.readSkill(at)).editable);
+        }).pipe(
+          Effect.provide(
+            layerFixture(
+              fixture,
+              Layer.mergeAll(
+                Layer.succeed(HostProcess.HomeDirectory, home),
+                Layer.succeed(HostProcess.Environment, { HOME: home }),
+                Layer.mock(KnownWorkspaces)({
+                  contains: (real) => Effect.succeed(real === cwd),
+                }),
+                Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+                  listInstances: Effect.succeed([
+                    { instanceId: cursor.instanceId, snapshotForCwd: () => Effect.die("stubbed") },
+                    ...(held === "machine"
+                      ? [
+                          {
+                            instanceId: grokId,
+                            machineSkillDiscovery: "neutral-directory",
+                          },
+                        ]
+                      : []),
+                  ] as unknown as ReadonlyArray<ProviderInstance>),
+                }),
+              ),
+            ),
+          ),
+        );
+      }),
+  );
+
+  it.effect("keeps a pending catalog's held project skills in their observed folder", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "t3-held-project-skills-" }),
+      );
+      const launchCwd = path.join(root, "launch");
+      const otherCwd = path.join(root, "other");
+      const home = path.join(root, "home");
+      const launch = yield* writeSkill(launchCwd, "launch-project", "Launch project.");
+      yield* fs.makeDirectory(otherCwd);
+      const shared = yield* Effect.forEach(
+        [
+          { name: "personal", scope: "user" },
+          { name: "plugin", scope: "plugin" },
+          { name: "system", scope: "system" },
+        ],
+        ({ name, scope }) =>
+          writeSkill(home, name, name).pipe(
+            Effect.map(({ file }) => ({ name, path: file, scope, enabled: true })),
+          ),
+      );
+      const skills = [
+        { name: "launch-project", path: launch.file, scope: "repo", enabled: true },
+        ...shared,
+      ];
+      const provider = withSnapshot(providerOf("codex", { skills }), launchCwd, skills);
+      const fixture = registryFixture({
+        discovering: ["codex"],
+        providers: [provider],
+        inventory: (_id, cwd) =>
+          cwd === launchCwd
+            ? { outcome: "scanning", snapshot: provider.workspaceSnapshots?.[0] }
+            : { outcome: "missing", snapshot: undefined },
+      });
+      yield* Effect.gen(function* () {
+        const service = yield* ActivePrompts.ActivePrompts;
+        const at = { instanceId: provider.instanceId, skillName: "launch-project" };
+        const launchCatalog = yield* service.listSkills({ cwd: launchCwd });
+        const otherCatalog = yield* service.listSkills({ cwd: otherCwd });
+        assert.equal(launchCatalog.instances[0]?.status, "pending");
+        assert.equal(otherCatalog.instances[0]?.status, "pending");
+        assert.deepEqual(
+          launchCatalog.skills.map(({ name }) => name),
+          ["launch-project", "personal", "plugin", "system"],
+        );
+        assert.deepEqual(
+          otherCatalog.skills.map(({ name }) => name),
+          ["personal", "plugin", "system"],
+        );
+        assert.isTrue((yield* service.readSkill({ ...at, cwd: launchCwd })).found);
+        assert.isFalse((yield* service.readSkill({ ...at, cwd: otherCwd })).found);
+      }).pipe(
+        Effect.provide(
+          layerFixture(
+            fixture,
+            Layer.mergeAll(
+              Layer.succeed(HostProcess.HomeDirectory, home),
+              Layer.succeed(HostProcess.Environment, { HOME: home }),
+              Layer.mock(KnownWorkspaces)({
+                contains: (real) => Effect.succeed(real === launchCwd || real === otherCwd),
+              }),
+            ),
+          ),
+        ),
+      );
+    }),
+  );
+
+  it.effect.each(["workspace", "home"] as const)(
+    "keeps personal skills in other catalogs when the server starts in %s",
+    (launch) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "t3-unscoped-launch-skills-" }),
+        );
+        const home = path.join(root, "home");
+        const launchCwd = launch === "home" ? home : path.join(root, "launch");
+        const otherCwd = path.join(home, "projects", "other");
+        const externalCwd = path.join(root, "external");
+        yield* fs.makeDirectory(otherCwd, { recursive: true });
+        yield* fs.makeDirectory(externalCwd);
+        const launchSkill = yield* writeSkill(
+          path.join(launchCwd, ".opencode", "skills"),
+          "launch-oc",
+          "Launch project.",
+        );
+        const personal = yield* Effect.forEach(
+          [
+            ["agents-oc", ".agents/skills"],
+            ["claude-oc", ".claude/skills"],
+            ["personal-oc", ".config/opencode/skills"],
+          ] as const,
+          ([name, directory]) =>
+            writeSkill(path.join(home, directory), name, "Personal.").pipe(
+              Effect.map(({ file }) => ({ name, path: file, enabled: true })),
+            ),
+        );
+        let outcome: "scanning" | "failed" = "scanning";
+        const fixture = registryFixture({
+          discovering: ["opencode"],
+          providers: [
+            providerOf("opencode", {
+              skills: [{ name: "launch-oc", path: launchSkill.file, enabled: true }, ...personal],
+            }),
+          ],
+          inventory: () => ({ outcome, snapshot: undefined }),
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* ActivePrompts.ActivePrompts;
+          const rows = (catalog: ActivePromptListSkillsResult) =>
+            catalog.skills.map(({ name, copies }) => [name, copies[0]?.scope]);
+          const launchCatalog = yield* service.listSkills({ cwd: launchCwd });
+          assert.equal(launchCatalog.instances[0]?.status, "pending");
+          assert.deepInclude(rows(launchCatalog), ["launch-oc", "project"]);
+          const expectedPersonal = [
+            ["agents-oc", "personal"],
+            ["claude-oc", "personal"],
+            ["personal-oc", "personal"],
+          ];
+          const pending = yield* service.listSkills({ cwd: otherCwd });
+          assert.equal(pending.instances[0]?.status, "pending");
+          assert.deepEqual(rows(pending), expectedPersonal);
+          assert.deepEqual(rows(yield* service.listSkills({ cwd: externalCwd })), expectedPersonal);
+          outcome = "failed";
+          const failed = yield* service.listSkills({ cwd: otherCwd });
+          assert.equal(failed.instances[0]?.status, "failed");
+          assert.deepEqual(rows(failed), expectedPersonal);
+        }).pipe(
+          Effect.provide(
+            layerFixture(
+              fixture,
+              Layer.mergeAll(
+                ServerConfig.layerTest(launchCwd, path.join(root, "t3-home")),
+                Layer.succeed(HostProcess.HomeDirectory, home),
+                Layer.succeed(HostProcess.Environment, { HOME: home }),
+              ),
+            ),
+          ),
+        );
+      }),
+  );
+
+  it.effect("merges every enabled instance by name and reports each list's inventory", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "t3-active-prompts-merge-" }),
+      );
+      const cwd = path.join(root, "repo");
+      const home = path.join(root, "home");
+      const review = yield* writeSkill(path.join(cwd, ".claude/skills"), "review", "Review.");
+      const style = yield* writeSkill(path.join(home, ".agents/skills"), "style", "Style.");
+      const unrelated = yield* writeSkill(home, "unrelated-plugin", "Plugin.");
+      let unrelatedStats = 0;
+      const trackedFiles = FileSystem.FileSystem.of({
+        ...fs,
+        stat: (file) => {
+          if (file === unrelated.file) unrelatedStats++;
+          return fs.stat(file);
+        },
+      });
+      using realpath = vi.spyOn(NodeFSP, "realpath");
+      const priorRealpaths = realpath.mock.calls.length;
+      // The same file through a linked folder and a linked file.
+      yield* fs.makeDirectory(path.join(home, ".claude/skills"), { recursive: true });
+      yield* fs.symlink(style.directory, path.join(home, ".claude/skills/style"));
+      yield* fs.makeDirectory(path.join(root, "links"), { recursive: true });
+      yield* fs.symlink(style.file, path.join(root, "links/STYLE.md"));
+      const shared = { name: "style", path: style.file, enabled: true };
+      const fixture = registryFixture({
+        discovering: ["claudeAgent", "cursor", "fx", "codex", "opencode", "grok"],
+        providers: [
+          withSnapshot(providerOf("claudeAgent", {}), cwd, [
+            { name: "Review", path: review.file, enabled: true },
+            { name: "style", path: path.join(home, ".claude/skills/style"), enabled: true },
+          ]),
+          // A folder locator next to its SKILL.md, listed enabled here and disabled by fx.
+          withSnapshot(providerOf("cursor", {}), cwd, [
+            shared,
+            { name: "review", path: review.directory, enabled: true },
+          ]),
+          withSnapshot(providerOf("fx", {}), cwd, [
+            { name: "review", path: review.file, enabled: false },
+            { name: "style", path: path.join(root, "links/STYLE.md"), enabled: true },
+          ]),
+          // The last refresh failed: its older list stands, marked stale.
+          withSnapshot(providerOf("codex", {}), cwd, [
+            { name: "system-only", path: "/codex/skills/sys", scope: "system", enabled: true },
+          ]),
+          // Still scanning: its earlier folder list stands in, marked pending.
+          withSnapshot(providerOf("opencode", {}), cwd, [
+            { name: "late", path: path.join(cwd, ".opencode/skills/late"), enabled: false },
+          ]),
+          // Discovery failed with nothing held: its machine list only.
+          providerOf("grok", {
+            skills: [
+              { name: "machine", path: "/grok/machine", enabled: true },
+              { name: "unrelated-plugin", path: unrelated.file, enabled: true, managed: "plugin" },
+            ],
+          }),
+          providerOf("kiro", {}),
+          providerOf("acpRegistry", {
+            skills: [{ name: "Review", path: "acp://skill/review", enabled: true }],
+          }),
+          providerOf("muse", { enabled: false, skills: [shared] }),
+        ],
+        inventory: (id) => {
+          const snapshot = fixture.providers.find((provider) => provider.instanceId === id)
+            ?.workspaceSnapshots?.[0];
+          return id === "codex"
+            ? { outcome: "stale", snapshot }
+            : id === "opencode"
+              ? { outcome: "scanning", snapshot }
+              : id === "grok"
+                ? { outcome: "failed", snapshot: undefined }
+                : undefined;
+        },
+        onScan: (id) => (id === "opencode" ? Effect.never : undefined),
+      });
+      const catalog = yield* Effect.gen(function* () {
+        const service = yield* ActivePrompts.ActivePrompts;
+        const fiber = yield* Effect.forkChild(service.listSkills({ cwd }));
+        yield* TestClock.adjust("5 seconds");
+        return yield* Fiber.join(fiber);
+      }).pipe(
+        Effect.provide(layerFixture(fixture, Layer.succeed(FileSystem.FileSystem, trackedFiles))),
+      );
+      assert.equal(unrelatedStats, 0);
+      assert.isFalse(
+        realpath.mock.calls.slice(priorRealpaths).some(([file]) => file === unrelated.file),
+      );
+
+      assert.deepEqual(fixture.scans.map((scan) => scan.instanceId).toSorted(), [
+        "claudeAgent",
+        "codex",
+        "cursor",
+        "fx",
+        "grok",
+        "opencode",
+      ]);
+      assert.deepEqual(
+        catalog.instances.map(({ instanceId: id, status }) => `${id}:${status}`),
+        [
+          "claudeAgent:ready",
+          "cursor:ready",
+          "fx:ready",
+          "codex:stale",
+          "opencode:pending",
+          "grok:failed",
+          "kiro:unsupported",
+          "acpRegistry:ready",
+        ],
+      );
+      assert.deepEqual(
+        catalog.skills.map((skill) => skill.name),
+        ["late", "machine", "Review", "style", "system-only", "unrelated-plugin"],
+      );
+      const byName = new Map(catalog.skills.map((skill) => [skill.name, skill.copies] as const));
+      const realReview = yield* fs.realPath(review.file);
+      const realStyle = yield* fs.realPath(style.file);
+      // A folder and its SKILL.md are one copy; each instance keeps its own locator and state.
+      assert.deepEqual(byName.get("Review"), [
+        {
+          origin: "provider",
+          id: `file:${realReview}`,
+          path: review.file,
+          scope: "project",
+          enabled: true,
+          instanceIds: ["claudeAgent", "cursor", "fx"].map((id) => ProviderInstanceId.make(id)),
+          listings: [
+            {
+              instanceId: ProviderInstanceId.make("claudeAgent"),
+              name: "Review",
+              path: review.file,
+              enabled: true,
+            },
+            {
+              instanceId: ProviderInstanceId.make("cursor"),
+              name: "review",
+              path: review.directory,
+              enabled: true,
+            },
+            {
+              instanceId: ProviderInstanceId.make("fx"),
+              name: "review",
+              path: review.file,
+              enabled: false,
+            },
+          ],
+        },
+        {
+          origin: "provider",
+          id: "locator:acp://skill/review",
+          path: "acp://skill/review",
+          scope: "other",
+          enabled: true,
+          instanceIds: [ProviderInstanceId.make("acpRegistry")],
+          listings: [
+            {
+              instanceId: ProviderInstanceId.make("acpRegistry"),
+              name: "Review",
+              path: "acp://skill/review",
+              enabled: true,
+            },
+          ],
+        },
+      ]);
+      // Links to one file are one copy; a disabled instance adds nothing.
+      assert.deepEqual(
+        byName.get("style")?.map((copy) => [copy.id, copy.scope, copy.instanceIds.join(",")]),
+        [[`file:${realStyle}`, "personal", "claudeAgent,cursor,fx"]],
+      );
+      assert.deepEqual(
+        byName.get("system-only")?.map((copy) => copy.scope),
+        ["system"],
+      );
+      assert.deepEqual(
+        byName.get("late")?.map((copy) => copy.enabled),
+        [false],
+      );
+    }),
+  );
+
+  it.effect("rereads every list once on refresh, through a cleaned-up worktree's project", () =>
+    Effect.gen(function* () {
+      const fixture = registryFixture({
+        discovering: ["claudeAgent", "cursor"],
+        inventory: (id) =>
+          id === "acpRegistry"
+            ? { outcome: "current", snapshot: undefined, machineSkills: [] }
+            : undefined,
+        providers: [
+          providerOf("claudeAgent", {}),
+          providerOf("cursor", {}),
+          providerOf("acpRegistry", {}),
+          providerOf("kiro", {}),
+        ],
+      });
+      const projectService = Layer.mock(ProjectService)({
+        workspaceScanDirectory: (cwd) =>
+          Effect.succeed(cwd === "/worktrees/gone" ? "/projects/app" : cwd),
+      });
+      yield* Effect.gen(function* () {
+        const service = yield* ActivePrompts.ActivePrompts;
+        yield* service.listSkills({ cwd: "/worktrees/gone" });
+        // Scanned through the project, kept under the worktree.
+        assert.deepEqual(
+          fixture.scans.map(({ instanceId: id, cwd, input }) => [id, cwd, input]),
+          [
+            ["claudeAgent", "/worktrees/gone", { scanCwd: "/projects/app", skillsOnly: true }],
+            ["cursor", "/worktrees/gone", { scanCwd: "/projects/app", skillsOnly: true }],
+          ],
+        );
+        fixture.scans.length = 0;
+        yield* service.listSkills({ cwd: "/projects/app", refresh: true });
+        // Each instance once, fresh, without invalidating the others' lists.
+        assert.deepEqual(
+          fixture.scans.map(({ instanceId: id, cwd, input }) => [id, cwd, input]),
+          [
+            [
+              "claudeAgent",
+              "/projects/app",
+              { fresh: true, keepOtherInstances: true, skillsOnly: true },
+            ],
+            [
+              "cursor",
+              "/projects/app",
+              { fresh: true, keepOtherInstances: true, skillsOnly: true },
+            ],
+          ],
+        );
+        assert.deepEqual(fixture.machineRefreshes, ["acpRegistry"]);
+        fixture.scans.length = 0;
+        fixture.machineRefreshes.length = 0;
+        yield* service.listSkills({ cwd: null, refresh: true });
+        assert.deepEqual(fixture.scans, []);
+        assert.deepEqual(fixture.machineRefreshes, [
+          "claudeAgent",
+          "cursor",
+          "acpRegistry",
+          "kiro",
+        ]);
+      }).pipe(Effect.provide(layerFixture(fixture, projectService)));
+    }),
+  );
+
+  it.effect.each(["machine", "folder", "enrichment", "unconfirmed OpenCode 2"] as const)(
+    "completes a cold %s catalog automatically and reuses the finished skill list",
+    (kind) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-cold-skill-catalog-" });
+        const folder = path.join(root, "repo");
+        const early = { name: "early", path: path.join(root, "early.md"), enabled: true };
+        const plugin = yield* writeSkill(root, "plugin", "Plugin skill.");
+        const late = { name: "plugin", path: plugin.file, enabled: true };
+        const driver =
+          kind === "folder"
+            ? "antigravity"
+            : kind === "machine"
+              ? "codex"
+              : kind === "enrichment"
+                ? "acpRegistry"
+                : "opencode";
+        const base = providerOf(driver, { skills: [early] });
+        const provisional = {
+          cwd: folder,
+          checkedAt: CURRENT,
+          slashCommands: [],
+          skills: [early],
+          skillsPending: true as const,
+        };
+        const providers = yield* PubSub.unbounded<ServerProvider>();
+        let published =
+          kind === "folder"
+            ? { ...base, workspaceSnapshots: [provisional] }
+            : { ...base, ...(kind === "enrichment" ? { skillsPending: true as const } : {}) };
+        const started = yield* Deferred.make<string>();
+        const release = yield* Deferred.make<void>();
+        let scans = 0;
+        const instance: ProviderInstance = {
+          instanceId: base.instanceId,
+          driverKind: base.driver,
+          continuationIdentity: {
+            driverKind: base.driver,
+            continuationKey: base.instanceId,
+          },
+          displayName: undefined,
+          enabled: true,
+          ...(kind === "machine" ? { machineSkillDiscovery: "neutral-directory" as const } : {}),
+          ...(kind === "enrichment" ? { machineSkillsFromStatus: true as const } : {}),
+          snapshot: {
+            resolveMaintenance: () =>
+              Effect.succeed(
+                makeManualOnlyProviderMaintenanceCapabilities({
+                  provider: base.driver,
+                  packageName: null,
+                }),
+              ),
+            getSnapshot: Effect.sync(() => published),
+            refresh: Effect.sync(() => {
+              assert.equal(kind, "enrichment", "a plain catalog read must not refresh health");
+              published = { ...base, skills: [late] };
+              return published;
+            }),
+            streamChanges: Stream.fromPubSub(providers),
+            applyUsageLimits: () => Effect.void,
+          },
+          ...(kind === "enrichment"
+            ? {}
+            : {
+                snapshotForCwd: (directory: string) =>
+                  Effect.gen(function* () {
+                    scans++;
+                    yield* Deferred.succeed(started, directory);
+                    if (kind === "unconfirmed OpenCode 2" && scans === 1) {
+                      return { ...base, skills: [early], workspaceSkillsUnread: true as const };
+                    }
+                    yield* Deferred.await(release);
+                    return {
+                      ...base,
+                      skills: [early, late],
+                      slashCommandsPending: kind === "folder",
+                    };
+                  }),
+              }),
+          orchestrationAdapter: {} as ProviderInstance["orchestrationAdapter"],
+          textGeneration: {} as ProviderInstance["textGeneration"],
+        };
+        const registryLayer = layerProviderRegistry.pipe(
+          Layer.provideMerge(
+            Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+              getInstance: () => Effect.succeed(instance),
+              listInstances: Effect.succeed([instance]),
+              listUnavailable: Effect.succeed([]),
+              subscribeChanges: Effect.flatMap(PubSub.unbounded<void>(), PubSub.subscribe),
+            }),
+          ),
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ProviderInstanceRegistryMutator.ProviderInstanceRegistryMutator)({}),
+              ServerConfig.layerTest(folder, path.join(root, "t3-home")),
+              ModelManifest.layerTest,
+              ProviderLatestVersions.layer,
+              NodeCrypto.layer,
+            ),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const service = yield* ActivePrompts.ActivePrompts;
+          const registry = yield* ProviderRegistry;
+          const cwd = kind === "folder" || kind === "unconfirmed OpenCode 2" ? folder : null;
+          const first = yield* Effect.forkChild(service.listSkills({ cwd }));
+          yield* TestClock.adjust("4 seconds");
+          const pending = yield* Fiber.join(first);
+          assert.equal(pending.instances[0]?.status, "pending");
+          if (kind === "unconfirmed OpenCode 2") {
+            assert.isAbove(pending.instances[0]?.retryAfterMs ?? 0, 0);
+          }
+          assert.deepEqual(
+            pending.skills.map((skill) => skill.name),
+            kind === "machine" ? [] : ["early"],
+          );
+          if (kind !== "enrichment") {
+            const directory = yield* Deferred.await(started);
+            if (kind === "machine") {
+              assert.notEqual(directory, folder);
+              assert.deepEqual(yield* fs.readDirectory(directory), []);
+            } else {
+              assert.equal(directory, folder);
+            }
+          }
+
+          const followUp = yield* Effect.forkChild(
+            service.listSkills({ cwd, waitForPending: true }),
+            { startImmediately: true },
+          );
+          yield* TestClock.adjust("5 seconds");
+          if (kind === "enrichment") {
+            published = { ...base, skills: [early, late] };
+            yield* PubSub.publish(providers, published);
+          } else {
+            yield* Deferred.succeed(release, undefined);
+          }
+          const completed = yield* Fiber.join(followUp);
+          assert.equal(completed.instances[0]?.status, "ready");
+          assert.deepEqual(
+            completed.skills.map((skill) => skill.name),
+            ["early", "plugin"],
+          );
+          assert.deepEqual(yield* service.listSkills({ cwd }), completed);
+          assert.equal(
+            scans,
+            kind === "enrichment" ? 0 : kind === "unconfirmed OpenCode 2" ? 2 : 1,
+          );
+          if (kind === "machine") {
+            const preview = yield* service.readSkill({
+              instanceId: base.instanceId,
+              cwd: null,
+              skillName: late.name,
+            });
+            assert.equal(preview.body, "Plugin skill.");
+          }
+          if (kind === "enrichment") {
+            const observedEmpty = yield* Effect.forkChild(
+              registry.streamChanges.pipe(
+                Stream.filter((providers) =>
+                  providers.some(
+                    ({ instanceId, skills }) =>
+                      instanceId === base.instanceId && skills.length === 0,
+                  ),
+                ),
+                Stream.runHead,
+              ),
+              { startImmediately: true },
+            );
+            published = { ...base, skills: [] };
+            yield* PubSub.publish(providers, published);
+            yield* Fiber.join(observedEmpty);
+            const empty = yield* service.listSkills({ cwd: folder });
+            const refreshed = yield* service.listSkills({ cwd: folder, refresh: true });
+            assert.deepEqual(
+              refreshed.skills.map(({ name }) => name),
+              ["plugin"],
+            );
+            assert.equal(empty.instances[0]?.status, "ready");
+            assert.equal(refreshed.instances[0]?.status, "ready");
+          }
+        }).pipe(
+          Effect.provide(
+            ActivePrompts.layer.pipe(
+              Layer.provideMerge(registryLayer),
+              Layer.provide(
+                Layer.mergeAll(
+                  ServerSettings.layerTest({ activePromptsEnabled: true }),
+                  layerUnusedStores,
+                ),
+              ),
+            ),
+          ),
+        );
+      }),
+  );
+
+  it.effect("reports failed and timed-out machine refreshes as stale, failed, or pending", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-active-prompts-machine-" });
+      const held = { name: "held", path: path.join(root, "held.md"), enabled: true };
+      const old = { name: "old", path: path.join(root, "old.md"), enabled: true };
+      const fresh = { name: "fresh", path: path.join(root, "fresh.md"), enabled: true };
+      const started = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      let slowRefreshes = 0;
+      const instances = [
+        providerOf("claudeAgent", {}),
+        providerOf("codex", { skills: [held] }),
+        providerOf("cursor", {}),
+        providerOf("opencode", { skills: [old] }),
+      ].map((provider): ProviderInstance => {
+        const { instanceId, driver } = provider;
+        let snapshot = provider;
+        return {
+          instanceId,
+          driverKind: driver,
+          continuationIdentity: { driverKind: driver, continuationKey: instanceId },
+          displayName: undefined,
+          enabled: true,
+          snapshot: {
+            resolveMaintenance: () =>
+              Effect.succeed(
+                makeManualOnlyProviderMaintenanceCapabilities({
+                  provider: driver,
+                  packageName: null,
+                }),
+              ),
+            getSnapshot: Effect.sync(() => snapshot),
+            refresh: Effect.gen(function* () {
+              if (instanceId === "codex" || instanceId === "cursor")
+                return yield* Effect.die("probe failed");
+              if (instanceId === "opencode") {
+                slowRefreshes++;
+                yield* Deferred.succeed(started, undefined);
+                yield* Deferred.await(release);
+                snapshot = { ...provider, skills: [fresh] };
+              }
+              return snapshot;
+            }),
+            streamChanges: Stream.empty,
+            applyUsageLimits: () => Effect.void,
+          },
+          snapshotForCwd: () => Effect.succeed(provider),
+          orchestrationAdapter: {} as ProviderInstance["orchestrationAdapter"],
+          textGeneration: {} as ProviderInstance["textGeneration"],
+        };
+      });
+      const registryLayer = layerProviderRegistry.pipe(
+        Layer.provideMerge(
+          Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+            getInstance: (id) =>
+              Effect.succeed(instances.find((instance) => instance.instanceId === id)),
+            listInstances: Effect.succeed(instances),
+            listUnavailable: Effect.succeed([]),
+            subscribeChanges: Effect.flatMap(PubSub.unbounded<void>(), PubSub.subscribe),
+          }),
+        ),
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.mock(ProviderInstanceRegistryMutator.ProviderInstanceRegistryMutator)({}),
+            ServerConfig.layerTest(root, path.join(root, "t3-home")),
+            ModelManifest.layerTest,
+            ProviderLatestVersions.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* ActivePrompts.ActivePrompts;
+        const fiber = yield* Effect.forkChild(service.listSkills({ cwd: null, refresh: true }));
+        yield* Deferred.await(started);
+        yield* TestClock.adjust("4 seconds");
+        const catalog = yield* Fiber.join(fiber);
+        assert.deepEqual(
+          Object.fromEntries(
+            catalog.instances.map(({ instanceId, status }) => [instanceId, status]),
+          ),
+          { claudeAgent: "ready", codex: "stale", cursor: "failed", opencode: "pending" },
+        );
+        assert.deepEqual(
+          catalog.skills.map((skill) => skill.name),
+          ["held", "old"],
+        );
+
+        const followUp = yield* Effect.forkChild(service.listSkills({ cwd: null }), {
+          startImmediately: true,
+        });
+        yield* TestClock.adjust("4 seconds");
+        assert.deepEqual(yield* Fiber.join(followUp), catalog);
+        assert.equal(slowRefreshes, 1);
+
+        const waiting = yield* Effect.forkChild(service.listSkills({ cwd: null }), {
+          startImmediately: true,
+        });
+        yield* Deferred.succeed(release, undefined);
+        const completed = yield* Fiber.join(waiting);
+        assert.equal(
+          completed.instances.find((instance) => instance.instanceId === "opencode")?.status,
+          "ready",
+        );
+        assert.deepEqual(
+          completed.skills.map((skill) => skill.name),
+          ["fresh", "held"],
+        );
+        assert.equal(slowRefreshes, 1);
+      }).pipe(
+        Effect.provide(
+          ActivePrompts.layer.pipe(
+            Layer.provide(registryLayer),
+            Layer.provide(
+              Layer.mergeAll(
+                ServerSettings.layerTest({ activePromptsEnabled: true }),
+                layerUnusedStores,
+              ),
+            ),
+          ),
+        ),
+      );
+    }),
+  );
+
+  it.effect(
+    "resolves a foreign pin on both the turn path and pull path for a cleaned-up managed worktree",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-active-prompts-gone-wt-" });
+        const projectRoot = path.join(root, "repo");
+        const goneWorktree = path.join(root, "worktrees/gone");
+        const foreignSkill = yield* writeSkill(
+          path.join(projectRoot, ".agents/skills"),
+          "worktree-rule",
+          "Rule from project.",
+        );
+        const restoredSkillPath = path.join(goneWorktree, ".agents/skills/worktree-rule/SKILL.md");
+        const fixture = registryFixture({
+          discovering: ["claudeAgent", "cursor"],
+          providers: [providerOf("claudeAgent", {}), providerOf("cursor", {})],
+          onScan: (id, scan) =>
+            id === "cursor"
+              ? Effect.sync(() => {
+                  const scanCwd = scan.scanCwd ?? scan.cwd;
+                  fixture.providers = fixture.providers.map((provider) =>
+                    provider.instanceId === ProviderInstanceId.make("cursor")
+                      ? upsertProviderWorkspaceSnapshot(
+                          provider,
+                          scan.cwd,
+                          {
+                            ...provider,
+                            checkedAt: CURRENT,
+                            skills: [
+                              {
+                                name: "worktree-rule",
+                                path:
+                                  scanCwd === projectRoot ? foreignSkill.file : restoredSkillPath,
+                                scope: "project",
+                                enabled: true,
+                              },
+                            ],
+                          },
+                          scanCwd,
+                        )
+                      : provider,
+                  );
+                })
+              : undefined,
+          thread: {
+            id: threadId,
+            projectId,
+            worktreePath: goneWorktree,
+            activePromptSkills: ["worktree-rule"],
+          },
+        });
+        const projectService = Layer.mock(ProjectService)({
+          workspaceScanDirectory: (cwd) =>
+            fs.exists(cwd).pipe(
+              Effect.map((exists) => (exists ? cwd : projectRoot)),
+              Effect.orDie,
+            ),
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* ActivePrompts.ActivePrompts;
+          const turn = service.forTurn({
+            appThread: { id: threadId, activePromptSkills: ["worktree-rule"] },
+            instanceId,
+            cwd: goneWorktree,
+            conversationHasEarlierTurns: false,
+          });
+          assert.equal(
+            yield* turn,
+            renderActivePromptsBlock([
+              { name: "worktree-rule", path: foreignSkill.file, body: "Rule from project." },
+            ]),
+          );
+          // Both the turn provider's own scan and the foreign provider's scan read through the project.
+          assert.deepEqual(
+            fixture.scans.map(({ instanceId: id, cwd, input }) => [id, cwd, input]),
+            [
+              ["claudeAgent", goneWorktree, { scanCwd: projectRoot }],
+              ["cursor", goneWorktree, { scanCwd: projectRoot }],
+            ],
+          );
+
+          const pull = yield* service.forThread({ threadId, instanceId });
+          assert.deepEqual(pull, [
+            { name: "worktree-rule", path: foreignSkill.file, body: "Rule from project." },
+          ]);
+          yield* writeSkill(
+            path.join(goneWorktree, ".agents/skills"),
+            "worktree-rule",
+            "Rule from restored worktree.",
+          );
+          assert.equal(
+            yield* turn,
+            renderActivePromptsBlock([
+              {
+                name: "worktree-rule",
+                path: restoredSkillPath,
+                body: "Rule from restored worktree.",
+              },
+            ]),
+          );
+        }).pipe(Effect.provide(layerFixture(fixture, projectService)));
+      }),
+  );
+
+  it.effect(
+    "delivers a pin the turn provider lacks from a personal copy first, under that copy's name",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-active-prompts-catalog-" });
+        const cwd = path.join(root, "repo");
+        const home = path.join(root, "home");
+        const config = ServerConfig.layerTest(root, path.join(root, "t3"));
+        const { secretsDir } = yield* ServerConfig.ServerConfig.pipe(Effect.provide(config));
+        const own = yield* writeSkill(path.join(cwd, ".claude/skills"), "own", "Own rule.");
+        const offElsewhere = yield* writeSkill(
+          path.join(home, ".agents/skills"),
+          "off-here",
+          "Off.",
+        );
+        const shared = yield* writeSkill(path.join(home, ".agents/skills"), "shared", "Shared.");
+        const project = yield* writeSkill(path.join(cwd, ".agents/skills"), "ordered", "Project.");
+        const personal = yield* writeSkill(
+          path.join(home, ".agents/skills"),
+          "Ordered",
+          "Personal.",
+        );
+        const empty = yield* writeSkill(path.join(home, ".agents/skills"), "hollow", "");
+        const filled = yield* writeSkill(path.join(cwd, ".agents/skills"), "hollow", "Filled.");
+        const internal = yield* writeSkill(secretsDir, "guarded", "Secret.");
+        const guarded = yield* writeSkill(path.join(cwd, ".agents/skills"), "guarded", "Guarded.");
+        const fallback = yield* writeSkill(
+          path.join(home, ".agents/skills"),
+          "broken",
+          "Fallback.",
+        );
+        const fixture = registryFixture({
+          discovering: ["claudeAgent", "cursor", "codex", "omp"],
+          providers: [
+            withSnapshot(providerOf("claudeAgent", {}), cwd, [
+              { name: "own", path: own.file, enabled: true },
+              {
+                name: "off-here",
+                path: path.join(home, ".claude/skills/off-here"),
+                enabled: false,
+              },
+            ]),
+            withSnapshot(providerOf("codex", {}), cwd, [
+              { name: "ordered", path: project.file, enabled: true },
+              { name: "hollow", path: filled.file, enabled: true },
+              { name: "guarded", path: guarded.file, enabled: true },
+              // Personal and listed first, but its file is gone, so the next copy delivers.
+              { name: "broken", path: path.join(home, ".agents/skills/gone"), enabled: true },
+            ]),
+            withSnapshot(providerOf("cursor", {}), cwd, [
+              { name: "shared", path: shared.file, enabled: true },
+              { name: "off-here", path: offElsewhere.file, enabled: true },
+              { name: "Ordered", path: personal.file, enabled: true },
+              { name: "hollow", path: empty.file, enabled: true },
+              { name: "guarded", path: internal.file, enabled: true },
+              { name: "broken", path: fallback.file, enabled: true },
+            ]),
+            withSnapshot(providerOf("omp", {}), cwd, [
+              { name: "agent-only", path: "omp:skill:agent-only", enabled: true },
+            ]),
+          ],
+          thread: {
+            id: threadId,
+            projectId,
+            worktreePath: cwd,
+            activePromptSkills: ["agent-only", "shared"],
+          },
+        });
+        const warnings: Array<unknown> = [];
+        const logger = Logger.make(({ logLevel, message }) => {
+          if (logLevel === "Warn") warnings.push(message);
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* ActivePrompts.ActivePrompts;
+          const turn = (pins: ReadonlyArray<string>, id = instanceId) =>
+            service.forTurn({
+              appThread: { id: threadId, activePromptSkills: pins },
+              instanceId: id,
+              cwd,
+              conversationHasEarlierTurns: false,
+            });
+
+          const block = yield* turn([
+            "own",
+            "ordered",
+            "shared",
+            "hollow",
+            "guarded",
+            "broken",
+            "agent-only",
+            "off-here",
+            "nowhere",
+          ]);
+          // The same block a provider listing them all would get, in pin order.
+          assert.equal(
+            block,
+            renderActivePromptsBlock([
+              { name: "own", path: own.file, body: "Own rule." },
+              // A repository's copy never replaces a personal one.
+              { name: "Ordered", path: personal.file, body: "Personal." },
+              { name: "shared", path: shared.file, body: "Shared." },
+              // An empty personal file falls through to the next copy.
+              { name: "hollow", path: filled.file, body: "Filled." },
+              // T3's own files are never delivered, as they are never previewed.
+              { name: "guarded", path: guarded.file, body: "Guarded." },
+              { name: "broken", path: fallback.file, body: "Fallback." },
+            ]),
+          );
+          // Synthetic locators are never opened, and a copy the turn provider turned off stays off.
+          assert.lengthOf(warnings, 1);
+          assert.deepEqual((warnings[0] as ReadonlyArray<unknown>)[1], {
+            threadId,
+            instanceId,
+            unavailable: [
+              { skill: "agent-only", reason: "missing or disabled" },
+              { skill: "off-here", reason: "missing or disabled" },
+              { skill: "nowhere", reason: "missing or disabled" },
+            ],
+          });
+
+          // OMP reads its own skills at its pull; one it lacks arrives as the text T3 read.
+          const omp = ProviderInstanceId.make("omp");
+          assert.deepEqual(yield* service.forThread({ threadId, instanceId: omp }), [
+            "agent-only",
+            { name: "shared", path: shared.file, body: "Shared." },
+          ]);
+          // Its turn carries no block, so nothing is resolved twice.
+          const scansBefore = fixture.scans.length;
+          assert.isUndefined(yield* turn(["shared"], omp));
+          assert.equal(fixture.scans.length, scansBefore);
+        }).pipe(
+          Effect.provide(
+            Layer.merge(
+              layerFixture(fixture, config),
+              Logger.layer([logger], { mergeWithExisting: false }),
+            ),
+          ),
+        );
+      }),
+  );
+
+  it.effect("answers a pull with its own names and what resolved in time when a read stalls", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-active-prompts-budget-" });
+      const cwd = path.join(root, "repo");
+      const first = yield* writeSkill(path.join(root, "home/.agents/skills"), "first", "First.");
+      const slow = yield* writeSkill(path.join(root, "home/.agents/skills"), "slow", "Slow.");
+      const slowReal = yield* fs.realPath(slow.file);
+      const slowStarted = yield* Deferred.make<void>();
+      const fixture = registryFixture({
+        discovering: ["omp", "cursor"],
+        providers: [
+          withSnapshot(providerOf("omp", {}), cwd, [
+            { name: "own", path: "omp:skill:own", enabled: true },
+          ]),
+          withSnapshot(providerOf("cursor", {}), cwd, [
+            { name: "first", path: first.file, enabled: true },
+            { name: "slow", path: slow.file, enabled: true },
+          ]),
+        ],
+        thread: {
+          id: threadId,
+          projectId,
+          worktreePath: cwd,
+          activePromptSkills: ["own", "first", "slow"],
+        },
+      });
+      // A read that never finishes, as on a hung network folder.
+      const stalling = Layer.succeed(FileSystem.FileSystem, {
+        ...fs,
+        stream: (file, options) =>
+          file === slowReal
+            ? Stream.unwrap(
+                Deferred.succeed(slowStarted, undefined).pipe(Effect.andThen(Effect.never)),
+              )
+            : fs.stream(file, options),
+      });
+      yield* Effect.gen(function* () {
+        const service = yield* ActivePrompts.ActivePrompts;
+        const pull = yield* Effect.forkChild(
+          service.forThread({ threadId, instanceId: ProviderInstanceId.make("omp") }),
+        );
+        // The extension's own deadline.
+        const client = yield* Effect.forkChild(
+          Effect.race(
+            Fiber.join(pull),
+            Effect.sleep("2 seconds").pipe(Effect.as("pull timed out" as const)),
+          ),
+        );
+        yield* Deferred.await(slowStarted);
+        yield* TestClock.adjust("2 seconds");
+        assert.deepEqual(yield* Fiber.join(client), [
+          "own",
+          { name: "first", path: first.file, body: "First." },
+        ]);
+      }).pipe(Effect.provide(layerFixture(fixture, stalling)));
+    }),
+  );
+
+  it.effect("skips stalled foreign reads once an own read uses 1500 ms of the pull deadline", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-active-prompts-pull-cap-" });
+      const cwd = path.join(root, "repo");
+      const slow = yield* writeSkill(path.join(root, "home/.agents/skills"), "slow", "Slow.");
+      const slowReal = yield* fs.realPath(slow.file);
+      const fixture = registryFixture({
+        discovering: ["omp", "cursor"],
+        providers: [
+          withSnapshot(providerOf("omp", {}), cwd, [
+            { name: "own", path: "omp:skill:own", enabled: true },
+          ]),
+          withSnapshot(providerOf("cursor", {}), cwd, [
+            { name: "slow", path: slow.file, enabled: true },
+          ]),
+        ],
+        onScan: (id) => (id === "omp" ? Effect.sleep("1500 millis") : undefined),
+        thread: {
+          id: threadId,
+          projectId,
+          worktreePath: cwd,
+          activePromptSkills: ["own", "slow"],
+        },
+      });
+      const stalling = Layer.succeed(FileSystem.FileSystem, {
+        ...fs,
+        stream: (file, options) =>
+          file === slowReal ? Stream.unwrap(Effect.never) : fs.stream(file, options),
+      });
+      yield* Effect.gen(function* () {
+        const service = yield* ActivePrompts.ActivePrompts;
+        const pull = yield* Effect.forkChild(
+          service.forThread({ threadId, instanceId: ProviderInstanceId.make("omp") }),
+        );
+        const client = yield* Effect.forkChild(
+          Effect.race(
+            Fiber.join(pull),
+            Effect.sleep("2 seconds").pipe(Effect.as("pull timed out" as const)),
+          ),
+        );
+        yield* TestClock.adjust("1500 millis");
+        yield* TestClock.adjust("500 millis");
+        assert.deepEqual(yield* Fiber.join(client), ["own"]);
+      }).pipe(Effect.provide(layerFixture(fixture, stalling)));
+    }),
+  );
+
+  it.effect(
+    "warms a cold pull-only provider once in the background on a pinned turn, never for warm or unpinned",
+    () =>
+      Effect.gen(function* () {
+        const cwd = "/repo";
+        const releaseWarm = yield* Deferred.make<void>();
+        const warmDone = yield* Deferred.make<void>();
+        const omp = ProviderInstanceId.make("omp");
+        const pi = ProviderInstanceId.make("pi");
+        const fixture = registryFixture({
+          discovering: ["omp", "pi"],
+          providers: [
+            // Cold: holds no workspace snapshot for cwd yet.
+            providerOf("omp", {}),
+            // Warm: already holds a workspace snapshot for cwd.
+            withSnapshot(providerOf("pi", {}), cwd, [
+              { name: "own", path: "pi:skill:own", enabled: true },
+            ]),
+          ],
+          onScan: (id) =>
+            id === "omp"
+              ? Deferred.await(releaseWarm).pipe(
+                  Effect.tap(() =>
+                    Effect.sync(() => {
+                      fixture.providers = fixture.providers.map((provider) =>
+                        provider.instanceId === omp
+                          ? withSnapshot(provider, cwd, [
+                              { name: "own", path: "omp:skill:own", enabled: true },
+                            ])
+                          : provider,
+                      );
+                    }),
+                  ),
+                  Effect.tap(() => Deferred.succeed(warmDone, undefined)),
+                )
+              : undefined,
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* ActivePrompts.ActivePrompts;
+          const turn = (pins: ReadonlyArray<string> | undefined, id: ProviderInstanceId) =>
+            service.forTurn({
+              appThread: {
+                id: threadId,
+                ...(pins === undefined ? {} : { activePromptSkills: pins }),
+              },
+              instanceId: id,
+              cwd,
+              conversationHasEarlierTurns: false,
+            });
+
+          // No pins: starts nothing even for a cold pull-only provider.
+          assert.isUndefined(yield* turn(undefined, omp));
+          assert.lengthOf(fixture.scans, 0);
+
+          // Warm pull-only provider: starts nothing.
+          assert.isUndefined(yield* turn(["own"], pi));
+          assert.lengthOf(fixture.scans, 0);
+
+          // Cold pull-only provider with pins: starts background warm-up without waiting or returning a block.
+          assert.isUndefined(yield* turn(["own"], omp));
+          assert.deepEqual(
+            fixture.scans.map((scan) => scan.instanceId),
+            ["omp"],
+          );
+
+          // A second turn while warm-up is in flight does not start a second refresh.
+          assert.isUndefined(yield* turn(["own"], omp));
+          assert.lengthOf(fixture.scans, 1);
+
+          // Once warm, subsequent turns do not start another refresh.
+          yield* Deferred.succeed(releaseWarm, undefined);
+          yield* Deferred.await(warmDone);
+          assert.isUndefined(yield* turn(["own"], omp));
+          assert.lengthOf(fixture.scans, 1);
+        }).pipe(Effect.provide(layerFixture(fixture)));
+      }),
+  );
+
+  it.effect(
+    "keeps foreign lookup off the turn unless a pin is absent, and scans at most once",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-active-prompts-cost-" });
+        const cwd = path.join(root, "repo");
+        const own = yield* writeSkill(path.join(cwd, ".claude/skills"), "own", "Own.");
+        const warm = yield* writeSkill(path.join(root, "home/.agents/skills"), "warm", "Warm.");
+        const old = yield* writeSkill(path.join(root, "home/.codex/skills"), "old", "Old.");
+        const coldStarted = yield* Deferred.make<void>();
+        const fixture = registryFixture({
+          discovering: ["claudeAgent", "cursor", "codex", "opencode"],
+          providers: [
+            withSnapshot(providerOf("claudeAgent", {}), cwd, [
+              { name: "own", path: own.file, enabled: true },
+              { name: "off", path: path.join(cwd, ".claude/skills/off"), enabled: false },
+            ]),
+            withSnapshot(providerOf("cursor", {}), cwd, [
+              { name: "warm", path: warm.file, enabled: true },
+              { name: "off", path: warm.file, enabled: true },
+            ]),
+            // Held but past its TTL: used as it is and refreshed in the background.
+            withSnapshot(
+              providerOf("codex", {}),
+              cwd,
+              [{ name: "old", path: old.file, enabled: true }],
+              STALE,
+            ),
+            // Holds nothing for the folder yet, and its scan never ends.
+            providerOf("opencode", {}),
+            providerOf("kiro", {}),
+          ],
+          onScan: (id) =>
+            id === "opencode"
+              ? Deferred.succeed(coldStarted, undefined).pipe(Effect.andThen(Effect.never))
+              : id === "codex"
+                ? Effect.never
+                : undefined,
+        });
+        const foreignScans = () => fixture.scans.filter((scan) => scan.instanceId !== instanceId);
+        let scanDirectoryCalls = 0;
+        const projectService = Layer.mock(ProjectService)({
+          workspaceScanDirectory: (cwd) =>
+            Effect.sync(() => {
+              scanDirectoryCalls++;
+              return cwd;
+            }),
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* ActivePrompts.ActivePrompts;
+          const turn = (pins: ReadonlyArray<string> | undefined) =>
+            service.forTurn({
+              appThread: {
+                id: threadId,
+                ...(pins === undefined ? {} : { activePromptSkills: pins }),
+              },
+              instanceId,
+              cwd,
+              conversationHasEarlierTurns: false,
+            });
+
+          // Never pinned: nothing is read, not even the turn provider's own list.
+          assert.isUndefined(yield* turn(undefined));
+          assert.lengthOf(fixture.scans, 0);
+          // Pins the provider lists, or lists only disabled, never look elsewhere.
+          assert.include(yield* turn(["own"]), "Own.");
+          assert.notInclude(yield* turn(["off"]), "Warm.");
+          assert.lengthOf(foreignScans(), 0);
+          assert.equal(fixture.instanceLists, 0);
+          assert.equal(scanDirectoryCalls, 0);
+
+          // The first absent pin waits once for the instance holding nothing, briefly.
+          const first = yield* Effect.forkChild(turn(["warm", "old"]));
+          yield* Deferred.await(coldStarted);
+          yield* TestClock.adjust("300 millis");
+          const block = yield* Fiber.join(first);
+          assert.include(block, "Warm.");
+          assert.include(block, "Old.");
+          assert.deepEqual(
+            foreignScans()
+              .map((scan) => scan.instanceId)
+              .toSorted(),
+            ["codex", "opencode"],
+          );
+
+          // Later turns reuse what is held, waiting for nothing and scanning nothing.
+          assert.include(yield* turn(["warm", "old"]), "Warm.");
+          assert.lengthOf(foreignScans(), 2);
+          // A pin nothing lists is remembered: a lookup in memory, then not even that.
+          assert.notInclude(yield* turn(["nowhere"]), 'nowhere"');
+          const listsAfterLookup = fixture.instanceLists;
+          assert.notInclude(yield* turn(["nowhere"]), 'nowhere"');
+          assert.equal(fixture.instanceLists, listsAfterLookup);
+          assert.lengthOf(foreignScans(), 2);
+          assert.equal(scanDirectoryCalls, 0);
+        }).pipe(Effect.provide(layerFixture(fixture, projectService)));
+      }),
+  );
+
+  it.effect(
+    "uses a pending foreign provider's held personal skill without waiting for its scan",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-pending-foreign-skill-" });
+        const cwd = path.join(root, "repo");
+        const personal = yield* writeSkill(root, "ag-rule", "Held personal instructions.");
+        const project = yield* writeSkill(
+          root,
+          "ag-project",
+          "A different project's instructions.",
+        );
+        const foreign = withSnapshot(
+          providerOf("antigravity", {
+            skills: [
+              { name: "ag-rule", path: personal.file, scope: "user", enabled: true },
+              { name: "ag-project", path: project.file, scope: "project", enabled: true },
+            ],
+          }),
+          cwd,
+          [],
+        );
+        const started = yield* Deferred.make<void>();
+        const finish = yield* Deferred.make<void>();
+        const codex = ProviderInstanceId.make("codex");
+        const fixture = registryFixture({
+          discovering: ["codex", "antigravity"],
+          providers: [
+            withSnapshot(providerOf("codex", {}), cwd, []),
+            {
+              ...foreign,
+              workspaceSnapshots: [{ ...foreign.workspaceSnapshots![0]!, skillsPending: true }],
+            },
+          ],
+          onScan: (id) =>
+            id === "antigravity"
+              ? Deferred.succeed(started, undefined).pipe(Effect.andThen(Deferred.await(finish)))
+              : undefined,
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* ActivePrompts.ActivePrompts;
+          const turn = service.forTurn({
+            appThread: { id: threadId, activePromptSkills: ["ag-rule", "ag-project"] },
+            instanceId: codex,
+            cwd,
+            conversationHasEarlierTurns: false,
+          });
+          const before = yield* Clock.currentTimeMillis;
+          const block = yield* turn;
+          assert.include(block, "Held personal instructions.");
+          assert.notInclude(block, "A different project's instructions.");
+          assert.equal(yield* Clock.currentTimeMillis, before);
+          assert.isTrue(yield* Deferred.isDone(started));
+          assert.isFalse(yield* Deferred.isDone(finish));
+
+          assert.include(yield* turn, "Held personal instructions.");
+          assert.deepEqual(
+            fixture.scans.map(({ instanceId }) => instanceId),
+            ["antigravity"],
+          );
+        }).pipe(Effect.provide(layerFixture(fixture)));
+      }),
+  );
+
+  it.effect("binds an edit or delete to the file previewed and reports what still lists it", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const workspace = yield* fs.makeTempDirectoryScoped({ prefix: "t3-active-prompts-bind-" });
+      const home = yield* fs.makeTempDirectoryScoped({ prefix: "t3-active-prompts-bind-home-" });
+      const shown = yield* writeSkill(path.join(workspace, ".claude/skills"), "rule", "Shown.");
+      const other = yield* writeSkill(path.join(home, ".claude/skills"), "rule", "Other.");
+      const managedRoot = path.join(home, ".claude/plugins/cache");
+      const plugin = yield* writeSkill(managedRoot, "rule", "Plugin.");
+      const shownReal = yield* fs.realPath(shown.file);
+      // The provider lists both under one name: the winner is the first it lists.
+      let listed: ReadonlyArray<ServerProviderSkill> = [
+        { name: "rule", path: shown.file, scope: "project", enabled: true },
+        { name: "rule", path: other.file, scope: "user", enabled: true },
+      ];
+      let retainMissing = false;
+      let replaceAfterRead = false;
+      let linkAfterRead = false;
+      let acpPending = false;
+      const acp = providerOf("acpRegistry", {});
+      const replaceShown = Effect.gen(function* () {
+        if (!replaceAfterRead) return;
+        replaceAfterRead = false;
+        yield* fs.rename(shown.file, path.join(workspace, "original.md"));
+        if (linkAfterRead) yield* fs.symlink(plugin.file, shown.file);
+        else yield* fs.writeFileString(shown.file, "Shown.");
+      }).pipe(Effect.orDie);
+      const racingFs = FileSystem.make({
+        ...fs,
+        open: (file, options) =>
+          fs.open(file, options).pipe(
+            Effect.map((handle): FileSystem.File =>
+              file === shownReal
+                ? Object.create(handle, {
+                    read: {
+                      value: (buffer: Uint8Array) =>
+                        handle.read(buffer).pipe(Effect.tap(() => replaceShown)),
+                    },
+                  })
+                : handle,
+            ),
+          ),
+      });
+      const serviceFs = {
+        ...racingFs,
+        stream: (file: string, options?: Parameters<typeof fs.stream>[1]) =>
+          file === shownReal
+            ? fs.stream(file, options).pipe(Stream.onEnd(replaceShown))
+            : fs.stream(file, options),
+      };
+      const current = () =>
+        Effect.gen(function* () {
+          const exists = (file: string) => fs.exists(file).pipe(Effect.orElseSucceed(() => false));
+          const kept: Array<ServerProviderSkill> = [];
+          for (const skill of listed) {
+            if (retainMissing || (yield* exists(skill.path))) kept.push(skill);
+          }
+          return [makeProvider({ skills: kept, workspace: { cwd: workspace, skills: kept } }), acp];
+        });
+      const layer = ActivePrompts.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.succeed(FileSystem.FileSystem, serviceFs),
+            ServerSettings.layerTest({ activePromptsEnabled: true }),
+            Layer.succeed(HostProcess.HomeDirectory, home),
+            Layer.succeed(HostProcess.Environment, { HOME: home }),
+            Layer.mock(KnownWorkspaces)({
+              contains: (realPath) =>
+                fs.realPath(workspace).pipe(
+                  Effect.map((root) => realPath === root),
+                  Effect.orElseSucceed(() => false),
+                ),
+            }),
+            Layer.mock(ProviderRegistry)({
+              getProviders: current(),
+              refreshInstance: () => current(),
+              refreshWorkspaceSnapshot: () => current(),
+              invalidateWorkspaceCatalogs: () => Effect.void,
+              personalSkillReaders: () => Effect.succeed(new Set()),
+              workspaceSkillInventory: ({ instanceId: id, cwd }) =>
+                id === acp.instanceId
+                  ? Effect.succeed(
+                      cwd === null && acpPending
+                        ? { outcome: "missing", snapshot: undefined }
+                        : { outcome: "unsupported" },
+                    )
+                  : current().pipe(
+                      Effect.map((providers) => ({
+                        outcome: "current" as const,
+                        snapshot: providers[0]?.workspaceSnapshots?.[0],
+                      })),
+                    ),
+            }),
+            layerInstances(["claudeAgent"], () =>
+              Effect.succeed([{ directory: managedRoot, kind: "plugin" }]),
+            ),
+            layerUnusedStores,
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* ActivePrompts.ActivePrompts;
+        const at = { instanceId, cwd: workspace, skillName: "rule" };
+        const preview = yield* service.readSkill(at);
+        assert.equal(preview.body, "Shown.");
+        assert.isString(preview.fileId);
+
+        // The provider now resolves the name to the other file.
+        listed = [listed[1]!, listed[0]!];
+        const save = yield* service
+          .writeSkill({
+            ...at,
+            expectedRevision: preview.revision!,
+            expectedFileId: preview.fileId!,
+            content: "Overwritten.",
+          })
+          .pipe(Effect.flip);
+        assert.equal(save.code, "conflict");
+        const remove = yield* service
+          .deleteSkill({ ...at, expectedFileId: preview.fileId! })
+          .pipe(Effect.flip);
+        assert.equal(remove.code, "conflict");
+        assert.equal(yield* fs.readFileString(shown.file), "Shown.");
+        assert.equal(yield* fs.readFileString(other.file), "Other.");
+
+        // Replacing the previewed file with a symlink fails with conflict, leaving the target untouched.
+        listed = [listed[1]!, listed[0]!];
+        yield* fs.remove(shown.file);
+        yield* fs.symlink(other.file, shown.file);
+        const symlinkRemove = yield* service
+          .deleteSkill({
+            ...at,
+            expectedFileId: preview.fileId!,
+            expectedRevision: preview.revision!,
+          })
+          .pipe(Effect.flip);
+        assert.equal(symlinkRemove.code, "conflict");
+        assert.equal(yield* fs.readFileString(other.file), "Other.");
+
+        yield* fs.remove(shown.file);
+        const allCopies = listed;
+        listed = [listed[0]!];
+        const removePreview = () =>
+          service.deleteSkill({
+            ...at,
+            expectedFileId: preview.fileId!,
+            expectedRevision: preview.revision!,
+          });
+        const vanished = yield* removePreview().pipe(Effect.result);
+        retainMissing = true;
+        yield* fs.symlink(path.join(workspace, "missing.md"), shown.file);
+        const dangling = yield* removePreview().pipe(Effect.result);
+        retainMissing = false;
+        listed = allCopies;
+
+        yield* fs.remove(shown.file);
+        yield* fs.writeFileString(shown.file, "Shown.");
+        const beforeReplace = yield* service.readSkill(at);
+        replaceAfterRead = true;
+        const replaced = yield* service
+          .deleteSkill({
+            ...at,
+            expectedFileId: beforeReplace.fileId!,
+            expectedRevision: beforeReplace.revision!,
+          })
+          .pipe(Effect.result);
+        assert.isFalse(replaceAfterRead);
+        assert.deepEqual(
+          [vanished, dangling, replaced].map((result) =>
+            result._tag === "Failure" ? result.failure.code : "deleted",
+          ),
+          ["conflict", "conflict", "conflict"],
+        );
+        assert.equal(yield* fs.readFileString(shown.file), "Shown.");
+
+        // Restoring the regular file and editing it in place fails delete with conflict when revision is sent.
+        yield* fs.remove(shown.file);
+        yield* fs.writeFileString(shown.file, "Shown.");
+        const beforeEdit = yield* service.readSkill(at);
+        yield* fs.writeFileString(shown.file, "Edited in place.");
+        const inPlaceRemove = yield* service
+          .deleteSkill({
+            ...at,
+            expectedFileId: beforeEdit.fileId!,
+            expectedRevision: beforeEdit.revision!,
+          })
+          .pipe(Effect.flip);
+        assert.equal(inPlaceRemove.code, "conflict");
+        assert.equal(yield* fs.readFileString(shown.file), "Edited in place.");
+
+        const beforeLink = yield* service.readSkill(at);
+        replaceAfterRead = true;
+        linkAfterRead = true;
+        const redirected = yield* service
+          .writeSkill({
+            ...at,
+            expectedFileId: beforeLink.fileId!,
+            expectedRevision: beforeLink.revision!,
+            content: "Overwritten.",
+          })
+          .pipe(Effect.result);
+        assert.isFalse(replaceAfterRead);
+        assert.deepEqual(
+          [
+            redirected._tag === "Failure" ? redirected.failure.code : "saved",
+            yield* fs.readFileString(plugin.file),
+          ],
+          ["conflict", "Plugin."],
+        );
+        yield* fs.remove(shown.file);
+        yield* fs.rename(path.join(workspace, "original.md"), shown.file);
+
+        // Deleting the file shown lets the same provider's other copy surface, so the pin stays.
+        const reread = yield* service.readSkill(at);
+        const deleted = yield* service.deleteSkill({
+          ...at,
+          expectedFileId: reread.fileId!,
+          expectedRevision: reread.revision!,
+        });
+        assert.equal(deleted.remaining, "some");
+        assert.isFalse(yield* fs.exists(shown.file));
+        assert.equal((yield* service.readSkill(at)).body, "Other.");
+        // An older client that sends no fileId or revision deletes the current file as before.
+        assert.equal((yield* service.deleteSkill(at)).remaining, "none");
+
+        // A machine-status provider that is still listing skills cannot confirm this was the last.
+        yield* writeSkill(path.join(home, ".claude/skills"), "rule", "Personal.");
+        acpPending = true;
+        const machineDelete = yield* service.deleteSkill({ ...at, cwd: null });
+        assert.deepEqual(
+          { remains: machineDelete.remaining, exists: yield* fs.exists(other.file) },
+          { remains: "unknown", exists: false },
+        );
+      }).pipe(Effect.provide(layer));
+    }),
   );
 });

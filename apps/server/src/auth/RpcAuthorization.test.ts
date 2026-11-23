@@ -86,6 +86,7 @@ describe("RPC authorization scopes", () => {
       WS_METHODS.subscribeVcsBranch,
       WS_METHODS.vcsRefreshBranch,
       WS_METHODS.serverReadProviderInventory,
+      WS_METHODS.threadInstructionsRead,
     ]) {
       expect(requiredScopeForRpcMethod(method)).toBe(AuthOrchestrationReadScope);
     }
@@ -177,6 +178,7 @@ it.effect.each(["viewer", "trusted-operator"] as const)(
         WS_METHODS.assetsCreateUrl,
         WS_METHODS.guestShareCreate,
         WS_METHODS.serverProbe,
+        WS_METHODS.threadInstructionsRead,
       ] as const;
       const group = WsRpcGroup.omit(
         ...[...WsRpcGroup.requests.keys()].filter(
@@ -197,6 +199,9 @@ it.effect.each(["viewer", "trusted-operator"] as const)(
               Effect.die("Team access cannot mint a guest link."),
             ),
             group.toLayerHandler(WS_METHODS.serverProbe, () => Effect.succeed({})),
+            group.toLayerHandler(WS_METHODS.threadInstructionsRead, () =>
+              Effect.die("Team access cannot read thread instructions."),
+            ),
             RpcAuthorization.layer(TEAM_HOST_PERMISSIONS[profile], undefined, {
               profile,
               isActive: Effect.sync(() => active),
@@ -261,6 +266,9 @@ it.effect.each(["viewer", "trusted-operator"] as const)(
         false,
       );
       expect(yield* client[WS_METHODS.serverProbe]({}).pipe(Effect.isSuccess)).toBe(true);
+      expect(
+        yield* client[WS_METHODS.threadInstructionsRead]({ threadId }).pipe(Effect.flip),
+      ).toMatchObject({ _tag: "EnvironmentAuthorizationError" });
       active = false;
       expect(yield* client[WS_METHODS.serverProbe]({}).pipe(Effect.isSuccess)).toBe(false);
     }),

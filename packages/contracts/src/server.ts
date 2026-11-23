@@ -1,6 +1,7 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { AcpRegistryUrlAuthAction } from "./acpRegistry.ts";
+import { ActivePromptManagedSkillKind } from "./activePrompts.ts";
 import {
   type EnvironmentMachineKind,
   ExecutionEnvironmentDescriptor,
@@ -135,6 +136,7 @@ export const ServerProviderSkill = Schema.Struct({
   description: Schema.optional(TrimmedNonEmptyString),
   path: TrimmedNonEmptyString,
   scope: Schema.optional(TrimmedNonEmptyString),
+  managed: Schema.optionalKey(ActivePromptManagedSkillKind),
   enabled: Schema.Boolean,
   displayName: Schema.optional(TrimmedNonEmptyString),
   shortDescription: Schema.optional(TrimmedNonEmptyString),
@@ -185,6 +187,10 @@ export const ServerProviderWorkspaceSnapshot = Schema.Struct({
   slashCommands: Schema.Array(ServerProviderSlashCommand),
   slashCommandsPending: Schema.optional(Schema.Boolean),
   skills: Schema.Array(ServerProviderSkill),
+  /** This workspace's scan supplied the skills, even if the list is still settling. */
+  skillsObservedInWorkspace: Schema.optional(Schema.Literal(true)),
+  /** The provider published workspace metadata before reading the folder's skills. */
+  skillsPending: Schema.optional(Schema.Literal(true)),
   optionDescriptors: Schema.optional(Schema.Array(ProviderOptionDescriptor)),
   // Absent means the provider's machine `models`, which keeps most snapshots small.
   models: Schema.optional(Schema.Array(ServerProviderModel)),
@@ -201,11 +207,24 @@ export function isProviderWorkspaceSnapshotCurrent(
   return nowMs - Date.parse(snapshot.checkedAt) < PROVIDER_WORKSPACE_SNAPSHOT_TTL_MS;
 }
 
+export function isProviderSkillListPending(
+  snapshot: Pick<ServerProviderWorkspaceSnapshot, "skillsPending"> | undefined,
+): boolean {
+  return snapshot?.skillsPending === true;
+}
+
 /** A pending snapshot keeps what it found before and is rescanned before its TTL. */
 export function isProviderWorkspaceSnapshotPending(
-  snapshot: Pick<ServerProviderWorkspaceSnapshot, "slashCommandsPending" | "modelsPending">,
+  snapshot: Pick<
+    ServerProviderWorkspaceSnapshot,
+    "slashCommandsPending" | "modelsPending" | "skillsPending"
+  >,
 ): boolean {
-  return snapshot.slashCommandsPending === true || snapshot.modelsPending === true;
+  return (
+    snapshot.slashCommandsPending === true ||
+    snapshot.modelsPending === true ||
+    isProviderSkillListPending(snapshot)
+  );
 }
 
 /** Unavailable snapshots must set installed and enabled false. */

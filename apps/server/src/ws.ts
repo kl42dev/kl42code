@@ -276,6 +276,7 @@ import * as TriageService from "./triage/TriageService.ts";
 import * as PullRequestService from "./pullRequest/PullRequestService.ts";
 import * as IssueService from "./issue/IssueService.ts";
 import * as ThreadIssueService from "./orchestration-v2/ThreadIssueService.ts";
+import * as ThreadInstructions from "./orchestration-v2/ThreadInstructions.ts";
 import * as IssueTrackerConnections from "./issue/IssueTrackerConnections.ts";
 import * as PullRequestReviewGuideService from "./pullRequest/PullRequestReviewGuideService.ts";
 import { listLinkedPullRequestThreads } from "./pullRequest/linkedThreads.ts";
@@ -478,6 +479,7 @@ function workspaceSnapshotOrCatalog(
       slashCommands: provider.slashCommands,
       slashCommandsPending: true,
       skills: provider.skills,
+      skillsPending: true as const,
     },
   ];
 }
@@ -1479,6 +1481,7 @@ export const layerWsRpc = (
       const teamHost = currentSession.teamHost;
       const sql = yield* SqlClient.SqlClient;
       const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+      const threadInstructions = yield* ThreadInstructions.ThreadInstructions;
       const intakeContext = yield* Effect.context<
         | ThreadManagementService.ThreadManagementService
         | ThreadLaunchService.ThreadLaunchService
@@ -2241,6 +2244,10 @@ export const layerWsRpc = (
               threadIds: rows.threads.map((thread) => thread.id),
               createdByT3,
             })),
+          ),
+        [WS_METHODS.threadInstructionsRead]: ({ threadId }) =>
+          Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": threadId }).pipe(
+            Effect.andThen(threadInstructions.read(threadId)),
           ),
         [ORCHESTRATION_V2_WS_METHODS.getThreadProjection]: (input) =>
           Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
@@ -3096,6 +3103,7 @@ export const layerWsRpc = (
         [WS_METHODS.projectSetupPreview]: (input) => projectSetup.preview(input),
         [WS_METHODS.projectSetupApply]: (input) => projectSetup.apply(input),
         [WS_METHODS.projectSetupAdvise]: (input) => projectSetup.advise(input),
+        [WS_METHODS.activePromptsListSkills]: (input) => activePrompts.listSkills(input),
         [WS_METHODS.activePromptsReadSkill]: (input) => activePrompts.readSkill(input),
         [WS_METHODS.activePromptsWriteSkill]: (input) => activePrompts.writeSkill(input),
         [WS_METHODS.activePromptsCreateSkill]: (input) => activePrompts.createSkill(input),

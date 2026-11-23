@@ -3,8 +3,9 @@ import {
   readClaudeEndpointStatus,
   resolveClaudeEndpointFlags,
 } from "../providerEndpointStatus.ts";
-import { discoverClaudeCapabilityInventory } from "./ClaudeSkills.ts";
-import { ClaudeSettings, ProviderDriverKind } from "@t3tools/contracts";
+import { T3_INSTRUCTION_DRIVERS } from "@t3tools/provider-core/server/orchestrationInstructions";
+import { claudeManagedSkillRoots, discoverClaudeCapabilityInventory } from "./ClaudeSkills.ts";
+import { ClaudeSettings } from "@t3tools/contracts";
 import * as Cache from "effect/Cache";
 import type * as Cause from "effect/Cause";
 import * as Duration from "effect/Duration";
@@ -76,7 +77,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { makeClaudeMaintenanceResolution } from "./ClaudeMaintenance.ts";
 const decodeClaudeSettings = Schema.decodeSync(ClaudeSettings);
 
-const DRIVER_KIND = ProviderDriverKind.make("claudeAgent");
+const DRIVER_KIND = T3_INSTRUCTION_DRIVERS.claudeAgent;
 const CAPABILITIES_PROBE_TTL = Duration.minutes(5);
 
 const withoutUsage = (capabilities: ClaudeCapabilitiesProbe): ClaudeCapabilitiesProbe => {
@@ -479,6 +480,10 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       snapshot,
       invalidateCaches: Cache.invalidateAll(capabilitiesProbeCache),
       workspaceRescans: Stream.fromQueue(workspaceRescans),
+      managedSkillRoots: (cwd) =>
+        claudeManagedSkillRoots(effectiveConfig, cwd, processEnv).pipe(
+          Effect.provideService(Path.Path, path),
+        ),
       snapshotForCwd: (cwd: string) =>
         snapshot.getSnapshot.pipe(
           Effect.flatMap((machineSnapshot) =>

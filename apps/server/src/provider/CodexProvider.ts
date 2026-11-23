@@ -1,5 +1,8 @@
 import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/snapshotProbe";
+import type { ProviderAuthController } from "@t3tools/provider-core/server/auth";
 import { pipe } from "effect/Function";
+import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -9,11 +12,13 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Queue from "effect/Queue";
 import * as RcMap from "effect/RcMap";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Schedule from "effect/Schedule";
 import * as Scope from "effect/Scope";
+import * as Stream from "effect/Stream";
 import * as Types from "effect/Types";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
@@ -512,6 +517,9 @@ function parseCodexSkillsListResponse(
     if (skill.scope) {
       parsedSkill.scope = skill.scope;
     }
+    if (skill.pluginId) {
+      parsedSkill.managed = "plugin";
+    }
     if (skill.interface?.displayName) {
       parsedSkill.displayName = skill.interface.displayName;
     }
@@ -653,6 +661,7 @@ export const withCodexAppServerClient = Effect.fn("withCodexAppServerClient")(fu
   readonly launchArgs?: string | undefined;
   readonly cwd: string;
   readonly environment?: NodeJS.ProcessEnv | undefined;
+  readonly onSkillsChanged?: Effect.Effect<void>;
 }) {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const environment = yield* codexProcessEnvironment(input);
@@ -692,6 +701,10 @@ export const withCodexAppServerClient = Effect.fn("withCodexAppServerClient")(fu
   const client = yield* Effect.service(CodexClient.CodexAppServerClient).pipe(
     Effect.provide(clientContext),
   );
+  if (input.onSkillsChanged !== undefined) {
+    const onSkillsChanged = input.onSkillsChanged;
+    yield* client.handleServerNotification("skills/changed", () => onSkillsChanged);
+  }
   const initialize = yield* client.request("initialize", buildCodexInitializeParams());
   yield* client.notify("initialized", undefined);
   return { client, initialize, pid: child.pid };
@@ -712,9 +725,13 @@ const codexProcessGroupIsBusy = Effect.fn("codexProcessGroupIsBusy")(
   Effect.orElseSucceed(() => false),
 );
 
-const stopCodexAfterStartupWork = (pid: number, processScope: Scope.Closeable) =>
+const waitForCodexStartupWork = (pid: number) =>
   codexProcessGroupIsBusy(pid).pipe(
     Effect.repeat({ schedule: Schedule.spaced("500 millis"), while: (busy) => busy }),
+  );
+
+const stopCodexAfterStartupWork = (pid: number, processScope: Scope.Closeable) =>
+  waitForCodexStartupWork(pid).pipe(
     Effect.timeoutOption(CODEX_STARTUP_WORK_GRACE),
     Effect.ensuring(Scope.close(processScope, Exit.void)),
   );
@@ -885,40 +902,39 @@ const probeCodexCliVersion = Effect.fn("probeCodexCliVersion")(
   ),
 );
 
-export const probeCodexSkillsForCwd = Effect.fn("probeCodexSkillsForCwd")(function* (input: {
-  readonly binaryPath: string;
-  readonly homePath?: string;
-  readonly launchArgs?: string;
-  readonly cwd: string;
-  readonly environment?: NodeJS.ProcessEnv;
-}) {
-  const { client } = yield* withCodexAppServerClient({
-    ...input,
-    environment: providerProbeEnvironment(input.environment ?? process.env),
-  });
-  const skillsResponse = yield* client.request("skills/list", { cwds: [input.cwd] });
-  return parseCodexSkillsListResponse(skillsResponse, input.cwd);
-});
-
 // Long enough for a burst of workspace switches; short because the helper holds the user's
 // binary open, and Windows refuses to overwrite or delete a running executable.
 const CODEX_SKILLS_HELPER_IDLE_TTL = "30 seconds";
 
 /** Reuses one app-server per launch identity; each read passes its cwd and rescans from disk. */
-export const makeCodexSkillsProbe = Effect.fn("makeCodexSkillsProbe")(function* () {
+export const makeCodexSkillsProbe = Effect.fn("makeCodexSkillsProbe")(function* (
+  withAccess?: ProviderAuthController["withAccess"],
+) {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const changes = yield* Queue.sliding<void, Cause.Done>(1);
+  yield* Effect.addFinalizer(() => Queue.end(changes));
   const helpers = yield* RcMap.make({
-    lookup: (launch: {
+    lookup: Effect.fn("CodexSkillsProbe.start")(function* (launch: {
       readonly binaryPath: string;
       readonly homePath?: string;
       readonly launchArgs?: string;
       readonly environment: NodeJS.ProcessEnv;
-    }) =>
-      withCodexAppServerClient({ ...launch, cwd: process.cwd() }).pipe(
-        Effect.map(({ client }) => client),
-      ),
+    }) {
+      const startedAt = yield* Clock.currentTimeMillis;
+      const cwd = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-codex-skill-probe-" });
+      const open = withCodexAppServerClient({
+        ...launch,
+        cwd,
+        onSkillsChanged: Queue.offer(changes, undefined).pipe(Effect.asVoid),
+      });
+      const { client, pid } = yield* withAccess ? withAccess(open) : open;
+      // Keep the helper alive when native startup outlasts the first catalog request.
+      yield* waitForCodexStartupWork(pid).pipe(Effect.timeoutOption("2 seconds"));
+      return { client, startedAt };
+    }),
     idleTimeToLive: CODEX_SKILLS_HELPER_IDLE_TTL,
   });
-  return Effect.fn("CodexSkillsProbe.probe")(function* (input: {
+  const read = Effect.fn("CodexSkillsProbe.read")(function* (input: {
     readonly binaryPath: string;
     readonly homePath?: string;
     readonly launchArgs?: string;
@@ -935,15 +951,22 @@ export const makeCodexSkillsProbe = Effect.fn("makeCodexSkillsProbe")(function* 
       (key) => !Equal.equals(key, launch),
     );
     yield* Effect.forEach(stale, (key) => RcMap.invalidate(helpers, key), { discard: true });
-    const skillsResponse = yield* RcMap.get(helpers, launch).pipe(
-      Effect.flatMap((client) => client.request("skills/list", { cwds: [cwd], forceReload: true })),
+    return yield* RcMap.get(helpers, launch).pipe(
+      Effect.flatMap(({ client, startedAt }) =>
+        client.request("skills/list", { cwds: [cwd], forceReload: true }).pipe(
+          Effect.map((response) => ({
+            skills: parseCodexSkillsListResponse(response, cwd),
+            startedAt,
+          })),
+        ),
+      ),
       Effect.scoped,
       // RcMap keeps a failed spawn, and a dead helper keeps failing; drop it so the retry respawns.
       Effect.onError(() => RcMap.invalidate(helpers, launch)),
       Effect.retry({ times: 1 }),
     );
-    return parseCodexSkillsListResponse(skillsResponse, cwd);
   });
+  return { read, changes: Stream.fromQueue(changes) };
 });
 
 const emptyCodexModelsFromSettings = (codexSettings: CodexSettings): ServerProvider["models"] =>

@@ -3,6 +3,7 @@ import { PullRequestUnavailableError, SourceControlProviderKind } from "@t3tools
 import { limitRecoveryCommand } from "./UsageLimitRecoveryWorker.ts";
 import { createOrchestrationV2TurnItemVisibility } from "@t3tools/shared/orchestrationV2Timeline";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import { T3_MCP_ACTIVE_PROMPTS_PATH } from "@t3tools/provider-core/server/mcpSession";
 import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -33,6 +34,7 @@ import {
   type PullRequestComment,
   PullRequestOperationError,
   type PullRequestWatchUntil,
+  type ServerProvider,
   ProviderDriverKind,
   ProviderInstanceId,
   ProviderSessionId,
@@ -56,6 +58,7 @@ import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as SqlClient from "effect/sql/SqlClient";
+import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 
 import { createAttachmentId } from "../attachmentStore.ts";
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
@@ -66,9 +69,12 @@ import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore
 import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as McpHttpServer from "../mcp/McpHttpServer.ts";
+import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as McpSessionRegistryTestkit from "../mcp/McpSessionRegistry.testkit.ts";
 import * as ModelManifest from "../provider/ModelManifest.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
@@ -14398,3 +14404,332 @@ it.layer(layerQueueResumeDisabledInstanceTest)(
     );
   },
 );
+
+it.layer(NodeServices.layer)("RuntimeLayer shared ActivePrompts service", (it) => {
+  it.effect(
+    "shares one ActivePrompts instance with ProjectService across the turn and MCP pull route",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-runtime-active-prompts-" });
+        const projectRoot = path.join(root, "repo");
+        const goneWorktree = path.join(root, "worktrees/gone");
+        yield* fs.makeDirectory(goneWorktree, { recursive: true });
+        const skillDir = path.join(projectRoot, ".agents/skills/worktree-rule");
+        yield* fs.makeDirectory(skillDir, { recursive: true });
+        const skillFile = path.join(skillDir, "SKILL.md");
+        yield* fs.writeFileString(skillFile, "Rule from project.");
+
+        const cursorInstanceId = ProviderInstanceId.make("cursor");
+        const startedTurn = yield* Deferred.make<ProviderAdapter.ProviderAdapterV2TurnInput>();
+        let listInstancesCalls = 0;
+        let providers: ReadonlyArray<ServerProvider> = [
+          {
+            instanceId: modelSelection.instanceId,
+            driver,
+            enabled: true,
+            installed: true,
+            version: null,
+            status: "ready" as const,
+            auth: { status: "authenticated" as const },
+            checkedAt: "1970-01-01T00:00:00.000Z",
+            models: [],
+            slashCommands: [],
+            skills: [],
+          },
+          {
+            instanceId: cursorInstanceId,
+            driver: ProviderDriverKind.make("cursor"),
+            enabled: true,
+            installed: true,
+            version: null,
+            status: "ready" as const,
+            auth: { status: "authenticated" as const },
+            checkedAt: "1970-01-01T00:00:00.000Z",
+            models: [],
+            slashCommands: [],
+            skills: [],
+            workspaceSnapshots: [],
+          },
+        ];
+
+        const sessionEvents = yield* PubSub.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        const turnAdapter = {
+          ...orchestrationAdapter,
+          openSession: (input: ProviderAdapter.ProviderAdapterV2OpenSessionInput) =>
+            Effect.gen(function* () {
+              const now = yield* DateTime.now;
+              return {
+                instanceId: modelSelection.instanceId,
+                driver,
+                providerSessionId: input.providerSessionId,
+                providerSession: {
+                  id: input.providerSessionId,
+                  driver,
+                  providerInstanceId: modelSelection.instanceId,
+                  status: "ready",
+                  cwd: input.runtimePolicy.cwd ?? goneWorktree,
+                  model: modelSelection.model,
+                  capabilities: CodexProviderCapabilitiesV2,
+                  extensionStatuses: [],
+                  createdAt: now,
+                  updatedAt: now,
+                  lastError: null,
+                },
+                events: Stream.fromPubSub(sessionEvents),
+                ensureThread: (ensureInput: ProviderAdapter.ProviderAdapterV2EnsureThreadInput) =>
+                  Effect.succeed({
+                    id: ProviderThreadId.make("provider-thread:active-prompts-shared"),
+                    driver,
+                    providerInstanceId: modelSelection.instanceId,
+                    providerSessionId: input.providerSessionId,
+                    appThreadId: ensureInput.threadId,
+                    ownerNodeId: null,
+                    nativeThreadRef: {
+                      driver,
+                      nativeId: "native-active-prompts-shared",
+                      strength: "strong",
+                    },
+                    nativeConversationHeadRef: null,
+                    status: "active",
+                    firstRunOrdinal: null,
+                    lastRunOrdinal: null,
+                    handoffIds: [],
+                    forkedFrom: null,
+                    pendingBackgroundTasks: [],
+                    contextUsage: null,
+                    nativeMetadata: null,
+                    goal: null,
+                    createdAt: now,
+                    updatedAt: now,
+                  }),
+                resumeThread: ({ providerThread }: { readonly providerThread: unknown }) =>
+                  Effect.succeed(providerThread),
+                startTurn: (turnInput: ProviderAdapter.ProviderAdapterV2TurnInput) =>
+                  Deferred.succeed(startedTurn, turnInput).pipe(Effect.asVoid),
+                interruptTurn: () => Effect.void,
+                steerTurn: () => Effect.void,
+                respondToRequest: () => Effect.void,
+                close: Effect.void,
+              } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime;
+            }),
+        } as ProviderAdapter.ProviderAdapterV2["Service"];
+
+        const turnInstance = {
+          ...providerInstance,
+          snapshot: {
+            getSnapshot: Effect.sync(() => providers[0]!),
+          } as unknown as ProviderInstance["snapshot"],
+          orchestrationAdapter: turnAdapter,
+          snapshotForCwd: () => Effect.die("not scanned directly"),
+        } satisfies ProviderInstance;
+        const cursorInstance = {
+          ...providerInstance,
+          instanceId: cursorInstanceId,
+          driverKind: ProviderDriverKind.make("cursor"),
+          continuationIdentity: {
+            driverKind: ProviderDriverKind.make("cursor"),
+            continuationKey: "cursor:test",
+          },
+          displayName: "Cursor test",
+          snapshotForCwd: () => Effect.die("not scanned directly"),
+        } satisfies ProviderInstance;
+
+        const scans: Array<{ id: string; cwd: string; scanCwd?: string }> = [];
+        const runtimeLayer = Layer.mergeAll(
+          RuntimeLayer.layer,
+          RuntimeLayer.layerActivePrompts,
+          RuntimeLayer.layerEventSink,
+          EffectOutbox.layer,
+          ProjectStore.layer,
+          ProjectionStore.layer,
+        ).pipe(
+          Layer.provide(
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.sync(() => providers),
+              refreshWorkspaceSnapshot: ({ instanceId: id, cwd, scanCwd }) =>
+                Effect.sync(() => {
+                  scans.push({ id, cwd, ...(scanCwd === undefined ? {} : { scanCwd }) });
+                  if (id === cursorInstanceId && scanCwd === projectRoot) {
+                    providers = providers.map((provider) =>
+                      provider.instanceId === cursorInstanceId
+                        ? ProviderRegistry.upsertProviderWorkspaceSnapshot(
+                            provider,
+                            cwd,
+                            {
+                              ...provider,
+                              skills: [
+                                {
+                                  name: "worktree-rule",
+                                  path: skillFile,
+                                  scope: "project",
+                                  enabled: true,
+                                },
+                              ],
+                            },
+                            scanCwd,
+                          )
+                        : provider,
+                    );
+                  }
+                  return providers;
+                }),
+            }),
+          ),
+          Layer.provide(
+            Layer.merge(
+              ModelManifest.layerTest,
+              Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, {
+                getInstance: (id) =>
+                  Effect.succeed(
+                    [turnInstance, cursorInstance].find((candidate) => candidate.instanceId === id),
+                  ),
+                listInstances: Effect.sync(() => {
+                  listInstancesCalls++;
+                  return [turnInstance, cursorInstance];
+                }),
+                listUnavailable: Effect.succeed([]),
+                streamChanges: Stream.empty,
+                subscribeChanges: Effect.never,
+              }),
+            ),
+          ),
+          Layer.provide(
+            Layer.mock(ProjectService.ProjectService)({
+              getById: () => Effect.succeedNone,
+              workspaceScanDirectory: (cwd) =>
+                Effect.succeed(cwd === goneWorktree ? projectRoot : cwd),
+            }),
+          ),
+          Layer.provide(McpSessionRegistryTestkit.layer),
+          Layer.provide(McpProviderSessions.layer),
+          Layer.provideMerge(SqlitePersistence.layerMemory),
+          Layer.provide(layerCheckpointStoreTest),
+          Layer.provide(layerServerConfig),
+          Layer.provide(ServerSettings.layerTest({ activePromptsEnabled: true })),
+          Layer.provide(layerGitWorkflowTest),
+          Layer.provide(layerPlatformTest),
+        );
+
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const pid = ProjectId.make("project:active-prompts-shared");
+          const tid = ThreadId.make("thread:active-prompts-shared");
+          const pullRoute = yield* HttpRouter.toHttpEffect(
+            McpHttpServer.layerActivePromptsRoute.pipe(
+              Layer.provide(ServerSettings.layerTest({ activePromptsEnabled: true })),
+              Layer.provide(
+                Layer.mock(McpSessionRegistry.McpSessionRegistry)({
+                  resolve: (token) =>
+                    Effect.succeed(
+                      token === "provider-test"
+                        ? {
+                            environmentId: EnvironmentId.make("environment:active-prompts-shared"),
+                            requestNamespace: "provider-session",
+                            thread: {
+                              threadId: tid,
+                              providerSessionId: "provider-session",
+                              providerInstanceId: modelSelection.instanceId,
+                            },
+                            client: undefined,
+                            capabilities: new Set(),
+                            issuedAt: 1,
+                          }
+                        : undefined,
+                    ),
+                }),
+              ),
+            ),
+          );
+          const pull = Effect.fn("SharedActivePromptsTest.pull")(function* () {
+            const request = HttpServerRequest.fromWeb(
+              new Request(`http://local.test/mcp${T3_MCP_ACTIVE_PROMPTS_PATH}`, {
+                headers: { authorization: "Bearer provider-test" },
+              }),
+            );
+            const response = yield* pullRoute.pipe(
+              Effect.provideService(HttpServerRequest.HttpServerRequest, request),
+            );
+            assert.equal(response.status, 200);
+            return yield* Effect.promise(() => HttpServerResponse.toWeb(response).json());
+          });
+          const now = yield* DateTime.now;
+          yield* seedProject({
+            projectId: pid,
+            title: "Shared ActivePrompts",
+            workspaceRoot: projectRoot,
+            defaultModelSelection: modelSelection,
+            createdAt: DateTime.formatIso(now),
+          });
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make(`${tid}:create`),
+            threadId: tid,
+            projectId: pid,
+            title: "Shared ActivePrompts",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: goneWorktree,
+          });
+          yield* orchestrator.dispatch({
+            type: "thread.active-prompts.set",
+            commandId: CommandId.make(`${tid}:pins`),
+            threadId: tid,
+            skillNames: ["worktree-rule", "nowhere"],
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make(`${tid}:message`),
+            threadId: tid,
+            messageId: MessageId.make(`${tid}:message`),
+            text: "Hello",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+          });
+          yield* worker.drain();
+          const outbox = yield* EffectOutbox.EffectOutboxV2;
+          const effects = yield* outbox.listByCommandId(CommandId.make(`${tid}:message`));
+          const polled = yield* Deferred.poll(startedTurn);
+          assert.isTrue(
+            Option.isSome(polled),
+            `expected startTurn to run; effects=${JSON.stringify(effects)}`,
+          );
+          const turnInput = yield* Deferred.await(startedTurn);
+          assert.include(turnInput.activePrompts ?? "", "Rule from project.");
+          assert.deepEqual(scans, [
+            { id: modelSelection.instanceId, cwd: goneWorktree, scanCwd: projectRoot },
+            { id: cursorInstanceId, cwd: goneWorktree, scanCwd: projectRoot },
+          ]);
+
+          // The first pull must use the turn's miss cache before any pull can seed its own.
+          yield* orchestrator.dispatch({
+            type: "thread.active-prompts.set",
+            commandId: CommandId.make(`${tid}:pins-nowhere`),
+            threadId: tid,
+            skillNames: ["nowhere"],
+          });
+          const listsBeforeMissingPull = listInstancesCalls;
+          assert.deepEqual(yield* pull(), { skills: [] });
+          assert.equal(listInstancesCalls, listsBeforeMissingPull);
+
+          yield* orchestrator.dispatch({
+            type: "thread.active-prompts.set",
+            commandId: CommandId.make(`${tid}:pins-worktree-rule`),
+            threadId: tid,
+            skillNames: ["worktree-rule"],
+          });
+          assert.deepEqual(yield* pull(), {
+            skills: [{ name: "worktree-rule", path: skillFile, body: "Rule from project." }],
+          });
+        }).pipe(Effect.provide(runtimeLayer));
+      }),
+  );
+});
