@@ -129,12 +129,6 @@ export interface ClaudeTurnObservations {
   readonly rootModels?: ReadonlySet<string>;
   // Ledger growth across every result this turn consumed, including steered segments.
   readonly ledger?: ClaudeLedgerUsage | undefined;
-  // Gateway message_start emits placeholder zeros; a zero-token non-local turn means no usage arrived.
-  readonly requirePositiveModelUsage?: boolean;
-  // Omit synthetic zero cacheCreationTokens on gateway routes whose upstream never reports cache writes.
-  readonly omitCacheCreation?: boolean;
-  // Omit reasoningTokens on gateway presets whose Messages wire does not carry them.
-  readonly omitReasoning?: boolean;
 }
 
 export function normalizeClaudeTurnTokenUsage(
@@ -150,37 +144,25 @@ export function normalizeClaudeTurnTokenUsage(
   earlierSegmentUsage: ReadonlyArray<unknown> = [],
   observed: ClaudeTurnObservations = {},
 ): TurnTokenUsage {
-  const isLocalCommand =
-    typeof result?.local_command === "string" && result.local_command.length > 0;
   const observedFields = {
     ...(observed.rootModels !== undefined && observed.rootModels.size > 0
       ? { models: [...observed.rootModels] }
       : {}),
-    ...(isLocalCommand ? { localCommand: true } : {}),
+    ...(typeof result?.local_command === "string" && result.local_command.length > 0
+      ? { localCommand: true }
+      : {}),
   };
   const finalUsage = result?.usage as Record<string, unknown> | undefined;
   const usage = withEarlierSegmentUsage(finalUsage ?? {}, earlierSegmentUsage);
   const uncachedInputTokens = finiteNonNegativeInteger(usage.input_tokens);
   const cachedInputTokens = finiteNonNegativeInteger(usage.cache_read_input_tokens);
-  const rawCacheCreationTokens = finiteNonNegativeInteger(usage.cache_creation_input_tokens);
-  const cacheCreationTokens =
-    observed.omitCacheCreation === true &&
-    (rawCacheCreationTokens === undefined || rawCacheCreationTokens === 0)
-      ? undefined
-      : rawCacheCreationTokens;
+  const cacheCreationTokens = finiteNonNegativeInteger(usage.cache_creation_input_tokens);
   const rawOutputTokens = finiteNonNegativeInteger(usage.output_tokens);
   const outputDetails = usage.output_tokens_details as Record<string, unknown> | undefined;
-  const thinkingTokens =
-    observed.omitReasoning === true
-      ? undefined
-      : finiteNonNegativeInteger(outputDetails?.thinking_tokens);
+  const thinkingTokens = finiteNonNegativeInteger(outputDetails?.thinking_tokens);
   const cachedInputContribution = usage.cache_read_input_tokens == null ? 0 : cachedInputTokens;
   const cacheCreationContribution =
-    usage.cache_creation_input_tokens == null
-      ? 0
-      : rawCacheCreationTokens === undefined
-        ? undefined
-        : (cacheCreationTokens ?? 0);
+    usage.cache_creation_input_tokens == null ? 0 : cacheCreationTokens;
   const inputTokens =
     uncachedInputTokens !== undefined &&
     cachedInputContribution !== undefined &&
@@ -199,12 +181,7 @@ export function normalizeClaudeTurnTokenUsage(
       (rawOutputTokens ?? 0) >
     0;
 
-  if (
-    !hasKnownUsage ||
-    (!hasPositiveUsage &&
-      (result?.subtype !== "success" ||
-        (observed.requirePositiveModelUsage === true && !isLocalCommand)))
-  ) {
+  if (!hasKnownUsage || (result?.subtype !== "success" && !hasPositiveUsage)) {
     return {
       usageStatus: "unavailable",
       usageScope: "main_agent",
@@ -260,5 +237,101 @@ export function normalizeClaudeTurnTokenUsage(
     usageStatus: "partial",
     ...(inputTokens !== undefined ? { inputTokens } : {}),
     ...(rawOutputTokens !== undefined ? { outputTokens: rawOutputTokens } : {}),
+  };
+}
+
+export interface ClaudeUsageSegment {
+  readonly usage: unknown;
+  readonly num_turns: number;
+}
+
+function sumGatewayCounter(
+  segments: ReadonlyArray<ClaudeUsageSegment | undefined>,
+  field: (typeof BILLED_USAGE_FIELDS)[number],
+) {
+  let value: number | undefined;
+  let measured = 0;
+  for (const segment of segments) {
+    const usage = segment?.usage as Record<string, unknown> | undefined;
+    const count = usage?.[field];
+    // The SDK uses zero for missing observations, including the message_start placeholder.
+    if (typeof count !== "number" || !Number.isSafeInteger(count) || count <= 0) continue;
+    value = (value ?? 0) + count;
+    measured++;
+  }
+  return { value, complete: measured === segments.length };
+}
+
+export function normalizeClaudeGatewayTurnTokenUsage(input: {
+  readonly result:
+    | (ClaudeUsageSegment & {
+        readonly subtype: SDKResultMessage["subtype"];
+        readonly local_command?: unknown;
+      })
+    | undefined;
+  readonly earlierSegments: ReadonlyArray<ClaudeUsageSegment>;
+  readonly rootModels?: ReadonlySet<string>;
+  readonly ledger?: ClaudeLedgerUsage | undefined;
+  readonly omitCacheCreation?: boolean;
+  readonly hasSubagents: boolean;
+  readonly status: RuntimeTurnState;
+}): TurnTokenUsage {
+  const segments = [...input.earlierSegments, input.result];
+  const uncached = sumGatewayCounter(segments, "input_tokens");
+  const cached = sumGatewayCounter(segments, "cache_read_input_tokens");
+  const written = input.omitCacheCreation
+    ? undefined
+    : sumGatewayCounter(segments, "cache_creation_input_tokens");
+  const output = sumGatewayCounter(segments, "output_tokens");
+  const inputTokens =
+    uncached.value === undefined && cached.value === undefined && written?.value === undefined
+      ? undefined
+      : (uncached.value ?? 0) + (cached.value ?? 0) + (written?.value ?? 0);
+  const common = {
+    ...(input.rootModels?.size ? { models: [...input.rootModels] } : {}),
+    ...(typeof input.result?.local_command === "string" && input.result.local_command.length > 0
+      ? { localCommand: true }
+      : {}),
+    usageScope: "main_agent",
+    hasSubagents: input.hasSubagents,
+    ...(cached.value === undefined ? {} : { cachedInputTokens: cached.value }),
+    ...(written?.value === undefined ? {} : { cacheCreationTokens: written.value }),
+  } as const;
+  if (inputTokens === undefined && output.value === undefined) {
+    return { ...common, usageStatus: "unavailable" };
+  }
+  if (
+    input.status === "completed" &&
+    input.result?.subtype === "success" &&
+    segments.every((segment) => segment?.num_turns === 1) &&
+    uncached.complete &&
+    output.complete &&
+    (cached.value === undefined || cached.complete) &&
+    (written?.value === undefined || written.complete) &&
+    inputTokens !== undefined &&
+    output.value !== undefined
+  ) {
+    const otherUsage =
+      input.ledger !== undefined &&
+      input.ledger.inputTokens >= inputTokens &&
+      input.ledger.outputTokens >= output.value
+        ? {
+            inputTokens: input.ledger.inputTokens - inputTokens,
+            outputTokens: input.ledger.outputTokens - output.value,
+          }
+        : undefined;
+    return {
+      ...common,
+      usageStatus: "complete",
+      inputTokens,
+      outputTokens: output.value,
+      ...(otherUsage === undefined ? {} : { otherUsage }),
+    };
+  }
+  return {
+    ...common,
+    usageStatus: "partial",
+    ...(inputTokens === undefined ? {} : { inputTokens }),
+    ...(output.value === undefined ? {} : { outputTokens: output.value }),
   };
 }

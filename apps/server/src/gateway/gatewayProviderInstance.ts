@@ -326,15 +326,12 @@ export const create = Effect.fn("GatewayProviderInstance.create")(function* (
           { ...adapterInput, config: codexBase },
           {
             models: Effect.succeed(models),
-            turnTokenUsagePolicy: {
-              omitCacheCreation: true,
-              omitInferredZeroDetails: true,
+            gatewayTurnUsage: {
               omitReasoningForModel: (model) => {
                 if (model === undefined) return false;
                 const route = findGatewayRoute(preset, model);
                 return Result.isSuccess(route) && route.success.wire !== "chat-completions";
               },
-              defaultUsageSpeed: "standard",
             },
             resolveRuntime: Effect.gen(function* () {
               const catalogPath = path.join(homePath, "model-catalog.json");
@@ -492,7 +489,6 @@ export const create = Effect.fn("GatewayProviderInstance.create")(function* (
               pinTierModelsToSelected: true,
               suppressProviderReportedCost: true,
               gatewayTurnUsage: {
-                omitReasoning: true,
                 omitCacheCreationForModel: (model) => {
                   if (model === undefined) return false;
                   const route = findGatewayRoute(preset, model);

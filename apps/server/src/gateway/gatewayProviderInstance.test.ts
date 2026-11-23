@@ -1604,36 +1604,21 @@ it.live(
             },
           });
           const terminal = Option.getOrThrow(yield* Fiber.join(terminalFiber));
-          expect(terminal.usageSpeed).toBe("standard");
+          expect(terminal.usageSpeed).toBeUndefined();
+          expect(terminal.requestTokenUsage).toBeUndefined();
           expect(terminal.providerTurn.cost).toBeUndefined();
           if (item.label === "glm-messages-tool-loop") {
             expect(terminal.providerTurn.turnTokenUsage).toEqual({
-              usageStatus: "complete",
+              usageStatus: "partial",
               usageScope: "main_agent",
               hasSubagents: false,
               inputTokens: 280,
               cachedInputTokens: 110,
               outputTokens: 60,
             });
-            expect(terminal.requestTokenUsage).toEqual([
-              {
-                uncachedInputTokens: 90,
-                cachedInputTokens: 30,
-                cacheCreationTokens: 0,
-                outputTokens: 30,
-                reasoningTokens: 0,
-              },
-              {
-                uncachedInputTokens: 80,
-                cachedInputTokens: 80,
-                cacheCreationTokens: 0,
-                outputTokens: 30,
-                reasoningTokens: 0,
-              },
-            ]);
           } else {
             expect(terminal.providerTurn.turnTokenUsage).toEqual({
-              usageStatus: "complete",
+              usageStatus: "partial",
               usageScope: "main_agent",
               hasSubagents: false,
               inputTokens: 100,

@@ -24,7 +24,7 @@ import {
   getCodexTurnAccumulator,
   accumulateCodexTurnTokenUsage,
   completeCodexTurnTokenUsage,
-  type CodexTurnTokenUsagePolicy,
+  type CodexGatewayTurnUsagePolicy,
   type CodexTurnTokenUsageState,
 } from "../../provider/CodexTurnTokenUsage.ts";
 import type { ManagedServerProvider } from "@t3tools/provider-core/server/snapshot";
@@ -2023,7 +2023,7 @@ export const createCodexAdapterV2 = Effect.fn("CodexAdapterV2.createCodexAdapter
     | "compatibility"
     | "models"
     | "inventoryIdentity"
-    | "turnTokenUsagePolicy"
+    | "gatewayTurnUsage"
   > = {},
 ) {
   const clientFactory = yield* CodexAppServerClientFactory;
@@ -2101,7 +2101,7 @@ export interface CodexAdapterV2Options {
   };
   /** Omitting this reports a command the user stopped as one that finished by itself. */
   readonly watchCommandStops?: PortScanner.PortDiscovery["Service"]["watchAgentCommandStops"];
-  readonly turnTokenUsagePolicy?: CodexTurnTokenUsagePolicy;
+  readonly gatewayTurnUsage?: CodexGatewayTurnUsagePolicy;
 }
 
 export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
@@ -2399,7 +2399,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         const usageStateForThread = (nativeThreadId: string) => {
           let state = turnTokenUsageByThread.get(nativeThreadId);
           if (!state) {
-            state = makeCodexTurnTokenUsageState(adapterOptions.turnTokenUsagePolicy);
+            state = makeCodexTurnTokenUsageState(adapterOptions.gatewayTurnUsage);
             turnTokenUsageByThread.set(nativeThreadId, state);
           }
           return state;
@@ -7189,10 +7189,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 type: "provider_turn.updated",
                 driver: CODEX_PROVIDER,
                 threadId: input.context.projectionThreadId,
-                usageSpeed:
-                  usage?.usageSpeed ??
-                  adapterOptions.turnTokenUsagePolicy?.defaultUsageSpeed ??
-                  null,
+                ...(adapterOptions.gatewayTurnUsage === undefined
+                  ? { usageSpeed: usage?.usageSpeed ?? null }
+                  : {}),
                 ...(input.status === "completed" &&
                 requests !== undefined &&
                 requests !== null &&

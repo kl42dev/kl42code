@@ -65,7 +65,9 @@ If recent work is missing or a new model shows no cost, refresh to rescan sessio
 update model pricing.
 
 For Kimi and GLM coding-plan presets, open the thread's **Agent** panel to see observed token
-usage. The available breakdowns depend on the provider and model. Coding plans are subscriptions.
+usage. The available breakdowns depend on the provider and model. A partial reading shows the
+tokens T3 could measure when some responses or counters are missing or their coverage is uncertain.
+Coding plans are subscriptions.
 Preset turns contribute tokens to the thread totals and have no per-turn price. Billing and
 remaining quotas are available from the subscription provider. The global **Usage** overview
 covers regular provider history.
