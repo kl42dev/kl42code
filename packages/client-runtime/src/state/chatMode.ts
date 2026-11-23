@@ -317,6 +317,18 @@ export function chatDestinationUnavailableTitle(
   }
 }
 
+export function chatDestinationNoAlternativeDescription(
+  resolution: Exclude<PrimaryChatEnvironmentResolution, { status: "ready" }>,
+  resolve: MFunctionType = mFallback,
+): string {
+  if (resolution.status === "none") {
+    return resolve(
+      msg("Connect an environment with Offer Chat enabled in Settings to start a chat."),
+    );
+  }
+  return resolve(msg("No other environment offering Chat is connected."));
+}
+
 export interface ChatThreadClassificationContext {
   readonly projectByKey: ReadonlyMap<
     string,

@@ -1,4 +1,5 @@
 import {
+  chatDestinationNoAlternativeDescription,
   chatDestinationUnavailableTitle,
   unavailableSavedPrimaryChatEnvironment,
   type ChatEnvironmentCandidate,
@@ -24,7 +25,7 @@ export function formatMobileChatEmptyDetail(
     });
   }
   if (resolution.status === "none") {
-    return gt("Connect an environment with Offer Chat enabled in Settings to start a chat.");
+    return chatDestinationNoAlternativeDescription(resolution, messages);
   }
   return chatDestinationUnavailableTitle(resolution, messages);
 }

@@ -3,6 +3,7 @@ import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentConnectionPhase } from "@t3tools/client-runtime/connection";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import {
+  chatDestinationNoAlternativeDescription,
   chatDestinationUnavailableTitle,
   createLastKnownOfferChatByEnvironmentAtom,
   isDraftInSidebarMode,
@@ -326,12 +327,7 @@ export function startMobileThread(
     }
 
     const title = chatDestinationUnavailableTitle(resolution, m);
-    if (resolution.status === "none") {
-      Dialog.alert(
-        title,
-        m(msg("Connect an environment with Offer Chat enabled in Settings to start a chat.")),
-      );
-    } else if (resolution.alternatives.length > 0) {
+    if (resolution.alternatives.length > 0) {
       Dialog.choose({
         title,
         message: m(msg("Choose another connected environment to start a chat.")),
@@ -343,7 +339,7 @@ export function startMobileThread(
         cancelText: m(msg("Cancel")),
       });
     } else {
-      Dialog.alert(title, m(msg("No other environment offering Chat is connected.")));
+      Dialog.alert(title, chatDestinationNoAlternativeDescription(resolution, m));
     }
   };
 

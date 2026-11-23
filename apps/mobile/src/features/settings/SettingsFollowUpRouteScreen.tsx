@@ -65,11 +65,8 @@ export function SettingsFollowUpRouteScreen() {
   const selectedBehavior = AsyncResult.isSuccess(preferencesResult)
     ? (preferencesResult.value.followUpBehavior ?? DEFAULT_FOLLOW_UP_BEHAVIOR)
     : null;
-  const autoPrimaryLabel =
-    chatEnvironments.resolution.status !== "none" && !chatEnvironments.resolution.isExplicit
-      ? chatEnvironments.resolution.primary.label
-      : null;
   const resolution = chatEnvironments.resolution;
+  const autoPrimaryLabel = resolution.isExplicit ? null : (resolution.primary?.label ?? null);
   const unavailableSavedPrimary = unavailableSavedPrimaryChatEnvironment(
     resolution,
     chatEnvironments.selectable,

@@ -1,6 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import { useLayoutEffect, useSyncExternalStore } from "react";
 import {
+  chatDestinationNoAlternativeDescription,
   chatDestinationUnavailableTitle,
   createLastKnownOfferChatByEnvironmentAtom,
   nextSidebarRouteSyncDecision,
@@ -13,7 +14,6 @@ import {
   type SidebarRouteSyncState,
 } from "@t3tools/client-runtime/state/chat-mode";
 import type { EnvironmentId, SidebarMode } from "@t3tools/contracts";
-import { msg } from "gt-react";
 import { openCommandPalette } from "../commandPaletteBus";
 
 import { stackedThreadToast, toastManager } from "~/components/ui/toast";
@@ -252,10 +252,7 @@ export function promptForWebChatDestination(resolution: UnavailableWebChatDestin
     stackedThreadToast({
       type: "warning",
       title: chatDestinationUnavailableTitle(resolution, m),
-      description:
-        resolution.status === "none"
-          ? m(msg("Connect an environment with Offer Chat enabled in Settings to start a chat."))
-          : m(msg("No other environment offering Chat is connected.")),
+      description: chatDestinationNoAlternativeDescription(resolution, m),
     }),
   );
 }
