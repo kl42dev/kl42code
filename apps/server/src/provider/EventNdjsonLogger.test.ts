@@ -417,15 +417,37 @@ it.layer(NodeServices.layer)("EventNdjsonLogger", (it) => {
         const responseGeneratedCanary = "iVBORw0KGgoRESPGENCANARY11==";
         const museCanary = "iVBORw0KGgoMUSECANARY223344==";
         const cursorGeneratedCanary = "iVBORw0KGgoCURSORCANARY5566==";
+        const svgDeclCanary = "SVGDECLCANARY998877";
+        const unclosedSvgCanary = "UNCLOSEDSVGCANARY6655";
+        const doubleJsonCanary = "iVBORw0KGgoDOUBLEJSONCANARY==";
+        const keyCanary = "iVBORw0KGgoKEYURLCANARY4433==";
+        const toJsonCanary = "iVBORw0KGgoTOJSONCANARY2211==";
+        const protoToJsonCanary = "iVBORw0KGgoPROTOTYPECANARY==";
         const opaqueCanary = "OPAQUEMEDIACANARY7890";
         const malformedJsonCanary = "MALFORMEDJSONCANARY1122";
         const deepCanary = "iVBORw0KGgoOVERDEPTHCANARY3344==";
         const rawBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+        let toJsonCalls = 0;
+        const customSerialized = {
+          toJSON() {
+            toJsonCalls += 1;
+            return { type: "image", mimeType: "image/png", data: toJsonCanary };
+          },
+        };
+        const prototypeSerialized = Object.create({
+          toJSON() {
+            return { type: "image", mimeType: "image/webp", data: protoToJsonCanary };
+          },
+        }) as Record<string, unknown>;
+        const prettyOrdinaryJson = '{\n  "note": "mentions image docs",\n  "ok": true\n}';
+        const quotedOrdinaryText = '"See image/png docs"';
 
         const preSinkEvent = {
           method: "turn/start",
           params: {
             text: "inspect screenshot",
+            prettyOrdinaryJson,
+            quotedOrdinaryText,
             direct: { type: "image", mimeType: "image/png", data: directCanary },
             claude: {
               type: "image",
@@ -462,6 +484,16 @@ it.layer(NodeServices.layer)("EventNdjsonLogger", (it) => {
                 },
               },
             },
+            embeddedSvg: `Renderer returned data:image/svg+xml;charset=utf-8,<?xml version="1.0"?><svg><text>${svgDeclCanary}</text></svg>`,
+            unclosedSvg: `Truncated data:image/svg+xml,<?xml version="1.0"?><svg><text>${unclosedSvgCanary}`,
+            doubleEncodedJson: JSON.stringify(
+              JSON.stringify({
+                content: [{ type: "image", mimeType: "image/png", data: doubleJsonCanary }],
+              }),
+            ),
+            urlKeyed: { [`data:image/png;base64,${keyCanary}`]: "thumbnail" },
+            customSerialized,
+            prototypeSerialized,
             embeddedJson: JSON.stringify({
               status: "ok",
               block: { type: "image", mimeType: "image/webp", data: jsonCanary },
@@ -471,7 +503,10 @@ it.layer(NodeServices.layer)("EventNdjsonLogger", (it) => {
           },
         };
         const bounded = boundProviderEventForLogging(preSinkEvent);
+        const callsAfterBound = toJsonCalls;
         const boundedJson = encodeUnknownJson(bounded);
+        assert.equal(toJsonCalls, callsAfterBound);
+        assert.equal(callsAfterBound, 1);
         assert.notInclude(boundedJson, directCanary);
         assert.notInclude(boundedJson, claudeCanary);
         assert.notInclude(boundedJson, jsonCanary);
@@ -479,7 +514,32 @@ it.layer(NodeServices.layer)("EventNdjsonLogger", (it) => {
         assert.notInclude(boundedJson, responseGeneratedCanary);
         assert.notInclude(boundedJson, museCanary);
         assert.notInclude(boundedJson, cursorGeneratedCanary);
+        assert.notInclude(boundedJson, svgDeclCanary);
+        assert.notInclude(boundedJson, unclosedSvgCanary);
+        assert.notInclude(boundedJson, doubleJsonCanary);
+        assert.notInclude(boundedJson, keyCanary);
+        assert.notInclude(boundedJson, toJsonCanary);
+        assert.notInclude(boundedJson, protoToJsonCanary);
         assert.nestedPropertyVal(bounded, "params.text", "inspect screenshot");
+        assert.nestedPropertyVal(bounded, "params.prettyOrdinaryJson", prettyOrdinaryJson);
+        assert.nestedPropertyVal(bounded, "params.quotedOrdinaryText", quotedOrdinaryText);
+        assert.include(
+          String((bounded as { params: { embeddedSvg?: unknown } }).params.embeddedSvg),
+          "Renderer returned [omittedMedia mimeType=image/svg+xml",
+        );
+        assert.deepEqual((bounded as { params: { unclosedSvg?: unknown } }).params.unclosedSvg, {
+          omittedMedia: true,
+        });
+        assert.deepEqual(
+          Object.values(
+            (bounded as { params: { urlKeyed: Record<string, unknown> } }).params.urlKeyed,
+          ),
+          ["thumbnail"],
+        );
+        assert.nestedPropertyVal(bounded, "params.customSerialized.omittedMedia", true);
+        assert.nestedPropertyVal(bounded, "params.customSerialized.mimeType", "image/png");
+        assert.nestedPropertyVal(bounded, "params.prototypeSerialized.omittedMedia", true);
+        assert.nestedPropertyVal(bounded, "params.prototypeSerialized.mimeType", "image/webp");
         assert.nestedPropertyVal(bounded, "params.direct.omittedMedia", true);
         assert.nestedPropertyVal(bounded, "params.direct.mimeType", "image/png");
         assert.isNumber(
