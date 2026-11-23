@@ -1,6 +1,7 @@
 import { assert, describe, it } from "@effect/vitest";
 
 import {
+  T3_CODE_BROWSER_TOOL_INSTRUCTIONS,
   T3_CODE_DEVICE_TOOL_INSTRUCTIONS,
   T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH,
   T3_CODE_ORCHESTRATION_INSTRUCTIONS,
@@ -84,7 +85,12 @@ describe("T3 device instructions", () => {
   });
 
   it("reach ACP agents again when device access changes mid-thread", () => {
-    const state = { interactionMode: "default", hasT3Mcp: true, hasDeviceTools: false } as const;
+    const state = {
+      interactionMode: "default",
+      hasT3Mcp: true,
+      hasBrowserTools: true,
+      hasDeviceTools: false,
+    } as const;
     const withDevices = t3AcpPromptWithInstructions({
       prompt: "Check the login screen.",
       state: { ...state, hasDeviceTools: true },
@@ -107,6 +113,41 @@ describe("T3 device instructions", () => {
       "Go.",
     );
   });
+});
+
+it("refreshes ACP prompt instructions when browser access changes mid-thread", () => {
+  const prompt = "Check the login screen.";
+  const browserOff = {
+    interactionMode: "default",
+    hasT3Mcp: true,
+    hasBrowserTools: false,
+    hasDeviceTools: true,
+  } as const;
+  const browserOn = { ...browserOff, hasBrowserTools: true };
+  const withoutBrowser = t3AcpPromptWithInstructions({ prompt, state: browserOff });
+  const withBrowser = t3AcpPromptWithInstructions({ prompt, state: browserOn });
+  const browserInstructions = T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim();
+
+  assert.notInclude(withoutBrowser, "## T3 Code browser");
+  assert.include(withBrowser, browserInstructions);
+  assert.equal(
+    withBrowser,
+    withoutBrowser.replace(
+      "\n\n## T3 Code devices\n",
+      `\n\n${browserInstructions}\n\n## T3 Code devices\n`,
+    ),
+  );
+  assert.equal(
+    t3AcpPromptWithInstructions({ prompt, state: browserOn, previousState: browserOff }),
+    withBrowser,
+  );
+  assert.equal(
+    t3AcpPromptWithInstructions({ prompt, state: browserOff, previousState: browserOn }),
+    withoutBrowser,
+  );
+  for (const state of [browserOff, browserOn]) {
+    assert.equal(t3AcpPromptWithInstructions({ prompt, state, previousState: state }), prompt);
+  }
 });
 
 it("only names linked environment tools when enabled", () => {

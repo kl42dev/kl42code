@@ -84,6 +84,7 @@ Investigate with read-only actions and do not edit files or otherwise execute th
 export interface T3AcpInstructionState {
   readonly interactionMode: ProviderInteractionMode;
   readonly hasT3Mcp: boolean;
+  readonly hasBrowserTools: boolean;
   readonly hasDeviceTools: boolean;
   readonly linkedEnvironmentsEnabled?: boolean;
   /** Labs Active prompts block; resent with the rest whenever it changes. */
@@ -101,6 +102,7 @@ export function t3AcpPromptWithInstructions(input: {
   if (
     input.previousState?.interactionMode === input.state.interactionMode &&
     input.previousState.hasT3Mcp === input.state.hasT3Mcp &&
+    input.previousState.hasBrowserTools === input.state.hasBrowserTools &&
     input.previousState.hasDeviceTools === input.state.hasDeviceTools &&
     input.previousState.linkedEnvironmentsEnabled === input.state.linkedEnvironmentsEnabled &&
     input.previousState.activePrompts === input.state.activePrompts
@@ -113,7 +115,7 @@ export function t3AcpPromptWithInstructions(input: {
       : T3_CODE_ACP_DEFAULT_MODE_INSTRUCTIONS,
     ...(input.state.hasT3Mcp
       ? [
-          T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim(),
+          ...(input.state.hasBrowserTools ? [T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim()] : []),
           ...(input.state.hasDeviceTools ? [T3_CODE_DEVICE_TOOL_INSTRUCTIONS] : []),
           t3OrchestrationInstructions(input.state.linkedEnvironmentsEnabled).trim(),
           T3_CODE_ACP_MCP_FALLBACK_INSTRUCTIONS,
