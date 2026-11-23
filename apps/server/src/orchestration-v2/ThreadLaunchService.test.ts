@@ -1916,6 +1916,7 @@ it.effect.each(["fails", "is interrupted"] as const)(
     Effect.gen(function* () {
       const fetchEntered = yield* Deferred.make<void>();
       const allowFetch = yield* Deferred.make<void>();
+      const diagnostic = 'Git could not reach the remote. Example: "data:image/png;base64,QVBQ"';
       let fetchFailures = 1;
       const harness = makeHarness({
         fetchWorktreeBaseCommit: () =>
@@ -1929,7 +1930,7 @@ it.effect.each(["fails", "is interrupted"] as const)(
                       operation: "GitVcsDriver.fetchRemote",
                       command: "git",
                       cwd: project.workspaceRoot,
-                      detail: "Git could not reach the remote.",
+                      detail: diagnostic,
                       exitCode: 128,
                     }),
                   ),
@@ -1983,6 +1984,20 @@ it.effect.each(["fails", "is interrupted"] as const)(
         assert.equal(projection.thread.worktreePath, null);
 
         if (ending === "fails") {
+          const command = projection.turnItems.find(
+            (item) =>
+              item.type === "command_execution" && item.title === "Workspace preparation failed",
+          );
+          const error = projection.turnItems.find(
+            (item) => item.type === "error" && item.title === "Workspace preparation failed",
+          );
+          assert.isTrue(
+            command?.type === "command_execution" && command.output?.includes(diagnostic),
+          );
+          assert.equal(
+            error?.type === "error" ? error.failure.message : null,
+            command?.type === "command_execution" ? command.output : null,
+          );
           yield* launches.retryPreparation({
             commandId: CommandId.make("command:launch:queued-setup-retry"),
             threadId: launched.threadId,

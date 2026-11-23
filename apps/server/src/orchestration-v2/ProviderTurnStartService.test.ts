@@ -3433,15 +3433,28 @@ effectIt.effect(
   "scrubs inline image data URLs from start failures, native fork fallback notices, and persisted provider sessions",
   () =>
     Effect.gen(function* () {
+      const localDetail = 'Local startup check quoted "data:image/png;base64,TE9DQUw="';
+      const localFailureHarness = makeLocalCommandHarness({
+        text: "hello",
+        openFailure: new Error(localDetail),
+      });
+      yield* localFailureHarness.start;
+      expect(localFailureHarness.projection().turnItems).toMatchObject([
+        { type: "error", failure: { message: localDetail } },
+      ]);
+
       const openFailureHarness = makeLocalCommandHarness({
         text: "hello",
-        openFailure: new Error("Open failed: data:image/png;base64,T1BFTkZBSUw="),
+        openFailure: new ProviderAdapter.ProviderAdapterProtocolError({
+          driver: ProviderDriverKind.make("codex"),
+          detail: "Open failed: data:image/png;base64,T1BFTkZBSUw=",
+        }),
       });
       yield* openFailureHarness.start;
       expect(openFailureHarness.projection().turnItems).toMatchObject([
         {
           type: "error",
-          failure: { message: "Open failed: [image omitted]" },
+          failure: { message: "codex provider protocol error: Open failed: [image omitted]." },
         },
       ]);
 

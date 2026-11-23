@@ -57,6 +57,7 @@ import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter"
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import type { ServerProvider } from "@t3tools/contracts";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
+import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import {
   makeProviderEventRoutingState,
   type ProviderEventRouteIdentity,
@@ -173,6 +174,31 @@ const modelSelection = {
 } satisfies ModelSelection;
 const CODEX_DRIVER = ProviderDriverKind.make("codex");
 const isProviderEvent = Schema.is(ProviderAdapter.ProviderAdapterV2Event);
+
+it("accounts for media handling on every adapter event kind", () => {
+  const decisions = {
+    "app_thread.created": "app metadata",
+    "background_work.updated": "transient status",
+    "command_output.delta": "transient output",
+    "message.updated": "conversation and attachment references",
+    "node.updated": "execution metadata",
+    "plan.updated": "plan prose",
+    "prompt_suggestion.updated": "transient conversation",
+    "provider_session.updated": "scrub provider diagnostics and status text",
+    "provider_thread.updated": "native identifiers and thread metadata",
+    "provider_turn.updated": "native identifiers and turn metadata",
+    "runtime_request.updated": "scrub the provider reason, keep the submitted response",
+    "steer.updated": "keep the recorded user message on status change",
+    "subagent.updated": "conversation and native metadata",
+    "turn_item.updated": "scrub provider tool content and display fields by producer",
+    "turn.terminal": "scrub provider failure or stop reason",
+  } satisfies Record<ProviderAdapter.ProviderAdapterV2Event["type"], string>;
+
+  const kinds = ProviderAdapter.ProviderAdapterV2Event.members.map(
+    ({ fields }) => fields.type.literal,
+  );
+  assert.sameMembers([...new Set(kinds)], Object.keys(decisions));
+});
 
 function threadCreatedEvent(
   now: DateTime.Utc,
@@ -1678,6 +1704,8 @@ layer("ProviderEventIngestorV2", (it) => {
       const screenshotBase64 = Buffer.alloc(20_000, 9).toString("base64");
       const commandBase64 = "Y29tbWFuZA==";
       const requestBase64 = "cmVxdWVzdA==";
+      const sessionError = "Provider session data:image/png;base64,U0VTU0lPTg==";
+      const sessionStatus = "Provider status data:image/png;base64,U1RBVFVT";
       const noticeTitleBase64 = "UElfVElUTEU=";
       const approvalOptionBase64 = "T1BU";
       const userInputAnswerBase64 = "QU5TV0VS==";
@@ -1866,6 +1894,23 @@ layer("ProviderEventIngestorV2", (it) => {
         yield* ingest({ type: "turn_item.updated", driver: CODEX_DRIVER, turnItem });
       }
       yield* ingest({
+        type: "provider_session.updated",
+        driver: CODEX_DRIVER,
+        providerSession: {
+          id: providerSessionId,
+          driver: CODEX_DRIVER,
+          providerInstanceId: modelSelection.instanceId,
+          status: "ready",
+          cwd: "/tmp",
+          model: modelSelection.model,
+          capabilities: CodexProviderCapabilitiesV2,
+          createdAt: now,
+          updatedAt: now,
+          lastError: sessionError,
+          extensionStatuses: [{ key: "scope", text: sessionStatus }],
+        },
+      });
+      yield* ingest({
         type: "runtime_request.updated",
         driver: CODEX_DRIVER,
         runtimeRequest: request,
@@ -1873,6 +1918,13 @@ layer("ProviderEventIngestorV2", (it) => {
 
       const storedEvents = yield* eventStore.read({ threadId }).pipe(Stream.runCollect);
       const storedJson = JSON.stringify(Array.from(storedEvents, (stored) => stored.event));
+      const sessionEvent = Array.from(storedEvents, ({ event }) => event).find(
+        (event) => event.type === "provider-session.updated",
+      );
+      assert.include(sessionEvent?.payload, { lastError: "Provider session [image omitted]" });
+      assert.deepEqual(sessionEvent?.payload.extensionStatuses, [
+        { key: "scope", text: "Provider status [image omitted]" },
+      ]);
       const getItem = (itemId: TurnItemId) => projectionStore.getTurnItem({ threadId, itemId });
       const projectedRead = yield* getItem(read.id);
       const projectedScreenshot = yield* getItem(screenshot.id);

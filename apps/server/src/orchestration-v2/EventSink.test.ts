@@ -117,7 +117,7 @@ it.effect("rejects a planned fork whose source was deleted before it committed",
   }).pipe(Effect.provide(layer)),
 );
 
-it.effect("scrubs direct-written provider session and error events while keeping user prose", () =>
+it.effect("persists caller-normalized session and error events and user prose verbatim", () =>
   Effect.gen(function* () {
     const sink = yield* EventSink.EventSinkV2;
     const eventStore = yield* EventStore.EventStoreV2;
@@ -250,31 +250,30 @@ it.effect("scrubs direct-written provider session and error events while keeping
     const stored = yield* eventStore.read({ threadId }).pipe(Stream.runCollect);
     const storedJson = JSON.stringify(Array.from(stored, (entry) => entry.event));
     assert.deepEqual(
-      ["U0lOS0VYVA==", "U0lOS0VSUg==", "UVVFVUVEQ0FOQVJZ"].map((canary) =>
+      ["U0lOS0VYVA==", "U0lOS0VSUg==", "UVVFVUVEQ0FOQVJZ", "VVNFUlBST1NF"].map((canary) =>
         storedJson.includes(canary),
       ),
-      [false, false, false],
+      [true, true, true, true],
     );
-    assert.isTrue(storedJson.includes("VVNFUlBST1NF"));
 
     const storedEvents = Array.from(stored, (entry) => entry.event);
     const storedSession = storedEvents.find((entry) => entry.type === "provider-session.updated");
     assert.equal(
       storedSession?.type === "provider-session.updated" ? storedSession.payload.lastError : null,
-      "Err [image omitted]",
+      session.lastError,
     );
     assert.deepEqual(
       storedSession?.type === "provider-session.updated"
         ? storedSession.payload.extensionStatuses
         : null,
-      [{ key: "ext:1", text: "Ext [image omitted]" }],
+      session.extensionStatuses,
     );
 
     const projection = yield* projections.getThreadRecords(threadId, ["turnItems"]);
     const projectedError = projection.turnItems.find((entry) => entry.id === queuedError.id);
     assert.equal(
       projectedError?.type === "error" ? projectedError.failure.message : null,
-      "Queued failure [image omitted]",
+      queuedError.failure.message,
     );
     const projectedNotice = projection.turnItems.find((entry) => entry.id === userSteerNotice.id);
     assert.equal(
