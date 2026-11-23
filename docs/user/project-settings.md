@@ -319,7 +319,9 @@ than `node_modules`; the other two rules remove only empty folders. Folders that
 are listed here too.
 
 Browser captures and rotated logs have separate retention periods. Expired capture links stop
-working. Current logs, message attachments, and browser profiles are kept.
+working. Current logs, message attachments, and browser profiles are kept. New provider diagnostic
+logs omit image payloads, while log files written earlier remain on disk until rotation, retention
+expiry, or manual removal.
 
 ## Agent capabilities
 
