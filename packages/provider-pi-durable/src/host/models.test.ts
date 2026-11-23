@@ -13,7 +13,12 @@ import type {
 import * as Effect from "effect/Effect";
 
 import { hostSupported, resolveHostPaths } from "../paths.ts";
-import { PI_DURABLE_CODING_OFFER } from "../protocol/session.ts";
+import { negotiateVersions } from "../protocol/management.ts";
+import {
+  NATIVE_SESSION_OFFER,
+  PI_DURABLE_CODING_OFFER,
+  TURN_DELIVERY_FEATURE,
+} from "../protocol/session.ts";
 import { connectHost } from "../server/hostClient.ts";
 import { fixtureInput, fixtureStorageId, nativeHome } from "../testkit/nativeFixture.ts";
 import { serveHost } from "./main.ts";
@@ -219,6 +224,54 @@ function stageFixtureInstructions(
   });
 }
 const instructionRevision = "65ec3842-90ca-4eea-9731-dff4d64a1b83";
+
+it.live.skipIf(!hostSupported)(
+  "refuses both older native offers while retaining management v1",
+  () =>
+    Effect.promise(async () => {
+      using home = nativeHome();
+      const { paths, instanceId, runtime } = home.input;
+      const hostPaths = resolveHostPaths(paths, instanceId);
+      const host = await serveHost(home.input, {
+        native: await makeManagedRuntime({ stateDir: paths.stateDir }),
+      });
+      try {
+        const current = PI_DURABLE_CODING_OFFER.data[0]!;
+        expect(current.minor).toBe(6);
+        const features = current.features.filter((feature) => feature !== TURN_DELIVERY_FEATURE);
+        const olderCoding = {
+          management: [1],
+          data: [{ major: 1, minor: 5, features }],
+          requiredFeatures: features,
+        };
+        for (const oldOffer of [NATIVE_SESSION_OFFER, olderCoding]) {
+          expect(negotiateVersions(PI_DURABLE_CODING_OFFER, oldOffer)).toEqual({
+            management: 1,
+            data: { state: "incompatible", reason: "missing-required-feature" },
+          });
+          const client = await connectHost(hostPaths, host.record, oldOffer);
+          try {
+            expect((await client.status()).controllerAttached).toBe(false);
+            await expect(
+              client.request({
+                kind: "attach",
+                id: "old-attach",
+                pin: runtime.pin,
+                mode: "current",
+              }),
+            ).rejects.toMatchObject({ code: "incompatible-data" });
+            expect((await client.status()).phase).toBe("idle");
+          } finally {
+            client.close();
+            await client.closed;
+          }
+        }
+      } finally {
+        host.stop();
+        await host.finished;
+      }
+    }),
+);
 
 it.live.skipIf(!hostSupported)(
   "pins each instance's transport during admitted work and refuses redirect, revoked and stale admission",

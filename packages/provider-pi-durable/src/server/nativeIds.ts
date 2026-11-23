@@ -15,6 +15,8 @@ import * as Schema from "effect/Schema";
 import type { IdAllocatorV2Derive } from "../../../provider-core/src/server/IdAllocator.ts";
 
 export const PI_DURABLE_DRIVER = ProviderDriverKind.make("piDurable");
+export const isPiDurableDriver = (driver: ProviderDriverKind | undefined) =>
+  driver === PI_DURABLE_DRIVER || driver === "pi-durable";
 
 export const nativeBindingId = ({ storageId, conversationId }: PiDurableBinding) =>
   `${storageId}#${conversationId}`;
@@ -80,7 +82,7 @@ export function runUsesPiDurable(
   const bound = threads.find((thread) => thread.id === run.providerThreadId);
   if (bound !== undefined) return bound.driver === PI_DURABLE_DRIVER;
   return (
-    configuredDriver === PI_DURABLE_DRIVER ||
+    isPiDurableDriver(configuredDriver) ||
     threads.some(
       (thread) =>
         thread.providerInstanceId === run.providerInstanceId && thread.driver === PI_DURABLE_DRIVER,

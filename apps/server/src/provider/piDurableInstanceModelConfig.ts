@@ -1,6 +1,3 @@
-// @effect-diagnostics nodeBuiltinImport:off -- request IDs correlate exchanges on the private host socket.
-import * as NodeCrypto from "node:crypto";
-
 import type { ProviderInstanceConfig } from "@t3tools/contracts";
 import {
   PiDurableApiKey,
@@ -15,7 +12,8 @@ import {
   allowsPiDurableExecution,
   HostError,
   isHostError,
-  type HostController,
+  isPiDurableDriver,
+  type PiDurablePeer,
 } from "@t3tools/provider-pi-durable/server";
 import { PiDurableSettings } from "@t3tools/provider-pi-durable/settings";
 import { SecretResolver } from "@t3tools/secret-provider-core/server/SecretResolver";
@@ -29,36 +27,19 @@ const decodeSettings = Schema.decodeUnknownOption(PiDurableSettings);
 const isApiKey = Schema.is(PiDurableApiKey);
 
 export const requestPiDurableHost = Effect.fn("PiDurableInstanceModelConfig.hostRequest")(
-  function* (controller: HostController, command: PiDurableSessionCommand) {
-    const reply = yield* Effect.tryPromise({
-      try: (signal) =>
-        controller.request(
-          {
-            kind: "session",
-            id: NodeCrypto.randomUUID(),
-            generation: controller.generation,
-            ...command,
-          },
-          signal,
-        ),
+  function* <C extends PiDurableSessionCommand>(peer: PiDurablePeer, command: C) {
+    return yield* Effect.tryPromise({
+      try: () => peer.request(command),
       catch: (cause) => (isHostError(cause) ? cause : new HostError({ code: "session-failed" })),
     });
-    if (reply.kind !== "session-reply" || reply.result.method !== command.method) {
-      return yield* new HostError({ code: "invalid-frame" });
-    }
-    return reply.result;
   },
 );
 
 /** @public */
 export const updatePiDurableExecutionPolicy = Effect.fn(
   "PiDurableInstanceModelConfig.updatePolicy",
-)(function* (
-  controller: HostController,
-  binding: PiDurableBinding,
-  policy: PiDurableExecutionPolicy,
-) {
-  yield* requestPiDurableHost(controller, {
+)(function* (peer: PiDurablePeer, binding: PiDurableBinding, policy: PiDurableExecutionPolicy) {
+  yield* requestPiDurableHost(peer, {
     method: "set-execution-policy",
     body: { binding, policy },
   });
@@ -68,7 +49,7 @@ export const updatePiDurableExecutionPolicy = Effect.fn(
 export const resolvePiDurableInstanceModelConfig = Effect.fn(
   "PiDurableInstanceModelConfig.resolve",
 )(function* (instance: ProviderInstanceConfig | undefined) {
-  if (instance === undefined || instance.driver !== "pi-durable" || instance.enabled === false) {
+  if (instance === undefined || !isPiDurableDriver(instance.driver) || instance.enabled === false) {
     return null;
   }
   const decoded = decodeSettings(instance.config ?? {});
@@ -93,47 +74,72 @@ export const resolvePiDurableInstanceModelConfig = Effect.fn(
   return isApiKey(apiKey) ? { model, apiKey } : null;
 });
 
-/** @public */
-export const withPiDurableModelConfig = Effect.fn("PiDurableInstanceModelConfig.admit")(function* <
-  A,
-  E,
-  R,
->(
-  controller: HostController,
-  input: {
-    runtimePolicy: ProviderAdapterV2RuntimePolicy;
-    cwd: string;
-    threadId: string;
-    binding?: PiDurableBinding;
-  },
-  use: (modelRevision: string, execution: PiDurableExecution) => Effect.Effect<A, E, R>,
+interface BindingPolicy {
+  readonly runtimePolicy: ProviderAdapterV2RuntimePolicy;
+  readonly threadId: string;
+  readonly binding?: PiDurableBinding;
+}
+
+const executionFor = Effect.fn("PiDurableInstanceModelConfig.execution")(function* (
+  peer: PiDurablePeer,
+  input: BindingPolicy,
+  instance: ProviderInstanceConfig | undefined,
+) {
+  const policy = piDurableExecutionPolicy(instance, input.runtimePolicy);
+  if (input.binding !== undefined && !allowsPiDurableExecution(policy)) {
+    yield* updatePiDurableExecutionPolicy(peer, input.binding, policy);
+  }
+  const cwd = input.runtimePolicy.cwd;
+  if (cwd === null) return yield* new HostError({ code: "unsafe-path" });
+  return yield* makePiDurableExecution({ policy, cwd, threadId: input.threadId });
+});
+
+export const preparePiDurableBinding = Effect.fn("PiDurableInstanceModelConfig.bind")(function* (
+  peer: PiDurablePeer,
+  input: BindingPolicy,
 ) {
   const { settings } = yield* ProviderHost;
-  const agreement = controller.agreement.data;
+  return yield* settings
+    .withSnapshot((snapshot) =>
+      executionFor(peer, input, snapshot.providerInstances[peer.instanceId]),
+    )
+    .pipe(
+      Effect.mapError((cause) =>
+        isHostError(cause) ? cause : new HostError({ code: "session-failed" }),
+      ),
+    );
+});
+
+export const withPiDurableModelConfig = Effect.fn("PiDurableInstanceModelConfig.admit")(function* <
+  A,
+>(
+  peer: PiDurablePeer,
+  input: BindingPolicy,
+  use: (modelRevision: string, execution: PiDurableExecution) => Effect.Effect<A, HostError>,
+) {
+  const { settings } = yield* ProviderHost;
+  const agreement = peer.agreement.data;
   if (agreement.state !== "compatible" || !agreement.version.features.includes("instance-models")) {
     return yield* new HostError({ code: "unsupported-operation" });
   }
-  return yield* settings.withSnapshot(
-    Effect.fn("PiDurableInstanceModelConfig.withSnapshot")(function* (snapshot) {
-      const instance = snapshot.providerInstances[controller.instanceId];
-      const policy = piDurableExecutionPolicy(instance, input.runtimePolicy);
-      if (input.binding !== undefined && !allowsPiDurableExecution(policy)) {
-        yield* updatePiDurableExecutionPolicy(controller, input.binding, policy);
-      }
-      const execution = yield* makePiDurableExecution({
-        policy,
-        cwd: input.cwd,
-        threadId: input.threadId,
-      });
-      const config = yield* resolvePiDurableInstanceModelConfig(instance);
-      const result = yield* requestPiDurableHost(controller, {
-        method: "set-model-config",
-        body: { config },
-      });
-      if (result.method !== "set-model-config")
-        return yield* new HostError({ code: "invalid-frame" });
-      if (result.revision === null) return yield* new HostError({ code: "credential-unavailable" });
-      return yield* use(result.revision, execution);
-    }),
-  );
+  return yield* settings
+    .withSnapshot(
+      Effect.fn("PiDurableInstanceModelConfig.withSnapshot")(function* (snapshot) {
+        const instance = snapshot.providerInstances[peer.instanceId];
+        const execution = yield* executionFor(peer, input, instance);
+        const config = yield* resolvePiDurableInstanceModelConfig(instance);
+        const result = yield* requestPiDurableHost(peer, {
+          method: "set-model-config",
+          body: { config },
+        });
+        if (result.revision === null)
+          return yield* new HostError({ code: "credential-unavailable" });
+        return yield* use(result.revision, execution);
+      }),
+    )
+    .pipe(
+      Effect.catchTags({
+        ServerSettingsError: () => Effect.fail(new HostError({ code: "session-failed" })),
+      }),
+    );
 });

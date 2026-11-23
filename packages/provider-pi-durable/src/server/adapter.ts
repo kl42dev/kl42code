@@ -4,6 +4,7 @@ import {
   MessageId,
   RunId,
   RunAttemptId,
+  type ChatImageAttachment,
   type ModelSelection,
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2ProviderCapabilities,
@@ -16,8 +17,10 @@ import {
   PiDurableInput,
   type PiDurableBinding,
   type PiDurableDeliveryIdentity,
+  type PiDurableExecution,
   type PiDurableFeedFrame,
   type PiDurableHistoryEntry,
+  type PiDurableSessionCommand,
   type PiDurableSessionResult,
 } from "@t3tools/contracts/piDurableHost";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
@@ -135,12 +138,15 @@ const capabilities = {
 } satisfies OrchestrationV2ProviderCapabilities;
 
 type SubmitReply = Extract<PiDurableSessionResult, { method: "submit" }>;
+type SubmitBody = Extract<PiDurableSessionCommand, { method: "submit" }>["body"];
+type AdmissionPolicy = Pick<SubmitBody, "modelRevision" | "policy">;
 type Subscribe = Extract<PiDurableSessionResult, { method: "subscribe"; status: "snapshot" }>;
 type Projector = ReturnType<typeof makeNativeStateProjector>;
 type PendingTurn = {
   readonly projector: Projector;
   readonly input: PiDurableInput;
   readonly turn: Core.ProviderAdapterV2TurnInput;
+  readonly admissionPolicy?: AdmissionPolicy;
   uncertain: boolean;
   unresolvedSteerId?: string;
   maintenanceTask?: number;
@@ -155,6 +161,37 @@ type Feed = {
   dropped: boolean;
 };
 type Incoming = { readonly feed: Feed; readonly frame?: PiDurableFeedFrame };
+
+interface BindingPolicy {
+  readonly runtimePolicy: Core.ProviderAdapterV2RuntimePolicy;
+  readonly threadId: ThreadId;
+  readonly binding?: PiDurableBinding;
+}
+
+interface CodingIntegration {
+  readonly prepareBinding: (
+    peer: PiDurablePeer,
+    input: BindingPolicy,
+  ) => Effect.Effect<PiDurableExecution, HostError>;
+  readonly withModelConfig: <A>(
+    peer: PiDurablePeer,
+    input: BindingPolicy,
+    use: (revision: string, execution: PiDurableExecution) => Effect.Effect<A, HostError>,
+  ) => Effect.Effect<A, HostError>;
+  readonly prepareAttachments: (
+    message: Core.ProviderAdapterV2TurnMessage,
+  ) => Effect.Effect<Pick<PiDurableInput, "text" | "attachments">, HostError>;
+  readonly stageInstructions: (
+    peer: PiDurablePeer,
+    binding: PiDurableBinding,
+    turn: Core.ProviderAdapterV2TurnInput,
+    cwd: string,
+  ) => Effect.Effect<string, HostError>;
+  readonly stageToolImage: (
+    peer: PiDurablePeer,
+    input: { threadId: ThreadId; binding: PiDurableBinding; entryId: number; imageIndex: number },
+  ) => Promise<ChatImageAttachment>;
+}
 
 interface RuntimeServices {
   readonly core: Pick<
@@ -178,6 +215,7 @@ interface RuntimeServices {
   readonly instanceId: ProviderInstanceId;
   readonly peer: (expectedEpoch?: string) => Effect.Effect<PiDurablePeer, HostError>;
   readonly resolveModel: (model: ModelSelection) => PiDurableInput["model"];
+  readonly coding?: CodingIntegration;
 }
 
 const validInput = Schema.is(PiDurableInput);
@@ -189,6 +227,15 @@ const definiteRefusals = new Set<HostError["code"]>([
   "replacement-blocked",
   "binding-missing",
   "frame-limit",
+  "credential-unavailable",
+  "model-config-busy",
+  "stale-model-config",
+  "unsupported-runtime-mode",
+  "attachment-missing",
+  "attachment-unsupported",
+  "attachment-too-large",
+  "image-runtime-unavailable",
+  "instruction-unavailable",
 ]);
 const definiteRefusal = (cause: unknown) => isHostError(cause) && definiteRefusals.has(cause.code);
 const isIdle = (inspection: Extract<PiDurableSessionResult, { method: "inspect" }>["inspection"]) =>
@@ -217,7 +264,7 @@ async function scanHistory(
   binding: PiDurableBinding,
   after: number,
   through: number | undefined,
-  visit: (entries: ReadonlyArray<PiDurableHistoryEntry>) => void,
+  visit: (entries: ReadonlyArray<PiDurableHistoryEntry>) => void | Promise<void>,
 ) {
   let cursor = after;
   for (;;) {
@@ -228,7 +275,7 @@ async function scanHistory(
         query: { order: "ascending", after: cursor, ...(through === undefined ? {} : { through }) },
       },
     });
-    visit(page.rows.map(({ entry }) => entry));
+    await visit(page.rows.map(({ entry }) => entry));
     through ??= page.barrier;
     if (page.next === undefined || page.next >= through) break;
     if (page.next <= cursor) throw new HostError({ code: "invalid-frame" });
@@ -242,7 +289,7 @@ export const makePiDurableSessionRuntime = Object.assign(
     open: Core.ProviderAdapterV2OpenSessionInput,
     services: RuntimeServices,
   ) {
-    const { core, instanceId, projection, resolveModel } = services;
+    const { core, instanceId, projection, resolveModel, coding } = services;
     const { providerSessionId } = open;
     const cwd = open.runtimePolicy.cwd;
     if (
@@ -258,7 +305,12 @@ export const makePiDurableSessionRuntime = Object.assign(
     const lane = yield* Semaphore.make(1);
     const feeds = new Map<number, Feed>();
     let current:
-      | { binding: PiDurableBinding; thread: OrchestrationV2ProviderThread; peer: PiDurablePeer }
+      | {
+          binding: PiDurableBinding;
+          thread: OrchestrationV2ProviderThread;
+          peer: PiDurablePeer;
+          execution?: PiDurableExecution;
+        }
       | undefined;
     let createdStorageId: string | undefined;
     let active: PendingTurn | undefined;
@@ -266,6 +318,42 @@ export const makePiDurableSessionRuntime = Object.assign(
     const emit = (rows: ReadonlyArray<Core.ProviderAdapterV2Event>) => {
       for (const row of rows) Queue.offerUnsafe(events, row);
     };
+
+    async function stageToolImages(feed: Feed, entries: ReadonlyArray<PiDurableHistoryEntry>) {
+      if (coding === undefined) return;
+      let images: Map<number, ChatImageAttachment[]> | undefined;
+      for (const entry of entries) {
+        if (entry.kind !== "tool-result" || entry.id <= feed.committedEntry) continue;
+        for (const block of entry.blocks) {
+          if (block.type !== "image" || block.imageIndex === undefined) continue;
+          const attachment = await coding
+            .stageToolImage(feed.peer, {
+              threadId: open.threadId,
+              binding: feed.binding,
+              entryId: entry.id,
+              imageIndex: block.imageIndex,
+            })
+            .catch(() => undefined);
+          if (attachment === undefined) continue;
+          images ??= new Map();
+          const existing = images.get(entry.id);
+          if (existing === undefined) images.set(entry.id, [attachment]);
+          else existing.push(attachment);
+        }
+      }
+      return images;
+    }
+
+    async function projectEntries(
+      turn: PendingTurn,
+      feed: Feed,
+      entries: ReadonlyArray<PiDurableHistoryEntry>,
+      now: DateTime.Utc,
+    ) {
+      emit(
+        turn.projector.entries(feed.binding, entries, now, await stageToolImages(feed, entries)),
+      );
+    }
 
     async function closeFeed(feed: Feed) {
       if (feeds.get(feed.binding.conversationId) === feed)
@@ -318,7 +406,7 @@ export const makePiDurableSessionRuntime = Object.assign(
           feed.binding,
           feed.committedEntry,
           snapshot.committedEntry,
-          (entries) => emit(turn.projector.entries(feed.binding, entries, now)),
+          (entries) => projectEntries(turn, feed, entries, now),
         );
       }
       emit(
@@ -347,12 +435,15 @@ export const makePiDurableSessionRuntime = Object.assign(
     async function followOwnedChildren(turn: PendingTurn, now: DateTime.Utc) {
       const parent = current;
       if (parent === undefined) return;
-      const { peer, binding } = parent;
+      const { peer, binding, execution } = parent;
       for (const child of turn.projector.childOwners) {
         const childBinding = { ...binding, conversationId: child.conversationId };
         let feed = feeds.get(child.conversationId);
         if (feed === undefined) {
-          await peer.request({ method: "open", body: { binding: childBinding } });
+          await peer.request({
+            method: "open",
+            body: { binding: childBinding, ...(execution === undefined ? {} : { execution }) },
+          });
           feed = await subscribe(peer, childBinding, 0);
           await resetFeed(turn, feed, now);
         }
@@ -375,8 +466,9 @@ export const makePiDurableSessionRuntime = Object.assign(
           )
         )
           continue;
+        const childFeed = feed;
         await scanHistory(peer, childBinding, feed.committedEntry, undefined, (entries) =>
-          emit(turn.projector.entries(childBinding, entries, now)),
+          projectEntries(turn, childFeed, entries, now),
         );
         const status = owner.taskOutcome.status;
         emit(
@@ -399,7 +491,13 @@ export const makePiDurableSessionRuntime = Object.assign(
       const peer = yield* services.peer(feed.peer.epoch);
       if (peer.epoch !== feed.peer.epoch || peer.isClosed())
         return yield* new HostError({ code: "unreachable" });
-      yield* hostRequest(() => peer.request({ method: "open", body: { binding: feed.binding } }));
+      const execution = current?.execution;
+      yield* hostRequest(() =>
+        peer.request({
+          method: "open",
+          body: { binding: feed.binding, ...(execution === undefined ? {} : { execution }) },
+        }),
+      );
       if (current?.peer === feed.peer) current = { ...current, peer };
       feed.detach();
       return yield* hostRequest(() => subscribe(peer, feed.binding, feed.committedEntry));
@@ -445,7 +543,12 @@ export const makePiDurableSessionRuntime = Object.assign(
       )
         return;
       if (!turn.projector.accepted) return;
-      emit(turn.projector.apply(frame, now));
+      const body = frame.body;
+      const images =
+        coding !== undefined && body.type === "entries"
+          ? yield* Effect.promise(() => stageToolImages(feed, body.entries))
+          : undefined;
+      emit(turn.projector.apply(frame, now, images));
       feed.committedEntry = Math.max(feed.committedEntry, frame.committedEntry);
       if (frame.body.type === "commit" || frame.body.type === "tasks") {
         yield* hostRequest(() => followOwnedChildren(turn, now));
@@ -509,6 +612,7 @@ export const makePiDurableSessionRuntime = Object.assign(
       readonly nativeId?: string;
       readonly allowCreate: boolean;
       readonly now: DateTime.Utc;
+      readonly runtimePolicy: Core.ProviderAdapterV2RuntimePolicy;
     }) {
       const { previous, nativeId, threadId, now } = input;
       if (
@@ -524,6 +628,13 @@ export const makePiDurableSessionRuntime = Object.assign(
           nativeBindingId(current.binding) &&
         !current.peer.isClosed()
       ) {
+        if (coding !== undefined) {
+          yield* coding.prepareBinding(current.peer, {
+            threadId,
+            runtimePolicy: input.runtimePolicy,
+            binding: current.binding,
+          });
+        }
         if (active?.uncertain) return yield* new HostError({ code: "resume-required" });
         return current.thread;
       }
@@ -538,13 +649,18 @@ export const makePiDurableSessionRuntime = Object.assign(
       const binding = nativeId === undefined ? undefined : parseNativeBindingId(nativeId);
       if (nativeId !== undefined && binding === undefined)
         return yield* new HostError({ code: "binding-missing" });
+      const execution = yield* (
+        coding?.prepareBinding(peer, { threadId, runtimePolicy: input.runtimePolicy }) ??
+          Effect.undefined
+      );
+      const executionBody = execution === undefined ? {} : { execution };
       const opened = yield* hostRequest(async () =>
         binding === undefined
           ? peer.request({
               method: "create",
-              body: { storageId: (createdStorageId ??= NodeCrypto.randomUUID()) },
+              body: { storageId: (createdStorageId ??= NodeCrypto.randomUUID()), ...executionBody },
             })
-          : peer.request({ method: "open", body: { binding } }),
+          : peer.request({ method: "open", body: { binding, ...executionBody } }),
       );
       const scope = {
         driver,
@@ -582,7 +698,7 @@ export const makePiDurableSessionRuntime = Object.assign(
           ? inspected.failure
           : new HostError({ code: "resume-required" });
       }
-      current = { peer, binding: opened.binding, thread };
+      current = { peer, binding: opened.binding, thread, ...executionBody };
       createdStorageId = undefined;
       return thread;
     });
@@ -605,6 +721,7 @@ export const makePiDurableSessionRuntime = Object.assign(
               threadId: input.threadId,
               nativeId: existing,
               allowCreate: false,
+              runtimePolicy: input.runtimePolicy,
               now: yield* DateTime.now,
               ...(input.existingProviderThread === undefined
                 ? {}
@@ -617,6 +734,7 @@ export const makePiDurableSessionRuntime = Object.assign(
         return yield* useBinding({
           threadId: input.threadId,
           allowCreate: true,
+          runtimePolicy: input.runtimePolicy,
           now: yield* DateTime.now,
           ...(input.existingProviderThread === undefined
             ? {}
@@ -649,6 +767,7 @@ export const makePiDurableSessionRuntime = Object.assign(
           previous: input.providerThread,
           ...(nativeId == null ? {} : { nativeId }),
           allowCreate: false,
+          runtimePolicy: input.runtimePolicy ?? open.runtimePolicy,
           now: yield* DateTime.now,
         });
       },
@@ -673,27 +792,34 @@ export const makePiDurableSessionRuntime = Object.assign(
           ),
     );
 
+    const lookupAdmission = (feed: Feed, deliveryId: string) =>
+      hostRequest(() =>
+        feed.peer.request({
+          method: "lookup-admission",
+          body: { binding: feed.binding, deliveryId },
+        }),
+      );
+
     const deliverInput = Effect.fn("PiDurable.deliverInput")(function* (
       original: Feed,
-      input: PiDurableInput,
+      body: Omit<SubmitBody, "binding">,
       lookupFirst: boolean,
+      knownReceipt?: SubmitReply["receipt"],
     ) {
       let feed = original;
       const binding = feed.binding;
+      const { input } = body;
       const submit = () =>
-        hostRequest(() => feed.peer.request({ method: "submit", body: { binding, input } }));
+        hostRequest(() => feed.peer.request({ method: "submit", body: { binding, ...body } }));
       const lookup = Effect.gen(function* () {
         if (feed.peer.isClosed()) feed = yield* reconnect(feed);
-        const { receipt } = yield* hostRequest(() =>
-          feed.peer.request({
-            method: "lookup-admission",
-            body: { binding, deliveryId: input.identity.deliveryId },
-          }),
-        );
+        const { receipt } = yield* lookupAdmission(feed, input.identity.deliveryId);
         return receipt ?? (yield* submit()).receipt;
       });
       let receipt: SubmitReply["receipt"];
-      if (lookupFirst) {
+      if (knownReceipt !== undefined) {
+        receipt = knownReceipt;
+      } else if (lookupFirst) {
         receipt = yield* lookup;
       } else {
         const sent = yield* Effect.result(submit());
@@ -714,13 +840,18 @@ export const makePiDurableSessionRuntime = Object.assign(
       original: Feed,
       identity: PiDurableDeliveryIdentity,
       model: NonNullable<PiDurableInput["model"]>,
+      admissionPolicy?: AdmissionPolicy,
     ) {
       let feed = original;
       const send = () =>
         hostRequest(() =>
           feed.peer.request({
             method: "compact",
-            body: { binding: feed.binding, maintenance: { identity, model } },
+            body: {
+              binding: feed.binding,
+              maintenance: { identity, model },
+              ...admissionPolicy,
+            },
           }),
         );
       const first = yield* Effect.result(send());
@@ -745,7 +876,7 @@ export const makePiDurableSessionRuntime = Object.assign(
       });
       if (inspection.taskOutcome === undefined || !isIdle(inspection)) return;
       await scanHistory(feed.peer, feed.binding, feed.committedEntry, undefined, (entries) =>
-        emit(turn.projector.entries(feed.binding, entries, now)),
+        projectEntries(turn, feed, entries, now),
       );
       emit(
         turn.projector.reconcileTask(
@@ -796,14 +927,31 @@ export const makePiDurableSessionRuntime = Object.assign(
         if (!validInput(nativeInput)) return yield* decline();
         const feed = feeds.get(resource.binding.conversationId);
         if (feed === undefined) return yield* unknown(input.providerThread);
-        const result = yield* Effect.result(deliverInput(feed, nativeInput, retrying));
-        if (result._tag === "Failure") {
-          if (definiteRefusal(result.failure) && !retrying) return yield* decline();
+        const send = deliverInput(feed, { input: nativeInput, ...turn.admissionPolicy }, retrying);
+        const dispatched =
+          coding === undefined || retrying
+            ? yield* Effect.result(send)
+            : yield* coding
+                .withModelConfig(
+                  feed.peer,
+                  {
+                    threadId: input.threadId,
+                    binding: feed.binding,
+                    runtimePolicy: turn.turn.runtimePolicy,
+                  },
+                  (revision) =>
+                    revision === turn.admissionPolicy?.modelRevision
+                      ? Effect.result(send)
+                      : Effect.fail(new HostError({ code: "stale-model-config" })),
+                )
+                .pipe(Effect.mapError(decline));
+        if (dispatched._tag === "Failure") {
+          if (definiteRefusal(dispatched.failure) && !retrying) return yield* decline();
           turn.unresolvedSteerId = deliveryId;
           turn.uncertain = true;
           return yield* unknown(input.providerThread);
         }
-        const { receipt, feed: confirmed } = result.success;
+        const { receipt, feed: confirmed } = dispatched.success;
         const now = yield* DateTime.now;
         emit(turn.projector.admit(receipt, now));
         delete turn.unresolvedSteerId;
@@ -890,9 +1038,10 @@ export const makePiDurableSessionRuntime = Object.assign(
           turn.modelSelection.instanceId !== instanceId ||
           turn.resume ||
           turn.restartContinuationOfRunId !== undefined ||
-          turn.runtimePolicy.runtimeMode !== "full-access" ||
-          turn.runtimePolicy.interactionMode !== "default" ||
-          turn.message.attachments.length ||
+          (coding === undefined &&
+            (turn.runtimePolicy.runtimeMode !== "full-access" ||
+              turn.runtimePolicy.interactionMode !== "default")) ||
+          ((coding === undefined || compact) && turn.message.attachments.length > 0) ||
           deliveryId === undefined ||
           model === undefined
         ) {
@@ -920,13 +1069,14 @@ export const makePiDurableSessionRuntime = Object.assign(
             messageId: turn.message.messageId,
           },
         };
-        if (!validInput(input)) return yield* new HostError({ code: "frame-limit" });
         if (active?.input.identity.deliveryId === deliveryId && active.projector.accepted) {
           if (
             !matches(active.input.identity, input.identity) ||
             active.input.text !== input.text ||
             active.input.model?.provider !== model.provider ||
-            active.input.model.modelId !== model.modelId
+            active.input.model.modelId !== model.modelId ||
+            JSON.stringify(active.turn.message.attachments) !==
+              JSON.stringify(turn.message.attachments)
           ) {
             return yield* new HostError({ code: "admission-conflict" });
           }
@@ -944,31 +1094,82 @@ export const makePiDurableSessionRuntime = Object.assign(
         let feed =
           feeds.get(resource.binding.conversationId) ??
           (yield* hostRequest(() => subscribe(resource.peer, resource.binding)));
-        const pending: PendingTurn = {
-          input,
-          turn,
-          uncertain: false,
-          projector: makeNativeStateProjector(
-            {
-              appThread: turn.appThread,
-              binding: resource.binding,
-              identity: input.identity,
-              nativeTurnId: native.nativeTurnId,
-              rootNodeId: turn.rootNodeId,
-              modelSelection: turn.modelSelection,
-              providerThread: turn.providerThread,
-              runOrdinal: turn.runOrdinal,
-              providerTurnOrdinal: turn.providerTurnOrdinal,
-              startedAt: now,
-            },
-            projection,
-          ),
-        };
-        active = pending;
-        const delivery = yield* Effect.gen(function* () {
-          if (compact) return yield* admitMaintenance(feed, input.identity, model);
-          return yield* deliverInput(feed, input, false);
-        }).pipe(Effect.result);
+        const knownReceipt =
+          coding === undefined || compact
+            ? undefined
+            : ((yield* lookupAdmission(feed, deliveryId)).receipt ?? undefined);
+
+        // The settings snapshot remains held through the native admission.
+        const dispatch = Effect.fnUntraced(function* (
+          modelRevision?: string,
+          execution?: PiDurableExecution,
+        ) {
+          let submit: Omit<SubmitBody, "binding"> = { input };
+          const admissionPolicy =
+            execution === undefined || modelRevision === undefined
+              ? undefined
+              : { modelRevision, policy: execution.policy };
+          if (coding !== undefined && execution !== undefined) {
+            yield* hostRequest(() =>
+              feed.peer.request({ method: "open", body: { binding: resource.binding, execution } }),
+            );
+            current = { ...resource, execution };
+            if (!compact) {
+              const prepared = yield* coding.prepareAttachments(turn.message);
+              submit = { input: { ...input, ...prepared }, ...admissionPolicy };
+            }
+          }
+          if (knownReceipt === undefined && !validInput(submit.input))
+            return yield* new HostError({ code: "frame-limit" });
+          if (coding !== undefined && execution !== undefined && !compact) {
+            const instructionRevision = yield* coding.stageInstructions(
+              feed.peer,
+              resource.binding,
+              turn,
+              execution.cwd,
+            );
+            submit = { ...submit, instructionRevision };
+          }
+          const pending: PendingTurn = {
+            input,
+            turn,
+            ...(admissionPolicy === undefined ? {} : { admissionPolicy }),
+            uncertain: false,
+            projector: makeNativeStateProjector(
+              {
+                appThread: turn.appThread,
+                binding: resource.binding,
+                identity: input.identity,
+                nativeTurnId: native.nativeTurnId,
+                rootNodeId: turn.rootNodeId,
+                modelSelection: turn.modelSelection,
+                providerThread: turn.providerThread,
+                runOrdinal: turn.runOrdinal,
+                providerTurnOrdinal: turn.providerTurnOrdinal,
+                startedAt: now,
+              },
+              projection,
+            ),
+          };
+          active = pending;
+          const delivery = yield* Effect.gen(function* () {
+            if (compact)
+              return yield* admitMaintenance(feed, input.identity, model, admissionPolicy);
+            return yield* deliverInput(feed, submit, false, knownReceipt);
+          }).pipe(Effect.result);
+          return { pending, delivery };
+        });
+        const { pending, delivery } = yield* coding === undefined || knownReceipt !== undefined
+          ? dispatch()
+          : coding.withModelConfig(
+              feed.peer,
+              {
+                threadId: turn.threadId,
+                runtimePolicy: turn.runtimePolicy,
+                binding: resource.binding,
+              },
+              dispatch,
+            );
         if (delivery._tag === "Failure") {
           if (definiteRefusal(delivery.failure)) {
             active = undefined;

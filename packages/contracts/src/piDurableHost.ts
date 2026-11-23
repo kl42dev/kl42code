@@ -452,7 +452,7 @@ export const PiDurableToolEnvironment = Schema.Struct({
   LANG: Schema.optionalKey(EnvironmentValue),
   LC_ALL: Schema.optionalKey(EnvironmentValue),
   LC_CTYPE: Schema.optionalKey(EnvironmentValue),
-  T3CODE_THREAD_ID: Schema.optionalKey(Id),
+  T3CODE_THREAD_ID: Schema.optionalKey(EnvironmentValue.check(Schema.isMinLength(1))),
 });
 export type PiDurableToolEnvironment = typeof PiDurableToolEnvironment.Type;
 

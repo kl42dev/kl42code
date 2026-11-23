@@ -3,18 +3,18 @@ import {
   isProviderSendTurnSupportedImageMimeType,
   PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
   type ChatAttachment,
+  type ChatImageAttachment,
 } from "@t3tools/contracts";
 import { PiDurableImageAttachment, type PiDurableBinding } from "@t3tools/contracts/piDurableHost";
 import { ProviderHost } from "@t3tools/provider-core/server/ProviderHost";
 import { providerMessageTextWithAttachmentPaths } from "@t3tools/provider-core/server/attachmentPrompt";
-import { HostError, type HostController } from "@t3tools/provider-pi-durable/server";
+import { HostError, type PiDurablePeer } from "@t3tools/provider-pi-durable/server";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import { createDeterministicAttachmentId } from "../attachmentStore.ts";
-import { requestPiDurableHost } from "./piDurableInstanceModelConfig.ts";
 
 const isNativeImageReference = Schema.is(PiDurableImageAttachment);
 
@@ -60,29 +60,26 @@ export const preparePiDurableAttachments = Effect.fn("PiDurableAttachments.prepa
   },
 );
 
-/** @public */
-export const stagePiDurableToolImage = Effect.fn("PiDurableAttachments.stageToolImage")(function* (
-  controller: HostController,
+export async function stagePiDurableToolImage(
+  peer: PiDurablePeer,
   input: { threadId: string; binding: PiDurableBinding; entryId: number; imageIndex: number },
+  resolveAttachmentPath: (attachment: ChatImageAttachment) => string | null,
 ) {
   const { threadId, binding, entryId, imageIndex } = input;
   const attachmentId = createDeterministicAttachmentId(
     threadId,
-    [controller.instanceId, binding.storageId, binding.conversationId, entryId, imageIndex].join(
-      ":",
-    ),
+    [peer.instanceId, binding.storageId, binding.conversationId, entryId, imageIndex].join(":"),
   );
-  if (attachmentId === null) return yield* new HostError({ code: "unsafe-path" });
-  const result = yield* requestPiDurableHost(controller, {
+  if (attachmentId === null) throw new HostError({ code: "unsafe-path" });
+  const result = await peer.request({
     method: "stage-tool-image",
     body: { binding, entryId, imageIndex, attachmentId },
   });
-  if (result.method !== "stage-tool-image" || result.attachment.id !== attachmentId) {
-    return yield* new HostError({ code: "invalid-frame" });
+  if (result.attachment.id !== attachmentId) {
+    throw new HostError({ code: "invalid-frame" });
   }
-  const host = yield* ProviderHost;
-  if (host.resolveAttachmentPath(result.attachment) === null) {
-    return yield* new HostError({ code: "attachment-missing" });
+  if (resolveAttachmentPath(result.attachment) === null) {
+    throw new HostError({ code: "attachment-missing" });
   }
   return result.attachment;
-});
+}

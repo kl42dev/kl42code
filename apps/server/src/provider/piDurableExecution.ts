@@ -4,7 +4,11 @@ import type {
   PiDurableExecutionPolicy,
 } from "@t3tools/contracts/piDurableHost";
 import type { ProviderAdapterV2RuntimePolicy } from "@t3tools/provider-core/server/ProviderAdapter";
-import { allowsPiDurableExecution, HostError } from "@t3tools/provider-pi-durable/server";
+import {
+  allowsPiDurableExecution,
+  HostError,
+  isPiDurableDriver,
+} from "@t3tools/provider-pi-durable/server";
 import { PiDurableSettings } from "@t3tools/provider-pi-durable/settings";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
@@ -24,7 +28,8 @@ export function piDurableExecutionPolicy(
     interactionMode: policy.interactionMode,
     ...(policy.maxRuntimeMode === undefined ? {} : { maxRuntimeMode: policy.maxRuntimeMode }),
     fullAccessOptIn:
-      instance?.driver === "pi-durable" &&
+      instance !== undefined &&
+      isPiDurableDriver(instance.driver) &&
       instance.enabled !== false &&
       config?.enabled === true &&
       config.fullAccessOptIn === true,

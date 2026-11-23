@@ -1,6 +1,8 @@
 // @effect-diagnostics nodeBuiltinImport:off -- transport correlation IDs are local to this peer.
 import * as NodeCrypto from "node:crypto";
+import type { ProviderInstanceId } from "@t3tools/contracts";
 import type {
+  PiDurableAgreement,
   PiDurableFeedFrame,
   PiDurableSessionCommand,
   PiDurableSessionResult,
@@ -17,6 +19,8 @@ type SessionReply<M extends PiDurableSessionCommand["method"]> = Extract<
 
 /** @public */
 export interface PiDurablePeer {
+  readonly instanceId: ProviderInstanceId;
+  readonly agreement: PiDurableAgreement;
   readonly epoch: string;
   readonly closed: Promise<void>;
   readonly isClosed: () => boolean;
@@ -39,6 +43,8 @@ export function makePiDurableHostPeer(controller: HostController): PiDurablePeer
     closed = true;
   });
   return {
+    instanceId: controller.instanceId,
+    agreement: controller.agreement,
     epoch: controller.epoch,
     closed: controller.closed,
     isClosed: () => closed,

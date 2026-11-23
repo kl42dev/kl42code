@@ -3,6 +3,7 @@ import {
   RunAttemptId,
   RunId,
   RuntimeRequestId,
+  type ChatImageAttachment,
   type ModelSelection,
   type NodeId,
   type OrchestrationV2AppThread,
@@ -48,6 +49,7 @@ type Event = ProviderAdapterV2Event;
 type Commit = Extract<PiDurableFeedBody, { type: "commit" }>;
 type Receipt = Commit["receipts"][number];
 type Admission = Extract<PiDurableSessionResult, { method: "submit" }>["receipt"];
+type EntryImages = ReadonlyMap<number, ReadonlyArray<ChatImageAttachment>>;
 type ToolSlot = PiDurableLiveView["tools"][number];
 type Channel = "text" | "thinking";
 type ChildStatus = "completed" | "failed" | "interrupted" | "cancelled";
@@ -359,6 +361,7 @@ export function makeNativeStateProjector(
     tool: Tool,
     now: DateTime.Utc,
     result?: PiDurableHistoryEntry["toolResult"],
+    attachments?: ReadonlyArray<ChatImageAttachment>,
   ): Event {
     const parentKey =
       tool.parentTaskId === undefined
@@ -397,8 +400,14 @@ export function makeNativeStateProjector(
         type: "dynamic_tool",
         toolName: tool.name.trim() || null,
         input: parsedArguments(tool.args),
-        ...(result?.diagnostics.length
-          ? { output: { text: tool.output ?? "", diagnostics: result.diagnostics } }
+        ...(result?.diagnostics.length || attachments !== undefined
+          ? {
+              output: {
+                text: tool.output ?? "",
+                ...(result?.diagnostics.length ? { diagnostics: result.diagnostics } : {}),
+                ...(attachments === undefined ? {} : { attachments }),
+              },
+            }
           : tool.output === undefined
             ? {}
             : { output: tool.output }),
@@ -659,6 +668,7 @@ export function makeNativeStateProjector(
     conversation: Conversation,
     entries: ReadonlyArray<PiDurableHistoryEntry>,
     now: DateTime.Utc,
+    images?: EntryImages,
   ) {
     const events: Event[] = [];
     for (const entry of entries) {
@@ -713,7 +723,7 @@ export function makeNativeStateProjector(
             conversation.toolKeysByTask.set(taskId, { key: settled.key, index: settled.index });
             events.push(...drainNestedResults(conversation, taskId, now));
           }
-          events.push(toolEvent(conversation, settled, now, result));
+          events.push(toolEvent(conversation, settled, now, result, images?.get(entry.id)));
           if (tool?.taskId !== undefined) conversation.callsByTask.delete(tool.taskId);
           conversation.currentCalls.delete(result.id);
           break;
@@ -1177,9 +1187,10 @@ export function makeNativeStateProjector(
       binding: PiDurableBinding,
       entries: ReadonlyArray<PiDurableHistoryEntry>,
       now: DateTime.Utc,
+      images?: EntryImages,
     ): Event[] {
       const conversation = getConversation(binding);
-      return conversation === undefined ? [] : applyEntries(conversation, entries, now);
+      return conversation === undefined ? [] : applyEntries(conversation, entries, now, images);
     },
     reset(
       binding: PiDurableBinding,
@@ -1200,7 +1211,7 @@ export function makeNativeStateProjector(
         ) ?? []),
       ];
     },
-    apply(frame: PiDurableFeedFrame, now: DateTime.Utc): Event[] {
+    apply(frame: PiDurableFeedFrame, now: DateTime.Utc, images?: EntryImages): Event[] {
       if (frame.kind !== "feed") return [];
       const conversation = getConversation(frame.binding);
       if (conversation === undefined) return [];
@@ -1214,7 +1225,7 @@ export function makeNativeStateProjector(
       const body = frame.body;
       switch (body.type) {
         case "entries":
-          return applyEntries(conversation, body.entries, now);
+          return applyEntries(conversation, body.entries, now, images);
         case "view":
           return applyView(conversation, body.view, now);
         case "commit":

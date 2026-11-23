@@ -19,7 +19,7 @@ import {
   PULL_REQUEST_LINKING_INSTRUCTIONS,
   T3_CODING_AGENT_IDENTITY,
 } from "@t3tools/provider-core/server/runtimeInstructions";
-import { HostError, type HostController } from "@t3tools/provider-pi-durable/server";
+import { HostError, type PiDurablePeer } from "@t3tools/provider-pi-durable/server";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -112,7 +112,7 @@ const encodeSections = Schema.encodeOption(Schema.fromJsonString(PiDurableInstru
 
 /** @public */
 export const stagePiDurableInstructions = Effect.fn("PiDurableInstructions.stage")(function* (
-  controller: HostController,
+  peer: PiDurablePeer,
   binding: PiDurableBinding,
   revision: string,
   input: InstructionInput,
@@ -125,7 +125,7 @@ export const stagePiDurableInstructions = Effect.fn("PiDurableInstructions.stage
   }
   for (let index = 0; index < count; index++) {
     const start = PI_DURABLE_INSTRUCTION_PART_CHARS * index;
-    yield* requestPiDurableHost(controller, {
+    yield* requestPiDurableHost(peer, {
       method: "stage-instructions",
       body: {
         binding,
