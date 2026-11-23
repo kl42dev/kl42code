@@ -259,8 +259,9 @@ for (const intent of ["quit", "detach", "update"] as const) {
 
 const makeNativeTestHost = Effect.fn("PiDurableHostLifecycleTest.makeNativeTestHost")(function* (
   holdFirst = false,
+  testPaths?: ProviderHost.ProviderHostPaths,
 ) {
-  const paths = yield* makeTestPaths();
+  const paths = testPaths ?? (yield* makeTestPaths());
   const executable = yield* HostProcess.ExecutablePath;
   const entry = NodeURL.fileURLToPath(
     new URL(
@@ -326,6 +327,7 @@ const makeNativeTestHost = Effect.fn("PiDurableHostLifecycleTest.makeNativeTestH
     supervisor,
     entered,
     finish: () => child.send("finish"),
+    kill: () => host.close(),
   };
 });
 
@@ -463,3 +465,49 @@ for (const finishBeforeReconnect of [false, true]) {
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 }
+
+live("keeps a dead host's paused storage from blocking a fresh binding", () =>
+  Effect.gen(function* () {
+    const paths = yield* makeTestPaths();
+    const providerThread = yield* Effect.scoped(
+      Effect.gen(function* () {
+        const { connect, sessionOptions, entered, kill } = yield* makeNativeTestHost(true, paths);
+        const { runtime, input, turn } = yield* openFixtureSession(connect, sessionOptions);
+        const providerThread = yield* runtime.ensureThread(input);
+        yield* runtime.startTurn(turn(providerThread));
+        yield* Effect.promise(() => entered);
+        yield* Effect.promise(kill);
+        return providerThread;
+      }),
+    );
+
+    const { connect, sessionOptions, supervisor } = yield* makeNativeTestHost(false, paths);
+    const { runtime, input, turn, terminal } = yield* openFixtureSession(connect, sessionOptions);
+    const nativeId = providerThread.nativeThreadRef?.nativeId;
+    const binding = nativeId == null ? undefined : parseNativeBindingId(nativeId);
+    if (binding === undefined) throw new Error("Missing fixture binding");
+    const peer = yield* connect();
+    const duringProbe = yield* Effect.promise(async () => {
+      await peer.request({ method: "open", body: { binding } });
+      const { inspection } = await peer.request({
+        method: "inspect",
+        body: { binding, scope: "storage" },
+      });
+      expect(inspection.scheduling).toBe("paused");
+      return (await supervisor.status())?.status;
+    });
+    const error = yield* Effect.flip(runtime.resumeThread({ providerThread }));
+    expect(error).toMatchObject({
+      _tag: "ProviderAdapterThreadInUseError",
+      cause: { code: "resume-required" },
+    });
+    const afterRelease = yield* Effect.promise(() => supervisor.status());
+    const idle = { phase: "idle", work: { active: 0, background: 0, parked: 0 } };
+    expect([duringProbe, afterRelease?.status]).toMatchObject([idle, idle]);
+
+    const fresh = yield* runtime.ensureThread(input);
+    expect(fresh.nativeThreadRef?.nativeId).not.toBe(nativeId);
+    yield* runtime.startTurn(turn(fresh));
+    expect(Option.getOrThrow(yield* terminal(1))).toMatchObject({ status: "completed" });
+  }).pipe(Effect.provide(NodeServices.layer)),
+);

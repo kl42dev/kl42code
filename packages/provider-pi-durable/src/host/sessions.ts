@@ -173,19 +173,14 @@ function prepareDatabase(owner: Owner, storageId: string, create: boolean) {
   };
 }
 
-function workCounts(graph: TaskGraph, paused: boolean): PiDurableWorkCounts {
+function workCounts(graph: TaskGraph): PiDurableWorkCounts {
   const counts = { active: 0, background: 0, parked: 0 };
   for (const task of Object.values(graph.tasks)) {
-    if (
-      paused ||
-      task.blocked ||
-      (task.state.status === "sleeping" && task.state.until === undefined)
-    ) {
+    if (task.blocked || (task.state.status === "sleeping" && task.state.until === undefined)) {
       counts.parked++;
     } else if (task.background) counts.background++;
     else counts.active++;
   }
-  if (paused && counts.parked === 0) counts.parked = 1;
   return counts;
 }
 
@@ -231,9 +226,11 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
   }
 
   async function closeIfIdle(slot: Slot, storage: Storage) {
-    if (slot.storage !== storage || storage.bound.size || storage.requiresResume) return;
-    const { tasks, submissions } = await storage.harness.inspect(context);
-    if (tasks.length || submissions.length) return;
+    if (slot.storage !== storage || storage.bound.size) return;
+    if (!storage.requiresResume) {
+      const { tasks, submissions } = await storage.harness.inspect(context);
+      if (tasks.length || submissions.length) return;
+    }
     await closeStorage(slot, storage);
   }
 
@@ -811,8 +808,8 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
     counts() {
       const counts = { active: 0, background: 0, parked: 0 };
       for (const { storage } of slots.values()) {
-        if (storage === undefined) continue;
-        const work = workCounts(storage.graph.value, storage.requiresResume);
+        if (storage === undefined || storage.requiresResume) continue;
+        const work = workCounts(storage.graph.value);
         counts.active += work.active;
         counts.background += work.background;
         counts.parked += work.parked;

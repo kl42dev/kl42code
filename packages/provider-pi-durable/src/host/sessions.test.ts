@@ -300,6 +300,11 @@ live("reopens a killed host's unfinished input paused until explicit resume", ()
         await expect(sessions.compact(binding)).rejects.toMatchObject({ code: "resume-required" });
         expect((await inspect()).scheduling).toBe("paused");
         expect(runtime.calls()).toBe(0);
+        const paused = await sessions.withSession(binding, ({ harness }) => harness);
+        await sessions.release(binding);
+        await sessions.open(binding);
+        expect(await sessions.withSession(binding, ({ harness }) => harness)).not.toBe(paused);
+        expect(await paused.closed).toEqual({ kind: "closed" });
         await sessions.resume(binding);
         const result = await sessions.withSession(binding, (session) =>
           waitForAnswer(session, receipt.id),
