@@ -763,6 +763,16 @@ function imageMimeType(record: LogRecord): string | undefined {
   return normalizeSafeImageMimeType(record.type);
 }
 
+function hasSpecificMimeType(record: LogRecord): boolean {
+  for (const key of IMAGE_MIME_KEYS) {
+    const value = record[key];
+    if (typeof value !== "string") continue;
+    const mime = value.trim().toLowerCase();
+    if (mime !== "" && mime !== "application/octet-stream") return true;
+  }
+  return false;
+}
+
 function hasMalformedImageMime(record: LogRecord): boolean {
   for (const key of IMAGE_MIME_KEYS) {
     const value = record[key];
@@ -883,7 +893,9 @@ function sanitizePlainValue(
   const type = imageType(value);
   const mimeType =
     imageMimeType(value) ??
-    (typeof value.uri === "string" ? base64ImageMime(value.blob) : undefined);
+    (typeof value.uri === "string" && !hasSpecificMimeType(value)
+      ? base64ImageMime(value.blob)
+      : undefined);
   const generation = IMAGE_GENERATION_TYPE_VALUES.has(type);
   const image =
     context === "image" ||
