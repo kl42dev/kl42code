@@ -59,7 +59,8 @@ import {
 } from "@t3tools/provider-core/server/failure";
 import * as RunFinalizationService from "./RunFinalizationService.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
-import { stripProviderFailureImageBytes, stripProviderMediaText } from "./toolOutputImageBytes.ts";
+import { stripProviderMediaText } from "@t3tools/provider-core/server/providerMediaText";
+import { stripProviderFailureImageBytes } from "./toolOutputImageBytes.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 import { userFacingDatabaseErrorMessage } from "./UserFacingErrors.ts";
 

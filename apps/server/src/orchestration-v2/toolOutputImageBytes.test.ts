@@ -19,13 +19,13 @@ import {
   MAX_TOOL_OUTPUT_IMAGES,
   toolOutputImages,
 } from "@t3tools/shared/toolOutput";
+import { stripProviderMediaText } from "@t3tools/provider-core/server/providerMediaText";
 import { validateUserInputForm } from "@t3tools/provider-core/server/validateUserInputForm";
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import {
-  stripProviderMediaText,
   stripProviderSessionImageBytes,
   stripUnservedProviderTurnItemImageBytes,
 } from "./toolOutputImageBytes.ts";
