@@ -495,6 +495,7 @@ describe("self-hosted HTTP routes", () => {
       expect(yield* Effect.promise(() => discovery.json())).toEqual({
         teamsV1: true,
         accountAdminV2: true,
+        auditV1: true,
       });
       const auth = yield* LocalAuth.LocalAuth;
       const admin = yield* auth.login({

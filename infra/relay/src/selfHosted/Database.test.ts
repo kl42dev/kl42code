@@ -9,7 +9,12 @@ import * as Redacted from "effect/Redacted";
 import * as RelayDb from "../db.ts";
 import * as Database from "./Database.ts";
 import * as LocalAuth from "./LocalAuth.ts";
-import { layerTestDatabase, migrateBeforeTeams } from "./testDatabase.ts";
+import {
+  layerNativeTeamDatabase,
+  layerTestDatabase,
+  migrateBeforeTeams,
+  migrateThrough,
+} from "./testDatabase.ts";
 
 const teamId = "00000000-0000-4000-a000-000000000010";
 const admin = "00000000-0000-4000-a000-000000000011";
@@ -137,35 +142,37 @@ const seedAdminSession = Effect.fn("TeamsUpgradeFixture.seedAdminSession")(funct
 });
 
 describe("self-hosted teams migration", () => {
-  it.effect.each(["20261123001621_registry_publishers", "20261123012526_team_host_link_approvals"])(
-    "refuses to migrate if %s is missing",
-    (migration) =>
-      Effect.gen(function* () {
-        const sql = yield* seedBaseline();
-        const before = yield* journal(sql);
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const missing = yield* path.fromFileUrl(
-          new URL(`../../migrations/postgres/${migration}/migration.sql`, import.meta.url),
-        );
-        const error = PlatformError.systemError({
-          _tag: "NotFound",
-          module: "FileSystem",
-          method: "access",
-          pathOrDescriptor: missing,
-        });
-        const fileSystem = FileSystem.make({
-          ...fs,
-          access: (name, options) =>
-            name === missing ? Effect.fail(error) : fs.access(name, options),
-        });
-        const result = yield* Database.migrate.pipe(
-          Effect.provideService(FileSystem.FileSystem, fileSystem),
-          Effect.result,
-        );
-        expect(result).toMatchObject({ _tag: "Failure", failure: error });
-        expect(yield* journal(sql)).toEqual(before);
-      }).pipe(Effect.provide(layerTestDatabase)),
+  it.effect.each([
+    "20261123001621_registry_publishers",
+    "20261123012526_team_host_link_approvals",
+    "20261123021556_ws_connect_audit_reads",
+  ])("refuses to migrate if %s is missing", (migration) =>
+    Effect.gen(function* () {
+      const sql = yield* seedBaseline();
+      const before = yield* journal(sql);
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const missing = yield* path.fromFileUrl(
+        new URL(`../../migrations/postgres/${migration}/migration.sql`, import.meta.url),
+      );
+      const error = PlatformError.systemError({
+        _tag: "NotFound",
+        module: "FileSystem",
+        method: "access",
+        pathOrDescriptor: missing,
+      });
+      const fileSystem = FileSystem.make({
+        ...fs,
+        access: (name, options) =>
+          name === missing ? Effect.fail(error) : fs.access(name, options),
+      });
+      const result = yield* Database.migrate.pipe(
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.result,
+      );
+      expect(result).toMatchObject({ _tag: "Failure", failure: error });
+      expect(yield* journal(sql)).toEqual(before);
+    }).pipe(Effect.provide(layerTestDatabase)),
   );
 
   it.effect("disables the statement timeout only while applying the migration", () =>
@@ -268,6 +275,7 @@ describe("self-hosted teams migration", () => {
         "20261123000556_ws_connect_accounts",
         "20261123001621_registry_publishers",
         "20261123012526_team_host_link_approvals",
+        "20261123021556_ws_connect_audit_reads",
       ]);
       yield* Database.migrate;
       expect(yield* journal(sql)).toEqual(afterJournal);
@@ -366,3 +374,31 @@ describe("self-hosted teams migration", () => {
     }).pipe(Effect.provide(layerTestDatabase)),
   );
 });
+
+if (process.env["TEAM_HOST_TEST_POSTGRES_PORT"] !== undefined) {
+  it.effect("upgrades PostgreSQL audit indexes without changing existing records", () =>
+    Effect.gen(function* () {
+      yield* migrateThrough("20261123012526_team_host_link_approvals");
+      const { $client: sql } = yield* RelayDb.RelayDb;
+      yield* sql`
+        INSERT INTO ws_connect_audit_events
+          (occurred_at, actor_id, actor_name, action, team_id, target_type, target_id, details)
+        VALUES (
+          '2025-11-23T00:00:00.123456Z', ${admin}, 'original-name',
+          'team.rename', ${teamId}, 'team', ${teamId},
+          '{"before":{"name":"Old team"},"after":{"name":"New team"}}'
+        )
+      `;
+      const snapshot = sql`SELECT to_jsonb(event) AS row FROM ws_connect_audit_events AS event`;
+      const before = yield* snapshot;
+      yield* Database.migrate;
+      expect(yield* snapshot).toEqual(before);
+      expect(
+        yield* sql`
+        SELECT to_regclass('ws_connect_audit_action_occurred_at') IS NOT NULL AS action_index,
+               to_regclass('ws_connect_audit_target_occurred_at') IS NOT NULL AS target_index
+      `,
+      ).toEqual([{ action_index: true, target_index: true }]);
+    }).pipe(Effect.provide(layerNativeTeamDatabase)),
+  );
+}

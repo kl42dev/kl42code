@@ -24,8 +24,10 @@ import * as Stream from "effect/Stream";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as NetAddress from "effect/net/NetAddress";
 
+import * as RelayDb from "../db.ts";
 import * as TeamHostAccessApi from "../team-hosts/TeamHostAccessApi.ts";
 import * as TeamHostSigning from "../team-hosts/TeamHostSigning.ts";
+import { pruneExpiredAuditEvents } from "./AuditRecord.ts";
 import * as Database from "./Database.ts";
 import { makeSelfHostedRoutes } from "./http.ts";
 import * as LocalAuth from "./LocalAuth.ts";
@@ -193,6 +195,12 @@ const serve = Effect.fn("wsConnect.cli.serve")(function* () {
     Effect.andThen(
       Effect.scoped(
         Effect.gen(function* () {
+          const db = yield* RelayDb.RelayDb;
+          yield* pruneExpiredAuditEvents(db).pipe(
+            Effect.mapError(
+              () => new CommandError({ message: "WS Connect audit cleanup failed." }),
+            ),
+          );
           const auth = yield* LocalAuth.LocalAuth;
           yield* auth.pruneExpiredSessions.pipe(
             Effect.catch(() => Effect.logError("WS Connect session cleanup failed")),

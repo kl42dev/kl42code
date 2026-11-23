@@ -52,7 +52,7 @@ import {
   requireOtherInstallationAdmin,
 } from "./AdminGuard.ts";
 import { type Failure, LocalAuthError, LocalAuthSystemError, persisted } from "./AuthErrors.ts";
-import { type AuditEvent, appendAuditEvent } from "./AuditRecord.ts";
+import { type AuditEvent, appendAuditEvent, pruneExpiredAuditEvents } from "./AuditRecord.ts";
 import { activeLegacyTeam } from "./LegacyTeam.ts";
 
 export { type Failure, LocalAuthError } from "./AuthErrors.ts";
@@ -543,6 +543,10 @@ const make = Effect.gen(function* () {
     );
   }, persisted("resetAdminPassword"));
 
+  const pruneAuditAfterSignIn = pruneExpiredAuditEvents(db).pipe(
+    Effect.catch(() => Effect.logError("WS Connect audit cleanup failed")),
+  );
+
   const login = Effect.fn("wsConnect.auth.login")(
     function* (input: DeviceLogin) {
       if (
@@ -584,6 +588,7 @@ const make = Effect.gen(function* () {
         Effect.mapError(() => new LocalAuthError({ code: "rate_limited", retryAfterSeconds: 1 })),
       ),
     ),
+    Effect.tap(() => pruneAuditAfterSignIn),
     persisted("login"),
   );
 
@@ -961,7 +966,7 @@ const make = Effect.gen(function* () {
       `activation:${candidate.userId}`,
       hashPassword(password),
     );
-    return yield* db.$client.withTransaction(
+    const grant = yield* db.$client.withTransaction(
       Effect.gen(function* () {
         const { account, purpose, invitationId } = yield* lockInvitationAccount(
           "ticket",
@@ -997,6 +1002,8 @@ const make = Effect.gen(function* () {
         return yield* issueSession(account, deviceLabel);
       }),
     );
+    yield* pruneAuditAfterSignIn;
+    return grant;
   }, persisted("completeActivation"));
 
   const setUserStatus = Effect.fn("wsConnect.auth.setUserStatus")(function* (

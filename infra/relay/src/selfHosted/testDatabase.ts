@@ -19,7 +19,9 @@ import * as Database from "./Database.ts";
 
 export const lastSingleTeamMigration = "20261120122000_team_host_grants";
 
-export const migrateBeforeTeams = Effect.gen(function* () {
+export const migrateThrough = Effect.fn("RelayTestDatabase.migrateThrough")(function* (
+  last: string,
+) {
   const db = yield* RelayDb.RelayDb;
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -28,11 +30,13 @@ export const migrateBeforeTeams = Effect.gen(function* () {
   );
   const baseline = yield* fs.makeTempDirectoryScoped();
   const folders = yield* fs.readDirectory(migrations);
-  for (const folder of folders.filter((name) => name <= lastSingleTeamMigration)) {
+  for (const folder of folders.filter((name) => name <= last)) {
     yield* fs.symlink(path.join(migrations, folder), path.join(baseline, folder));
   }
   yield* drizzleMigrate(db, { migrationsFolder: baseline });
 });
+
+export const migrateBeforeTeams = migrateThrough(lastSingleTeamMigration);
 
 const layerPglite = Layer.effect(
   PgClient.PgClient,

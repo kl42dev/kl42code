@@ -59,6 +59,7 @@ import * as RelayDb from "../db.ts";
 import * as ClosedLibraryApi from "../registry/ClosedLibraryApi.ts";
 import * as ConnectRegistry from "../registry/ConnectRegistry.ts";
 import * as RegistryApi from "../registry/RegistryApi.ts";
+import * as AuditApi from "./AuditApi.ts";
 import {
   authErrorResponse,
   layerRegistryClientAuth,
@@ -608,6 +609,7 @@ const layerCapabilities = (teamHostLinks: boolean) =>
     HttpServerResponse.jsonUnsafe({
       teamsV1: true,
       accountAdminV2: true,
+      auditV1: true,
       ...(teamHostLinks && { teamHostLinksV1: true }),
     } satisfies WsConnectCapabilities),
   );
@@ -623,6 +625,7 @@ export const makeSelfHostedRoutes = <A = never, E = never, R = never>(options?: 
       layerClosedLibraryRoutes,
       layerIdentityRoutes,
       layerTeamRoutes,
+      AuditApi.layer,
       layerCapabilities(options?.teamHostRoutes !== undefined),
       layerHealthRoute,
       layerNotFoundRoute,
