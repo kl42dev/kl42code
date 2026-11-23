@@ -102,12 +102,9 @@ export const layerRegistryClientAuth = Layer.effect(
         { credential, endpoint },
       ) {
         const resolved = yield* Effect.gen(function* () {
-          const { account } = yield* auth.session(credential);
-          const admittedTeamRole =
-            endpoint.payload.size > 0
-              ? yield* authorizeBody(endpoint.identifier, credential)
-              : undefined;
-          return { account, admittedTeamRole };
+          const session = yield* auth.session(credential);
+          if (endpoint.payload.size > 0) yield* authorizeBody(endpoint.identifier, credential);
+          return session;
         }).pipe(Effect.result);
         if (resolved._tag === "Failure") {
           const error = resolved.failure;
@@ -134,13 +131,13 @@ export const layerRegistryClientAuth = Layer.effect(
             traceId: yield* traceId,
           });
         }
-        const { account, admittedTeamRole } = resolved.success;
+        const { account } = resolved.success;
         return yield* handler.pipe(
           Effect.provideService(RelayClientPrincipal, {
             userId: account.userId,
             token: Redacted.value(credential),
           }),
-          Effect.provideService(RegistryApi.RegistryLocalRequest, { credential, admittedTeamRole }),
+          Effect.provideService(RegistryApi.RegistryLocalCredential, credential),
         );
       }),
     };

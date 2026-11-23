@@ -1492,7 +1492,7 @@ describe("Library spaces", () => {
     ["registering a project", "membership removal"],
     ["registering a project", "demotion"],
     ["registering a project", "team archival"],
-  ] as const)("rejects %s if %s happens during the upload", ([write, change]) =>
+  ] as const)("rechecks %s if %s happens during the upload", ([write, change]) =>
     Effect.gen(function* () {
       const { call, handle, db } = yield* makeRelay("self-hosted");
       if (!db) return yield* Effect.die("Expected a self-hosted registry database");
@@ -1531,11 +1531,17 @@ describe("Library spaces", () => {
           ),
         ),
       );
+      const { $client: dbSql } = db;
+      // Publishing needs membership only, which a demoted administrator still holds.
+      if (publish && change === "demotion") {
+        expect(response.status).toBe(200);
+        expect(yield* dbSql`SELECT 1 FROM relay_registry_revisions`).toHaveLength(1);
+        return;
+      }
       expect(response.status).toBe(403);
       expect(yield* Effect.promise(() => response.json())).toMatchObject({
         code: "registry_space_forbidden",
       });
-      const { $client: dbSql } = db;
       for (const table of [
         "relay_registry_revisions",
         "relay_registry_revision_files",
@@ -1547,11 +1553,6 @@ describe("Library spaces", () => {
       expect(
         yield* dbSql`SELECT 1 FROM ws_connect_audit_events WHERE action LIKE 'library.%'`,
       ).toEqual([]);
-      if (publish && change === "demotion") {
-        expect((yield* call("POST", publishPath, { ...actor, body: { revision } })).status).toBe(
-          200,
-        );
-      }
     }),
   );
 
