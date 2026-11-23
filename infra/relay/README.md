@@ -123,14 +123,17 @@ Accounts can list active sessions at `/v1/ws-connect/auth/sessions` and revoke t
 `POST /v1/ws-connect/auth/logout-all`.
 Revoking sessions by any of these routes, by disabling or by closing an account ends relay access
 and Team Host renewals at once. A Team Host session already issued stays valid on that host until
-its lease expires, at most five minutes later, unless the host is unlinked.
+its lease expires, at most five minutes later. Detaching the team's approval on the host revokes
+its sessions sooner.
 
 Installation administrators create, archive and restore teams. Team administrators manage their
 team's name, roster and roles. The relay requires an enabled administrator for the installation
-and for each active team. Archiving a team suspends its host links, revokes its grants and
-preserves its Library. Restoring the team brings back its enrollment records. Give members a new
-grant before they can connect to a restored host. The teams and account API paths and schemas are
-in [the WS Connect contract](../../packages/contracts/src/wsConnectAuth.ts).
+and for each active team. Archiving a team revokes its scoped host links, pending link challenges
+and grants and preserves its Library. To restore a scoped link, get a fresh approval from the host
+administrator and issue new grants. The first team's legacy anchor enrollment can receive new
+grants after restoration under the existing workflow. The API paths and schemas are in the
+[WS Connect contract](../../packages/contracts/src/wsConnectAuth.ts) and the
+[Team Host relay contract](../../packages/contracts/src/teamHostRelay.ts).
 
 Web, desktop and mobile clients use this relay when `T3CODE_WS_CONNECT_URL` points to its
 HTTPS origin in their build configuration. Each account gets a private Library. Members of

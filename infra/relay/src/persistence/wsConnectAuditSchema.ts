@@ -20,6 +20,7 @@ const AuditState = Schema.Struct({
   archivedAt: Schema.optionalKey(Schema.NullOr(Schema.String)),
   status: Schema.optionalKey(TeamHostEnrollmentStatus),
   profile: Schema.optionalKey(TeamHostRelayProfile),
+  approvalId: Schema.optionalKey(Schema.String),
   revision: Schema.optionalKey(Schema.Int),
   version: Schema.optionalKey(Schema.Int),
   kind: Schema.optionalKey(ConnectRegistryPlacementKind),

@@ -38,6 +38,11 @@ once it has one.
 | Managed policy                                                                                   | Admin-deployed file, read at startup        | Ceilings and locks the server enforces for every client.                                                                                                                                   |
 | Preview pages, HTML renders, file previews, agent output                                         | Rendered by clients                         | Untrusted content. It must never run script in the app's origin or reach Electron IPC or Node.                                                                                             |
 
+Direct Team Host sessions use an explicit per-team grant on a host-approved link.
+All linked teams can see the same shared threads. Trusted Operators can run agents
+under the host's OS account. Removing relay access stops fresh assertions. Detaching
+on the host also revokes that team's existing host sessions.
+
 ## A real finding crosses one of these
 
 1. **No credential → session.** Any route or socket that grants access without
