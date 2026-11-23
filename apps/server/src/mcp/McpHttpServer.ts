@@ -1398,6 +1398,22 @@ export const layerInProcessMcpServer = McpServer.middleware<{
   { global: true },
 ).pipe(Layer.provideMerge(McpServer.McpServer.layer));
 
+// A call by name still reaches the handler so it can explain the missing capability.
+const layerCapabilityListing = McpServer.visibility(
+  ({ method, target }) =>
+    method === "tools/list"
+      ? Effect.serviceOption(McpInvocationContext.McpInvocationContext).pipe(
+          Effect.map((scope) =>
+            McpToolExposure.hasDiscoveryCapability(
+              target,
+              Option.getOrUndefined(scope)?.capabilities,
+            ),
+          ),
+        )
+      : Effect.succeed(true),
+  { global: true },
+);
+
 export const layerMcpTransport = <RA, RE, RR>(registrations: Layer.Layer<RA, RE, RR>) =>
   McpServer.layerHttp({
     name: "T3 Code",
@@ -1405,7 +1421,7 @@ export const layerMcpTransport = <RA, RE, RR>(registrations: Layer.Layer<RA, RE,
     path: MCP_HTTP_PATH,
     protocols: mcpProtocols,
     allowSessionTermination: true,
-    registrations,
+    registrations: Layer.merge(registrations, layerCapabilityListing),
   }).pipe(Layer.provide(layerMcpAuthMiddleware));
 
 /** Every tool the T3 MCP server advertises. AgentContextBudget.test.ts measures this set. */

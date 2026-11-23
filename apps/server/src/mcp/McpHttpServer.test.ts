@@ -64,6 +64,7 @@ import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
 import * as PreviewAutomationBroker from "./PreviewAutomationBroker.ts";
 import { OrchestratorToolkit } from "./toolkits/orchestrator/tools.ts";
 import { PreviewToolkit } from "./toolkits/preview/tools.ts";
+import * as PreviewControlsHandlers from "./toolkits/previewControls/handlers.ts";
 import { PreviewControlsToolkit } from "./toolkits/previewControls/tools.ts";
 import { ProjectToolkit } from "./toolkits/project/tools.ts";
 import { ThreadToolkit } from "./toolkits/thread/tools.ts";
@@ -2081,24 +2082,30 @@ it.effect(
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect("lists optional tools to a deferring client only after tool_search loads them", () =>
+it.effect("lists and loads browser and device tools only for credentials that grant them", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const scopeFor = (token: string): McpInvocationContext.McpThreadInvocationScope => ({
+      const scopeFor = (
+        token: string,
+        capabilities: ReadonlyArray<McpInvocationContext.McpCapability>,
+      ): McpInvocationContext.McpThreadInvocationScope => ({
         environmentId,
         requestNamespace: token,
         thread: {
           threadId: ThreadId.make(`thread-${token}`),
           providerSessionId: token,
-          providerInstanceId: ProviderInstanceId.make("copilot"),
+          providerInstanceId: invocation.thread.providerInstanceId,
         },
         client: undefined,
-        capabilities: new Set(["orchestration"]),
+        capabilities: new Set(["orchestration", ...capabilities]),
         issuedAt: 1,
       });
       const scopes = new Map([
-        ["deferringToken", scopeFor("deferringToken")],
-        ["otherToken", scopeFor("otherToken")],
+        ["allowed", scopeFor("allowed", ["preview", "device"])],
+        ["browserOnly", scopeFor("browserOnly", ["preview"])],
+        ["deviceOnly", scopeFor("deviceOnly", ["device"])],
+        ["restrictedPlain", scopeFor("restrictedPlain", [])],
+        ["restrictedDeferred", scopeFor("restrictedDeferred", [])],
       ]);
       const tool = (name: string, description: string) =>
         Tool.make(name, {
@@ -2109,7 +2116,6 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
         });
       const OptionalToolkit = Toolkit.make(
         tool("delegate_task", "Delegates a task."),
-        tool("preview_open", "Opens a browser preview."),
         tool("schedule_task", "Schedules a task."),
       );
       const reads = McpToolAccess.reads(() => Effect.succeed({}));
@@ -2119,15 +2125,26 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
             OptionalToolkit,
             McpToolAccess.toLayer(OptionalToolkit, {
               delegate_task: reads,
-              preview_open: reads,
               schedule_task: reads,
             }),
           ),
+          McpHttpServer.layerPreviewToolkit,
+          McpHttpServer.toolkitRegistration(PreviewControlsToolkit, PreviewControlsHandlers.layer),
+          McpHttpServer.layerDeviceToolkit,
           McpHttpServer.layerToolSearch,
         ),
       ).pipe(
-        Layer.provide(ServerSettings.layerTest()),
-        Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
+        Layer.provide(
+          Layer.mergeAll(
+            ServerSettings.layerTest(),
+            ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-discovery-test-" }),
+            McpToolAccessTestkit.liveThreadsLayer,
+            Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({}),
+            Layer.mock(PreviewManager.PreviewManager)({}),
+            Layer.mock(DeviceService.DeviceService)({}),
+            Layer.mock(ProjectService.ProjectService)({}),
+          ).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+        ),
         Layer.provide(
           Layer.mock(McpSessionRegistry.McpSessionRegistry)({
             resolve: (token) => Effect.succeed(scopes.get(token)),
@@ -2176,6 +2193,10 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
                     .find((message) => message.id === 2),
                 ),
               );
+          const call = (name: string, args: object) =>
+            rpc("tools/call", { name, arguments: args }).pipe(
+              Effect.map((body) => (body as { result: McpSchema.CallToolResult }).result),
+            );
           return {
             listed: rpc("tools/list", {}).pipe(
               Effect.map((body) =>
@@ -2184,25 +2205,88 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
                   .sort(),
               ),
             ),
-            call: (name: string, args: object) =>
-              rpc("tools/call", { name, arguments: args }).pipe(
-                Effect.map((body) => (body as { result: { structuredContent?: unknown } }).result),
+            call,
+            search: (query: string) =>
+              call("tool_search", { query }).pipe(
+                Effect.map(({ structuredContent }) =>
+                  (structuredContent as { tools: ReadonlyArray<{ name: string }> }).tools.map(
+                    ({ name }) => name,
+                  ),
+                ),
               ),
           };
         });
 
-      const deferring = yield* session("deferringToken", true);
-      const other = yield* session("otherToken", false);
-      expect(yield* deferring.listed).toEqual(["delegate_task", "tool_search"]);
-      expect(yield* other.listed).toEqual(["delegate_task", "preview_open", "schedule_task"]);
+      const browserTools = [
+        "preview_act",
+        "preview_dialog",
+        "preview_evaluate",
+        "preview_navigate",
+        "preview_open",
+        "preview_recording_start",
+        "preview_recording_stop",
+        "preview_resize",
+        "preview_set_appearance",
+        "preview_snapshot",
+        "preview_status",
+        "preview_wait_for",
+        "t3_preview_close",
+        "t3_preview_list",
+      ];
+      const deviceTools = ["device_close", "device_list", "device_open", "device_screenshot"];
+      const directTools = ["delegate_task", "tool_search"];
+      const plainTools = ["delegate_task", "schedule_task"];
+      const deferring = yield* session("allowed", true);
+      expect(yield* deferring.listed).toEqual(directTools);
       // Unlisted tools stay callable.
       expect((yield* deferring.call("schedule_task", {})).structuredContent).toEqual({});
 
+      // Each query fits within the search result limit and exact names outrank description matches.
+      const groups = [browserTools.slice(0, 7), browserTools.slice(7), deviceTools];
+      for (const names of groups) {
+        const found = yield* deferring.search(names.join(" "));
+        expect(found.slice(0, names.length).sort()).toEqual(names);
+      }
+      expect(yield* deferring.listed).toEqual(
+        [...directTools, ...browserTools, ...deviceTools].sort(),
+      );
+      for (const [token, tools] of [
+        ["allowed", [...browserTools, ...deviceTools]],
+        ["browserOnly", browserTools],
+        ["deviceOnly", deviceTools],
+      ] as const) {
+        const plain = yield* session(token, false);
+        expect
+          .soft(yield* plain.listed, `${token} plain list`)
+          .toEqual([...plainTools, ...tools].sort());
+      }
+
+      const restrictedPlain = yield* session("restrictedPlain", false);
+      const restrictedDeferred = yield* session("restrictedDeferred", true);
+      for (const { restricted, expected, mode } of [
+        { restricted: restrictedPlain, expected: plainTools, mode: "plain" },
+        { restricted: restrictedDeferred, expected: directTools, mode: "deferred" },
+      ]) {
+        expect.soft(yield* restricted.listed, `${mode} list before search`).toEqual(expected);
+        for (const names of groups) {
+          const query = names.join(" ");
+          expect.soft(yield* restricted.search(query), `${mode} search: ${query}`).toEqual([]);
+        }
+        expect.soft(yield* restricted.listed, `${mode} list after search`).toEqual(expected);
+      }
+
       expect(
-        (yield* deferring.call("tool_search", { query: "browser" })).structuredContent,
-      ).toEqual({ tools: [{ name: "preview_open", description: "Opens a browser preview." }] });
-      expect(yield* deferring.listed).toEqual(["delegate_task", "preview_open", "tool_search"]);
-      expect(yield* other.listed).toEqual(["delegate_task", "preview_open", "schedule_task"]);
+        yield* restrictedDeferred.call("preview_open", { url: "https://example.test/" }),
+      ).toMatchObject({
+        isError: true,
+        content: [
+          { text: expect.stringContaining("MCP credential does not grant the preview capability") },
+        ],
+      });
+      expect(yield* restrictedDeferred.call("device_list", {})).toMatchObject({
+        isError: true,
+        content: [{ text: expect.stringContaining("Agent device access is turned off") }],
+      });
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
