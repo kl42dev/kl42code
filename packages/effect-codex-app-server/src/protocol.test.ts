@@ -828,6 +828,105 @@ it.layer(NodeServices.layer)("effect-codex-app-server protocol", (it) => {
     }),
   );
 
+  it.effect("keeps debug fallback protocol logs metadata-only when no logger is provided", () => {
+    const outgoingCanary = "iVBORw0KGgoDEBUGOUTGOINGCANARY==";
+    const incomingCanary = "iVBORw0KGgoDEBUGINCOMINGCANARY==";
+    const decodeCanary = "codex-debug-decode-canary";
+    const debugEntries: Array<{
+      readonly message: string;
+      readonly annotations: Record<string, unknown>;
+    }> = [];
+
+    return Effect.gen(function* () {
+      const { stdio, input, output } = yield* makeInMemoryStdio();
+      const notificationReceived = yield* Deferred.make<void>();
+      const termination = yield* Deferred.make<CodexError.CodexAppServerError>();
+
+      const transport = yield* CodexProtocol.makeCodexAppServerPatchedProtocol({
+        stdio,
+        logIncoming: true,
+        logOutgoing: true,
+        onNotification: () => Deferred.succeed(notificationReceived, undefined).pipe(Effect.asVoid),
+        onTermination: (error) => Deferred.succeed(termination, error).pipe(Effect.asVoid),
+      });
+
+      yield* transport.notify("turn/start", {
+        input: [{ type: "image", url: `data:image/png;base64,${outgoingCanary}` }],
+      });
+      yield* Queue.take(output);
+
+      yield* Queue.offer(
+        input,
+        encodeJsonl({
+          method: "item/completed",
+          params: { image: `data:image/png;base64,${incomingCanary}` },
+        }),
+      );
+      yield* Deferred.await(notificationReceived);
+
+      yield* Queue.offer(input, encoder.encode(`{"broken":"${decodeCanary}"\n`));
+      yield* Deferred.await(termination);
+
+      assert.isAtLeast(debugEntries.length, 5);
+      const serialized = encodeUnknownJsonString(debugEntries);
+      assert.notInclude(serialized, outgoingCanary);
+      assert.notInclude(serialized, incomingCanary);
+      assert.notInclude(serialized, decodeCanary);
+      assert.equal(
+        debugEntries.some(
+          ({ annotations }) =>
+            annotations.direction === "outgoing" &&
+            annotations.stage === "decoded" &&
+            annotations.method === "turn/start",
+        ),
+        true,
+      );
+      assert.equal(
+        debugEntries.some(
+          ({ annotations }) =>
+            annotations.direction === "outgoing" &&
+            annotations.stage === "raw" &&
+            annotations.payloadKind === "string" &&
+            typeof annotations.payloadBytes === "number",
+        ),
+        true,
+      );
+      assert.equal(
+        debugEntries.some(
+          ({ annotations }) =>
+            annotations.direction === "incoming" &&
+            annotations.stage === "raw" &&
+            annotations.payloadKind === "string" &&
+            typeof annotations.payloadBytes === "number",
+        ),
+        true,
+      );
+      assert.equal(
+        debugEntries.some(
+          ({ annotations }) =>
+            annotations.direction === "incoming" &&
+            annotations.stage === "decode_failed" &&
+            annotations.operation === "decode-wire-message",
+        ),
+        true,
+      );
+    }).pipe(
+      Effect.provide(
+        Logger.layer([
+          Logger.make(({ logLevel, message, fiber }) => {
+            if (logLevel === "Debug") {
+              debugEntries.push({
+                message: String([message].flat()),
+                annotations: fiber.getRef(References.CurrentLogAnnotations),
+              });
+            }
+          }),
+        ]),
+      ),
+      Effect.provideService(References.MinimumLogLevel, "Debug"),
+    );
+  });
+
   it.effect("describes unroutable messages with safe structural diagnostics", () =>
     Effect.gen(function* () {
       const secret = "codex-unroutable-secret-sentinel";
