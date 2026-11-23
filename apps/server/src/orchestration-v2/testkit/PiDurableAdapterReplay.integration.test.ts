@@ -504,7 +504,7 @@ function replayPeer(
         throw new Error(`Unexpected fixture command ${command.method}`);
     }
   }
-  const replacement: PiDurablePeer = {
+  const base: PiDurablePeer = {
     instanceId: modelSelection.instanceId,
     agreement: {
       management: 1,
@@ -521,13 +521,33 @@ function replayPeer(
     },
     request: async (command) => execute(command) as never,
   };
+  const replacement: PiDurablePeer = {
+    ...base,
+    request: async (command) => {
+      switch (command.method) {
+        case "create":
+        case "configure":
+        case "set-model-config":
+        case "stage-instructions":
+        case "compact":
+          throw new HostError({ code: "replacement-blocked" });
+        case "submit":
+          if (receipt?.deliveryId === command.body.input.identity.deliveryId) {
+            return { method: "submit", receipt } as never;
+          }
+          throw new HostError({ code: "replacement-blocked" });
+        default:
+          return base.request(command);
+      }
+    },
+  };
   const peer: PiDurablePeer = {
-    ...replacement,
+    ...base,
     isClosed: () => disconnected,
     closed: closed.promise,
     request: async (command) => {
       if (disconnected) throw new HostError({ code: "closed" });
-      return replacement.request(command);
+      return base.request(command);
     },
   };
   return {

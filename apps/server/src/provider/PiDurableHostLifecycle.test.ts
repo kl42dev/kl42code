@@ -9,6 +9,7 @@ import {
   hostSupported,
   isHostError,
   makeHostSupervisor,
+  PI_DURABLE_CODING_OFFER,
   type HostLaunchHandle,
   type HostLaunchInput,
 } from "@t3tools/provider-pi-durable/server";
@@ -18,6 +19,9 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as Option from "effect/Option";
+
+import { openFixtureSession } from "../../../../packages/provider-pi-durable/src/testkit/adapterFixture.ts";
 
 import { SERVICE_LAUNCHER_CONTEXT_ENV } from "../cloud/serviceProtocol.ts";
 import * as PiDurableHostLifecycle from "./PiDurableHostLifecycle.ts";
@@ -48,15 +52,15 @@ const makeTestPaths = Effect.fn("PiDurableHostLifecycleTest.makeTestPaths")(func
   } satisfies ProviderHost.ProviderHostPaths;
 });
 
-function hostFixture(executable: string) {
+function hostFixture(executable: string, entry = fixtureEntry) {
   const children: Array<HostLaunchHandle & { child: NodeChildProcess.ChildProcess }> = [];
   return {
     launch(input: HostLaunchInput) {
-      const child = NodeChildProcess.spawn(executable, [fixtureEntry, JSON.stringify(input)], {
+      const child = NodeChildProcess.spawn(executable, [entry, JSON.stringify(input)], {
         cwd: input.paths.baseDir,
         detached: true,
         env: {},
-        stdio: "ignore",
+        stdio: ["ignore", "ignore", "inherit"],
       });
       const pid = child.pid;
       const exit = new Promise<Awaited<HostLaunchHandle["exit"]>>((resolve) => {
@@ -243,3 +247,74 @@ for (const intent of ["quit", "detach", "update"] as const) {
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 }
+
+const makeNativeTestHost = Effect.fn("PiDurableHostLifecycleTest.makeNativeTestHost")(function* () {
+  const paths = yield* makeTestPaths();
+  const executable = yield* HostProcess.ExecutablePath;
+  const entry = NodeURL.fileURLToPath(
+    new URL(
+      "../../../../packages/provider-pi-durable/src/testkit/adapterHost.fixture.ts",
+      import.meta.url,
+    ),
+  );
+  const host = yield* Effect.acquireRelease(
+    Effect.sync(() => hostFixture(executable, entry)),
+    (child) => Effect.promise(() => child.close()),
+  );
+  const supervisor = makeHostSupervisor(paths, instanceId);
+  const controller = yield* Effect.promise(() =>
+    supervisor.startOrAttach(
+      { enabled: true, runtime, offer: PI_DURABLE_CODING_OFFER },
+      host.launch,
+    ),
+  );
+  if (controller === undefined) throw new Error("Missing fixture controller");
+  const epoch = controller.epoch;
+  yield* Effect.promise(() => controller.detach());
+
+  const hostLayer = Layer.succeed(ProviderHost.ProviderHost, {
+    paths,
+  } as ProviderHost.ProviderHost["Service"]);
+  const context = yield* Layer.build(PiDurableHostLifecycle.layer.pipe(Layer.provide(hostLayer)));
+  const lifecycle = yield* Effect.provide(PiDurableHostLifecycle.PiDurableHostLifecycle, context);
+  const staged = { executable, entry, runtime };
+  const connect: Parameters<typeof openFixtureSession>[0] = (expectedEpoch) =>
+    lifecycle.connectNative({
+      enabled: true,
+      instanceId,
+      staged,
+      ...(expectedEpoch === undefined ? {} : { expectedEpoch }),
+    });
+  const sessionOptions = {
+    modelSelection: { instanceId, model: "offline" },
+    runtimePolicy: { cwd: paths.baseDir, runtimeMode: "full-access", interactionMode: "default" },
+  } as const;
+  return { connect, sessionOptions, epoch };
+});
+
+live("runs an offline adapter turn and resumes settled history through the real host", () =>
+  Effect.gen(function* () {
+    const { connect, sessionOptions } = yield* makeNativeTestHost();
+    const providerThread = yield* Effect.scoped(
+      Effect.gen(function* () {
+        const { runtime, input, turn, terminal } = yield* openFixtureSession(
+          connect,
+          sessionOptions,
+        );
+        const providerThread = yield* runtime.ensureThread(input);
+        yield* runtime.startTurn(turn(providerThread));
+        expect(Option.getOrThrow(yield* terminal(1))).toMatchObject({ status: "completed" });
+        return providerThread;
+      }),
+    );
+
+    const { runtime } = yield* openFixtureSession(connect, sessionOptions);
+    expect(yield* runtime.resumeThread({ providerThread })).toMatchObject({
+      id: providerThread.id,
+      nativeThreadRef: providerThread.nativeThreadRef,
+    });
+    expect((yield* runtime.readThreadSnapshot({ providerThread })).messages).toMatchObject([
+      { role: "assistant", text: "Fixture answer.", streaming: false },
+    ]);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
