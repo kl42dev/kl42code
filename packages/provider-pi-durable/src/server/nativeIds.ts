@@ -16,7 +16,7 @@ import type { IdAllocatorV2Derive } from "../../../provider-core/src/server/IdAl
 
 export const PI_DURABLE_DRIVER = ProviderDriverKind.make("piDurable");
 export const isPiDurableDriver = (driver: ProviderDriverKind | undefined) =>
-  driver === PI_DURABLE_DRIVER || driver === "pi-durable";
+  driver === PI_DURABLE_DRIVER;
 
 export const nativeBindingId = ({ storageId, conversationId }: PiDurableBinding) =>
   `${storageId}#${conversationId}`;

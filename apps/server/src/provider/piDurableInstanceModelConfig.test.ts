@@ -9,6 +9,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 
+import { PI_DURABLE_DRIVER } from "@t3tools/provider-pi-durable/server";
 import { PiDurableSettings } from "@t3tools/provider-pi-durable/settings";
 import { resolvePiDurableInstanceModelConfig } from "./piDurableInstanceModelConfig.ts";
 
@@ -20,7 +21,7 @@ it.effect("resolves only the selected instance reference and rejects a revoked v
     const unrelated = { ...selected, reference: "unrelated" };
     const model = { vendor: "openai" } as const;
     const instance = {
-      driver: ProviderDriverKind.make("pi-durable"),
+      driver: PI_DURABLE_DRIVER,
       config: { enabled: true, model, credential: { environmentVariable: "SELECTED" } },
       environment: [
         { name: "UNRELATED", value: unrelated, sensitive: true },
@@ -47,6 +48,10 @@ it.effect("resolves only the selected instance reference and rejects a revoked v
       );
 
     assert.isTrue((yield* resolve(instance))?.apiKey === key);
+    assert.isTrue(
+      (yield* resolve({ ...instance, driver: ProviderDriverKind.make("pi-durable") })) === null,
+      "the alternate driver ID cannot resolve a Pi Durable credential",
+    );
     current = undefined;
     assert.isNull(yield* resolve(instance));
     assert.isNull(yield* resolve({ ...instance, environment: [instance.environment[0]!] }));
