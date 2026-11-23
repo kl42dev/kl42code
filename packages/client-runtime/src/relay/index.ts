@@ -6,3 +6,8 @@ export * as ManagedRelay from "./managedRelay.ts";
 export * from "./managedRelayState.ts";
 export * from "./wsConnectAddress.ts";
 export * from "./wsConnectSession.ts";
+export type {
+  WsConnectSettingsIssue,
+  WsConnectSettingsResult,
+  WsConnectSettingsSession,
+} from "./wsConnectSettings.ts";

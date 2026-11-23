@@ -1,6 +1,7 @@
 import type {
   WsConnectAccount,
   WsConnectAdminUser,
+  WsConnectCapabilities,
   WsConnectChangePasswordRequest,
   WsConnectCreateUserRequest,
   WsConnectLoginRequest,
@@ -11,20 +12,29 @@ import type {
 } from "@t3tools/contracts/wsConnectAuth";
 import { normalizeWsConnectUrl } from "@t3tools/shared/relayUrl";
 import * as Clock from "effect/Clock";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import type * as Fiber from "effect/Fiber";
 import { Atom, type AtomRegistry } from "effect/reactivity";
 
 import { managedRelaySessionAtom } from "./managedRelayState.ts";
+import { createWsConnectAuthClient } from "./wsConnectAuthClient.ts";
+import { isWsConnectRequestError, WsConnectRequestError } from "./wsConnectHttp.ts";
 import {
-  createWsConnectAuthClient,
-  isWsConnectRequestError,
-  WsConnectRequestError,
-} from "./wsConnectAuthClient.ts";
+  createWsConnectSettingsSession,
+  wsConnectSettingsFailed,
+  wsConnectSettingsIssue,
+  wsConnectSettingsOk,
+  wsConnectSettingsStale,
+  type WsConnectSettingsIssue,
+  type WsConnectSettingsResult,
+  type WsConnectSettingsSession,
+} from "./wsConnectSettings.ts";
 
 type UserId = WsConnectAccount["userId"];
 type PendingAction =
   | "signIn"
+  | "completeActivation"
   | "signOut"
   | "changePassword"
   | "listUsers"
@@ -87,6 +97,19 @@ export const wsConnectOriginAtom = Atom.make<string | null>(null).pipe(
   Atom.withLabel("ws-connect:origin"),
 );
 
+const emptyCapabilities = { value: null, pending: false, issue: null, legacyWriteBlocked: false };
+export const wsConnectSettingsCapabilitiesAtom = Atom.make<{
+  readonly value: WsConnectCapabilities | null;
+  readonly pending: boolean;
+  readonly issue: WsConnectSettingsIssue | null;
+  readonly legacyWriteBlocked: boolean;
+}>(emptyCapabilities).pipe(Atom.keepAlive, Atom.withLabel("ws-connect:settings-capabilities"));
+
+export const wsConnectSettingsSessionAtom = Atom.make<WsConnectSettingsSession | null>(null).pipe(
+  Atom.keepAlive,
+  Atom.withLabel("ws-connect:settings-session"),
+);
+
 interface RelayBinding {
   readonly origin: string;
   readonly client: ReturnType<typeof createWsConnectAuthClient>;
@@ -140,6 +163,8 @@ export function createWsConnectSessionController({
     readonly lifetime: symbol;
   } | null = null;
   let revision = 0;
+  let nextSettingsKey = 0;
+  let discovery: Promise<WsConnectSettingsResult<WsConnectCapabilities>> | undefined;
   let rejectedDuringChange = false;
   let expiry: Fiber.Fiber<void> | undefined;
   let canRestore = false;
@@ -158,6 +183,37 @@ export function createWsConnectSessionController({
     | undefined;
 
   const state = () => registry.get(wsConnectAccountAtom);
+  const capabilities = () => registry.get(wsConnectSettingsCapabilitiesAtom);
+  const usesInvitations = () => capabilities().value?.accountAdminV2 === true;
+
+  async function readCapabilities(
+    target: RelayBinding,
+  ): Promise<WsConnectSettingsResult<WsConnectCapabilities>> {
+    registry.set(wsConnectSettingsCapabilitiesAtom, {
+      ...capabilities(),
+      pending: true,
+      issue: null,
+    });
+    try {
+      const discovered = await target.client.discover();
+      if (binding !== target) return wsConnectSettingsStale;
+      const value = usesInvitations() ? { ...discovered, accountAdminV2: true } : discovered;
+      registry.set(wsConnectSettingsCapabilitiesAtom, {
+        ...capabilities(),
+        value,
+        pending: false,
+        issue: null,
+      });
+      return wsConnectSettingsOk(value);
+    } catch (error) {
+      if (binding !== target) return wsConnectSettingsStale;
+      const issue = wsConnectSettingsIssue(error);
+      registry.set(wsConnectSettingsCapabilitiesAtom, { ...capabilities(), pending: false, issue });
+      return { status: "error", issue };
+    } finally {
+      if (binding === target) discovery = undefined;
+    }
+  }
   const update = (patch: Partial<WsConnectAccountState>) =>
     registry.set(wsConnectAccountAtom, { ...state(), ...patch });
   const setStorageIssue = (issue: WsConnectAccountState["storageIssue"]) => {
@@ -196,6 +252,13 @@ export function createWsConnectSessionController({
     expiry?.interruptUnsafe();
     expiry = undefined;
     registry.set(managedRelaySessionAtom, null);
+    registry.set(wsConnectSettingsSessionAtom, null);
+    if (capabilities().legacyWriteBlocked) {
+      registry.set(wsConnectSettingsCapabilitiesAtom, {
+        ...capabilities(),
+        legacyWriteBlocked: false,
+      });
+    }
     registry.set(wsConnectAccountAtom, { ...emptyState, ...next });
     if (!storage) return Promise.resolve();
     return enqueueStorage(async () => {
@@ -237,6 +300,8 @@ export function createWsConnectSessionController({
     initialized = true;
     binding =
       next === null ? null : { origin: next, client: createWsConnectAuthClient(next, fetch) };
+    discovery = undefined;
+    registry.set(wsConnectSettingsCapabilitiesAtom, emptyCapabilities);
     registry.set(wsConnectOriginAtom, next);
     return cleared;
   };
@@ -305,6 +370,9 @@ export function createWsConnectSessionController({
       ...(previousAccount === null ? { error: null } : {}),
       ...(account.role === "member" ? { users: null } : {}),
     });
+    if (previousAccount?.role !== account.role && binding) {
+      bindSettingsSession(binding.client);
+    }
     expiry?.interruptUnsafe();
     expiry = Effect.runFork(
       Effect.sleep(expiresAtMillis - now).pipe(
@@ -337,6 +405,12 @@ export function createWsConnectSessionController({
         update({ error: "currentPasswordIncorrect" });
       } else if (status === 401 && action !== "signIn") {
         await expire();
+      } else if (isWsConnectRequestError(error) && error.code === "invitation_required") {
+        registry.set(wsConnectSettingsCapabilitiesAtom, {
+          ...capabilities(),
+          value: { ...capabilities().value, accountAdminV2: true },
+          legacyWriteBlocked: true,
+        });
       } else {
         update({
           error: describeError(status, action),
@@ -360,6 +434,70 @@ export function createWsConnectSessionController({
         : [...users, user],
     });
   };
+
+  function bindSettingsSession(client: RelayBinding["client"]) {
+    const key = ++nextSettingsKey;
+    const session = createWsConnectSettingsSession(
+      key,
+      client,
+      async (capability, admin, operation, after) => {
+        const token = active?.token;
+        const current = () =>
+          registry.get(wsConnectSettingsSessionAtom)?.key === key &&
+          active?.token === token &&
+          !rejectedDuringChange;
+        if (!token || !current()) return wsConnectSettingsStale;
+        if (admin && state().account?.role !== "admin")
+          return wsConnectSettingsFailed("accessDenied");
+        if (capabilities().value?.[capability] !== true) {
+          return wsConnectSettingsFailed("featureUnavailable");
+        }
+        try {
+          const value = await operation(token);
+          if (!current()) return wsConnectSettingsStale;
+          if (after) await after(value);
+          return wsConnectSettingsOk(value);
+        } catch (error) {
+          if (!current()) return wsConnectSettingsStale;
+          const issue = wsConnectSettingsIssue(error);
+          if (issue.code === "sessionExpired") await rejectSession();
+          return { status: "error", issue };
+        }
+      },
+      (user) => {
+        upsertUser(user);
+        if (state().account?.userId !== user.userId || !active || !binding) return;
+        if (!user.enabled) return clear({ error: "sessionExpired" });
+        const { userId, username, role } = user;
+        applySession(binding.origin, active.token, {
+          account: { userId, username, role },
+          expiresAt: DateTime.formatIso(DateTime.makeUnsafe(active.expiresAtMillis)),
+        });
+      },
+      (id) => {
+        if (state().account?.userId === id) return clear({});
+        const users = state().users;
+        if (users) update({ users: users.filter(({ userId }) => userId !== id) });
+      },
+      () => clear({}),
+    );
+    registry.set(wsConnectSettingsSessionAtom, session);
+  }
+
+  function activationIssue(error: unknown): WsConnectSettingsIssue {
+    return requestStatus(error) === 401
+      ? { code: "invalidInvitation" }
+      : wsConnectSettingsIssue(error);
+  }
+
+  function legacyWriteAllowed() {
+    if (!usesInvitations()) return true;
+    registry.set(wsConnectSettingsCapabilitiesAtom, {
+      ...capabilities(),
+      legacyWriteBlocked: true,
+    });
+    return false;
+  }
 
   const runAdmin = (
     action: PendingAction,
@@ -427,10 +565,59 @@ export function createWsConnectSessionController({
 
   return {
     setOrigin,
+    discoverSettings: () => {
+      if (!binding) return Promise.resolve(wsConnectSettingsStale);
+      discovery ??= readCapabilities(binding);
+      return discovery;
+    },
+    redeemInvitation: async (
+      code: string,
+      signal?: AbortSignal,
+    ): Promise<
+      WsConnectSettingsResult<Awaited<ReturnType<RelayBinding["client"]["redeemInvitation"]>>>
+    > => {
+      if (!binding || active || state().pending || signal?.aborted) return wsConnectSettingsStale;
+      if (!usesInvitations()) return wsConnectSettingsFailed("featureUnavailable");
+      const started = revision;
+      const current = () => started === revision && !active && !signal?.aborted;
+      try {
+        const redeemed = await binding.client.redeemInvitation(code.trim(), signal);
+        return current() ? wsConnectSettingsOk(redeemed) : wsConnectSettingsStale;
+      } catch (error) {
+        return current()
+          ? { status: "error", issue: activationIssue(error) }
+          : wsConnectSettingsStale;
+      }
+    },
+    completeActivation: async (
+      ticket: string,
+      input: Parameters<RelayBinding["client"]["completeActivation"]>[1],
+      signal?: AbortSignal,
+    ): Promise<WsConnectSettingsResult<void>> => {
+      if (!binding || active || state().pending || signal?.aborted) return wsConnectSettingsStale;
+      if (!usesInvitations()) return wsConnectSettingsFailed("featureUnavailable");
+      const { client, origin } = binding;
+      const started = ++revision;
+      const current = () => started === revision && !signal?.aborted;
+      update({ pending: "completeActivation", error: null, notice: null, restoreStatus: null });
+      try {
+        const auth = await client.completeActivation(ticket, input, signal);
+        if (!current()) return wsConnectSettingsStale;
+        applySession(origin, auth.accessToken, auth);
+        await persist(origin, auth.accessToken);
+        return started === revision ? wsConnectSettingsOk(undefined) : wsConnectSettingsStale;
+      } catch (error) {
+        return current()
+          ? { status: "error", issue: activationIssue(error) }
+          : wsConnectSettingsStale;
+      } finally {
+        if (started === revision) update({ pending: null });
+      }
+    },
     refreshSession: () => {
       if (!binding) return Promise.resolve();
       const token = active?.token;
-      if (token === undefined && (!canRestore || state().pending === "signIn")) {
+      if (token === undefined && (!canRestore || state().pending !== null)) {
         return Promise.resolve();
       }
       const started = revision;
@@ -450,7 +637,12 @@ export function createWsConnectSessionController({
       revision += 1;
       if (state().restoreStatus === "checking") update({ restoreStatus: "failed" });
       return run("signIn", async (current) => {
-        const auth = await client.login(input);
+        const { deviceLabel, ...credentials } = input;
+        const auth = await client.login(
+          usesInvitations() && deviceLabel !== undefined
+            ? { ...credentials, deviceLabel }
+            : credentials,
+        );
         if (!current()) return;
         applySession(origin, auth.accessToken, auth);
         await persist(origin, auth.accessToken);
@@ -491,6 +683,7 @@ export function createWsConnectSessionController({
       }),
     createUser: (input: WsConnectCreateUserRequest) =>
       runAdmin("createUser", async (client, token, current) => {
+        if (!legacyWriteAllowed()) return;
         const { user } = await client.createUser(token, input);
         if (!current()) return;
         upsertUser(user);
@@ -505,6 +698,7 @@ export function createWsConnectSessionController({
       }),
     resetUserPassword: (userId: UserId, input: WsConnectResetPasswordRequest) =>
       runAdmin("resetUserPassword", async (client, token, current) => {
+        if (!legacyWriteAllowed()) return;
         await client.resetPassword(token, userId, input);
         if (current()) update({ notice: "userPasswordReset" });
       }),
