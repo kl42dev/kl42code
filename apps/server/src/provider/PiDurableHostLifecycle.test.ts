@@ -3,7 +3,9 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeURL from "node:url";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
-import { ProviderInstanceId } from "@t3tools/contracts";
+import * as PiDurableServer from "@t3tools/provider-pi-durable/server";
+import { vi } from "vite-plus/test";
+import { ProviderInstanceId, ThreadId } from "@t3tools/contracts";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import {
   hostSupported,
@@ -16,11 +18,15 @@ import {
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
+import * as Deferred from "effect/Deferred";
+import * as Result from "effect/Result";
+import * as Stream from "effect/Stream";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Option from "effect/Option";
 
+import { parseNativeBindingId } from "../../../../packages/provider-pi-durable/src/server/nativeIds.ts";
 import { openFixtureSession } from "../../../../packages/provider-pi-durable/src/testkit/adapterFixture.ts";
 
 import { SERVICE_LAUNCHER_CONTEXT_ENV } from "../cloud/serviceProtocol.ts";
@@ -52,15 +58,15 @@ const makeTestPaths = Effect.fn("PiDurableHostLifecycleTest.makeTestPaths")(func
   } satisfies ProviderHost.ProviderHostPaths;
 });
 
-function hostFixture(executable: string, entry = fixtureEntry) {
+function hostFixture(executable: string, entry = fixtureEntry, args: string[] = []) {
   const children: Array<HostLaunchHandle & { child: NodeChildProcess.ChildProcess }> = [];
   return {
     launch(input: HostLaunchInput) {
-      const child = NodeChildProcess.spawn(executable, [entry, JSON.stringify(input)], {
+      const child = NodeChildProcess.spawn(executable, [entry, JSON.stringify(input), ...args], {
         cwd: input.paths.baseDir,
         detached: true,
         env: {},
-        stdio: ["ignore", "ignore", "inherit"],
+        stdio: ["ignore", "ignore", "inherit", "ipc"],
       });
       const pid = child.pid;
       const exit = new Promise<Awaited<HostLaunchHandle["exit"]>>((resolve) => {
@@ -71,6 +77,9 @@ function hostFixture(executable: string, entry = fixtureEntry) {
       const handle = { pid, child, exit };
       children.push(handle);
       return Promise.resolve(handle);
+    },
+    get child() {
+      return children[0]?.child;
     },
     get childExit() {
       return children[0]?.exit;
@@ -248,7 +257,9 @@ for (const intent of ["quit", "detach", "update"] as const) {
   );
 }
 
-const makeNativeTestHost = Effect.fn("PiDurableHostLifecycleTest.makeNativeTestHost")(function* () {
+const makeNativeTestHost = Effect.fn("PiDurableHostLifecycleTest.makeNativeTestHost")(function* (
+  holdFirst = false,
+) {
   const paths = yield* makeTestPaths();
   const executable = yield* HostProcess.ExecutablePath;
   const entry = NodeURL.fileURLToPath(
@@ -258,7 +269,7 @@ const makeNativeTestHost = Effect.fn("PiDurableHostLifecycleTest.makeNativeTestH
     ),
   );
   const host = yield* Effect.acquireRelease(
-    Effect.sync(() => hostFixture(executable, entry)),
+    Effect.sync(() => hostFixture(executable, entry, holdFirst ? ["hold-first"] : [])),
     (child) => Effect.promise(() => child.close()),
   );
   const supervisor = makeHostSupervisor(paths, instanceId);
@@ -275,21 +286,47 @@ const makeNativeTestHost = Effect.fn("PiDurableHostLifecycleTest.makeNativeTestH
   const hostLayer = Layer.succeed(ProviderHost.ProviderHost, {
     paths,
   } as ProviderHost.ProviderHost["Service"]);
-  const context = yield* Layer.build(PiDurableHostLifecycle.layer.pipe(Layer.provide(hostLayer)));
-  const lifecycle = yield* Effect.provide(PiDurableHostLifecycle.PiDurableHostLifecycle, context);
-  const staged = { executable, entry, runtime };
-  const connect: Parameters<typeof openFixtureSession>[0] = (expectedEpoch) =>
-    lifecycle.connectNative({
-      enabled: true,
-      instanceId,
-      staged,
-      ...(expectedEpoch === undefined ? {} : { expectedEpoch }),
-    });
+  const makeClient = Effect.fn("PiDurableHostLifecycleTest.makeClient")(function* () {
+    const context = yield* Layer.build(PiDurableHostLifecycle.layer.pipe(Layer.provide(hostLayer)));
+    const lifecycle = yield* Effect.provide(PiDurableHostLifecycle.PiDurableHostLifecycle, context);
+    const staged = { executable, entry, runtime };
+    const connect: Parameters<typeof openFixtureSession>[0] = (expectedEpoch) =>
+      lifecycle.connectNative({
+        enabled: true,
+        instanceId,
+        staged,
+        ...(expectedEpoch === undefined ? {} : { expectedEpoch }),
+      });
+    return connect;
+  });
+  const connect = yield* makeClient();
   const sessionOptions = {
     modelSelection: { instanceId, model: "offline" },
     runtimePolicy: { cwd: paths.baseDir, runtimeMode: "full-access", interactionMode: "default" },
   } as const;
-  return { connect, sessionOptions, epoch };
+  const child = host.child;
+  if (child === undefined) throw new Error("Missing fixture process");
+  const entered = holdFirst
+    ? new Promise<void>((resolve, reject) => {
+        child.once("message", (message) => {
+          if (message === "model-entered") resolve();
+          else reject(new Error("Unexpected fixture message"));
+        });
+        void host.childExit?.then(() =>
+          reject(new Error("Fixture exited before entering the model")),
+        );
+      })
+    : Promise.resolve();
+  void entered.catch(() => {});
+  return {
+    connect,
+    makeClient,
+    sessionOptions,
+    epoch,
+    supervisor,
+    entered,
+    finish: () => child.send("finish"),
+  };
 });
 
 live("runs an offline adapter turn and resumes settled history through the real host", () =>
@@ -318,3 +355,111 @@ live("runs an offline adapter turn and resumes settled history through the real 
     ]);
   }).pipe(Effect.provide(NodeServices.layer)),
 );
+
+for (const finishBeforeReconnect of [false, true]) {
+  live(
+    finishBeforeReconnect
+      ? "reconnects to an owned epoch after its last native turn has already finished"
+      : "reconnects to an owned epoch with admission for a steer and later turns",
+    () =>
+      Effect.gen(function* () {
+        const { connect, makeClient, sessionOptions, supervisor, epoch, entered, finish } =
+          yield* makeNativeTestHost(true);
+        using peerFactory = vi.spyOn(PiDurableServer, "makePiDurableHostPeer");
+        const allowReconnect = yield* Deferred.make<void>();
+        const reconnected =
+          yield* Deferred.make<
+            Result.Result<PiDurableServer.PiDurablePeer, PiDurableServer.HostError>
+          >();
+        const session = yield* openFixtureSession((expectedEpoch) => {
+          if (expectedEpoch === undefined) return connect();
+          return Deferred.await(allowReconnect).pipe(
+            Effect.andThen(Effect.result(connect(expectedEpoch))),
+            Effect.tap((result) => Deferred.succeed(reconnected, result)),
+            Effect.flatMap(Effect.fromResult),
+          );
+        }, sessionOptions);
+        const { runtime, input, turn, terminal } = session;
+        const providerThread = yield* runtime.ensureThread(input);
+        const controller = peerFactory.mock.calls.at(-1)?.[0];
+        if (controller === undefined) throw new Error("Missing real controller");
+        const first = turn(providerThread);
+        yield* runtime.startTurn(first);
+        const accepted = Option.getOrThrow(
+          yield* runtime.events.pipe(
+            Stream.filter((event) => event.type === "provider_turn.updated"),
+            Stream.runHead,
+          ),
+        );
+        yield* Effect.promise(() => entered);
+        yield* Effect.promise(() => controller.detach());
+
+        if (finishBeforeReconnect) {
+          const connectOther = yield* makeClient();
+          const observer = yield* connectOther(epoch);
+          expect(peerFactory.mock.calls.at(-1)?.[0].admission).toBe("existing-work-only");
+          expect(yield* Effect.flip(connectOther())).toMatchObject({ code: "resume-required" });
+          yield* Effect.promise(async () => {
+            const nativeId = providerThread.nativeThreadRef?.nativeId;
+            const binding = nativeId == null ? undefined : parseNativeBindingId(nativeId);
+            if (binding === undefined) throw new Error("Missing fixture binding");
+            await observer.request({ method: "open", body: { binding } });
+            const committed = Promise.withResolvers<void>();
+            const subscriptionId = "fixture-observer";
+            const unlisten = observer.onFeed((frame) => {
+              if (
+                frame.subscriptionId === subscriptionId &&
+                frame.kind === "feed" &&
+                frame.body.type === "commit" &&
+                frame.body.receipts.some(
+                  (receipt) =>
+                    receipt.deliveryId === first.deliveryRequestId && receipt.status === "done",
+                )
+              )
+                committed.resolve();
+            });
+            try {
+              await observer.request({ method: "subscribe", body: { binding, subscriptionId } });
+              finish();
+              await committed.promise;
+              expect((await supervisor.status())?.status.phase).toBe("idle");
+            } finally {
+              unlisten();
+            }
+          });
+          expect(yield* connectOther()).not.toBe(observer);
+          const promoted = peerFactory.mock.calls.at(-1)?.[0];
+          expect(promoted?.admission).toBe("open");
+          yield* Effect.promise(() => promoted!.detach());
+        }
+
+        yield* Deferred.succeed(allowReconnect, undefined);
+        const attached = yield* Deferred.await(reconnected);
+        expect(attached._tag).toBe("Success");
+        if (!finishBeforeReconnect) {
+          const result = yield* Effect.result(
+            runtime.steerTurn({
+              ...first,
+              providerTurnId: accepted.providerTurn.id,
+              deliveryRequestId: "fixture-steer",
+            }),
+          );
+          expect(result._tag).toBe("Success");
+          finish();
+        }
+        expect(Option.getOrThrow(yield* terminal(1))).toMatchObject({ status: "completed" });
+        yield* runtime.startTurn(turn(providerThread, 2));
+        expect(Option.getOrThrow(yield* terminal(2))).toMatchObject({ status: "completed" });
+
+        const sibling = yield* openFixtureSession(connect, {
+          ...sessionOptions,
+          threadId: ThreadId.make("sibling"),
+        });
+        const siblingThread = yield* sibling.runtime.ensureThread(sibling.input);
+        yield* sibling.runtime.startTurn(sibling.turn(siblingThread, 3));
+        expect(Option.getOrThrow(yield* sibling.terminal(3))).toMatchObject({
+          status: "completed",
+        });
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+}

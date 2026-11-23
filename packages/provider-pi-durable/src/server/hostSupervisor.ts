@@ -167,13 +167,14 @@ export function makeHostSupervisor(roots: HostRootPaths, instanceId: ProviderIns
     pin: PiDurableRuntimePin,
     offer = V1_OFFER,
     expectedEpoch?: string,
+    mode: "current" | "existing-work" = "existing-work",
   ) {
     const paths = resolveHostPaths(roots, instanceId);
     const record = readHostRecord(paths);
     if (record === undefined || (expectedEpoch !== undefined && record.epoch !== expectedEpoch))
       return undefined;
     const client = await connectHost(paths, record, offer);
-    return attach(client, record, pin, "existing-work");
+    return attach(client, record, pin, mode);
   }
 
   async function startOrAttach(
@@ -182,6 +183,7 @@ export function makeHostSupervisor(roots: HostRootPaths, instanceId: ProviderIns
       readonly runtime: PiDurableRuntime;
       readonly offer?: PiDurableVersionOffer;
       readonly requireIdle?: boolean;
+      readonly ownedEpoch?: string;
     },
     launch: LaunchHost,
   ) {
@@ -192,7 +194,7 @@ export function makeHostSupervisor(roots: HostRootPaths, instanceId: ProviderIns
     let recovering = corrupt;
     async function attachCurrent(client: HostClient, record: PiDurableHostRecord) {
       try {
-        if (input.requireIdle) {
+        if (input.requireIdle && record.epoch !== input.ownedEpoch) {
           const status = await client.status();
           if (status.phase === "running") throw new HostError({ code: "resume-required" });
           if (status.phase !== "idle") throw new HostError({ code: "stopping" });

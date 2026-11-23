@@ -4,7 +4,19 @@ import type { HostLaunchInput } from "../server/hostSupervisor.ts";
 import { offlineRuntime } from "./nativeFixture.ts";
 
 const input: HostLaunchInput = JSON.parse(process.argv[2] ?? "");
-const native = await offlineRuntime(["Fixture answer.", "Second fixture answer."]);
+const finish = Promise.withResolvers<string>();
+const firstAnswer = () => {
+  if (process.argv[3] !== "hold-first") return "Fixture answer.";
+  process.once("message", () => finish.resolve("Fixture answer."));
+  process.send?.("model-entered");
+  return finish.promise;
+};
+const native = await offlineRuntime([
+  firstAnswer,
+  "Second fixture answer.",
+  "Third fixture answer.",
+  "Fourth fixture answer.",
+]);
 const host = await serveHost(input, {
   native,
   offer: { management: [1], data: PI_DURABLE_CODING_OFFER.data },

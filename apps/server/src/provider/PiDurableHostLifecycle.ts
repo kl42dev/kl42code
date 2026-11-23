@@ -112,7 +112,11 @@ const make = Effect.gen(function* () {
       : { XDG_RUNTIME_DIR: environment.XDG_RUNTIME_DIR }),
   };
   const controllers = new Set<HostController>();
-  const nativePeers = new Map<ProviderInstanceId, PiDurablePeer>();
+  const nativePeers = new Map<
+    ProviderInstanceId,
+    { peer: PiDurablePeer; controller: HostController }
+  >();
+  const ownedEpochs = new Map<ProviderInstanceId, string>();
   const nativePeerLocks = yield* KeyedLock.make<ProviderInstanceId>();
   const supervisors = new Map<ProviderInstanceId, Supervisor>();
   let closing = false;
@@ -162,6 +166,7 @@ const make = Effect.gen(function* () {
       return yield* new HostError({ code: "launch-failed" });
     }
     const runLaunch = Effect.runPromiseWith(yield* Effect.context<never>());
+    const ownedEpoch = ownedEpochs.get(instanceId);
     return yield* Effect.tryPromise({
       try: async (signal) => {
         const controller = await supervisor(instanceId).startOrAttach(
@@ -170,6 +175,7 @@ const make = Effect.gen(function* () {
             runtime: staged.runtime,
             ...(offer === undefined ? {} : { offer }),
             ...(requireIdle === undefined ? {} : { requireIdle }),
+            ...(ownedEpoch === undefined ? {} : { ownedEpoch }),
           },
           (input) => runLaunch(launchHost(staged, input, signal), { signal }),
         );
@@ -192,9 +198,24 @@ const make = Effect.gen(function* () {
     function* ({ instanceId, enabled, staged, expectedEpoch }) {
       if (!enabled || closing) return yield* new HostError({ code: "stopping" });
       const current = nativePeers.get(instanceId);
-      if (current !== undefined && !current.isClosed()) {
-        if (expectedEpoch === undefined || expectedEpoch === current.epoch) return current;
-        return yield* new HostError({ code: "stale-epoch" });
+      const host = supervisor(instanceId);
+      if (current !== undefined && !current.peer.isClosed()) {
+        if (expectedEpoch !== undefined) {
+          if (expectedEpoch === current.peer.epoch) return current.peer;
+          return yield* new HostError({ code: "stale-epoch" });
+        }
+        if (current.controller.admission === "open") return current.peer;
+        yield* Effect.tryPromise({
+          try: async () => {
+            const found = await host.status();
+            if (found?.status.epoch !== current.peer.epoch)
+              throw new HostError({ code: "stale-epoch" });
+            if (found.status.phase === "running") throw new HostError({ code: "resume-required" });
+            if (found.status.phase !== "idle") throw new HostError({ code: "stopping" });
+            await current.controller.detach();
+          },
+          catch: (cause) => (isHostError(cause) ? cause : new HostError({ code: "unreachable" })),
+        });
       }
       const offer = PI_DURABLE_CODING_OFFER;
       const controller =
@@ -202,7 +223,12 @@ const make = Effect.gen(function* () {
           ? yield* startOrAttach({ instanceId, enabled, staged, offer, requireIdle: true })
           : yield* Effect.tryPromise({
               try: () =>
-                supervisor(instanceId).attachExisting(staged.runtime.pin, offer, expectedEpoch),
+                host.attachExisting(
+                  staged.runtime.pin,
+                  offer,
+                  expectedEpoch,
+                  ownedEpochs.get(instanceId) === expectedEpoch ? "current" : "existing-work",
+                ),
               catch: (cause) =>
                 isHostError(cause) ? cause : new HostError({ code: "unreachable" }),
             });
@@ -217,10 +243,11 @@ const make = Effect.gen(function* () {
           isHostError(cause) ? cause : new HostError({ code: "incompatible-data" }),
       });
       controllers.add(controller);
-      nativePeers.set(instanceId, peer);
+      if (controller.admission === "open") ownedEpochs.set(instanceId, peer.epoch);
+      nativePeers.set(instanceId, { peer, controller });
       void peer.closed.then(() => {
         controllers.delete(controller);
-        if (nativePeers.get(instanceId) === peer) nativePeers.delete(instanceId);
+        if (nativePeers.get(instanceId)?.peer === peer) nativePeers.delete(instanceId);
       });
       return peer;
     },
