@@ -13,6 +13,7 @@ import {
   type PiDurableAgreement,
   type PiDurableHostStatus,
   type PiDurableReply,
+  type PiDurableStorageLibraryVersions,
   type PiDurableVersionOffer,
   type PiDurableWorkCounts,
 } from "@t3tools/contracts/piDurableHost";
@@ -171,8 +172,16 @@ export async function serveHost(
   const idle = makeIdleExit(stop);
 
   async function handle(peer: JsonlPeer, agreement: PiDurableAgreement, request: PiDurableRequest) {
-    const error = (code: PiDurableProtocolErrorCode) =>
-      peer.send({ kind: "error", id: request.id, code } satisfies PiDurableReply);
+    const error = (
+      code: PiDurableProtocolErrorCode,
+      libraryVersions?: PiDurableStorageLibraryVersions,
+    ) =>
+      peer.send({
+        kind: "error",
+        id: request.id,
+        code,
+        ...(libraryVersions === undefined ? {} : { libraryVersions }),
+      } satisfies PiDurableReply);
     switch (request.kind) {
       case "status":
         return peer.send({
@@ -246,9 +255,10 @@ export async function serveHost(
               attached.admission,
             );
           } catch (cause) {
-            return error(
-              isHostError(cause) && isProtocolError(cause.code) ? cause.code : "session-failed",
-            );
+            if (isHostError(cause) && isProtocolError(cause.code)) {
+              return error(cause.code, cause.libraryVersions);
+            }
+            return error("session-failed");
           }
           return;
         }

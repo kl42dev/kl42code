@@ -45,6 +45,8 @@ const StorageRecord = Schema.Struct({
   writer: PiDurableRuntime,
 });
 const decodeStorage = Schema.decodeUnknownSync(Schema.fromJsonString(StorageRecord));
+// Each listed version can open earlier listed versions with the same format and writer schema.
+const compatibleLibraryVersions: readonly string[] = ["1.6.0"];
 type Owner = Pick<ReturnType<typeof acquireHostOwnership>, "paths" | "record">;
 type Context = Parameters<Harness["inspect"]>[0];
 type Guard = () => void;
@@ -111,13 +113,16 @@ function prepareDatabase(owner: Owner, storageId: string, create: boolean) {
       throw new HostError({ code: "identity-mismatch" });
     }
     const previous = metadata.writer;
+    const libraryVersions = { stored: previous.piDurableVersion, current: writer.piDurableVersion };
+    const storedIndex = compatibleLibraryVersions.indexOf(libraryVersions.stored);
     if (
-      previous.piDurableVersion !== writer.piDurableVersion ||
       previous.storage.format !== writer.storage.format ||
       previous.storage.writer !== writer.storage.writer ||
-      !sameRuntimePin(previous.pin, writer.pin)
+      (libraryVersions.stored !== libraryVersions.current &&
+        (storedIndex === -1 ||
+          compatibleLibraryVersions.indexOf(libraryVersions.current) <= storedIndex))
     ) {
-      throw new HostError({ code: "incompatible-storage" });
+      throw new HostError({ code: "incompatible-storage", libraryVersions });
     }
   }
   const creating = metadata.state === "creating";
@@ -125,6 +130,14 @@ function prepareDatabase(owner: Owner, storageId: string, create: boolean) {
   for (const suffix of ["-wal", "-shm", "-journal"]) checkPrivateFile(paths.database + suffix);
   if (creating && create) ensureLeaseFile(paths.database);
   else if (creating || !file?.size) throw new HostError({ code: "binding-missing" });
+  if (
+    metadata.writer.piDurableVersion !== writer.piDurableVersion ||
+    !sameRuntimePin(metadata.writer.pin, writer.pin)
+  ) {
+    // SQLite may write during open. Record the new writer before that can happen.
+    metadata = { ...metadata, writer };
+    writePrivateFile(paths.metadata, JSON.stringify(metadata));
+  }
   return {
     database: paths.database,
     creating,

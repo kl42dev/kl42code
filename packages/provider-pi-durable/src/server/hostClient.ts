@@ -111,7 +111,13 @@ export async function connectHost(
           peer.close();
           throw cause;
         }
-        if (reply.kind === "error") throw new HostError({ code: reply.code });
+        if (reply.kind === "error") {
+          const { code, libraryVersions } = reply;
+          throw new HostError({
+            code,
+            ...(libraryVersions === undefined ? {} : { libraryVersions }),
+          });
+        }
         return reply;
       } finally {
         inFlight = false;

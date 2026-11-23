@@ -434,6 +434,9 @@ export const PiDurableProtocolErrorCode = Schema.Literals([
 ]);
 export type PiDurableProtocolErrorCode = typeof PiDurableProtocolErrorCode.Type;
 
+export const PiDurableStorageLibraryVersions = Schema.Struct({ stored: Id, current: Id });
+export type PiDurableStorageLibraryVersions = typeof PiDurableStorageLibraryVersions.Type;
+
 export const PiDurableReply = Schema.Union([
   Schema.Struct({
     kind: Schema.Literal("status-reply"),
@@ -458,6 +461,7 @@ export const PiDurableReply = Schema.Union([
     kind: Schema.Literal("error"),
     id: Id,
     code: PiDurableProtocolErrorCode,
+    libraryVersions: Schema.optionalKey(PiDurableStorageLibraryVersions),
   }),
 ]);
 export type PiDurableReply = typeof PiDurableReply.Type;

@@ -114,6 +114,45 @@ live(
     }),
 );
 
+live("reopens storage under a different host pin with the same native writer", () =>
+  Effect.promise(async () => {
+    using home = nativeHome();
+    const runtime = await offlineRuntime([]);
+    const firstOwner = acquireHostOwnership(home.input, V1_OFFER);
+    const firstSessions = makeNativeSessions(firstOwner, runtime);
+    let created;
+    try {
+      created = await firstSessions.create(fixtureStorageId);
+    } finally {
+      await firstSessions.interruptAndClose();
+      firstOwner.release();
+    }
+
+    const pin = { id: "fixture-2", digest: "b".repeat(64) };
+    const nextOwner = acquireHostOwnership(
+      { ...home.input, runtime: { ...home.input.runtime, pin } },
+      V1_OFFER,
+    );
+    const nextSessions = makeNativeSessions(nextOwner, runtime);
+    try {
+      expect(await nextSessions.open(created.binding)).toEqual(created);
+      const metadata = NodePath.join(
+        nextOwner.paths.storageRoot,
+        "sessions",
+        fixtureStorageId,
+        "storage.json",
+      );
+      expect(JSON.parse(NodeFS.readFileSync(metadata, "utf8"))).toMatchObject({
+        state: "ready",
+        writer: { ...home.input.runtime, pin },
+      });
+    } finally {
+      await nextSessions.interruptAndClose();
+      nextOwner.release();
+    }
+  }),
+);
+
 live("refuses an escaped storage path and a writer downgrade before opening the database", () =>
   Effect.promise(async () => {
     using home = nativeHome();
@@ -143,6 +182,7 @@ live("refuses an escaped storage path and a writer downgrade before opening the 
     try {
       await expect(olderSessions.open(binding)).rejects.toMatchObject({
         code: "incompatible-storage",
+        libraryVersions: { stored: "1.6.0", current: "1.4.0" },
       });
     } finally {
       await olderSessions.interruptAndClose();

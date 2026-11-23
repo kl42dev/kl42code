@@ -4,6 +4,7 @@ import {
   type PiDurableAgreement,
   PiDurableProtocolErrorCode,
   type PiDurableRuntimePin,
+  PiDurableStorageLibraryVersions,
   type PiDurableVersionOffer,
 } from "@t3tools/contracts/piDurableHost";
 import * as Schema from "effect/Schema";
@@ -34,11 +35,16 @@ export class HostError extends Schema.TaggedError<HostError, { readonly brand: u
   "PiDurableHostError",
   {
     code: HostErrorCode,
+    libraryVersions: Schema.optionalKey(PiDurableStorageLibraryVersions),
   },
 ) {
   override get message(): string {
     if (this.code === "socket-path-too-long") {
       return "Pi Durable's Unix socket path is too long. Use a shorter local T3 home.";
+    }
+    if (this.code === "incompatible-storage" && this.libraryVersions !== undefined) {
+      const { stored, current } = this.libraryVersions;
+      return `Pi Durable host: incompatible-storage (stored library ${stored}, host library ${current}).`;
     }
     return `Pi Durable host: ${this.code}.`;
   }
