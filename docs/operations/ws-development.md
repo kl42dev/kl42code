@@ -78,6 +78,58 @@ archive carries the companion beside `t3`, and Desktop carries it under
 The app signer verifies the companion again against the digest embedded in the
 backend.
 
+Use `--target` on the server package build so the companion matches the artifact.
+It takes precedence over `T3CODE_BUILD_PI_DURABLE_TARGET`, which falls back to
+the build host if unset. Use the matching prepared companion in each recipe.
+Set `APP_VERSION="$version"` in the build environment for the CLI executable.
+
+On macOS arm64, build and package the native CLI and Desktop on the Mac:
+
+```sh
+export T3CODE_BUILD_PI_DURABLE_RUNTIME_DIR="$build_dir/inputs/pi-durable-darwin-arm64"
+vp run --filter t3 build --target darwin-arm64
+node apps/server/scripts/cli.ts build-exe
+node scripts/build-cli-archive.ts --platform mac --arch arm64 \
+  --version "$version" --output-dir "$build_dir/cli" --resource-monitor-dir "$resource_monitor_dir"
+node scripts/build-desktop-artifact.ts --platform mac --arch arm64 --target dir \
+  --build-version "$version" --output-dir "$build_dir/desktop"
+```
+
+On Linux x64, build and package the native CLI and Desktop on Linux:
+
+```sh
+export T3CODE_BUILD_PI_DURABLE_RUNTIME_DIR="$build_dir/inputs/pi-durable-linux-x64"
+vp run --filter t3 build --target linux-x64
+node apps/server/scripts/cli.ts build-exe
+node scripts/build-cli-archive.ts --platform linux --arch x64 \
+  --version "$version" --output-dir "$build_dir/cli" --resource-monitor-dir "$resource_monitor_dir"
+node scripts/build-desktop-artifact.ts --platform linux --arch x64 --target AppImage \
+  --build-version "$version" --output-dir "$build_dir/desktop"
+```
+
+On a Mac packaging the Linux x64 CLI, use the companion and libatomic inputs
+prepared for Linux and the Linux x64 resource monitor:
+
+```sh
+export T3CODE_BUILD_PI_DURABLE_RUNTIME_DIR="$build_dir/inputs/pi-durable-linux-x64"
+export T3CODE_CLI_LINUX_LIBATOMIC_DIR="$build_dir/inputs/libatomic-linux-x64"
+vp run --filter t3 build --target linux-x64
+node apps/server/scripts/cli.ts build-exe --target linux-x64
+node scripts/build-cli-archive.ts --platform linux --arch x64 \
+  --version "$version" --output-dir "$build_dir/cli" --resource-monitor-dir "$resource_monitor_dir"
+```
+
+On Linux, the Darwin ARM64 CLI inputs can be cross-built with the companion
+sealed on macOS. Finish packaging and signing on the Mac using the same
+companion, the copied `apps/server/dist/client` and
+`apps/server/dist-exe/t3-darwin-arm64`, and the Mac archive command above.
+
+```sh
+export T3CODE_BUILD_PI_DURABLE_RUNTIME_DIR="$build_dir/inputs/pi-durable-darwin-arm64"
+vp run --filter t3 build --target darwin-arm64
+node apps/server/scripts/cli.ts build-exe --target darwin-arm64
+```
+
 Pass the recorded digest to the native CLI gate as
 `--pi-durable-sha256`. The native Desktop payload gate runs the same
 [offline staged-host smoke](../../apps/server/src/provider/testFixtures/piDurableRuntime.smoke.ts).

@@ -84,6 +84,12 @@ const buildCmd = Command.make(
   "build",
   {
     verbose: Flag.Boolean("verbose").pipe(Flag.withDefault(false)),
+    target: Flag.String("target").pipe(
+      Flag.withDescription(
+        "Package the companion for <platform>-<arch>; defaults to the build host.",
+      ),
+      Flag.optional,
+    ),
   },
   (config) =>
     Effect.gen(function* () {
@@ -92,9 +98,11 @@ const buildCmd = Command.make(
       const repoRoot = yield* RepoRoot;
       const serverDir = path.join(repoRoot, "apps/server");
 
-      const configuredTarget = Option.getOrUndefined(
-        yield* Config.String(PI_DURABLE_RUNTIME_TARGET_ENV).pipe(Config.option),
-      );
+      const configuredTarget =
+        Option.getOrUndefined(config.target) ??
+        Option.getOrUndefined(
+          yield* Config.String(PI_DURABLE_RUNTIME_TARGET_ENV).pipe(Config.option),
+        );
       const target =
         configuredTarget === undefined
           ? runtimeTarget(yield* HostProcess.Platform, yield* HostProcess.Architecture)
@@ -268,13 +276,15 @@ const publishCmd = Command.make(
     }),
 ).pipe(Command.withDescription("Publish the t3 launcher to npm."));
 
-const cli = Command.make("cli").pipe(
+export const cli = Command.make("cli").pipe(
   Command.withDescription("T3 server build & publish CLI."),
   Command.withSubcommands([buildCmd, buildExeCmd, publishCmd]),
 );
 
-Command.run(cli, { version: "0.0.0" }).pipe(
-  Effect.scoped,
-  Effect.provide([Logger.layer([Logger.consolePretty()]), NodeServices.layer]),
-  NodeRuntime.runMain,
-);
+if (import.meta.main) {
+  Command.run(cli, { version: "0.0.0" }).pipe(
+    Effect.scoped,
+    Effect.provide([Logger.layer([Logger.consolePretty()]), NodeServices.layer]),
+    NodeRuntime.runMain,
+  );
+}
