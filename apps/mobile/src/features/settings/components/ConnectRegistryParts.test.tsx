@@ -40,11 +40,25 @@ type CapturedButton = {
 const captured = vi.hoisted(() => ({
   menu: null as CapturedMenu | null,
   menuRenders: 0,
+  publicationCalls: 0,
   segmented: null as CapturedSegmented | null,
   buttons: new Map<string, CapturedButton>(),
   workflowState: null as ConnectRegistryState | null,
   workflow: null as ConnectRegistryWorkflow | null,
 }));
+
+vi.mock(import("@t3tools/client-runtime/state/connectRegistry"), async (original) => {
+  const mod = await original();
+  return {
+    ...mod,
+    registryEntryPublication: (
+      ...args: Parameters<typeof mod.registryEntryPublication>
+    ): ReturnType<typeof mod.registryEntryPublication> => {
+      captured.publicationCalls += 1;
+      return mod.registryEntryPublication(...args);
+    },
+  };
+});
 
 vi.mock("react-native", () => ({
   View: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
@@ -115,6 +129,7 @@ vi.mock("./SettingsSection", () => ({
 
 import { RegistryManagementNotice, RegistrySpacePicker } from "./ConnectRegistryParts";
 import { ConnectRegistrySettings } from "./ConnectRegistrySettings";
+import { ProjectRegistry } from "./ProjectRegistry";
 
 const alphaTeam: WsConnectMyTeam = {
   id: "11111111-1111-4111-8111-111111111111",
@@ -268,6 +283,7 @@ beforeEach(() => {
   registry = AtomRegistry.make();
   captured.menu = null;
   captured.menuRenders = 0;
+  captured.publicationCalls = 0;
   captured.segmented = null;
   captured.buttons.clear();
   captured.workflowState = null;
@@ -566,5 +582,95 @@ describe("Mobile ConnectRegistry team picker and settings", () => {
     expect(retryButton).toBeDefined();
     act(() => retryButton?.onPress());
     expect(onRetryTeams).toHaveBeenCalledOnce();
+  });
+
+  it("keeps the linked project selection list memoized while editing a draft name", () => {
+    const entries = [{ packageId, revisionId: revA }] as const;
+    const baseState = makeState({
+      projects: {
+        items: [
+          {
+            projectId: "p1" as ConnectRegistryProjectId,
+            name: "Site",
+            gitReference: null,
+            desiredSelection: entries,
+            revision: 1,
+            createdAt: "2026-11-22T00:00:00.000Z",
+            updatedAt: "2026-11-22T00:00:00.000Z",
+            placements: [
+              {
+                environmentId: EnvironmentId.make("env-1"),
+                localProjectId: ProjectId.make("local-1"),
+                kind: "checkout",
+                observation: null,
+                revision: 1,
+                linkedAt: "2026-11-22T00:00:00.000Z",
+                updatedAt: "2026-11-22T00:00:00.000Z",
+              },
+            ],
+          },
+        ],
+        nextCursor: null,
+      },
+      draft: {
+        projectId: "p1" as ConnectRegistryProjectId,
+        baseRevision: 1,
+        name: "Site",
+        git: { remote: "", ref: "", commit: "" },
+        entries,
+      },
+    });
+    captured.workflowState = baseState;
+    captured.workflow = {
+      refresh: vi.fn(),
+      selectSpace: vi.fn(),
+      retryTeams: vi.fn(),
+      reportObservation: vi.fn(),
+      beginEdit: vi.fn(),
+      editDraft: vi.fn(),
+      addDraftEntry: vi.fn(),
+      removeDraftEntry: vi.fn(),
+      cancelEdit: vi.fn(),
+      saveDraft: vi.fn(),
+      reloadDraft: vi.fn(),
+      requestRemoval: vi.fn(),
+      cancelRemoval: vi.fn(),
+      confirmRemoval: vi.fn(),
+    } as unknown as ConnectRegistryWorkflow;
+
+    act(() =>
+      root.render(
+        <RegistryContext.Provider value={registry}>
+          <ProjectRegistry
+            environmentId={EnvironmentId.make("env-1")}
+            projectId={ProjectId.make("local-1")}
+            connected
+            savedEntries={[]}
+            inspected={null}
+          />
+        </RegistryContext.Provider>,
+      ),
+    );
+    expect(captured.publicationCalls).toBe(2);
+
+    captured.publicationCalls = 0;
+    captured.workflowState = {
+      ...baseState,
+      draft: { ...baseState.draft!, name: "Site QA" },
+    };
+    act(() =>
+      root.render(
+        <RegistryContext.Provider value={registry}>
+          <ProjectRegistry
+            environmentId={EnvironmentId.make("env-1")}
+            projectId={ProjectId.make("local-1")}
+            connected
+            savedEntries={[]}
+            inspected={null}
+          />
+        </RegistryContext.Provider>,
+      ),
+    );
+    expect(captured.publicationCalls).toBe(0);
   });
 });

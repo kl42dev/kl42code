@@ -38,10 +38,24 @@ const mocks = vi.hoisted(() => ({
   configured: true,
   previewExportView: null as LibraryInspectionView | null,
   exportedRevision: null as LibraryPortableRevision | null,
+  publicationCalls: 0,
 }));
 
 const portableConfigAtom = Atom.make({ libraryPortable: 1 });
 const exportAllowedAtom = Atom.make(true);
+
+vi.mock(import("@t3tools/client-runtime/state/connectRegistry"), async (original) => {
+  const mod = await original();
+  return {
+    ...mod,
+    registryEntryPublication: (
+      ...args: Parameters<typeof mod.registryEntryPublication>
+    ): ReturnType<typeof mod.registryEntryPublication> => {
+      mocks.publicationCalls += 1;
+      return mod.registryEntryPublication(...args);
+    },
+  };
+});
 
 vi.mock("../../cloud/wsConnect", () => ({
   useHasConnectRegistryPublicConfig: () => mocks.configured,
@@ -776,6 +790,50 @@ it.effect("shows Private lists and enables Review publish while teams lookup sta
         } finally {
           teams.resolve(json(503, { code: "unavailable" }));
         }
+      });
+    }),
+  ),
+);
+
+it.effect("keeps the linked project selection list memoized while typing in a draft", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      using harness = yield* setupHarness([alphaTeam, betaTeam], {
+        override: (route, space) =>
+          route === "GET /v1/registry/projects"
+            ? json(200, {
+                projects: [
+                  {
+                    ...makeProject(space ?? "private"),
+                    desiredSelection: [{ packageId, revisionId: attributedRevisionId }],
+                  },
+                ],
+                nextCursor: null,
+              })
+            : null,
+      });
+      yield* Effect.promise(async () => {
+        await using screen = await render(
+          <RegistryContext.Provider value={harness.registry}>
+            <ProjectRegistry
+              environmentId={envId}
+              projectId={localProjectId}
+              connected
+              savedEntries={[]}
+              inspected={null}
+            />
+          </RegistryContext.Provider>,
+        );
+
+        await screen.getByRole("button", { name: "Edit registry project" }).click();
+        const nameInput = screen.getByRole("textbox", { name: "Project name" });
+        await expect.element(nameInput).toHaveValue("private");
+        expect(screen.container.textContent?.match(/Whole package/g)).toHaveLength(2);
+
+        mocks.publicationCalls = 0;
+        await userEvent.type(nameInput, " QA");
+        await expect.element(nameInput).toHaveValue("private QA");
+        expect(mocks.publicationCalls).toBe(0);
       });
     }),
   ),

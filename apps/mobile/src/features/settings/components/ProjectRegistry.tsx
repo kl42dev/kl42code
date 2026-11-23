@@ -111,6 +111,12 @@ function ProjectRegistryForm(
   const linked = state.projects
     ? findRegistryPlacement(state.projects.items, props.environmentId, props.projectId)
     : null;
+  const editingLinked =
+    ready &&
+    state.projects !== null &&
+    linked !== null &&
+    state.canManage &&
+    state.draft?.projectId === linked.project.projectId;
   const placement = { environmentId: props.environmentId, localProjectId: props.projectId };
   const kindLabel = (value: ConnectRegistryPlacementKind) =>
     value === "checkout" ? gt("Checkout") : gt("Worktree");
@@ -118,58 +124,21 @@ function ProjectRegistryForm(
     <>
       {ready && state.projects && linked ? (
         <View className="gap-3">
-          <Text selectable className="text-sm text-foreground">
-            {linked.project.name} · {linked.project.projectId} ·{" "}
-            {gt("revision {revision}", { revision: String(linked.project.revision) })} ·{" "}
-            {linked.project.updatedAt}
-          </Text>
-          <ObservationLine project={linked.project} placement={linked.placement} />
-          <Text className="text-xs font-t3-semibold text-foreground">
-            {gt("Desired selection")}
-          </Text>
-          <SelectionEntries
+          <LinkedProjectSummary
+            project={linked.project}
+            placement={linked.placement}
+            environmentId={props.environmentId}
+            localProjectId={props.projectId}
             packages={state.packages}
             revisions={state.revisions}
-            entries={linked.project.desiredSelection}
+            busy={state.busy}
+            canManage={state.canManage}
+            hasDraft={state.draft !== null}
+            savedEntries={props.savedEntries}
+            scopeVersion={scopeVersion}
+            workflow={workflow}
           />
-          <Button
-            tone="secondary"
-            disabled={manageDisabled || props.savedEntries === null}
-            onPress={() =>
-              props.savedEntries &&
-              void workflow.reportObservation(scopeVersion, {
-                projectId: linked.project.projectId,
-                ...placement,
-                savedEntries: props.savedEntries,
-              })
-            }
-            label={gt("Report saved selection")}
-          />
-          <Button
-            tone="secondary"
-            disabled={manageDisabled || state.draft !== null}
-            onPress={() => workflow.beginEdit(scopeVersion, linked.project.projectId)}
-            label={gt("Edit registry project")}
-          />
-          <Button
-            tone="danger"
-            disabled={manageDisabled}
-            onPress={() =>
-              workflow.requestRemoval(scopeVersion, {
-                kind: "placement",
-                projectId: linked.project.projectId,
-                ...placement,
-                expectedRevision: linked.placement.revision,
-              })
-            }
-            label={gt("Unlink this checkout")}
-          />
-          {state.canManage && props.savedEntries === null ? (
-            <Text className="text-xs text-foreground-muted">
-              {gt("Refresh the local Library to report this checkout's saved selection.")}
-            </Text>
-          ) : null}
-          {state.canManage && state.draft?.projectId === linked.project.projectId ? (
+          {editingLinked ? (
             <ProjectDraftEditor
               state={state}
               workflow={workflow}
@@ -267,6 +236,92 @@ function ProjectRegistryForm(
             />
           ) : null}
         </View>
+      ) : null}
+    </>
+  );
+}
+
+function LinkedProjectSummary(props: {
+  readonly project: ConnectRegistryProject;
+  readonly placement: ConnectRegistryPlacement;
+  readonly environmentId: EnvironmentId;
+  readonly localProjectId: ProjectId;
+  readonly packages: ConnectRegistryState["packages"];
+  readonly revisions: ConnectRegistryState["revisions"];
+  readonly busy: boolean;
+  readonly canManage: boolean;
+  readonly hasDraft: boolean;
+  readonly savedEntries: ReadonlyArray<LibrarySelectionEntry> | null;
+  readonly scopeVersion: number;
+  readonly workflow: ConnectRegistryWorkflow;
+}) {
+  const gt = useGT();
+  const {
+    project,
+    placement,
+    environmentId,
+    localProjectId,
+    packages,
+    revisions,
+    busy,
+    canManage,
+    hasDraft,
+    savedEntries,
+    scopeVersion,
+    workflow,
+  } = props;
+  const manageDisabled = busy || !canManage;
+  return (
+    <>
+      <Text selectable className="text-sm text-foreground">
+        {project.name} · {project.projectId} ·{" "}
+        {gt("revision {revision}", { revision: String(project.revision) })} · {project.updatedAt}
+      </Text>
+      <ObservationLine project={project} placement={placement} />
+      <Text className="text-xs font-t3-semibold text-foreground">{gt("Desired selection")}</Text>
+      <SelectionEntries
+        packages={packages}
+        revisions={revisions}
+        entries={project.desiredSelection}
+      />
+      <Button
+        tone="secondary"
+        disabled={manageDisabled || savedEntries === null}
+        onPress={() =>
+          savedEntries &&
+          void workflow.reportObservation(scopeVersion, {
+            projectId: project.projectId,
+            environmentId,
+            localProjectId,
+            savedEntries,
+          })
+        }
+        label={gt("Report saved selection")}
+      />
+      <Button
+        tone="secondary"
+        disabled={manageDisabled || hasDraft}
+        onPress={() => workflow.beginEdit(scopeVersion, project.projectId)}
+        label={gt("Edit registry project")}
+      />
+      <Button
+        tone="danger"
+        disabled={manageDisabled}
+        onPress={() =>
+          workflow.requestRemoval(scopeVersion, {
+            kind: "placement",
+            projectId: project.projectId,
+            environmentId,
+            localProjectId,
+            expectedRevision: placement.revision,
+          })
+        }
+        label={gt("Unlink this checkout")}
+      />
+      {canManage && savedEntries === null ? (
+        <Text className="text-xs text-foreground-muted">
+          {gt("Refresh the local Library to report this checkout's saved selection.")}
+        </Text>
       ) : null}
     </>
   );
