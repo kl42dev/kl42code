@@ -384,6 +384,7 @@ export function TeamHostAdminPanel({
 
           {showHostLinkApproval && approved ? (
             <HostLinkApprovalSection
+              key={hostLinkReview?.challengeId}
               controller={controller}
               review={hostLinkReview}
               busy={busy}
@@ -557,14 +558,11 @@ function TeamAdminLinkSection({
 }) {
   const gt = useGT();
   const enrollmentInputId = useId();
-  const proofInputId = useId();
   const [draftEnrollmentId, setDraftEnrollmentId] = useState<string | null>(null);
   const [profileSelection, setProfileSelection] = useState<{
     readonly reset: number;
     readonly value: TeamHostAdminProfile;
   }>({ reset: selectionResetCount, value: "viewer" });
-  const [proofDraft, setProofDraft] = useState("");
-  const [copiedChallenge, setCopiedChallenge] = useState(false);
 
   const enrollmentId = draftEnrollmentId ?? defaultEnrollmentId;
   const trimmedEnrollmentId = enrollmentId.trim();
@@ -587,15 +585,6 @@ function TeamAdminLinkSection({
       : hostCeiling === "viewer" && selectedProfile === "trusted-operator"
         ? null
         : selectedProfile;
-
-  const copyChallenge = () => {
-    const token = controller.readPendingLinkChallenge();
-    if (!token) return;
-    void navigator.clipboard?.writeText(token).then(
-      () => setCopiedChallenge(true),
-      () => setCopiedChallenge(false),
-    );
-  };
 
   return (
     <div className="space-y-3 rounded-lg border border-border p-3">
@@ -716,54 +705,12 @@ function TeamAdminLinkSection({
               </Button>
             </div>
           ) : (
-            <div className="space-y-2">
-              <p className="text-xs text-muted-foreground">
-                {gt(
-                  "Approval must happen on the host machine by a host administrator with access and relay management permissions. Copy this challenge to the host administrator, then paste the signed proof they return.",
-                )}
-              </p>
-              <div className="flex flex-wrap gap-2">
-                <Button size="sm" variant="outline" disabled={busy} onClick={copyChallenge}>
-                  {copiedChallenge ? gt("Challenge copied") : gt("Copy link challenge")}
-                </Button>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={busy}
-                  onClick={() => void controller.cancelPendingLink()}
-                >
-                  {gt("Cancel pending link")}
-                </Button>
-              </div>
-              <p className="text-xs text-muted-foreground">
-                {gt(
-                  "Signed for this link, expires in 5 minutes, and works once. Cleared when this review closes.",
-                )}
-              </p>
-              <label htmlFor={proofInputId} className="block text-sm">
-                {gt("Host approval proof")}
-              </label>
-              <Textarea
-                id={proofInputId}
-                rows={2}
-                value={proofDraft}
-                onChange={(event) => setProofDraft(event.currentTarget.value)}
-                disabled={busy || !isTeamAdmin}
-                spellCheck={false}
-                autoCapitalize="none"
-              />
-              <Button
-                size="sm"
-                disabled={busy || !isTeamAdmin || proofDraft.trim().length === 0}
-                onClick={() => {
-                  const value = proofDraft;
-                  setProofDraft("");
-                  void controller.completeLink(value);
-                }}
-              >
-                {gt("Complete link on relay")}
-              </Button>
-            </div>
+            <PendingLinkHandoff
+              key={pendingLink.approvalId}
+              controller={controller}
+              busy={busy}
+              isTeamAdmin={isTeamAdmin}
+            />
           )}
         </div>
       ) : (
@@ -850,6 +797,81 @@ function TeamAdminLinkSection({
           </fieldset>
         </form>
       )}
+    </div>
+  );
+}
+
+function PendingLinkHandoff({
+  controller,
+  busy,
+  isTeamAdmin,
+}: {
+  readonly controller: TeamHostAdminController;
+  readonly busy: boolean;
+  readonly isTeamAdmin: boolean;
+}) {
+  const gt = useGT();
+  const proofInputId = useId();
+  const [proofDraft, setProofDraft] = useState("");
+  const [copiedChallenge, setCopiedChallenge] = useState(false);
+
+  const copyChallenge = () => {
+    const token = controller.readPendingLinkChallenge();
+    if (!token) return;
+    void navigator.clipboard?.writeText(token).then(
+      () => setCopiedChallenge(true),
+      () => setCopiedChallenge(false),
+    );
+  };
+
+  return (
+    <div className="space-y-2">
+      <p className="text-xs text-muted-foreground">
+        {gt(
+          "Approval must happen on the host machine by a host administrator with access and relay management permissions. Copy this challenge to the host administrator, then paste the signed proof they return.",
+        )}
+      </p>
+      <div className="flex flex-wrap gap-2">
+        <Button size="sm" variant="outline" disabled={busy} onClick={copyChallenge}>
+          {copiedChallenge ? gt("Challenge copied") : gt("Copy link challenge")}
+        </Button>
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={busy}
+          onClick={() => void controller.cancelPendingLink()}
+        >
+          {gt("Cancel pending link")}
+        </Button>
+      </div>
+      <p className="text-xs text-muted-foreground">
+        {gt(
+          "The challenge and proof expire at the time shown above and each work once. Closing the review clears them from the app.",
+        )}
+      </p>
+      <label htmlFor={proofInputId} className="block text-sm">
+        {gt("Host approval proof")}
+      </label>
+      <Textarea
+        id={proofInputId}
+        rows={2}
+        value={proofDraft}
+        onChange={(event) => setProofDraft(event.currentTarget.value)}
+        disabled={busy || !isTeamAdmin}
+        spellCheck={false}
+        autoCapitalize="none"
+      />
+      <Button
+        size="sm"
+        disabled={busy || !isTeamAdmin || proofDraft.trim().length === 0}
+        onClick={() => {
+          const value = proofDraft;
+          setProofDraft("");
+          void controller.completeLink(value);
+        }}
+      >
+        {gt("Complete link on relay")}
+      </Button>
     </div>
   );
 }
@@ -959,7 +981,7 @@ function HostLinkApprovalSection({
             {!review.fromThisSession ? (
               <p className="text-xs text-muted-foreground">
                 {gt(
-                  "Signed for this link, expires in 5 minutes, and works once. Cleared when this review closes.",
+                  "The challenge and proof expire at the time shown above and each work once. Closing the review clears them from the app.",
                 )}
               </p>
             ) : null}

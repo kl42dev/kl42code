@@ -303,15 +303,130 @@ describe("TeamHostAdminPanel", () => {
     expect(screen.container.textContent).toContain("22222222");
     expect(screen.container.textContent).toContain("11111111");
 
-    // Copy challenge helper states 5-minute single-use expiry and does not say kept in memory only.
-    expect(screen.container.textContent).not.toContain("Kept in memory only");
-    expect(screen.container.textContent).toContain("expires in 5 minutes");
-    expect(screen.container.textContent).toContain("works once");
+    expect(screen.container.textContent).toContain("expire at the time shown above");
+    expect(screen.container.textContent).toContain("each work once");
+    expect(screen.getByText("2026-11-23T12:00:00.000Z", { exact: true }).all()).toHaveLength(2);
 
     // No button overflows the 360px viewport.
     for (const button of Array.from(screen.container.querySelectorAll("button"))) {
       expect(button.getBoundingClientRect().right).toBeLessThanOrEqual(360);
     }
+  });
+
+  it.each([1, 2])(
+    "clears the pasted proof and challenge copy feedback with %i team(s)",
+    async (count) => {
+      const opportunity = {
+        teamId: teamB,
+        teamName: "Beta",
+        enrollmentId,
+        environmentId,
+        approvalId: "approval-one",
+        profile: "viewer" as const,
+        challengeExpiresAt: "2026-11-23T12:00:00.000Z",
+        visibility: teamHostLinkVisibilityNotice({
+          teamId: teamB,
+          teamName: "Beta",
+          profile: "viewer",
+        }),
+        hostApproved: false,
+      };
+      const beta = {
+        id: teamB,
+        name: "Beta",
+        archivedAt: null,
+        legacyDefault: false,
+        role: "admin",
+      } as const;
+      const { controller, setState } = makeController({
+        teams: count === 1 ? [beta] : [{ ...beta, id: teamA, name: "Alpha" }, beta],
+        host: null,
+        pendingLink: opportunity,
+      });
+      vi.mocked(controller.readPendingLinkChallenge).mockReturnValue("fixture-challenge");
+      // The fixture supplies the controller without routing.
+      await using screen = await render(
+        <TeamHostAdminPanel
+          controller={controller}
+          hosts={new Map()}
+          users={null}
+          onLoadUsers={() => {}}
+        />,
+        { router: false },
+      );
+      using clipboard = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue(undefined);
+      const proof = screen.getByRole("textbox", { name: "Host approval proof" });
+      const copyChallenge = screen.getByRole("button", { name: "Copy link challenge" });
+      await userEvent.fill(proof, "fixture-value");
+      await copyChallenge.click();
+      await expect.element(screen.getByRole("button", { name: "Challenge copied" })).toBeVisible();
+      expect(clipboard).toHaveBeenCalledTimes(1);
+      await screen.getByRole("button", { name: "Cancel pending link" }).click();
+      setState({ pendingLink: null });
+      await expect.element(proof).not.toBeInTheDocument();
+      setState({ pendingLink: { ...opportunity, approvalId: "approval-two" } });
+      await expect.element(proof).toBeVisible();
+      expect((proof.element() as HTMLTextAreaElement).value.length).toBe(0);
+      await expect.element(copyChallenge).toBeVisible();
+      await expect
+        .element(screen.getByRole("button", { name: "Complete link on relay" }))
+        .toBeDisabled();
+    },
+  );
+
+  it("clears proof copy feedback when a new challenge replaces the reviewed one", async () => {
+    const review = {
+      enrollmentId,
+      environmentId,
+      teamId: teamB,
+      teamName: "Beta",
+      approvalId: "approval-b-1",
+      challengeId: "challenge-b-1",
+      profile: "viewer" as const,
+      challengeExpiresAt: "2026-11-23T12:00:00.000Z",
+      visibility: teamHostLinkVisibilityNotice({
+        teamId: teamB,
+        teamName: "Beta",
+        profile: "viewer",
+      }),
+      fromThisSession: false,
+      approvedProofReady: true,
+    };
+    const { controller, setState } = makeController({ hostLinkReview: review });
+    vi.mocked(controller.readHostApprovalProof).mockReturnValue("fixture-proof");
+    const hosts = new Map([
+      [
+        environmentId,
+        {
+          label: "Lab Host",
+          canApproveViewer: true,
+          canApproveOperator: true,
+          supportsLinkApproval: true,
+        },
+      ],
+    ]);
+    // The fixture supplies the controller without routing.
+    await using screen = await render(
+      <TeamHostAdminPanel
+        controller={controller}
+        hosts={hosts}
+        users={null}
+        onLoadUsers={() => {}}
+      />,
+      { router: false },
+    );
+    using clipboard = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue(undefined);
+    const copyProof = screen.getByRole("button", { name: "Copy host approval proof" });
+    await copyProof.click();
+    const copied = screen.getByRole("button", { name: "Proof copied" });
+    await expect.element(copied).toBeVisible();
+    expect(clipboard).toHaveBeenCalledTimes(1);
+    setState({
+      hostLinkReview: { ...review, approvalId: "approval-b-2", challengeId: "challenge-b-2" },
+    });
+    await expect.element(screen.getByText("approval-b-2", { exact: true })).toBeVisible();
+    expect(copied.query()).toBeNull();
+    await expect.element(copyProof).toBeVisible();
   });
 
   it("keeps link management collapsed for a single-team host without extra links and hides it on older relays", async () => {

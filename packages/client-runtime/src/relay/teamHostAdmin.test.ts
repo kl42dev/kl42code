@@ -782,6 +782,9 @@ describe("team host administration", () => {
     const pendingSnap = controller.getSnapshot();
     expect(pendingSnap.pendingLink?.teamName).toBe("Beta");
     expect(pendingSnap.hostLinkReview?.teamName).toBe("Beta");
+    expect(pendingSnap.pendingLink?.challengeExpiresAt).toBe(
+      pendingSnap.hostLinkReview?.challengeExpiresAt,
+    );
     expect(pendingSnap.hostLinkReview?.visibility.operatorRunsAgentsAsHostUser).toBe(true);
     expect(pendingSnap.hostLinkReview?.visibility.sharedThreads).toBe(true);
     expect(controller.readPendingLinkChallenge()).toBeTruthy();

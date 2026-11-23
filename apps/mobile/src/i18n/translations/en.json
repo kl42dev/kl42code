@@ -5933,7 +5933,7 @@
   "e58ec3b79263fadc": "Approval must happen on the host machine by a host administrator with access and relay management permissions. Copy this challenge to the host administrator, then paste the signed proof they return.",
   "d81c2bdf94c25530": "Challenge copied",
   "c45a97053f345521": "Copy link challenge",
-  "db26caf620fa68bc": "Signed for this link, expires in 5 minutes, and works once. Cleared when this review closes.",
+  "f94b4ceffd798427": "The challenge and proof expire at the time shown above and each work once. Closing the review clears them from the app.",
   "5dcfe0d16de361ae": "Host approval proof",
   "a40df20e4b9ca63d": "Link an additional host to {team}",
   "82a573ce74c67905": "Host enrollment ID",

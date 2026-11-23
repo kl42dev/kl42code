@@ -1859,7 +1859,7 @@ export function createTeamHostAdminController(input: {
             environmentId: started.environmentId,
             approvalId: started.approvalId,
             profile: started.profile,
-            challengeExpiresAt: started.challengeExpiresAt,
+            challengeExpiresAt: DateTime.formatIso(DateTime.makeUnsafe(claims.exp * 1_000)),
             visibility,
             hostApproved: false,
           },
