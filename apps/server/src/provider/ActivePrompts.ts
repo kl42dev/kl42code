@@ -82,6 +82,7 @@ import {
 /** How long the manager's catalog waits for an instance's folder scan before answering without it. */
 const CATALOG_SCAN_WAIT = Duration.seconds(4);
 const CATALOG_FOLLOW_UP_WAIT = Duration.minutes(1);
+const MAX_RESOLVED_COPY_LOCATORS = 4096;
 /**
  * All a turn or an extension pull spends on pins its provider does not list, discovery and file
  * reads together. The extension's whole pull gives up after 2 s, its own names included.
@@ -252,7 +253,8 @@ export const layer = Layer.effect(
     // Background warm-ups started by a pull-only provider's turn, by instance and folder.
     const warmUpsInFlight = new Set<string>();
     // Copy identities of the skill objects a registry snapshot holds, reused while it lasts.
-    const copyIdentities = new WeakMap<ServerProviderSkill, string>();
+    const copyIdentities = new WeakMap<ServerProviderSkill, string | null>();
+    const resolvedCopyLocators = new Map<string, string>();
 
     const currentSettings = settings.getSettings.pipe(
       Effect.orElseSucceed(() => DEFAULT_SERVER_SETTINGS),
@@ -521,13 +523,11 @@ export const layer = Layer.effect(
     const copyIdentity = Effect.fnUntraced(function* (skill: ServerProviderSkill) {
       if (!path.isAbsolute(skill.path)) return activePromptLexicalCopyId(skill.path);
       const cached = copyIdentities.get(skill);
-      if (cached !== undefined) return cached;
-      const located = yield* locateSkillFile(skill.path).pipe(Effect.option);
-      const identity = Option.isSome(located)
-        ? `file:${located.value.real}`
-        : activePromptLexicalCopyId(skill.path);
+      if (cached !== undefined) return cached ?? activePromptLexicalCopyId(skill.path);
+      const located = yield* locateCatalogSkillFile(skill.path).pipe(Effect.option);
+      const identity = Option.isSome(located) ? `file:${located.value.real}` : null;
       copyIdentities.set(skill, identity);
-      return identity;
+      return identity ?? activePromptLexicalCopyId(skill.path);
     });
 
     const managedSkillRoots = Effect.fn("ActivePrompts.managedSkillRoots")(function* (
@@ -708,6 +708,20 @@ export const layer = Layer.effect(
       return { file, real, fileId: skillFileId(real, realInfo), info: realInfo };
     });
 
+    const locateCatalogSkillFile = (locator: string) =>
+      locateSkillFile(locator).pipe(
+        Effect.tap(({ real }) =>
+          Effect.sync(() => {
+            const key = path.resolve(locator);
+            resolvedCopyLocators.delete(key);
+            resolvedCopyLocators.set(key, `file:${real}`);
+            if (resolvedCopyLocators.size > MAX_RESOLVED_COPY_LOCATORS) {
+              resolvedCopyLocators.delete(resolvedCopyLocators.keys().next().value!);
+            }
+          }),
+        ),
+      );
+
     const managementOfSkillFile = Effect.fn("ActivePrompts.managementOfSkillFile")(function* (
       skill: ServerProviderSkill,
       file: { readonly file: string; readonly real: string },
@@ -742,20 +756,27 @@ export const layer = Layer.effect(
         return ignorePathCase ? normalized.toLowerCase() : normalized;
       };
       const real = identityPath(file.real);
+      const skillKey = activePromptSkillKey(skill.name);
       let managed: ActivePromptManagedSkillKind | undefined;
       // Other listings are checked in memory. Only the catalog resolves their aliases on disk.
       for (const list of held) {
         for (const candidate of list) {
-          const candidateKind = activePromptManagedSkillKind(candidate);
-          const id = copyIdentities.get(candidate);
-          if (candidateKind === undefined && id === undefined) continue;
           if (!path.isAbsolute(candidate.path)) continue;
-          const identity = id ?? activePromptLexicalCopyId(candidate.path);
-          if (
-            !identity.startsWith("file:") ||
-            identityPath(identity.slice("file:".length)) !== real
-          )
-            continue;
+          const candidateKind = activePromptManagedSkillKind(candidate);
+          const resolved =
+            copyIdentities.get(candidate) ?? resolvedCopyLocators.get(path.resolve(candidate.path));
+          if (candidateKind === undefined && resolved === undefined) continue;
+          const identity = resolved ?? activePromptLexicalCopyId(candidate.path);
+          const matches =
+            identity.startsWith("file:") && identityPath(identity.slice("file:".length)) === real;
+          // An unresolved managed copy of the same name may be an alias. A full cache
+          // can also have evicted aliases listed under a different name.
+          const uncertain =
+            resolved === undefined &&
+            candidateKind !== undefined &&
+            (resolvedCopyLocators.size >= MAX_RESOLVED_COPY_LOCATORS ||
+              activePromptSkillKey(candidate.name) === skillKey);
+          if (!matches && !uncertain) continue;
           const kind = candidateKind ?? managedKindAtPath(roots, candidate.path, file.real);
           if (kind === "plugin") return kind;
           if (kind !== undefined) managed = kind;
@@ -1516,7 +1537,7 @@ export const layer = Layer.effect(
             detail: `Skill '${skill.name}' has no local file to change.`,
           });
         }
-        const located = yield* locateSkillFile(skill.path).pipe(
+        const located = yield* locateCatalogSkillFile(skill.path).pipe(
           Effect.mapError((cause) =>
             input.expectedFileId !== undefined &&
             typeof cause !== "string" &&
@@ -1559,7 +1580,7 @@ export const layer = Layer.effect(
       if (skill === undefined) return unavailableRead(undefined, input.skillName, "missing");
       if (!path.isAbsolute(skill.path)) return unavailableRead(skill, skill.name, "virtual");
       const read = yield* Effect.gen(function* () {
-        const located = yield* locateSkillFile(skill.path);
+        const located = yield* locateCatalogSkillFile(skill.path);
         const handle = yield* fileSystem.open(located.real, { flag: "r" });
         const info = yield* handle.stat;
         if (!sameSkillFile(located.info, info)) return yield* fileConflict(skill.name);
@@ -1620,7 +1641,7 @@ export const layer = Layer.effect(
       target: { readonly skill: ServerProviderSkill },
       expectedFileId: string,
     ) {
-      const current = yield* locateSkillFile(target.skill.path).pipe(Effect.option);
+      const current = yield* locateCatalogSkillFile(target.skill.path).pipe(Effect.option);
       if (Option.isNone(current) || current.value.fileId !== expectedFileId) {
         return yield* fileConflict(target.skill.name);
       }

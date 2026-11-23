@@ -2420,7 +2420,7 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
   );
 
   it.effect.each(["file", "link"] as const)(
-    "keeps a Grok bundled skill listed by its $0 read-only through Cursor",
+    "keeps a Grok bundled skill listed by its $0 read-only through Cursor across refreshes",
     (locator) =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
@@ -2442,24 +2442,24 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
         yield* fs.symlink(bundled.directory, cursorLink);
         if (locator === "link") yield* fs.symlink(bundled.directory, grokLink);
         const cursor = ProviderInstanceId.make("cursor");
+        const cursorProvider = withSnapshot(providerOf("cursor", {}), cwd, [
+          { name: "internal-helper", path: cursorLink, scope: "project", enabled: true },
+        ]);
+        const grok = providerOf("grok", {});
+        const grokSkill = {
+          name: "internal-helper",
+          path: locator === "file" ? bundled.file : grokLink,
+          scope: "bundled",
+          enabled: false,
+        };
         const fixture = registryFixture({
           discovering: ["cursor", "grok"],
-          providers: [
-            withSnapshot(providerOf("cursor", {}), cwd, [
-              { name: "internal-helper", path: cursorLink, scope: "project", enabled: true },
-            ]),
-            withSnapshot(providerOf("grok", {}), cwd, [
-              {
-                name: "internal-helper",
-                path: locator === "file" ? bundled.file : grokLink,
-                scope: "bundled",
-                enabled: false,
-              },
-            ]),
-          ],
+          providers: [cursorProvider, withSnapshot(grok, cwd, [grokSkill])],
         });
         yield* Effect.gen(function* () {
           const service = yield* ActivePrompts.ActivePrompts;
+          const at = { instanceId: cursor, cwd, skillName: "internal-helper" };
+          const coldPreview = yield* service.readSkill(at);
           const catalog = yield* service.listSkills({ cwd });
           const copies = catalog.skills[0]?.copies ?? [];
           assert.lengthOf(copies, 1);
@@ -2468,8 +2468,20 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
           const listing = activePromptCopyListing(copy, ProviderInstanceId.make("grok"));
           assert.equal(listing?.instanceId, cursor);
 
-          const at = { instanceId: cursor, cwd, skillName: "internal-helper" };
+          // A refreshed snapshot holds a new skill object for the same locator.
+          fixture.providers = [cursorProvider, withSnapshot(grok, cwd, [{ ...grokSkill }])];
           const preview = yield* service.readSkill(at);
+          fixture.providers = [
+            cursorProvider,
+            withSnapshot(grok, cwd, [
+              {
+                ...grokSkill,
+                name: "grok-internal-helper",
+                path: locator === "file" ? bundled.file : `${grokLink}${path.sep}`,
+              },
+            ]),
+          ];
+          const renamedPreview = yield* service.readSkill(at);
           const save = yield* service
             .writeSkill({ ...at, expectedRevision: preview.revision!, content: "Edited." })
             .pipe(Effect.result);
@@ -2482,13 +2494,17 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
           ];
           assert.deepEqual(
             {
+              coldPreview: [coldPreview.managed, coldPreview.editable],
               preview: [preview.managed, preview.editable, preview.deletable],
+              renamedPreview: [renamedPreview.managed, renamedPreview.editable],
               save: refusal(save),
               remove: refusal(remove),
               contents: yield* fs.readFileString(bundled.file),
             },
             {
+              coldPreview: ["builtIn", false],
               preview: ["builtIn", false, false],
+              renamedPreview: ["builtIn", false],
               save: managed,
               remove: managed,
               contents: "Grok bundled instructions.",
