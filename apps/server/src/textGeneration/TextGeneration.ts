@@ -79,6 +79,8 @@ const resolveInstance = (
 
 // Review guides investigate the checkout read-only; the other drivers reject that request.
 const INVESTIGATING_DRIVERS = new Set(["codex", "claudeAgent"]);
+const GATEWAY_TEXT_GENERATION_UNAVAILABLE =
+  "Application text generation is unavailable on model gateway presets.";
 
 /** @public */
 export const make = Effect.gen(function* () {
@@ -111,7 +113,12 @@ export const make = Effect.gen(function* () {
           name: config.label ?? config.kind,
         }));
       for (const instance of yield* registry.listInstances) {
-        if (!instance.enabled || !["omp", "claudeAgent"].includes(instance.driverKind)) continue;
+        if (
+          !instance.enabled ||
+          isModelGatewayInstanceId(instance.instanceId) ||
+          !["omp", "claudeAgent"].includes(instance.driverKind)
+        )
+          continue;
         const snapshot = yield* instance.snapshot.getSnapshot;
         if (
           snapshot.status !== "ready" ||
@@ -141,7 +148,7 @@ export const make = Effect.gen(function* () {
     if (isModelGatewayInstanceId(selection.instanceId)) {
       return yield* new TextGenerationError({
         operation,
-        detail: "Application text generation is unavailable on model gateway presets.",
+        detail: GATEWAY_TEXT_GENERATION_UNAVAILABLE,
       });
     }
     const textGenerator = yield* textGenerators.runner(selection.instanceId);
@@ -229,6 +236,12 @@ export const make = Effect.gen(function* () {
   return TextGeneration.of({
     listProjectSetupProviders,
     generateProjectSetup: Effect.fn("TextGeneration.generateProjectSetup")(function* (input) {
+      if (isModelGatewayInstanceId(input.modelSelection.instanceId)) {
+        return yield* new TextGenerationError({
+          operation: "generateProjectSetup",
+          detail: GATEWAY_TEXT_GENERATION_UNAVAILABLE,
+        });
+      }
       if (
         input.projectId &&
         !(yield* listProjectSetupProviders(input.projectId)).some(
