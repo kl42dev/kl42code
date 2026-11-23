@@ -17,6 +17,7 @@ import {
 } from "@t3tools/contracts/teamHostAccess";
 import {
   TEAM_HOST_RELAY_PATH,
+  TeamHostAdminHostPage,
   TeamHostRelayApi,
   TeamHostScopedRelayApi,
   type TeamHostRelayProfile,
@@ -498,6 +499,7 @@ function dpop(
 
 const issuePath = (enrollmentId: string) => `${TEAM_HOST_RELAY_PATH}/${enrollmentId}/assertions`;
 const scopedHosts = (teamId: string) => `/v1/ws-connect/teams/${teamId}/hosts`;
+const adminHostsPath = "/v1/ws-connect/admin/hosts";
 
 const createLinkTeam = Effect.fn("TeamHostFixture.createLinkTeam")(function* (
   sql: PgClient.PgClient,
@@ -669,12 +671,49 @@ it.layer(Layer.merge(NodeServices.layer, Reactivity.layer))("team host relay", (
             },
           );
           expect(archive.status).toBe(200);
+          const auditCount = sql`SELECT count(*)::int AS count FROM ws_connect_audit_events`;
+          const beforeList = yield* auditCount;
+          const list = () => call("GET", adminHostsPath, admin.token);
+          const response = yield* list();
+          expect(response.status).toBe(200);
+          expect(response.headers.get("cache-control")).toBe("private, no-store");
+          const page = yield* Effect.promise(() => response.json()).pipe(
+            Effect.flatMap(
+              Schema.decodeUnknownEffect(TeamHostAdminHostPage, { onExcessProperty: "error" }),
+            ),
+          );
+          const anchorTeam = { teamId: started.teamId, name: "Anchor team", archived: true };
+          expect(page).toEqual({
+            hosts: [
+              {
+                enrollmentId,
+                environmentId,
+                status: "active",
+                revision: 2,
+                anchorTeam,
+                links: [
+                  { ...anchorTeam, approvalId: null },
+                  { teamId, name: "Extra team", archived: false, approvalId: approval.approvalId },
+                ],
+              },
+            ],
+            nextCursor: null,
+          });
+          expect(yield* auditCount).toEqual(beforeList);
+          const [listedHost] = page.hosts;
+          if (!listedHost) return yield* Effect.die("Missing archived-anchor host");
           const disabled = yield* scopedApi.disableEnrollment({
             headers: admin.headers,
             params: { enrollmentId },
-            payload: { expectedRevision: enrollment.revision },
+            payload: { expectedRevision: listedHost.revision },
           });
           expect(disabled).toEqual({ enrollmentId, revision: 3, status: "disabled" });
+          const afterDisable = yield* list();
+          expect(afterDisable.status).toBe(200);
+          expect(yield* Effect.promise(() => afterDisable.json())).toEqual({
+            hosts: [],
+            nextCursor: null,
+          });
 
           const startInput = {
             headers: admin.headers,
@@ -1077,6 +1116,101 @@ it.layer(Layer.merge(NodeServices.layer, Reactivity.layer))("team host relay", (
       }),
     );
   }
+
+  it.effect("requires a live installation administrator before validating host list queries", () =>
+    Effect.gen(function* () {
+      const { admin, alice, bob, sql, call, handle } = yield* fixture();
+      yield* createLinkTeam(sql);
+      const pendingId = NodeCrypto.randomUUID();
+      const disabledId = NodeCrypto.randomUUID();
+      const closedId = NodeCrypto.randomUUID();
+      yield* sql`
+        INSERT INTO ws_connect_users
+          (user_id, username, role, state, enabled, password_hash, closed_at, library_disposition)
+        VALUES
+          (${pendingId}, 'pending-fixture', 'member', 'pending', false, NULL, NULL, NULL),
+          (${disabledId}, 'disabled-fixture', 'admin', 'active', false, 'inert-fixture', NULL, NULL),
+          (${closedId}, 'closed-fixture', 'admin', 'closed', false, NULL, ${expiresAt(now)}, 'kept')
+      `;
+      const path = `${adminHostsPath}?limit=101`;
+      for (const account of [alice, bob]) {
+        yield* expectCode(yield* call("GET", path, account.token), 403, "team_host_admin_required");
+      }
+      for (const userId of [pendingId, disabledId, closedId]) {
+        const token = NodeCrypto.randomBytes(32).toString("base64url");
+        yield* sql`
+          INSERT INTO ws_connect_sessions (token_digest, user_id, expires_at)
+          VALUES (${accessTokenDigest(token)}, ${userId}, ${expiresAt(now + 3600)})
+        `;
+        yield* expectCode(yield* call("GET", path, token), 401, "team_host_auth_invalid");
+      }
+      const missing = yield* handle(new Request(`${issuer}${path}`));
+      yield* expectCode(missing, 401, "team_host_auth_invalid");
+      expect(missing.headers.get("www-authenticate")).toBe("Bearer");
+      for (const query of ["limit=101", "limit=0", "limit=1&limit=2", "cursor=%2F"]) {
+        yield* expectCode(
+          yield* call("GET", `${adminHostsPath}?${query}`, admin.token),
+          400,
+          "team_host_query_invalid",
+        );
+      }
+      yield* sql`
+        UPDATE ws_connect_sessions SET expires_at = ${expiresAt(now)} WHERE user_id = ${adminId}
+      `;
+      yield* expectCode(
+        yield* call("GET", adminHostsPath, admin.token),
+        401,
+        "team_host_auth_invalid",
+      );
+    }),
+  );
+
+  it.effect("paginates current host enrollments after the cursor row is retired", () =>
+    Effect.gen(function* () {
+      const { admin, api, scopedApi, sql } = yield* fixture();
+      const enrollments = yield* Effect.forEach([1, 2, 3], (index) =>
+        api.startEnrollment({
+          headers: admin.headers,
+          payload: { environmentId: EnvironmentId.make(`page-host-${index}`), expectedRevision: 0 },
+        }),
+      );
+      const [first, second, third] = enrollments.toSorted((left, right) =>
+        left.enrollmentId.localeCompare(right.enrollmentId),
+      );
+      if (!first || !second || !third) return yield* Effect.die("Missing pagination fixture");
+      yield* api.disableEnrollment({
+        headers: admin.headers,
+        params: first,
+        payload: { expectedRevision: first.revision },
+      });
+      yield* sql`DELETE FROM ws_connect_team_members WHERE user_id = ${adminId}`;
+      const { hosts, nextCursor } = yield* scopedApi.listInstallationHosts({
+        headers: admin.headers,
+        payload: { limit: 2 },
+      });
+      expect({ hosts, nextCursor }).toMatchObject({
+        hosts: [
+          { enrollmentId: first.enrollmentId, status: "disabled" },
+          { enrollmentId: second.enrollmentId, status: "pending" },
+        ],
+        nextCursor: expect.any(String),
+      });
+      if (nextCursor === null) return yield* Effect.die("Missing pagination cursor");
+      yield* scopedApi.disableEnrollment({
+        headers: admin.headers,
+        params: second,
+        payload: { expectedRevision: second.revision },
+      });
+      const next = yield* scopedApi.listInstallationHosts({
+        headers: admin.headers,
+        payload: { limit: 2, cursor: nextCursor },
+      });
+      expect(next).toMatchObject({
+        hosts: [{ enrollmentId: third.enrollmentId, status: "pending" }],
+        nextCursor: null,
+      });
+    }),
+  );
 
   it.effect("issues only the selected link's grant with its approval and session deadline", () =>
     Effect.gen(function* () {
