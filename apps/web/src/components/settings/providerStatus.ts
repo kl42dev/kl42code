@@ -1,3 +1,4 @@
+import { managedHostPresentation } from "@t3tools/client-runtime/managed-provider-host";
 import type {
   ServerProvider,
   ServerProviderVersionAdvisory,
@@ -75,6 +76,11 @@ export function getProviderSummary(
         provider.message ??
         resolve(msg("This provider is installed but disabled for new sessions in T3 Code.")),
     };
+  }
+  // A managed host has no CLI to find; it says itself why it cannot run.
+  if (!provider.installed && provider.managedHost !== undefined) {
+    const host = managedHostPresentation(provider.managedHost, provider.enabled, resolve);
+    return { headline: host.status, detail: provider.message ?? host.reason };
   }
   if (!provider.installed) {
     return {
