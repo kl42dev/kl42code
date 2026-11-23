@@ -557,3 +557,76 @@ it("settles the root once after a steer admitted at the boundary finishes its su
   });
   expect(projector.settle(at)).toEqual([]);
 });
+
+it("associates a folded nested result with its parent when the parent result arrives later", () => {
+  const { projector, frame } = setup();
+  projector.admit(admitted, at);
+  const [call] = projector
+    .apply(frame({ type: "entries", entries: [rows[2]!] }), at)
+    .filter(
+      (event) => event.type === "turn_item.updated" && event.turnItem.type === "command_execution",
+    );
+  expect(call).toBeDefined();
+  const nested = projector.apply(
+    frame({
+      type: "commit",
+      receipts: [],
+      children: [],
+      tasks: [
+        {
+          id: 19,
+          kind: "pi.tool",
+          status: "completed",
+          nestedTool: {
+            parentTaskId: 12,
+            callId: "fixture-nested",
+            name: "fixture_nested",
+            arguments: '{"value":"fixture"}',
+            output: "Fixture nested output.",
+            isError: false,
+            diagnostics: [],
+          },
+        },
+      ],
+    }),
+    at,
+  );
+  expect(nested).toEqual([]);
+  const final = projector.apply(
+    frame({
+      type: "entries",
+      entries: [
+        {
+          ...rows[3]!,
+          toolResult: {
+            ...rows[3]!.toolResult!,
+            arguments: '{"command":"repaired fixture command"}',
+            exitCode: 7,
+          },
+        },
+      ],
+    }),
+    at,
+  );
+  if (call?.type !== "turn_item.updated") throw new Error("Expected the parent tool call");
+  expect(final).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        turnItem: expect.objectContaining({
+          type: "dynamic_tool",
+          parentItemId: call.turnItem.id,
+          status: "completed",
+          input: { value: "fixture" },
+          output: "Fixture nested output.",
+        }),
+      }),
+      expect.objectContaining({
+        turnItem: expect.objectContaining({
+          id: call.turnItem.id,
+          input: "repaired fixture command",
+          exitCode: 7,
+        }),
+      }),
+    ]),
+  );
+});

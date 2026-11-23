@@ -77,6 +77,7 @@ interface Tool {
   index: number;
   name: string;
   args?: string;
+  exitCode?: number;
   taskId?: number;
   parentTaskId?: number;
   output?: string;
@@ -97,6 +98,8 @@ interface Conversation {
   attempt?: number | undefined;
   currentCalls: Map<string, Tool>;
   callsByTask: Map<number, Tool>;
+  toolKeysByTask: Map<number, { key: string; index: number }>;
+  pendingNestedResults: Map<number, PiDurableTaskOutcome[]>;
   compactions: Map<number, { index: number; status: OrchestrationV2TurnItem["status"] }>;
   summaries: Map<number, PiDurableHistoryEntry>;
   active: boolean;
@@ -106,6 +109,7 @@ interface Conversation {
 interface Child {
   conversation: Conversation;
   owner: number;
+  ownerConversationId: number;
   node: OrchestrationV2ExecutionNode;
   subagent: OrchestrationV2Subagent;
 }
@@ -163,6 +167,8 @@ function createConversation(
     partials: new Map(),
     currentCalls: new Map(),
     callsByTask: new Map(),
+    toolKeysByTask: new Map(),
+    pendingNestedResults: new Map(),
     compactions: new Map(),
     summaries: new Map(),
     active: true,
@@ -230,6 +236,7 @@ export function makeNativeStateProjector(
   let latestUsage: PiDurableUsageCounters | undefined;
   let usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0 };
   let reasoningKnown = false;
+  let usageKnown = false;
   let retry:
     | { retry: OrchestrationV2ProviderRetry; at: DateTime.Utc; ordinal: number; waiting: boolean }
     | undefined;
@@ -356,7 +363,7 @@ export function makeNativeStateProjector(
     const parentKey =
       tool.parentTaskId === undefined
         ? undefined
-        : conversation.callsByTask.get(tool.parentTaskId)?.key;
+        : conversation.toolKeysByTask.get(tool.parentTaskId)?.key;
     const base = {
       ...itemBase(conversation, tool.key, tool.index, tool.status, now),
       title: tool.name || null,
@@ -375,6 +382,10 @@ export function makeNativeStateProjector(
           input: commandArguments(tool.args),
           ...(tool.output === undefined ? {} : { output: tool.output }),
           ...(result?.isError ? { outputIndicatesFailure: true } : {}),
+          ...(tool.exitCode === undefined ? {} : { exitCode: tool.exitCode }),
+          ...(result?.diagnostics[0] === undefined
+            ? {}
+            : { toolNonExecutionKind: result.diagnostics[0] }),
         },
       };
     }
@@ -423,23 +434,33 @@ export function makeNativeStateProjector(
         : slot.status === "waiting" || slot.status === "sleeping"
           ? "waiting"
           : "running";
+    const parent =
+      slot.parentTaskId === undefined
+        ? undefined
+        : conversation.toolKeysByTask.get(slot.parentTaskId);
     const next: Tool = {
       ...(found ?? {
         key: key(conversation, "nested-tool", slot.parentTaskId!, slot.taskId!),
-        index: ordinal(conversation.position, 20),
+        index: parent === undefined ? ordinal(conversation.position, 20) : parent.index + 1,
         name: slot.name,
       }),
       status,
       ...(slot.taskId === undefined ? {} : { taskId: slot.taskId }),
       ...(slot.parentTaskId === undefined ? {} : { parentTaskId: slot.parentTaskId }),
       ...(slot.output === undefined ? {} : { output: slot.output }),
+      ...(slot.arguments === undefined ? {} : { args: slot.arguments }),
     };
-    if (slot.taskId !== undefined) conversation.callsByTask.set(slot.taskId, next);
+    if (slot.taskId !== undefined) {
+      conversation.callsByTask.set(slot.taskId, next);
+      conversation.toolKeysByTask.set(slot.taskId, { key: next.key, index: next.index });
+    }
     if (!nested) conversation.currentCalls.set(slot.callId, next);
-    if (found?.output === next.output && found?.status === status) return [];
+    if (found?.output === next.output && found?.status === status && found?.args === next.args)
+      return [];
     if (
       commandTool(next) &&
       found?.status === status &&
+      found.args === next.args &&
       found.output !== undefined &&
       next.output?.startsWith(found.output)
     ) {
@@ -472,8 +493,9 @@ export function makeNativeStateProjector(
     return [...calls.values()].map((tool) => toolEvent(conversation, { ...tool, status }, now));
   }
 
-  function recordUsage(counters: PiDurableUsageCounters) {
-    latestUsage = counters;
+  function recordUsage(counters: PiDurableUsageCounters, retained: boolean) {
+    if (retained) latestUsage = counters;
+    usageKnown = true;
     usage.input += Math.trunc(counters.input + counters.cacheRead + counters.cacheWrite);
     usage.output += Math.trunc(counters.output);
     usage.cacheRead += Math.trunc(counters.cacheRead);
@@ -482,6 +504,20 @@ export function makeNativeStateProjector(
       reasoningKnown = true;
       usage.reasoning += Math.trunc(Math.min(counters.output, counters.reasoning));
     }
+  }
+
+  function latestContext(counters: PiDurableUsageCounters) {
+    const inputTokens = Math.trunc(counters.input + counters.cacheRead + counters.cacheWrite);
+    const outputTokens = Math.trunc(counters.output);
+    return {
+      usedTokens: inputTokens + outputTokens,
+      inputTokens,
+      outputTokens,
+      cachedInputTokens: Math.trunc(counters.cacheRead),
+      ...(counters.reasoning === undefined
+        ? {}
+        : { reasoningOutputTokens: Math.trunc(Math.min(counters.reasoning, counters.output)) }),
+    };
   }
 
   function providerTurn(
@@ -496,6 +532,11 @@ export function makeNativeStateProjector(
       status,
       completedAt: ended ? now : null,
       ...(counters === undefined
+        ? {}
+        : {
+            tokenUsage: { ...latestContext(counters), updatedAt: DateTime.formatIso(now) },
+          }),
+      ...(conversation !== root || !usageKnown
         ? {}
         : {
             turnTokenUsage: {
@@ -639,8 +680,10 @@ export function makeNativeStateProjector(
           conversation.position++;
           conversation.attempt = undefined;
           if (conversation === root && entry.usage !== undefined) {
-            recordUsage(entry.usage);
+            recordUsage(entry.usage, !discarded);
             events.push(providerTurn(root, "running", now));
+            if (!discarded)
+              events.push(updateThread(root, { contextUsage: latestContext(entry.usage) }, now));
           }
           break;
         }
@@ -662,7 +705,14 @@ export function makeNativeStateProjector(
                 ? "failed"
                 : "completed",
             output: textOf(entry.blocks),
+            ...(result.arguments === undefined ? {} : { args: result.arguments }),
+            ...(result.exitCode === undefined ? {} : { exitCode: result.exitCode }),
           };
+          const taskId = entry.taskId ?? tool?.taskId;
+          if (taskId !== undefined) {
+            conversation.toolKeysByTask.set(taskId, { key: settled.key, index: settled.index });
+            events.push(...drainNestedResults(conversation, taskId, now));
+          }
           events.push(toolEvent(conversation, settled, now, result));
           if (tool?.taskId !== undefined) conversation.callsByTask.delete(tool.taskId);
           conversation.currentCalls.delete(result.id);
@@ -690,8 +740,9 @@ export function makeNativeStateProjector(
         lastRunTask = view.run.taskId;
       }
       if (view.failure?.taskId === lastRunTask) failureReason = view.failure;
-      if (generation?.retryAt !== undefined) {
-        const delay = Math.max(0, Math.trunc(generation.retryAt - DateTime.toEpochMillis(now)));
+      const retryAt = generation?.retryAt ?? generation?.pollAt;
+      if (generation !== undefined && retryAt !== undefined) {
+        const delay = Math.max(0, Math.trunc(retryAt - DateTime.toEpochMillis(now)));
         if (!retry?.waiting || retry.retry.attempt !== generation.attempt) {
           retry = {
             retry: { attempt: generation.attempt, maxAttempts: null, retryDelayMs: delay },
@@ -852,7 +903,13 @@ export function makeNativeStateProjector(
       },
       null,
     );
-    children.set(childId, { conversation, owner: task, node, subagent });
+    children.set(childId, {
+      conversation,
+      owner: task,
+      ownerConversationId: parent.id,
+      node,
+      subagent,
+    });
     const childRoot: OrchestrationV2ExecutionNode = {
       ...node,
       id: childRootId,
@@ -897,6 +954,78 @@ export function makeNativeStateProjector(
     return compaction(conversation, task, status, now, summary);
   }
 
+  function nestedToolResult(
+    conversation: Conversation,
+    task: PiDurableTaskOutcome,
+    now: DateTime.Utc,
+    final = false,
+  ): Event[] {
+    const observed = task.nestedTool;
+    const running = conversation.callsByTask.get(task.id);
+    if (running === undefined && conversation.toolKeysByTask.has(task.id)) return [];
+    if (observed === undefined) {
+      if (running?.parentTaskId === undefined) return [];
+      conversation.callsByTask.delete(task.id);
+      return [toolEvent(conversation, { ...running, status: workStatus(task.status) }, now)];
+    }
+    const parent = conversation.toolKeysByTask.get(observed.parentTaskId);
+    if (parent === undefined && !final) {
+      const pending = conversation.pendingNestedResults.get(observed.parentTaskId);
+      if (pending === undefined)
+        conversation.pendingNestedResults.set(observed.parentTaskId, [task]);
+      else if (!pending.some(({ id }) => id === task.id)) pending.push(task);
+      return [];
+    }
+    const status =
+      observed.diagnostics.includes("interrupted") || task.status === "aborted"
+        ? "interrupted"
+        : observed.isError
+          ? "failed"
+          : workStatus(task.status);
+    const tool: Tool = {
+      ...(running ?? {
+        key: key(conversation, "nested-tool", observed.parentTaskId, task.id),
+        index: parent === undefined ? ordinal(conversation.position, 20) : parent.index + 1,
+        name: observed.name,
+        parentTaskId: observed.parentTaskId,
+        taskId: task.id,
+      }),
+      ...(parent === undefined ? {} : { index: parent.index + 1 }),
+      status,
+      ...(observed.arguments === undefined ? {} : { args: observed.arguments }),
+      ...(observed.output === undefined ? {} : { output: observed.output }),
+    };
+    conversation.callsByTask.delete(task.id);
+    conversation.toolKeysByTask.set(task.id, { key: tool.key, index: tool.index });
+    return [
+      toolEvent(conversation, tool, now, {
+        id: observed.callId,
+        name: observed.name,
+        diagnostics: observed.diagnostics,
+        isError: observed.isError,
+      }),
+      ...drainNestedResults(conversation, task.id, now),
+    ];
+  }
+
+  function drainNestedResults(
+    conversation: Conversation,
+    parentTaskId: number,
+    now: DateTime.Utc,
+    final = false,
+  ): Event[] {
+    const results = conversation.pendingNestedResults.get(parentTaskId);
+    if (results === undefined) return [];
+    conversation.pendingNestedResults.delete(parentTaskId);
+    return results.flatMap((task) => nestedToolResult(conversation, task, now, final));
+  }
+
+  function finishNestedResults(conversation: Conversation, now: DateTime.Utc): Event[] {
+    return [...conversation.pendingNestedResults.keys()].flatMap((id) =>
+      drainNestedResults(conversation, id, now, true),
+    );
+  }
+
   function applyCommit(conversation: Conversation, body: Commit, now: DateTime.Utc) {
     const events: Event[] = [];
     for (const child of body.children)
@@ -922,11 +1051,7 @@ export function makeNativeStateProjector(
           events.push(...compaction(conversation, task.id, "completed", now));
         }
       } else if (task.kind === "pi.tool" && task.entry === undefined) {
-        const tool = conversation.callsByTask.get(task.id);
-        if (tool?.parentTaskId !== undefined) {
-          conversation.callsByTask.delete(task.id);
-          events.push(toolEvent(conversation, { ...tool, status: workStatus(task.status) }, now));
-        }
+        events.push(...nestedToolResult(conversation, task, now));
       }
     }
     for (const receipt of body.receipts) {
@@ -952,6 +1077,7 @@ export function makeNativeStateProjector(
     conversation.active = false;
     return [
       ...reconcileText(conversation, [], now, false),
+      ...finishNestedResults(conversation, now),
       ...closeCalls(conversation, "cancelled", now),
       providerTurn(conversation, status, now),
       updateThread(conversation, { status: "idle" }, now),
@@ -1007,7 +1133,11 @@ export function makeNativeStateProjector(
     get childOwners() {
       return [...children.values()]
         .filter(({ conversation }) => conversation.active)
-        .map(({ conversation, owner }) => ({ conversationId: conversation.id, owner }));
+        .map(({ conversation, owner, ownerConversationId }) => ({
+          conversationId: conversation.id,
+          owner,
+          ownerConversationId,
+        }));
     },
     get turnId() {
       return root.turn.id;
@@ -1190,6 +1320,7 @@ export function makeNativeStateProjector(
         reason === "orphaned" || reason === "faulted" ? "broken" : "reusable";
       const events: Event[] = [
         ...reconcileText(root, [], now, false),
+        ...finishNestedResults(root, now),
         ...closeCalls(root, status === "interrupted" ? "interrupted" : "cancelled", now),
       ];
       for (const summary of root.summaries.values())

@@ -166,6 +166,8 @@ export const PiDurableHistoryEntry = Schema.Struct({
       name: shortText(128),
       isError: Schema.Boolean,
       diagnostics: Schema.Array(shortText(128)).check(Schema.isMaxLength(8)),
+      arguments: Schema.optionalKey(shortText(512)),
+      exitCode: Schema.optionalKey(Schema.Int),
     }),
   ),
   truncated: Schema.optionalKey(Schema.Literal(true)),
@@ -264,6 +266,7 @@ const LiveView = Schema.Struct({
       parentTaskId: Schema.optionalKey(Positive),
       status: shortText(40),
       output: Schema.optionalKey(shortText(512)),
+      arguments: Schema.optionalKey(shortText(512)),
       entry: Schema.optionalKey(Positive),
     }),
   ).check(Schema.isMaxLength(12)),
@@ -285,6 +288,17 @@ const TaskOutcome = Schema.Struct({
   status: shortText(40),
   entry: Schema.optionalKey(Positive),
   submission: Schema.optionalKey(Positive),
+  nestedTool: Schema.optionalKey(
+    Schema.Struct({
+      parentTaskId: Positive,
+      callId: shortText(128),
+      name: shortText(128),
+      arguments: Schema.optionalKey(shortText(512)),
+      output: Schema.optionalKey(shortText(512)),
+      isError: Schema.Boolean,
+      diagnostics: Schema.Array(shortText(128)).check(Schema.isMaxLength(8)),
+    }),
+  ),
 });
 export type PiDurableTaskOutcome = typeof TaskOutcome.Type;
 

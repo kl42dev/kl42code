@@ -12,7 +12,8 @@ type Context = Parameters<Harness["inspect"]>[0];
 type Models = Exclude<HarnessOptions["models"], () => unknown>;
 type Provider = NonNullable<ReturnType<Models["getProvider"]>>;
 type Assistant = Awaited<ReturnType<Models["completeSimple"]>>;
-type Script = ReadonlyArray<string | (() => string | Promise<string>)>;
+type FixtureToolCall = Extract<Assistant["content"][number], { type: "toolCall" }>;
+type Script = ReadonlyArray<string | FixtureToolCall[] | (() => string | Promise<string>)>;
 
 async function importFromPin(pkg: string, entry: string): Promise<unknown> {
   const pin = import.meta.resolve("@earendil-works/pi-durable/package.json");
@@ -40,15 +41,20 @@ export async function offlineRuntime(
           state: { callCount: number };
           setResponses: (script: Array<Assistant | (() => Promise<Assistant>)>) => void;
         };
-        fauxAssistantMessage: (text: string) => Assistant;
+        fauxAssistantMessage: (
+          content: string | FixtureToolCall[],
+          options?: { stopReason: "toolUse" },
+        ) => Assistant;
       },
     ];
   const fake = fauxProvider();
   fake.setResponses(
     script.map((step) =>
-      typeof step === "string"
-        ? fauxAssistantMessage(step)
-        : async () => fauxAssistantMessage(await step()),
+      typeof step === "function"
+        ? async () => fauxAssistantMessage(await step())
+        : typeof step === "string"
+          ? fauxAssistantMessage(step)
+          : fauxAssistantMessage(step, { stopReason: "toolUse" }),
     ),
   );
   const models = createModels();

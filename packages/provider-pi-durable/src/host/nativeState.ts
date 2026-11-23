@@ -1,6 +1,9 @@
 import {
   InboxDoc,
   LiveDoc,
+  NestedCallDoc,
+  ToolTask,
+  type TaskRecord,
   type CommitPublication,
   type ConversationView,
   type EntryId,
@@ -12,6 +15,7 @@ import type {
   PiDurableFeedBody,
   PiDurableFeedCursor,
   PiDurableLiveView,
+  PiDurableHistoryEntry,
   PiDurableTaskView,
 } from "@t3tools/contracts/piDurableHost";
 
@@ -25,6 +29,7 @@ const MAX_COMMIT_ROWS = 48;
 const MAX_DRAIN_PAGES = 16;
 
 type Commit = Extract<PiDurableFeedBody, { type: "commit" }>;
+type NestedTool = NonNullable<Commit["tasks"][number]["nestedTool"]>;
 type Barrier = { cursor: PiDurableFeedCursor; committedEntry: number };
 type Frame = Barrier & { body: PiDurableFeedBody };
 type GraphSource = {
@@ -32,7 +37,10 @@ type GraphSource = {
   readonly subscribe: (listener: (graph: TaskGraph) => void) => () => void;
 };
 
-function viewOf(value: ConversationView): PiDurableLiveView {
+function viewOf(
+  value: ConversationView,
+  toolArguments: ReadonlyMap<number, string>,
+): PiDurableLiveView {
   const live = value.docs[LiveDoc.definition.kind] as LiveState | undefined;
   const inbox = value.docs[InboxDoc.definition.kind] as InboxState | undefined;
   const run = live?.run;
@@ -87,7 +95,9 @@ function viewOf(value: ConversationView): PiDurableLiveView {
         }),
     tools: slots.slice(0, 12).map((tool) => {
       truncated ||= (tool.output?.length ?? 0) > 512;
+      const args = tool.taskId === undefined ? undefined : toolArguments.get(tool.taskId);
       return {
+        ...(args === undefined ? {} : { arguments: args }),
         callId: tool.callId.slice(0, 128),
         name: tool.name.slice(0, 128),
         status: tool.status,
@@ -116,7 +126,7 @@ function viewOf(value: ConversationView): PiDurableLiveView {
       : {
           generation: { ...view.generation, blocks: [] },
         }),
-    tools: view.tools.map(({ output: _, ...tool }) => tool),
+    tools: view.tools.map(({ output: _, arguments: _args, ...tool }) => tool),
     truncated: true,
   };
 }
@@ -158,7 +168,41 @@ function pendingCommit() {
     receipts: new Map<number, Commit["receipts"][number]>(),
     tasks: new Map<number, Commit["tasks"][number]>(),
     children: new Map<number, Commit["children"][number]>(),
+    nestedResults: new Map<number, Pick<NestedTool, "output" | "isError" | "diagnostics">>(),
+    toolIntents: new Map<number, unknown>(),
     overflow: false,
+  };
+}
+
+function valueField(value: unknown, key: string): unknown {
+  return value !== null && typeof value === "object" ? Reflect.get(value, key) : undefined;
+}
+
+function shortJson(value: unknown) {
+  return value === undefined ? undefined : JSON.stringify(value).slice(0, 512);
+}
+
+function observedNestedTool(
+  record: TaskRecord<unknown, unknown, unknown>,
+  args: string | undefined,
+) {
+  const call = valueField(record.input, "call");
+  const parentTaskId = valueField(record.input, "parent");
+  const callId = valueField(call, "id");
+  const name = valueField(call, "name");
+  if (
+    valueField(record.input, "kind") !== "nested" ||
+    typeof parentTaskId !== "number" ||
+    typeof callId !== "string" ||
+    typeof name !== "string"
+  )
+    return;
+  const input = args ?? shortJson(valueField(call, "arguments"));
+  return {
+    parentTaskId,
+    callId: callId.slice(0, 128),
+    name: name.slice(0, 128),
+    ...(input === undefined ? {} : { arguments: input }),
   };
 }
 
@@ -173,6 +217,7 @@ export async function makeNativeFeed(
   const waiting = new Set<() => void>();
   const ring: Array<{ frame: Frame; bytes: number }> = [];
   const recent = new Map<number, Commit["receipts"][number]>();
+  const toolArguments = new Map<number, string>();
   let head: Barrier = { cursor: allocate(), committedEntry: 0 };
   let floor = head;
   let ringBytes = 0;
@@ -186,7 +231,7 @@ export async function makeNativeFeed(
   let latestGraph = graphSource.value();
   let viewSource = latestView;
   let graphRevision = latestGraph;
-  let view = viewOf(latestView);
+  let view = viewOf(latestView, toolArguments);
   let graph = graphOf(latestGraph, id);
 
   function pulse() {
@@ -227,11 +272,25 @@ export async function makeNativeFeed(
     ring.length = 0;
     ringBytes = 0;
     head = floor = { cursor: allocate(), committedEntry: through };
-    view = viewOf(latestView);
+    view = viewOf(latestView, toolArguments);
     graph = graphOf(latestGraph, id);
     viewSource = latestView;
     graphRevision = latestGraph;
     pulse();
+  }
+
+  function projectEntry(row: Parameters<typeof historyEntry>[0]): PiDurableHistoryEntry[] {
+    const entry = historyEntry(row);
+    if (entry === undefined) return [];
+    const args = entry.taskId === undefined ? undefined : toolArguments.get(entry.taskId);
+    return [
+      entry.toolResult === undefined || args === undefined
+        ? entry
+        : {
+            ...entry,
+            toolResult: { ...entry.toolResult, arguments: args },
+          },
+    ];
   }
 
   async function drain() {
@@ -243,6 +302,15 @@ export async function makeNativeFeed(
       const viewAtStart = latestView;
       const graphAtStart = latestGraph;
       const target = Math.max(head.committedEntry, commits.high);
+      let toolChanged = false;
+      for (const [id, value] of commits.toolIntents) {
+        const args = shortJson(value);
+        if (args === undefined || args === toolArguments.get(id)) continue;
+        toolArguments.set(id, args);
+        const first = toolArguments.keys().next().value;
+        if (toolArguments.size > 64 && first !== undefined) toolArguments.delete(first);
+        toolChanged = true;
+      }
       if (commits.overflow) {
         await invalidate(target);
         continue;
@@ -261,28 +329,38 @@ export async function makeNativeFeed(
         if (closed || failed) return;
         const last = rows.items.at(-1)?.id;
         if (last === undefined) break;
-        publish(
-          { type: "entries", entries: rows.items.flatMap((row) => historyEntry(row) ?? []) },
-          last,
-        );
+        publish({ type: "entries", entries: rows.items.flatMap(projectEntry) }, last);
       }
       if (head.committedEntry < target) {
         await invalidate(target);
         continue;
       }
       if (commits.receipts.size || commits.tasks.size || commits.children.size) {
+        let toolBudget = 8 * 1024;
+        const tasks = [...commits.tasks.values()].map(({ nestedTool, ...task }) => {
+          const result = commits.nestedResults.get(task.id);
+          if (nestedTool === undefined) return task;
+          const args = toolArguments.get(task.id);
+          const packed = {
+            ...nestedTool,
+            ...result,
+            ...(args === undefined ? {} : { arguments: args }),
+          };
+          toolBudget -= jsonBytes(packed);
+          return toolBudget < 0 ? task : { ...task, nestedTool: packed };
+        });
         const receipts = [...commits.receipts.values()];
         setRecent(receipts, head.committedEntry);
         publish({
           type: "commit",
           receipts,
-          tasks: [...commits.tasks.values()],
+          tasks,
           children: [...commits.children.values()],
         });
       }
-      if (viewSource !== viewAtStart) {
+      if (viewSource !== viewAtStart || toolChanged) {
         viewSource = viewAtStart;
-        const next = viewOf(viewAtStart);
+        const next = viewOf(viewAtStart, toolArguments);
         if (JSON.stringify(view) !== JSON.stringify(next)) {
           view = next;
           publish({ type: "view", view });
@@ -336,8 +414,48 @@ export async function makeNativeFeed(
           continue;
         remember(captured.receipts, change.value.id, publicReceipt(change.value));
       } else if (change.type === "task" && change.value.conversationId === id) {
-        const outcome = taskOutcome(change.value);
-        if (outcome !== undefined) remember(captured.tasks, outcome.id, outcome);
+        const task = change.value;
+        const isTool = task.kind === ToolTask.definition.name;
+        if (isTool && "checkpoint" in task.state) {
+          const args = valueField(task.state.checkpoint, "arguments");
+          if (args !== undefined) remember(captured.toolIntents, task.id, args);
+        }
+        const outcome = taskOutcome(task);
+        if (outcome !== undefined) {
+          const tool = isTool ? observedNestedTool(task, toolArguments.get(task.id)) : undefined;
+          remember(
+            captured.tasks,
+            outcome.id,
+            tool === undefined
+              ? outcome
+              : {
+                  ...outcome,
+                  nestedTool: { ...tool, isError: outcome.status !== "completed", diagnostics: [] },
+                },
+          );
+        }
+      } else if (
+        change.type === "document" &&
+        change.kind === "change" &&
+        change.conversationId === id &&
+        change.record.kind === NestedCallDoc.definition.kind
+      ) {
+        const result = valueField(change.value, "result");
+        const taskId = valueField(result, "taskId");
+        const isError = valueField(result, "isError");
+        const output = valueField(result, "structuredOutput");
+        const codes = valueField(result, "diagnostics");
+        if (typeof taskId !== "number" || typeof isError !== "boolean") continue;
+        remember(captured.nestedResults, taskId, {
+          isError,
+          ...(typeof output === "string" ? { output: output.slice(0, 512) } : {}),
+          diagnostics: Array.isArray(codes)
+            ? codes.slice(0, 8).flatMap((value) => {
+                const code = valueField(value, "code");
+                return typeof code === "string" ? [code.slice(0, 128)] : [];
+              })
+            : [],
+        });
       } else if (change.type === "conversation" && change.value.owner?.conversationId === id) {
         remember(captured.children, change.value.id, {
           conversationId: change.value.id,

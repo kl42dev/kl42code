@@ -1,4 +1,4 @@
-import { CompactionTask } from "@earendil-works/pi-durable";
+import { CompactionTask, defineTool } from "@earendil-works/pi-durable";
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import { vi } from "vite-plus/test";
@@ -12,6 +12,7 @@ import {
   nativeHome,
   offlineRuntime,
 } from "../testkit/nativeFixture.ts";
+import { recordNativeState } from "../testkit/recordNativeState.ts";
 import { pageHistory } from "./history.ts";
 import { serveHost } from "./main.ts";
 import { makeNativeFeed } from "./nativeState.ts";
@@ -347,4 +348,69 @@ live(
         owner.release();
       }
     }),
+);
+
+live("carries committed tool arguments and nested results when live slots are folded", () =>
+  Effect.promise(async () => {
+    const runtime = await offlineRuntime([
+      [
+        {
+          type: "toolCall",
+          id: "fixture-call",
+          name: "bash",
+          arguments: { command: "draft fixture command" },
+        },
+      ],
+      "Fixture tool round settled.",
+    ]);
+    runtime.options.registry.install({
+      name: "fixture-tools",
+      tools: [
+        defineTool({
+          name: "bash",
+          description: "Offline fixture only",
+          parameters: { type: "object", properties: { command: { type: "string" } } },
+          prepareArguments: () => ({ command: "repaired fixture command" }),
+          async execute(_, api, context) {
+            await api.executeTool("fixture_nested", {}, context);
+            return {
+              isError: true,
+              diagnostics: [
+                { severity: "error", code: "exit_code", message: "Command exited with code 7" },
+              ],
+            };
+          },
+        }),
+        defineTool({
+          name: "fixture_nested",
+          description: "Offline fixture only",
+          callers: ["tools"],
+          parameters: { type: "object", properties: {} },
+          async execute() {
+            return { output: [{ type: "text", text: "Fixture nested output." }] };
+          },
+        }),
+      ],
+    });
+    const { frames } = await recordNativeState(runtime);
+    const entries = frames.flatMap((frame) =>
+      frame.kind === "feed" && frame.body.type === "entries" ? frame.body.entries : [],
+    );
+    const tasks = frames.flatMap((frame) =>
+      frame.kind === "feed" && frame.body.type === "commit" ? frame.body.tasks : [],
+    );
+    expect(entries.find((entry) => entry.kind === "tool-result")?.toolResult).toMatchObject({
+      id: "fixture-call",
+      arguments: '{"command":"repaired fixture command"}',
+      exitCode: 7,
+    });
+    expect(tasks).toContainEqual(
+      expect.objectContaining({
+        nestedTool: expect.objectContaining({
+          name: "fixture_nested",
+          output: "Fixture nested output.",
+        }),
+      }),
+    );
+  }),
 );

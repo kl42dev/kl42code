@@ -11,9 +11,9 @@ const version = "1";
 const epoch = "00000000-0000-4000-8000-000000000001";
 const subscriptionId = "fixture-subscription";
 
-export async function recordNativeState() {
+export async function recordNativeState(fixture?: Awaited<ReturnType<typeof offlineRuntime>>) {
+  const runtime = fixture ?? (await offlineRuntime(["A committed offline answer."]));
   using home = nativeHome();
-  const runtime = await offlineRuntime(["A committed offline answer."]);
   const owner = acquireHostOwnership(home.input, V1_OFFER);
   const sessions = makeNativeSessions(owner, runtime);
   try {

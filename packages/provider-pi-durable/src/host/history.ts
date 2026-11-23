@@ -79,6 +79,10 @@ export function historyEntry(
     ? Option.getOrUndefined(decodeStoredAdmission(entry.data))?.identity
     : undefined;
   const blocks: Block[] = [];
+  const diagnostics = ToolResultEntry.is(entry) ? (entry.data?.diagnostics ?? []) : [];
+  // The pinned shell tool records a structured diagnostic for nonzero exit.
+  const exitCodeText = diagnostics.find(({ code }) => code === "exit_code")?.message;
+  const exitCode = exitCodeText?.match(/^Command exited with code (-?\d+)$/)?.[1];
   const row = {
     id: entry.id,
     conversationId: entry.conversationId,
@@ -98,11 +102,12 @@ export function historyEntry(
             id: message.toolCallId.slice(0, 128),
             name: message.toolName.slice(0, 128),
             isError: message.isError,
-            diagnostics: ToolResultEntry.is(entry)
-              ? (entry.data?.diagnostics ?? [])
-                  .slice(0, 8)
-                  .flatMap(({ code }) => (code === undefined ? [] : [code.slice(0, 128)]))
-              : [],
+            diagnostics: diagnostics
+              .slice(0, 8)
+              .flatMap(({ code }) => (code === undefined ? [] : [code.slice(0, 128)])),
+            ...(exitCode === undefined || !Number.isSafeInteger(Number(exitCode))
+              ? {}
+              : { exitCode: Number(exitCode) }),
           },
         }
       : {}),

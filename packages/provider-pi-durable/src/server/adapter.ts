@@ -358,7 +358,10 @@ export const makePiDurableSessionRuntime = Object.assign(
         }
         const { inspection: owner } = await peer.request({
           method: "inspect",
-          body: { binding, taskId: child.owner },
+          body: {
+            binding: { ...binding, conversationId: child.ownerConversationId },
+            taskId: child.owner,
+          },
         });
         if (owner.taskOutcome === undefined) continue;
         const { inspection } = await peer.request({
@@ -366,6 +369,12 @@ export const makePiDurableSessionRuntime = Object.assign(
           body: { binding: childBinding },
         });
         if (!isIdle(inspection)) continue;
+        if (
+          turn.projector.childOwners.some(
+            ({ ownerConversationId }) => ownerConversationId === child.conversationId,
+          )
+        )
+          continue;
         await scanHistory(peer, childBinding, feed.committedEntry, undefined, (entries) =>
           emit(turn.projector.entries(childBinding, entries, now)),
         );

@@ -460,7 +460,7 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
       binding: PiDurableBinding,
       run: (session: NativeSession) => T | Promise<T>,
       guard: Guard = unguarded,
-    ) => use(binding, run, guard),
+    ) => use(binding, (session) => run(session), guard),
     configure: (binding: PiDurableBinding, model: ModelRef, guard: Guard = unguarded) =>
       use(
         binding,
