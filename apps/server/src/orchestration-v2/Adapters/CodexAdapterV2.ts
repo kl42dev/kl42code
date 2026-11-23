@@ -7858,13 +7858,14 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           threadId: string,
           codexInput: ReturnType<typeof toCodexInput>,
         ) {
+          const inputItems = yield* codexInput;
           goalsPausedForWake.delete(threadId);
           // Hold fast first turns until activation.
           const activation = { stopped: false };
           goalActivations.set(threadId, activation);
           yield* Effect.gen(function* () {
             yield* applyThreadName(threadId, turnInput.appThread.title);
-            yield* startNativeTurn(turnInput, yield* codexInput);
+            yield* startNativeTurn(turnInput, inputItems);
             if (activation.stopped) return;
             const { goal } = yield* client.request("thread/goal/set", {
               threadId,
@@ -8358,14 +8359,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               ) {
                 return yield* activateGoal(turnInput, nativeThreadId, toCodexInput(turnInput));
               }
+              const codexInput = !continuation ? yield* toCodexInput(turnInput) : [];
               // Not in startNativeTurn: a capacity retry would replay its captured, possibly stale title.
               if (nativeThreadId != null) {
                 yield* applyThreadName(nativeThreadId, turnInput.appThread.title);
               }
-              yield* startNativeTurn(
-                turnInput,
-                !continuation ? yield* toCodexInput(turnInput) : [],
-              );
+              yield* startNativeTurn(turnInput, codexInput);
             }).pipe(
               Effect.mapError(
                 (cause) =>
@@ -8404,8 +8403,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 );
               }
 
-              yield* applyServiceTier(threadId, turnInput.modelSelection);
               const codexInput = yield* toCodexInput(turnInput);
+              yield* applyServiceTier(threadId, turnInput.modelSelection);
               // turn/steer takes no additionalContext, so notes the thread has not been sent go
               // as quoted user input, the way restoreAdditionalContext resends them.
               const sentContext = (yield* Ref.get(additionalContextByThread)).get(threadId);
