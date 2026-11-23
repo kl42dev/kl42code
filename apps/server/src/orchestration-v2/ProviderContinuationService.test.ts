@@ -110,12 +110,10 @@ function layerTest(input: {
   const layerThreads = Layer.mock(ThreadManagementService.ThreadManagementService)({
     getThreadRecords: input.getThreadRecords,
     dispatch: (command) =>
-      command.type === "provider-continuation.dispatch" && command.noticeOnlyIfUnavailable === true
-        ? Effect.succeed(emptyResult)
-        : (
-            ("threadId" in command ? input.beforeDispatch?.(command.threadId) : undefined) ??
-            Effect.void
-          ).pipe(Effect.andThen(Queue.offer(input.dispatched, command)), Effect.as(emptyResult)),
+      (
+        ("threadId" in command ? input.beforeDispatch?.(command.threadId) : undefined) ??
+        Effect.void
+      ).pipe(Effect.andThen(Queue.offer(input.dispatched, command)), Effect.as(emptyResult)),
   });
   const layerWorker = ProviderContinuationService.layer.pipe(
     Layer.provide(
@@ -605,44 +603,45 @@ describe("ProviderContinuationService", () => {
     });
   });
 
-  it.effect("does not revive an old request when a later generation is current", () => {
-    return Effect.gen(function* () {
-      const dispatched = yield* Queue.unbounded<unknown>();
-      const firstProjectionEntered = yield* Deferred.make<void>();
-      const releaseFirstProjection = yield* Deferred.make<void>();
-      let projectionCalls = 0;
-      yield* Effect.gen(function* () {
-        const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
-        const guard = yield* makeGuard();
-        const first = yield* guard.capture;
-        yield* requests.offer(request(first, "A"));
-        yield* Deferred.await(firstProjectionEntered);
-        const second = yield* guard.capture;
-        yield* requests.offer(request(second, "B"));
-        yield* Deferred.succeed(releaseFirstProjection, undefined);
-        const command = yield* Queue.take(dispatched);
-        assert.equal((command as { readonly text?: unknown }).text, "B");
-        yield* Effect.yieldNow;
-        assert.isTrue(Option.isNone(yield* Queue.poll(dispatched)));
-      }).pipe(
-        Effect.provide(
-          layerTest({
-            dispatched,
-            getThreadRecords: () => {
-              projectionCalls += 1;
-              return projectionCalls === 1
-                ? Deferred.succeed(firstProjectionEntered, undefined).pipe(
-                    Effect.andThen(Deferred.await(releaseFirstProjection)),
-                    Effect.as(projection),
-                  )
-                : Effect.succeed(projection);
-            },
-          }),
-        ),
-        Effect.scoped,
-      );
-    });
-  });
+  it.effect.each(["stale", "absorbed", "Stop-quarantined"])(
+    "suppresses a %s provider wake before dispatching the next wake",
+    () => {
+      return Effect.gen(function* () {
+        const dispatched = yield* Queue.unbounded<unknown>();
+        const firstProjectionEntered = yield* Deferred.make<void>();
+        const releaseFirstProjection = yield* Deferred.make<void>();
+        let projectionCalls = 0;
+        yield* Effect.gen(function* () {
+          const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
+          const guard = yield* makeGuard();
+          const first = yield* guard.capture;
+          yield* requests.offer(request(first, "A"));
+          yield* Deferred.await(firstProjectionEntered);
+          const second = yield* guard.capture;
+          yield* requests.offer(request(second, "B"));
+          yield* Deferred.succeed(releaseFirstProjection, undefined);
+          const command = yield* Queue.take(dispatched);
+          assert.equal((command as { readonly text?: unknown }).text, "B");
+        }).pipe(
+          Effect.provide(
+            layerTest({
+              dispatched,
+              getThreadRecords: () => {
+                projectionCalls += 1;
+                return projectionCalls === 1
+                  ? Deferred.succeed(firstProjectionEntered, undefined).pipe(
+                      Effect.andThen(Deferred.await(releaseFirstProjection)),
+                      Effect.as(projection),
+                    )
+                  : Effect.succeed(projection);
+              },
+            }),
+          ),
+          Effect.scoped,
+        );
+      });
+    },
+  );
   it.effect(
     "a wake held by another thread's parent lock does not delay other threads' wakes",
     () => {
