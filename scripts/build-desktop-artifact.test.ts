@@ -77,6 +77,28 @@ import {
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 
+it.effect("maps the Pi Durable resource from its parent so Electron keeps its node_modules", () =>
+  Effect.gen(function* () {
+    const config = yield* createBuildConfig(
+      "mac",
+      "dir",
+      "0.1.12-nightly.20261121.ws-900011.1",
+      false,
+      false,
+      undefined,
+      undefined,
+      false,
+      "arm64",
+      true,
+    );
+    assert.deepInclude(config.extraResources as ReadonlyArray<unknown>, {
+      from: "apps/desktop/prod-resources",
+      to: ".",
+      filter: ["pi-durable/**/*"],
+    });
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 const encodeModuleUrl = Schema.encodeEffect(Schema.fromJsonString(Schema.String));
 const decodePackageVersion = Schema.decodeUnknownEffect(
   Schema.fromJsonString(Schema.Struct({ version: Schema.String })),

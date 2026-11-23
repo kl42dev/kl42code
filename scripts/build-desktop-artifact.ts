@@ -1012,7 +1012,8 @@ interface StagePackageJson {
 
 export const STAGE_INSTALL_ARGS = ["install", "--prod"] as const;
 export const DESKTOP_ELECTRON_LANGUAGES = ["en-US"] as const;
-const PI_DURABLE_DESKTOP_SOURCE = `apps/desktop/prod-resources/${RESOURCE_DIRECTORY}`;
+const DESKTOP_PROD_RESOURCES = "apps/desktop/prod-resources";
+const PI_DURABLE_DESKTOP_SOURCE = `${DESKTOP_PROD_RESOURCES}/${RESOURCE_DIRECTORY}`;
 export const DESKTOP_FILE_EXCLUSIONS = [
   // Cursor walks from argv[1] to platform assets; helpers and native addons need real paths outside ASAR.
   "!**/node_modules/@cursor/sdk-*/**/*",
@@ -2925,7 +2926,10 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
       : { asarUnpack: ["**/node_modules/@transcribe-cpp/**/*.{dylib,so,so.*}"] }),
     extraResources: [
       ...DESKTOP_EXTRA_RESOURCES,
-      ...(piDurableBundled ? [{ from: PI_DURABLE_DESKTOP_SOURCE, to: RESOURCE_DIRECTORY }] : []),
+      // Electron-builder excludes node_modules at the root of an extraResources file set.
+      ...(piDurableBundled
+        ? [{ from: DESKTOP_PROD_RESOURCES, to: ".", filter: [`${RESOURCE_DIRECTORY}/**/*`] }]
+        : []),
       ...(platform === "linux" ? LINUX_CAPTURE_EXTRA_RESOURCES : []),
       ...(platform === "linux" ? LINUX_BROWSER_SECRET_EXTRA_RESOURCES : []),
       ...(platform === "mac" ? MAC_APPLE_SPEECH_EXTRA_RESOURCES : []),
@@ -4042,7 +4046,7 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
   }
 
   // electron-builder is filtering out stageResourcesDir directory in the AppImage for production
-  const stageProdResourcesDir = path.join(stageAppDir, "apps/desktop/prod-resources");
+  const stageProdResourcesDir = path.join(stageAppDir, DESKTOP_PROD_RESOURCES);
   yield* fs.copy(stageResourcesDir, stageProdResourcesDir);
   if (piDurable !== undefined) {
     yield* copyPiDurableBuildInput(piDurable, path.join(stageAppDir, PI_DURABLE_DESKTOP_SOURCE));
