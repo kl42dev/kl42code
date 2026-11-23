@@ -3,7 +3,7 @@ const IMAGE_OMITTED = "[image omitted]";
 
 const TEXT_TOKEN =
   /[\ud800-\udbff][\udc00-\udfff]|[^\x00-\x7f]|(?:(?<=\\(?:[nrt]|u000[9ad]))|\b)data:image\/[a-z0-9!#$&^.+-]{1,127}(?:;[a-z0-9!#$&^.+_=:%@*-]{1,127}){0,8},/gi;
-const URL_BODY = /(?:[a-z0-9+/_=~&$#@*-]|%[0-9a-f]{2})+/iy;
+const URL_BODY = /(?:[a-z0-9+/_=~&$#@*-]|%[0-9a-f]{2}|\.(?=[a-z0-9+/_=~&$#@*-]|%[0-9a-f]{2}))+/iy;
 
 export interface ProviderMediaTextBudget {
   remainingBytes: number;
