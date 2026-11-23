@@ -40,6 +40,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Etag from "effect/http/Etag";
 import * as HttpPlatform from "effect/http/HttpPlatform";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpApi from "effect/http-api/HttpApi";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
@@ -672,6 +673,10 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, TestClock.layer())
             method: "bearer-access-token",
             scopes: AuthStandardClientScopes,
           });
+          const noOrchestration = yield* host.authSessions.issue({
+            method: "bearer-access-token",
+            scopes: ["access:write", "relay:write"],
+          });
           const memberToken = yield* host
             .exchange(
               yield* host.relay.assertion("member-prebody", host.proofKey.thumbprint),
@@ -754,7 +759,44 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, TestClock.layer())
               { status: 400, pulled: true },
             );
           }
+          for (const path of [paths[0], paths[2]]) {
+            assert.deepEqual(
+              yield* sendTracked(path, { authorization: `Bearer ${noOrchestration.token}` }),
+              { status: 403, pulled: false },
+            );
+          }
+          const statePath = "/api/connect/team-host";
+          const refused = yield* host.request(statePath, {
+            headers: {
+              authorization: `DPoP ${memberToken.access_token}`,
+              dpop: yield* host.proof(host.proofKey, {
+                method: "GET",
+                url: `${TEAM_HOST_ORIGIN}${statePath}`,
+                token: memberToken.access_token,
+              }),
+            },
+          });
+          assert.equal(refused.status, 403);
+          assert.equal(refused.headers.get("cache-control"), "no-store");
+          assert.equal(refused.headers.get("pragma"), "no-cache");
         }).pipe(Effect.scoped),
+    );
+
+    it.effect("gives up on an admin body that stalls past the read deadline", () =>
+      Effect.gen(function* () {
+        const post = (body: ReadableStream<Uint8Array> | string) => {
+          const init: RequestInit & { duplex: "half" } = { method: "POST", body, duplex: "half" };
+          return HttpServerRequest.fromWeb(
+            new Request(`${TEAM_HOST_ORIGIN}/api/connect/team-host/enroll`, init),
+          );
+        };
+        const stalled = yield* TeamHostHttp.bodyArrivesWithinDeadline(
+          post(new ReadableStream<Uint8Array>()),
+        ).pipe(Effect.forkScoped({ startImmediately: true }));
+        yield* TestClock.adjust("2 seconds");
+        assert.isFalse(yield* Fiber.join(stalled));
+        assert.isTrue(yield* TeamHostHttp.bodyArrivesWithinDeadline(post("{}")));
+      }).pipe(Effect.scoped),
     );
 
     it.effect(

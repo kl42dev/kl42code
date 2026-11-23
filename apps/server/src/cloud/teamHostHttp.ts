@@ -1,5 +1,6 @@
 import {
   AuthAccessWriteScope,
+  AuthOrchestrationReadScope,
   AuthRelayWriteScope,
   EnvironmentAuthInvalidError,
   EnvironmentHttpApi,
@@ -10,15 +11,18 @@ import {
 } from "@t3tools/contracts";
 import * as ByteSize from "effect/ByteSize";
 import * as Clock from "effect/Clock";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as HttpEffect from "effect/http/HttpEffect";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import {
+  appendCredentialResponseHeaders,
   failEnvironmentAuthInvalid,
   failEnvironmentInternal,
   failEnvironmentOperationForbidden,
@@ -27,7 +31,21 @@ import {
 import * as TeamHostAccess from "./TeamHostAccess.ts";
 import { traceAuthenticatedRelayRequest } from "./traceRelayRequest.ts";
 
+// Bodies here carry signed relay tokens, so the cap is larger than a sign-in form's.
 const MAX_TEAM_HOST_BODY_BYTES = 64 * 1024;
+const TEAM_HOST_BODY_READ_DEADLINE = Duration.seconds(2);
+// Every Team Host profile grants at least this, so a host that lacks it can approve nothing.
+const PROFILE_ENDPOINTS = new Set(["enroll", "approveLink"]);
+const MAX_TEAM_HOST_BODY_SIZE = ByteSize.bytes(MAX_TEAM_HOST_BODY_BYTES);
+
+// The request caches its body, so the handler decodes what this read; a read failure repeats there.
+export const bodyArrivesWithinDeadline = (request: HttpServerRequest.HttpServerRequest) =>
+  request.text.pipe(
+    Effect.exit,
+    Effect.provideService(HttpServerRequest.MaxBodySize, MAX_TEAM_HOST_BODY_SIZE),
+    Effect.timeoutOption(TEAM_HOST_BODY_READ_DEADLINE),
+    Effect.map(Option.isSome),
+  );
 
 type TeamHostAdminError =
   | TeamHostAccess.TeamHostAuthorityRequiredError
@@ -68,7 +86,7 @@ const layerAdminAuth = Layer.effect(
   EnvironmentTeamHostAdminAuth,
   Effect.gen(function* () {
     const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
-    return (httpEffect) =>
+    return (httpEffect, { endpoint }) =>
       Effect.gen(function* () {
         const request = yield* HttpServerRequest.HttpServerRequest;
         const startTime = yield* Clock.currentTimeNanos;
@@ -85,27 +103,29 @@ const layerAdminAuth = Layer.effect(
         );
         const endTime = yield* Clock.currentTimeNanos;
         if (session.teamHost !== undefined) {
+          yield* appendCredentialResponseHeaders;
           return yield* failEnvironmentOperationForbidden("team_host_route_not_allowed");
         }
         const scopes = new Set(session.scopes);
-        const missing = [AuthAccessWriteScope, AuthRelayWriteScope].find(
-          (scope) => !scopes.has(scope),
-        );
+        const required = PROFILE_ENDPOINTS.has(endpoint.identifier)
+          ? [AuthAccessWriteScope, AuthRelayWriteScope, AuthOrchestrationReadScope]
+          : [AuthAccessWriteScope, AuthRelayWriteScope];
+        const missing = required.find((scope) => !scopes.has(scope));
         if (missing !== undefined) {
           return yield* failEnvironmentScopeRequired(missing);
         }
         if (Number(request.headers["content-length"]) > MAX_TEAM_HOST_BODY_BYTES) {
           return HttpServerResponse.empty({ status: 413 });
         }
+        if (request.method === "POST" && !(yield* bodyArrivesWithinDeadline(request))) {
+          return HttpServerResponse.empty({ status: 408 });
+        }
         const handler = httpEffect.pipe(
           Effect.provideService(EnvironmentAuthenticatedPrincipal, {
             ...session,
             scopes,
           }),
-          Effect.provideService(
-            HttpServerRequest.MaxBodySize,
-            ByteSize.bytes(MAX_TEAM_HOST_BODY_BYTES),
-          ),
+          Effect.provideService(HttpServerRequest.MaxBodySize, MAX_TEAM_HOST_BODY_SIZE),
         );
         return yield* session.subject === EnvironmentAuth.CLOUD_CONNECT_SUBJECT
           ? traceAuthenticatedRelayRequest(handler, { startTime, endTime })

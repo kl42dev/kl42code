@@ -126,7 +126,7 @@ describe("runMigrations", () => {
               [110, "IssueTrackerAdditionalScopes"],
               [111, "ProjectionProjectsTrackedFolders"],
               [112, "TaskFolders"],
-              [113, "AuthTeamHostLinks"],
+              [114, "AuthTeamHostLinks"],
             ],
           );
           assert.deepStrictEqual(
