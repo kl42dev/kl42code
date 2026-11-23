@@ -1,0 +1,642 @@
+import { describe, expect, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as Redacted from "effect/Redacted";
+import * as Result from "effect/Result";
+import * as Sse from "effect/encoding/Sse";
+import * as Stream from "effect/Stream";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Tests run loopback stubs to verify Messages frontend end-to-end across both upstream wire families.
+import * as NodeHttp from "node:http";
+import * as NodeStreamConsumers from "node:stream/consumers";
+
+import { GatewayUpstreamDestination } from "./catalog.ts";
+import type { GatewayEvent, GatewayFailure, GatewayUpstream } from "./exchange.ts";
+import chatFixture from "./fixtures/chat-completions.json" with { type: "json" };
+import messagesFixture from "./fixtures/messages.json" with { type: "json" };
+import {
+  encodeMessagesResponse,
+  encodeMessagesStream,
+  executeMessagesExchange,
+  formatMessagesError,
+  isAcceptedMessagesPath,
+  parseMessagesRequest,
+  type MessagesExchangeResult,
+} from "./messages.ts";
+import { callUpstreamChatCompletions } from "./upstreamChatCompletions.ts";
+import { decodeJsonValue } from "./upstreamHttp.ts";
+import { callUpstreamMessages } from "./upstreamMessages.ts";
+
+const FIXTURE_KEY = Redacted.make("fixture-only-frontend-key");
+
+const startHttpStub = Effect.fn("MessagesFrontendTest.startHttpStub")(function* (
+  handler: NodeHttp.RequestListener,
+) {
+  const server = yield* Effect.acquireDisposable(
+    Effect.promise(
+      () =>
+        new Promise<NodeHttp.Server>((resolve, reject) => {
+          const s = NodeHttp.createServer(handler);
+          s.once("error", reject);
+          s.listen(0, "127.0.0.1", () => {
+            s.off("error", reject);
+            resolve(s);
+          });
+        }),
+    ),
+  );
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("Stub port unavailable");
+  return `http://127.0.0.1:${address.port}`;
+});
+
+function parseSseFrames(chunks: readonly string[]) {
+  const frames: { event: string; data: unknown }[] = [];
+  const parser = Sse.makeParser((ev) => {
+    if (ev._tag === "Event") {
+      frames.push({ event: ev.event, data: decodeJsonValue(ev.data) });
+    }
+  });
+  for (const chunk of chunks) {
+    const err = parser.feed(chunk);
+    if (err !== undefined) throw err;
+  }
+  return frames;
+}
+
+describe("messages frontend", () => {
+  it("accepts only /v1/messages and /v1/messages?beta=true", () => {
+    expect(isAcceptedMessagesPath("/v1/messages")).toBe(true);
+    expect(isAcceptedMessagesPath("/v1/messages?beta=true")).toBe(true);
+    expect(isAcceptedMessagesPath("/v1/messages?beta=false")).toBe(false);
+    expect(isAcceptedMessagesPath("/v1/messages?beta=true&foo=1")).toBe(false);
+    expect(isAcceptedMessagesPath("/v1/messages/count_tokens")).toBe(false);
+    expect(isAcceptedMessagesPath("/v1/responses")).toBe(false);
+  });
+
+  it("parses supported requests, strips fixture-proven advisory fields, and preserves tool result ordering", () => {
+    const parsed = parseMessagesRequest("glm", {
+      model: "glm-5.3",
+      max_tokens: 256,
+      stream: true,
+      metadata: { user_id: "fixture-user" },
+      system: [
+        {
+          type: "text",
+          text: "System instruction.",
+          cache_control: { type: "ephemeral", ttl: "5m" },
+        },
+      ],
+      tools: [
+        {
+          type: "custom",
+          name: "fixture_echo",
+          description: "Echo",
+          input_schema: { type: "object", properties: { value: { type: "string" } } },
+          cache_control: { type: "ephemeral" },
+        },
+      ],
+      tool_choice: { type: "tool", name: "fixture_echo", disable_parallel_tool_use: true },
+      stop_sequences: ["DONE"],
+      messages: [
+        {
+          role: "user",
+          content: [{ type: "text", text: "hi", cache_control: { type: "ephemeral" } }],
+        },
+        {
+          role: "assistant",
+          content: [
+            { type: "text", text: "calling tool" },
+            { type: "tool_use", id: "call_1", name: "fixture_echo", input: { value: "a" } },
+            { type: "tool_use", id: "call_2", name: "fixture_echo", input: { value: "b" } },
+          ],
+        },
+        {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "call_1",
+              content: [{ type: "text", text: "ok-a" }],
+            },
+            {
+              type: "tool_result",
+              tool_use_id: "call_2",
+              is_error: true,
+              content: "failed-b",
+            },
+            { type: "text", text: "continue" },
+          ],
+        },
+      ],
+    });
+
+    expect(Result.isSuccess(parsed)).toBe(true);
+    if (Result.isSuccess(parsed)) {
+      expect(parsed.success.route.id).toBe("glm-5.3");
+      expect(parsed.success.stream).toBe(true);
+      expect(parsed.success.request).toEqual({
+        input: [
+          { role: "system", content: [{ type: "text", text: "System instruction." }] },
+          { role: "user", content: [{ type: "text", text: "hi" }] },
+          {
+            role: "assistant",
+            content: [
+              { type: "text", text: "calling tool" },
+              {
+                type: "tool-call",
+                callId: "call_1",
+                name: "fixture_echo",
+                argumentsJson: '{"value":"a"}',
+              },
+              {
+                type: "tool-call",
+                callId: "call_2",
+                name: "fixture_echo",
+                argumentsJson: '{"value":"b"}',
+              },
+            ],
+          },
+          {
+            role: "user",
+            content: [
+              { type: "tool-result", callId: "call_1", text: "ok-a" },
+              { type: "tool-result", callId: "call_2", text: "failed-b", isError: true },
+              { type: "text", text: "continue" },
+            ],
+          },
+        ],
+        tools: [
+          {
+            name: "fixture_echo",
+            description: "Echo",
+            inputSchema: { type: "object", properties: { value: { type: "string" } } },
+          },
+        ],
+        toolChoice: { name: "fixture_echo" },
+        parallelToolCalls: false,
+        maxOutputTokens: 256,
+        stopSequences: ["DONE"],
+      });
+    }
+  });
+
+  it.each([
+    {
+      name: "unknown model alias",
+      body: {
+        model: "claude-sonnet-4-5",
+        max_tokens: 64,
+        messages: [{ role: "user", content: "hi" }],
+      },
+      expected: { code: "route-unavailable" } satisfies GatewayFailure,
+    },
+    {
+      name: "thinking control",
+      body: {
+        model: "glm-5.3",
+        max_tokens: 64,
+        thinking: { type: "enabled", budget_tokens: 1024 },
+        messages: [{ role: "user", content: "hi" }],
+      },
+      expected: { code: "unsupported-input" } satisfies GatewayFailure,
+    },
+    {
+      name: "structured output_config",
+      body: {
+        model: "glm-5.3",
+        max_tokens: 64,
+        output_config: { effort: "high" },
+        messages: [{ role: "user", content: "hi" }],
+      },
+      expected: { code: "unsupported-input" } satisfies GatewayFailure,
+    },
+    {
+      name: "unknown top-level semantic field",
+      body: {
+        model: "glm-5.3",
+        max_tokens: 64,
+        service_tier: "auto",
+        messages: [{ role: "user", content: "hi" }],
+      },
+      expected: { code: "unsupported-input" } satisfies GatewayFailure,
+    },
+    {
+      name: "image content block",
+      body: {
+        model: "glm-5.3",
+        max_tokens: 64,
+        messages: [
+          {
+            role: "user",
+            content: [
+              {
+                type: "image",
+                source: { type: "base64", media_type: "image/png", data: "AAAA" },
+              },
+            ],
+          },
+        ],
+      },
+      expected: { code: "unsupported-input" } satisfies GatewayFailure,
+    },
+    {
+      name: "binary image inside tool_result",
+      body: {
+        model: "glm-5.3",
+        max_tokens: 64,
+        messages: [
+          { role: "user", content: "run" },
+          {
+            role: "assistant",
+            content: [{ type: "tool_use", id: "c1", name: "t", input: {} }],
+          },
+          {
+            role: "user",
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: "c1",
+                content: [
+                  { type: "image", source: { type: "url", url: "https://example.invalid/a.png" } },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+      expected: { code: "unsupported-input" } satisfies GatewayFailure,
+    },
+    {
+      name: "Anthropic server tool",
+      body: {
+        model: "glm-5.3",
+        max_tokens: 64,
+        tools: [{ type: "web_search_20250305", name: "web_search" }],
+        messages: [{ role: "user", content: "hi" }],
+      },
+      expected: { code: "unsupported-input" } satisfies GatewayFailure,
+    },
+    {
+      name: "assistant thinking block replay",
+      body: {
+        model: "glm-5.3",
+        max_tokens: 64,
+        messages: [
+          { role: "user", content: "hi" },
+          { role: "assistant", content: [{ type: "thinking", thinking: "hmm", signature: "sig" }] },
+        ],
+      },
+      expected: { code: "unsupported-input" } satisfies GatewayFailure,
+    },
+    {
+      name: "max_tokens above route limit",
+      body: {
+        model: "glm-5.3",
+        max_tokens: 999_999,
+        messages: [{ role: "user", content: "hi" }],
+      },
+      expected: { code: "unsupported-input" } satisfies GatewayFailure,
+    },
+    {
+      name: "orphan tool_result without matching preceding tool_use",
+      body: {
+        model: "glm-5.3",
+        max_tokens: 64,
+        messages: [
+          {
+            role: "user",
+            content: [{ type: "tool_result", tool_use_id: "orphan", content: "x" }],
+          },
+        ],
+      },
+      expected: { code: "invalid-input" } satisfies GatewayFailure,
+    },
+    {
+      name: "unanswered tool_use in history",
+      body: {
+        model: "glm-5.3",
+        max_tokens: 64,
+        messages: [
+          { role: "user", content: "hi" },
+          { role: "assistant", content: [{ type: "tool_use", id: "c1", name: "f", input: {} }] },
+          { role: "user", content: "forgot the tool result" },
+        ],
+      },
+      expected: { code: "invalid-input" } satisfies GatewayFailure,
+    },
+  ])("refuses $name with a typed failure", ({ body, expected }) => {
+    const result = parseMessagesRequest("glm", body);
+    expect(Result.isFailure(result) && result.failure).toEqual(expected);
+  });
+
+  it.effect(
+    "serializes non-streaming JSON and SSE errors without completing partial tool calls",
+    () =>
+      Effect.gen(function* () {
+        const jsonOk = yield* encodeMessagesResponse(
+          Stream.fromArray<GatewayEvent>([
+            { type: "tool-call-start", index: 0, callId: "call_1", name: "fixture_echo" },
+            { type: "tool-arguments-delta", index: 0, partialJson: '{"value":"seed"}' },
+            { type: "block-end", index: 0 },
+            {
+              type: "completed",
+              stopReason: "tool-calls",
+              usage: {
+                inputTokens: 13,
+                outputTokens: 5,
+                cachedInputTokens: 2,
+                cacheCreationTokens: 1,
+              },
+            },
+          ]),
+          { model: "glm-5.3", messageId: "msg_json_1" },
+        );
+
+        expect(jsonOk).toEqual({
+          id: "msg_json_1",
+          type: "message",
+          role: "assistant",
+          model: "glm-5.3",
+          content: [
+            { type: "tool_use", id: "call_1", name: "fixture_echo", input: { value: "seed" } },
+          ],
+          stop_reason: "tool_use",
+          stop_sequence: null,
+          usage: {
+            input_tokens: 10,
+            output_tokens: 5,
+            cache_read_input_tokens: 2,
+            cache_creation_input_tokens: 1,
+          },
+        });
+
+        // Mid-stream failure after partial tool call must emit error and never message_stop or content_block_stop.
+        const sseAfterPartialTool = yield* Stream.runCollect(
+          encodeMessagesStream(
+            Stream.fromArray<GatewayEvent>([
+              { type: "tool-call-start", index: 0, callId: "call_partial", name: "fixture_echo" },
+              { type: "tool-arguments-delta", index: 0, partialJson: '{"value":' },
+              { type: "failed", failure: { code: "upstream-unavailable" } },
+            ]),
+            { model: "glm-5.3", messageId: "msg_err_1" },
+          ),
+        );
+        const parsedFrames = parseSseFrames(sseAfterPartialTool);
+        expect(parsedFrames.map((f) => f.event)).toEqual([
+          "message_start",
+          "content_block_start",
+          "content_block_delta",
+          "error",
+        ]);
+        expect(parsedFrames.at(-1)?.data).toEqual(
+          formatMessagesError({ code: "upstream-unavailable" }).body,
+        );
+
+        // Truncated event stream with no terminal event emits error and never message_stop.
+        const sseTruncated = yield* Stream.runCollect(
+          encodeMessagesStream(Stream.fromArray<GatewayEvent>([{ type: "text-start", index: 0 }]), {
+            model: "glm-5.3",
+            messageId: "msg_trunc_1",
+          }),
+        );
+        expect(parseSseFrames(sseTruncated).map((f) => f.event)).toEqual([
+          "message_start",
+          "content_block_start",
+          "error",
+        ]);
+
+        // Rate-limit formatting preserves status 429 and validated retry-after.
+        const formatted429 = formatMessagesError({ code: "rate-limited", retryAfterSeconds: 30 });
+        expect(formatted429.status).toBe(429);
+        expect(formatted429.headers["retry-after"]).toBe("30");
+        expect(formatted429.body.error.type).toBe("rate_limit_error");
+      }),
+  );
+
+  it.effect(
+    "handles non-streaming JSON mode and pre-stream 429 errors through executeMessagesExchange",
+    () =>
+      Effect.gen(function* () {
+        const okResult = yield* executeMessagesExchange({
+          vendor: "kimi",
+          path: "/v1/messages",
+          body: {
+            model: "kimi-k3.1-pro",
+            max_tokens: 64,
+            stream: false,
+            messages: [{ role: "user", content: "hi" }],
+          },
+          apiKey: FIXTURE_KEY,
+          messageId: "msg_kimi_json",
+          upstream: (route) => {
+            expect(route.upstreamModel).toBe("k3.1-pro");
+            return Effect.succeed(
+              Stream.fromArray<GatewayEvent>([
+                { type: "text-start", index: 0 },
+                { type: "text-delta", index: 0, text: "Hello from Kimi" },
+                { type: "block-end", index: 0 },
+                {
+                  type: "completed",
+                  stopReason: "end-turn",
+                  usage: { inputTokens: 8, outputTokens: 3 },
+                },
+              ]),
+            );
+          },
+        });
+        expect(okResult).toEqual({
+          kind: "json",
+          status: 200,
+          headers: { "content-type": "application/json; charset=utf-8" },
+          body: {
+            id: "msg_kimi_json",
+            type: "message",
+            role: "assistant",
+            model: "kimi-k3.1-pro",
+            content: [{ type: "text", text: "Hello from Kimi" }],
+            stop_reason: "end_turn",
+            stop_sequence: null,
+            usage: { input_tokens: 8, output_tokens: 3 },
+          },
+        });
+
+        const rateLimited = yield* executeMessagesExchange({
+          vendor: "kimi",
+          path: "/v1/messages?beta=true",
+          body: {
+            model: "kimi-k3.1-pro",
+            max_tokens: 64,
+            stream: true,
+            messages: [{ role: "user", content: "hi" }],
+          },
+          apiKey: FIXTURE_KEY,
+          upstream: () => Effect.fail({ code: "rate-limited", retryAfterSeconds: 12 }),
+        });
+        expect(rateLimited).toEqual({
+          kind: "error",
+          status: 429,
+          headers: { "content-type": "application/json; charset=utf-8", "retry-after": "12" },
+          body: {
+            type: "error",
+            error: { type: "rate_limit_error", message: "Upstream rate limit reached." },
+          },
+        });
+
+        const badPath = yield* executeMessagesExchange({
+          vendor: "kimi",
+          path: "/v1/messages/count_tokens",
+          body: {
+            model: "kimi-k3.1-pro",
+            max_tokens: 64,
+            messages: [{ role: "user", content: "hi" }],
+          },
+          apiKey: FIXTURE_KEY,
+          upstream: () => Effect.fail({ code: "upstream-unavailable" }),
+        });
+        expect(badPath.kind === "error" && badPath.status).toBe(404);
+      }).pipe(Effect.scoped),
+  );
+
+  it.live(
+    "streams a full fixture-proven two-turn Messages exchange through both Messages and Chat Completions upstreams",
+    () =>
+      Effect.gen(function* () {
+        let messagesRound = 0;
+        let chatRound = 0;
+        const origin = yield* startHttpStub(async (req, res) => {
+          if (req.url === "/api/anthropic/v1/messages") {
+            const exchange = messagesFixture.exchanges[messagesRound++];
+            if (!exchange) {
+              res.writeHead(500).end();
+              return;
+            }
+            expect(decodeJsonValue(await NodeStreamConsumers.text(req))).toEqual(exchange.body);
+            res.writeHead(200, { "content-type": "text/event-stream" });
+            for (const payload of exchange.events) {
+              res.write(`event: ${payload.type}\ndata: ${JSON.stringify(payload)}\n\n`);
+            }
+            res.end();
+            return;
+          }
+          if (req.url === "/api/coding/paas/v4/chat/completions") {
+            const exchange = chatFixture.exchanges[chatRound++];
+            if (!exchange) {
+              res.writeHead(500).end();
+              return;
+            }
+            expect(decodeJsonValue(await NodeStreamConsumers.text(req))).toEqual(exchange.body);
+            res.writeHead(200, { "content-type": "text/event-stream" });
+            for (const payload of exchange.events) {
+              const data = typeof payload === "string" ? payload : JSON.stringify(payload);
+              res.write(`data: ${data}\n\n`);
+            }
+            res.end();
+            return;
+          }
+          res.writeHead(404).end();
+        });
+
+        const runSse = (body: unknown, upstream: GatewayUpstream, messageId: string) =>
+          Effect.scoped(
+            Effect.gen(function* () {
+              const result: MessagesExchangeResult = yield* executeMessagesExchange({
+                vendor: "glm",
+                path: "/v1/messages?beta=true",
+                body,
+                apiKey: FIXTURE_KEY,
+                upstream,
+                messageId,
+              });
+              expect(result.kind).toBe("sse");
+              if (result.kind !== "sse") throw new Error("Expected SSE result");
+              const chunks = yield* Stream.runCollect(result.stream);
+              return parseSseFrames(chunks);
+            }),
+          ).pipe(
+            Effect.provideService(
+              GatewayUpstreamDestination,
+              (route) => new URL(route.path, origin),
+            ),
+          );
+
+        // 1. Same-wire Messages -> GLM-5.3 Messages upstream
+        const msgRound1 = yield* runSse(
+          messagesFixture.exchanges[0]!.body,
+          callUpstreamMessages,
+          "msg_same_1",
+        );
+        const msgRound2 = yield* runSse(
+          messagesFixture.exchanges[1]!.body,
+          callUpstreamMessages,
+          "msg_same_2",
+        );
+        expect(msgRound1.map((f) => f.event)).toEqual([
+          "message_start",
+          "content_block_start",
+          "content_block_delta",
+          "content_block_delta",
+          "content_block_stop",
+          "message_delta",
+          "message_stop",
+        ]);
+        expect(msgRound1.at(-2)?.data).toEqual({
+          type: "message_delta",
+          delta: { stop_reason: "tool_use", stop_sequence: null },
+          usage: {
+            input_tokens: 10,
+            output_tokens: 5,
+            cache_read_input_tokens: 2,
+            cache_creation_input_tokens: 1,
+          },
+        });
+        expect(msgRound2.at(-2)?.data).toEqual({
+          type: "message_delta",
+          delta: { stop_reason: "end_turn", stop_sequence: null },
+          usage: {
+            input_tokens: 14,
+            output_tokens: 4,
+            cache_read_input_tokens: 2,
+            cache_creation_input_tokens: 1,
+          },
+        });
+
+        // 2. Cross-wire Messages -> GLM-5.3 Flash Chat Completions upstream
+        const flashBody1 = { ...messagesFixture.exchanges[0]!.body, model: "glm-5.3-flash" };
+        const flashBody2 = { ...messagesFixture.exchanges[1]!.body, model: "glm-5.3-flash" };
+        const chatRound1 = yield* runSse(flashBody1, callUpstreamChatCompletions, "msg_cross_1");
+        const chatRound2 = yield* runSse(flashBody2, callUpstreamChatCompletions, "msg_cross_2");
+
+        expect(chatRound1.map((f) => f.event)).toEqual([
+          "message_start",
+          "content_block_start",
+          "content_block_delta",
+          "content_block_delta",
+          "content_block_stop",
+          "message_delta",
+          "message_stop",
+        ]);
+        expect(chatRound1.at(-2)?.data).toEqual({
+          type: "message_delta",
+          delta: { stop_reason: "tool_use", stop_sequence: null },
+          usage: {
+            input_tokens: 11,
+            output_tokens: 5,
+            cache_read_input_tokens: 2,
+          },
+        });
+        expect(chatRound2.at(-2)?.data).toEqual({
+          type: "message_delta",
+          delta: { stop_reason: "end_turn", stop_sequence: null },
+          usage: {
+            input_tokens: 15,
+            output_tokens: 4,
+            cache_read_input_tokens: 2,
+          },
+        });
+        expect(chatRound2[2]?.data).toEqual({
+          type: "content_block_delta",
+          index: 0,
+          delta: { type: "text_delta", text: "Fixture result is 42." },
+        });
+      }),
+  );
+});
