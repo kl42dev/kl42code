@@ -505,6 +505,17 @@ interface RegistrySelection {
 const EMPTY_TEAMS: ReadonlyArray<WsConnectMyTeam> = [];
 const EMPTY_TEAM_CHOICES: ReadonlyArray<ConnectRegistryTeamChoice> = [];
 const INITIAL_DISAMBIGUATOR_LENGTH = 6;
+const BIDI_FIRST_STRONG_ISOLATE = "\u2068";
+const BIDI_POP_DIRECTIONAL_ISOLATE = "\u2069";
+
+/**
+ * Isolates user-supplied text from surrounding directional context in plain strings using Unicode
+ * First Strong Isolate (U+2068) and Pop Directional Isolate (U+2069).
+ */
+export function isolateBidiText(text: string): string {
+  if (text.length === 0) return text;
+  return `${BIDI_FIRST_STRONG_ISOLATE}${text}${BIDI_POP_DIRECTIONAL_ISOLATE}`;
+}
 
 function normalizeDestinationLabel(label: string): string {
   return label.trim().replace(/\s+/g, " ").toLowerCase();
@@ -526,11 +537,12 @@ function teamDisambiguator(
  */
 export function formatConnectRegistryTeamLabel(
   choice: Pick<ConnectRegistryTeamChoice, "name" | "disambiguator">,
-  options?: { readonly idLabel?: string },
+  options?: { readonly idLabel?: string; readonly isolateName?: boolean },
 ): string {
-  if (!choice.disambiguator) return choice.name;
+  const name = options?.isolateName ? isolateBidiText(choice.name) : choice.name;
+  if (!choice.disambiguator) return name;
   const idLabel = options?.idLabel ?? "ID";
-  return `${choice.name} · ${idLabel} ${choice.disambiguator}`;
+  return `${name} · ${idLabel} ${choice.disambiguator}`;
 }
 
 /**

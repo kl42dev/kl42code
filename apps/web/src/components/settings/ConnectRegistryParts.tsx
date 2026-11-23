@@ -127,7 +127,7 @@ function TeamIdentity(props: { readonly name: string; readonly disambiguator: st
   const gt = useGT();
   return (
     <>
-      <span>{props.name}</span>
+      <bdi>{props.name}</bdi>
       {props.disambiguator ? (
         <>
           {" · "}
@@ -285,7 +285,12 @@ export function useTeamAdminReason() {
     if (descriptor.kind === "team") {
       return gt(
         "You are a member of team {team}. Only team administrators can change projects and placements or remove published revisions.",
-        { team: formatConnectRegistryTeamLabel(descriptor, { idLabel: gt("ID") }) },
+        {
+          team: formatConnectRegistryTeamLabel(descriptor, {
+            idLabel: gt("ID"),
+            isolateName: true,
+          }),
+        },
       );
     }
     return gt(

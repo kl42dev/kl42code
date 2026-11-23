@@ -43,7 +43,9 @@ import {
   describeConnectRegistrySpace,
   describePlacementObservation,
   formatConnectRegistryTeamChoices,
+  formatConnectRegistryTeamLabel,
   getConnectRegistryStore,
+  isolateBidiText,
   registryEntryPublication,
   registrySpaceLockedAtom,
   type ConnectRegistrySessionContext,
@@ -3609,5 +3611,23 @@ describe("formatConnectRegistryTeamChoices and describeConnectRegistrySpace", ()
         activeTeamChoice: legacyChoices[0]!,
       }),
     ).toEqual({ kind: "legacy-team" });
+  });
+
+  it("isolates user-supplied team names with U+2068/U+2069 without wrapping generated ID markers", () => {
+    expect(isolateBidiText("צוות 24")).toBe("\u2068צוות 24\u2069");
+    expect(isolateBidiText("Alpha")).toBe("\u2068Alpha\u2069");
+    expect(isolateBidiText("")).toBe("");
+    expect(
+      formatConnectRegistryTeamLabel(
+        { name: "צוות 24", disambiguator: null },
+        { idLabel: "ID", isolateName: true },
+      ),
+    ).toBe("\u2068צוות 24\u2069");
+    expect(
+      formatConnectRegistryTeamLabel(
+        { name: "צוות 24", disambiguator: "111111" },
+        { idLabel: "ID", isolateName: true },
+      ),
+    ).toBe("\u2068צוות 24\u2069 · ID 111111");
   });
 });

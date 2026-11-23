@@ -10,6 +10,7 @@ import {
   connectRegistryTeamScope,
   describeConnectRegistrySpace,
   formatConnectRegistryTeamChoices,
+  isolateBidiText,
   type ConnectRegistryState,
   type ConnectRegistryWorkflow,
 } from "@t3tools/client-runtime/state/connectRegistry";
@@ -305,10 +306,14 @@ describe("Mobile ConnectRegistry team picker and settings", () => {
       { id: "private", title: "Private Library · Only you", state: "on" },
       {
         id: connectRegistryTeamScope(alphaTeam.id),
-        title: "Team: Alpha · Team admin",
+        title: `Team: ${isolateBidiText("Alpha")} · Team admin`,
         state: "off",
       },
-      { id: connectRegistryTeamScope(betaTeam.id), title: "Team: Beta · Member", state: "off" },
+      {
+        id: connectRegistryTeamScope(betaTeam.id),
+        title: `Team: ${isolateBidiText("Beta")} · Member`,
+        state: "off",
+      },
     ]);
 
     act(() =>
@@ -388,7 +393,7 @@ describe("Mobile ConnectRegistry team picker and settings", () => {
     expect(container.textContent).toContain("Published by alice");
     expect(container.textContent).toContain("Published by unknown");
     expect(container.textContent).toContain(
-      "You are a member of team Beta. Only team administrators can change projects and placements or remove published revisions.",
+      `You are a member of team ${isolateBidiText("Beta")}. Only team administrators can change projects and placements or remove published revisions.`,
     );
     expect(captured.buttons.get("Remove from registry")?.disabled).toBe(true);
     expect(captured.buttons.get("Unlink")?.disabled).toBe(true);
@@ -438,7 +443,7 @@ describe("Mobile ConnectRegistry team picker and settings", () => {
         />,
       ),
     );
-    expect(container.textContent).toContain("You are a member of team Beta.");
+    expect(container.textContent).toContain(`You are a member of team ${isolateBidiText("Beta")}.`);
   });
 
   it("distinguishes a team named Private Library and disambiguates duplicate team names", () => {
@@ -461,7 +466,10 @@ describe("Mobile ConnectRegistry team picker and settings", () => {
     );
     expect(captured.segmented?.options).toEqual([
       { value: "private", label: "Private Library" },
-      { value: connectRegistryTeamScope(spoofTeam.id), label: "Team: Private Library" },
+      {
+        value: connectRegistryTeamScope(spoofTeam.id),
+        label: `Team: ${isolateBidiText("Private Library")}`,
+      },
     ]);
 
     const duplicateTeams: ReadonlyArray<WsConnectMyTeam> = [
@@ -489,17 +497,17 @@ describe("Mobile ConnectRegistry team picker and settings", () => {
       { id: "private", title: "Private Library · Only you", state: "on" },
       {
         id: connectRegistryTeamScope(alphaTeam.id),
-        title: "Team: Alpha · ID 111111 · Team admin",
+        title: `Team: ${isolateBidiText("Alpha")} · ID 111111 · Team admin`,
         state: "off",
       },
       {
         id: connectRegistryTeamScope(betaTeam.id),
-        title: "Team: Alpha · ID 222222 · Member",
+        title: `Team: ${isolateBidiText("Alpha")} · ID 222222 · Member`,
         state: "off",
       },
       {
         id: connectRegistryTeamScope("33333333-3333-4333-8333-333333333333"),
-        title: "Team: Alpha · ID 111111 · ID 333333 · Team admin",
+        title: `Team: ${isolateBidiText("Alpha · ID 111111")} · ID 333333 · Team admin`,
         state: "off",
       },
     ]);
@@ -524,10 +532,14 @@ describe("Mobile ConnectRegistry team picker and settings", () => {
     ).toBe("Library space: Private Library · Only you");
 
     renderScope(connectRegistryTeamScope(alphaTeam.id));
-    expect(captured.menu?.accessibilityLabel).toBe("Library space: Team: Alpha · Team admin");
+    expect(captured.menu?.accessibilityLabel).toBe(
+      `Library space: Team: ${isolateBidiText("Alpha")} · Team admin`,
+    );
 
     renderScope(connectRegistryTeamScope(betaTeam.id));
-    expect(captured.menu?.accessibilityLabel).toBe("Library space: Team: Beta · Member");
+    expect(captured.menu?.accessibilityLabel).toBe(
+      `Library space: Team: ${isolateBidiText("Beta")} · Member`,
+    );
   });
 
   it("shows a plain retry line when loading teams fails", () => {

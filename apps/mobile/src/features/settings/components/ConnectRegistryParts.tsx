@@ -129,7 +129,7 @@ function useFailureText() {
 function useRegistryTeamLabel() {
   const gt = useGT();
   return (choice: Pick<ConnectRegistryTeamChoice, "name" | "disambiguator">) =>
-    formatConnectRegistryTeamLabel(choice, { idLabel: gt("ID") });
+    formatConnectRegistryTeamLabel(choice, { idLabel: gt("ID"), isolateName: true });
 }
 
 function useRegistrySpaceLabel() {
