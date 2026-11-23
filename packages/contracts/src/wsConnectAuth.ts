@@ -67,6 +67,8 @@ export const WsConnectNewPassword = WsConnectPassword.check(
 );
 
 export const WsConnectAccessToken = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{43}$/u));
+export const WsConnectLibraryDisposition = Schema.Literals(["kept", "transferred", "deleted"]);
+export type WsConnectLibraryDisposition = typeof WsConnectLibraryDisposition.Type;
 
 export const WsConnectAccount = Schema.Struct({
   userId: WsConnectUserId,

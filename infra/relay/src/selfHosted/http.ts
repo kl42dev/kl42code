@@ -1,4 +1,7 @@
-import { CONNECT_REGISTRY_LIMITS } from "@t3tools/contracts/connectRegistry";
+import {
+  CONNECT_REGISTRY_LIMITS,
+  WsConnectClosedLibraryConfirmRequest,
+} from "@t3tools/contracts/connectRegistry";
 import { RelayApi, type RelayHealthResponse } from "@t3tools/contracts/relay";
 import {
   WS_CONNECT_AUTH_PATHS,
@@ -50,6 +53,7 @@ import * as NetAddress from "effect/net/NetAddress";
 
 import * as RelayConfiguration from "../Config.ts";
 import * as RelayDb from "../db.ts";
+import * as ClosedLibraryApi from "../registry/ClosedLibraryApi.ts";
 import * as ConnectRegistry from "../registry/ConnectRegistry.ts";
 import * as RegistryApi from "../registry/RegistryApi.ts";
 import {
@@ -488,6 +492,13 @@ const layerRegistryRoutes = HttpApiBuilder.layer(routerApi).pipe(
   Layer.provide(RegistryApi.layerRegistryBodyLimit),
 );
 
+const layerClosedLibraryRoutes = ClosedLibraryApi.layer(
+  Effect.flatMap(LocalAuth.LocalAuth, (auth) =>
+    authenticatedRequest(auth, true).pipe(Effect.map(({ token }) => token)),
+  ),
+  body(jsonDecoder(WsConnectClosedLibraryConfirmRequest), LOGIN_BODY_DEADLINE),
+);
+
 const cors = HttpMiddleware.cors({
   allowedMethods: ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
   allowedHeaders: [
@@ -543,6 +554,7 @@ export const makeSelfHostedRoutes = <A = never, E = never, R = never>(options?: 
   Layer.mergeAll(
     Layer.mergeAll(
       layerRegistryRoutes,
+      layerClosedLibraryRoutes,
       layerIdentityRoutes,
       layerTeamRoutes,
       layerHealthRoute,

@@ -1,6 +1,6 @@
 import { ConnectRegistryPlacementKind } from "@t3tools/contracts/connectRegistry";
 import { TeamHostEnrollmentStatus, TeamHostRelayProfile } from "@t3tools/contracts/teamHostRelay";
-import { WsConnectRole } from "@t3tools/contracts/wsConnectAuth";
+import { WsConnectLibraryDisposition, WsConnectRole } from "@t3tools/contracts/wsConnectAuth";
 import { sql } from "drizzle-orm";
 import { index, jsonb, pgTable, text, timestamp, uuid } from "drizzle-orm/pg-core";
 import * as Schema from "effect/Schema";
@@ -16,6 +16,7 @@ const AuditState = Schema.Struct({
   revision: Schema.optionalKey(Schema.Int),
   version: Schema.optionalKey(Schema.Int),
   kind: Schema.optionalKey(ConnectRegistryPlacementKind),
+  libraryDisposition: Schema.optionalKey(WsConnectLibraryDisposition),
 });
 
 export const AuditDetails = Schema.Struct({
@@ -29,6 +30,10 @@ export const AuditDetails = Schema.Struct({
   packageId: Schema.optionalKey(Schema.String),
   projectId: Schema.optionalKey(Schema.String),
   environmentId: Schema.optionalKey(Schema.String),
+  revisions: Schema.optionalKey(Schema.Int),
+  deduplicatedRevisions: Schema.optionalKey(Schema.Int),
+  projects: Schema.optionalKey(Schema.Int),
+  placementsUnlinked: Schema.optionalKey(Schema.Int),
 });
 export type AuditDetails = typeof AuditDetails.Type;
 

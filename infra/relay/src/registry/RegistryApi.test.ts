@@ -16,6 +16,7 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
+import type * as Scope from "effect/Scope";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as HttpRouter from "effect/http/HttpRouter";
@@ -43,6 +44,10 @@ import {
   ConnectRegistryRegisterProjectRequest,
   ConnectRegistryRegisterProjectResponse,
   ConnectRegistryRemoveResponse,
+  WsConnectClosedLibraryDeletePreview,
+  WsConnectClosedLibraryListResponse,
+  WsConnectClosedLibraryResponse,
+  WsConnectClosedLibraryTransferPreview,
 } from "@t3tools/contracts/connectRegistry";
 import { libraryTreeDigestInput } from "@t3tools/contracts/libraryPortable";
 import { RelayApi, RelayClientAuth, RelayClientPrincipal } from "@t3tools/contracts/relay";
@@ -59,6 +64,7 @@ import {
   migrateBeforeTeams,
 } from "../selfHosted/testDatabase.ts";
 import { pgliteStream } from "../testUtils/pgliteStream.ts";
+import * as ClosedLibraries from "./ClosedLibraries.ts";
 import * as ConnectRegistry from "./ConnectRegistry.ts";
 import * as RegistryApi from "./RegistryApi.ts";
 import { verifyPortableRevision } from "./portableRevision.ts";
@@ -152,9 +158,21 @@ const relaySettings = (
 
 type RelayKind = "enabled" | "disabled" | "pre-registry" | "self-hosted";
 
+const seedTombstoneSchema = (db: RelayDb.RelayDb["Service"]) => db.$client`
+  ALTER TABLE ws_connect_users
+    ADD COLUMN IF NOT EXISTS state text NOT NULL DEFAULT 'active',
+    ADD COLUMN IF NOT EXISTS closed_at timestamptz,
+    ADD COLUMN IF NOT EXISTS library_disposition text,
+    ALTER COLUMN password_hash DROP NOT NULL
+`;
+
 /** The self-hosted router with synthetic sessions, or the hosted Registry with fixture auth. */
-const makeRelay = (kind: RelayKind, upgradedDb?: RelayDb.RelayDb["Service"]) =>
+const makeRelay = (
+  kind: RelayKind,
+  options?: { readonly upgradedDb?: RelayDb.RelayDb["Service"]; readonly custody?: boolean },
+) =>
   Effect.gen(function* () {
+    const upgradedDb = options?.upgradedDb;
     const native = kind === "self-hosted" && !upgradedDb && hasNativePostgres;
     const db =
       kind === "pre-registry"
@@ -180,6 +198,7 @@ const makeRelay = (kind: RelayKind, upgradedDb?: RelayDb.RelayDb["Service"]) =>
         `;
       }
       yield* seedLocalSessions(db);
+      if (options?.custody) yield* seedTombstoneSchema(db);
     }
     const routes =
       kind === "pre-registry" || db === null
@@ -1218,7 +1237,7 @@ describe("Library spaces", () => {
 
         yield* Database.migrate;
 
-        const { call } = yield* makeRelay("self-hosted", db);
+        const { call } = yield* makeRelay("self-hosted", { upgradedDb: db });
         for (const [path, json] of before) {
           expect(yield* call("GET", path, { headers: teamHeaders }), path).toEqual({
             status: 200,
@@ -1610,6 +1629,559 @@ describe("Library spaces", () => {
     ),
   );
 });
+
+const closedLibrariesPath = "/v1/ws-connect/admin/closed-libraries";
+const closedOwnerPath = `${closedLibrariesPath}/${alice.userId}`;
+const ownerNamespace = `ws-connect:private:${alice.userId}`;
+const closedAt = "2026-11-23T00:00:00.000Z";
+const administrator = { account: "admin" };
+
+// Standalone Package 4 builds seed the Package 3 tombstone at the persistence boundary.
+const closeFixtureOwner = Effect.fn("registryFixture.closeOwner")(function* (
+  db: RelayDb.RelayDb["Service"],
+  userId: string = alice.userId,
+) {
+  const sql = db.$client;
+  yield* sql.withTransaction(
+    Effect.gen(function* () {
+      yield* sql`
+      UPDATE ws_connect_users
+      SET state = 'closed', enabled = false, password_hash = NULL,
+          closed_at = ${closedAt}, library_disposition = 'kept'
+      WHERE user_id = ${userId}
+    `;
+      yield* sql`DELETE FROM ws_connect_sessions WHERE user_id = ${userId}`;
+      yield* sql`DELETE FROM ws_connect_team_members WHERE user_id = ${userId}`;
+    }),
+  );
+});
+
+type RegistryFixture = Effect.Success<ReturnType<typeof makeRelay>>;
+const withClosedRelay = <A, E>(
+  run: (
+    relay: RegistryFixture & { db: RelayDb.RelayDb["Service"] },
+  ) => Effect.Effect<A, E, Scope.Scope>,
+) =>
+  makeRelay("self-hosted", { custody: true }).pipe(
+    Effect.flatMap((relay) => {
+      if (!relay.db) return Effect.die("Expected a self-hosted registry database");
+      return run({ ...relay, db: relay.db });
+    }),
+    Effect.scoped,
+  );
+
+const firstTeamId = Effect.fn("registryFixture.firstTeamId")(function* (
+  db: RelayDb.RelayDb["Service"],
+) {
+  const [team] = yield* db.$client<{
+    id: string;
+  }>`SELECT id FROM ws_connect_teams WHERE legacy_default`;
+  if (!team) return yield* Effect.die("Expected a first team");
+  return team.id;
+});
+
+const streamedWrite = (
+  handle: RegistryFixture["handle"],
+  method: "POST" | "DELETE",
+  path: string,
+  account: string,
+  pull: NonNullable<UnderlyingSource<Uint8Array>["pull"]>,
+) =>
+  Effect.promise((signal) =>
+    handle(
+      new Request(`https://relay.example.test${path}`, {
+        method,
+        signal,
+        headers: {
+          authorization: `Bearer ${fixtureBearer(account)}`,
+          "content-type": "application/json",
+        },
+        body: new ReadableStream<Uint8Array>({ pull }, { highWaterMark: 0 }),
+        duplex: "half",
+      } as RequestInit),
+    ),
+  );
+
+const changeDuringUpload = Effect.fn("registryFixture.changeDuringUpload")(function* <A, E, R>(
+  handle: RegistryFixture["handle"],
+  path: string,
+  account: string,
+  body: object,
+  change: Effect.Effect<A, E, R>,
+) {
+  const pending = yield* Deferred.make<void>();
+  let release!: () => void;
+  const resume = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const request = yield* streamedWrite(handle, "POST", path, account, async (controller) => {
+    Deferred.doneUnsafe(pending, Effect.void);
+    await resume;
+    controller.enqueue(new TextEncoder().encode(JSON.stringify(body)));
+    controller.close();
+  }).pipe(Effect.forkScoped);
+  yield* Effect.gen(function* () {
+    const reading = yield* Effect.raceFirst(
+      Deferred.await(pending).pipe(Effect.as(true)),
+      Fiber.join(request).pipe(Effect.as(false)),
+    );
+    expect(reading).toBe(true);
+    yield* change;
+  }).pipe(Effect.ensuring(Effect.sync(release)));
+  return yield* Fiber.join(request);
+});
+
+describe("Closed Library custody", () => {
+  it.live(
+    "checks both authorities before reading custody bodies and binds review to the current audience",
+    () =>
+      withClosedRelay(({ call, handle, db }) =>
+        Effect.gen(function* () {
+          const teamId = yield* firstTeamId(db);
+          const transferPath = `${closedOwnerPath}/transfer/${teamId}`;
+          yield* closeFixtureOwner(db);
+          for (const [method, path, account, status] of [
+            ["POST", transferPath, "unknown", 401],
+            ["DELETE", closedOwnerPath, "user-b", 403],
+            ["POST", `${closedOwnerPath}/transfer/${otherTeamId}`, "admin", 403],
+          ] as const) {
+            let pulled = false;
+            const response = yield* streamedWrite(handle, method, path, account, (controller) => {
+              pulled = true;
+              controller.close();
+            });
+            expect([response.status, pulled]).toEqual([status, false]);
+          }
+          expect(
+            (yield* call("POST", transferPath, { ...administrator, raw: "x".repeat(4097) })).status,
+          ).toBe(413);
+          const { confirmation } = expectOk(
+            WsConnectClosedLibraryTransferPreview,
+            yield* call("GET", `${transferPath}/preview`, administrator),
+          );
+          const bob = localAccounts.get("user-b")!.userId;
+          const rejected = yield* changeDuringUpload(
+            handle,
+            transferPath,
+            "admin",
+            { confirmation },
+            call("DELETE", `/v1/ws-connect/teams/${teamId}/members/${bob}`, administrator).pipe(
+              Effect.tap(({ status }) => Effect.sync(() => expect(status).toBe(204))),
+            ),
+          );
+          expect(rejected.status).toBe(409);
+          expect(yield* Effect.promise(() => rejected.json())).toEqual({
+            code: "closed_library_preview_stale",
+          });
+          expect((yield* call("GET", closedOwnerPath, administrator)).json).toMatchObject({
+            library: { disposition: "kept" },
+          });
+        }),
+      ),
+  );
+
+  it.live("rejects a Private write whose owner closes during body admission", () =>
+    withClosedRelay(({ db, handle, call }) =>
+      Effect.gen(function* () {
+        const response = yield* changeDuringUpload(
+          handle,
+          "/v1/registry/projects",
+          "user-a",
+          project("demo"),
+          closeFixtureOwner(db),
+        );
+        expect(response.status).toBe(401);
+        expect((yield* call("GET", `${closedOwnerPath}/projects`, administrator)).json).toEqual({
+          projects: [],
+          nextCursor: null,
+        });
+      }),
+    ),
+  );
+
+  it.live.each([
+    ["project", 409, { code: "closed_library_project_collision" }],
+    ["revision", 409, { code: "closed_library_revision_collision" }],
+    ["pin", 409, { code: "closed_library_unpublished_selection" }],
+    ["bytes", 413, { code: "registry_limit_exceeded", limit: "account_bytes" }],
+  ] as const)("keeps both namespaces when transfer hits a %s conflict", ([failure, status, json]) =>
+    withClosedRelay(({ db, call }) =>
+      Effect.gen(function* () {
+        const sql = db.$client;
+        const teamId = yield* firstTeamId(db);
+        const destination = `ws-connect:team:${teamId}`;
+        const transferPath = `${closedOwnerPath}/transfer/${teamId}`;
+        const revision = envelope("demo-pack", demoFiles());
+        expect((yield* call("POST", publishPath, { body: { revision } })).status).toBe(200);
+        const selection = [
+          {
+            packageId: revision.packageId,
+            revisionId: failure === "pin" ? sha("unpublished") : revision.revisionId,
+          },
+        ];
+        expect(
+          (yield* call("POST", "/v1/registry/projects", {
+            body: project("demo", { desiredSelection: selection }),
+          })).status,
+        ).toBe(200);
+        yield* closeFixtureOwner(db);
+        const initial = yield* call("GET", `${transferPath}/preview`, administrator);
+        expect(initial.status).toBe(failure === "pin" ? 409 : 200);
+        const confirmation =
+          initial.status === 200
+            ? expectOk(WsConnectClosedLibraryTransferPreview, initial).confirmation
+            : "A".repeat(43);
+        if (failure === "project") {
+          expect(
+            (yield* call("POST", "/v1/registry/projects", { ...teamAdmin, body: project("demo") }))
+              .status,
+          ).toBe(200);
+        } else if (failure === "revision") {
+          expect(
+            (yield* call("POST", publishPath, { ...teamAdmin, body: { revision } })).status,
+          ).toBe(200);
+          yield* sql`UPDATE relay_registry_revision_files SET content = decode('00', 'hex')
+            WHERE user_id = ${destination} AND path = 'skills/hello/SKILL.md'`;
+        } else if (failure === "bytes") {
+          yield* sql`INSERT INTO relay_registry_revisions
+            (user_id, package_id, revision_id, total_bytes, file_count, published_at)
+            VALUES (${destination}, 'full', ${sha("full")}, ${CONNECT_REGISTRY_LIMITS.accountStoredBytes}, 1, ${closedAt})`;
+        }
+        const result = yield* call("POST", transferPath, {
+          ...administrator,
+          body: { confirmation },
+        });
+        expect(result).toMatchObject({ status, json });
+        expect(
+          yield* sql`SELECT library_disposition FROM ws_connect_users WHERE user_id = ${alice.userId}`,
+        ).toEqual([{ library_disposition: "kept" }]);
+        expect(
+          yield* sql`SELECT count(*)::int AS count FROM relay_registry_revisions WHERE user_id = ${ownerNamespace}`,
+        ).toEqual([{ count: 1 }]);
+        expect(
+          yield* sql`SELECT 1 FROM ws_connect_audit_events WHERE target_type = 'closed_library'`,
+        ).toEqual([]);
+      }),
+    ),
+  );
+  it.live("moves a frozen Library atomically while preserving attribution, bytes and pins", () =>
+    withClosedRelay(({ call, db }) =>
+      Effect.gen(function* () {
+        const teamId = yield* firstTeamId(db);
+        const transferPath = `${closedOwnerPath}/transfer/${teamId}`;
+        const unique = envelope("demo-pack", demoFiles("2.0.0"));
+        const duplicate = envelope("demo-pack", demoFiles());
+        const uniquePath = `${publishPath}/${unique.revisionId}`;
+        const duplicatePath = `${publishPath}/${duplicate.revisionId}`;
+        const pin = [{ packageId: unique.packageId, revisionId: unique.revisionId }];
+        expect((yield* call("POST", publishPath, { body: { revision: unique } })).status).toBe(200);
+        expect((yield* call("POST", publishPath, { body: { revision: duplicate } })).status).toBe(
+          200,
+        );
+        expect(
+          (yield* call("POST", publishPath, { ...teamAdmin, body: { revision: duplicate } }))
+            .status,
+        ).toBe(200);
+        const beforeMove = expectOk(ConnectRegistryPullResponse, yield* call("GET", uniquePath));
+        const retained = expectOk(
+          ConnectRegistryPullResponse,
+          yield* call("GET", duplicatePath, teamAdmin),
+        );
+        expect(
+          (yield* call("POST", "/v1/registry/projects", {
+            body: project("demo", { desiredSelection: pin }),
+          })).status,
+        ).toBe(200);
+        expect(
+          (yield* call("POST", `${projectPath}/placements/env/local`, {
+            body: { kind: "checkout", expectedRevision: 0, observation: null },
+          })).status,
+        ).toBe(200);
+
+        yield* closeFixtureOwner(db);
+        const owner = {
+          userId: alice.userId,
+          username: `fixture-${alice.userId}`,
+          closedAt,
+          disposition: "kept",
+        };
+        expect(
+          expectOk(
+            WsConnectClosedLibraryListResponse,
+            yield* call("GET", closedLibrariesPath, administrator),
+          ),
+        ).toEqual({ libraries: [owner], nextCursor: null });
+        expect(
+          expectOk(
+            WsConnectClosedLibraryResponse,
+            yield* call("GET", closedOwnerPath, administrator),
+          ),
+        ).toEqual({ library: owner });
+        expect((yield* call("GET", closedOwnerPath, { account: "user-b" })).status).toBe(403);
+        expect((yield* call("GET", uniquePath)).status).toBe(401);
+        expect(
+          yield* call("GET", uniquePath.replace("/v1/registry", closedOwnerPath), administrator),
+        ).toMatchObject({ status: 200, json: beforeMove, cacheControl: "no-store" });
+
+        const preview = expectOk(
+          WsConnectClosedLibraryTransferPreview,
+          yield* call("GET", `${transferPath}/preview`, administrator),
+        );
+        expect(preview).toMatchObject({
+          library: owner,
+          visibility: { teamId, audience: "active_team_members", memberCount: 2 },
+          revisions: expect.arrayContaining([
+            expect.objectContaining({ revisionId: unique.revisionId, action: "move" }),
+            expect.objectContaining({ revisionId: duplicate.revisionId, action: "deduplicate" }),
+          ]),
+          projects: [{ projectId: "demo", name: "Demo" }],
+          placementsToUnlink: [
+            {
+              projectId: "demo",
+              environmentId: "env",
+              localProjectId: "local",
+              kind: "checkout",
+            },
+          ],
+        });
+        const { confirmation } = preview;
+        const confirm = { ...administrator, body: { confirmation } };
+        yield* db.$client`
+          ALTER TABLE ws_connect_audit_events
+          ADD CONSTRAINT fail_custody_audit CHECK (action <> 'library.transfer') NOT VALID
+        `;
+        expect((yield* call("POST", transferPath, confirm)).status).toBe(500);
+        expect((yield* call("GET", uniquePath, teamAdmin)).status).toBe(404);
+        expect((yield* call("GET", projectPath, teamAdmin)).status).toBe(404);
+        expect((yield* call("GET", closedOwnerPath, administrator)).json).toMatchObject({
+          library: owner,
+        });
+        expect(
+          (yield* call("GET", `${closedOwnerPath}/projects`, administrator)).json,
+        ).toMatchObject({
+          projects: [{ projectId: "demo", placements: [{ localProjectId: "local" }] }],
+        });
+        yield* db.$client`ALTER TABLE ws_connect_audit_events DROP CONSTRAINT fail_custody_audit`;
+
+        expect(yield* call("POST", transferPath, confirm)).toMatchObject({
+          status: 200,
+          json: { library: { ...owner, disposition: "transferred" } },
+        });
+        expect((yield* call("POST", transferPath, confirm)).status).toBe(409);
+        expect(
+          expectOk(ConnectRegistryPullResponse, yield* call("GET", uniquePath, teamAdmin)),
+        ).toEqual(beforeMove);
+        expect(
+          expectOk(ConnectRegistryPullResponse, yield* call("GET", duplicatePath, teamAdmin)),
+        ).toEqual(retained);
+        expect((yield* call("GET", projectPath, teamAdmin)).json).toMatchObject({
+          project: { revision: 3, desiredSelection: pin, placements: [] },
+        });
+        expect((yield* call("DELETE", uniquePath, teamAdmin)).status).toBe(409);
+        expect((yield* call("GET", `${closedOwnerPath}/packages`, administrator)).json).toEqual({
+          packages: [],
+          nextCursor: null,
+        });
+        expect(
+          yield* db.$client`
+          SELECT action, team_id, target_id, details FROM ws_connect_audit_events
+          WHERE target_type = 'closed_library'
+        `,
+        ).toEqual([
+          {
+            action: "library.transfer",
+            team_id: teamId,
+            target_id: alice.userId,
+            details: {
+              before: { libraryDisposition: "kept" },
+              after: { libraryDisposition: "transferred" },
+              revisions: 2,
+              deduplicatedRevisions: 1,
+              projects: 1,
+              placementsUnlinked: 1,
+            },
+          },
+        ]);
+      }),
+    ),
+  );
+
+  it.live("purges only a confirmed closed namespace and keeps the account tombstone", () =>
+    withClosedRelay(({ call, db }) =>
+      Effect.gen(function* () {
+        const revision = envelope("demo-pack", demoFiles());
+        expect((yield* call("POST", publishPath, { body: { revision } })).status).toBe(200);
+        expect(
+          (yield* call("POST", publishPath, { ...teamAdmin, body: { revision } })).status,
+        ).toBe(200);
+        expect(
+          (yield* call("POST", "/v1/registry/projects", { body: project("demo") })).status,
+        ).toBe(200);
+        expect(
+          (yield* call("POST", `${projectPath}/placements/env/local`, {
+            body: { kind: "worktree", expectedRevision: 0, observation: null },
+          })).status,
+        ).toBe(200);
+        expect((yield* call("GET", closedOwnerPath, administrator)).status).toBe(404);
+        yield* closeFixtureOwner(db);
+        const preview = expectOk(
+          WsConnectClosedLibraryDeletePreview,
+          yield* call("GET", `${closedOwnerPath}/delete-preview`, administrator),
+        );
+        expect(preview).toMatchObject({
+          revisions: 1,
+          projects: 1,
+          placementsToUnlink: [{ projectId: "demo" }],
+        });
+        expect(
+          yield* call("DELETE", closedOwnerPath, {
+            ...administrator,
+            body: { confirmation: "A".repeat(43) },
+          }),
+        ).toMatchObject({ status: 409, json: { code: "closed_library_preview_stale" } });
+        const { confirmation } = preview;
+        expect(
+          (yield* call("DELETE", closedOwnerPath, { account: "user-b", body: { confirmation } }))
+            .status,
+        ).toBe(403);
+        expect(
+          yield* call("DELETE", closedOwnerPath, { ...administrator, body: { confirmation } }),
+        ).toMatchObject({
+          status: 200,
+          json: { library: { userId: alice.userId, disposition: "deleted" } },
+        });
+        for (const table of [
+          "relay_registry_revision_files",
+          "relay_registry_revisions",
+          "relay_registry_projects",
+          "relay_registry_placements",
+          "relay_registry_accounts",
+        ]) {
+          expect(
+            yield* db.$client`SELECT 1 FROM ${db.$client(table)} WHERE user_id = ${ownerNamespace}`,
+          ).toEqual([]);
+        }
+        expect(
+          (yield* call("GET", `${publishPath}/${revision.revisionId}`, teamAdmin)).status,
+        ).toBe(200);
+        expect(
+          yield* db.$client`SELECT state, username, library_disposition FROM ws_connect_users
+          WHERE user_id = ${alice.userId}`,
+        ).toEqual([
+          {
+            state: "closed",
+            username: `fixture-${alice.userId}`,
+            library_disposition: "deleted",
+          },
+        ]);
+        expect(
+          yield* db.$client`
+          SELECT action, team_id FROM ws_connect_audit_events
+          WHERE target_type = 'closed_library' AND target_id = ${alice.userId}
+        `,
+        ).toEqual([{ action: "library.delete", team_id: null }]);
+
+        const bob = localAccounts.get("user-b")!.userId;
+        yield* closeFixtureOwner(db, bob);
+        expect(
+          (yield* call("GET", `${closedLibrariesPath}?limit=1`, administrator)).json,
+        ).toMatchObject({
+          libraries: [{ userId: alice.userId, disposition: "deleted" }],
+          nextCursor: alice.userId,
+        });
+        expect(
+          (yield* call(
+            "GET",
+            `${closedLibrariesPath}?limit=1&cursor=${alice.userId}`,
+            administrator,
+          )).json,
+        ).toMatchObject({ libraries: [{ userId: bob, disposition: "kept" }], nextCursor: null });
+      }),
+    ),
+  );
+});
+
+if (hasNativePostgres) {
+  it.live("holds both PostgreSQL namespace locks until a transfer beats a concurrent delete", () =>
+    withClosedRelay(({ db, call }) =>
+      Effect.gen(function* () {
+        const sql = db.$client;
+        const teamId = yield* firstTeamId(db);
+        expect(
+          (yield* call("POST", "/v1/registry/projects", { body: project("demo") })).status,
+        ).toBe(200);
+        yield* closeFixtureOwner(db);
+        const custody = yield* ClosedLibraries.ClosedLibraries.pipe(
+          Effect.provide(
+            ClosedLibraries.layer.pipe(
+              Layer.provide(LocalAuth.layer),
+              Layer.provide(Layer.succeed(RelayDb.RelayDb, db)),
+            ),
+          ),
+        );
+        const token = Redacted.make(fixtureBearer("admin"));
+        const owner = { userId: alice.userId };
+        const target = { ...owner, teamId };
+        const transfer = yield* custody.previewTransfer(token, target);
+        const deletion = yield* custody.previewDelete(token, owner);
+        const transferReady = yield* Deferred.make<number>();
+        const deleteReady = yield* Deferred.make<number>();
+        const commit = yield* Deferred.make<void>();
+        const pid = sql<{ pid: number }>`SELECT pg_backend_pid() AS pid`;
+        const transferring = yield* sql
+          .withTransaction(
+            Effect.gen(function* () {
+              const [connection] = yield* pid;
+              const result = yield* custody.confirmTransfer(token, {
+                ...target,
+                confirmation: transfer.confirmation,
+              });
+              yield* Deferred.succeed(transferReady, connection!.pid);
+              yield* Deferred.await(commit);
+              return result;
+            }),
+          )
+          .pipe(Effect.forkScoped);
+        const transferringPid = yield* Effect.raceFirst(
+          Deferred.await(transferReady),
+          Fiber.join(transferring).pipe(
+            Effect.andThen(Effect.die("Transfer committed before verification")),
+          ),
+        );
+        const deleting = yield* sql
+          .withTransaction(
+            Effect.gen(function* () {
+              const [connection] = yield* pid;
+              yield* Deferred.succeed(deleteReady, connection!.pid);
+              return yield* Effect.result(
+                custody.confirmDelete(token, { ...owner, confirmation: deletion.confirmation }),
+              );
+            }),
+          )
+          .pipe(Effect.forkScoped);
+        yield* Effect.gen(function* () {
+          const deletingPid = yield* Deferred.await(deleteReady);
+          expect(deletingPid).not.toBe(transferringPid);
+          expect(
+            yield* sql`
+            SELECT
+              pg_try_advisory_xact_lock(hashtextextended(${`connect-registry:${ownerNamespace}`}, 0)) AS source_free,
+              pg_try_advisory_xact_lock(hashtextextended(${`connect-registry:ws-connect:team:${teamId}`}, 0)) AS target_free
+          `,
+          ).toEqual([{ source_free: false, target_free: false }]);
+        }).pipe(Effect.ensuring(Deferred.succeed(commit, undefined)));
+        expect((yield* Fiber.join(transferring)).disposition).toBe("transferred");
+        expect(yield* Fiber.join(deleting)).toMatchObject({
+          _tag: "Failure",
+          failure: { code: "closed_library_disposed" },
+        });
+        expect(
+          yield* sql`SELECT action FROM ws_connect_audit_events WHERE target_type = 'closed_library'`,
+        ).toEqual([{ action: "library.transfer" }]);
+      }),
+    ),
+  );
+}
 
 describe("projects", () => {
   it.live("registers idempotently and never merges a different registration", () =>

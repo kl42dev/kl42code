@@ -39,7 +39,6 @@ import { LIBRARY_PORTABLE_SCHEMA_VERSION } from "@t3tools/contracts/libraryPorta
 
 import * as RelayDb from "../db.ts";
 import {
-  relayRegistryAccounts,
   relayRegistryPlacements,
   relayRegistryProjects,
   relayRegistryRevisionFiles,
@@ -47,6 +46,7 @@ import {
 } from "../persistence/schema.ts";
 import { type AuditEvent, appendAuditEvent } from "../selfHosted/AuditRecord.ts";
 import { verifyPortableRevision } from "./portableRevision.ts";
+import { lockRegistryNamespaces, reserveRegistryRevisions } from "./RegistryStorage.ts";
 
 export class ConnectRegistryPersistenceError extends Schema.TaggedError<ConnectRegistryPersistenceError>()(
   "ConnectRegistryPersistenceError",
@@ -237,7 +237,7 @@ const conflict = (
 const notFound = (resource: ConnectRegistryNotFoundError["resource"]) =>
   new ConnectRegistryNotFoundError({ code: "registry_not_found", resource });
 
-const limitExceeded = (limit: ConnectRegistryLimitExceededError["limit"], max: number) =>
+export const limitExceeded = (limit: ConnectRegistryLimitExceededError["limit"], max: number) =>
   new ConnectRegistryLimitExceededError({ code: "registry_limit_exceeded", limit, max });
 
 const make = Effect.gen(function* () {
@@ -267,25 +267,10 @@ const make = Effect.gen(function* () {
 
   /** One writer per account at a time, so quota checks and compare-and-set reads stay current. */
   const inAccountTransaction = <A, E, R>(userId: string, effect: Effect.Effect<A, E, R>) =>
-    withTransaction(
-      db
-        .execute(
-          sql`select pg_advisory_xact_lock(hashtextextended(${`connect-registry:${userId}`}, 0))`,
-        )
-        .pipe(Effect.andThen(effect)),
-    );
+    withTransaction(lockRegistryNamespaces(db, [userId]).pipe(Effect.andThen(effect)));
 
   /** Issues the account's next project or placement revision. Call inside the account lock. */
-  const nextRevision = (userId: string) =>
-    db
-      .insert(relayRegistryAccounts)
-      .values({ userId, revisionClock: 1 })
-      .onConflictDoUpdate({
-        target: relayRegistryAccounts.userId,
-        set: { revisionClock: sql`${relayRegistryAccounts.revisionClock} + 1` },
-      })
-      .returning({ revision: relayRegistryAccounts.revisionClock })
-      .pipe(Effect.map((rows) => rows[0]!.revision));
+  const nextRevision = (userId: string) => reserveRegistryRevisions(db, userId);
 
   const revisionColumns = {
     packageId: relayRegistryRevisions.packageId,
