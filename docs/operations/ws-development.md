@@ -54,6 +54,37 @@ Cross-packaging still sets `t3`'s RUNPATH to `$ORIGIN/lib`, which needs `patchel
 
 Signing and Apple notarization are separate checks; a valid signature does not establish notarization or successful remote-environment connections.
 
+### Pi Durable host runtime
+
+WS CLI and Desktop builds for macOS arm64 and Linux x64 need the matching
+companion in `T3CODE_BUILD_PI_DURABLE_RUNTIME_DIR`. Prepare it from the same
+frozen checkout using
+[`scripts/build-pi-durable-runtime.ts`](../../scripts/build-pi-durable-runtime.ts).
+Use the regular Node binary and license from the Node release named in
+[`runtime/pin.json`](../../packages/provider-pi-durable/runtime/pin.json).
+Authenticate the Node release checksum file and verify the downloaded tarball
+before extraction. Record the extracted `bin/node` SHA-256 and pass it as
+`--node-sha256`. The helper build uses only local, frozen dependencies and the
+supplied files. Linux x64 also requires `--linux-libatomic-dir` from the recipe
+above and `patchelf` to set the helper's own RUNPATH.
+
+On macOS, sign the companion first with
+`node scripts/ws-sign-macos-app.ts runtime --runtime-dir <runtime> --identity <identity> --keychain <keychain>`.
+This seals the manifest after signing the Node executable and native assets.
+Keep that directory unchanged while building the CLI executable, CLI archive
+and Desktop artifact. The server embeds the resulting manifest digest, the CLI
+archive carries the companion beside `t3`, and Desktop carries it under
+`Resources/pi-durable` outside asar. Sign the enclosing app after packaging.
+The app signer verifies the companion again against the digest embedded in the
+backend.
+
+Pass the recorded digest to the native CLI gate as
+`--pi-durable-sha256`. The native Desktop payload gate runs the same
+[offline staged-host smoke](../../apps/server/src/provider/testFixtures/piDurableRuntime.smoke.ts).
+Run it again against the delivered CLI and app resources to check executable
+permissions, image worker/WASM lookup after source removal, and the staged
+native signatures or Linux library resolution.
+
 ## Private distribution
 
 Artifact publication and automatic updater activation are separate. Private GitHub release URLs require authentication; a release page is not a generic Electron update feed. Keep credentials out of source, artifacts, manifests, and logs. Never route WS installations to the public upstream feed by default.
