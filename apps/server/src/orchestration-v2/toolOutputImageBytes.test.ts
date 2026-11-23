@@ -24,6 +24,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import {
+  stripProviderMediaText,
   stripProviderSessionImageBytes,
   stripUnservedProviderTurnItemImageBytes,
 } from "./toolOutputImageBytes.ts";
@@ -250,6 +251,57 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
       output: "Result: [image omitted] (captured)",
     });
     expect(stripUnservedProviderTurnItemImageBytes(item)).not.toHaveProperty("input.image.data");
+  });
+
+  it.each([
+    [
+      "JSON-escaped newline prefix",
+      '{"stdout":"line1\\ndata:image/png;base64,RVNDQVBF=="}',
+      '{"stdout":"line1\\n[image omitted]"}',
+    ],
+    [
+      "escaped tab prefix",
+      "prefix\\tdata:image/png;base64,VEFCQ0FOQVJZ==",
+      "prefix\\t[image omitted]",
+    ],
+    [
+      "escaped carriage-return prefix",
+      "prefix\\rdata:image/png;base64,Q0FSUklBR0U==",
+      "prefix\\r[image omitted]",
+    ],
+    [
+      "escaped unicode newline prefix",
+      "prefix\\u000adata:image/png;base64,VU5JQ09ERQ==",
+      "prefix\\u000a[image omitted]",
+    ],
+    [
+      "unencoded inline SVG data URL",
+      'img=data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg"><rect/></svg>',
+      "img=[image omitted]",
+    ],
+    [
+      "unencoded SVG data URL with charset and trailing text",
+      "before data:image/svg+xml;utf8,<svg><circle/></svg> after",
+      "before [image omitted] after",
+    ],
+    [
+      "multi-line unencoded SVG data URL with XML preamble",
+      'img=data:image/svg+xml,<?xml version="1.0"?>\n<svg xmlns="http://www.w3.org/2000/svg">\n  <rect/>\n</svg> done',
+      "img=[image omitted] done",
+    ],
+    [
+      "truncated unencoded SVG data URL",
+      'err: data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg"><rect',
+      "err: [image omitted]",
+    ],
+    ["shortest data URL stays within length", "data:image/a,b", "[image]"],
+    [
+      "non-boundary identifier prefix stays intact",
+      "metadata:image/png;base64,S0VFUA==",
+      "metadata:image/png;base64,S0VFUA==",
+    ],
+  ])("handles %s in stripProviderMediaText", (_label, input, expected) => {
+    expect(stripProviderMediaText(input)).toBe(expected);
   });
 
   it("drops typed byte arrays and raw SVG bodies with their media metadata intact", () => {
