@@ -66,10 +66,7 @@ export function isWithinResolvedRoot(
   };
   const candidateParts = components(candidate.path);
   const rootParts = components(root.path);
-  const existing = Math.min(
-    candidateParts.length - candidate.missing,
-    rootParts.length - root.missing,
-  );
+  const existing = candidateParts.length - candidate.missing;
   return rootParts.every((part, index) => {
     const actual = candidateParts[index];
     if (actual === undefined) return false;
