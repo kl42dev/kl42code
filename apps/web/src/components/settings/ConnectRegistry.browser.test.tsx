@@ -29,7 +29,7 @@ import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as HttpApiClient from "effect/http-api/HttpApiClient";
 import { Atom, AtomRegistry } from "effect/reactivity";
 import { vi } from "vite-plus/test";
-import { page } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 
 import { render } from "../../../test/render";
 
@@ -674,4 +674,41 @@ it.effect("disambiguates teams that share the same name with a short stable id s
       });
     }),
   ),
+);
+
+it.effect(
+  "keeps keyboard focus on the ProjectRegistry space picker while resetting form inputs on scope switch",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        using harness = yield* setupHarness([alphaTeam, betaTeam]);
+        yield* Effect.promise(async () => {
+          await using screen = await render(
+            <RegistryContext.Provider value={harness.registry}>
+              <ProjectRegistry
+                environmentId={envId}
+                projectId={ProjectId.make("unlinked-local")}
+                connected
+                savedEntries={[]}
+                inspected={null}
+              />
+            </RegistryContext.Provider>,
+          );
+
+          const nameInput = screen.getByRole("textbox", { name: "Project name" });
+          await expect.element(nameInput).toBeVisible();
+          await userEvent.type(nameInput, "Draft Name");
+          await expect.element(nameInput).toHaveValue("Draft Name");
+
+          const picker = screen.getByRole("combobox", { name: "Library space" });
+          (picker.element() as HTMLElement).focus();
+          await userEvent.keyboard("{Enter}");
+          await userEvent.keyboard("{ArrowDown}{Enter}");
+
+          await expect.element(picker).toHaveTextContent("Team: Alpha · Team admin");
+          await expect.element(nameInput).toHaveValue("");
+          expect(document.activeElement).toBe(picker.element());
+        });
+      }),
+    ),
 );

@@ -37,33 +37,10 @@ interface ProjectRegistryProps {
 }
 
 export function ProjectRegistry(props: ProjectRegistryProps) {
-  const [workflow, state] = useConnectRegistryWorkflow();
-  return (
-    <ProjectRegistryForm key={state.scopeVersion} {...props} workflow={workflow} state={state} />
-  );
-}
-
-function ProjectRegistryForm(
-  props: ProjectRegistryProps & {
-    readonly workflow: ConnectRegistryWorkflow;
-    readonly state: ConnectRegistryState;
-  },
-) {
   const gt = useGT();
-  const { workflow, state } = props;
+  const [workflow, state] = useConnectRegistryWorkflow();
   const { scopeVersion } = state;
   const spaceText = useRegistrySpaceText()(describeConnectRegistrySpace(state));
-  const adminReason = useTeamAdminReason();
-  const manageReason = state.canManage ? undefined : adminReason(state);
-  const manageDisabled = state.busy || !state.canManage;
-  const [name, setName] = useState("");
-  const [git, setGit] = useState(EMPTY_GIT);
-  const [kind, setKind] = useState<ConnectRegistryPlacementKind>("checkout");
-  const ready = state.availability.status === "ready";
-  const linked = state.projects
-    ? findRegistryPlacement(state.projects.items, props.environmentId, props.projectId)
-    : null;
-  const placement = { environmentId: props.environmentId, localProjectId: props.projectId };
   return (
     <div className="min-w-0 space-y-3 border-t border-border pt-3">
       <p className="text-sm font-medium">{spaceText.projectSectionHeading}</p>
@@ -80,6 +57,40 @@ function ProjectRegistryForm(
       />
       <RegistryManagementNotice state={state} />
       <RegistryRemovalConfirm state={state} workflow={workflow} />
+      <ProjectRegistryForm
+        key={scopeVersion}
+        {...props}
+        workflow={workflow}
+        state={state}
+        spaceText={spaceText}
+      />
+    </div>
+  );
+}
+
+function ProjectRegistryForm(
+  props: ProjectRegistryProps & {
+    readonly workflow: ConnectRegistryWorkflow;
+    readonly state: ConnectRegistryState;
+    readonly spaceText: ReturnType<ReturnType<typeof useRegistrySpaceText>>;
+  },
+) {
+  const gt = useGT();
+  const { workflow, state, spaceText } = props;
+  const { scopeVersion } = state;
+  const adminReason = useTeamAdminReason();
+  const manageReason = state.canManage ? undefined : adminReason(state);
+  const manageDisabled = state.busy || !state.canManage;
+  const [name, setName] = useState("");
+  const [git, setGit] = useState(EMPTY_GIT);
+  const [kind, setKind] = useState<ConnectRegistryPlacementKind>("checkout");
+  const ready = state.availability.status === "ready";
+  const linked = state.projects
+    ? findRegistryPlacement(state.projects.items, props.environmentId, props.projectId)
+    : null;
+  const placement = { environmentId: props.environmentId, localProjectId: props.projectId };
+  return (
+    <>
       {ready && state.projects && linked ? (
         <div className="min-w-0 space-y-3">
           <p className="break-all text-sm">
@@ -237,7 +248,7 @@ function ProjectRegistryForm(
           </div>
         </div>
       ) : null}
-    </div>
+    </>
   );
 }
 
