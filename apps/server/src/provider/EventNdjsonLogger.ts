@@ -1011,21 +1011,108 @@ function sanitizeUnknownValue(
   if (omittedField) {
     const resolvedMime = detectedMime ?? urlMime;
     if (opaquePayload && resolvedMime === undefined && !imageGenerationRecord) {
+      budget.remainingCharacters -= 64;
+      if (budget.remainingCharacters < 0) {
+        budget.exceeded = true;
+      }
       return OPAQUE_OMITTED_MEDIA;
     }
+    const hadOmittedMedia = Object.hasOwn(out, "omittedMedia");
     out.omittedMedia = true;
+    if (!hadOmittedMedia) {
+      budget.remainingCharacters -= "omittedMedia".length;
+    }
     if (resolvedMime !== undefined) {
+      const hadMimeType = Object.hasOwn(out, "mimeType");
       out.mimeType = resolvedMime;
+      if (!hadMimeType) {
+        budget.remainingCharacters -= "mimeType".length + resolvedMime.length;
+      }
     }
     if (!opaquePayload && approxBytes !== undefined) {
+      const hadApproxBytes = Object.hasOwn(out, "approxBytes");
       out.approxBytes = approxBytes;
+      if (!hadApproxBytes) {
+        budget.remainingCharacters -= "approxBytes".length;
+      }
     }
-    budget.remainingCharacters -= 48;
-    if (budget.remainingCharacters < 0) {
+    const addedFields = Object.keys(out).length - keys.length;
+    if (addedFields > 0) {
+      budget.remainingFields -= addedFields;
+    }
+    if (budget.remainingFields < 0 || budget.remainingCharacters < 0) {
       budget.exceeded = true;
     }
   }
   return out;
+}
+
+function hasRawImagePayload(record: Record<string, unknown>): boolean {
+  for (const key of IMAGE_PAYLOAD_KEYS) {
+    const entry = Reflect.get(record, key);
+    if (
+      (typeof entry === "string" && entry.length > 0) ||
+      ArrayBuffer.isView(entry) ||
+      entry instanceof ArrayBuffer ||
+      Array.isArray(entry)
+    ) {
+      return true;
+    }
+  }
+  if (isImageGenerationRecord(record)) {
+    const rawResult = Reflect.get(record, "result");
+    if (
+      (typeof rawResult === "string" && rawResult.length > 0) ||
+      ArrayBuffer.isView(rawResult) ||
+      rawResult instanceof ArrayBuffer ||
+      Array.isArray(rawResult)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function extractValidatedOmittedMedia(
+  record: Record<string, unknown>,
+  seen: WeakSet<object> = new WeakSet<object>(),
+  sourceDepth = 0,
+): OmittedMediaMetadata | null {
+  if (seen.has(record) || sourceDepth > MAX_IMAGE_SOURCE_DEPTH) {
+    return null;
+  }
+  seen.add(record);
+  try {
+    if (hasRawImagePayload(record)) return null;
+    if (Reflect.get(record, "omittedMedia") === true) {
+      const mimeType = extractImageMimeType(record);
+      const rawApprox = Reflect.get(record, "approxBytes");
+      const approxBytes =
+        typeof rawApprox === "number" && Number.isFinite(rawApprox) && rawApprox >= 0
+          ? Math.floor(rawApprox)
+          : undefined;
+      return makeOmittedMedia(mimeType, approxBytes);
+    }
+    const source = Reflect.get(record, "source");
+    if (typeof source === "object" && source !== null && !Array.isArray(source)) {
+      const fromSource = extractValidatedOmittedMedia(
+        source as Record<string, unknown>,
+        seen,
+        sourceDepth + 1,
+      );
+      if (fromSource !== null) {
+        return makeOmittedMedia(
+          fromSource.mimeType ?? extractImageMimeType(record),
+          fromSource.approxBytes,
+        );
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    seen.delete(record);
+  }
 }
 
 function sanitizeStringForSummary(value: string): string | OmittedMediaMetadata {
@@ -1039,7 +1126,11 @@ function sanitizeStringForSummary(value: string): string | OmittedMediaMetadata 
   return sanitizeStringValue(value, budget, 0, 0);
 }
 
-function summarizeProviderEvent(event: unknown): unknown {
+function summarizeProviderEvent(
+  event: unknown,
+  options: { readonly allowRawMediaExtraction?: boolean } = {},
+): unknown {
+  const allowRawMediaExtraction = options.allowRawMediaExtraction ?? true;
   let remainingFields = 128;
   let remainingCharacters = 8 * 1024;
   const ancestors = new WeakSet<object>();
@@ -1064,7 +1155,9 @@ function summarizeProviderEvent(event: unknown): unknown {
     if (value === null || typeof value === "number" || typeof value === "boolean") return value;
     if (typeof value !== "object") return undefined;
     if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) {
-      return makeOmittedMedia(undefined, value.byteLength);
+      return allowRawMediaExtraction
+        ? makeOmittedMedia(undefined, value.byteLength)
+        : OPAQUE_OMITTED_MEDIA;
     }
     if (ancestors.has(value)) return { truncated: true };
 
@@ -1101,7 +1194,9 @@ function summarizeProviderEvent(event: unknown): unknown {
     const record = value as Record<string, unknown>;
     try {
       if (Reflect.get(record, "type") === "Buffer" && Array.isArray(Reflect.get(record, "data"))) {
-        return makeOmittedMedia(undefined, (Reflect.get(record, "data") as Array<unknown>).length);
+        return allowRawMediaExtraction
+          ? makeOmittedMedia(undefined, (Reflect.get(record, "data") as Array<unknown>).length)
+          : OPAQUE_OMITTED_MEDIA;
       }
       if (hasMalformedImageMime(record)) {
         return OPAQUE_OMITTED_MEDIA;
@@ -1114,7 +1209,10 @@ function summarizeProviderEvent(event: unknown): unknown {
           ArrayBuffer.isView(rawResult) ||
           rawResult instanceof ArrayBuffer ||
           Array.isArray(rawResult);
-        const approxBytes = hasRawResult ? extractPayloadApproxBytes(rawResult) : undefined;
+        const approxBytes =
+          hasRawResult && allowRawMediaExtraction
+            ? extractPayloadApproxBytes(rawResult)
+            : undefined;
         ancestors.add(value);
         try {
           for (const key of ["type", "id", "status", "savedPath"] as const) {
@@ -1137,7 +1235,7 @@ function summarizeProviderEvent(event: unknown): unknown {
           summary.omittedMedia = true;
           if (approxBytes !== undefined) {
             summary.approxBytes = approxBytes;
-          } else {
+          } else if (!hasRawResult) {
             const existingApprox = Reflect.get(record, "approxBytes");
             if (
               typeof existingApprox === "number" &&
@@ -1151,6 +1249,13 @@ function summarizeProviderEvent(event: unknown): unknown {
         return summary;
       }
       if (isTypedImageRecord(record, parentKey, inImageContext)) {
+        const validated = extractValidatedOmittedMedia(record);
+        if (validated !== null) {
+          return validated;
+        }
+        if (!allowRawMediaExtraction) {
+          return OPAQUE_OMITTED_MEDIA;
+        }
         const mimeType = extractImageMimeType(record);
         const extracted = extractTypedImageApproxBytes(record);
         if (extracted.opaque) {
@@ -1584,7 +1689,9 @@ export const makeEventNdjsonLogStore = Effect.fnUntraced(function* (
       if (payload === undefined) return;
       // Escaping can expand strings beyond their input size; summarize the already-sanitized value.
       if (Buffer.byteLength(payload) > MAX_RECORD_CHARACTERS) {
-        payload = yield* serializeEvent(summarizeProviderEvent(bounded));
+        payload = yield* serializeEvent(
+          summarizeProviderEvent(bounded, { allowRawMediaExtraction: false }),
+        );
         if (payload === undefined) return;
         if (Buffer.byteLength(payload) > MAX_RECORD_CHARACTERS) {
           payload = yield* serializeEvent({ truncated: true });
