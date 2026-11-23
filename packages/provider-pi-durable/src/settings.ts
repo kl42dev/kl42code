@@ -3,7 +3,6 @@ import { PiDurableModelConfig } from "@t3tools/contracts/piDurableHost";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
-/** @public */
 export const PiDurableSettings = Schema.Struct({
   enabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   fullAccessOptIn: Schema.optionalKey(Schema.Boolean),
@@ -13,5 +12,6 @@ export const PiDurableSettings = Schema.Struct({
       SecretReference,
       Schema.Struct({ environmentVariable: ProviderInstanceEnvironmentVariableName }),
     ]),
-  ),
+  ).annotateKey({ settingsSecret: true, settingsSecretReference: true }),
 });
+export type PiDurableSettings = typeof PiDurableSettings.Type;

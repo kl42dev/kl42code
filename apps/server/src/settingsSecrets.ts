@@ -21,6 +21,7 @@ import { kiroClient } from "@t3tools/provider-kiro/client";
 import { museClient } from "@t3tools/provider-muse/client";
 import { openCodeClient } from "@t3tools/provider-opencode/client";
 import { piClient } from "@t3tools/provider-pi/client";
+import { piDurableClient } from "@t3tools/provider-pi-durable/client";
 import {
   readSecretFieldValues,
   SOURCE_CONTROL_HOST_SECRET_FIELDS,
@@ -42,6 +43,7 @@ const providerSecretFields = new Map([
     museClient,
     openCodeClient,
     piClient,
+    piDurableClient,
     acpRegistryClient,
   ].map(
     (definition) =>
@@ -166,6 +168,17 @@ function mapSecretFieldGroups(
   const providerInstances = Object.fromEntries(
     Object.entries(settings.providerInstances).map(([instanceId, instance]) => {
       const config = instance.config;
+      const fields = providerSecretFields.get(instance.driver) ?? [];
+      const credential =
+        config !== null && typeof config === "object" && "credential" in config
+          ? config.credential
+          : undefined;
+      const selector =
+        instance.driver === "piDurable" &&
+        credential !== null &&
+        typeof credential === "object" &&
+        "environmentVariable" in credential &&
+        typeof credential.environmentVariable === "string";
       return [
         instanceId,
         {
@@ -174,7 +187,7 @@ function mapSecretFieldGroups(
             ? {
                 config: mapFields(
                   config as Record<string, unknown>,
-                  providerSecretFields.get(instance.driver) ?? [],
+                  selector ? fields.filter((field) => field !== "credential") : fields,
                   (field, serverHost) =>
                     `provider-config-${encode(instanceId)}-${encode(instance.driver)}-${encode(field)}` +
                     (serverHost === null ? "" : `-${encode(serverHost)}`),

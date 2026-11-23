@@ -126,7 +126,11 @@ it("requires operate permission for tool updates even alongside a read-only chec
 });
 
 describe("RPC scope middleware", () => {
-  const tested = [WS_METHODS.serverProbe, WS_METHODS.serverRetryResourceTelemetry] as const;
+  const tested = [
+    WS_METHODS.serverProbe,
+    WS_METHODS.serverRetryResourceTelemetry,
+    WS_METHODS.serverStopProviderHost,
+  ] as const;
   const group = WsRpcGroup.omit(
     ...[...WsRpcGroup.requests.keys()].filter(
       (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, (typeof tested)[number]> =>
@@ -150,6 +154,9 @@ describe("RPC scope middleware", () => {
             group.toLayerHandler(WS_METHODS.serverRetryResourceTelemetry, () =>
               Effect.sync(() => handled.push("retry")).pipe(Effect.andThen(Effect.never)),
             ),
+            group.toLayerHandler(WS_METHODS.serverStopProviderHost, () =>
+              Effect.die("unused Stop"),
+            ),
             RpcAuthorization.layer(scopes),
           ),
         ),
@@ -164,6 +171,41 @@ describe("RPC scope middleware", () => {
       });
       expect(handled).toEqual([]);
     }),
+  );
+  it.effect.each([
+    { scopes: [AuthProvidersManageScope], missing: AuthOrchestrationOperateScope },
+    { scopes: [AuthOrchestrationOperateScope], missing: AuthProvidersManageScope },
+    { scopes: [AuthProvidersManageScope, AuthOrchestrationOperateScope], missing: null },
+  ])(
+    "requires both provider management and thread operation for whole-host Stop ($missing)",
+    ({ scopes, missing }) =>
+      Effect.gen(function* () {
+        const host = { phase: "stopped" as const, activeCount: 0, parkedCount: 0 };
+        const client = yield* RpcTest.makeClient(group).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              group.toLayerHandler(WS_METHODS.serverProbe, () => Effect.succeed({})),
+              group.toLayerHandler(WS_METHODS.serverRetryResourceTelemetry, () =>
+                Effect.die("unused telemetry"),
+              ),
+              group.toLayerHandler(WS_METHODS.serverStopProviderHost, () =>
+                Effect.succeed({ host }),
+              ),
+              RpcAuthorization.layer(scopes),
+            ),
+          ),
+        );
+        const result = client[WS_METHODS.serverStopProviderHost]({
+          instanceId: ProviderInstanceId.make("piDurable_fixture"),
+          expectedEpoch: "94184713-3664-4f01-8889-a4576eb7acd1",
+        });
+        if (missing === null) expect(yield* result).toEqual({ host });
+        else
+          expect(yield* Effect.flip(result)).toMatchObject({
+            _tag: "EnvironmentAuthorizationError",
+            requiredPermission: missing,
+          });
+      }),
   );
 });
 

@@ -462,10 +462,21 @@ live(
         phase: "running",
         work: { active: 1, background: 1, parked: 1 },
       });
+      const running = Promise.withResolvers<void>();
+      const stopping = Promise.withResolvers<void>();
+      const frames: Array<string> = [];
+      const watchSignal = new AbortController();
+      const watching = other.watchStatus((status) => {
+        frames.push(status?.phase ?? "stopped");
+        if (status?.phase === "running") running.resolve();
+        if (status?.phase === "stopping") stopping.resolve();
+      }, watchSignal.signal);
+      await running.promise;
       await expect(
         other.startOrAttach({ ...start, runtime: nextRuntime }, test.launch),
       ).rejects.toMatchObject({ code: "replacement-blocked" });
       const result = await other.stop(existing.epoch);
+      await stopping.promise;
       expect(result).toMatchObject({
         state: "accepted",
         status: { phase: "stopping", controllerAttached: false },
@@ -484,6 +495,8 @@ live(
       });
       NodeFS.writeFileSync(NodePath.join(test.paths.baseDir, "finish-drain"), "", { mode: 0o600 });
       expect(await test.handles[0]?.exit).toMatchObject({ code: 0 });
+      await watching;
+      expect(frames).toEqual(["running", "stopping", "stopped"]);
       expect(NodeFS.existsSync(NodePath.join(test.paths.baseDir, "interrupted"))).toBe(true);
     }),
 );

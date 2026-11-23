@@ -7,7 +7,9 @@ import {
   PiDurableFeedFrame,
   PiDurableReady,
   PiDurableReply,
+  PiDurableStatusFrame,
   type PiDurableHello,
+  type PiDurableHostStatus,
   type PiDurableHostRecord,
   type PiDurableRequest,
   type PiDurableVersionOffer,
@@ -35,8 +37,34 @@ export async function connectHost(
   if (key === undefined || key.length !== 32) throw new HostError({ code: "auth-failed" });
 
   const listeners = new Set<(frame: PiDurableFeedFrame) => void>();
+  let publishStatus: ((status: PiDurableHostStatus | undefined) => void) | undefined;
+  const verifyStatus = (status: PiDurableHostStatus) => {
+    if (
+      status.instanceId !== record.instanceId ||
+      status.epoch !== record.epoch ||
+      !sameRuntimePin(status.runtime.pin, record.runtime.pin)
+    ) {
+      throw new HostError({ code: "identity-mismatch" });
+    }
+    return status;
+  };
   let feedAllowed = false;
   const peer = makeJsonlPeer(NodeNet.createConnection(paths.socket), (value) => {
+    if (
+      publishStatus !== undefined &&
+      typeof value === "object" &&
+      value !== null &&
+      "kind" in value &&
+      (value.kind === "status-changed" || value.kind === "status-ended")
+    ) {
+      const frame = decodeFrame(PiDurableStatusFrame, value);
+      if (frame.kind === "status-changed") publishStatus(verifyStatus(frame.status));
+      else {
+        if (frame.epoch !== record.epoch) throw new HostError({ code: "stale-epoch" });
+        publishStatus(undefined);
+      }
+      return true;
+    }
     if (
       !feedAllowed ||
       typeof value !== "object" ||
@@ -126,17 +154,31 @@ export async function connectHost(
       }
     }
 
-    async function status(deadline?: AbortSignal) {
-      const reply = await request({ kind: "status", id: NodeCrypto.randomUUID() }, deadline);
+    async function status(
+      deadline?: AbortSignal,
+      listener?: (status: PiDurableHostStatus | undefined) => void,
+    ) {
+      const subsequent: Array<PiDurableHostStatus | undefined> = [];
+      if (listener !== undefined)
+        publishStatus = (next) => {
+          subsequent.push(next);
+        };
+      const reply = await request(
+        {
+          kind: "status",
+          id: NodeCrypto.randomUUID(),
+          ...(listener === undefined ? {} : { subscribe: true }),
+        },
+        deadline,
+      );
       if (reply.kind !== "status-reply") throw new HostError({ code: "invalid-frame" });
-      if (
-        reply.status.instanceId !== record.instanceId ||
-        reply.status.epoch !== record.epoch ||
-        !sameRuntimePin(reply.status.runtime.pin, record.runtime.pin)
-      ) {
-        throw new HostError({ code: "identity-mismatch" });
+      const initial = verifyStatus(reply.status);
+      if (listener !== undefined) {
+        listener(initial);
+        for (const next of subsequent) listener(next);
+        publishStatus = listener;
       }
-      return reply.status;
+      return initial;
     }
 
     return {

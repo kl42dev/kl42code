@@ -107,11 +107,13 @@ function canonicalRoots(input: HostRootPaths): HostRootPaths {
   return { baseDir, stateDir };
 }
 
-export const hostSupported =
-  (HostProcess.Platform.defaultValue() === "darwin" &&
-    HostProcess.Architecture.defaultValue() === "arm64") ||
-  (HostProcess.Platform.defaultValue() === "linux" &&
-    HostProcess.Architecture.defaultValue() === "x64");
+export const supportsPiDurableHost = (platform: string, arch: string) =>
+  (platform === "darwin" && arch === "arm64") || (platform === "linux" && arch === "x64");
+
+export const hostSupported = supportsPiDurableHost(
+  HostProcess.Platform.defaultValue(),
+  HostProcess.Architecture.defaultValue(),
+);
 
 export function resolveHostPaths(input: HostRootPaths, instanceId: ProviderInstanceId) {
   if (!hostSupported) throw new HostError({ code: "unsupported-platform" });
@@ -285,6 +287,9 @@ export function readHostRecord(paths: HostPaths) {
   if (!checkControlPaths(paths)) return undefined;
   return readRecord(paths.record, paths);
 }
+
+export const hasHostRecord = (roots: HostRootPaths, instanceId: ProviderInstanceId) =>
+  readHostRecord(resolveHostPaths(roots, instanceId)) !== undefined;
 
 export function listHostInstances(input: HostRootPaths) {
   if (!hostSupported) return [];

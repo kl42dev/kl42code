@@ -22,6 +22,7 @@ import * as Stream from "effect/Stream";
 import * as ManagedProviders from "../policy/managedProviders.ts";
 import * as Settings from "../serverSettings.ts";
 import * as SecretResolver from "../secrets/SecretResolver.ts";
+import type { SecretResolver as SecretResolverService } from "@t3tools/secret-provider-core/server/SecretResolver";
 import { BUILT_IN_DRIVERS, type BuiltInDriversEnv } from "./builtInDrivers.ts";
 import * as ProviderInstanceRegistry from "./ProviderInstanceRegistry.ts";
 import * as ProviderInstanceRegistryMutator from "./ProviderInstanceRegistryMutator.ts";
@@ -32,6 +33,8 @@ import type * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import type * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
 import * as ServerConfig from "../config.ts";
 import type * as PortScanner from "../preview/PortScanner.ts";
+import * as PiDurableRuntimeAvailability from "./PiDurableRuntimeAvailability.ts";
+import * as ProcessRunner from "../processRunner.ts";
 
 type ProviderInstanceRegistryHydrationEnv =
   | Exclude<
@@ -39,6 +42,9 @@ type ProviderInstanceRegistryHydrationEnv =
       | ProviderOrchestrationAdapterInfrastructure.ProviderOrchestrationAdapterInfrastructure
       | AcpRegistrySupport.AcpRegistryCatalog
       | ProviderHost.ProviderHost
+      | PiDurableRuntimeAvailability.PiDurableRuntimeAvailability
+      | ProcessRunner.ProcessRunner
+      | SecretResolverService
     >
   | Settings.ServerSettingsService
   | BackgroundPolicy.BackgroundPolicy
@@ -72,7 +78,12 @@ export const deriveProviderInstanceConfigMap = (
       if (projectOverride.enabled !== true) continue;
       const instanceId = rawInstanceId as ProviderInstanceId;
       const existing = merged[instanceId];
-      if (existing === undefined || resolveProviderInstanceEnabled(existing)) continue;
+      if (
+        existing === undefined ||
+        existing.driver === "piDurable" ||
+        resolveProviderInstanceEnabled(existing)
+      )
+        continue;
       merged[instanceId] = {
         ...existing,
         enabled: true,
@@ -206,6 +217,8 @@ export const layer: Layer.Layer<
         ManagedProviders.disallowedDriverReason(serverSettings.managedPolicy, driver),
     }).pipe(
       Layer.provide(ProviderOrchestrationAdapterInfrastructure.layer),
+      Layer.provide(PiDurableRuntimeAvailability.layer),
+      Layer.provide(ProcessRunner.layer),
       Layer.provide(AcpRegistrySupport.layerFromHost),
       Layer.provide(providerHostLayer),
       Layer.provide(Layer.succeed(HostProcess.Environment, hostEnvironment)),

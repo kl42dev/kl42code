@@ -463,6 +463,7 @@ it.effect.each(["live feed", "history recovery", "owned child feed"] as const)(
         {},
         {
           coding: {
+            updatePolicy: () => Effect.void,
             prepareBinding: () => Effect.succeed(bindingExecution),
             withModelConfig: (_peer, _policy, use) =>
               use("65ec3842-90ca-4eea-9731-dff4d64a1b83", bindingExecution),

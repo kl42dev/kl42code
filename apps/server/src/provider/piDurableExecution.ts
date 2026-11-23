@@ -1,4 +1,4 @@
-import type { ProviderInstanceConfig } from "@t3tools/contracts";
+import { resolveProviderInstanceEnabled, type ProviderInstanceConfig } from "@t3tools/contracts";
 import type {
   PiDurableExecution,
   PiDurableExecutionPolicy,
@@ -30,9 +30,8 @@ export function piDurableExecutionPolicy(
     fullAccessOptIn:
       instance !== undefined &&
       isPiDurableDriver(instance.driver) &&
-      instance.enabled !== false &&
-      config?.enabled === true &&
-      config.fullAccessOptIn === true,
+      resolveProviderInstanceEnabled(instance) &&
+      config?.fullAccessOptIn === true,
   };
 }
 

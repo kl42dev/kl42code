@@ -71,6 +71,11 @@ import {
   ChatGptHandoffState,
 } from "./providerSetup.ts";
 import * as Schema from "effect/Schema";
+import {
+  StopProviderHostError,
+  StopProviderHostInput,
+  StopProviderHostResult,
+} from "./managedProviderHost.ts";
 import * as Rpc from "effect/rpc/Rpc";
 import * as RpcGroup from "effect/rpc/RpcGroup";
 import * as RpcMiddleware from "effect/rpc/RpcMiddleware";
@@ -634,6 +639,7 @@ export const WS_METHODS = {
   serverRefreshProviders: "server.refreshProviders",
   serverReadProviderInventory: "server.readProviderInventory",
   serverUpdateProvider: "server.updateProvider",
+  serverStopProviderHost: "server.stopProviderHost",
   serverUpdateServer: "server.updateServer",
   serverUpdateServerWithProgress: "server.updateServerWithProgress",
   serverCommitDesktopUpdate: "server.commitDesktopUpdate",
@@ -861,6 +867,12 @@ const WsServerUpdateProviderRpc = Rpc.make(WS_METHODS.serverUpdateProvider, {
   payload: ServerProviderUpdateInput,
   success: ServerProviderUpdatedPayload,
   error: Schema.Union([ServerProviderUpdateError, EnvironmentAuthorizationError]),
+});
+
+const WsServerStopProviderHostRpc = Rpc.make(WS_METHODS.serverStopProviderHost, {
+  payload: StopProviderHostInput,
+  success: StopProviderHostResult,
+  error: StopProviderHostError,
 });
 
 const ProviderSetupRpcError = Schema.Union([ProviderSetupError, EnvironmentAuthorizationError]);
@@ -2644,6 +2656,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsServerRefreshProvidersRpc,
   WsServerReadProviderInventoryRpc,
   WsServerUpdateProviderRpc,
+  WsServerStopProviderHostRpc,
   WsProviderConsumeResetCreditRpc,
   WsProviderAuthStartRpc,
   WsProviderAuthCompleteRpc,

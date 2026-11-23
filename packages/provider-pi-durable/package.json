@@ -21,12 +21,13 @@
     "test": "vp test run --config ../../vite.config.ts --dir ."
   },
   "dependencies": {
-    "@earendil-works/pi-durable": "1.6.0",
     "@t3tools/contracts": "workspace:*",
+    "@t3tools/provider-core": "workspace:*",
     "@t3tools/shared": "workspace:*",
     "effect": "catalog:"
   },
   "devDependencies": {
+    "@earendil-works/pi-durable": "1.6.0",
     "@effect/vitest": "catalog:",
     "@types/node": "catalog:",
     "vite-plus": "catalog:"

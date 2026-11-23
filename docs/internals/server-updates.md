@@ -104,6 +104,12 @@ stopped backends and replays the failure for the same token.
 
 ## Recovering interrupted threads
 
+The Pi Durable host owns its SQLite lease outside the server process. During D1 the server
+stops reachable hosts on clean shutdown, including update handoffs. After an unclean exit,
+the replacement server can read status and stop a host through management v1. It cannot
+adopt the host's in-flight work. Drain and stop any remaining hosts before downgrading to
+a server that predates their management protocol.
+
 Restart continuation is an environment-owned preference, on by default. A
 `settings.json` that fails to decode turns it off, since the file may hold an
 opt-out. The

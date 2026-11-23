@@ -1,4 +1,5 @@
 import { isWindowsCommandNotFound } from "@t3tools/provider-core/server/snapshotProbe";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -79,6 +80,23 @@ const runWith =
     );
 
 describe("runProcess", () => {
+  it.live("can pass an isolated environment to the subprocess", () =>
+    Effect.gen(function* () {
+      const runner = yield* ProcessRunner.ProcessRunner;
+      const command = yield* HostProcess.ExecutablePath;
+      const output = yield* runner.run({
+        command,
+        args: [
+          "-e",
+          'process.stdout.write(String(process.env.PATH === undefined && process.env.T3_PROCESS_RUNNER_FIXTURE === "present"))',
+        ],
+        env: { T3_PROCESS_RUNNER_FIXTURE: "present" },
+        extendEnv: false,
+      });
+      expect(output.stdout).toBe("true");
+    }).pipe(Effect.provide(ProcessRunner.layer), Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("resolves and escapes Windows command shims before spawning", () => {
     const spawner = makeSpawner((command) =>
       Effect.sync(() => {

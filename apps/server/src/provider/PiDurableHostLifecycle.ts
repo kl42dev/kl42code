@@ -1,10 +1,11 @@
 // @effect-diagnostics nodeBuiltinImport:off -- a detached native host cannot use the scoped spawner's kill finalizer.
 import * as NodeChildProcess from "node:child_process";
 
-import type { ProviderInstanceId } from "@t3tools/contracts";
+import type { ManagedProviderHost, ProviderInstanceId } from "@t3tools/contracts";
 import {
   PI_DURABLE_CONTROL_DIRECTORY,
   type PiDurableRuntime,
+  type PiDurableHostStatus,
   type PiDurableVersionOffer,
 } from "@t3tools/contracts/piDurableHost";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
@@ -13,6 +14,8 @@ import {
   isHostError,
   hostSupported,
   listHostInstances,
+  emptyManagedHost,
+  managedHostFromStatus,
   makeHostSupervisor,
   makePiDurableHostPeer,
   PI_DURABLE_CODING_OFFER,
@@ -27,9 +30,15 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
+import * as FiberMap from "effect/FiberMap";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as PubSub from "effect/PubSub";
+import * as Queue from "effect/Queue";
+import * as Ref from "effect/Ref";
+import * as Stream from "effect/Stream";
 
 import { SERVICE_LAUNCHER_CONTEXT_ENV, SERVICE_UNIT_ENV } from "../cloud/serviceProtocol.ts";
 import type { ShutdownDisposition } from "../cloud/updateHandoff.ts";
@@ -68,6 +77,9 @@ export class PiDurableHostLifecycle extends Context.Service<
       instanceId: ProviderInstanceId,
       epoch: string,
     ) => Effect.Effect<Awaited<ReturnType<Supervisor["stop"]>>, HostError>;
+    readonly discover: Effect.Effect<void>;
+    readonly hosts: Effect.Effect<ReadonlyMap<ProviderInstanceId, ManagedProviderHost>>;
+    readonly changes: Stream.Stream<void>;
     readonly shutdown: (intent: Effect.Effect<ShutdownDisposition>) => Effect.Effect<void>;
   }
 >()("t3/provider/PiDurableHostLifecycle") {}
@@ -119,6 +131,9 @@ const make = Effect.gen(function* () {
   const ownedEpochs = new Map<ProviderInstanceId, string>();
   const nativePeerLocks = yield* KeyedLock.make<ProviderInstanceId>();
   const supervisors = new Map<ProviderInstanceId, Supervisor>();
+  const monitors = yield* FiberMap.make<ProviderInstanceId, void>();
+  const hosts = yield* Ref.make<ReadonlyMap<ProviderInstanceId, ManagedProviderHost>>(new Map());
+  const changes = yield* Effect.acquireRelease(PubSub.unbounded<void>(), PubSub.shutdown);
   let closing = false;
   function supervisor(instanceId: ProviderInstanceId) {
     const current = supervisors.get(instanceId);
@@ -127,6 +142,86 @@ const make = Effect.gen(function* () {
     supervisors.set(instanceId, created);
     return created;
   }
+
+  const publishHost = Effect.fn("PiDurableHostLifecycle.publishHost")(function* (
+    instanceId: ProviderInstanceId,
+    host: ManagedProviderHost,
+  ) {
+    const changed = yield* Ref.modify(hosts, (current) => {
+      if (Equal.equals(current.get(instanceId), host)) return [false, current];
+      return [true, new Map(current).set(instanceId, host)];
+    });
+    if (changed) yield* PubSub.publish(changes, undefined);
+  });
+
+  const monitor = (instanceId: ProviderInstanceId, replace: boolean) =>
+    FiberMap.run(
+      monitors,
+      instanceId,
+      Stream.callback<PiDurableHostStatus | undefined, HostError>((queue) =>
+        Effect.tryPromise({
+          try: (signal) =>
+            supervisor(instanceId).watchStatus((next) => {
+              Queue.offerUnsafe(queue, next);
+            }, signal),
+          catch: (cause) => (isHostError(cause) ? cause : new HostError({ code: "unreachable" })),
+        }).pipe(
+          Effect.matchEffect({
+            onSuccess: () => Queue.end(queue),
+            onFailure: (cause) => Queue.fail(queue, cause),
+          }),
+        ),
+      ).pipe(
+        Stream.runForEach((next) => {
+          if (next === undefined) return publishHost(instanceId, emptyManagedHost());
+          const host = managedHostFromStatus(next);
+          const needsRecovery =
+            host.phase === "running" && ownedEpochs.get(instanceId) !== next.epoch;
+          return publishHost(
+            instanceId,
+            needsRecovery
+              ? { ...host, phase: "recovery-required", reason: "resume-required" }
+              : host,
+          );
+        }),
+        Effect.catch((error) =>
+          Ref.get(hosts).pipe(
+            Effect.flatMap((current) => {
+              const previous = current.get(instanceId);
+              const reason =
+                error.code === "unsafe-path" ||
+                error.code === "unsupported-filesystem" ||
+                error.code === "socket-path-too-long" ||
+                error.code === "unsupported-platform"
+                  ? error.code
+                  : "host-unreachable";
+              return publishHost(
+                instanceId,
+                previous?.epoch === undefined
+                  ? emptyManagedHost(reason)
+                  : { ...previous, phase: "recovery-required", reason },
+              );
+            }),
+          ),
+        ),
+      ),
+      { onlyIfMissing: !replace },
+    ).pipe(Effect.asVoid);
+
+  const discover = Effect.fn("PiDurableHostLifecycle.discover")(function* () {
+    if (
+      !hostSupported ||
+      !(yield* fs
+        .exists(path.join(paths.stateDir, PI_DURABLE_CONTROL_DIRECTORY))
+        .pipe(Effect.orElseSucceed(() => false)))
+    )
+      return;
+    const ids = yield* Effect.try({
+      try: () => listHostInstances(paths),
+      catch: () => new HostError({ code: "unreachable" }),
+    }).pipe(Effect.orElseSucceed(() => []));
+    yield* Effect.forEach(ids, (id) => monitor(id, false), { discard: true });
+  });
 
   const launchHost = Effect.fn("PiDurableHostLifecycle.launchHost")(function* (
     staged: StagedRuntime,
@@ -249,6 +344,7 @@ const make = Effect.gen(function* () {
         controllers.delete(controller);
         if (nativePeers.get(instanceId)?.peer === peer) nativePeers.delete(instanceId);
       });
+      yield* monitor(instanceId, true);
       return peer;
     },
     (operation, input) => nativePeerLocks.withLock(input.instanceId, operation),
@@ -261,13 +357,16 @@ const make = Effect.gen(function* () {
     }),
   );
 
-  const stop = Effect.fn("PiDurableHostLifecycle.stop")(
-    (instanceId: ProviderInstanceId, epoch: string) =>
-      Effect.tryPromise({
-        try: () => supervisor(instanceId).stop(epoch),
-        catch: (cause) => (isHostError(cause) ? cause : new HostError({ code: "unreachable" })),
-      }),
-  );
+  const stop = Effect.fn("PiDurableHostLifecycle.stop")(function* (
+    instanceId: ProviderInstanceId,
+    epoch: string,
+  ) {
+    yield* monitor(instanceId, false);
+    return yield* Effect.tryPromise({
+      try: () => supervisor(instanceId).stop(epoch),
+      catch: (cause) => (isHostError(cause) ? cause : new HostError({ code: "unreachable" })),
+    });
+  });
 
   const shutdown: PiDurableHostLifecycle["Service"]["shutdown"] = Effect.fn(
     "PiDurableHostLifecycle.shutdown",
@@ -314,7 +413,16 @@ const make = Effect.gen(function* () {
   );
 
   yield* Effect.addFinalizer(() => shutdown(Effect.succeed("detach")));
-  return PiDurableHostLifecycle.of({ startOrAttach, connectNative, status, stop, shutdown });
+  return PiDurableHostLifecycle.of({
+    startOrAttach,
+    connectNative,
+    status,
+    stop,
+    shutdown,
+    discover: discover(),
+    hosts: Ref.get(hosts),
+    changes: Stream.fromPubSub(changes),
+  });
 });
 
 export const layer = Layer.effect(PiDurableHostLifecycle, make);

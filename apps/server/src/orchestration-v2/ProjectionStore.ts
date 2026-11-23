@@ -858,6 +858,9 @@ export interface ProjectionStoreV2Shape {
   readonly getHeldQueuedRuns: (
     threadId: ThreadId,
   ) => Effect.Effect<ReadonlyArray<OrchestrationV2Run>, ProjectionStoreV2Error>;
+  readonly getProviderQueueThreadIds: (
+    instanceId: ProviderInstanceId,
+  ) => Effect.Effect<ReadonlyArray<ThreadId>, ProjectionStoreV2Error>;
   readonly getRecoveryThreadIds: (
     kind: ProjectionRecoveryKind,
     projects?: {
@@ -5123,6 +5126,29 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           (value): value is number => value != null,
         );
         return wakes.length === 0 ? null : Math.round(Math.min(...wakes));
+      },
+      Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
+    );
+
+    const getProviderQueueThreadIds = Effect.fn("ProjectionStore.getProviderQueueThreadIds")(
+      function* (instanceId: ProviderInstanceId) {
+        const rows = yield* sql<{ readonly thread_id: string }>`
+          SELECT DISTINCT queued.thread_id
+          FROM orchestration_v2_projection_runs AS queued
+          JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = queued.thread_id
+          WHERE queued.status = 'queued'
+            AND thread.deleted_at IS NULL AND thread.archived_at IS NULL
+            AND (queued.provider_instance_id = ${instanceId}
+              OR thread.provider_instance_id = ${instanceId}
+              OR EXISTS (
+                SELECT 1 FROM orchestration_v2_projection_runs AS active
+                WHERE active.thread_id = queued.thread_id
+                  AND active.provider_instance_id = ${instanceId}
+                  AND active.status IN ('starting', 'running', 'waiting')
+              ))
+          ORDER BY queued.thread_id
+        `;
+        return rows.map(({ thread_id }) => ThreadId.make(thread_id));
       },
       Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
     );
@@ -10003,6 +10029,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getLimitRecoveryCandidates: readOnReader(getLimitRecoveryCandidates),
       getLimitRecoveryWakeAt: readOnReader(getLimitRecoveryWakeAt),
       getRecoveryThreadIds: readOnReader(getRecoveryThreadIds),
+      getProviderQueueThreadIds: readOnReader(getProviderQueueThreadIds),
       getUnreadableThreadIds: readOnReader(getUnreadableThreadIds),
       getThreadSnapshot: readOnReader(getThreadSnapshot),
       getThreadSnapshotWindow: readOnReader(getThreadSnapshotWindow),
