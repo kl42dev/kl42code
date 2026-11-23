@@ -353,19 +353,49 @@ it.layer(NodeServices.layer)("EventNdjsonLogger", (it) => {
               output: "\u0000".repeat(20_000),
             },
           };
+          const cyclicImage: Record<string, unknown> = {
+            type: "image",
+            mimeType: "image/png",
+          };
+          cyclicImage.source = cyclicImage;
+          const cyclicRecord = {
+            method: "tool/result",
+            params: {
+              message: "keep failure context",
+              result: cyclicImage,
+              error: { code: "cyclic_source" },
+            },
+          };
+          const overflowToJsonCanary = "iVBORw0KGgoOVERFLOWTOJSON==";
+          const overflowToJson = {
+            method: "tool/result",
+            params: {
+              message: "overflow serializer context",
+              result: {
+                toJSON() {
+                  return { type: "image", mimeType: "image/png", data: overflowToJsonCanary };
+                },
+              },
+              error: { code: "overflow_tojson" },
+            },
+            output: "x".repeat(128 * 1_024),
+          };
           yield* logger.write(failure, threadId);
           yield* logger.write(escaped, threadId);
+          yield* logger.write(cyclicRecord, threadId);
+          yield* logger.write(overflowToJson, threadId);
           yield* store.close();
 
           const contents = NodeFS.readFileSync(ownedLogPath(basePath, "large-error"), "utf8");
           assert.notInclude(contents, oversizedCanary);
           assert.notInclude(contents, escapedCanary);
+          assert.notInclude(contents, overflowToJsonCanary);
           const records = contents
             .trim()
             .split("\n")
             .map((line) => decodeUnknownJson(parseLogLine(line).payload));
           assert.isBelow(Buffer.byteLength(contents), 64 * 1_024);
-          assert.equal(records.length, 2);
+          assert.equal(records.length, 4);
           assert.propertyVal(records[0], "method", "error");
           assert.nestedPropertyVal(records[0], "params.threadId", "native-thread");
           assert.nestedPropertyVal(records[0], "params.turnId", "native-turn");
@@ -397,6 +427,19 @@ it.layer(NodeServices.layer)("EventNdjsonLogger", (it) => {
               }
             ).params?.message?.approxBytes,
           );
+          assert.propertyVal(records[2], "method", "tool/result");
+          assert.propertyVal(records[2], "truncated", true);
+          assert.nestedPropertyVal(records[2], "params.message", "keep failure context");
+          assert.nestedPropertyVal(records[2], "params.error.code", "cyclic_source");
+          assert.deepEqual((records[2] as { params?: { result?: unknown } }).params?.result, {
+            omittedMedia: true,
+          });
+          assert.deepEqual(boundProviderEventForLogging(records[2]), records[2]);
+          assert.propertyVal(records[3], "method", "tool/result");
+          assert.nestedPropertyVal(records[3], "params.message", "overflow serializer context");
+          assert.nestedPropertyVal(records[3], "params.error.code", "overflow_tojson");
+          assert.nestedPropertyVal(records[3], "params.result.omittedMedia", true);
+          assert.nestedPropertyVal(records[3], "params.result.mimeType", "image/png");
         } finally {
           NodeFS.rmSync(tempDir, { recursive: true, force: true });
         }
