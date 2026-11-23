@@ -13,7 +13,7 @@ import { V1_OFFER } from "../protocol/management.ts";
 import * as PeerProtocol from "../protocol/peer.ts";
 import { connectHost } from "./hostClient.ts";
 
-for (const variant of ["malformed", "wrong ID"] as const) {
+for (const variant of ["malformed", "wrong ID", "wrong session method"] as const) {
   it.live.skipIf(!hostSupported)(`closes the client socket after a ${variant} reply`, () =>
     Effect.promise(async () => {
       using temp = NodeFS.mkdtempDisposableSync(NodePath.join(NodeFS.realpathSync("/tmp"), "pd-"));
@@ -40,7 +40,10 @@ for (const variant of ["malformed", "wrong ID"] as const) {
           ...peer,
           send(value, flushed) {
             if (typeof value === "object" && value !== null && "kind" in value) {
-              if (value.kind === "status") caller = socket;
+              if (value.kind === "status" || value.kind === "session") caller = socket;
+              if (variant === "wrong session method" && value.kind === "error") {
+                value = { kind: "session-reply", id: value.id, result: { method: "release" } };
+              }
               if (value.kind === "status-reply") {
                 value =
                   variant === "wrong ID"
@@ -56,9 +59,22 @@ for (const variant of ["malformed", "wrong ID"] as const) {
       try {
         const client = await connectHost(paths, host.record, V1_OFFER);
         try {
-          await expect(client.request({ kind: "status", id: "request" })).rejects.toMatchObject({
-            code: "invalid-frame",
-          });
+          const reply =
+            variant === "wrong session method"
+              ? client.request({
+                  kind: "session",
+                  id: "request",
+                  generation: 1,
+                  method: "inspect",
+                  body: {
+                    binding: {
+                      storageId: "36dd99e0-2048-4cc7-92f9-5d6ae8fb7cdb",
+                      conversationId: 1,
+                    },
+                  },
+                })
+              : client.request({ kind: "status", id: "request" });
+          await expect(reply).rejects.toMatchObject({ code: "invalid-frame" });
           expect(caller?.destroyed).toBe(true);
         } finally {
           client.close();
