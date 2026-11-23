@@ -324,6 +324,26 @@ describe("messages frontend", () => {
       },
       expected: { code: "invalid-input" } satisfies GatewayFailure,
     },
+    {
+      name: "null stream flag",
+      body: {
+        model: "glm-5.3",
+        max_tokens: 64,
+        stream: null,
+        messages: [{ role: "user", content: "hi" }],
+      },
+      expected: { code: "invalid-input" } satisfies GatewayFailure,
+    },
+    {
+      name: "non-boolean stream flag",
+      body: {
+        model: "glm-5.3",
+        max_tokens: 64,
+        stream: "true",
+        messages: [{ role: "user", content: "hi" }],
+      },
+      expected: { code: "invalid-input" } satisfies GatewayFailure,
+    },
   ])("refuses $name with a typed failure", ({ body, expected }) => {
     const result = parseMessagesRequest("glm", body);
     expect(Result.isFailure(result) && result.failure).toEqual(expected);

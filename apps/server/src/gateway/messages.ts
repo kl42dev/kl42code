@@ -318,9 +318,12 @@ export function parseMessagesRequest(
     return Result.fail({ code: "unsupported-input" });
   }
 
-  const stream = body.stream ?? false;
-  if (typeof stream !== "boolean") {
-    return Result.fail({ code: "invalid-input" });
+  let stream = false;
+  if (body.stream !== undefined) {
+    if (typeof body.stream !== "boolean") {
+      return Result.fail({ code: "invalid-input" });
+    }
+    stream = body.stream;
   }
 
   let stopSequences: readonly string[] | undefined;
