@@ -1208,6 +1208,7 @@ export function createTeamHostAdminController(input: {
   async function run(
     action: (screen: number) => Promise<void>,
     errorKey: "relayError" | "hostError" | "grantError" = "relayError",
+    authority: "team" | "installation" = "team",
   ) {
     if (mutating || !isSessionCurrent()) return;
     mutating = true;
@@ -1240,7 +1241,10 @@ export function createTeamHostAdminController(input: {
         errorKey === "hostError"
           ? undefined
           : state.multiTeamSupported
-            ? refreshTeamAccess(error)
+            ? authority === "installation" &&
+              readTeamHostRelayErrorCode(error) === "team_host_admin_required"
+              ? refuseInstallationAccess(error)
+              : refreshTeamAccess(error)
             : readTeamHostRelayErrorCode(error) === "team_host_admin_required"
               ? session.onInstallationAdminRefused?.()
               : undefined;
@@ -1532,96 +1536,100 @@ export function createTeamHostAdminController(input: {
     readHostApprovalProof: () =>
       hostLinkSecret?.proof ? Redacted.value(hostLinkSecret.proof) : null,
     begin: (originInput: string, profile: TeamHostAdminProfile) =>
-      run(async () => {
-        if (!isInstallationAdminNow()) {
-          throw new TeamHostAdminError({ reason: "permissionDenied" });
-        }
-        const { environmentId, enrollments, host: hostState } = state;
-        const team = state.multiTeamSupported ? selectedTeam() : null;
-        const expectedTeamId = state.multiTeamSupported ? (team?.id ?? null) : legacyTeamId;
-        const existing = currentEnrollment();
-        if (
-          environmentId === null ||
-          !enrollments ||
-          !hostState ||
-          hostState.enrollment ||
-          existing?.status === "active" ||
-          review ||
-          (state.multiTeamSupported && !team)
-        )
-          return;
-        const origins = parseTeamHostOrigins(originInput);
-        if (!origins) throw new TeamHostAdminError({ reason: "invalidOrigins" });
-        const { host, scope } = readHost(environmentId);
-        if (
-          !host.canApproveViewer ||
-          (profile === "trusted-operator" && !host.canApproveOperator)
-        ) {
-          throw new TeamHostAdminError({ reason: "permissionDenied" });
-        }
-        const current = await scope.run(() => host.status(scope.assertCurrent));
-        observeHost({ host, scope }, current);
-        if (current.enrollment) {
-          throw new TeamHostAdminError({ reason: "staleVersion" });
-        }
-        const expectedRevision = existing?.revision ?? 0;
-        const challenge = await scope.relay(
-          (headers) =>
-            state.multiTeamSupported && team && relay.beginScoped
-              ? relay.beginScoped(headers, team.id, environmentId, expectedRevision)
-              : relay.begin(headers, environmentId, expectedRevision),
-          relay.isUnauthorized,
-        );
-        const claims = await scope.run(() =>
-          Effect.runPromise(readTeamHostChallenge(challenge.challenge)),
-        );
-        if (
-          challenge.environmentId !== environmentId ||
-          challenge.relayIssuer !== relay.origin ||
-          challenge.teamId !== expectedTeamId ||
-          claims.teamId !== expectedTeamId ||
-          claims.environmentId !== environmentId ||
-          claims.enrollmentId !== challenge.enrollmentId ||
-          claims.sub !== session.accountId ||
-          claims.iss !== relay.origin ||
-          claims.aud !== teamHostEnvironmentAudience(environmentId)
-        ) {
-          throw new TeamHostAdminError({ reason: "reviewMismatch" });
-        }
-        const approval = { origins, profile };
-        const { hostKeyThumbprint } = current;
-        review = {
-          host,
-          scope,
-          challenge,
-          approval,
-          hostKeyThumbprint,
-          teamId: team?.id ?? null,
-        };
-        replaceEnrollment(
-          {
-            environmentId,
-            enrollmentId: challenge.enrollmentId,
-            revision: challenge.revision,
-            challengeExpiresAt: challenge.challengeExpiresAt,
-            status: "pending",
-            enrollment: null,
-          },
-          team,
-        );
-        update({
-          review: {
-            ...approval,
-            environmentId,
-            enrollmentId: challenge.enrollmentId,
-            relayIssuer: challenge.relayIssuer,
-            relayKeyThumbprint: challenge.relayKeyThumbprint,
-            challengeExpiresAt: challenge.challengeExpiresAt,
+      run(
+        async () => {
+          if (!isInstallationAdminNow()) {
+            throw new TeamHostAdminError({ reason: "permissionDenied" });
+          }
+          const { environmentId, enrollments, host: hostState } = state;
+          const team = state.multiTeamSupported ? selectedTeam() : null;
+          const expectedTeamId = state.multiTeamSupported ? (team?.id ?? null) : legacyTeamId;
+          const existing = currentEnrollment();
+          if (
+            environmentId === null ||
+            !enrollments ||
+            !hostState ||
+            hostState.enrollment ||
+            existing?.status === "active" ||
+            review ||
+            (state.multiTeamSupported && !team)
+          )
+            return;
+          const origins = parseTeamHostOrigins(originInput);
+          if (!origins) throw new TeamHostAdminError({ reason: "invalidOrigins" });
+          const { host, scope } = readHost(environmentId);
+          if (
+            !host.canApproveViewer ||
+            (profile === "trusted-operator" && !host.canApproveOperator)
+          ) {
+            throw new TeamHostAdminError({ reason: "permissionDenied" });
+          }
+          const current = await scope.run(() => host.status(scope.assertCurrent));
+          observeHost({ host, scope }, current);
+          if (current.enrollment) {
+            throw new TeamHostAdminError({ reason: "staleVersion" });
+          }
+          const expectedRevision = existing?.revision ?? 0;
+          const challenge = await scope.relay(
+            (headers) =>
+              state.multiTeamSupported && team && relay.beginScoped
+                ? relay.beginScoped(headers, team.id, environmentId, expectedRevision)
+                : relay.begin(headers, environmentId, expectedRevision),
+            relay.isUnauthorized,
+          );
+          const claims = await scope.run(() =>
+            Effect.runPromise(readTeamHostChallenge(challenge.challenge)),
+          );
+          if (
+            challenge.environmentId !== environmentId ||
+            challenge.relayIssuer !== relay.origin ||
+            challenge.teamId !== expectedTeamId ||
+            claims.teamId !== expectedTeamId ||
+            claims.environmentId !== environmentId ||
+            claims.enrollmentId !== challenge.enrollmentId ||
+            claims.sub !== session.accountId ||
+            claims.iss !== relay.origin ||
+            claims.aud !== teamHostEnvironmentAudience(environmentId)
+          ) {
+            throw new TeamHostAdminError({ reason: "reviewMismatch" });
+          }
+          const approval = { origins, profile };
+          const { hostKeyThumbprint } = current;
+          review = {
+            host,
+            scope,
+            challenge,
+            approval,
             hostKeyThumbprint,
-            hostAccepted: false,
-          },
-        });
-      }),
+            teamId: team?.id ?? null,
+          };
+          replaceEnrollment(
+            {
+              environmentId,
+              enrollmentId: challenge.enrollmentId,
+              revision: challenge.revision,
+              challengeExpiresAt: challenge.challengeExpiresAt,
+              status: "pending",
+              enrollment: null,
+            },
+            team,
+          );
+          update({
+            review: {
+              ...approval,
+              environmentId,
+              enrollmentId: challenge.enrollmentId,
+              relayIssuer: challenge.relayIssuer,
+              relayKeyThumbprint: challenge.relayKeyThumbprint,
+              challengeExpiresAt: challenge.challengeExpiresAt,
+              hostKeyThumbprint,
+              hostAccepted: false,
+            },
+          });
+        },
+        "relayError",
+        "installation",
+      ),
     accept: () =>
       run(async () => {
         const pending = currentReview();
@@ -1654,55 +1662,59 @@ export function createTeamHostAdminController(input: {
         });
       }, "hostError"),
     complete: (confirmedHostKeyThumbprint: string) =>
-      run(async (screen) => {
-        const pending = review;
-        if (!pending?.acceptance) return;
-        const { challenge, acceptance, approval, hostKeyThumbprint } = pending;
-        const { host, scope } = pending.host.isCurrent()
-          ? pending
-          : readHost(challenge.environmentId);
-        if (confirmedHostKeyThumbprint !== hostKeyThumbprint)
-          throw new TeamHostAdminError({ reason: "reviewMismatch" });
-        const current = await scope.run(() => host.status(scope.assertCurrent));
-        observeHost({ host, scope }, current);
-        if (
-          current.hostKeyThumbprint !== hostKeyThumbprint ||
-          !current.enrollment ||
-          !sameHostEnrollment(acceptance.enrollment, current.enrollment)
-        ) {
+      run(
+        async (screen) => {
+          const pending = review;
+          if (!pending?.acceptance) return;
+          const { challenge, acceptance, approval, hostKeyThumbprint } = pending;
+          const { host, scope } = pending.host.isCurrent()
+            ? pending
+            : readHost(challenge.environmentId);
+          if (confirmedHostKeyThumbprint !== hostKeyThumbprint)
+            throw new TeamHostAdminError({ reason: "reviewMismatch" });
+          const current = await scope.run(() => host.status(scope.assertCurrent));
+          observeHost({ host, scope }, current);
+          if (
+            current.hostKeyThumbprint !== hostKeyThumbprint ||
+            !current.enrollment ||
+            !sameHostEnrollment(acceptance.enrollment, current.enrollment)
+          ) {
+            expireReview();
+            throw new TeamHostAdminError({ reason: "staleVersion" });
+          }
+          const payload = {
+            expectedRevision: challenge.revision,
+            proof: acceptance.proof,
+            reviewedHostKeyThumbprint: current.hostKeyThumbprint,
+            reviewedOrigins: approval.origins,
+            reviewedProfile: approval.profile,
+          };
+          const enrollment = await scope.relay(
+            (headers) =>
+              state.multiTeamSupported && pending.teamId && relay.completeScoped
+                ? relay.completeScoped(headers, pending.teamId, challenge.enrollmentId, payload)
+                : relay.complete(headers, challenge.enrollmentId, payload),
+            relay.isUnauthorized,
+          );
+          replaceEnrollment(enrollment);
           expireReview();
-          throw new TeamHostAdminError({ reason: "staleVersion" });
-        }
-        const payload = {
-          expectedRevision: challenge.revision,
-          proof: acceptance.proof,
-          reviewedHostKeyThumbprint: current.hostKeyThumbprint,
-          reviewedOrigins: approval.origins,
-          reviewedProfile: approval.profile,
-        };
-        const enrollment = await scope.relay(
-          (headers) =>
-            state.multiTeamSupported && pending.teamId && relay.completeScoped
-              ? relay.completeScoped(headers, pending.teamId, challenge.enrollmentId, payload)
-              : relay.complete(headers, challenge.enrollmentId, payload),
-          relay.isUnauthorized,
-        );
-        replaceEnrollment(enrollment);
-        expireReview();
-        if (state.multiTeamSupported) {
-          const team = selectedTeam();
-          await Promise.all([
-            team ? loadScopedTeam(team, scopeEpoch) : Promise.resolve(),
-            isInstallationAdminNow() &&
-            !state.installationHostsDenied &&
-            relay.listInstallationHosts
-              ? loadInstallationHostsPage(scopeEpoch, screen)
-              : Promise.resolve(),
-          ]);
-        } else {
-          await loadGrants();
-        }
-      }),
+          if (state.multiTeamSupported) {
+            const team = selectedTeam();
+            await Promise.all([
+              team ? loadScopedTeam(team, scopeEpoch) : Promise.resolve(),
+              isInstallationAdminNow() &&
+              !state.installationHostsDenied &&
+              relay.listInstallationHosts
+                ? loadInstallationHostsPage(scopeEpoch, screen)
+                : Promise.resolve(),
+            ]);
+          } else {
+            await loadGrants();
+          }
+        },
+        "relayError",
+        "installation",
+      ),
     disable: (enrollmentId: string, revision: number) =>
       run(async (screen) => {
         if (state.multiTeamSupported && relay.disableGlobal) {

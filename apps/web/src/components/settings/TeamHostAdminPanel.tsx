@@ -287,7 +287,11 @@ export function TeamHostAdminPanel({
               {enrollments === null && teamLinks === null
                 ? gt("Relay status unknown")
                 : activeTeamLink
-                  ? gt("Linked to {team}", { team: activeTeam?.name ?? activeTeamLink.teamId })
+                  ? gt("Linked to {team}", {
+                      team: formatWsConnectTeamLabel(
+                        labelFor(activeTeam?.id ?? activeTeamLink.teamId, activeTeam?.name),
+                      ),
+                    })
                   : relay?.status === "active"
                     ? gt("Relay access active")
                     : relay?.status === "pending"

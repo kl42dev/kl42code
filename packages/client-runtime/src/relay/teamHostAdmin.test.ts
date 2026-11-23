@@ -1424,6 +1424,32 @@ describe("team host administration", () => {
     expect(controller.getSnapshot().review?.enrollmentId).toBe(enrollmentId);
   });
 
+  it("verifies the account when the relay refuses an enrollment start for a demoted administrator", async () => {
+    const { registry, session, relay: baseRelay, host } = setup();
+    const controller = createTeamHostAdminController({
+      registry,
+      session,
+      host: () => host,
+      relay: {
+        ...baseRelay,
+        capabilities: async () => ({ teamHostLinksV1: true }),
+        listMyTeams: async () => [
+          { id: teamId, name: "Alpha", archivedAt: null, legacyDefault: true, role: "admin" },
+        ],
+        listTeamDirectory: async () => ({ teamId, hosts: [], links: [] }),
+        listScopedEnrollments: async () => ({ teamId, enrollments: [] }),
+        beginScoped: async () => {
+          throw { code: "team_host_admin_required" };
+        },
+      },
+    });
+    await controller.refresh();
+    await controller.select(environmentId);
+    await controller.begin(origins.join("\n"), "viewer");
+    expect(registry.get(wsConnectAccountAtom).installationAdminRefused).toBe(true);
+    expect(controller.getSnapshot().relayError).toBe("permissionDenied");
+  });
+
   it("verifies the link challenge signature against the enrolled relay key before display and refuses stale review confirmation", async () => {
     const enrolledSigner = await makeEd25519TestSigner();
     const wrongSigner = await makeEd25519TestSigner();
