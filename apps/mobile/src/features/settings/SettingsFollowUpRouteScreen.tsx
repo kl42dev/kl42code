@@ -2,6 +2,7 @@ import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import {
   serverConfigOffersChat,
   serverSupportsOfferChatSetting,
+  unavailableSavedPrimaryChatEnvironment,
 } from "@t3tools/client-runtime/state/chat-mode";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import { AuthSettingsWriteScope, type EnvironmentId } from "@t3tools/contracts";
@@ -69,16 +70,10 @@ export function SettingsFollowUpRouteScreen() {
       ? chatEnvironments.resolution.primary.label
       : null;
   const resolution = chatEnvironments.resolution;
-  const unavailableSavedPrimary =
-    resolution.status === "primary-chat-disabled"
-      ? resolution
-      : resolution.status === "primary-offline" &&
-          resolution.isExplicit &&
-          !chatEnvironments.selectable.some(
-            (env) => env.environmentId === resolution.primary.environmentId,
-          )
-        ? resolution
-        : null;
+  const unavailableSavedPrimary = unavailableSavedPrimaryChatEnvironment(
+    resolution,
+    chatEnvironments.selectable,
+  );
 
   async function toggleOfferChat(environmentId: EnvironmentId, nextValue: boolean) {
     setSavingEnvironmentIds((current) => new Set(current).add(environmentId));

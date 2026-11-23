@@ -1,5 +1,6 @@
 import {
   chatDestinationUnavailableTitle,
+  unavailableSavedPrimaryChatEnvironment,
   type ChatEnvironmentCandidate,
   type PrimaryChatEnvironmentResolution,
 } from "@t3tools/client-runtime/state/chat-mode";
@@ -50,17 +51,10 @@ export function HomeChatHeader(props: {
           : props.resolution.status === "primary-unavailable"
             ? chatDestinationUnavailableTitle(props.resolution, messages)
             : gt("No chat host");
-  const resolution = props.resolution;
-  const unavailableSavedPrimary =
-    resolution.status === "primary-chat-disabled"
-      ? resolution.primary
-      : resolution.status === "primary-offline" &&
-          resolution.isExplicit &&
-          !props.selectableEnvironments.some(
-            (env) => env.environmentId === resolution.primary.environmentId,
-          )
-        ? resolution.primary
-        : null;
+  const unavailableSavedPrimary = unavailableSavedPrimaryChatEnvironment(
+    props.resolution,
+    props.selectableEnvironments,
+  );
 
   return (
     <View className="gap-2 px-5 pt-1 pb-2">
@@ -90,14 +84,14 @@ export function HomeChatHeader(props: {
                 ...(unavailableSavedPrimary
                   ? [
                       {
-                        id: JSON.stringify(unavailableSavedPrimary.environmentId),
+                        id: JSON.stringify(unavailableSavedPrimary.primary.environmentId),
                         title:
-                          props.resolution.status === "primary-chat-disabled"
+                          unavailableSavedPrimary.status === "primary-chat-disabled"
                             ? gt("{environment} (Offer Chat off)", {
-                                environment: unavailableSavedPrimary.label,
+                                environment: unavailableSavedPrimary.primary.label,
                               })
                             : gt("{environment} (offline)", {
-                                environment: unavailableSavedPrimary.label,
+                                environment: unavailableSavedPrimary.primary.label,
                               }),
                         state: "on" as const,
                       },

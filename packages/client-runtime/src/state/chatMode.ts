@@ -245,6 +245,26 @@ export function resolvePrimaryChatEnvironment<T extends ChatEnvironmentCandidate
   }
 }
 
+export function unavailableSavedPrimaryChatEnvironment<T extends ChatEnvironmentCandidate>(
+  resolution: PrimaryChatEnvironmentResolution<T>,
+  selectableEnvironments: readonly T[],
+): Extract<
+  PrimaryChatEnvironmentResolution<T>,
+  { status: "primary-offline" | "primary-chat-disabled" }
+> | null {
+  if (
+    !resolution.isExplicit ||
+    (resolution.status !== "primary-offline" && resolution.status !== "primary-chat-disabled")
+  ) {
+    return null;
+  }
+  return selectableEnvironments.some(
+    (environment) => environment.environmentId === resolution.primary.environmentId,
+  )
+    ? null
+    : resolution;
+}
+
 export function chatDestinationUnavailableTitle(
   resolution: Exclude<PrimaryChatEnvironmentResolution, { status: "ready" }>,
   resolve: MFunctionType = mFallback,

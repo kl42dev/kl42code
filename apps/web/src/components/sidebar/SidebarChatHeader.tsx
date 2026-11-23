@@ -1,4 +1,7 @@
-import { chatDestinationUnavailableTitle } from "@t3tools/client-runtime/state/chat-mode";
+import {
+  chatDestinationUnavailableTitle,
+  unavailableSavedPrimaryChatEnvironment,
+} from "@t3tools/client-runtime/state/chat-mode";
 import {
   resolveEnvironmentMachineKind,
   type EnvironmentId,
@@ -97,10 +100,10 @@ export function SidebarChatHeader({
     ? chatDestinationUnavailableTitle(primaryResolution, messages)
     : null;
   const noChatEnvironments = primaryResolution.status === "none";
-  const unavailableSavedPrimary =
-    primary !== null &&
-    primary.environmentId === configuredPrimaryChatEnvironmentId &&
-    !selectableEnvironments.some((env) => env.environmentId === primary.environmentId);
+  const unavailableSavedPrimary = unavailableSavedPrimaryChatEnvironment(
+    primaryResolution,
+    selectableEnvironments,
+  );
   const selectedMenuValue =
     configuredPrimaryChatEnvironmentId !== null &&
     (selectableEnvironments.some(

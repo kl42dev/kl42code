@@ -1,6 +1,7 @@
 import {
   serverConfigOffersChat,
   serverSupportsOfferChatSetting,
+  unavailableSavedPrimaryChatEnvironment,
 } from "@t3tools/client-runtime/state/chat-mode";
 import {
   isAtomCommandInterrupted,
@@ -54,25 +55,15 @@ export function ChatModeSettingsSection() {
     reportFailure: false,
   });
 
-  const primaryChatDisabled = primaryResolution.status === "primary-chat-disabled";
-  const selectedValue =
-    configuredPrimaryChatEnvironmentId !== null &&
-    (selectableEnvironments.some(
-      (env) => env.environmentId === configuredPrimaryChatEnvironmentId,
-    ) ||
-      (primaryChatDisabled &&
-        primaryResolution.primary.environmentId === configuredPrimaryChatEnvironmentId))
-      ? configuredPrimaryChatEnvironmentId
-      : AUTO_PRIMARY_CHAT_ENV;
-
+  const unavailableSavedPrimary = unavailableSavedPrimaryChatEnvironment(
+    primaryResolution,
+    selectableEnvironments,
+  );
   const selectedEnvironment =
     selectableEnvironments.find(
       (env) => env.environmentId === configuredPrimaryChatEnvironmentId,
-    ) ??
-    (primaryChatDisabled &&
-    primaryResolution.primary.environmentId === configuredPrimaryChatEnvironmentId
-      ? primaryResolution.primary
-      : undefined);
+    ) ?? unavailableSavedPrimary?.primary;
+  const selectedValue = selectedEnvironment?.environmentId ?? AUTO_PRIMARY_CHAT_ENV;
   const automaticLabel =
     primaryResolution.primary !== null && !primaryResolution.isExplicit
       ? gt("Automatic ({environment})", { environment: primaryResolution.primary.label })
@@ -132,7 +123,7 @@ export function ChatModeSettingsSection() {
         control={
           <Select
             value={selectedValue}
-            disabled={selectableEnvironments.length === 0 && !primaryChatDisabled}
+            disabled={selectableEnvironments.length === 0 && unavailableSavedPrimary === null}
             onValueChange={(value) => {
               if (value === AUTO_PRIMARY_CHAT_ENV) {
                 setPrimaryChatEnvironmentId(null);
@@ -158,13 +149,12 @@ export function ChatModeSettingsSection() {
                       className="size-3.5 shrink-0"
                     />
                     <span className="truncate">{selectedEnvironment.label}</span>
-                    {primaryChatDisabled &&
-                    selectedEnvironment.environmentId ===
-                      primaryResolution.primary.environmentId ? (
+                    {unavailableSavedPrimary?.status === "primary-chat-disabled" ? (
                       <span className="shrink-0 text-xs text-warning-foreground">
                         {gt("Offer Chat off")}
                       </span>
-                    ) : selectedEnvironment.connectionPhase !== "connected" ? (
+                    ) : unavailableSavedPrimary?.status === "primary-offline" ||
+                      selectedEnvironment.connectionPhase !== "connected" ? (
                       <span className="shrink-0 text-xs text-muted-foreground">
                         {gt("Offline")}
                       </span>
@@ -184,25 +174,25 @@ export function ChatModeSettingsSection() {
                   {selectedValue === AUTO_PRIMARY_CHAT_ENV && <CheckIcon aria-hidden="true" />}
                 </span>
               </SelectItem>
-              {primaryChatDisabled ? (
-                <SelectItem value={primaryResolution.primary.environmentId} disabled>
+              {unavailableSavedPrimary ? (
+                <SelectItem value={unavailableSavedPrimary.primary.environmentId} disabled>
                   <span className="flex items-center justify-between gap-4">
                     <span className="inline-flex min-w-0 items-center gap-1.5">
                       <EnvironmentMachineIcon
                         aria-hidden
                         kind={resolveEnvironmentMachineKind(
-                          primaryResolution.primary.presentation.serverConfig,
+                          unavailableSavedPrimary.primary.presentation.serverConfig,
                         )}
                         className="size-3.5 shrink-0"
                       />
-                      <span className="truncate">{primaryResolution.primary.label}</span>
+                      <span className="truncate">{unavailableSavedPrimary.primary.label}</span>
                       <span className="text-xs text-warning-foreground">
-                        {gt("Offer Chat off")}
+                        {unavailableSavedPrimary.status === "primary-chat-disabled"
+                          ? gt("Offer Chat off")
+                          : gt("Offline")}
                       </span>
                     </span>
-                    {selectedValue === primaryResolution.primary.environmentId && (
-                      <CheckIcon aria-hidden="true" />
-                    )}
+                    <CheckIcon aria-hidden="true" />
                   </span>
                 </SelectItem>
               ) : null}
