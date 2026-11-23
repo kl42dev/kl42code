@@ -311,6 +311,8 @@ const projectFaviconAsset = Effect.fn("AssetAccess.projectFaviconAsset")(functio
   filePath: string,
   file: OpenMediaFile,
 ) {
+  // Checked again here: a link can be repointed after its URL was issued.
+  if (!isProjectFaviconPath(filePath)) return null;
   if (!filePath.toLowerCase().endsWith(".icns")) {
     return { kind: "file", path: filePath, file } satisfies ResolvedAsset;
   }
@@ -905,6 +907,10 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
         return yield* new AssetProjectFaviconNotFoundError({
           resource: input.resource,
         });
+      }
+      // A favicon link must resolve to an image file.
+      if (checkedFavicon && !isProjectFaviconPath(checkedFavicon.path)) {
+        return yield* new AssetPreviewTypeValidationError({ resource: input.resource });
       }
       claims =
         isExternalOverride && checkedFavicon
