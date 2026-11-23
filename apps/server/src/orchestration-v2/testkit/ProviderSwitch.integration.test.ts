@@ -104,7 +104,7 @@ function makeTestAdapter(input: {
   readonly injectedHistory?: Ref.Ref<ReadonlyArray<unknown>>;
   readonly failStartOnce?: Ref.Ref<boolean>;
   readonly refuseStarts?: Ref.Ref<number>;
-  readonly refusalCause?: unknown;
+  readonly refusalCause?: (turn: ProviderAdapter.ProviderAdapterV2TurnInput) => unknown;
   readonly failInjectionOnce?: Ref.Ref<boolean>;
   readonly nativeThreadGeneration?: Ref.Ref<number>;
   readonly failResume?: boolean;
@@ -295,7 +295,8 @@ function makeTestAdapter(input: {
                   providerThreadId: turnInput.providerThread.id,
                   runId: turnInput.runId,
                   cause:
-                    input.refusalCause ?? new ClaudeBackgroundWorkBlocksQueryReplacementError(),
+                    input.refusalCause?.(turnInput) ??
+                    new ClaudeBackgroundWorkBlocksQueryReplacementError(),
                 });
               yield* Effect.yieldNow;
               yield* Ref.update(input.capturedTurns, (turns) => [
@@ -2769,6 +2770,12 @@ describe("orchestration v2 provider switching", () => {
       ),
   );
 
+  const unsupportedImage = new ProviderAdapter.ProviderAdapterProtocolError({
+    driver: CLAUDE_DRIVER,
+    reason: "image_attachment_unsupported_format",
+    detail: "Private diagnostic detail.",
+  });
+
   it.live.each([
     ["background work", new ClaudeBackgroundWorkBlocksQueryReplacementError()],
     ["an unreadable append file", new ClaudeAppendSystemPromptFileError({ path: "missing.md" })],
@@ -2799,7 +2806,15 @@ describe("orchestration v2 provider switching", () => {
       false,
       true,
     ],
-  ] as const)("retains missed images after %s", ([, refusalCause, inject, loseSession]) =>
+    ["a refused image attachment", unsupportedImage, false, false, "refused"],
+    [
+      "a refused image carried over from a missed prompt",
+      unsupportedImage,
+      false,
+      false,
+      "carried",
+    ],
+  ] as const)("recovers the thread after %s", ([, cause, inject, lost, image]) =>
     Effect.gen(function* () {
       const cwd = yield* checkpointWorkspace("refused-start-keeps-native");
       const failResumeOnce = yield* Ref.make(false);
@@ -2816,7 +2831,10 @@ describe("orchestration v2 provider switching", () => {
           responseByRunOrdinal: {},
           capturedTurns,
           refuseStarts,
-          refusalCause,
+          refusalCause: (turn) =>
+            image === "carried" && turn.runOrdinal === 2
+              ? new ClaudeBackgroundWorkBlocksQueryReplacementError()
+              : cause,
           failResumeOnce,
           nativeThreadGeneration: generation,
           ...(inject === true ? { injectedHistory } : {}),
@@ -2832,7 +2850,10 @@ describe("orchestration v2 provider switching", () => {
           mimeType: "image/png",
           sizeBytes: 100_000,
         };
-        const run = Effect.fn("run")(function* (ordinal: number) {
+        const run = Effect.fn("run")(function* (
+          ordinal: number,
+          attachments: ReadonlyArray<ChatAttachment> = [],
+        ) {
           yield* orchestrator.dispatch({
             type: "message.dispatch",
             commandId: CommandId.make(`refused-start:${ordinal}`),
@@ -2841,7 +2862,7 @@ describe("orchestration v2 provider switching", () => {
             createdBy: "user",
             creationSource: "web",
             text: `Request ${ordinal}`,
-            attachments: ordinal === 2 ? [missedImage] : [],
+            attachments,
             modelSelection: CLAUDE_MODEL_SELECTION,
             dispatchMode: { type: "start_immediately" },
           });
@@ -2873,21 +2894,38 @@ describe("orchestration v2 provider switching", () => {
         });
         assert.equal(yield* run(1), "completed");
         yield* Ref.set(refuseStarts, 2);
-        assert.equal(yield* run(2), "failed");
+        assert.equal(yield* run(2, [missedImage]), "failed");
         assert.equal(yield* run(3), "failed");
-        yield* Ref.set(failResumeOnce, loseSession === true);
+        yield* Ref.set(failResumeOnce, lost === true);
         assert.equal(yield* run(4), "completed");
 
         const turns = yield* Ref.get(capturedTurns);
         assert.equal(turns.length, 2);
-        assert.equal(yield* Ref.get(generation), loseSession === true ? 2 : 1);
-        if (loseSession !== true) {
+        assert.equal(yield* Ref.get(generation), lost === true ? 2 : 1);
+        if (lost !== true) {
           assert.equal(turns[1]?.nativeThreadId, turns[0]?.nativeThreadId);
         }
         const delivered = `${turns[1]?.text}${JSON.stringify(yield* Ref.get(injectedHistory))}`;
-        assert.include(delivered, "Request 2");
-        assert.include(delivered, "Request 3");
-        assert.deepEqual(turns[1]?.attachments, [missedImage]);
+        if (image === undefined) {
+          assert.include(delivered, "Request 2");
+          assert.include(delivered, "Request 3");
+          assert.deepEqual(turns[1]?.attachments, [missedImage]);
+        } else {
+          const projection = yield* orchestrator.getThreadProjection(threadId);
+          const failure = projection.turnItems.find(
+            (item) => item.runId === projection.runs[2]?.id && item.type === "error",
+          );
+          assert.notInclude(delivered, "Request 2");
+          assert.notInclude(delivered, "Request 3");
+          assert.deepEqual(turns[1]?.attachments, []);
+          assert.match(failure?.type === "error" ? failure.failure.message : "", /image format/i);
+          assert.notInclude(
+            failure?.type === "error" ? failure.failure.message : "",
+            "Private diagnostic",
+          );
+          assert.equal(yield* run(5, [missedImage]), "completed");
+          assert.deepEqual((yield* Ref.get(capturedTurns)).at(-1)?.attachments, [missedImage]);
+        }
       }).pipe(
         Effect.provide(
           ProviderReplayHarness.layerWithRegistry(

@@ -1,5 +1,6 @@
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
 import {
+  EventId,
   MessageId,
   type ModelSelection,
   type NodeId,
@@ -10,7 +11,7 @@ import {
   ThreadId,
   withMessageSenderNote,
 } from "@t3tools/contracts";
-import type * as DateTime from "effect/DateTime";
+import * as DateTime from "effect/DateTime";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -18,6 +19,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as EventSink from "./EventSink.ts";
@@ -50,6 +52,7 @@ export class ProviderTurnControlError extends Schema.TaggedError<ProviderTurnCon
 ) {}
 
 const isProviderTurnControlError = Schema.is(ProviderTurnControlError);
+const isProviderAdapterProtocolError = Schema.is(ProviderAdapter.ProviderAdapterProtocolError);
 
 export interface ProviderTurnControlServiceV2Shape {
   readonly interrupt: (input: {
@@ -483,6 +486,59 @@ export const layer: Layer.Layer<
               },
             })
             .pipe(
+              Effect.tapError((cause) =>
+                Effect.gen(function* () {
+                  const refusal =
+                    cause._tag === "ProviderAdapterSteerRunError" ? cause.cause : cause;
+                  if (
+                    !isProviderAdapterProtocolError(refusal) ||
+                    !ProviderAdapter.isImageAttachmentFailureReason(refusal.reason)
+                  )
+                    return;
+                  const id = IdAllocator.derive.runSignalTurnItem({
+                    runId: run.id,
+                    signal: `image-steer-refused:${message.id}`,
+                  });
+                  if (
+                    (yield* projections.getTurnItem({ threadId: input.threadId, itemId: id })) !==
+                    null
+                  )
+                    return;
+                  const now = yield* DateTime.now;
+                  yield* eventSink.write({
+                    events: [
+                      {
+                        id: EventId.make(`event:${id}`),
+                        type: "turn-item.updated",
+                        threadId: input.threadId,
+                        runId: run.id,
+                        nodeId: loaded.providerTurn.nodeId,
+                        providerInstanceId: run.providerInstanceId,
+                        occurredAt: now,
+                        payload: {
+                          id,
+                          threadId: input.threadId,
+                          runId: run.id,
+                          nodeId: loaded.providerTurn.nodeId,
+                          providerThreadId: input.providerThreadId,
+                          providerTurnId: input.providerTurnId,
+                          nativeItemRef: null,
+                          parentItemId: null,
+                          ordinal: run.ordinal * 100,
+                          type: "system_notice",
+                          status: "completed",
+                          level: "warning",
+                          title: "Steer could not be sent",
+                          message: ProviderAdapter.imageAttachmentFailureMessage(refusal.reason),
+                          startedAt: now,
+                          completedAt: now,
+                          updatedAt: now,
+                        },
+                      },
+                    ],
+                  });
+                }).pipe(Effect.ignore({ log: true })),
+              ),
               Effect.catchTags({
                 ProviderAdapterSteerDeclinedError: (cause) =>
                   Effect.fail(

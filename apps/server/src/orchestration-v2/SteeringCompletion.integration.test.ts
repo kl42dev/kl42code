@@ -64,6 +64,7 @@ it.effect.each(
       [true, "with interrupting native steering"],
       [true, "settled only"],
       [false, "during continuation"],
+      [false, "attachment refusal"],
       ["question", "during delivery"],
     ] as const
   ).map(([kind, timing]) => ({
@@ -160,6 +161,18 @@ it.effect.each(
               Effect.gen(function* () {
                 steerCalls += 1;
                 if (timing === "after delivery" || timing === "during continuation") return;
+                if (timing === "attachment refusal") {
+                  return yield* new ProviderAdapter.ProviderAdapterSteerRunError({
+                    driver,
+                    providerThreadId: turn.providerThread.id,
+                    providerTurnId: turn.providerTurnId,
+                    cause: new ProviderAdapter.ProviderAdapterProtocolError({
+                      driver,
+                      reason: "image_attachment_unsupported_format",
+                      detail: "private diagnostic detail",
+                    }),
+                  });
+                }
                 yield* Deferred.succeed(steerEntered, undefined);
                 yield* Deferred.await(rejectSteer);
                 return yield* new ProviderAdapter.ProviderAdapterSteerRunError({
@@ -333,6 +346,39 @@ it.effect.each(
           : {}),
       });
       if (timing !== "before dispatch") yield* dispatchSteer;
+      if (timing === "attachment refusal") {
+        yield* worker.drain();
+        const rejected = yield* orchestrator.getThreadProjection(threadId);
+        const warnings = rejected.visibleTurnItems.flatMap(({ item }) =>
+          item.type === "system_notice" && item.level === "warning" ? [item.message] : [],
+        );
+        assert.lengthOf(warnings, 1, "the steer must have a visible refusal");
+        assert.match(warnings[0]!, /image format/i);
+        assert.notInclude(warnings[0]!, "private diagnostic detail");
+        assert.equal(rejected.runs[0]?.status, "running");
+        assert.lengthOf(
+          rejected.messages.find((message) => message.id === messageId)?.attachments ?? [],
+          1,
+        );
+        const effects = yield* (yield* EffectOutbox.EffectOutboxV2).listByCommandId(
+          CommandId.make("steer"),
+        );
+        assert.equal(
+          effects.find((effect) => effect.request.type === "provider-turn.steer")?.status,
+          "pending",
+        );
+        yield* TestClock.adjust("100 millis");
+        yield* worker.drain();
+        assert.equal(steerCalls, 2, "existing outbox retry still applies");
+        const retried = yield* orchestrator.getThreadProjection(threadId);
+        assert.lengthOf(
+          retried.visibleTurnItems.filter(
+            ({ item }) => item.type === "system_notice" && item.level === "warning",
+          ),
+          1,
+        );
+        return;
+      }
       if (timing === "during continuation") {
         const projection = yield* orchestrator.getThreadProjection(threadId);
         const turn = projection.providerTurns[0]!;
