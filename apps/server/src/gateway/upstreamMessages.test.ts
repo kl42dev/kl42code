@@ -1262,6 +1262,157 @@ describe("upstreamMessages", () => {
   );
 
   it.live(
+    "refuses concurrent Messages content blocks at the second start and deltas for non-open blocks while closing the upstream socket",
+    () =>
+      Effect.gen(function* () {
+        const syntheticSecret = `gw_${SecureRandom.uuidV4Unsafe().replaceAll("-", "").slice(0, 24)}`;
+        const syntheticKey = Redacted.make(syntheticSecret);
+        const msgStart = {
+          type: "message_start",
+          message: { id: "m_seq", type: "message", role: "assistant", content: [], usage: {} },
+        };
+
+        const scenarios: readonly {
+          readonly name: string;
+          readonly payloads: readonly Readonly<Record<string, unknown>>[];
+          readonly forbiddenStartIndex?: number;
+        }[] = [
+          {
+            name: "interleaved-text-blocks-with-split-credential",
+            forbiddenStartIndex: 1,
+            payloads: [
+              msgStart,
+              { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+              {
+                type: "content_block_delta",
+                index: 0,
+                delta: { type: "text_delta", text: syntheticSecret.slice(0, 12) },
+              },
+              { type: "content_block_start", index: 1, content_block: { type: "text", text: "" } },
+              {
+                type: "content_block_delta",
+                index: 1,
+                delta: { type: "text_delta", text: "ordinary interleaving text" },
+              },
+              {
+                type: "content_block_delta",
+                index: 0,
+                delta: { type: "text_delta", text: syntheticSecret.slice(12) },
+              },
+              { type: "content_block_stop", index: 1 },
+              { type: "content_block_stop", index: 0 },
+              { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: {} },
+              { type: "message_stop" },
+            ],
+          },
+          {
+            name: "tool-block-started-while-text-block-open",
+            forbiddenStartIndex: 1,
+            payloads: [
+              msgStart,
+              { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+              {
+                type: "content_block_start",
+                index: 1,
+                content_block: { type: "tool_use", id: "call_1", name: "fixture_echo", input: {} },
+              },
+            ],
+          },
+          {
+            name: "delta-for-closed-block-while-next-block-open",
+            payloads: [
+              msgStart,
+              { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+              {
+                type: "content_block_delta",
+                index: 0,
+                delta: { type: "text_delta", text: "first" },
+              },
+              { type: "content_block_stop", index: 0 },
+              { type: "content_block_start", index: 1, content_block: { type: "text", text: "" } },
+              {
+                type: "content_block_delta",
+                index: 0,
+                delta: { type: "text_delta", text: "stale" },
+              },
+            ],
+          },
+          {
+            name: "delta-for-different-index-while-block-open",
+            payloads: [
+              msgStart,
+              { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+              {
+                type: "content_block_delta",
+                index: 1,
+                delta: { type: "text_delta", text: "wrong-index" },
+              },
+            ],
+          },
+        ];
+
+        let idx = 0;
+        let socketClosed: Deferred.Deferred<void> | undefined;
+        const origin = yield* startHttpStub((req, res) => {
+          const current = scenarios[idx++];
+          if (current === undefined) {
+            res.writeHead(500).end();
+            return;
+          }
+          req.socket.once("close", () => {
+            if (socketClosed !== undefined) {
+              Deferred.doneUnsafe(socketClosed, Exit.void);
+            }
+          });
+          res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
+          for (const payload of current.payloads) {
+            const eventName = typeof payload.type === "string" ? payload.type : "message";
+            res.write(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`);
+          }
+          // Leave response open to verify refusal destroys the upstream socket immediately.
+        });
+
+        for (const scenario of scenarios) {
+          socketClosed = yield* Deferred.make<void>();
+          const events = yield* Effect.scoped(
+            callUpstreamMessages(glmRoute.id, syntheticKey, firstRoundRequest).pipe(
+              Effect.flatMap(Stream.runCollect),
+            ),
+          ).pipe(
+            Effect.provideService(GatewayUpstreamTestLoopbackOrigin, origin),
+            Effect.provideService(GatewayUpstreamLimitsRef, {
+              ...DEFAULT_GATEWAY_UPSTREAM_LIMITS,
+              inactivityTimeoutMs: 100,
+            }),
+          );
+
+          expect(events.at(-1), scenario.name).toEqual({
+            type: "failed",
+            failure: { code: "invalid-upstream-response" },
+          });
+          expect(
+            events.some((e) => e.type === "completed"),
+            scenario.name,
+          ).toBe(false);
+          if (scenario.forbiddenStartIndex !== undefined) {
+            expect(
+              events.some(
+                (e) =>
+                  (e.type === "text-start" || e.type === "tool-call-start") &&
+                  e.index === scenario.forbiddenStartIndex,
+              ),
+              scenario.name,
+            ).toBe(false);
+          }
+          const serialized = JSON.stringify(events);
+          expect(serialized.includes(syntheticSecret), scenario.name).toBe(false);
+          expect(serialized.includes(syntheticSecret.slice(0, 12)), scenario.name).toBe(false);
+          yield* Deferred.await(socketClosed);
+        }
+      }),
+  );
+
+  it.live(
     "fails without block-end or completion on malformed tool JSON or tool_use stop without valid calls",
     () =>
       Effect.gen(function* () {

@@ -364,10 +364,13 @@ function createCredentialReflectionDecoder(
   const blockKinds = new Map<number, "text" | "tool">();
   const toolMatchers = new Map<number, StreamingSecretMatcher>();
   let lastToolMatchedLen = 0;
+  let toolInterleaved = false;
   let terminated = false;
 
   const resetState = () => {
     activeTextIndex = undefined;
+    lastToolMatchedLen = 0;
+    toolInterleaved = false;
     blockKinds.clear();
     toolMatchers.clear();
   };
@@ -389,16 +392,17 @@ function createCredentialReflectionDecoder(
     for (const event of rawEvents) {
       switch (event.type) {
         case "text-start":
+          if (activeTextIndex !== undefined && activeTextIndex !== event.index) {
+            return abortReflection();
+          }
+          activeTextIndex = event.index;
           blockKinds.set(event.index, "text");
           out.push(event);
           break;
 
         case "text-delta": {
           if (activeTextIndex !== undefined && activeTextIndex !== event.index) {
-            const tail = textMatcher.flush();
-            if (tail.length > 0) {
-              out.push({ type: "text-delta", index: activeTextIndex, text: tail });
-            }
+            return abortReflection();
           }
           activeTextIndex = event.index;
           blockKinds.set(event.index, "text");
@@ -410,30 +414,33 @@ function createCredentialReflectionDecoder(
           break;
         }
 
-        case "tool-call-start":
+        case "tool-call-start": {
           if (containsCredential(event.callId, secret) || containsCredential(event.name, secret)) {
             return abortReflection();
           }
+          const initialMatchedLen = toolMatchers.size === 0 ? lastToolMatchedLen : 0;
+          if (toolMatchers.size > 0) {
+            toolInterleaved = true;
+          }
+          lastToolMatchedLen = 0;
           blockKinds.set(event.index, "tool");
           toolMatchers.set(
             event.index,
-            createStreamingSecretMatcher(
-              secret,
-              table,
-              toolMatchers.size === 0 ? lastToolMatchedLen : 0,
-            ),
+            createStreamingSecretMatcher(secret, table, initialMatchedLen),
           );
           out.push(event);
           break;
+        }
 
         case "tool-arguments-delta": {
           let matcher = toolMatchers.get(event.index);
           if (matcher === undefined) {
-            matcher = createStreamingSecretMatcher(
-              secret,
-              table,
-              toolMatchers.size === 0 ? lastToolMatchedLen : 0,
-            );
+            const initialMatchedLen = toolMatchers.size === 0 ? lastToolMatchedLen : 0;
+            if (toolMatchers.size > 0) {
+              toolInterleaved = true;
+            }
+            lastToolMatchedLen = 0;
+            matcher = createStreamingSecretMatcher(secret, table, initialMatchedLen);
             toolMatchers.set(event.index, matcher);
             blockKinds.set(event.index, "tool");
           }
@@ -466,7 +473,8 @@ function createCredentialReflectionDecoder(
               const tail = matcher.flush();
               toolMatchers.delete(event.index);
               if (toolMatchers.size === 0) {
-                lastToolMatchedLen = matcher.getMatchedLen();
+                lastToolMatchedLen = toolInterleaved ? 0 : matcher.getMatchedLen();
+                toolInterleaved = false;
               }
               if (tail.length > 0) {
                 out.push({ type: "tool-arguments-delta", index: event.index, partialJson: tail });

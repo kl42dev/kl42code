@@ -297,8 +297,9 @@ function buildGatewayUsage(raw: RawAnthropicUsage): GatewayUsage | undefined {
 }
 
 type OpenBlock =
-  | { readonly kind: "text" }
+  | { readonly index: number; readonly kind: "text" }
   | {
+      readonly index: number;
       readonly kind: "tool_use";
       readonly argumentsChunks: string[];
       argumentsBytes: number;
@@ -317,7 +318,7 @@ function createUpstreamMessagesDecoder(
   let terminated = false;
   let nextBlockIndex = 0;
   let completedToolCalls = 0;
-  const openBlocks = new Map<number, OpenBlock>();
+  let openBlock: OpenBlock | undefined;
   const rawUsage: RawAnthropicUsage = {};
   let stopOutcome: StopOutcome | undefined;
 
@@ -370,23 +371,18 @@ function createUpstreamMessagesDecoder(
         }
 
         case "content_block_start": {
-          if (!started || stopOutcome !== undefined) {
+          if (!started || stopOutcome !== undefined || openBlock !== undefined) {
             return fail({ code: "invalid-upstream-response" });
           }
           const index = parsed.index;
           const block = parsed.content_block;
-          if (
-            !isNonNegativeInteger(index) ||
-            index !== nextBlockIndex ||
-            !isPlainObject(block) ||
-            openBlocks.has(index)
-          ) {
+          if (!isNonNegativeInteger(index) || index !== nextBlockIndex || !isPlainObject(block)) {
             return fail({ code: "invalid-upstream-response" });
           }
           if (block.type === "text") {
             if (typeof block.text !== "string") return fail({ code: "invalid-upstream-response" });
             nextBlockIndex += 1;
-            openBlocks.set(index, { kind: "text" });
+            openBlock = { index, kind: "text" };
             const events: GatewayEvent[] = [{ type: "text-start", index }];
             if (block.text.length > 0) {
               events.push({ type: "text-delta", index, text: block.text });
@@ -405,12 +401,13 @@ function createUpstreamMessagesDecoder(
               return fail({ code: "invalid-upstream-response" });
             }
             nextBlockIndex += 1;
-            openBlocks.set(index, {
+            openBlock = {
+              index,
               kind: "tool_use",
               argumentsChunks: [],
               argumentsBytes: 0,
               initialInput: block.input as Schema.JsonObject,
-            });
+            };
             return {
               events: [{ type: "tool-call-start", index, callId: block.id, name: block.name }],
               done: false,
@@ -428,8 +425,10 @@ function createUpstreamMessagesDecoder(
           if (!isNonNegativeInteger(index) || !isPlainObject(delta)) {
             return fail({ code: "invalid-upstream-response" });
           }
-          const open = openBlocks.get(index);
-          if (open === undefined) return fail({ code: "invalid-upstream-response" });
+          if (openBlock === undefined || openBlock.index !== index) {
+            return fail({ code: "invalid-upstream-response" });
+          }
+          const open = openBlock;
           if (delta.type === "text_delta") {
             if (open.kind !== "text" || typeof delta.text !== "string") {
               return fail({ code: "invalid-upstream-response" });
@@ -459,9 +458,11 @@ function createUpstreamMessagesDecoder(
           }
           const index = parsed.index;
           if (!isNonNegativeInteger(index)) return fail({ code: "invalid-upstream-response" });
-          const open = openBlocks.get(index);
-          if (open === undefined) return fail({ code: "invalid-upstream-response" });
-          openBlocks.delete(index);
+          if (openBlock === undefined || openBlock.index !== index) {
+            return fail({ code: "invalid-upstream-response" });
+          }
+          const open = openBlock;
+          openBlock = undefined;
           const events: GatewayEvent[] = [];
           if (open.kind === "tool_use") {
             const rawJson = open.argumentsChunks.join("");
@@ -491,7 +492,7 @@ function createUpstreamMessagesDecoder(
           }
           const reason = parsed.delta.stop_reason;
           if (reason !== undefined && reason !== null) {
-            if (stopOutcome !== undefined || openBlocks.size > 0) {
+            if (stopOutcome !== undefined || openBlock !== undefined) {
               return fail({ code: "invalid-upstream-response" });
             }
             if (reason === "end_turn") {
@@ -516,7 +517,7 @@ function createUpstreamMessagesDecoder(
         case "message_stop": {
           if (
             !started ||
-            openBlocks.size > 0 ||
+            openBlock !== undefined ||
             stopOutcome === undefined ||
             (stopOutcome.stopReason === "tool-calls" && completedToolCalls === 0)
           ) {

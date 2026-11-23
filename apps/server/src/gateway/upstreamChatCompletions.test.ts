@@ -861,6 +861,104 @@ describe("upstreamChatCompletions", () => {
   );
 
   it.live(
+    "keeps separate raw credential matchers per interleaved Chat tool call index without sharing progress across tools",
+    () =>
+      Effect.gen(function* () {
+        const syntheticSecret = `gw_${SecureRandom.uuidV4Unsafe().replaceAll("-", "").slice(0, 24)}`;
+        const syntheticKey = Redacted.make(syntheticSecret);
+        const crossToolSecret = `${SecureRandom.uuidV4Unsafe().replaceAll("-", "").slice(0, 8)}"}{"v":"${SecureRandom.uuidV4Unsafe().replaceAll("-", "").slice(0, 8)}`;
+        const crossToolKey = Redacted.make(crossToolSecret);
+        const [partA, partB] = crossToolSecret.split('"}');
+        const chunk = (delta: Record<string, unknown>, finishReason: string | null = null) => ({
+          id: "c_interleaved_match",
+          object: "chat.completion.chunk",
+          choices: [{ index: 0, delta, finish_reason: finishReason }],
+        });
+
+        let scenario = 0;
+        const origin = yield* startHttpStub((_req, res) => {
+          scenario += 1;
+          if (scenario === 1) {
+            // Credential split across two deltas of tool 0 with tool 1 deltas interleaved between them.
+            writeDataOnlySse(res, [
+              chunk({
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: "call_a",
+                    type: "function",
+                    function: {
+                      name: "fixture_echo",
+                      arguments: `{"value":"${syntheticSecret.slice(0, 12)}`,
+                    },
+                  },
+                  {
+                    index: 1,
+                    id: "call_b",
+                    type: "function",
+                    function: { name: "fixture_echo", arguments: '{"value":"ordinary' },
+                  },
+                ],
+              }),
+              chunk({
+                tool_calls: [
+                  { index: 1, function: { arguments: ' text"}' } },
+                  { index: 0, function: { arguments: `${syntheticSecret.slice(12)}"}` } },
+                ],
+              }),
+              chunk({}, "tool_calls"),
+              "[DONE]",
+            ]);
+            return;
+          }
+          // Interleaved tool calls do not share raw matcher progress across tool indices.
+          writeDataOnlySse(res, [
+            chunk({
+              tool_calls: [
+                {
+                  index: 0,
+                  id: "call_a",
+                  type: "function",
+                  function: { name: "fixture_echo", arguments: `{"v":"${partA}"}` },
+                },
+                {
+                  index: 1,
+                  id: "call_b",
+                  type: "function",
+                  function: { name: "fixture_echo", arguments: `${partB}"}` },
+                },
+              ],
+            }),
+            chunk({}, "tool_calls"),
+            "[DONE]",
+          ]);
+        });
+
+        const blocked = yield* Effect.scoped(
+          callUpstreamChatCompletions(flashRoute.id, syntheticKey, firstRoundRequest).pipe(
+            Effect.flatMap(Stream.runCollect),
+          ),
+        ).pipe(Effect.provideService(GatewayUpstreamTestLoopbackOrigin, origin));
+
+        expect(blocked.at(-1)).toEqual({
+          type: "failed",
+          failure: { code: "invalid-upstream-response" },
+        });
+        expect(blocked.some((e) => e.type === "completed")).toBe(false);
+        expect(JSON.stringify(blocked).includes(syntheticSecret)).toBe(false);
+
+        const separated = yield* Effect.scoped(
+          callUpstreamChatCompletions(flashRoute.id, crossToolKey, firstRoundRequest).pipe(
+            Effect.flatMap(Stream.runCollect),
+          ),
+        ).pipe(Effect.provideService(GatewayUpstreamTestLoopbackOrigin, origin));
+
+        expect(separated.at(-1)).toEqual({ type: "completed", stopReason: "tool-calls" });
+        expect(separated.filter((e) => e.type === "block-end")).toHaveLength(2);
+      }),
+  );
+
+  it.live(
     "fails without block-end or completion on malformed tool JSON, missing [DONE], or empty tool_calls stop",
     () =>
       Effect.gen(function* () {
