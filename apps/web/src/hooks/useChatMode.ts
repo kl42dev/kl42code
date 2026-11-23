@@ -25,7 +25,6 @@ import {
   subscribeClientSettingsHydration,
   useClientSettings,
 } from "./useSettings";
-import { useScratchProject } from "./useScratchProject";
 import {
   type EnvironmentPresentation,
   readEnvironments,
@@ -190,7 +189,7 @@ export function useChatEnvironments(chosenPrimary?: WebChatEnvironmentCandidate 
   };
 }
 
-function resolveCurrentWebChatEnvironment(
+export function resolveCurrentWebChatEnvironment(
   chosenPrimary: WebChatEnvironmentCandidate | null = null,
 ): PrimaryChatEnvironmentResolution<WebChatEnvironmentCandidate> {
   const candidates = buildChatEnvironmentCandidates(
@@ -210,7 +209,7 @@ export type UnavailableWebChatDestination = Exclude<
   { readonly status: "ready" }
 >;
 
-function promptForWebChatDestination(resolution: UnavailableWebChatDestination): void {
+export function promptForWebChatDestination(resolution: UnavailableWebChatDestination): void {
   if (resolution.primary !== null && resolution.alternatives.length > 0) {
     openCommandPalette({ open: "new-chat", chatPrimary: resolution.primary });
     return;
@@ -225,39 +224,4 @@ function promptForWebChatDestination(resolution: UnavailableWebChatDestination):
           : m(msg("No other environment offering Chat is connected.")),
     }),
   );
-}
-
-interface RequestNewChatOptions {
-  readonly chosenPrimary?: WebChatEnvironmentCandidate | null;
-  readonly onUnavailable?: (resolution: UnavailableWebChatDestination) => void;
-}
-
-export async function requestWebNewChat(
-  startScratchThread: (environmentId: EnvironmentId) => Promise<void>,
-  options: RequestNewChatOptions = {},
-): Promise<boolean> {
-  const resolution = resolveCurrentWebChatEnvironment(options.chosenPrimary);
-  if (resolution.status !== "ready") {
-    (options.onUnavailable ?? promptForWebChatDestination)(resolution);
-    return false;
-  }
-  setWindowSidebarMode("chat");
-  await startScratchThread(resolution.primary.environmentId);
-  return true;
-}
-
-/** Dispatches generic New actions according to the window's view at activation. */
-export function newThreadActionForSidebarMode<T>(startCode: () => T, startChat: () => T): () => T {
-  return getSidebarMode() === "chat" ? startChat : startCode;
-}
-
-export function useStartChat(chosenPrimary?: WebChatEnvironmentCandidate) {
-  const chatEnvironments = useChatEnvironments(chosenPrimary);
-  const { startScratchThread } = useScratchProject();
-  const requestNewChat = (options: RequestNewChatOptions = {}) =>
-    requestWebNewChat(startScratchThread, {
-      chosenPrimary: chatEnvironments.primaryResolution.primary,
-      ...options,
-    });
-  return { ...chatEnvironments, requestNewChat };
 }

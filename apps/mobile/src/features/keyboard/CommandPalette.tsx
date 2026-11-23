@@ -1,3 +1,4 @@
+import { startMobileThread } from "../home/useChatMode";
 import { useMobileSidebarMode } from "../home/useChatMode";
 import { LegendList, type LegendListRef } from "@legendapp/list/react-native";
 import { useAtomValue } from "@effect/atom-react";
@@ -414,15 +415,14 @@ export function CommandPalette(props: {
         title: gt("New thread in {project}", { project: activeProject.title }),
         searchTerms: ["new task", "create"],
         run: () =>
-          selectDetail({
-            name: "Thread",
-            params: {
-              draft: {
-                requestId: uuidv4(),
-                environmentId: activeProject.environmentId,
-                projectId: activeProject.id,
-                title: activeProject.title,
-              },
+          startMobileThread({
+            mode: "code",
+            openThreadRoute: (params) => selectDetail({ name: "Thread", params }),
+            code: {
+              requestId: uuidv4(),
+              environmentId: activeProject.environmentId,
+              projectId: activeProject.id,
+              title: activeProject.title,
             },
           }),
       });
@@ -468,15 +468,14 @@ export function CommandPalette(props: {
       }),
       searchTerms: [project.workspaceRoot, "new thread", "project"],
       run: () =>
-        selectDetail({
-          name: "Thread",
-          params: {
-            draft: {
-              requestId: uuidv4(),
-              environmentId: project.environmentId,
-              projectId: project.id,
-              title: project.title,
-            },
+        startMobileThread({
+          mode: "code",
+          openThreadRoute: (params) => selectDetail({ name: "Thread", params }),
+          code: {
+            requestId: uuidv4(),
+            environmentId: project.environmentId,
+            projectId: project.id,
+            title: project.title,
           },
         }),
     }));

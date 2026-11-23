@@ -67,8 +67,8 @@ import { recordPromptSent } from "../GitHubStarPrompt";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import { writeTextToClipboard } from "~/hooks/useCopyToClipboard";
 import { newMessageId, newThreadId } from "~/lib/utils";
-import { getSidebarMode, newThreadActionForSidebarMode } from "../../hooks/useChatMode";
-import { useNewThreadHandler } from "../../hooks/useHandleNewThread";
+import { getSidebarMode } from "../../hooks/useChatMode";
+import { useStartThread } from "../../hooks/useHandleNewThread";
 import { buildThreadRouteParams } from "../../threadRoutes";
 import {
   beginBackgroundDraftSubmissionByRef,
@@ -281,8 +281,7 @@ interface ComposerSendInput {
   readonly onSideChat?: ((message: SideChatMessage | undefined) => Promise<boolean>) | undefined;
   /** Refuses `/side` with this reason and keeps the draft. */
   readonly sideChatDisabledReason: string | null;
-  readonly handleNewThreadInActiveProject: () => void;
-  readonly handleNewChat: () => void;
+  readonly openNewAfterSend: () => void;
   readonly persistThreadSettingsForNextTurn: (input: {
     threadId: ThreadId;
     createdAt: string;
@@ -373,14 +372,13 @@ export function useComposerSend(input: ComposerSendInput) {
     acknowledgeActiveThreadWoke,
     onSideChat,
     sideChatDisabledReason,
-    handleNewThreadInActiveProject,
-    handleNewChat,
+    openNewAfterSend,
     persistThreadSettingsForNextTurn,
     linkCheckoutPullRequest,
     releaseSentInteractionMode,
   } = input;
   const linkedEnvironments = useLinkedEnvironments(environmentId);
-  const handleNewThread = useNewThreadHandler();
+  const startThread = useStartThread();
   const navigate = useNavigate();
   const clientSettingsHydrated = useClientSettingsHydrated();
   const startThreadTurn = useOrchestrationCommand(threadEnvironment.startTurn, {
@@ -1284,10 +1282,6 @@ export function useComposerSend(input: ComposerSendInput) {
         return;
       }
     }
-    const openNewAfterSend = newThreadActionForSidebarMode(
-      handleNewThreadInActiveProject,
-      handleNewChat,
-    );
     const opensBackgroundDraft =
       submissionIntent === "background" && isLocalDraftThread && getSidebarMode() !== "chat";
     if (sendQueuesBehindSetup) {
@@ -1524,14 +1518,17 @@ export function useComposerSend(input: ComposerSendInput) {
       if (backgroundThreadRef) {
         try {
           backgroundDraftOpened = Boolean(
-            await handleNewThread(
-              scopeProjectRef(activeProject.environmentId, activeProject.id),
-              resolveBackgroundDraftWorkspaceOptions({
-                envMode: sendEnvMode,
-                branch: activeThreadBranch,
-                startFromOrigin,
-              }),
-            ),
+            await startThread({
+              mode: "code",
+              code: {
+                projectRef: scopeProjectRef(activeProject.environmentId, activeProject.id),
+                options: resolveBackgroundDraftWorkspaceOptions({
+                  envMode: sendEnvMode,
+                  branch: activeThreadBranch,
+                  startFromOrigin,
+                }),
+              },
+            }),
           );
         } catch (error) {
           clearBackgroundDraftSubmissionByRef(backgroundThreadRef);
@@ -1693,6 +1690,7 @@ export function useComposerSend(input: ComposerSendInput) {
               actionProps: {
                 children: m(msg("Open draft")),
                 onClick: () => {
+                  // Existing draft: return to the composer whose send failed.
                   void navigate({ to: "/draft/$draftId", params: { draftId } });
                 },
               },

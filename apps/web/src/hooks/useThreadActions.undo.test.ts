@@ -48,7 +48,7 @@ vi.mock("react", async (original) => ({
 vi.mock("@tanstack/react-router", () => ({ useRouter: () => router }));
 vi.mock("./useSettings", () => ({ useClientSettings: () => false }));
 vi.mock("./useHandleNewThread", () => ({
-  useNewThreadHandler: () => async () => {
+  useStartThread: () => async () => {
     router.state.location.href = "/draft/project";
   },
 }));

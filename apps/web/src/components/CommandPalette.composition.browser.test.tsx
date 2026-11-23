@@ -68,6 +68,8 @@ vi.mock("../hooks/useSettings", async (original) => ({
   useUpdateEnvironmentSettings: () => () => undefined,
 }));
 vi.mock("../hooks/useScratchProject", () => ({
+  createScratchProjectActions: () => ({}),
+  reportScratchFailure: () => {},
   useScratchProject: () => ({
     scratchEnvironmentId: () => null,
     scratchWorkspaceRootFor: () => null,
@@ -81,9 +83,20 @@ vi.mock("../hooks/useHandleNewThread", () => ({
     defaultProjectRef: scopes.startCodeThread
       ? { environmentId: repo.environmentId, projectId: repo.id }
       : null,
-    handleNewThread: scopes.startCodeThread ?? (async () => undefined),
   }),
-  useNewThreadHandler: () => async () => undefined,
+  useStartThread:
+    () =>
+    async (
+      request: Parameters<
+        ReturnType<typeof import("../hooks/useHandleNewThread").createWebThreadStarter>
+      >[0],
+    ) => {
+      if (request.mode === "code") return scopes.startCodeThread?.() ?? null;
+      const { createWebThreadStarter } = await vi.importActual<
+        typeof import("../hooks/useHandleNewThread")
+      >("../hooks/useHandleNewThread");
+      return createWebThreadStarter({} as never)(request);
+    },
 }));
 vi.mock("../hooks/useOpenPanelPullRequestUrl", () => ({ useOpenPanelPullRequestUrl: () => null }));
 vi.mock("../connection/useDesktopLocalBootstraps", () => ({ useDesktopLocalBootstraps: () => [] }));

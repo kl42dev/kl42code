@@ -1,5 +1,4 @@
-import { getSidebarMode, requestWebNewChat } from "./useChatMode";
-import { useScratchProject } from "./useScratchProject";
+import { getSidebarMode } from "./useChatMode";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import { requestCustomSnooze } from "../components/CustomSnoozeDialog";
@@ -50,7 +49,7 @@ import {
 import { buildPhysicalToLogicalProjectKeyMap } from "../sidebarProjectGrouping";
 import { threadRuntimeCanArchive } from "@t3tools/client-runtime/state/models";
 import { useCopyToClipboard } from "./useCopyToClipboard";
-import { useNewThreadHandler } from "./useHandleNewThread";
+import { useStartThread } from "./useHandleNewThread";
 import { useClientSettings } from "./useSettings";
 import { canTurnThreadIntoProject, useThreadActions } from "./useThreadActions";
 
@@ -97,8 +96,7 @@ export function useThreadActionMenu(input: {
   const regenerateThreadTitle = useOrchestrationCommand(threadEnvironment.regenerateTitle, {
     reportFailure: false,
   });
-  const handleNewThread = useNewThreadHandler();
-  const { startScratchThread } = useScratchProject();
+  const startThread = useStartThread();
   const confirmThreadDelete = useClientSettings((s) => s.confirmThreadDelete);
   const confirmThreadArchive = useClientSettings((s) => s.confirmThreadArchive);
   const timestampFormat = useClientSettings((s) => s.timestampFormat);
@@ -222,16 +220,18 @@ export function useThreadActionMenu(input: {
           return;
         }
         case "new-thread-on-branch": {
-          if (getSidebarMode() === "chat") {
-            await requestWebNewChat(startScratchThread);
-            return;
-          }
           const result = await settlePromise(() =>
-            handleNewThread(scopeProjectRef(threadRef.environmentId, thread.projectId), {
-              branch: thread.branch,
-              worktreePath: thread.worktreePath,
-              envMode: thread.worktreePath ? "worktree" : "local",
-              startFromOrigin: false,
+            startThread({
+              mode: getSidebarMode(),
+              code: {
+                projectRef: scopeProjectRef(threadRef.environmentId, thread.projectId),
+                options: {
+                  branch: thread.branch,
+                  worktreePath: thread.worktreePath,
+                  envMode: thread.worktreePath ? "worktree" : "local",
+                  startFromOrigin: false,
+                },
+              },
             }),
           );
           if (result._tag === "Failure") {

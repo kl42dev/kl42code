@@ -1,3 +1,4 @@
+import { useStartThread } from "../hooks/useHandleNewThread";
 import { workspaceAreaProps } from "../lib/workspaceFocus";
 import { T, useGT } from "gt-react";
 import { MessageSquareDashedIcon, PlusIcon } from "lucide-react";
@@ -15,7 +16,8 @@ export function NoProjectsHero() {
   const gt = useGT();
   const contentArea = workspaceAreaProps("home", 1, gt("Home"));
   const primaryEnvironmentId = usePrimaryEnvironmentId();
-  const { scratchEnvironmentId, startScratchThread } = useScratchProject();
+  const { scratchEnvironmentId } = useScratchProject();
+  const startThread = useStartThread();
   const scratchTargetEnvironmentId = scratchEnvironmentId(primaryEnvironmentId);
 
   return (
@@ -47,7 +49,12 @@ export function NoProjectsHero() {
                   <Button
                     size="sm"
                     variant="outline"
-                    onClick={() => void startScratchThread(scratchTargetEnvironmentId)}
+                    onClick={() =>
+                      void startThread({
+                        mode: "code",
+                        code: { scratchEnvironmentId: scratchTargetEnvironmentId },
+                      })
+                    }
                   >
                     <MessageSquareDashedIcon className="size-4" />
                     <T>Start without a project</T>

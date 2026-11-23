@@ -1938,6 +1938,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           open: () =>
             void (routeKind === "draft" && typeof composerDraftTarget === "string"
               ? navigate({
+                  // Existing draft: reveal the composer already targeted by the shortcut.
                   to: "/draft/$draftId",
                   params: buildDraftThreadRouteParams(composerDraftTarget),
                 })

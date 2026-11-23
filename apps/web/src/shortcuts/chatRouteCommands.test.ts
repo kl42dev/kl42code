@@ -13,7 +13,7 @@ import * as previewActions from "../components/preview/previewActionBus";
 import * as settings from "../hooks/useSettings";
 import * as storage from "../hooks/useLocalStorage";
 import * as scratchProject from "../hooks/useScratchProject";
-import * as threadActions from "../lib/chatThreadActions";
+import * as threadStarter from "../hooks/useHandleNewThread";
 import * as entities from "../state/entities";
 import * as environmentsState from "../state/environments";
 import * as projectsState from "../state/projects";
@@ -56,7 +56,14 @@ describe("new thread commands", () => {
       .mockReturnValue(Atom.make(true));
     using storedProject = vi.spyOn(storage, "getLocalStorageItem").mockReturnValue("local:active");
     using openPicker = vi.spyOn(commandPalette, "openCommandPalette").mockImplementation(() => {});
-    using startLocal = vi.spyOn(threadActions, "startNewThreadFromContext").mockResolvedValue(true);
+    const startLocal = vi.fn();
+    using _starter = vi
+      .spyOn(threadStarter, "createWebThreadStarter")
+      .mockReturnValue(async ({ code }) => {
+        const destination = typeof code === "function" ? code() : code;
+        if (destination) startLocal(destination);
+        return null;
+      });
     using register = vi.spyOn(dispatcher, "registerCommands").mockReturnValue(() => {});
     const router = { state: { matches: [] } } as unknown as AnyRouter;
     using stack = new DisposableStack();
@@ -76,7 +83,7 @@ describe("new thread commands", () => {
     } else {
       expect(openPicker).not.toHaveBeenCalled();
       expect(startLocal).toHaveBeenCalledOnce();
-      expect(startLocal.mock.calls[0]![0].defaultProjectRef).toEqual({
+      expect(startLocal.mock.calls[0]![0].projectRef).toEqual({
         environmentId: "local",
         projectId: scenario.count === 1 ? "active" : "idle",
       });
@@ -112,13 +119,11 @@ describe("new thread commands", () => {
       } as unknown as environmentsState.EnvironmentPresentation,
     ]);
     using openPicker = vi.spyOn(commandPalette, "openCommandPalette").mockImplementation(() => {});
-    using startLocal = vi.spyOn(threadActions, "startNewThreadFromContext").mockResolvedValue(true);
-    const startScratchThread = vi.fn().mockResolvedValue(undefined);
+    const openScratchProject = vi.fn().mockResolvedValue(null);
     using _scratch = vi.spyOn(scratchProject, "createScratchProjectActions").mockReturnValue({
       scratchWorkspaceRootFor: () => "/scratch",
       scratchEnvironmentId: () => envOther,
-      openScratchProject: vi.fn(),
-      startScratchThread,
+      openScratchProject,
     });
     using register = vi.spyOn(dispatcher, "registerCommands").mockReturnValue(() => {});
     const router = { state: { matches: [] } } as unknown as AnyRouter;
@@ -135,8 +140,7 @@ describe("new thread commands", () => {
       open: "new-chat",
       chatPrimary: expect.objectContaining({ environmentId: envPrimary }),
     });
-    expect(startLocal).not.toHaveBeenCalled();
-    expect(startScratchThread).not.toHaveBeenCalled();
+    expect(openScratchProject).not.toHaveBeenCalled();
 
     openPicker.mockClear();
     commands["chat.newLocal"]!(event);
@@ -144,12 +148,11 @@ describe("new thread commands", () => {
       open: "new-chat",
       chatPrimary: expect.objectContaining({ environmentId: envPrimary }),
     });
-    expect(startLocal).not.toHaveBeenCalled();
-    expect(startScratchThread).not.toHaveBeenCalled();
+    expect(openScratchProject).not.toHaveBeenCalled();
 
     // Legacy "new without project" keeps its own target.
     commands["chat.newWithoutProject"]!(event);
-    expect(startScratchThread).toHaveBeenCalledWith(envOther);
+    expect(openScratchProject).toHaveBeenCalledWith(envOther);
   });
 });
 

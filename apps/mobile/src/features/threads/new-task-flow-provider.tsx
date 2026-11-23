@@ -1,3 +1,4 @@
+import { startMobileThread } from "../home/useChatMode";
 import { detachedHeadLabel } from "@t3tools/shared/git";
 import { ActiveNewTaskContext } from "../../state/active-new-task";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
@@ -55,7 +56,6 @@ import {
   type ComposerDraftInsertion,
   type ComposerDraftWorkspaceSelection,
   composerDraftsLoadedAtom,
-  createNewTaskDraft,
   getComposerDraftSnapshot,
   isNewTaskDraftKey,
   removeComposerDraftAttachment,
@@ -641,7 +641,7 @@ export function NewTaskFlowProvider(
       retargetNewTaskDraft(current, target, options);
       return current;
     }
-    return createNewTaskDraft(target);
+    return startMobileThread({ mode: "code", storeDraft: target });
   };
 
   const setProject = (project: EnvironmentProject) => {

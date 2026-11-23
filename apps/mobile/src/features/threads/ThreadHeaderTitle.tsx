@@ -1,3 +1,4 @@
+import { startMobileThread } from "../home/useChatMode";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { threadEnvironment } from "../../state/threads";
 import { useAtomValue } from "@effect/atom-react";
@@ -209,18 +210,18 @@ export function useThreadHeaderTitle(input: {
       snoozePresets: snoozePresetSettings,
       handlers: {
         newThreadOnBranch: () =>
-          selectDetail({
-            name: "Thread",
-            params: {
-              draft: {
-                requestId: uuidv4(),
-                environmentId: String(thread.environmentId),
-                projectId: String(thread.projectId),
-                branch: thread.branch,
-                worktreePath: thread.worktreePath,
-              },
+          startMobileThread({
+            mode: "code",
+            openThreadRoute: (params) => selectDetail({ name: "Thread", params }),
+            code: {
+              requestId: uuidv4(),
+              environmentId: String(thread.environmentId),
+              projectId: String(thread.projectId),
+              branch: thread.branch,
+              worktreePath: thread.worktreePath,
             },
           }),
+
         settle: () => void actions.settleThread(thread),
         unsettle: () => void actions.unsettleThread(thread),
         snooze: (snoozedUntil) => void actions.snoozeThread(thread, snoozedUntil),

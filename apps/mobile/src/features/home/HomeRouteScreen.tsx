@@ -43,8 +43,8 @@ import { WorkspaceListEmptyDetail } from "../layout/workspace/WorkspaceListEmpty
 import { WorkspaceListHeader } from "../layout/workspace/WorkspaceListHeader";
 import { buildHomeListFilterMenuItems, homeListFilterEnvironments } from "./home-list-filter-menu";
 import {
-  triggerMobileNewChat,
-  startMobileThreadForSidebarMode,
+  getMobileSidebarMode,
+  startMobileThread,
   useMobileChatEnvironments,
   useMobileSidebarMode,
 } from "./useChatMode";
@@ -88,17 +88,17 @@ export function HomeRouteScreen() {
   const handleSelectThread = (thread: EnvironmentThreadShell) =>
     selectThreadRoute({ environmentId: String(thread.environmentId), threadId: String(thread.id) });
   const handleNewThreadOnBranch = (thread: EnvironmentThreadShell) => {
-    startMobileThreadForSidebarMode(selectThreadRoute, () =>
-      selectThreadRoute({
-        draft: {
-          requestId: uuidv4(),
-          environmentId: String(thread.environmentId),
-          projectId: String(thread.projectId),
-          branch: thread.branch,
-          worktreePath: thread.worktreePath,
-        },
-      }),
-    );
+    startMobileThread({
+      mode: getMobileSidebarMode(),
+      openThreadRoute: selectThreadRoute,
+      code: {
+        requestId: uuidv4(),
+        environmentId: String(thread.environmentId),
+        projectId: String(thread.projectId),
+        branch: thread.branch,
+        worktreePath: thread.worktreePath,
+      },
+    });
   };
 
   const {
@@ -130,7 +130,7 @@ export function HomeRouteScreen() {
     [chatEnvironments.classificationContext, projects],
   );
   const startNewChat = () => {
-    triggerMobileNewChat(selectThreadRoute, chatEnvironments.resolution);
+    startMobileThread({ mode: "chat", openThreadRoute: selectThreadRoute });
   };
   const primaryStartAction = isChatMode ? startNewChat : startNewTask;
 
@@ -248,8 +248,10 @@ export function HomeRouteScreen() {
           onDeletePendingTask={confirmDeletePendingTask}
           onNewThreadOnBranch={handleNewThreadOnBranch}
           onNewThreadInProject={(project) => {
-            selectThreadRoute({
-              draft: {
+            startMobileThread({
+              mode: "code",
+              openThreadRoute: selectThreadRoute,
+              code: {
                 requestId: uuidv4(),
                 environmentId: String(project.environmentId),
                 projectId: String(project.id),

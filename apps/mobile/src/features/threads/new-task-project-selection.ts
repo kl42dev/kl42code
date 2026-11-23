@@ -241,13 +241,10 @@ export function newTaskDestination(options: {
       : (find(options.currentProject) ??
         find(options.filteredProject) ??
         (last?.archivedAt == null ? last : undefined));
-  return project
-    ? {
-        draft: {
-          requestId: options.requestId,
-          environmentId: String(project.environmentId),
-          projectId: String(project.id),
-        },
-      }
-    : { draft: { requestId: options.requestId } };
+  return {
+    requestId: options.requestId,
+    ...(project
+      ? { environmentId: String(project.environmentId), projectId: String(project.id) }
+      : {}),
+  };
 }

@@ -29,7 +29,7 @@ import { openCommandPalette } from "../commandPaletteBus";
 import { dismissContextMenu, showContextMenuFallback } from "../contextMenuFallback";
 import { DraftId, useComposerDraftStore } from "../composerDraftStore";
 import { makeThreadFixture } from "../test-fixtures";
-import { useHandleNewThread } from "../hooks/useHandleNewThread";
+import { useHandleNewThread, useStartThread } from "../hooks/useHandleNewThread";
 import { writeLocalStorageValue } from "../hooks/useLocalStorage";
 import { useNowMinute } from "../hooks/useNowMinute";
 import { __setClientSettingsForTests, getClientSettings } from "../hooks/useSettings";
@@ -122,13 +122,13 @@ describe("sidebar header new thread", () => {
       projectId: projects[0]!.id,
     };
     const startThread = vi.fn().mockResolvedValue(null);
+    vi.mocked(useStartThread).mockReturnValue(startThread);
     vi.mocked(useProjects).mockReturnValue(projects);
     vi.mocked(useHandleNewThread).mockReturnValue({
       activeDraftThread: null,
       activeThread: null,
       defaultProjectRef: currentProjectRef,
       defaultProjectFallbackReady: true,
-      handleNewThread: startThread,
       routeDraftId: null,
       routeThreadRef: null,
     });
@@ -148,7 +148,10 @@ describe("sidebar header new thread", () => {
       expect(startThread).not.toHaveBeenCalled();
     } else {
       expect(openCommandPalette).not.toHaveBeenCalled();
-      expect(startThread).toHaveBeenCalledExactlyOnceWith(currentProjectRef);
+      expect(startThread).toHaveBeenCalledExactlyOnceWith({
+        mode: "code",
+        code: { projectRef: currentProjectRef },
+      });
     }
   });
 });
@@ -173,7 +176,6 @@ describe("sidebar numbered jumps", () => {
       activeThread: null,
       defaultProjectRef: null,
       defaultProjectFallbackReady: true,
-      handleNewThread: vi.fn(),
       routeDraftId: null,
       routeThreadRef: threadRef,
     });
@@ -248,7 +250,6 @@ describe("sidebar render isolation", () => {
         projectId: activeProject.id,
       },
       defaultProjectFallbackReady: true,
-      handleNewThread: vi.fn().mockResolvedValue(null),
       routeDraftId: null,
       routeThreadRef,
     });
@@ -326,7 +327,6 @@ describe("sidebar thread rename", () => {
           projectId: activeProject.id,
         },
         defaultProjectFallbackReady: true,
-        handleNewThread: vi.fn().mockResolvedValue(null),
         routeDraftId: null,
         routeThreadRef,
       });
@@ -368,7 +368,6 @@ describe("sidebar thread menu", () => {
         projectId: activeProject.id,
       },
       defaultProjectFallbackReady: true,
-      handleNewThread: vi.fn().mockResolvedValue(null),
       routeDraftId: null,
       routeThreadRef: threadRef,
     });
@@ -619,7 +618,6 @@ it("keeps a collapsed group's action status when its approval thread is open", a
     activeThread: null,
     defaultProjectRef: { environmentId: activeProject.environmentId, projectId: activeProject.id },
     defaultProjectFallbackReady: true,
-    handleNewThread: vi.fn().mockResolvedValue(null),
     routeDraftId: null,
     routeThreadRef: threadRef,
   });
@@ -683,7 +681,6 @@ describe("sidebar settled pagination", () => {
         projectId: activeProject.id,
       },
       defaultProjectFallbackReady: true,
-      handleNewThread: vi.fn().mockResolvedValue(null),
       routeDraftId: null,
       routeThreadRef: { environmentId: activeProject.environmentId, threadId: threads[0]!.id },
     });

@@ -15,7 +15,7 @@ import { makeThreadFixture } from "../test-fixtures";
 import { __resetWindowSidebarModeForTests } from "../hooks/useChatMode";
 import { useHandleNewThread } from "../hooks/useHandleNewThread";
 import { useNowMinute } from "../hooks/useNowMinute";
-import { useScratchProject } from "../hooks/useScratchProject";
+import { createScratchProjectActions } from "../hooks/useScratchProject";
 import { __setClientSettingsForTests, getClientSettings } from "../hooks/useSettings";
 import { useThreadRouteTarget } from "../hooks/useThreadRouteTarget";
 import { useProjects, useQuietThreadShells, useServerConfigs } from "../state/entities";
@@ -180,12 +180,11 @@ describe("Sidebar Code / Chat mode", () => {
       }),
     ];
 
-    const startScratchThread = vi.fn().mockResolvedValue(undefined);
-    vi.mocked(useScratchProject).mockReturnValue({
+    const openScratchProject = vi.fn().mockResolvedValue(null);
+    vi.mocked(createScratchProjectActions).mockReturnValue({
       scratchWorkspaceRootFor: () => "/a/scratch",
       scratchEnvironmentId: () => ENV_A,
-      openScratchProject: vi.fn().mockResolvedValue(null),
-      startScratchThread,
+      openScratchProject,
     });
     vi.mocked(useNowMinute).mockReturnValue(nowLocalIso.slice(0, 16));
     vi.mocked(useProjects).mockReturnValue(projects);
@@ -218,7 +217,6 @@ describe("Sidebar Code / Chat mode", () => {
       activeThread: null,
       defaultProjectRef: { environmentId: ENV_A, projectId: ProjectId.make("repo-a") },
       defaultProjectFallbackReady: true,
-      handleNewThread: vi.fn().mockResolvedValue(null),
       routeDraftId: null,
       routeThreadRef: null,
     });
@@ -272,13 +270,13 @@ describe("Sidebar Code / Chat mode", () => {
     );
 
     await userEvent.click(screen.getByRole("button", { name: "New chat", exact: true }));
-    expect(startScratchThread).not.toHaveBeenCalled();
+    expect(openScratchProject).not.toHaveBeenCalled();
     await expect.element(screen.getByRole("alert")).toBeInTheDocument();
     await expect.element(screen.getByText(/MacBook is offline/)).toBeInTheDocument();
 
     // Explicitly choosing the offered alternative starts the chat there.
     await userEvent.click(screen.getByRole("button", { name: "Workstation" }));
-    expect(startScratchThread).toHaveBeenCalledWith(ENV_B);
+    expect(openScratchProject).toHaveBeenCalledWith(ENV_B);
 
     // A sole disabled connection still has a configured destination.
     const disabled = [makeEnvPresentation(ENV_A, "MacBook", "offline", null, false)];

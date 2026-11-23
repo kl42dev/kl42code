@@ -3,17 +3,27 @@ import {
   scopeProjectRef,
   scopeThreadRef,
 } from "@t3tools/client-runtime/environment";
-import { DEFAULT_SERVER_SETTINGS, type ScopedProjectRef, type ThreadId } from "@t3tools/contracts";
-import { type AnyRouter, useRouter } from "@tanstack/react-router";
 import {
+  DEFAULT_SERVER_SETTINGS,
+  type EnvironmentId,
+  type RuntimeMode,
+  type ScopedProjectRef,
+  type SidebarMode,
+  type ThreadId,
+} from "@t3tools/contracts";
+import { type AnyRouter, useRouter } from "@tanstack/react-router";
+import { msg } from "gt-react";
+import {
+  DraftId,
   composerDraftHasUserContent,
   markPromotedDraftThreadByRef,
-  type DraftId,
+  type DraftCheckoutPullRequest,
   type DraftThreadEnvMode,
   type DraftThreadState,
   useComposerDraftStore,
 } from "../composerDraftStore";
-import { newDraftId, newThreadId } from "../lib/utils";
+import { newThreadId, randomUUID } from "../lib/utils";
+import { m } from "../i18n/messages";
 import { orderItemsByPreferredIds } from "../components/Sidebar.logic";
 import {
   deriveLogicalProjectKeyFromSettings,
@@ -43,7 +53,7 @@ import { readT3ProjectFile } from "../lib/t3ProjectFileDefaults";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentSummaries } from "../state/presentation";
 import { environmentServerConfigsAtom } from "../state/server";
-import { resolveThreadRouteTarget } from "../threadRoutes";
+import { buildDraftThreadRouteParams, resolveThreadRouteTarget } from "../threadRoutes";
 import { legacyProjectCwdPreferenceKey, useUiStateStore } from "../uiStateStore";
 import { getClientSettings, useClientSettings } from "./useSettings";
 import { getLocalStorageItem, useLocalStorage } from "./useLocalStorage";
@@ -54,6 +64,17 @@ import { useThreadRouteTarget } from "./useThreadRouteTarget";
 import { readUnloadedThreadCount } from "../state/olderSettledShelf";
 import { resolveProjectDefaultProviderModelSelection } from "../providerInstances";
 import { resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
+import { readEnvironments } from "../state/environments";
+import { primaryEnvironmentIdAtom } from "../state/primaryEnvironment";
+import { DEFAULT_INTERACTION_MODE } from "../types";
+import { createScratchProjectActions, reportScratchFailure } from "./useScratchProject";
+import {
+  promptForWebChatDestination,
+  resolveCurrentWebChatEnvironment,
+  setWindowSidebarMode,
+  type UnavailableWebChatDestination,
+  type WebChatEnvironmentCandidate,
+} from "./useChatMode";
 
 export const LAST_USED_PROJECT_STORAGE_KEY = "t3code:last-used-project:v1";
 export const lastUsedProjectKeySchema = Schema.NullOr(Schema.String);
@@ -73,6 +94,126 @@ interface NewThreadWorkspaceOptions {
   startFromOrigin?: boolean;
 }
 
+const newDraftId = () => DraftId.make(randomUUID());
+
+interface NewThreadOptions extends NewThreadWorkspaceOptions {
+  replace?: boolean;
+  /** Composer text for the draft, set before it shows. A draft with user text keeps it. */
+  prompt?: string;
+}
+
+interface PreparedPullRequestDraft {
+  readonly activeDraftId: DraftId | null;
+  readonly reusesActiveDraft: boolean;
+  readonly logicalProjectKey: string;
+  readonly runtimeMode: RuntimeMode;
+  readonly branch: string;
+  readonly worktreePath: string | null;
+  readonly envMode: DraftThreadEnvMode;
+  readonly checkoutPullRequest: DraftCheckoutPullRequest;
+}
+
+type CodeThreadDestination =
+  | { readonly projectRef: ScopedProjectRef; readonly options?: NewThreadOptions }
+  | { readonly projectRef: ScopedProjectRef; readonly pullRequest: PreparedPullRequestDraft }
+  | { readonly scratchEnvironmentId: EnvironmentId };
+
+interface WebThreadStartRequest {
+  readonly mode: SidebarMode;
+  readonly code?: CodeThreadDestination | null | (() => CodeThreadDestination | null);
+  readonly chat?: {
+    readonly chosenPrimary?: WebChatEnvironmentCandidate | null;
+    readonly onUnavailable?: (resolution: UnavailableWebChatDestination) => void;
+  };
+}
+
+export function createWebThreadStarter(router: AnyRouter) {
+  const openProjectDraft = createNewThreadHandler(router);
+  const { openScratchProject } = createScratchProjectActions({
+    environments: readEnvironments,
+    primaryEnvironmentId: () => appAtomRegistry.get(primaryEnvironmentIdAtom),
+    registry: appAtomRegistry,
+  });
+
+  return async ({ mode, code, chat }: WebThreadStartRequest) => {
+    let destination: CodeThreadDestination | null;
+    if (mode === "chat") {
+      const resolution = resolveCurrentWebChatEnvironment(chat?.chosenPrimary);
+      if (resolution.status !== "ready") {
+        (chat?.onUnavailable ?? promptForWebChatDestination)(resolution);
+        return null;
+      }
+      setWindowSidebarMode("chat");
+      destination = { scratchEnvironmentId: resolution.primary.environmentId };
+    } else {
+      destination = (typeof code === "function" ? code() : code) ?? null;
+    }
+    if (destination === null) return null;
+    if ("scratchEnvironmentId" in destination) {
+      const project = await openScratchProject(destination.scratchEnvironmentId);
+      return project
+        ? openProjectDraft(scopeProjectRef(project.environmentId, project.id)).catch(
+            (error: unknown) => {
+              reportScratchFailure(m(msg("Could not start without a project")), error);
+              return null;
+            },
+          )
+        : null;
+    }
+    if ("pullRequest" in destination) {
+      return openPreparedPullRequestDraft(router, destination.projectRef, destination.pullRequest);
+    }
+    return openProjectDraft(destination.projectRef, destination.options);
+  };
+}
+
+export function useStartThread() {
+  return createWebThreadStarter(useRouter());
+}
+
+async function openPreparedPullRequestDraft(
+  router: AnyRouter,
+  projectRef: ScopedProjectRef,
+  {
+    activeDraftId,
+    reusesActiveDraft,
+    logicalProjectKey,
+    runtimeMode,
+    ...workspace
+  }: PreparedPullRequestDraft,
+) {
+  const store = useComposerDraftStore.getState();
+  const storedDraft = store.getDraftSessionByLogicalProjectKey(logicalProjectKey);
+  const activeDraft =
+    reusesActiveDraft && activeDraftId ? store.getDraftSession(activeDraftId) : null;
+  const matchingActiveDraft =
+    activeDraft?.logicalProjectKey === logicalProjectKey ? activeDraft : null;
+  const existingDraft = storedDraft ?? matchingActiveDraft;
+  const draftId =
+    storedDraft?.draftId ?? (matchingActiveDraft ? activeDraftId : null) ?? newDraftId();
+  const threadId = existingDraft?.threadId ?? newThreadId();
+  if (existingDraft) store.setDraftThreadContext(draftId, workspace);
+  store.setLogicalProjectDraftThreadId(logicalProjectKey, projectRef, draftId, {
+    threadId,
+    ...(existingDraft
+      ? {
+          createdAt: existingDraft.createdAt,
+          runtimeMode: existingDraft.runtimeMode,
+          interactionMode: existingDraft.interactionMode,
+        }
+      : {
+          createdAt: new Date().toISOString(),
+          runtimeMode,
+          interactionMode: DEFAULT_INTERACTION_MODE,
+        }),
+    ...workspace,
+  });
+  if (activeDraftId !== draftId) {
+    await router.navigate({ to: "/draft/$draftId", params: buildDraftThreadRouteParams(draftId) });
+  }
+  return { draftId, threadId };
+}
+
 function pickExplicitWorkspaceOptions(options: NewThreadWorkspaceOptions | undefined) {
   return {
     ...(options?.branch !== undefined ? { branch: options.branch } : {}),
@@ -82,13 +223,7 @@ function pickExplicitWorkspaceOptions(options: NewThreadWorkspaceOptions | undef
   };
 }
 
-export function useNewThreadHandler() {
-  return createNewThreadHandler(useRouter());
-}
-
-export type NewThreadHandler = ReturnType<typeof createNewThreadHandler>;
-
-export function createNewThreadHandler(router: AnyRouter) {
+function createNewThreadHandler(router: AnyRouter) {
   const getCurrentRouteTarget = () => {
     const currentRouteParams = router.state.matches[router.state.matches.length - 1]?.params ?? {};
     return resolveThreadRouteTarget(currentRouteParams);
@@ -96,15 +231,7 @@ export function createNewThreadHandler(router: AnyRouter) {
 
   return (
     projectRef: ScopedProjectRef,
-    options?: {
-      branch?: string | null;
-      worktreePath?: string | null;
-      envMode?: DraftThreadEnvMode;
-      startFromOrigin?: boolean;
-      replace?: boolean;
-      /** Composer text for the draft, set before it shows. A draft with user text keeps it. */
-      prompt?: string;
-    },
+    options?: NewThreadOptions,
   ): Promise<{ draftId: DraftId; threadId: ThreadId } | null> => {
     const projects = readProjects();
     const clientSettings = getClientSettings();
@@ -536,7 +663,6 @@ export function useHandleNewThread() {
       : null,
   );
   const projects = useProjects();
-  const handleNewThread = useNewThreadHandler();
   const groupingSettings = useClientSettings(selectProjectGroupingSettings);
   const defaultProjectRef = resolveDefaultProjectRef(
     projects,
@@ -551,7 +677,6 @@ export function useHandleNewThread() {
     activeThread,
     defaultProjectRef,
     defaultProjectFallbackReady,
-    handleNewThread,
     routeDraftId,
     routeThreadRef,
   };

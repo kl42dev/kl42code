@@ -1,8 +1,5 @@
 import { useGT, useMessages } from "gt-react-native";
-import {
-  shouldHideScratchProjectInCodeView,
-  type PrimaryChatEnvironmentResolution,
-} from "@t3tools/client-runtime/state/chat-mode";
+import { shouldHideScratchProjectInCodeView } from "@t3tools/client-runtime/state/chat-mode";
 import { useActiveNewTask } from "../../state/active-new-task";
 import { ThreadUndoNotice } from "../home/ThreadUndoNotice";
 import { useAndroidControlSizing } from "../../components/ui/useAndroidControlSizing";
@@ -108,7 +105,7 @@ interface ThreadNavigationSidebarProps {
   readonly selectedThreadKey: string | null;
   readonly onOpenSettings: () => void;
   readonly onOpenChatSettings: () => void;
-  readonly onStartNewChat: (resolution: PrimaryChatEnvironmentResolution) => void;
+  readonly onStartNewChat: () => void;
   readonly onOpenEnvironmentSettings: () => void;
   readonly onNewThreadOnBranch: (thread: EnvironmentThreadShell) => void;
   readonly onNewThreadInProject: (project: EnvironmentProject) => void;
@@ -585,7 +582,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
       resolution={chatEnvironments.resolution}
       onSelectPrimaryEnvironment={chatEnvironments.setPrimaryChatEnvironmentId}
       onOpenChatSettings={props.onOpenChatSettings}
-      onStartNewChat={() => props.onStartNewChat(chatEnvironments.resolution)}
+      onStartNewChat={props.onStartNewChat}
     />
   );
   const header = (

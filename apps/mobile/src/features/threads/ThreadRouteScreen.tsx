@@ -866,6 +866,7 @@ function ThreadRouteContent(
     clearPendingThreadCreationOutcome(routeThreadIdentity);
     navigation.dispatch(
       StackActions.replace("Thread", {
+        // Existing draft: reopen the composer recovered from the failed send.
         draft: {
           draftId: restoredNewTaskDraftKey(creation.messageId),
           environmentId: String(creation.environmentId),
@@ -921,6 +922,7 @@ function ThreadRouteContent(
       return;
     }
     // V2 accepts launch before setup; cancellation cannot reject that delivery, so reuse server-owned prompt and uploads.
+    // Local recovery resends the same failed worktree launch in its original project.
     const metadata = makeTurnCommandMetadata();
     const launched = await startLocalThread({
       environmentId: selectedThread.environmentId,

@@ -1,3 +1,4 @@
+import { startMobileThread } from "../home/useChatMode";
 import { errorDisplayMessage, type MarkedText } from "@t3tools/client-runtime/errors";
 import type { NativeStackNavigationProp } from "@react-navigation/native-stack";
 import { useSelectWorkspaceDetail } from "../layout/workspace/useSelectWorkspaceDetail";
@@ -105,11 +106,7 @@ import {
   isMissingCloneParentBrowseFailure,
   resolveAddProjectEnvironment,
 } from "./AddProjectScreen.logic";
-import {
-  createNewTaskDraft,
-  setComposerDraftText,
-  waitForComposerDraftsLoaded,
-} from "../../state/use-composer-drafts";
+import { setComposerDraftText, waitForComposerDraftsLoaded } from "../../state/use-composer-drafts";
 
 interface EnvironmentOption {
   readonly environmentId: EnvironmentId;
@@ -774,7 +771,11 @@ function useOpenNewTaskDraft() {
       activeRoute.params !== originRoute.params
     )
       return;
-    selectDetail({ name: "Thread", params: { draft: params } });
+    startMobileThread({
+      mode: "code",
+      openThreadRoute: (threadParams) => selectDetail({ name: "Thread", params: threadParams }),
+      code: params,
+    });
   };
 }
 
@@ -784,7 +785,7 @@ async function draftWithPrompt(
   prompt: string,
 ): Promise<string> {
   await waitForComposerDraftsLoaded();
-  const draftId = createNewTaskDraft({ environmentId, projectId });
+  const draftId = startMobileThread({ mode: "code", storeDraft: { environmentId, projectId } });
   setComposerDraftText(draftId, prompt);
   return draftId;
 }

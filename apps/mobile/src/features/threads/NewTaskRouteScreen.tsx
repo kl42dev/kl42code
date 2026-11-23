@@ -1,3 +1,4 @@
+import { startMobileThread } from "../home/useChatMode";
 import { isDraftThreadRoute } from "./thread-route-state";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { msg, T, useGT, useMessages } from "gt-react-native";
@@ -289,15 +290,14 @@ export function NewTaskRouteScreen({ route }: StaticScreenProps<NewTaskRoutePara
       return;
     }
     const draftId = retargeted ? routeDraftId : undefined;
-    selectDetail({
-      name: "Thread",
-      params: {
-        draft: {
-          environmentId: String(project.environmentId),
-          projectId: String(project.id),
-          draftId,
-          incomingShareId: incomingShare?.id,
-        },
+    startMobileThread({
+      mode: "code",
+      openThreadRoute: (params) => selectDetail({ name: "Thread", params }),
+      code: {
+        environmentId: String(project.environmentId),
+        projectId: String(project.id),
+        draftId,
+        incomingShareId: incomingShare?.id,
       },
     });
   }
@@ -353,6 +353,7 @@ export function NewTaskRouteScreen({ route }: StaticScreenProps<NewTaskRoutePara
     selectDetail({
       name: "Thread",
       params: {
+        // Existing draft: resume the incoming share's reserved destination.
         draft: {
           environmentId: reservedDestinationProject.environmentId,
           projectId: reservedDestinationProject.id,

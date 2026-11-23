@@ -1,3 +1,4 @@
+import { startMobileThread } from "../home/useChatMode";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { pipe } from "effect/Function";
 import {
@@ -13,11 +14,7 @@ import { m } from "../../i18n/messages";
 import * as Dialog from "../../components/ui/Dialog";
 import { projectEnvironment } from "../../state/projects";
 import { useAtomCommand } from "../../state/use-atom-command";
-import {
-  createNewTaskDraft,
-  setComposerDraftText,
-  waitForComposerDraftsLoaded,
-} from "../../state/use-composer-drafts";
+import { setComposerDraftText, waitForComposerDraftsLoaded } from "../../state/use-composer-drafts";
 import { useSelectWorkspaceDetail } from "../layout/workspace/useSelectWorkspaceDetail";
 import { usePrepareTriage } from "./usePrepareTriage";
 
@@ -103,20 +100,19 @@ export function useStartTriage() {
       return;
     }
     if (routeChanged()) return;
-    const draftId = createNewTaskDraft({
-      environmentId,
-      projectId: scratch.value.id,
+    const draftId = startMobileThread({
+      mode: "code",
+      storeDraft: { environmentId, projectId: scratch.value.id },
     });
     setComposerDraftText(draftId, prepared.value.prompt);
-    selectDetail({
-      name: "Thread",
-      params: {
-        draft: {
-          environmentId,
-          projectId: scratch.value.id,
-          title: gt("Triage", { $context: "draft thread title" }),
-          draftId,
-        },
+    startMobileThread({
+      mode: "code",
+      openThreadRoute: (params) => selectDetail({ name: "Thread", params }),
+      code: {
+        environmentId,
+        projectId: scratch.value.id,
+        title: gt("Triage", { $context: "draft thread title" }),
+        draftId,
       },
     });
   };

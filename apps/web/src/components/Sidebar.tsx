@@ -156,13 +156,13 @@ import {
   useAcknowledgeThreadWoke,
   useThreadActions,
 } from "../hooks/useThreadActions";
-import { useHandleNewThread } from "../hooks/useHandleNewThread";
+import { useHandleNewThread, useStartThread } from "../hooks/useHandleNewThread";
 import { useOrderWhileOpen } from "../hooks/useOrderWhileOpen";
 import { useProjectPin } from "../hooks/useProjectGroupUpdate";
 import { useSidebarProjectGroups } from "../hooks/useSidebarProjectGroups";
 import { isCommandPaletteOpen, openCommandPalette } from "../commandPaletteBus";
 import { registerSettleAndAdvance } from "../settleAndAdvance";
-import { startNewThreadFromContext } from "../lib/chatThreadActions";
+import { resolveThreadActionProjectRef } from "../lib/chatThreadActions";
 import { useClientSettings } from "../hooks/useSettings";
 import { useCopyToClipboard } from "../hooks/useCopyToClipboard";
 import { useLocalStorage } from "../hooks/useLocalStorage";
@@ -299,7 +299,7 @@ import {
 } from "@t3tools/client-runtime/state/chat-mode";
 import {
   getSidebarMode,
-  useStartChat,
+  useChatEnvironments,
   useSyncSidebarModeForRoute,
   type UnavailableWebChatDestination,
   type WebChatEnvironmentCandidate,
@@ -1207,8 +1207,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     showEnvironmentBadge: showChatEnvironmentBadge,
     configuredPrimaryChatEnvironmentId,
     setPrimaryChatEnvironmentId,
-    requestNewChat,
-  } = useStartChat();
+  } = useChatEnvironments();
   const [chatOfflinePrompt, setChatOfflinePrompt] = useState<UnavailableWebChatDestination | null>(
     null,
   );
@@ -1315,7 +1314,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     : null;
   const newThreadContext = useHandleNewThread();
   // Row callbacks capture only the handler; the rest of the context changes with the route.
-  const { handleNewThread } = newThreadContext;
+  const startThread = useStartThread();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const clearSelection = useThreadSelectionStore((s) => s.clearSelection);
   const setSelectionAnchor = useThreadSelectionStore((s) => s.setAnchor);
@@ -1642,7 +1641,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   );
   const startThreadInProjectFolder = useStableCallback((group: SidebarProjectSnapshot) => {
     if (isMobile) setOpenMobile(false);
-    void handleNewThread(scopeProjectRef(group.environmentId, group.id));
+    void startThread({
+      mode: "code",
+      code: { projectRef: scopeProjectRef(group.environmentId, group.id) },
+    });
   });
   const handleSidebarGroupContextMenu = useStableCallback(
     (group: SidebarGroupRecord, position: { x: number; y: number }, source: ContextMenuSource) => {
@@ -2010,6 +2012,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     if (isMobile) {
       setOpenMobile(false);
     }
+    // Existing draft: reopen the selected saved composer.
     void router.navigate({ to: "/draft/$draftId", params: { draftId } });
   };
 
@@ -2133,7 +2136,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     return nextThread
       ? () => navigateToThread(scopeThreadRef(nextThread.environmentId, nextThread.id))
       : shell && getSidebarMode() !== "chat"
-        ? () => void handleNewThread(scopeProjectRef(shell.environmentId, shell.projectId))
+        ? () =>
+            void startThread({
+              mode: "code",
+              code: { projectRef: scopeProjectRef(shell.environmentId, shell.projectId) },
+            })
         : () => void router.navigate({ to: "/" });
   };
 
@@ -3306,16 +3313,18 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               });
             return;
           case "new-thread-on-branch": {
-            if (getSidebarMode() === "chat") {
-              void requestNewChat();
-              return;
-            }
             const result = await settlePromise(() =>
-              handleNewThread(scopeProjectRef(thread.environmentId, thread.projectId), {
-                branch: thread.branch,
-                worktreePath: thread.worktreePath,
-                envMode: thread.worktreePath ? "worktree" : "local",
-                startFromOrigin: false,
+              startThread({
+                mode: getSidebarMode(),
+                code: {
+                  projectRef: scopeProjectRef(thread.environmentId, thread.projectId),
+                  options: {
+                    branch: thread.branch,
+                    worktreePath: thread.worktreePath,
+                    envMode: thread.worktreePath ? "worktree" : "local",
+                    startFromOrigin: false,
+                  },
+                },
               }),
             );
             if (result._tag === "Failure") {
@@ -3564,7 +3573,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     });
     if (scopedProjectRef) {
       if (isMobile) setOpenMobile(false);
-      void handleNewThread(scopedProjectRef);
+      void startThread({ mode: "code", code: { projectRef: scopedProjectRef } });
       return;
     }
     if (
@@ -3576,14 +3585,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     ) {
       if (isMobile) setOpenMobile(false);
       // With no current or open project, such as when every project is archived, pick one.
-      void startNewThreadFromContext({
-        activeDraftThread: newThreadContext.activeDraftThread,
-        activeThread: newThreadContext.activeThread ?? undefined,
-        defaultProjectRef: newThreadContext.defaultProjectRef,
-        handleNewThread,
-      }).then((started) => {
-        if (!started) openCommandPalette({ open: "new-thread-in" });
-      });
+      const projectRef = resolveThreadActionProjectRef(newThreadContext);
+      if (projectRef === null) openCommandPalette({ open: "new-thread-in" });
+      else void startThread({ mode: "code", code: { projectRef } });
       return;
     }
     if (isMobile) setOpenMobile(false);
@@ -3591,9 +3595,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   };
 
   const startChatFromSidebar = (chosenPrimary?: WebChatEnvironmentCandidate) => {
-    void requestNewChat({
-      ...(chosenPrimary === undefined ? {} : { chosenPrimary }),
-      onUnavailable: setChatOfflinePrompt,
+    void startThread({
+      mode: "chat",
+      chat: {
+        chosenPrimary: chosenPrimary ?? chatPrimaryResolution.primary,
+        onUnavailable: setChatOfflinePrompt,
+      },
     }).then((started) => {
       if (started) {
         setChatOfflinePrompt(null);

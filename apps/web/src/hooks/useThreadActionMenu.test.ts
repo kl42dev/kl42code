@@ -121,19 +121,12 @@ vi.mock("./useCopyToClipboard", () => ({
 }));
 vi.mock("./useChatMode", () => ({
   getSidebarMode: () => state.sidebarMode,
-  requestWebNewChat: async (start: (environmentId: EnvironmentId) => Promise<void>) => {
-    await start(EnvironmentId.make("primary-chat"));
-    return true;
-  },
-}));
-vi.mock("./useScratchProject", () => ({
-  useScratchProject: () => ({
-    startScratchThread: async (environmentId: EnvironmentId) =>
-      recordEffect(`chat:${environmentId}`),
-  }),
 }));
 vi.mock("./useHandleNewThread", () => ({
-  useNewThreadHandler: () => async () => recordEffect("draft"),
+  useStartThread:
+    () =>
+    async ({ mode }: { mode: string }) =>
+      recordEffect(mode === "chat" ? "chat" : "draft"),
 }));
 vi.mock("./useSettings", () => ({
   useClientSettings: (select: (settings: unknown) => unknown) =>
@@ -218,7 +211,7 @@ describe("thread menu permissions", () => {
     state.sidebarMode = "chat";
     choice.resolve("new-thread-on-branch");
     await state.completed.promise;
-    expect(state.effects).toEqual(["chat:primary-chat"]);
+    expect(state.effects).toEqual(["chat"]);
 
     createMenu().openMenu(position);
     expect(state.show.mock.calls[1]![0].some((item) => item.id === "new-thread-on-branch")).toBe(

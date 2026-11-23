@@ -29,6 +29,7 @@ import {
   EnvironmentId,
   ProjectId,
   ThreadId,
+  type ScopedProjectRef,
   type ServerConfig,
   type SidebarMode,
 } from "@t3tools/contracts";
@@ -49,6 +50,7 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import { useWorkspaceEnvironments, workspaceConnections } from "../../state/workspace";
 import type { WorkspaceEnvironment } from "../../state/workspaceModel";
 import { steadyThreadListShells } from "../../state/threads";
+import { createNewTaskDraft } from "../../state/use-composer-drafts";
 import { draftRouteIdentity } from "../threads/thread-route-state";
 
 const lastKnownOfferChatAtom = createLastKnownOfferChatByEnvironmentAtom({
@@ -292,21 +294,30 @@ function resolveCurrentMobileChatResolution(
   });
 }
 
-export function startMobileThreadForSidebarMode(
-  openThreadRoute: (params: ReactNavigation.RootParamList["Thread"]) => void,
-  startCodeThread: () => void,
-): void {
-  if (getMobileSidebarMode() === "chat") {
-    triggerMobileNewChat(openThreadRoute);
-  } else {
-    startCodeThread();
-  }
-}
+type ThreadRouteParams = ReactNavigation.RootParamList["Thread"];
+type CodeDraft = NonNullable<ThreadRouteParams["draft"]>;
+type MobileThreadRouteStart = {
+  readonly mode: SidebarMode;
+  readonly openThreadRoute: (params: ThreadRouteParams) => void;
+  readonly code?: CodeDraft | (() => CodeDraft);
+};
 
-export function triggerMobileNewChat(
-  openThreadRoute: (params: ReactNavigation.RootParamList["Thread"]) => void,
-  displayedResolution?: PrimaryChatEnvironmentResolution,
-): void {
+export function startMobileThread(request: {
+  readonly mode: "code";
+  readonly storeDraft: ScopedProjectRef;
+}): string;
+export function startMobileThread(request: MobileThreadRouteStart): void;
+export function startMobileThread(
+  request:
+    | MobileThreadRouteStart
+    | { readonly mode: "code"; readonly storeDraft: ScopedProjectRef },
+): string | void {
+  if ("storeDraft" in request) return createNewTaskDraft(request.storeDraft);
+  const { mode, openThreadRoute, code } = request;
+  if (mode === "code") {
+    openThreadRoute({ draft: typeof code === "function" ? code() : (code ?? {}) });
+    return;
+  }
   const chooseDestination = (chosenPrimary: ChatEnvironmentCandidate | null) => {
     const resolution = resolveCurrentMobileChatResolution(chosenPrimary);
     if (resolution.status === "ready") {
@@ -336,5 +347,5 @@ export function triggerMobileNewChat(
     }
   };
 
-  chooseDestination(displayedResolution?.primary ?? null);
+  chooseDestination(null);
 }

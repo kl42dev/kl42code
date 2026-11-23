@@ -332,6 +332,7 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
       carryFanoutSelections(currentDraft, target.environmentId);
       const projectRef = scopeProjectRef(target.environmentId, project.id);
       if (activeProjectIsScratch) {
+        // Existing draft: move the same composer to the selected environment.
         setLogicalProjectDraftThreadId(
           deriveLogicalProjectKeyFromSettings(project, projectGroupingSettings),
           projectRef,

@@ -105,8 +105,8 @@ import { localEnvironmentIdAtom } from "../state/primaryEnvironment";
 
 import { isDesktopLocalConnectionTarget } from "../connection/desktopLocal";
 import { useDesktopLocalBootstraps } from "../connection/useDesktopLocalBootstraps";
-import { useHandleNewThread } from "../hooks/useHandleNewThread";
-import { setSidebarMode, useSidebarMode, useStartChat } from "../hooks/useChatMode";
+import { useHandleNewThread, useStartThread } from "../hooks/useHandleNewThread";
+import { setSidebarMode, useSidebarMode, useChatEnvironments } from "../hooks/useChatMode";
 import { useOpenPanelPullRequestUrl } from "../hooks/useOpenPanelPullRequestUrl";
 import { copyThreadReference } from "../lib/copyThreadReference";
 import {
@@ -155,11 +155,7 @@ import {
   waitForProject,
 } from "../state/entities";
 import { isShownUnderParent, visibleLinkedThreads } from "@t3tools/client-runtime/state/threads";
-import {
-  resolveThreadActionProjectRef,
-  startNewThreadFromContext,
-  threadHasStarted,
-} from "../lib/chatThreadActions";
+import { resolveThreadActionProjectRef, threadHasStarted } from "../lib/chatThreadActions";
 import {
   appendBrowsePathSegment,
   findProjectByPath,
@@ -490,11 +486,11 @@ function OpenCommandPaletteDialog(props: {
   const updateProject = useOrchestrationCommand(projectEnvironment.update, {
     label: "project unarchive",
   });
-  const { scratchEnvironmentId, scratchWorkspaceRootFor, startScratchThread } = useScratchProject();
+  const { scratchEnvironmentId, scratchWorkspaceRootFor } = useScratchProject();
   const [sidebarMode] = useSidebarMode();
-  const { primaryResolution: chatPrimaryResolution, requestNewChat } = useStartChat(
-    props.openIntent?.kind === "new-chat" ? (props.openIntent.primary ?? undefined) : undefined,
-  );
+  const startThread = useStartThread();
+  const chatPrimary = props.openIntent?.kind === "new-chat" ? props.openIntent.primary : null;
+  const { primaryResolution: chatPrimaryResolution } = useChatEnvironments(chatPrimary);
   const startTriage = useStartTriage();
   const lookupRepository = useAtomQueryRunner(sourceControlEnvironment.repository, {
     reportFailure: false,
@@ -517,8 +513,7 @@ function OpenCommandPaletteDialog(props: {
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const localWorkspaceEnvironmentId = useAtomValue(localEnvironmentIdAtom);
   const availableSettingsSearchItems = useAvailableSettingsSearchItems();
-  const { activeDraftThread, activeThread, defaultProjectRef, handleNewThread } =
-    useHandleNewThread();
+  const { activeDraftThread, activeThread, defaultProjectRef } = useHandleNewThread();
   const paletteRouteTarget = useThreadRouteTarget();
   const projects = useProjects();
   const referenceThreadRef =
@@ -601,7 +596,6 @@ function OpenCommandPaletteDialog(props: {
     activeDraftThread,
     activeThread: activeThread ?? undefined,
     defaultProjectRef,
-    handleNewThread,
   });
   const projectPickerEntries = buildSidebarProjectPickerEntries({
     groups: pickableProjectGroups(projectGroups),
@@ -889,7 +883,10 @@ function OpenCommandPaletteDialog(props: {
       return;
     }
 
-    await handleNewThread(scopeProjectRef(project.environmentId, project.id));
+    await startThread({
+      mode: "code",
+      code: { projectRef: scopeProjectRef(project.environmentId, project.id) },
+    });
   };
 
   // Pinning from a row keeps rows in place while the palette is open.
@@ -934,11 +931,14 @@ function OpenCommandPaletteDialog(props: {
                 member.id === contextualProjectRef.projectId &&
                 isPickableProjectMember(member),
             );
-          await handleNewThread(
-            contextualProjectIsEligible
-              ? contextualProjectRef
-              : scopeProjectRef(project.environmentId, project.id),
-          );
+          await startThread({
+            mode: "code",
+            code: {
+              projectRef: contextualProjectIsEligible
+                ? contextualProjectRef
+                : scopeProjectRef(project.environmentId, project.id),
+            },
+          });
         },
       });
       if (scratchTargetEnvironmentId === null) return projectItems;
@@ -962,7 +962,12 @@ function OpenCommandPaletteDialog(props: {
           title: gt("No project"),
           icon: <MessageSquareDashedIcon className={ITEM_ICON_CLASS} />,
           shortcutCommand: "chat.newWithoutProject" as const,
-          run: () => startScratchThread(scratchTargetEnvironmentId),
+          run: async () => {
+            await startThread({
+              mode: "code",
+              code: { scratchEnvironmentId: scratchTargetEnvironmentId },
+            });
+          },
         },
         ...projectItems.slice(noProjectIndex),
       ];
@@ -1382,12 +1387,9 @@ function OpenCommandPaletteDialog(props: {
         icon: <SquarePenIcon className={ITEM_ICON_CLASS} />,
         ...(sidebarMode === "code" ? { shortcutCommand: "chat.newLocal" as const } : {}),
         run: async () => {
-          await startNewThreadFromContext({
-            activeDraftThread,
-            activeThread: activeThread ?? undefined,
-            defaultProjectRef,
-            handleNewThread,
-          });
+          if (contextualProjectRef !== null) {
+            await startThread({ mode: "code", code: { projectRef: contextualProjectRef } });
+          }
         },
       });
     }
@@ -1421,7 +1423,7 @@ function OpenCommandPaletteDialog(props: {
               title: alternative.label,
               icon: <MessageSquareIcon className={ITEM_ICON_CLASS} />,
               run: async () => {
-                await requestNewChat({ chosenPrimary: alternative });
+                await startThread({ mode: "chat", chat: { chosenPrimary: alternative } });
               },
             })),
           },
@@ -1442,7 +1444,7 @@ function OpenCommandPaletteDialog(props: {
       icon: <MessageSquareIcon className={ITEM_ICON_CLASS} />,
       ...(sidebarMode === "chat" ? { shortcutCommand: "chat.new" as const } : {}),
       run: async () => {
-        await requestNewChat();
+        await startThread({ mode: "chat", chat: { chosenPrimary: chatPrimary } });
       },
     });
   }
@@ -1479,7 +1481,12 @@ function OpenCommandPaletteDialog(props: {
       title: gt("New thread without a project"),
       icon: <MessageSquareDashedIcon className={ITEM_ICON_CLASS} />,
       shortcutCommand: "chat.newWithoutProject",
-      run: () => startScratchThread(scratchTargetEnvironmentId),
+      run: async () => {
+        await startThread({
+          mode: "code",
+          code: { scratchEnvironmentId: scratchTargetEnvironmentId },
+        });
+      },
     });
   }
 
@@ -2138,7 +2145,10 @@ function OpenCommandPaletteDialog(props: {
         });
       } else {
         const navigationResult = await settlePromise(() =>
-          handleNewThread(scopeProjectRef(existing.environmentId, existing.id)),
+          startThread({
+            mode: "code",
+            code: { projectRef: scopeProjectRef(existing.environmentId, existing.id) },
+          }),
         );
         if (navigationResult._tag === "Failure") {
           const error = squashAtomCommandFailure(navigationResult);
@@ -2192,7 +2202,10 @@ function OpenCommandPaletteDialog(props: {
     }
 
     const navigationResult = await settlePromise(() =>
-      handleNewThread(scopeProjectRef(input.environmentId, projectId)),
+      startThread({
+        mode: "code",
+        code: { projectRef: scopeProjectRef(input.environmentId, projectId) },
+      }),
     );
     if (navigationResult._tag === "Failure") {
       const error = squashAtomCommandFailure(navigationResult);
@@ -2458,7 +2471,9 @@ function OpenCommandPaletteDialog(props: {
       startResult.value.projectId,
     );
     await waitForProject(projectRef, 3_000).catch(() => null);
-    const navigationResult = await settlePromise(() => handleNewThread(projectRef));
+    const navigationResult = await settlePromise(() =>
+      startThread({ mode: "code", code: { projectRef } }),
+    );
     if (navigationResult._tag === "Failure") {
       const error = squashAtomCommandFailure(navigationResult);
       toastManager.add(
@@ -2801,7 +2816,7 @@ function OpenCommandPaletteDialog(props: {
       event.preventDefault();
       event.stopPropagation();
       setOpen(false);
-      void requestNewChat();
+      void startThread({ mode: "chat", chat: { chosenPrimary: chatPrimary } });
       return;
     }
     // Global new-thread handlers ignore shortcuts while the palette is open.
