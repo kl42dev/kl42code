@@ -1453,6 +1453,116 @@ describe("Library spaces", () => {
     ),
   );
 
+  it.live("rejects unauthorized revision publications before pulling their bodies", () =>
+    withRelay("self-hosted", ({ handle, db }) =>
+      Effect.gen(function* () {
+        if (!db) return yield* Effect.die("Expected a self-hosted registry database");
+        const teamId = yield* firstTeamId(db);
+        const archivedTeamId = "00000000-0000-4000-a000-000000000005";
+        yield* db.$client`
+          INSERT INTO ws_connect_teams (id, name, archived_at)
+          VALUES (${otherTeamId}, 'Other team', NULL),
+                 (${archivedTeamId}, 'Archived team', statement_timestamp())
+        `;
+        yield* db.$client`
+          INSERT INTO ws_connect_team_members (team_id, user_id, role)
+          VALUES (${archivedTeamId}, ${alice.userId}, 'member')
+        `;
+
+        const cases = [
+          ["missing session", { headers: forTeam(teamId).headers }, 401],
+          ["non-member", forTeam(otherTeamId, "user-a"), 403],
+          ["archived team", forTeam(archivedTeamId, "user-a"), 403],
+          ["unknown team", forTeam(alice.userId, "user-a"), 403],
+          [
+            "malformed scope",
+            { account: "user-a", headers: { [CONNECT_REGISTRY_SPACE_HEADER]: "team:invalid" } },
+            400,
+          ],
+        ] as const;
+        for (const [scenario, caller, status] of cases) {
+          let pulled = false;
+          const response = yield* streamedWrite(handle, "POST", publishPath, caller, (body) => {
+            pulled = true;
+            body.enqueue(new Uint8Array([123]));
+            body.close();
+          });
+          expect([response.status, pulled], scenario).toEqual([status, false]);
+        }
+      }),
+    ),
+  );
+
+  it.live.each([
+    ["publishing", "membership removal"],
+    ["publishing", "demotion"],
+    ["publishing", "team archival"],
+    ["registering a project", "membership removal"],
+    ["registering a project", "demotion"],
+    ["registering a project", "team archival"],
+  ] as const)("rejects %s if %s happens during the upload", ([write, change]) =>
+    Effect.gen(function* () {
+      const { call, handle, db } = yield* makeRelay("self-hosted");
+      if (!db) return yield* Effect.die("Expected a self-hosted registry database");
+      const teamId = yield* firstTeamId(db);
+      const admin = forTeam(teamId);
+      const actor = forTeam(teamId, "user-a");
+      const memberPath = `/v1/ws-connect/teams/${teamId}/members/${alice.userId}`;
+      expect((yield* call("PUT", memberPath, { ...admin, body: { role: "admin" } })).status).toBe(
+        200,
+      );
+
+      const changes = {
+        "membership removal": { call: call("DELETE", memberPath, admin), status: 204 },
+        demotion: {
+          call: call("PUT", memberPath, { ...admin, body: { role: "member" } }),
+          status: 200,
+        },
+        "team archival": {
+          call: call("PATCH", `/v1/ws-connect/admin/teams/${teamId}`, {
+            ...admin,
+            body: { archived: true },
+          }),
+          status: 200,
+        },
+      };
+      const publish = write === "publishing";
+      const revision = envelope("demo-pack", demoFiles());
+      const response = yield* changeDuringUpload(
+        handle,
+        publish ? publishPath : "/v1/registry/projects",
+        actor,
+        publish ? { revision } : project("demo"),
+        changes[change].call.pipe(
+          Effect.tap(({ status }) =>
+            Effect.sync(() => expect(status).toBe(changes[change].status)),
+          ),
+        ),
+      );
+      expect(response.status).toBe(403);
+      expect(yield* Effect.promise(() => response.json())).toMatchObject({
+        code: "registry_space_forbidden",
+      });
+      const { $client: dbSql } = db;
+      for (const table of [
+        "relay_registry_revisions",
+        "relay_registry_revision_files",
+        "relay_registry_projects",
+        "relay_registry_accounts",
+      ]) {
+        expect(yield* dbSql`SELECT 1 FROM ${dbSql(table)}`, table).toEqual([]);
+      }
+      expect(
+        yield* dbSql`SELECT 1 FROM ws_connect_audit_events WHERE action LIKE 'library.%'`,
+      ).toEqual([]);
+      if (publish && change === "demotion") {
+        expect((yield* call("POST", publishPath, { ...actor, body: { revision } })).status).toBe(
+          200,
+        );
+      }
+    }),
+  );
+
   it.live("requires team admin for deleting revisions and editing projects or placements", () =>
     withRelay("self-hosted", ({ call }) =>
       Effect.gen(function* () {
@@ -1684,28 +1794,30 @@ const streamedWrite = (
   handle: RegistryFixture["handle"],
   method: "POST" | "DELETE",
   path: string,
-  account: string,
+  caller: { readonly account?: string; readonly headers?: HeadersInit },
   pull: NonNullable<UnderlyingSource<Uint8Array>["pull"]>,
 ) =>
-  Effect.promise((signal) =>
-    handle(
+  Effect.promise((signal) => {
+    const headers = new Headers(caller.headers);
+    headers.set("content-type", "application/json");
+    if (caller.account !== undefined) {
+      headers.set("authorization", `Bearer ${fixtureBearer(caller.account)}`);
+    }
+    return handle(
       new Request(`https://relay.example.test${path}`, {
         method,
         signal,
-        headers: {
-          authorization: `Bearer ${fixtureBearer(account)}`,
-          "content-type": "application/json",
-        },
+        headers,
         body: new ReadableStream<Uint8Array>({ pull }, { highWaterMark: 0 }),
         duplex: "half",
       } as RequestInit),
-    ),
-  );
+    );
+  });
 
 const changeDuringUpload = Effect.fn("registryFixture.changeDuringUpload")(function* <A, E, R>(
   handle: RegistryFixture["handle"],
   path: string,
-  account: string,
+  caller: { readonly account: string; readonly headers?: HeadersInit },
   body: object,
   change: Effect.Effect<A, E, R>,
 ) {
@@ -1714,7 +1826,7 @@ const changeDuringUpload = Effect.fn("registryFixture.changeDuringUpload")(funct
   const resume = new Promise<void>((resolve) => {
     release = resolve;
   });
-  const request = yield* streamedWrite(handle, "POST", path, account, async (controller) => {
+  const request = yield* streamedWrite(handle, "POST", path, caller, async (controller) => {
     Deferred.doneUnsafe(pending, Effect.void);
     await resume;
     controller.enqueue(new TextEncoder().encode(JSON.stringify(body)));
@@ -1746,10 +1858,16 @@ describe("Closed Library custody", () => {
             ["POST", `${closedOwnerPath}/transfer/${otherTeamId}`, "admin", 403],
           ] as const) {
             let pulled = false;
-            const response = yield* streamedWrite(handle, method, path, account, (controller) => {
-              pulled = true;
-              controller.close();
-            });
+            const response = yield* streamedWrite(
+              handle,
+              method,
+              path,
+              { account },
+              (controller) => {
+                pulled = true;
+                controller.close();
+              },
+            );
             expect([response.status, pulled]).toEqual([status, false]);
           }
           expect(
@@ -1763,7 +1881,7 @@ describe("Closed Library custody", () => {
           const rejected = yield* changeDuringUpload(
             handle,
             transferPath,
-            "admin",
+            administrator,
             { confirmation },
             call("DELETE", `/v1/ws-connect/teams/${teamId}/members/${bob}`, administrator).pipe(
               Effect.tap(({ status }) => Effect.sync(() => expect(status).toBe(204))),
@@ -1786,7 +1904,7 @@ describe("Closed Library custody", () => {
         const response = yield* changeDuringUpload(
           handle,
           "/v1/registry/projects",
-          "user-a",
+          { account: "user-a" },
           project("demo"),
           closeFixtureOwner(db),
         );
