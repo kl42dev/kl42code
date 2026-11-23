@@ -245,6 +245,42 @@ async function signInFixture(registry: AtomRegistry.AtomRegistry) {
   return { fetch, accountController, session };
 }
 
+const alphaTeam = {
+  id: teamId,
+  name: "Alpha",
+  archivedAt: null,
+  legacyDefault: true,
+  role: "admin",
+} as const;
+const alphaAnchor = { teamId, name: alphaTeam.name, archived: false };
+
+function setupInstallation(overrides: Partial<TeamHostRelayAdmin> = {}) {
+  const base = setup();
+  const relay: TeamHostRelayAdmin = {
+    ...base.relay,
+    capabilities: async () => ({ teamHostLinksV1: true }),
+    listMyTeams: async () => [alphaTeam],
+    listTeamDirectory: async () => ({ teamId, hosts: [], links: [] }),
+    listScopedEnrollments: async () => ({ teamId, enrollments: [] }),
+    listInstallationHosts: async () => ({ hosts: [], nextCursor: null }),
+    beginScoped: (headers, _teamId, environmentId, revision) =>
+      base.relay.begin(headers, environmentId, revision),
+    disableGlobal: async (_headers, enrollmentId, revision) => ({
+      enrollmentId,
+      status: "disabled",
+      revision: revision + 1,
+    }),
+    ...overrides,
+  };
+  const controller = createTeamHostAdminController({
+    registry: base.registry,
+    session: base.session,
+    relay,
+    host: () => base.host,
+  });
+  return { ...base, controller };
+}
+
 describe("team host administration", () => {
   it.effect("checks the resolved origin before sending the authenticated host status request", () =>
     Effect.gen(function* () {
@@ -2162,6 +2198,71 @@ describe("team host administration", () => {
       status: "disabled",
     });
   });
+
+  it.each(["an accepted enrollment review", "the selected grants"] as const)(
+    "preserves %s for Host A when disabling Host B",
+    async (selected) => {
+      const withGrants = selected === "the selected grants";
+      const grant = {
+        enrollmentId,
+        teamId,
+        approvalId: null,
+        accountId: user.userId,
+        grantId: "grant-alpha",
+        version: 1,
+        enabled: true,
+        profile: "viewer",
+        permissions: TEAM_HOST_PERMISSIONS.viewer,
+      } as const;
+      const other = {
+        environmentId: EnvironmentId.make("other-host"),
+        enrollmentId: "other-enrollment",
+        status: "active",
+        revision: 2,
+        anchorTeam: alphaAnchor,
+        links: [{ ...alphaAnchor, approvalId: null }],
+      } as const;
+      const { controller } = setupInstallation({
+        listInstallationHosts: async () => ({ hosts: [other], nextCursor: null }),
+        listScopedEnrollments: async () => ({ teamId, enrollments: withGrants ? [active] : [] }),
+        listTeamDirectory: async () => ({
+          teamId,
+          hosts: [],
+          links: withGrants
+            ? [
+                {
+                  teamId,
+                  environmentId,
+                  enrollmentId,
+                  approvalId: null,
+                  profile: "viewer",
+                  permissions: TEAM_HOST_PERMISSIONS.viewer,
+                },
+              ]
+            : [],
+        }),
+        listScopedGrants: async () => ({ approvalId: null, grants: [grant] }),
+      });
+      const unsubscribe = controller.subscribe(() => {});
+      await controller.refresh();
+      await controller.select(environmentId);
+      if (withGrants) {
+        expect(controller.getSnapshot().grants).toEqual([grant]);
+      } else {
+        await controller.begin(origins.join("\n"), "viewer");
+        await controller.accept();
+        expect(controller.getSnapshot().review).toMatchObject({ enrollmentId, hostAccepted: true });
+      }
+      const { review, grants } = controller.getSnapshot();
+      await controller.disable(other.enrollmentId, other.revision);
+      expect(controller.getSnapshot()).toMatchObject({
+        disableResult: { enrollmentId: other.enrollmentId, status: "disabled" },
+        review,
+        grants,
+      });
+      unsubscribe();
+    },
+  );
 
   it("reloads installation hosts on 409 stale revision, hides list and controls on 403 role loss, and ends session on 401", async () => {
     const teamA = "11111111-1111-4111-8111-111111111111";

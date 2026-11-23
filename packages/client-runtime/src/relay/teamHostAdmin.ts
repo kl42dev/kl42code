@@ -1684,8 +1684,12 @@ export function createTeamHostAdminController(input: {
           for (const key of grantCache.keys()) {
             if (key.endsWith(`/${encodeURIComponent(enrollmentId)}`)) grantCache.delete(key);
           }
-          expireReview();
-          clearPendingLink();
+          if (review?.challenge.enrollmentId === enrollmentId) {
+            expireReview();
+          }
+          if (pendingLinkSecret?.enrollmentId === enrollmentId) {
+            clearPendingLink();
+          }
           if (hostLinkSecret?.enrollmentId === enrollmentId) {
             clearHostLinkReviewState();
           }
@@ -1699,10 +1703,14 @@ export function createTeamHostAdminController(input: {
             teamLinks:
               state.teamLinks?.filter((link) => link.enrollmentId !== enrollmentId) ??
               state.teamLinks,
-            ...(state.selectedEnrollmentId === enrollmentId ? { selectedEnrollmentId: null } : {}),
-            grants: null,
-            grantsApprovalId: null,
-            grantError: null,
+            ...(activeEnrollmentId() === enrollmentId
+              ? {
+                  selectedEnrollmentId: null,
+                  grants: null,
+                  grantsApprovalId: null,
+                  grantError: null,
+                }
+              : {}),
             disableResult: {
               enrollmentId,
               environmentId: target.environmentId,
