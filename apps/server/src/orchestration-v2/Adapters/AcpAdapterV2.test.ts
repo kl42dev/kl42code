@@ -10519,6 +10519,88 @@ describe("AcpAdapterV2", () => {
       }).pipe(Effect.provide(layerTest)),
   );
 
+  it.effect.each(["failure", "interruption"] as const)(
+    "restores the ACP thread identity after image activation %s",
+    (outcome) =>
+      Effect.gen(function* () {
+        const loadEntered = yield* Deferred.make<void>();
+        const instanceId = ProviderInstanceId.make("acp-activation-cleanup");
+        const threadId = ThreadId.make("thread-acp-activation-cleanup");
+        const modelSelection = { instanceId, model: "default" };
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          cwd: null,
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+        });
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          selfInvocation: yield* resolveSelfInvocation(),
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            makeRuntime: makeMockRuntime({
+              childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
+              mockAgentPath: yield* bundledMockAgentPath,
+              wrapRuntime: (runtime) => ({
+                ...runtime,
+                loadSession: () =>
+                  Deferred.succeed(loadEntered, undefined).pipe(
+                    Effect.andThen(
+                      outcome === "failure"
+                        ? Effect.fail(
+                            EffectAcpErrors.AcpRequestError.internalError("Mock load failed"),
+                          )
+                        : Effect.never,
+                    ),
+                  ),
+              }),
+            }),
+          },
+        });
+        const runtime = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("acp-activation-cleanup-session"),
+          modelSelection,
+          runtimePolicy,
+        });
+        const selection = { threadId, modelSelection, runtimePolicy };
+        const original = yield* runtime.ensureThread(selection);
+        assert.equal(original.nativeMetadata?.itemIdentityVersion, 2);
+        const { nativeMetadata: _legacy, ...legacyThread } = original;
+        const input = makeTurnInput({
+          ...selection,
+          instanceId,
+          providerThread: {
+            ...legacyThread,
+            nativeThreadRef: { ...original.nativeThreadRef!, nativeId: "mock-session-2" },
+          },
+          now: yield* DateTime.now,
+        });
+        const start = runtime.startTurn({
+          ...input,
+          message: {
+            ...input.message,
+            attachments: [
+              {
+                type: "image",
+                id: ChatAttachmentId.make("acp-activation-cleanup-image"),
+                name: "image.png",
+                mimeType: "image/png",
+                sizeBytes: 3,
+              },
+            ],
+          },
+        });
+        const fiber = yield* start.pipe(Effect.forkScoped);
+        yield* Deferred.await(loadEntered);
+        if (outcome === "interruption") yield* Fiber.interrupt(fiber);
+        assert.isTrue(Exit.isFailure(yield* Fiber.await(fiber)));
+        const restored = yield* runtime.ensureThread(selection);
+        assert.deepEqual(restored.nativeThreadRef, original.nativeThreadRef);
+        assert.equal(restored.nativeMetadata?.itemIdentityVersion, 2);
+      }).pipe(Effect.provide(layerTest)),
+  );
+
   it.effect.each(["text", "image", "active refusal", "activation refusal"] as const)(
     "keeps a buffered continuation current through an ACP start with %s",
     (scenario) =>
