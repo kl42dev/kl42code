@@ -756,6 +756,140 @@ it.layer(Layer.merge(NodeServices.layer, Reactivity.layer))("team host relay", (
     );
 
     it.effect.each([
+      { first: "disable", second: "archive" },
+      { first: "archive", second: "disable" },
+      { first: "disable", second: "close" },
+      { first: "close", second: "disable" },
+    ] as const)(
+      "serializes grant revocation when $first runs before $second",
+      ({ first, second }) =>
+        Effect.gen(function* () {
+          const setup = yield* linkFixture({ withAccountRoutes: true });
+          const { call, sql, enrollment, started, teamId, admin, bob } = setup;
+          const { enrollmentId } = enrollment;
+          yield* setup.approve();
+          yield* sql`UPDATE ws_connect_users SET role = 'admin' WHERE user_id = ${bobId}`;
+          yield* sql`
+          UPDATE ws_connect_sessions SET expires_at = '2100-01-01T00:00:00Z' WHERE user_id = ${bobId}
+        `;
+          // Seed in reverse key order so heap order and the grant primary key disagree.
+          yield* sql`
+          INSERT INTO ws_team_host_grants (enrollment_id, team_id, account_id, grant_id, version, enabled, profile)
+          SELECT ${enrollmentId}, team_id, account_id, grant_id, 1, true, 'viewer'
+          FROM (VALUES
+            (${started.teamId}::uuid, ${aliceId}::text, 'anchor-alice'),
+            (${teamId}::uuid, ${aliceId}::text, 'extra-alice'),
+            (${teamId}::uuid, ${bobId}::text, 'extra-bob')
+          ) AS seed (team_id, account_id, grant_id)
+          ORDER BY team_id DESC, account_id DESC
+        `;
+          const requests = {
+            disable: call(
+              "POST",
+              `/v1/ws-connect/admin/hosts/${enrollmentId}/disable`,
+              admin.token,
+              {
+                expectedRevision: enrollment.revision,
+              },
+            ),
+            archive: call("PATCH", `/v1/ws-connect/admin/teams/${teamId}`, bob.token, {
+              archived: true,
+            }),
+            close: call(
+              "DELETE",
+              WS_CONNECT_AUTH_PATHS.user.replace(":userId", aliceId),
+              bob.token,
+            ),
+          };
+          const isArchive = first === "archive" || second === "archive";
+          const sharedGrants = isArchive ? sql`team_id = ${teamId}` : sql`account_id = ${aliceId}`;
+          const firstConnection = yield* Deferred.make<number>();
+          const release = yield* Deferred.make<void>();
+          const secondProbe = yield* Deferred.make<{
+            readonly pid: number;
+            readonly available: number;
+          }>();
+          const grantDelete = (query: string) =>
+            query.includes("delete from") && query.includes("ws_team_host_grants");
+          const beforeQuery = (matches: (query: string) => boolean, check: Effect.Effect<void>) =>
+            Effect.provideService(Statement.CurrentTransformer, (statement) =>
+              matches(statement.compile()[0].toLowerCase())
+                ? check.pipe(
+                    Effect.provideService(Statement.CurrentTransformer, undefined),
+                    Effect.as(statement),
+                  )
+                : Effect.succeed(statement),
+            );
+          const hold = Effect.gen(function* () {
+            const [backend] = yield* sql<{ readonly pid: number }>`SELECT pg_backend_pid() AS pid`;
+            if (!backend) return yield* Effect.die("Missing PostgreSQL backend");
+            yield* Deferred.succeed(firstConnection, backend.pid);
+            yield* Deferred.await(release);
+          }).pipe(Effect.orDie);
+          const probe = yield* Effect.cached(
+            Effect.gen(function* () {
+              const [observed] = yield* sql<{ readonly pid: number; readonly available: number }>`
+              SELECT pg_backend_pid() AS pid, count(*)::int AS available
+              FROM (
+                SELECT 1 FROM ws_team_host_grants
+                WHERE enrollment_id = ${enrollmentId} AND ${sharedGrants}
+                FOR UPDATE SKIP LOCKED
+              ) AS unlocked
+            `;
+              if (!observed) return yield* Effect.die("Missing grant lock probe result");
+              yield* Deferred.succeed(secondProbe, observed);
+            }).pipe(Effect.orDie),
+          );
+          const leader = yield* requests[first].pipe(
+            beforeQuery(grantDelete, hold),
+            Effect.forkScoped,
+          );
+          const follower = yield* Effect.gen(function* () {
+            const leaderPid = yield* Effect.raceFirst(
+              Deferred.await(firstConnection),
+              Fiber.join(leader).pipe(
+                Effect.andThen(Effect.die("First request did not reach grant deletion")),
+              ),
+            );
+            const follower = yield* requests[second].pipe(
+              beforeQuery(
+                (query) =>
+                  grantDelete(query) ||
+                  (query.includes("ws_team_host_grants") && query.includes("for update")),
+                probe,
+              ),
+              Effect.forkScoped,
+            );
+            const observed = yield* Effect.raceFirst(
+              Deferred.await(secondProbe),
+              Fiber.join(follower).pipe(
+                Effect.andThen(Effect.die("Second request did not reach the grant rows")),
+              ),
+            );
+            expect(observed.pid).not.toBe(leaderPid);
+            expect(observed.available).toBe(0);
+            return follower;
+          }).pipe(Effect.ensuring(Deferred.succeed(release, undefined)));
+          expect((yield* Fiber.join(leader)).status).toBe(200);
+          expect((yield* Fiber.join(follower)).status).toBe(200);
+          expect(yield* sql`SELECT 1 FROM ws_team_host_grants`).toEqual([]);
+          const otherAction = isArchive ? "team.archive" : "account.close";
+          expect(
+            yield* sql`
+          SELECT action, (details ->> 'grantsRevoked')::int AS grants_revoked
+          FROM ws_connect_audit_events
+          WHERE action IN ('host.disable', ${otherAction})
+        `,
+          ).toEqual(
+            expect.arrayContaining([
+              { action: "host.disable", grants_revoked: first === "disable" ? 3 : 1 },
+              { action: otherAction, grants_revoked: first === "disable" ? 0 : 2 },
+            ]),
+          );
+        }),
+    );
+
+    it.effect.each([
       "approval against approval",
       "approval against detach",
       "issuance against detach",

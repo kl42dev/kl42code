@@ -42,6 +42,7 @@ import {
 } from "../persistence/wsConnectAuthSchema.ts";
 import { wsConnectTeamMembers, wsConnectTeams } from "../persistence/wsConnectTeamSchema.ts";
 import { wsTeamHostGrants } from "../persistence/wsTeamHostSchema.ts";
+import { revokeTeamHostGrants } from "../team-hosts/revokeTeamHostGrants.ts";
 import {
   type LockedAccount,
   lockAccounts,
@@ -1159,10 +1160,10 @@ const make = Effect.gen(function* () {
             .delete(wsConnectTeamMembers)
             .where(eq(wsConnectTeamMembers.userId, ownerId))
             .returning({ teamId: wsConnectTeamMembers.teamId });
-          const grantsRevoked = yield* db
-            .delete(wsTeamHostGrants)
-            .where(eq(wsTeamHostGrants.accountId, ownerId))
-            .returning({ grantId: wsTeamHostGrants.grantId });
+          const grantsRevoked = yield* revokeTeamHostGrants(
+            db,
+            eq(wsTeamHostGrants.accountId, ownerId),
+          );
           yield* appendAuditEvent(db, {
             actor,
             action: "account.close",
@@ -1179,7 +1180,7 @@ const make = Effect.gen(function* () {
               sessionsRevoked,
               invitationsRevoked,
               membershipsRemoved: membershipsRemoved.length,
-              grantsRevoked: grantsRevoked.length,
+              grantsRevoked,
             },
           });
           return {

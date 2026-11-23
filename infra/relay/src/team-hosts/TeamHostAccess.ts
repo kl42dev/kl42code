@@ -54,6 +54,7 @@ import {
   lockActiveLegacyMembership,
   lockActiveMembership,
 } from "../selfHosted/LegacyTeam.ts";
+import { revokeTeamHostGrants } from "./revokeTeamHostGrants.ts";
 import * as TeamHostAccounts from "./TeamHostAccounts.ts";
 import {
   TEAM_HOST_CHALLENGE_SECONDS,
@@ -1303,15 +1304,11 @@ const make = Effect.gen(function* () {
         ),
       )
       .returning({ enrollmentId: linkChallenges.enrollmentId })).length;
-    const grantsRevoked = (yield* db
-      .delete(grants)
-      .where(
-        and(
-          eq(grants.enrollmentId, enrollmentId),
-          team === undefined ? undefined : eq(grants.teamId, team),
-        ),
-      )
-      .returning({ grantId: grants.grantId })).length;
+    const grantsRevoked = yield* revokeTeamHostGrants(
+      db,
+      eq(grants.enrollmentId, enrollmentId),
+      team === undefined ? undefined : eq(grants.teamId, team),
+    );
     const linksRevoked = (yield* db
       .delete(enrollmentTeams)
       .where(
