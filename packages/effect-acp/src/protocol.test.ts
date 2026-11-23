@@ -621,6 +621,7 @@ it.layer(NodeServices.layer)("effect-acp protocol", (it) => {
   it.effect("keeps debug fallback protocol logs metadata-only when no logger is provided", () => {
     const outgoingCanary = "iVBORw0KGgoACPDEBUGOUTGOING==";
     const incomingCanary = "iVBORw0KGgoACPDEBUGINCOMING==";
+    const peerRequestId = "data:image/png;base64,iVBORw0KGgoACPIDFIXTURE==";
     const decodeCanary = "acp-debug-decode-canary";
     const debugEntries: Array<{
       readonly message: string;
@@ -667,6 +668,19 @@ it.layer(NodeServices.layer)("effect-acp protocol", (it) => {
       );
       yield* Deferred.await(notificationReceived);
 
+      yield* Queue.offer(
+        input,
+        encoder.encode(
+          `${encodeUnknownJsonString({
+            jsonrpc: "2.0",
+            id: peerRequestId,
+            method: "fixture/unsupported",
+          })}\n`,
+        ),
+      );
+      const response = JSON.parse(yield* Queue.take(output));
+      assert.propertyVal(response, "id", peerRequestId);
+
       yield* Queue.offer(input, encoder.encode(`{"broken":"${decodeCanary}"\n`));
       yield* Deferred.await(termination);
 
@@ -674,6 +688,7 @@ it.layer(NodeServices.layer)("effect-acp protocol", (it) => {
       const serialized = encodeUnknownJsonString(debugEntries);
       assert.notInclude(serialized, outgoingCanary);
       assert.notInclude(serialized, incomingCanary);
+      assert.notInclude(serialized, peerRequestId);
       assert.notInclude(serialized, decodeCanary);
       assert.equal(
         debugEntries.some(
