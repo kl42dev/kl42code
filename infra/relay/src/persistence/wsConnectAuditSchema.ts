@@ -32,6 +32,7 @@ export const AuditDetails = Schema.Struct({
   invitationsRevoked: Schema.optionalKey(Schema.Int),
   membershipsRemoved: Schema.optionalKey(Schema.Int),
   linksRevoked: Schema.optionalKey(Schema.Int),
+  challengesRevoked: Schema.optionalKey(Schema.Int),
   grantsRevoked: Schema.optionalKey(Schema.Int),
   accountId: Schema.optionalKey(Schema.String),
   invitationPurpose: Schema.optionalKey(WsConnectInvitationPurpose),

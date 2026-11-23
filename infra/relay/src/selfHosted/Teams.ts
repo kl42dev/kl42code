@@ -192,14 +192,34 @@ const make = Effect.gen(function* () {
     );
   }, persisted("createTeam"));
 
-  const revokeTeamHostGrants = Effect.fn("wsConnect.teams.revokeTeamHostGrants")(function* (
-    teamId: string,
-  ) {
-    const [grants] = yield* db.$client<{ readonly count: number }>`
-      WITH revoked AS (DELETE FROM ws_team_host_grants WHERE team_id = ${teamId} RETURNING 1)
+  const revokeTeamHostAccess = Effect.fn("wsConnect.teams.revokeTeamHostAccess")(function* ({
+    id,
+    legacyDefault,
+  }: TeamRow) {
+    const [challenges] = yield* db.$client<{ readonly count: number }>`
+      WITH revoked AS (DELETE FROM ws_team_host_link_challenges WHERE team_id = ${id} RETURNING 1)
       SELECT count(*)::integer AS count FROM revoked
     `;
-    return { grantsRevoked: grants?.count ?? 0 };
+    const [grants] = yield* db.$client<{ readonly count: number }>`
+      WITH revoked AS (DELETE FROM ws_team_host_grants WHERE team_id = ${id} RETURNING 1)
+      SELECT count(*)::integer AS count FROM revoked
+    `;
+    // Keep the first-team anchor marker for the legacy enrollment and grant workflow.
+    const [links] = yield* db.$client<{ readonly count: number }>`
+      WITH revoked AS (
+        DELETE FROM ws_team_host_enrollment_teams AS link
+        USING ws_team_host_enrollments AS enrollment
+        WHERE link.enrollment_id = enrollment.enrollment_id AND link.team_id = ${id}
+          AND (NOT ${legacyDefault} OR link.team_id <> enrollment.anchor_team_id)
+        RETURNING 1
+      )
+      SELECT count(*)::integer AS count FROM revoked
+    `;
+    return {
+      grantsRevoked: grants?.count ?? 0,
+      linksRevoked: links?.count ?? 0,
+      challengesRevoked: challenges?.count ?? 0,
+    };
   });
 
   const setArchived = Effect.fn("wsConnect.teams.setArchived")(function* (
@@ -213,7 +233,7 @@ const make = Effect.gen(function* () {
         const team = yield* lockTeam(teamId, "update");
         if ((team.archivedAt !== null) === archived) return teamView(team);
         if (!archived) yield* requireEligibleTeamAdmin(db, team.id);
-        const revoked = archived ? yield* revokeTeamHostGrants(team.id) : {};
+        const revoked = archived ? yield* revokeTeamHostAccess(team) : {};
         const [updated] = yield* db
           .update(teams)
           .set({ archivedAt: archived ? sql`statement_timestamp()` : null })

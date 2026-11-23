@@ -1,0 +1,374 @@
+{
+  "type": "diff",
+  "version": "9",
+  "dialect": "postgres",
+  "id": "92d84299-ad12-4878-885a-0c1a4077b860",
+  "prevIds": ["0e8bd46d-b649-450d-b9a7-4764a2ef961e"],
+  "footprints": [
+    {
+      "statementType": "create_table",
+      "statementTarget": ["table", "public", "ws_team_host_link_challenges"],
+      "writes": [
+        "s|tbl|public.ws_team_host_link_challenges",
+        "n|tbl|public.ws_team_host_link_challenges",
+        "e|tbl|public.ws_team_host_link_challenges",
+        "n|rel|public.ws_team_host_link_challenges",
+        "n|type|public.ws_team_host_link_challenges",
+        "n|rel|public.ws_team_host_link_challenges_pkey"
+      ],
+      "reads": ["n|sch|public"]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": ["column", "public", "ws_team_host_enrollment_teams", "approval_profile"],
+      "writes": [
+        "s|col|public.ws_team_host_enrollment_teams.approval_profile",
+        "n|col|public.ws_team_host_enrollment_teams.approval_profile",
+        "e|col|public.ws_team_host_enrollment_teams.approval_profile"
+      ],
+      "reads": ["n|tbl|public.ws_team_host_enrollment_teams", "n|sch|public"]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "ws_team_host_link_challenges",
+        "ws_team_host_link_challenges_team"
+      ],
+      "writes": [
+        "s|idx|public.ws_team_host_link_challenges_team",
+        "n|idx|public.ws_team_host_link_challenges_team",
+        "e|idx|public.ws_team_host_link_challenges_team",
+        "n|rel|public.ws_team_host_link_challenges_team"
+      ],
+      "reads": [
+        "n|tbl|public.ws_team_host_link_challenges",
+        "n|sch|public",
+        "n|col|public.ws_team_host_link_challenges.team_id"
+      ]
+    },
+    {
+      "statementType": "create_fk",
+      "statementTarget": ["table", "public", "ws_team_host_link_challenges"],
+      "writes": [
+        "s|fk|public.ws_team_host_link_challenges.ws_team_host_link_challenges_CUgPh4ABY16h_fkey",
+        "n|fk|public.ws_team_host_link_challenges.ws_team_host_link_challenges_CUgPh4ABY16h_fkey",
+        "e|fk|public.ws_team_host_link_challenges.ws_team_host_link_challenges_CUgPh4ABY16h_fkey",
+        "n|con|public.ws_team_host_link_challenges.ws_team_host_link_challenges_CUgPh4ABY16h_fkey"
+      ],
+      "reads": [
+        "n|tbl|public.ws_team_host_link_challenges",
+        "n|sch|public",
+        "n|tbl|public.ws_team_host_enrollments",
+        "n|sch|public",
+        "n|col|public.ws_team_host_link_challenges.enrollment_id",
+        "n|col|public.ws_team_host_enrollments.enrollment_id",
+        "e|uniqueness|public.ws_team_host_enrollments.enrollment_id"
+      ]
+    },
+    {
+      "statementType": "create_fk",
+      "statementTarget": ["table", "public", "ws_team_host_link_challenges"],
+      "writes": [
+        "s|fk|public.ws_team_host_link_challenges.ws_team_host_link_challenges_team_id_ws_connect_teams_id_fkey",
+        "n|fk|public.ws_team_host_link_challenges.ws_team_host_link_challenges_team_id_ws_connect_teams_id_fkey",
+        "e|fk|public.ws_team_host_link_challenges.ws_team_host_link_challenges_team_id_ws_connect_teams_id_fkey",
+        "n|con|public.ws_team_host_link_challenges.ws_team_host_link_challenges_team_id_ws_connect_teams_id_fkey"
+      ],
+      "reads": [
+        "n|tbl|public.ws_team_host_link_challenges",
+        "n|sch|public",
+        "n|tbl|public.ws_connect_teams",
+        "n|sch|public",
+        "n|col|public.ws_team_host_link_challenges.team_id",
+        "n|col|public.ws_connect_teams.id",
+        "e|uniqueness|public.ws_connect_teams.id"
+      ]
+    },
+    {
+      "statementType": "add_check",
+      "statementTarget": ["table", "public", "ws_team_host_enrollment_teams"],
+      "writes": [
+        "s|ck|public.ws_team_host_enrollment_teams.ws_team_host_link_profile",
+        "n|ck|public.ws_team_host_enrollment_teams.ws_team_host_link_profile",
+        "e|ck|public.ws_team_host_enrollment_teams.ws_team_host_link_profile",
+        "n|con|public.ws_team_host_enrollment_teams.ws_team_host_link_profile"
+      ],
+      "reads": [
+        "n|tbl|public.ws_team_host_enrollment_teams",
+        "n|sch|public",
+        "n|col|public.ws_team_host_enrollment_teams.approval_profile",
+        "n|col|public.ws_team_host_enrollment_teams.approval_id"
+      ]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "name": "ws_team_host_link_challenges",
+        "isRlsEnabled": false,
+        "entityType": "tables"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_enrollment_teams",
+        "name": "approval_profile",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_link_challenges",
+        "name": "enrollment_id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_link_challenges",
+        "name": "team_id",
+        "type": "uuid",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_link_challenges",
+        "name": "team_name",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_link_challenges",
+        "name": "initiating_account_id",
+        "type": "uuid",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_link_challenges",
+        "name": "challenge_id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_link_challenges",
+        "name": "approval_id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_link_challenges",
+        "name": "issued_at",
+        "type": "bigint",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_link_challenges",
+        "name": "expires_at",
+        "type": "bigint",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_link_challenges",
+        "name": "profile",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_link_challenges",
+        "name": "ws_team_host_link_challenges_team",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "team_id",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          }
+        ],
+        "isUnique": false,
+        "where": null,
+        "with": "",
+        "method": "btree",
+        "concurrently": false,
+        "entityType": "indexes"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_link_challenges",
+        "name": "ws_team_host_link_challenges_CUgPh4ABY16h_fkey",
+        "nameExplicit": false,
+        "columns": ["enrollment_id"],
+        "schemaTo": "public",
+        "tableTo": "ws_team_host_enrollments",
+        "columnsTo": ["enrollment_id"],
+        "onUpdate": "NO ACTION",
+        "onDelete": "NO ACTION",
+        "entityType": "fks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_link_challenges",
+        "name": "ws_team_host_link_challenges_team_id_ws_connect_teams_id_fkey",
+        "nameExplicit": false,
+        "columns": ["team_id"],
+        "schemaTo": "public",
+        "tableTo": "ws_connect_teams",
+        "columnsTo": ["id"],
+        "onUpdate": "NO ACTION",
+        "onDelete": "NO ACTION",
+        "entityType": "fks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_link_challenges",
+        "name": "ws_team_host_link_challenges_pkey",
+        "columns": ["enrollment_id", "team_id"],
+        "nameExplicit": false,
+        "entityType": "pks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_enrollment_teams",
+        "name": "ws_team_host_link_profile",
+        "value": "\"approval_profile\" IS NULL OR (\"approval_id\" IS NOT NULL\n        AND \"approval_profile\" IN ('viewer', 'trusted-operator'))",
+        "entityType": "checks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_link_challenges",
+        "name": "ws_team_host_link_challenge_lifetime",
+        "value": "\"expires_at\" - \"issued_at\" BETWEEN 1 AND 300",
+        "entityType": "checks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_team_host_link_challenges",
+        "name": "ws_team_host_link_challenge_profile",
+        "value": "\"profile\" IN ('viewer', 'trusted-operator')",
+        "entityType": "checks"
+      }
+    }
+  ]
+}
