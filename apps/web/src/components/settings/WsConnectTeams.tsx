@@ -1,15 +1,19 @@
-import type {
-  WsConnectSettingsIssue,
-  WsConnectSettingsResult,
-  WsConnectSettingsSession,
+import {
+  isWsConnectAdminPromotionBlocked,
+  isWsConnectEligibleAdmin,
+  isWsConnectLastEligibleAdmin,
+  wsConnectIssueText,
+  type WsConnectSettingsIssue,
+  type WsConnectSettingsResult,
+  type WsConnectSettingsSession,
 } from "@t3tools/client-runtime/relay";
 import type {
   WsConnectListMyTeamsResponse,
   WsConnectTeam,
   WsConnectTeamMember,
 } from "@t3tools/contracts/wsConnectAuth";
-import { useGT } from "gt-react";
-import { useEffect, useState } from "react";
+import { useGT, useMessages } from "gt-react";
+import { useEffect, useId, useState } from "react";
 
 import { Button } from "../ui/button";
 import { WsConnectAudit } from "./WsConnectAudit";
@@ -269,9 +273,12 @@ function TeamRoster({
   readonly onSelfMembershipChanged: () => void;
 }) {
   const gt = useGT();
+  const m = useMessages();
+  const reasonPrefix = useId();
   const [accessIssue, setAccessIssue] = useState<WsConnectSettingsIssue | null>(null);
   const [members, setMembers] = useState<readonly WsConnectTeamMember[] | null>(null);
   const { busy, issue, run } = useWsConnectRequest();
+  const adminCount = members?.filter(isWsConnectEligibleAdmin).length ?? 0;
 
   async function load() {
     setAccessIssue(null);
@@ -348,38 +355,53 @@ function TeamRoster({
       {members ? (
         <WsConnectPagedList
           items={members}
-          renderItem={(member) => (
-            <li key={member.userId} className="space-y-2 py-2">
-              <p className="wrap-anywhere text-sm">
-                {member.username} ·{" "}
-                {member.role === "admin" ? gt("Team administrator") : gt("Member")}
-                {!member.enabled ? <> · {gt("Disabled")}</> : null}
-              </p>
-              <div className="flex flex-wrap gap-2">
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={busy || (!member.enabled && member.role === "member")}
-                  onClick={() => void changeMember(member, false)}
-                >
-                  {member.role === "admin" ? gt("Make member") : gt("Make team administrator")}
-                </Button>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={busy}
-                  onClick={() => void changeMember(member, true)}
-                >
-                  {gt("Remove member")}
-                </Button>
-              </div>
-              {!member.enabled && member.role === "member" ? (
-                <p className="text-xs text-muted-foreground">
-                  {gt("Enable this account before making it a team administrator.")}
+          renderItem={(member) => {
+            const lastAdmin = isWsConnectLastEligibleAdmin(member, adminCount);
+            const promotionBlocked = isWsConnectAdminPromotionBlocked(member);
+            const protectedReason = lastAdmin
+              ? wsConnectIssueText({ code: "lastTeamAdmin" }, m)
+              : undefined;
+            const roleReason =
+              protectedReason ??
+              (promotionBlocked
+                ? gt("Enable this account before making it a team administrator.")
+                : undefined);
+            const reasonId = `${reasonPrefix}-${member.userId}`;
+            return (
+              <li key={member.userId} className="space-y-2 py-2">
+                <p className="wrap-anywhere text-sm">
+                  {member.username} ·{" "}
+                  {member.role === "admin" ? gt("Team administrator") : gt("Member")}
+                  {!member.enabled ? <> · {gt("Disabled")}</> : null}
                 </p>
-              ) : null}
-            </li>
-          )}
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={busy || lastAdmin || promotionBlocked}
+                    aria-describedby={roleReason ? reasonId : undefined}
+                    onClick={() => void changeMember(member, false)}
+                  >
+                    {member.role === "admin" ? gt("Make member") : gt("Make team administrator")}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={busy || lastAdmin}
+                    aria-describedby={protectedReason ? reasonId : undefined}
+                    onClick={() => void changeMember(member, true)}
+                  >
+                    {gt("Remove member")}
+                  </Button>
+                </div>
+                {roleReason ? (
+                  <p id={reasonId} className="text-xs text-muted-foreground">
+                    {roleReason}
+                  </p>
+                ) : null}
+              </li>
+            );
+          }}
         />
       ) : null}
     </div>

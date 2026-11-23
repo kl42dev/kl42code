@@ -19,3 +19,8 @@ export {
   wsConnectAuditTargetName,
 } from "./wsConnectSettingsLabels.ts";
 export { wsConnectLibraryFilePreview, wsConnectAuditFilters } from "./wsConnectReview.ts";
+export {
+  isWsConnectAdminPromotionBlocked,
+  isWsConnectEligibleAdmin,
+  isWsConnectLastEligibleAdmin,
+} from "./wsConnectSettingsRules.ts";

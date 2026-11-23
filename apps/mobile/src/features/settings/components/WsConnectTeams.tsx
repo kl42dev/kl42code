@@ -1,14 +1,18 @@
-import type {
-  WsConnectSettingsIssue,
-  WsConnectSettingsResult,
-  WsConnectSettingsSession,
+import {
+  isWsConnectAdminPromotionBlocked,
+  isWsConnectEligibleAdmin,
+  isWsConnectLastEligibleAdmin,
+  wsConnectIssueText,
+  type WsConnectSettingsIssue,
+  type WsConnectSettingsResult,
+  type WsConnectSettingsSession,
 } from "@t3tools/client-runtime/relay";
 import type {
   WsConnectListMyTeamsResponse,
   WsConnectTeam,
   WsConnectTeamMember,
 } from "@t3tools/contracts/wsConnectAuth";
-import { useGT } from "gt-react-native";
+import { useGT, useMessages } from "gt-react-native";
 import { useEffect, useState } from "react";
 import { View } from "react-native";
 
@@ -277,9 +281,11 @@ function TeamRoster({
   readonly onSelfMembershipChanged: () => void;
 }) {
   const gt = useGT();
+  const m = useMessages();
   const [members, setMembers] = useState<readonly WsConnectTeamMember[] | null>(null);
   const [accessIssue, setAccessIssue] = useState<WsConnectSettingsIssue | null>(null);
   const { busy, issue, run } = useWsConnectRequest();
+  const adminCount = members?.filter(isWsConnectEligibleAdmin).length ?? 0;
 
   async function load() {
     setAccessIssue(null);
@@ -350,36 +356,48 @@ function TeamRoster({
       {members ? (
         <WsConnectPagedList
           items={members}
-          renderItem={(member) => (
-            <WsConnectRow key={member.userId}>
-              <Text className="text-sm">
-                {member.username} ·{" "}
-                {member.role === "admin" ? gt("Team administrator") : gt("Member")}
-                {!member.enabled ? <> · {gt("Disabled")}</> : null}
-              </Text>
-              <WsConnectActions>
-                <Button
-                  size="compact"
-                  label={
-                    member.role === "admin" ? gt("Make member") : gt("Make team administrator")
-                  }
-                  disabled={busy || (!member.enabled && member.role === "member")}
-                  onPress={() => void changeMember(member, false)}
-                />
-                <Button
-                  size="compact"
-                  label={gt("Remove member")}
-                  disabled={busy}
-                  onPress={() => void changeMember(member, true)}
-                />
-              </WsConnectActions>
-              {!member.enabled && member.role === "member" ? (
-                <Text className="text-xs text-foreground-muted">
-                  {gt("Enable this account before making it a team administrator.")}
+          renderItem={(member) => {
+            const lastAdmin = isWsConnectLastEligibleAdmin(member, adminCount);
+            const promotionBlocked = isWsConnectAdminPromotionBlocked(member);
+            const protectedReason = lastAdmin
+              ? wsConnectIssueText({ code: "lastTeamAdmin" }, m)
+              : undefined;
+            const roleReason =
+              protectedReason ??
+              (promotionBlocked
+                ? gt("Enable this account before making it a team administrator.")
+                : undefined);
+            return (
+              <WsConnectRow key={member.userId}>
+                <Text className="text-sm">
+                  {member.username} ·{" "}
+                  {member.role === "admin" ? gt("Team administrator") : gt("Member")}
+                  {!member.enabled ? <> · {gt("Disabled")}</> : null}
                 </Text>
-              ) : null}
-            </WsConnectRow>
-          )}
+                <WsConnectActions>
+                  <Button
+                    size="compact"
+                    label={
+                      member.role === "admin" ? gt("Make member") : gt("Make team administrator")
+                    }
+                    disabled={busy || lastAdmin || promotionBlocked}
+                    accessibilityHint={roleReason}
+                    onPress={() => void changeMember(member, false)}
+                  />
+                  <Button
+                    size="compact"
+                    label={gt("Remove member")}
+                    disabled={busy || lastAdmin}
+                    accessibilityHint={protectedReason}
+                    onPress={() => void changeMember(member, true)}
+                  />
+                </WsConnectActions>
+                {roleReason ? (
+                  <Text className="text-xs text-foreground-muted">{roleReason}</Text>
+                ) : null}
+              </WsConnectRow>
+            );
+          }}
         />
       ) : null}
     </View>

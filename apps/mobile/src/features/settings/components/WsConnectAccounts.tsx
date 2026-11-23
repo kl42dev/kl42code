@@ -1,4 +1,9 @@
-import type { WsConnectSettingsSession } from "@t3tools/client-runtime/relay";
+import {
+  isWsConnectAdminPromotionBlocked,
+  isWsConnectEligibleAdmin,
+  isWsConnectLastEligibleAdmin,
+  type WsConnectSettingsSession,
+} from "@t3tools/client-runtime/relay";
 import type {
   WsConnectAdminUser,
   WsConnectInvitation,
@@ -59,9 +64,7 @@ export function WsConnectAccounts({ settings }: { readonly settings: WsConnectSe
   }
 
   const actions = { settings, disabled: request.busy, onChanged: () => void refresh() };
-  const adminCount = snapshot?.users.filter(
-    ({ role, enabled }) => role === "admin" && enabled,
-  ).length;
+  const adminCount = snapshot?.users.filter(isWsConnectEligibleAdmin).length ?? 0;
   const invitations = new Map(snapshot?.invitations.map((entry) => [entry.userId, entry]));
   const resets = snapshot?.invitations.filter(({ purpose }) => purpose === "reset") ?? [];
 
@@ -89,7 +92,7 @@ export function WsConnectAccounts({ settings }: { readonly settings: WsConnectSe
               <AccountRow
                 key={user.userId}
                 user={user}
-                lastAdmin={user.enabled && user.role === "admin" && adminCount === 1}
+                lastAdmin={isWsConnectLastEligibleAdmin(user, adminCount)}
                 {...actions}
               />
             )}
@@ -144,7 +147,7 @@ function AccountRow({
   const protectedReason = lastAdmin
     ? gt("At least one enabled installation administrator must remain.")
     : undefined;
-  const promotionBlocked = !user.enabled && user.role === "member";
+  const promotionBlocked = isWsConnectAdminPromotionBlocked(user);
   const resetReason =
     user.role === "admin"
       ? gt("Reset invitations are available only for members.")
