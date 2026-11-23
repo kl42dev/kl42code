@@ -412,7 +412,15 @@ function GatewayCreateForm({
           />
         </View>
       )}
-      <View className="flex-row flex-wrap justify-end">
+      <View className="flex-row flex-wrap justify-end gap-2">
+        {step === "replace" ? (
+          <ControlPill
+            variant="pill"
+            label={gt("Back")}
+            disabled={busy}
+            onPress={() => changeStep("conflict")}
+          />
+        ) : null}
         <ControlPill variant="pill" label={gt("Cancel")} disabled={busy} onPress={onClose} />
       </View>
     </View>

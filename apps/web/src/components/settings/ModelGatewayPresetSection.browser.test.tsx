@@ -6,6 +6,7 @@ import { render } from "../../../test/render";
 import {
   ModelGatewayPresetCreateForm,
   ModelGatewayPresetDetails,
+  ModelGatewayPresetSection,
 } from "./ModelGatewayPresetSection";
 
 const configure = vi.hoisted(() => vi.fn());
@@ -117,3 +118,27 @@ it("offers replacement of the shared key while this preset is waiting for status
   expect(screen.getByRole("button", { name: "Add key", exact: true }).query()).toBeNull();
   await expect.element(screen.getByRole("button", { name: "Replace key" })).toBeEnabled();
 });
+
+it("shows why the environment's policy blocks adding presets", async () => {
+  await using screen = await render(
+    <ModelGatewayPresetSection target={target} onAdd={vi.fn()} allowedByPolicy={false} />,
+  );
+  expect(screen.getByRole("button", { name: "Add gateway preset" }).query()).toBeDisabled();
+  await expect
+    .element(screen.getByText("This environment's policy does not allow gateway presets."))
+    .toBeVisible();
+});
+
+it.each(["Replace key", "Clear key", "Remove preset"])(
+  "returns focus to %s when its inline form is canceled",
+  async (label) => {
+    configure.mockReset();
+    await using screen = await render(
+      <ModelGatewayPresetDetails target={target} preset={readyPreset} presets={[readyPreset]} />,
+    );
+    const trigger = screen.getByRole("button", { name: label });
+    await userEvent.click(trigger);
+    await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(trigger.query()).toHaveFocus();
+  },
+);

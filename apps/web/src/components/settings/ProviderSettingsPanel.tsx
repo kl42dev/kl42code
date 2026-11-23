@@ -35,6 +35,7 @@ import {
   resolveProviderInstanceEnabled,
 } from "@t3tools/contracts";
 import {
+  availableGatewayHarnesses,
   gatewayPresetRows,
   gatewayPresetStatusMessage,
   modelGatewaySettingsAccess,
@@ -1217,6 +1218,7 @@ export function EnvironmentProviderSettings({
 
       <ModelGatewayPresetSection
         target={gatewayTarget}
+        allowedByPolicy={availableGatewayHarnesses(managedPolicy).length > 0}
         onAdd={() => setAddInstanceFlow("gateway")}
       />
 

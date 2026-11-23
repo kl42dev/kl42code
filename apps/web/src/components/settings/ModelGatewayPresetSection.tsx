@@ -81,9 +81,11 @@ function GatewayKeyNotice({ environmentLabel }: Pick<Target, "environmentLabel">
 export function ModelGatewayPresetSection({
   target,
   onAdd,
+  allowedByPolicy,
 }: {
   readonly target: Target;
   readonly onAdd?: () => void;
+  readonly allowedByPolicy: boolean;
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -96,11 +98,13 @@ export function ModelGatewayPresetSection({
             ? m(gatewayUnsupportedMessage)
             : target.access === "read-only"
               ? m(gatewayReadOnlyMessage)
-              : gt("Use Kimi and GLM coding plans with Codex or Claude Code.")
+              : allowedByPolicy
+                ? gt("Use Kimi and GLM coding plans with Codex or Claude Code.")
+                : gt("This environment's policy does not allow gateway presets.")
         }
         control={
           target.access === "editable" && onAdd ? (
-            <Button size="sm" variant="outline" onClick={onAdd}>
+            <Button size="sm" variant="outline" onClick={onAdd} disabled={!allowedByPolicy}>
               {m(addGatewayPresetLabel)}
             </Button>
           ) : undefined
@@ -177,10 +181,23 @@ function GatewayPresetActions({
   const { error, setError, busy, run } = usePresetWrite(target.environmentId);
   const [action, setAction] = useState<"key" | "clear" | "remove" | null>(null);
   const keyInput = useRef<HTMLInputElement>(null);
+  const restoreFocus = useRef<typeof action>(null);
 
   function edit(next: typeof action) {
     setError(undefined);
     setAction(next);
+  }
+
+  function cancel() {
+    restoreFocus.current = action;
+    edit(null);
+  }
+
+  function focusTrigger(button: HTMLButtonElement | null, trigger: NonNullable<typeof action>) {
+    if (button && restoreFocus.current === trigger) {
+      restoreFocus.current = null;
+      button.focus();
+    }
   }
 
   async function submit(input: GatewayMutation) {
@@ -225,15 +242,33 @@ function GatewayPresetActions({
           >
             {preset.enabled ? gt("Disable preset") : gt("Enable preset")}
           </Button>
-          <Button variant="outline" size="sm" disabled={busy} onClick={() => edit("key")}>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={busy}
+            ref={(button) => focusTrigger(button, "key")}
+            onClick={() => edit("key")}
+          >
             {keyConfigured ? gt("Replace key") : gt("Add key")}
           </Button>
           {keyConfigured === true ? (
-            <Button variant="outline" size="sm" disabled={busy} onClick={() => edit("clear")}>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={busy}
+              ref={(button) => focusTrigger(button, "clear")}
+              onClick={() => edit("clear")}
+            >
               {gt("Clear key")}
             </Button>
           ) : null}
-          <Button variant="outline" size="sm" disabled={busy} onClick={() => edit("remove")}>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={busy}
+            ref={(button) => focusTrigger(button, "remove")}
+            onClick={() => edit("remove")}
+          >
             {gt("Remove preset")}
           </Button>
         </div>
@@ -255,13 +290,7 @@ function GatewayPresetActions({
             disabled={busy}
           />
           <div className="flex flex-wrap justify-end gap-2">
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              disabled={busy}
-              onClick={() => edit(null)}
-            >
+            <Button type="button" size="sm" variant="outline" disabled={busy} onClick={cancel}>
               {gt("Cancel")}
             </Button>
             <Button type="submit" size="sm" disabled={busy}>
@@ -295,7 +324,7 @@ function GatewayPresetActions({
             </ul>
           ) : null}
           <div className="flex flex-wrap justify-end gap-2">
-            <Button size="sm" variant="outline" disabled={busy} onClick={() => edit(null)}>
+            <Button size="sm" variant="outline" autoFocus disabled={busy} onClick={cancel}>
               {gt("Cancel")}
             </Button>
             <Button
