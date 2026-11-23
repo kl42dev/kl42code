@@ -1,11 +1,14 @@
-import type {
-  HostLinkApprovalReview,
-  PendingTeamLink,
-  TeamHostAdminController,
-  TeamHostAdminErrorReason,
-  TeamHostAdminProfile,
-  TeamHostDetachOutcome,
-  TeamHostGrantTarget,
+import {
+  formatTeamHostShortTeamId,
+  isolateTeamDisplayName,
+  splitTeamHostVisibilitySummary,
+  type HostLinkApprovalReview,
+  type PendingTeamLink,
+  type TeamHostAdminController,
+  type TeamHostAdminErrorReason,
+  type TeamHostAdminProfile,
+  type TeamHostDetachOutcome,
+  type TeamHostGrantTarget,
 } from "@t3tools/client-runtime/relay/team-host-admin";
 import type { EnvironmentId } from "@t3tools/contracts";
 import type { WsConnectAdminUser } from "@t3tools/contracts/wsConnectAuth";
@@ -133,16 +136,24 @@ export function TeamHostAdminPanel({
         <View className="gap-1">
           <Text className="text-xs text-foreground-muted">{gt("Team")}</Text>
           <View className="flex-row flex-wrap gap-2">
-            {teams.map((team) => (
-              <Button
-                key={team.id}
-                size="compact"
-                tone={team.id === selectedTeamId ? "primary" : "secondary"}
-                label={`${team.name} · ${team.role === "admin" ? gt("Team admin") : gt("Member")}`}
-                disabled={busy}
-                onPress={() => void controller.selectTeam(team.id)}
-              />
-            ))}
+            {teams.map((team) => {
+              const hasDuplicateName = teams.some(
+                (other) => other.id !== team.id && other.name === team.name,
+              );
+              const nameLabel = hasDuplicateName
+                ? `${isolateTeamDisplayName(team.name)} (${formatTeamHostShortTeamId(team.id)})`
+                : isolateTeamDisplayName(team.name);
+              return (
+                <Button
+                  key={team.id}
+                  size="compact"
+                  tone={team.id === selectedTeamId ? "primary" : "secondary"}
+                  label={`${nameLabel} · ${team.role === "admin" ? gt("Team admin") : gt("Member")}`}
+                  disabled={busy}
+                  onPress={() => void controller.selectTeam(team.id)}
+                />
+              );
+            })}
           </View>
         </View>
       ) : null}
@@ -151,7 +162,7 @@ export function TeamHostAdminPanel({
         <Text className="text-xs text-foreground-muted">
           {gt(
             "You are a member of {team}. Only team administrators can link hosts or manage grants for this team.",
-            { team: activeTeam.name },
+            { team: isolateTeamDisplayName(activeTeam.name) },
           )}
         </Text>
       ) : null}
@@ -259,14 +270,17 @@ export function TeamHostAdminPanel({
               </Text>
               <View className="gap-1 border-b border-border-subtle pb-2">
                 <Text className="text-sm text-foreground">
-                  {teamNameForId(installed.teamId)} · <ProfileLabel profile={installed.profile} /> ·{" "}
-                  {gt("Primary team")}
+                  {isolateTeamDisplayName(teamNameForId(installed.teamId))} (
+                  {formatTeamHostShortTeamId(installed.teamId)}) ·{" "}
+                  <ProfileLabel profile={installed.profile} /> · {gt("Primary team")}
                 </Text>
               </View>
               {hostLinks.map((link) => (
                 <View key={link.teamId} className="gap-2 border-b border-border-subtle pb-2">
                   <Text className="text-sm text-foreground">
-                    {link.teamName} · <ProfileLabel profile={link.profile} />
+                    {isolateTeamDisplayName(link.teamName)} (
+                    {formatTeamHostShortTeamId(link.teamId)}) ·{" "}
+                    <ProfileLabel profile={link.profile} />
                   </Text>
                   <Text selectable className="text-xs text-foreground-muted">
                     {link.approvalId}
@@ -455,7 +469,7 @@ function TeamAdminLinkSection({
   return (
     <View className="gap-3 rounded-xl border border-border-subtle p-3">
       <Text className="text-sm font-t3-semibold text-foreground">
-        {gt("Hosts linked to {team}", { team: teamName })}
+        {gt("Hosts linked to {team}", { team: isolateTeamDisplayName(teamName) })}
       </Text>
       {teamLinks.length > 0 ? (
         teamLinks.map((link) => (
@@ -499,16 +513,18 @@ function TeamAdminLinkSection({
         ))
       ) : (
         <Text className="text-xs text-foreground-muted">
-          {gt("No hosts are linked to {team} yet.", { team: teamName })}
+          {gt("No hosts are linked to {team} yet.", { team: isolateTeamDisplayName(teamName) })}
         </Text>
       )}
 
       {pendingLink ? (
         <View className="gap-2 border-t border-border-subtle pt-3">
           <Text className="text-sm font-t3-semibold text-foreground">
-            {gt("Waiting for host administrator approval for {team}", {
-              team: pendingLink.teamName,
-            })}
+            {gt("Waiting for host administrator approval")}
+          </Text>
+          <Text className="text-xs text-foreground-muted">
+            {gt("Team")}: {isolateTeamDisplayName(pendingLink.teamName)} (
+            {formatTeamHostShortTeamId(pendingLink.teamId)})
           </Text>
           <Text selectable className="text-xs text-foreground-muted">
             {gt("Enrollment ID")}: {pendingLink.enrollmentId}
@@ -570,6 +586,11 @@ function TeamAdminLinkSection({
                   onPress={() => void controller.cancelPendingLink()}
                 />
               </View>
+              <Text className="text-xs text-foreground-muted">
+                {gt(
+                  "Signed for this link, expires in 5 minutes, and works once. Cleared when this review closes.",
+                )}
+              </Text>
               <Text className="text-sm text-foreground">{gt("Host approval proof")}</Text>
               <AppTextInput
                 accessibilityLabel={gt("Host approval proof")}
@@ -599,7 +620,7 @@ function TeamAdminLinkSection({
       ) : (
         <View className="gap-2 border-t border-border-subtle pt-3">
           <Text className="text-sm font-t3-semibold text-foreground">
-            {gt("Link an additional host to {team}", { team: teamName })}
+            {gt("Link an additional host to {team}", { team: isolateTeamDisplayName(teamName) })}
           </Text>
           <Text className="text-sm text-foreground">{gt("Host enrollment ID")}</Text>
           <AppTextInput
@@ -634,7 +655,7 @@ function TeamAdminLinkSection({
             size="compact"
             tone="primary"
             disabled={busy || !isTeamAdmin || enrollmentId.trim().length === 0}
-            label={gt("Start link for {team}", { team: teamName })}
+            label={gt("Start link")}
             onPress={() => void controller.startLink(enrollmentId, effectiveProfile)}
           />
         </View>
@@ -670,6 +691,11 @@ function HostLinkApprovalSection({
   if (review) {
     const blocked =
       !canApproveViewer || (review.profile === "trusted-operator" && !canApproveOperator);
+    const shortTeamId = formatTeamHostShortTeamId(review.teamId);
+    const summaryParts = splitTeamHostVisibilitySummary(review.visibility.summary, review.teamName);
+    const summaryText = summaryParts
+      ? `${summaryParts.before}${isolateTeamDisplayName(summaryParts.name)}${summaryParts.after}`
+      : review.visibility.summary;
     return (
       <View className="gap-2 border-t border-border-subtle pt-3">
         <Text className="text-sm font-t3-semibold text-foreground">
@@ -677,7 +703,9 @@ function HostLinkApprovalSection({
         </Text>
         <View className="gap-0.5">
           <Text className="text-xs text-foreground-muted">{gt("Team")}</Text>
-          <Text className="text-sm font-t3-semibold text-foreground">{review.teamName}</Text>
+          <Text className="text-sm font-t3-semibold text-foreground">
+            {isolateTeamDisplayName(review.teamName)} ({shortTeamId})
+          </Text>
         </View>
         <View className="gap-0.5">
           <Text className="text-xs text-foreground-muted">{gt("Profile ceiling")}</Text>
@@ -698,18 +726,25 @@ function HostLinkApprovalSection({
           </Text>
         </View>
         <View className="rounded-lg border border-border-subtle p-2">
-          <Text className="text-xs text-foreground">{review.visibility.summary}</Text>
+          <Text className="text-xs text-foreground">{summaryText}</Text>
         </View>
         {review.approvedProofReady ? (
           <View className="gap-2">
             <Text accessibilityLiveRegion="polite" className="text-xs text-foreground-muted">
               {review.fromThisSession
-                ? gt("Approved {team} on this host. Complete the link on the relay above.", {
-                    team: review.teamName,
-                  })
+                ? gt(
+                    "Approved {team} ({teamId}) on this host. Complete the link on the relay above.",
+                    {
+                      team: isolateTeamDisplayName(review.teamName),
+                      teamId: shortTeamId,
+                    },
+                  )
                 : gt(
-                    "Approved {team} on this host. Send this signed proof to the initiating team administrator to complete the link on the relay. Kept in memory only.",
-                    { team: review.teamName },
+                    "Approved {team} ({teamId}) on this host. Send this signed proof to the initiating team administrator to complete the link on the relay.",
+                    {
+                      team: isolateTeamDisplayName(review.teamName),
+                      teamId: shortTeamId,
+                    },
                   )}
             </Text>
             <View className="flex-row flex-wrap gap-2">
@@ -728,6 +763,13 @@ function HostLinkApprovalSection({
                 onPress={controller.clearHostLinkReview}
               />
             </View>
+            {!review.fromThisSession ? (
+              <Text className="text-xs text-foreground-muted">
+                {gt(
+                  "Signed for this link, expires in 5 minutes, and works once. Cleared when this review closes.",
+                )}
+              </Text>
+            ) : null}
           </View>
         ) : (
           <View className="flex-row flex-wrap gap-2">
@@ -735,7 +777,7 @@ function HostLinkApprovalSection({
               size="compact"
               tone="primary"
               disabled={busy || blocked}
-              label={gt("Approve {team} on host", { team: review.teamName })}
+              label={gt("Approve access")}
               onPress={() =>
                 void controller.approveLinkOnHost({
                   approvalId: review.approvalId,

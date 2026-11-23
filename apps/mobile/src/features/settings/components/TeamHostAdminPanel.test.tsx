@@ -195,9 +195,10 @@ describe("mobile TeamHostAdminPanel and TeamHostRows", () => {
       ),
     );
 
-    expect(container.textContent).toContain(visibility.summary);
-    expect(buttons.get("Approve Beta on host")?.disabled).toBe(false);
-    act(() => buttons.get("Approve Beta on host")?.onPress?.());
+    expect(container.textContent).toContain("22222222");
+    expect(container.textContent).toContain("\u2068Beta\u2069");
+    expect(buttons.get("Approve access")?.disabled).toBe(false);
+    act(() => buttons.get("Approve access")?.onPress?.());
     expect(controller.approveLinkOnHost).toHaveBeenCalledExactlyOnceWith({
       approvalId: "approval-b-1",
       challengeId: "challenge-b-1",
@@ -248,7 +249,7 @@ describe("mobile TeamHostAdminPanel and TeamHostRows", () => {
       ),
     );
 
-    expect(buttons.get("Start link for Beta")?.disabled).toBe(true);
+    expect(buttons.get("Start link")?.disabled).toBe(true);
     expect(buttons.get("Detach team")?.disabled).toBe(true);
     expect(container.textContent).toContain("Partial detach for Beta.");
     expect(container.textContent).toContain("Relay: stopped new access.");

@@ -114,17 +114,19 @@ approving on the host, verify the host key fingerprint, and complete enrollment.
 
 To link an enrolled host to an additional team, a team administrator starts a link
 for their team with a chosen access ceiling, and the host administrator approves it
-on the host after reviewing the team name, ceiling, and shared-thread notice. When
+on the host after reviewing the team name, team identifier, ceiling, and shared-thread notice. When
 the team administrator and host administrator use different devices, copy the link
 challenge to the host administrator for approval and paste the resulting approval
-proof back to complete the link. Grant each member their profile within that team
+proof back to complete the link. Both copied values are signed for that link, expire
+in five minutes, and work once. Grant each member their profile within that team
 once the link is active.
 
 Revoking a grant stops renewal, and any session already issued expires within its
 short lease. Detaching a team on the relay stops new access for that team; detaching
 it on the host ends that team's active sessions immediately without disconnecting
-other linked teams. Unlinking or disabling the host ends access for all linked teams.
-Work already started by an agent continues on the host.
+other linked teams. Disabling the host on the relay stops new access for all linked
+teams; unlinking the host on the host machine ends active sessions for all linked
+teams. Work already started by an agent continues on the host.
 
 ## NetBird
 

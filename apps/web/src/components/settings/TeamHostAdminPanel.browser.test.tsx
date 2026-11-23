@@ -8,7 +8,7 @@ import {
   teamHostLinkVisibilityNotice,
 } from "@t3tools/contracts/teamHostAccess";
 import { describe, expect, it, vi } from "vite-plus/test";
-import { userEvent } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
 import { render } from "../../../test/render";
@@ -144,8 +144,9 @@ describe("TeamHostAdminPanel", () => {
     );
 
     await expect.element(screen.getByRole("note")).toHaveTextContent(visibility.summary);
-    await expect.element(screen.getByText("Beta", { exact: true })).toBeVisible();
-    const approveButton = screen.getByRole("button", { name: "Approve Beta on host" });
+    await expect.element(screen.getByText("Beta", { exact: true }).nth(1)).toBeVisible();
+    await expect.element(screen.getByText("(22222222)")).toBeVisible();
+    const approveButton = screen.getByRole("button", { name: "Approve access" });
     await expect.element(approveButton).toBeEnabled();
     await userEvent.click(approveButton);
     expect(controller.approveLinkOnHost).toHaveBeenCalledExactlyOnceWith({
@@ -202,14 +203,12 @@ describe("TeamHostAdminPanel", () => {
     await expect
       .element(
         screen.getByText(
-          "You are a member of Beta. Only team administrators can link hosts or manage grants for this team.",
+          "You are a member of \u2068Beta\u2069. Only team administrators can link hosts or manage grants for this team.",
         ),
       )
       .toBeVisible();
     await expect.element(screen.getByLabelText("Host enrollment ID")).toBeDisabled();
-    await expect
-      .element(screen.getByRole("button", { name: "Start link for Beta" }))
-      .toBeDisabled();
+    await expect.element(screen.getByRole("button", { name: "Start link" })).toBeDisabled();
     await expect.element(screen.getByRole("button", { name: "Detach team" })).toBeDisabled();
     const alert = screen.getByRole("alert");
     await expect.element(alert.getByText("Partial detach for Beta.")).toBeVisible();
@@ -219,5 +218,91 @@ describe("TeamHostAdminPanel", () => {
         alert.getByText("Host: failed. Active sessions may continue until their lease expires."),
       )
       .toBeVisible();
+  });
+
+  it("shows stable team IDs, isolates a 128-character team name, keeps the approve action within 360 px, and states copy expiry truthfully", async () => {
+    await page.viewport(360, 900);
+    const longName = "X".repeat(128);
+    const visibility = teamHostLinkVisibilityNotice({
+      teamId: teamB,
+      teamName: longName,
+      profile: "trusted-operator",
+    });
+    const { controller } = makeController({
+      teams: [
+        { id: teamA, name: longName, archivedAt: null, legacyDefault: true, role: "admin" },
+        { id: teamB, name: longName, archivedAt: null, legacyDefault: false, role: "admin" },
+      ],
+      selectedTeamId: teamB,
+      pendingLink: {
+        teamId: teamB,
+        teamName: longName,
+        enrollmentId,
+        environmentId,
+        approvalId: "approval-b-1",
+        profile: "trusted-operator",
+        challengeExpiresAt: "2026-11-23T12:00:00.000Z",
+        visibility,
+        hostApproved: false,
+      },
+      hostLinkReview: {
+        enrollmentId,
+        environmentId,
+        teamId: teamB,
+        teamName: longName,
+        approvalId: "approval-b-1",
+        challengeId: "challenge-b-1",
+        profile: "trusted-operator",
+        challengeExpiresAt: "2026-11-23T12:00:00.000Z",
+        visibility,
+        fromThisSession: false,
+        approvedProofReady: false,
+      },
+    });
+    const hosts = new Map([
+      [
+        environmentId,
+        {
+          label: "Lab Host",
+          canApproveViewer: true,
+          canApproveOperator: true,
+          supportsLinkApproval: true,
+        },
+      ],
+    ]);
+
+    // Panel uses only controller props and renders standalone without router context.
+    await using screen = await render(
+      <div className="w-[360px] max-w-full overflow-x-hidden p-2">
+        <TeamHostAdminPanel
+          controller={controller}
+          hosts={hosts}
+          users={null}
+          onLoadUsers={() => {}}
+        />
+      </div>,
+      { router: false },
+    );
+
+    const approveButton = screen.getByRole("button", { name: "Approve access" });
+    await expect.element(approveButton).toBeVisible();
+    const approveRect = approveButton.element().getBoundingClientRect();
+    expect(approveRect.right).toBeLessThanOrEqual(360);
+
+    // Review shows isolated team name (<bdi>) and stable short team ID (22222222).
+    const bdiElements = Array.from(screen.container.querySelectorAll("bdi"));
+    expect(bdiElements.some((el) => el.textContent === longName)).toBe(true);
+    expect(screen.container.textContent).toContain("22222222");
+    expect(screen.container.textContent).toContain("11111111");
+
+    // Copy challenge helper states 5-minute single-use expiry and does not say kept in memory only.
+    expect(screen.container.textContent).not.toContain("Kept in memory only");
+    expect(screen.container.textContent).toContain("expires in 5 minutes");
+    expect(screen.container.textContent).toContain("works once");
+
+    // No button overflows the 360px viewport.
+    for (const button of Array.from(screen.container.querySelectorAll("button"))) {
+      expect(button.getBoundingClientRect().right).toBeLessThanOrEqual(360);
+    }
   });
 });

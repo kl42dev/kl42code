@@ -67,6 +67,32 @@ export type TeamHostAdminProfile = TeamHostRelayProfile;
 export type TeamHostScopedLink = NonNullable<TeamHostScopedDirectory["links"]>[number];
 export type TeamHostGrantTarget = Pick<WsConnectAdminUser, "userId" | "enabled">;
 
+const UUID_TEAM_ID_PREFIX = /^[0-9a-f]{8}-[0-9a-f]{4}-/iu;
+
+export function formatTeamHostShortTeamId(teamId: string): string {
+  if (UUID_TEAM_ID_PREFIX.test(teamId)) return teamId.slice(0, 8);
+  if (teamId.length <= 12) return teamId;
+  return `${teamId.slice(0, 4)}…${teamId.slice(-4)}`;
+}
+
+export function isolateTeamDisplayName(name: string): string {
+  return `\u2068${name}\u2069`;
+}
+
+export function splitTeamHostVisibilitySummary(
+  summary: string,
+  teamName: string,
+): { readonly before: string; readonly name: string; readonly after: string } | null {
+  const quoted = `"${teamName}"`;
+  const index = summary.indexOf(quoted);
+  if (index === -1) return null;
+  return {
+    before: summary.slice(0, index + 1),
+    name: teamName,
+    after: summary.slice(index + 1 + teamName.length),
+  };
+}
+
 interface ApprovedHost {
   readonly origins: ReadonlyArray<string>;
   readonly profile: TeamHostAdminProfile;
