@@ -39,6 +39,123 @@
     ],
     "nextCursor": null
   },
+  "nativeRequests": {
+    "text": {
+      "model": "glm-5.3",
+      "stream": true,
+      "input": [
+        {
+          "type": "message",
+          "id": "msg_fixture_1",
+          "role": "developer",
+          "content": [{ "type": "input_text", "text": "<fixture instructions>" }]
+        },
+        {
+          "type": "message",
+          "id": "msg_fixture_2",
+          "role": "developer",
+          "content": [
+            { "type": "input_text", "text": "<fixture instructions>" },
+            { "type": "input_text", "text": "<fixture instructions>" }
+          ]
+        },
+        {
+          "type": "message",
+          "id": "msg_fixture_3",
+          "role": "user",
+          "content": [
+            { "type": "input_text", "text": "<fixture context>" },
+            { "type": "input_text", "text": "<fixture context>" }
+          ]
+        },
+        {
+          "type": "message",
+          "id": "msg_fixture_4",
+          "role": "user",
+          "content": [{ "type": "input_text", "text": "<fixture prompt>" }]
+        }
+      ],
+      "tool_choice": "auto",
+      "parallel_tool_calls": true,
+      "reasoning": { "effort": "none" },
+      "store": false,
+      "include": ["reasoning.encrypted_content"],
+      "prompt_cache_key": "<fixture>",
+      "client_metadata": {
+        "turn_id": "<fixture>",
+        "thread_id": "<fixture>",
+        "root_turn_id": "<fixture>",
+        "x-codex-installation-id": "<fixture>",
+        "x-codex-turn-metadata": "<fixture>",
+        "session_id": "<fixture>",
+        "x-codex-window-id": "<fixture>"
+      },
+      "tools": [
+        {
+          "type": "function",
+          "name": "exec_command",
+          "strict": false,
+          "description": "<fixture tool description>",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "cmd": { "type": "string", "description": "<fixture>" },
+              "justification": { "type": "string", "description": "<fixture>" },
+              "login": { "type": "boolean", "description": "<fixture>" },
+              "max_output_tokens": { "type": "number", "description": "<fixture>" },
+              "prefix_rule": {
+                "type": "array",
+                "description": "<fixture>",
+                "items": { "type": "string" }
+              },
+              "sandbox_permissions": {
+                "type": "string",
+                "description": "<fixture>",
+                "enum": ["use_default", "require_escalated"]
+              },
+              "shell": { "type": "string", "description": "<fixture>" },
+              "tty": { "type": "boolean", "description": "<fixture>" },
+              "workdir": { "type": "string", "description": "<fixture>" },
+              "yield_time_ms": { "type": "number", "description": "<fixture>" }
+            },
+            "required": ["cmd"],
+            "additionalProperties": false
+          }
+        }
+      ]
+    },
+    "toolHistory": [
+      {
+        "type": "function_call",
+        "status": "completed",
+        "id": "fc_fixture",
+        "name": "exec_command",
+        "arguments": "{\"cmd\":\"printf fixture-result-42\"}",
+        "call_id": "call_fixture"
+      },
+      {
+        "type": "function_call_output",
+        "id": "tool_result_fixture",
+        "call_id": "call_fixture",
+        "output": "fixture-result-42"
+      }
+    ],
+    "resumedHistory": [
+      {
+        "type": "message",
+        "status": "completed",
+        "id": "msg_fixture_5",
+        "role": "assistant",
+        "content": [{ "type": "output_text", "text": "Fixture result is 42.", "annotations": [] }]
+      },
+      {
+        "type": "message",
+        "id": "msg_fixture_6",
+        "role": "user",
+        "content": [{ "type": "input_text", "text": "<fixture prompt>" }]
+      }
+    ]
+  },
   "exchanges": [
     {
       "body": {

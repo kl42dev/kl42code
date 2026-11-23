@@ -118,14 +118,66 @@ it("preserves text roles, content order, and parallel calls and results", () => 
   ]);
 });
 
+const { reasoning, include, prompt_cache_key, client_metadata, ...nativeTextBody } =
+  responses.nativeRequests.text;
+
+it.each([
+  ["disabled reasoning", { reasoning }],
+  ["the empty reasoning projection for disabled reasoning", { reasoning, include }],
+  ["a prompt cache hint", { prompt_cache_key }],
+  ["Codex request metadata", { client_metadata }],
+  ["the captured native request", responses.nativeRequests.text],
+])("drops %s without changing the translated request", (_name, overrides) => {
+  const expected = Result.getOrThrow(decodeResponsesRequest(nativeTextBody, "glm"));
+  expect(decodeResponsesRequest({ ...nativeTextBody, ...overrides }, "glm")).toEqual(
+    Result.succeed(expected),
+  );
+});
+
+it("translates the capture's tool result and resumed assistant history", () => {
+  const { text, toolHistory, resumedHistory } = responses.nativeRequests;
+  const toolRound = Result.getOrThrow(
+    decodeResponsesRequest({ ...text, input: [...text.input, ...toolHistory] }, "glm"),
+  );
+  expect(toolRound.request.input.slice(-2)).toEqual([
+    {
+      role: "assistant",
+      content: [
+        {
+          type: "tool-call",
+          callId: "call_fixture",
+          name: "exec_command",
+          argumentsJson: '{"cmd":"printf fixture-result-42"}',
+        },
+      ],
+    },
+    {
+      role: "user",
+      content: [{ type: "tool-result", callId: "call_fixture", text: "fixture-result-42" }],
+    },
+  ]);
+  const resumed = Result.getOrThrow(
+    decodeResponsesRequest({ ...text, input: [...text.input, ...resumedHistory] }, "glm"),
+  );
+  expect(resumed.request.input.slice(-2)).toEqual([
+    { role: "assistant", content: [{ type: "text", text: "Fixture result is 42." }] },
+    { role: "user", content: [{ type: "text", text: "<fixture prompt>" }] },
+  ]);
+});
+
 it.each([
   ["stored responses", { store: true }],
   ["response ID lookup", { previous_response_id: "resp_fixture_1" }],
   ["background execution", { background: true }],
   ["reasoning controls", { reasoning: { effort: "high" } }],
   ["reasoning projections", { include: ["reasoning.encrypted_content"] }],
+  ["reasoning summaries", { reasoning: { effort: "none", summary: "auto" } }],
+  ["another projection", { reasoning, include: ["message.input_image.image_url"] }],
   ["service tier", { service_tier: "priority" }],
-  ["prompt caching", { prompt_cache_key: "fixture" }],
+  ["prompt cache retention", { prompt_cache_retention: "24h" }],
+  ["malformed cache hint", { prompt_cache_key: 42 }],
+  ["an unknown client metadata field", { client_metadata: { arbitrary: "fixture" } }],
+  ["malformed client metadata", { client_metadata: { session_id: {} } }],
   ["requested output schema", { text: { format: { type: "json_schema" } } }],
   ["a user-specified upstream", { base_url: "http://127.0.0.1:1" }],
   ["a hosted tool", { tools: [{ type: "web_search" }] }],

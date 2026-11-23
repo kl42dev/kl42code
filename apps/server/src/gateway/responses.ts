@@ -63,6 +63,16 @@ const FunctionTool = Schema.Struct({
   strict: Schema.optionalKey(Schema.Boolean),
 });
 
+const ClientMetadata = Schema.Struct({
+  turn_id: Schema.optionalKey(Schema.String),
+  thread_id: Schema.optionalKey(Schema.String),
+  root_turn_id: Schema.optionalKey(Schema.String),
+  "x-codex-installation-id": Schema.optionalKey(Schema.String),
+  "x-codex-turn-metadata": Schema.optionalKey(Schema.String),
+  session_id: Schema.optionalKey(Schema.String),
+  "x-codex-window-id": Schema.optionalKey(Schema.String),
+});
+
 const ResponsesRequest = Schema.Struct({
   model: Schema.NonEmptyString,
   input: Schema.Union([Schema.String, Schema.Array(InputItem)]),
@@ -78,6 +88,10 @@ const ResponsesRequest = Schema.Struct({
   ),
   parallel_tool_calls: Schema.optionalKey(Schema.Boolean),
   max_output_tokens: Schema.optionalKey(Schema.Unknown),
+  reasoning: Schema.optionalKey(Schema.Struct({ effort: Schema.Literal("none") })),
+  include: Schema.optionalKey(Schema.Tuple([Schema.Literal("reasoning.encrypted_content")])),
+  prompt_cache_key: Schema.optionalKey(Schema.String),
+  client_metadata: Schema.optionalKey(ClientMetadata),
 });
 
 const decodeRequest = Schema.decodeUnknownResult(ResponsesRequest, { onExcessProperty: "error" });
@@ -173,6 +187,10 @@ export function decodeResponsesRequest(
   const decoded = decodeRequest(body);
   if (Result.isFailure(decoded)) return Result.fail({ code: "unsupported-input" });
   const data = decoded.success;
+  // Codex asks for the encrypted projection even when reasoning is disabled.
+  if (data.include !== undefined && data.reasoning === undefined) {
+    return Result.fail({ code: "unsupported-input" });
+  }
   const route = findGatewayRoute(vendor, data.model);
   if (Result.isFailure(route)) return Result.fail({ code: "route-unavailable" });
 
