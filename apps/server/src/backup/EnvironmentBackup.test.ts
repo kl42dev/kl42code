@@ -520,6 +520,13 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
             INSERT INTO auth_team_host_enrollments (enrollment_id, enrollment_json, challenge_digest, removed_at)
               VALUES ('enrollment-fixture', '{}', 'fixture', NULL),
                 ('removed-fixture', '{}', 'fixture', '2026-09-01T00:00:00.000Z');
+            INSERT INTO auth_team_host_links (enrollment_id, approval_id, team_id, team_name, profile,
+                permissions_json, challenge_jti, challenge_digest, approved_at, removed_at)
+              VALUES ('enrollment-fixture', 'active-approval', 'team-fixture', 'Team fixture', 'viewer',
+                '[]', 'active-challenge', 'active-digest', '2026-09-01T00:00:00.000Z', NULL),
+                ('enrollment-fixture', 'removed-approval', 'team-fixture', 'Team fixture', 'viewer',
+                '[]', 'removed-challenge', 'removed-digest', '2026-08-01T00:00:00.000Z',
+                '2026-08-02T00:00:00.000Z');
             INSERT INTO auth_team_host_replay_uses (kind, namespace, jti, expires_at)
               VALUES ('assertion', 'enrollment-fixture', 'fixture', '2099-09-01T00:00:00.000Z');
             INSERT INTO peer_environment_links (environment_id, secret_name, label, urls_json, access,
@@ -638,6 +645,7 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
           ["auth_pairing_links", 1],
           ["auth_connect_devices", 1],
           ["auth_team_host_enrollments", 2],
+          ["auth_team_host_links", 2],
           ["auth_team_host_replay_uses", 1],
           ["peer_environment_links", 1],
         ] as const) {
