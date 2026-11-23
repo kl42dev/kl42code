@@ -24,6 +24,61 @@ import {
 import { groupModelsBySubProvider } from "@t3tools/client-runtime/providerSubProviders";
 
 describe("mobile model options", () => {
+  it("offers preset models when ready and preserves a missing-key selection as unavailable", () => {
+    const selection = {
+      instanceId: ProviderInstanceId.make("model-gateway-fixture"),
+      model: "glm-5.3",
+    };
+    const ready = {
+      providers: [
+        {
+          instanceId: selection.instanceId,
+          driver: "codex",
+          displayName: "Codex · GLM",
+          enabled: true,
+          installed: true,
+          auth: { status: "unknown" },
+          models: [
+            {
+              slug: selection.model,
+              name: "GLM-5.3",
+              isCustom: false,
+              capabilities: { optionDescriptors: [] },
+            },
+          ],
+          gatewayStatus: { preset: "glm", readiness: "ready", keyConfigured: true },
+        },
+      ],
+    } as unknown as ServerConfig;
+    expect(buildModelOptions(ready, selection, undefined, null)[0]).toMatchObject({
+      providerLabel: "Codex · GLM",
+      subtitle: "Images unavailable",
+      selection,
+    });
+    const missingKey: ServerConfig = {
+      ...ready,
+      providers: ready.providers.map((provider) => ({
+        ...provider,
+        installed: false,
+        availability: "unavailable",
+        auth: { status: "unauthenticated" },
+        gatewayStatus: {
+          preset: "glm",
+          readiness: "unavailable",
+          reason: "missing-key",
+          keyConfigured: false,
+        },
+      })),
+    };
+    expect(buildModelOptions(missingKey, selection, undefined, null)[0]).toMatchObject({
+      isUnavailable: true,
+      selection,
+      subtitle: expect.stringMatching(/coding plan key/i),
+    });
+    expect(isModelSelectionUnavailable(missingKey, selection, null)).toBe(true);
+    expect(resolveSelectableModelSelection(missingKey, selection, null)).toBeNull();
+  });
+
   it("keeps OMP models on their OMP instance with an honest fallback label", () => {
     const config = {
       providers: [

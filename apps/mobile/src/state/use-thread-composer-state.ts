@@ -1,4 +1,8 @@
 import { useComposerAttachmentActions } from "./use-composer-attachment-actions";
+import {
+  gatewayImageBlockReason,
+  gatewayImagesUnavailableMessage,
+} from "@t3tools/client-runtime/model-gateway-settings";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import * as Effect from "effect/Effect";
 import * as Dialog from "../components/ui/Dialog";
@@ -682,6 +686,14 @@ export function useThreadComposerState(input: {
       return null;
     }
     const modelSelection = draft.modelSelection ?? thread.modelSelection;
+    const imageBlockReason = gatewayImageBlockReason(
+      modelSelection.instanceId,
+      attachments.some((attachment) => attachment.type === "image"),
+    );
+    if (imageBlockReason) {
+      Dialog.alert(m(gatewayImagesUnavailableMessage), m(imageBlockReason));
+      return null;
+    }
     const serverConfig = selectedEnvironmentRuntime?.serverConfig;
     const modelUnavailable =
       selectedEnvironmentRuntime?.connectionState === "connected" &&

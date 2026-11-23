@@ -1,3 +1,4 @@
+import { gatewayImageBlockReason } from "@t3tools/client-runtime/model-gateway-settings";
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 import { changeRequestTermKind } from "../lib/changeRequestTerm";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
@@ -883,6 +884,11 @@ export function createThreadOutboxDelivery(): {
       );
       return yield* restoreQueuedMessage(queuedMessage, `${title}. ${detail}`);
     }
+    const imageBlockReason = gatewayImageBlockReason(
+      settings.modelSelection.instanceId,
+      queuedMessage.attachments.some((attachment) => attachment.type === "image"),
+    );
+    if (imageBlockReason) return yield* restoreQueuedMessage(queuedMessage, m(imageBlockReason));
     // The server would refuse this mode in settings sync, which retries forever; stop first.
     const runtimeModeDenial = managedRuntimeModeDenial(
       serverConfig.managedPolicy,
@@ -1070,6 +1076,11 @@ export function createThreadOutboxDelivery(): {
       );
       return yield* restoreQueuedMessage(queuedMessage, `${title}. ${detail}`);
     }
+    const imageBlockReason = gatewayImageBlockReason(
+      settings.modelSelection.instanceId,
+      queuedMessage.attachments.some((attachment) => attachment.type === "image"),
+    );
+    if (imageBlockReason) return yield* restoreQueuedMessage(queuedMessage, m(imageBlockReason));
     const runtimeModeDenial = managedRuntimeModeDenial(
       serverConfig.managedPolicy,
       settings.runtimeMode,

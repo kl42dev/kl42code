@@ -751,6 +751,85 @@ interface ProviderInstanceCardProps {
     | undefined;
 }
 
+export function ProviderInstanceListRow({
+  displayName,
+  enabled,
+  selected,
+  onSelect,
+  icon,
+  version,
+  versionAdvisory,
+  status,
+  statusDot,
+  diagnostic = null,
+  actions,
+}: {
+  readonly displayName: string;
+  readonly enabled: boolean;
+  readonly selected: boolean;
+  readonly onSelect?: (() => void) | undefined;
+  readonly icon: ReactNode;
+  readonly version?: string | null | undefined;
+  readonly versionAdvisory?: ReactNode;
+  readonly status: ReactNode;
+  readonly statusDot?: ReactNode;
+  readonly diagnostic?: string | null;
+  readonly actions?: ReactNode;
+}) {
+  const gt = useGT();
+  return (
+    <div
+      data-slot="settings-row"
+      className={cn(
+        "group relative flex min-h-18 items-center gap-3 px-3 py-3 transition-colors sm:px-4",
+        selected ? "bg-foreground/[0.06]" : "hover:bg-muted/25",
+      )}
+    >
+      <div
+        className={cn(
+          "pointer-events-none flex min-w-0 flex-1 items-start gap-3 rounded-md text-left transition-opacity",
+          !enabled && !selected && "opacity-60 group-hover:opacity-100",
+        )}
+      >
+        <button
+          type="button"
+          className="pointer-events-auto absolute inset-0 cursor-pointer rounded-md outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+          onClick={onSelect}
+          aria-label={gt("Select {provider}", { provider: displayName })}
+          aria-pressed={selected}
+        />
+        {icon}
+        <span className="min-w-0 flex-1">
+          <span className="flex min-w-0 items-center gap-2">
+            <span className="truncate text-sm font-medium text-foreground">{displayName}</span>
+            {version ? (
+              <code className="max-w-24 shrink-0 truncate text-xs text-muted-foreground">
+                {version}
+              </code>
+            ) : null}
+            {versionAdvisory}
+          </span>
+          <span className="mt-0.5 flex items-start gap-1.5 text-xs leading-normal text-muted-foreground/80">
+            {statusDot ? (
+              <span className="flex h-[1.45em] shrink-0 items-center">{statusDot}</span>
+            ) : null}
+            <ProviderStatusDiagnostic detail={diagnostic}>
+              <span
+                tabIndex={diagnostic ? 0 : undefined}
+                aria-live="polite"
+                className="pointer-events-auto line-clamp-2 [overflow-wrap:anywhere]"
+              >
+                {status}
+              </span>
+            </ProviderStatusDiagnostic>
+          </span>
+        </span>
+      </div>
+      {actions}
+    </div>
+  );
+}
+
 const NO_INSTANCE_PROJECTS: NonNullable<ProviderInstanceCardProps["instanceProjects"]> = [];
 const NO_SECRET_SOURCES: ReadonlyArray<SecretSource> = [];
 const NO_CUSTOM_MODELS: ReadonlyArray<CustomModelDefinition> = [];
@@ -1179,86 +1258,56 @@ export function ProviderInstanceCard({
 
   if (mode === "list") {
     return (
-      <div
-        data-slot="settings-row"
-        className={cn(
-          "group relative flex min-h-18 items-center gap-3 px-3 py-3 transition-colors sm:px-4",
-          selected ? "bg-foreground/[0.06]" : "hover:bg-muted/25",
-        )}
-      >
-        <div
-          className={cn(
-            "pointer-events-none flex min-w-0 flex-1 items-start gap-3 rounded-md text-left transition-opacity",
-            !enabled && !selected && "opacity-60 group-hover:opacity-100",
-          )}
-        >
-          <button
-            type="button"
-            className="pointer-events-auto absolute inset-0 cursor-pointer rounded-md outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-            onClick={onSelect}
-            aria-label={gt("Select {provider}", { provider: displayName })}
-            aria-pressed={selected}
-          />
-          {titleIconNode}
-          <span className="min-w-0 flex-1">
-            <span className="flex min-w-0 items-center gap-2">
-              <span className="truncate text-sm font-medium text-foreground">{displayName}</span>
-              {versionLabel ? (
-                <code className="max-w-24 shrink-0 truncate text-xs text-muted-foreground">
-                  {versionLabel}
-                </code>
-              ) : null}
-              {versionAdvisoryNode}
-            </span>
-            <span className="mt-0.5 flex items-start gap-1.5 text-xs leading-normal text-muted-foreground/80">
-              {statusDotNode && !updateProgress ? (
-                <span className="flex h-[1.45em] shrink-0 items-center">{statusDotNode}</span>
-              ) : null}
-              <ProviderStatusDiagnostic detail={statusDiagnostic}>
-                <span
-                  tabIndex={statusDiagnostic ? 0 : undefined}
-                  aria-live="polite"
-                  className="pointer-events-auto line-clamp-2 [overflow-wrap:anywhere]"
-                >
-                  {updateProgress ? (
-                    gt("Updating · {progress}", { progress: updateProgress })
-                  ) : (
-                    <>
-                      {summary.headline}
-                      {needsAttention && inlineStatusDetail ? ` · ${inlineStatusDetail}` : null}
-                    </>
-                  )}
-                </span>
-              </ProviderStatusDiagnostic>
-            </span>
+      <ProviderInstanceListRow
+        displayName={displayName}
+        enabled={enabled}
+        selected={selected}
+        onSelect={onSelect}
+        icon={titleIconNode}
+        version={versionLabel}
+        versionAdvisory={versionAdvisoryNode}
+        statusDot={statusDotNode && !updateProgress ? statusDotNode : null}
+        diagnostic={statusDiagnostic}
+        status={
+          updateProgress ? (
+            gt("Updating · {progress}", { progress: updateProgress })
+          ) : (
+            <>
+              {summary.headline}
+              {needsAttention && inlineStatusDetail ? ` · ${inlineStatusDetail}` : null}
+            </>
+          )
+        }
+        actions={
+          <span className="pointer-events-none relative flex h-5 shrink-0 items-center gap-1 *:pointer-events-auto">
+            {projectOverride?.value !== undefined ? (
+              <span className="flex items-center">
+                <ProjectOverrideInheritance
+                  projectEnabled={projectOverride.value}
+                  deviceEnabled={resolveProviderInstanceEnabled(instance)}
+                />
+                <SettingResetButton
+                  ariaLabel={gt("Reset {provider} enablement to default", {
+                    provider: displayName,
+                  })}
+                  tooltip={gt("Reset to the device setting")}
+                  disabled={readOnly || !canWriteSettings}
+                  onClick={projectOverride.onReset}
+                />
+              </span>
+            ) : null}
+            {/* The policy refuses switching it on; switching it off stays the user's call. */}
+            <ManagedControl reason={enabled ? undefined : managedDriverReason}>
+              <Switch
+                checked={enabled}
+                disabled={readOnly || (projectOverride !== undefined && !canWriteSettings)}
+                onCheckedChange={(checked) => updateEnabled(Boolean(checked))}
+                aria-label={gt("Enable {provider}", { provider: displayName })}
+              />
+            </ManagedControl>
           </span>
-        </div>
-        <span className="pointer-events-none relative flex h-5 shrink-0 items-center gap-1 *:pointer-events-auto">
-          {projectOverride?.value !== undefined ? (
-            <span className="flex items-center">
-              <ProjectOverrideInheritance
-                projectEnabled={projectOverride.value}
-                deviceEnabled={resolveProviderInstanceEnabled(instance)}
-              />
-              <SettingResetButton
-                ariaLabel={gt("Reset {provider} enablement to default", { provider: displayName })}
-                tooltip={gt("Reset to the device setting")}
-                disabled={readOnly || !canWriteSettings}
-                onClick={projectOverride.onReset}
-              />
-            </span>
-          ) : null}
-          {/* The policy refuses switching it on; switching it off stays the user's call. */}
-          <ManagedControl reason={enabled ? undefined : managedDriverReason}>
-            <Switch
-              checked={enabled}
-              disabled={readOnly || (projectOverride !== undefined && !canWriteSettings)}
-              onCheckedChange={(checked) => updateEnabled(Boolean(checked))}
-              aria-label={gt("Enable {provider}", { provider: displayName })}
-            />
-          </ManagedControl>
-        </span>
-      </div>
+        }
+      />
     );
   }
 

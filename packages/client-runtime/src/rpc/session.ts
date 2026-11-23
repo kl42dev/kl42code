@@ -10,6 +10,7 @@ import {
   joinSocketFrameParts,
   SOCKET_FRAME_PARTS_QUERY_PARAM,
 } from "@t3tools/shared/socketFrameParts";
+import { isLocalLoopbackHost } from "@t3tools/shared/hostClassification";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -55,6 +56,7 @@ const SOCKET_OPEN_TIMEOUT = "15 seconds";
 
 export interface RpcSession {
   readonly client: WsRpcProtocolClient;
+  readonly secureOrLoopback?: boolean;
   readonly initialConfig: Effect.Effect<ServerConfig, ConnectionAttemptError>;
   readonly subscribeServerConfig: (
     input?: ServerConfigSubscriptionInput,
@@ -479,6 +481,9 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
 
     return {
       client: protocolClient,
+      secureOrLoopback:
+        socketUrl.protocol === "wss:" ||
+        (socketUrl.protocol === "ws:" && isLocalLoopbackHost(socketUrl.hostname)),
       initialConfig,
       subscribeServerConfig,
       ready: Deferred.await(connected).pipe(
