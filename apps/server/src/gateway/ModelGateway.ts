@@ -469,11 +469,14 @@ const make = Effect.fn("ModelGateway.make")(function* (options: ListenerOptions)
     ) {
       return yield* new ModelGatewayGrantError({ reason: "invalid-grant" });
     }
+    const scope = yield* Effect.scope;
+    if (scope.state._tag === "Closed") {
+      return yield* new ModelGatewayGrantError({ reason: "closed" });
+    }
     const endpoint = yield* start;
     return yield* Effect.uninterruptible(
       Effect.gen(function* () {
         if (closing) return yield* new ModelGatewayGrantError({ reason: "closed" });
-        const scope = yield* Effect.scope;
         const { digest, credential } = yield* Effect.try({
           try: () => {
             const bytes = NodeCrypto.randomBytes(32).toString("base64url");

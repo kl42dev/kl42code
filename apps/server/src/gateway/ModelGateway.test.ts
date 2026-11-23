@@ -288,6 +288,27 @@ it.live("closes a preview dial when first use reserves its port during connectio
   }),
 );
 
+it.live("rejects a closed grant scope before binding", () =>
+  Effect.gen(function* () {
+    const listen = yield* Effect.acquireRelease(
+      Effect.sync(() => vi.spyOn(NodeHttp.Server.prototype, "listen")),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    );
+    const scope = yield* Scope.make();
+    yield* Scope.close(scope, Exit.void);
+    const gateway = yield* ModelGateway.ModelGateway;
+    const refused = yield* gateway
+      .acquireGrant(codexGrant)
+      .pipe(Scope.provide(scope), Effect.result);
+
+    expect(refused).toMatchObject({
+      _tag: "Failure",
+      failure: { _tag: "ModelGatewayGrantError", reason: "closed" },
+    });
+    expect(listen).not.toHaveBeenCalled();
+  }).pipe(Effect.provide(fixtureLayer())),
+);
+
 it.live("runs the startup guard before binding and rechecks it on a later attempt", () =>
   Effect.gen(function* () {
     let blocked = true;
