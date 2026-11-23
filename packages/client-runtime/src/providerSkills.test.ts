@@ -1194,7 +1194,14 @@ describe("environment skill catalog", () => {
 
   it("rereads a warm open catalog when the provider publishes a skill invalidation", async () => {
     vi.useFakeTimers();
-    const providers = Atom.make<ReadonlyArray<ServerProvider>>([provider]);
+    const acpProvider: ServerProvider = {
+      ...provider,
+      instanceId: ProviderInstanceId.make("acpRegistry"),
+      driver: ProviderDriverKind.make("acpRegistry"),
+      workspaceSnapshots: [],
+      skills: [],
+    };
+    const providers = Atom.make<ReadonlyArray<ServerProvider>>([provider, acpProvider]);
     const run = vi.fn(() => Effect.succeed(catalog(false)));
     const family = createActivePromptCatalogAtomFamily({
       listSkills: { label: "list", run },
@@ -1205,12 +1212,20 @@ describe("environment skill catalog", () => {
     const close = registry.mount(atom);
     try {
       await vi.advanceTimersByTimeAsync(0);
-      registry.set(providers, [{ ...provider, checkedAt: "2026-11-23T09:00:00Z" }]);
+      const health = { ...provider, checkedAt: "2026-11-23T09:00:00Z" };
+      registry.set(providers, [health, acpProvider]);
       await vi.advanceTimersByTimeAsync(0);
       expect(run).toHaveBeenCalledTimes(1);
-      registry.set(providers, [{ ...provider, workspaceRescannedAt: "2026-11-23T09:01:00Z" }]);
+      const rescan = { ...health, workspaceRescannedAt: "2026-11-23T09:01:00Z" };
+      registry.set(providers, [rescan, acpProvider]);
       await vi.advanceTimersByTimeAsync(0);
       expect(run).toHaveBeenCalledTimes(2);
+      registry.set(providers, [
+        rescan,
+        { ...acpProvider, skills: [{ name: "live", enabled: true, path: "acp:skill:live" }] },
+      ]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(run).toHaveBeenCalledTimes(3);
     } finally {
       close();
       registry.dispose();

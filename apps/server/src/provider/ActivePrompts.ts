@@ -898,10 +898,9 @@ export const layer = Layer.effect(
       const unsettled = providers.some((provider) => {
         if (!provider.enabled) return false;
         const snapshot = heldSnapshot(provider, cwd, scanCwd ?? undefined);
-        return snapshot === undefined
-          ? provider.driver === "codex" && provider.installed
-          : snapshot.skillsPending === true ||
-              (workspaceSnapshotSkillsSettleAt(snapshot) ?? 0) > now;
+        return (
+          snapshot?.skillsPending === true || (workspaceSnapshotSkillsSettleAt(snapshot) ?? 0) > now
+        );
       });
       for (const key of lookup) {
         const reason = reasons.get(key);

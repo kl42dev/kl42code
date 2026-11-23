@@ -1019,7 +1019,7 @@ export function createActivePromptCatalogAtomFamily(input: {
                 provider.instanceId,
                 provider.enabled,
                 provider.workspaceRescannedAt,
-                provider.catalogDigest,
+                provider.catalogDigest ?? provider.skills,
               ]),
             ),
           ).pipe(Atom.withLabel(`active-prompt-catalog-invalidation:${environmentId}`)),
@@ -1092,9 +1092,12 @@ export function createActivePromptCatalogAtomFamily(input: {
               },
             });
             if (retry && isOpen()) {
-              cancelRetry = deadlineStore(deadlineAfter(delay)).subscribe(() => {
+              const deadline = deadlineStore(deadlineAfter(delay));
+              const recheck = () => {
                 if (isOpen()) registry.refresh(atom);
-              });
+              };
+              cancelRetry = deadline.subscribe(recheck);
+              if (deadline.getSnapshot()) recheck();
             } else if (again) {
               ask(true);
             }
