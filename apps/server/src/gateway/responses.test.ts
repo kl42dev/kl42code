@@ -718,6 +718,29 @@ it.live("maps a stop sequence to completed JSON without exposing it or fabricati
   }),
 );
 
+it.live("rejects Responses usage whose cache read and write portions exceed input tokens", () =>
+  Effect.gen(function* () {
+    const stub = yield* startLoopbackStub([
+      {
+        events: [
+          {
+            type: "completed",
+            stopReason: "end-turn",
+            usage: {
+              inputTokens: 10,
+              outputTokens: 4,
+              cachedInputTokens: 7,
+              cacheCreationTokens: 4,
+            },
+          },
+        ],
+      },
+    ]);
+    const reply = yield* Effect.result(stub.open({ ...requestBody, stream: false }));
+    expect(reply).toEqual(Result.fail({ code: "invalid-upstream-response" }));
+  }),
+);
+
 it.live.each([
   { retryAfter: "12", headers: { "retry-after": "12" } },
   { retryAfter: "-1", headers: {} },

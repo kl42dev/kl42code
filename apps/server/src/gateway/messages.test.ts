@@ -655,6 +655,64 @@ describe("messages frontend", () => {
   );
 
   it.effect(
+    "rejects inconsistent Messages usage counts and does not fabricate zeros when usage is absent",
+    () =>
+      Effect.gen(function* () {
+        const invalidSplitSse = yield* Stream.runCollect(
+          encodeMessagesStream(
+            Stream.fromArray<GatewayEvent>([
+              { type: "text-start", index: 0 },
+              { type: "text-delta", index: 0, text: "hi" },
+              { type: "block-end", index: 0 },
+              {
+                type: "completed",
+                stopReason: "end-turn",
+                usage: {
+                  inputTokens: 10,
+                  outputTokens: 5,
+                  cachedInputTokens: 7,
+                  cacheCreationTokens: 4,
+                },
+              },
+            ]),
+            { model: "glm-5.3", messageId: "msg_bad_cache" },
+          ),
+        );
+        expect(parseSseFrames(invalidSplitSse).at(-1)?.event).toBe("error");
+
+        const invalidReasoningJson = yield* encodeMessagesResponse(
+          Stream.fromArray<GatewayEvent>([
+            {
+              type: "completed",
+              stopReason: "end-turn",
+              usage: { inputTokens: 10, outputTokens: 5, reasoningTokens: 6 },
+            },
+          ]),
+          { model: "glm-5.3-flash", messageId: "msg_bad_reasoning" },
+        ).pipe(Effect.result);
+        expect(invalidReasoningJson).toEqual(Result.fail({ code: "invalid-upstream-response" }));
+
+        const missingUsageSse = yield* Stream.runCollect(
+          encodeMessagesStream(
+            Stream.fromArray<GatewayEvent>([
+              { type: "text-start", index: 0 },
+              { type: "text-delta", index: 0, text: "ok" },
+              { type: "block-end", index: 0 },
+              { type: "completed", stopReason: "end-turn" },
+            ]),
+            { model: "glm-5.3", messageId: "msg_no_usage" },
+          ),
+        );
+        const missingFrames = parseSseFrames(missingUsageSse);
+        expect(missingFrames.at(-2)?.data).toEqual({
+          type: "message_delta",
+          delta: { stop_reason: "end_turn", stop_sequence: null },
+          usage: {},
+        });
+      }),
+  );
+
+  it.effect(
     "handles non-streaming JSON mode and pre-stream 429 errors through executeMessagesExchange",
     () =>
       Effect.gen(function* () {

@@ -283,6 +283,17 @@ function parseChatUsage(
     reasoningTokens = parsedReasoning.success;
   }
 
+  if (
+    (cachedInputTokens !== undefined &&
+      inputTokens.success !== undefined &&
+      cachedInputTokens > inputTokens.success) ||
+    (reasoningTokens !== undefined &&
+      outputTokens.success !== undefined &&
+      reasoningTokens > outputTokens.success)
+  ) {
+    return Result.fail({ code: "invalid-upstream-response" });
+  }
+
   const usage: {
     inputTokens?: number;
     outputTokens?: number;
@@ -397,7 +408,18 @@ function createUpstreamChatCompletionsDecoder(
         const parsedUsage = parseChatUsage(parsed.usage);
         if (Result.isFailure(parsedUsage)) return fail(parsedUsage.failure);
         if (parsedUsage.success !== undefined) {
-          observedUsage = { ...observedUsage, ...parsedUsage.success };
+          const merged = { ...observedUsage, ...parsedUsage.success };
+          if (
+            (merged.cachedInputTokens !== undefined &&
+              merged.inputTokens !== undefined &&
+              merged.cachedInputTokens > merged.inputTokens) ||
+            (merged.reasoningTokens !== undefined &&
+              merged.outputTokens !== undefined &&
+              merged.reasoningTokens > merged.outputTokens)
+          ) {
+            return fail({ code: "invalid-upstream-response" });
+          }
+          observedUsage = merged;
         }
       }
 

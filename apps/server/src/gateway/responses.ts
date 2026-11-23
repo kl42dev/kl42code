@@ -325,9 +325,8 @@ function encodeUsage(usage: GatewayUsage | undefined) {
     [inputTokens, outputTokens, cachedInputTokens, reasoningTokens, cacheCreationTokens].some(
       (value) => value !== undefined && !isCount(value),
     ) ||
-    (cachedInputTokens !== undefined &&
-      inputTokens !== undefined &&
-      cachedInputTokens > inputTokens) ||
+    (inputTokens !== undefined &&
+      (cachedInputTokens ?? 0) + (cacheCreationTokens ?? 0) > inputTokens) ||
     (reasoningTokens !== undefined && outputTokens !== undefined && reasoningTokens > outputTokens)
   ) {
     return Result.fail(invalidUpstream);
