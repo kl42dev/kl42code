@@ -1160,6 +1160,36 @@ describe("server state projection", () => {
     expect(Option.getOrThrow(afterReconnect).config.environmentThemes).toEqual(themes);
   });
 
+  it("applies key presence updates without losing them on ordinary settings changes", () => {
+    const initial = applyServerConfigProjection(Option.none(), snapshotEvent(CONFIG));
+    const updated = applyServerConfigProjection(initial, {
+      version: 1,
+      type: "settingsUpdated",
+      payload: { settings: CONFIG.settings, modelGatewayConfiguredVendors: ["kimi"] },
+    });
+    const settingsOnly = applyServerConfigProjection(updated, {
+      version: 1,
+      type: "settingsUpdated",
+      payload: { settings: { ...CONFIG.settings, defaultAutoPull: true } },
+    });
+    expect(Option.getOrThrow(settingsOnly).config).toMatchObject({
+      modelGatewayConfiguredVendors: ["kimi"],
+      settings: { defaultAutoPull: true },
+    });
+    const cleared = applyServerConfigProjection(settingsOnly, {
+      version: 1,
+      type: "settingsUpdated",
+      payload: {
+        settings: Option.getOrThrow(settingsOnly).config.settings,
+        modelGatewayConfiguredVendors: [],
+      },
+    });
+    expect(Option.getOrThrow(cleared).config).toMatchObject({ modelGatewayConfiguredVendors: [] });
+    expect(
+      Option.getOrThrow(applyServerConfigProjection(cleared, snapshotEvent(CONFIG))).config,
+    ).not.toHaveProperty("modelGatewayConfiguredVendors");
+  });
+
   it("keeps a current welcome on ready and rejects a buffered welcome from the old session", () => {
     const firstSession = session({} as WsRpcProtocolClient);
     const secondSession = session({} as WsRpcProtocolClient);

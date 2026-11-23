@@ -21,9 +21,12 @@ import {
   AuthAccessReadScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
+  AuthProvidersManageScope,
   AuthSessionId,
   AuthSourceControlWriteScope,
   AuthStandardClientScopes,
+  AuthSettingsWriteScope,
+  ClientServerSettingsPatch,
   ORCHESTRATION_PROTOCOL_VERSION,
   ORCHESTRATION_PROTOCOL_QUERY_PARAM,
   ORCHESTRATION_V2_WS_METHODS,
@@ -34,6 +37,7 @@ import {
   VcsProcessSpawnError,
   MessageId,
   ProjectId,
+  ServerConfigStreamEvent,
   ThreadId,
   TurnItemId,
   ProviderDriverKind,
@@ -53,7 +57,6 @@ import {
   type OrchestrationV2ThreadShell,
   type OrchestrationProjectShell,
   type ServerConfig,
-  type ServerConfigStreamEvent,
   type ServerProvider,
 } from "@t3tools/contracts";
 import { TEAM_HOST_PERMISSIONS } from "@t3tools/contracts/teamHostAccess";
@@ -67,6 +70,7 @@ import * as Cause from "effect/Cause";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PubSub from "effect/PubSub";
 import * as Redacted from "effect/Redacted";
@@ -848,7 +852,10 @@ it.effect("shell snapshots omit idle children and older settled threads only on 
 
 // Build the production RPC layer; unrelated capabilities fail if this test calls them.
 const layerUnusedConfigRpcServices = Layer.mergeAll(
-  Layer.mock(GatewayCredentials.GatewayCredentials)({}),
+  Layer.mock(GatewayCredentials.GatewayCredentials)({
+    configuredVendors: () => Effect.succeed([]),
+    subscribeChanges: Effect.succeed(Stream.empty),
+  }),
   ModelGateway.layer,
   Layer.mock(DocumentText.DocumentText)({}),
   Layer.mock(ServerSecretStore.ServerSecretStore)({}),
@@ -989,10 +996,153 @@ const layerSocketFixture = Layer.mergeAll(
 
 const encodeSocketFrame = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const encodeGatewayMutation = Schema.encodeSync(GatewayMutation);
+const decodeClientSettingsPatch = Schema.decodeUnknownSync(ClientServerSettingsPatch);
+const encodeConfigEvent = Schema.encodeSync(ServerConfigStreamEvent);
+const decodeConfigEvent = Schema.decodeSync(ServerConfigStreamEvent);
 const decodeSocketFrame = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
 const decodeSocketExit = Schema.decodeUnknownSync(
   Schema.Struct({
     exit: Schema.Struct({ _tag: Schema.String, value: Schema.optionalKey(Schema.Unknown) }),
+  }),
+);
+
+it.effect("publishes gateway key presence through settings changes and all key writes", () =>
+  Effect.gen(function* () {
+    const stored = new Map<string, Uint8Array>();
+    let secretReads = 0;
+    const secretStore = Layer.mock(ServerSecretStore.ServerSecretStore)({
+      has: (slot) => Effect.sync(() => stored.has(slot)),
+      get: (slot) =>
+        Effect.sync(() => {
+          secretReads++;
+          return Option.fromNullishOr(stored.get(slot));
+        }),
+      set: (slot, bytes) => Effect.sync(() => void stored.set(slot, bytes)),
+      remove: (slot) => Effect.sync(() => void stored.delete(slot)),
+    });
+    const configRpcServices = Layer.mergeAll(
+      layerSocketFixture,
+      Layer.fresh(layerConfigSources),
+      GatewayCredentials.layer.pipe(Layer.provide(secretStore)),
+      Layer.mock(ExternalLauncher.ExternalLauncher)({
+        resolveAvailableEditors: () => Effect.succeed([]),
+        resolveFileManagerRevealKind: () => Effect.undefined,
+      }),
+      Layer.mock(ProviderRegistry.ProviderRegistry)({
+        getProviders: Effect.succeed([]),
+        streamChanges: Stream.never,
+      }),
+      Layer.mock(UsageLimitSources.UsageLimitSources)({ streamChanges: Stream.make([]) }),
+      Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({ resolveTargets: () => Effect.succeed([]) }),
+      Layer.mock(DirectEndpoints.DirectEndpoints)({
+        resolveAvailable: () => Effect.succeed([]),
+        resolve: () => Effect.succeed([]),
+      }),
+      Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+        namedProjectsRoot: process.cwd(),
+        scratchRoot: Effect.succeedNone,
+      }),
+      Layer.mock(ServerEnvironment.ServerEnvironment)({
+        getDescriptor: Effect.succeed({
+          environmentId: EnvironmentId.make("gateway-config-test"),
+          label: "Gateway config test",
+          platform: { os: "linux", arch: "x64" },
+          serverVersion: "0.0.0",
+          capabilities: { repositoryIdentity: false, modelGatewayPresets: true },
+        }),
+      }),
+      Layer.mock(EnvironmentAuth.EnvironmentAuth)({
+        getDescriptor: () =>
+          Effect.succeed({
+            policy: "loopback-browser",
+            bootstrapMethods: [],
+            sessionMethods: ["browser-session-cookie"],
+            sessionCookieName: "config-test-session",
+          }),
+      }),
+    );
+    const scopes = [AuthOrchestrationReadScope, AuthProvidersManageScope, AuthSettingsWriteScope];
+    const rpcContext = yield* Layer.build(
+      layerWsRpc(
+        {
+          sessionId: AuthSessionId.make("gateway-config-test"),
+          subject: "gateway-config-test",
+          method: "browser-session-cookie",
+          scopes,
+        },
+        {},
+        {} as ServerBrowser.ServerBrowser["Service"],
+        () => Effect.void,
+        { secretReferences: true, trustedGatewayKeyTransport: true },
+      ).pipe(Layer.provide(configRpcServices), Layer.merge(RpcAuthorization.layer(scopes))),
+    );
+    const client = yield* RpcTest.makeClient(WsRpcGroup).pipe(Effect.provideContext(rpcContext));
+    const events = yield* client[WS_METHODS.subscribeServerConfig]({}).pipe(
+      Stream.map((event) => decodeConfigEvent(encodeConfigEvent(event))),
+      Stream.toQueue({ capacity: "unbounded" }),
+    );
+    const snapshot = yield* Queue.take(events);
+    assert.equal(snapshot.type, "snapshot");
+    if (snapshot.type !== "snapshot") return yield* Effect.die("Missing initial config");
+    assert.deepInclude(snapshot.config, { modelGatewayConfiguredVendors: [] });
+    assert.equal(secretReads, 0);
+
+    const settings = yield* client[WS_METHODS.serverUpdateSettings]({
+      patch: decodeClientSettingsPatch({
+        defaultAutoPull: true,
+        modelGatewayConfiguredVendors: ["glm"],
+      }),
+    });
+    assert.isTrue(settings.defaultAutoPull);
+    assert.notProperty(settings, "modelGatewayConfiguredVendors");
+    assert.deepInclude(yield* client[WS_METHODS.serverGetConfig]({}), {
+      modelGatewayConfiguredVendors: [],
+    });
+    assert.equal(secretReads, 0);
+    const genericUpdate = yield* Queue.take(events);
+    assert.equal(genericUpdate.type, "settingsUpdated");
+    if (genericUpdate.type === "settingsUpdated") {
+      assert.notProperty(genericUpdate.payload, "modelGatewayConfiguredVendors");
+    }
+
+    const configure = client[WS_METHODS.serverConfigureModelGateway];
+    const key = Redacted.make("fixture-key");
+    const { instanceId } = yield* configure({
+      operation: "createPreset",
+      harness: "codex",
+      preset: "kimi",
+      label: "Codex · Kimi",
+      key,
+    });
+    const nextPresence = Stream.fromQueue(events).pipe(
+      Stream.filter(
+        (event) =>
+          event.type === "settingsUpdated" &&
+          Object.hasOwn(event.payload, "modelGatewayConfiguredVendors"),
+      ),
+      Stream.runHead,
+    );
+    assert.deepNestedInclude(Option.getOrThrow(yield* nextPresence), {
+      "payload.modelGatewayConfiguredVendors": ["kimi"],
+    });
+    yield* configure({ operation: "replaceVendorKey", vendor: "glm", key });
+    assert.deepNestedInclude(Option.getOrThrow(yield* nextPresence), {
+      "payload.modelGatewayConfiguredVendors": ["kimi", "glm"],
+    });
+    yield* configure({ operation: "replaceVendorKey", vendor: "kimi", key });
+    assert.deepNestedInclude(Option.getOrThrow(yield* nextPresence), {
+      "payload.modelGatewayConfiguredVendors": ["kimi", "glm"],
+    });
+    assert.isDefined(instanceId);
+    yield* configure({ operation: "removePreset", instanceId: instanceId! });
+    const retained = yield* client[WS_METHODS.serverGetConfig]({});
+    assert.notProperty(retained.settings.providerInstances, instanceId!);
+    assert.deepInclude(retained, { modelGatewayConfiguredVendors: ["kimi", "glm"] });
+    yield* configure({ operation: "clearVendorKey", vendor: "kimi" });
+    assert.deepNestedInclude(Option.getOrThrow(yield* nextPresence), {
+      "payload.modelGatewayConfiguredVendors": ["glm"],
+    });
+    assert.equal(secretReads, 4);
   }),
 );
 

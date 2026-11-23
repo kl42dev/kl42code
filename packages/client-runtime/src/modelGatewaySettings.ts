@@ -8,7 +8,7 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   type GatewayMutation,
-  type GatewayPreset,
+  GatewayPreset,
   type GatewayStatus,
   type ServerConfig,
   type ServerProvider,
@@ -28,7 +28,7 @@ import {
 export type GatewayHarness = Extract<GatewayMutation, { operation: "createPreset" }>["harness"];
 export type GatewaySetupStep = "create" | "conflict" | "replace" | "reuse";
 const gatewayHarnesses = ["codex", "claudeAgent"] as const satisfies readonly GatewayHarness[];
-export const gatewayVendors = ["kimi", "glm"] as const satisfies readonly GatewayPreset[];
+export const gatewayVendors = GatewayPreset.literals;
 export const gatewayHarnessNames: Record<GatewayHarness, string> = {
   codex: "Codex",
   claudeAgent: "Claude Code",
@@ -60,7 +60,7 @@ export const gatewayKeyStorageMessage = msg(
 );
 export const gatewayKeyLabel = msg("Coding plan key");
 export const gatewayKeySetMessage = msg("A key is set");
-export const gatewayKeyMissingMessage = msg("No key is set");
+const gatewayKeyMissingMessage = msg("No key is set");
 export const gatewayEndpointLabel = msg("T3 managed gateway");
 export const gatewayOptionalKeyMessage = msg(
   "Leave the key blank to reuse a saved key or add one later.",
@@ -145,6 +145,7 @@ export function gatewayPresetRows(
 export function gatewayVendorKeyConfigured(
   presets: readonly GatewayPresetRow[],
   vendor: GatewayPreset,
+  configuredVendors?: readonly GatewayPreset[],
 ): boolean | undefined {
   let configured: boolean | undefined;
   for (const preset of presets) {
@@ -152,22 +153,20 @@ export function gatewayVendorKeyConfigured(
     if (preset.status.keyConfigured) return true;
     configured = false;
   }
-  return configured;
+  return configured ?? configuredVendors?.includes(vendor);
 }
 
 const waitingForStatus = msg("Waiting for the environment to report preset status.");
 
-export function gatewayVendorRows(presets: readonly GatewayPresetRow[]) {
+export function gatewayVendorRows(
+  presets: readonly GatewayPresetRow[],
+  configuredVendors?: readonly GatewayPreset[],
+) {
   return gatewayVendors.flatMap((vendor) => {
     const vendorPresets = presets.filter((preset) => preset.vendor === vendor);
-    if (vendorPresets.length === 0) return [];
-    return [
-      {
-        vendor,
-        presets: vendorPresets,
-        keyConfigured: gatewayVendorKeyConfigured(vendorPresets, vendor),
-      },
-    ];
+    const keyConfigured = gatewayVendorKeyConfigured(vendorPresets, vendor, configuredVendors);
+    if (vendorPresets.length === 0 && keyConfigured !== true) return [];
+    return [{ vendor, presets: vendorPresets, keyConfigured }];
   });
 }
 

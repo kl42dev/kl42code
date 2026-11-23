@@ -608,9 +608,14 @@ export function EnvironmentProviderSettings({
   const canConfigureGateway = useAtomValue(
     serverEnvironment.configureModelGateway.permissionAtom(environmentId),
   );
+  const configuredVendors = useAtomValue(
+    serverEnvironment.configValueAtom(environmentId),
+    (config) => config?.modelGatewayConfiguredVendors,
+  );
   const gatewayTarget = {
     environmentId,
     environmentLabel,
+    configuredVendors,
     access: modelGatewaySettingsAccess(
       { modelGatewayPresets: supportsGatewayPresets },
       canConfigureGateway && !readOnly,

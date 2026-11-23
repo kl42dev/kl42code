@@ -1,8 +1,4 @@
-import {
-  GatewayConfigurationError,
-  type GatewayMutation,
-  type GatewayPreset,
-} from "@t3tools/contracts";
+import { GatewayConfigurationError, type GatewayMutation, GatewayPreset } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -36,6 +32,7 @@ export class GatewayCredentials extends Context.Service<
   {
     readonly subscribeChanges: Effect.Effect<Stream.Stream<GatewayPreset>, never, Scope.Scope>;
     readonly isConfigured: (vendor: GatewayPreset) => Effect.Effect<boolean>;
+    readonly configuredVendors: () => Effect.Effect<readonly GatewayPreset[]>;
     readonly readForRequest: (
       vendor: GatewayPreset,
     ) => Effect.Effect<Redacted.Redacted<string> | undefined>;
@@ -146,6 +143,9 @@ const make = Effect.gen(function* () {
 
   return GatewayCredentials.of({
     isConfigured,
+    configuredVendors: Effect.fn("GatewayCredentials.configuredVendors")(() =>
+      Effect.filter(GatewayPreset.literals, isConfigured, { concurrency: "unbounded" }),
+    ),
     readForRequest,
     update: Effect.fn("GatewayCredentials.update")(
       (mutation: KeyMutation, revokeVendor: Effect.Effect<void>) =>

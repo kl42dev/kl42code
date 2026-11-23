@@ -19,6 +19,7 @@ import {
   gatewayPresetRows,
   gatewayPresetStatusMessage,
   gatewayVendorKeyConfigured,
+  gatewayVendorRows,
   modelGatewaySettingsAccess,
   takeGatewayKey,
 } from "./modelGatewaySettings.ts";
@@ -96,6 +97,36 @@ describe("gateway settings", () => {
       },
     ]);
     expect(mFallback(gatewayPresetStatusMessage(preset!))).toMatch(/waiting for/i);
+  });
+
+  it("prefers a reported preset key status and falls back to vendor presence", () => {
+    const [present] = gatewayPresetRows(instances, [
+      { instanceId: codexId, driver: ProviderDriverKind.make("codex"), gatewayStatus: configured },
+    ]);
+    const pending = { ...present!, status: undefined };
+    const missing = {
+      ...present!,
+      status: {
+        preset: "kimi",
+        readiness: "unavailable",
+        reason: "missing-key",
+        keyConfigured: false,
+      } satisfies GatewayStatus,
+    };
+
+    expect(gatewayVendorKeyConfigured([present!], "kimi", [])).toBe(true);
+    expect(gatewayVendorKeyConfigured([missing], "kimi", ["kimi"])).toBe(false);
+    expect(gatewayVendorKeyConfigured([pending], "kimi", ["kimi"])).toBe(true);
+    expect(gatewayVendorKeyConfigured([pending], "kimi", ["glm"])).toBe(false);
+    expect(gatewayVendorKeyConfigured([pending], "kimi")).toBeUndefined();
+  });
+
+  it("lists stored keys without presets and omits vendors with neither", () => {
+    expect(gatewayVendorRows([], ["glm"])).toEqual([
+      { vendor: "glm", presets: [], keyConfigured: true },
+    ]);
+    expect(gatewayVendorRows([], [])).toEqual([]);
+    expect(gatewayVendorRows([])).toEqual([]);
   });
 
   it.each([

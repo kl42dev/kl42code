@@ -190,6 +190,10 @@ export function AddProviderInstanceDialog({
     serverEnvironment.configureModelGateway.permissionAtom(environmentId),
   );
   const gatewayProviders = useAtomValue(providersIgnoringCheckedAtAtom(environmentId));
+  const configuredVendors = useAtomValue(
+    serverEnvironment.configValueAtom(environmentId),
+    (config) => config?.modelGatewayConfiguredVendors,
+  );
   const gatewayAccess = modelGatewaySettingsAccess(
     { modelGatewayPresets: supportsGatewayPresets },
     canConfigureGateway,
@@ -490,7 +494,12 @@ export function AddProviderInstanceDialog({
           <WizardPanel>
             {open ? (
               <ModelGatewayPresetCreateForm
-                target={{ environmentId, environmentLabel, access: gatewayAccess }}
+                target={{
+                  environmentId,
+                  environmentLabel,
+                  access: gatewayAccess,
+                  configuredVendors,
+                }}
                 presets={gatewayPresetRows(settings.providerInstances, gatewayProviders)}
                 harnesses={gatewayHarnessOptions}
                 onCreated={(id, harness) => {

@@ -1,3 +1,4 @@
+import * as GatewayCredentials from "./gateway/GatewayCredentials.ts";
 import * as ModelGatewayConfiguration from "./gateway/ModelGatewayConfiguration.ts";
 import * as LibraryTransfer from "./library/LibraryTransfer.ts";
 import * as LibraryManagement from "./library/LibraryManagement.ts";
@@ -94,6 +95,7 @@ import {
   ProviderSetupError,
   RelayClientInstallFailedError,
   type RelayClientInstallProgressEvent,
+  type GatewayPreset,
   type ServerConfig as ClientServerConfig,
   type ServerConfigStreamEvent,
   type ServerLifecycleStreamEvent,
@@ -358,9 +360,16 @@ const resolveEditorConfig = Effect.fn("ws.resolveEditorConfig")(function* <E, R>
   };
 });
 
+type LiveConfigUpdate =
+  | ServerConfigStreamEvent
+  | {
+      readonly type: "gatewayConfiguredVendorsChanged";
+      readonly vendors: readonly GatewayPreset[];
+    };
+
 export const withLateConfigDiscovery = <E, R>(
   config: ClientServerConfig,
-  liveUpdates: Stream.Stream<ServerConfigStreamEvent, E, R>,
+  liveUpdates: Stream.Stream<LiveConfigUpdate, E, R>,
   launcher: EditorDiscovery,
   remoteOpenTargets: RemoteOpenTargets.RemoteOpenTargets["Service"],
   directEndpoints: Pick<DirectEndpoints.DirectEndpoints["Service"], "resolve">,
@@ -430,7 +439,14 @@ export const withLateConfigDiscovery = <E, R>(
           case "providerStatuses":
             return [{ ...current, providers: event.payload.providers }, [event]];
           case "settingsUpdated":
-            return [{ ...current, settings: event.payload.settings }, [event]];
+            return [{ ...current, ...event.payload }, [event]];
+          case "gatewayConfiguredVendorsChanged": {
+            const payload = {
+              settings: current.settings,
+              modelGatewayConfiguredVendors: event.vendors,
+            };
+            return [{ ...current, ...payload }, [{ version: 1, type: "settingsUpdated", payload }]];
+          }
           // Themes and usage-limit sources survive snapshots because snapshots never include them.
           default:
             return [current, [event]];
@@ -1606,6 +1622,7 @@ export const layerWsRpc = (
       const storageCleanup = yield* StorageCleanup.StorageCleanup;
       const databaseStorage = yield* DatabaseStorage.DatabaseStorage;
       const serverSettings = yield* ServerSettings.ServerSettingsService;
+      const gatewayCredentials = yield* GatewayCredentials.GatewayCredentials;
       const isT3CreatedWorktree = yield* makeIsT3CreatedWorktree;
       const ompConfiguration = yield* makeOmpConfiguration;
       const secretResolver = yield* SecretResolver.SecretResolver;
@@ -1970,6 +1987,7 @@ export const layerWsRpc = (
             otlpLogsEnabled: config.otlpLogsUrl !== undefined,
           },
           settings,
+          modelGatewayConfiguredVendors: yield* gatewayCredentials.configuredVendors(),
           ...(serverSettings.managedPolicy === undefined
             ? {}
             : { managedPolicy: serverSettings.managedPolicy }),
@@ -3612,6 +3630,7 @@ export const layerWsRpc = (
               // Buffer changes through discovery and the initial snapshot's send.
               const keybindingsChanges = yield* keybindings.subscribeChanges;
               const settingsChanges = yield* serverSettings.subscribeChanges;
+              const gatewayKeyChanges = yield* gatewayCredentials.subscribeChanges;
               const remoteTargets = yield* Effect.forkScoped(remoteOpenTargets.resolveTargets(), {
                 startImmediately: true,
               });
@@ -3710,13 +3729,20 @@ export const layerWsRpc = (
                   payload: { settings },
                 })),
               );
+              const gatewayPresenceUpdates = gatewayKeyChanges.pipe(
+                Stream.mapEffect(() => gatewayCredentials.configuredVendors()),
+                Stream.map((vendors) => ({
+                  type: "gatewayConfiguredVendorsChanged" as const,
+                  vendors,
+                })),
+              );
 
               const liveUpdates = Stream.merge(
                 keybindingsUpdates,
                 Stream.merge(
                   providerStatuses,
                   Stream.merge(
-                    settingsUpdates,
+                    Stream.merge(settingsUpdates, gatewayPresenceUpdates),
                     Stream.merge(environmentThemeUpdates, usageLimitSourceUpdates),
                   ),
                 ),

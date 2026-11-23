@@ -1,4 +1,4 @@
-import { EnvironmentId, ProviderInstanceId } from "@t3tools/contracts";
+import { EnvironmentId, ProviderInstanceId, type GatewayPreset } from "@t3tools/contracts";
 import type { GatewayPresetRow } from "@t3tools/client-runtime/model-gateway-settings";
 import { expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
@@ -148,3 +148,56 @@ it.each(["Replace key", "Clear key", "Remove preset"])(
     expect(trigger.query()).toHaveFocus();
   },
 );
+
+it("clears a vendor key from its row after the last preset was removed", async () => {
+  configure.mockReset().mockResolvedValue({ kind: "success", value: {} });
+  const section = (configuredVendors: readonly GatewayPreset[]) => (
+    <ModelGatewayPresetSection
+      target={{ ...target, configuredVendors }}
+      presets={[]}
+      onOpenPreset={vi.fn()}
+      allowedByPolicy
+    />
+  );
+  await using screen = await render(section(["kimi"]));
+  expect(screen.getByText("A key is set", { exact: true }).query()).not.toBeNull();
+  const clear = screen.getByRole("button", { name: "Clear key" });
+  await userEvent.click(clear);
+  await expect.element(screen.getByText("Clear the Kimi key on Local fixture?")).toBeVisible();
+  expect(configure).not.toHaveBeenCalled();
+  await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  await expect.element(clear).toHaveFocus();
+  await userEvent.click(clear);
+  await userEvent.click(clear);
+  expect(configure).toHaveBeenCalledExactlyOnceWith({
+    operation: "clearVendorKey",
+    vendor: "kimi",
+  });
+  await screen.rerender(section([]));
+  await expect
+    .element(screen.getByRole("heading", { name: "Kimi", exact: true }))
+    .not.toBeInTheDocument();
+});
+
+it("adds a first preset without sending a key when that vendor already has one", async () => {
+  configure.mockReset().mockResolvedValue({
+    kind: "success",
+    value: { instanceId: readyPreset.instanceId },
+  });
+  await using screen = await render(
+    <ModelGatewayPresetCreateForm
+      target={{ ...target, configuredVendors: ["kimi"] }}
+      presets={[]}
+      harnesses={["codex"]}
+      onCreated={vi.fn()}
+    />,
+  );
+  expect(screen.getByLabelText("Coding plan key", { exact: true }).query()).toBeNull();
+  await userEvent.click(screen.getByRole("button", { name: "Add gateway preset" }));
+  expect(configure).toHaveBeenCalledExactlyOnceWith({
+    operation: "createPreset",
+    harness: "codex",
+    preset: "kimi",
+    label: "Codex · Kimi",
+  });
+});

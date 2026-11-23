@@ -6,7 +6,6 @@ import {
   gatewayEndpointLabel,
   gatewayHarnessNames,
   gatewayKeyLabel,
-  gatewayKeyMissingMessage,
   gatewayKeyProtectionMessage,
   gatewayKeySetMessage,
   gatewayKeyStorageMessage,
@@ -49,6 +48,7 @@ interface Target {
   readonly environmentId: EnvironmentId;
   readonly environmentLabel: string;
   readonly access: ModelGatewaySettingsAccess;
+  readonly configuredVendors?: readonly GatewayPreset[] | undefined;
 }
 
 function usePresetWrite(environmentId: EnvironmentId) {
@@ -116,30 +116,40 @@ export function ModelGatewayPresetSection({
           ) : undefined
         }
       />
-      {gatewayVendorRows(presets).map(({ vendor, keyConfigured, presets: vendorPresets }) => (
-        <SettingsRow
-          key={vendor}
-          title={gatewayVendorNames[vendor]}
-          description={m(gatewayVendorKeyStatusMessage(keyConfigured))}
-        >
-          <ul className="py-2">
-            {vendorPresets.map((preset) => (
-              <li key={preset.instanceId}>
-                <button
-                  type="button"
-                  className="block w-full cursor-pointer rounded-md px-2 py-2 text-left hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none"
-                  onClick={() => onOpenPreset(preset.instanceId)}
-                >
-                  <span className="block text-sm text-foreground">{preset.label}</span>
-                  <span className="block text-xs text-muted-foreground">
-                    {m(gatewayPresetStatusMessage(preset))}
-                  </span>
-                </button>
-              </li>
-            ))}
-          </ul>
-        </SettingsRow>
-      ))}
+      {gatewayVendorRows(presets, target.configuredVendors).map(
+        ({ vendor, keyConfigured, presets: vendorPresets }) => (
+          <SettingsRow
+            key={vendor}
+            title={gatewayVendorNames[vendor]}
+            description={m(gatewayVendorKeyStatusMessage(keyConfigured))}
+          >
+            {vendorPresets.length > 0 ? (
+              <ul className="py-2">
+                {vendorPresets.map((preset) => (
+                  <li key={preset.instanceId}>
+                    <button
+                      type="button"
+                      className="block w-full cursor-pointer rounded-md px-2 py-2 text-left hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none"
+                      onClick={() => onOpenPreset(preset.instanceId)}
+                    >
+                      <span className="block text-sm text-foreground">{preset.label}</span>
+                      <span className="block text-xs text-muted-foreground">
+                        {m(gatewayPresetStatusMessage(preset))}
+                      </span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            ) : target.access === "editable" ? (
+              <GatewayRetainedKeyAction
+                key={target.environmentId}
+                target={target}
+                vendor={vendor}
+              />
+            ) : null}
+          </SettingsRow>
+        ),
+      )}
     </SettingsSection>
   );
 }
@@ -155,7 +165,11 @@ export function ModelGatewayPresetDetails({
 }) {
   const gt = useGT();
   const m = useMessages();
-  const keyConfigured = gatewayVendorKeyConfigured(presets, preset.vendor);
+  const keyConfigured = gatewayVendorKeyConfigured(
+    presets,
+    preset.vendor,
+    target.configuredVendors,
+  );
   return (
     <>
       <SettingsSection title={preset.label} className="[overflow-wrap:anywhere]">
@@ -168,11 +182,9 @@ export function ModelGatewayPresetDetails({
         <SettingsRow
           title={m(gatewayKeyLabel)}
           description={
-            keyConfigured === true
-              ? m(gatewayKeySetMessage)
-              : keyConfigured === false
-                ? m(gatewayKeyMissingMessage)
-                : undefined
+            keyConfigured === undefined
+              ? undefined
+              : m(gatewayVendorKeyStatusMessage(keyConfigured))
           }
         />
         {target.access === "editable" ? (
@@ -192,6 +204,103 @@ export function ModelGatewayPresetDetails({
         )}
       </SettingsSection>
     </>
+  );
+}
+
+function GatewayClearKeyConfirmation({
+  environmentLabel,
+  vendor,
+  presets,
+  busy,
+  onCancel,
+  onConfirm,
+}: {
+  readonly environmentLabel: string;
+  readonly vendor: GatewayPreset;
+  readonly presets: readonly GatewayPresetRow[];
+  readonly busy: boolean;
+  readonly onCancel: () => void;
+  readonly onConfirm: () => void;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  return (
+    <div className="space-y-2 text-sm [overflow-wrap:anywhere]">
+      <p className="font-medium">
+        {m(gatewayClearMessage, {
+          vendor: gatewayVendorNames[vendor],
+          environment: environmentLabel,
+        })}
+      </p>
+      {presets.length > 0 ? (
+        <>
+          <p className="text-muted-foreground">{m(gatewayClearImpactMessage)}</p>
+          <ul className="list-inside list-disc text-muted-foreground">
+            {presets.map((preset) => (
+              <li key={preset.instanceId}>{preset.label}</li>
+            ))}
+          </ul>
+        </>
+      ) : null}
+      <div className="flex flex-wrap justify-end gap-2">
+        <Button size="sm" variant="outline" autoFocus disabled={busy} onClick={onCancel}>
+          {gt("Cancel")}
+        </Button>
+        <Button size="sm" variant="destructive" disabled={busy} onClick={onConfirm}>
+          {gt("Clear key")}
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+function GatewayRetainedKeyAction({
+  target,
+  vendor,
+}: {
+  readonly target: Target;
+  readonly vendor: GatewayPreset;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  const { error, setError, busy, run } = usePresetWrite(target.environmentId);
+  const [confirmation, setConfirmation] = useState<"closed" | "open" | "canceled">("closed");
+
+  async function clear() {
+    const result = await run({ operation: "clearVendorKey", vendor });
+    if (result?.kind === "success") setConfirmation("closed");
+  }
+
+  return (
+    <div className="space-y-2 py-2">
+      {confirmation === "open" ? (
+        <GatewayClearKeyConfirmation
+          environmentLabel={target.environmentLabel}
+          vendor={vendor}
+          presets={[]}
+          busy={busy}
+          onCancel={() => {
+            setError(undefined);
+            setConfirmation("canceled");
+          }}
+          onConfirm={() => void clear()}
+        />
+      ) : (
+        <Button
+          size="sm"
+          variant="outline"
+          autoFocus={confirmation === "canceled"}
+          onClick={() => setConfirmation("open")}
+        >
+          {gt("Clear key")}
+        </Button>
+      )}
+      {error ? (
+        <p role="alert" className="text-sm text-destructive">
+          {m(error)}
+        </p>
+      ) : null}
+    </div>
   );
 }
 
@@ -328,31 +437,24 @@ function GatewayPresetActions({
             </Button>
           </div>
         </form>
+      ) : action === "clear" ? (
+        <GatewayClearKeyConfirmation
+          environmentLabel={target.environmentLabel}
+          vendor={preset.vendor}
+          presets={presets.filter((row) => row.vendor === preset.vendor)}
+          busy={busy}
+          onCancel={cancel}
+          onConfirm={() => void submit({ operation: "clearVendorKey", vendor: preset.vendor })}
+        />
       ) : (
         <div className="space-y-2 text-sm [overflow-wrap:anywhere]">
           <p className="font-medium">
-            {action === "clear"
-              ? m(gatewayClearMessage, {
-                  vendor: gatewayVendorNames[preset.vendor],
-                  environment: target.environmentLabel,
-                })
-              : gt("Remove {preset} from {environment}?", {
-                  preset: preset.label,
-                  environment: target.environmentLabel,
-                })}
+            {gt("Remove {preset} from {environment}?", {
+              preset: preset.label,
+              environment: target.environmentLabel,
+            })}
           </p>
-          <p className="text-muted-foreground">
-            {m(action === "clear" ? gatewayClearImpactMessage : gatewayRemoveMessage)}
-          </p>
-          {action === "clear" ? (
-            <ul className="list-inside list-disc text-muted-foreground">
-              {presets
-                .filter((row) => row.vendor === preset.vendor)
-                .map((row) => (
-                  <li key={row.instanceId}>{row.label}</li>
-                ))}
-            </ul>
-          ) : null}
+          <p className="text-muted-foreground">{m(gatewayRemoveMessage)}</p>
           <div className="flex flex-wrap justify-end gap-2">
             <Button size="sm" variant="outline" autoFocus disabled={busy} onClick={cancel}>
               {gt("Cancel")}
@@ -362,14 +464,10 @@ function GatewayPresetActions({
               variant="destructive"
               disabled={busy}
               onClick={() =>
-                void submit(
-                  action === "clear"
-                    ? { operation: "clearVendorKey", vendor: preset.vendor }
-                    : { operation: "removePreset", instanceId: preset.instanceId },
-                )
+                void submit({ operation: "removePreset", instanceId: preset.instanceId })
               }
             >
-              {action === "clear" ? gt("Clear key") : gt("Remove preset")}
+              {gt("Remove preset")}
             </Button>
           </div>
         </div>
@@ -423,7 +521,7 @@ function GatewayCreateFields({
   const keyInput = useRef<HTMLInputElement>(null);
   const form = useRef<HTMLFormElement>(null);
   const { busy, error, setError, run } = usePresetWrite(target.environmentId);
-  const keyConfigured = gatewayVendorKeyConfigured(presets, vendor);
+  const keyConfigured = gatewayVendorKeyConfigured(presets, vendor, target.configuredVendors);
   const showKey = gatewaySetupShowsKey(step, keyConfigured);
 
   function changeStep(next: typeof step) {
