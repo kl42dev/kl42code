@@ -548,7 +548,7 @@ describe("Sidebar Code / Chat mode", () => {
     });
     vi.mocked(useProjects).mockReturnValue([scratch]);
     vi.mocked(useQuietThreadShells).mockReturnValue([conversation]);
-    using _shells = vi.spyOn(entities, "readThreadShells").mockReturnValue([conversation]);
+    using _shells = vi.spyOn(entities, "readQuietThreadShells").mockReturnValue([conversation]);
     using _classification = vi.spyOn(chatMode, "readWebChatThreadContext").mockReturnValue({
       projectByKey: new Map([[`${ENV_A}:${scratch.id}`, scratch]]),
       serverConfigByEnvironmentId: new Map([[ENV_A, makeConfig(true, "/a/scratch")]]),

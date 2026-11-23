@@ -83,6 +83,7 @@ const chatNavigation = vi.hoisted(() => ({
   mode: "code" as SidebarMode,
   context: null as ChatThreadClassificationContext | null,
   threads: null as ReadonlyArray<EnvironmentThreadShell> | null,
+  hiddenByTag: null as ThreadId | null,
 }));
 vi.mock("./useChatMode", async (original) => ({
   ...(await original<typeof import("./useChatMode")>()),
@@ -103,6 +104,8 @@ vi.mock("../state/entities", async (original) => ({
           (thread) => thread.environmentId === ref.environmentId && thread.id === ref.threadId,
         ) ?? null),
   readThreadShells: () => chatNavigation.threads ?? [],
+  readQuietThreadShells: () =>
+    (chatNavigation.threads ?? []).filter((thread) => thread.id !== chatNavigation.hiddenByTag),
   readEnvironmentThreadRefs: (environmentId: EnvironmentId) =>
     (chatNavigation.threads ?? [])
       .filter((thread) => thread.environmentId === environmentId)
@@ -163,6 +166,7 @@ beforeEach(() => {
   chatNavigation.mode = "code";
   chatNavigation.context = null;
   chatNavigation.threads = null;
+  chatNavigation.hiddenByTag = null;
 });
 afterEach(() => {
   vi.runAllTimers();
@@ -279,24 +283,26 @@ describe("archive Undo", () => {
 
 describe("leaving the open conversation in Chat", () => {
   it.each([
-    { action: "archive", nextChat: true },
-    { action: "archive", nextChat: false },
-    { action: "delete", nextChat: true },
-    { action: "delete", nextChat: false },
-    { action: "settle", nextChat: true },
-    { action: "snooze", nextChat: false },
+    { action: "archive", nextChat: true, hideNextByTag: false },
+    { action: "archive", nextChat: false, hideNextByTag: false },
+    { action: "archive", nextChat: false, hideNextByTag: true },
+    { action: "delete", nextChat: true, hideNextByTag: false },
+    { action: "delete", nextChat: false, hideNextByTag: false },
+    { action: "settle", nextChat: true, hideNextByTag: false },
+    { action: "snooze", nextChat: false, hideNextByTag: false },
   ] as const)(
-    "$action stays in Chat (another active chat: $nextChat)",
-    async ({ action, nextChat }) => {
+    "$action stays in Chat (another active chat: $nextChat, hidden by tag: $hideNextByTag)",
+    async ({ action, nextChat, hideNextByTag }) => {
       const scratch = ProjectId.make("scratch");
       const other = EnvironmentId.make("other");
       const next = makeThreadFixture({
         id: ThreadId.make("next-chat"),
         environmentId: other,
         projectId: scratch,
-        settledOverride: nextChat ? null : "settled",
+        settledOverride: nextChat || hideNextByTag ? null : "settled",
       });
       chatNavigation.mode = "chat";
+      chatNavigation.hiddenByTag = hideNextByTag ? next.id : null;
       const config = { settings: DEFAULT_SERVER_SETTINGS, scratchWorkspaceRoot: "/scratch" };
       chatNavigation.context = {
         connectedEnvironmentIds: new Set([target.environmentId, other]),

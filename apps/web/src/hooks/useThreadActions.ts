@@ -57,6 +57,7 @@ import {
   readEnvironmentSupportsAutoSettleOptOut,
   readEnvironmentThreadRefs,
   readProject,
+  readQuietThreadShells,
   readThreadShell,
   readThreadShells,
 } from "../state/entities";
@@ -426,7 +427,11 @@ export function useThreadActions() {
       const context = readWebChatThreadContext();
       return {
         context,
-        threads: filterChatViewThreads(readThreadShells(), context, readDelegatedUnderParent()),
+        threads: filterChatViewThreads(
+          readQuietThreadShells(),
+          context,
+          readDelegatedUnderParent(),
+        ),
       };
     };
     const initial = readChats();
