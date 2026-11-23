@@ -6,12 +6,16 @@ import {
   wsConnectAccountAtom,
   wsConnectAddressAtom,
   wsConnectOriginAtom,
+  wsConnectSettingsCapabilitiesAtom,
 } from "@t3tools/client-runtime/relay";
-import { WS_CONNECT_PASSWORD_MAX_BYTES } from "@t3tools/contracts/wsConnectAuth";
+import {
+  WS_CONNECT_PASSWORD_MAX_BYTES,
+  type WsConnectCapabilities,
+} from "@t3tools/contracts/wsConnectAuth";
 import { WS_CONNECT_URL_MAX_LENGTH } from "@t3tools/shared/relayUrl";
 import { useGT } from "gt-react-native";
-import { useState } from "react";
-import { View } from "react-native";
+import { useEffect, useState } from "react";
+import { Platform, View } from "react-native";
 
 import { AppText as Text, AppTextInput } from "../../../components/ui/AppText";
 import { Button } from "../../../components/ui/Button";
@@ -22,6 +26,7 @@ import { wsConnectAddressController, wsConnectController } from "../../cloud/wsC
 import { SettingsSection } from "./SettingsSection";
 import { TeamHostManagement } from "./TeamHostManagement";
 import { TeamHostMemberPanel } from "./TeamHostMemberPanel";
+import { WsConnectActivation } from "./WsConnectActivation";
 
 export function WsConnectAccountSettings() {
   if (!isWsConnectAvailable()) return null;
@@ -37,6 +42,11 @@ function AccountSection() {
   const address = useAtomValue(wsConnectAddressAtom);
   const origin = useAtomValue(wsConnectOriginAtom);
   const state = useAtomValue(wsConnectAccountAtom);
+  const capabilities = useAtomValue(wsConnectSettingsCapabilitiesAtom);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Discover relay settings when this screen opens.
+  useEffect(() => {
+    if (origin) void wsConnectController.discoverSettings();
+  }, [origin]);
   return (
     <SettingsSection title={gt("WS Connect")}>
       <View className="gap-4 p-4">
@@ -53,6 +63,7 @@ function AccountSection() {
             controller={wsConnectController}
             origin={origin}
             state={state}
+            capabilities={capabilities.value}
           />
         ) : null}
         <AccountStatus state={state} onRestoreRetry={wsConnectController.refreshSession} />
@@ -169,14 +180,18 @@ function AccountPanel({
   controller,
   origin,
   state,
+  capabilities,
 }: {
   readonly controller: WsConnectSessionController;
   readonly origin: string;
   readonly state: WsConnectAccountState;
+  readonly capabilities: WsConnectCapabilities | null;
 }) {
   const gt = useGT();
   const { account, pending } = state;
   const busy = pending !== null;
+  const invitations = capabilities?.accountAdminV2 === true;
+  const deviceLabel = Platform.OS === "ios" ? gt("iOS app") : gt("Android app");
   return (
     <>
       {account ? (
@@ -202,12 +217,14 @@ function AccountPanel({
           {origin.startsWith("https:") ? <TeamHostMemberPanel /> : null}
           {account.role === "admin" ? (
             <>
-              <UsersPanel
-                controller={controller}
-                account={account}
-                users={state.users}
-                busy={busy}
-              />
+              {capabilities && !invitations ? (
+                <UsersPanel
+                  controller={controller}
+                  account={account}
+                  users={state.users}
+                  busy={busy}
+                />
+              ) : null}
               <TeamHostManagement
                 users={state.users}
                 onLoadUsers={() => void controller.listUsers()}
@@ -224,8 +241,17 @@ function AccountPanel({
             busy={busy}
             fields={["username", "password"]}
             submitLabel={gt("Sign in")}
-            onSubmit={({ username, password }) => controller.signIn({ username, password })}
+            onSubmit={({ username, password }) =>
+              controller.signIn({ username, password, deviceLabel })
+            }
           />
+          {invitations ? (
+            <WsConnectActivation
+              controller={controller}
+              deviceLabel={deviceLabel}
+              disabled={busy || state.restoreStatus === "checking"}
+            />
+          ) : null}
         </View>
       )}
     </>
