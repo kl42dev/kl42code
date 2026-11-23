@@ -56,9 +56,13 @@ const IMAGE_PAYLOAD_KEYS = new Set([
   "data",
   "blob",
   "base64",
+  "base64Data",
+  "base64_data",
   "bytes",
   "image_bytes",
   "imageBytes",
+  "imageData",
+  "image_data",
   "content_base64",
   "contentBase64",
   "b64_json",
@@ -66,6 +70,7 @@ const IMAGE_PAYLOAD_KEYS = new Set([
 ]);
 const IMAGE_TYPE_VALUES = new Set([
   "image",
+  "inputimage",
   "input_image",
   "image_url",
   "contentimage",
@@ -73,11 +78,12 @@ const IMAGE_TYPE_VALUES = new Set([
   "localimage",
   "local_image",
 ]);
+const IMAGE_GENERATION_TYPE_VALUES = new Set(["imagegeneration", "image_generation_call"]);
 const IMAGE_PARENT_KEYS = new Set(["image", "inlinedata", "inline_data", "image_url", "imageurl"]);
 const MIGHT_CONTAIN_MEDIA_JSON_HINT =
   /image|base64|data:|inlinedata|inline_data|b64_json|b64json|buffer|\\u/i;
 const MALFORMED_IMAGE_JSON_HINT =
-  /"(?:type|mimeType|mime_type|media_type|mediaType|mime|contentType|content_type)"\s*:\s*"image|"(?:inlineData|inline_data|b64_json|b64Json)"\s*:/i;
+  /"(?:type|mimeType|mime_type|media_type|mediaType|mime|contentType|content_type)"\s*:\s*"image|"(?:inlineData|inline_data|b64_json|b64Json|base64Data|base64_data|imageData|image_data)"\s*:/i;
 const INLINE_SVG_DATA_URL_PATTERN = /data:image\/svg\+xml[^,\s"'`<>]*,<svg[\s\S]*?<\/svg>/gi;
 const EMBEDDED_IMAGE_DATA_URL_PATTERN =
   /data:(image\/[a-z0-9.+-]{1,64})((?:;[^,\s"'`<>()[\]{}]{0,64}){0,4}),([^\s"'`<>()[\]{}]*)/gi;
@@ -336,6 +342,7 @@ const summaryFields = [
   "requestId",
   "session_id",
   "status",
+  "savedPath",
   "is_error",
   "api_error_status",
   "terminal_reason",
@@ -509,6 +516,14 @@ function hasMalformedImageMime(record: Record<string, unknown>): boolean {
   return false;
 }
 
+function isImageGenerationRecord(record: Record<string, unknown>): boolean {
+  const typeValue = Reflect.get(record, "type");
+  return (
+    typeof typeValue === "string" &&
+    IMAGE_GENERATION_TYPE_VALUES.has(typeValue.trim().toLowerCase())
+  );
+}
+
 function isTypedImageRecord(
   record: Record<string, unknown>,
   parentKey: string | undefined,
@@ -523,27 +538,38 @@ function isTypedImageRecord(
   }
   if (
     Reflect.get(record, "b64_json") !== undefined ||
-    Reflect.get(record, "b64Json") !== undefined
+    Reflect.get(record, "b64Json") !== undefined ||
+    Reflect.get(record, "imageData") !== undefined ||
+    Reflect.get(record, "image_data") !== undefined
   ) {
     return true;
   }
   return extractImageMimeType(record) !== undefined || hasMalformedImageMime(record);
 }
 
+function extractPayloadApproxBytes(entry: unknown): number | undefined {
+  if (typeof entry === "string" && entry.length > 0) {
+    const parsedUrl = parseStandaloneImageDataUrl(entry.trim());
+    if (parsedUrl !== null) return parsedUrl.approxBytes;
+    return looksLikeBase64(entry) ? approxBase64Bytes(entry, 0, entry.length) : undefined;
+  }
+  if (ArrayBuffer.isView(entry) || entry instanceof ArrayBuffer) {
+    return entry.byteLength;
+  }
+  if (Array.isArray(entry)) {
+    return entry.length;
+  }
+  return undefined;
+}
+
 function extractTypedImageApproxBytes(record: Record<string, unknown>): number | undefined {
   for (const key of IMAGE_PAYLOAD_KEYS) {
-    const entry = Reflect.get(record, key);
-    if (typeof entry === "string" && entry.length > 0) {
-      const parsedUrl = parseStandaloneImageDataUrl(entry.trim());
-      if (parsedUrl !== null) return parsedUrl.approxBytes;
-      return looksLikeBase64(entry) ? approxBase64Bytes(entry, 0, entry.length) : undefined;
-    }
-    if (ArrayBuffer.isView(entry) || entry instanceof ArrayBuffer) {
-      return entry.byteLength;
-    }
-    if (Array.isArray(entry)) {
-      return entry.length;
-    }
+    const approx = extractPayloadApproxBytes(Reflect.get(record, key));
+    if (approx !== undefined) return approx;
+  }
+  if (isImageGenerationRecord(record)) {
+    const approx = extractPayloadApproxBytes(Reflect.get(record, "result"));
+    if (approx !== undefined) return approx;
   }
   for (const key of ["url", "uri", "imageUrl", "image_url"] as const) {
     const entry = Reflect.get(record, key);
@@ -728,11 +754,13 @@ function sanitizeUnknownValue(
   }
 
   let imageRecord = false;
+  let imageGenerationRecord = false;
   let detectedMime: string | undefined;
   let malformedMime = false;
   try {
     malformedMime = hasMalformedImageMime(record);
     detectedMime = extractImageMimeType(record);
+    imageGenerationRecord = isImageGenerationRecord(record);
     imageRecord = isTypedImageRecord(record, parentKey, inImageContext);
   } catch {
     return OPAQUE_OMITTED_MEDIA;
@@ -768,7 +796,10 @@ function sanitizeUnknownValue(
       continue;
     }
 
-    if (imageRecord && IMAGE_PAYLOAD_KEYS.has(key)) {
+    if (
+      (imageRecord && IMAGE_PAYLOAD_KEYS.has(key)) ||
+      (imageGenerationRecord && key === "result")
+    ) {
       if (typeof entry === "string") {
         if (entry.length > 0) {
           next ??= { ...record };
@@ -804,7 +835,8 @@ function sanitizeUnknownValue(
     }
 
     const childInImageContext =
-      imageRecord && (key === "source" || IMAGE_PARENT_KEYS.has(key.toLowerCase()));
+      imageRecord &&
+      (key === "source" || key === "file" || IMAGE_PARENT_KEYS.has(key.toLowerCase()));
     const sanitized = sanitizeUnknownValue(
       entry,
       key,
@@ -825,7 +857,7 @@ function sanitizeUnknownValue(
 
   if (omittedField) {
     const resolvedMime = detectedMime ?? urlMime;
-    if (opaquePayload && resolvedMime === undefined) {
+    if (opaquePayload && resolvedMime === undefined && !imageGenerationRecord) {
       return OPAQUE_OMITTED_MEDIA;
     }
     next ??= { ...record };
@@ -889,6 +921,39 @@ function summarizeProviderEvent(event: unknown): unknown {
     }
     if (hasMalformedImageMime(record)) {
       return OPAQUE_OMITTED_MEDIA;
+    }
+    if (isImageGenerationRecord(record)) {
+      const summary: Record<string, unknown> = { truncated: true };
+      const rawResult = Reflect.get(record, "result");
+      const hasRawResult =
+        (typeof rawResult === "string" && rawResult.length > 0) ||
+        ArrayBuffer.isView(rawResult) ||
+        rawResult instanceof ArrayBuffer ||
+        Array.isArray(rawResult);
+      const approxBytes = hasRawResult ? extractPayloadApproxBytes(rawResult) : undefined;
+      for (const key of ["type", "id", "status", "savedPath"] as const) {
+        if (remainingFields <= 0) break;
+        const nested = Reflect.get(record, key);
+        if (nested === undefined) continue;
+        remainingFields -= 1;
+        summary[key] = summarize(nested, key, false, depth + 1);
+      }
+      if (hasRawResult || Reflect.get(record, "omittedMedia") === true) {
+        summary.omittedMedia = true;
+        if (approxBytes !== undefined) {
+          summary.approxBytes = approxBytes;
+        } else {
+          const existingApprox = Reflect.get(record, "approxBytes");
+          if (
+            typeof existingApprox === "number" &&
+            Number.isFinite(existingApprox) &&
+            existingApprox >= 0
+          ) {
+            summary.approxBytes = Math.floor(existingApprox);
+          }
+        }
+      }
+      return summary;
     }
     if (isTypedImageRecord(record, parentKey, inImageContext)) {
       const mimeType = extractImageMimeType(record);
