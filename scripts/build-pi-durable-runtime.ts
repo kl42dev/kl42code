@@ -188,7 +188,7 @@ async function copyPackage(
       } else if (entry.isFile()) {
         const runtimePath = `${destination}/${withinPackage}`;
         const output = NodePath.join(directory, runtimePath);
-        await NodeFSP.mkdir(NodePath.dirname(output), { recursive: true });
+        await NodeFSP.mkdir(NodePath.dirname(output), { recursive: true, mode: 0o755 });
         await NodeFSP.copyFile(NodePath.join(dependency.directory, withinPackage), output);
         await NodeFSP.chmod(output, nativeKind(runtimePath) === "program" ? 0o755 : 0o644);
       } else {
@@ -263,11 +263,11 @@ export async function buildPiDurableRuntime(input: BuildInput) {
   }
 
   const output = NodePath.resolve(input.outputDir);
-  await NodeFSP.mkdir(NodePath.dirname(output), { recursive: true });
+  await NodeFSP.mkdir(NodePath.dirname(output), { recursive: true, mode: 0o755 });
   const temporary = await NodeFSP.mkdtemp(NodePath.join(NodePath.dirname(output), ".pi-durable-"));
   try {
     const executable = NodePath.join(temporary, NODE_FILE);
-    await NodeFSP.mkdir(NodePath.dirname(executable));
+    await NodeFSP.mkdir(NodePath.dirname(executable), { mode: 0o755 });
     await NodeFSP.writeFile(executable, node, { mode: 0o755 });
 
     if (input.target === "linux-x64") {
@@ -277,15 +277,19 @@ export async function buildPiDurableRuntime(input: BuildInput) {
           Effect.provide([NodeServices.layer, Digest.layerWebCrypto]),
         ),
       );
-      await NodeFSP.mkdir(NodePath.join(temporary, "lib"));
-      await NodeFSP.writeFile(NodePath.join(temporary, LINUX_LIBATOMIC_FILE), libatomic.libatomic);
+      await NodeFSP.mkdir(NodePath.join(temporary, "lib"), { mode: 0o755 });
+      await NodeFSP.writeFile(NodePath.join(temporary, LINUX_LIBATOMIC_FILE), libatomic.libatomic, {
+        mode: 0o644,
+      });
       await NodeFSP.writeFile(
         NodePath.join(temporary, `${LINUX_LIBATOMIC_FILE}.LICENSE`),
         libatomic.license,
+        { mode: 0o644 },
       );
       await NodeFSP.writeFile(
         NodePath.join(temporary, "lib/provenance.json"),
         JSON.stringify(libatomic.provenance),
+        { mode: 0o644 },
       );
       await execFile("patchelf", ["--set-rpath", "$ORIGIN/../lib", executable]);
     }
@@ -299,14 +303,16 @@ export async function buildPiDurableRuntime(input: BuildInput) {
       if (stdout.trim() !== `v${pin.node}`) throw new Error(`Expected standalone Node ${pin.node}`);
     }
 
-    await NodeFSP.mkdir(NodePath.join(temporary, "licenses"));
+    await NodeFSP.mkdir(NodePath.join(temporary, "licenses"), { mode: 0o755 });
     await NodeFSP.writeFile(
       NodePath.join(temporary, "licenses/Node.LICENSE"),
       await NodeFSP.readFile(input.nodeLicense),
+      { mode: 0o644 },
     );
     await NodeFSP.writeFile(
       NodePath.join(temporary, "licenses/T3.LICENSE"),
       await NodeFSP.readFile(NodePath.join(repoRoot, "LICENSE")),
+      { mode: 0o644 },
     );
     const { root, vendor, bundled } = await readDependencies(input.target);
     for (const dependency of bundled.values()) {
@@ -315,6 +321,7 @@ export async function buildPiDurableRuntime(input: BuildInput) {
         await NodeFSP.writeFile(
           NodePath.join(temporary, "licenses", `${dependency.name.replaceAll("/", "+")}.${file}`),
           await NodeFSP.readFile(NodePath.join(dependency.directory, file)),
+          { mode: 0o644 },
         );
       }
     }
@@ -330,6 +337,7 @@ export async function buildPiDurableRuntime(input: BuildInput) {
       external: [libraryName],
       define: { "import.meta.main": "false" },
     });
+    await NodeFSP.chmod(NodePath.join(temporary, HOST_FILE), 0o644);
 
     const { stdout: commit } = await execFile("git", ["rev-parse", "HEAD"], { cwd: repoRoot });
     const manifest = {
@@ -347,7 +355,7 @@ export async function buildPiDurableRuntime(input: BuildInput) {
     await NodeFSP.writeFile(
       NodePath.join(temporary, MANIFEST_FILE),
       encodeRuntimeManifest(manifest),
-      { flag: "wx" },
+      { flag: "wx", mode: 0o644 },
     );
     const { digest } = await verifyRuntimeTree(temporary, { target: input.target });
     await NodeFSP.rename(temporary, output);

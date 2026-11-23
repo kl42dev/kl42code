@@ -146,7 +146,7 @@ const signRuntime = Effect.fn("wsSignMacosApp.signRuntime")(function* (input: {
   const { manifest } = yield* checkPiDurableBuildResource(directory, "darwin-arm64");
   const workDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-pi-durable-sign-" });
   const nodeEntitlements = path.join(workDir, "node.plist");
-  yield* fs.writeFileString(nodeEntitlements, renderMacHelperEntitlements());
+  yield* fs.writeFileString(nodeEntitlements, renderMacHelperEntitlements(), { mode: 0o600 });
   yield* signMacPiDurableRuntime({
     directory,
     manifest,
@@ -180,7 +180,7 @@ const signRuntime = Effect.fn("wsSignMacosApp.signRuntime")(function* (input: {
 
   const manifestBytes = encodeRuntimeManifest({ ...manifest, files });
   const manifestPath = path.join(directory, MANIFEST_FILE);
-  yield* fs.writeFile(manifestPath, manifestBytes);
+  yield* fs.writeFile(manifestPath, manifestBytes, { mode: 0o644 });
   const digest = sha256(manifestBytes);
   yield* checkPiDurableBuildResource(directory, "darwin-arm64", digest);
   yield* Effect.log(`[ws-sign] Signed and sealed the Pi Durable runtime (${digest}).`);
