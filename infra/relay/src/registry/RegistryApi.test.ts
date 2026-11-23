@@ -2035,6 +2035,24 @@ describe("Closed Library custody", () => {
         expect((yield* call("GET", closedOwnerPath, { account: "user-b" })).status).toBe(403);
         expect((yield* call("GET", uniquePath)).status).toBe(401);
         expect(
+          expectOk(
+            ConnectRegistryListPackagesResponse,
+            yield* call("GET", `${closedOwnerPath}/packages`, administrator),
+          ).packages,
+        ).toMatchObject([{ packageId: unique.packageId, revisionCount: 2 }]);
+        const closedRevisionsPath = `${closedOwnerPath}/packages/${unique.packageId}/revisions`;
+        expect(
+          expectOk(
+            ConnectRegistryListRevisionsResponse,
+            yield* call("GET", closedRevisionsPath, administrator),
+          )
+            .revisions.map(({ revisionId }) => revisionId)
+            .sort(),
+        ).toEqual([unique.revisionId, duplicate.revisionId].sort());
+        expect(
+          (yield* call("GET", `${closedRevisionsPath}/${sha("missing")}`, administrator)).status,
+        ).toBe(404);
+        expect(
           yield* call("GET", uniquePath.replace("/v1/registry", closedOwnerPath), administrator),
         ).toMatchObject({ status: 200, json: beforeMove, cacheControl: "no-store" });
 
@@ -2097,17 +2115,31 @@ describe("Closed Library custody", () => {
           packages: [],
           nextCursor: null,
         });
+        const adminId = localAccounts.get("admin")!.userId;
+        const record = (action: string, details: object, team_id: string | null = null) => ({
+          actor_id: adminId,
+          actor_name: `fixture-${adminId}`,
+          target_id: alice.userId,
+          action,
+          team_id,
+          details,
+        });
         expect(
           yield* db.$client`
-          SELECT action, team_id, target_id, details FROM ws_connect_audit_events
+          SELECT actor_id, actor_name, action, team_id, target_id, details
+          FROM ws_connect_audit_events
           WHERE target_type = 'closed_library'
+          ORDER BY action, details->>'collection'
         `,
         ).toEqual([
-          {
-            action: "library.transfer",
-            team_id: teamId,
-            target_id: alice.userId,
-            details: {
+          record("library.inspect", { collection: "packages" }),
+          record("library.inspect", { collection: "packages" }),
+          record("library.inspect", { collection: "projects" }),
+          record("library.inspect", { collection: "revisions", packageId: unique.packageId }),
+          record("library.pull", { packageId: unique.packageId, revisionId: unique.revisionId }),
+          record(
+            "library.transfer",
+            {
               before: { libraryDisposition: "kept" },
               after: { libraryDisposition: "transferred" },
               revisions: 2,
@@ -2115,8 +2147,42 @@ describe("Closed Library custody", () => {
               projects: 1,
               placementsUnlinked: 1,
             },
-          },
+            teamId,
+          ),
         ]);
+      }),
+    ),
+  );
+
+  it.live("withholds closed Library content when its read audit cannot be written", () =>
+    withClosedRelay(({ call, db }) =>
+      Effect.gen(function* () {
+        const revision = envelope("demo-pack", demoFiles());
+        expect((yield* call("POST", publishPath, { body: { revision } })).status).toBe(200);
+        expect(
+          (yield* call("POST", "/v1/registry/projects", { body: project("demo") })).status,
+        ).toBe(200);
+        yield* closeFixtureOwner(call);
+        yield* db.$client`
+          ALTER TABLE ws_connect_audit_events ADD CONSTRAINT fail_closed_library_reads
+          CHECK (action NOT IN ('library.inspect', 'library.pull')) NOT VALID
+        `;
+
+        const revisions = `/packages/${revision.packageId}/revisions`;
+        for (const path of [
+          "/packages",
+          revisions,
+          `${revisions}/${revision.revisionId}`,
+          "/projects",
+        ]) {
+          const response = yield* call("GET", `${closedOwnerPath}${path}`, administrator);
+          expect(response.status, path).toBe(500);
+          expect(response.json).toEqual({ code: "internal_error" });
+        }
+        expect((yield* call("GET", closedOwnerPath, administrator)).status).toBe(200);
+        expect(
+          yield* db.$client`SELECT 1 FROM ws_connect_audit_events WHERE target_type = 'closed_library'`,
+        ).toEqual([]);
       }),
     ),
   );

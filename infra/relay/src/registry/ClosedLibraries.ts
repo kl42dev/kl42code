@@ -12,6 +12,7 @@ import {
   type WsConnectClosedLibraryListResponse,
   WsConnectClosedLibraryTransferPreview,
 } from "@t3tools/contracts/connectRegistry";
+import type { LibraryPackageId, LibraryRevisionId } from "@t3tools/contracts/library";
 import type { WsConnectTeamRole } from "@t3tools/contracts/wsConnectAuth";
 import { asc, eq } from "drizzle-orm";
 import * as Context from "effect/Context";
@@ -46,6 +47,10 @@ type Bearer = Redacted.Redacted<string>;
 type Owner = { readonly userId: string };
 type Destination = Owner & { readonly teamId: string };
 type Confirmation = { readonly confirmation: string };
+type LibraryRead =
+  | { readonly collection: "packages" | "projects" }
+  | { readonly collection: "revisions"; readonly packageId: LibraryPackageId }
+  | { readonly packageId: LibraryPackageId; readonly revisionId: LibraryRevisionId };
 type Failure =
   | LocalAuth.Failure
   | WsConnectClosedLibraryError
@@ -57,10 +62,12 @@ export class ClosedLibraries extends Context.Service<
   ClosedLibraries,
   {
     readonly list: Operation<WsConnectClosedLibraryListQuery, WsConnectClosedLibraryListResponse>;
-    readonly withLibrary: <A, E, R>(
+    readonly getLibrary: Operation<Owner, WsConnectClosedLibrary>;
+    readonly readLibrary: <A, E, R>(
       token: Bearer,
       userId: string,
-      read: (library: WsConnectClosedLibrary, namespace: string) => Effect.Effect<A, E, R>,
+      details: LibraryRead,
+      read: (namespace: string) => Effect.Effect<A, E, R>,
     ) => Effect.Effect<A, E | Failure, R>;
     readonly authorizeDisposition: Operation<Owner & { readonly teamId?: string }, void>;
     readonly previewTransfer: Operation<Destination, WsConnectClosedLibraryTransferPreview>;
@@ -148,8 +155,33 @@ const make = Effect.gen(function* () {
     );
   });
 
-  const withLibrary: ClosedLibraries["Service"]["withLibrary"] = (token, userId, read) =>
-    withOwner(token, userId, "share", (_actor, library, namespace) => read(library, namespace));
+  const getLibrary = Effect.fn("relay.closedLibraries.getLibrary")(function* (
+    token: Bearer,
+    { userId }: Owner,
+  ) {
+    return yield* withOwner(token, userId, "share", (_actor, library) => Effect.succeed(library));
+  });
+
+  const readLibrary = Effect.fn("relay.closedLibraries.readLibrary")(function* <A, E, R>(
+    token: Bearer,
+    userId: string,
+    details: LibraryRead,
+    read: (namespace: string) => Effect.Effect<A, E, R>,
+  ) {
+    return yield* withOwner(token, userId, "share", (actor, library, namespace) =>
+      read(namespace).pipe(
+        Effect.tap(() =>
+          appendAuditEvent(db, {
+            actor,
+            action: "revisionId" in details ? "library.pull" : "library.inspect",
+            targetType: "closed_library",
+            targetId: library.userId,
+            details,
+          }).pipe(persisted("closedLibrariesRecordRead")),
+        ),
+      ),
+    );
+  });
 
   const requireDestination = Effect.fn("relay.closedLibraries.requireDestination")(function* (
     actor: LockedAccount,
@@ -517,7 +549,8 @@ const make = Effect.gen(function* () {
 
   return ClosedLibraries.of({
     list,
-    withLibrary,
+    getLibrary,
+    readLibrary,
     authorizeDisposition,
     previewTransfer,
     confirmTransfer,

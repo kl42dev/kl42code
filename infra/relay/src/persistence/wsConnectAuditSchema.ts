@@ -1,4 +1,5 @@
 import { ConnectRegistryPlacementKind } from "@t3tools/contracts/connectRegistry";
+import { LibraryRevisionId } from "@t3tools/contracts/library";
 import { TeamHostEnrollmentStatus, TeamHostRelayProfile } from "@t3tools/contracts/teamHostRelay";
 import {
   WsConnectInvitationPurpose,
@@ -35,7 +36,9 @@ export const AuditDetails = Schema.Struct({
   accountId: Schema.optionalKey(Schema.String),
   invitationPurpose: Schema.optionalKey(WsConnectInvitationPurpose),
   enrollmentId: Schema.optionalKey(Schema.String),
+  collection: Schema.optionalKey(Schema.Literals(["packages", "revisions", "projects"])),
   packageId: Schema.optionalKey(Schema.String),
+  revisionId: Schema.optionalKey(LibraryRevisionId),
   projectId: Schema.optionalKey(Schema.String),
   environmentId: Schema.optionalKey(Schema.String),
   revisions: Schema.optionalKey(Schema.Int),

@@ -124,10 +124,7 @@ export const layer = (
         jsonRoute(
           Effect.gen(function* () {
             const token = yield* readBearer;
-            const { userId } = yield* owner;
-            return yield* custody.withLibrary(token, userId, (library) =>
-              Effect.succeed({ library }),
-            );
+            return { library: yield* custody.getLibrary(token, yield* owner) };
           }),
         ),
       );
@@ -138,8 +135,11 @@ export const layer = (
           Effect.gen(function* () {
             const token = yield* readBearer;
             const { userId, ...query } = yield* page;
-            return yield* custody.withLibrary(token, userId, (_library, namespace) =>
-              registry.listPackages({ ...query, userId: namespace }),
+            return yield* custody.readLibrary(
+              token,
+              userId,
+              { collection: "packages" },
+              (namespace) => registry.listPackages({ ...query, userId: namespace }),
             );
           }),
         ),
@@ -151,8 +151,11 @@ export const layer = (
           Effect.gen(function* () {
             const token = yield* readBearer;
             const { userId, ...query } = yield* revisionPage;
-            return yield* custody.withLibrary(token, userId, (_library, namespace) =>
-              registry.listRevisions({ ...query, userId: namespace }),
+            return yield* custody.readLibrary(
+              token,
+              userId,
+              { collection: "revisions", packageId: query.packageId },
+              (namespace) => registry.listRevisions({ ...query, userId: namespace }),
             );
           }),
         ),
@@ -164,7 +167,7 @@ export const layer = (
           Effect.gen(function* () {
             const token = yield* readBearer;
             const { userId, ...params } = yield* revision;
-            return yield* custody.withLibrary(token, userId, (_library, namespace) =>
+            return yield* custody.readLibrary(token, userId, params, (namespace) =>
               registry.pull({ ...params, userId: namespace }),
             );
           }),
@@ -177,8 +180,11 @@ export const layer = (
           Effect.gen(function* () {
             const token = yield* readBearer;
             const { userId, ...query } = yield* page;
-            return yield* custody.withLibrary(token, userId, (_library, namespace) =>
-              registry.listProjects({ ...query, userId: namespace }),
+            return yield* custody.readLibrary(
+              token,
+              userId,
+              { collection: "projects" },
+              (namespace) => registry.listProjects({ ...query, userId: namespace }),
             );
           }),
         ),

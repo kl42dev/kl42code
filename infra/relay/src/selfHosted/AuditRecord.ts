@@ -46,6 +46,8 @@ export type AuditEvent = {
     | "host.complete"
     | "host.disable"
     | "host.grant_set"
+    | "library.inspect"
+    | "library.pull"
     | "library.transfer"
     | "library.delete"
     | "library.revision_remove"
@@ -59,7 +61,7 @@ export type AuditEvent = {
 
 const decodeDetails = Schema.decodeUnknownEffect(AuditDetails);
 
-// Call inside the mutation's transaction so the action and its record commit together.
+// Audit rows must commit in the transaction that authorizes and performs the operation.
 export const appendAuditEvent = Effect.fn("wsConnect.audit.append")(function* (
   db: RelayDb.RelayDb["Service"],
   { actor, teamId, details, ...event }: AuditEvent,
