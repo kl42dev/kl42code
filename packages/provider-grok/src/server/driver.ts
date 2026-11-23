@@ -166,12 +166,9 @@ export const GrokDriver: ProviderDriver<GrokSettings, GrokDriverEnv, Path.Path> 
     const host = yield* ProviderHost.ProviderHost;
     const { cwd } = host.paths;
     const processEnv = yield* mergeProviderInstanceEnvironment(environment);
-    const grokHome =
-      processEnv.GROK_HOME?.trim() ||
-      path.join(
-        processEnv.HOME || processEnv.USERPROFILE || (yield* HostProcess.HomeDirectory),
-        ".grok",
-      );
+    const home = processEnv.HOME || processEnv.USERPROFILE || (yield* HostProcess.HomeDirectory);
+    const grokHome = processEnv.GROK_HOME?.trim() || path.join(home, ".grok");
+    const dataHome = processEnv.XDG_DATA_HOME?.trim() || path.join(home, ".local", "share");
     const continuationIdentity = defaultProviderContinuationIdentity({
       driverKind: DRIVER_KIND,
       instanceId,
@@ -307,6 +304,7 @@ export const GrokDriver: ProviderDriver<GrokSettings, GrokDriverEnv, Path.Path> 
       managedSkillRoots: () =>
         Effect.succeed([
           { directory: path.resolve(grokHome, "installed-plugins"), kind: "plugin" },
+          { directory: path.resolve(dataHome, "grok", "bundled", "skills"), kind: "builtIn" },
         ]),
       orchestrationAdapter,
       textGeneration,
