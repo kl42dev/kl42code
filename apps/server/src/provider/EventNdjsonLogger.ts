@@ -38,9 +38,58 @@ const DEFAULT_MAX_BUFFERED_RECORDS = 512;
 const MAX_RECORD_CHARACTERS = 64 * 1024;
 const MAX_RECORD_FIELDS = 1_024;
 const MAX_RECORD_DEPTH = 16;
+const MAX_EMBEDDED_JSON_DEPTH = 3;
 const GLOBAL_THREAD_SEGMENT = "_global";
 const LOG_SCOPE = "provider-observability";
 const encodeUnknownJsonString = Schema.encodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
+const SAFE_IMAGE_MIME_PATTERN = /^image\/[a-z0-9.+-]{1,64}$/i;
+const IMAGE_MIME_KEYS = new Set([
+  "mimeType",
+  "mime_type",
+  "media_type",
+  "mediaType",
+  "mime",
+  "contentType",
+  "content_type",
+]);
+const IMAGE_PAYLOAD_KEYS = new Set([
+  "data",
+  "blob",
+  "base64",
+  "bytes",
+  "image_bytes",
+  "imageBytes",
+  "content_base64",
+  "contentBase64",
+  "b64_json",
+  "b64Json",
+]);
+const IMAGE_TYPE_VALUES = new Set([
+  "image",
+  "input_image",
+  "image_url",
+  "contentimage",
+  "content_image",
+  "localimage",
+  "local_image",
+]);
+const IMAGE_PARENT_KEYS = new Set(["image", "inlinedata", "inline_data", "image_url", "imageurl"]);
+const MIGHT_CONTAIN_MEDIA_JSON_HINT =
+  /image|base64|data:|inlinedata|inline_data|b64_json|b64json|buffer|\\u/i;
+const MALFORMED_IMAGE_JSON_HINT =
+  /"(?:type|mimeType|mime_type|media_type|mediaType|mime|contentType|content_type)"\s*:\s*"image|"(?:inlineData|inline_data|b64_json|b64Json)"\s*:/i;
+const INLINE_SVG_DATA_URL_PATTERN = /data:image\/svg\+xml[^,\s"'`<>]*,<svg[\s\S]*?<\/svg>/gi;
+const EMBEDDED_IMAGE_DATA_URL_PATTERN =
+  /data:(image\/[a-z0-9.+-]{1,64})((?:;[^,\s"'`<>()[\]{}]{0,64}){0,4}),([^\s"'`<>()[\]{}]*)/gi;
+const OPAQUE_IMAGE_DATA_URL_PATTERN = /data:image\/[^\s"'`<>()[\]{}]*/gi;
+
+interface OmittedMediaMetadata {
+  readonly omittedMedia: true;
+  readonly mimeType?: string;
+  readonly approxBytes?: number;
+}
+
+const OPAQUE_OMITTED_MEDIA: OmittedMediaMetadata = { omittedMedia: true };
 
 const transientCanonicalEventTypes = new Set([
   "content.delta",
@@ -305,69 +354,577 @@ const summaryFields = [
   "turns",
   "items",
   "content",
+  "omittedMedia",
+  "mimeType",
+  "approxBytes",
 ] as const;
+
+interface SanitizeBudget {
+  remainingCharacters: number;
+  remainingFields: number;
+  exceeded: boolean;
+  readonly ancestors: WeakSet<object>;
+}
+
+function normalizeSafeImageMimeType(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return SAFE_IMAGE_MIME_PATTERN.test(trimmed) ? trimmed.toLowerCase() : undefined;
+}
+
+function makeOmittedMedia(mimeType?: string, approxBytes?: number): OmittedMediaMetadata {
+  const normalizedMime = normalizeSafeImageMimeType(mimeType);
+  return {
+    omittedMedia: true,
+    ...(normalizedMime !== undefined ? { mimeType: normalizedMime } : {}),
+    ...(approxBytes !== undefined && Number.isFinite(approxBytes) && approxBytes >= 0
+      ? { approxBytes: Math.floor(approxBytes) }
+      : {}),
+  };
+}
+
+function isOmittedMediaMetadata(value: unknown): value is OmittedMediaMetadata {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  if (record.omittedMedia !== true) return false;
+  for (const key in record) {
+    if (!Object.hasOwn(record, key)) continue;
+    if (key === "omittedMedia") continue;
+    if (key === "mimeType") {
+      if (typeof record.mimeType !== "string" || !SAFE_IMAGE_MIME_PATTERN.test(record.mimeType)) {
+        return false;
+      }
+      continue;
+    }
+    if (key === "approxBytes") {
+      if (
+        typeof record.approxBytes !== "number" ||
+        !Number.isFinite(record.approxBytes) ||
+        record.approxBytes < 0
+      ) {
+        return false;
+      }
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+function approxBase64Bytes(value: string, startIndex: number, endIndex: number): number {
+  let effectiveEnd = endIndex;
+  let padding = 0;
+  while (effectiveEnd > startIndex && padding < 2 && value.charCodeAt(effectiveEnd - 1) === 0x3d) {
+    effectiveEnd -= 1;
+    padding += 1;
+  }
+  return Math.max(0, Math.floor(((effectiveEnd - startIndex) * 3) / 4));
+}
+
+function looksLikeBase64(value: string): boolean {
+  const sample = value.length <= 256 ? value : `${value.slice(0, 128)}${value.slice(-128)}`;
+  return /^[A-Za-z0-9+/_=\r\n-]+$/.test(sample);
+}
+
+function parseStandaloneImageDataUrl(trimmed: string): OmittedMediaMetadata | null {
+  if (trimmed.length < 11 || trimmed.slice(0, 11).toLowerCase() !== "data:image/") {
+    return null;
+  }
+  const commaIndex = trimmed.indexOf(",");
+  if (commaIndex === -1 || commaIndex > 256) {
+    return OPAQUE_OMITTED_MEDIA;
+  }
+  const header = trimmed.slice(5, commaIndex);
+  const semiIndex = header.indexOf(";");
+  const rawMime = semiIndex === -1 ? header : header.slice(0, semiIndex);
+  const params = semiIndex === -1 ? "" : header.slice(semiIndex);
+  const mimeType = normalizeSafeImageMimeType(rawMime);
+  if (mimeType === undefined) {
+    return OPAQUE_OMITTED_MEDIA;
+  }
+  const isBase64 = /(?:^|;)base64(?:;|$)/i.test(params);
+  if (isBase64) {
+    if (trimmed.length <= MAX_RECORD_CHARACTERS && /[ \t]/.test(trimmed.slice(commaIndex + 1))) {
+      return null;
+    }
+    return makeOmittedMedia(mimeType, approxBase64Bytes(trimmed, commaIndex + 1, trimmed.length));
+  }
+  return makeOmittedMedia(mimeType, Math.max(0, trimmed.length - (commaIndex + 1)));
+}
+
+function replaceEmbeddedImageDataUrls(value: string): string | OmittedMediaMetadata {
+  if (!/data:image\//i.test(value)) return value;
+  let replaced = value.replace(INLINE_SVG_DATA_URL_PATTERN, (match) => {
+    const commaIndex = match.indexOf(",");
+    const approxBytes =
+      commaIndex === -1 ? match.length : Math.max(0, match.length - commaIndex - 1);
+    return `[omittedMedia mimeType=image/svg+xml approxBytes=${approxBytes}]`;
+  });
+  replaced = replaced.replace(
+    EMBEDDED_IMAGE_DATA_URL_PATTERN,
+    (_full, rawMime: string, params: string, body: string) => {
+      const mimeType = rawMime.toLowerCase();
+      const isBase64 = /(?:^|;)base64(?:;|$)/i.test(params);
+      const approxBytes = isBase64
+        ? approxBase64Bytes(body, 0, body.length)
+        : Buffer.byteLength(body, "utf8");
+      return `[omittedMedia mimeType=${mimeType} approxBytes=${approxBytes}]`;
+    },
+  );
+  if (/data:image\//i.test(replaced)) {
+    replaced = replaced.replace(OPAQUE_IMAGE_DATA_URL_PATTERN, "[omittedMedia]");
+  }
+  return /data:image\//i.test(replaced) ? OPAQUE_OMITTED_MEDIA : replaced;
+}
+
+function extractImageMimeType(record: Record<string, unknown>): string | undefined {
+  for (const key of IMAGE_MIME_KEYS) {
+    const normalized = normalizeSafeImageMimeType(Reflect.get(record, key));
+    if (normalized !== undefined) return normalized;
+  }
+  const typeValue = Reflect.get(record, "type");
+  const normalizedType = normalizeSafeImageMimeType(typeValue);
+  if (normalizedType !== undefined) return normalizedType;
+  const source = Reflect.get(record, "source");
+  if (typeof source === "object" && source !== null && !Array.isArray(source)) {
+    for (const key of IMAGE_MIME_KEYS) {
+      const normalized = normalizeSafeImageMimeType(Reflect.get(source, key));
+      if (normalized !== undefined) return normalized;
+    }
+  }
+  return undefined;
+}
+
+function hasMalformedImageMime(record: Record<string, unknown>): boolean {
+  for (const key of IMAGE_MIME_KEYS) {
+    const value = Reflect.get(record, key);
+    if (
+      typeof value === "string" &&
+      value.trim().toLowerCase().startsWith("image/") &&
+      !SAFE_IMAGE_MIME_PATTERN.test(value.trim())
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isTypedImageRecord(
+  record: Record<string, unknown>,
+  parentKey: string | undefined,
+  inImageContext: boolean,
+): boolean {
+  if (inImageContext) return true;
+  if (parentKey !== undefined && IMAGE_PARENT_KEYS.has(parentKey.toLowerCase())) return true;
+  const typeValue = Reflect.get(record, "type");
+  if (typeof typeValue === "string") {
+    const lowered = typeValue.trim().toLowerCase();
+    if (IMAGE_TYPE_VALUES.has(lowered) || lowered.startsWith("image/")) return true;
+  }
+  if (
+    Reflect.get(record, "b64_json") !== undefined ||
+    Reflect.get(record, "b64Json") !== undefined
+  ) {
+    return true;
+  }
+  return extractImageMimeType(record) !== undefined || hasMalformedImageMime(record);
+}
+
+function extractTypedImageApproxBytes(record: Record<string, unknown>): number | undefined {
+  for (const key of IMAGE_PAYLOAD_KEYS) {
+    const entry = Reflect.get(record, key);
+    if (typeof entry === "string" && entry.length > 0) {
+      const parsedUrl = parseStandaloneImageDataUrl(entry.trim());
+      if (parsedUrl !== null) return parsedUrl.approxBytes;
+      return looksLikeBase64(entry) ? approxBase64Bytes(entry, 0, entry.length) : undefined;
+    }
+    if (ArrayBuffer.isView(entry) || entry instanceof ArrayBuffer) {
+      return entry.byteLength;
+    }
+    if (Array.isArray(entry)) {
+      return entry.length;
+    }
+  }
+  for (const key of ["url", "uri", "imageUrl", "image_url"] as const) {
+    const entry = Reflect.get(record, key);
+    if (typeof entry === "string") {
+      const parsedUrl = parseStandaloneImageDataUrl(entry.trim());
+      if (parsedUrl !== null) return parsedUrl.approxBytes;
+    }
+  }
+  const source = Reflect.get(record, "source");
+  if (typeof source === "object" && source !== null && !Array.isArray(source)) {
+    return extractTypedImageApproxBytes(source as Record<string, unknown>);
+  }
+  return undefined;
+}
+
+function sanitizeStringValue(
+  value: string,
+  budget: SanitizeBudget,
+  depth: number,
+  jsonDepth: number,
+): string | OmittedMediaMetadata {
+  const leadingEnd = Math.min(value.length, 32);
+  let start = 0;
+  while (start < leadingEnd && value.charCodeAt(start) <= 0x20) {
+    start += 1;
+  }
+  if (
+    value.length - start >= 11 &&
+    value.slice(start, start + 11).toLowerCase() === "data:image/"
+  ) {
+    const parsed = parseStandaloneImageDataUrl(value.trim());
+    if (parsed !== null) return parsed;
+  }
+
+  if (value.length > MAX_RECORD_CHARACTERS) {
+    return value;
+  }
+
+  const trimmed = value.trim();
+  if (trimmed.length > 0) {
+    const first = trimmed.charCodeAt(0);
+    const last = trimmed.charCodeAt(trimmed.length - 1);
+    const looksLikeJson = (first === 0x7b && last === 0x7d) || (first === 0x5b && last === 0x5d);
+    const looksLikeTruncatedJson = !looksLikeJson && (first === 0x7b || first === 0x5b);
+
+    if (looksLikeJson) {
+      if (jsonDepth >= MAX_EMBEDDED_JSON_DEPTH) {
+        if (MALFORMED_IMAGE_JSON_HINT.test(trimmed)) {
+          return OPAQUE_OMITTED_MEDIA;
+        }
+      } else if (MIGHT_CONTAIN_MEDIA_JSON_HINT.test(trimmed)) {
+        try {
+          const parsed: unknown = JSON.parse(trimmed);
+          const sanitized = sanitizeUnknownValue(
+            parsed,
+            undefined,
+            false,
+            budget,
+            depth + 1,
+            jsonDepth + 1,
+          );
+          if (budget.exceeded) {
+            return OPAQUE_OMITTED_MEDIA;
+          }
+          if (sanitized !== parsed) {
+            try {
+              return JSON.stringify(sanitized);
+            } catch {
+              return OPAQUE_OMITTED_MEDIA;
+            }
+          }
+          return value;
+        } catch {
+          if (MALFORMED_IMAGE_JSON_HINT.test(trimmed)) {
+            return OPAQUE_OMITTED_MEDIA;
+          }
+        }
+      }
+    } else if (looksLikeTruncatedJson && MALFORMED_IMAGE_JSON_HINT.test(trimmed)) {
+      return OPAQUE_OMITTED_MEDIA;
+    }
+  }
+
+  return replaceEmbeddedImageDataUrls(value);
+}
+
+function sanitizeUnknownValue(
+  value: unknown,
+  parentKey: string | undefined,
+  inImageContext: boolean,
+  budget: SanitizeBudget,
+  depth: number,
+  jsonDepth: number,
+): unknown {
+  if (typeof value === "string") {
+    const sanitized = sanitizeStringValue(value, budget, depth, jsonDepth);
+    if (typeof sanitized === "string") {
+      budget.remainingCharacters -= sanitized.length;
+    } else {
+      budget.remainingCharacters -= 64;
+    }
+    if (budget.remainingCharacters < 0) {
+      budget.exceeded = true;
+    }
+    return sanitized;
+  }
+  if (typeof value !== "object" || value === null) return value;
+  if (isOmittedMediaMetadata(value)) {
+    budget.remainingCharacters -= 64;
+    if (budget.remainingCharacters < 0) {
+      budget.exceeded = true;
+    }
+    return value;
+  }
+  if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) {
+    budget.remainingCharacters -= 64;
+    if (budget.remainingCharacters < 0) {
+      budget.exceeded = true;
+    }
+    return makeOmittedMedia(undefined, value.byteLength);
+  }
+  if (budget.ancestors.has(value)) {
+    budget.exceeded = true;
+    return value;
+  }
+  if (depth > MAX_RECORD_DEPTH) {
+    budget.remainingCharacters -= 32;
+    if (budget.remainingCharacters < 0) {
+      budget.exceeded = true;
+    }
+    return OPAQUE_OMITTED_MEDIA;
+  }
+  if (Array.isArray(value)) {
+    if (value.length > budget.remainingFields) {
+      budget.exceeded = true;
+      return value;
+    }
+    budget.ancestors.add(value);
+    let next: Array<unknown> | undefined;
+    for (let index = 0; index < value.length; index += 1) {
+      budget.remainingFields -= 1;
+      if (budget.remainingFields < 0) {
+        budget.exceeded = true;
+        break;
+      }
+      let entry: unknown;
+      try {
+        entry = Reflect.get(value, index);
+      } catch {
+        next ??= value.slice();
+        next[index] = OPAQUE_OMITTED_MEDIA;
+        continue;
+      }
+      const sanitized = sanitizeUnknownValue(entry, undefined, false, budget, depth + 1, jsonDepth);
+      if (budget.exceeded) break;
+      if (sanitized !== entry) {
+        next ??= value.slice();
+        next[index] = sanitized;
+      }
+    }
+    budget.ancestors.delete(value);
+    return next ?? value;
+  }
+
+  const record = value as Record<string, unknown>;
+  let keys: ReadonlyArray<string>;
+  try {
+    if (Reflect.get(record, "type") === "Buffer" && Array.isArray(Reflect.get(record, "data"))) {
+      budget.remainingCharacters -= 64;
+      if (budget.remainingCharacters < 0) {
+        budget.exceeded = true;
+      }
+      return makeOmittedMedia(undefined, (Reflect.get(record, "data") as Array<unknown>).length);
+    }
+    keys = Object.keys(record);
+  } catch {
+    return OPAQUE_OMITTED_MEDIA;
+  }
+  if (keys.length > budget.remainingFields) {
+    budget.exceeded = true;
+    return value;
+  }
+
+  let imageRecord = false;
+  let detectedMime: string | undefined;
+  let malformedMime = false;
+  try {
+    malformedMime = hasMalformedImageMime(record);
+    detectedMime = extractImageMimeType(record);
+    imageRecord = isTypedImageRecord(record, parentKey, inImageContext);
+  } catch {
+    return OPAQUE_OMITTED_MEDIA;
+  }
+  if (malformedMime) {
+    budget.remainingCharacters -= 32;
+    if (budget.remainingCharacters < 0) {
+      budget.exceeded = true;
+    }
+    return OPAQUE_OMITTED_MEDIA;
+  }
+
+  budget.ancestors.add(value);
+  let next: Record<string, unknown> | undefined;
+  let omittedField = false;
+  let opaquePayload = false;
+  let approxBytes: number | undefined;
+  let urlMime: string | undefined;
+
+  for (const key of keys) {
+    budget.remainingFields -= 1;
+    budget.remainingCharacters -= key.length;
+    if (budget.remainingFields < 0 || budget.remainingCharacters < 0) {
+      budget.exceeded = true;
+      break;
+    }
+    let entry: unknown;
+    try {
+      entry = Reflect.get(record, key);
+    } catch {
+      next ??= { ...record };
+      next[key] = OPAQUE_OMITTED_MEDIA;
+      continue;
+    }
+
+    if (imageRecord && IMAGE_PAYLOAD_KEYS.has(key)) {
+      if (typeof entry === "string") {
+        if (entry.length > 0) {
+          next ??= { ...record };
+          delete next[key];
+          omittedField = true;
+          const parsedUrl = parseStandaloneImageDataUrl(entry.trim());
+          if (parsedUrl !== null) {
+            urlMime ??= parsedUrl.mimeType;
+            approxBytes ??= parsedUrl.approxBytes;
+            if (parsedUrl.mimeType === undefined && parsedUrl.approxBytes === undefined) {
+              opaquePayload = true;
+            }
+          } else if (looksLikeBase64(entry)) {
+            approxBytes ??= approxBase64Bytes(entry, 0, entry.length);
+          } else {
+            opaquePayload = true;
+          }
+          continue;
+        }
+      } else if (ArrayBuffer.isView(entry) || entry instanceof ArrayBuffer) {
+        next ??= { ...record };
+        delete next[key];
+        omittedField = true;
+        approxBytes ??= entry.byteLength;
+        continue;
+      } else if (Array.isArray(entry)) {
+        next ??= { ...record };
+        delete next[key];
+        omittedField = true;
+        approxBytes ??= entry.length;
+        continue;
+      }
+    }
+
+    const childInImageContext =
+      imageRecord && (key === "source" || IMAGE_PARENT_KEYS.has(key.toLowerCase()));
+    const sanitized = sanitizeUnknownValue(
+      entry,
+      key,
+      childInImageContext,
+      budget,
+      depth + 1,
+      jsonDepth,
+    );
+    if (budget.exceeded) break;
+    if (sanitized !== entry) {
+      next ??= { ...record };
+      next[key] = sanitized;
+    }
+  }
+
+  budget.ancestors.delete(value);
+  if (budget.exceeded) return value;
+
+  if (omittedField) {
+    const resolvedMime = detectedMime ?? urlMime;
+    if (opaquePayload && resolvedMime === undefined) {
+      return OPAQUE_OMITTED_MEDIA;
+    }
+    next ??= { ...record };
+    next.omittedMedia = true;
+    if (resolvedMime !== undefined) {
+      next.mimeType = resolvedMime;
+    }
+    if (!opaquePayload && approxBytes !== undefined) {
+      next.approxBytes = approxBytes;
+    }
+    budget.remainingCharacters -= 48;
+    if (budget.remainingCharacters < 0) {
+      budget.exceeded = true;
+    }
+  }
+  return next ?? value;
+}
+
+function sanitizeStringForSummary(value: string): string | OmittedMediaMetadata {
+  const budget: SanitizeBudget = {
+    remainingCharacters: MAX_RECORD_CHARACTERS,
+    remainingFields: MAX_RECORD_FIELDS,
+    exceeded: false,
+    ancestors: new WeakSet<object>(),
+  };
+  return sanitizeStringValue(value, budget, 0, 0);
+}
 
 function summarizeProviderEvent(event: unknown): unknown {
   let remainingFields = 128;
   let remainingCharacters = 8 * 1024;
-  const summarize = (value: unknown, depth: number): unknown => {
+  const ancestors = new WeakSet<object>();
+  const summarize = (
+    value: unknown,
+    parentKey: string | undefined,
+    inImageContext: boolean,
+    depth: number,
+  ): unknown => {
     if (typeof value === "string") {
-      if (value.length > Math.min(1_024, remainingCharacters)) {
-        return { omittedCharacters: value.length };
+      const sanitized = sanitizeStringForSummary(value);
+      if (typeof sanitized !== "string") {
+        return sanitized;
       }
-      remainingCharacters -= value.length;
-      return value;
+      if (sanitized.length > Math.min(1_024, remainingCharacters)) {
+        return { omittedCharacters: sanitized.length };
+      }
+      remainingCharacters -= sanitized.length;
+      return sanitized;
     }
     if (value === null || typeof value === "number" || typeof value === "boolean") return value;
     if (typeof value !== "object") return undefined;
+    if (isOmittedMediaMetadata(value)) return value;
+    if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) {
+      return makeOmittedMedia(undefined, value.byteLength);
+    }
     if (Array.isArray(value)) return { itemCount: value.length };
+    if (ancestors.has(value)) return { truncated: true };
+    const record = value as Record<string, unknown>;
+    if (Reflect.get(record, "type") === "Buffer" && Array.isArray(Reflect.get(record, "data"))) {
+      return makeOmittedMedia(undefined, (Reflect.get(record, "data") as Array<unknown>).length);
+    }
+    if (hasMalformedImageMime(record)) {
+      return OPAQUE_OMITTED_MEDIA;
+    }
+    if (isTypedImageRecord(record, parentKey, inImageContext)) {
+      const mimeType = extractImageMimeType(record);
+      const approxBytes = extractTypedImageApproxBytes(record);
+      return makeOmittedMedia(mimeType, approxBytes);
+    }
     const summary: Record<string, unknown> = { truncated: true };
     if (depth >= 6) return summary;
+    ancestors.add(value);
     for (const key of summaryFields) {
       if (remainingFields <= 0) break;
       const nested = Reflect.get(value, key);
       if (nested === undefined) continue;
       remainingFields -= 1;
-      summary[key] = summarize(nested, depth + 1);
+      summary[key] = summarize(nested, key, false, depth + 1);
     }
+    ancestors.delete(value);
     return summary;
   };
   try {
-    return summarize(event, 0);
+    return summarize(event, undefined, false, 0);
   } catch {
     return { truncated: true };
   }
 }
 
 export function boundProviderEventForLogging(event: unknown): unknown {
-  let remainingCharacters = MAX_RECORD_CHARACTERS;
-  let remainingFields = MAX_RECORD_FIELDS;
-  const ancestors = new WeakSet<object>();
-  const fits = (value: unknown, depth: number): boolean => {
-    if (typeof value === "string") {
-      remainingCharacters -= value.length;
-      return remainingCharacters >= 0;
-    }
-    if (typeof value !== "object" || value === null) return true;
-    if (depth > MAX_RECORD_DEPTH || ancestors.has(value)) return false;
-    if (Array.isArray(value) && value.length > remainingFields) return false;
-    ancestors.add(value);
-    for (const key in value) {
-      if (!Object.hasOwn(value, key)) continue;
-      remainingFields -= 1;
-      remainingCharacters -= key.length;
-      if (
-        remainingFields < 0 ||
-        remainingCharacters < 0 ||
-        !fits(Reflect.get(value, key), depth + 1)
-      )
-        return false;
-    }
-    ancestors.delete(value);
-    return true;
+  const budget: SanitizeBudget = {
+    remainingCharacters: MAX_RECORD_CHARACTERS,
+    remainingFields: MAX_RECORD_FIELDS,
+    exceeded: false,
+    ancestors: new WeakSet<object>(),
   };
   try {
-    if (fits(event, 0)) return event;
+    const sanitized = sanitizeUnknownValue(event, undefined, false, budget, 0, 0);
+    if (!budget.exceeded) return sanitized;
   } catch {}
   return summarizeProviderEvent(event);
 }
@@ -742,12 +1299,17 @@ export const makeEventNdjsonLogStore = Effect.fnUntraced(function* (
 
     const write = Effect.fnUntraced(function* (event: unknown, threadId: ThreadId | null) {
       if (!shouldPersistProviderEvent(stream, event)) return;
-      let payload = yield* serializeEvent(boundProviderEventForLogging(event));
+      const bounded = boundProviderEventForLogging(event);
+      let payload = yield* serializeEvent(bounded);
       if (payload === undefined) return;
-      // Escaping can expand strings beyond their input size.
+      // Escaping can expand strings beyond their input size; summarize the already-sanitized value.
       if (Buffer.byteLength(payload) > MAX_RECORD_CHARACTERS) {
-        payload = yield* serializeEvent(summarizeProviderEvent(event));
+        payload = yield* serializeEvent(summarizeProviderEvent(bounded));
         if (payload === undefined) return;
+        if (Buffer.byteLength(payload) > MAX_RECORD_CHARACTERS) {
+          payload = yield* serializeEvent({ truncated: true });
+          if (payload === undefined) return;
+        }
       }
 
       const observedAt = yield* DateTime.now.pipe(Effect.map(DateTime.formatIso));

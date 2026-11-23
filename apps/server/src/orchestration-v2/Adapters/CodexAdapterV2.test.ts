@@ -818,6 +818,8 @@ describe("CodexAdapterV2 native protocol logging", () => {
         ["thread-1", "thread-1", "thread-2", "thread-2", "thread-2", "thread-2", null],
       );
 
+      const imageUrlCanary = "iVBORw0KGgoCODEXURLCANARY==";
+      const nestedImageCanary = "iVBORw0KGgoCODEXNESTEDCANARY==";
       yield* protocolLogger({
         direction: "incoming",
         stage: "decoded",
@@ -828,6 +830,11 @@ describe("CodexAdapterV2 native protocol logging", () => {
             id: "evt-1",
             http_headers: { Authorization: "Bearer secret-codex-token" },
             usage: { inputTokens: 12, outputTokens: 8, totalTokens: 20 },
+            input: [{ type: "image", url: `data:image/png;base64,${imageUrlCanary}` }],
+            nestedJson: JSON.stringify({
+              Authorization: "Bearer secret-nested-token",
+              image: { type: "image", mimeType: "image/png", data: nestedImageCanary },
+            }),
           },
         },
       });
@@ -840,25 +847,34 @@ describe("CodexAdapterV2 native protocol logging", () => {
 
       assert.equal(writes.length, 1);
       assert.equal(writes[0]?.threadId, threadId);
-      assert.deepEqual(writes[0]?.event, {
-        provider: "codex",
-        protocol: "codex.app-server",
-        kind: "protocol",
-        providerSessionId,
-        event: {
-          direction: "incoming",
-          stage: "decoded",
-          payload: {
-            method: "thread/event",
-            params: {
-              threadId: "native-1",
-              id: "evt-1",
-              http_headers: { Authorization: "[REDACTED]" },
-              usage: { inputTokens: 12, outputTokens: 8, totalTokens: 20 },
-            },
-          },
-        },
-      });
+      const serializedWrite = JSON.stringify(writes[0]?.event);
+      assert.notInclude(serializedWrite, "secret-codex-token");
+      assert.notInclude(serializedWrite, "secret-nested-token");
+      assert.notInclude(serializedWrite, imageUrlCanary);
+      assert.notInclude(serializedWrite, nestedImageCanary);
+      assert.nestedPropertyVal(
+        writes[0]?.event,
+        "event.payload.params.http_headers.Authorization",
+        "[REDACTED]",
+      );
+      assert.nestedPropertyVal(writes[0]?.event, "event.payload.params.usage.totalTokens", 20);
+      assert.nestedPropertyVal(
+        writes[0]?.event,
+        "event.payload.params.input[0].url.omittedMedia",
+        true,
+      );
+      assert.nestedPropertyVal(
+        writes[0]?.event,
+        "event.payload.params.input[0].url.mimeType",
+        "image/png",
+      );
+      const firstEvent = writes[0]?.event as
+        | { event?: { payload?: { params?: { nestedJson?: unknown } } } }
+        | undefined;
+      const nestedParsed = JSON.parse(String(firstEvent?.event?.payload?.params?.nestedJson));
+      assert.propertyVal(nestedParsed, "Authorization", "[REDACTED]");
+      assert.nestedPropertyVal(nestedParsed, "image.omittedMedia", true);
+      assert.nestedPropertyVal(nestedParsed, "image.mimeType", "image/png");
     }),
   );
 });

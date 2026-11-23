@@ -16,6 +16,7 @@ import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 
 import {
+  boundProviderEventForLogging,
   makeEventNdjsonLogStore,
   type PendingRecord,
   writeBatchedMessages,
@@ -314,48 +315,257 @@ it.layer(NodeServices.layer)("EventNdjsonLogger", (it) => {
     }),
   );
 
-  it.effect("bounds oversized records while retaining failure details", () =>
-    Effect.gen(function* () {
-      const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-provider-log-"));
-      const basePath = NodePath.join(tempDir, "events.log");
+  it.effect(
+    "bounds oversized records while retaining failure details and stripping image URLs",
+    () =>
+      Effect.gen(function* () {
+        const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-provider-log-"));
+        const basePath = NodePath.join(tempDir, "events.log");
+        const oversizedCanary = "iVBORw0KGgoOVERSIZEDCANARY123456==";
+        const escapedCanary = "iVBORw0KGgoESCAPEDCANARY789012==";
 
-      try {
-        const store = yield* makeEventNdjsonLogStore(basePath);
-        const logger = store.logger("native");
-        const threadId = ThreadId.make("large-error");
-        const failure = {
-          method: "error",
+        try {
+          const store = yield* makeEventNdjsonLogStore(basePath);
+          const logger = store.logger("native");
+          const threadId = ThreadId.make("large-error");
+          const failure = {
+            method: "error",
+            params: {
+              threadId: "native-thread",
+              turnId: "native-turn",
+              message: `data:image/png;base64,${oversizedCanary}`,
+              error: {
+                message: `The provider is unavailable: data:image/png;base64,${oversizedCanary}`,
+                code: "overloaded",
+              },
+              output: "x".repeat(128 * 1_024),
+            },
+          };
+          const escaped = {
+            id: "escaped",
+            method: "error",
+            params: {
+              message: `data:image/png;base64,${escapedCanary}`,
+              error: {
+                message: `Escaped payload failed: data:image/png;base64,${escapedCanary}`,
+                code: "escaped_overflow",
+              },
+              output: "\u0000".repeat(20_000),
+            },
+          };
+          yield* logger.write(failure, threadId);
+          yield* logger.write(escaped, threadId);
+          yield* store.close();
+
+          const contents = NodeFS.readFileSync(ownedLogPath(basePath, "large-error"), "utf8");
+          assert.notInclude(contents, oversizedCanary);
+          assert.notInclude(contents, escapedCanary);
+          const records = contents
+            .trim()
+            .split("\n")
+            .map((line) => decodeUnknownJson(parseLogLine(line).payload));
+          assert.isBelow(Buffer.byteLength(contents), 64 * 1_024);
+          assert.equal(records.length, 2);
+          assert.propertyVal(records[0], "method", "error");
+          assert.nestedPropertyVal(records[0], "params.threadId", "native-thread");
+          assert.nestedPropertyVal(records[0], "params.turnId", "native-turn");
+          assert.nestedPropertyVal(records[0], "params.message.omittedMedia", true);
+          assert.nestedPropertyVal(records[0], "params.message.mimeType", "image/png");
+          assert.isNumber(
+            (
+              records[0] as {
+                params?: { message?: { approxBytes?: unknown } };
+              }
+            ).params?.message?.approxBytes,
+          );
+          assert.include(
+            String(
+              (records[0] as { params?: { error?: { message?: unknown } } }).params?.error?.message,
+            ),
+            "The provider is unavailable:",
+          );
+          assert.nestedPropertyVal(records[0], "params.error.code", "overloaded");
+          assert.propertyVal(records[1], "id", "escaped");
+          assert.propertyVal(records[1], "method", "error");
+          assert.nestedPropertyVal(records[1], "params.error.code", "escaped_overflow");
+          assert.nestedPropertyVal(records[1], "params.message.omittedMedia", true);
+          assert.nestedPropertyVal(records[1], "params.message.mimeType", "image/png");
+          assert.isNumber(
+            (
+              records[1] as {
+                params?: { message?: { approxBytes?: unknown } };
+              }
+            ).params?.message?.approxBytes,
+          );
+        } finally {
+          NodeFS.rmSync(tempDir, { recursive: true, force: true });
+        }
+      }),
+  );
+
+  it.effect(
+    "sanitizes typed images, embedded JSON media, opaque and over-depth payloads in bounder and sinks",
+    () =>
+      Effect.gen(function* () {
+        const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-provider-log-"));
+        const basePath = NodePath.join(tempDir, "events.log");
+        const directCanary = "iVBORw0KGgoDIRECTCANARY1234==";
+        const claudeCanary = "iVBORw0KGgoCLAUDECANARY5678==";
+        const jsonCanary = "iVBORw0KGgoJSONCANARY9012==";
+        const canonicalCanary = "iVBORw0KGgoCANONCANARY3456==";
+        const opaqueCanary = "OPAQUEMEDIACANARY7890";
+        const malformedJsonCanary = "MALFORMEDJSONCANARY1122";
+        const deepCanary = "iVBORw0KGgoOVERDEPTHCANARY3344==";
+        const rawBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+
+        const preSinkEvent = {
+          method: "turn/start",
           params: {
-            threadId: "native-thread",
-            turnId: "native-turn",
-            error: { message: "The provider is unavailable.", code: "overloaded" },
-            output: "x".repeat(128 * 1_024),
+            text: "inspect screenshot",
+            direct: { type: "image", mimeType: "image/png", data: directCanary },
+            claude: {
+              type: "image",
+              source: { type: "base64", media_type: "image/jpeg", data: claudeCanary },
+            },
+            embeddedJson: JSON.stringify({
+              status: "ok",
+              block: { type: "image", mimeType: "image/webp", data: jsonCanary },
+              inlineUrl: `data:image/png;base64,${jsonCanary}`,
+            }),
+            rawBytes,
           },
         };
-        yield* logger.write(failure, threadId);
-        yield* logger.write({ id: "escaped", output: "\u0000".repeat(20_000) }, threadId);
-        yield* store.close();
-
-        const contents = NodeFS.readFileSync(ownedLogPath(basePath, "large-error"), "utf8");
-        const records = contents
-          .trim()
-          .split("\n")
-          .map((line) => decodeUnknownJson(parseLogLine(line).payload));
-        assert.isBelow(Buffer.byteLength(contents), 64 * 1_024);
-        assert.equal(records.length, 2);
-        assert.nestedPropertyVal(records[0], "params.threadId", "native-thread");
-        assert.nestedPropertyVal(records[0], "params.turnId", "native-turn");
-        assert.nestedPropertyVal(
-          records[0],
-          "params.error.message",
-          "The provider is unavailable.",
+        const bounded = boundProviderEventForLogging(preSinkEvent);
+        const boundedJson = encodeUnknownJson(bounded);
+        assert.notInclude(boundedJson, directCanary);
+        assert.notInclude(boundedJson, claudeCanary);
+        assert.notInclude(boundedJson, jsonCanary);
+        assert.nestedPropertyVal(bounded, "params.text", "inspect screenshot");
+        assert.nestedPropertyVal(bounded, "params.direct.omittedMedia", true);
+        assert.nestedPropertyVal(bounded, "params.direct.mimeType", "image/png");
+        assert.isNumber(
+          (bounded as { params: { direct: { approxBytes?: unknown } } }).params.direct.approxBytes,
         );
-        assert.nestedPropertyVal(records[0], "params.error.code", "overloaded");
-        assert.propertyVal(records[1], "id", "escaped");
-      } finally {
-        NodeFS.rmSync(tempDir, { recursive: true, force: true });
-      }
-    }),
+        assert.nestedPropertyVal(bounded, "params.claude.source.omittedMedia", true);
+        assert.nestedPropertyVal(bounded, "params.claude.source.mimeType", "image/jpeg");
+        assert.nestedPropertyVal(bounded, "params.rawBytes.omittedMedia", true);
+        assert.nestedPropertyVal(bounded, "params.rawBytes.approxBytes", rawBytes.byteLength);
+        assert.deepEqual(boundProviderEventForLogging(bounded), bounded);
+
+        let deepPayload: Record<string, unknown> = {
+          type: "image",
+          mimeType: "image/png",
+          data: deepCanary,
+        };
+        for (let depth = 0; depth < 20; depth += 1) {
+          deepPayload = { nested: deepPayload };
+        }
+
+        try {
+          const store = yield* makeEventNdjsonLogStore(basePath, { batchWindowMs: 0 });
+          const threadId = ThreadId.make("media-redaction");
+          yield* store.logger("native").write(
+            {
+              method: "tool/result",
+              params: {
+                tool: "screenshot",
+                result: {
+                  content: [
+                    { type: "text", text: "captured" },
+                    { type: "image", mimeType: "image/png", data: directCanary },
+                  ],
+                },
+                opaqueUrl: `data:image/png;base64-no-comma-${opaqueCanary}`,
+                malformedJson: `{"type":"image","mimeType":"image/png","data":"${malformedJsonCanary}`,
+                malformedMime: {
+                  type: "image",
+                  mimeType: `image/png;secret=${opaqueCanary}`,
+                  data: directCanary,
+                },
+                deep: deepPayload,
+              },
+            },
+            threadId,
+          );
+          yield* store.logger("canonical").write(
+            {
+              type: "item.completed",
+              threadId,
+              payload: {
+                item: {
+                  type: "dynamic_tool",
+                  toolName: "preview_snapshot",
+                  output: {
+                    content: [
+                      { type: "text", text: "canonical ok" },
+                      { type: "image", mimeType: "image/png", data: canonicalCanary },
+                    ],
+                  },
+                },
+              },
+            },
+            threadId,
+          );
+          yield* store.close();
+
+          const contents = NodeFS.readFileSync(ownedLogPath(basePath, "media-redaction"), "utf8");
+          for (const canary of [
+            directCanary,
+            claudeCanary,
+            jsonCanary,
+            canonicalCanary,
+            opaqueCanary,
+            malformedJsonCanary,
+            deepCanary,
+          ]) {
+            assert.notInclude(contents, canary);
+          }
+
+          const lines = contents.trim().split("\n").map(parseLogLine);
+          assert.equal(lines.length, 2);
+          assert.equal(lines[0]?.stream, "NTIVE");
+          assert.equal(lines[1]?.stream, "CANON");
+
+          const nativeRecord = decodeUnknownJson(lines[0]!.payload) as Record<string, unknown>;
+          assert.propertyVal(nativeRecord, "method", "tool/result");
+          assert.nestedPropertyVal(nativeRecord, "params.result.content[0].text", "captured");
+          assert.nestedPropertyVal(nativeRecord, "params.result.content[1].omittedMedia", true);
+          assert.nestedPropertyVal(nativeRecord, "params.result.content[1].mimeType", "image/png");
+          assert.deepEqual((nativeRecord.params as Record<string, unknown>).opaqueUrl, {
+            omittedMedia: true,
+          });
+          assert.deepEqual((nativeRecord.params as Record<string, unknown>).malformedJson, {
+            omittedMedia: true,
+          });
+          assert.deepEqual((nativeRecord.params as Record<string, unknown>).malformedMime, {
+            omittedMedia: true,
+          });
+          assert.include(
+            encodeUnknownJson((nativeRecord.params as Record<string, unknown>).deep),
+            '"omittedMedia":true',
+          );
+
+          const canonicalRecord = decodeUnknownJson(lines[1]!.payload);
+          assert.propertyVal(canonicalRecord, "type", "item.completed");
+          assert.nestedPropertyVal(
+            canonicalRecord,
+            "payload.item.output.content[0].text",
+            "canonical ok",
+          );
+          assert.nestedPropertyVal(
+            canonicalRecord,
+            "payload.item.output.content[1].omittedMedia",
+            true,
+          );
+          assert.nestedPropertyVal(
+            canonicalRecord,
+            "payload.item.output.content[1].mimeType",
+            "image/png",
+          );
+        } finally {
+          NodeFS.rmSync(tempDir, { recursive: true, force: true });
+        }
+      }),
   );
 
   it.effect("bounds canonical diff snapshots before serializing their duplicate payloads", () =>
@@ -425,55 +635,72 @@ it.layer(NodeServices.layer)("EventNdjsonLogger", (it) => {
     }),
   );
 
-  it.effect("rotates per-thread files when max size is exceeded", () =>
-    Effect.gen(function* () {
-      const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-provider-log-"));
-      const basePath = NodePath.join(tempDir, "provider-native.ndjson");
+  it.effect(
+    "rotates per-thread files when max size is exceeded and sanitizes post-rotation writes",
+    () =>
+      Effect.gen(function* () {
+        const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-provider-log-"));
+        const basePath = NodePath.join(tempDir, "provider-native.ndjson");
+        const postRotationCanary = "iVBORw0KGgoPOSTROTATECANARY==";
 
-      try {
-        const store = yield* makeEventNdjsonLogStore(basePath, {
-          maxBytes: 120,
-          maxFiles: 2,
-          batchWindowMs: 0,
-        });
-        const native = store.logger("native");
-        const canonical = store.logger("canonical");
+        try {
+          const store = yield* makeEventNdjsonLogStore(basePath, {
+            maxBytes: 120,
+            maxFiles: 2,
+            batchWindowMs: 0,
+          });
+          const native = store.logger("native");
+          const canonical = store.logger("canonical");
 
-        for (let index = 0; index < 10; index += 1) {
-          const logger = index % 2 === 0 ? native : canonical;
-          yield* logger.write(
+          for (let index = 0; index < 10; index += 1) {
+            const logger = index % 2 === 0 ? native : canonical;
+            yield* logger.write(
+              {
+                type: "session.started",
+                threadId: "provider-thread-rotate",
+                id: `evt-${index}`,
+                payload: "x".repeat(40),
+              },
+              ThreadId.make("thread-rotate"),
+            );
+          }
+          yield* native.write(
             {
-              type: "session.started",
-              threadId: "provider-thread-rotate",
-              id: `evt-${index}`,
-              payload: "x".repeat(40),
+              type: "item.completed",
+              id: "evt-after-rotation",
+              image: { type: "image", mimeType: "image/png", data: postRotationCanary },
             },
             ThreadId.make("thread-rotate"),
           );
+          yield* store.close();
+
+          const fileStem = NodePath.basename(ownedLogPath(basePath, "thread-rotate"));
+          const matchingFiles = NodeFS.readdirSync(tempDir)
+            .filter((entry) => entry === fileStem || entry.startsWith(`${fileStem}.`))
+            .toSorted();
+
+          assert.equal(
+            matchingFiles.some((entry) => entry === `${fileStem}.1`),
+            true,
+          );
+          assert.equal(
+            matchingFiles.some((entry) => entry === fileStem || entry === `${fileStem}.2`),
+            true,
+          );
+          assert.equal(
+            matchingFiles.some((entry) => entry === `${fileStem}.3`),
+            false,
+          );
+          const allContents = matchingFiles
+            .map((entry) => NodeFS.readFileSync(NodePath.join(tempDir, entry), "utf8"))
+            .join("\n");
+          assert.notInclude(allContents, postRotationCanary);
+          assert.include(allContents, '"id":"evt-after-rotation"');
+          assert.include(allContents, '"omittedMedia":true');
+        } finally {
+          NodeFS.rmSync(tempDir, { recursive: true, force: true });
         }
-        yield* store.close();
-
-        const fileStem = NodePath.basename(ownedLogPath(basePath, "thread-rotate"));
-        const matchingFiles = NodeFS.readdirSync(tempDir)
-          .filter((entry) => entry === fileStem || entry.startsWith(`${fileStem}.`))
-          .toSorted();
-
-        assert.equal(
-          matchingFiles.some((entry) => entry === `${fileStem}.1`),
-          true,
-        );
-        assert.equal(
-          matchingFiles.some((entry) => entry === fileStem || entry === `${fileStem}.2`),
-          true,
-        );
-        assert.equal(
-          matchingFiles.some((entry) => entry === `${fileStem}.3`),
-          false,
-        );
-      } finally {
-        NodeFS.rmSync(tempDir, { recursive: true, force: true });
-      }
-    }),
+      }),
   );
 
   it.effect("retires a thread log once a retention interval passes without writes", () =>
@@ -482,11 +709,31 @@ it.layer(NodeServices.layer)("EventNdjsonLogger", (it) => {
       const basePath = NodePath.join(tempDir, "events.log");
       const finishedPath = ownedLogPath(basePath, "finished");
       const activePath = ownedLogPath(basePath, "active");
+      const agedPath = ownedLogPath(basePath, "aged");
+      const recentPath = ownedLogPath(basePath, "recent");
+      const baseTimeMs = Date.UTC(2026, 0, 20);
+      const dayMs = 24 * 60 * 60 * 1_000;
 
       try {
+        yield* TestClock.setTime(baseTimeMs);
+        NodeFS.writeFileSync(agedPath, '[2026-01-01T00:00:00.000Z] NTIVE: {"id":"aged"}\n');
+        NodeFS.utimesSync(
+          agedPath,
+          new Date(baseTimeMs - 15 * dayMs),
+          new Date(baseTimeMs - 15 * dayMs),
+        );
+        NodeFS.writeFileSync(recentPath, '[2026-01-19T00:00:00.000Z] NTIVE: {"id":"recent"}\n');
+        NodeFS.utimesSync(
+          recentPath,
+          new Date(baseTimeMs - 1 * dayMs),
+          new Date(baseTimeMs - 1 * dayMs),
+        );
+
         const store = yield* makeEventNdjsonLogStore(basePath, {
           batchWindowMs: 0,
         });
+        assert.equal(NodeFS.existsSync(agedPath), false);
+        assert.equal(NodeFS.existsSync(recentPath), true);
         const logger = store.logger("native");
 
         yield* logger.write({ id: "finished-first" }, ThreadId.make("finished"));
