@@ -2353,6 +2353,91 @@ describe("createConnectRegistryWorkflow", () => {
   );
 
   it.effect(
+    "ignores a late membership reply after a newer probe falls back to legacy capabilities",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const alphaTeam: WsConnectMyTeam = {
+            id: "11111111-1111-4111-8111-111111111111",
+            name: "Alpha",
+            archivedAt: null,
+            legacyDefault: false,
+            role: "admin",
+          };
+          const betaTeam: WsConnectMyTeam = {
+            id: "22222222-2222-4222-8222-222222222222",
+            name: "Beta",
+            archivedAt: null,
+            legacyDefault: false,
+            role: "member",
+          };
+          const alphaScope = connectRegistryTeamScope(alphaTeam.id);
+          const started = Promise.withResolvers<void>();
+          const reply = Promise.withResolvers<Response>();
+          let legacy = false;
+          let deferTeams = false;
+
+          const { workflow, makeWorkflow, signIn, requests } = yield* harness({
+            "GET /v1/registry": () =>
+              json(
+                200,
+                legacy
+                  ? { ...capabilities, teamLibrary: true }
+                  : { ...capabilities, teamScopes: true },
+              ),
+            [`GET ${WS_CONNECT_TEAM_PATHS.teams}`]: () => {
+              if (!deferTeams) return json(200, { teams: [alphaTeam, betaTeam] });
+              started.resolve();
+              return reply.promise;
+            },
+            "GET /v1/registry/packages": () => json(200, { packages: [], nextCursor: null }),
+            "GET /v1/registry/projects": (_, __, space) =>
+              json(200, {
+                projects: [project(1, { name: space ?? "private" })],
+                nextCursor: null,
+              }),
+          });
+          const other = makeWorkflow();
+          const version = () => workflow.getSnapshot().scopeVersion;
+
+          signIn("account-1");
+          yield* Effect.promise(() => workflow.ensureLoaded(version()));
+          yield* Effect.promise(() => workflow.selectSpace(version(), alphaScope));
+          yield* Effect.promise(() => workflow.selectSpace(version(), "private"));
+
+          // Start a named-team discovery request in flight on Private.
+          deferTeams = true;
+          const privateRefresh = workflow.refresh(version());
+          yield* Effect.promise(() => started.promise);
+
+          // Alpha is warm, so selecting it while Private refreshes sends no request; then relay rolls back to legacy.
+          yield* Effect.promise(() => workflow.selectSpace(version(), alphaScope));
+          legacy = true;
+          const beforeLegacy = requests.length;
+          yield* Effect.promise(() => other.refresh(other.getSnapshot().scopeVersion));
+          expect(workflow.getSnapshot()).toMatchObject({
+            space: "private",
+            teamAvailable: true,
+            teamScopes: false,
+          });
+
+          // Late membership reply must not switch back into named-team mode.
+          reply.resolve(json(200, { teams: [alphaTeam, betaTeam] }));
+          yield* Effect.promise(() => privateRefresh);
+          expect(
+            requests.slice(beforeLegacy).filter(({ route }) => route.endsWith("/teams")),
+          ).toEqual([]);
+          expect(workflow.getSnapshot()).toMatchObject({
+            space: "private",
+            teamAvailable: true,
+            teamScopes: false,
+            teams: [],
+          });
+        }),
+      ),
+  );
+
+  it.effect(
     "keeps Private Library working when GET /v1/ws-connect/teams fails (503 or 403), supports team retry, and still revokes on 401",
     () =>
       Effect.scoped(

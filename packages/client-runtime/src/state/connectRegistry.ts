@@ -1065,6 +1065,13 @@ class ConnectRegistrySharedStore {
     this.emit();
   }
 
+  private isNamedTeamMode(): boolean {
+    return (
+      this.registry.get(registrySelectionAtom).teamScopes === true &&
+      (this.latestProbe === null || this.latestProbe.capabilities.teamScopes === true)
+    );
+  }
+
   private reconcileTeams(
     account: RegistryAccount,
     origin: string,
@@ -1073,6 +1080,7 @@ class ConnectRegistrySharedStore {
     requestedSpace?: ConnectRegistryScope,
     initiatorPanelId?: symbol,
   ): boolean {
+    if (!this.isNamedTeamMode()) return false;
     const selection = this.registry.get(registrySelectionAtom);
     const teamAvailable = teams.length > 0;
     const validTeamScopes = new Set<ConnectRegistryScope>(
@@ -1188,11 +1196,15 @@ class ConnectRegistrySharedStore {
             return { origin, value };
           }),
         );
-        if (!sameAccountIdentity(this.account, account) || this.teamsEpoch !== epoch) {
+        if (
+          !sameAccountIdentity(this.account, account) ||
+          this.teamsEpoch !== epoch ||
+          !this.isNamedTeamMode()
+        ) {
           return { ok: false, teams: null };
         }
         if (Exit.isFailure(exit)) throw Cause.squash(exit.cause);
-        if (sequence !== this.teamsSequence) {
+        if (sequence !== this.teamsSequence || !this.isNamedTeamMode()) {
           return { ok: false, teams: null };
         }
         const teams = exit.value.value.teams.filter((team) => team.archivedAt === null);
@@ -1218,7 +1230,7 @@ class ConnectRegistrySharedStore {
           this.applyTerminalFailure(account, "unauthorized", failure);
           return { ok: false, teams: null };
         }
-        if (sequence !== this.teamsSequence) {
+        if (sequence !== this.teamsSequence || !this.isNamedTeamMode()) {
           return { ok: false, teams: null };
         }
         // A 403 or outage from GET /v1/ws-connect/teams never refuses a Library space or takes Private offline.
@@ -1371,6 +1383,8 @@ class ConnectRegistrySharedStore {
             this.latestProbe = { sequence, capabilities, teams: existingTeams };
             const selection = registry.get(registrySelectionAtom);
             if (!teamScopes) {
+              this.teamsEpoch += 1;
+              this.teamsInFlight = null;
               const teamAvailable = capabilities.teamLibrary === true;
               const validTeamScopes = new Set<ConnectRegistryScope>(teamAvailable ? ["team"] : []);
 
