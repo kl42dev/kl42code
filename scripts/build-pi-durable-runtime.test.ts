@@ -10,18 +10,35 @@ import { sha256 } from "../packages/provider-pi-durable/runtime/format.ts";
 import pin from "../packages/provider-pi-durable/runtime/pin.json" with { type: "json" };
 import { buildPiDurableRuntime } from "./build-pi-durable-runtime.ts";
 
-vi.mock(import("node:fs/promises"), async (importOriginal) => {
-  const original = await importOriginal();
-  return { ...original, readFile: vi.fn(original.readFile) };
-});
-vi.mock(import("node:module"), async (importOriginal) => {
-  const original = await importOriginal();
-  return { ...original, findPackageJSON: vi.fn(original.findPackageJSON) };
-});
+vi.mock("node:fs/promises", { spy: true });
+vi.mock("node:module", { spy: true });
+
+const library = "@earendil-works/pi-durable";
+const developmentFiles = [
+  "dist/source.ts",
+  "dist/component.tsx",
+  "dist/entry.d.mts",
+  "dist/entry.d.cts",
+  "dist/build.tsbuildinfo",
+  "dist/tool.test.js",
+  "CHANGELOG",
+  "guide.markdown",
+  "docs/config.json",
+  "tests/support.js",
+  "examples/example.js",
+  "fixtures/image.png",
+];
+const legalFiles = [
+  "LICENSE",
+  "docs/LICENCE.md",
+  "docs/THIRD_PARTY_NOTICES.md",
+  "docs/licenses/BSD-3-Clause.md",
+  "tests/NOTICE-third-party",
+  "examples/COPYING",
+];
 
 async function buildFixture(root: string) {
-  const library = "@earendil-works/pi-durable";
-  const packages = { ...pin.libraries, effect: "4.0.0" };
+  const packages = { ...pin.libraries, effect: "4.0.0", "@types/fixture": "1.0.0" };
   const names = Object.entries(packages);
   const lock = NodePath.join(root, "fixture-lock.json");
   const modules = NodePath.join(root, "modules");
@@ -53,6 +70,11 @@ async function buildFixture(root: string) {
     await put(NodePath.join(modules, name, "package.json"), JSON.stringify({ name, version }));
   }
   await put(NodePath.join(modules, "effect/LICENSE"), "Effect notice");
+  for (const name of [...developmentFiles, ...legalFiles]) {
+    await put(NodePath.join(modules, library, name), name);
+  }
+  await put(NodePath.join(modules, "@types/fixture/index.d.ts"), "declare const value: string;");
+  await put(NodePath.join(modules, "@types/fixture/LICENSE"), "Type package notice");
   await put(NodePath.join(modules, library, "dist/images/node-worker.js"), "worker");
   await put(NodePath.join(modules, "@silvia-odwyer/photon/photon_rs_bg.wasm"), "wasm");
 
@@ -112,15 +134,33 @@ describe("Pi Durable runtime build inputs", () => {
         );
       using _packages = vi
         .spyOn(NodeModule, "findPackageJSON")
-        .mockImplementation((name) => NodePath.join(modules, name, "package.json"));
+        .mockImplementation((name) =>
+          typeof name === "string" ? NodePath.join(modules, name, "package.json") : undefined,
+        );
       using _platform = vi.spyOn(HostProcess.Platform, "defaultValue").mockReturnValue("linux");
       const outputDir = NodePath.join(root, "pi-durable");
       const previous = process.umask(0o002);
-      try {
-        await buildPiDurableRuntime({ ...input, target: "darwin-arm64", outputDir });
-      } finally {
+      const { manifest } = await buildPiDurableRuntime({
+        ...input,
+        target: "darwin-arm64",
+        outputDir,
+      }).finally(() => {
         process.umask(previous);
-      }
+      });
+      const payloads = manifest.files.map(({ path }) => path);
+      const vendor = `node_modules/${library}`;
+      expect(payloads.filter((path) => path.startsWith("node_modules/@types/"))).toEqual([]);
+      expect(
+        payloads.filter((path) => developmentFiles.some((file) => `${vendor}/${file}` === path)),
+      ).toEqual([]);
+      expect(payloads).toEqual(
+        expect.arrayContaining([
+          ...legalFiles.map((file) => `${vendor}/${file}`),
+          "licenses/@types+fixture@1.0.0/LICENSE",
+          `${vendor}/dist/images/node-worker.js`,
+          "node_modules/@silvia-odwyer/photon/photon_rs_bg.wasm",
+        ]),
+      );
       for (const entry of await NodeFSP.readdir(outputDir, {
         recursive: true,
         withFileTypes: true,

@@ -160,43 +160,79 @@ async function readDependencies(target: Target) {
   return { root, vendor, bundled };
 }
 
+const nonRuntimeDirectories = new Set([
+  "doc",
+  "docs",
+  "documentation",
+  "test",
+  "tests",
+  "__test__",
+  "__tests__",
+  "example",
+  "examples",
+  "fixture",
+  "fixtures",
+  "__fixtures__",
+]);
+
+function isLicenseOrNotice(path: string) {
+  return /(?:^|[/._-])(?:licen[cs]es?|notices?|copying)(?:[/._-]|$)/i.test(path);
+}
+
+function isNonRuntimeFile(name: string) {
+  return (
+    /\.(?:map|[cm]?ts|tsx|tsbuildinfo|md|mdx|markdown|rst|adoc)$/i.test(name) ||
+    /\.(?:test|spec)\.[cm]?jsx?$/i.test(name) ||
+    /^(?:readme|changelog|changes|history|contributing)(?:[._-]|$)/i.test(name)
+  );
+}
+
 async function copyPackage(
   directory: string,
   destination: string,
   dependency: Dependency,
   target: Target,
 ) {
-  async function visit(relative: string) {
+  const typeOnly = dependency.name.startsWith("@types/");
+  const packageDestination = typeOnly
+    ? `licenses/${dependency.name.replaceAll("/", "+")}@${dependency.version}`
+    : destination;
+  async function visit(relative: string, noticesOnly: boolean) {
     for (const entry of await NodeFSP.readdir(NodePath.join(dependency.directory, relative), {
       withFileTypes: true,
     })) {
       const withinPackage = relative === "" ? entry.name : `${relative}/${entry.name}`;
       if (
         entry.name === "node_modules" ||
-        // Packagers interpret these files as filters, and Node never loads them.
+        // Package managers interpret these files as filters.
         [".npmignore", ".gitignore", ".npmrc"].includes(entry.name) ||
-        withinPackage.endsWith(".map") ||
         (relative === "prebuilds" && entry.isDirectory() && entry.name !== target) ||
         // esbuild's install cache may contain a copy of the build host's executable.
         (dependency.name === "esbuild" &&
           (withinPackage === "bin" || withinPackage.startsWith("lib/downloaded-")))
       )
         continue;
-      if (!isSafeRuntimePath(withinPackage)) throw new Error("Unsafe path in a Pi Durable package");
       if (entry.isDirectory()) {
-        await visit(withinPackage);
-      } else if (entry.isFile()) {
-        const runtimePath = `${destination}/${withinPackage}`;
-        const output = NodePath.join(directory, runtimePath);
-        await NodeFSP.mkdir(NodePath.dirname(output), { recursive: true, mode: 0o755 });
-        await NodeFSP.copyFile(NodePath.join(dependency.directory, withinPackage), output);
-        await NodeFSP.chmod(output, nativeKind(runtimePath) === "program" ? 0o755 : 0o644);
-      } else {
+        await visit(
+          withinPackage,
+          noticesOnly || nonRuntimeDirectories.has(entry.name.toLowerCase()),
+        );
+        continue;
+      }
+      if (!isLicenseOrNotice(withinPackage) && (noticesOnly || isNonRuntimeFile(entry.name)))
+        continue;
+      if (!isSafeRuntimePath(withinPackage)) throw new Error("Unsafe path in a Pi Durable package");
+      if (!entry.isFile()) {
         throw new Error("Unexpected link or special file in a Pi Durable package");
       }
+      const runtimePath = `${packageDestination}/${withinPackage}`;
+      const output = NodePath.join(directory, runtimePath);
+      await NodeFSP.mkdir(NodePath.dirname(output), { recursive: true, mode: 0o755 });
+      await NodeFSP.copyFile(NodePath.join(dependency.directory, withinPackage), output);
+      await NodeFSP.chmod(output, nativeKind(runtimePath) === "program" ? 0o755 : 0o644);
     }
   }
-  await visit("");
+  await visit("", typeOnly);
 }
 
 async function stageDependencies(
@@ -316,8 +352,10 @@ export async function buildPiDurableRuntime(input: BuildInput) {
     );
     const { root, vendor, bundled } = await readDependencies(input.target);
     for (const dependency of bundled.values()) {
-      const files = await NodeFSP.readdir(dependency.directory);
-      for (const file of files.filter((file) => /^(license|notice|copying)(\.|$)/i.test(file))) {
+      const entries = await NodeFSP.readdir(dependency.directory, { withFileTypes: true });
+      for (const { name: file } of entries.filter(
+        (entry) => entry.isFile() && isLicenseOrNotice(entry.name),
+      )) {
         await NodeFSP.writeFile(
           NodePath.join(temporary, "licenses", `${dependency.name.replaceAll("/", "+")}.${file}`),
           await NodeFSP.readFile(NodePath.join(dependency.directory, file)),
