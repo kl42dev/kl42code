@@ -86,9 +86,10 @@ vp run self-hosted:migrate
 vp run self-hosted:serve
 ```
 
-Serving also applies pending migrations before accepting connections. The default listener is
-`127.0.0.1:8788`. Set `WS_CONNECT_HOST` or `WS_CONNECT_PORT` to change it. Use an HTTPS origin for
-client connections outside loopback. Health is available at `GET /health`.
+Serving also applies pending migrations before accepting connections. Run upgrades and migrations
+with the relay stopped so transactional schema and index changes do not contend with live traffic.
+The default listener is `127.0.0.1:8788`. Set `WS_CONNECT_HOST` or `WS_CONNECT_PORT` to change it.
+Use an HTTPS origin for client connections outside loopback. Health is available at `GET /health`.
 
 For an internet-facing deployment, keep the Node listener private and use an HTTPS reverse proxy
 that buffers request bodies before forwarding and enforces header, body, and connection limits.
@@ -137,6 +138,11 @@ administrator and issue new grants. The first team's legacy anchor enrollment ca
 grants after restoration under the existing workflow. The API paths and schemas are in the
 [WS Connect contract](../../packages/contracts/src/wsConnectAuth.ts) and the
 [Team Host relay contract](../../packages/contracts/src/teamHostRelay.ts).
+
+Installation administrators can read the retained action record at `GET /v1/ws-connect/admin/audit`.
+Administrators of an active team can read that team's record at `GET /v1/ws-connect/teams/:teamId/audit`.
+The record expires after 365 days. Relay startup and successful sign-ins remove expired rows in
+batches. See the [action record contract](../../packages/contracts/src/wsConnectAudit.ts).
 
 Enter the relay's HTTPS origin under **Settings → Connections → WS Connect** in the web, desktop,
 or mobile client. Operators can also supply a default using `T3CODE_WS_CONNECT_URL`.

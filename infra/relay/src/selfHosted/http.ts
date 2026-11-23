@@ -44,9 +44,12 @@ import * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
+import * as Etag from "effect/http/Etag";
 import * as HttpIncomingMessage from "effect/http/HttpIncomingMessage";
 import * as HttpMiddleware from "effect/http/HttpMiddleware";
+import * as HttpPlatform from "effect/http/HttpPlatform";
 import * as HttpRouter from "effect/http/HttpRouter";
+import * as HttpServer from "effect/http/HttpServer";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as HttpApi from "effect/http-api/HttpApi";
@@ -59,6 +62,7 @@ import * as RelayDb from "../db.ts";
 import * as ClosedLibraryApi from "../registry/ClosedLibraryApi.ts";
 import * as ConnectRegistry from "../registry/ConnectRegistry.ts";
 import * as RegistryApi from "../registry/RegistryApi.ts";
+import * as AuditApi from "./AuditApi.ts";
 import {
   authErrorResponse,
   layerRegistryClientAuth,
@@ -608,6 +612,7 @@ const layerCapabilities = (teamHostLinks: boolean) =>
     HttpServerResponse.jsonUnsafe({
       teamsV1: true,
       accountAdminV2: true,
+      auditV1: true,
       ...(teamHostLinks && { teamHostLinksV1: true }),
     } satisfies WsConnectCapabilities),
   );
@@ -623,6 +628,7 @@ export const makeSelfHostedRoutes = <A = never, E = never, R = never>(options?: 
       layerClosedLibraryRoutes,
       layerIdentityRoutes,
       layerTeamRoutes,
+      AuditApi.layer,
       layerCapabilities(options?.teamHostRoutes !== undefined),
       layerHealthRoute,
       layerNotFoundRoute,
@@ -632,3 +638,27 @@ export const makeSelfHostedRoutes = <A = never, E = never, R = never>(options?: 
     layerPublicCredentialRoutes(options?.trustedProxy),
     layerHttpPolicy,
   ).pipe(HttpRouter.provideRequest(authForRequests));
+
+export const startSelfHostedServer = Effect.fn("wsConnect.http.startServer")(function* <
+  A = never,
+  E = never,
+  R = never,
+  SE = never,
+  SR = never,
+>(
+  serverLayer: Layer.Layer<
+    HttpServer.HttpServer | HttpPlatform.HttpPlatform | Etag.Generator,
+    SE,
+    SR
+  >,
+  options?: Parameters<typeof makeSelfHostedRoutes<A, E, R>>[0],
+) {
+  const auth = yield* LocalAuth.LocalAuth;
+  const built = yield* Layer.build(
+    HttpRouter.serve(makeSelfHostedRoutes(options), { disableLogger: true }).pipe(
+      Layer.provideMerge(serverLayer),
+    ),
+  );
+  yield* auth.startAuditCleanup;
+  return built;
+});

@@ -8,6 +8,8 @@ import {
 import {
   TEAM_HOST_RELAY_PATH,
   TEAM_HOST_RELAY_PERMISSIONS,
+  type TeamHostAdminHostPage,
+  type TeamHostAdminListQuery,
   type TeamHostAssertionResponse,
   type TeamHostCompleteEnrollmentRequest,
   type TeamHostCompleteLinkResponse,
@@ -28,7 +30,7 @@ import {
   teamHostScopedAssertionPath,
 } from "@t3tools/contracts/teamHostRelay";
 import { DPOP_MAX_CLOCK_SKEW_SECONDS, verifyDpopProof } from "@t3tools/shared/dpop";
-import { and, asc, eq, exists, isNotNull, ne, type SQL } from "drizzle-orm";
+import { and, asc, eq, exists, gt, inArray, isNotNull, ne, sql, type SQL } from "drizzle-orm";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -78,6 +80,7 @@ const Operation = Schema.Literals([
   "authorize-body",
   "load-team",
   "list-hosts",
+  "list-installation-hosts",
   "issue-assertion",
   "list-enrollments",
   "start-enrollment",
@@ -222,6 +225,10 @@ export class TeamHostAccess extends Context.Service<
       bearer: Bearer,
       input: TeamScope & AssertionRequest,
     ) => Effect.Effect<TeamHostAssertionResponse, Failure>;
+    readonly listInstallationHosts: <R>(
+      bearer: Bearer,
+      query: Effect.Effect<TeamHostAdminListQuery, Schema.SchemaError, R>,
+    ) => Effect.Effect<TeamHostAdminHostPage, Failure, R>;
     readonly disableInstallationEnrollment: (
       bearer: Bearer,
       enrollmentId: string,
@@ -977,7 +984,6 @@ const make = Effect.gen(function* () {
         .returning({ enrollmentId: linkChallenges.enrollmentId })).length;
       yield* appendAuditEvent(db, {
         actor: admin,
-        teamId,
         action: "host.disable",
         targetType: "host_enrollment",
         targetId: enrollmentId,
@@ -1432,21 +1438,6 @@ const make = Effect.gen(function* () {
       const assertion = yield* approvalId === null
         ? signing.signAssertion(claims)
         : signing.signScopedAssertion({ ...claims, approvalId });
-      yield* appendAuditEvent(db, {
-        actor: session,
-        teamId,
-        action: "host.assertion_issue",
-        targetType: "host_grant",
-        targetId: grant.grantId,
-        details: {
-          enrollmentId,
-          after: {
-            profile: grant.profile,
-            version: grant.version,
-            ...(approvalId !== null && { approvalId }),
-          },
-        },
-      });
       if ((yield* decisionTime(session)) >= Math.min(exp, iat + TEAM_HOST_REDEMPTION_SECONDS)) {
         return yield* denied("team_host_auth_invalid");
       }
@@ -1454,6 +1445,76 @@ const make = Effect.gen(function* () {
     },
     withTransaction,
     persisted("issue-assertion"),
+  );
+
+  const listInstallationHosts = Effect.fn("wsConnect.teamHosts.listInstallationHosts")(
+    function* <R>(
+      bearer: Bearer,
+      query: Effect.Effect<TeamHostAdminListQuery, Schema.SchemaError, R>,
+    ) {
+      // Authority, enrollments and links share a snapshot without taking row locks.
+      yield* db.$client`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY`;
+      const session = yield* accounts.readSession(bearer);
+      if (!session) return yield* denied("team_host_auth_invalid");
+      yield* decisionTime(session);
+      if (session.role !== "admin") return yield* denied("team_host_admin_required");
+      const { cursor, limit = 50 } = yield* query.pipe(
+        Effect.mapError(() => denied("team_host_query_invalid")),
+      );
+      const team = {
+        teamId: wsConnectTeams.id,
+        name: wsConnectTeams.name,
+        archived: sql<boolean>`${wsConnectTeams.archivedAt} IS NOT NULL`,
+      };
+      const rows = yield* db
+        .select({
+          enrollmentId: enrollments.enrollmentId,
+          environmentId: enrollments.environmentId,
+          status: enrollments.status,
+          revision: enrollments.revision,
+          anchorTeam: team,
+        })
+        .from(enrollments)
+        .innerJoin(wsConnectTeams, eq(wsConnectTeams.id, enrollments.anchorTeamId))
+        .where(
+          and(
+            eq(enrollments.current, true),
+            cursor === undefined ? undefined : gt(enrollments.enrollmentId, cursor),
+          ),
+        )
+        .orderBy(asc(enrollments.enrollmentId))
+        .limit(limit + 1);
+
+      type HostLink = TeamHostAdminHostPage["hosts"][number]["links"][number];
+      const hosts = rows.slice(0, limit).map((host) => {
+        // Archiving a nonlegacy anchor removes its link row but preserves the anchor on the enrollment.
+        const links: Array<HostLink> = [{ ...host.anchorTeam, approvalId: null }];
+        return { ...host, links };
+      });
+      if (hosts.length > 0) {
+        const byEnrollment = new Map(hosts.map((host) => [host.enrollmentId, host]));
+        const links = yield* db
+          .select({
+            enrollmentId: enrollmentTeams.enrollmentId,
+            link: { ...team, approvalId: enrollmentTeams.approvalId },
+          })
+          .from(enrollmentTeams)
+          .innerJoin(wsConnectTeams, eq(wsConnectTeams.id, enrollmentTeams.teamId))
+          .where(inArray(enrollmentTeams.enrollmentId, [...byEnrollment.keys()]))
+          .orderBy(asc(enrollmentTeams.teamId));
+        for (const { enrollmentId, link } of links) {
+          const host = byEnrollment.get(enrollmentId);
+          if (host && link.teamId !== host.anchorTeam.teamId) host.links.push(link);
+        }
+      }
+      yield* decisionTime(session);
+      return {
+        hosts,
+        nextCursor: rows.length > limit ? (hosts.at(-1)?.enrollmentId ?? null) : null,
+      };
+    },
+    withTransaction,
+    persisted("list-installation-hosts"),
   );
 
   const disableInstallationEnrollment = Effect.fn(
@@ -1508,6 +1569,7 @@ const make = Effect.gen(function* () {
     listScopedGrants,
     putScopedGrant,
     issueScopedAssertion,
+    listInstallationHosts,
     disableInstallationEnrollment,
   });
 });

@@ -1975,8 +1975,14 @@ describe("Closed Library custody", () => {
           yield* sql`SELECT count(*)::int AS count FROM relay_registry_revisions WHERE user_id = ${ownerNamespace}`,
         ).toEqual([{ count: 1 }]);
         expect(
-          yield* sql`SELECT 1 FROM ws_connect_audit_events WHERE target_type = 'closed_library'`,
-        ).toEqual([]);
+          yield* sql`
+            SELECT action, details FROM ws_connect_audit_events WHERE target_type = 'closed_library'
+          `,
+        ).toEqual(
+          initial.status === 200
+            ? [{ action: "library.inspect", details: { collection: "transfer_preview" } }]
+            : [],
+        );
       }),
     ),
   );
@@ -2134,9 +2140,9 @@ describe("Closed Library custody", () => {
         `,
         ).toEqual([
           record("library.inspect", { collection: "packages" }),
-          record("library.inspect", { collection: "packages" }),
           record("library.inspect", { collection: "projects" }),
           record("library.inspect", { collection: "revisions", packageId: unique.packageId }),
+          record("library.inspect", { collection: "transfer_preview" }),
           record("library.pull", { packageId: unique.packageId, revisionId: unique.revisionId }),
           record(
             "library.transfer",
@@ -2170,11 +2176,13 @@ describe("Closed Library custody", () => {
         `;
 
         const revisions = `/packages/${revision.packageId}/revisions`;
+        const teamId = yield* firstTeamId(db);
         for (const path of [
           "/packages",
           revisions,
           `${revisions}/${revision.revisionId}`,
           "/projects",
+          `/transfer/${teamId}/preview`,
         ]) {
           const response = yield* call("GET", `${closedOwnerPath}${path}`, administrator);
           expect(response.status, path).toBe(500);
@@ -2213,8 +2221,16 @@ describe("Closed Library custody", () => {
         expect(preview).toMatchObject({
           revisions: 1,
           projects: 1,
-          placementsToUnlink: [{ projectId: "demo" }],
+          placementsToUnlink: 1,
         });
+        expect(JSON.stringify(preview)).not.toContain("demo");
+        expect(JSON.stringify(preview)).not.toContain("local");
+        expect(
+          yield* db.$client`
+            SELECT 1 FROM ws_connect_audit_events
+            WHERE action = 'library.inspect' AND target_id = ${alice.userId}
+          `,
+        ).toEqual([]);
         expect(
           yield* call("DELETE", closedOwnerPath, {
             ...administrator,
@@ -2256,6 +2272,16 @@ describe("Closed Library custody", () => {
             library_disposition: "deleted",
           },
         ]);
+        for (const [list, field] of [
+          ["/packages", "packages"],
+          [`/packages/${revision.packageId}/revisions`, "revisions"],
+          ["/projects", "projects"],
+        ] as const) {
+          expect(yield* call("GET", `${closedOwnerPath}${list}`, administrator)).toMatchObject({
+            status: 200,
+            json: { [field]: [], nextCursor: null },
+          });
+        }
         expect(
           yield* db.$client`
           SELECT action, team_id FROM ws_connect_audit_events
@@ -2358,8 +2384,10 @@ if (hasNativePostgres) {
           failure: { code: "closed_library_disposed" },
         });
         expect(
-          yield* sql`SELECT action FROM ws_connect_audit_events WHERE target_type = 'closed_library'`,
-        ).toEqual([{ action: "library.transfer" }]);
+          yield* sql`
+            SELECT action FROM ws_connect_audit_events WHERE target_type = 'closed_library' ORDER BY action
+          `,
+        ).toEqual([{ action: "library.inspect" }, { action: "library.transfer" }]);
       }),
     ),
   );

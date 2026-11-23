@@ -530,7 +530,7 @@ export const WsConnectClosedLibraryDeletePreview = Schema.Struct({
   library: WsConnectClosedLibrary,
   revisions: NonNegativeInt,
   projects: NonNegativeInt,
-  placementsToUnlink: Schema.Array(ClosedLibraryPlacement),
+  placementsToUnlink: NonNegativeInt,
   confirmation: ClosedLibraryConfirmation,
 });
 export type WsConnectClosedLibraryDeletePreview = typeof WsConnectClosedLibraryDeletePreview.Type;

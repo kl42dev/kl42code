@@ -15,6 +15,10 @@
       "types": "./src/settings.ts",
       "import": "./src/settings.ts"
     },
+    "./wsConnectAudit": {
+      "types": "./src/wsConnectAudit.ts",
+      "import": "./src/wsConnectAudit.ts"
+    },
     "./wsConnectAuth": {
       "types": "./src/wsConnectAuth.ts",
       "import": "./src/wsConnectAuth.ts"
