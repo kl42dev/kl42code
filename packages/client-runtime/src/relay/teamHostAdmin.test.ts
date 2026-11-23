@@ -31,6 +31,7 @@ import type { RpcSession } from "../rpc/session.ts";
 import { executeAtomQuery, squashAtomCommandFailure } from "../state/runtime.ts";
 import { managedRelaySessionAtom } from "./managedRelayState.ts";
 import {
+  classifyLinkTargetSupport,
   createTeamHostAdminController,
   createTeamHostRelayAdmin,
   createTeamHostTrustedAdmin,
@@ -1450,5 +1451,76 @@ describe("team host administration", () => {
     await controller.startLink(enrollmentId, "viewer");
     expect(controller.getSnapshot().relayError).toBe("permissionDenied");
     expect(controller.getSnapshot().teams?.find((t) => t.id === teamB)?.role).toBe("member");
+  });
+
+  it("refuses startLink before calling the relay when the host is known not to support additional teams", async () => {
+    const teamA = "11111111-1111-4111-8111-111111111111";
+    const teamB = "22222222-2222-4222-8222-222222222222";
+    const { registry, session, relay: baseRelay, host: baseHost } = setup();
+    const startLink = vi.fn<NonNullable<TeamHostRelayAdmin["startLink"]>>();
+    const relay: TeamHostRelayAdmin = {
+      ...baseRelay,
+      capabilities: vi.fn(async () => ({ teamsV1: true, teamHostLinksV1: true })),
+      listMyTeams: vi.fn(async () => [
+        { id: teamA, name: "Alpha", archivedAt: null, legacyDefault: true, role: "admin" as const },
+        { id: teamB, name: "Beta", archivedAt: null, legacyDefault: false, role: "admin" as const },
+      ]),
+      listTeamMembers: vi.fn(async () => []),
+      listTeamDirectory: vi.fn(async (_headers, selectedTeamId) => ({
+        teamId: selectedTeamId,
+        hosts: [],
+        links: [],
+      })),
+      listScopedEnrollments: vi.fn(async (_headers, selectedTeamId) => ({
+        teamId: selectedTeamId,
+        enrollments: selectedTeamId === teamA ? [active] : [],
+      })),
+      listScopedGrants: vi.fn(async () => ({ approvalId: null, grants: [] })),
+      startLink,
+    };
+    const oldHost: TeamHostTrustedAdmin = {
+      ...baseHost,
+      supportsLinkApproval: false,
+      status: vi.fn(async () => ({
+        enrollment: { ...enrollment, teamId: teamA },
+        hostKeyThumbprint,
+      })),
+    };
+
+    const controller = createTeamHostAdminController({
+      relay,
+      registry,
+      session,
+      host: (id) => (id === environmentId ? oldHost : null),
+    });
+    await controller.refresh();
+    await controller.select(environmentId);
+    await controller.selectTeam(teamB);
+
+    await controller.startLink(enrollmentId, "viewer");
+    expect(startLink).not.toHaveBeenCalled();
+    expect(controller.getSnapshot().relayError).toBe("unsupportedHost");
+    expect(controller.getSnapshot().pendingLink).toBeNull();
+
+    // Shared UI classification distinguishes known unsupported vs unknown remote ID-only hosts.
+    const hostsMap = new Map([[environmentId, { supportsLinkApproval: false }]]);
+    expect(
+      classifyLinkTargetSupport({
+        enrollmentId,
+        installedEnrollmentId: enrollmentId,
+        hostSupportsLinkApproval: false,
+        knownEnvironmentId: environmentId,
+        hosts: hostsMap,
+      }),
+    ).toBe("unsupported");
+    expect(
+      classifyLinkTargetSupport({
+        enrollmentId: "remote-only-enrollment",
+        installedEnrollmentId: enrollmentId,
+        hostSupportsLinkApproval: false,
+        knownEnvironmentId: null,
+        hosts: hostsMap,
+      }),
+    ).toBe("unknown");
   });
 });

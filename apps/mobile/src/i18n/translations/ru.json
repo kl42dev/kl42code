@@ -5893,6 +5893,8 @@
   "5dcfe0d16de361ae": "Host approval proof",
   "a40df20e4b9ca63d": "Link an additional host to {team}",
   "82a573ce74c67905": "Host enrollment ID",
+  "41e7125f2d44bf8f": "This host does not support additional team links. Update the host before starting a link.",
+  "ce63abd87c9756d0": "This host is not connected here, so its support for additional teams cannot be checked in advance. If it runs an older version, it will not be able to approve this link until updated.",
   "cce83bd72c364f10": "Наблюдатель",
   "01821213f114e28d": "Доверенный оператор",
   "c66ba60a563d2918": "Start link",

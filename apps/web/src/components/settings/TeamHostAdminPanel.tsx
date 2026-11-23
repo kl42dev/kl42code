@@ -1,4 +1,5 @@
 import {
+  classifyLinkTargetSupport,
   formatTeamHostShortTeamId,
   isolateTeamDisplayName,
   splitTeamHostVisibilitySummary,
@@ -210,14 +211,18 @@ export function TeamHostAdminPanel({
           defaultEnrollmentId={
             installed && installed.teamId !== activeTeam.id ? installed.enrollmentId : ""
           }
+          installedEnrollmentId={installed?.enrollmentId ?? null}
+          hostSupportsLinkApproval={state.hostSupportsLinkApproval}
           hostCeiling={
             installed && installed.teamId !== activeTeam.id ? installed.profile : "trusted-operator"
           }
           pendingLink={pendingLink?.teamId === activeTeam.id ? pendingLink : null}
           hostApprovalInThisSession={hostLinkReview?.fromThisSession === true}
           teamLinks={teamLinks ?? []}
+          enrollments={enrollments ?? []}
           selectedEnrollmentId={activeEnrollmentId}
           choices={choices}
+          hosts={hosts}
         />
       ) : null}
 
@@ -445,12 +450,16 @@ function TeamAdminLinkSection({
   busy,
   selectionResetCount,
   defaultEnrollmentId,
+  installedEnrollmentId,
+  hostSupportsLinkApproval,
   hostCeiling,
   pendingLink,
   hostApprovalInThisSession,
   teamLinks,
+  enrollments,
   selectedEnrollmentId,
   choices,
+  hosts,
 }: {
   readonly controller: TeamHostAdminController;
   readonly teamName: string;
@@ -458,12 +467,16 @@ function TeamAdminLinkSection({
   readonly busy: boolean;
   readonly selectionResetCount: number;
   readonly defaultEnrollmentId: string;
+  readonly installedEnrollmentId: string | null;
+  readonly hostSupportsLinkApproval: boolean;
   readonly hostCeiling: TeamHostAdminProfile;
   readonly pendingLink: PendingTeamLink | null;
   readonly hostApprovalInThisSession: boolean;
   readonly teamLinks: NonNullable<AdminState["teamLinks"]>;
+  readonly enrollments: NonNullable<AdminState["enrollments"]>;
   readonly selectedEnrollmentId: string | null;
   readonly choices: ReadonlyMap<EnvironmentId, string>;
+  readonly hosts: ReadonlyMap<EnvironmentId, TeamHostAdminHostChoice>;
 }) {
   const gt = useGT();
   const enrollmentInputId = useId();
@@ -477,6 +490,18 @@ function TeamAdminLinkSection({
   const [copiedChallenge, setCopiedChallenge] = useState(false);
 
   const enrollmentId = draftEnrollmentId ?? defaultEnrollmentId;
+  const trimmedEnrollmentId = enrollmentId.trim();
+  const knownEnvironmentId =
+    teamLinks.find((link) => link.enrollmentId === trimmedEnrollmentId)?.environmentId ??
+    enrollments.find((item) => item.enrollmentId === trimmedEnrollmentId)?.environmentId ??
+    null;
+  const targetSupport = classifyLinkTargetSupport({
+    enrollmentId: trimmedEnrollmentId,
+    installedEnrollmentId,
+    hostSupportsLinkApproval,
+    knownEnvironmentId,
+    hosts,
+  });
   const selectedProfile =
     profileSelection.reset === selectionResetCount ? profileSelection.value : null;
   const effectiveProfile =
@@ -672,8 +697,9 @@ function TeamAdminLinkSection({
             if (
               !isTeamAdmin ||
               busy ||
-              enrollmentId.trim().length === 0 ||
-              effectiveProfile === null
+              trimmedEnrollmentId.length === 0 ||
+              effectiveProfile === null ||
+              targetSupport === "unsupported"
             )
               return;
             void controller.startLink(enrollmentId, effectiveProfile);
@@ -693,6 +719,19 @@ function TeamAdminLinkSection({
             spellCheck={false}
             autoCapitalize="none"
           />
+          {targetSupport === "unsupported" ? (
+            <p role="status" className="text-xs text-destructive">
+              {gt(
+                "This host does not support additional team links. Update the host before starting a link.",
+              )}
+            </p>
+          ) : targetSupport === "unknown" ? (
+            <p className="text-xs text-muted-foreground">
+              {gt(
+                "This host is not connected here, so its support for additional teams cannot be checked in advance. If it runs an older version, it will not be able to approve this link until updated.",
+              )}
+            </p>
+          ) : null}
           <fieldset className="space-y-2" disabled={busy || !isTeamAdmin}>
             <legend className="mb-1 text-sm">{gt("Profile ceiling")}</legend>
             <div className="flex flex-wrap gap-2">
@@ -724,8 +763,9 @@ function TeamAdminLinkSection({
               disabled={
                 busy ||
                 !isTeamAdmin ||
-                enrollmentId.trim().length === 0 ||
-                effectiveProfile === null
+                trimmedEnrollmentId.length === 0 ||
+                effectiveProfile === null ||
+                targetSupport === "unsupported"
               }
             >
               {gt("Start link")}

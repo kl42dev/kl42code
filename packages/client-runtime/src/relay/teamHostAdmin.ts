@@ -94,6 +94,27 @@ export function splitTeamHostVisibilitySummary(
   };
 }
 
+export function classifyLinkTargetSupport(input: {
+  readonly enrollmentId: string;
+  readonly installedEnrollmentId: string | null;
+  readonly hostSupportsLinkApproval: boolean;
+  readonly knownEnvironmentId: EnvironmentId | null;
+  readonly hosts: ReadonlyMap<EnvironmentId, { readonly supportsLinkApproval?: boolean }>;
+}): "empty" | "supported" | "unsupported" | "unknown" {
+  const trimmed = input.enrollmentId.trim();
+  if (trimmed.length === 0) return "empty";
+  if (input.installedEnrollmentId === trimmed) {
+    return input.hostSupportsLinkApproval ? "supported" : "unsupported";
+  }
+  if (input.knownEnvironmentId !== null) {
+    const known = input.hosts.get(input.knownEnvironmentId);
+    if (known !== undefined) {
+      return known.supportsLinkApproval === true ? "supported" : "unsupported";
+    }
+  }
+  return "unknown";
+}
+
 interface ApprovedHost {
   readonly origins: ReadonlyArray<string>;
   readonly profile: TeamHostAdminProfile;
@@ -509,6 +530,23 @@ export function createTeamHostAdminController(input: {
     currentEnrollment()?.enrollmentId ??
     state.teamLinks?.find((link) => link.environmentId === state.environmentId)?.enrollmentId ??
     null;
+
+  const resolveEnvironmentIdForEnrollment = (
+    enrollmentId: string,
+    explicitEnvironmentId?: EnvironmentId,
+  ) =>
+    explicitEnvironmentId ??
+    state.teamLinks?.find((link) => link.enrollmentId === enrollmentId)?.environmentId ??
+    [...teamCache.values()]
+      .flatMap((entry) => entry.links ?? [])
+      .find((link) => link.enrollmentId === enrollmentId)?.environmentId ??
+    state.enrollments?.find((item) => item.enrollmentId === enrollmentId)?.environmentId ??
+    [...teamCache.values()]
+      .flatMap((entry) => entry.enrollments ?? [])
+      .find((item) => item.enrollmentId === enrollmentId)?.environmentId ??
+    (state.host?.enrollment?.enrollmentId === enrollmentId
+      ? state.host.enrollment.environmentId
+      : null);
 
   const currentTeamLink = (enrollmentId = activeEnrollmentId()) =>
     enrollmentId === null
@@ -1332,6 +1370,16 @@ export function createTeamHostAdminController(input: {
         ) {
           throw new TeamHostAdminError({ reason: "permissionDenied" });
         }
+        if (state.host?.enrollment?.enrollmentId === trimmed && !state.hostSupportsLinkApproval) {
+          throw new TeamHostAdminError({ reason: "unsupportedHost" });
+        }
+        const targetEnvironmentId = resolveEnvironmentIdForEnrollment(trimmed);
+        if (targetEnvironmentId !== null) {
+          const candidate = input.host(targetEnvironmentId);
+          if (candidate && candidate.isCurrent() && candidate.supportsLinkApproval !== true) {
+            throw new TeamHostAdminError({ reason: "unsupportedHost" });
+          }
+        }
         const started = await relayScope.relay(
           (headers) => relay.startLink!(headers, team.id, trimmed, profile),
           relay.isUnauthorized,
@@ -1562,16 +1610,10 @@ export function createTeamHostAdminController(input: {
           relay.detachLink !== undefined &&
           (state.teams?.some((team) => team.id === teamId && team.role === "admin") ?? false);
 
-        const targetEnvironmentId =
-          explicitEnvironmentId ??
-          state.teamLinks?.find((link) => link.enrollmentId === enrollmentId)?.environmentId ??
-          [...teamCache.values()]
-            .flatMap((entry) => entry.links ?? [])
-            .find((link) => link.enrollmentId === enrollmentId)?.environmentId ??
-          state.enrollments?.find((item) => item.enrollmentId === enrollmentId)?.environmentId ??
-          (state.host?.enrollment?.enrollmentId === enrollmentId
-            ? state.host.enrollment.environmentId
-            : null);
+        const targetEnvironmentId = resolveEnvironmentIdForEnrollment(
+          enrollmentId,
+          explicitEnvironmentId,
+        );
 
         let hostConnection: ReturnType<typeof readHost> | null = null;
         if (
