@@ -3896,6 +3896,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Partial<Pick<ClaudeAdapterV2.ClaudeAgentSdkQuerySession, "listPermissionRules">>;
     readonly environment?: NodeJS.ProcessEnv;
     readonly onSessionInit?: (cwd: string) => Effect.Effect<void>;
+    readonly onUsageLimits?: ClaudeAdapterV2.ClaudeAdapterV2Options["onUsageLimits"];
     readonly subagentLaunchToolUseId?: string;
     readonly subagentModel?: string;
     readonly nativeSessionId?: string;
@@ -3991,6 +3992,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         random: yield* SecureRandom.SecureRandom,
         idAllocator,
         ...(options?.onSessionInit ? { onSessionInit: options.onSessionInit } : {}),
+        ...(options?.onUsageLimits ? { onUsageLimits: options.onUsageLimits } : {}),
         ...(options?.routeModelCatalog ? { routeModelCatalog: options.routeModelCatalog } : {}),
         ...(options?.pinTierModelsToSelected ? { pinTierModelsToSelected: true } : {}),
         ...(options?.providerFlagSettings
@@ -4055,7 +4057,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                       renameCalls.push(title);
                     }).pipe(Effect.andThen(() => options?.renameSession?.(title) ?? Effect.void)),
                   backgroundTasks: options?.backgroundTasks ?? (() => Effect.succeed(false)),
-                  mcpServerStatus: Effect.succeed([]),
+                  mcpServerStatus: options?.mcp?.mcpServerStatus ?? Effect.succeed([]),
                   readMcpResource: () => Effect.die("unexpected MCP resource read"),
                   callMcpTool: () => Effect.die("unexpected MCP tool call"),
                   mcpAuthenticate: () => Effect.die("unexpected MCP sign-in"),
@@ -23054,6 +23056,467 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         ? { messageCreatedBy: "agent", messageCreationSource: "provider" }
         : {}),
     });
+
+  const makeClosedWakeHarness = Effect.fnUntraced(function* (
+    options?: Parameters<typeof makeWakeHarnessWithOptions>[0],
+  ) {
+    const h = yield* makeWakeHarnessWithOptions({
+      freshQueueOnReopen: true,
+      close: Queue.shutdown,
+      ...options,
+    });
+    const now = yield* DateTime.now;
+    const start = (
+      ordinal: number,
+      options?: {
+        modelSelection?: ModelSelection;
+        providerThread?: OrchestrationV2ProviderThread;
+        continuation?: ProviderContinuationRequests.ProviderContinuationRequest;
+      },
+    ) =>
+      h.runtime.startTurn(
+        replacementTurn({
+          threadId: h.threadId,
+          providerThread: options?.providerThread ?? h.providerThread,
+          now,
+          attemptId: `closed-wake-${ordinal}`,
+          ordinal,
+          text: options?.continuation?.detail ?? "Continue",
+          modelSelection: options?.modelSelection ?? CLAUDE_TEST_MODEL_SELECTION,
+          ...(options?.continuation === undefined ? {} : { continuation: true }),
+        }),
+      );
+    const settle = (ordinal: number, result: string) =>
+      h
+        .offerAndWait(makeResultFrame({ uuid: `closed-wake-result-${ordinal}`, result }))
+        .pipe(Effect.andThen(h.awaitTerminal(ordinal)));
+    const task = (id: string, description: string, sessionId = WAKE_NATIVE_SESSION) => ({
+      started: claudeSdkFrame({
+        type: "system",
+        subtype: "task_started",
+        task_id: id,
+        tool_use_id: `toolu-${id}`,
+        task_type: "local_bash",
+        description,
+        is_backgrounded: true,
+        uuid: `started-${id}`,
+        session_id: sessionId,
+      }),
+      finished: (summary: string, status: "completed" | "failed" = "completed") =>
+        claudeSdkFrame({
+          type: "system",
+          subtype: "task_notification",
+          task_id: id,
+          tool_use_id: `toolu-${id}`,
+          output_file: `/tmp/${id}.out`,
+          status,
+          summary,
+          uuid: `finished-${id}`,
+          session_id: sessionId,
+        }),
+    });
+    const notices = () =>
+      h.events.flatMap((event) =>
+        event.type === "turn_item.updated" && event.turnItem.type === "system_notice"
+          ? [event.turnItem]
+          : [],
+      );
+    return { ...h, start, settle, task, notices };
+  });
+
+  const closedWakeTestServices = Layer.mergeAll(
+    IdAllocator.layer,
+    McpProviderSessions.layer,
+    NodeServices.layer,
+    NodeCrypto.layer,
+  );
+
+  it.effect("does not repeat a command completion seen in a foreground turn on replacement", () =>
+    Effect.gen(function* () {
+      const h = yield* makeClosedWakeHarness();
+      const build = h.task("seen-build", "Build app");
+      yield* h.start(1);
+      yield* h.offerAndWait(build.started);
+      yield* h.settle(1, "Build started.");
+      yield* h.start(2);
+      yield* h.offerAndWait(build.finished("Build app completed."));
+      yield* h.settle(2, "Build app already finished cleanly.");
+      yield* h.start(3, { modelSelection: CLAUDE_TEST_RESTART_MODEL_SELECTION });
+      yield* h.settle(3, "Unrelated answer.");
+      assert.lengthOf(h.openedQueries, 2);
+      assert.deepEqual(h.notices(), []);
+      assert.isFalse(yield* h.hasPendingBackgroundWork);
+    }).pipe(Effect.provide(closedWakeTestServices)),
+  );
+
+  it.effect("reports an idle command failure after two foreground turns and replacement", () =>
+    Effect.gen(function* () {
+      const h = yield* makeClosedWakeHarness();
+      const lint = h.task("aged-out-lint", "Run linter");
+      const failure = 'Background command "Run linter" failed (exit code 2)';
+      yield* h.start(1);
+      yield* h.offerAndWait(lint.started);
+      yield* h.settle(1, "Lint started.");
+      yield* h.offerAndWait(lint.finished(failure, "failed"));
+      yield* h.start(2);
+      yield* h.settle(2, "Second answer.");
+      yield* h.start(3);
+      yield* h.settle(3, "Third answer.");
+      yield* h.start(4, { modelSelection: CLAUDE_TEST_RESTART_MODEL_SELECTION });
+      yield* h.settle(4, "Fourth answer.");
+      assert.deepEqual(
+        h.notices().map(({ message, level, runId }) => ({ message, level, runId })),
+        [{ message: failure, level: "error", runId: null }],
+      );
+      assert.deepEqual(h.continuationRequests, []);
+      assert.isFalse(yield* h.hasPendingBackgroundWork);
+    }).pipe(Effect.provide(closedWakeTestServices)),
+  );
+
+  it.effect.each([3, 4])(
+    "delivers each complete wake once and in order after %s replacements with a Monitor",
+    (replacements) =>
+      Effect.gen(function* () {
+        const h = yield* makeClosedWakeHarness();
+        const selection = (ordinal: number) =>
+          ordinal % 2 === 0 ? CLAUDE_TEST_RESTART_MODEL_SELECTION : CLAUDE_TEST_MODEL_SELECTION;
+        const first = h.task("first-command", "First command");
+        const second = h.task("second-command", "Second command");
+        const monitor = h.task("ci-monitor", "Watch CI");
+        const last = h.task("last-command", "Last command");
+        const wakeResult = (uuid: string, result: string) =>
+          h.offerAndWait(makeResultFrame({ uuid, result, origin: { kind: "task-notification" } }));
+
+        yield* h.start(1);
+        yield* h.offerAndWait(first.started);
+        yield* h.settle(1, "First command started.");
+        yield* h.offerAndWait(first.finished("First command finished."));
+        yield* h.offerAndWait(
+          makeAssistantTextFrame({ uuid: "first-reply", text: "First reply." }),
+        );
+        yield* wakeResult("first-wake", "First reply.");
+
+        yield* h.start(2, { modelSelection: selection(2) });
+        yield* h.offerAndWait(second.started);
+        yield* h.settle(2, "Second command started.");
+        yield* h.offerAndWait(second.finished("Second command finished."));
+        yield* wakeResult("second-wake", "Result-only reply.");
+
+        yield* h.start(3, { modelSelection: selection(3) });
+        yield* h.offerAndWait(
+          claudeSdkFrame({
+            type: "assistant",
+            message: {
+              model: "claude-sonnet-4-6",
+              content: [
+                {
+                  type: "tool_use",
+                  id: "toolu-ci-monitor",
+                  name: "Monitor",
+                  input: { command: "watch" },
+                },
+              ],
+            },
+            parent_tool_use_id: null,
+            uuid: "ci-monitor-tool",
+            session_id: WAKE_NATIVE_SESSION,
+          }),
+        );
+        yield* h.offerAndWait(monitor.started);
+        yield* h.settle(3, "Watching CI.");
+        yield* h.offerAndWait(wakeTurnInit);
+        yield* h.offerAndWait(
+          makeAssistantTextFrame({ uuid: "monitor-reply", text: "Monitor reply." }),
+        );
+        yield* wakeResult("monitor-wake", "Monitor reply.");
+        yield* h.offerAndWait(monitor.finished("Monitor ended."));
+
+        yield* h.start(4, { modelSelection: selection(4) });
+        if (replacements === 4) yield* h.offerAndWait(last.started);
+        yield* h.settle(4, "Fourth answer.");
+        if (replacements === 4) {
+          yield* h.offerAndWait(last.finished("Last command finished."));
+          yield* h.offerAndWait(
+            makeAssistantTextFrame({ uuid: "partial-reply", text: "Partial." }),
+          );
+          yield* h.start(5, { modelSelection: selection(5) });
+          yield* h.settle(5, "Fifth answer.");
+        }
+        assert.lengthOf(h.openedQueries, replacements + 1);
+        assert.lengthOf(h.continuationRequests, 1);
+
+        const replies = [];
+        const notifications = [];
+        // Snapshot the offers after each drain. A missing offer must fail the assertion.
+        for (const index of [0, 1, 2]) {
+          const continuation = h.continuationRequests[index];
+          if (continuation === undefined) break;
+          notifications.push(continuation.notification);
+          const ordinal = replacements + 2 + index;
+          const before = h.events.length;
+          yield* h.start(ordinal, { modelSelection: selection(replacements + 1), continuation });
+          yield* h.awaitTerminal(ordinal);
+          replies.push(
+            ...h.events
+              .slice(before)
+              .flatMap((event) => (event.type === "message.updated" ? [event.message.text] : [])),
+          );
+        }
+        assert.deepEqual(
+          {
+            replies,
+            notifications: notifications.map((notification) =>
+              notification === undefined ? null : [notification.source.kind, notification.outcome],
+            ),
+            notices: h.notices().map(({ message }) => message),
+            pending: yield* h.hasPendingBackgroundWork,
+          },
+          {
+            replies: ["First reply.", "Result-only reply.", "Monitor reply."],
+            notifications: [
+              ["command", "completed"],
+              ["command", "completed"],
+              ["monitor", "updated"],
+            ],
+            notices: ["Monitor ended.", ...(replacements === 4 ? ["Last command finished."] : [])],
+            pending: false,
+          },
+        );
+      }).pipe(Effect.provide(closedWakeTestServices)),
+  );
+
+  it.effect("retires a complete wake when switching to a sibling native thread", () =>
+    Effect.gen(function* () {
+      let allocated = 0;
+      const h = yield* makeClosedWakeHarness({
+        allocateSessionId: Effect.sync(() =>
+          allocated++ === 0 ? WAKE_NATIVE_SESSION : "closed-wake-sibling",
+        ),
+      });
+      const build = h.task("sibling-command", "Sibling command");
+      yield* h.start(1);
+      yield* h.offerAndWait(build.started);
+      yield* h.settle(1, "Started on the old thread.");
+      yield* h.offerAndWait(build.finished("Sibling command finished."));
+      yield* h.offerAndWait(
+        makeResultFrame({ uuid: "sibling-wake", result: "Old native thread reply." }),
+      );
+      const continuation = yield* Queue.take(h.continuationReceipts);
+      const sibling = yield* h.runtime.ensureThread({
+        threadId: h.threadId,
+        modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+        runtimePolicy: CLAUDE_TEST_RUNTIME_POLICY,
+      });
+      assert.notEqual(
+        sibling.nativeThreadRef?.nativeId,
+        h.providerThread.nativeThreadRef?.nativeId,
+      );
+      yield* h.start(2, { providerThread: sibling });
+      yield* h.offerAndWait(
+        claudeSdkFrame({
+          ...makeResultFrame({ uuid: "sibling-turn", result: "New thread reply." }),
+          session_id: sibling.nativeThreadRef?.nativeId,
+        }),
+      );
+      yield* h.awaitTerminal(2);
+      yield* h.start(3, { providerThread: sibling, continuation });
+      yield* h.awaitTerminal(3);
+      assert.deepEqual(
+        {
+          pending: yield* h.hasPendingBackgroundWork,
+          notices: h.notices().map(({ message, runId }) => ({ message, runId })),
+        },
+        {
+          pending: false,
+          notices: [{ message: "Old native thread reply.", runId: null }],
+        },
+      );
+    }).pipe(Effect.provide(closedWakeTestServices)),
+  );
+
+  it.effect.each(["crash", "Stop"] as const)(
+    "attaches a closed command notice to the active run on %s",
+    (reason) =>
+      Effect.gen(function* () {
+        const h = yield* makeClosedWakeHarness();
+        yield* h.start(1);
+        yield* h.settle(1, "First answer.");
+        yield* h.start(2);
+        yield* h.offerAndWait(h.task("active-command", "Active command").started);
+        const active = h.events
+          .flatMap((event) =>
+            event.type === "provider_turn.updated" && event.providerTurn.status === "running"
+              ? [event.providerTurn]
+              : [],
+          )
+          .at(-1)!;
+        if (reason === "Stop") {
+          yield* h.runtime.interruptTurn({
+            providerThread: h.providerThread,
+            providerTurnId: active.id,
+          });
+        } else {
+          yield* Queue.shutdown(h.processQueues[0]!);
+        }
+        yield* h.awaitTerminal(2);
+        assert.deepEqual(
+          h.notices().map(({ runId, providerTurnId, title }) => ({ runId, providerTurnId, title })),
+          [
+            {
+              runId: "run-closed-wake-2",
+              providerTurnId: active.id,
+              title: 'Command "Active command" was stopped',
+            },
+          ],
+        );
+        assert.isFalse(yield* h.hasPendingBackgroundWork);
+      }).pipe(Effect.provide(closedWakeTestServices)),
+  );
+
+  it.effect("projects historical wake output without writing live usage or querying MCP", () =>
+    Effect.gen(function* () {
+      const limitUpdates: unknown[] = [];
+      let mcpCalls = 0;
+      const h = yield* makeClosedWakeHarness({
+        onUsageLimits: (update) =>
+          Effect.sync(() => {
+            limitUpdates.push(update);
+          }),
+        mcp: {
+          mcpServerStatus: Effect.sync(() => [
+            { name: "example", status: mcpCalls++ === 0 ? "pending" : "needs-auth" },
+          ]),
+          readMcpResource: () => Effect.die("unexpected MCP resource read"),
+          callMcpTool: () => Effect.die("unexpected MCP tool call"),
+        },
+      });
+      const rateLimit = (status: "allowed" | "rejected", utilization: number) =>
+        claudeSdkFrame({
+          type: "rate_limit_event",
+          rate_limit_info: {
+            status,
+            rateLimitType: "five_hour",
+            utilization,
+            resetsAt: 1_800_000_000,
+          },
+          uuid: `limit-${status}`,
+          session_id: WAKE_NATIVE_SESSION,
+        });
+      const toolId = "toolu-closed-wake-read";
+      yield* h.start(1);
+      yield* h.settle(1, "First answer.");
+      yield* h.offerAndWait(wakeTurnInit);
+      yield* h.offerAndWait(rateLimit("rejected", 0.95));
+      yield* h.offerAndWait(
+        claudeSdkFrame({
+          type: "assistant",
+          message: {
+            id: "msg-closed-wake",
+            model: "claude-sonnet-4-6",
+            usage: { input_tokens: 123, output_tokens: 1 },
+            content: [
+              { type: "thinking", thinking: "Historical reasoning.", signature: "" },
+              { type: "tool_use", id: toolId, name: "Read", input: { file_path: "fixture.txt" } },
+              { type: "text", text: "Historical reply." },
+            ],
+          },
+          parent_tool_use_id: null,
+          uuid: "historical-assistant",
+          session_id: WAKE_NATIVE_SESSION,
+        }),
+      );
+      yield* h.offerAndWait(
+        claudeSdkFrame({
+          type: "user",
+          message: {
+            content: [{ type: "tool_result", tool_use_id: toolId, content: "fixture output" }],
+          },
+          parent_tool_use_id: null,
+          uuid: "historical-tool-result",
+          session_id: WAKE_NATIVE_SESSION,
+        }),
+      );
+      yield* h.offerAndWait(
+        makeResultFrame({
+          uuid: "historical-error",
+          result: "",
+          subtype: "error_during_execution",
+          isError: true,
+          errors: ["Historical failure."],
+          terminalReason: "api_error",
+        }),
+      );
+      const continuation = yield* Queue.take(h.continuationReceipts);
+      const modelSelection = CLAUDE_TEST_RESTART_MODEL_SELECTION;
+      yield* h.start(2, { modelSelection });
+      yield* h.offerAndWait(
+        claudeSdkFrame({
+          ...wakeTurnInit,
+          uuid: "live-init",
+          mcp_servers: [{ name: "example", status: "pending" }],
+        }),
+      );
+      yield* h.offerAndWait(rateLimit("allowed", 0.1));
+      const liveChildTool = "toolu-live-child";
+      yield* h.offerAndWait(
+        makeSubagentTaskStartedFrame({
+          taskId: "live-child",
+          toolUseId: liveChildTool,
+          uuid: "live-child-start",
+        }),
+      );
+      yield* h.settle(2, "Current answer.");
+      const before = { events: h.events.length, limits: limitUpdates.length, mcpCalls };
+      assert.equal(before.mcpCalls, 1);
+      yield* h.start(3, { modelSelection, continuation });
+      yield* h.awaitTerminal(3);
+      const replayed = h.events.slice(before.events);
+      const [liveChildReply] = makeSubagentAssistantFrames({
+        parentToolUseId: liveChildTool,
+        uuid: "live-child-reply",
+        text: "Current subagent reply.",
+      });
+      yield* h.offerAndWait(liveChildReply!);
+      assert.deepEqual(
+        {
+          limits: limitUpdates.length - before.limits,
+          mcpCalls: mcpCalls - before.mcpCalls,
+          usage: replayed.flatMap((event) =>
+            event.type === "provider_turn.updated" && event.providerTurn.tokenUsage != null
+              ? [event.providerTurn.tokenUsage.usedTokens]
+              : [],
+          ),
+          liveChildReply: h.events.some(
+            (event) =>
+              event.type === "message.updated" && event.message.text === "Current subagent reply.",
+          ),
+        },
+        { limits: 0, mcpCalls: 0, usage: [], liveChildReply: true },
+      );
+      assert.include(
+        replayed.flatMap((event) => (event.type === "message.updated" ? [event.message.text] : [])),
+        "Historical reply.",
+      );
+      assert.isTrue(
+        replayed.some(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.nativeItemRef?.nativeId === toolId &&
+            event.turnItem.status === "completed",
+        ),
+      );
+      assert.isTrue(
+        replayed.some(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.type === "reasoning" &&
+            event.turnItem.text === "Historical reasoning.",
+        ),
+      );
+      assert.equal(h.terminalEvents().at(-1)?.status, "failed");
+      assert.isTrue(yield* h.hasPendingBackgroundWork);
+    }).pipe(Effect.provide(closedWakeTestServices)),
+  );
 
   it.effect("keeps a completed subagent terminal after replaying a replaced query", () =>
     Effect.gen(function* () {
