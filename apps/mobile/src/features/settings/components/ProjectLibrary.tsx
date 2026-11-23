@@ -11,7 +11,7 @@ import {
 } from "@t3tools/client-runtime/state/libraryWorkflow";
 import { useGT } from "gt-react-native";
 import { useContext, useState, useSyncExternalStore } from "react";
-import { hasConnectRegistryPublicConfig } from "../../cloud/publicConfig";
+import { useHasConnectRegistryPublicConfig } from "../../cloud/wsConnect";
 import { library } from "../../../state/library";
 import { serverEnvironment } from "../../../state/server";
 import { AppText as Text, AppTextInput } from "../../../components/ui/AppText";
@@ -26,7 +26,7 @@ export function ProjectLibrary(props: {
   const gt = useGT();
   const config = useAtomValue(serverEnvironment.configValueAtom(props.environmentId));
   const supported = supportsLibraryManagement(config);
-  const registryConfigured = hasConnectRegistryPublicConfig();
+  const registryConfigured = useHasConnectRegistryPublicConfig();
   const registryAccountId = useAtomValue(managedRelaySessionAtom)?.accountId;
   const registry = useContext(RegistryContext);
   const [workflow] = useState(() =>

@@ -26,6 +26,7 @@ import { FetchHttpClient } from "effect/http";
 import { AtomRegistry } from "effect/reactivity";
 import * as Dpop from "../relay/dpopProof.ts";
 import { createManagedRelaySession, managedRelaySessionAtom } from "../relay/managedRelayState.ts";
+import { wsConnectOriginAtom } from "../relay/wsConnectSession.ts";
 import { TeamHostPlatform, teamHostPlatformFromAccount } from "./teamHostPlatform.ts";
 import { layer, TeamHostProtocol } from "./teamHostProtocol.ts";
 
@@ -54,7 +55,8 @@ const transport = (fetch: typeof globalThis.fetch) =>
       Layer.merge(
         FetchHttpClient.layer,
         Layer.succeed(TeamHostPlatform, {
-          origin: RELAY,
+          currentOrigin: () => RELAY,
+          originChanges: Stream.empty,
           currentSession: () => null,
           sessionChanges: Stream.empty,
           fetch,
@@ -64,39 +66,35 @@ const transport = (fetch: typeof globalThis.fetch) =>
   );
 
 describe("team host wire transport", () => {
-  it.effect(
-    "selects the local account and its generation from the self-hosted public configuration",
-    () =>
-      Effect.gen(function* () {
-        const registry = AtomRegistry.make();
-        const hosted = createManagedRelaySession({
-          accountId: "same-account",
-          readClerkToken: async () => null,
-        });
-        registry.set(managedRelaySessionAtom, hosted);
-        const platform = teamHostPlatformFromAccount(
-          { wsConnect: { url: RELAY } },
-          registry,
-          async () => {
-            throw new Error("Account selection must not make a request.");
-          },
-        );
-        expect(platform.origin).toBe(RELAY);
-        expect(platform.currentSession()).toBeNull();
-        const local = {
-          ...hosted,
-          kind: "ws-connect" as const,
-          readAccessToken: () => Effect.succeed(BEARER),
-          onUnauthorized: () => {},
-        };
-        registry.set(managedRelaySessionAtom, local);
-        expect(platform.currentSession()?.generation).toBe(local);
-        registry.set(managedRelaySessionAtom, { ...local });
-        expect(platform.currentSession()?.generation).not.toBe(local);
-        registry.set(managedRelaySessionAtom, null);
-        expect(platform.currentSession()).toBeNull();
-      }),
-  );
+  it("selects only a local account issued by the active relay", () => {
+    const registry = AtomRegistry.make();
+    const hosted = createManagedRelaySession({
+      accountId: "same-account",
+      readClerkToken: async () => null,
+    });
+    registry.set(wsConnectOriginAtom, RELAY);
+    registry.set(managedRelaySessionAtom, hosted);
+    const platform = teamHostPlatformFromAccount(registry, async () => {
+      throw new Error("Account selection must not make a request.");
+    });
+    expect(platform.currentOrigin()).toBe(RELAY);
+    expect(platform.currentSession()).toBeNull();
+    const local = {
+      ...hosted,
+      kind: "ws-connect" as const,
+      registryOrigin: RELAY,
+      readAccessToken: () => Effect.succeed(BEARER),
+      onUnauthorized: () => {},
+    };
+    registry.set(managedRelaySessionAtom, local);
+    expect(platform.currentSession()?.generation).toBe(local);
+    registry.set(managedRelaySessionAtom, { ...local });
+    expect(platform.currentSession()?.generation).not.toBe(local);
+    registry.set(wsConnectOriginAtom, "https://other.example.test");
+    expect(platform.currentSession()).toBeNull();
+    registry.set(managedRelaySessionAtom, null);
+    expect(platform.currentSession()).toBeNull();
+  });
 
   it.effect(
     "signs the typed relay path with ath and exchanges the assertion only at the approved origin",

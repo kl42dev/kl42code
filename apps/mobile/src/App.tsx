@@ -57,7 +57,7 @@ import { environmentThreadShells, threadEnvironment } from "./state/threads";
 import { environmentShell, shellCachesReadAtom } from "./state/shell";
 import { OverlayPortalHost } from "./components/ui/OverlayPortal";
 import { shouldHandleAppLink, restoreDraftLinkState } from "./lib/appLinking";
-import { hasCloudPublicConfig, hasWsConnectPublicConfig } from "./features/cloud/publicConfig";
+import { hasCloudPublicConfig, isWsConnectAvailable } from "./features/cloud/publicConfig";
 import { takeScheduledTaskNewLink } from "./features/settings/scheduled-task-editor-state";
 import {
   pairingFormLinkAction,
@@ -128,7 +128,7 @@ function getAppStateFromPath(path: string, options: Parameters<typeof getStateFr
   return pipe(
     getStateFromPath(path, options),
     (state) => restoreDraftLinkState(state, path),
-    (state) => restoreSettingsLinkState(state, settingsLinkPage(), hasWsConnectPublicConfig()),
+    (state) => restoreSettingsLinkState(state, settingsLinkPage(), isWsConnectAvailable()),
     takeThreadPromptLink,
     takeNewTaskPromptLink,
     withoutPairingTarget,

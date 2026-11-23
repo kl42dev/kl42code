@@ -110,9 +110,12 @@ the admin change their own passwords under `/v1/ws-connect/auth/password`. A pas
 a replacement token and revokes the account's previous tokens. Account and administration
 paths and JSON schemas are in [the WS Connect contract](../../packages/contracts/src/wsConnectAuth.ts).
 
-Web, desktop and mobile clients use this relay when `T3CODE_WS_CONNECT_URL` points to its
-HTTPS origin in their build configuration. Each account gets a private Library. Active
-accounts in the same database can also share the team Library.
+Enter the relay's HTTPS origin under **Settings → Connections → WS Connect** in the web, desktop,
+or mobile client. Operators can also supply a default using `T3CODE_WS_CONNECT_URL`.
+[Configure WS Connect clients](../../docs/operations/connect-setup.md#self-hosted-ws-connect-clients)
+
+Each account gets a private Library. Active accounts in the same database can also share the team
+Library.
 
 For direct team server access, set `WS_CONNECT_TEAM_HOST_ISSUER` to the relay's canonical
 HTTPS origin and `WS_CONNECT_TEAM_HOST_SIGNING_KEY_FILE` to the absolute path of an

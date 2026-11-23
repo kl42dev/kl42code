@@ -1,6 +1,6 @@
 import Constants from "expo-constants";
 import { relayClerkTokenOptions } from "@t3tools/shared/relayAuth";
-import { normalizeSecureRelayUrl } from "@t3tools/shared/relayUrl";
+import { normalizeSecureRelayUrl, normalizeWsConnectUrl } from "@t3tools/shared/relayUrl";
 import * as Schema from "effect/Schema";
 
 export class CloudPublicConfigMissingError extends Schema.TaggedError<CloudPublicConfigMissingError>()(
@@ -35,11 +35,11 @@ type UntrustedSection<T> = {
 };
 
 type ExpoExtra =
-  | {
+  | ({
       readonly [Section in keyof CloudPublicConfig]?: UntrustedSection<
         NonNullable<CloudPublicConfig[Section]>
       >;
-    }
+    } & { readonly appVariant?: unknown })
   | undefined;
 
 function trimNonEmpty(value: unknown): string | null {
@@ -61,15 +61,19 @@ function normalizeSecureUrl(value: unknown): string | null {
 
 export function resolveCloudPublicConfig(extra: ExpoExtra = Constants.expoConfig?.extra) {
   const wsConnectUrl = trimNonEmpty(extra?.wsConnect?.url);
+  const wsConnect =
+    wsConnectUrl !== null || extra?.appVariant === "wsagency"
+      ? { url: normalizeWsConnectUrl(wsConnectUrl ?? "") }
+      : null;
   return {
     clerk: {
       publishableKey: trimNonEmpty(extra?.clerk?.publishableKey),
       jwtTemplate: trimNonEmpty(extra?.clerk?.jwtTemplate),
     },
     relay: {
-      url: wsConnectUrl ? null : normalizeSecureRelayUrl(trimNonEmpty(extra?.relay?.url) ?? ""),
+      url: wsConnect ? null : normalizeSecureRelayUrl(trimNonEmpty(extra?.relay?.url) ?? ""),
     },
-    wsConnect: wsConnectUrl ? { url: normalizeSecureRelayUrl(wsConnectUrl) } : null,
+    wsConnect,
     observability: {
       tracesUrl: normalizeSecureUrl(extra?.observability?.tracesUrl),
       tracesDataset: trimNonEmpty(extra?.observability?.tracesDataset),
@@ -83,12 +87,8 @@ export function hasCloudPublicConfig(): boolean {
   return Boolean(config.clerk.publishableKey && config.clerk.jwtTemplate && config.relay.url);
 }
 
-export function hasWsConnectPublicConfig(): boolean {
-  return resolveCloudPublicConfig().wsConnect !== null;
-}
-
-export function hasConnectRegistryPublicConfig(): boolean {
-  return Boolean(resolveCloudPublicConfig().wsConnect?.url) || hasCloudPublicConfig();
+export function isWsConnectAvailable(): boolean {
+  return !hasCloudPublicConfig();
 }
 
 type Configured<T> = {

@@ -1,4 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
+import { Link } from "@tanstack/react-router";
 import {
   registrySpaceLockedAtom,
   type ConnectRegistryAvailability,
@@ -10,6 +11,7 @@ import type { ConnectRegistrySpace } from "@t3tools/contracts/connectRegistry";
 import type { LibraryRevisionFile } from "@t3tools/contracts/library";
 import { useGT } from "gt-react";
 
+import { isWsConnectAvailable } from "../../cloud/publicConfig";
 import { Button } from "../ui/button";
 import { Toggle, ToggleGroup } from "../ui/toggle-group";
 
@@ -154,28 +156,74 @@ export function RegistryManagementNotice({ state }: { readonly state: ConnectReg
 export function ConnectRegistryStatus(props: {
   readonly state: ConnectRegistryState;
   readonly onRefresh: () => void;
+  readonly capabilitiesOnly?: boolean;
 }) {
   const gt = useGT();
   const availability = useAvailabilityText();
   const failure = useFailureText();
   const status = props.state.availability.status;
+  const loading = status === "checking" || props.state.refreshing;
+  const failed =
+    status === "offline" ||
+    status === "unsupported" ||
+    status === "disabled" ||
+    status === "incompatible" ||
+    status === "unauthorized" ||
+    props.state.refreshError !== null;
   const repeatsAvailability = props.state.error !== null && props.state.error.kind === status;
+  const hasLoadedLists = props.state.packages !== null || props.state.projects !== null;
+  const waitingForLists =
+    status === "ready" &&
+    !props.capabilitiesOnly &&
+    (props.state.packages === null || props.state.projects === null);
+  const statusText =
+    status === "ready" && props.state.refreshing
+      ? gt("Refreshing the Connect registry…")
+      : waitingForLists && props.state.refreshError !== null
+        ? null
+        : availability(waitingForLists ? "unknown" : status);
+  const refreshFailedWhileReady =
+    status === "ready" &&
+    hasLoadedLists &&
+    props.state.refreshError !== null &&
+    props.state.refreshError.kind !== "team-unavailable" &&
+    props.state.error === props.state.refreshError;
+  const signInTarget = isWsConnectAvailable() ? "/settings/ws-connect" : "/settings/connections";
   return (
     <div className="min-w-0 space-y-2">
-      <p className="break-words text-xs text-muted-foreground">{availability(status)}</p>
+      {statusText ? (
+        <p className="break-words text-xs text-muted-foreground">{statusText}</p>
+      ) : null}
       {props.state.error && !repeatsAvailability ? (
         <p role="alert" className="break-words text-sm text-destructive">
-          {failure(props.state.error)}
+          {refreshFailedWhileReady
+            ? gt("Could not refresh the Connect registry. Showing the last loaded data.")
+            : failure(props.state.error)}
         </p>
       ) : null}
-      <Button
-        size="sm"
-        variant="outline"
-        disabled={props.state.busy || status === "signed-out"}
-        onClick={props.onRefresh}
-      >
-        {status === "ready" ? gt("Refresh registry") : gt("Check registry")}
-      </Button>
+      <div className="flex flex-wrap gap-2">
+        {status === "signed-out" ? (
+          <Button render={<Link to={signInTarget} />} size="sm" variant="outline">
+            {gt("Sign in")}
+          </Button>
+        ) : (
+          <>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={props.state.busy || loading}
+              onClick={props.onRefresh}
+            >
+              {failed ? gt("Retry") : gt("Refresh")}
+            </Button>
+            {status === "unauthorized" ? (
+              <Button render={<Link to={signInTarget} />} size="sm" variant="outline">
+                {gt("Sign in")}
+              </Button>
+            ) : null}
+          </>
+        )}
+      </div>
     </div>
   );
 }

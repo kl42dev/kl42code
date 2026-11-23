@@ -6,6 +6,7 @@ import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import { SavedViewIdentity } from "@t3tools/client-runtime/saved-views";
+import { normalizeWsConnectUrl } from "@t3tools/shared/relayUrl";
 import {
   EnvironmentId,
   IssueInvolvement,
@@ -157,6 +158,7 @@ export interface Preferences {
   readonly androidNavigationStyle?: AndroidNavigationStyle;
   readonly baseFontSize?: number;
   readonly terminalFontSize?: number | null;
+  readonly wsConnectUrl?: string | null;
   readonly markdownFontSize?: number;
   readonly codeFontSize?: number | null;
   readonly codeWordBreak?: boolean;
@@ -257,6 +259,7 @@ function sanitizePreferences(parsed: Preferences): Preferences {
     androidNavigationStyle?: AndroidNavigationStyle;
     baseFontSize?: number;
     terminalFontSize?: number | null;
+    wsConnectUrl?: string | null;
     markdownFontSize?: number;
     codeFontSize?: number | null;
     codeWordBreak?: boolean;
@@ -289,6 +292,11 @@ function sanitizePreferences(parsed: Preferences): Preferences {
     pullRequestSavedViews?: ReadonlyArray<PullRequestSavedView>;
     issueSavedViews?: ReadonlyArray<IssueSavedView>;
   } = {};
+
+  const wsConnectUrl =
+    typeof parsed.wsConnectUrl === "string" ? normalizeWsConnectUrl(parsed.wsConnectUrl) : null;
+  if (parsed.wsConnectUrl === null || wsConnectUrl !== null)
+    preferences.wsConnectUrl = wsConnectUrl;
 
   if (Array.isArray(parsed.hiddenNavigationTabs)) {
     preferences.hiddenNavigationTabs = parsed.hiddenNavigationTabs.filter(

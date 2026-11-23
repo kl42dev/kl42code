@@ -60,7 +60,7 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import { serverEnvironment } from "../../state/server";
 import { useWorkspaceEnvironments } from "../../state/workspace";
 import { useSavedRemoteConnections } from "../../state/use-remote-environment-registry";
-import { hasWsConnectPublicConfig } from "../cloud/publicConfig";
+import { isWsConnectAvailable } from "../cloud/publicConfig";
 import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
 import { ThreadSearchMatchExcerpt } from "../threads/thread-search-match";
 import { pickTriageEnvironment } from "../triage/triageTarget";
@@ -342,7 +342,7 @@ export function CommandPalette(props: {
         searchTerms: ["connections", "server", "remote"],
         run: () => openSettings(navigation, "SettingsEnvironments"),
       },
-      ...(hasWsConnectPublicConfig()
+      ...(isWsConnectAvailable()
         ? [
             {
               key: "wsConnect",

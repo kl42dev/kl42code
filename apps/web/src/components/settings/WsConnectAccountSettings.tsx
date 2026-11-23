@@ -1,15 +1,20 @@
 import { useAtomValue } from "@effect/atom-react";
 import {
   type WsConnectAccountState,
+  type WsConnectAddressSettings,
   type WsConnectSessionController,
   wsConnectAccountAtom,
+  wsConnectAddressAtom,
+  wsConnectOriginAtom,
 } from "@t3tools/client-runtime/relay";
 import { WS_CONNECT_PASSWORD_MAX_BYTES } from "@t3tools/contracts/wsConnectAuth";
+import { WS_CONNECT_URL_MAX_LENGTH } from "@t3tools/shared/relayUrl";
 import { useGT } from "gt-react";
 import { useId, useState, type ReactNode } from "react";
 
-import { hasWsConnectPublicConfig } from "../../cloud/publicConfig";
-import { wsConnectController } from "../../cloud/wsConnect";
+import { isWsConnectAvailable } from "../../cloud/publicConfig";
+import { wsConnectAddressController, wsConnectController } from "../../cloud/wsConnect";
+import { ensureLocalApi } from "../../localApi";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { SettingsSection } from "./settingsLayout";
@@ -20,26 +25,140 @@ import { TeamHostMemberPanel } from "./TeamHostMemberPanel";
 export function WsConnectAccountSettings() {
   const searchableSetting = useSearchableSetting();
   const gt = useGT();
-  if (!hasWsConnectPublicConfig()) return null;
+  const address = useAtomValue(wsConnectAddressAtom);
+  const origin = useAtomValue(wsConnectOriginAtom);
+  const state = useAtomValue(wsConnectAccountAtom);
+  if (!isWsConnectAvailable()) return null;
 
   return (
     <SettingsSection {...searchableSetting("ws-connect-account")} title={gt("WS Connect")}>
       <div className="space-y-4 p-4">
-        {wsConnectController ? (
-          <AccountPanel controller={wsConnectController} />
+        {address ? (
+          <RelayAddressForm settings={address} />
         ) : (
-          <p role="alert" className="text-sm text-destructive">
-            {gt("WS Connect requires an HTTPS origin.")}
+          <p role="status" className="text-sm text-muted-foreground">
+            {gt("Loading relay address…")}
           </p>
         )}
+        {origin ? (
+          <AccountPanel
+            key={origin}
+            origin={origin}
+            controller={wsConnectController}
+            state={state}
+          />
+        ) : null}
+        <AccountStatus state={state} onRestoreRetry={wsConnectController.refreshSession} />
       </div>
     </SettingsSection>
   );
 }
 
-function AccountPanel({ controller }: { readonly controller: WsConnectSessionController }) {
+function RelayAddressForm({ settings }: { readonly settings: WsConnectAddressSettings }) {
   const gt = useGT();
-  const state = useAtomValue(wsConnectAccountAtom);
+  const inputId = useId();
+  const [draft, setDraft] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<"invalid" | "failed" | null>(null);
+  const value = draft ?? settings.override ?? "";
+
+  async function change(value: string) {
+    setBusy(true);
+    setError(null);
+    const result = await wsConnectAddressController.change(value, (previous, next) =>
+      ensureLocalApi().dialogs.confirm(
+        next === null
+          ? gt(
+              "Remove the WS Connect relay address {previous}? This signs you out and disconnects Team Hosts.",
+              { previous },
+            )
+          : gt(
+              "Change the WS Connect relay from {previous} to {next}? This signs you out and disconnects Team Hosts.",
+              { previous, next },
+            ),
+      ),
+    );
+    setBusy(false);
+    if (result === "saved") {
+      setDraft(null);
+      setError(null);
+    } else if (result !== "cancelled") setError(result);
+  }
+
+  return (
+    <form
+      className="space-y-2 border-b border-border pb-4"
+      onSubmit={(event) => {
+        event.preventDefault();
+        void change(value);
+      }}
+    >
+      <label htmlFor={inputId} className="text-sm font-medium">
+        {gt("Relay address")}
+      </label>
+      <p className="break-all text-sm">
+        {settings.origin ?? gt("No relay address is configured.")}
+      </p>
+      {settings.source ? (
+        <p className="text-xs text-muted-foreground">
+          {settings.source === "build"
+            ? gt("Using the build default.")
+            : settings.source === "configured"
+              ? gt("Using the configured default.")
+              : gt("Using your custom address.")}
+        </p>
+      ) : null}
+      <Input
+        id={inputId}
+        autoComplete="off"
+        inputMode="url"
+        maxLength={WS_CONNECT_URL_MAX_LENGTH}
+        spellCheck={false}
+        disabled={busy}
+        aria-invalid={error === "invalid"}
+        value={value}
+        onChange={(event) => {
+          setDraft(event.target.value);
+          setError(null);
+        }}
+      />
+      <div className="flex flex-wrap gap-2">
+        <Button type="submit" size="sm" disabled={busy || value === (settings.override ?? "")}>
+          {gt("Save address")}
+        </Button>
+        {settings.override !== null ? (
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={busy}
+            onClick={() => void change("")}
+          >
+            {settings.fallback === null ? gt("Clear address") : gt("Use default address")}
+          </Button>
+        ) : null}
+      </div>
+      {error ? (
+        <p role="alert" className="text-sm text-destructive">
+          {error === "invalid"
+            ? gt("Enter an HTTPS origin. HTTP works only on loopback.")
+            : gt("Could not save the relay address.")}
+        </p>
+      ) : null}
+    </form>
+  );
+}
+
+function AccountPanel({
+  controller,
+  origin,
+  state,
+}: {
+  readonly controller: WsConnectSessionController;
+  readonly origin: string;
+  readonly state: WsConnectAccountState;
+}) {
+  const gt = useGT();
   const { account, pending } = state;
   const busy = pending !== null;
   return (
@@ -67,7 +186,7 @@ function AccountPanel({ controller }: { readonly controller: WsConnectSessionCon
             <CredentialField label={gt("Current password")} name="currentPassword" />
             <CredentialField label={gt("New password")} name="newPassword" />
           </AccountForm>
-          <TeamHostMemberPanel />
+          {origin.startsWith("https:") ? <TeamHostMemberPanel /> : null}
           {account.role === "admin" ? (
             <>
               <UsersPanel
@@ -84,21 +203,23 @@ function AccountPanel({ controller }: { readonly controller: WsConnectSessionCon
           ) : null}
         </div>
       ) : (
-        <AccountForm
-          busy={busy}
-          submitLabel={gt("Sign in")}
-          onSubmit={(data) =>
-            controller.signIn({
-              username: String(data.get("username") ?? ""),
-              password: String(data.get("password") ?? ""),
-            })
-          }
-        >
-          <CredentialField label={gt("Username")} name="username" />
-          <CredentialField label={gt("Password")} name="password" />
-        </AccountForm>
+        <div className="space-y-3">
+          <p className="break-all text-sm">{gt("Signing in to {address}", { address: origin })}</p>
+          <AccountForm
+            busy={busy}
+            submitLabel={gt("Sign in")}
+            onSubmit={(data) =>
+              controller.signIn({
+                username: String(data.get("username") ?? ""),
+                password: String(data.get("password") ?? ""),
+              })
+            }
+          >
+            <CredentialField label={gt("Username")} name="username" />
+            <CredentialField label={gt("Password")} name="password" />
+          </AccountForm>
+        </div>
       )}
-      <AccountStatus state={state} />
     </>
   );
 }
@@ -284,7 +405,13 @@ function CredentialField({
   );
 }
 
-function AccountStatus({ state }: { readonly state: WsConnectAccountState }) {
+function AccountStatus({
+  state,
+  onRestoreRetry,
+}: {
+  readonly state: WsConnectAccountState;
+  readonly onRestoreRetry: () => Promise<void>;
+}) {
   const gt = useGT();
   const errors = {
     invalidCredentials: gt("Check your username and password."),
@@ -305,6 +432,13 @@ function AccountStatus({ state }: { readonly state: WsConnectAccountState }) {
     userStatusChanged: gt("User status updated."),
     userPasswordReset: gt("Password reset."),
   };
+  const launchOnly = gt("Your sign-in is kept for this launch only.");
+  const clearFailed = gt("Could not remove the saved sign-in from this device.");
+  const storageIssues = {
+    readFailed: gt("Could not update secure session storage on this device."),
+    launchOnly: state.account ? launchOnly : null,
+    clearFailed: state.account ? `${launchOnly} ${clearFailed}` : clearFailed,
+  };
   return (
     <>
       {state.error ? (
@@ -313,8 +447,32 @@ function AccountStatus({ state }: { readonly state: WsConnectAccountState }) {
         </p>
       ) : null}
       <div role="status" className="text-sm text-muted-foreground empty:hidden">
-        {state.pending ? gt("Working…") : state.notice ? notices[state.notice] : null}
+        {state.pending || state.restoreStatus === "checking"
+          ? gt("Working…")
+          : state.notice
+            ? notices[state.notice]
+            : null}
       </div>
+      {state.restoreStatus === "failed" ? (
+        <div className="flex flex-wrap items-center gap-2">
+          <p role="status" className="text-sm text-muted-foreground">
+            {gt("Your saved sign-in could not be checked.")}
+          </p>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={state.pending !== null}
+            onClick={() => void onRestoreRetry()}
+          >
+            {gt("Retry")}
+          </Button>
+        </div>
+      ) : null}
+      {state.storageIssue && storageIssues[state.storageIssue] ? (
+        <p role="status" className="text-sm text-muted-foreground">
+          {storageIssues[state.storageIssue]}
+        </p>
+      ) : null}
     </>
   );
 }

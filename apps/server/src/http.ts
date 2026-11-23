@@ -34,6 +34,8 @@ import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import { OtlpTracer, OtlpSerialization } from "effect/observability";
 
 import * as ServerConfig from "./config.ts";
+import { WS_CONNECT_CLIENT_CONFIG_PATH } from "@t3tools/contracts/wsConnectAuth";
+import * as ServerSettings from "./serverSettings.ts";
 import { ASSET_ROUTE_PREFIX, readMcpAppHtml, resolveAsset } from "./assets/AssetAccess.ts";
 import { sourceControlMediaResponse } from "./assets/sourceControlMediaResponse.ts";
 import { statMediaFile, streamMediaFile, type OpenMediaFile } from "./assets/MediaFile.ts";
@@ -61,6 +63,16 @@ import {
 import { requestUrl } from "./requestUrl.ts";
 
 const OTLP_TRACES_PROXY_PATH = "/api/observability/v1/traces";
+
+export const layerWsConnectClientConfigRoute = HttpRouter.add(
+  "GET",
+  WS_CONNECT_CLIENT_CONFIG_PATH,
+  Effect.gen(function* () {
+    const settings = yield* ServerSettings.ServerSettingsService;
+    const config = yield* settings.getWsConnectClientConfig;
+    return HttpServerResponse.jsonUnsafe(config, { headers: { "cache-control": "no-store" } });
+  }),
+);
 const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "::1", "localhost"]);
 const SVG_CONTENT_SECURITY_POLICY = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
 // Opaque origin blocks cookies, storage and API access while allowing scripts.

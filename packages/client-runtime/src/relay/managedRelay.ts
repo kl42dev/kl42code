@@ -34,7 +34,7 @@ import {
 import { encodeOAuthScope, oauthScopeSetEquals } from "@t3tools/shared/oauthScope";
 import { decodeRelayJwt } from "@t3tools/shared/relayJwt";
 import { withRelayClientTracing } from "@t3tools/shared/relayTracing";
-import { normalizeSecureRelayUrl } from "@t3tools/shared/relayUrl";
+import { normalizeSecureRelayUrl, normalizeWsConnectUrl } from "@t3tools/shared/relayUrl";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
@@ -381,7 +381,7 @@ export class ManagedRelayClient extends Context.Service<
   ManagedRelayClient,
   {
     readonly relayUrl: string;
-    readonly registry?: HttpApiClient.ForApi<typeof RelayApi>["registry"];
+    readonly registry?: HttpApiClient.ForApi<typeof RelayApi>["registry"] | undefined;
     readonly listEnvironments: (input: {
       readonly clerkToken: string;
     }) => Effect.Effect<ReadonlyArray<RelayClientEnvironmentRecord>, ManagedRelayClientError>;
@@ -576,13 +576,11 @@ function disabledManagedRelayClient(relayUrl: string): ManagedRelayClient["Servi
   });
 }
 
-export const layerRegistryOnly = (relayUrl: string) =>
+export const layerRegistryOnly = (getOrigin: () => string | null) =>
   Layer.effect(
     ManagedRelayClient,
     Effect.gen(function* () {
-      const disabled = disabledManagedRelayClient(relayUrl);
-      const baseUrl = normalizeSecureRelayUrl(relayUrl);
-      if (!baseUrl) return disabled;
+      const disabled = disabledManagedRelayClient("");
       const httpClient = (yield* HttpClient.HttpClient).pipe(
         HttpClient.transformResponse((request) =>
           request.pipe(
@@ -595,12 +593,36 @@ export const layerRegistryOnly = (relayUrl: string) =>
           ),
         ),
       );
-      const registry = yield* HttpApiClient.group(RelayApi, {
-        group: "registry",
-        httpClient,
-        baseUrl,
+      const readOrigin = () => normalizeWsConnectUrl(getOrigin() ?? "");
+      const runSync = Effect.runSyncWith(yield* Effect.context<never>());
+      let cached:
+        | {
+            readonly origin: string;
+            readonly client: NonNullable<ManagedRelayClient["Service"]["registry"]>;
+          }
+        | undefined;
+      return ManagedRelayClient.of({
+        ...disabled,
+        get relayUrl() {
+          return readOrigin() ?? "";
+        },
+        get registry() {
+          const origin = readOrigin();
+          if (origin === null) return undefined;
+          if (cached?.origin !== origin) {
+            // Bind the API to one origin before a caller reads or awaits its bearer.
+            const client = runSync(
+              HttpApiClient.group(RelayApi, {
+                group: "registry",
+                httpClient,
+                baseUrl: origin,
+              }),
+            );
+            cached = { origin, client };
+          }
+          return cached.client;
+        },
       });
-      return ManagedRelayClient.of({ ...disabled, registry });
     }),
   );
 

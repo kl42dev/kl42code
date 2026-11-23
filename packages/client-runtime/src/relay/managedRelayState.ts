@@ -38,6 +38,7 @@ interface WsConnectManagedRelaySession {
   readonly accountId: string;
   readonly registryOrigin?: string;
   readonly registryRole?: WsConnectAccount["role"];
+  readonly registryLifetime?: symbol;
   readonly readAccessToken: () => Effect.Effect<string | null>;
   readonly onUnauthorized: (token: string) => void;
 }
@@ -270,6 +271,9 @@ export const withConnectRegistry = Effect.fn("clientRuntime.connectRegistry.with
       return yield* new ManagedRelaySessionError({
         message: "Sign in to T3 Connect before using the Connect registry.",
       });
+    }
+    if (session.kind === "ws-connect" && session.registryOrigin !== relay.relayUrl) {
+      return yield* new ManagedRelaySessionError({ message: "The WS Connect relay changed." });
     }
     const requireCurrentSession = () =>
       registry.get(managedRelaySessionAtom) === session
