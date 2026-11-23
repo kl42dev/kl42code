@@ -21,6 +21,7 @@ import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 
 import * as Sqlite from "../persistence/Sqlite.ts";
+import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as EventSink from "./EventSink.ts";
 import * as EventStore from "./EventStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -156,27 +157,7 @@ it.effect("scrubs direct-written provider session and error events while keeping
       status: "ready",
       cwd: "/tmp",
       model: "gpt-5",
-      capabilities: {
-        turns: {
-          supportsLiveSteering: false,
-          supportsNativeCompaction: false,
-          supportsNativeGoals: false,
-          exposesNativeTurnId: false,
-        },
-        threads: {
-          supportsNativeFork: false,
-          supportsNativeRollback: false,
-          supportsResumeAfterRestart: false,
-          canForkWhileSourceRunning: false,
-        },
-        approvals: {
-          supportsCommandApproval: false,
-          supportsFileChangeApproval: false,
-          supportsUserInput: false,
-        },
-        checkpointing: { providerCanRollbackConversation: false },
-        media: { supportsImageAttachments: false, supportsFileAttachments: false },
-      },
+      capabilities: CodexProviderCapabilitiesV2,
       extensionStatuses: [{ key: "ext:1", text: "Ext data:image/png;base64,U0lOS0VYVA==" }],
       createdAt: now,
       updatedAt: now,
@@ -276,15 +257,20 @@ it.effect("scrubs direct-written provider session and error events while keeping
     );
     assert.isTrue(storedJson.includes("VVNFUlBST1NF"));
 
-    const projection = yield* projections.getThreadRecords(threadId, [
-      "providerSessions",
-      "turnItems",
-    ]);
-    const projectedSession = projection.providerSessions.find((entry) => entry.id === session.id);
-    assert.equal(projectedSession?.lastError, "Err [image omitted]");
-    assert.deepEqual(projectedSession?.extensionStatuses, [
-      { key: "ext:1", text: "Ext [image omitted]" },
-    ]);
+    const storedEvents = Array.from(stored, (entry) => entry.event);
+    const storedSession = storedEvents.find((entry) => entry.type === "provider-session.updated");
+    assert.equal(
+      storedSession?.type === "provider-session.updated" ? storedSession.payload.lastError : null,
+      "Err [image omitted]",
+    );
+    assert.deepEqual(
+      storedSession?.type === "provider-session.updated"
+        ? storedSession.payload.extensionStatuses
+        : null,
+      [{ key: "ext:1", text: "Ext [image omitted]" }],
+    );
+
+    const projection = yield* projections.getThreadRecords(threadId, ["turnItems"]);
     const projectedError = projection.turnItems.find((entry) => entry.id === queuedError.id);
     assert.equal(
       projectedError?.type === "error" ? projectedError.failure.message : null,

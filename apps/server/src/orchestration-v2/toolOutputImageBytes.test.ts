@@ -22,6 +22,7 @@ import {
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
+import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import {
   stripProviderSessionImageBytes,
   stripUnservedProviderTurnItemImageBytes,
@@ -628,29 +629,7 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
       status: "ready",
       cwd: "/tmp",
       model: "m",
-      capabilities: {
-        turns: {
-          supportsLiveSteering: false,
-          supportsNativeCompaction: false,
-          supportsNativeGoals: false,
-          exposesNativeTurnId: false,
-        },
-        threads: {
-          supportsNativeFork: false,
-          supportsNativeRollback: false,
-          supportsResumeAfterRestart: false,
-          canForkWhileSourceRunning: false,
-        },
-        approvals: {
-          supportsCommandApproval: false,
-          supportsFileChangeApproval: false,
-          supportsUserInput: false,
-        },
-        checkpointing: {
-          providerCanRollbackConversation: false,
-        },
-        media: { supportsImageAttachments: false, supportsFileAttachments: false },
-      },
+      capabilities: CodexProviderCapabilitiesV2,
       extensionStatuses: [
         cleanStatus,
         { key: "ext:1", text: "Status data:image/png;base64,RVhUQ0FOQVJZ==" },

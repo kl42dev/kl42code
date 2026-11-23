@@ -80,6 +80,11 @@ import {
 } from "./wsRuntimeModeChange.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 import {
+  stripProviderFailureImageBytes,
+  stripProviderSessionImageBytes,
+  stripUnservedProviderTurnItemImageBytes,
+} from "./toolOutputImageBytes.ts";
+import {
   isRestartNoteContinuation,
   pendingRestartCancelledBackgroundWork,
   restartCancelledBackgroundWorkNote,
@@ -470,7 +475,7 @@ export const layer: Layer.Layer<
           ...input.item,
         };
         const eventPayloads = [
-          { type: "turn-item.updated", payload: item },
+          { type: "turn-item.updated", payload: stripUnservedProviderTurnItemImageBytes(item) },
           { type: "run.updated", payload: { ...run, status, ...started, completedAt: now } },
           {
             type: "run-attempt.updated",
@@ -1402,11 +1407,13 @@ export const layer: Layer.Layer<
               runId,
               errorTag: forked.failure._tag,
             });
-            nativeForkFailure = makeProviderFailure({
-              cause: forked.failure,
-              message: startFailureMessage(forked.failure),
-              class: "provider_error",
-            }).message;
+            nativeForkFailure = stripProviderFailureImageBytes(
+              makeProviderFailure({
+                cause: forked.failure,
+                message: startFailureMessage(forked.failure),
+                class: "provider_error",
+              }),
+            ).message;
             sourceProjection = {
               ...sourceProjection,
               ...(yield* projectionStore.getThreadRecords(nativeForkTransfer.sourceThreadId, [
@@ -1917,7 +1924,7 @@ export const layer: Layer.Layer<
           driver: session.driver,
           providerInstanceId: run.providerInstanceId,
           occurredAt: now,
-          payload: session.providerSession,
+          payload: stripProviderSessionImageBytes(session.providerSession),
         },
         {
           id: yield* idAllocator.allocate.event({ threadId: projection.thread.id }),

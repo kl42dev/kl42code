@@ -288,9 +288,22 @@ export function stripProviderFailureImageBytes(
 export function stripProviderSessionImageBytes(
   session: OrchestrationV2ProviderSession,
 ): OrchestrationV2ProviderSession {
-  if (session.lastError === null) return session;
-  const lastError = stripProviderMediaText(session.lastError);
-  return lastError === session.lastError ? session : { ...session, lastError };
+  const lastError = stripNullableText(session.lastError);
+  const extensionStatuses =
+    session.extensionStatuses === undefined
+      ? undefined
+      : stripArray(session.extensionStatuses, (entry) => {
+          const key = stripProviderMediaText(entry.key);
+          const text = stripProviderMediaText(entry.text);
+          return key === entry.key && text === entry.text ? entry : { ...entry, key, text };
+        });
+  return lastError === session.lastError && extensionStatuses === session.extensionStatuses
+    ? session
+    : {
+        ...session,
+        lastError,
+        ...(extensionStatuses === undefined ? {} : { extensionStatuses }),
+      };
 }
 
 export function stripRuntimeRequestImageBytes(
