@@ -793,4 +793,117 @@ describe("team host connections", () => {
       expect(oldHost.assertionBearers).toHaveLength(1);
     }),
   );
+
+  it.effect(
+    "fences an in-flight directory listing so a response arriving after a scoped refusal does not restore the refused team",
+    () =>
+      Effect.gen(function* () {
+        const teamA = "11111111-1111-4111-8111-111111111111";
+        const teamB = "22222222-2222-4222-8222-222222222222";
+        const multiDescriptor: ExecutionEnvironmentDescriptor = {
+          ...descriptor,
+          capabilities: { ...descriptor.capabilities, teamHostLinkApproval: 1 },
+        };
+        const betaListingStarted = yield* Deferred.make<void>();
+        const finishBetaListing = yield* Deferred.make<void>();
+        let holdNextBetaList = false;
+        let betaDenied = false;
+
+        const harness = yield* makeHarness({
+          descriptor: multiDescriptor,
+          capabilities: () => Effect.succeed({ teamsV1: true, teamHostLinksV1: true }),
+          listMyTeams: () =>
+            Effect.succeed([
+              { id: teamA, name: "Alpha", archivedAt: null, legacyDefault: true, role: "admin" },
+              { id: teamB, name: "Beta", archivedAt: null, legacyDefault: false, role: "member" },
+            ]),
+          listScoped: Effect.fn("TestTeamHosts.fencedListScoped")(function* ({ teamId }) {
+            if (teamId === teamB && holdNextBetaList) {
+              holdNextBetaList = false;
+              yield* Deferred.succeed(betaListingStarted, undefined);
+              yield* Deferred.await(finishBetaListing);
+            }
+            return {
+              teamId,
+              hosts: [
+                teamId === teamA
+                  ? {
+                      ...grant,
+                      approvalId: null,
+                      grantId: "grant-a",
+                      profile: "trusted-operator",
+                      permissions: OPERATOR,
+                    }
+                  : {
+                      ...grant,
+                      approvalId: "approval-b-1",
+                      grantId: "grant-b",
+                      profile: "viewer",
+                      permissions: VIEWER,
+                    },
+              ],
+            };
+          }),
+          issue: Effect.fn("TestTeamHosts.fencedIssue")(function* ({ teamId }) {
+            if (teamId === teamB && betaDenied) {
+              return yield* new ConnectionBlockedError({
+                reason: "unsupported",
+                detail: "Team B access ended.",
+                hop: "relay",
+                httpStatus: 404,
+              });
+            }
+            return {
+              assertion: Redacted.make(`assertion-${teamId}`),
+              leaseExpiresAtEpochMs: (yield* Clock.currentTimeMillis) + 90_000,
+            };
+          }),
+          exchange: Effect.fn("TestTeamHosts.fencedExchange")(function* (attempt, input) {
+            return {
+              token: Redacted.make(`token-${attempt}`),
+              permissions: Redacted.value(input.assertion).includes(teamA) ? OPERATOR : VIEWER,
+              expiresInSeconds: 90,
+              expiresAtEpochMs: (yield* Clock.currentTimeMillis) + 90_000,
+            };
+          }),
+        });
+
+        const initial = yield* harness.service.list;
+        const connA = yield* harness.service.connect(initial[0]!);
+        const connB = yield* harness.service.connect(initial[1]!);
+        yield* waitForState(connA, (s) => s.access !== null);
+        yield* waitForState(connB, (s) => s.access !== null);
+
+        // Start a refresh while Beta is still listed, and pause Beta's response.
+        holdNextBetaList = true;
+        const inFlightRefresh = yield* harness.service.list.pipe(Effect.forkChild);
+        yield* Deferred.await(betaListingStarted);
+
+        // Now Beta's renewal receives 404, closing Beta and removing it from the directory.
+        betaDenied = true;
+        yield* TestClock.adjust("30 seconds");
+        yield* waitForState(connB, (s) => s.closed);
+        expect(
+          Option.getOrThrow(yield* harness.service.directory.pipe(Stream.runHead)).map(
+            (t) => t.teamId,
+          ),
+        ).toEqual([teamA]);
+
+        // Release the earlier listing response for Beta; it must NOT restore Beta.
+        yield* Deferred.succeed(finishBetaListing, undefined);
+        const refreshTargets = yield* Fiber.join(inFlightRefresh);
+        expect(refreshTargets.map((t) => t.teamId)).toEqual([teamA]);
+        expect(
+          Option.getOrThrow(yield* harness.service.directory.pipe(Stream.runHead)).map(
+            (t) => t.teamId,
+          ),
+        ).toEqual([teamA]);
+        // Alpha stays live and usable.
+        expect((yield* connA.run(request)).authorization).toMatch(/^DPoP /u);
+
+        // A subsequent fresh listing started after the refusal can admit Beta again.
+        const freshTargets = yield* harness.service.list;
+        expect(freshTargets.map((t) => t.teamId)).toEqual([teamA, teamB]);
+      }),
+  );
 });

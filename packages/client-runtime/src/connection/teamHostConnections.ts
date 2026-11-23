@@ -93,6 +93,8 @@ interface Account {
   readonly closed: Deferred.Deferred<ConnectionBlockedError>;
   readonly listing: Semaphore.Semaphore;
   readonly hosts: Map<string, Host>;
+  generationSeq: number;
+  readonly scopeInvalidatedAt: Map<string, number>;
   teamId?: string;
 }
 
@@ -155,6 +157,7 @@ interface ListedHostEntry {
   readonly approvalId: string | null;
   readonly scoped: boolean;
   readonly multiTeam: boolean;
+  readonly startedSeq: number;
   readonly grant: TeamHostMemberGrant;
 }
 
@@ -265,6 +268,8 @@ const make = Effect.gen(function* () {
         closed: yield* Deferred.make<ConnectionBlockedError>(),
         listing: yield* Semaphore.make(1),
         hosts: new Map(),
+        generationSeq: 0,
+        scopeInvalidatedAt: new Map(),
       };
       account = owner;
       return owner;
@@ -333,14 +338,15 @@ const make = Effect.gen(function* () {
             yield* checkAccount(owner);
             const activeTeams = myTeams.filter((team) => team.archivedAt === null);
             const multiTeam = activeTeams.length > 1;
-            const perTeam = yield* Effect.forEach(activeTeams, (team) =>
-              listScoped({
+            const perTeam = yield* Effect.forEach(activeTeams, (team) => {
+              const startedSeq = owner.generationSeq;
+              return listScoped({
                 issuer: owner.issuer,
                 bearer,
                 teamId: team.id,
                 onUnauthorized,
               }).pipe(
-                Effect.map((result) => ({ team, result })),
+                Effect.map((result) => ({ team, result, startedSeq })),
                 Effect.catchIf(
                   (error) =>
                     error._tag === "ConnectionBlockedError" &&
@@ -348,12 +354,12 @@ const make = Effect.gen(function* () {
                     (error.reason === "permission" || error.httpStatus === 404),
                   () => Effect.succeed(null),
                 ),
-              ),
-            );
+              );
+            });
             const collected: Array<ListedHostEntry> = [];
             for (const item of perTeam) {
               if (item === null) continue;
-              const { team, result } = item;
+              const { team, result, startedSeq } = item;
               if (
                 result.teamId !== team.id ||
                 new Set(result.hosts.map((host) => host.enrollmentId)).size !==
@@ -374,12 +380,14 @@ const make = Effect.gen(function* () {
                   approvalId: host.approvalId,
                   scoped: true,
                   multiTeam,
+                  startedSeq,
                   grant: host,
                 });
               }
             }
             entries = collected;
           } else {
+            const startedSeq = owner.generationSeq;
             const result = yield* protocol.list({
               issuer: owner.issuer,
               bearer,
@@ -403,6 +411,7 @@ const make = Effect.gen(function* () {
               approvalId: null,
               scoped: false,
               multiTeam: false,
+              startedSeq,
               grant: host,
             }));
           }
@@ -419,7 +428,10 @@ const make = Effect.gen(function* () {
                 }
                 owner.teamId = legacyTeamId;
               }
-              const byKey = new Map(entries.map((entry) => [entry.key, entry]));
+              const activeEntries = entries.filter(
+                (entry) => (owner.scopeInvalidatedAt.get(entry.key) ?? 0) <= entry.startedSeq,
+              );
+              const byKey = new Map(activeEntries.map((entry) => [entry.key, entry]));
               for (const [key, host] of owner.hosts) {
                 const next = byKey.get(key);
                 if (next === undefined || !sameHostEntry(next, host)) {
@@ -427,7 +439,7 @@ const make = Effect.gen(function* () {
                   yield* closeHost(host, missingGrant());
                 }
               }
-              const targets = entries.map((entry) => {
+              const targets = activeEntries.map((entry) => {
                 const host = owner.hosts.get(entry.key) ?? {
                   key: entry.key,
                   account: owner,
@@ -520,6 +532,8 @@ const make = Effect.gen(function* () {
                     error.hop === "relay" &&
                     (error.reason === "permission" || error.httpStatus === 404)
                   ) {
+                    owner.generationSeq += 1;
+                    owner.scopeInvalidatedAt.set(host.key, owner.generationSeq);
                     owner.hosts.delete(host.key);
                     const listing = yield* SubscriptionRef.get(directory);
                     if (listing?.owner === owner) {
