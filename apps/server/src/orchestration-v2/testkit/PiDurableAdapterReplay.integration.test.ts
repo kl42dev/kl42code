@@ -231,17 +231,25 @@ it.live.skipIf(!hostSupported)("replays one managed coding turn through native a
       invalidate: () => Effect.void,
       label: () => Effect.succeed("Synthetic"),
     });
-    const lifecycle = Context.get(
-      yield* Layer.build(
-        PiDurableHostLifecycle.layer.pipe(Layer.provide(Layer.succeed(ProviderHost, host))),
-      ),
-      PiDurableHostLifecycle.PiDurableHostLifecycle,
-    );
     const staged = {
       entry: path.join(baseDir, "unused"),
       executable: path.join(baseDir, "unused"),
       runtime: home.input.runtime,
     };
+    const lifecycle = Context.get(
+      yield* Layer.build(
+        PiDurableHostLifecycle.layer.pipe(
+          Layer.provide([
+            Layer.succeed(ProviderHost, host),
+            Layer.succeed(PiDurableHostLifecycle.RuntimeAccess, {
+              stage: () => Promise.resolve(staged),
+              verifyRetained: () => Promise.resolve(),
+            }),
+          ]),
+        ),
+      ),
+      PiDurableHostLifecycle.PiDurableHostLifecycle,
+    );
     const name = "offline-text";
     const transcript = yield* readReplayFixtureTranscript(new URL(`${name}.jsonl`, workspace));
     const fixture = yield* materializeFixtureInput({
@@ -262,7 +270,6 @@ it.live.skipIf(!hostSupported)("replays one managed coding turn through native a
           planSelectionTransition: () => Effect.succeed(turnScopedSelectionTransition()),
           openSession: (input) =>
             makePiDurableCodingSessionRuntime(input, {
-              staged,
               enabled: true,
               projectRules: fixtureRules,
             }).pipe(

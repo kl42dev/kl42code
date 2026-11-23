@@ -1,0 +1,14 @@
+{
+  "node": "26.12.1",
+  "libraries": {
+    "@earendil-works/pi-durable": "1.6.0",
+    "@earendil-works/pi-ai": "1.6.0",
+    "@earendil-works/chord": "1.6.0",
+    "@silvia-odwyer/photon": "0.3.3"
+  },
+  "protocol": {
+    "management": 1,
+    "data": { "major": 1, "minor": 8 },
+    "storage": { "format": 2, "writer": "1.6.0" }
+  }
+}

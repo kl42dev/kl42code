@@ -508,7 +508,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
     }),
   );
 
-  it.effect("reports the desktop bootstrap as the source of endpoints it supplied", () =>
+  it.effect("uses the private desktop bootstrap for endpoints and provider resources", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const baseDir = yield* fs.makeTempDirectoryScoped({
@@ -516,6 +516,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
       });
       const fd = yield* openBootstrapFd(
         makeDesktopBootstrap({
+          providerResourcesDir: "/product/resources",
           otlpTracesUrl: "http://localhost:4318/v1/traces",
           otlpMetricsUrl: "http://localhost:4318/v1/metrics",
           otlpLogsUrl: "http://localhost:4318/v1/logs",
@@ -528,13 +529,18 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
       ).pipe(
         Effect.provide(
           Layer.mergeAll(
-            ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} })),
+            ConfigProvider.layer(
+              ConfigProvider.fromEnv({
+                env: { T3CODE_BUILD_PI_DURABLE_RUNTIME_DIR: "/untrusted" },
+              }),
+            ),
             NetService.layer,
           ),
         ),
       );
 
       expect(resolved).toMatchObject({
+        providerResourcesDir: "/product/resources",
         otlpTracesUrl: "http://localhost:4318/v1/traces",
         otlpTracesSource: "bootstrap",
         otlpMetricsSource: "bootstrap",

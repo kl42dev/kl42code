@@ -7,6 +7,7 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
@@ -16,6 +17,15 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import * as NetService from "@t3tools/shared/Net";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import {
+  RESOURCE_DIRECTORY,
+  runtimeTarget,
+} from "../packages/provider-pi-durable/runtime/format.ts";
+import {
+  assertCompiledPiDurablePin,
+  requirePiDurableRuntime,
+  smokePackagedPiDurableRuntime,
+} from "./pi-durable/build-input.ts";
 import { windowsSystemTar } from "./lib/windows-tar.ts";
 import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 
@@ -58,9 +68,10 @@ const runExecutable = Effect.fn("runExecutable")(function* (
   return { stdout, stderr, exitCode };
 });
 
-const smokeCliArchive = Effect.fn("smokeCliArchive")(function* (input: {
+export const smokeCliArchive = Effect.fn("smokeCliArchive")(function* (input: {
   readonly archive: string;
   readonly expectVersion: string;
+  readonly piDurableSha256: Option.Option<string>;
 }) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -98,6 +109,28 @@ const smokeCliArchive = Effect.fn("smokeCliArchive")(function* (input: {
   const contentDir = path.join(scratch, root);
   const executable = path.join(contentDir, platform === "win32" ? "t3.exe" : "t3");
   const bundledLibatomic = path.join(contentDir, "lib/libatomic.so.1");
+  const target = runtimeTarget(platform, yield* HostProcess.Architecture);
+  if (target !== undefined) {
+    const directory = path.join(contentDir, RESOURCE_DIRECTORY);
+    const bundled = yield* fs.exists(directory);
+    const digest = Option.getOrUndefined(input.piDurableSha256);
+    if (bundled || digest !== undefined || (yield* requirePiDurableRuntime)) {
+      if (!bundled) {
+        return yield* new CliArchiveSmokeError({
+          step: "checking the Pi Durable companion",
+          detail: `missing ${RESOURCE_DIRECTORY}`,
+        });
+      }
+      if (!digest) {
+        return yield* new CliArchiveSmokeError({
+          step: "checking the Pi Durable companion",
+          detail: "supply --pi-durable-sha256 from the product build",
+        });
+      }
+      yield* assertCompiledPiDurablePin([executable], digest);
+      yield* smokePackagedPiDurableRuntime({ directory, target, digest });
+    }
+  }
   for (const required of [
     executable,
     path.join(contentDir, "client/index.html"),
@@ -210,6 +243,10 @@ const command = Command.make(
   {
     archive: Flag.String("archive"),
     expectVersion: Flag.String("expect-version"),
+    piDurableSha256: Flag.String("pi-durable-sha256").pipe(
+      Flag.withDescription("Pi Durable manifest digest recorded by the product build."),
+      Flag.optional,
+    ),
   },
   (input) => smokeCliArchive(input).pipe(Effect.scoped),
 ).pipe(Command.withDescription("Extract a CLI archive and run its executable."));

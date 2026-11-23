@@ -9,6 +9,8 @@ import {
 } from "@t3tools/contracts/piDurableHost";
 import * as Schema from "effect/Schema";
 
+import { RuntimeUnavailableReason } from "../../runtime/unavailable.ts";
+
 export const V1_OFFER: PiDurableVersionOffer = {
   management: [1],
   data: [{ major: 1, minor: 0, features: [] }],
@@ -27,6 +29,7 @@ const HostErrorCode = Schema.Union([
     "unsupported-filesystem",
     "starting-or-busy",
     "launch-failed",
+    "runtime-unavailable",
     "independent-scope-unavailable",
   ]),
 ]);
@@ -36,6 +39,7 @@ export class HostError extends Schema.TaggedError<HostError, { readonly brand: u
   {
     code: HostErrorCode,
     libraryVersions: Schema.optionalKey(PiDurableStorageLibraryVersions),
+    runtimeUnavailableReason: Schema.optionalKey(RuntimeUnavailableReason),
   },
 ) {
   override get message(): string {

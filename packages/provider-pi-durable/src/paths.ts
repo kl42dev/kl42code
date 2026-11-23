@@ -63,6 +63,16 @@ function checkAncestor(path: string) {
   }
 }
 
+export function checkHostAncestors(path: string) {
+  let ancestor = path;
+  for (;;) {
+    checkAncestor(ancestor);
+    const parent = NodePath.dirname(ancestor);
+    if (parent === ancestor) return;
+    ancestor = parent;
+  }
+}
+
 // SQLite leases are restricted to ext, XFS, Btrfs, tmpfs, OverlayFS and ZFS on Linux.
 const linuxLocalFileSystems = new Set([
   0xef53, 0x58465342, 0x9123683e, 0x01021994, 0x794c7630, 0x2fc12fc1,
@@ -95,13 +105,7 @@ function canonicalRoots(input: HostRootPaths): HostRootPaths {
     throw new HostError({ code: "unsafe-path" });
   }
   const stateDir = NodePath.join(baseDir, relative);
-  let ancestor = NodePath.dirname(stateDir);
-  for (;;) {
-    checkAncestor(ancestor);
-    const parent = NodePath.dirname(ancestor);
-    if (parent === ancestor) break;
-    ancestor = parent;
-  }
+  checkHostAncestors(NodePath.dirname(stateDir));
   if (!checkPrivateDirectory(stateDir)) throw new HostError({ code: "unsafe-path" });
   requireLocal(stateDir);
   return { baseDir, stateDir };
@@ -212,25 +216,30 @@ export function ensureLeaseFile(path: string) {
 
 export function readPrivateFile(path: string, limit: number): Buffer | undefined {
   const { O_RDONLY, O_NONBLOCK, O_NOFOLLOW } = NodeFS.constants;
-  let fd;
-  try {
-    fd = NodeFS.openSync(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
-  } catch (cause) {
-    if (hasErrno(cause, "ENOENT")) return undefined;
-    if (hasErrno(cause, "ELOOP")) throw new HostError({ code: "unsafe-path" });
-    throw cause;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    let fd;
+    try {
+      fd = NodeFS.openSync(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
+    } catch (cause) {
+      if (hasErrno(cause, "ENOENT")) return undefined;
+      if (hasErrno(cause, "ELOOP")) throw new HostError({ code: "unsafe-path" });
+      throw cause;
+    }
+    try {
+      const stat = NodeFS.fstatSync(fd);
+      // Atomic replacement can unlink the opened inode while the new record is already visible.
+      if (stat.nlink === 0) continue;
+      assertPrivateFile(stat);
+      if (stat.size > limit) throw new HostError({ code: "frame-limit" });
+      const bytes = Buffer.allocUnsafe(limit + 1);
+      const size = NodeFS.readSync(fd, bytes);
+      if (size !== stat.size) throw new HostError({ code: "invalid-frame" });
+      return bytes.subarray(0, size);
+    } finally {
+      NodeFS.closeSync(fd);
+    }
   }
-  try {
-    const stat = NodeFS.fstatSync(fd);
-    assertPrivateFile(stat);
-    if (stat.size > limit) throw new HostError({ code: "frame-limit" });
-    const bytes = Buffer.allocUnsafe(limit + 1);
-    const size = NodeFS.readSync(fd, bytes);
-    if (size !== stat.size) throw new HostError({ code: "invalid-frame" });
-    return bytes.subarray(0, size);
-  } finally {
-    NodeFS.closeSync(fd);
-  }
+  return undefined;
 }
 
 export function writePrivateFile(path: string, data: string | Uint8Array): void {

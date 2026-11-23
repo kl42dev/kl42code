@@ -37,6 +37,7 @@ export interface HostLaunchHandle {
 }
 
 export type LaunchHost = (input: HostLaunchInput) => Promise<HostLaunchHandle>;
+type VerifyRetainedRuntime = (runtime: PiDurableRuntime) => Promise<void>;
 
 function discoverHost(paths: HostPaths) {
   try {
@@ -164,7 +165,7 @@ export function makeHostSupervisor(roots: HostRootPaths, instanceId: ProviderIns
   }
 
   async function attachExisting(
-    pin: PiDurableRuntimePin,
+    pin: PiDurableRuntimePin | VerifyRetainedRuntime,
     offer = V1_OFFER,
     expectedEpoch?: string,
     mode: "current" | "existing-work" = "existing-work",
@@ -174,7 +175,18 @@ export function makeHostSupervisor(roots: HostRootPaths, instanceId: ProviderIns
     if (record === undefined || (expectedEpoch !== undefined && record.epoch !== expectedEpoch))
       return undefined;
     const client = await connectHost(paths, record, offer);
-    return attach(client, record, pin, mode);
+    if (typeof pin !== "function") return attach(client, record, pin, mode);
+    try {
+      if (client.agreement.data.state !== "compatible") {
+        throw new HostError({ code: "incompatible-data" });
+      }
+      const status = await client.status();
+      await pin(status.runtime);
+      return await attach(client, record, status.runtime.pin, mode);
+    } catch (cause) {
+      client.close();
+      throw cause;
+    }
   }
 
   async function startOrAttach(
@@ -184,6 +196,7 @@ export function makeHostSupervisor(roots: HostRootPaths, instanceId: ProviderIns
       readonly offer?: PiDurableVersionOffer;
       readonly requireIdle?: boolean;
       readonly ownedEpoch?: string;
+      readonly verifyRetainedRuntime?: VerifyRetainedRuntime;
     },
     launch: LaunchHost,
   ) {
@@ -243,6 +256,7 @@ export function makeHostSupervisor(roots: HostRootPaths, instanceId: ProviderIns
           if (state.phase === "stopping" || state.phase === "stop-stalled") {
             throw new HostError({ code: "stopping" });
           }
+          await input.verifyRetainedRuntime?.(state.runtime);
           await sendStop(client, previous.epoch, "idle-replacement");
         } finally {
           client.close();

@@ -36,9 +36,6 @@ export const makePiDurableCodingSessionRuntime = Effect.fn("PiDurableCoding.open
   function* (
     input: ProviderAdapter.ProviderAdapterV2OpenSessionInput,
     options: {
-      readonly staged: Parameters<
-        PiDurableHostLifecycle.PiDurableHostLifecycle["Service"]["connectNative"]
-      >[0]["staged"];
       readonly enabled: boolean;
       readonly projectRules?: string;
     },
@@ -73,7 +70,6 @@ export const makePiDurableCodingSessionRuntime = Effect.fn("PiDurableCoding.open
         lifecycle.connectNative({
           instanceId,
           enabled: options.enabled,
-          staged: options.staged,
           ...(expectedEpoch === undefined ? {} : { expectedEpoch }),
         }),
       resolveModel,
