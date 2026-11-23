@@ -134,6 +134,7 @@ function makeState(overrides: Partial<ConnectRegistryState> = {}): ConnectRegist
     teamAvailable: true,
     teamScopes: true,
     teams: [alphaTeam, betaTeam],
+    teamsStatus: "ready",
     activeTeam: null,
     canManage: true,
     availability: {
@@ -373,5 +374,29 @@ describe("Mobile ConnectRegistry team picker and settings", () => {
       ),
     );
     expect(container.textContent).toContain("You are a member of Beta.");
+  });
+
+  it("shows a plain retry line when loading teams fails", () => {
+    const onRetryTeams = vi.fn();
+    act(() =>
+      root.render(
+        <RegistryContext.Provider value={registry}>
+          <RegistrySpacePicker
+            state={makeState({
+              teamAvailable: false,
+              teams: [],
+              teamsStatus: "error",
+            })}
+            onSelect={vi.fn()}
+            onRetryTeams={onRetryTeams}
+          />
+        </RegistryContext.Provider>,
+      ),
+    );
+    expect(container.textContent).toContain("Could not load your teams");
+    const retryButton = captured.buttons.get("Retry teams");
+    expect(retryButton).toBeDefined();
+    act(() => retryButton?.onPress());
+    expect(onRetryTeams).toHaveBeenCalledOnce();
   });
 });

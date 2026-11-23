@@ -55,6 +55,7 @@ export function RegistryPublish(props: {
       <RegistrySpacePicker
         state={state}
         onSelect={(space) => void workflow.selectSpace(scopeVersion, space, PUBLISH_LISTS)}
+        onRetryTeams={() => void workflow.retryTeams(scopeVersion)}
       />
       {ready ? (
         <Button

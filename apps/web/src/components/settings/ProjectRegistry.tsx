@@ -76,6 +76,7 @@ function ProjectRegistryForm(
       <RegistrySpacePicker
         state={state}
         onSelect={(nextSpace) => void workflow.selectSpace(scopeVersion, nextSpace)}
+        onRetryTeams={() => void workflow.retryTeams(scopeVersion)}
       />
       <RegistryManagementNotice state={state} />
       <RegistryRemovalConfirm state={state} workflow={workflow} />

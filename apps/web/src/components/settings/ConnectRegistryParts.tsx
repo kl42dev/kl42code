@@ -157,11 +157,34 @@ export function useTeamAdminReason() {
 export function RegistrySpacePicker(props: {
   readonly state: ConnectRegistryState;
   readonly onSelect: (space: ConnectRegistryScope) => void;
+  readonly onRetryTeams?: () => void;
 }) {
   const gt = useGT();
   const spaceLabel = useRegistrySpaceLabel();
   const spaceLocked = useAtomValue(registrySpaceLockedAtom);
-  if (!props.state.teamAvailable) return null;
+  const teamsFailed = props.state.teamsStatus === "error";
+  const teamsLoading = props.state.teamsStatus === "loading";
+  if (!props.state.teamAvailable && !teamsFailed) return null;
+
+  const teamsRetryNotice = teamsFailed ? (
+    <div className="flex flex-wrap items-center gap-2">
+      <p className="text-xs text-muted-foreground">{gt("Could not load your teams")}</p>
+      {props.onRetryTeams ? (
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={spaceLocked || teamsLoading}
+          onClick={props.onRetryTeams}
+        >
+          {gt("Retry teams")}
+        </Button>
+      ) : null}
+    </div>
+  ) : null;
+
+  if (!props.state.teamAvailable) {
+    return teamsRetryNotice;
+  }
 
   if (!props.state.teamScopes || props.state.teams.length <= 1) {
     const onlyTeam = props.state.teams[0];
@@ -173,17 +196,20 @@ export function RegistrySpacePicker(props: {
         ? onlyTeam.name
         : gt("Team Library");
     return (
-      <ToggleGroup
-        aria-label={gt("Library space")}
-        disabled={spaceLocked}
-        value={[props.state.space]}
-        onValueChange={([space]) => {
-          if (space === "private" || space === teamValue) props.onSelect(space);
-        }}
-      >
-        <Toggle value="private">{gt("Private Library")}</Toggle>
-        <Toggle value={teamValue}>{teamOptionLabel}</Toggle>
-      </ToggleGroup>
+      <div className="min-w-0 space-y-2">
+        <ToggleGroup
+          aria-label={gt("Library space")}
+          disabled={spaceLocked}
+          value={[props.state.space]}
+          onValueChange={([space]) => {
+            if (space === "private" || space === teamValue) props.onSelect(space);
+          }}
+        >
+          <Toggle value="private">{gt("Private Library")}</Toggle>
+          <Toggle value={teamValue}>{teamOptionLabel}</Toggle>
+        </ToggleGroup>
+        {teamsRetryNotice}
+      </div>
     );
   }
 
@@ -196,29 +222,32 @@ export function RegistrySpacePicker(props: {
     : spaceLabel(props.state);
 
   return (
-    <div className="w-full sm:w-72">
-      <Select<ConnectRegistryScope>
-        disabled={spaceLocked}
-        value={props.state.space}
-        onValueChange={(value) => {
-          if (value) props.onSelect(value);
-        }}
-      >
-        <SelectTrigger aria-label={gt("Library space")}>
-          <SelectValue>{selectedDisplay}</SelectValue>
-        </SelectTrigger>
-        <SelectPopup>
-          <SelectItem value="private">{gt("Private Library")}</SelectItem>
-          {props.state.teams.map((team) => {
-            const value = connectRegistryTeamScope(team.id);
-            return (
-              <SelectItem key={team.id} value={value}>
-                {formatTeamOption(team)}
-              </SelectItem>
-            );
-          })}
-        </SelectPopup>
-      </Select>
+    <div className="min-w-0 space-y-2">
+      <div className="w-full sm:w-72">
+        <Select<ConnectRegistryScope>
+          disabled={spaceLocked}
+          value={props.state.space}
+          onValueChange={(value) => {
+            if (value) props.onSelect(value);
+          }}
+        >
+          <SelectTrigger aria-label={gt("Library space")}>
+            <SelectValue>{selectedDisplay}</SelectValue>
+          </SelectTrigger>
+          <SelectPopup>
+            <SelectItem value="private">{gt("Private Library")}</SelectItem>
+            {props.state.teams.map((team) => {
+              const value = connectRegistryTeamScope(team.id);
+              return (
+                <SelectItem key={team.id} value={value}>
+                  {formatTeamOption(team)}
+                </SelectItem>
+              );
+            })}
+          </SelectPopup>
+        </Select>
+      </div>
+      {teamsRetryNotice}
     </div>
   );
 }

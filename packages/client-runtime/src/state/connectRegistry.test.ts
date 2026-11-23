@@ -2282,6 +2282,129 @@ describe("createConnectRegistryWorkflow", () => {
   );
 
   it.effect(
+    "keeps Private Library working when GET /v1/ws-connect/teams fails (503 or 403), supports team retry, and still revokes on 401",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const alphaTeam: WsConnectMyTeam = {
+            id: "11111111-1111-4111-8111-111111111111",
+            name: "Alpha",
+            archivedAt: null,
+            legacyDefault: false,
+            role: "admin",
+          };
+          let teamsMode: "503" | "403" | "200" | "401" = "503";
+          let unauthorizedTokens: Array<string> = [];
+
+          const { workflow, signIn, requests, registry } = yield* harness({
+            "GET /v1/registry": () =>
+              json(200, { ...capabilities, teamScopes: true, publisherAttribution: true }),
+            [`GET ${WS_CONNECT_TEAM_PATHS.teams}`]: () => {
+              if (teamsMode === "503") return new Response(null, { status: 503 });
+              if (teamsMode === "403") return new Response(null, { status: 403 });
+              if (teamsMode === "401") {
+                return json(401, {
+                  _tag: "RelayAuthInvalidError",
+                  code: "auth_invalid",
+                  reason: "invalid_bearer",
+                  traceId: "t-teams-401",
+                });
+              }
+              return json(200, { teams: [alphaTeam] });
+            },
+            "GET /v1/registry/packages": () =>
+              json(200, {
+                packages: [{ packageId, revisionCount: 1, latestPublishedAt: summary.publishedAt }],
+                nextCursor: null,
+              }),
+            "GET /v1/registry/projects": () =>
+              json(200, { projects: [project(1, { name: "private" })], nextCursor: null }),
+          });
+
+          // 1. 503 on teams keeps Private ready, loads lists, and allows publish review.
+          signIn("account-1");
+          yield* Effect.promise(() => workflow.ensureLoaded(workflow.getSnapshot().scopeVersion));
+          expect(workflow.getSnapshot()).toMatchObject({
+            space: "private",
+            availability: { status: "ready" },
+            error: null,
+            refreshError: null,
+            teams: [],
+            teamsStatus: "error",
+            packages: { items: [{ packageId }] },
+            projects: { items: [project(1, { name: "private" })] },
+          });
+
+          yield* Effect.promise(() =>
+            workflow.previewPublish(workflow.getSnapshot().scopeVersion, {
+              environmentId: source,
+              packageId,
+              revisionId,
+            }),
+          );
+          expect(workflow.getSnapshot().publish).not.toBeNull();
+          workflow.cancelPublish(workflow.getSnapshot().scopeVersion);
+
+          // 2. 403 on teams retry is NOT a Library space refusal; Private stays ready with no space-forbidden error.
+          teamsMode = "403";
+          const beforeRetry = requests.length;
+          yield* Effect.promise(() => workflow.retryTeams(workflow.getSnapshot().scopeVersion));
+          expect(workflow.getSnapshot()).toMatchObject({
+            space: "private",
+            availability: { status: "ready" },
+            error: null,
+            refreshError: null,
+            teams: [],
+            teamsStatus: "error",
+            projects: { items: [project(1, { name: "private" })] },
+          });
+          // Retry only hits teams, not Private lists.
+          expect(requests.slice(beforeRetry).map((r) => r.route)).toEqual([
+            `GET ${WS_CONNECT_TEAM_PATHS.teams}`,
+          ]);
+
+          // 3. Successful retry populates teams without refetching Private lists.
+          teamsMode = "200";
+          const beforeRecovery = requests.length;
+          yield* Effect.promise(() => workflow.retryTeams(workflow.getSnapshot().scopeVersion));
+          expect(workflow.getSnapshot()).toMatchObject({
+            space: "private",
+            availability: { status: "ready" },
+            error: null,
+            teamAvailable: true,
+            teams: [alphaTeam],
+            teamsStatus: "ready",
+          });
+          expect(requests.slice(beforeRecovery).map((r) => r.route)).toEqual([
+            `GET ${WS_CONNECT_TEAM_PATHS.teams}`,
+          ]);
+
+          // 4. 401 from teams route ends the session (calls onUnauthorized and clears state).
+          registry.set(managedRelaySessionAtom, {
+            kind: "ws-connect",
+            accountId: "account-2",
+            registryOrigin: "https://relay.test",
+            registryRole: "member",
+            registryLifetime: Symbol("session-401"),
+            readAccessToken: () => Effect.succeed("tok-401"),
+            onUnauthorized: (token) => {
+              unauthorizedTokens.push(token);
+              registry.set(managedRelaySessionAtom, null);
+            },
+          });
+          teamsMode = "401";
+          yield* Effect.promise(() => workflow.ensureLoaded(workflow.getSnapshot().scopeVersion));
+          expect(unauthorizedTokens).toEqual(["tok-401"]);
+          expect(workflow.getSnapshot()).toMatchObject({
+            availability: { status: "signed-out" },
+            teams: [],
+            projects: null,
+          });
+        }),
+      ),
+  );
+
+  it.effect(
     "clears the view and returns to Private when the selected team disappears from GET /v1/ws-connect/teams",
     () =>
       Effect.scoped(

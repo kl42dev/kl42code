@@ -5457,6 +5457,8 @@
   "7244886f22266d63": "unknown",
   "f24f9c8ad5deb04b": "You are a member of {team}. Only team administrators can change projects and placements or remove published revisions.",
   "1cb6ac84e79dd604": "只有团队管理员可以修改注册表中的项目和部署位置，或删除已发布的修订版本。",
+  "7c782ef6383c464b": "Could not load your teams",
+  "216d31ad60070342": "Retry teams",
   "830259628a961e14": "库空间",
   "42238a9e7814267b": "{team} · Team admin",
   "5810f487145513d4": "{team} · Member",

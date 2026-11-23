@@ -160,11 +160,32 @@ export function useTeamAdminReason() {
 export function RegistrySpacePicker(props: {
   readonly state: ConnectRegistryState;
   readonly onSelect: (space: ConnectRegistryScope) => void;
+  readonly onRetryTeams?: () => void;
 }) {
   const gt = useGT();
   const spaceLabel = useRegistrySpaceLabel();
   const spaceLocked = useAtomValue(registrySpaceLockedAtom);
-  if (!props.state.teamAvailable) return null;
+  const teamsFailed = props.state.teamsStatus === "error";
+  const teamsLoading = props.state.teamsStatus === "loading";
+  if (!props.state.teamAvailable && !teamsFailed) return null;
+
+  const teamsRetryNotice = teamsFailed ? (
+    <View className="gap-2">
+      <Text className="text-xs text-foreground-muted">{gt("Could not load your teams")}</Text>
+      {props.onRetryTeams ? (
+        <Button
+          tone="secondary"
+          disabled={spaceLocked || teamsLoading}
+          onPress={props.onRetryTeams}
+          label={gt("Retry teams")}
+        />
+      ) : null}
+    </View>
+  ) : null;
+
+  if (!props.state.teamAvailable) {
+    return teamsRetryNotice;
+  }
 
   if (!props.state.teamScopes || props.state.teams.length <= 1) {
     const onlyTeam = props.state.teams[0];
@@ -193,6 +214,7 @@ export function RegistrySpacePicker(props: {
             onSelect={props.onSelect}
           />
         </View>
+        {teamsRetryNotice}
       </View>
     );
   }
@@ -246,6 +268,7 @@ export function RegistrySpacePicker(props: {
           </Pressable>
         </Menu>
       </View>
+      {teamsRetryNotice}
     </View>
   );
 }

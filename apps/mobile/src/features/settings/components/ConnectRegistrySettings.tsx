@@ -61,6 +61,7 @@ function TranslatedConnectRegistrySettings() {
         <RegistrySpacePicker
           state={state}
           onSelect={(space) => void workflow.selectSpace(scopeVersion, space)}
+          onRetryTeams={() => void workflow.retryTeams(scopeVersion)}
         />
         <RegistryManagementNotice state={state} />
         <RegistryRemovalConfirm state={state} workflow={workflow} />

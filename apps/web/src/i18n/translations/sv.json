@@ -8207,6 +8207,8 @@
   "7244886f22266d63": "unknown",
   "f24f9c8ad5deb04b": "You are a member of {team}. Only team administrators can change projects and placements or remove published revisions.",
   "1cb6ac84e79dd604": "Bara teamadministratörer kan ändra registerprojekt och placeringar eller ta bort publicerade revisioner.",
+  "7c782ef6383c464b": "Could not load your teams",
+  "216d31ad60070342": "Retry teams",
   "830259628a961e14": "Biblioteksutrymme",
   "42238a9e7814267b": "{team} · Team admin",
   "5810f487145513d4": "{team} · Member",
