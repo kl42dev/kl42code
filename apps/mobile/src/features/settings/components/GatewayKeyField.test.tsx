@@ -48,6 +48,7 @@ function transition(state: AppStateStatus) {
 it.each(["inactive", "background"] as const)(
   "covers and empties a key when the app becomes %s",
   async (state) => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
     fixture.state = "active";
     fixture.listeners.clear();
     const onSubmit = vi.fn();
@@ -78,6 +79,7 @@ it.each(["inactive", "background"] as const)(
       expect(onSubmit).not.toHaveBeenCalled();
     } finally {
       await act(() => root.unmount());
+      vi.unstubAllGlobals();
     }
     expect(fixture.listeners.size).toBe(0);
   },
