@@ -211,6 +211,17 @@ export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
                 guard,
               ),
             };
+          case "stage-tool-image":
+            return {
+              method: command.method,
+              attachment: await sessions.stageToolImage(
+                command.body.binding,
+                command.body.entryId,
+                command.body.imageIndex,
+                command.body.attachmentId,
+                guard,
+              ),
+            };
           case "subscribe": {
             const { binding, subscriptionId, cursor } = command.body;
             if (subscriptions.has(subscriptionId) || subscriptions.size >= MAX_SUBSCRIPTIONS) {

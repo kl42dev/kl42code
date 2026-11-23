@@ -1,5 +1,10 @@
 import * as Schema from "effect/Schema";
 
+import {
+  ChatAttachmentId,
+  ChatImageAttachment,
+  PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
+} from "./chatAttachment.ts";
 import { ProviderInstanceId } from "./providerInstance.ts";
 import { ProviderInteractionMode, RuntimeMode } from "./providerPolicy.ts";
 
@@ -112,10 +117,26 @@ export const PiDurableDeliveryIdentity = Schema.Struct({
 });
 export type PiDurableDeliveryIdentity = typeof PiDurableDeliveryIdentity.Type;
 
+export const PiDurableImageAttachment = Schema.Struct({
+  id: ChatAttachmentId,
+  fileName: Schema.String.check(
+    Schema.isPattern(/^[a-zA-Z0-9_-]+\.[a-zA-Z0-9]{1,10}$/),
+    Schema.isMaxLength(255),
+  ),
+  mimeType: Schema.String.check(Schema.isMaxLength(100)),
+  sizeBytes: Count,
+});
+export type PiDurableImageAttachment = typeof PiDurableImageAttachment.Type;
+
 export const PiDurableInput = Schema.Struct({
   mode: Schema.Literals(["start", "steer"]),
   identity: PiDurableDeliveryIdentity,
   text: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(16_384)),
+  attachments: Schema.optionalKey(
+    Schema.Array(PiDurableImageAttachment).check(
+      Schema.isMaxLength(PROVIDER_SEND_TURN_MAX_ATTACHMENTS),
+    ),
+  ),
 });
 export type PiDurableInput = typeof PiDurableInput.Type;
 
@@ -142,7 +163,12 @@ const EntryBlock = Schema.Union([
     name: shortText(128),
     arguments: Schema.optionalKey(shortText(4096)),
   }),
-  Schema.Struct({ type: Schema.Literal("image"), mimeType: shortText(64) }),
+  Schema.Struct({
+    type: Schema.Literal("image"),
+    mimeType: shortText(64),
+    attachmentId: Schema.optionalKey(ChatAttachmentId),
+    imageIndex: Schema.optionalKey(Count),
+  }),
 ]);
 export const PiDurableHistoryEntry = Schema.Struct({
   id: Positive,
@@ -439,6 +465,12 @@ export const PiDurableSessionCommand = Schema.Union([
     scope: Schema.optionalKey(Schema.Literals(["conversation", "storage"])),
   }),
   command("history", { ...bindingField, query: PiDurableHistoryQuery }),
+  command("stage-tool-image", {
+    ...bindingField,
+    entryId: Positive,
+    imageIndex: Count,
+    attachmentId: ChatAttachmentId,
+  }),
   command("subscribe", {
     ...bindingField,
     subscriptionId: Id,
@@ -474,6 +506,7 @@ const SessionResult = Schema.Union([
   result("inspect", { inspection: InstanceInspection }),
   result("usage", { usage: PiDurableUsage }),
   result("history", { page: PiDurableHistoryPage }),
+  result("stage-tool-image", { attachment: ChatImageAttachment }),
   result("subscribe", { status: Schema.Literal("resync-required") }),
   result("subscribe", { status: Schema.Literal("replay"), ...barrier }),
   result("subscribe", {
@@ -541,6 +574,10 @@ export const PiDurableProtocolErrorCode = Schema.Literals([
   "model-config-busy",
   "stale-model-config",
   "unsupported-runtime-mode",
+  "attachment-missing",
+  "attachment-unsupported",
+  "attachment-too-large",
+  "image-runtime-unavailable",
   "session-failed",
 ]);
 export type PiDurableProtocolErrorCode = typeof PiDurableProtocolErrorCode.Type;

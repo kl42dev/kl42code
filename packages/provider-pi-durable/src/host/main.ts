@@ -382,7 +382,9 @@ async function runEntry() {
     process.stdout.write(`${JSON.stringify(models)}\n`);
   } else {
     const input = decodeFrame(LaunchInput, JSON.parse(process.argv[2] ?? ""));
-    const host = await serveHost(input, { native: await makeManagedRuntime() });
+    const host = await serveHost(input, {
+      native: await makeManagedRuntime({ stateDir: input.paths.stateDir }),
+    });
     process.once("SIGTERM", host.stop);
     process.once("SIGINT", host.stop);
     await host.finished;

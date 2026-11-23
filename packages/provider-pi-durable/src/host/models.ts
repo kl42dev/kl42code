@@ -9,6 +9,7 @@ import type {
 
 import { HostError } from "../protocol/management.ts";
 import { makeCodingExecution } from "./codingTools.ts";
+import { makeImageRuntime } from "./images.ts";
 import { importFromPin } from "./pinnedPackage.ts";
 import type { NativeRuntime } from "./sessions.ts";
 
@@ -174,8 +175,12 @@ export async function describeModels(config: PiDurableModelConfig) {
 }
 
 export async function makeManagedRuntime({
+  stateDir,
   loopbackTestOrigin,
-}: { loopbackTestOrigin?: string } = {}) {
+}: {
+  stateDir: string;
+  loopbackTestOrigin?: string;
+}) {
   const testOrigin = loopbackTestOrigin === undefined ? undefined : new URL(loopbackTestOrigin);
   if (
     testOrigin !== undefined &&
@@ -185,12 +190,13 @@ export async function makeManagedRuntime({
   ) {
     throw new Error("Expected the synthetic loopback origin");
   }
+  const images = makeImageRuntime(stateDir);
   const [empty, { BACKGROUND_CONTEXT }, execution] = await Promise.all([
     loadRegistry(),
     importFromPin("@earendil-works/chord", "dist/context/index.js") as Promise<{
       BACKGROUND_CONTEXT: NativeRuntime["context"];
     }>,
-    makeCodingExecution(),
+    makeCodingExecution(images.processor),
   ]);
   const salt = NodeCrypto.randomBytes(32);
   let current:
@@ -275,6 +281,7 @@ export async function makeManagedRuntime({
     context: BACKGROUND_CONTEXT,
     configuration,
     execution,
+    images,
     options: {
       models: () => current?.registry.models ?? empty.models,
       registry: createRegistry(),

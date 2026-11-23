@@ -7,6 +7,7 @@ import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import { vi } from "vite-plus/test";
 
+import { hostSupported } from "../paths.ts";
 import { V1_OFFER } from "../protocol/management.ts";
 import {
   fixtureInput,
@@ -28,7 +29,7 @@ function quote(value: string) {
   return "'" + value.replaceAll("'", "'\\''") + "'";
 }
 
-it.live(
+it.live.skipIf(!hostSupported)(
   "enforces Full access, scrubs the tool environment and cancels owned descendants on restriction",
   () =>
     Effect.promise(async () => {

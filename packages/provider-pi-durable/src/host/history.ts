@@ -71,9 +71,10 @@ export function historyEntry(
   if (kind === undefined) return undefined;
 
   const message = entry.model?.[0];
-  const identity = nativeInput
-    ? Option.getOrUndefined(decodeStoredAdmission(entry.data))?.identity
+  const admission = nativeInput
+    ? Option.getOrUndefined(decodeStoredAdmission(entry.data))
     : undefined;
+  const identity = admission?.identity;
   const blocks: Block[] = [];
   const row = {
     id: entry.id,
@@ -112,7 +113,8 @@ export function historyEntry(
     return value.slice(0, limit);
   }
 
-  for (const block of modelBlocks(message)) {
+  let attachmentIndex = 0;
+  for (const [imageIndex, block] of modelBlocks(message).entries()) {
     let shown: Block | undefined;
     switch (block.type) {
       case "text":
@@ -129,9 +131,16 @@ export function historyEntry(
           ...(search ? {} : { arguments: clip(JSON.stringify(block.arguments), 1024) }),
         };
         break;
-      case "image":
-        shown = { type: "image", mimeType: clip(block.mimeType, 64) };
+      case "image": {
+        const attachmentId = admission?.attachments?.[attachmentIndex++];
+        shown = {
+          type: "image",
+          mimeType: clip(block.mimeType, 64),
+          ...(attachmentId === undefined ? {} : { attachmentId }),
+          ...(kind === "tool-result" && imageIndex < 16 ? { imageIndex } : {}),
+        };
         break;
+      }
     }
     if (shown === undefined) continue;
     const added = jsonBytes(shown) + 1;

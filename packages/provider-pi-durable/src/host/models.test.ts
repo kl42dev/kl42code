@@ -148,7 +148,10 @@ async function describeWithEntry(cwd: string, config: PiDurableModelConfig) {
 }
 
 async function openFixture(input: Parameters<typeof serveHost>[0], origin: string) {
-  const native = await makeManagedRuntime({ loopbackTestOrigin: origin });
+  const native = await makeManagedRuntime({
+    stateDir: input.paths.stateDir,
+    loopbackTestOrigin: origin,
+  });
   const host = await serveHost(input, { native });
   try {
     const p = resolveHostPaths(input.paths, input.instanceId);

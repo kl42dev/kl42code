@@ -12,6 +12,7 @@ import {
   createEditTool,
   createReadTool,
   createWriteTool,
+  type ImageProcessor,
 } from "@earendil-works/pi-durable/tools";
 import type {
   PiDurableExecution,
@@ -32,7 +33,7 @@ type History = (
 ) => Promise<PiDurableHistoryPage>;
 const historySearch = "history_search";
 
-export async function makeCodingExecution() {
+export async function makeCodingExecution(images?: ImageProcessor) {
   const ToolEnvironment = await loadToolEnvironment();
 
   return function forStorage(history: History, context: Context) {
@@ -60,7 +61,7 @@ export async function makeCodingExecution() {
     registry.install({
       name: "t3-coding-tools",
       tools: [
-        guardTool(createReadTool(), "safe"),
+        guardTool(createReadTool(images === undefined ? undefined : { images }), "safe"),
         guardTool(createEditTool(), "unsafe"),
         guardTool(createWriteTool(), "unsafe"),
         guardTool(

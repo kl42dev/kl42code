@@ -28,28 +28,27 @@ import { makePiDurableExecution, piDurableExecutionPolicy } from "./piDurableExe
 const decodeSettings = Schema.decodeUnknownOption(PiDurableSettings);
 const isApiKey = Schema.is(PiDurableApiKey);
 
-const requestHost = Effect.fn("PiDurableInstanceModelConfig.hostRequest")(function* (
-  controller: HostController,
-  command: PiDurableSessionCommand,
-) {
-  const reply = yield* Effect.tryPromise({
-    try: (signal) =>
-      controller.request(
-        {
-          kind: "session",
-          id: NodeCrypto.randomUUID(),
-          generation: controller.generation,
-          ...command,
-        },
-        signal,
-      ),
-    catch: (cause) => (isHostError(cause) ? cause : new HostError({ code: "session-failed" })),
-  });
-  if (reply.kind !== "session-reply" || reply.result.method !== command.method) {
-    return yield* new HostError({ code: "invalid-frame" });
-  }
-  return reply.result;
-});
+export const requestPiDurableHost = Effect.fn("PiDurableInstanceModelConfig.hostRequest")(
+  function* (controller: HostController, command: PiDurableSessionCommand) {
+    const reply = yield* Effect.tryPromise({
+      try: (signal) =>
+        controller.request(
+          {
+            kind: "session",
+            id: NodeCrypto.randomUUID(),
+            generation: controller.generation,
+            ...command,
+          },
+          signal,
+        ),
+      catch: (cause) => (isHostError(cause) ? cause : new HostError({ code: "session-failed" })),
+    });
+    if (reply.kind !== "session-reply" || reply.result.method !== command.method) {
+      return yield* new HostError({ code: "invalid-frame" });
+    }
+    return reply.result;
+  },
+);
 
 /** @public */
 export const updatePiDurableExecutionPolicy = Effect.fn(
@@ -59,7 +58,10 @@ export const updatePiDurableExecutionPolicy = Effect.fn(
   binding: PiDurableBinding,
   policy: PiDurableExecutionPolicy,
 ) {
-  yield* requestHost(controller, { method: "set-execution-policy", body: { binding, policy } });
+  yield* requestPiDurableHost(controller, {
+    method: "set-execution-policy",
+    body: { binding, policy },
+  });
 });
 
 /** @public */
@@ -124,7 +126,7 @@ export const withPiDurableModelConfig = Effect.fn("PiDurableInstanceModelConfig.
         threadId: input.threadId,
       });
       const config = yield* resolvePiDurableInstanceModelConfig(instance);
-      const result = yield* requestHost(controller, {
+      const result = yield* requestPiDurableHost(controller, {
         method: "set-model-config",
         body: { config },
       });
