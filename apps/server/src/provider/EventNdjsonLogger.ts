@@ -716,9 +716,13 @@ function replaceEmbeddedImageDataUrls(value: string): string | OmittedMediaMetad
   let replaced = value;
   const inlineSvg = INLINE_SVG_DATA_URL_START.exec(value);
   if (inlineSvg !== null) {
-    const close = value.toLowerCase().lastIndexOf("</svg>");
-    if (close < inlineSvg.index + inlineSvg[0].length) return OPAQUE_OMITTED_MEDIA;
-    const end = close + "</svg>".length;
+    let end = -1;
+    for (const close of value.matchAll(/<\/svg>/gi)) {
+      end = close.index + close[0].length;
+    }
+    if (end < inlineSvg.index + inlineSvg[0].length + "</svg>".length) {
+      return OPAQUE_OMITTED_MEDIA;
+    }
     const tail = value.slice(end);
     const bodyStart = inlineSvg.index + inlineSvg[0].indexOf(",") + 1;
     const metadata = makeOmittedMedia("image/svg+xml", end - bodyStart);
