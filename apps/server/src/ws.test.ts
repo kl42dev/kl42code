@@ -107,6 +107,8 @@ import {
   makeTeamRelay,
   TEAM_ENROLLMENT_ID,
   TEAM_HOST_ORIGIN,
+  TEAM_LINK_TEAM_ID,
+  TEAM_LINK_TEAM_NAME,
   TEAM_RELAY_ISSUER,
   FIXTURE_UPLOAD_URL,
 } from "./cloud/TeamHostAccess.testkit.ts";
@@ -1052,7 +1054,7 @@ it.live.each([
     }).pipe(Effect.scoped),
 );
 
-it.effect.each(["expiry", "unlink", "standalone session revoke"] as const)(
+it.effect.each(["expiry", "unlink", "standalone session revoke", "link detach"] as const)(
   "closes an idle team RPC socket on %s and denies other audiences",
   (end) =>
     Effect.gen(function* () {
@@ -1125,6 +1127,18 @@ it.effect.each(["expiry", "unlink", "standalone session revoke"] as const)(
         },
         adminScopes,
       );
+      if (end === "link detach") {
+        yield* teamAccess.approveLink(
+          {
+            challenge: Redacted.make(yield* relay.linkChallenge()),
+            enrollmentId: TEAM_ENROLLMENT_ID,
+            teamId: TEAM_LINK_TEAM_ID,
+            teamName: TEAM_LINK_TEAM_NAME,
+            profile: "viewer",
+          },
+          adminScopes,
+        );
+      }
       const key = makeDpopKey();
       const signed = (method: "GET" | "POST", url: string, token?: string) =>
         DateTime.now.pipe(
@@ -1149,16 +1163,19 @@ it.effect.each(["expiry", "unlink", "standalone session revoke"] as const)(
         ),
       );
       const authToken = yield* teamAccess.exchangeAssertion({
-        assertion: yield* relay.assertion(
-          "socket-grant",
-          key.thumbprint,
-          end === "expiry"
-            ? {
-                profile: "trusted-operator",
-                permissions: TEAM_HOST_PERMISSIONS["trusted-operator"],
-              }
-            : {},
-        ),
+        assertion:
+          end === "link detach"
+            ? yield* relay.scopedAssertion("socket-link-grant", key.thumbprint)
+            : yield* relay.assertion(
+                "socket-grant",
+                key.thumbprint,
+                end === "expiry"
+                  ? {
+                      profile: "trusted-operator",
+                      permissions: TEAM_HOST_PERMISSIONS["trusted-operator"],
+                    }
+                  : {},
+              ),
         request: yield* exchangeRequest,
         client: { deviceType: "desktop" },
       });
@@ -1232,6 +1249,7 @@ it.effect.each(["expiry", "unlink", "standalone session revoke"] as const)(
       );
       const config = decodeSocketExit(yield* rpc("config", WS_METHODS.serverGetConfig)).exit;
       assert.nestedPropertyVal(config, "value.environment.capabilities.teamHostAccess", 1);
+      assert.nestedPropertyVal(config, "value.environment.capabilities.teamHostLinkApproval", 1);
       assert.notNestedProperty(config, "value.directEndpoints");
       assert.notNestedProperty(config, "value.settings.providerInstances.codex.env");
       assert.equal(
@@ -1274,6 +1292,12 @@ it.effect.each(["expiry", "unlink", "standalone session revoke"] as const)(
           yield* TestClock.adjust("5 seconds");
           break;
         }
+        case "link detach":
+          yield* teamAccess.detachLink(
+            { enrollmentId: TEAM_ENROLLMENT_ID, teamId: TEAM_LINK_TEAM_ID },
+            adminScopes,
+          );
+          break;
       }
       yield* Effect.promise(() => closed);
       assert.equal((yield* sessions.verify(personal.token)).sessionId, personal.sessionId);
