@@ -6,6 +6,7 @@ import { PROVIDER_SEND_TURN_MAX_IMAGE_BYTES } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 
 import { hostSupported } from "../paths.ts";
+import { admissionFingerprint } from "../protocol/admissionFingerprint.ts";
 import { V1_OFFER } from "../protocol/management.ts";
 import {
   fixtureInput,
@@ -104,7 +105,14 @@ it.live.skipIf(!hostSupported)(
         await expect(submit()).rejects.toMatchObject({ code: "attachment-too-large" });
         expect(runtime.calls()).toBe(0);
         expect(
-          await sessions.lookupAdmission(binding, fixtureInput.identity.deliveryId),
+          await sessions.lookupAdmission(
+            binding,
+            fixtureInput.identity.deliveryId,
+            admissionFingerprint(home.input.instanceId, binding, {
+              ...fixtureInput,
+              attachments: [attachment],
+            }),
+          ),
         ).toBeUndefined();
 
         NodeFS.writeFileSync(stored, bytes);

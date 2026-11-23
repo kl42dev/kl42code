@@ -4,8 +4,9 @@ import type { PiDurableHostRecord } from "@t3tools/contracts/piDurableHost";
 import * as Effect from "effect/Effect";
 
 import { hostSupported, resolveHostPaths, type HostPaths } from "../paths.ts";
+import { admissionFingerprint } from "../protocol/admissionFingerprint.ts";
 import { V1_OFFER } from "../protocol/management.ts";
-import { NATIVE_SESSIONS_FEATURE } from "../protocol/session.ts";
+import { NATIVE_SESSION_OFFER } from "../protocol/session.ts";
 import { connectHost } from "../server/hostClient.ts";
 import {
   fixtureInput,
@@ -19,17 +20,13 @@ import { acquireHostOwnership } from "./ownership.ts";
 import { makeNativeSessions } from "./sessions.ts";
 
 const live = it.live.skipIf(!hostSupported);
-const offer = {
-  ...V1_OFFER,
-  data: [{ major: 1, minor: 1, features: [NATIVE_SESSIONS_FEATURE] }],
-};
 
 async function attach(
   paths: HostPaths,
   record: PiDurableHostRecord,
   mode: "current" | "existing-work" = "current",
 ) {
-  const client = await connectHost(paths, record, offer);
+  const client = await connectHost(paths, record, NATIVE_SESSION_OFFER);
   const close = async () => {
     client.close();
     await client.closed;
@@ -122,7 +119,11 @@ live("allows retry and explicit resume while an existing-work controller drains 
       await sessions.withSession(binding, ({ conversation, context }) =>
         conversation.waitForIdle(context),
       );
-      receipt = await sessions.lookupAdmission(binding, fixtureInput.identity.deliveryId);
+      receipt = await sessions.lookupAdmission(
+        binding,
+        fixtureInput.identity.deliveryId,
+        admissionFingerprint(home.input.instanceId, binding, fixtureInput),
+      );
       if (receipt === undefined) throw new Error("Expected the settled delivery receipt");
       await sessions.release(binding);
       await sessions.open(binding);

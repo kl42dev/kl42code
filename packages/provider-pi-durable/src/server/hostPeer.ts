@@ -9,7 +9,7 @@ import type {
 } from "@t3tools/contracts/piDurableHost";
 
 import { HostError } from "../protocol/management.ts";
-import { TURN_DELIVERY_FEATURE } from "../protocol/session.ts";
+import { ADMISSION_FINGERPRINTS_FEATURE, TURN_DELIVERY_FEATURE } from "../protocol/session.ts";
 import type { HostController } from "./hostSupervisor.ts";
 
 type SessionReply<M extends PiDurableSessionCommand["method"]> = Extract<
@@ -33,7 +33,11 @@ export interface PiDurablePeer {
 /** Multiplex logical sessions without interleaving the controller's correlated exchanges. */
 export function makePiDurableHostPeer(controller: HostController): PiDurablePeer {
   const { data } = controller.agreement;
-  if (data.state !== "compatible" || !data.version.features.includes(TURN_DELIVERY_FEATURE)) {
+  if (
+    data.state !== "compatible" ||
+    !data.version.features.includes(TURN_DELIVERY_FEATURE) ||
+    !data.version.features.includes(ADMISSION_FINGERPRINTS_FEATURE)
+  ) {
     controller.close();
     throw new HostError({ code: "incompatible-data" });
   }

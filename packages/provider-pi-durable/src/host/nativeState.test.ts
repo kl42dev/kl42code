@@ -5,7 +5,7 @@ import { vi } from "vite-plus/test";
 import { V1_OFFER } from "../protocol/management.ts";
 import { hostSupported, resolveHostPaths } from "../paths.ts";
 import { connectHost, type HostClient } from "../server/hostClient.ts";
-import type { PiDurableFeedFrame } from "../protocol/session.ts";
+import { NATIVE_SESSION_OFFER, type PiDurableFeedFrame } from "../protocol/session.ts";
 import {
   fixtureInput,
   fixtureStorageId,
@@ -20,7 +20,7 @@ import { acquireHostOwnership } from "./ownership.ts";
 import { makeNativeSessions } from "./sessions.ts";
 
 const live = it.live.skipIf(!hostSupported);
-const offer = { ...V1_OFFER, data: [{ major: 1, minor: 1, features: ["native-sessions"] }] };
+const offer = NATIVE_SESSION_OFFER;
 
 function capture(client: HostClient) {
   const frames: PiDurableFeedFrame[] = [];

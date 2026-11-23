@@ -15,6 +15,7 @@ import * as Effect from "effect/Effect";
 import { hostSupported, resolveHostPaths } from "../paths.ts";
 import { negotiateVersions } from "../protocol/management.ts";
 import {
+  ADMISSION_FINGERPRINTS_FEATURE,
   BOUND_STOP_ACK_FEATURE,
   NATIVE_SESSION_OFFER,
   PI_DURABLE_CODING_OFFER,
@@ -227,7 +228,7 @@ function stageFixtureInstructions(
 const instructionRevision = "65ec3842-90ca-4eea-9731-dff4d64a1b83";
 
 it.live.skipIf(!hostSupported)(
-  "refuses older native offers including coding v1.6 while retaining management v1",
+  "refuses older native offers including coding v1.7 while retaining management v1",
   () =>
     Effect.promise(async () => {
       using home = nativeHome();
@@ -238,8 +239,11 @@ it.live.skipIf(!hostSupported)(
       });
       try {
         const current = PI_DURABLE_CODING_OFFER.data[0]!;
-        expect(current.minor).toBe(7);
-        const priorFeatures = current.features.filter(
+        expect(current.minor).toBe(8);
+        const beforeFingerprintFeatures = current.features.filter(
+          (feature) => feature !== ADMISSION_FINGERPRINTS_FEATURE,
+        );
+        const priorFeatures = beforeFingerprintFeatures.filter(
           (feature) => feature !== BOUND_STOP_ACK_FEATURE,
         );
         const features = priorFeatures.filter((feature) => feature !== TURN_DELIVERY_FEATURE);
@@ -253,7 +257,24 @@ it.live.skipIf(!hostSupported)(
           data: [{ major: 1, minor: 6, features: priorFeatures }],
           requiredFeatures: priorFeatures,
         };
-        for (const oldOffer of [NATIVE_SESSION_OFFER, olderCoding, beforeBoundStop]) {
+        const beforeFingerprints = {
+          management: [1],
+          data: [{ major: 1, minor: 7, features: beforeFingerprintFeatures }],
+          requiredFeatures: beforeFingerprintFeatures,
+        };
+        const native12 = {
+          management: [1],
+          data: [
+            {
+              major: 1,
+              minor: 2,
+              features: NATIVE_SESSION_OFFER.data[0]!.features.filter(
+                (feature) => feature !== ADMISSION_FINGERPRINTS_FEATURE,
+              ),
+            },
+          ],
+        };
+        for (const oldOffer of [native12, olderCoding, beforeBoundStop, beforeFingerprints]) {
           expect(negotiateVersions(PI_DURABLE_CODING_OFFER, oldOffer)).toEqual({
             management: 1,
             data: { state: "incompatible", reason: "missing-required-feature" },

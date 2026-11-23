@@ -1,7 +1,6 @@
-// @effect-diagnostics nodeBuiltinImport:off -- storage and subscription IDs are generated locally.
+// @effect-diagnostics nodeBuiltinImport:off -- storage IDs, subscription IDs and admission digests are generated locally.
 import * as NodeCrypto from "node:crypto";
 import {
-  ChatAttachment,
   MessageId,
   RunId,
   RunAttemptId,
@@ -25,6 +24,7 @@ import {
   type PiDurableSessionResult,
 } from "@t3tools/contracts/piDurableHost";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
+import { stableStringify } from "@t3tools/shared/relaySigning";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -34,6 +34,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
 import type * as Core from "../../../provider-core/src/server/ProviderAdapter.ts";
+import { admissionFingerprint } from "../protocol/admissionFingerprint.ts";
 import { HostError, isHostError } from "../protocol/management.ts";
 import { MANAGEMENT_TIMEOUT_MS } from "../protocol/peer.ts";
 import type { PiDurablePeer } from "./hostPeer.ts";
@@ -149,6 +150,7 @@ type PendingTurn = {
   readonly input: PiDurableInput;
   readonly turn: Core.ProviderAdapterV2TurnInput;
   readonly compact: boolean;
+  readonly fingerprint: string;
   readonly settled: Deferred.Deferred<void>;
   readonly drained: Deferred.Deferred<void>;
   readonly admissionPolicy?: AdmissionPolicy;
@@ -224,7 +226,14 @@ interface RuntimeServices {
 }
 
 const validInput = Schema.is(PiDurableInput);
-const sameAttachments = Schema.toEquivalence(Schema.Array(ChatAttachment));
+
+function attachedMessageDigest({ text, attachments }: Core.ProviderAdapterV2TurnMessage) {
+  if (attachments.length === 0) return;
+  return NodeCrypto.createHash("sha256")
+    .update(stableStringify([text, attachments]))
+    .digest("hex");
+}
+
 const definiteRefusals = new Set<HostError["code"]>([
   "session-busy",
   "model-unavailable",
@@ -522,18 +531,26 @@ export const makePiDurableSessionRuntime = Object.assign(
       return new core.ProviderAdapterDeliveryUnknownError({ driver, providerThreadId: thread.id });
     }
 
-    const reconnect = Effect.fn("PiDurable.reconnect")(function* (feed: Feed) {
-      const peer = yield* services.peer(feed.peer.epoch);
-      if (peer.epoch !== feed.peer.epoch || peer.isClosed())
+    const reconnectBinding = Effect.fn("PiDurable.reconnectBinding")(function* (
+      binding: PiDurableBinding,
+      previous: PiDurablePeer,
+    ) {
+      const peer = yield* services.peer(previous.epoch);
+      if (peer.epoch !== previous.epoch || peer.isClosed())
         return yield* new HostError({ code: "unreachable" });
       const execution = current?.execution;
       yield* hostRequest(() =>
         peer.request({
           method: "open",
-          body: { binding: feed.binding, ...(execution === undefined ? {} : { execution }) },
+          body: { binding, ...(execution === undefined ? {} : { execution }) },
         }),
       );
-      if (current?.peer === feed.peer) current = { ...current, peer };
+      if (current?.peer === previous) current = { ...current, peer };
+      return peer;
+    });
+
+    const reconnect = Effect.fn("PiDurable.reconnect")(function* (feed: Feed) {
+      const peer = yield* reconnectBinding(feed.binding, feed.peer);
       feed.detach();
       return yield* hostRequest(() => subscribe(peer, feed.binding, feed.committedEntry));
     });
@@ -546,17 +563,27 @@ export const makePiDurableSessionRuntime = Object.assign(
       });
     });
 
-    const lookupAdmission = (feed: Feed, deliveryId: string) =>
-      feed.peer.request({
+    const lookupAdmission = (
+      peer: PiDurablePeer,
+      binding: PiDurableBinding,
+      deliveryId: string,
+      fingerprint: string,
+    ) =>
+      peer.request({
         method: "lookup-admission",
-        body: { binding: feed.binding, deliveryId },
+        body: { binding, deliveryId, fingerprint },
       });
 
     async function reconcileFeed(turn: PendingTurn, feed: Feed, now: DateTime.Utc) {
       const root = feed.binding.conversationId === current?.binding.conversationId;
       if (!turn.projector.accepted) {
         if (!root || turn.compact) return false;
-        const { receipt } = await lookupAdmission(feed, turn.input.identity.deliveryId);
+        const { receipt } = await lookupAdmission(
+          feed.peer,
+          feed.binding,
+          turn.input.identity.deliveryId,
+          turn.fingerprint,
+        );
         if (receipt === null) return false;
         if (receipt.mode !== turn.input.mode || !matches(receipt.identity, turn.input.identity)) {
           throw new HostError({ code: "invalid-frame" });
@@ -867,13 +894,24 @@ export const makePiDurableSessionRuntime = Object.assign(
     ) {
       let feed = original;
       const binding = feed.binding;
-      const { input } = body;
+      const { input, attachedMessageDigest } = body;
       const submit = () =>
         hostRequest(() => feed.peer.request({ method: "submit", body: { binding, ...body } }));
       const lookup = Effect.gen(function* () {
         if (feed.peer.isClosed()) feed = yield* reconnect(feed);
-        return yield* hostRequest(() => lookupAdmission(feed, input.identity.deliveryId));
-      }).pipe(Effect.mapError(() => new HostError({ code: "unreachable" })));
+        return yield* hostRequest(() =>
+          lookupAdmission(
+            feed.peer,
+            binding,
+            input.identity.deliveryId,
+            admissionFingerprint(instanceId, binding, input, attachedMessageDigest),
+          ),
+        );
+      }).pipe(
+        Effect.mapError((cause) =>
+          cause.code === "admission-conflict" ? cause : new HostError({ code: "unreachable" }),
+        ),
+      );
       const lookupThenSubmit = Effect.gen(function* () {
         const { receipt } = yield* lookup;
         return receipt ?? (yield* submit()).receipt;
@@ -1155,18 +1193,39 @@ export const makePiDurableSessionRuntime = Object.assign(
             messageId: turn.message.messageId,
           },
         };
+        const messageDigest = attachedMessageDigest(turn.message);
+        const fingerprint = admissionFingerprint(
+          instanceId,
+          resource.binding,
+          input,
+          messageDigest,
+        );
         const previous = active;
         if (previous?.input.identity.deliveryId === deliveryId) {
-          if (
-            previous.compact !== compact ||
-            !matches(previous.input.identity, input.identity) ||
-            previous.input.text !== input.text ||
-            previous.input.model?.provider !== model.provider ||
-            previous.input.model.modelId !== model.modelId ||
-            !sameAttachments(previous.turn.message.attachments, turn.message.attachments)
-          ) {
+          if (previous.compact !== compact) {
             return yield* new HostError({ code: "admission-conflict" });
           }
+          if (previous.projector.accepted && !compact) {
+            const checked = yield* Effect.result(
+              (resource.peer.isClosed()
+                ? reconnectBinding(resource.binding, resource.peer)
+                : Effect.succeed(resource.peer)
+              ).pipe(
+                Effect.flatMap((peer) =>
+                  hostRequest(() =>
+                    lookupAdmission(peer, resource.binding, deliveryId, fingerprint),
+                  ),
+                ),
+              ),
+            );
+            if (checked._tag === "Failure")
+              return yield* checked.failure.code === "admission-conflict"
+                ? checked.failure
+                : unknown(turn.providerThread);
+            if (checked.success.receipt === null) return yield* unknown(turn.providerThread);
+          }
+          if (previous.fingerprint !== fingerprint)
+            return yield* new HostError({ code: "admission-conflict" });
           if (previous.projector.accepted && !previous.uncertain) return;
           const now = yield* DateTime.now;
           const existing = feeds.get(resource.binding.conversationId);
@@ -1177,6 +1236,8 @@ export const makePiDurableSessionRuntime = Object.assign(
             ).pipe(Effect.flatMap((feed) => hostRequest(() => reconcileFeed(previous, feed, now)))),
           );
           if (recovered._tag === "Success" && recovered.success) return;
+          if (recovered._tag === "Failure" && recovered.failure.code === "admission-conflict")
+            return yield* recovered.failure;
           previous.uncertain = true;
           return yield* unknown(turn.providerThread);
         }
@@ -1200,7 +1261,9 @@ export const makePiDurableSessionRuntime = Object.assign(
         const knownReceipt =
           coding === undefined || compact
             ? undefined
-            : ((yield* hostRequest(() => lookupAdmission(feed, deliveryId))).receipt ?? undefined);
+            : ((yield* hostRequest(() =>
+                lookupAdmission(feed.peer, feed.binding, deliveryId, fingerprint),
+              )).receipt ?? undefined);
 
         // The settings snapshot remains held through the native admission.
         const dispatch = Effect.fnUntraced(function* (
@@ -1219,7 +1282,11 @@ export const makePiDurableSessionRuntime = Object.assign(
             current = { ...resource, execution };
             if (!compact) {
               const prepared = yield* coding.prepareAttachments(turn.message);
-              submit = { input: { ...input, ...prepared }, ...admissionPolicy };
+              submit = {
+                input: { ...input, ...prepared },
+                ...admissionPolicy,
+                ...(messageDigest === undefined ? {} : { attachedMessageDigest: messageDigest }),
+              };
             }
           }
           if (knownReceipt === undefined && !validInput(submit.input))
@@ -1240,6 +1307,7 @@ export const makePiDurableSessionRuntime = Object.assign(
             input,
             turn,
             compact,
+            fingerprint,
             settled: yield* Deferred.make<void>(),
             drained: yield* Deferred.make<void>(),
             ...(admissionPolicy === undefined ? {} : { admissionPolicy }),

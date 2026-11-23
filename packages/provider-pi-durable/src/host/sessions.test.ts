@@ -14,6 +14,7 @@ import * as Effect from "effect/Effect";
 import { vi } from "vite-plus/test";
 
 import { hostSupported } from "../paths.ts";
+import { admissionFingerprint } from "../protocol/admissionFingerprint.ts";
 import { V1_OFFER } from "../protocol/management.ts";
 import {
   fixtureInput,
@@ -286,7 +287,11 @@ live("reopens a killed host's unfinished input paused until explicit resume", ()
           scheduling: "paused",
           submissions: [{ status: "placed" }],
         });
-        const receipt = await sessions.lookupAdmission(binding, fixtureInput.identity.deliveryId);
+        const receipt = await sessions.lookupAdmission(
+          binding,
+          fixtureInput.identity.deliveryId,
+          admissionFingerprint(home.input.instanceId, binding, fixtureInput),
+        );
         if (receipt === undefined) throw new Error("Expected a durably admitted fixture input");
         expect(receipt).toMatchObject({ status: "placed", identity: fixtureInput.identity });
         expect(await sessions.submit(binding, fixtureInput)).toEqual(receipt);

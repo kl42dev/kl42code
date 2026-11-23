@@ -195,7 +195,14 @@ export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
             };
           }
           case "submit": {
-            const { binding, input, modelRevision, policy, instructionRevision } = command.body;
+            const {
+              binding,
+              input,
+              modelRevision,
+              policy,
+              instructionRevision,
+              attachedMessageDigest,
+            } = command.body;
             const receipt = await sessions.submit(
               binding,
               input,
@@ -204,6 +211,7 @@ export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
               () => authorizeModel(modelRevision),
               policy,
               instructions.get(binding, instructionRevision),
+              attachedMessageDigest,
             );
             if (input.mode === "start" && instructionRevision !== undefined) {
               instructions.release(binding, instructionRevision);
@@ -217,6 +225,7 @@ export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
                 (await sessions.lookupAdmission(
                   command.body.binding,
                   command.body.deliveryId,
+                  command.body.fingerprint,
                   guard,
                 )) ?? null,
             };

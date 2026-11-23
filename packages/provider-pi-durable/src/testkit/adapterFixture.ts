@@ -26,6 +26,9 @@ import { nativeFixtureInstanceId } from "./nativeFixture.ts";
 export const openFixtureSession = Effect.fn("PiDurableTest.openSession")(function* (
   peer: Parameters<typeof makePiDurableSessionRuntime>[1]["peer"],
   overrides: Partial<Core.ProviderAdapterV2OpenSessionInput> = {},
+  services: Partial<
+    Pick<Parameters<typeof makePiDurableSessionRuntime>[1], "coding" | "resolveModel">
+  > = {},
 ) {
   const input: Core.ProviderAdapterV2OpenSessionInput = {
     threadId: ThreadId.make("fixture-thread"),
@@ -41,6 +44,7 @@ export const openFixtureSession = Effect.fn("PiDurableTest.openSession")(functio
     instanceId: modelSelection.instanceId,
     peer,
     resolveModel: () => ({ provider: "faux", modelId: "faux-1" }),
+    ...services,
   });
   function turn(
     providerThread: OrchestrationV2ProviderThread,

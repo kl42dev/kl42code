@@ -17,6 +17,7 @@ import {
   type Storage as NativeStorage,
   type TaskGraph,
   type TaskGraphWatch,
+  type Tx,
   type UserInput,
 } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
@@ -39,6 +40,7 @@ import {
   writePrivateFile,
 } from "../paths.ts";
 import { allowsPiDurableExecution } from "../executionPolicy.ts";
+import { admissionFingerprint } from "../protocol/admissionFingerprint.ts";
 import { HostError, sameRuntimePin } from "../protocol/management.ts";
 import type { ManagedModelConfiguration } from "./models.ts";
 import type { CodingExecutionFactory } from "./codingTools.ts";
@@ -604,10 +606,23 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
       authorize: Guard = unguarded,
       policy?: PiDurableExecutionPolicy,
       instructions?: InstructionRevision,
+      attachedMessageDigest?: string,
     ) =>
       use(
         binding,
         async ({ conversation, harness, instanceId }, storage) => {
+          const fingerprint = admissionFingerprint(instanceId, binding, input);
+          const attachedMessageFingerprint =
+            attachedMessageDigest === undefined
+              ? undefined
+              : admissionFingerprint(instanceId, binding, input, attachedMessageDigest);
+          const lookup = (tx: Tx) =>
+            lookupNativeAdmission(
+              tx,
+              conversation,
+              input.identity.deliveryId,
+              attachedMessageFingerprint ?? fingerprint,
+            );
           const allowNewWork = admission === "open";
           const authorizeAdmission = (model: ModelRef | undefined) => {
             guard();
@@ -630,10 +645,7 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
           };
           let content: UserInput | undefined;
           if (input.attachments?.length && allowNewWork) {
-            const previous = await conversation.commit(
-              (tx) => lookupNativeAdmission(tx, conversation, input.identity.deliveryId),
-              context,
-            );
+            const previous = await conversation.commit(lookup, context);
             if (previous === undefined) {
               const model =
                 input.model ?? (await harness.snapshot(AgentDoc, conversation.id, context))?.model;
@@ -649,9 +661,11 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
             const admitted = await admitNativeInput(
               tx,
               conversation,
-              binding,
-              instanceId,
               input,
+              {
+                fingerprint,
+                ...(attachedMessageFingerprint === undefined ? {} : { attachedMessageFingerprint }),
+              },
               () => authorizeAdmission(model),
               content,
               instructions,
@@ -660,10 +674,7 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
               await configure(tx, conversation.id, { model: input.model });
             }
           }, context);
-          const receipt = await conversation.commit(
-            (tx) => lookupNativeAdmission(tx, conversation, input.identity.deliveryId),
-            context,
-          );
+          const receipt = await conversation.commit(lookup, context);
           if (receipt === undefined) throw new HostError({ code: "session-failed" });
           return receipt;
         },
@@ -697,11 +708,19 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
         },
         guard,
       ),
-    lookupAdmission: (binding: PiDurableBinding, deliveryId: string, guard: Guard = unguarded) =>
+    lookupAdmission: (
+      binding: PiDurableBinding,
+      deliveryId: string,
+      fingerprint: string,
+      guard: Guard = unguarded,
+    ) =>
       use(
         binding,
         ({ conversation }) =>
-          conversation.commit((tx) => lookupNativeAdmission(tx, conversation, deliveryId), context),
+          conversation.commit(
+            (tx) => lookupNativeAdmission(tx, conversation, deliveryId, fingerprint),
+            context,
+          ),
         guard,
       ),
     abort: (binding: PiDurableBinding, background = false, guard: Guard = unguarded) =>

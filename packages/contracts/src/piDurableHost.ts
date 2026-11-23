@@ -548,9 +548,10 @@ export const PiDurableSessionCommand = Schema.Union([
     ...modelRevision,
     ...policy,
     input: PiDurableInput,
+    attachedMessageDigest: Schema.optionalKey(Digest),
     instructionRevision: Schema.optionalKey(UUID),
   }),
-  command("lookup-admission", { ...bindingField, deliveryId: DeliveryId }),
+  command("lookup-admission", { ...bindingField, deliveryId: DeliveryId, fingerprint: Digest }),
   command("abort", {
     ...bindingField,
     background: Schema.optionalKey(Schema.Boolean),

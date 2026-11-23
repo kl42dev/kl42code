@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off -- the host fingerprints delivery content before its native commit.
+// @effect-diagnostics nodeBuiltinImport:off -- the host fingerprints maintenance requests before their native commit.
 import * as NodeCrypto from "node:crypto";
 import {
   CompactionTask,
@@ -27,12 +27,15 @@ import { HostError } from "../protocol/management.ts";
 import { replaceInstructions, type InstructionRevision } from "./instructions.ts";
 
 const MAX_STEERS_PER_RUN = 32;
+const Fingerprint = Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/));
 
 const StoredAdmission = Schema.Struct({
   version: Schema.Literal(1),
   mode: Schema.Literals(["start", "steer"]),
   identity: PiDurableDeliveryIdentity,
-  fingerprint: Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/)),
+  fingerprint: Fingerprint,
+  // File and extraction paths in the prepared prompt can change after admission.
+  attachedMessageFingerprint: Schema.optionalKey(Fingerprint),
   afterEntry: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   attachments: Schema.optionalKey(Schema.mutable(Schema.Array(PiDurableImageAttachment.fields.id))),
 });
@@ -113,43 +116,35 @@ export async function lookupNativeAdmission(
   tx: Tx,
   conversation: Conversation,
   deliveryId: string,
+  fingerprint: string,
 ) {
   const existing = await findAdmission(tx, conversation, deliveryId);
-  return existing === undefined ? undefined : boundReceipt(existing.record, existing.admission);
+  if (existing === undefined) return;
+  if (
+    (existing.admission.attachedMessageFingerprint ?? existing.admission.fingerprint) !==
+    fingerprint
+  ) {
+    throw new HostError({ code: "admission-conflict" });
+  }
+  return boundReceipt(existing.record, existing.admission);
 }
 
 export async function admitNativeInput(
   tx: Tx,
   conversation: Conversation,
-  binding: PiDurableBinding,
-  instanceId: string,
   input: PiDurableInput,
+  fingerprints: Pick<StoredAdmission, "fingerprint" | "attachedMessageFingerprint">,
   authorizeAdmission: () => void,
   content: UserInput = input.text,
   instructions?: InstructionRevision,
 ) {
-  const { identity, mode, text, model } = input;
-  const fingerprint = NodeCrypto.createHash("sha256")
-    .update(
-      JSON.stringify([
-        instanceId,
-        binding.storageId,
-        binding.conversationId,
-        mode,
-        identity.deliveryId,
-        identity.runId,
-        identity.attemptId,
-        identity.providerTurnId,
-        identity.messageId,
-        text,
-        ...(model === undefined ? [] : [[model.provider, model.modelId]]),
-        ...(input.attachments?.length ? [input.attachments] : []),
-      ]),
-    )
-    .digest("hex");
+  const { identity, mode } = input;
   const previous = await findAdmission(tx, conversation, identity.deliveryId);
   if (previous !== undefined) {
-    if (previous.admission.fingerprint !== fingerprint) {
+    if (
+      previous.admission.fingerprint !== fingerprints.fingerprint ||
+      previous.admission.attachedMessageFingerprint !== fingerprints.attachedMessageFingerprint
+    ) {
       throw new HostError({ code: "admission-conflict" });
     }
     return false;
@@ -183,7 +178,7 @@ export async function admitNativeInput(
     version: 1,
     identity,
     mode,
-    fingerprint,
+    ...fingerprints,
     afterEntry: (await tx.latestEntryId(conversation.id)) ?? 0,
     ...(input.attachments?.length ? { attachments: input.attachments.map(({ id }) => id) } : {}),
   };

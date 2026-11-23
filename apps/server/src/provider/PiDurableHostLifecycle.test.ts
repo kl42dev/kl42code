@@ -5,7 +5,15 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import * as PiDurableServer from "@t3tools/provider-pi-durable/server";
 import { vi } from "vite-plus/test";
-import { ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+import {
+  ChatFileAttachment,
+  ChatImageAttachment,
+  MessageId,
+  ProviderInstanceId,
+  RunAttemptId,
+  RunId,
+  ThreadId,
+} from "@t3tools/contracts";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import {
   hostSupported,
@@ -29,7 +37,9 @@ import * as Option from "effect/Option";
 import { parseNativeBindingId } from "../../../../packages/provider-pi-durable/src/server/nativeIds.ts";
 import { openFixtureSession } from "../../../../packages/provider-pi-durable/src/testkit/adapterFixture.ts";
 
+import { resolveAttachmentPath } from "../attachmentStore.ts";
 import { SERVICE_LAUNCHER_CONTEXT_ENV } from "../cloud/serviceProtocol.ts";
+import { preparePiDurableAttachments } from "./piDurableAttachments.ts";
 import * as PiDurableHostLifecycle from "./PiDurableHostLifecycle.ts";
 
 const live = it.live.skipIf(!hostSupported);
@@ -355,6 +365,159 @@ live("runs an offline adapter turn and resumes settled history through the real 
     expect((yield* runtime.readThreadSnapshot({ providerThread })).messages).toMatchObject([
       { role: "assistant", text: "Fixture answer.", streaming: false },
     ]);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+live("verifies the whole start request across a real host reconnect", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const paths = yield* makeTestPaths();
+    const { connect, sessionOptions } = yield* makeNativeTestHost(false, paths);
+    const bytes = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGOYqB4MAAJYAQwR6jz7AAAAAElFTkSuQmCC",
+      "base64",
+    );
+    const image = ChatImageAttachment.make({
+      type: "image",
+      id: "fixture-image",
+      name: "fixture.png",
+      mimeType: "image/png",
+      sizeBytes: bytes.length,
+    });
+    const file = ChatFileAttachment.make({
+      type: "file",
+      id: "fixture-file",
+      name: "fixture.txt",
+      mimeType: "text/plain",
+      sizeBytes: 4,
+    });
+    const attachmentPath = (attachment: typeof image | typeof file) =>
+      resolveAttachmentPath({ attachmentsDir: paths.attachmentsDir, attachment });
+    yield* fs.makeDirectory(paths.attachmentsDir, { mode: 0o700 });
+    yield* fs.writeFile(attachmentPath(image)!, bytes);
+    yield* fs.writeFileString(attachmentPath(file)!, "data");
+
+    const execution = {
+      cwd: paths.baseDir,
+      environment: {},
+      policy: {
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        fullAccessOptIn: true,
+      },
+    } as const;
+    const open = () =>
+      openFixtureSession(connect, sessionOptions, {
+        resolveModel: ({ model }) => ({
+          provider: "faux",
+          modelId: model === "offline" ? "faux-1" : model,
+        }),
+        coding: {
+          prepareBinding: () => Effect.succeed(execution),
+          withModelConfig: (_peer, _policy, use) =>
+            use("f2063e70-d087-485a-ace9-8998640918af", execution),
+          prepareAttachments: (message) =>
+            preparePiDurableAttachments(message).pipe(
+              Effect.provideService(ProviderHost.ProviderHost, {
+                paths,
+                resolveAttachmentPath: (attachment) =>
+                  resolveAttachmentPath({ attachmentsDir: paths.attachmentsDir, attachment }),
+              } as ProviderHost.ProviderHost["Service"]),
+              Effect.provideService(FileSystem.FileSystem, fs),
+              Effect.provideService(Path.Path, path),
+            ),
+          stageInstructions: () => Effect.succeed("65ec3842-90ca-4eea-9731-dff4d64a1b83"),
+          stageToolImage: () => Promise.reject(new Error("Unexpected tool image")),
+        },
+      });
+    using peerFactory = vi.spyOn(PiDurableServer, "makePiDurableHostPeer");
+    const { first, lookup, receipt } = yield* Effect.scoped(
+      Effect.gen(function* () {
+        const { runtime, input, turn, terminal } = yield* open();
+        const providerThread = yield* runtime.ensureThread(input);
+        const peer = yield* connect();
+        using requests = vi.spyOn(peer, "request");
+        const initial = turn(providerThread);
+        const first = {
+          ...initial,
+          message: { ...initial.message, attachments: [image, file] },
+        };
+        yield* runtime.startTurn(first);
+        expect(Option.getOrThrow(yield* terminal(1))).toMatchObject({ status: "completed" });
+        yield* runtime.startTurn(first);
+        const lookup = requests.mock.calls.find(
+          ([command]) => command.method === "lookup-admission",
+        )?.[0];
+        if (lookup?.method !== "lookup-admission") throw new Error("Missing admission lookup");
+        const { receipt } = yield* Effect.promise(() => peer.request(lookup));
+        expect(receipt).toMatchObject({ status: "done" });
+        return { first, lookup, receipt };
+      }),
+    );
+
+    yield* fs.remove(attachmentPath(image)!);
+    yield* fs.remove(attachmentPath(file)!);
+    const controller = peerFactory.mock.calls.at(-1)?.[0];
+    if (controller === undefined) throw new Error("Missing real controller");
+    yield* Effect.promise(async () => {
+      await controller.detach();
+      await controller.closed;
+    });
+
+    const { message } = first;
+    const conflicts = [
+      ["text", { ...first, message: { ...message, text: "Different prompt." } }],
+      [
+        "image",
+        {
+          ...first,
+          message: { ...message, attachments: [{ ...image, id: "other-image" }, file] },
+        },
+      ],
+      [
+        "file metadata",
+        {
+          ...first,
+          message: { ...message, attachments: [image, { ...file, sizeBytes: 5 }] },
+        },
+      ],
+      ["model", { ...first, modelSelection: { ...first.modelSelection, model: "other-model" } }],
+      ["run", { ...first, runId: RunId.make("other-run") }],
+      ["attempt", { ...first, attemptId: RunAttemptId.make("other-attempt") }],
+      [
+        "message",
+        { ...first, message: { ...message, messageId: MessageId.make("other-message") } },
+      ],
+    ] as const;
+    const outcomes = yield* Effect.forEach(conflicts, ([field, candidate]) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { runtime } = yield* open();
+          yield* runtime.resumeThread({ providerThread: first.providerThread });
+          return [field, yield* Effect.result(runtime.startTurn(candidate))] as const;
+        }),
+      ),
+    );
+    expect(outcomes).toMatchObject(
+      conflicts.map(([field]) => [
+        field,
+        {
+          _tag: "Failure",
+          failure: { _tag: "ProviderAdapterTurnStartError", cause: { code: "admission-conflict" } },
+        },
+      ]),
+    );
+
+    const reopened = yield* open();
+    yield* reopened.runtime.resumeThread({ providerThread: first.providerThread });
+    yield* reopened.runtime.startTurn(first);
+    expect(Option.getOrThrow(yield* reopened.terminal(1))).toMatchObject({ status: "completed" });
+    const peer = yield* connect();
+    expect(yield* Effect.promise(() => peer.request(lookup))).toEqual({
+      method: "lookup-admission",
+      receipt,
+    });
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
