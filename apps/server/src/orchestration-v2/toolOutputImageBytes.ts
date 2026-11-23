@@ -74,7 +74,11 @@ function hasImageSignature(prefix: string): boolean {
   const bytes = Buffer.from(prefix, "base64");
   return (
     bytes.subarray(0, 8).equals(PNG_SIGNATURE) ||
-    (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) ||
+    (bytes[0] === 0xff &&
+      bytes[1] === 0xd8 &&
+      bytes[2] === 0xff &&
+      bytes[3]! >= 0xc0 &&
+      bytes[3]! < 0xff) ||
     bytes.toString("latin1", 0, 6) === "GIF87a" ||
     bytes.toString("latin1", 0, 6) === "GIF89a" ||
     (bytes.toString("latin1", 0, 4) === "RIFF" && bytes.toString("latin1", 8, 12) === "WEBP")
@@ -120,7 +124,7 @@ function scanBase64ImageBody(value: string, mimeDeclared: boolean): ImageBodySca
     (padding !== 0 && (digits + padding) % 4 !== 0) ||
     (remainder === 2 && (lastDigit & 15) !== 0) ||
     (remainder === 3 && (lastDigit & 3) !== 0) ||
-    (prefix !== undefined && !hasImageSignature(prefix))
+    prefix !== undefined
   )
     return { next: value.length };
   return { sizeBytes: Math.floor((digits * 3) / 4) };
