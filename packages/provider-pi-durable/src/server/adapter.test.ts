@@ -81,6 +81,24 @@ function fixture(
           method: "lookup-admission",
           receipt: receipts.get(command.body.deliveryId) ?? null,
         };
+      case "history": {
+        const { binding, query } = command.body;
+        const barrier = query.through ?? rows.at(-1)?.id ?? 0;
+        return {
+          method: "history",
+          page: {
+            barrier,
+            rows: rows
+              .filter(
+                ({ id, conversationId }) =>
+                  conversationId === binding.conversationId &&
+                  id > (query.after ?? 0) &&
+                  id <= barrier,
+              )
+              .map((entry) => ({ entry, context: "active" })),
+          },
+        };
+      }
       case "release":
         return { method: "release" };
       default:
@@ -154,7 +172,19 @@ function fixture(
     publish({ type: "commit", receipts: done, tasks: [], children: [] });
   }
 
-  return { connect: () => Effect.succeed(peer), commands, complete };
+  function invalidate(subscriptionId: string) {
+    subscriptions.delete(subscriptionId);
+    for (const listener of listeners) listener({ kind: "resync-required", subscriptionId });
+  }
+
+  return {
+    connect: () => Effect.succeed(peer),
+    commands,
+    complete,
+    invalidate,
+    publish,
+    subscriptions,
+  };
 }
 
 it.effect("rejects a start without a delivery ID and ignores controls for stale turns", () =>
@@ -235,5 +265,35 @@ it.effect.each(["first submit", "first lookup", "retried steer"] as const)(
         { status: "completed", runOrdinal: 1 },
       ]);
       expect(yield* runtime.hasPendingBackgroundWork).toBe(false);
+    }),
+);
+
+it.effect.each(["host resync", "local overflow"] as const)(
+  "replaces an idle feed after %s before sending the next turn",
+  (failure) =>
+    Effect.gen(function* () {
+      const { connect, commands, complete, invalidate, publish, subscriptions } = fixture();
+      const { runtime, input, turn, terminal } = yield* openFixtureSession(connect);
+      const providerThread = yield* runtime.ensureThread(input);
+      const first = turn(providerThread);
+      yield* runtime.startTurn(first);
+      complete(first.deliveryRequestId!);
+      expect(Option.getOrThrow(yield* terminal(1))).toMatchObject({ status: "completed" });
+      const stale = [...subscriptions.keys()][0]!;
+      if (failure === "host resync") invalidate(stale);
+      else {
+        for (let index = 0; index < 129; index++) publish({ type: "view", view });
+      }
+      const second = turn(providerThread, 2);
+      yield* runtime.startTurn(second);
+      expect([...subscriptions.keys()]).toHaveLength(1);
+      expect(subscriptions.has(stale)).toBe(false);
+      expect(commands.map(({ method }) => method).slice(-3)).toEqual([
+        "unsubscribe",
+        "subscribe",
+        "submit",
+      ]);
+      complete(second.deliveryRequestId!);
+      expect(Option.getOrThrow(yield* terminal(2))).toMatchObject({ status: "completed" });
     }),
 );

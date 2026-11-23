@@ -306,6 +306,7 @@ export const makePiDurableSessionRuntime = Object.assign(
     const inbox = yield* Queue.dropping<Incoming>(128);
     const lane = yield* Semaphore.make(1);
     const feeds = new Map<number, Feed>();
+    const overflowedFeeds = new Set<Feed>();
     let current:
       | {
           binding: PiDurableBinding;
@@ -360,9 +361,16 @@ export const makePiDurableSessionRuntime = Object.assign(
     async function closeFeed(feed: Feed) {
       if (feeds.get(feed.binding.conversationId) === feed)
         feeds.delete(feed.binding.conversationId);
+      overflowedFeeds.delete(feed);
       feed.detach();
       if (!feed.peer.isClosed())
         await feed.peer.request({ method: "unsubscribe", body: { subscriptionId: feed.id } });
+    }
+
+    function enqueue(incoming: Incoming) {
+      if (Queue.offerUnsafe(inbox, incoming)) return;
+      incoming.feed.dropped = true;
+      overflowedFeeds.add(incoming.feed);
     }
 
     async function subscribe(peer: PiDurablePeer, binding: PiDurableBinding, after?: number) {
@@ -374,13 +382,14 @@ export const makePiDurableSessionRuntime = Object.assign(
         committedEntry: after ?? 0,
         dropped: false,
         detach: peer.onFeed((frame) => {
-          if (frame.subscriptionId === id && !Queue.offerUnsafe(inbox, { feed, frame }))
-            feed.dropped = true;
+          if (frame.subscriptionId !== id) return;
+          if (frame.kind === "resync-required") feed.dropped = true;
+          enqueue({ feed, frame });
         }),
       };
       feeds.set(binding.conversationId, feed);
       void peer.closed.then(() => {
-        if (!Queue.offerUnsafe(inbox, { feed })) feed.dropped = true;
+        if (!closing && feeds.get(binding.conversationId) === feed) enqueue({ feed });
       });
       try {
         const snapshot = await peer.request({
@@ -506,27 +515,24 @@ export const makePiDurableSessionRuntime = Object.assign(
     });
 
     const follow = Effect.fnUntraced(function* ({ feed, frame }: Incoming, now: DateTime.Utc) {
-      if (
-        closing ||
-        feeds.get(feed.binding.conversationId) !== feed ||
-        active === undefined ||
-        (active.projector.terminal && !active.projector.pendingChildren)
-      )
-        return;
-      const turn = active;
-      if (
+      if (closing || feeds.get(feed.binding.conversationId) !== feed) return;
+      const invalidated =
         frame === undefined ||
         feed.peer.isClosed() ||
         feed.dropped ||
-        frame.kind === "resync-required"
-      ) {
-        const replacement =
-          feed.peer.isClosed() || frame === undefined
-            ? yield* reconnect(feed)
-            : yield* hostRequest(async () => {
-                await closeFeed(feed);
-                return subscribe(feed.peer, feed.binding, feed.committedEntry);
-              });
+        frame.kind === "resync-required";
+      const turn = active;
+      if (turn === undefined || (turn.projector.terminal && !turn.projector.pendingChildren)) {
+        if (invalidated) yield* hostRequest(() => closeFeed(feed));
+        return;
+      }
+      if (invalidated) {
+        const replacement = feed.peer.isClosed()
+          ? yield* reconnect(feed)
+          : yield* hostRequest(async () => {
+              await closeFeed(feed);
+              return subscribe(feed.peer, feed.binding, feed.committedEntry);
+            });
         yield* hostRequest(async () => {
           await resetFeed(turn, replacement, now);
           if (turn.projector.accepted && turn.unresolvedSteerId === undefined)
@@ -560,11 +566,23 @@ export const makePiDurableSessionRuntime = Object.assign(
       }
     });
 
+    const followIncoming = Effect.fnUntraced(function* (incoming: Incoming, now: DateTime.Utc) {
+      if (overflowedFeeds.size > 0) {
+        // The full inbox may contain only frames for an already removed subscription.
+        const dropped = [...overflowedFeeds];
+        for (const feed of dropped) {
+          overflowedFeeds.delete(feed);
+          yield* follow({ feed }, now);
+        }
+      }
+      yield* follow(incoming, now);
+    });
+
     yield* Stream.fromQueue(inbox).pipe(
       Stream.runForEach((incoming) =>
         lane.withPermits(1)(
           DateTime.now.pipe(
-            Effect.flatMap((now) => follow(incoming, now)),
+            Effect.flatMap((now) => followIncoming(incoming, now)),
             Effect.catch(() =>
               Effect.sync(() => {
                 // The host may still own admitted work. Never close the T3 consumer on transport loss.
@@ -1110,9 +1128,14 @@ export const makePiDurableSessionRuntime = Object.assign(
             : new HostError({ code: "session-busy" });
         }
         const now = yield* DateTime.now;
-        let feed =
-          feeds.get(resource.binding.conversationId) ??
-          (yield* hostRequest(() => subscribe(resource.peer, resource.binding)));
+        const existing = feeds.get(resource.binding.conversationId);
+        const reusable = existing !== undefined && !existing.dropped && !existing.peer.isClosed();
+        if (existing !== undefined && !reusable) {
+          yield* hostRequest(() => closeFeed(existing)).pipe(Effect.ignore);
+        }
+        let feed = reusable
+          ? existing
+          : yield* hostRequest(() => subscribe(resource.peer, resource.binding));
         const knownReceipt =
           coding === undefined || compact
             ? undefined
@@ -1148,6 +1171,9 @@ export const makePiDurableSessionRuntime = Object.assign(
               execution.cwd,
             );
             submit = { ...submit, instructionRevision };
+          }
+          if (feed.dropped || feed.peer.isClosed()) {
+            return yield* new HostError({ code: "unreachable" });
           }
           const pending: PendingTurn = {
             input,
