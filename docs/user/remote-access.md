@@ -95,25 +95,36 @@ before signing in. To enter a custom address, use the HTTPS origin, such as `htt
 and select **Save address**. **Use default address** removes your override. Confirming a change to
 the active relay signs you out, clears the saved sign-in on this device, and disconnects Team servers.
 
-Sign in to your team's relay and open a server listed under **Team servers**.
-A grant gives you direct access over one of the host's approved HTTPS addresses,
-including a reachable address on a private network.
+Sign in to your relay and open a server listed under **Team servers**. When you
+belong to several teams, servers are grouped by team; if a host is linked to more
+than one of your teams, choose the team you want to connect through. A grant gives
+you direct access over one of the host's approved HTTPS addresses, including a
+reachable address on a private network.
 
 **Viewer** can read the host's shared threads. **Trusted Operator** can also start
 threads, including in a scratch project, send messages in existing threads, and
-run agents with the authority of the account running T3 Code. Share environments
-whose projects and thread history are suitable for the whole team.
+run agents with the authority of the account running T3 Code. Every team linked to
+a host sees the same threads on that machine, so share environments whose projects
+and thread history are suitable for every linked team.
 
-To share a host, open **Manage team servers** as a relay administrator with an
-administrator connection to the host. Enter the HTTPS addresses members can reach
-and choose the highest profile the host will allow. Review the relay key before
-approving on the host. Compare the host key fingerprint in the review with the
-fingerprint shown by the host administrator, then confirm it and complete enrollment.
-Grant each member their profile after the enrollment is active.
+To share a host with its first team, open **Manage team servers** as an administrator
+with an administrator connection to the host. Enter the HTTPS addresses members can
+reach and choose the highest profile the host will allow. Review the relay key before
+approving on the host, verify the host key fingerprint, and complete enrollment.
 
-Revoking a grant stops renewal. A session already issued expires within its short
-lease. Unlinking on the host ends its active team sessions immediately. Work already
-started by an agent continues on the host.
+To link an enrolled host to an additional team, a team administrator starts a link
+for their team with a chosen access ceiling, and the host administrator approves it
+on the host after reviewing the team name, ceiling, and shared-thread notice. When
+the team administrator and host administrator use different devices, copy the link
+challenge to the host administrator for approval and paste the resulting approval
+proof back to complete the link. Grant each member their profile within that team
+once the link is active.
+
+Revoking a grant stops renewal, and any session already issued expires within its
+short lease. Detaching a team on the relay stops new access for that team; detaching
+it on the host ends that team's active sessions immediately without disconnecting
+other linked teams. Unlinking or disabling the host ends access for all linked teams.
+Work already started by an agent continues on the host.
 
 ## NetBird
 
