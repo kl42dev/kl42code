@@ -1106,6 +1106,48 @@ describe("environment skill catalog", () => {
     expect(initial.skills.map(({ name }) => name)).toEqual(["personal"]);
   });
 
+  it("keeps held project skills in the folder that listed them", () => {
+    const cwd = "/workspace/project-a";
+    const otherCwd = "/workspace/project-b";
+    const skills = [
+      { name: "launch-project", path: `${cwd}/SKILL.md`, enabled: true, scope: "repo" },
+      { name: "personal", path: "/home/skills/personal/SKILL.md", enabled: true, scope: "user" },
+      { name: "plugin", path: "/home/plugins/helper/SKILL.md", enabled: true, scope: "plugin" },
+      { name: "system", path: "/system/skills/helper/SKILL.md", enabled: true, scope: "system" },
+    ];
+    const held = {
+      ...provider,
+      skills,
+      workspaceSnapshots: [
+        { ...provider.workspaceSnapshots[0]!, skills },
+        {
+          cwd: otherCwd,
+          checkedAt: provider.checkedAt,
+          slashCommands: [],
+          slashCommandsPending: true,
+          skills,
+        },
+      ],
+    };
+    const local = (directory: string) =>
+      localActivePromptCatalog([held], directory).skills.map(({ name }) => name);
+    const shared = ["personal", "plugin", "system"];
+    expect(local(cwd)).toEqual(["launch-project", ...shared]);
+    expect(local(otherCwd)).toEqual(shared);
+    expect(local("/workspace/not-yet-read")).toEqual(shared);
+    expect(
+      activePromptManagerChoices({
+        catalogCapability: false,
+        catalog: null,
+        pinned: [],
+        providers: [held],
+        provider: held,
+        cwd: otherCwd,
+        instanceId: codex,
+      }).map(({ name }) => name),
+    ).toEqual(shared);
+  });
+
   it("hides file mutations for managed skills even when an older preview offers them", () => {
     const oldPreview = { editable: true, deletable: true };
     expect(activePromptSkillFileActions({ managed: "plugin" }, oldPreview, true)).toEqual({

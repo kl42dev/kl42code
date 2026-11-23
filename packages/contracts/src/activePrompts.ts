@@ -326,6 +326,10 @@ export type ActivePromptListSkillsResult = typeof ActivePromptListSkillsResult.T
 const PROJECT_SKILL_SCOPES = new Set(["repo", "repository", "project", "workspace", "local"]);
 const SYSTEM_SKILL_SCOPES = new Set(["system", "admin", "managed"]);
 
+export function isActivePromptProjectScope(scope: string | undefined): boolean {
+  return PROJECT_SKILL_SCOPES.has(scope?.trim().toLowerCase() ?? "");
+}
+
 /** A local file path, as opposed to a provider's synthetic skill locator. */
 function isActivePromptSkillFilePath(value: string): boolean {
   return /^(?:\/|[A-Za-z]:[\\/]|\\\\)/.test(value);

@@ -1740,7 +1740,10 @@ interface RegistryFixture {
     instanceId: string,
     input: { readonly cwd: string; readonly scanCwd?: string },
   ) => Effect.Effect<void> | undefined;
-  readonly inventory?: (instanceId: string) => WorkspaceSkillInventory | undefined;
+  readonly inventory?: (
+    instanceId: string,
+    cwd: string | null,
+  ) => WorkspaceSkillInventory | undefined;
   readonly discovering: ReadonlyArray<string>;
   thread?: Pick<
     OrchestrationV2AppThread,
@@ -1758,7 +1761,7 @@ const heldInventory = (
   id: string,
   cwd: string | null,
 ): WorkspaceSkillInventory => {
-  const custom = fixture.inventory?.(id);
+  const custom = fixture.inventory?.(id, cwd);
   if (custom !== undefined) return custom;
   if (!fixture.discovering.includes(id)) return { outcome: "unsupported" };
   if (cwd === null) return { outcome: "current", snapshot: undefined };
@@ -2506,6 +2509,76 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
           ),
         );
       }),
+  );
+
+  it.effect("keeps a pending catalog's held project skills in their observed folder", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "t3-held-project-skills-" }),
+      );
+      const launchCwd = path.join(root, "launch");
+      const otherCwd = path.join(root, "other");
+      const home = path.join(root, "home");
+      const launch = yield* writeSkill(launchCwd, "launch-project", "Launch project.");
+      yield* fs.makeDirectory(otherCwd);
+      const shared = yield* Effect.forEach(
+        [
+          { name: "personal", scope: "user" },
+          { name: "plugin", scope: "plugin" },
+          { name: "system", scope: "system" },
+        ],
+        ({ name, scope }) =>
+          writeSkill(home, name, name).pipe(
+            Effect.map(({ file }) => ({ name, path: file, scope, enabled: true })),
+          ),
+      );
+      const skills = [
+        { name: "launch-project", path: launch.file, scope: "repo", enabled: true },
+        ...shared,
+      ];
+      const provider = withSnapshot(providerOf("codex", { skills }), launchCwd, skills);
+      const fixture = registryFixture({
+        discovering: ["codex"],
+        providers: [provider],
+        inventory: (_id, cwd) =>
+          cwd === launchCwd
+            ? { outcome: "scanning", snapshot: provider.workspaceSnapshots?.[0] }
+            : { outcome: "missing", snapshot: undefined },
+      });
+      yield* Effect.gen(function* () {
+        const service = yield* ActivePrompts.ActivePrompts;
+        const at = { instanceId: provider.instanceId, skillName: "launch-project" };
+        const launchCatalog = yield* service.listSkills({ cwd: launchCwd });
+        const otherCatalog = yield* service.listSkills({ cwd: otherCwd });
+        assert.equal(launchCatalog.instances[0]?.status, "pending");
+        assert.equal(otherCatalog.instances[0]?.status, "pending");
+        assert.deepEqual(
+          launchCatalog.skills.map(({ name }) => name),
+          ["launch-project", "personal", "plugin", "system"],
+        );
+        assert.deepEqual(
+          otherCatalog.skills.map(({ name }) => name),
+          ["personal", "plugin", "system"],
+        );
+        assert.isTrue((yield* service.readSkill({ ...at, cwd: launchCwd })).found);
+        assert.isFalse((yield* service.readSkill({ ...at, cwd: otherCwd })).found);
+      }).pipe(
+        Effect.provide(
+          layerFixture(
+            fixture,
+            Layer.mergeAll(
+              Layer.succeed(HostProcess.HomeDirectory, home),
+              Layer.succeed(HostProcess.Environment, { HOME: home }),
+              Layer.mock(KnownWorkspaces)({
+                contains: (real) => Effect.succeed(real === launchCwd || real === otherCwd),
+              }),
+            ),
+          ),
+        ),
+      );
+    }),
   );
 
   it.effect("merges every enabled instance by name and reports each list's inventory", () =>

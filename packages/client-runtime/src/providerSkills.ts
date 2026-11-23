@@ -11,6 +11,7 @@ import {
   activePromptSkillKey,
   activePromptSkillsByName,
   type EnvironmentId,
+  isActivePromptProjectScope,
   mergeActivePromptCatalog,
   isProviderWorkspaceSnapshotCurrent,
   isProviderWorkspaceSnapshotPending,
@@ -656,6 +657,19 @@ export function observedProjectCapabilities(
   });
 }
 
+function activePromptWorkspaceSkills(
+  provider: ServerProvider,
+  snapshot: ReturnType<typeof resolveProviderWorkspaceSnapshot>,
+) {
+  if (snapshot !== undefined && !isProviderWorkspaceSnapshotPending(snapshot)) {
+    return snapshot.skills;
+  }
+  // A pending snapshot can contain the provider's status list in place of the folder's skills.
+  return (snapshot?.skills ?? provider.skills).filter(
+    (skill) => !isActivePromptProjectScope(skill.scope),
+  );
+}
+
 /**
  * The catalog built from the lists this client holds: what is known before the server's answer,
  * and the whole answer for a server without `activePrompts.listSkills`. A list without a complete
@@ -672,15 +686,14 @@ export function localActivePromptCatalog(
         const snapshot = cwd === null ? undefined : resolveProviderWorkspaceSnapshot(provider, cwd);
         const read =
           cwd === null || (snapshot !== undefined && !isProviderWorkspaceSnapshotPending(snapshot));
-        const skills = snapshot?.skills ?? provider.skills;
         return {
           instanceId: provider.instanceId,
           status: read ? ("ready" as const) : ("pending" as const),
           // Health probes can include unscoped skills from the server's launch folder.
           skills:
             cwd === null
-              ? skills.filter((skill) => observedSkillScope(skill.scope) === "environment")
-              : skills,
+              ? provider.skills.filter((skill) => observedSkillScope(skill.scope) === "environment")
+              : activePromptWorkspaceSkills(provider, snapshot),
         };
       }),
     cwd,
@@ -814,7 +827,12 @@ export function activePromptManagerChoices(input: {
   readonly instanceId: ProviderInstanceId | null;
 }): ReadonlyArray<ActivePromptCatalogChoice> {
   if (!input.catalogCapability) {
-    const skills = input.provider ? resolveProviderSkillsForCwd(input.provider, input.cwd) : [];
+    const skills = input.provider
+      ? activePromptWorkspaceSkills(
+          input.provider,
+          resolveProviderWorkspaceSnapshot(input.provider, input.cwd),
+        )
+      : [];
     return activePromptChoices(input.pinned, skills).map((choice) => ({
       ...choice,
       delivery: choice.available ? "own" : "missing",

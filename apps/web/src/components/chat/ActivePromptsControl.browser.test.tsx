@@ -188,7 +188,15 @@ vi.mock(import("~/state/environments"), () => ({
             checkedAt: "2026-11-22T00:00:00.000Z",
             models: [],
             slashCommands: [],
-            skills: state.skills,
+            skills: state.skills.filter(({ scope }) => scope !== "project"),
+            workspaceSnapshots: [
+              {
+                cwd: "/repo",
+                checkedAt: "2026-11-22T00:00:00.000Z",
+                slashCommands: [],
+                skills: state.skills,
+              },
+            ],
           },
           ...state.extraProviders,
         ],

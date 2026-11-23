@@ -28,6 +28,7 @@ import {
   activePromptSkillKey,
   activePromptSkillSlug,
   activePromptSkillsByName,
+  isActivePromptProjectScope,
   isProviderSkillListPending,
   isProviderWorkspaceSnapshotCurrent,
   isProviderWorkspaceSnapshotPending,
@@ -355,6 +356,8 @@ export const layer = Layer.effect(
           snapshot.cwd === cwd &&
           (scanCwd === undefined || workspaceSnapshotScanDirectory(snapshot) === scanCwd),
       );
+    const withoutProjectSkills = (skills: ReadonlyArray<ServerProviderSkill>) =>
+      skills.filter((skill) => !isActivePromptProjectScope(skill.scope));
     const skillsWithMachineFallback = (
       provider: ServerProvider,
       snapshot: NonNullable<ReturnType<typeof heldSnapshot>>,
@@ -373,6 +376,7 @@ export const layer = Layer.effect(
         ...provider.skills.filter(
           (skill) =>
             !names.has(activePromptSkillKey(skill.name)) &&
+            !isActivePromptProjectScope(skill.scope) &&
             activePromptCatalogCopyScope(skill, snapshot.cwd) !== "project",
         ),
       ];
@@ -386,7 +390,7 @@ export const layer = Layer.effect(
     ) => {
       const snapshot = heldSnapshot(provider, cwd, scanCwd);
       return snapshot === undefined
-        ? provider.skills
+        ? withoutProjectSkills(provider.skills)
         : skillsWithMachineFallback(provider, snapshot, now, includePendingMachineFallback);
     };
 
@@ -434,7 +438,7 @@ export const layer = Layer.effect(
           }
           const inventory = yield* providerRegistry.value.workspaceSkillInventory(target);
           if (inventory.outcome !== "unsupported") {
-            const skills = inventory.machineSkills ?? provider.skills;
+            const skills = withoutProjectSkills(inventory.machineSkills ?? provider.skills);
             const status =
               inventory.retryAfterMs !== undefined ||
               inventory.outcome === "scanning" ||
@@ -453,10 +457,11 @@ export const layer = Layer.effect(
             };
           }
         }
+        const skills = withoutProjectSkills(provider.skills);
         return {
           instanceId: provider.instanceId,
-          status: machine(provider.skills),
-          skills: provider.skills,
+          status: machine(skills),
+          skills,
         };
       }
       const registry = providerRegistry.value;
@@ -471,37 +476,44 @@ export const layer = Layer.effect(
           ...(input.refresh ? { fresh: true, keepOtherInstances: true } : {}),
         })
         .pipe(Effect.timeoutOption(input.wait), Effect.orElseSucceed(Option.none));
+      const scanCwd = input.scanCwd ?? cwd;
       const inventory = yield* registry.workspaceSkillInventory({
         instanceId: provider.instanceId,
         cwd,
-        scanCwd: input.scanCwd ?? cwd,
+        scanCwd,
       });
       const held =
         (yield* registry.getProviders).find(
           (candidate) => candidate.instanceId === provider.instanceId,
         )?.skills ?? provider.skills;
-      const list = (
-        status: ActivePromptCatalogInstanceList["status"],
-        skills: ReadonlyArray<ServerProviderSkill>,
-      ) => ({ instanceId: provider.instanceId, status, skills });
+      const snapshot = inventory.outcome === "unsupported" ? undefined : inventory.snapshot;
+      const skills =
+        snapshot?.cwd === cwd && workspaceSnapshotScanDirectory(snapshot) === scanCwd
+          ? snapshot.skills
+          : withoutProjectSkills(snapshot?.skills ?? held);
+      const list = (status: ActivePromptCatalogInstanceList["status"]) => ({
+        instanceId: provider.instanceId,
+        status,
+        skills,
+      });
       if (inventory.outcome !== "unsupported" && inventory.retryAfterMs !== undefined) {
         return {
-          ...list("pending", inventory.snapshot?.skills ?? held),
+          ...list("pending"),
           retryAfterMs: inventory.retryAfterMs,
         };
       }
       switch (inventory.outcome) {
         case "unsupported":
-          return list(held.length === 0 ? "unsupported" : "ready", held);
+          return list(skills.length === 0 ? "unsupported" : "ready");
         case "current":
-          return list("ready", inventory.snapshot?.skills ?? held);
+          return list("ready");
         case "stale":
-          return list("stale", inventory.snapshot?.skills ?? held);
+          return list("stale");
         case "scanning":
         case "missing":
-          return list("pending", inventory.snapshot?.skills ?? held);
+          return list("pending");
         case "failed":
-          return list("failed", inventory.snapshot?.skills ?? held);
+          return list("failed");
       }
     });
 
