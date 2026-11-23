@@ -2221,8 +2221,16 @@ describe("Closed Library custody", () => {
         expect(preview).toMatchObject({
           revisions: 1,
           projects: 1,
-          placementsToUnlink: [{ projectId: "demo" }],
+          placementsToUnlink: 1,
         });
+        expect(JSON.stringify(preview)).not.toContain("demo");
+        expect(JSON.stringify(preview)).not.toContain("local");
+        expect(
+          yield* db.$client`
+            SELECT 1 FROM ws_connect_audit_events
+            WHERE action = 'library.inspect' AND target_id = ${alice.userId}
+          `,
+        ).toEqual([]);
         expect(
           yield* call("DELETE", closedOwnerPath, {
             ...administrator,

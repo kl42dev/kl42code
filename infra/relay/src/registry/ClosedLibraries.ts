@@ -524,7 +524,7 @@ const make = Effect.gen(function* () {
         library,
         revisions: source.revisions.length,
         projects: source.projects.length,
-        placementsToUnlink: source.placements,
+        placementsToUnlink: source.placements.length,
         confirmation: confirmationFor(["delete", actor.userId, library, source]),
       }).pipe(persisted("closedLibrariesDeletePreview")),
     };

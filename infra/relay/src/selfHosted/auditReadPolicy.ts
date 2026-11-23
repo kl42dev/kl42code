@@ -12,14 +12,17 @@ type StateField = keyof typeof WsConnectAuditState.fields;
 type DetailField = Exclude<keyof WsConnectAuditDetails, "before" | "after">;
 
 const state = (keys: ReadonlyArray<StateField>) =>
-  Schema.optionalKey(Schema.NullOr(WsConnectAuditState.mapFields(Struct.pick(keys))));
+  keys.length === 0
+    ? Schema.optionalKey(Schema.Null)
+    : Schema.optionalKey(Schema.NullOr(WsConnectAuditState.mapFields(Struct.pick(keys))));
 const change = (before: ReadonlyArray<StateField>, after = before) => ({
   before: state(before),
   after: state(after),
 });
 const fields = (...keys: ReadonlyArray<DetailField>) =>
   Struct.pick(WsConnectAuditDetails.fields, keys);
-const details = (...keys: ReadonlyArray<DetailField>) => Schema.Struct(fields(...keys));
+const details = (...keys: readonly [DetailField, ...Array<DetailField>]) =>
+  Schema.Struct(fields(...keys));
 
 const invitation = details("accountId", "invitationPurpose");
 const hostState = change(["revision", "status"]);
@@ -91,10 +94,6 @@ const teamActions = {
   "host.grant_set": Schema.Struct({
     ...change(["enabled", "profile", "version"]),
     ...fields("accountId", "enrollmentId"),
-  }),
-  "host.assertion_issue": Schema.Struct({
-    after: state(["approvalId", "profile", "version"]),
-    ...fields("enrollmentId"),
   }),
   "library.revision_remove": Schema.Struct({ ...change(["name"], []), ...fields("packageId") }),
   "library.project_create": Schema.Struct(change([], ["name", "revision"])),

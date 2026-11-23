@@ -86,9 +86,10 @@ vp run self-hosted:migrate
 vp run self-hosted:serve
 ```
 
-Serving also applies pending migrations before accepting connections. The default listener is
-`127.0.0.1:8788`. Set `WS_CONNECT_HOST` or `WS_CONNECT_PORT` to change it. Use an HTTPS origin for
-client connections outside loopback. Health is available at `GET /health`.
+Serving also applies pending migrations before accepting connections. Run upgrades and migrations
+with the relay stopped so transactional schema and index changes do not contend with live traffic.
+The default listener is `127.0.0.1:8788`. Set `WS_CONNECT_HOST` or `WS_CONNECT_PORT` to change it.
+Use an HTTPS origin for client connections outside loopback. Health is available at `GET /health`.
 
 For an internet-facing deployment, keep the Node listener private and use an HTTPS reverse proxy
 that buffers request bodies before forwarding and enforces header, body, and connection limits.
