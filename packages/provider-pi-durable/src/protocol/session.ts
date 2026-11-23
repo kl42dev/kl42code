@@ -16,17 +16,19 @@ export const NATIVE_SESSIONS_FEATURE = "native-sessions";
 export const INSTANCE_MODELS_FEATURE = "instance-models";
 const FULL_ACCESS_TOOLS_FEATURE = "full-access-tools";
 const IMAGES_FEATURE = "native-images";
+const INSTRUCTIONS_FEATURE = "instruction-revisions";
 export const PI_DURABLE_CODING_OFFER: PiDurableVersionOffer = {
   ...V1_OFFER,
   data: [
     {
       major: 1,
-      minor: 4,
+      minor: 5,
       features: [
         NATIVE_SESSIONS_FEATURE,
         INSTANCE_MODELS_FEATURE,
         FULL_ACCESS_TOOLS_FEATURE,
         IMAGES_FEATURE,
+        INSTRUCTIONS_FEATURE,
       ],
     },
   ],
@@ -35,5 +37,6 @@ export const PI_DURABLE_CODING_OFFER: PiDurableVersionOffer = {
     INSTANCE_MODELS_FEATURE,
     FULL_ACCESS_TOOLS_FEATURE,
     IMAGES_FEATURE,
+    INSTRUCTIONS_FEATURE,
   ],
 };

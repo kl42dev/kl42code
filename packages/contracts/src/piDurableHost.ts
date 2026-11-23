@@ -437,6 +437,41 @@ export type PiDurableExecution = typeof PiDurableExecution.Type;
 const execution = { execution: Schema.optionalKey(PiDurableExecution) };
 const policy = { policy: Schema.optionalKey(PiDurableExecutionPolicy) };
 const modelRevision = { modelRevision: Schema.optionalKey(UUID) };
+export const PI_DURABLE_INSTRUCTION_NAMES = [
+  "role",
+  "runtime",
+  "workspace",
+  "execution",
+  "interaction",
+  "project-rules",
+  "orchestration",
+  "pull-request-linking",
+  "browser",
+  "app-context",
+  "active-prompts",
+] as const;
+export const PiDurableInstructionSections = Schema.Array(
+  Schema.Struct({
+    name: Schema.Literals(PI_DURABLE_INSTRUCTION_NAMES),
+    text: shortText(64_000).check(Schema.isMinLength(1)),
+  }),
+).check(
+  Schema.isMaxLength(PI_DURABLE_INSTRUCTION_NAMES.length),
+  Schema.makeFilter(
+    (sections) => new Set(sections.map(({ name }) => name)).size === sections.length,
+  ),
+);
+export type PiDurableInstructionSections = typeof PiDurableInstructionSections.Type;
+export const PI_DURABLE_INSTRUCTION_PART_CHARS = 8_192;
+export const PI_DURABLE_INSTRUCTION_MAX_PARTS = 32;
+const InstructionPart = Schema.Struct({
+  ...bindingField,
+  revision: UUID,
+  index: Count.check(Schema.isLessThan(PI_DURABLE_INSTRUCTION_MAX_PARTS)),
+  count: Positive.check(Schema.isLessThanOrEqualTo(PI_DURABLE_INSTRUCTION_MAX_PARTS)),
+  text: shortText(PI_DURABLE_INSTRUCTION_PART_CHARS).check(Schema.isMinLength(1)),
+});
+export type PiDurableInstructionPart = typeof InstructionPart.Type;
 const command = <const Method extends string, const Fields extends Schema.Struct.Fields>(
   method: Method,
   fields: Fields,
@@ -449,7 +484,14 @@ export const PiDurableSessionCommand = Schema.Union([
   command("set-model-config", { config: Schema.NullOr(InstanceModelConfig) }),
   command("set-execution-policy", { ...bindingField, policy: PiDurableExecutionPolicy }),
   command("configure", { ...bindingField, ...modelRevision, model: ModelRef }),
-  command("submit", { ...bindingField, ...modelRevision, ...policy, input: PiDurableInput }),
+  command("stage-instructions", InstructionPart.fields),
+  command("submit", {
+    ...bindingField,
+    ...modelRevision,
+    ...policy,
+    input: PiDurableInput,
+    instructionRevision: Schema.optionalKey(UUID),
+  }),
   command("lookup-admission", { ...bindingField, deliveryId: Id }),
   command("abort", { ...bindingField, background: Schema.optionalKey(Schema.Boolean) }),
   command("compact", {
@@ -498,6 +540,7 @@ const SessionResult = Schema.Union([
   result("set-model-config", { revision: Schema.NullOr(UUID) }),
   result("set-execution-policy", {}),
   result("configure", {}),
+  result("stage-instructions", {}),
   result("submit", { receipt: Admission }),
   result("lookup-admission", { receipt: Schema.NullOr(Admission) }),
   result("abort", {}),
@@ -578,6 +621,7 @@ export const PiDurableProtocolErrorCode = Schema.Literals([
   "attachment-unsupported",
   "attachment-too-large",
   "image-runtime-unavailable",
+  "instruction-unavailable",
   "session-failed",
 ]);
 export type PiDurableProtocolErrorCode = typeof PiDurableProtocolErrorCode.Type;

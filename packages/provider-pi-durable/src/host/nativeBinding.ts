@@ -22,6 +22,7 @@ import {
 import * as Schema from "effect/Schema";
 
 import { HostError } from "../protocol/management.ts";
+import { replaceInstructions, type InstructionRevision } from "./instructions.ts";
 
 const MAX_STEERS_PER_RUN = 32;
 
@@ -117,6 +118,7 @@ export async function admitNativeInput(
   input: PiDurableInput,
   authorizeAdmission: () => void,
   content: UserInput = input.text,
+  instructions?: InstructionRevision,
 ) {
   const { identity, mode, text } = input;
   const fingerprint = NodeCrypto.createHash("sha256")
@@ -176,6 +178,9 @@ export async function admitNativeInput(
     afterEntry: (await tx.latestEntryId(conversation.id)) ?? 0,
     ...(input.attachments?.length ? { attachments: input.attachments.map(({ id }) => id) } : {}),
   };
+  if (mode === "start" && instructions !== undefined) {
+    await replaceInstructions(tx, conversation.id, instructions, authorizeAdmission);
+  }
   authorizeAdmission();
   let id;
   try {

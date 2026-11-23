@@ -43,6 +43,7 @@ import type { ManagedModelConfiguration } from "./models.ts";
 import type { CodingExecutionFactory } from "./codingTools.ts";
 import { pageHistory } from "./history.ts";
 import type { ImageRuntime } from "./images.ts";
+import type { InstructionRevision } from "./instructions.ts";
 import { admitNativeInput, lookupNativeAdmission, nativeThreadId } from "./nativeBinding.ts";
 import { makeNativeFeed, type NativeFeed } from "./nativeState.ts";
 import type { acquireHostOwnership } from "./ownership.ts";
@@ -567,6 +568,7 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
       admission: "open" | "existing-work-only" = "open",
       authorize: Guard = unguarded,
       policy?: PiDurableExecutionPolicy,
+      instructions?: InstructionRevision,
     ) =>
       use(
         binding,
@@ -582,6 +584,13 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
             if (!allowNewWork) throw new HostError({ code: "replacement-blocked" });
             authorize();
             storage.execution?.authorize(binding.conversationId, policy);
+            if (
+              runtime.configuration !== undefined &&
+              input.mode === "start" &&
+              instructions === undefined
+            ) {
+              throw new HostError({ code: "instruction-unavailable" });
+            }
             assertReady(storage);
             if (resolvedModel === undefined) throw new HostError({ code: "model-unavailable" });
           };
@@ -609,6 +618,7 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
                 input,
                 authorizeAdmission,
                 content,
+                instructions,
               ),
             context,
           );

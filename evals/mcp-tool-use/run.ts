@@ -52,7 +52,10 @@ import { projectComposerContextForProvider } from "@t3tools/shared/composerConte
 import { THEME_GUIDE } from "@t3tools/shared/themeCss";
 import { formatThreadLink } from "@t3tools/shared/threadLinks";
 import { buildCodexAdditionalContext } from "../../apps/server/src/provider/CodexDeveloperInstructions.ts";
-import { PULL_REQUEST_LINKING_INSTRUCTIONS } from "@t3tools/provider-core/server/runtimeInstructions";
+import {
+  PULL_REQUEST_LINKING_INSTRUCTIONS,
+  T3_CODING_AGENT_IDENTITY,
+} from "@t3tools/provider-core/server/runtimeInstructions";
 import { makeSideChatContext } from "../../apps/server/src/orchestration-v2/ContextHandoffService.ts";
 import { withInlineContext } from "../../apps/server/src/orchestration-v2/ContextHandoffDelivery.ts";
 import { AttachmentToolkit } from "../../apps/server/src/mcp/toolkits/attachment/tools.ts";
@@ -141,7 +144,6 @@ const MODEL_LINE = /You are powered by the model named .+?\. The exact model ID 
 // so every copy of it becomes a neutral line. The rest of the captured prompt is unchanged.
 const IDENTITY =
   /You are Claude Code, Anthropic's official CLI for Claude(?:, running within the Claude Agent SDK)?\./g;
-const NEUTRAL_IDENTITY = "You are an AI coding agent running in the user's terminal.";
 
 type Block = { readonly type: string; readonly [key: string]: unknown };
 type ApiMessage = { readonly role: "user" | "assistant"; readonly content: ReadonlyArray<Block> };
@@ -744,7 +746,7 @@ export const buildBase = (
     return anonymize(at === -1 ? value : value.slice(0, at) + append)
       .replace(DEFERRED_LIST, (_, header: string) => `${header}${names}\n`)
       .replace(MODEL_LINE, modelLine)
-      .replace(IDENTITY, NEUTRAL_IDENTITY);
+      .replace(IDENTITY, T3_CODING_AGENT_IDENTITY);
   });
   const [first] = template.messages;
   // The last block is the captured prompt.
@@ -3044,7 +3046,7 @@ export const summarize = (
   const errorNote = `- Errored: ${errors.map(([id, failed]) => `${id} ×${failed.length}`).join(", ")}. These samples did not finish, even after retries, so pass rates leave them out; tokens they spent are counted.`;
   const nativeNote =
     "- native-subagent cases are approximate: the harness gives subagents their own system prompt, which this runner does not rebuild. T3's append is left out and its SubagentStart hook context added after the task.";
-  const identityNote = `- The captured Claude Code identity line is replaced with "${NEUTRAL_IDENTITY}"`;
+  const identityNote = `- The captured Claude Code identity line is replaced with "${T3_CODING_AGENT_IDENTITY}"`;
   const finished = rows.filter((row) => row.error === undefined).length;
   return [
     "# MCP tool-use eval\n",

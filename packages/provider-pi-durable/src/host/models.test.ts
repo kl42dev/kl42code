@@ -202,6 +202,24 @@ async function openFixture(input: Parameters<typeof serveHost>[0], origin: strin
   }
 }
 
+function stageFixtureInstructions(
+  host: Awaited<ReturnType<typeof openFixture>>,
+  binding: { storageId: string; conversationId: number },
+  revision: string,
+) {
+  return host.request({
+    method: "stage-instructions",
+    body: {
+      binding,
+      revision,
+      index: 0,
+      count: 1,
+      text: JSON.stringify([{ name: "role", text: "Fixture instructions." }]),
+    },
+  });
+}
+const instructionRevision = "65ec3842-90ca-4eea-9731-dff4d64a1b83";
+
 it.live.skipIf(!hostSupported)(
   "pins each instance's transport during admitted work and refuses redirect, revoked and stale admission",
   () =>
@@ -265,9 +283,10 @@ it.live.skipIf(!hostSupported)(
           },
         });
         await fixture.request({ method: "subscribe", body: { binding, subscriptionId: "watch" } });
+        await stageFixtureInstructions(fixture, binding, instructionRevision);
         await fixture.request({
           method: "submit",
-          body: { binding, modelRevision, input: fixtureInput, policy },
+          body: { binding, modelRevision, input: fixtureInput, policy, instructionRevision },
         });
         return { binding, modelRevision };
       }
@@ -383,9 +402,10 @@ it.live.skipIf(!hostSupported)(
         body: { binding, modelRevision, model: { provider: "openai", modelId } },
       });
       await host.request({ method: "subscribe", body: { binding, subscriptionId: "watch" } });
+      await stageFixtureInstructions(host, binding, instructionRevision);
       await host.request({
         method: "submit",
-        body: { binding, modelRevision, input: fixtureInput, policy },
+        body: { binding, modelRevision, input: fixtureInput, policy, instructionRevision },
       });
       await host.terminal;
       const history = await host.request({ method: "history", body: { binding, query: {} } });

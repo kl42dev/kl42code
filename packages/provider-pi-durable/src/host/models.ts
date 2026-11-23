@@ -1,6 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off globalFetch:off -- Pi's SDK takes a Node fetch implementation.
 import * as NodeCrypto from "node:crypto";
-import { createRegistry, type HarnessOptions, type ModelRef } from "@earendil-works/pi-durable";
+import type { HarnessOptions, ModelRef } from "@earendil-works/pi-durable";
 import type {
   PiDurableInstanceModelConfig,
   PiDurableModelCatalog,
@@ -8,8 +8,6 @@ import type {
 } from "@t3tools/contracts/piDurableHost";
 
 import { HostError } from "../protocol/management.ts";
-import { makeCodingExecution } from "./codingTools.ts";
-import { makeImageRuntime } from "./images.ts";
 import { importFromPin } from "./pinnedPackage.ts";
 import type { NativeRuntime } from "./sessions.ts";
 
@@ -190,6 +188,11 @@ export async function makeManagedRuntime({
   ) {
     throw new Error("Expected the synthetic loopback origin");
   }
+  const [{ createRegistry }, { makeCodingExecution }, { makeImageRuntime }] = await Promise.all([
+    import("@earendil-works/pi-durable"),
+    import("./codingTools.ts"),
+    import("./images.ts"),
+  ]);
   const images = makeImageRuntime(stateDir);
   const [empty, { BACKGROUND_CONTEXT }, execution] = await Promise.all([
     loadRegistry(),

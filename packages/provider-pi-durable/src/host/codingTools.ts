@@ -23,6 +23,7 @@ import type {
 
 import { allowsPiDurableExecution } from "../executionPolicy.ts";
 import { HostError } from "../protocol/management.ts";
+import { instructionSections } from "./instructions.ts";
 import { loadToolEnvironment } from "./toolEnvironment.ts";
 
 type Context = Parameters<ToolRegistration["execute"]>[2];
@@ -60,6 +61,7 @@ export async function makeCodingExecution(images?: ImageProcessor) {
     const registry = createRegistry();
     registry.install({
       name: "t3-coding-tools",
+      sections: instructionSections,
       tools: [
         guardTool(createReadTool(images === undefined ? undefined : { images }), "safe"),
         guardTool(createEditTool(), "unsafe"),

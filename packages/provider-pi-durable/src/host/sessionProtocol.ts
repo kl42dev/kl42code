@@ -9,6 +9,7 @@ import { HostError } from "../protocol/management.ts";
 import { decodeFrame, type JsonlPeer } from "../protocol/peer.ts";
 import { PiDurableSessionCommand as Command } from "../protocol/session.ts";
 import { inspectSession, pageHistory, readUsage } from "./history.ts";
+import { makeInstructionStaging } from "./instructions.ts";
 import type { NativeFeed } from "./nativeState.ts";
 import { makeNativeSessions, type NativeRuntime } from "./sessions.ts";
 
@@ -28,6 +29,7 @@ export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
 
   function controller(peer: JsonlPeer, instanceModels: boolean) {
     const subscriptions = new Map<string, Subscription>();
+    const instructions = makeInstructionStaging();
     let writing = Promise.resolve();
 
     async function unsubscribe(id: string) {
@@ -39,6 +41,7 @@ export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
     }
 
     function close() {
+      instructions.clear();
       void Promise.all([...subscriptions.keys()].map(unsubscribe)).catch(() => peer.close());
     }
     void peer.closed.then(close);
@@ -128,6 +131,7 @@ export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
               ...(await sessions.open(command.body.binding, guard, command.body.execution)),
             };
           case "release":
+            instructions.release(command.body.binding);
             for (const [id, { binding }] of subscriptions) {
               if (
                 binding.storageId === command.body.binding.storageId &&
@@ -145,18 +149,26 @@ export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
           case "set-execution-policy":
             await sessions.updatePolicy(command.body.binding, command.body.policy, guard);
             return { method: command.method };
-          case "submit":
-            return {
-              method: command.method,
-              receipt: await sessions.submit(
-                command.body.binding,
-                command.body.input,
-                guard,
-                admission,
-                () => authorizeModel(command.body.modelRevision),
-                command.body.policy,
-              ),
-            };
+          case "stage-instructions":
+            assertAdmission();
+            instructions.add(command.body);
+            return { method: command.method };
+          case "submit": {
+            const { binding, input, modelRevision, policy, instructionRevision } = command.body;
+            const receipt = await sessions.submit(
+              binding,
+              input,
+              guard,
+              admission,
+              () => authorizeModel(modelRevision),
+              policy,
+              instructions.get(binding, instructionRevision),
+            );
+            if (input.mode === "start" && instructionRevision !== undefined) {
+              instructions.release(binding, instructionRevision);
+            }
+            return { method: command.method, receipt };
+          }
           case "lookup-admission":
             return {
               method: command.method,
