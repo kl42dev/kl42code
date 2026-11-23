@@ -393,6 +393,7 @@ export const create = Effect.fn("GatewayProviderInstance.create")(function* (
                         cause: "Claude Code did not accept the model gateway connection settings.",
                       }),
                   ),
+                  Effect.onError(() => release),
                 );
               yield* applySettings({ env: { ...publicSettings.env, ...flags.secretEnv } });
               return {
