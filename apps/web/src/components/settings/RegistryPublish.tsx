@@ -1,6 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentId } from "@t3tools/contracts";
 import type { LibraryRevisionSummary } from "@t3tools/contracts/library";
+import { describeConnectRegistrySpace } from "@t3tools/client-runtime/state/connectRegistry";
 import { supportsLibraryPortable } from "@t3tools/client-runtime/state/libraryWorkflow";
 import { useGT } from "gt-react";
 
@@ -12,7 +13,7 @@ import {
   ConnectRegistryStatus,
   RegistrySpacePicker,
   RevisionFileList,
-  useRegistrySpaceLabel,
+  useRegistrySpaceText,
   useRevisionPublisherText,
 } from "./ConnectRegistryParts";
 
@@ -32,9 +33,8 @@ export function RegistryPublish(props: {
     enabled: portable,
   });
   const { scopeVersion } = state;
-  const spaceLabel = useRegistrySpaceLabel();
+  const spaceText = useRegistrySpaceText()(describeConnectRegistrySpace(state));
   const publisherText = useRevisionPublisherText();
-  const space = spaceLabel(state);
   if (!portable) return null;
   const ready = state.availability.status === "ready";
   const review = state.publish;
@@ -42,7 +42,7 @@ export function RegistryPublish(props: {
     state.availability.status === "ready" ? state.availability.capabilities.limits : null;
   return (
     <div className="min-w-0 space-y-3 border-t border-border pt-3">
-      <p className="text-sm font-medium">{gt("Publish to {space}", { space })}</p>
+      <p className="text-sm font-medium">{spaceText.publishHeading}</p>
       <ConnectRegistryStatus
         state={state}
         capabilitiesOnly
@@ -95,12 +95,7 @@ export function RegistryPublish(props: {
               )}
             </p>
           ) : (
-            <p className="text-xs text-muted-foreground">
-              {gt(
-                "Publishing uploads exactly these files to {space}. Review their contents for accidental secrets.",
-                { space },
-              )}
-            </p>
+            <p className="text-xs text-muted-foreground">{spaceText.publishReviewNotice}</p>
           )}
           <div className="flex flex-wrap gap-2">
             <Button
@@ -109,7 +104,7 @@ export function RegistryPublish(props: {
               disabled={review.tooLarge || !ready || !allowed || !props.connected || state.busy}
               onClick={() => void workflow.confirmPublish(scopeVersion, review)}
             >
-              {gt("Publish to {space}", { space })}
+              {spaceText.publishHeading}
             </Button>
             <Button
               size="sm"
@@ -124,11 +119,8 @@ export function RegistryPublish(props: {
       ) : null}
       {state.published ? (
         <p className="break-all text-xs text-muted-foreground">
-          {state.published.created
-            ? gt("Published to {space}", { space })
-            : gt("Already in {space}", { space })}{" "}
-          · {publisherText(state.published.summary.publisher)} ·{" "}
-          {state.published.summary.revisionId}
+          {state.published.created ? spaceText.publishedCreated : spaceText.publishedExisting} ·{" "}
+          {publisherText(state.published.summary.publisher)} · {state.published.summary.revisionId}
         </p>
       ) : null}
     </div>

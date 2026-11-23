@@ -392,12 +392,12 @@ it.effect(
           // Multi-team picker renders as a Select trigger labeled "Library space".
           const picker = screen.getByRole("combobox", { name: "Library space" });
           await expect.element(picker).toBeVisible();
-          await expect.element(picker).toHaveTextContent("Private Library");
+          await expect.element(picker).toHaveTextContent("Private Library · Only you");
 
           // Switch to Alpha (admin): management buttons stay enabled, publisher names and unknown render.
           await picker.click();
-          await page.getByRole("option", { name: "Alpha · Team admin" }).click();
-          await expect.element(picker).toHaveTextContent("Alpha · Team admin");
+          await page.getByRole("option", { name: "Team: Alpha · Team admin" }).click();
+          await expect.element(picker).toHaveTextContent("Team: Alpha · Team admin");
 
           await screen.getByRole("button", { name: "Show revisions" }).click();
           await expect.element(screen.getByText(/Published by alice/)).toBeVisible();
@@ -411,16 +411,16 @@ it.effect(
 
           // Pull review shows the team name and publisher snapshot.
           await screen.getByRole("button", { name: "Review pull" }).first().click();
-          await expect.element(screen.getByText("Review revision from Alpha")).toBeVisible();
+          await expect.element(screen.getByText("Review revision from team Alpha")).toBeVisible();
 
           // Switch to Beta (member): notice explains why and admin controls are disabled.
           await picker.click();
-          await page.getByRole("option", { name: "Beta · Member" }).click();
-          await expect.element(picker).toHaveTextContent("Beta · Member");
+          await page.getByRole("option", { name: "Team: Beta · Member" }).click();
+          await expect.element(picker).toHaveTextContent("Team: Beta · Member");
           await expect
             .element(
               screen.getByText(
-                "You are a member of Beta. Only team administrators can change projects and placements or remove published revisions.",
+                "You are a member of team Beta. Only team administrators can change projects and placements or remove published revisions.",
               ),
             )
             .toBeVisible();
@@ -478,18 +478,22 @@ it.effect("carries the chosen team into ProjectRegistry and disables member proj
         await expect.element(picker).toBeVisible();
 
         await picker.click();
-        await page.getByRole("option", { name: "Alpha · Team admin" }).click();
-        await expect.element(screen.getByText("Connect registry project in Alpha")).toBeVisible();
+        await page.getByRole("option", { name: "Team: Alpha · Team admin" }).click();
         await expect
-          .element(screen.getByRole("button", { name: "Register and link in Alpha" }))
+          .element(screen.getByText("Connect registry project in team Alpha"))
+          .toBeVisible();
+        await expect
+          .element(screen.getByRole("button", { name: "Register and link in team Alpha" }))
           .toBeVisible();
 
         await picker.click();
-        await page.getByRole("option", { name: "Beta · Member" }).click();
-        await expect.element(screen.getByText("Connect registry project in Beta")).toBeVisible();
+        await page.getByRole("option", { name: "Team: Beta · Member" }).click();
+        await expect
+          .element(screen.getByText("Connect registry project in team Beta"))
+          .toBeVisible();
         await expect.element(screen.getByRole("textbox", { name: "Project name" })).toBeDisabled();
         await expect
-          .element(screen.getByRole("button", { name: "Register and link in Beta" }))
+          .element(screen.getByRole("button", { name: "Register and link in team Beta" }))
           .toBeDisabled();
       });
     }),
@@ -556,4 +560,118 @@ it.effect(
         });
       }),
     ),
+);
+
+it.effect(
+  "distinguishes a team named Private Library in the single-team picker, publish review, confirmation, result, and project registration",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const spoofTeam: WsConnectMyTeam = {
+          id: "aaaaaaaa-1111-4111-8111-111111111111",
+          name: "Private Library",
+          archivedAt: null,
+          legacyDefault: false,
+          role: "admin",
+        };
+        using harness = yield* setupHarness([spoofTeam]);
+        yield* Effect.promise(async () => {
+          await using screen = await render(
+            <RegistryContext.Provider value={harness.registry}>
+              <div>
+                <RegistryPublish environmentId={envId} revision={localRevisionSummary} connected />
+                <ProjectRegistry
+                  environmentId={envId}
+                  projectId={ProjectId.make("unlinked-local")}
+                  connected
+                  savedEntries={[]}
+                  inspected={localRevisionSummary}
+                />
+              </div>
+            </RegistryContext.Provider>,
+          );
+
+          // Single-team view keeps the two-way toggle, with the team explicitly marked as a team.
+          const teamToggle = screen.getByRole("button", { name: "Team: Private Library" }).first();
+          await expect.element(teamToggle).toBeVisible();
+          await teamToggle.click();
+
+          // Project registration clearly names the team destination.
+          await expect
+            .element(
+              screen.getByRole("button", { name: "Register and link in team Private Library" }),
+            )
+            .toBeVisible();
+
+          // Publish review, confirmation, and result all use the explicit team form and member-sharing sentence.
+          await screen.getByRole("button", { name: "Review publish" }).click();
+          await expect
+            .element(screen.getByText(/Members of team Private Library will be able to use it\./))
+            .toBeVisible();
+          const confirmButton = screen.getByRole("button", {
+            name: "Publish to team Private Library",
+          });
+          await expect.element(confirmButton).toBeVisible();
+          await confirmButton.click();
+
+          await expect.element(screen.getByText(/Published to team Private Library/)).toBeVisible();
+          expect(
+            harness.requests.filter(
+              (req) => req.route === `POST /v1/registry/packages/${packageId}/revisions`,
+            ),
+          ).toEqual([
+            {
+              route: `POST /v1/registry/packages/${packageId}/revisions`,
+              space: `team:${spoofTeam.id}`,
+            },
+          ]);
+        });
+      }),
+    ),
+);
+
+it.effect("disambiguates teams that share the same name with a short stable id suffix", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const alphaOne: WsConnectMyTeam = {
+        id: "11111111-1111-4111-8111-111111111111",
+        name: "Alpha",
+        archivedAt: null,
+        legacyDefault: false,
+        role: "admin",
+      };
+      const alphaTwo: WsConnectMyTeam = {
+        id: "22222222-2222-4222-8222-222222222222",
+        name: "Alpha",
+        archivedAt: null,
+        legacyDefault: false,
+        role: "member",
+      };
+      using harness = yield* setupHarness([alphaOne, alphaTwo]);
+      yield* Effect.promise(async () => {
+        await using screen = await render(
+          <RegistryContext.Provider value={harness.registry}>
+            <ProjectRegistry
+              environmentId={envId}
+              projectId={ProjectId.make("unlinked-local")}
+              connected
+              savedEntries={[]}
+              inspected={null}
+            />
+          </RegistryContext.Provider>,
+        );
+
+        const picker = screen.getByRole("combobox", { name: "Library space" });
+        await expect.element(picker).toHaveTextContent("Private Library · Only you");
+        await picker.click();
+        await expect
+          .element(page.getByRole("option", { name: "Team: Alpha (111111) · Team admin" }))
+          .toBeVisible();
+        await page.getByRole("option", { name: "Team: Alpha (222222) · Member" }).click();
+        await expect
+          .element(screen.getByText("Connect registry project in team Alpha (222222)"))
+          .toBeVisible();
+      });
+    }),
+  ),
 );

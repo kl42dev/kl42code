@@ -2,6 +2,7 @@ import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentId } from "@t3tools/contracts";
 import type { LibraryPackageId } from "@t3tools/contracts/library";
 import {
+  describeConnectRegistrySpace,
   describePlacementObservation,
   type ConnectRegistryState,
   type ConnectRegistryWorkflow,
@@ -20,7 +21,7 @@ import {
   RegistryRemovalConfirm,
   RegistrySpacePicker,
   RevisionFileList,
-  useRegistrySpaceLabel,
+  useRegistrySpaceText,
   useRevisionPublisherText,
   useTeamAdminReason,
 } from "./ConnectRegistryParts";
@@ -34,7 +35,7 @@ export function ConnectRegistrySettings() {
   const gt = useGT();
   const [workflow, state] = useConnectRegistryWorkflow();
   const { scopeVersion, pull } = state;
-  const spaceLabel = useRegistrySpaceLabel();
+  const spaceText = useRegistrySpaceText()(describeConnectRegistrySpace(state));
   const publisherText = useRevisionPublisherText();
   const adminReason = useTeamAdminReason();
   const manageReason = state.canManage ? undefined : adminReason(state);
@@ -104,9 +105,7 @@ export function ConnectRegistrySettings() {
         ) : null}
         {pull ? (
           <div className="min-w-0 space-y-3 border-t border-border pt-3">
-            <p className="text-sm font-medium">
-              {gt("Review revision from {space}", { space: spaceLabel(state) })}
-            </p>
+            <p className="text-sm font-medium">{spaceText.reviewPullHeading}</p>
             <p className="break-all text-xs text-muted-foreground">
               {pull.packageId} · {pull.summary.version ?? ""} · {pull.revisionId}
             </p>

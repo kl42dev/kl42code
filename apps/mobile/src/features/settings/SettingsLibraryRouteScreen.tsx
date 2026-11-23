@@ -30,7 +30,7 @@ export function SettingsLibraryRouteScreen() {
           footer={
             registryConfigured
               ? gt(
-                  "Imported revisions are stored in each environment's Library. Choose a project's revisions under Projects → Agent capabilities; a checkout's t3.json can pin its own. Packages published to your Private Library or Team Library are listed under Connect registry.",
+                  "Imported revisions are stored in each environment's Library. Choose a project's revisions under Projects → Agent capabilities; a checkout's t3.json can pin its own. Packages published to your Private Library or team Libraries are listed under Connect registry.",
                 )
               : gt(
                   "Imported revisions are stored in each environment's Library. Choose a project's revisions under Projects → Agent capabilities; a checkout's t3.json can pin its own.",

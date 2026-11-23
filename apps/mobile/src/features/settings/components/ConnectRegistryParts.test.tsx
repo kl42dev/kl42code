@@ -8,6 +8,7 @@ import type { LibraryPackageId, LibraryRevisionId } from "@t3tools/contracts/lib
 import type { WsConnectMyTeam } from "@t3tools/contracts/wsConnectAuth";
 import {
   connectRegistryTeamScope,
+  formatConnectRegistryTeamChoices,
   type ConnectRegistryState,
   type ConnectRegistryWorkflow,
 } from "@t3tools/client-runtime/state/connectRegistry";
@@ -127,15 +128,24 @@ const revA = `sha256:${"a".repeat(64)}` as LibraryRevisionId;
 const revB = `sha256:${"b".repeat(64)}` as LibraryRevisionId;
 
 function makeState(overrides: Partial<ConnectRegistryState> = {}): ConnectRegistryState {
+  const teams = overrides.teams ?? [alphaTeam, betaTeam];
+  const teamChoices = overrides.teamChoices ?? formatConnectRegistryTeamChoices(teams);
+  const space = overrides.space ?? "private";
+  const activeTeamChoice =
+    overrides.activeTeamChoice !== undefined
+      ? overrides.activeTeamChoice
+      : (teamChoices.find((choice) => choice.scope === space) ?? null);
   return {
     accountId: "user-1",
     scopeVersion: 1,
-    space: "private",
+    space,
     teamAvailable: true,
     teamScopes: true,
-    teams: [alphaTeam, betaTeam],
+    teams,
+    teamChoices,
     teamsStatus: "ready",
-    activeTeam: null,
+    activeTeam: activeTeamChoice?.team ?? null,
+    activeTeamChoice,
     canManage: true,
     availability: {
       status: "ready",
@@ -262,9 +272,13 @@ describe("Mobile ConnectRegistry team picker and settings", () => {
 
     expect(captured.segmented).toBeNull();
     expect(captured.menu?.actions).toEqual([
-      { id: "private", title: "Private Library", state: "on" },
-      { id: connectRegistryTeamScope(alphaTeam.id), title: "Alpha · Team admin", state: "off" },
-      { id: connectRegistryTeamScope(betaTeam.id), title: "Beta · Member", state: "off" },
+      { id: "private", title: "Private Library · Only you", state: "on" },
+      {
+        id: connectRegistryTeamScope(alphaTeam.id),
+        title: "Team: Alpha · Team admin",
+        state: "off",
+      },
+      { id: connectRegistryTeamScope(betaTeam.id), title: "Team: Beta · Member", state: "off" },
     ]);
 
     act(() =>
@@ -344,7 +358,7 @@ describe("Mobile ConnectRegistry team picker and settings", () => {
     expect(container.textContent).toContain("Published by alice");
     expect(container.textContent).toContain("Published by unknown");
     expect(container.textContent).toContain(
-      "You are a member of Beta. Only team administrators can change projects and placements or remove published revisions.",
+      "You are a member of team Beta. Only team administrators can change projects and placements or remove published revisions.",
     );
     expect(captured.buttons.get("Remove from registry")?.disabled).toBe(true);
     expect(captured.buttons.get("Unlink")?.disabled).toBe(true);
@@ -373,7 +387,59 @@ describe("Mobile ConnectRegistry team picker and settings", () => {
         />,
       ),
     );
-    expect(container.textContent).toContain("You are a member of Beta.");
+    expect(container.textContent).toContain("You are a member of team Beta.");
+  });
+
+  it("distinguishes a team named Private Library and disambiguates duplicate team names", () => {
+    const spoofTeam: WsConnectMyTeam = {
+      id: "aaaaaaaa-1111-4111-8111-111111111111",
+      name: "Private Library",
+      archivedAt: null,
+      legacyDefault: false,
+      role: "admin",
+    };
+    act(() =>
+      root.render(
+        <RegistryContext.Provider value={registry}>
+          <RegistrySpacePicker
+            state={makeState({ teams: [spoofTeam], teamScopes: true })}
+            onSelect={vi.fn()}
+          />
+        </RegistryContext.Provider>,
+      ),
+    );
+    expect(captured.segmented?.options).toEqual([
+      { value: "private", label: "Private Library" },
+      { value: connectRegistryTeamScope(spoofTeam.id), label: "Team: Private Library" },
+    ]);
+
+    const duplicateTeams: ReadonlyArray<WsConnectMyTeam> = [
+      alphaTeam,
+      { ...betaTeam, name: "Alpha" },
+    ];
+    act(() =>
+      root.render(
+        <RegistryContext.Provider value={registry}>
+          <RegistrySpacePicker
+            state={makeState({ teams: duplicateTeams, teamScopes: true })}
+            onSelect={vi.fn()}
+          />
+        </RegistryContext.Provider>,
+      ),
+    );
+    expect(captured.menu?.actions).toEqual([
+      { id: "private", title: "Private Library · Only you", state: "on" },
+      {
+        id: connectRegistryTeamScope(alphaTeam.id),
+        title: "Team: Alpha (111111) · Team admin",
+        state: "off",
+      },
+      {
+        id: connectRegistryTeamScope(betaTeam.id),
+        title: "Team: Alpha (222222) · Member",
+        state: "off",
+      },
+    ]);
   });
 
   it("shows a plain retry line when loading teams fails", () => {

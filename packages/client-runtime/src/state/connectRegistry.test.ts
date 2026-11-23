@@ -39,7 +39,9 @@ import {
   connectRegistryStoreKey,
   connectRegistryTeamScope,
   createConnectRegistryWorkflow,
+  describeConnectRegistrySpace,
   describePlacementObservation,
+  formatConnectRegistryTeamChoices,
   getConnectRegistryStore,
   registryEntryPublication,
   registrySpaceLockedAtom,
@@ -2870,5 +2872,79 @@ describe("registryEntryPublication", () => {
         entry,
       ),
     ).toBe("published");
+  });
+});
+
+describe("formatConnectRegistryTeamChoices and describeConnectRegistrySpace", () => {
+  it("keeps unique names plain, disambiguates colliding names with a short stable id suffix, and distinguishes teams named Private Library", () => {
+    const alphaOne: WsConnectMyTeam = {
+      id: "11111111-1111-4111-8111-111111111111",
+      name: "Alpha",
+      archivedAt: null,
+      legacyDefault: false,
+      role: "admin",
+    };
+    const alphaTwo: WsConnectMyTeam = {
+      id: "22222222-2222-4222-8222-222222222222",
+      name: "alpha",
+      archivedAt: null,
+      legacyDefault: false,
+      role: "member",
+    };
+    const beta: WsConnectMyTeam = {
+      id: "33333333-3333-4333-8333-333333333333",
+      name: "Beta",
+      archivedAt: null,
+      legacyDefault: false,
+      role: "member",
+    };
+
+    const choices = formatConnectRegistryTeamChoices([alphaOne, alphaTwo, beta]);
+    expect(choices.map((c) => c.displayName)).toEqual(["Alpha (111111)", "alpha (222222)", "Beta"]);
+
+    // Extending suffix length when two colliding teams share the first 6 hex chars.
+    const samePrefix = formatConnectRegistryTeamChoices([
+      { ...alphaOne, id: "111111aa-1111-4111-8111-111111111111" },
+      { ...alphaTwo, id: "111111bb-2222-4222-8222-222222222222", name: "Alpha" },
+    ]);
+    expect(samePrefix.map((c) => c.displayName)).toEqual(["Alpha (111111a)", "Alpha (111111b)"]);
+
+    // Single team named "Private Library" is always described as kind "team", never "private" or "legacy-team".
+    const spoofChoices = formatConnectRegistryTeamChoices([
+      {
+        id: "aaaaaaaa-1111-4111-8111-111111111111",
+        name: "Private Library",
+        archivedAt: null,
+        legacyDefault: false,
+        role: "admin",
+      },
+    ]);
+    expect(spoofChoices[0]?.isUntouchedLegacyDefault).toBe(false);
+    expect(
+      describeConnectRegistrySpace({
+        space: spoofChoices[0]!.scope,
+        teamChoices: spoofChoices,
+        activeTeamChoice: spoofChoices[0]!,
+      }),
+    ).toMatchObject({ kind: "team", displayName: "Private Library" });
+
+    // Single untouched legacy default team named "Team" maps to legacy-team.
+    const legacyChoices = formatConnectRegistryTeamChoices([
+      {
+        id: "bbbbbbbb-1111-4111-8111-111111111111",
+        name: "Team",
+        archivedAt: null,
+        legacyDefault: true,
+        role: "admin",
+      },
+    ]);
+    expect(legacyChoices[0]?.isUntouchedLegacyDefault).toBe(true);
+    expect(
+      describeConnectRegistrySpace({
+        space: legacyChoices[0]!.scope,
+        teamChoices: legacyChoices,
+        activeTeamChoice: legacyChoices[0]!,
+      }),
+    ).toEqual({ kind: "legacy-team" });
   });
 });

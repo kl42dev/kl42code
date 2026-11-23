@@ -1,6 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentId } from "@t3tools/contracts";
 import type { LibraryRevisionSummary } from "@t3tools/contracts/library";
+import { describeConnectRegistrySpace } from "@t3tools/client-runtime/state/connectRegistry";
 import { supportsLibraryPortable } from "@t3tools/client-runtime/state/libraryWorkflow";
 import { useGT } from "gt-react-native";
 import { View } from "react-native";
@@ -14,7 +15,7 @@ import {
   ConnectRegistryStatus,
   RegistrySpacePicker,
   RevisionFileList,
-  useRegistrySpaceLabel,
+  useRegistrySpaceText,
   useRevisionPublisherText,
 } from "./ConnectRegistryParts";
 
@@ -34,9 +35,8 @@ export function RegistryPublish(props: {
     enabled: portable,
   });
   const { scopeVersion } = state;
-  const spaceLabel = useRegistrySpaceLabel();
+  const spaceText = useRegistrySpaceText()(describeConnectRegistrySpace(state));
   const publisherText = useRevisionPublisherText();
-  const space = spaceLabel(state);
   if (!portable) return null;
   const ready = state.availability.status === "ready";
   const review = state.publish;
@@ -44,9 +44,7 @@ export function RegistryPublish(props: {
     state.availability.status === "ready" ? state.availability.capabilities.limits : null;
   return (
     <View className="gap-3 border-t border-border-subtle pt-3">
-      <Text className="text-sm font-t3-semibold text-foreground">
-        {gt("Publish to {space}", { space })}
-      </Text>
+      <Text className="text-sm font-t3-semibold text-foreground">{spaceText.publishHeading}</Text>
       <ConnectRegistryStatus
         state={state}
         capabilitiesOnly
@@ -97,18 +95,13 @@ export function RegistryPublish(props: {
               )}
             </Text>
           ) : (
-            <Text className="text-xs text-foreground-muted">
-              {gt(
-                "Publishing uploads exactly these files to {space}. Review their contents for accidental secrets.",
-                { space },
-              )}
-            </Text>
+            <Text className="text-xs text-foreground-muted">{spaceText.publishReviewNotice}</Text>
           )}
           <Button
             tone="secondary"
             disabled={review.tooLarge || !ready || !allowed || !props.connected || state.busy}
             onPress={() => void workflow.confirmPublish(scopeVersion, review)}
-            label={gt("Publish to {space}", { space })}
+            label={spaceText.publishHeading}
           />
           <Button
             tone="secondary"
@@ -120,11 +113,8 @@ export function RegistryPublish(props: {
       ) : null}
       {state.published ? (
         <Text selectable className="text-xs text-foreground-muted">
-          {state.published.created
-            ? gt("Published to {space}", { space })
-            : gt("Already in {space}", { space })}{" "}
-          · {publisherText(state.published.summary.publisher)} ·{" "}
-          {state.published.summary.revisionId}
+          {state.published.created ? spaceText.publishedCreated : spaceText.publishedExisting} ·{" "}
+          {publisherText(state.published.summary.publisher)} · {state.published.summary.revisionId}
         </Text>
       ) : null}
     </View>

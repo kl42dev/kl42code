@@ -404,7 +404,7 @@ Remove the `library` key to use the saved project selection again. Generating a 
 
 Open **Settings → Connections → Library** on web, desktop or mobile. Connect registry loads
 automatically when you are signed in to T3 Connect and lists the packages published to your Private
-Library or Team Library; choose **Refresh** to reload it. The local Library works independently of
+Library or team Libraries; choose **Refresh** to reload it. The local Library works independently of
 that connection.
 
 **Private Library** belongs to your account and is selected when you sign in. If you belong to

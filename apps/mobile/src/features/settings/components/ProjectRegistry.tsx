@@ -6,6 +6,7 @@ import type {
 } from "@t3tools/contracts/connectRegistry";
 import type { LibraryRevisionSummary, LibrarySelectionEntry } from "@t3tools/contracts/library";
 import {
+  describeConnectRegistrySpace,
   describePlacementObservation,
   findRegistryPlacement,
   registryEntryPublication,
@@ -27,7 +28,7 @@ import {
   RegistryManagementNotice,
   RegistryRemovalConfirm,
   RegistrySpacePicker,
-  useRegistrySpaceLabel,
+  useRegistrySpaceText,
 } from "./ConnectRegistryParts";
 
 const EMPTY_GIT: ConnectRegistryGitDraft = { remote: "", ref: "", commit: "" };
@@ -57,8 +58,7 @@ function ProjectRegistryForm(
   const gt = useGT();
   const { workflow, state } = props;
   const { scopeVersion } = state;
-  const spaceLabel = useRegistrySpaceLabel();
-  const space = spaceLabel(state);
+  const spaceText = useRegistrySpaceText()(describeConnectRegistrySpace(state));
   const manageDisabled = state.busy || !state.canManage;
   const [name, setName] = useState("");
   const [git, setGit] = useState(EMPTY_GIT);
@@ -73,7 +73,7 @@ function ProjectRegistryForm(
   return (
     <View className="gap-3 border-t border-border-subtle pt-3">
       <Text className="text-sm font-t3-semibold text-foreground">
-        {gt("Connect registry project in {space}", { space })}
+        {spaceText.projectSectionHeading}
       </Text>
       <Text className="text-xs text-foreground-muted">
         {gt(
@@ -198,14 +198,11 @@ function ProjectRegistryForm(
                   kind,
                 })
               }
-              label={gt("Link this checkout to {name} in {space}", {
-                name: project.name,
-                space,
-              })}
+              label={spaceText.linkCheckoutButton(project.name)}
             />
           ))}
           <Text className="text-xs font-t3-semibold text-foreground">
-            {gt("Register a new registry project in {space}", { space })}
+            {spaceText.registerHeading}
           </Text>
           <AppTextInput
             accessibilityLabel={gt("Project name")}
@@ -227,7 +224,7 @@ function ProjectRegistryForm(
                 placement: { ...placement, kind },
               })
             }
-            label={gt("Register and link in {space}", { space })}
+            label={spaceText.registerButton}
           />
           {state.canManage && state.registrationId ? (
             <Button

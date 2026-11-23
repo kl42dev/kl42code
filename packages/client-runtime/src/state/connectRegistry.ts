@@ -191,6 +191,22 @@ export interface ConnectRegistrySpaceSnapshot {
 
 export type ConnectRegistryTeamsStatus = "idle" | "loading" | "ready" | "error";
 
+export interface ConnectRegistryTeamChoice {
+  readonly team: WsConnectMyTeam;
+  readonly scope: ConnectRegistryScope;
+  readonly displayName: string;
+  readonly isUntouchedLegacyDefault: boolean;
+}
+
+export type ConnectRegistrySpaceDescriptor =
+  | { readonly kind: "private" }
+  | { readonly kind: "legacy-team" }
+  | {
+      readonly kind: "team";
+      readonly team: WsConnectMyTeam;
+      readonly displayName: string;
+    };
+
 export interface ConnectRegistryState {
   readonly accountId: string | null;
   readonly scopeVersion: number;
@@ -198,8 +214,10 @@ export interface ConnectRegistryState {
   readonly teamAvailable: boolean;
   readonly teamScopes: boolean;
   readonly teams: ReadonlyArray<WsConnectMyTeam>;
+  readonly teamChoices: ReadonlyArray<ConnectRegistryTeamChoice>;
   readonly teamsStatus: ConnectRegistryTeamsStatus;
   readonly activeTeam: WsConnectMyTeam | null;
+  readonly activeTeamChoice: ConnectRegistryTeamChoice | null;
   readonly canManage: boolean;
   readonly availability: ConnectRegistryAvailability;
   readonly refreshing: boolean;
@@ -475,10 +493,69 @@ interface RegistrySelection {
   readonly teamAvailable: boolean;
   readonly teamScopes: boolean;
   readonly teams: ReadonlyArray<WsConnectMyTeam>;
+  readonly teamChoices: ReadonlyArray<ConnectRegistryTeamChoice>;
   readonly teamsStatus: ConnectRegistryTeamsStatus;
 }
 
 const EMPTY_TEAMS: ReadonlyArray<WsConnectMyTeam> = [];
+const EMPTY_TEAM_CHOICES: ReadonlyArray<ConnectRegistryTeamChoice> = [];
+
+/**
+ * Formats teams for display. Teams whose names collide (case- and whitespace-insensitively) get a
+ * short stable suffix taken from their team ID; unique names stay plain.
+ */
+export function formatConnectRegistryTeamChoices(
+  teams: ReadonlyArray<WsConnectMyTeam>,
+): ReadonlyArray<ConnectRegistryTeamChoice> {
+  if (teams.length === 0) return EMPTY_TEAM_CHOICES;
+  const groups = new Map<string, Array<WsConnectMyTeam>>();
+  for (const team of teams) {
+    const normalized = team.name.trim().toLowerCase();
+    const bucket = groups.get(normalized);
+    if (bucket) bucket.push(team);
+    else groups.set(normalized, [team]);
+  }
+  const suffixById = new Map<string, string>();
+  for (const group of groups.values()) {
+    if (group.length <= 1) continue;
+    const compact = group.map((entry) => entry.id.replaceAll("-", ""));
+    const maxLength = Math.max(...compact.map((id) => id.length));
+    let length = 6;
+    while (
+      length < maxLength &&
+      new Set(compact.map((id) => id.slice(0, length))).size < group.length
+    ) {
+      length += 1;
+    }
+    for (const [index, entry] of group.entries()) {
+      const compactId = compact[index] ?? entry.id;
+      suffixById.set(entry.id, compactId.slice(0, length) || entry.id);
+    }
+  }
+  const isSingleTeam = teams.length === 1;
+  return teams.map((team) => {
+    const suffix = suffixById.get(team.id);
+    return {
+      team,
+      scope: connectRegistryTeamScope(team.id),
+      displayName: suffix ? `${team.name} (${suffix})` : team.name,
+      isUntouchedLegacyDefault: isSingleTeam && team.legacyDefault && team.name === "Team",
+    };
+  });
+}
+
+export function describeConnectRegistrySpace(
+  state: Pick<ConnectRegistryState, "space" | "teamChoices" | "activeTeamChoice">,
+): ConnectRegistrySpaceDescriptor {
+  if (state.space === "private") return { kind: "private" };
+  if (state.space === "team") return { kind: "legacy-team" };
+  const choice =
+    state.activeTeamChoice ??
+    state.teamChoices.find((entry) => entry.scope === state.space) ??
+    null;
+  if (!choice || choice.isUntouchedLegacyDefault) return { kind: "legacy-team" };
+  return { kind: "team", team: choice.team, displayName: choice.displayName };
+}
 
 function sameAccountIdentity(left: RegistryAccount | null, right: RegistryAccount | null): boolean {
   return (
@@ -579,6 +656,7 @@ const registrySelectionAtom = Atom.make((get): RegistrySelection => {
     teamAvailable: false,
     teamScopes: false,
     teams: EMPTY_TEAMS,
+    teamChoices: EMPTY_TEAM_CHOICES,
     teamsStatus: "idle",
   };
 }).pipe(Atom.keepAlive);
@@ -751,6 +829,7 @@ class ConnectRegistrySharedStore {
       teamAvailable: false,
       teamScopes: false,
       teams: EMPTY_TEAMS,
+      teamChoices: EMPTY_TEAM_CHOICES,
       teamsStatus: "idle",
     });
     this.emit();
@@ -972,6 +1051,7 @@ class ConnectRegistrySharedStore {
         teamAvailable: false,
         teamScopes: false,
         teams: EMPTY_TEAMS,
+        teamChoices: EMPTY_TEAM_CHOICES,
         teamsStatus: "idle",
       });
     }
@@ -1025,20 +1105,24 @@ class ConnectRegistrySharedStore {
       this.latestProbe = { ...this.latestProbe, teams };
     }
 
+    const teamsUnchanged = sameTeams(selection.teams, teams);
     if (
       selection.origin !== origin ||
       selection.teamAvailable !== teamAvailable ||
       selection.teamScopes !== true ||
       selection.space !== nextSpace ||
       selection.teamsStatus !== "ready" ||
-      !sameTeams(selection.teams, teams)
+      !teamsUnchanged
     ) {
       this.registry.set(selectedRegistrySpaceAtom, {
         ...selection,
         origin,
         teamAvailable,
         teamScopes: true,
-        teams,
+        teams: teamsUnchanged ? selection.teams : teams,
+        teamChoices: teamsUnchanged
+          ? selection.teamChoices
+          : formatConnectRegistryTeamChoices(teams),
         teamsStatus: "ready",
         space: nextSpace,
       });
@@ -1324,6 +1408,7 @@ class ConnectRegistrySharedStore {
                   teamAvailable,
                   teamScopes: false,
                   teams: EMPTY_TEAMS,
+                  teamChoices: EMPTY_TEAM_CHOICES,
                   teamsStatus: "idle",
                   space: nextSpace,
                 });
@@ -1498,7 +1583,11 @@ function combineState(
 ): ConnectRegistryState {
   const { account, space } = selection;
   const signedIn = account !== null;
-  const activeTeam = signedIn ? findTeamForScope(selection.teams, space) : null;
+  const teamChoices = signedIn ? selection.teamChoices : EMPTY_TEAM_CHOICES;
+  const activeTeamChoice = signedIn
+    ? (teamChoices.find((choice) => choice.scope === space) ?? null)
+    : null;
+  const activeTeam = activeTeamChoice?.team ?? null;
   const visibleRefreshError =
     signedIn &&
     shared.refreshError !== null &&
@@ -1512,8 +1601,10 @@ function combineState(
     teamAvailable: selection.teamAvailable,
     teamScopes: selection.teamScopes,
     teams: signedIn ? selection.teams : EMPTY_TEAMS,
+    teamChoices,
     teamsStatus: signedIn ? selection.teamsStatus : "idle",
     activeTeam,
+    activeTeamChoice,
     canManage: effectiveCanManage(selection),
     availability: signedIn ? shared.availability : { status: "signed-out" },
     refreshing: signedIn ? shared.refreshing : false,

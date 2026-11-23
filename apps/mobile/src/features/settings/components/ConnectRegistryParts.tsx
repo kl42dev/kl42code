@@ -1,11 +1,13 @@
 import { useAtomValue } from "@effect/atom-react";
 import { CommonActions, useNavigation } from "@react-navigation/native";
 import {
-  connectRegistryTeamScope,
+  describeConnectRegistrySpace,
   registrySpaceLockedAtom,
   type ConnectRegistryAvailability,
   type ConnectRegistryFailure,
+  type ConnectRegistrySpaceDescriptor,
   type ConnectRegistryState,
+  type ConnectRegistryTeamChoice,
   type ConnectRegistryWorkflow,
 } from "@t3tools/client-runtime/state/connectRegistry";
 import type {
@@ -123,18 +125,89 @@ function useFailureText() {
   };
 }
 
-export function useRegistrySpaceLabel() {
+function useRegistrySpaceLabel() {
   const gt = useGT();
-  return (state: Pick<ConnectRegistryState, "space" | "teams" | "activeTeam">) => {
-    if (state.space === "private") return gt("Private Library");
-    if (state.space === "team") return gt("Team Library");
-    const team = state.activeTeam;
-    if (!team) return gt("Team Library");
-    if (state.teams.length === 1 && team.legacyDefault && team.name === "Team") {
-      return gt("Team Library");
+  return (state: Pick<ConnectRegistryState, "space" | "teamChoices" | "activeTeamChoice">) => {
+    const descriptor = describeConnectRegistrySpace(state);
+    switch (descriptor.kind) {
+      case "private":
+        return gt("Private Library");
+      case "legacy-team":
+        return gt("Team Library");
+      case "team":
+        return gt("Team: {team}", { team: descriptor.displayName });
     }
-    return team.name;
   };
+}
+
+export function useRegistrySpaceText() {
+  const gt = useGT();
+  return (descriptor: ConnectRegistrySpaceDescriptor) => ({
+    publishHeading:
+      descriptor.kind === "private"
+        ? gt("Publish to Private Library")
+        : descriptor.kind === "legacy-team"
+          ? gt("Publish to Team Library")
+          : gt("Publish to team {team}", { team: descriptor.displayName }),
+    publishReviewNotice:
+      descriptor.kind === "private"
+        ? gt(
+            "Publishing uploads exactly these files to your Private Library. Only you will be able to use it. Review their contents for accidental secrets.",
+          )
+        : descriptor.kind === "legacy-team"
+          ? gt(
+              "Publishing uploads exactly these files to Team Library. Members of your team will be able to use it. Review their contents for accidental secrets.",
+            )
+          : gt(
+              "Publishing uploads exactly these files to team {team}. Members of team {team} will be able to use it. Review their contents for accidental secrets.",
+              { team: descriptor.displayName },
+            ),
+    publishedCreated:
+      descriptor.kind === "private"
+        ? gt("Published to Private Library")
+        : descriptor.kind === "legacy-team"
+          ? gt("Published to Team Library")
+          : gt("Published to team {team}", { team: descriptor.displayName }),
+    publishedExisting:
+      descriptor.kind === "private"
+        ? gt("Already in Private Library")
+        : descriptor.kind === "legacy-team"
+          ? gt("Already in Team Library")
+          : gt("Already in team {team}", { team: descriptor.displayName }),
+    reviewPullHeading:
+      descriptor.kind === "private"
+        ? gt("Review revision from Private Library")
+        : descriptor.kind === "legacy-team"
+          ? gt("Review revision from Team Library")
+          : gt("Review revision from team {team}", { team: descriptor.displayName }),
+    projectSectionHeading:
+      descriptor.kind === "private"
+        ? gt("Connect registry project in Private Library")
+        : descriptor.kind === "legacy-team"
+          ? gt("Connect registry project in Team Library")
+          : gt("Connect registry project in team {team}", { team: descriptor.displayName }),
+    linkCheckoutButton: (name: string) =>
+      descriptor.kind === "private"
+        ? gt("Link this checkout to {name} in Private Library", { name })
+        : descriptor.kind === "legacy-team"
+          ? gt("Link this checkout to {name} in Team Library", { name })
+          : gt("Link this checkout to {name} in team {team}", {
+              name,
+              team: descriptor.displayName,
+            }),
+    registerHeading:
+      descriptor.kind === "private"
+        ? gt("Register a new registry project in Private Library")
+        : descriptor.kind === "legacy-team"
+          ? gt("Register a new registry project in Team Library")
+          : gt("Register a new registry project in team {team}", { team: descriptor.displayName }),
+    registerButton:
+      descriptor.kind === "private"
+        ? gt("Register and link in Private Library")
+        : descriptor.kind === "legacy-team"
+          ? gt("Register and link in Team Library")
+          : gt("Register and link in team {team}", { team: descriptor.displayName }),
+  });
 }
 
 export function useRevisionPublisherText() {
@@ -145,12 +218,13 @@ export function useRevisionPublisherText() {
 
 export function useTeamAdminReason() {
   const gt = useGT();
-  return (state: Pick<ConnectRegistryState, "space" | "activeTeam">) => {
-    if (state.space === "private") return undefined;
-    if (state.activeTeam) {
+  return (state: Pick<ConnectRegistryState, "space" | "teamChoices" | "activeTeamChoice">) => {
+    const descriptor = describeConnectRegistrySpace(state);
+    if (descriptor.kind === "private") return undefined;
+    if (descriptor.kind === "team") {
       return gt(
-        "You are a member of {team}. Only team administrators can change projects and placements or remove published revisions.",
-        { team: state.activeTeam.name },
+        "You are a member of team {team}. Only team administrators can change projects and placements or remove published revisions.",
+        { team: descriptor.displayName },
       );
     }
     return gt(
@@ -189,14 +263,12 @@ export function RegistrySpacePicker(props: {
     return teamsRetryNotice;
   }
 
-  if (!props.state.teamScopes || props.state.teams.length <= 1) {
-    const onlyTeam = props.state.teams[0];
-    const teamValue: ConnectRegistryScope = onlyTeam
-      ? connectRegistryTeamScope(onlyTeam.id)
-      : "team";
+  if (!props.state.teamScopes || props.state.teamChoices.length <= 1) {
+    const onlyChoice = props.state.teamChoices[0];
+    const teamValue: ConnectRegistryScope = onlyChoice ? onlyChoice.scope : "team";
     const teamOptionLabel =
-      onlyTeam && !(onlyTeam.legacyDefault && onlyTeam.name === "Team")
-        ? onlyTeam.name
+      onlyChoice && !onlyChoice.isUntouchedLegacyDefault
+        ? gt("Team: {team}", { team: onlyChoice.displayName })
         : gt("Team Library");
     return (
       <View className="gap-2">
@@ -221,27 +293,25 @@ export function RegistrySpacePicker(props: {
     );
   }
 
-  const formatTeamOption = (team: ConnectRegistryState["teams"][number]) =>
-    team.role === "admin"
-      ? gt("{team} · Team admin", { team: team.name })
-      : gt("{team} · Member", { team: team.name });
-  const selectedDisplay = props.state.activeTeam
-    ? formatTeamOption(props.state.activeTeam)
-    : spaceLabel(props.state);
+  const formatTeamOption = (choice: ConnectRegistryTeamChoice) =>
+    choice.team.role === "admin"
+      ? gt("Team: {team} · Team admin", { team: choice.displayName })
+      : gt("Team: {team} · Member", { team: choice.displayName });
+  const privateOptionLabel = gt("Private Library · Only you");
+  const selectedDisplay = props.state.activeTeamChoice
+    ? formatTeamOption(props.state.activeTeamChoice)
+    : privateOptionLabel;
   const actions = [
     {
       id: "private",
-      title: gt("Private Library"),
+      title: privateOptionLabel,
       state: props.state.space === "private" ? ("on" as const) : ("off" as const),
     },
-    ...props.state.teams.map((team) => {
-      const value = connectRegistryTeamScope(team.id);
-      return {
-        id: value,
-        title: formatTeamOption(team),
-        state: props.state.space === value ? ("on" as const) : ("off" as const),
-      };
-    }),
+    ...props.state.teamChoices.map((choice) => ({
+      id: choice.scope,
+      title: formatTeamOption(choice),
+      state: props.state.space === choice.scope ? ("on" as const) : ("off" as const),
+    })),
   ];
 
   return (

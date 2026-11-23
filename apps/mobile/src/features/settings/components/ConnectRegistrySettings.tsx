@@ -1,9 +1,10 @@
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentId } from "@t3tools/contracts";
 import type { LibraryPackageId } from "@t3tools/contracts/library";
-import type {
-  ConnectRegistryState,
-  ConnectRegistryWorkflow,
+import {
+  describeConnectRegistrySpace,
+  type ConnectRegistryState,
+  type ConnectRegistryWorkflow,
 } from "@t3tools/client-runtime/state/connectRegistry";
 import { supportsLibraryPortable } from "@t3tools/client-runtime/state/libraryWorkflow";
 import { useGT } from "gt-react-native";
@@ -23,7 +24,7 @@ import {
   RegistryRemovalConfirm,
   RegistrySpacePicker,
   RevisionFileList,
-  useRegistrySpaceLabel,
+  useRegistrySpaceText,
   useRevisionPublisherText,
 } from "./ConnectRegistryParts";
 import { ObservationLine, SelectionEntries } from "./ProjectRegistry";
@@ -43,7 +44,7 @@ function TranslatedConnectRegistrySettings() {
   const gt = useGT();
   const [workflow, state] = useConnectRegistryWorkflow();
   const { scopeVersion, pull } = state;
-  const spaceLabel = useRegistrySpaceLabel();
+  const spaceText = useRegistrySpaceText()(describeConnectRegistrySpace(state));
   const publisherText = useRevisionPublisherText();
   const { environments } = useEnvironments();
   const labels = new Map(environments.map((entry) => [entry.environmentId, entry.label]));
@@ -107,7 +108,7 @@ function TranslatedConnectRegistrySettings() {
         {pull ? (
           <View className="gap-3 border-t border-border-subtle pt-3">
             <Text className="text-sm font-t3-semibold text-foreground">
-              {gt("Review revision from {space}", { space: spaceLabel(state) })}
+              {spaceText.reviewPullHeading}
             </Text>
             <Text selectable className="text-xs text-foreground-muted">
               {pull.packageId} · {pull.summary.version ?? ""} · {pull.revisionId}

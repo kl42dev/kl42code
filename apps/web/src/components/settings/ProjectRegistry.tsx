@@ -2,6 +2,7 @@ import type { EnvironmentId, ProjectId } from "@t3tools/contracts";
 import type { ConnectRegistryPlacementKind } from "@t3tools/contracts/connectRegistry";
 import type { LibraryRevisionSummary, LibrarySelectionEntry } from "@t3tools/contracts/library";
 import {
+  describeConnectRegistrySpace,
   describePlacementObservation,
   findRegistryPlacement,
   registryEntryPublication,
@@ -21,7 +22,7 @@ import {
   RegistryManagementNotice,
   RegistryRemovalConfirm,
   RegistrySpacePicker,
-  useRegistrySpaceLabel,
+  useRegistrySpaceText,
   useTeamAdminReason,
 } from "./ConnectRegistryParts";
 
@@ -51,9 +52,8 @@ function ProjectRegistryForm(
   const gt = useGT();
   const { workflow, state } = props;
   const { scopeVersion } = state;
-  const spaceLabel = useRegistrySpaceLabel();
+  const spaceText = useRegistrySpaceText()(describeConnectRegistrySpace(state));
   const adminReason = useTeamAdminReason();
-  const space = spaceLabel(state);
   const manageReason = state.canManage ? undefined : adminReason(state);
   const manageDisabled = state.busy || !state.canManage;
   const [name, setName] = useState("");
@@ -66,7 +66,7 @@ function ProjectRegistryForm(
   const placement = { environmentId: props.environmentId, localProjectId: props.projectId };
   return (
     <div className="min-w-0 space-y-3 border-t border-border pt-3">
-      <p className="text-sm font-medium">{gt("Connect registry project in {space}", { space })}</p>
+      <p className="text-sm font-medium">{spaceText.projectSectionHeading}</p>
       <p className="break-words text-xs text-muted-foreground">
         {gt(
           "A registry project records the desired exact selection and where it is placed. Nothing is applied, synced or activated automatically.",
@@ -195,12 +195,10 @@ function ProjectRegistryForm(
                 })
               }
             >
-              {gt("Link this checkout to {name} in {space}", { name: project.name, space })}
+              {spaceText.linkCheckoutButton(project.name)}
             </Button>
           ))}
-          <p className="text-xs font-medium">
-            {gt("Register a new registry project in {space}", { space })}
-          </p>
+          <p className="text-xs font-medium">{spaceText.registerHeading}</p>
           <Input
             aria-label={gt("Project name")}
             placeholder={gt("Project name")}
@@ -224,7 +222,7 @@ function ProjectRegistryForm(
                 })
               }
             >
-              {gt("Register and link in {space}", { space })}
+              {spaceText.registerButton}
             </Button>
             {state.canManage && state.registrationId ? (
               <Button
