@@ -171,12 +171,14 @@ export function useChatEnvironments(chosenPrimary?: WebChatEnvironmentCandidate 
     (settings) => settings.primaryChatEnvironmentId,
   );
   const candidates = buildChatEnvironmentCandidates(environments, lastKnownOfferChat);
-  const primaryResolution = resolvePrimaryChatEnvironment({
-    environments: candidates,
-    configuredPrimaryChatEnvironmentId,
-    clientPrimaryEnvironmentId: primaryEnvironmentId,
-    chosenPrimary: chosenPrimary ?? null,
-  });
+  const resolveDestination = (chosen: WebChatEnvironmentCandidate | null) =>
+    resolvePrimaryChatEnvironment({
+      environments: candidates,
+      configuredPrimaryChatEnvironmentId,
+      clientPrimaryEnvironmentId: primaryEnvironmentId,
+      chosenPrimary: chosen,
+    });
+  const primaryResolution = resolveDestination(chosenPrimary ?? null);
   const selectableEnvironments = selectablePrimaryChatEnvironments(candidates);
   const showEnvironmentBadge = shouldShowChatEnvironmentBadge(candidates);
   const setPrimaryChatEnvironmentId = (environmentId: EnvironmentId | null) => {
@@ -186,6 +188,7 @@ export function useChatEnvironments(chosenPrimary?: WebChatEnvironmentCandidate 
     candidates,
     lastKnownOfferChat,
     primaryResolution,
+    resolveDestination,
     selectableEnvironments,
     showEnvironmentBadge,
     configuredPrimaryChatEnvironmentId,

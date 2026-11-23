@@ -257,22 +257,47 @@ describe("Sidebar Code / Chat mode", () => {
       makeEnvPresentation(ENV_B, "Workstation", "connected", configB),
       makeEnvPresentation(ENV_DEV, "BuildBox", "connected", configDev),
     ];
-    vi.mocked(readEnvironments).mockReturnValue(offlineEnvironments);
-    vi.mocked(useEnvironments).mockReturnValue({
-      environments: offlineEnvironments,
-      isReady: true,
-    } as ReturnType<typeof useEnvironments>);
-
-    await screen.rerender(
-      <SidebarProvider>
-        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
-      </SidebarProvider>,
-    );
+    const showEnvironments = async (environments: EnvironmentPresentation[]) => {
+      vi.mocked(readEnvironments).mockReturnValue(environments);
+      vi.mocked(useEnvironments).mockReturnValue({
+        environments,
+        isReady: true,
+      } as ReturnType<typeof useEnvironments>);
+      await screen.rerender(
+        <SidebarProvider>
+          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+        </SidebarProvider>,
+      );
+    };
+    await showEnvironments([
+      offlineEnvironments[0]!,
+      makeEnvPresentation(ENV_B, "Workstation", "offline", null),
+      offlineEnvironments[2]!,
+    ]);
 
     await userEvent.click(screen.getByRole("button", { name: "New chat", exact: true }));
     expect(openScratchProject).not.toHaveBeenCalled();
     await expect.element(screen.getByRole("alert")).toBeInTheDocument();
     await expect.element(screen.getByText(/MacBook is offline/)).toBeInTheDocument();
+
+    const alternative = screen.getByRole("button", { name: "Workstation", exact: true });
+    await expect.element(alternative).not.toBeInTheDocument();
+    await showEnvironments(offlineEnvironments);
+    await expect.element(alternative).toBeVisible();
+    await showEnvironments([
+      offlineEnvironments[0]!,
+      makeEnvPresentation(ENV_B, "Workstation", "offline", null),
+      offlineEnvironments[2]!,
+    ]);
+    await expect.element(alternative).not.toBeInTheDocument();
+    await showEnvironments([
+      makeEnvPresentation(ENV_A, "MacBook", "connected", configA),
+      ...offlineEnvironments.slice(1),
+    ]);
+    await expect.element(screen.getByRole("alert")).not.toBeInTheDocument();
+    await showEnvironments(offlineEnvironments);
+    await expect.element(screen.getByRole("alert")).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "New chat", exact: true }));
 
     // Explicitly choosing the offered alternative starts the chat there.
     await userEvent.click(screen.getByRole("button", { name: "Workstation" }));

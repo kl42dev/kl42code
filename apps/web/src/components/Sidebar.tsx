@@ -301,7 +301,6 @@ import {
   getSidebarMode,
   useChatEnvironments,
   useSyncSidebarModeForRoute,
-  type UnavailableWebChatDestination,
   type WebChatEnvironmentCandidate,
 } from "../hooks/useChatMode";
 import { SidebarChatHeader } from "./sidebar/SidebarChatHeader";
@@ -1202,15 +1201,19 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const messages = useMessages();
   const {
     primaryResolution: chatPrimaryResolution,
+    candidates: chatEnvironmentCandidates,
+    resolveDestination: resolveChatDestination,
     lastKnownOfferChat,
     selectableEnvironments: chatSelectableEnvironments,
     showEnvironmentBadge: showChatEnvironmentBadge,
     configuredPrimaryChatEnvironmentId,
     setPrimaryChatEnvironmentId,
   } = useChatEnvironments();
-  const [chatOfflinePrompt, setChatOfflinePrompt] = useState<UnavailableWebChatDestination | null>(
-    null,
-  );
+  const [chatOfflinePrompt, setChatOfflinePrompt] = useState<{
+    readonly primaryId: EnvironmentId | null;
+    readonly preference: EnvironmentId | null;
+    readonly chosenId: EnvironmentId | null;
+  } | null>(null);
   const {
     projects,
     serverConfigs,
@@ -1466,6 +1469,24 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       : null);
   const sidebarMode = useSyncSidebarModeForRoute(routeModeResolution);
   const isChatMode = sidebarMode === "chat";
+  const chatPrimaryId = chatPrimaryResolution.primary?.environmentId ?? null;
+  const chosenPromptTarget = chatEnvironmentCandidates.find(
+    (candidate) => candidate.environmentId === chatOfflinePrompt?.chosenId,
+  );
+  const livePrompt =
+    isChatMode &&
+    chatOfflinePrompt !== null &&
+    chatOfflinePrompt.preference === configuredPrimaryChatEnvironmentId &&
+    chatOfflinePrompt.primaryId === chatPrimaryId
+      ? chatOfflinePrompt.chosenId === null
+        ? chatPrimaryResolution
+        : chosenPromptTarget
+          ? resolveChatDestination(chosenPromptTarget)
+          : null
+      : null;
+  const unavailableChatDestination = livePrompt?.status === "ready" ? null : livePrompt;
+  if (chatOfflinePrompt !== null && unavailableChatDestination === null) setChatOfflinePrompt(null);
+
   const chatScratchProjectRefs =
     isChatMode && threadSearchQuery.trim().length > 0
       ? projects
@@ -3601,8 +3622,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     void startThread({
       mode: "chat",
       chat: {
-        chosenPrimary: chosenPrimary ?? chatPrimaryResolution.primary,
-        onUnavailable: setChatOfflinePrompt,
+        chosenPrimary: chosenPrimary ?? null,
+        onUnavailable: (resolution) =>
+          setChatOfflinePrompt({
+            primaryId: chosenPrimary ? chatPrimaryId : (resolution.primary?.environmentId ?? null),
+            preference: configuredPrimaryChatEnvironmentId,
+            chosenId: chosenPrimary?.environmentId ?? null,
+          }),
       },
     }).then((started) => {
       if (started) {
@@ -3640,7 +3666,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                 onOpenChatSettings={handleOpenChatSettings}
                 onNewChat={handleNewChatClick}
                 onStartChatOnEnvironment={startChatFromSidebar}
-                unavailableDestination={chatOfflinePrompt}
+                unavailableDestination={unavailableChatDestination}
                 onDismissOfflinePrompt={() => setChatOfflinePrompt(null)}
                 searchInputRef={threadSearchInputRef}
                 searchQuery={threadSearchQuery}
