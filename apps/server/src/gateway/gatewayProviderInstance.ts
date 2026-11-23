@@ -238,7 +238,9 @@ export const create = Effect.fn("GatewayProviderInstance.create")(function* (
       operation: "session",
       detail: unavailableReasons[reason],
     });
-  const acquireLaunch = Effect.fn("GatewayProviderInstance.acquireLaunch")(function* () {
+  const acquireLaunch = Effect.fn("GatewayProviderInstance.acquireLaunch")(function* (
+    prepare: Effect.Effect<void, ProviderSetupError>,
+  ) {
     return yield* settings
       .withSettingsSnapshot(
         Effect.fnUntraced(function* (current) {
@@ -254,6 +256,7 @@ export const create = Effect.fn("GatewayProviderInstance.create")(function* (
           if (!(yield* credentials.isConfigured(preset))) return yield* unavailable("missing-key");
           const runtime = yield* probeRuntime();
           if (runtime.reason !== undefined) return yield* unavailable(runtime.reason);
+          yield* prepare;
           const grant = yield* gateway
             .acquireGrant({
               instanceId,
@@ -283,9 +286,8 @@ export const create = Effect.fn("GatewayProviderInstance.create")(function* (
           {
             models: Effect.succeed(models),
             resolveRuntime: Effect.gen(function* () {
-              yield* setUpHome;
               const catalogPath = path.join(homePath, "model-catalog.json");
-              yield* encodeCatalog({
+              const writeCatalog = encodeCatalog({
                 models: routes.map((route) => ({
                   ...catalogTemplate,
                   slug: route.id,
@@ -305,9 +307,9 @@ export const create = Effect.fn("GatewayProviderInstance.create")(function* (
                 Effect.mapError(() => unavailable("runtime-missing")),
               );
               const grantScope = yield* Scope.fork(yield* Effect.scope);
-              const launch = yield* acquireLaunch().pipe(
-                Effect.provideService(Scope.Scope, grantScope),
-              );
+              const launch = yield* acquireLaunch(
+                setUpHome.pipe(Effect.andThen(writeCatalog)),
+              ).pipe(Effect.provideService(Scope.Scope, grantScope));
               const config = {
                 ...codexBase,
                 binaryPath: launch.binaryPath,
@@ -345,8 +347,7 @@ export const create = Effect.fn("GatewayProviderInstance.create")(function* (
             const grantScope = yield* Scope.fork(owner);
             const release = Scope.close(grantScope, Exit.void);
             return yield* Effect.gen(function* () {
-              yield* setUpHome;
-              const launch = yield* acquireLaunch();
+              const launch = yield* acquireLaunch(setUpHome);
               const flags = yield* resolveClaudeEndpointFlags(
                 {
                   ...claudeBase,

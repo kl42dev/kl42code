@@ -206,6 +206,10 @@ it.live("starts Codex with a scoped grant, a fixed local catalog, and a stable n
       }),
     );
     yield* Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { stateDir } = yield* ServerConfig.ServerConfig;
+      const homePath = path.join(stateDir, "model-gateway", instanceId, "codex");
       const store = yield* ServerSecretStore.ServerSecretStore;
       const gateway = yield* ModelGateway.ModelGateway;
       const instance = yield* GatewayProviderInstance.create(instanceId, preset);
@@ -216,6 +220,8 @@ it.live("starts Codex with a scoped grant, a fixed local catalog, and a stable n
         readiness: "unavailable",
         reason: "missing-key",
       });
+      yield* Effect.scoped(openSession(sessionInput)).pipe(Effect.flip);
+      const createdWithoutKey = yield* fs.exists(homePath);
       yield* store.set("model-gateway-glm", new TextEncoder().encode(key));
       expect((yield* instance.snapshot.refresh).gatewayStatus).toMatchObject({
         keyConfigured: true,
@@ -223,6 +229,13 @@ it.live("starts Codex with a scoped grant, a fixed local catalog, and a stable n
         reason: "unsupported-version",
       });
       yield* Effect.scoped(openSession(sessionInput)).pipe(Effect.flip);
+      expect({
+        createdWithoutKey,
+        createdForUnsupportedVersion: yield* fs.exists(homePath),
+      }).toEqual({
+        createdWithoutKey: false,
+        createdForUnsupportedVersion: false,
+      });
       expect(gateway.boundPort()).toBeUndefined();
       expect(launches).toHaveLength(0);
 
@@ -446,12 +459,25 @@ const claudeScenarios = [
   "disable",
   "key clear",
   "managed endpoint",
+  "managed policy",
+  "disabled preset",
+  "home setup failure",
 ] as const;
+
+const claudeLaunchRefusals = {
+  "managed endpoint": { readiness: "unavailable", reason: "managed-endpoint" },
+  "managed policy": { readiness: "unavailable", reason: "managed-policy" },
+  "disabled preset": { readiness: "unavailable", reason: "disabled" },
+  "home setup failure": { readiness: "ready" },
+} as const;
 
 it.live.each(claudeScenarios)("manages a Claude gateway grant through %s", (scenario) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
     const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-gateway-claude-project-" });
+    const entry =
+      scenario === "disabled preset" ? { ...claudePreset, enabled: false } : claudePreset;
     const gatewayKey = SecureRandom.uuidV4Unsafe();
     const ambientValue = SecureRandom.uuidV4Unsafe();
     const streamEnd = yield* Deferred.make<void>();
@@ -539,6 +565,17 @@ it.live.each(claudeScenarios)("manages a Claude gateway grant through %s", (scen
     );
     const fixtureFiles = Layer.succeed(FileSystem.FileSystem, {
       ...fs,
+      makeDirectory: (directory, options) =>
+        scenario === "home setup failure" && path.basename(directory) === "claudeAgent"
+          ? Effect.fail(
+              PlatformError.systemError({
+                _tag: "PermissionDenied",
+                module: "FileSystem",
+                method: "makeDirectory",
+                description: "Forced native home creation failure.",
+              }),
+            )
+          : fs.makeDirectory(directory, options),
       readFileString: (file, encoding) =>
         file.endsWith("managed-settings.json")
           ? Effect.succeed(
@@ -556,11 +593,10 @@ it.live.each(claudeScenarios)("manages a Claude gateway grant through %s", (scen
     yield* Effect.gen(function* () {
       const store = yield* ServerSecretStore.ServerSecretStore;
       const gateway = yield* ModelGateway.ModelGateway;
-      const path = yield* Path.Path;
       const { stateDir } = yield* ServerConfig.ServerConfig;
       const homePath = path.join(stateDir, "model-gateway", instanceId, "claudeAgent");
       yield* store.set("model-gateway-glm", new TextEncoder().encode(gatewayKey));
-      const instance = yield* GatewayProviderInstance.create(instanceId, claudePreset).pipe(
+      const instance = yield* GatewayProviderInstance.create(instanceId, entry).pipe(
         Effect.provideService(ModelGateway.ModelGateway, {
           ...gateway,
           acquireGrant: (input) =>
@@ -575,12 +611,17 @@ it.live.each(claudeScenarios)("manages a Claude gateway grant through %s", (scen
       expect(gateway.boundPort()).toBeUndefined();
       const turn = claudeTurn(yield* session.ensureThread(input), input.runtimePolicy);
       const started = yield* session.startTurn(turn).pipe(Effect.result);
-      if (scenario === "managed endpoint") {
+      if (
+        scenario === "managed endpoint" ||
+        scenario === "managed policy" ||
+        scenario === "disabled preset" ||
+        scenario === "home setup failure"
+      ) {
         expect(started._tag).toBe("Failure");
-        expect((yield* instance.snapshot.getSnapshot).gatewayStatus).toMatchObject({
-          readiness: "unavailable",
-          reason: "managed-endpoint",
-        });
+        expect((yield* instance.snapshot.getSnapshot).gatewayStatus).toMatchObject(
+          claudeLaunchRefusals[scenario],
+        );
+        expect(yield* fs.exists(homePath)).toBe(false);
         expect(openInputs).toHaveLength(0);
         expect(gateway.boundPort()).toBeUndefined();
         return;
@@ -694,9 +735,18 @@ it.live.each(claudeScenarios)("manages a Claude gateway grant through %s", (scen
           Layer.mock(Codex.CodexAppServerClientFactory, {}),
           Layer.mock(CodexInstallation.CodexInstallation, { managedDirectory: "/fixture/managed" }),
           GatewayCredentials.layer.pipe(Layer.provideMerge(ServerSecretStore.layer)),
-          ServerSettingsService.layerTest({
-            providerInstances: { [instanceId]: { ...claudePreset, driver: MODEL_GATEWAY_DRIVER } },
-          }),
+          ServerSettingsService.layerTest(
+            {
+              providerInstances: { [instanceId]: { ...entry, driver: MODEL_GATEWAY_DRIVER } },
+            },
+            scenario === "managed policy"
+              ? {
+                  organization: "Fixture",
+                  lockedSettings: [],
+                  limits: { maxRuntimeMode: "approval-required" },
+                }
+              : undefined,
+          ),
           Layer.succeed(SpawnExecutableResolution, () => "/fixture/claude"),
           Layer.succeed(HostProcess.HomeDirectory, cwd),
           Layer.succeed(HostProcess.Environment, {
