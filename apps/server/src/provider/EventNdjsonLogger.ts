@@ -114,7 +114,12 @@ type OmittedMediaMetadata = {
   readonly mimeType?: string;
   readonly approxBytes?: number;
 };
-type ImageContext = "image" | "cursor-generation-result" | "cursor-generation-value";
+type ImageContext =
+  | "image"
+  | "cursor-generation-result"
+  | "cursor-generation-value"
+  | "cursor-user-message"
+  | "cursor-user-images";
 
 const OPAQUE_OMITTED_MEDIA = Object.freeze({ omittedMedia: true } as const);
 const UNREADABLE = Symbol("unreadable provider diagnostic");
@@ -851,7 +856,14 @@ function sanitizePlainValue(
   if (Array.isArray(value)) {
     let changed = false;
     const entries = value.map((entry) => {
-      const safe = sanitizePlainValue(entry, depth + 1, jsonDepth);
+      const isCursorImage =
+        context === "cursor-user-images" && isLogRecord(entry) && entry.type === "base64";
+      const safe = sanitizePlainValue(
+        entry,
+        depth + 1,
+        jsonDepth,
+        isCursorImage ? "image" : undefined,
+      );
       changed ||= safe !== entry;
       return safe;
     });
@@ -918,6 +930,10 @@ function sanitizePlainValue(
     if (context === "cursor-generation-result" && key === "value") {
       childContext = "cursor-generation-value";
     }
+    if (type === "user-message-appended" && key === "userMessage") {
+      childContext = "cursor-user-message";
+    }
+    if (context === "cursor-user-message" && key === "images") childContext = "cursor-user-images";
     const binaryMime = OPAQUE_BASE64_KEYS.has(key) ? base64ImageMime(entry) : undefined;
     const cleaned =
       binaryMime !== undefined && typeof entry === "string"
