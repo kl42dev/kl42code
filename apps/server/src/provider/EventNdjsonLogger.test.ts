@@ -380,22 +380,35 @@ it.layer(NodeServices.layer)("EventNdjsonLogger", (it) => {
             },
             output: "x".repeat(128 * 1_024),
           };
+          const escapedTypedBytes = Buffer.from("synthetic-image-fixture");
+          const escapedTypedCanary = escapedTypedBytes.toString("base64");
+          const escapedTyped = {
+            method: "tool/result",
+            params: {
+              message: "visible typed context",
+              result: { type: "image", mimeType: "image/png", data: escapedTypedCanary },
+              error: { code: "escaped_typed" },
+            },
+            output: "\u0000".repeat(20_000),
+          };
           yield* logger.write(failure, threadId);
           yield* logger.write(escaped, threadId);
           yield* logger.write(cyclicRecord, threadId);
           yield* logger.write(overflowToJson, threadId);
+          yield* logger.write(escapedTyped, threadId);
           yield* store.close();
 
           const contents = NodeFS.readFileSync(ownedLogPath(basePath, "large-error"), "utf8");
           assert.notInclude(contents, oversizedCanary);
           assert.notInclude(contents, escapedCanary);
           assert.notInclude(contents, overflowToJsonCanary);
+          assert.notInclude(contents, escapedTypedCanary);
           const records = contents
             .trim()
             .split("\n")
             .map((line) => decodeUnknownJson(parseLogLine(line).payload));
           assert.isBelow(Buffer.byteLength(contents), 64 * 1_024);
-          assert.equal(records.length, 4);
+          assert.equal(records.length, 5);
           assert.propertyVal(records[0], "method", "error");
           assert.nestedPropertyVal(records[0], "params.threadId", "native-thread");
           assert.nestedPropertyVal(records[0], "params.turnId", "native-turn");
@@ -440,6 +453,15 @@ it.layer(NodeServices.layer)("EventNdjsonLogger", (it) => {
           assert.nestedPropertyVal(records[3], "params.error.code", "overflow_tojson");
           assert.nestedPropertyVal(records[3], "params.result.omittedMedia", true);
           assert.nestedPropertyVal(records[3], "params.result.mimeType", "image/png");
+          assert.propertyVal(records[4], "method", "tool/result");
+          assert.propertyVal(records[4], "truncated", true);
+          assert.nestedPropertyVal(records[4], "params.message", "visible typed context");
+          assert.nestedPropertyVal(records[4], "params.error.code", "escaped_typed");
+          assert.deepEqual((records[4] as { params?: { result?: unknown } }).params?.result, {
+            omittedMedia: true,
+            mimeType: "image/png",
+            approxBytes: escapedTypedBytes.byteLength,
+          });
         } finally {
           NodeFS.rmSync(tempDir, { recursive: true, force: true });
         }
@@ -616,6 +638,47 @@ it.layer(NodeServices.layer)("EventNdjsonLogger", (it) => {
         assert.nestedPropertyVal(bounded, "params.rawBytes.omittedMedia", true);
         assert.nestedPropertyVal(bounded, "params.rawBytes.approxBytes", rawBytes.byteLength);
         assert.deepEqual(boundProviderEventForLogging(bounded), bounded);
+
+        const fieldBudgetEvent = {
+          method: "tool/result",
+          params: {
+            content: Array.from({ length: 220 }, () => ({
+              type: "image",
+              mimeType: "image/png",
+              data: directCanary,
+            })),
+            descriptiveField: "retain ordinary context",
+          },
+        };
+        const boundedFieldBudget = boundProviderEventForLogging(fieldBudgetEvent);
+        assert.notInclude(encodeUnknownJson(boundedFieldBudget), directCanary);
+        assert.deepEqual(boundProviderEventForLogging(boundedFieldBudget), boundedFieldBudget);
+
+        const withinFieldBudgetEvent = {
+          method: "tool/result",
+          params: {
+            content: Array.from({ length: 150 }, () => ({
+              type: "image",
+              mimeType: "image/png",
+              data: directCanary,
+            })),
+            descriptiveField: "retain ordinary context",
+          },
+        };
+        const boundedWithinBudget = boundProviderEventForLogging(withinFieldBudgetEvent);
+        assert.notInclude(encodeUnknownJson(boundedWithinBudget), directCanary);
+        assert.equal(
+          Array.isArray(
+            (boundedWithinBudget as { params?: { content?: unknown } }).params?.content,
+          ),
+          true,
+        );
+        assert.nestedPropertyVal(
+          boundedWithinBudget,
+          "params.descriptiveField",
+          "retain ordinary context",
+        );
+        assert.deepEqual(boundProviderEventForLogging(boundedWithinBudget), boundedWithinBudget);
 
         let deepPayload: Record<string, unknown> = {
           type: "image",
