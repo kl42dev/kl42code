@@ -9,7 +9,6 @@ import type {
 } from "@t3tools/contracts";
 import {
   providerMediaTextBudget,
-  scanRawSvg,
   scanProviderMediaText,
   stripProviderMediaText,
   type ProviderMediaTextBudget,
@@ -84,16 +83,16 @@ function hasImageSignature(prefix: string): boolean {
 
 type ImageBodyScan =
   | { readonly sizeBytes: number; readonly extraBytes?: number }
-  | { readonly next: number; readonly extraBytes?: number };
+  | { readonly next: number };
 
-function scanBase64ImageBody(value: string, mimeDeclared: boolean, start = 0): ImageBodyScan {
+function scanBase64ImageBody(value: string, mimeDeclared: boolean): ImageBodyScan {
   let digits = 0;
   let padding = 0;
   let lastDigit = 0;
   let prefix = mimeDeclared ? undefined : "";
-  let index = start;
+  let index = 0;
   for (; index < value.length; index += 1) {
-    if (prefix !== undefined && index - start === 256) break;
+    if (prefix !== undefined && index === 256) break;
     const code = value.charCodeAt(index);
     if (isBase64Space(code)) continue;
     if (code === 61 && padding < 2) {
@@ -113,7 +112,7 @@ function scanBase64ImageBody(value: string, mimeDeclared: boolean, start = 0): I
     }
   }
   // The first non-base64 character can be the colon in a data URL.
-  if (index < value.length) return { next: Math.max(start, index - "data".length) };
+  if (index < value.length) return { next: Math.max(0, index - "data".length) };
   const remainder = digits % 4;
   if (
     digits < 2 ||
@@ -128,18 +127,14 @@ function scanBase64ImageBody(value: string, mimeDeclared: boolean, start = 0): I
 }
 
 function scanImageBody(value: string, mime: string | undefined): ImageBodyScan {
-  if (mime?.length === 13 && mime.toLowerCase() === "image/svg+xml") {
-    const svg = scanRawSvg(value, 0);
-    if (svg.end !== undefined) {
-      let index = svg.end;
-      while (isBase64Space(value.charCodeAt(index))) index += 1;
-      if (index === value.length) {
-        return { sizeBytes: value.length + svg.extraBytes, extraBytes: svg.extraBytes };
-      }
-      return { next: index, extraBytes: svg.extraBytes };
-    }
-    if (svg.startsWithMarkup) return svg;
-    return scanBase64ImageBody(value, true, svg.next);
+  if (
+    mime?.length === 13 &&
+    mime.toLowerCase() === "image/svg+xml" &&
+    value.trimStart().startsWith("<")
+  ) {
+    // An explicit SVG body field supplies the media boundary.
+    const sizeBytes = Buffer.byteLength(value);
+    return { sizeBytes, extraBytes: sizeBytes - value.length };
   }
   return scanBase64ImageBody(value, mime !== undefined);
 }
@@ -230,7 +225,7 @@ function strip(
           sizeBytes = body.sizeBytes;
           stripped = DROP_IMAGE_BODY;
         } else {
-          stripped = scanProviderMediaText(entry, budget, body) ?? DATA_OMITTED;
+          stripped = scanProviderMediaText(entry, budget, body.next) ?? DATA_OMITTED;
         }
       }
     } else {
