@@ -16,9 +16,12 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as Redacted from "effect/Redacted";
+import * as Schema from "effect/Schema";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -52,6 +55,7 @@ const sessionInput = {
   modelSelection: { instanceId, model: "glm-5.3" },
   runtimePolicy: { cwd: null, runtimeMode: "approval-required", interactionMode: "default" },
 } as const;
+const decodeCatalog = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Json));
 
 it.live("starts Codex with a scoped grant, a fixed local catalog, and a stable native home", () =>
   Effect.gen(function* () {
@@ -179,7 +183,26 @@ it.live("starts Codex with a scoped grant, a fixed local catalog, and a stable n
           discoveryOff: true,
         },
       ]);
-      expect(launches[0]?.persistentHome).toBe(launches[1]?.persistentHome);
+      const nativeHome = launches[0]?.persistentHome;
+      if (nativeHome === undefined) throw new Error("Expected the Codex home.");
+      expect(nativeHome).toBe(launches[1]?.persistentHome);
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const catalog = decodeCatalog(
+        yield* fs.readFileString(path.join(nativeHome, "model-catalog.json")),
+      );
+      expect(catalog).toMatchObject({
+        models: [
+          {
+            slug: "glm-5.3",
+            model_messages: { instructions_template: expect.stringMatching(/coding assistant/) },
+          },
+          {
+            slug: "glm-5.3-flash",
+            model_messages: { instructions_template: expect.stringMatching(/coding assistant/) },
+          },
+        ],
+      });
       const unavailable = yield* Effect.forkChild(
         instance.snapshot.streamChanges.pipe(
           Stream.filter((snapshot) => snapshot.gatewayStatus?.readiness === "unavailable"),

@@ -63,7 +63,11 @@ const encodeCatalog = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown))
 const codexTemplate = codexCatalogFixture.models[0];
 if (codexTemplate === undefined)
   throw new Error("The gateway Codex catalog is missing its template.");
-const { model_messages: _fixtureInstructions, ...catalogTemplate } = codexTemplate;
+const codexModelMessages = {
+  ...codexTemplate.model_messages,
+  instructions_template:
+    "You are a coding assistant. Use the available tools to inspect the workspace, make the requested changes, and verify the result.",
+};
 
 const unavailableReasons = {
   disabled: "The model gateway preset is disabled.",
@@ -287,7 +291,8 @@ export const create = Effect.fn("GatewayProviderInstance.create")(function* (
               const catalogPath = path.join(homePath, "model-catalog.json");
               yield* encodeCatalog({
                 models: routes.map((route) => ({
-                  ...catalogTemplate,
+                  ...codexTemplate,
+                  model_messages: codexModelMessages,
                   slug: route.id,
                   display_name: route.name,
                   description: route.name,

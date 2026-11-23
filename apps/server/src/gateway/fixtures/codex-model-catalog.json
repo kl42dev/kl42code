@@ -52,15 +52,19 @@
       "upgrade": null,
       "priority": 1,
       "model_messages": {
-        "instructions_template": "Fixture instructions.",
+        "instructions_template": "<fixture instructions>",
         "instructions_variables": null,
+        "persistent_instructions": null,
+        "apps": null,
+        "tools": null,
         "approvals": null,
         "collaboration_modes": null,
         "auto_review": null,
         "multi_agent": null,
         "permissions": null,
         "token_budget": null,
-        "guardian_v2": null
+        "guardian_v2": null,
+        "confirmation_policies": null
       },
       "experimental_supported_tools": [],
       "available_in_plans": [],
