@@ -1166,6 +1166,25 @@ it.layer(NodeServices.layer)("EventNdjsonLogger", (it) => {
     }),
   );
 
+  it.effect("keeps a native error message when escaping overflows the byte budget", () =>
+    Effect.sync(() => {
+      const error = Object.assign(new Error("File was gone"), { code: "E_READ_FIXTURE" });
+      const projected = boundProviderEventForLogging({
+        method: "tool/result",
+        params: { error, message: "Failure context" },
+        output: "\u0000".repeat(20_000),
+      });
+      assert.propertyVal(projected, "method", "tool/result");
+      assert.nestedPropertyVal(projected, "params.message", "Failure context");
+      assert.nestedPropertyVal(projected, "params.error.code", "E_READ_FIXTURE");
+      assert.nestedPropertyVal(projected, "params.error.message", "File was gone");
+      assert.equal(
+        encodeUnknownJson(boundProviderEventForLogging(projected)),
+        encodeUnknownJson(projected),
+      );
+    }),
+  );
+
   it.effect.each(["nodes", "bytes", "escaped bytes", "depth", "embedded nodes"] as const)(
     "keeps the serialized snapshot stable around the %s limit",
     (budget) =>
