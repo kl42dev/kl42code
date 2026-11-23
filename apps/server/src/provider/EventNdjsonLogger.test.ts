@@ -564,7 +564,7 @@ it.layer(NodeServices.layer)("EventNdjsonLogger", (it) => {
                 },
               },
             },
-            embeddedSvg: `Renderer returned data:image/svg+xml;charset=utf-8,<?xml version="1.0"?><svg><text>${svgDeclCanary}</text></svg>`,
+            embeddedSvg: `Renderer returned data:image/svg+xml;charset=utf-8,<?xml version="1.0"?><svg><text>İ${svgDeclCanary}</text></svg>; fixture caption`,
             unclosedSvg: `Truncated data:image/svg+xml,<?xml version="1.0"?><svg><text>${unclosedSvgCanary}`,
             doubleEncodedJson: JSON.stringify(
               JSON.stringify({
@@ -606,6 +606,10 @@ it.layer(NodeServices.layer)("EventNdjsonLogger", (it) => {
         assert.include(
           String((bounded as { params: { embeddedSvg?: unknown } }).params.embeddedSvg),
           "Renderer returned [omittedMedia mimeType=image/svg+xml",
+        );
+        assert.include(
+          String((bounded as { params: { embeddedSvg?: unknown } }).params.embeddedSvg),
+          "]; fixture caption",
         );
         assert.deepEqual((bounded as { params: { unclosedSvg?: unknown } }).params.unclosedSvg, {
           omittedMedia: true,
