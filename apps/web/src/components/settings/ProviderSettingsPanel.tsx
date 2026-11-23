@@ -644,6 +644,7 @@ export function EnvironmentProviderSettings({
     ReadonlySet<ProviderInstanceId>
   >(() => new Set());
   const refreshingRef = useRef(false);
+  const providerDetail = useRef<HTMLDivElement>(null);
   const updatingInstanceIdsRef = useRef<Set<ProviderInstanceId>>(new Set());
 
   const acceptUrlAuthentication = useStableCallback(
@@ -1197,7 +1198,12 @@ export function EnvironmentProviderSettings({
             </ScrollArea>
           </div>
 
-          <div data-provider-detail className="min-w-0 @min-[48rem]/providers:min-h-0">
+          <div
+            data-provider-detail
+            ref={providerDetail}
+            tabIndex={-1}
+            className="min-w-0 @min-[48rem]/providers:min-h-0"
+          >
             {selectedRow ? (
               <ScrollArea scrollFade chainVerticalScroll className="@min-[48rem]/providers:h-full">
                 {/* Flat sections run dividers edge to edge and inset text like the list beside them. */}
@@ -1219,7 +1225,12 @@ export function EnvironmentProviderSettings({
       <ModelGatewayPresetSection
         target={gatewayTarget}
         allowedByPolicy={availableGatewayHarnesses(managedPolicy).length > 0}
+        presets={gatewayPresets}
         onAdd={() => setAddInstanceFlow("gateway")}
+        onOpenPreset={(instanceId) => {
+          setSelectedInstanceId(instanceId);
+          providerDetail.current?.focus();
+        }}
       />
 
       <UsageProviderSettings

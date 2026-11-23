@@ -121,7 +121,13 @@ it("offers replacement of the shared key while this preset is waiting for status
 
 it("shows why the environment's policy blocks adding presets", async () => {
   await using screen = await render(
-    <ModelGatewayPresetSection target={target} onAdd={vi.fn()} allowedByPolicy={false} />,
+    <ModelGatewayPresetSection
+      target={target}
+      presets={[]}
+      onAdd={vi.fn()}
+      onOpenPreset={vi.fn()}
+      allowedByPolicy={false}
+    />,
   );
   expect(screen.getByRole("button", { name: "Add gateway preset" }).query()).toBeDisabled();
   await expect

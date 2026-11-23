@@ -24,7 +24,9 @@ import {
   gatewaySetupShowsKey,
   gatewayUnsupportedMessage,
   gatewayVendorKeyConfigured,
+  gatewayVendorKeyStatusMessage,
   gatewayVendorNames,
+  gatewayVendorRows,
   gatewayVendors,
   modelGatewaySettingsAccess,
   type GatewayHarness,
@@ -33,10 +35,11 @@ import {
 } from "@t3tools/client-runtime/model-gateway-settings";
 import type { GatewayMutation, GatewayPreset, ServerProvider } from "@t3tools/contracts";
 import { useGT, useMessages } from "gt-react-native";
-import { useRef, useState } from "react";
+import { useRef, useState, type ComponentRef } from "react";
 import { View } from "react-native";
 import { AppText as Text } from "../../components/ui/AppText";
 import { ControlPill } from "../../components/ui/ControlPill";
+import { ListActionRow } from "../../components/ui/ListActionRow";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { GatewayKeyField } from "./components/GatewayKeyField";
@@ -92,11 +95,13 @@ export function ModelGatewayPresetSettings({
   providers,
   editorActive,
   onOpenEditor,
+  onRevealPreset,
 }: {
   readonly environment: SettingsTarget;
   readonly providers: readonly ServerProvider[];
   readonly editorActive: boolean;
   readonly onOpenEditor: () => void;
+  readonly onRevealPreset: (card: ComponentRef<typeof View>) => void;
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -109,6 +114,7 @@ export function ModelGatewayPresetSettings({
   );
   const presets = gatewayPresetRows(environment.serverConfig.settings.providerInstances, providers);
   const harnesses = availableGatewayHarnesses(environment.serverConfig.managedPolicy);
+  const presetCards = useRef(new Map<GatewayPresetRow["instanceId"], ComponentRef<typeof View>>());
   const [editor, setEditor] = useState<Editor | null>(null);
   const { busy, error, setError, run } = usePresetWrite(environment);
   const editing = editorActive && access === "editable" ? editor : null;
@@ -156,6 +162,31 @@ export function ModelGatewayPresetSettings({
           onClose={() => setEditor((current) => (current === editing ? null : current))}
         />
       )}
+      {gatewayVendorRows(presets).map(({ vendor, keyConfigured, presets: vendorPresets }) => (
+        <View key={vendor} className="gap-1 border-t border-border-subtle pt-3">
+          <Text className="font-t3-medium text-foreground">{gatewayVendorNames[vendor]}</Text>
+          <Text textRole="footnote" className="text-foreground-muted">
+            {m(gatewayVendorKeyStatusMessage(keyConfigured))}
+          </Text>
+          {vendorPresets.map((preset) => (
+            <ListActionRow
+              key={preset.instanceId}
+              label={preset.label}
+              description={m(gatewayPresetStatusMessage(preset))}
+              onPress={() => {
+                if (
+                  editor &&
+                  (editor.kind === "create" || editor.instanceId !== preset.instanceId)
+                ) {
+                  open(null);
+                }
+                const card = presetCards.current.get(preset.instanceId);
+                if (card) onRevealPreset(card);
+              }}
+            />
+          ))}
+        </View>
+      ))}
       {presets.map((preset) => {
         const keyConfigured = gatewayVendorKeyConfigured(presets, preset.vendor);
         const action =
@@ -163,7 +194,15 @@ export function ModelGatewayPresetSettings({
             ? editing.kind
             : null;
         return (
-          <View key={preset.instanceId} className="gap-2 border-t border-border-subtle pt-3">
+          <View
+            key={preset.instanceId}
+            collapsable={false}
+            ref={(card) => {
+              if (card) presetCards.current.set(preset.instanceId, card);
+              else presetCards.current.delete(preset.instanceId);
+            }}
+            className="gap-2 border-t border-border-subtle pt-3"
+          >
             <Text className="font-t3-medium text-foreground">{preset.label}</Text>
             <Text textRole="footnote" className="text-foreground-muted">
               {m(gatewayEndpointLabel)} · {m(gatewayPresetStatusMessage(preset))}

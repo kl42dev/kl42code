@@ -21,7 +21,9 @@ import {
   gatewaySetupShowsKey,
   gatewayUnsupportedMessage,
   gatewayVendorKeyConfigured,
+  gatewayVendorKeyStatusMessage,
   gatewayVendorNames,
+  gatewayVendorRows,
   gatewayVendors,
   takeGatewayKey,
   type GatewayHarness,
@@ -82,10 +84,14 @@ export function ModelGatewayPresetSection({
   target,
   onAdd,
   allowedByPolicy,
+  presets,
+  onOpenPreset,
 }: {
   readonly target: Target;
   readonly onAdd?: () => void;
   readonly allowedByPolicy: boolean;
+  readonly presets: readonly GatewayPresetRow[];
+  readonly onOpenPreset: (instanceId: ProviderInstanceId) => void;
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -110,6 +116,30 @@ export function ModelGatewayPresetSection({
           ) : undefined
         }
       />
+      {gatewayVendorRows(presets).map(({ vendor, keyConfigured, presets: vendorPresets }) => (
+        <SettingsRow
+          key={vendor}
+          title={gatewayVendorNames[vendor]}
+          description={m(gatewayVendorKeyStatusMessage(keyConfigured))}
+        >
+          <ul className="py-2">
+            {vendorPresets.map((preset) => (
+              <li key={preset.instanceId}>
+                <button
+                  type="button"
+                  className="block w-full cursor-pointer rounded-md px-2 py-2 text-left hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none"
+                  onClick={() => onOpenPreset(preset.instanceId)}
+                >
+                  <span className="block text-sm text-foreground">{preset.label}</span>
+                  <span className="block text-xs text-muted-foreground">
+                    {m(gatewayPresetStatusMessage(preset))}
+                  </span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </SettingsRow>
+      ))}
     </SettingsSection>
   );
 }

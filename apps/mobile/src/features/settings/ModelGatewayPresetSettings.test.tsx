@@ -28,6 +28,7 @@ vi.mock("../../state/use-atom-command", () => ({ useAtomCommand: () => configure
 vi.mock("../../components/ui/AppText", () => ({
   AppText: ({ children }: { children?: ReactNode }) => <p>{children}</p>,
 }));
+vi.mock("../../components/ui/ListActionRow", () => ({ ListActionRow: () => null }));
 vi.mock("../../components/ui/ControlPill", () => ({
   ControlPill: ({
     label,
@@ -98,6 +99,7 @@ it("returns from replacing a key to reusing it without saving the draft", async 
           providers={[]}
           editorActive
           onOpenEditor={vi.fn()}
+          onRevealPreset={vi.fn()}
         />,
       ),
     );

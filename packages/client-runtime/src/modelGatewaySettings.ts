@@ -156,6 +156,26 @@ export function gatewayVendorKeyConfigured(
 }
 
 const waitingForStatus = msg("Waiting for the environment to report preset status.");
+
+export function gatewayVendorRows(presets: readonly GatewayPresetRow[]) {
+  return gatewayVendors.flatMap((vendor) => {
+    const vendorPresets = presets.filter((preset) => preset.vendor === vendor);
+    if (vendorPresets.length === 0) return [];
+    return [
+      {
+        vendor,
+        presets: vendorPresets,
+        keyConfigured: gatewayVendorKeyConfigured(vendorPresets, vendor),
+      },
+    ];
+  });
+}
+
+export function gatewayVendorKeyStatusMessage(keyConfigured: boolean | undefined): string {
+  if (keyConfigured === undefined) return waitingForStatus;
+  return keyConfigured ? gatewayKeySetMessage : gatewayKeyMissingMessage;
+}
+
 const unavailableMessages = {
   disabled: msg("Enable the preset to use it again."),
   "missing-key": msg("Add this vendor's coding plan key on this environment."),
