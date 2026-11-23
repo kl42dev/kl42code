@@ -7,6 +7,7 @@ import { EnvironmentId, IsoDateTime } from "./baseSchemas.ts";
 import { WS_CONNECT_TEAM_PATHS, WsConnectTeamId, WsConnectTeamName } from "./wsConnectAuth.ts";
 
 export const TEAM_HOST_RELAY_PATH = "/v1/ws-connect/team-hosts";
+export const TEAM_HOST_ADMIN_PATH = "/v1/ws-connect/admin/hosts";
 
 export const TeamHostOpaqueId = Schema.String.check(
   Schema.isPattern(/^[A-Za-z0-9][A-Za-z0-9._:~-]{0,127}$/u),
@@ -137,7 +138,11 @@ export const TeamHostDisableEnrollmentRequest = Schema.Struct({ expectedRevision
 
 const errorResponses = [
   Schema.Struct({
-    code: Schema.Literals(["team_host_enrollment_proof_invalid", "team_host_link_proof_invalid"]),
+    code: Schema.Literals([
+      "team_host_enrollment_proof_invalid",
+      "team_host_link_proof_invalid",
+      "team_host_query_invalid",
+    ]),
   }).annotate({ httpApiStatus: 400 }),
   Schema.Struct({
     code: Schema.Literals(["team_host_auth_invalid", "team_host_proof_invalid"]),
@@ -266,6 +271,29 @@ const DisabledHost = Schema.Struct({
   revision: TeamHostRevision,
   status: Schema.Literal("disabled"),
 });
+const AdminHostTeam = Schema.Struct({
+  teamId: WsConnectTeamId,
+  name: WsConnectTeamName,
+  archived: Schema.Boolean,
+});
+const AdminHost = Schema.Struct({
+  ...enrollmentParams,
+  environmentId: EnvironmentId,
+  status: TeamHostEnrollmentStatus,
+  revision: TeamHostRevision,
+  anchorTeam: AdminHostTeam,
+  links: Schema.Array(Schema.Struct({ ...AdminHostTeam.fields, approvalId: ApprovalId })),
+});
+export const TeamHostAdminListQuery = Schema.Struct({
+  cursor: Schema.optionalKey(TeamHostOpaqueId),
+  limit: Schema.optionalKey(
+    Schema.NumberFromString.check(Schema.isInt(), Schema.isBetween({ minimum: 1, maximum: 100 })),
+  ),
+});
+export const TeamHostAdminHostPage = Schema.Struct({
+  hosts: Schema.Array(AdminHost),
+  nextCursor: Schema.NullOr(TeamHostOpaqueId),
+});
 
 export type TeamHostStartLinkResponse = typeof StartLinkResponse.Type;
 export type TeamHostCompleteLinkResponse = typeof CompleteLinkResponse.Type;
@@ -274,6 +302,8 @@ export type TeamHostPutScopedGrantRequest = typeof TeamHostPutScopedGrantRequest
 export type TeamHostScopedDirectory = typeof ScopedDirectory.Type;
 export type TeamHostScopedGrant = typeof ScopedGrant.Type;
 export type TeamHostDisabledHost = typeof DisabledHost.Type;
+export type TeamHostAdminListQuery = typeof TeamHostAdminListQuery.Type;
+export type TeamHostAdminHostPage = typeof TeamHostAdminHostPage.Type;
 
 const scopedTeamHosts = HttpApiGroup.make("scopedTeamHosts")
   .add(
@@ -337,7 +367,13 @@ const scopedTeamHosts = HttpApiGroup.make("scopedTeamHosts")
       payload: TeamHostIssueAssertionRequest,
       success: AssertionResponse,
     }),
-    HttpApiEndpoint.post("disableEnrollment", "/v1/ws-connect/admin/hosts/:enrollmentId/disable", {
+    HttpApiEndpoint.get("listInstallationHosts", TEAM_HOST_ADMIN_PATH, {
+      ...common,
+      // GET payloads are URL parameters. The raw handler validates them after authorization.
+      payload: TeamHostAdminListQuery.fields,
+      success: TeamHostAdminHostPage,
+    }),
+    HttpApiEndpoint.post("disableEnrollment", `${TEAM_HOST_ADMIN_PATH}/:enrollmentId/disable`, {
       ...common,
       params: enrollmentParams,
       payload: TeamHostDisableEnrollmentRequest,

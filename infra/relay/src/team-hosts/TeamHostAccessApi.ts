@@ -1,5 +1,7 @@
 import {
+  TEAM_HOST_ADMIN_PATH,
   TEAM_HOST_RELAY_PATH,
+  TeamHostAdminListQuery,
   TeamHostCompleteEnrollmentRequest,
   TeamHostCompleteLinkRequest,
   TeamHostDisableEnrollmentRequest,
@@ -33,6 +35,7 @@ import * as TeamHostSigning from "./TeamHostSigning.ts";
 const statuses: Record<TeamHostRelayErrorCode, number> = {
   team_host_enrollment_proof_invalid: 400,
   team_host_link_proof_invalid: 400,
+  team_host_query_invalid: 400,
   team_host_auth_invalid: 401,
   team_host_proof_invalid: 401,
   team_host_admin_required: 403,
@@ -70,7 +73,7 @@ const bearer = (authorization: string | undefined) =>
 
 const requestPath = (url: string) => url.split("?", 1)[0] ?? "";
 const anchorBodyLimit = 64 * 1024;
-const scopedHostPath = /^\/v1\/ws-connect\/(?:teams\/[^/]+\/hosts|admin\/hosts)(?:\/|$)/u;
+const scopedHostPath = /^\/v1\/ws-connect\/teams\/[^/]+\/hosts(?:\/|$)/u;
 
 const policy = HttpRouter.middleware(
   Effect.fnUntraced(function* <E, R>(
@@ -81,6 +84,8 @@ const policy = HttpRouter.middleware(
     if (
       path === TEAM_HOST_RELAY_PATH ||
       path.startsWith(`${TEAM_HOST_RELAY_PATH}/`) ||
+      path === TEAM_HOST_ADMIN_PATH ||
+      path.startsWith(`${TEAM_HOST_ADMIN_PATH}/`) ||
       scopedHostPath.test(path)
     ) {
       yield* HttpEffect.appendPreResponseHandler((_request, response) =>
@@ -102,6 +107,9 @@ const issueAssertionBody = jsonDecoder(TeamHostIssueAssertionRequest);
 const startLinkBody = jsonDecoder(TeamHostStartLinkRequest);
 const completeLinkBody = jsonDecoder(TeamHostCompleteLinkRequest);
 const putScopedGrantBody = jsonDecoder(TeamHostPutScopedGrantRequest);
+const adminHostListQuery = HttpServerRequest.schemaSearchParams(TeamHostAdminListQuery, {
+  onExcessProperty: "error",
+});
 
 const withBody = Effect.fn("wsConnect.teamHosts.authorizedBody")(function* <Payload, A>(
   authorize: Effect.Effect<void, Failure>,
@@ -276,6 +284,9 @@ const scopedHandlers = HttpApiBuilder.group(TeamHostScopedRelayApi, "scopedTeamH
             }),
         );
       })
+      .handleRaw("listInstallationHosts", ({ headers }) =>
+        mapErrors(access.listInstallationHosts(bearer(headers.authorization), adminHostListQuery)),
+      )
       .handleRaw("disableEnrollment", ({ headers, params }) => {
         const token = bearer(headers.authorization);
         return withBody(
