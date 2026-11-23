@@ -1353,6 +1353,23 @@ const program = Effect.gen(function* () {
             status: "completed",
             rawInput: { query: "FIXME" },
           },
+          {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "structured-search-error",
+            title: "Grep",
+            kind: "search",
+            status: "failed",
+            rawInput: { query: "img", path: "src" },
+            rawOutput: "Search failed: data:image/png;base64,QUNQU0VBUkNI",
+          },
+          {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "tool-display-name",
+            title: "Tool result data:image/png;base64,QUNQVE9PTA==",
+            kind: "other",
+            status: "completed",
+            rawOutput: "Done",
+          },
           // Grok backend searches: the query only arrives in the completed rawOutput.
           {
             sessionUpdate: "tool_call_update",
@@ -1406,7 +1423,12 @@ const program = Effect.gen(function* () {
               type: "WebFetch",
               Content: { url: "https://t3.codes", content: "T3 Code page" },
             },
-            content: [{ type: "content", content: { type: "text", text: "T3 Code page" } }],
+            content: [
+              {
+                type: "content",
+                content: { type: "text", text: "T3 Code page data:image/png;base64,QUNQRkVUQ0g=" },
+              },
+            ],
           },
           {
             sessionUpdate: "tool_call_update",

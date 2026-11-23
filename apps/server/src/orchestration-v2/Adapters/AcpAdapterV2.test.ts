@@ -4840,6 +4840,17 @@ describe("AcpAdapterV2", () => {
         pattern: "FIXME",
         results: undefined,
       });
+      assert.deepEqual(fileSearch("structured-search-error"), {
+        pattern: "src",
+        results: [{ fileName: "src", preview: "Search failed: [image omitted]" }],
+      });
+      const toolDisplay = events.find(
+        (event) =>
+          event.type === "turn_item.updated" &&
+          event.turnItem.nativeItemRef?.nativeId.endsWith("tool-display-name") === true,
+      );
+      assert.ok(toolDisplay?.type === "turn_item.updated");
+      assert.isTrue(Reflect.get(toolDisplay, "toolNameMirrorsTitle"));
       const webItem = (nativeId: string, status: string) => {
         const item = items.findLast(
           (candidate) =>
@@ -4886,7 +4897,7 @@ describe("AcpAdapterV2", () => {
         results: [{ url: "https://example.com/streamed_(detail)" }],
       });
       assert.deepEqual(webItem("grok-web-fetch", "completed")?.results, [
-        { url: "https://t3.codes", snippet: "T3 Code page" },
+        { url: "https://t3.codes", snippet: "T3 Code page [image omitted]" },
       ]);
       const completedCompaction = items.find(
         (item) =>

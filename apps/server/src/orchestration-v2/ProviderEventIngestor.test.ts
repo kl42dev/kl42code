@@ -1749,6 +1749,18 @@ layer("ProviderEventIngestorV2", (it) => {
           },
         ],
       });
+      const toolDisplay = toolItem(
+        "turn-item:display-name",
+        8,
+        "Image result data:image/png;base64,VE9PTERJU1BMQVk=",
+        "Result",
+      );
+      const toolIdentifier = {
+        ...toolDisplay,
+        id: TurnItemId.make("turn-item:native-tool-name"),
+        ordinal: 9,
+        toolName: "data:image/png;base64,TkFUSVZF",
+      };
       const command = {
         ...itemBase("turn-item:command", 3, "terminal"),
         type: "command_execution",
@@ -1893,6 +1905,14 @@ layer("ProviderEventIngestorV2", (it) => {
       for (const turnItem of [read, screenshot, command, notice, approval, userInput]) {
         yield* ingest({ type: "turn_item.updated", driver: CODEX_DRIVER, turnItem });
       }
+      const displayEvent = {
+        type: "turn_item.updated",
+        driver: CODEX_DRIVER,
+        turnItem: toolDisplay,
+        toolNameMirrorsTitle: true,
+      } as const;
+      yield* ingest(displayEvent);
+      yield* ingest({ type: "turn_item.updated", driver: CODEX_DRIVER, turnItem: toolIdentifier });
       yield* ingest({
         type: "provider_session.updated",
         driver: CODEX_DRIVER,
@@ -1952,6 +1972,14 @@ layer("ProviderEventIngestorV2", (it) => {
         [false, false, false, false, false, false],
       );
       const projectedUserInput = yield* getItem(userInput.id);
+      const projectedToolDisplay = yield* getItem(toolDisplay.id);
+      assert.include(projectedToolDisplay, {
+        title: "Image result [image omitted]",
+        toolName: "Image result [image omitted]",
+      });
+      const projectedToolIdentifier = yield* getItem(toolIdentifier.id);
+      assert.include(projectedToolIdentifier, { toolName: toolIdentifier.toolName });
+      assert.isFalse(storedJson.includes("VE9PTERJU1BMQVk="));
       const answerUpdates = Array.from(storedEvents).flatMap(({ event }) =>
         event.type === "turn-item.updated" &&
         event.payload.type === "user_input_request" &&
