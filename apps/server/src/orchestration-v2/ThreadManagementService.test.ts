@@ -7,6 +7,7 @@ import {
   type OrchestrationV2Run,
   type OrchestrationV2ProviderThread,
   ProviderThreadId,
+  ProviderTurnId,
   ProviderDriverKind,
   ProviderSessionId,
   type OrchestrationV2StoredEvent,
@@ -937,14 +938,14 @@ it.effect.each([
     expected: { outcome: "released", sharedWithThreadIds: [] },
     teardown: ["fence", "release"],
   },
-  {
-    name: "leaves the session and run alone when the native host cannot confirm the target",
+  ...(["unconfirmed", "unreachable", "timeout"] as const).map((durable) => ({
+    name: `leaves the session and run alone when the native host is ${durable}`,
     others: [],
     killed: false,
-    durable: "unreachable",
+    durable,
     expected: undefined,
     teardown: ["fence"],
-  },
+  })),
 ])("Force stop $name", ({ others, killed, expected, teardown, ...row }) =>
   Effect.gen(function* () {
     const threadId = ThreadId.make("thread:thread-management:force-stop");
@@ -961,8 +962,25 @@ it.effect.each([
           get: () =>
             Effect.succeedSome({
               forceStopTurn: () =>
-                Effect.sync(() => {
+                Effect.gen(function* () {
                   teardowns.push("fence");
+                  const target = {
+                    driver: ProviderDriverKind.make("piDurable"),
+                    providerThreadId,
+                    providerTurnId: ProviderTurnId.make("provider-turn:force-stop"),
+                  };
+                  if ("durable" in row && row.durable === "unreachable") {
+                    return yield* new ProviderAdapter.ProviderAdapterInterruptError({
+                      ...target,
+                      cause: new Error("fixture transport unreachable"),
+                    });
+                  }
+                  if ("durable" in row && row.durable === "timeout") {
+                    return yield* new ProviderAdapter.ProviderAdapterInterruptTimeoutError({
+                      ...target,
+                      timeoutMs: 4_000,
+                    });
+                  }
                   return "durable" in row && row.durable === "confirmed";
                 }),
             } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime),
@@ -1044,7 +1062,10 @@ it.effect.each([
       if (expected === undefined) {
         expect(result).toMatchObject({
           _tag: "Failure",
-          failure: { _tag: "OrchestrationV2ForceStopThreadError" },
+          failure: {
+            _tag: "OrchestrationV2ForceStopThreadError",
+            cause: { operation: "provider-host.stop", instanceId: "fixture-provider" },
+          },
         });
         expect(dispatched).toEqual([]);
         expect(teardowns).toEqual(teardown);

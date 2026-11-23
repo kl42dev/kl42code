@@ -1435,11 +1435,13 @@ const make = Effect.gen(function* () {
               target !== undefined &&
               Option.isSome(session) &&
               session.value.forceStopTurn !== undefined &&
-              (yield* session.value.forceStopTurn({
-                providerThread: bound,
-                runId: target.id,
-                attemptId: target.activeAttemptId,
-              }));
+              (yield* session.value
+                .forceStopTurn({
+                  providerThread: bound,
+                  runId: target.id,
+                  attemptId: target.activeAttemptId,
+                })
+                .pipe(Effect.orElseSucceed(() => false)));
             if (!confirmed) {
               return yield* new OrchestrationV2ForceStopThreadError({
                 threadId: input.threadId,
