@@ -50,8 +50,11 @@ import {
   claudeLedgerDelta,
   claudeModelLedger,
   claudeReportedContextWindows,
+  finishClaudeUsageSegment,
   normalizeClaudeGatewayTurnTokenUsage,
   normalizeClaudeTurnTokenUsage,
+  recordClaudeGatewayResponse,
+  type ClaudeGatewayResponses,
   type ClaudeLedgerUsage,
   type ClaudeModelLedger,
   type ClaudeUsageSegment,
@@ -5521,6 +5524,7 @@ interface ActiveClaudeTurnContext {
   nativeSessionTitle: string | null;
   // Steers end segments whose usage is excluded from the final result; bill them too, oldest first.
   readonly steeredSegmentUsage: Array<ClaudeUsageSegment>;
+  readonly gatewayResponses?: ClaudeGatewayResponses;
   readonly steeredSegmentCostsUsd: Array<number | undefined>;
   // Set as finalization starts: a steer admitted later would stay pending
   // forever, so it fails and the orchestrator follows up instead.
@@ -6423,6 +6427,22 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         const queryContext = yield* Ref.make<ClaudeLiveQueryContext | null>(null);
         // Wake buffers replay result frames, so ledger growth is measured once on arrival.
         const resultLedgerUsage = new WeakMap<SDKMessage, ClaudeLedgerUsage>();
+        const gatewayResultUsage =
+          adapterOptions.gatewayTurnUsage === undefined
+            ? undefined
+            : new WeakMap<SDKResultMessage, ClaudeUsageSegment>();
+        const usageSegment = (
+          context: ActiveClaudeTurnContext,
+          result: SDKResultMessage | undefined,
+        ) => {
+          if (result !== undefined) {
+            const previous = gatewayResultUsage?.get(result);
+            if (previous !== undefined) return previous;
+          }
+          const segment = finishClaudeUsageSegment(context.gatewayResponses, result);
+          if (result !== undefined) gatewayResultUsage?.set(result, segment);
+          return segment;
+        };
         const resultCostsUsd = new WeakMap<SDKResultMessage, number>();
         const resultsReportingNewContextWindow = new WeakSet<SDKMessage>();
         // A worktree handoff changes the project settings even within one session.
@@ -9868,10 +9888,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             );
             assistant.fallbackText = "";
           }
-          context.steeredSegmentUsage.push({
-            usage: context.heldResult.usage,
-            num_turns: context.heldResult.num_turns,
-          });
+          context.steeredSegmentUsage.push(usageSegment(context, context.heldResult));
           context.steeredSegmentCostsUsd.push(resultCostsUsd.get(context.heldResult));
           context.steeredLedgerUsage = addClaudeLedgerUsage(
             context.steeredLedgerUsage,
@@ -10223,8 +10240,14 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   { rootModels, ledger },
                 )
               : normalizeClaudeGatewayTurnTokenUsage({
-                  result: input.result,
-                  earlierSegments: steeredSegmentUsage,
+                  result: usageSegment(input.context, input.result),
+                  earlierSegments:
+                    input.result === undefined && input.context.heldResult !== undefined
+                      ? [
+                          ...steeredSegmentUsage,
+                          usageSegment(input.context, input.context.heldResult),
+                        ]
+                      : steeredSegmentUsage,
                   status: input.status,
                   hasSubagents,
                   rootModels,
@@ -11447,6 +11470,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           if (message.type === "stream_event" && !message.parent_tool_use_id) {
             const event = message.event;
             const reasoning = context.reasoning;
+            const gatewayResponses = input.replayed === true ? undefined : context.gatewayResponses;
             if (event.type === "message_start") {
               reasoning.messageId = event.message.id;
               reasoning.streamBlocks.clear();
@@ -11454,14 +11478,26 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               const usage: ClaudeMessageUsage | undefined = event.message.usage;
               context.streamUsage =
                 usage === undefined ? null : { messageId: event.message.id, usage };
+              if (event.message.model !== "<synthetic>") {
+                recordClaudeGatewayResponse(gatewayResponses, event.message.id, usage, false);
+              }
               if (usage !== undefined) yield* emitContextUsage(context, usage, true);
             } else if (event.type === "message_delta") {
               const usage: typeof event.usage | undefined = event.usage;
+              if (reasoning.messageId !== null && gatewayResponses?.has(reasoning.messageId)) {
+                recordClaudeGatewayResponse(gatewayResponses, reasoning.messageId, usage, false);
+              }
               const stream = context.streamUsage;
               if (stream?.usage && usage !== undefined) {
                 stream.usage = mergeClaudeStreamUsage(stream.usage, usage);
                 yield* emitContextUsage(context, stream.usage);
               }
+            } else if (
+              event.type === "message_stop" &&
+              reasoning.messageId !== null &&
+              gatewayResponses?.has(reasoning.messageId)
+            ) {
+              recordClaudeGatewayResponse(gatewayResponses, reasoning.messageId, undefined, true);
             } else if (
               event.type === "content_block_start" &&
               event.content_block.type === "thinking" &&
@@ -11919,6 +11955,14 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
 
           if (message.type === "assistant" && input.replayed !== true) {
             if (message.message.model !== "<synthetic>") {
+              if (message.parent_tool_use_id === null && message.error === undefined) {
+                recordClaudeGatewayResponse(
+                  context.gatewayResponses,
+                  message.message.id,
+                  message.message.stop_reason == null ? undefined : message.message.usage,
+                  message.message.stop_reason != null,
+                );
+              }
               const now = yield* DateTime.now;
               yield* completeProviderRetry(context, now);
             }
@@ -12597,6 +12641,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               })
             ) {
               resultCostsUsd.delete(message);
+            } else if (gatewayResultUsage !== undefined) {
+              usageSegment(context, message);
             }
             if (context === (yield* Ref.get(activeTurn))) {
               yield* announceMcpSignIns(liveQuery, context);
@@ -12623,10 +12669,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   completedAt,
                 });
               }
-              context.steeredSegmentUsage.push({
-                usage: message.usage,
-                num_turns: message.num_turns,
-              });
+              context.steeredSegmentUsage.push(usageSegment(context, message));
               context.steeredSegmentCostsUsd.push(resultCostsUsd.get(message));
               context.steeredLedgerUsage = addClaudeLedgerUsage(
                 context.steeredLedgerUsage,
@@ -14217,6 +14260,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               compactionFailure: null,
               nativeSessionTitle: null,
               steeredSegmentUsage: [],
+              ...(adapterOptions.gatewayTurnUsage === undefined
+                ? {}
+                : { gatewayResponses: new Map() }),
               steeredSegmentCostsUsd: [],
               steersClosed: false,
               steeredLedgerUsage: { inputTokens: 0, outputTokens: 0 },

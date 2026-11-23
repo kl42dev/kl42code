@@ -243,32 +243,94 @@ export function normalizeClaudeTurnTokenUsage(
 export interface ClaudeUsageSegment {
   readonly usage: unknown;
   readonly num_turns: number;
+  readonly subtype?: SDKResultMessage["subtype"];
+  readonly local_command?: unknown;
+  readonly responses?: ReadonlyArray<ClaudeGatewayResponseUsage>;
 }
 
-function sumGatewayCounter(
-  segments: ReadonlyArray<ClaudeUsageSegment | undefined>,
-  field: (typeof BILLED_USAGE_FIELDS)[number],
+type ClaudeUsageField = (typeof BILLED_USAGE_FIELDS)[number];
+
+interface ClaudeGatewayResponseUsage {
+  readonly usage: Partial<Record<ClaudeUsageField, number>>;
+  readonly completed: boolean;
+}
+
+export type ClaudeGatewayResponses = Map<string, ClaudeGatewayResponseUsage | null>;
+
+function gatewayCounter(usage: unknown, field: ClaudeUsageField) {
+  const count = (usage as Record<string, unknown> | undefined)?.[field];
+  // The SDK uses zero for missing observations, including the message_start placeholder.
+  return typeof count === "number" && Number.isSafeInteger(count) && count > 0 ? count : undefined;
+}
+
+export function recordClaudeGatewayResponse(
+  responses: ClaudeGatewayResponses | undefined,
+  messageId: string,
+  usage: unknown,
+  completed: boolean,
 ) {
+  if (responses === undefined) return;
+  const previous = responses.get(messageId);
+  // Null marks a response already assigned to an earlier steering segment.
+  if (previous === null) return;
+  const counts = { ...previous?.usage };
+  for (const field of BILLED_USAGE_FIELDS) {
+    const count = gatewayCounter(usage, field);
+    if (count !== undefined) counts[field] = count;
+  }
+  responses.set(messageId, { usage: counts, completed: completed || previous?.completed === true });
+}
+
+export function finishClaudeUsageSegment(
+  responses: ClaudeGatewayResponses | undefined,
+  result: SDKResultMessage | undefined,
+): ClaudeUsageSegment {
+  const observations: ClaudeGatewayResponseUsage[] = [];
+  if (responses !== undefined) {
+    for (const [id, response] of responses) {
+      if (response === null) continue;
+      observations.push(response);
+      responses.set(id, null);
+    }
+  }
+  return {
+    usage: result?.usage,
+    num_turns: result?.num_turns ?? 0,
+    ...(result === undefined ? {} : { subtype: result.subtype }),
+    ...(result?.subtype === "success" ? { local_command: result.local_command } : {}),
+    ...(observations.length === 0 ? {} : { responses: observations }),
+  };
+}
+
+function gatewaySegmentMeasurements(segment: ClaudeUsageSegment | undefined) {
+  const completed = segment?.responses?.filter((response) => response.completed) ?? [];
+  if (completed.length === 0) {
+    return {
+      samples: [segment?.usage],
+      complete: segment?.responses === undefined && segment?.num_turns === 1,
+    };
+  }
+  return {
+    samples: completed.map((response) => response.usage),
+    complete:
+      completed.length === segment?.responses?.length && completed.length === segment.num_turns,
+  };
+}
+
+function sumGatewayCounter(samples: ReadonlyArray<unknown>, field: ClaudeUsageField) {
   let value: number | undefined;
   let measured = 0;
-  for (const segment of segments) {
-    const usage = segment?.usage as Record<string, unknown> | undefined;
-    const count = usage?.[field];
-    // The SDK uses zero for missing observations, including the message_start placeholder.
-    if (typeof count !== "number" || !Number.isSafeInteger(count) || count <= 0) continue;
+  for (const sample of samples) {
+    const count = gatewayCounter(sample, field);
+    if (count === undefined) continue;
     value = (value ?? 0) + count;
     measured++;
   }
-  return { value, complete: measured === segments.length };
+  return { value, complete: measured === samples.length };
 }
 
 export function normalizeClaudeGatewayTurnTokenUsage(input: {
-  readonly result:
-    | (ClaudeUsageSegment & {
-        readonly subtype: SDKResultMessage["subtype"];
-        readonly local_command?: unknown;
-      })
-    | undefined;
+  readonly result: ClaudeUsageSegment | undefined;
   readonly earlierSegments: ReadonlyArray<ClaudeUsageSegment>;
   readonly rootModels?: ReadonlySet<string>;
   readonly ledger?: ClaudeLedgerUsage | undefined;
@@ -276,13 +338,14 @@ export function normalizeClaudeGatewayTurnTokenUsage(input: {
   readonly hasSubagents: boolean;
   readonly status: RuntimeTurnState;
 }): TurnTokenUsage {
-  const segments = [...input.earlierSegments, input.result];
-  const uncached = sumGatewayCounter(segments, "input_tokens");
-  const cached = sumGatewayCounter(segments, "cache_read_input_tokens");
+  const measurements = [...input.earlierSegments, input.result].map(gatewaySegmentMeasurements);
+  const samples = measurements.flatMap((measurement) => measurement.samples);
+  const uncached = sumGatewayCounter(samples, "input_tokens");
+  const cached = sumGatewayCounter(samples, "cache_read_input_tokens");
   const written = input.omitCacheCreation
     ? undefined
-    : sumGatewayCounter(segments, "cache_creation_input_tokens");
-  const output = sumGatewayCounter(segments, "output_tokens");
+    : sumGatewayCounter(samples, "cache_creation_input_tokens");
+  const output = sumGatewayCounter(samples, "output_tokens");
   const inputTokens =
     uncached.value === undefined && cached.value === undefined && written?.value === undefined
       ? undefined
@@ -303,7 +366,7 @@ export function normalizeClaudeGatewayTurnTokenUsage(input: {
   if (
     input.status === "completed" &&
     input.result?.subtype === "success" &&
-    segments.every((segment) => segment?.num_turns === 1) &&
+    measurements.every((measurement) => measurement.complete) &&
     uncached.complete &&
     output.complete &&
     (cached.value === undefined || cached.complete) &&

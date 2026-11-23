@@ -1039,26 +1039,49 @@ it.live(
   "suppresses Claude local cost and enforces gateway token semantics while preserving direct Claude cost",
   () =>
     Effect.gen(function* () {
-      const scenarios = [
+      type Usage = {
+        readonly input_tokens: number;
+        readonly output_tokens: number;
+        readonly cache_read_input_tokens?: number;
+        readonly cache_creation_input_tokens?: number;
+      };
+      type Assistant = {
+        readonly id: string;
+        readonly model?: string;
+        readonly parentToolUseId?: string;
+        readonly stopReason?: "tool_use" | "end_turn" | null;
+        readonly usage?: Usage;
+      };
+      const messagesUsage = {
+        input_tokens: 120,
+        cache_read_input_tokens: 40,
+        cache_creation_input_tokens: 20,
+        output_tokens: 35,
+      };
+      const scenarios: ReadonlyArray<{
+        readonly label: string;
+        readonly gateway: boolean;
+        readonly model: string;
+        readonly usage: Usage & {
+          readonly output_tokens_details?: { readonly thinking_tokens: number };
+        };
+        readonly totalCostUsd: number;
+        readonly assistants?: ReadonlyArray<Assistant>;
+        readonly streamedUsage?: Usage;
+        readonly numTurns?: number;
+        readonly interrupted?: boolean;
+      }> = [
         {
-          label: "gateway-messages-tool-loop",
+          label: "gateway-messages-single-response",
           gateway: true,
           model: "glm-5.3",
-          assistantModels: ["glm-5.3"],
-          usage: {
-            input_tokens: 120,
-            cache_read_input_tokens: 40,
-            cache_creation_input_tokens: 20,
-            output_tokens: 35,
-            output_tokens_details: { thinking_tokens: 7 },
-          },
+          usage: { ...messagesUsage, output_tokens_details: { thinking_tokens: 7 } },
           totalCostUsd: 0.42,
         },
         {
           label: "gateway-chat-completions-omits-synthetic-cache-write",
           gateway: true,
           model: "glm-5.3-flash",
-          assistantModels: ["glm-5.3-flash"],
           usage: {
             input_tokens: 80,
             cache_read_input_tokens: 20,
@@ -1071,7 +1094,6 @@ it.live(
           label: "gateway-placeholder-zero-is-unavailable",
           gateway: true,
           model: "glm-5.3-flash",
-          assistantModels: ["glm-5.3-flash"],
           usage: {
             input_tokens: 0,
             output_tokens: 0,
@@ -1079,21 +1101,50 @@ it.live(
           totalCostUsd: 0,
         },
         {
+          label: "gateway-interrupted-after-completed-responses",
+          gateway: true,
+          model: "glm-5.3",
+          usage: messagesUsage,
+          totalCostUsd: 0,
+          interrupted: true,
+          assistants: [
+            { id: "msg_tool", stopReason: "tool_use", usage: messagesUsage },
+            { id: "msg_tool", stopReason: "tool_use", usage: messagesUsage },
+            { id: "msg_subagent", parentToolUseId: "tool_child", usage: messagesUsage },
+            { id: "msg_synthetic", model: "<synthetic>", usage: messagesUsage },
+            { id: "msg_unfinished", stopReason: null, usage: messagesUsage },
+          ],
+          streamedUsage: {
+            input_tokens: 15,
+            cache_read_input_tokens: 2,
+            cache_creation_input_tokens: 1,
+            output_tokens: 4,
+          },
+        },
+        {
+          label: "gateway-tool-loop-missing-response-counters",
+          gateway: true,
+          model: "glm-5.3",
+          usage: { ...messagesUsage, input_tokens: 135, output_tokens: 39 },
+          totalCostUsd: 0,
+          numTurns: 2,
+          assistants: [
+            { id: "msg_tool", stopReason: "tool_use", usage: messagesUsage },
+            { id: "msg_answer", usage: { input_tokens: 15, output_tokens: 4 } },
+          ],
+        },
+        {
           label: "direct-claude-keeps-provider-reported-cost",
           gateway: false,
           model: "claude-sonnet-4-6",
-          assistantModels: ["claude-sonnet-4-6"],
           usage: {
-            input_tokens: 120,
-            cache_read_input_tokens: 40,
-            cache_creation_input_tokens: 20,
-            output_tokens: 35,
+            ...messagesUsage,
           },
           totalCostUsd: 0.42,
         },
-      ] as const;
+      ];
 
-      let activeScenario: (typeof scenarios)[number] = scenarios[0];
+      let activeScenario = scenarios[0]!;
       const unused = () => Effect.die("Unexpected fixture query method.");
       const runner = Layer.mock(Claude.ClaudeAgentSdkQueryRunner, {
         allocateSessionId: Effect.sync(() => SecureRandom.uuidV4Unsafe()),
@@ -1121,26 +1172,60 @@ it.live(
               apiKeySource: "user",
               claude_code_version: "2.1.330",
             } as unknown as SDKMessage;
-            const turnMessages: ReadonlyArray<SDKMessage> = [
-              ...scenario.assistantModels.map(
-                (model, index) =>
-                  ({
-                    type: "assistant",
-                    session_id: sessionId,
-                    uuid: SecureRandom.uuidV4Unsafe(),
-                    parent_tool_use_id: null,
-                    message: {
-                      id: `msg_${index}`,
-                      type: "message",
-                      role: "assistant",
-                      model,
-                      content: [{ type: "text", text: "ok" }],
-                      stop_reason: "end_turn",
-                      usage: scenario.usage,
-                    },
-                  }) as unknown as SDKMessage,
-              ),
-              {
+            const assistants: ReadonlyArray<Assistant> = scenario.assistants ?? [
+              { id: "msg_single", usage: scenario.usage },
+            ];
+            const turnMessages = assistants.map(
+              (assistant) =>
+                ({
+                  type: "assistant",
+                  session_id: sessionId,
+                  uuid: SecureRandom.uuidV4Unsafe(),
+                  parent_tool_use_id: assistant.parentToolUseId ?? null,
+                  message: {
+                    id: assistant.id,
+                    type: "message",
+                    role: "assistant",
+                    model: assistant.model ?? scenario.model,
+                    content: [{ type: "text", text: "ok" }],
+                    stop_reason:
+                      assistant.stopReason === undefined ? "end_turn" : assistant.stopReason,
+                    usage: assistant.usage,
+                  },
+                }) as unknown as SDKMessage,
+            );
+            if (scenario.streamedUsage !== undefined) {
+              const frames = [
+                {
+                  type: "message_start",
+                  message: {
+                    id: "msg_streamed",
+                    model: scenario.model,
+                    usage: { input_tokens: 0, output_tokens: 0 },
+                  },
+                },
+                {
+                  type: "message_delta",
+                  delta: { stop_reason: "end_turn", stop_sequence: null },
+                  usage: scenario.streamedUsage,
+                },
+                { type: "message_stop" },
+              ];
+              turnMessages.push(
+                ...frames.map(
+                  (event) =>
+                    ({
+                      type: "stream_event",
+                      session_id: sessionId,
+                      uuid: SecureRandom.uuidV4Unsafe(),
+                      parent_tool_use_id: null,
+                      event,
+                    }) as unknown as SDKMessage,
+                ),
+              );
+            }
+            if (!scenario.interrupted) {
+              turnMessages.push({
                 type: "result",
                 subtype: "success",
                 is_error: false,
@@ -1148,14 +1233,14 @@ it.live(
                 uuid: SecureRandom.uuidV4Unsafe(),
                 duration_ms: 10,
                 duration_api_ms: 10,
-                num_turns: 1,
+                num_turns: scenario.numTurns ?? 1,
                 result: "ok",
                 total_cost_usd: scenario.totalCostUsd,
                 usage: scenario.usage,
                 modelUsage: {},
                 permission_denials: [],
-              } as unknown as SDKMessage,
-            ];
+              } as unknown as SDKMessage);
+            }
             return {
               messages: Stream.make(initMessage).pipe(
                 Stream.concat(
@@ -1163,7 +1248,11 @@ it.live(
                     Stream.flatMap(() => Stream.fromIterable(turnMessages)),
                   ),
                 ),
-                Stream.concat(Stream.fromEffect(Deferred.await(done)).pipe(Stream.drain)),
+                Stream.concat(
+                  scenario.interrupted
+                    ? Stream.empty
+                    : Stream.fromEffect(Deferred.await(done)).pipe(Stream.drain),
+                ),
               ),
               offer: (_message, onQueued) =>
                 Effect.sync(() => onQueued?.()).pipe(
@@ -1265,7 +1354,7 @@ it.live(
           observed.set(scenario.label, Option.getOrThrow(yield* Fiber.join(terminalFiber)));
         }
 
-        const gatewayMessages = observed.get("gateway-messages-tool-loop")!.providerTurn;
+        const gatewayMessages = observed.get("gateway-messages-single-response")!.providerTurn;
         expect(gatewayMessages.cost).toBeUndefined();
         expect(gatewayMessages.turnTokenUsage).toEqual({
           usageStatus: "complete",
@@ -1276,6 +1365,31 @@ it.live(
           cacheCreationTokens: 20,
           outputTokens: 35,
           models: ["glm-5.3"],
+        });
+
+        const interrupted = observed.get(
+          "gateway-interrupted-after-completed-responses",
+        )!.providerTurn;
+        expect(interrupted.status).toBe("failed");
+        expect(interrupted.cost).toBeUndefined();
+        expect(interrupted.turnTokenUsage).toMatchObject({
+          usageStatus: "partial",
+          inputTokens: 198,
+          cachedInputTokens: 42,
+          cacheCreationTokens: 21,
+          outputTokens: 39,
+        });
+
+        const incomplete = observed.get(
+          "gateway-tool-loop-missing-response-counters",
+        )!.providerTurn;
+        expect(incomplete.status).toBe("completed");
+        expect(incomplete.turnTokenUsage).toMatchObject({
+          usageStatus: "partial",
+          inputTokens: 195,
+          cachedInputTokens: 40,
+          cacheCreationTokens: 20,
+          outputTokens: 39,
         });
 
         const gatewayChat = observed.get(
