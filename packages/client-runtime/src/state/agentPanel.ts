@@ -5,6 +5,7 @@ import {
   type ModelSelection,
   type OrchestrationV2ProviderTurn,
   type OrchestrationV2ThreadProjection,
+  type ProviderInstanceId,
   type ProviderOptionSelectionValue,
   type ServerProvider,
   type ServerProviderCapabilities,
@@ -169,18 +170,35 @@ function observedToolUses(
 
 export function selectAgentPanelThreadCosts(
   config: Pick<AgentPanelConfig, "environment"> | null,
-  projection: Pick<ThreadStructure, "usageTotals"> | null,
+  projection: Pick<ThreadStructure, "thread" | "providerThreads" | "usageTotals"> | null,
+  shell: Pick<PanelShell, "modelSelection" | "providerInstanceHistory"> | null,
 ): AgentPanelCostReading {
+  const thread = projection?.thread ?? shell;
   return readThreadCosts(
     config?.environment.capabilities.threadUsageTotals === true
       ? projection?.usageTotals
       : undefined,
+    [
+      ...(thread === null ? [] : [thread.modelSelection.instanceId]),
+      ...(shell?.providerInstanceHistory ?? []),
+      ...(projection?.providerThreads ?? []).map(({ providerInstanceId }) => providerInstanceId),
+    ],
   );
 }
 
-function readThreadCosts(totals: ThreadUsageTotals | undefined): AgentPanelCostReading {
+// A coding plan's turns have no cost: they are neither priced nor unpriced.
+function readThreadCosts(
+  totals: ThreadUsageTotals | undefined,
+  instances: ReadonlyArray<ProviderInstanceId>,
+): AgentPanelCostReading {
+  if (instances.length > 0 && instances.every(isModelGatewayInstanceId)) {
+    return reading<Costs>(undefined, false);
+  }
   const costs = totals?.costs;
-  const hasUnpricedTurns = totals?.hasUnpricedTurns;
+  const hasUnpricedTurns =
+    totals?.hasUnpricedTurns === false && instances.some(isModelGatewayInstanceId)
+      ? undefined
+      : totals?.hasUnpricedTurns;
   return {
     ...reading(costs?.length ? costs : undefined),
     ...(hasUnpricedTurns === undefined ? {} : { hasUnpricedTurns }),
@@ -317,7 +335,6 @@ export function selectAgentPanel(
   const totalsCapabilities = [...totalsInstances].map(
     (id) => config?.providers.find((entry) => entry.instanceId === id)?.capabilities?.usage?.tokens,
   );
-  const subscriptionOnly = [...totalsInstances].every(isModelGatewayInstanceId);
   const codingPlanSubscription =
     provider?.gatewayStatus !== undefined ||
     lastProvider?.gatewayStatus !== undefined ||
@@ -333,7 +350,7 @@ export function selectAgentPanel(
       tokens: tokenReadings(totals, (key) =>
         totalsCapabilities.every((capability) => capability?.[key] === false),
       ),
-      cost: subscriptionOnly ? reading<Costs>(undefined, false) : readThreadCosts(totals),
+      cost: readThreadCosts(totals, [...totalsInstances]),
     },
     lastTurn: {
       tokens: tokenReadings(usage, (key) => lastCapabilities?.usage?.tokens?.[key] === false),

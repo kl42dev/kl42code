@@ -20,9 +20,10 @@ import {
   agentPanelCompactionBlocked,
   selectAgentPanel,
   selectAgentPanelCompaction,
+  selectAgentPanelThreadCosts,
   type AgentPanelConfig,
 } from "./agentPanel.ts";
-import { presentAgentPanel } from "./agentPanelCopy.ts";
+import { formatAgentPanelCosts, presentAgentPanel } from "./agentPanelCopy.ts";
 import { v2Now, v2Projection } from "./orchestrationV2TestFixtures.ts";
 
 const activeInstance = ProviderInstanceId.make("codex-work");
@@ -622,7 +623,7 @@ describe("selectAgentPanel", () => {
     expect(linkedPresented.statsRows.find(({ id }) => id === "cost")).toBeUndefined();
     expect(linkedPresented.statsNotes).toEqual(unpricedPresented.statsNotes);
 
-    const mixedPanel = select({
+    const mixedPanelProjection: OrchestrationV2ThreadProjection = {
       ...baseGatewayProjection,
       providerThreads: [
         { ...providerThread, id: ProviderThreadId.make("provider-thread:direct") },
@@ -632,14 +633,43 @@ describe("selectAgentPanel", () => {
         costs: [{ amount: 0.25, currency: "USD", source: "providerReported" }],
         hasUnpricedTurns: false,
       },
-    })!;
+    };
+    const mixedPanel = select(mixedPanelProjection)!;
     const mixedPresented = presentAgentPanel(mixedPanel, "en", mFallback);
     expect(mixedPresented.statsRows.find(({ id }) => id === "cost")).toMatchObject({
       total: "0.25 USD · Reported by the provider",
       last: "Not supported by this provider",
     });
-    expect(mixedPresented.statsNotes).toContain(
-      "Coding plans are subscriptions. T3 shows token usage.",
-    );
+    expect(mixedPresented.statsNotes).toEqual(unpricedPresented.statsNotes);
+
+    const gatewayShell = { modelSelection: gatewaySelection, providerInstanceHistory: [] };
+    const threadCosts = (projection: OrchestrationV2ThreadProjection) =>
+      formatAgentPanelCosts(
+        selectAgentPanelThreadCosts(gatewayConfig, projection, gatewayShell),
+        "en",
+        mFallback,
+      );
+    expect(threadCosts(mixedPanelProjection)).toEqual({
+      value: "0.25 USD · Reported by the provider",
+      coverageNote: null,
+    });
+    expect(
+      threadCosts({
+        ...mixedPanelProjection,
+        usageTotals: { ...mixedPanelProjection.usageTotals, hasUnpricedTurns: true },
+      }),
+    ).toEqual({
+      value: "At least 0.25 USD · Reported by the provider",
+      coverageNote: "Cost is unknown for some finished turns.",
+    });
+    expect(
+      threadCosts({
+        ...baseGatewayProjection,
+        usageTotals: {
+          costs: [{ amount: 0.015, currency: "USD", source: "modelPriced" }],
+          hasUnpricedTurns: true,
+        },
+      }),
+    ).toEqual({ value: "Not supported by this provider", coverageNote: null });
   });
 });
