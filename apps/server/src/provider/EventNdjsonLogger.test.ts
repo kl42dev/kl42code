@@ -1144,6 +1144,68 @@ it.layer(NodeServices.layer)("EventNdjsonLogger", (it) => {
     }),
   );
 
+  it.effect("keeps the envelope when an earlier value consumes the snapshot byte budget", () =>
+    Effect.sync(() => {
+      const event = {
+        output: "x".repeat(65_515),
+        method: "tool/result",
+        params: {
+          message: "Failure context",
+          error: { code: "E_READ_FIXTURE", message: "File was gone" },
+        },
+      };
+      const projected = boundProviderEventForLogging(event);
+      assert.propertyVal(projected, "method", event.method);
+      assert.nestedPropertyVal(projected, "params.message", event.params.message);
+      assert.nestedPropertyVal(projected, "params.error.code", event.params.error.code);
+      assert.nestedPropertyVal(projected, "params.error.message", event.params.error.message);
+    }),
+  );
+
+  it.effect.each(["nodes", "bytes", "escaped bytes", "depth", "embedded nodes"] as const)(
+    "keeps the serialized snapshot stable around the %s limit",
+    (budget) =>
+      Effect.sync(() => {
+        const nestedImage = (depth: number) => {
+          let nested: unknown = `data:image/png;base64,${pngFixture}`;
+          for (let level = 0; level < depth; level += 1) nested = { nested };
+          return { result: nested };
+        };
+        const events = {
+          nodes: [1_022, 1_023, 1_024].map((length) => ({
+            content: Array.from({ length }, () => null),
+          })),
+          bytes: [65_532, 65_534, 65_536].map((length) => "x".repeat(length)),
+          "escaped bytes": [10_921, 10_922, 10_923].map((length) => "\u0000".repeat(length)),
+          depth: [14, 15, 16].map(nestedImage),
+          "embedded nodes": [204, 205, 250].map((length) => ({
+            result: JSON.stringify(
+              Array.from({ length }, () => ({
+                type: "image",
+                mimeType: "image/png",
+                data: pngFixture,
+              })),
+            ),
+          })),
+        };
+        for (const [index, event] of events[budget].entries()) {
+          const first = boundProviderEventForLogging(event);
+          const second = boundProviderEventForLogging(first);
+          const serialized = encodeUnknownJson(first);
+          assert.isAtMost(Buffer.byteLength(serialized), 64 * 1_024);
+          assert.notInclude(serialized, pngFixture);
+          assert.isTrue(
+            encodeUnknownJson(second) === serialized,
+            `fixture ${index} changed on pass two`,
+          );
+          assert.isTrue(
+            encodeUnknownJson(boundProviderEventForLogging(second)) === serialized,
+            `fixture ${index} changed on pass three`,
+          );
+        }
+      }),
+  );
+
   it.effect.each(["url", "uri", "imageUrl", "image_url", "file", "source"] as const)(
     "keeps image MIME and size metadata through escaped-byte overflow (%s)",
     (key) =>
