@@ -501,9 +501,9 @@ const scopedHosts = (teamId: string) => `/v1/ws-connect/teams/${teamId}/hosts`;
 
 const createLinkTeam = Effect.fn("TeamHostFixture.createLinkTeam")(function* (
   sql: PgClient.PgClient,
+  teamName = "Extra team",
 ) {
   const teamId = NodeCrypto.randomUUID();
-  const teamName = "Extra team";
   yield* sql`INSERT INTO ws_connect_teams (id, name) VALUES (${teamId}, ${teamName})`;
   yield* sql`
     INSERT INTO ws_connect_team_members (team_id, user_id, role)
@@ -512,20 +512,35 @@ const createLinkTeam = Effect.fn("TeamHostFixture.createLinkTeam")(function* (
   return { teamId, teamName };
 });
 
-const linkFixture = Effect.fn("TeamHostFixture.link")(function* (options?: FixtureOptions) {
+const linkFixture = Effect.fn("TeamHostFixture.link")(function* (
+  options?: FixtureOptions & { readonly nonLegacyAnchor?: boolean },
+) {
   const setup = yield* fixture(options);
-  const { sql, api, admin, alice, call } = setup;
+  const { sql, api, scopedApi, admin, alice, call } = setup;
   const host = NodeCrypto.generateKeyPairSync("ed25519");
   const environmentId = EnvironmentId.make("linked-host");
-  const started = yield* api.startEnrollment({
+  const anchor = options?.nonLegacyAnchor ? yield* createLinkTeam(sql, "Anchor team") : undefined;
+  if (anchor) {
+    yield* sql`
+      INSERT INTO ws_connect_team_members (team_id, user_id, role)
+      VALUES (${anchor.teamId}, ${adminId}, 'member')
+    `;
+  }
+  const startInput = {
     headers: admin.headers,
     payload: { environmentId, expectedRevision: 0 },
-  });
-  const enrollment = yield* api.completeEnrollment({
+  };
+  const started = anchor
+    ? yield* scopedApi.startEnrollment({ ...startInput, params: anchor })
+    : yield* api.startEnrollment(startInput);
+  const completeInput = {
     headers: admin.headers,
     params: started,
     payload: hostAcceptance(started, "trusted-operator", undefined, host),
-  });
+  };
+  const enrollment = anchor
+    ? yield* scopedApi.completeEnrollment(completeInput)
+    : yield* api.completeEnrollment(completeInput);
   const { teamId, teamName } = yield* createLinkTeam(sql);
   const directoryPath = scopedHosts(teamId);
   const hostPath = `${directoryPath}/${enrollment.enrollmentId}`;
@@ -627,6 +642,119 @@ const realPostgresEnabled = process.env["TEAM_HOST_TEST_POSTGRES_PORT"] !== unde
 
 it.layer(Layer.merge(NodeServices.layer, Reactivity.layer))("team host relay", (it) => {
   if (realPostgresEnabled) {
+    it.effect.each(["another team", "the legacy team"] as const)(
+      "re-enrolls a host on %s after archiving its nonlegacy anchor and disabling it",
+      (destination) =>
+        Effect.gen(function* () {
+          const setup = yield* linkFixture({ withAccountRoutes: true, nonLegacyAnchor: true });
+          const { api, scopedApi, sql, call, admin, environmentId, enrollment, started, teamId } =
+            setup;
+          const { enrollmentId } = enrollment;
+          const approval = yield* setup.approve();
+          yield* setup.grant(approval.approvalId);
+          // Account routes validate expiry against database time, independently of TestClock.
+          yield* sql`
+            UPDATE ws_connect_sessions SET expires_at = '2100-01-01T00:00:00Z' WHERE user_id = ${adminId}
+          `;
+          yield* sql`
+            INSERT INTO ws_connect_team_members (team_id, user_id, role)
+            VALUES (${teamId}, ${adminId}, 'member')
+          `;
+          const archive = yield* call(
+            "PATCH",
+            `/v1/ws-connect/admin/teams/${started.teamId}`,
+            admin.token,
+            {
+              archived: true,
+            },
+          );
+          expect(archive.status).toBe(200);
+          const disabled = yield* scopedApi.disableEnrollment({
+            headers: admin.headers,
+            params: { enrollmentId },
+            payload: { expectedRevision: enrollment.revision },
+          });
+          expect(disabled).toEqual({ enrollmentId, revision: 3, status: "disabled" });
+
+          const startInput = {
+            headers: admin.headers,
+            payload: { environmentId, expectedRevision: 0 },
+          };
+          const onLegacyTeam = destination === "the legacy team";
+          const next = onLegacyTeam
+            ? yield* api.startEnrollment(startInput)
+            : yield* scopedApi.startEnrollment({ ...startInput, params: { teamId } });
+          expect(next).toMatchObject({ environmentId, revision: 1 });
+          expect(next.enrollmentId).not.toBe(enrollmentId);
+
+          const enrollmentPath = onLegacyTeam ? TEAM_HOST_RELAY_PATH : scopedHosts(teamId);
+          const duplicate = () =>
+            call("POST", `${enrollmentPath}/enrollments`, admin.token, startInput.payload);
+          yield* expectCode(yield* duplicate(), 409, "team_host_conflict");
+          const completeInput = {
+            headers: admin.headers,
+            params: next,
+            payload: hostAcceptance(next),
+          };
+          const active = onLegacyTeam
+            ? yield* api.completeEnrollment(completeInput)
+            : yield* scopedApi.completeEnrollment(completeInput);
+          expect(active).toMatchObject({ enrollmentId: next.enrollmentId, status: "active" });
+          yield* expectCode(yield* duplicate(), 409, "team_host_conflict");
+
+          expect(
+            yield* sql`
+            SELECT team_id, details FROM ws_connect_audit_events
+            WHERE action = 'host.disable' AND target_id = ${enrollmentId}
+          `,
+          ).toEqual([
+            {
+              team_id: null,
+              details: {
+                before: { revision: 2, status: "active" },
+                after: { revision: 3, status: "disabled" },
+                challengesRevoked: 0,
+                grantsRevoked: 1,
+                linksRevoked: 1,
+              },
+            },
+          ]);
+        }),
+    );
+
+    it.effect("moves a globally disabled pending legacy enrollment to another team", () =>
+      Effect.gen(function* () {
+        const { api, scopedApi, sql, call, admin } = yield* fixture();
+        const { teamId } = yield* createLinkTeam(sql);
+        yield* sql`
+          INSERT INTO ws_connect_team_members (team_id, user_id, role)
+          VALUES (${teamId}, ${adminId}, 'member')
+        `;
+        const startInput = {
+          headers: admin.headers,
+          payload: {
+            environmentId: EnvironmentId.make("pending-legacy-host"),
+            expectedRevision: 0,
+          },
+        };
+        const pending = yield* api.startEnrollment(startInput);
+        yield* scopedApi.disableEnrollment({
+          headers: admin.headers,
+          params: pending,
+          payload: { expectedRevision: pending.revision },
+        });
+        const next = yield* scopedApi.startEnrollment({ ...startInput, params: { teamId } });
+        expect(next).toMatchObject({ teamId, revision: 1 });
+        expect(next.enrollmentId).not.toBe(pending.enrollmentId);
+        expect((yield* api.listEnrollments({ headers: admin.headers })).enrollments).toEqual([]);
+        yield* expectCode(
+          yield* call("GET", `${TEAM_HOST_RELAY_PATH}/${pending.enrollmentId}/grants`, admin.token),
+          404,
+          "team_host_not_found",
+        );
+      }),
+    );
+
     it.effect.each([
       "approval against approval",
       "approval against detach",
@@ -1330,6 +1458,16 @@ it.layer(Layer.merge(NodeServices.layer, Reactivity.layer))("team host relay", (
           status: "disabled",
         });
         yield* expectCode(yield* setup.issue(), 403, "team_host_grant_required");
+        yield* expectCode(
+          yield* call("GET", `${setup.hostPath}/grants`, bob.token),
+          404,
+          "team_host_not_found",
+        );
+        yield* expectCode(
+          yield* call("POST", setup.linkPath, bob.token, { profile: "viewer" }),
+          404,
+          "team_host_not_found",
+        );
         expect(yield* scopedApi.listHosts({ headers: alice.headers, params })).toMatchObject({
           hosts: [{ enrollmentId: current.enrollmentId, approvalId: null }],
         });

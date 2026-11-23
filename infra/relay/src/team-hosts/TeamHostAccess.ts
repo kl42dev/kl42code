@@ -1471,7 +1471,10 @@ const make = Effect.gen(function* () {
       }
       yield* decisionTime(actor);
       const disabled = { status: "disabled" as const, revision: row.revision + 1 };
-      yield* db.update(enrollments).set(disabled).where(eq(enrollments.enrollmentId, enrollmentId));
+      yield* db
+        .update(enrollments)
+        .set({ ...disabled, current: false })
+        .where(eq(enrollments.enrollmentId, enrollmentId));
       const revoked = yield* revokeLinks(enrollmentId, { keepAnchorTeamId: row.anchorTeamId });
       yield* appendAuditEvent(db, {
         actor,
