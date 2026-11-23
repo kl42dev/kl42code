@@ -636,8 +636,42 @@ export const layerWithOptions = (
       };
       const isMcpCredentialReserved = (threadId: ThreadId, mcpCredentialId: string) =>
         (mcpCredentialReservations.get(mcpReservationKey(threadId, mcpCredentialId)) ?? 0) > 0;
-      const mcpPrepareLock = yield* KeyedLock.make<ThreadId>();
-      /** Serialize prepares per thread so concurrent rotations cannot revoke each other's credentials. */
+      // Serialize credential changes with release and terminal detach for the same thread.
+      const mcpCredentialLock = yield* KeyedLock.make<ThreadId>();
+      const revokeMcpCredential = (
+        threadId: ThreadId,
+        providerInstanceId: ProviderInstanceId,
+        mcpCredentialId: string,
+      ) =>
+        mcpSessionRegistry.revokeProviderSession(mcpCredentialId).pipe(
+          Effect.andThen(
+            mcpSessions.clear(threadId, {
+              providerInstanceId,
+              providerSessionId: mcpCredentialId,
+            }),
+          ),
+        );
+      const revokeUnusedMcpCredential = (
+        threadId: ThreadId,
+        providerInstanceId: ProviderInstanceId,
+        mcpCredentialId: string,
+        detachedRuntime?: ProviderAdapter.ProviderAdapterV2SessionRuntime,
+      ) =>
+        mcpCredentialLock.withLock(
+          threadId,
+          Ref.get(sessions).pipe(
+            Effect.flatMap((current) =>
+              isMcpCredentialReserved(threadId, mcpCredentialId) ||
+              Array.from(current.values()).some(
+                (entry) =>
+                  entry.runtime !== detachedRuntime &&
+                  entry.mcpCredentialIdByThread.get(threadId) === mcpCredentialId,
+              )
+                ? Effect.void
+                : revokeMcpCredential(threadId, providerInstanceId, mcpCredentialId),
+            ),
+          ),
+        );
       const prepareMcpSession = (
         threadId: ThreadId,
         providerInstanceId: ProviderInstanceId,
@@ -646,7 +680,7 @@ export const layerWithOptions = (
           ? mcpSessions
               .clear(threadId)
               .pipe(Effect.as<PreparedMcpCredential>({ mcpCredentialId: undefined, issued: false }))
-          : mcpPrepareLock.withLock(
+          : mcpCredentialLock.withLock(
               threadId,
               Effect.gen(function* () {
                 // Live providers build MCP clients once; reuse credentials across workspace handoffs.
@@ -670,7 +704,7 @@ export const layerWithOptions = (
                   Effect.map((thread) => thread.lineage.relationshipToParent === "subagent"),
                   Effect.orElseSucceed(() => false),
                 );
-                const existing = yield* mcpSessions.read(threadId);
+                const existing = yield* mcpSessions.read(threadId, providerInstanceId);
                 if (existing !== undefined) {
                   // Reserve before async validation so release cannot revoke between validation and reservation.
                   reserveMcpCredential(threadId, existing.providerSessionId);
@@ -701,8 +735,12 @@ export const layerWithOptions = (
                     return { mcpCredentialId: existing.providerSessionId, issued: false };
                   }
                   dropMcpCredentialReservation(threadId, existing.providerSessionId);
+                  yield* revokeMcpCredential(
+                    threadId,
+                    providerInstanceId,
+                    existing.providerSessionId,
+                  );
                 }
-                yield* mcpSessionRegistry.revokeThread(threadId);
                 const credential = yield* mcpSessionRegistry.issue({
                   threadId,
                   providerInstanceId,
@@ -724,21 +762,6 @@ export const layerWithOptions = (
                 return { mcpCredentialId: credential.config.providerSessionId, issued: true };
               }),
             );
-      const clearMcpSession = (threadId: ThreadId, mcpCredentialId?: string) =>
-        mcpCredentialId === undefined
-          ? mcpSessionRegistry
-              .revokeThread(threadId)
-              .pipe(Effect.tap(() => mcpSessions.clear(threadId)))
-          : mcpSessionRegistry.revokeProviderSession(mcpCredentialId).pipe(
-              Effect.tap(() =>
-                Effect.gen(function* () {
-                  if ((yield* mcpSessions.read(threadId))?.providerSessionId === mcpCredentialId) {
-                    yield* mcpSessions.clear(threadId);
-                  }
-                }),
-              ),
-            );
-
       const subscriberReleaseCleanup = new WeakMap<
         Queue.Queue<ProviderSessionEventSignal, Cause.Done>,
         Effect.Effect<void>
@@ -1629,27 +1652,11 @@ export const layerWithOptions = (
               onNone: () => Effect.void,
               onSome: (entry) =>
                 // Revoke recorded credentials after process death, except those held by live replacements.
-                Ref.get(sessions).pipe(
-                  Effect.flatMap((current) =>
-                    Effect.forEach(
-                      entry.mcpCredentialIdByThread,
-                      ([threadId, mcpCredentialId]) => {
-                        // Only holders of this credential may prevent its revocation; stale credentials must not leak it.
-                        const heldElsewhere =
-                          isMcpCredentialReserved(threadId, mcpCredentialId) ||
-                          Array.from(current.values()).some(
-                            (other) =>
-                              other !== entry &&
-                              (other.attachedThreadIds.has(threadId) ||
-                                other.mcpCredentialIdByThread.get(threadId) === mcpCredentialId),
-                          );
-                        return heldElsewhere
-                          ? Effect.void
-                          : clearMcpSession(threadId, mcpCredentialId);
-                      },
-                      { discard: true },
-                    ),
-                  ),
+                Effect.forEach(
+                  entry.mcpCredentialIdByThread,
+                  ([threadId, mcpCredentialId]) =>
+                    revokeUnusedMcpCredential(threadId, entry.runtime.instanceId, mcpCredentialId),
+                  { discard: true },
                 ),
             }),
         ).pipe(
@@ -2005,25 +2012,15 @@ export const layerWithOptions = (
                       Effect.suspend(() => {
                         dropReservation();
                         // Other live processes hold reused MCP credentials; revocation would break their clients.
-                        if (preparedForCleanup?.issued !== true) return Effect.void;
-                        const mcpCredentialId = preparedForCleanup.mcpCredentialId;
-                        const attachedRuntime = attachedTo;
-                        return Ref.get(sessions).pipe(
-                          Effect.flatMap((current) =>
-                            (mcpCredentialId !== undefined &&
-                              isMcpCredentialReserved(input.threadId, mcpCredentialId)) ||
-                            Array.from(current.values()).some(
-                              (other) =>
-                                other.runtime !== attachedRuntime &&
-                                (other.attachedThreadIds.has(input.threadId) ||
-                                  (mcpCredentialId !== undefined &&
-                                    other.mcpCredentialIdByThread.get(input.threadId) ===
-                                      mcpCredentialId)),
+                        const mcpCredentialId = preparedForCleanup?.mcpCredentialId;
+                        return preparedForCleanup?.issued === true && mcpCredentialId !== undefined
+                          ? revokeUnusedMcpCredential(
+                              input.threadId,
+                              input.providerInstanceId,
+                              mcpCredentialId,
+                              attachedTo,
                             )
-                              ? Effect.void
-                              : clearMcpSession(input.threadId, mcpCredentialId),
-                          ),
-                        );
+                          : Effect.void;
                       }),
                     ),
                   ),
@@ -3393,11 +3390,10 @@ export const layerWithOptions = (
                 ),
               );
               const openedWithLinkedEnvironments = yield* readLinkedEnvironments;
-              const prepared = yield* prepareMcpSession(
+              const { mcpCredentialId } = yield* prepareMcpSession(
                 input.threadId,
                 input.modelSelection.instanceId,
               );
-              const mcpCredentialId = prepared.mcpCredentialId;
               let reservationDropped = mcpCredentialId === undefined;
               const dropReservation = Effect.sync(() => {
                 if (!reservationDropped && mcpCredentialId !== undefined) {
@@ -3454,8 +3450,12 @@ export const layerWithOptions = (
                   Effect.onError(() =>
                     dropReservation.pipe(
                       Effect.andThen(
-                        prepared.issued
-                          ? clearMcpSession(input.threadId, mcpCredentialId)
+                        mcpCredentialId !== undefined
+                          ? revokeUnusedMcpCredential(
+                              input.threadId,
+                              input.modelSelection.instanceId,
+                              mcpCredentialId,
+                            )
                           : Effect.void,
                       ),
                       Effect.ensuring(
@@ -3756,7 +3756,12 @@ export const layerWithOptions = (
             const detached = Option.map(detachResult, (result) => result.entry);
             // Plain detaches preserve credentials held by live shared providers across workspace handoffs.
             if (input.revokeMcpCredential === true) {
-              yield* clearMcpSession(input.threadId);
+              yield* mcpCredentialLock.withLock(
+                input.threadId,
+                mcpSessionRegistry
+                  .revokeThread(input.threadId)
+                  .pipe(Effect.andThen(mcpSessions.clear(input.threadId))),
+              );
             }
             if (Option.isNone(detached)) {
               return;
