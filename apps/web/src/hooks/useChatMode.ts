@@ -36,7 +36,10 @@ import { readProjects } from "../state/entities";
 import { environmentSummaries } from "../state/presentation";
 import { environmentCatalog } from "../connection/catalog";
 import { appAtomRegistry } from "../rpc/atomRegistry";
-import { localEnvironmentIdAtom } from "../state/primaryEnvironment";
+import {
+  localEnvironmentIdAtom,
+  localEnvironmentRegistrationPendingAtom,
+} from "../state/primaryEnvironment";
 import { serverEnvironment, environmentServerConfigsAtom } from "../state/server";
 
 const lastKnownOfferChatAtom = createLastKnownOfferChatByEnvironmentAtom({
@@ -166,6 +169,7 @@ function buildChatEnvironmentCandidates(
 export function useChatEnvironments(chosenPrimary?: WebChatEnvironmentCandidate | null) {
   const { environments } = useEnvironments();
   const primaryEnvironmentId = useAtomValue(localEnvironmentIdAtom);
+  const clientPrimaryEnvironmentRegistering = useAtomValue(localEnvironmentRegistrationPendingAtom);
   const lastKnownOfferChat = useAtomValue(lastKnownOfferChatAtom);
   const configuredPrimaryChatEnvironmentId = useClientSettings(
     (settings) => settings.primaryChatEnvironmentId,
@@ -176,6 +180,7 @@ export function useChatEnvironments(chosenPrimary?: WebChatEnvironmentCandidate 
       environments: candidates,
       configuredPrimaryChatEnvironmentId,
       clientPrimaryEnvironmentId: primaryEnvironmentId,
+      clientPrimaryEnvironmentRegistering,
       chosenPrimary: chosen,
     });
   const primaryResolution = resolveDestination(chosenPrimary ?? null);
@@ -223,6 +228,9 @@ export function resolveCurrentWebChatEnvironment(
     environments: candidates,
     configuredPrimaryChatEnvironmentId: getClientSettings().primaryChatEnvironmentId,
     clientPrimaryEnvironmentId: appAtomRegistry.get(localEnvironmentIdAtom),
+    clientPrimaryEnvironmentRegistering: appAtomRegistry.get(
+      localEnvironmentRegistrationPendingAtom,
+    ),
     chosenPrimary,
   });
 }
@@ -233,8 +241,11 @@ export type UnavailableWebChatDestination = Exclude<
 >;
 
 export function promptForWebChatDestination(resolution: UnavailableWebChatDestination): void {
-  if (resolution.primary !== null && resolution.alternatives.length > 0) {
-    openCommandPalette({ open: "new-chat", chatPrimary: resolution.primary });
+  if (resolution.alternatives.length > 0) {
+    openCommandPalette({
+      open: "new-chat",
+      ...(resolution.primary === null ? {} : { chatPrimary: resolution.primary }),
+    });
     return;
   }
   toastManager.add(

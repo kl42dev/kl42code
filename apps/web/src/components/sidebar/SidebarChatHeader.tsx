@@ -202,7 +202,7 @@ export function SidebarChatHeader({
                 />
               ) : null}
               <span className="truncate">
-                {primary ? primary.label : gt("No chat environment")}
+                {primary?.label ?? unavailableTitle ?? gt("No chat environment")}
               </span>
               {primaryChatDisabled ? (
                 <span className="shrink-0 text-2xs text-warning-foreground">
@@ -296,7 +296,7 @@ export function SidebarChatHeader({
             <div className="flex items-start gap-1.5 min-w-0">
               <AlertCircleIcon className="mt-0.5 size-3.5 shrink-0 text-warning-foreground" />
               <p className="text-foreground">
-                {unavailableDestination.status === "none"
+                {unavailableDestination.primary === null
                   ? chatDestinationUnavailableTitle(unavailableDestination, messages)
                   : unavailableDestination.status === "primary-chat-disabled"
                     ? unavailableDestination.alternatives.length > 0

@@ -11,6 +11,10 @@ import {
 import { act, render } from "../../test/render";
 import { CommandPalette } from "./CommandPalette";
 import { openCommandPalette } from "../commandPaletteBus";
+import {
+  localEnvironmentIdAtom,
+  localEnvironmentRegistrationPendingAtom,
+} from "../state/primaryEnvironment";
 import { primaryServerKeybindingsAtom } from "../state/server";
 import { __resetWindowSidebarModeForTests, setWindowSidebarMode } from "../hooks/useChatMode";
 
@@ -46,15 +50,19 @@ const githubAvailable = {
 
 vi.mock("@effect/atom-react", async (original) => ({
   ...(await original<typeof import("@effect/atom-react")>()),
-  useAtomValue: (atom: unknown) =>
-    atom === primaryServerKeybindingsAtom
-      ? DEFAULT_RESOLVED_KEYBINDINGS
-      : typeof atom === "object" &&
-          atom !== null &&
-          "label" in atom &&
-          String(atom.label).includes("last-known-offer-chat-by-environment")
-        ? new Map()
-        : [],
+  useAtomValue: (atom: unknown) => {
+    if (atom === primaryServerKeybindingsAtom) return DEFAULT_RESOLVED_KEYBINDINGS;
+    if (atom === localEnvironmentIdAtom) return null;
+    if (atom === localEnvironmentRegistrationPendingAtom) return true;
+    if (
+      typeof atom === "object" &&
+      atom !== null &&
+      "label" in atom &&
+      String(atom.label).includes("last-known-offer-chat-by-environment")
+    )
+      return new Map();
+    return [];
+  },
 }));
 vi.mock("../hooks/useTheme", () => ({
   useRenderedAppearance: () => "light",
@@ -322,7 +330,9 @@ it("uses the Chat destination for New shortcuts even inside a filtered palette",
     });
   await act(() => input.element().dispatchEvent(newInProjectShortcut()));
   expect(startCode).not.toHaveBeenCalled();
-  await expect.element(page.getByText("Offline host is offline")).toBeVisible();
+  await expect
+    .element(page.getByText("Primary chat environment is still connecting"))
+    .toBeVisible();
   await expect.element(page.getByRole("option", { name: "Local" })).toBeVisible();
 
   await input.fill("unrelated query");

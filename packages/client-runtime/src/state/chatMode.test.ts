@@ -217,6 +217,48 @@ describe("chatMode", () => {
       });
     });
 
+    it("waits for the client's primary registration before falling back to saved order", () => {
+      const remote = makeEnv(ENV_B);
+      const registering = {
+        environments: [remote],
+        configuredPrimaryChatEnvironmentId: null,
+        clientPrimaryEnvironmentId: null,
+        clientPrimaryEnvironmentRegistering: true,
+      };
+      expect(resolvePrimaryChatEnvironment(registering)).toMatchObject({
+        status: "client-primary-registering",
+        primary: null,
+        alternatives: [remote],
+      });
+      expect(
+        resolvePrimaryChatEnvironment({
+          ...registering,
+          configuredPrimaryChatEnvironmentId: remote.environmentId,
+        }),
+      ).toMatchObject({ status: "ready", primary: remote, isExplicit: true });
+      expect(
+        resolvePrimaryChatEnvironment({
+          ...registering,
+          chosenPrimary: remote,
+        }),
+      ).toMatchObject({ status: "ready", primary: remote });
+      const primary = makeEnv(ENV_A);
+      expect(
+        resolvePrimaryChatEnvironment({
+          ...registering,
+          environments: [remote, primary],
+          clientPrimaryEnvironmentId: primary.environmentId,
+          clientPrimaryEnvironmentRegistering: false,
+        }),
+      ).toMatchObject({ status: "ready", primary });
+      expect(
+        resolvePrimaryChatEnvironment({
+          ...registering,
+          clientPrimaryEnvironmentRegistering: false,
+        }),
+      ).toMatchObject({ status: "ready", primary: remote });
+    });
+
     it.each([
       {
         name: "uses the client primary even when another entry comes first",

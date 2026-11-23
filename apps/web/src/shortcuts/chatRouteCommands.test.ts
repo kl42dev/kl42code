@@ -154,6 +154,50 @@ describe("new thread commands", () => {
     commands["chat.newWithoutProject"]!(event);
     expect(openScratchProject).toHaveBeenCalledWith(envOther);
   });
+  it("asks before starting on a saved environment while the client's primary registers", async () => {
+    const savedId = EnvironmentId.make("saved-remote");
+    const remote = {
+      environmentId: savedId,
+      label: "Saved remote",
+      entry: { enabled: true },
+      connection: { phase: "connected" },
+      serverConfig: {
+        scratchWorkspaceRoot: "/scratch",
+        settings: DEFAULT_SERVER_SETTINGS,
+        environment: { capabilities: { offerChatSetting: true } },
+      },
+    } as unknown as environmentsState.EnvironmentPresentation;
+    using _settings = vi.spyOn(settings, "getClientSettings").mockReturnValue({
+      ...DEFAULT_CLIENT_SETTINGS,
+      sidebarMode: "chat",
+    });
+    using _environments = vi.spyOn(environmentsState, "readEnvironments").mockReturnValue([remote]);
+    const openScratchProject = vi.fn().mockResolvedValue(null);
+    using _scratch = vi.spyOn(scratchProject, "createScratchProjectActions").mockReturnValue({
+      scratchWorkspaceRootFor: () => "/scratch",
+      scratchEnvironmentId: () => savedId,
+      openScratchProject,
+    });
+    using openPicker = vi.spyOn(commandPalette, "openCommandPalette").mockImplementation(() => {});
+    const startThread = threadStarter.createWebThreadStarter({} as AnyRouter);
+    await startThread({ mode: "chat" });
+    expect(openPicker).toHaveBeenCalledExactlyOnceWith({ open: "new-chat" });
+    expect(openScratchProject).not.toHaveBeenCalled();
+
+    await startThread({
+      mode: "chat",
+      chat: {
+        chosenPrimary: {
+          environmentId: savedId,
+          label: remote.label,
+          connectionPhase: remote.connection.phase,
+          serverConfig: remote.serverConfig,
+          presentation: remote,
+        },
+      },
+    });
+    expect(openScratchProject).toHaveBeenCalledExactlyOnceWith(savedId);
+  });
 });
 
 describe("preview commands", () => {

@@ -175,7 +175,7 @@ describe("Sidebar Code / Chat mode", () => {
     __setClientSettingsForTests({
       ...DEFAULT_CLIENT_SETTINGS,
       sidebarMode: "code",
-      primaryChatEnvironmentId: null,
+      primaryChatEnvironmentId: ENV_A,
     });
 
     const configA = makeConfig(true, "/a/scratch");

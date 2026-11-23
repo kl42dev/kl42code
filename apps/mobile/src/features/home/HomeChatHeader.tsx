@@ -48,9 +48,9 @@ export function HomeChatHeader(props: {
         ? gt("{environment} (Offer Chat off)", { environment: props.resolution.primary.label })
         : props.resolution.status === "primary-offline"
           ? gt("{environment} (offline)", { environment: props.resolution.primary.label })
-          : props.resolution.status === "primary-unavailable"
-            ? chatDestinationUnavailableTitle(props.resolution, messages)
-            : gt("No chat host");
+          : props.resolution.status === "none"
+            ? gt("No chat host")
+            : chatDestinationUnavailableTitle(props.resolution, messages);
   const unavailableSavedPrimary = unavailableSavedPrimaryChatEnvironment(
     props.resolution,
     props.selectableEnvironments,

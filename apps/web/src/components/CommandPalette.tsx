@@ -1437,10 +1437,11 @@ function OpenCommandPaletteDialog(props: {
       searchTerms: ["new chat", "chat", "no project", "scratch", "ask"],
       title: gt("New chat"),
       description:
-        newChatUnavailableTitle ??
-        gt("Start a chat on {environment}", {
-          environment: chatPrimaryResolution.primary.label,
-        }),
+        chatPrimaryResolution.status === "ready"
+          ? gt("Start a chat on {environment}", {
+              environment: chatPrimaryResolution.primary.label,
+            })
+          : newChatUnavailableTitle,
       icon: <MessageSquareIcon className={ITEM_ICON_CLASS} />,
       ...(sidebarMode === "chat" ? { shortcutCommand: "chat.new" as const } : {}),
       run: async () => {

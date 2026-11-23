@@ -77,6 +77,12 @@ export type PrimaryChatEnvironmentResolution<
       readonly isExplicit: boolean;
     }
   | {
+      readonly status: "client-primary-registering";
+      readonly primary: null;
+      readonly alternatives: readonly T[];
+      readonly isExplicit: false;
+    }
+  | {
       readonly status: "none";
       readonly primary: null;
       readonly alternatives: readonly T[];
@@ -208,6 +214,7 @@ export function resolvePrimaryChatEnvironment<T extends ChatEnvironmentCandidate
   readonly environments: ReadonlyArray<T>;
   readonly configuredPrimaryChatEnvironmentId: EnvironmentId | null;
   readonly clientPrimaryEnvironmentId: EnvironmentId | null;
+  readonly clientPrimaryEnvironmentRegistering?: boolean;
   readonly chosenPrimary?: T | null;
 }): PrimaryChatEnvironmentResolution<T> {
   const configured = input.environments.find(
@@ -223,6 +230,19 @@ export function resolvePrimaryChatEnvironment<T extends ChatEnvironmentCandidate
         (candidate) => candidate.environmentId === chosenPrimary.environmentId,
       ) ?? { ...chosenPrimary, connectionPhase: "offline" as const, serverConfig: null })
     : null;
+  if (
+    chosen === null &&
+    configured === undefined &&
+    input.clientPrimaryEnvironmentId === null &&
+    input.clientPrimaryEnvironmentRegistering
+  ) {
+    return {
+      status: "client-primary-registering",
+      primary: null,
+      alternatives: input.environments.filter(canStartChatOnEnvironment),
+      isExplicit: false,
+    };
+  }
   const primary = chosen ?? configured ?? clientPrimary ?? eligible[0];
   if (!primary) return { status: "none", primary: null, alternatives: [], isExplicit: false };
 
@@ -275,6 +295,12 @@ export function chatDestinationUnavailableTitle(
   switch (resolution.status) {
     case "none":
       return resolve(msg("No environment offers Chat"));
+    case "client-primary-registering":
+      return resolve(
+        msg("{environment} is still connecting", {
+          environment: resolve(msg("Primary chat environment")),
+        }),
+      );
     case "primary-chat-disabled":
       return resolve(msg("{environment} no longer offers Chat", { environment }));
     case "primary-offline":
