@@ -88,7 +88,7 @@ export function ModelGatewayPresetSection({
   const gt = useGT();
   const m = useMessages();
   return (
-    <SettingsSection title={m(gatewayPresetsTitle)}>
+    <SettingsSection title={m(gatewayPresetsTitle)} className="[overflow-wrap:anywhere]">
       <SettingsRow
         title={gt("Gateway presets on {environment}", { environment: target.environmentLabel })}
         description={
