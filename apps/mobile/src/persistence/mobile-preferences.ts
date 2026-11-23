@@ -6,6 +6,7 @@ import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import { SavedViewIdentity } from "@t3tools/client-runtime/saved-views";
+import { normalizeWsConnectUrl } from "@t3tools/shared/relayUrl";
 import {
   EnvironmentId,
   IssueInvolvement,
@@ -19,6 +20,8 @@ import {
   type SidebarProjectGroupingMode,
 } from "@t3tools/contracts";
 import {
+  decodePersistedFollowUpBehavior,
+  encodePersistedFollowUpBehavior,
   SidebarGroup,
   SidebarGroupAssignments,
   ToolCallVisibility,
@@ -157,6 +160,7 @@ export interface Preferences {
   readonly androidNavigationStyle?: AndroidNavigationStyle;
   readonly baseFontSize?: number;
   readonly terminalFontSize?: number | null;
+  readonly wsConnectUrl?: string | null;
   readonly markdownFontSize?: number;
   readonly codeFontSize?: number | null;
   readonly codeWordBreak?: boolean;
@@ -220,7 +224,7 @@ const isMobilePreferencesSaveError = Schema.is(MobilePreferencesSaveError);
 interface PreferencesFallback {
   readonly payload: string;
   readonly updatedAt: number;
-  readonly preferences: Preferences;
+  readonly preferences: StoredPreferences;
 }
 
 export class MobilePreferencesStore extends Context.Service<
@@ -241,7 +245,12 @@ const isSidebarGroup = Schema.is(SidebarGroup);
 const isSidebarGroupAssignments = Schema.is(SidebarGroupAssignments);
 const isPullRequestMergeMethod = Schema.is(PullRequestMergeMethod);
 
-function sanitizePreferences(parsed: Preferences): Preferences {
+type StoredPreferences = Omit<Preferences, "followUpBehavior"> & {
+  readonly followUpBehavior?: unknown;
+  readonly followUpBehaviorOverride?: unknown;
+};
+
+function sanitizePreferences(parsed: StoredPreferences): Preferences {
   const preferences: {
     navigationTabOrder?: readonly string[];
     hiddenNavigationTabs?: readonly string[];
@@ -257,6 +266,7 @@ function sanitizePreferences(parsed: Preferences): Preferences {
     androidNavigationStyle?: AndroidNavigationStyle;
     baseFontSize?: number;
     terminalFontSize?: number | null;
+    wsConnectUrl?: string | null;
     markdownFontSize?: number;
     codeFontSize?: number | null;
     codeWordBreak?: boolean;
@@ -289,6 +299,11 @@ function sanitizePreferences(parsed: Preferences): Preferences {
     pullRequestSavedViews?: ReadonlyArray<PullRequestSavedView>;
     issueSavedViews?: ReadonlyArray<IssueSavedView>;
   } = {};
+
+  const wsConnectUrl =
+    typeof parsed.wsConnectUrl === "string" ? normalizeWsConnectUrl(parsed.wsConnectUrl) : null;
+  if (parsed.wsConnectUrl === null || wsConnectUrl !== null)
+    preferences.wsConnectUrl = wsConnectUrl;
 
   if (Array.isArray(parsed.hiddenNavigationTabs)) {
     preferences.hiddenNavigationTabs = parsed.hiddenNavigationTabs.filter(
@@ -383,9 +398,11 @@ function sanitizePreferences(parsed: Preferences): Preferences {
   if (parsed.composerEnterBehavior === "send" || parsed.composerEnterBehavior === "newline") {
     preferences.composerEnterBehavior = parsed.composerEnterBehavior;
   }
-  if (parsed.followUpBehavior === "queue" || parsed.followUpBehavior === "steer") {
-    preferences.followUpBehavior = parsed.followUpBehavior;
-  }
+  const followUpBehavior = decodePersistedFollowUpBehavior(
+    parsed.followUpBehavior,
+    parsed.followUpBehaviorOverride,
+  );
+  if (followUpBehavior !== undefined) preferences.followUpBehavior = followUpBehavior;
   if (typeof parsed.language === "string") preferences.language = parsed.language;
   if (Array.isArray(parsed.microphones)) {
     preferences.microphones = parsed.microphones.flatMap((entry): MicrophoneEntry[] => {
@@ -476,7 +493,7 @@ const make = Effect.fn("MobilePreferencesStore.make")(function* () {
   const lock = yield* Semaphore.make(1);
   const lastUpdatedAt = yield* Ref.make(0);
 
-  const parsePayload = (raw: string | null): Preferences | null => {
+  const parsePayload = (raw: string | null): StoredPreferences | null => {
     if (raw === null || !raw.trim()) return null;
     let parsed: unknown;
     try {
@@ -489,7 +506,7 @@ const make = Effect.fn("MobilePreferencesStore.make")(function* () {
       return null;
     }
     return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
-      ? (parsed as Preferences)
+      ? (parsed as StoredPreferences)
       : null;
   };
 
@@ -594,7 +611,7 @@ const make = Effect.fn("MobilePreferencesStore.make")(function* () {
       (storedPreferences === null ||
         (Option.isSome(storedJson) && fallback.updatedAt > storedJson.value.updatedAt));
 
-    let parsed: Preferences | null = null;
+    let parsed: StoredPreferences | null = null;
     if (fallbackIsNewer) {
       parsed = fallback.preferences;
       yield* Ref.update(lastUpdatedAt, (last) => Math.max(last, fallback.updatedAt));
@@ -651,7 +668,13 @@ const make = Effect.fn("MobilePreferencesStore.make")(function* () {
               catch: (cause) => new MobilePreferencesSaveError({ cause }),
             });
             const next: Preferences = { ...current, ...patch };
-            const payload = yield* encode(PREFERENCES_KEY, next);
+            const { followUpBehavior, ...otherPreferences } = next;
+            const payload = yield* encode(PREFERENCES_KEY, {
+              ...otherPreferences,
+              ...(followUpBehavior === undefined
+                ? {}
+                : encodePersistedFollowUpBehavior(followUpBehavior)),
+            });
             yield* saveJson(payload);
             return next;
           }),

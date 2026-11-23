@@ -200,6 +200,18 @@ const MuseProviderCapabilitiesV2 = {
   },
 } satisfies OrchestrationV2ProviderCapabilities;
 
+export const museStaticCapabilities = ProviderAdapter.makeStaticProviderCapabilities(
+  MuseProviderCapabilitiesV2,
+  {
+    context: { usageReporting: "live", manualCompaction: true },
+    usage: {
+      tokens: { input: true, output: true, cacheRead: true, cacheWrite: true, reasoning: true },
+      costSource: "none",
+    },
+    instructions: { channel: "prompt-prefix" },
+  },
+);
+
 export interface MuseAdapterV2Options {
   readonly instanceId: ProviderInstanceId;
   readonly settings: MuseSettings;

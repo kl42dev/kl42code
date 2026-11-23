@@ -52,7 +52,7 @@ describe("ManagedRelayClient", () => {
         });
         return Response.json({ packages: [], nextCursor: null });
       };
-      const relay = ManagedRelay.layerRegistryOnly("https://connect.example.test").pipe(
+      const relay = ManagedRelay.layerRegistryOnly(() => "https://connect.example.test").pipe(
         Layer.provide(RpcHttp.layerRemoteHttpClient(fetchFn)),
       );
       return Effect.gen(function* () {

@@ -2206,3 +2206,300 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
+
+it.effect("hides unavailable tools from tool_search as well as tools/list and tools/call", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const scopeFor = (
+        token: string,
+        options: {
+          readonly subagent?: boolean;
+          readonly capabilities?: ReadonlyArray<McpInvocationContext.McpCapability>;
+        } = {},
+      ): McpInvocationContext.McpThreadInvocationScope => ({
+        environmentId,
+        requestNamespace: token,
+        thread: {
+          threadId: ThreadId.make(`thread-${token}`),
+          providerSessionId: token,
+          providerInstanceId: ProviderInstanceId.make("copilot"),
+          ...(options.subagent ? { subagent: true } : {}),
+        },
+        client: undefined,
+        capabilities: new Set(options.capabilities ?? (["orchestration"] as const)),
+        issuedAt: 1,
+      });
+      const scopes = new Map([
+        ["subagentToken", scopeFor("subagentToken", { subagent: true })],
+        ["noForgeToken", scopeFor("noForgeToken")],
+        [
+          "parentToken",
+          scopeFor("parentToken", { capabilities: ["orchestration", "background-wait"] }),
+        ],
+      ]);
+      const tool = (name: string, description: string) =>
+        Tool.make(name, {
+          description,
+          success: Schema.Struct({}),
+          failure: OrchestratorMcpFailure,
+          failureMode: "return",
+        });
+      const VisibilityToolkit = Toolkit.make(
+        tool("delegate_task", "Delegates a task."),
+        tool("preview_open", "Opens a browser preview."),
+        tool("link_pull_request", "Links a pull request to this thread."),
+        tool("watch_pull_request", "Watches a pull request for updates.").annotate(
+          McpSchema.EnabledWhen,
+          McpInvocationContext.hiddenFromSubagents,
+        ),
+        tool("t3_environment_links", "Lists linked environments.").annotate(
+          McpSchema.EnabledWhen,
+          McpInvocationContext.hiddenWhileLinksOff,
+        ),
+        tool("pull_request_merge", "Merges a pull request on the forge.").annotate(
+          McpSchema.EnabledWhen,
+          McpInvocationContext.hiddenWithoutForge,
+        ),
+        tool("t3_background_wait", "Waits for background tasks to finish.").annotate(
+          McpSchema.EnabledWhen,
+          McpInvocationContext.hiddenWithoutBackgroundWait,
+        ),
+        tool("profile_only_tool", "Only visible to allowed client profiles.").annotate(
+          McpSchema.EnabledWhen,
+          ({ clientInfo }) => clientInfo?.name === "allowed-client",
+        ),
+      );
+      const reads = McpToolAccess.reads(() => Effect.succeed({}));
+      const settingsContext = yield* Layer.build(ServerSettings.layerTest());
+      const settings = Context.get(settingsContext, ServerSettings.ServerSettingsService);
+      const serverLayer = McpHttpServer.layerMcpTransport(
+        Layer.mergeAll(
+          McpHttpServer.toolkitRegistration(
+            VisibilityToolkit,
+            McpToolAccess.toLayer(VisibilityToolkit, {
+              delegate_task: reads,
+              preview_open: reads,
+              link_pull_request: reads,
+              watch_pull_request: reads,
+              t3_environment_links: reads,
+              pull_request_merge: reads,
+              t3_background_wait: reads,
+              profile_only_tool: reads,
+            }),
+          ),
+          McpHttpServer.layerToolSearch,
+        ),
+      ).pipe(
+        Layer.provide(Layer.succeedContext(settingsContext)),
+        Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
+        Layer.provide(
+          Layer.mock(McpSessionRegistry.McpSessionRegistry)({
+            resolve: (token) => Effect.succeed(scopes.get(token)),
+          }),
+        ),
+        Layer.provide(
+          Layer.mock(PullRequestService.PullRequestService)({
+            servesProject: (projectId) => Effect.succeed(projectId !== "project-noForgeToken"),
+          }),
+        ),
+        Layer.provide(
+          Layer.mock(ProjectionStore.ProjectionStoreV2)({
+            getThreadShell: (id) =>
+              Effect.succeed({
+                projectId: ProjectId.make(id.replace("thread-", "project-")),
+              } as never),
+          }),
+        ),
+      );
+      yield* HttpRouter.serve(serverLayer, { disableListenLog: true, disableLogger: true }).pipe(
+        Layer.build,
+      );
+      const httpClient = yield* HttpClient.HttpClient;
+      const session = (token: string, clientName = "probe") =>
+        Effect.gen(function* () {
+          const headers = {
+            accept: "application/json, text/event-stream",
+            authorization: `Bearer ${token}`,
+            "t3-tool-exposure": "deferred",
+          };
+          const initialize = yield* httpClient.post("/mcp", {
+            headers,
+            body: HttpBody.text(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: 1,
+                method: "initialize",
+                params: {
+                  protocolVersion: "2025-06-18",
+                  capabilities: {},
+                  clientInfo: { name: clientName, version: "1.0.0" },
+                },
+              }),
+              "application/json",
+            ),
+          });
+          const rpcMessages = (method: string, params: object) =>
+            httpClient
+              .post("/mcp", {
+                headers: {
+                  ...headers,
+                  "mcp-session-id": initialize.headers["mcp-session-id"]!,
+                  "mcp-protocol-version": "2025-06-18",
+                },
+                body: HttpBody.text(
+                  JSON.stringify({ jsonrpc: "2.0", id: 2, method, params }),
+                  "application/json",
+                ),
+              })
+              .pipe(
+                Effect.flatMap((response) => response.text),
+                Effect.map((text) =>
+                  text
+                    .split("\n")
+                    .filter((line) => line.startsWith("data: ") || line.startsWith("{"))
+                    .map(
+                      (line) =>
+                        JSON.parse(line.replace(/^data: /u, "")) as {
+                          id?: number;
+                          method?: string;
+                          result?: unknown;
+                          error?: { code: number; message: string };
+                        },
+                    ),
+                ),
+              );
+          return {
+            listed: rpcMessages("tools/list", {}).pipe(
+              Effect.map((messages) => {
+                const reply = messages.find((message) => message.id === 2);
+                return (reply!.result as { tools: ReadonlyArray<{ name: string }> }).tools
+                  .map((listed) => listed.name)
+                  .sort();
+              }),
+            ),
+            search: (query: string) =>
+              rpcMessages("tools/call", { name: "tool_search", arguments: { query } }).pipe(
+                Effect.map((messages) => {
+                  const reply = messages.find((message) => message.id === 2);
+                  return {
+                    tools: (
+                      reply!.result as {
+                        structuredContent: {
+                          tools: ReadonlyArray<{ name: string; description: string }>;
+                        };
+                      }
+                    ).structuredContent.tools,
+                    listChanged: messages.some(
+                      (message) => message.method === "notifications/tools/list_changed",
+                    ),
+                  };
+                }),
+              ),
+            callRaw: (name: string, args: object = {}) =>
+              rpcMessages("tools/call", { name, arguments: args }).pipe(
+                Effect.map((messages) => messages.find((message) => message.id === 2)),
+              ),
+          };
+        });
+
+      const subagent = yield* session("subagentToken");
+      // Hidden tools (exact name and keyword) leak neither metadata nor list_changed notifications.
+      for (const query of [
+        "watch_pull_request",
+        "watch",
+        "t3_environment_links",
+        "t3_background_wait",
+        "profile_only_tool",
+      ]) {
+        expect(yield* subagent.search(query), query).toEqual({ tools: [], listChanged: false });
+      }
+      expect(yield* subagent.listed).toEqual(["delegate_task", "tool_search"]);
+      const hiddenCall = yield* subagent.callRaw("watch_pull_request");
+      expect(hiddenCall?.error).toEqual({
+        code: -32602,
+        message: "Tool 'watch_pull_request' not found",
+      });
+      expect(JSON.stringify(hiddenCall)).not.toContain("Watches a pull request");
+
+      // A query matching both hidden and visible deferred tools returns and loads only the visible ones.
+      const mixed = yield* subagent.search("pull_request");
+      expect(mixed.listChanged).toBe(true);
+      expect(mixed.tools.map((entry) => entry.name).sort()).toEqual([
+        "link_pull_request",
+        "pull_request_merge",
+      ]);
+      expect(yield* subagent.listed).toEqual([
+        "delegate_task",
+        "link_pull_request",
+        "pull_request_merge",
+        "tool_search",
+      ]);
+
+      // A deferred tool the thread may use is still found, loaded, and callable.
+      expect(yield* subagent.search("browser")).toEqual({
+        tools: [{ name: "preview_open", description: "Opens a browser preview." }],
+        listChanged: true,
+      });
+      expect(yield* subagent.listed).toEqual([
+        "delegate_task",
+        "link_pull_request",
+        "preview_open",
+        "pull_request_merge",
+        "tool_search",
+      ]);
+      expect((yield* subagent.callRaw("preview_open"))?.result).toMatchObject({
+        isError: false,
+        structuredContent: {},
+      });
+
+      // A thread without a forge cannot discover forge tools via tool_search.
+      const noForge = yield* session("noForgeToken");
+      expect(yield* noForge.search("pull_request_merge")).toEqual({
+        tools: [],
+        listChanged: false,
+      });
+      expect(
+        (yield* noForge.search("pull_request")).tools.map((entry) => entry.name).sort(),
+      ).toEqual(["link_pull_request", "watch_pull_request"]);
+
+      // A parent thread with matching capabilities and client profile discovers those tools,
+      // and hiding a previously loaded tool mid-session removes it from list, call, and search.
+      const parent = yield* session("parentToken", "allowed-client");
+      expect((yield* parent.search("watch_pull_request")).tools.map((entry) => entry.name)).toEqual(
+        ["watch_pull_request"],
+      );
+      expect((yield* parent.search("t3_background_wait")).tools.map((entry) => entry.name)).toEqual(
+        ["t3_background_wait"],
+      );
+      expect((yield* parent.search("profile_only_tool")).tools.map((entry) => entry.name)).toEqual([
+        "profile_only_tool",
+      ]);
+      expect(yield* parent.search("t3_environment_links")).toEqual({
+        tools: [],
+        listChanged: false,
+      });
+
+      yield* settings.updateSettings({ linkedEnvironmentsEnabled: true });
+      expect(yield* parent.search("t3_environment_links")).toEqual({
+        tools: [{ name: "t3_environment_links", description: "Lists linked environments." }],
+        listChanged: true,
+      });
+      expect(yield* parent.listed).toContain("t3_environment_links");
+      expect((yield* parent.callRaw("t3_environment_links"))?.result).toMatchObject({
+        isError: false,
+        structuredContent: {},
+      });
+
+      yield* settings.updateSettings({ linkedEnvironmentsEnabled: false });
+      expect(yield* parent.listed).not.toContain("t3_environment_links");
+      expect((yield* parent.callRaw("t3_environment_links"))?.error).toEqual({
+        code: -32602,
+        message: "Tool 't3_environment_links' not found",
+      });
+      expect(yield* parent.search("t3_environment_links")).toEqual({
+        tools: [],
+        listChanged: false,
+      });
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);

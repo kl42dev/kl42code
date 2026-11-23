@@ -47,6 +47,19 @@ export function resolveActiveThreadRun(projection: Pick<Projection, "runs">): Ru
   return projection.runs.findLast((run) => ACTIVE_RUN_STATUSES.has(run.status)) ?? null;
 }
 
+export function hasRunningProviderTurn(
+  projection: Pick<Projection, "providerTurns">,
+  run: Run | null,
+): boolean {
+  return (
+    run?.status === "running" &&
+    run.activeAttemptId !== null &&
+    projection.providerTurns.some(
+      (turn) => turn.runAttemptId === run.activeAttemptId && turn.status === "running",
+    )
+  );
+}
+
 /**
  * A successfully finished provider turn remains in `waiting` while its
  * checkpoint is captured. Keep that newest turn available for merge-back
@@ -152,12 +165,6 @@ export function deriveThreadQueueWorkflowState(
   );
   const promoteSkipsCompaction =
     activeMessage !== undefined && isCompactionCommandMessage(activeMessage);
-  const hasSteerableProviderTurn =
-    activeRun?.status === "running" &&
-    activeRun.activeAttemptId !== null &&
-    projection.providerTurns.some(
-      (turn) => turn.runAttemptId === activeRun.activeAttemptId && turn.status === "running",
-    );
   const queuedRuns = copySorted(
     getUserQueuedThreadRuns(projection),
     (left, right) =>
@@ -190,7 +197,7 @@ export function deriveThreadQueueWorkflowState(
         (capabilities === undefined ||
           capabilities.supportsActiveSteering ||
           capabilities.supportsSteeringByInterruptRestart)) ||
-      (hasSteerableProviderTurn &&
+      (hasRunningProviderTurn(projection, activeRun) &&
         (capabilities?.supportsActiveSteering === true ||
           capabilities?.supportsSteeringByInterruptRestart === true)),
     promoteSkipsCompaction,

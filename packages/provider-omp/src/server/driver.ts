@@ -17,7 +17,11 @@ import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { ompUsageReader } from "./usage.ts";
 import { makeOmpConfiguration } from "./configuration.ts";
 import { makeOmpTextGeneration } from "./textGeneration.ts";
-import { OmpAdapterV2Driver, type OmpAdapterV2DriverEnv } from "./adapter.ts";
+import {
+  ompStaticCapabilities,
+  OmpAdapterV2Driver,
+  type OmpAdapterV2DriverEnv,
+} from "./adapter.ts";
 import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
 import {
   buildInitialOmpProviderSnapshot,
@@ -82,6 +86,7 @@ export const OmpDriver: ProviderDriver<OmpSettings, OmpDriverEnv, Path.Path> = {
   usage: ompUsageReader,
   configSchema: OmpSettings,
   defaultConfig: (): OmpSettings => decodeOmpSettings({}),
+  getStaticCapabilities: () => ompStaticCapabilities,
   create: Effect.fn("OmpDriver.create")(function* ({
     instanceId,
     displayName,

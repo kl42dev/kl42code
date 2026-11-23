@@ -1,3 +1,4 @@
+import { observedTurnTokenFields } from "@t3tools/provider-testing/observedTurnTokenFields";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
@@ -56,7 +57,10 @@ import {
   makeTurnInput,
 } from "./AcpAdapterV2.testkit.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
-import { AcpRegistryAdapterV2Driver } from "@t3tools/provider-acp-registry/server";
+import {
+  AcpRegistryAdapterV2Driver,
+  AcpRegistryDriver,
+} from "@t3tools/provider-acp-registry/server";
 import {
   ACP_REGISTRY_PROVIDER,
   makeAcpRegistryAdapterV2,
@@ -1448,13 +1452,18 @@ describe("AcpRegistryAdapterV2", () => {
     Effect.gen(function* () {
       const steering = Effect.fn("steering")(function* (config: Record<string, unknown>) {
         const instanceId = ProviderInstanceId.make("acp-registry-steering");
+        const settings = yield* decodeAcpRegistryAdapterSettings(config);
         const adapter = yield* makeAcpRegistryAdapterV2({
           selfInvocation: yield* resolveSelfInvocation(),
           instanceId,
-          settings: yield* decodeAcpRegistryAdapterSettings(config),
+          settings,
           environment: {},
         }).pipe(Effect.provide(layerInjectedRuntimeCatalog));
         const { turns } = yield* adapter.getCapabilities();
+        assert.equal(
+          AcpRegistryDriver.getStaticCapabilities?.(settings)?.delivery?.restart,
+          turns.supportsSteeringByInterruptRestart,
+        );
         return {
           supportsInterrupt: turns.supportsInterrupt,
           supportsActiveSteering: turns.supportsActiveSteering,
@@ -1959,6 +1968,19 @@ describe("AcpRegistryAdapterV2", () => {
           { usedTokens: 2_500, maxTokens: 10_000, cost: { amount: 0.42, currency: "USD" } },
         ],
       );
+      for (const config of [
+        { agentId: "claude-acp" },
+        { source: "local", commandPath: "/opt/bin/claude-agent-acp" },
+      ]) {
+        const settings = yield* decodeAcpRegistryAdapterSettings(config);
+        const capabilities = AcpRegistryDriver.getStaticCapabilities?.(settings);
+        assert.equal(
+          capabilities?.usage?.costSource,
+          childThreads.some((thread) => thread.contextUsage?.cost !== undefined)
+            ? "provider-reported"
+            : undefined,
+        );
+      }
       assert.deepEqual(childThreads.at(-1)?.nativeMetadata, {
         title: "Child review",
         updatedAt: "2026-10-19T00:00:00Z",
@@ -2930,6 +2952,7 @@ describe("AcpRegistryAdapterV2", () => {
 
   it.effect("counts per-turn usage for a local glm command", () =>
     Effect.gen(function* () {
+      const config = { source: "local", commandPath: "/opt/glm/bin/glm" };
       const session = yield* openClaudeReplaySession(
         [
           // GLM reports per-turn usage on the v1 prompt response.
@@ -2944,27 +2967,42 @@ describe("AcpRegistryAdapterV2", () => {
                 }
               : entry,
           ),
-          {
-            type: "expect_outbound",
-            frame: { kind: "request", method: "session/prompt", params: "<any>" },
-          },
-          {
-            type: "emit_inbound",
-            frame: {
-              kind: "response",
-              method: "session/prompt",
-              result: {
-                stopReason: "end_turn",
-                usage: { totalTokens: 3_000, inputTokens: 2_500, outputTokens: 500 },
+          ...[0.125, 0.375].flatMap((amount) => [
+            {
+              type: "expect_outbound",
+              frame: { kind: "request", method: "session/prompt", params: "<any>" },
+            },
+            claudeFrames.update(CLAUDE_ROOT_SESSION, {
+              sessionUpdate: "usage_update",
+              used: 2500,
+              size: 100_000,
+              cost: { amount, currency: "EUR" },
+            }),
+            {
+              type: "emit_inbound",
+              frame: {
+                kind: "response",
+                method: "session/prompt",
+                result: {
+                  stopReason: "end_turn",
+                  usage: {
+                    totalTokens: 3_000,
+                    inputTokens: 2_500,
+                    outputTokens: 500,
+                    cachedReadTokens: 25,
+                    cachedWriteTokens: 50,
+                    thoughtTokens: 100,
+                  },
+                },
               },
             },
-          },
+          ]),
           claudeFrames.closeRequest,
           claudeFrames.closed,
         ],
         undefined,
         false,
-        { source: "local", commandPath: "/opt/glm/bin/glm" },
+        config,
       );
       yield* session.runtime.startTurn(session.turnInput(1)).pipe(Effect.forkScoped);
       const events = yield* session.until((event) => event.type === "turn.terminal");
@@ -2972,19 +3010,44 @@ describe("AcpRegistryAdapterV2", () => {
         (event) =>
           event.type === "provider_turn.updated" && event.providerTurn.status === "completed",
       );
-      assert.deepEqual(
-        completed?.type === "provider_turn.updated" ? completed.providerTurn.turnTokenUsage : null,
-        {
-          usageScope: "main_agent",
-          usageStatus: "complete",
-          hasSubagents: false,
-          inputTokens: 2_500,
-          outputTokens: 500,
-        },
+      const usage =
+        completed?.type === "provider_turn.updated" ? completed.providerTurn.turnTokenUsage : null;
+      assert.deepEqual(usage, {
+        usageScope: "main_agent",
+        usageStatus: "complete",
+        hasSubagents: false,
+        inputTokens: 2_500,
+        outputTokens: 500,
+        cachedInputTokens: 25,
+        cacheCreationTokens: 50,
+        reasoningTokens: 100,
+      });
+      const settings = yield* decodeAcpRegistryAdapterSettings(config);
+      const capabilities = AcpRegistryDriver.getStaticCapabilities?.(settings);
+      assert.deepEqual(capabilities?.usage?.tokens, observedTurnTokenFields(usage));
+      assert.equal(
+        capabilities?.tools?.introspection,
+        session.runtime.mcpApps?.listTools ? "mcp" : "none",
       );
       const terminal = events.at(-1)!;
       if (terminal.type !== "turn.terminal") throw new Error("Missing terminal");
       assert.equal(terminal.status, "completed");
+      assert.deepEqual(
+        completed?.type === "provider_turn.updated" ? completed.providerTurn.cost : undefined,
+        {
+          amount: 0.125,
+          currency: "EUR",
+          source: "providerReported",
+        },
+      );
+      yield* session.runtime.startTurn(session.turnInput(2)).pipe(Effect.forkScoped);
+      const next = yield* session.until((event) => event.type === "turn.terminal");
+      const nextTurn = next.findLast((event) => event.type === "provider_turn.updated");
+      assert.deepEqual(nextTurn?.providerTurn.cost, {
+        amount: 0.25,
+        currency: "EUR",
+        source: "providerReported",
+      });
     }).pipe(Effect.provide(layerTest), Effect.scoped),
   );
 
@@ -3788,6 +3851,7 @@ describe("AcpRegistryAdapterV2", () => {
         },
       },
       restarts: true,
+      loadCost: undefined,
     },
     {
       failure: "a lost session reported in the message",
@@ -3797,6 +3861,7 @@ describe("AcpRegistryAdapterV2", () => {
           "Request session.send failed with message: session event delivery failed: session not found: copilot-session",
       },
       restarts: true,
+      loadCost: undefined,
     },
     {
       failure: "a session-lock timeout",
@@ -3809,6 +3874,7 @@ describe("AcpRegistryAdapterV2", () => {
         },
       },
       restarts: true,
+      loadCost: 0.125,
     },
     {
       failure: "a session-lock timeout reported in the message",
@@ -3818,6 +3884,7 @@ describe("AcpRegistryAdapterV2", () => {
           "Request session.send failed with message: session lock unavailable during is_session_generation_current: acquisition timed out",
       },
       restarts: true,
+      loadCost: undefined,
     },
     {
       failure: "an unrelated internal error",
@@ -3826,8 +3893,9 @@ describe("AcpRegistryAdapterV2", () => {
         message: "Request session.send failed with message: Session directory no longer exists",
       },
       restarts: false,
+      loadCost: undefined,
     },
-  ] as const)("runs Copilot's next message after $failure", ({ error, restarts }) =>
+  ] as const)("runs Copilot's next message after $failure", ({ error, restarts, loadCost }) =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const fileSystem = yield* FileSystem.FileSystem;
@@ -3852,13 +3920,22 @@ describe("AcpRegistryAdapterV2", () => {
         request("session/new"),
         respond("session/new", { result: { sessionId } }),
       ];
+      const costUpdate = (amount: number) =>
+        claudeFrames.update("copilot-session", {
+          sessionUpdate: "usage_update",
+          used: 400,
+          size: 1000,
+          cost: { amount, currency: "USD" },
+        });
       const failedPrompt = [
         ...start("copilot-session"),
         request("session/prompt"),
+        costUpdate(0.25),
         respond("session/prompt", { error }),
       ];
       const completedPrompt = [
         request("session/prompt"),
+        costUpdate(0.5),
         respond("session/prompt", { result: { stopReason: "end_turn" } }),
       ];
       const processes = restarts
@@ -3871,6 +3948,7 @@ describe("AcpRegistryAdapterV2", () => {
                 cwd: "<workspace>",
                 mcpServers: "<any>",
               }),
+              ...(loadCost === undefined ? [] : [costUpdate(loadCost)]),
               respond("session/load", { result: {} }),
               ...completedPrompt,
             ],
@@ -3932,15 +4010,30 @@ describe("AcpRegistryAdapterV2", () => {
           .pipe(
             Effect.andThen(
               runtime.events.pipe(
-                Stream.filter((event) => event.type === "turn.terminal"),
-                Stream.take(1),
+                Stream.takeUntil((event) => event.type === "turn.terminal"),
                 Stream.runCollect,
               ),
             ),
-            Effect.map(([terminal]) => terminal?.status),
+            Effect.map((events) => ({
+              status: events.find((event) => event.type === "turn.terminal")?.status,
+              cost: events.findLast((event) => event.type === "provider_turn.updated")?.providerTurn
+                .cost,
+            })),
           );
-      assert.equal(yield* runTurn(1), "failed");
-      assert.equal(yield* runTurn(2), "completed");
+      const reportedCost = (amount: number) => ({
+        amount,
+        currency: "USD",
+        source: "providerReported" as const,
+      });
+      assert.deepEqual(yield* runTurn(1), { status: "failed", cost: reportedCost(0.25) });
+      assert.deepEqual(yield* runTurn(2), {
+        status: "completed",
+        cost: restarts
+          ? loadCost === undefined
+            ? undefined
+            : reportedCost(0.5 - loadCost)
+          : reportedCost(0.25),
+      });
       assert.equal(spawned, restarts ? 2 : 1);
     }).pipe(Effect.provide(layerTest)),
   );

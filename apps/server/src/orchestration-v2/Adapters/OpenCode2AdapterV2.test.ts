@@ -1,3 +1,5 @@
+import { OpenCodeDriver } from "@t3tools/provider-opencode/server";
+import { observedTurnTokenFields } from "@t3tools/provider-testing/observedTurnTokenFields";
 import * as NodeURL from "node:url";
 import { toolOutputImages } from "@t3tools/shared/toolOutput";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -5907,22 +5909,63 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
     }),
   );
 
-  it.effect("leaves models unknown when a step ends without a seen start", () =>
+  it.effect.each([
+    { ending: "unseen start", cost: 0.375, inputTokens: 20, complete: true },
+    { ending: "failed without cost", cost: undefined, inputTokens: 20, complete: false },
+    { ending: "failed with invalid cost", cost: undefined, inputTokens: 20, complete: false },
+    { ending: "failed with cost only", cost: 0.375, inputTokens: 10, complete: false },
+    { ending: "missing finish", cost: undefined, inputTokens: 10, complete: false },
+    { ending: "unrelated finish", cost: undefined, inputTokens: 20, complete: false },
+  ] as const)("reports OpenCode 2 cost coverage after $ending", (scenario) =>
     Effect.gen(function* () {
+      const { ending, cost, inputTokens, complete } = scenario;
       const tokens = { input: 10, output: 1, reasoning: 0, cache: { read: 0, write: 0 } };
       const step = (id: string) => ({ sessionID: SESSION, assistantMessageID: id });
-      const { runtime, thread } = yield* resumed([
-        out("session.prompt", { sessionID: SESSION, text: "<any>" }),
-        promptAccepted,
+      const start = (id: string) =>
         event("session.step.started", {
-          ...step("msg_seen"),
+          ...step(id),
           agent: "build",
           model: { id: "big-pickle", providerID: "opencode", variant: "default" },
           started: 1,
+        });
+      const failed = ending.startsWith("failed");
+      const error = { type: "UnknownError", message: "A step failed." };
+      const lastStep =
+        ending === "missing finish"
+          ? []
+          : failed
+            ? [
+                event("session.step.failed", {
+                  ...step("msg_next"),
+                  error,
+                  ...(ending === "failed with cost only"
+                    ? { cost: 0.25 }
+                    : { tokens, ...(ending === "failed with invalid cost" ? { cost: -1 } : {}) }),
+                }),
+              ]
+            : [
+                event("session.step.ended", {
+                  ...step("msg_unseen"),
+                  finish: "stop",
+                  cost: 0.25,
+                  tokens,
+                }),
+              ];
+      const { runtime, thread } = yield* resumed([
+        out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+        promptAccepted,
+        start("msg_seen"),
+        event("session.step.ended", {
+          ...step("msg_seen"),
+          finish: "tool-calls",
+          cost: 0.125,
+          tokens,
         }),
-        event("session.step.ended", { ...step("msg_seen"), finish: "tool-calls", cost: 0, tokens }),
-        event("session.step.ended", { ...step("msg_unseen"), finish: "stop", cost: 0, tokens }),
-        event("session.execution.succeeded", { sessionID: SESSION }),
+        ...(ending === "unseen start" ? [] : [start("msg_next")]),
+        ...lastStep,
+        failed
+          ? event("session.execution.failed", { sessionID: SESSION, error })
+          : event("session.execution.succeeded", { sessionID: SESSION }),
       ]);
       const turn = yield* runtime.events.pipe(
         Stream.filter(
@@ -5936,8 +5979,18 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
       const settled = Option.getOrUndefined(yield* Fiber.join(turn));
       const usage =
         settled?.type === "provider_turn.updated" ? settled.providerTurn.turnTokenUsage : undefined;
-      assert.deepInclude(usage, { usageStatus: "complete", inputTokens: 20, outputTokens: 2 });
-      assert.notProperty(usage, "models");
+      assert.deepEqual(
+        settled?.type === "provider_turn.updated" ? settled.providerTurn.cost : undefined,
+        cost === undefined
+          ? undefined
+          : { amount: cost, currency: "USD", source: "providerReported" },
+      );
+      assert.deepInclude(usage, {
+        usageStatus: complete ? "complete" : "partial",
+        inputTokens,
+        outputTokens: inputTokens / 10,
+      });
+      if (ending === "unseen start") assert.notProperty(usage, "models");
     }),
   );
 
@@ -5965,15 +6018,18 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
       );
       yield* runtime.startTurn(turnInput(thread));
       const settled = Option.getOrUndefined(yield* Fiber.join(turn));
-      assert.deepInclude(
-        settled?.type === "provider_turn.updated" ? settled.providerTurn.turnTokenUsage : undefined,
-        {
-          inputTokens: 1200 + 300 + 2500,
-          cachedInputTokens: 300,
-          cacheCreationTokens: 2500,
-          outputTokens: 40,
-        },
-      );
+      const usage =
+        settled?.type === "provider_turn.updated" ? settled.providerTurn.turnTokenUsage : undefined;
+      assert.deepInclude(usage, {
+        inputTokens: 1200 + 300 + 2500,
+        cachedInputTokens: 300,
+        cacheCreationTokens: 2500,
+        outputTokens: 40,
+      });
+      const capabilities = OpenCodeDriver.getStaticCapabilities?.(OpenCodeDriver.defaultConfig());
+      assert.deepEqual(capabilities?.usage?.tokens, observedTurnTokenFields(usage));
+      assert.equal(capabilities?.context?.manualCompaction, runtime.compactThread !== undefined);
+      assert.equal(capabilities?.tools?.introspection, runtime.mcpApps?.listTools ? "mcp" : "none");
     }),
   );
 

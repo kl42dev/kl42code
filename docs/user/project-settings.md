@@ -402,9 +402,10 @@ Remove the `library` key to use the saved project selection again. Generating a 
 
 ## Connect registry
 
-Open **Settings → Connections → Library** on web, desktop or mobile. Connect registry lists the
-packages published to your Private Library or Team Library. Select **Check registry** to see whether your T3 Connect account can reach the registry. The
-local Library works independently of that connection.
+Open **Settings → Connections → Library** on web, desktop or mobile. Connect registry loads
+automatically when you are signed in to T3 Connect and lists the packages published to your Private
+Library or Team Library; choose **Refresh** to reload it. The local Library works independently of
+that connection.
 
 **Private Library** belongs to your account and is selected when you sign in. If your Connect
 relay offers **Team Library**, choose it in Connect registry to browse shared revisions and

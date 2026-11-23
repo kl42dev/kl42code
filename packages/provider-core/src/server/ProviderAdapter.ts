@@ -34,8 +34,10 @@ import {
   RuntimeRequestId,
   RunAttemptId,
   RunId,
+  type ServerProviderCapabilities,
   ThreadId,
   TurnItemId,
+  UsageTokenTotals,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Schema from "effect/Schema";
@@ -179,6 +181,12 @@ export const ProviderAdapterV2Event = Schema.Union([
     driver: ProviderDriverKind,
     threadId: Schema.optional(ThreadId),
     providerTurn: OrchestrationV2ProviderTurn,
+    /** Effective speed for this turn's usage, or null when it cannot be attributed to one tier. */
+    usageSpeed: Schema.optionalKey(
+      Schema.NullOr(Schema.Literals(["standard", "fast", "ultrafast"])),
+    ),
+    /** Per-request token counts when the adapter can account for every request in the turn. */
+    requestTokenUsage: Schema.optionalKey(Schema.Array(UsageTokenTotals)),
     /** Questions the adapter keeps open after this turn ends; the rest of the turn's are dismissed. */
     retainedRuntimeRequestIds: Schema.optional(Schema.Array(RuntimeRequestId)),
   }),
@@ -940,6 +948,7 @@ export class ProviderAdapterV2 extends Context.Service<
     /** The environment this instance launches its provider with, when it is not the server's. */
     readonly launchEnvironment?: NodeJS.ProcessEnv;
     readonly readCapabilityInventory?: (cwd: string) => Effect.Effect<ProviderCapabilityInventory>;
+    /** Session policy, which can depend on a health probe or a provider handshake. */
     readonly getCapabilities: () => Effect.Effect<
       OrchestrationV2ProviderCapabilities,
       ProviderAdapterV2Error
@@ -952,3 +961,41 @@ export class ProviderAdapterV2 extends Context.Service<
     ) => Effect.Effect<ProviderAdapterV2SessionRuntime, ProviderAdapterV2Error, Scope.Scope>;
   }
 >()("@t3tools/provider-core/server/ProviderAdapter/ProviderAdapterV2") {}
+
+export function providerConversationRollbackSupport(
+  capabilities: OrchestrationV2ProviderCapabilities,
+) {
+  if (
+    !capabilities.threads.canRollbackThread ||
+    (!capabilities.checkpointing.providerCanRollbackConversation &&
+      !capabilities.context.canConsumeHandoffSummaries)
+  ) {
+    return "unsupported";
+  }
+  return capabilities.checkpointing.providerRollbackReturnsSnapshot
+    ? "supported"
+    : "missing_snapshot";
+}
+
+export function makeStaticProviderCapabilities(
+  sessionPolicy: OrchestrationV2ProviderCapabilities,
+  details: ServerProviderCapabilities,
+): ServerProviderCapabilities {
+  return {
+    tools: { introspection: "none" },
+    memory: { mode: "none" },
+    ...details,
+    delivery: details.delivery ?? {
+      steer: sessionPolicy.turns.supportsActiveSteering,
+      restart: sessionPolicy.turns.supportsSteeringByInterruptRestart,
+      queue: sessionPolicy.turns.supportsQueuedMessages,
+    },
+    instructions: { userSections: false, ...details.instructions },
+    durability: details.durability ?? {
+      turnsSurviveRestart: false,
+      resumesInFlightTurns: false,
+      pendingRequestsSurviveRestart: sessionPolicy.sessions.pendingRequestsSurviveRestart,
+    },
+    conversationRollback: providerConversationRollbackSupport(sessionPolicy) === "supported",
+  };
+}

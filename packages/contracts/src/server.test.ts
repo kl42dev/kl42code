@@ -7,9 +7,10 @@ import {
   applyServerProviderDeltas,
   OtlpEndpointCheckInput,
   resolveEnvironmentMachineKind,
-  ServerConfigProviderStatusDeltasPayload,
+  ServerConfigStreamProviderStatusDeltasEvent,
   ServerObservability,
   ServerProvider,
+  ServerProviderDelta,
   serverProviderDeltas,
   ServerProviders,
 } from "./server.ts";
@@ -19,6 +20,9 @@ const decodeServerProvider = Schema.decodeUnknownSync(ServerProvider);
 const decodeServerProviders = Schema.decodeUnknownSync(ServerProviders);
 const decodeBeforeGateway = Schema.decodeUnknownSync(
   ServerProvider.mapFields(Struct.omit(["gatewayStatus"])),
+);
+const decodeLegacyProviderDeltas = Schema.decodeUnknownSync(
+  Schema.Array(ServerProviderDelta.mapFields(({ capabilities: _, ...legacy }) => legacy)),
 );
 
 const baseProviderSnapshot = {
@@ -31,7 +35,7 @@ const baseProviderSnapshot = {
   auth: { status: "authenticated" },
   checkedAt: "2026-04-10T00:00:00.000Z",
   models: [],
-};
+} as const;
 
 describe("ServerProvider", () => {
   it("keeps gateway readiness optional and readable by a pre-gateway client", () => {
@@ -72,21 +76,112 @@ describe("ServerProvider", () => {
       expect(decodeServerProvider(wire)).toEqual(decoded);
     }
   });
+
+  it.each([
+    ["legacy", { reportsContextWindow: true }],
+    ["partial", { capabilities: { delivery: { steer: false }, skills: {} } }],
+    [
+      "earlier preview",
+      {
+        capabilities: {
+          skills: { personalRoots: "unknown", extraRoots: "unknown", nativeDisable: "unknown" },
+        },
+      },
+    ],
+    [
+      "advertised",
+      {
+        capabilities: {
+          delivery: { steer: true, restart: false, queue: true },
+          context: {
+            usageReporting: "live",
+            manualCompaction: true,
+            autoCompaction: { mode: "native", scope: "instance" },
+          },
+          usage: {
+            tokens: {
+              input: true,
+              output: true,
+              cacheRead: false,
+              cacheWrite: true,
+              reasoning: true,
+            },
+            costSource: "provider-reported",
+          },
+          instructions: { channel: "system", userSections: false },
+          contextFiles: { names: ["AGENTS.md"], reload: "session" },
+          tools: { introspection: "mcp" },
+          memory: { mode: "native" },
+          durability: {
+            turnsSurviveRestart: false,
+            resumesInFlightTurns: false,
+            pendingRequestsSurviveRestart: false,
+          },
+          skills: {
+            projectRoots: [".agents/skills"],
+            extraRoots: [{ mechanism: "test-plugin", scope: "session" }],
+            nativeDisable: "none",
+            builtInRecognition: "future-agent-marker",
+            pluginRecognition: "path-prefix",
+            nameRules: "frontmatter",
+          },
+          conversationRollback: true,
+        },
+      },
+    ],
+  ] as const)("preserves %s capabilities on the provider wire", (_, fields) => {
+    const codec = Schema.toCodecJson(ServerProvider);
+    const serverPayload = { ...baseProviderSnapshot, ...fields };
+    const decoded = Schema.decodeSync(codec)(serverPayload);
+    const wire = Schema.encodeSync(codec)(decoded);
+    if ("capabilities" in fields) {
+      expect(decoded.capabilities).toEqual(fields.capabilities);
+      expect(wire).toHaveProperty("capabilities", fields.capabilities);
+    } else {
+      expect(decoded).not.toHaveProperty("capabilities");
+      expect(wire).not.toHaveProperty("capabilities");
+    }
+    const legacyCodec = ServerProvider.mapFields(({ capabilities: _, ...legacy }) => legacy);
+    const legacy = Schema.decodeSync(legacyCodec)(serverPayload);
+    expect(legacy).toEqual(decodeServerProvider(baseProviderSnapshot));
+  });
 });
 
 describe("provider status deltas", () => {
-  it("send a provider's lists only when they change and rebuild the full list", () => {
+  const codec = Schema.toCodecJson(ServerConfigStreamProviderStatusDeltasEvent);
+  const encode = (providers: ServerConfigStreamProviderStatusDeltasEvent["payload"]["providers"]) =>
+    Schema.encodeSync(codec)({ version: 1, type: "providerStatusDeltas", payload: { providers } });
+
+  it("sends changed fields and clears removed capabilities when rebuilding the full list", () => {
     const codex = decodeServerProvider({
       ...baseProviderSnapshot,
       models: [{ slug: "gpt", name: "GPT", isCustom: false, capabilities: null }],
       slashCommands: [{ name: "compact" }],
       skills: [{ name: "review", path: "/skills/review", enabled: true }],
+      capabilities: { delivery: { steer: true } },
     });
-    const claude = decodeServerProvider({ ...baseProviderSnapshot, instanceId: "claudeAgent" });
-    const previous = [codex];
+    const claude = decodeServerProvider({
+      ...baseProviderSnapshot,
+      instanceId: "claudeAgent",
+      driver: "claudeAgent",
+      capabilities: { delivery: { steer: true } },
+    });
+    const opencode = decodeServerProvider({
+      ...baseProviderSnapshot,
+      instanceId: "opencode",
+      driver: "opencode",
+    });
+    const previous = [codex, { ...opencode, capabilities: { delivery: { steer: false } } }];
     const next = [
       claude,
-      { ...codex, checkedAt: "2026-04-10T00:05:00.000Z", skills: [], message: "Checked" },
+      {
+        ...codex,
+        checkedAt: "2026-04-10T00:05:00.000Z",
+        skills: [],
+        message: "Checked",
+        capabilities: { delivery: { steer: false, queue: true } },
+      },
+      opencode,
     ];
 
     const deltas = serverProviderDeltas(previous, next);
@@ -96,14 +191,46 @@ describe("provider status deltas", () => {
     expect(deltas[1]).not.toHaveProperty("slashCommands");
     expect(deltas[1]).toMatchObject({ skills: [], message: "Checked" });
 
-    const codec = Schema.toCodecJson(ServerConfigProviderStatusDeltasPayload);
-    const wire = JSON.parse(JSON.stringify(Schema.encodeSync(codec)({ providers: deltas })));
-    const received = Schema.decodeUnknownSync(codec)(wire).providers;
+    const wire = JSON.parse(JSON.stringify(encode(deltas)));
+    expect(wire.payload.providers[2]).toHaveProperty("capabilities", null);
+    const received = Schema.decodeUnknownSync(codec)(wire).payload.providers;
     // A decoding default would turn the absent slash commands into an empty list.
     expect(received[1]).not.toHaveProperty("slashCommands");
     expect(applyServerProviderDeltas(previous, received)).toEqual(next);
     // Without the provider the delta builds on, its lists are unknown.
     expect(applyServerProviderDeltas([], received)).toEqual([claude]);
+    const legacyDeltas = decodeLegacyProviderDeltas(wire.payload.providers);
+    expect(legacyDeltas).toHaveLength(next.length);
+    expect(legacyDeltas[2]?.instanceId).toBe(opencode.instanceId);
+  });
+
+  it("omits all unchanged capabilities from the wire after a single status check", () => {
+    const snapshots = [
+      {
+        ...baseProviderSnapshot,
+        capabilities: { delivery: { steer: true }, skills: {} },
+      },
+      {
+        ...baseProviderSnapshot,
+        instanceId: "claudeAgent",
+        driver: "claudeAgent",
+        capabilities: { context: { manualCompaction: true } },
+      },
+      { ...baseProviderSnapshot, instanceId: "legacy" },
+    ];
+    const previous = snapshots.map((snapshot) => decodeServerProvider(snapshot));
+    const next = snapshots.map((snapshot, index) =>
+      decodeServerProvider({
+        ...snapshot,
+        checkedAt: index === 0 ? "2026-04-10T00:05:00.000Z" : snapshot.checkedAt,
+      }),
+    );
+
+    const wire = encode(serverProviderDeltas(previous, next));
+    expect(JSON.stringify(wire)).not.toContain('"capabilities":');
+    const received = Schema.decodeSync(codec)(wire);
+    expect(received.payload.providers).toHaveLength(next.length);
+    expect(applyServerProviderDeltas(previous, received.payload.providers)).toEqual(next);
   });
 });
 

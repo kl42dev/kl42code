@@ -222,7 +222,7 @@ export const create = Effect.fn("GatewayProviderInstance.create")(function* (
         : { preset, keyConfigured: hasKey, readiness: "unavailable", reason };
     return {
       ...buildServerProvider({
-        presentation: { displayName: entry.displayName, reportsContextWindow: true },
+        presentation: { displayName: entry.displayName },
         enabled: entry.enabled,
         checkedAt: DateTime.formatIso(yield* DateTime.now),
         models,

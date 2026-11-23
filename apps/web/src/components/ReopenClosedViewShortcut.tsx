@@ -62,6 +62,7 @@ const PREVIEW_FORWARDED_COMMANDS = [
   "rightPanel.toggle",
   "rightPanel.toggleMaximized",
   "rightPanel.new",
+  "rightPanel.openAgent",
   "rightPanel.close",
   "preview.focusUrl",
   "preview.zoomIn",

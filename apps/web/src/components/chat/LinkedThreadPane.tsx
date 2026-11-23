@@ -1,7 +1,7 @@
 import { isLinkedThreadWorking, linkedThreadFailure } from "@t3tools/client-runtime/linked-thread";
 import type { ScopedThreadRef } from "@t3tools/contracts";
 import { T, useGT, useMessages, Var } from "gt-react";
-import { EyeIcon, PlugIcon } from "lucide-react";
+import { EyeIcon, InfoIcon, PlugIcon } from "lucide-react";
 import { useState, type ReactNode } from "react";
 
 import { useStableCallback } from "../../hooks/useStableCallback";
@@ -14,6 +14,7 @@ import {
 } from "../../state/linkedThreadView";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "../ui/alert";
 import { Button } from "../ui/button";
+import { LinkedAgentPanel } from "./AgentPanel";
 import { ComposerBannerStack, type ComposerBannerStackItem } from "./ComposerBannerStack";
 import { ComposerSurface } from "./ComposerSurface";
 import {
@@ -91,6 +92,7 @@ export function LinkedThread(props: {
   const via = useEnvironment(surface.viaEnvironmentId)?.label ?? gt("this environment");
   const { view, error, retry } = useLinkedThreadView(panelRef, surface, props.visible);
   const [turnItemSource] = useState(() => linkedThreadItemSource(surface));
+  const [showAgent, setShowAgent] = useState(false);
   const label = surface.label;
   const projection = view?.thread.projection ?? null;
   const connection = useConnectLinkedEnvironment(panelRef, surface);
@@ -174,6 +176,45 @@ export function LinkedThread(props: {
           error: view.history.failed ? gt("Could not load earlier turns. Try again.") : null,
           onLoadEarlier: view.loadEarlier,
         };
+  const agentPanel = showAgent ? <LinkedAgentPanel target={surface} /> : null;
+  const linkedThreadFooter = (
+    <>
+      {failure === null ? null : (
+        <div className="chat-composer-lane shrink-0 pb-2">
+          <div className="chat-content-lane">
+            <Alert variant="warning">
+              <AlertTitle>{failure.title}</AlertTitle>
+              <AlertDescription>
+                {failure.detail} <T>Showing what was read before.</T>
+              </AlertDescription>
+              {retryAction}
+            </Alert>
+          </div>
+        </div>
+      )}
+      <LinkedThreadComposer
+        label={label}
+        via={via}
+        working={working}
+        notice={connectNotice}
+        action={
+          <div className="flex shrink-0 items-center gap-1">
+            <Button
+              type="button"
+              size="icon-sm"
+              variant="outline"
+              aria-pressed={showAgent}
+              aria-label={showAgent ? gt("Close agent panel") : gt("Open agent panel")}
+              onClick={() => setShowAgent((open) => !open)}
+            >
+              <InfoIcon aria-hidden />
+            </Button>
+            {connectAction}
+          </div>
+        }
+      />
+    </>
+  );
   return (
     // `data-chat-canvas` gives the timeline the side gutters it has in a thread's own chat.
     <div
@@ -206,14 +247,9 @@ export function LinkedThread(props: {
               )}
             </div>
           </div>
-          <LinkedThreadComposer
-            label={label}
-            via={via}
-            working={false}
-            notice={connectNotice}
-            action={connectAction}
-          />
         </>
+      ) : agentPanel ? (
+        <div className="min-h-0 flex-1">{agentPanel}</div>
       ) : (
         <ReadOnlyThreadTimeline
           // No ":" so the timeline finds no environment thread behind the key.
@@ -226,31 +262,19 @@ export function LinkedThread(props: {
           onFileOpen={ignore}
           renderHtmlRender={renderHtmlRender}
         >
-          {() => (
-            <>
-              {failure === null ? null : (
-                <div className="chat-composer-lane shrink-0 pb-2">
-                  <div className="chat-content-lane">
-                    <Alert variant="warning">
-                      <AlertTitle>{failure.title}</AlertTitle>
-                      <AlertDescription>
-                        {failure.detail} <T>Showing what was read before.</T>
-                      </AlertDescription>
-                      {retryAction}
-                    </Alert>
-                  </div>
-                </div>
-              )}
-              <LinkedThreadComposer
-                label={label}
-                via={via}
-                working={working}
-                notice={connectNotice}
-                action={connectAction}
-              />
-            </>
-          )}
+          {() => null}
         </ReadOnlyThreadTimeline>
+      )}
+      {projection === null ? (
+        <LinkedThreadComposer
+          label={label}
+          via={via}
+          working={false}
+          notice={connectNotice}
+          action={connectAction}
+        />
+      ) : (
+        linkedThreadFooter
       )}
     </div>
   );

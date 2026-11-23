@@ -61,6 +61,7 @@ import {
 import {
   AcpProviderCapabilitiesV2,
   makeAcpAdapterV2,
+  makeAcpStaticProviderCapabilities,
   type AcpAdapterV2ExtensionContext,
   type AcpAdapterV2Flavor,
   type AcpAdapterV2RuntimeInput,
@@ -186,6 +187,62 @@ const isHermes = (
   initializeResult: AcpSessionRuntime.AcpSessionRuntimeStartResult["initializeResult"],
 ) => initializeResult.agentInfo?.name === "hermes-agent";
 
+function isCopilotAgent(settings: AcpRegistrySettings): boolean {
+  return settings.source === "local"
+    ? /^copilot(\.exe|\.cmd)?$/i.test(settings.commandPath.split(/[\\/]/).pop() ?? "")
+    : settings.agentId === "github-copilot-cli";
+}
+
+function isGlmAgent(settings: AcpRegistrySettings): boolean {
+  return settings.source === "local"
+    ? /^glm(?:-acp-agent)?(\.exe|\.cmd)?$/i.test(settings.commandPath.split(/[\\/]/).pop() ?? "")
+    : settings.agentId === "glm-acp-agent";
+}
+
+function isClaudeAcpAgent(settings: AcpRegistrySettings): boolean {
+  return settings.source === "local"
+    ? /^claude-agent-acp(\.exe|\.cmd)?$/i.test(settings.commandPath.split(/[\\/]/).pop() ?? "")
+    : settings.agentId === "claude-acp";
+}
+
+function acpRegistrySessionCapabilities(isCopilot: boolean) {
+  // Cancelling a Copilot prompt also kills the background agents it started.
+  return isCopilot
+    ? {
+        ...AcpProviderCapabilitiesV2,
+        turns: { ...AcpProviderCapabilitiesV2.turns, supportsSteeringByInterruptRestart: false },
+      }
+    : AcpProviderCapabilitiesV2;
+}
+
+export function getAcpRegistryStaticCapabilities(settings: AcpRegistrySettings | undefined) {
+  const configured =
+    settings !== undefined &&
+    (settings.source === "registry" ? settings.agentId !== "" : settings.commandPath !== "");
+  const sessionPolicy = acpRegistrySessionCapabilities(configured && isCopilotAgent(settings));
+  return makeAcpStaticProviderCapabilities(sessionPolicy, {
+    reportsPerTurnPromptUsage: configured ? isGlmAgent(settings) : null,
+    ...(configured && isClaudeAcpAgent(settings)
+      ? { usage: { costSource: "provider-reported" } }
+      : {}),
+    ...(configured
+      ? {}
+      : {
+          delivery: {
+            steer: sessionPolicy.turns.supportsActiveSteering,
+            queue: sessionPolicy.turns.supportsQueuedMessages,
+          },
+        }),
+    skills: {
+      projectRoots: "agent-defined",
+      personalRoots: "agent-defined",
+      extraRoots: "none",
+      nativeDisable: "none",
+      nameRules: "$name commands advertised by the agent",
+    },
+  });
+}
+
 export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(function* (
   options: AcpRegistryAdapterV2Options,
 ) {
@@ -210,31 +267,16 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
       /^opencode(?:-v2)?(\.exe|\.cmd)?$/i.test(
         options.settings.commandPath.split(/[\\/]/).pop() ?? "",
       ));
-  // Local installs launch the `copilot` binary directly with no registry id.
-  const isCopilot =
-    registryAgentId === "github-copilot-cli" ||
-    (options.settings.source === "local" &&
-      /^copilot(\.exe|\.cmd)?$/i.test(options.settings.commandPath.split(/[\\/]/).pop() ?? ""));
+  const isCopilot = isCopilotAgent(options.settings);
   const isKimi =
     registryAgentId === "kimi-code" ||
     (options.settings.source === "local" &&
       /^kimi(\.exe|\.cmd)?$/i.test(options.settings.commandPath.split(/[\\/]/).pop() ?? ""));
-  const isClaude =
-    registryAgentId === "claude-acp" ||
-    (options.settings.source === "local" &&
-      /^claude-agent-acp(\.exe|\.cmd)?$/i.test(
-        options.settings.commandPath.split(/[\\/]/).pop() ?? "",
-      ));
+  const isClaude = isClaudeAcpAgent(options.settings);
   const isDroid =
     registryAgentId === "factory-droid" ||
     (options.settings.source === "local" &&
       /^(?:factory-)?droid(\.exe|\.cmd)?$/i.test(
-        options.settings.commandPath.split(/[\\/]/).pop() ?? "",
-      ));
-  const isGlm =
-    registryAgentId === "glm-acp-agent" ||
-    (options.settings.source === "local" &&
-      /^glm(?:-acp-agent)?(\.exe|\.cmd)?$/i.test(
         options.settings.commandPath.split(/[\\/]/).pop() ?? "",
       ));
   const isVibe =
@@ -264,13 +306,7 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
     copilotRouting !== undefined || prefersHttpMcpTransport(options.settings);
   const flavor: AcpAdapterV2Flavor = {
     driver: ACP_REGISTRY_PROVIDER,
-    // Cancelling a Copilot prompt also kills the background agents it started.
-    capabilities: isCopilot
-      ? {
-          ...AcpProviderCapabilitiesV2,
-          turns: { ...AcpProviderCapabilitiesV2.turns, supportsSteeringByInterruptRestart: false },
-        }
-      : AcpProviderCapabilitiesV2,
+    capabilities: acpRegistrySessionCapabilities(isCopilot),
     customModels: readCustomModelEntries(options.settings.customModels).map((entry) => entry.slug),
     compactViaAdvertisedCommand: true,
     ...(isAntigravityCli ? { wakeOnDetachedRequest: true, replyEndsWithUsageUpdate: true } : {}),
@@ -284,7 +320,7 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
           ? { extractElicitationForm: extractOpenCodeElicitationForm }
           : {}),
     // glm-acp-agent is the one agent whose per-turn usage a live probe has verified.
-    ...(isGlm ? { reportsPerTurnPromptUsage: true } : {}),
+    ...(isGlmAgent(options.settings) ? { reportsPerTurnPromptUsage: true } : {}),
     ...(watchKimiPromptOutcome === undefined
       ? {}
       : {

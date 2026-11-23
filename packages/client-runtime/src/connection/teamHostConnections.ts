@@ -80,6 +80,7 @@ export class TeamHostConnections extends Context.Service<
 
 interface Account {
   readonly accountId: string;
+  readonly issuer: string;
   readonly generation: object;
   readonly scope: Scope.Closeable;
   readonly closed: Deferred.Deferred<ConnectionBlockedError>;
@@ -156,16 +157,6 @@ const make = Effect.gen(function* () {
     readonly owner: Account;
     readonly targets: ReadonlyArray<TeamHostTarget>;
   } | null>(null);
-  const issuer = platform.origin;
-  if (issuer === null || !isCanonicalTeamHostOrigin(issuer)) {
-    const unsupported = Effect.fail(unavailable());
-    return TeamHostConnections.of({
-      directory: Stream.succeed([]),
-      list: unsupported,
-      connect: Effect.fn("TeamHostConnections.unavailableConnect")(() => unsupported),
-    });
-  }
-
   const scope = yield* Scope.Scope;
   const signer = yield* ManagedRelayDpopSigner;
   const { metadata } = yield* ClientCapabilities.ClientPresentation;
@@ -181,6 +172,7 @@ const make = Effect.gen(function* () {
   const currentSession = (owner: Account): TeamHostAccountSession | null => {
     const session = platform.currentSession();
     return account === owner &&
+      platform.currentOrigin() === owner.issuer &&
       session !== null &&
       generations.get(session.generation) === owner.generation &&
       session.accountId === owner.accountId
@@ -235,12 +227,15 @@ const make = Effect.gen(function* () {
         if (currentSession(account) !== null) return account;
         yield* closeAccount(account, teamHostAccountChanged());
       }
+      const issuer = platform.currentOrigin();
+      if (issuer === null || !isCanonicalTeamHostOrigin(issuer)) return yield* unavailable();
       const session = platform.currentSession();
       if (session === null) return yield* teamHostAccountChanged();
       const generation = generations.get(session.generation) ?? {};
       generations.set(session.generation, generation);
       const owner: Account = {
         accountId: session.accountId,
+        issuer,
         generation,
         scope: yield* Scope.fork(scope),
         closed: yield* Deferred.make<ConnectionBlockedError>(),
@@ -252,7 +247,7 @@ const make = Effect.gen(function* () {
     }),
   );
 
-  yield* platform.sessionChanges.pipe(
+  yield* Stream.merge(platform.sessionChanges, platform.originChanges).pipe(
     Stream.runForEach(() =>
       lock.withPermit(
         Effect.suspend(() =>
@@ -294,7 +289,7 @@ const make = Effect.gen(function* () {
         Effect.gen(function* () {
           const bearer = yield* readBearer(owner);
           const result = yield* protocol.list({
-            issuer,
+            issuer: owner.issuer,
             bearer,
             onUnauthorized: rejectBearer(owner, bearer),
           });
@@ -376,7 +371,7 @@ const make = Effect.gen(function* () {
             issuance,
             origin,
             grant: host.grant,
-            issuer,
+            issuer: owner.issuer,
             platform,
             signer,
             metadata,

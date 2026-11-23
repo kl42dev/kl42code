@@ -9,8 +9,10 @@ const layerRelayDpopSigner = DpopProof.layerSigner({
   loadOrCreateKey: loadOrCreateProofKey(),
 });
 
-export const layer = (relayUrl: string, mode: "hosted" | "registry-only" = "hosted") =>
-  (mode === "registry-only"
-    ? ManagedRelay.layerRegistryOnly(relayUrl)
-    : ManagedRelay.layer({ relayUrl, clientId: RelayWebClientId })
-  ).pipe(Layer.provideMerge(layerRelayDpopSigner));
+export const layer = (relayUrl: string) =>
+  ManagedRelay.layer({ relayUrl, clientId: RelayWebClientId }).pipe(
+    Layer.provideMerge(layerRelayDpopSigner),
+  );
+
+export const layerRegistryOnly = (getOrigin: () => string | null) =>
+  ManagedRelay.layerRegistryOnly(getOrigin).pipe(Layer.provideMerge(layerRelayDpopSigner));

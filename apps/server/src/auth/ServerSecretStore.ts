@@ -166,18 +166,18 @@ export class ServerSecretStore extends Context.Service<
 >()("t3/auth/ServerSecretStore") {}
 
 /** @public */
-export const make = Effect.gen(function* () {
+export const makeForDirectory = Effect.fn("ServerSecretStore.makeForDirectory")(function* (
+  directory: string,
+) {
   const crypto = yield* SecureRandom.SecureRandom;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const serverConfig = yield* ServerConfig.ServerConfig;
-
-  yield* fileSystem.makeDirectory(serverConfig.secretsDir, { recursive: true });
-  yield* fileSystem.chmod(serverConfig.secretsDir, 0o700).pipe(
+  yield* fileSystem.makeDirectory(directory, { recursive: true, mode: 0o700 });
+  yield* fileSystem.chmod(directory, 0o700).pipe(
     Effect.mapError(
       (cause) =>
         new SecretStoreSecureError({
-          resource: `secrets directory ${serverConfig.secretsDir}`,
+          resource: `secrets directory ${directory}`,
           cause,
         }),
     ),
@@ -187,7 +187,7 @@ export const make = Effect.gen(function* () {
   const resolveSecretPath = (name: string): Effect.Effect<string, SecretStoreNameError> =>
     /[/\\\0]/.test(name)
       ? Effect.fail(new SecretStoreNameError({ resource: `secret ${JSON.stringify(name)}` }))
-      : Effect.succeed(path.join(serverConfig.secretsDir, `${name}.bin`));
+      : Effect.succeed(path.join(directory, `${name}.bin`));
   const emptySecretRepair = yield* Semaphore.make(1);
   const isMissingOrNonEmpty = (secret: Option.Option<Uint8Array>) =>
     Option.isNone(secret) || secret.value.byteLength > 0;
@@ -242,7 +242,7 @@ export const make = Effect.gen(function* () {
       Effect.flatMap((uuid) => {
         const tempPath = `${secretPath}.${uuid}.tmp`;
         return Effect.gen(function* () {
-          yield* fileSystem.writeFile(tempPath, value);
+          yield* fileSystem.writeFile(tempPath, value, { mode: 0o600 });
           yield* fileSystem.chmod(tempPath, 0o600);
           yield* fileSystem.rename(tempPath, secretPath);
           yield* fileSystem.chmod(secretPath, 0o600);
@@ -378,7 +378,7 @@ export const make = Effect.gen(function* () {
     );
 
   return ServerSecretStore.of({
-    directory: serverConfig.secretsDir,
+    directory,
     has,
     get,
     set,
@@ -387,5 +387,9 @@ export const make = Effect.gen(function* () {
     remove,
   });
 });
+
+export const make = Effect.flatMap(ServerConfig.ServerConfig, ({ secretsDir }) =>
+  makeForDirectory(secretsDir),
+);
 
 export const layer = Layer.effect(ServerSecretStore, make);

@@ -38,6 +38,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as ServerConfig from "../../config.ts";
 import {
   createClaudeAdapterV2,
+  claudeStaticCapabilities,
   type ClaudeAdapterV2DriverEnv,
   type ClaudeProviderFlagSettings,
 } from "../../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
@@ -206,6 +207,10 @@ export const OmlxDriver: ProviderDriver<OmlxSettings, OmlxDriverEnv> = {
   },
   configSchema: OmlxSettings,
   defaultConfig: (): OmlxSettings => decodeOmlxSettings({}),
+  getStaticCapabilities: () => ({
+    ...claudeStaticCapabilities,
+    context: { ...claudeStaticCapabilities.context, autoCompaction: { mode: "native" } },
+  }),
   create: Effect.fn("OmlxDriver.create")(function* ({
     instanceId,
     displayName,

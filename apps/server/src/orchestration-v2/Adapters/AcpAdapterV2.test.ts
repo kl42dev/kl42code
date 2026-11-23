@@ -3580,6 +3580,157 @@ describe("AcpAdapterV2", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
+  it.effect.each([
+    { loadCost: undefined, expectedCost: undefined },
+    {
+      loadCost: 0.125,
+      expectedCost: { amount: 0.375, currency: "USD", source: "providerReported" },
+    },
+  ])(
+    "prices the next turn after loading a snapshot with cost $loadCost",
+    ({ loadCost, expectedCost }) =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const cwd = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-acp-snapshot-cost-" });
+        const initialSessionId = "initial-session";
+        const otherSessionId = "other-session";
+        const request = (method: string, sessionId?: string) => ({
+          type: "expect_outbound" as const,
+          frame: {
+            kind: "request",
+            method,
+            params:
+              sessionId === undefined
+                ? "<any>"
+                : { sessionId, cwd: "<workspace>", mcpServers: "<any>" },
+          },
+        });
+        const respond = (method: string, result: object) => ({
+          type: "emit_inbound" as const,
+          frame: { kind: "response", method, result },
+        });
+        const reportedCost = (amount: number) => ({
+          amount,
+          currency: "USD",
+          source: "providerReported",
+        });
+        const costUpdate = (amount: number) => ({
+          type: "emit_inbound" as const,
+          frame: {
+            kind: "notification",
+            method: "session/update",
+            params: {
+              sessionId: initialSessionId,
+              update: {
+                sessionUpdate: "usage_update",
+                used: 400,
+                size: 1_000,
+                cost: { amount, currency: "USD" },
+              },
+            },
+          },
+        });
+        const prompt = (amount: number) => [
+          request("session/prompt"),
+          costUpdate(amount),
+          respond("session/prompt", { stopReason: "end_turn" }),
+        ];
+        const transcript = yield* decodeAcpReplayTranscript(
+          {
+            provider: ACP_TEST_DRIVER,
+            protocol: "acp.ndjson-jsonrpc",
+            version: "1",
+            scenario: "snapshot-cost-baseline",
+            entries: [
+              request("initialize"),
+              respond("initialize", {
+                protocolVersion: 1,
+                agentCapabilities: { loadSession: true },
+              }),
+              request("session/new"),
+              respond("session/new", { sessionId: initialSessionId }),
+              ...prompt(0.25),
+              request("session/load", otherSessionId),
+              respond("session/load", {}),
+              request("session/load", initialSessionId),
+              ...(loadCost === undefined ? [] : [costUpdate(loadCost)]),
+              respond("session/load", {}),
+              ...prompt(0.5),
+            ],
+          },
+          ACP_TEST_DRIVER,
+        );
+        const instanceId = ProviderInstanceId.make("acp-test-snapshot-cost");
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          selfInvocation: yield* resolveSelfInvocation(),
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            makeRuntime: makeAcpReplayRuntime({
+              transcript,
+              statusPath: path.join(cwd, "status.json"),
+              scriptPath: yield* bundledReplayAgentPath,
+              childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
+              fileSystem,
+            }),
+          },
+        });
+        const threadId = ThreadId.make("thread-acp-snapshot-cost");
+        const modelSelection = { instanceId, model: "default" } as const;
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          cwd,
+        });
+        const runtime = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("session-acp-snapshot-cost"),
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = yield* runtime.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const now = yield* DateTime.now;
+        const runTurn = Effect.fn("runAcpSnapshotCostTurn")(function* (ordinal: number) {
+          yield* runtime.startTurn(
+            makeTurnInput({ threadId, providerThread, instanceId, runtimePolicy, now, ordinal }),
+          );
+          const events = yield* runtime.events.pipe(
+            Stream.takeUntil((event) => event.type === "turn.terminal"),
+            Stream.runCollect,
+          );
+          assert.equal(events.find((event) => event.type === "turn.terminal")?.status, "completed");
+          return events.findLast((event) => event.type === "provider_turn.updated")?.providerTurn
+            .cost;
+        });
+
+        assert.deepEqual(yield* runTurn(1), reportedCost(0.25));
+        yield* runtime.readThreadSnapshot({
+          providerThread: {
+            ...providerThread,
+            id: idAllocator.derive.providerThread({
+              driver: ACP_TEST_DRIVER,
+              providerInstanceId: instanceId,
+              nativeThreadId: otherSessionId,
+            }),
+            nativeThreadRef: {
+              driver: ACP_TEST_DRIVER,
+              nativeId: otherSessionId,
+              strength: "strong",
+            },
+          },
+        });
+        yield* runtime.readThreadSnapshot({ providerThread });
+        assert.deepEqual(yield* runTurn(2), expectedCost);
+      }).pipe(Effect.provide(layerTest)),
+  );
+
   it.effect("replays history in order, with stable earlier snapshots", () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;

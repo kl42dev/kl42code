@@ -49,6 +49,14 @@ import {
   request,
 } from "../rpc/client.ts";
 import { repositoryCheckpointScopeIds } from "../state/threadRepositories.ts";
+import {
+  classifyComposerDeliveryCommand,
+  compactionBlocksSteering,
+  resolveComposerDeliveryRun,
+  resolveComposerDeliveryState,
+  type ComposerRunTarget,
+} from "../state/composerDispatch.ts";
+import { resolveActiveThreadRun, threadSteersDuringCompaction } from "../state/threadWorkflows.ts";
 
 interface CommandMetadata {
   readonly commandId?: CommandId;
@@ -213,6 +221,9 @@ export interface StartThreadTurnInput extends ThreadCommandInput {
   readonly bootstrap?: StartThreadBootstrap;
   readonly sourceProposedPlan?: { readonly threadId: ThreadId; readonly planId: PlanId };
   readonly dispatchMode?: "auto" | "queue" | "steer" | "restart" | "start";
+  readonly activeRunTarget?: ComposerRunTarget;
+  /** Composer sends with this callback queue if an approval is live at dispatch. */
+  readonly onApprovalWaiting?: () => void;
   /** Start a new provider session; needs the server's `freshContext` capability. */
   readonly freshContext?: boolean;
   /** Defaults to true. Callers with their own retry queue opt out so a dead socket fails fast. */
@@ -324,9 +335,69 @@ const MESSAGE_DISPATCH_TIMEOUT = "60 seconds";
 const dispatchMessage = Effect.fn("EnvironmentCommands.dispatchMessage")(function* (
   command: Extract<OrchestrationV2Command, { type: "message.dispatch" }>,
   resendAfterSocketLoss: boolean,
+  activeRunTarget?: ComposerRunTarget,
+  onApprovalWaiting?: () => void,
 ) {
   const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
-  const attempt = dispatch(command).pipe(
+  const attempt = Effect.gen(function* () {
+    if (activeRunTarget === undefined && onApprovalWaiting === undefined) {
+      return yield* dispatch(command);
+    }
+    const projection = yield* getProjection(command.threadId);
+    const pendingRequests = projection.runtimeRequests.filter(
+      (request) =>
+        request.status === "pending" &&
+        request.kind !== "auth_refresh" &&
+        request.kind !== "dynamic_tool_call",
+    );
+    if (
+      onApprovalWaiting !== undefined &&
+      pendingRequests.some((request) => request.kind !== "user_input")
+    ) {
+      const { deliveryIntent: _deliveryIntent, ...queued } = command;
+      const result = yield* dispatch({ ...queued, dispatchMode: { type: "queue_after_active" } });
+      onApprovalWaiting();
+      return result;
+    }
+    if (activeRunTarget === undefined) return yield* dispatch(command);
+    const current = resolveActiveThreadRun(projection);
+    const sameAttempt =
+      current?.status === "running" &&
+      current.id === activeRunTarget.runId &&
+      current.activeAttemptId === activeRunTarget.attemptId;
+    let canJoin = sameAttempt && pendingRequests.length === 0;
+    if (canJoin && command.dispatchMode.type === "steer_active") {
+      const run = resolveComposerDeliveryRun(projection);
+      const delivery = resolveComposerDeliveryState({
+        ...run,
+        running: true,
+        canSteer: !compactionBlocksSteering({
+          compactCommandIsActive: run?.activeRunIsMaintenance === true,
+          compactionRunning: projection.turnItems.some(
+            (item) =>
+              item.runId === current?.id && item.type === "compaction" && item.status === "running",
+          ),
+          steersDuringCompaction: threadSteersDuringCompaction(projection),
+          run: current ?? undefined,
+          messages: projection.messages,
+        }),
+        draft: {
+          commandKind: classifyComposerDeliveryCommand(
+            command.text,
+            command.attachments.length > 0,
+          ),
+          hasAttachments: command.attachments.length > 0,
+          freshContext: command.freshContext === true,
+          interactionMode: command.interactionMode,
+          modelSelection: command.modelSelection ?? projection.thread.modelSelection,
+        },
+      });
+      canJoin = delivery.availableOptions.includes("steer");
+    }
+    return yield* dispatch(
+      canJoin ? command : { ...command, dispatchMode: { type: "queue_after_active" } },
+    );
+  }).pipe(
     Effect.timeoutOrElse({
       duration: MESSAGE_DISPATCH_TIMEOUT,
       orElse: () =>
@@ -904,13 +975,22 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
         dispatchMode: { type: "start_immediately" },
       },
       resendAfterSocketLoss,
+      undefined,
+      input.onApprovalWaiting,
     );
   }
 
+  const activeRunTarget =
+    requestedMode === "restart" || requestedMode === "steer" ? input.activeRunTarget : undefined;
   const dispatchMode =
-    requestedMode === "queue"
-      ? ({ type: "queue_after_active" } as const)
-      : ({ type: "start_immediately" } as const);
+    activeRunTarget !== undefined
+      ? ({
+          type: requestedMode === "restart" ? "restart_active" : "steer_active",
+          targetRunId: activeRunTarget.runId,
+        } as const)
+      : requestedMode === "queue" || requestedMode === "restart"
+        ? ({ type: "queue_after_active" } as const)
+        : ({ type: "start_immediately" } as const);
   return yield* dispatchMessage(
     {
       type: "message.dispatch",
@@ -932,10 +1012,14 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
         ? {}
         : { sourcePlanRef: input.sourceProposedPlan }),
       ...(input.freshContext ? { freshContext: true } : {}),
-      ...(requestedMode !== "queue" ? { deliveryIntent: requestedMode } : {}),
+      ...(activeRunTarget === undefined && (requestedMode === "auto" || requestedMode === "steer")
+        ? { deliveryIntent: requestedMode }
+        : {}),
       dispatchMode,
     },
     resendAfterSocketLoss,
+    activeRunTarget,
+    input.onApprovalWaiting,
   );
 });
 

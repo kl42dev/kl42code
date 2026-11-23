@@ -8,7 +8,7 @@ import {
   sourceControlClients,
   type SourceControlDefinition,
 } from "@t3tools/client-runtime/source-control-clients";
-import { hasWsConnectPublicConfig } from "~/cloud/publicConfig";
+import { isWsConnectAvailable } from "~/cloud/publicConfig";
 import { isWsReleaseVersion } from "@t3tools/shared/cliRelease";
 import { DEFAULT_KEYBINDINGS } from "@t3tools/shared/keybindings";
 import * as Schema from "effect/Schema";
@@ -180,7 +180,7 @@ export const SETTINGS_NAV_GROUPS: ReadonlyArray<{
     paths: [
       "/settings/connections",
       "/settings/access",
-      ...(hasWsConnectPublicConfig() ? (["/settings/ws-connect"] as const) : []),
+      ...(isWsConnectAvailable() ? (["/settings/ws-connect"] as const) : []),
       "/settings/library",
       ...(isSecretsFeatureEnabled ? (["/settings/secrets"] as const) : []),
     ],
@@ -855,7 +855,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     id: "follow-up-behavior",
     title: msg("Follow-up behavior"),
     to: "/settings/chat",
-    searchTerms: [msg("queue steer running turn send default behavior composer")],
+    searchTerms: [msg("queue steer interrupt restart running turn send default behavior composer")],
   },
   {
     id: "side-thread-open-target",
@@ -1513,7 +1513,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     title: msg("WS Connect"),
     to: "/settings/ws-connect",
     searchTerms: [
-      "account username password sign in sign out users admin team hosts roles members",
+      "relay address url account username password sign in sign out users admin team hosts roles members",
     ],
     wsConnectOnly: true,
   },

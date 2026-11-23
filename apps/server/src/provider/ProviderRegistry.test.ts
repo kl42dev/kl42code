@@ -437,6 +437,7 @@ function makeMutableServerSettingsService(
     return {
       start: Effect.void,
       ready: Effect.void,
+      getWsConnectClientConfig: Effect.succeed({ wsConnectUrl: null }),
       getSettings: Ref.get(settingsRef),
       updateSettings: (patch) =>
         Effect.gen(function* () {
@@ -4681,6 +4682,7 @@ it.layer(
       const settings = yield* makeMutableServerSettingsService(input.current);
       const serverSettings = {
         ...settings,
+        getWsConnectClientConfig: Effect.succeed({ wsConnectUrl: null }),
         getSettings: Effect.suspend(() => {
           if (!readSeed) {
             readSeed = true;

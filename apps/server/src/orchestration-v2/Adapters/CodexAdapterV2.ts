@@ -66,6 +66,7 @@ import {
   dynamicToolTitle,
 } from "@t3tools/shared/toolActivity";
 import { getModelSelectionStringOptionValue, modelSelectionsEqual } from "@t3tools/shared/model";
+import type { UsageSpeed } from "@t3tools/provider-core/server/usage";
 import { appendGeneratedImageEmbeds } from "@t3tools/shared/generatedImageMarkdown";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import { mcpToolResultOutput } from "@t3tools/shared/toolOutput";
@@ -382,6 +383,28 @@ export const CodexProviderCapabilitiesV2 = {
     enforcement: "native",
   },
 } satisfies OrchestrationV2ProviderCapabilities;
+
+export const codexStaticCapabilities = ProviderAdapter.makeStaticProviderCapabilities(
+  CodexProviderCapabilitiesV2,
+  {
+    context: { usageReporting: "live", manualCompaction: true, autoCompaction: { mode: "native" } },
+    usage: {
+      tokens: { input: true, output: true, cacheRead: true, cacheWrite: true, reasoning: true },
+      costSource: "none",
+    },
+    instructions: { channel: "additional-context" },
+    tools: { introspection: "mcp" },
+    skills: {
+      projectRoots: [".agents/skills"],
+      personalRoots: ["~/.agents/skills"],
+      extraRoots: [{ mechanism: "skills/extraRoots/set", scope: "app-server" }],
+      nativeDisable: "skills/config/write",
+      builtInRecognition: "scope: system",
+      pluginRecognition: "path under .codex/plugins",
+      nameRules: "frontmatter name, plugin:name for plugin skills",
+    },
+  },
+);
 
 function toProtocolError(
   detail: string,
@@ -1401,6 +1424,22 @@ interface ActiveCodexTurnContext {
   >;
 }
 
+function codexPricingSpeed(tier: string | null): UsageSpeed | null {
+  switch (tier) {
+    case "priority":
+    case "fast":
+      return "fast";
+    case "ultrafast":
+      return "ultrafast";
+    case null:
+    case "default":
+    case "standard":
+      return "standard";
+    default:
+      return null;
+  }
+}
+
 interface ActiveCodexProviderRetry {
   readonly context?: ActiveCodexTurnContext;
   readonly nativeMessage: string;
@@ -1460,9 +1499,14 @@ type CodexRootTerminalEvent = Extract<
 interface CodexGoalHold {
   readonly context: ActiveCodexTurnContext;
   readonly event: Extract<CodexRootTerminalEvent, { readonly failure: null }>;
-  readonly completedTurn: OrchestrationV2ProviderTurn;
+  readonly completedTurn: CodexProviderTurnUpdate;
   readonly next: Deferred.Deferred<ActiveCodexTurnContext | undefined>;
 }
+
+type CodexProviderTurnUpdate = Extract<
+  ProviderAdapter.ProviderAdapterV2Event,
+  { readonly type: "provider_turn.updated" }
+>;
 
 interface DeferredCodexRootTerminal {
   readonly context: ActiveCodexTurnContext;
@@ -1671,7 +1715,10 @@ function codexThreadRuntimeParams(input: {
 }
 
 const decodeCodexResumeMetadata = Schema.decodeUnknownEffect(
-  Schema.Struct({ thread: Schema.Struct({ id: Schema.String, updatedAt: Schema.Number }) }),
+  Schema.Struct({
+    thread: Schema.Struct({ id: Schema.String, updatedAt: Schema.Number }),
+    serviceTier: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  }),
 );
 
 const CodexChildSelection = Schema.Struct({
@@ -1688,6 +1735,7 @@ const decodeCodexChildThread = Schema.decodeUnknownEffect(
       id: Schema.String,
       model: Schema.optional(Schema.NullOr(Schema.String)),
       reasoningEffort: Schema.optional(Schema.NullOr(Schema.String)),
+      serviceTier: Schema.optionalKey(Schema.NullOr(Schema.String)),
     }),
   }),
 );
@@ -2348,6 +2396,14 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             turnTokenUsageByThread.set(nativeThreadId, state);
           }
           return state;
+        };
+        const rememberThreadServiceTier = (
+          nativeThreadId: string,
+          tier: string | null | undefined,
+        ) => {
+          if (tier !== undefined) {
+            usageStateForThread(nativeThreadId).pricing = { speed: codexPricingSpeed(tier) };
+          }
         };
         const beginTurnTokenUsage = (context: ActiveCodexTurnContext) => {
           const nativeThreadId = context.providerThread.nativeThreadRef?.nativeId;
@@ -3467,6 +3523,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           effort?: string | null,
           tier?: string | null,
         ) {
+          rememberThreadServiceTier(nativeThreadId, tier);
           const model = value?.trim();
           if (!model) return;
           const previous = subagentSelections.get(nativeThreadId);
@@ -3764,6 +3821,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                           thread: response.thread,
                           model: response.thread.model,
                           reasoningEffort: response.thread.reasoningEffort,
+                          serviceTier: response.thread.serviceTier,
                         }
                       : null,
                   ),
@@ -5375,12 +5433,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             const goalHold = goalHolds.get(payload.threadId);
             if (goalHold !== undefined) {
               goalHolds.delete(payload.threadId);
-              yield* emitProviderEvent({
-                type: "provider_turn.updated",
-                driver: CODEX_PROVIDER,
-                threadId: goalHold.context.projectionThreadId,
-                providerTurn: goalHold.completedTurn,
-              });
+              yield* emitProviderEvent(goalHold.completedTurn);
               const next = yield* registerRootTurn({
                 turnInput: {
                   ...goalHold.context.input,
@@ -6805,7 +6858,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             readonly failureMessage?: string;
             readonly failureErrorInfo?: CodexErrorInfo;
             readonly providerRetry?: ActiveCodexProviderRetry;
-            readonly goalHoldTurn?: OrchestrationV2ProviderTurn;
+            readonly goalHoldTurn?: CodexProviderTurnUpdate;
           }) {
             const event = yield* makeRootTerminalEvent(input);
             const hasActiveDescendants = Array.from((yield* Ref.get(activeTurns)).values()).some(
@@ -6927,12 +6980,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           hold: CodexGoalHold,
           status: "completed" | "interrupted",
         ) {
-          yield* emitProviderEvent({
-            type: "provider_turn.updated",
-            driver: CODEX_PROVIDER,
-            threadId: hold.context.projectionThreadId,
-            providerTurn: hold.completedTurn,
-          });
+          yield* emitProviderEvent(hold.completedTurn);
           yield* emitRootTerminal(hold.context, { ...hold.event, status });
           yield* Deferred.succeed(hold.next, undefined);
           const nativeThreadId = hold.context.providerThread.nativeThreadRef?.nativeId;
@@ -7125,40 +7173,47 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 (goalsByNativeThread.get(nativeThreadId)?.status === "active" ||
                   (activation !== undefined && !activation.stopped));
               const executedModel = reportedTurnModel(nativeThreadId ?? "", input.nativeTurnId);
-              const completedTurn: OrchestrationV2ProviderTurn = {
-                id: input.context.providerTurnId,
-                providerThreadId: input.context.providerThread.id,
-                nodeId: input.context.providerNodeId,
-                runAttemptId:
-                  input.context.subagent === null ? input.context.input.attemptId : null,
-                nativeTurnRef: {
-                  driver: CODEX_PROVIDER,
-                  nativeId: input.nativeTurnId,
-                  strength: "strong",
-                },
-                ordinal: input.context.providerTurnOrdinal,
-                status: input.status,
-                startedAt: input.context.startedAt,
-                completedAt: input.completedAt,
-                turnTokenUsage: completeCodexTurnTokenUsage(
-                  usageStateForThread(
-                    input.context.providerThread.nativeThreadRef?.nativeId ??
-                      String(input.context.providerThread.id),
+              const usageState = usageStateForThread(
+                nativeThreadId ?? String(input.context.providerThread.id),
+              );
+              const usage = usageState.byTurnId.get(input.nativeTurnId);
+              const requests = usage?.requestTokenUsage;
+              const completedTurn: CodexProviderTurnUpdate = {
+                type: "provider_turn.updated",
+                driver: CODEX_PROVIDER,
+                threadId: input.context.projectionThreadId,
+                usageSpeed: usage?.usageSpeed ?? null,
+                ...(input.status === "completed" &&
+                requests !== undefined &&
+                requests !== null &&
+                requests.length > 0
+                  ? { requestTokenUsage: requests }
+                  : {}),
+                providerTurn: {
+                  id: input.context.providerTurnId,
+                  providerThreadId: input.context.providerThread.id,
+                  nodeId: input.context.providerNodeId,
+                  runAttemptId:
+                    input.context.subagent === null ? input.context.input.attemptId : null,
+                  nativeTurnRef: {
+                    driver: CODEX_PROVIDER,
+                    nativeId: input.nativeTurnId,
+                    strength: "strong",
+                  },
+                  ordinal: input.context.providerTurnOrdinal,
+                  status: input.status,
+                  startedAt: input.context.startedAt,
+                  completedAt: input.completedAt,
+                  turnTokenUsage: completeCodexTurnTokenUsage(
+                    usageState,
+                    input.nativeTurnId,
+                    input.status === "completed",
+                    executedModel,
                   ),
-                  input.nativeTurnId,
-                  input.status === "completed",
-                  executedModel,
-                ),
-                ...(executedModel === undefined ? {} : { model: executedModel }),
+                  ...(executedModel === undefined ? {} : { model: executedModel }),
+                },
               };
-              if (!holdsForGoal) {
-                yield* emitProviderEvent({
-                  type: "provider_turn.updated",
-                  driver: CODEX_PROVIDER,
-                  threadId: input.context.projectionThreadId,
-                  providerTurn: completedTurn,
-                });
-              }
+              if (!holdsForGoal) yield* emitProviderEvent(completedTurn);
               if (input.context.subagent !== null) {
                 yield* emitProviderEvent({
                   type: "node.updated",
@@ -7874,7 +7929,21 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               ...(yield* Ref.get(settledTurns)),
               ...(yield* Ref.get(activeTurns)),
             ]);
-            const started = yield* client.request("turn/start", turnStartParams);
+            const usageState = usageStateForThread(threadId);
+            const beforeStart = usageState.pricing;
+            const requestedPricing =
+              turnStartParams.serviceTier === undefined
+                ? undefined
+                : { speed: codexPricingSpeed(turnStartParams.serviceTier) };
+            // Usage and settings notifications can arrive before the turn/start reply.
+            if (requestedPricing !== undefined) usageState.pricing = requestedPricing;
+            const started = yield* client.request("turn/start", turnStartParams).pipe(
+              Effect.onError(() =>
+                Effect.sync(() => {
+                  if (usageState.pricing === requestedPricing) usageState.pricing = beforeStart;
+                }),
+              ),
+            );
             const previousTurn =
               previousTurns.get(started.turn.id) ??
               (yield* Ref.get(activeTurns)).get(started.turn.id);
@@ -8162,6 +8231,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               ? getCodexServiceTierOptionValue(modelSelection)
               : undefined;
           if (serviceTier === undefined) return;
+          const usageState = usageStateForThread(threadId);
+          const beforeUpdate = usageState.pricing;
           const applied = yield* client
             .request("thread/settings/update", { threadId, serviceTier })
             .pipe(
@@ -8173,6 +8244,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               ),
             );
           if (!applied) return;
+          if (usageState.pricing === beforeUpdate) rememberThreadServiceTier(threadId, serviceTier);
           for (const turn of (yield* Ref.get(activeTurns)).values()) {
             if (turn.providerThread.nativeThreadRef?.nativeId === threadId) {
               turn.appliedServiceTier = serviceTier;
@@ -8256,16 +8328,19 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     : {}),
                 }),
               ),
-              Effect.map((response): OrchestrationV2ProviderThread =>
-                providerThreadFromCodexThread({
+              Effect.map((response): OrchestrationV2ProviderThread => {
+                if (usageStateForThread(response.thread.id).pricing === undefined) {
+                  rememberThreadServiceTier(response.thread.id, response.serviceTier);
+                }
+                return providerThreadFromCodexThread({
                   appThreadId: threadInput.threadId,
                   idAllocator,
                   ownerNodeId: null,
                   providerSessionId: input.providerSessionId,
                   providerInstanceId: adapterOptions.instanceId,
                   thread: response.thread,
-                }),
-              ),
+                });
+              }),
               Effect.mapError(
                 (cause) =>
                   new ProviderAdapter.ProviderAdapterEnsureThreadError({
@@ -8296,6 +8371,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               const previousRoot = rootProviderThreads.get(nativeThreadId);
               rootProviderThreads.set(nativeThreadId, threadInput.providerThread);
               goalUpdatesHeld.add(nativeThreadId);
+              const usageState = usageStateForThread(nativeThreadId);
+              const beforeResume = usageState.pricing;
               const response = yield* ensureInitialized.pipe(
                 Effect.andThen(resume),
                 Effect.flatMap(decodeCodexResumeMetadata),
@@ -8309,6 +8386,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   }),
                 ),
               );
+              if (usageState.pricing === beforeResume) {
+                usageState.pricing = undefined;
+                rememberThreadServiceTier(nativeThreadId, response.serviceTier);
+              }
               const resumed = {
                 ...threadInput.providerThread,
                 providerSessionId: input.providerSessionId,
@@ -9373,6 +9454,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     }),
                 ),
               );
+              if (usageStateForThread(response.thread.id).pricing === undefined) {
+                rememberThreadServiceTier(response.thread.id, response.serviceTier);
+              }
               let forkedThread = response.thread;
               if (boundary.rollbackTurnCount > 0) {
                 const { historyMode } = yield* ensureInitialized.pipe(

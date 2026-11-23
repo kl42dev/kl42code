@@ -8,6 +8,7 @@ import {
   lookupRate,
   parseRateTable,
   priceUsage,
+  priceProviderTurn,
 } from "./usagePricing.ts";
 
 const rate = (input: number, cacheRead?: number) => ({
@@ -53,6 +54,103 @@ describe("usage pricing", () => {
       });
     }
     expect(cacheSavingsUsd(table, record("example-model"), overrides)).toBe(1.5);
+  });
+
+  it("prices a provider turn with disjoint cache categories and preserves reported cost", () => {
+    const table = parseRateTable({ "example-model": rate(1e-6, 0.1e-6) });
+    const overrides = createOverrideRateTable({
+      "example-model": {
+        inputCostPerMillionTokens: 2,
+        outputCostPerMillionTokens: 8,
+        cacheReadCostPerMillionTokens: 0.5,
+        cacheWriteCostPerMillionTokens: 3,
+      },
+    });
+    const lastTurn = {
+      turnTokenUsage: {
+        usageScope: "main_agent",
+        usageStatus: "complete",
+        hasSubagents: false,
+        inputTokens: 3_000_000,
+        cachedInputTokens: 1_000_000,
+        cacheCreationTokens: 1_000_000,
+        outputTokens: 1_000_000,
+        reasoningTokens: 500_000,
+        models: ["example-model"],
+      },
+    } as const;
+    const price = (turn: Parameters<typeof priceProviderTurn>[1]) =>
+      priceProviderTurn(table, turn, { model: "requested-model", overrides });
+    expect(price(lastTurn)).toEqual({ amount: 13.5, currency: "USD", source: "modelPriced" });
+    const cost = { amount: 0, currency: "EUR", source: "providerReported" } as const;
+    expect(price({ ...lastTurn, cost })).toEqual(cost);
+    expect(
+      price({ turnTokenUsage: { ...lastTurn.turnTokenUsage, models: ["unknown"] } }),
+    ).toBeUndefined();
+    expect(
+      price({ turnTokenUsage: { ...lastTurn.turnTokenUsage, models: ["example-model", "other"] } }),
+    ).toBeUndefined();
+    expect(
+      price({ turnTokenUsage: { ...lastTurn.turnTokenUsage, localCommand: true } }),
+    ).toBeUndefined();
+    expect(
+      price({ turnTokenUsage: { ...lastTurn.turnTokenUsage, usageStatus: "partial" } }),
+    ).toBeUndefined();
+  });
+
+  it("does not apply a per-request context tier to a provider turn total", () => {
+    const model = "long-context-model";
+    const table = parseRateTable({
+      [model]: {
+        ...rate(2e-6, 0.2e-6),
+        input_cost_per_token_above_272k_tokens: 4e-6,
+        output_cost_per_token_above_272k_tokens: 20e-6,
+      },
+    });
+    const usage = {
+      usageScope: "main_agent",
+      usageStatus: "complete",
+      hasSubagents: false,
+      inputTokens: 400_000,
+      cachedInputTokens: 300_000,
+      outputTokens: 5_000,
+    } as const;
+    expect(priceProviderTurn(table, { model, turnTokenUsage: usage })).toBeUndefined();
+    const short = {
+      uncachedInputTokens: 20_000,
+      cachedInputTokens: 60_000,
+      cacheCreationTokens: 0,
+      outputTokens: 1_000,
+      reasoningTokens: 0,
+    };
+    const long = {
+      ...short,
+      uncachedInputTokens: 80_000,
+      cachedInputTokens: 240_000,
+      outputTokens: 4_000,
+    };
+    const priceRequests = (requestTokenUsage: ReadonlyArray<typeof short>) =>
+      priceProviderTurn(table, { model, turnTokenUsage: usage }, { requestTokenUsage });
+    expect(priceRequests([short, short, short, short, short])?.amount).toBeCloseTo(0.31);
+    expect(priceRequests([short, long])?.amount).toBeCloseTo(0.558);
+    expect(priceRequests([long])).toBeUndefined();
+    expect(
+      priceProviderTurn(table, {
+        model,
+        turnTokenUsage: { ...usage, inputTokens: 272_000, cachedInputTokens: 250_000 },
+      }),
+    ).toMatchObject({ source: "modelPriced", currency: "USD" });
+
+    const overrides = createOverrideRateTable({
+      [model]: {
+        inputCostPerMillionTokens: 2,
+        outputCostPerMillionTokens: 10,
+        cacheReadCostPerMillionTokens: 0.2,
+      },
+    });
+    expect(
+      priceProviderTurn(table, { model, turnTokenUsage: usage }, { overrides })?.amount,
+    ).toBeCloseTo(0.31);
   });
 
   it("prices Cursor cache savings at the base model rate", () => {

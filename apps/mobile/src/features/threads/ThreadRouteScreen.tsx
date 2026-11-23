@@ -15,6 +15,7 @@ import {
 } from "@react-navigation/native";
 import {
   createContext,
+  memo,
   use,
   useEffect,
   useEffectEvent,
@@ -53,6 +54,7 @@ import { vcsEnvironment } from "../../state/vcs";
 import { EmptyState } from "../../components/ui/EmptyState";
 import { LoadingScreen } from "../../components/LoadingScreen";
 import { scopedThreadKey } from "../../lib/scopedEntities";
+import { isModelSelectionUnavailable } from "../../lib/modelOptions";
 import { useDelayedStatus } from "../../lib/useDelayedStatus";
 import { connectionRetryLabel } from "./floating-working-status";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
@@ -100,6 +102,8 @@ import { resolveLatestMergeBackRun } from "@t3tools/client-runtime/state/thread-
 import { threadEnvironment } from "../../state/threads";
 import {
   EMPTY_ENVIRONMENT_THREAD_STATE,
+  agentPanelCompactionBlocked,
+  agentPanelMatchesSelection,
   threadErrorText,
 } from "@t3tools/client-runtime/state/threads";
 import { useProjects } from "../../state/entities";
@@ -121,6 +125,7 @@ import {
   threadRouteOpensDraft,
 } from "./thread-route-hydration";
 import { ThreadHeader } from "./ThreadHeader";
+import { AgentInspector } from "./AgentInspector";
 import { resumeThread } from "./resume-thread";
 import {
   useAndroidWorkspaceBack,
@@ -359,14 +364,18 @@ function LiveThreadRouteController(props: ThreadRouteScreenProps) {
   );
 }
 
-function ThreadRouteContent(
-  props: ThreadRouteScreenProps & {
-    readonly selectedThreadDetailState: ReturnType<typeof useSelectedThreadDetailState>;
-  },
-) {
+function ThreadRouteContent({
+  route,
+  inspectorPresentation,
+  renderInspector,
+  onReturnToThread,
+  selectedThreadDetailState,
+}: ThreadRouteScreenProps & {
+  readonly selectedThreadDetailState: ReturnType<typeof useSelectedThreadDetailState>;
+}) {
   const gt = useGT();
   const m = useMessages();
-  const { layout, showInspector, toggleAuxiliaryPane } = useAdaptiveWorkspaceLayout();
+  const { layout, showInspector } = useAdaptiveWorkspaceLayout();
   const { connectionState } = useRemoteConnectionStatus();
   const { onReconnectEnvironment } = useRemoteConnections();
   const {
@@ -389,14 +398,18 @@ function ThreadRouteContent(
     selectedThread?.environmentId ?? null,
     AuthTerminalOperateScope,
   );
-  const selectedThreadDetailState = props.selectedThreadDetailState;
   const selectedThreadDetail = Option.getOrNull(selectedThreadDetailState.data);
   const { selectedThreadCwd } = useSelectedThreadWorktree();
   const startSideChat = useStartSideChat();
-  const composer = useThreadComposerState({ startSideChat });
+  const requests = useSelectedThreadRequests();
+  const composer = useThreadComposerState({
+    startSideChat,
+    hasPendingApproval: requests.activePendingApprovals.length > 0,
+    hasPendingQuestion:
+      requests.activePendingUserInput !== null || selectedThread?.hasPendingUserInput === true,
+  });
   const gitState = useSelectedThreadGitState();
   const gitActions = useSelectedThreadGitActions();
-  const requests = useSelectedThreadRequests();
   useThreadStatusAnnouncements({
     threadKey:
       selectedThread === null || isProviderNativeSubagentThread(selectedThread.source)
@@ -404,7 +417,7 @@ function ThreadRouteContent(
         : scopedThreadKey(selectedThread.environmentId, selectedThread.id),
     // A preview beside its host names its thread, so the two threads' statuses can't be confused.
     subject:
-      props.inspectorPresentation !== undefined && "onMaximize" in props.inspectorPresentation
+      inspectorPresentation !== undefined && "onMaximize" in inspectorPresentation
         ? (selectedThread?.title ?? null)
         : null,
     approvalRequestId: requests.activePendingApproval?.requestId ?? null,
@@ -496,7 +509,7 @@ function ThreadRouteContent(
       params: { environmentId: selectedThread.environmentId, threadId: mergeBackTargetThreadId },
     });
   };
-  const params = props.route.params ?? {};
+  const params = route.params ?? {};
   const environmentIdRaw = firstRouteParam(params.environmentId);
   const environmentId = environmentIdRaw ? EnvironmentId.make(environmentIdRaw) : null;
   const threadId = firstRouteParam(params.threadId);
@@ -505,19 +518,7 @@ function ThreadRouteContent(
   // The chosen mode survives thread switches; "route" only applies while the route
   // supplies an inspector, which is also the default whenever it does.
   const [chosenInspectorMode, setChosenInspectorMode] = useState<ThreadInspectorMode | null>(null);
-  const previewTarget = props.inspectorPresentation ? undefined : params.inspector;
-  const inspectorMode = (() => {
-    if (previewTarget) return "preview";
-    const mode =
-      props.renderInspector === undefined
-        ? chosenInspectorMode === "route"
-          ? null
-          : chosenInspectorMode
-        : chosenInspectorMode === null || chosenInspectorMode === "route"
-          ? "route"
-          : chosenInspectorMode;
-    return mode === "files" && selectedThreadCwd === null ? null : mode;
-  })();
+  const previewTarget = inspectorPresentation ? undefined : params.inspector;
   const revealPreview = useEffectEvent(() => showInspector());
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- opens the workspace navigator's inspector pane when route params bring a preview target
   useEffect(() => {
@@ -606,88 +607,18 @@ function ThreadRouteContent(
       return;
     }
     navigation.setParams({ inspector: undefined });
-    setChosenInspectorMode(props.renderInspector === undefined ? "files" : "route");
+    setChosenInspectorMode(renderInspector === undefined ? "files" : "route");
     showInspector();
   };
-  const handleSelectInspectorFile = (path: string) => {
-    if (selectedThread === null) {
-      return;
-    }
-    const params = {
-      environmentId: String(selectedThread.environmentId),
-      threadId: String(selectedThread.id),
-      path: path.split("/").filter((segment) => segment.length > 0),
-    };
-    navigation.navigate("ThreadFile", params);
+  const handleOpenAgentInspector = () => {
+    navigation.setParams({ inspector: undefined });
+    setChosenInspectorMode("agent");
+    showInspector();
   };
-  const renderGitInspector = () => (
-    <GitOverviewSheet
-      presentation="inspector"
-      route={{ params: { environmentId: environmentId!, threadId: threadId! } }}
-    />
-  );
-  const renderFilesInspector = () =>
-    selectedThread !== null && selectedThreadCwd !== null ? (
-      <InspectorSheetContext.Consumer>
-        {(closeInspectorSheet) => (
-          <ThreadFileNavigatorPane
-            cwd={selectedThreadCwd}
-            environmentId={selectedThread.environmentId}
-            projectName={selectedThreadProject?.title ?? gt("Files")}
-            selectedPath={null}
-            onSelectFile={(path) =>
-              closeInspectorSheet
-                ? closeInspectorSheet(() => handleSelectInspectorFile(path))
-                : handleSelectInspectorFile(path)
-            }
-          />
-        )}
-      </InspectorSheetContext.Consumer>
-    ) : null;
-  const renderPreviewInspector = () =>
-    previewTarget ? (
-      <ThreadInspectorPreviewWhileVisible
-        target={previewTarget}
-        renderThread={(screen) => <ThreadRouteScreen {...screen} />}
-        onClose={toggleAuxiliaryPane}
-        onOpen={(inspector) => {
-          if (
-            inspector.type === "thread" &&
-            inspector.environmentId === environmentId &&
-            inspector.threadId === threadId
-          ) {
-            toggleAuxiliaryPane();
-            return;
-          }
-          navigation.setParams({ inspector });
-        }}
-      />
-    ) : null;
-  const inspectorContent: InspectorContent | null =
-    inspectorMode === null
-      ? null
-      : {
-          active: inspectorMode,
-          resetKeys: [routeThreadIdentity, selectedThreadCwd],
-          panes: [
-            ...(inspectorMode === "preview"
-              ? [
-                  {
-                    key: "preview",
-                    render: renderPreviewInspector,
-                  },
-                ]
-              : []),
-            { key: "files", render: renderFilesInspector, prewarm: true },
-            { key: "git", render: renderGitInspector, prewarm: true },
-            ...(props.renderInspector ? [{ key: "route", render: props.renderInspector }] : []),
-          ],
-        };
-
   const handleOpenConnectionEditor = () => {
     void navigation.navigate("Connections");
   };
-  const handleStopThread = () => {
+  const handleStopThread = async () => {
     if (
       !selectedThread ||
       !readEnvironmentScope(selectedThread.environmentId, AuthOrchestrationOperateScope) ||
@@ -695,13 +626,13 @@ function ThreadRouteContent(
     ) {
       return;
     }
-    return interruptThreadTurn({
+    const runId = composer.interruptibleRunId;
+    composer.setStopPending(runId, true);
+    const result = await interruptThreadTurn({
       environmentId: selectedThread.environmentId,
-      input: {
-        threadId: selectedThread.id,
-        runId: composer.interruptibleRunId,
-      },
+      input: { threadId: selectedThread.id, runId },
     });
+    if (result._tag === "Failure") composer.setStopPending(runId, false);
   };
 
   const handleResumeQueue = async () => {
@@ -1012,11 +943,11 @@ function ThreadRouteContent(
     selectedThread === null ? "" : scopedThreadKey(selectedThread.environmentId, selectedThread.id),
     connectionStatusLabel !== null ? connectionStatusLabel : threadSyncLabel,
   );
-  const inspectorHeader = props.inspectorPresentation ? (
+  const inspectorHeader = inspectorPresentation ? (
     <ThreadInspectorHeader
       title={selectedThread?.title ?? gt("Thread")}
       subtitle={threadStatusLabel ?? undefined}
-      {...props.inspectorPresentation}
+      {...inspectorPresentation}
     />
   ) : null;
   if (!environmentId || !threadId || !selectedThread) {
@@ -1028,7 +959,41 @@ function ThreadRouteContent(
     );
   }
 
+  const canOpenAgentInspector = selectedThreadCreation === null;
+  const inspectorMode = (() => {
+    if (previewTarget) return "preview";
+    const chosenMode =
+      chosenInspectorMode === "agent" && !canOpenAgentInspector ? null : chosenInspectorMode;
+    const mode =
+      chosenMode === "route" || chosenMode === null
+        ? renderInspector === undefined
+          ? null
+          : "route"
+        : chosenMode;
+    return mode === "files" && selectedThreadCwd === null ? null : mode;
+  })();
   const serverConfig = routeEnvironmentRuntime?.serverConfig ?? null;
+  const agentCompactDisabled = agentPanelCompactionBlocked({
+    sendUnavailable:
+      !canOperateThread ||
+      routeConnectionState !== "connected" ||
+      !canOpenAgentInspector ||
+      selectedThread.latestUserMessageAt == null ||
+      selectedThread.archivedAt !== null ||
+      isProviderNativeSubagentThread(selectedThread.source) ||
+      composer.pendingHandoff !== null ||
+      !agentPanelMatchesSelection(selectedThread.modelSelection, composer.modelSelection) ||
+      isModelSelectionUnavailable(serverConfig, composer.modelSelection, selectedThread.projectId),
+    runActive: composer.activeThreadBusy || composer.runlessWorkActive || composer.isCompacting,
+    awaitingInput:
+      selectedThread.hasPendingApprovals ||
+      selectedThread.hasPendingUserInput ||
+      requests.activePendingApproval !== null ||
+      requests.activePendingUserInput !== null,
+    freshSessionPending: composer.freshSessionPending,
+    queueHeld: composer.queueHeld,
+    hasQueuedRuns: composer.hasQueuedRuns,
+  });
   const renderThreadRouteBody = () => (
     <>
       <GitActionProgressOverlay
@@ -1040,7 +1005,7 @@ function ThreadRouteContent(
       <>
         <ThreadScreenBinding
           header={
-            props.inspectorPresentation ? null : (
+            inspectorPresentation ? null : (
               <ThreadHeader
                 thread={selectedThread}
                 projectRef={{
@@ -1054,7 +1019,8 @@ function ThreadRouteContent(
                 threadCwd={selectedThreadCwd}
                 inspectorMode={inspectorMode}
                 onOpenFilesInspector={handleOpenFilesInspector}
-                onReturnToThread={props.onReturnToThread}
+                onOpenAgentInspector={canOpenAgentInspector ? handleOpenAgentInspector : undefined}
+                onReturnToThread={onReturnToThread}
               />
             )
           }
@@ -1109,8 +1075,9 @@ function ThreadRouteContent(
           canStopThread={awaitingBootstrapTurn || composer.interruptibleRunId !== null}
           queuedRunEdit={composer.queuedRunEdit}
           composerDraftKey={composer.composerDraftKey}
-          followUpBehavior={composer.followUpBehavior}
-          canSteerActiveTurn={composer.canSteerActiveTurn}
+          resolveDelivery={composer.resolveDelivery}
+          activeRunTarget={composer.activeRunTarget}
+          stopPending={composer.stopPending}
           isSavingQueuedEdit={composer.isSavingQueuedEdit}
           onCancelQueuedRunEdit={composer.cancelQueuedRunEdit}
           onRemoveQueuedEditAttachment={composer.onRemoveQueuedEditAttachment}
@@ -1155,15 +1122,19 @@ function ThreadRouteContent(
   return (
     <>
       {inspectorHeader}
-      {!props.inspectorPresentation && inspectorContent ? (
-        <Inspector
-          // A route's own inspector (files) opens once per thread; going back keeps the user's choice.
-          revealKey={
-            props.renderInspector !== undefined && selectedThreadCwd !== null
-              ? (routeThreadIdentity ?? undefined)
-              : undefined
-          }
-          content={inspectorContent}
+      {!inspectorPresentation && inspectorMode !== null ? (
+        <ThreadWorkspaceInspector
+          mode={inspectorMode}
+          environmentId={selectedThread.environmentId}
+          threadId={selectedThread.id}
+          routeThreadIdentity={routeThreadIdentity}
+          cwd={selectedThreadCwd}
+          projectName={selectedThreadProject?.title ?? null}
+          projectPath={selectedThreadProject?.workspaceRoot ?? null}
+          previewTarget={previewTarget}
+          renderInspector={renderInspector}
+          compactDisabled={agentCompactDisabled}
+          onSendCommand={composer.onSendCommand}
         />
       ) : null}
 
@@ -1171,6 +1142,112 @@ function ThreadRouteContent(
     </>
   );
 }
+
+const ThreadWorkspaceInspector = memo(function ThreadWorkspaceInspector({
+  mode,
+  environmentId,
+  threadId,
+  routeThreadIdentity,
+  cwd,
+  projectName,
+  projectPath,
+  previewTarget,
+  renderInspector,
+  compactDisabled,
+  onSendCommand,
+}: {
+  readonly mode: ThreadInspectorMode;
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  readonly routeThreadIdentity: string | null;
+  readonly cwd: string | null;
+  readonly projectName: string | null;
+  readonly projectPath: string | null;
+  readonly previewTarget: ThreadInspectorTarget | undefined;
+  readonly renderInspector: ThreadRouteScreenProps["renderInspector"];
+  readonly compactDisabled: boolean;
+  readonly onSendCommand: ReturnType<typeof useThreadComposerState>["onSendCommand"];
+}) {
+  const gt = useGT();
+  const navigation = useNavigation();
+  const { toggleAuxiliaryPane } = useAdaptiveWorkspaceLayout();
+  const selectFile = (path: string) => {
+    navigation.navigate("ThreadFile", {
+      environmentId,
+      threadId,
+      path: path.split("/").filter((segment) => segment.length > 0),
+    });
+  };
+  const renderFiles = () =>
+    cwd === null ? null : (
+      <InspectorSheetContext.Consumer>
+        {(closeInspectorSheet) => (
+          <ThreadFileNavigatorPane
+            cwd={cwd}
+            environmentId={environmentId}
+            projectName={projectName ?? gt("Files")}
+            selectedPath={null}
+            onSelectFile={(path) =>
+              closeInspectorSheet ? closeInspectorSheet(() => selectFile(path)) : selectFile(path)
+            }
+          />
+        )}
+      </InspectorSheetContext.Consumer>
+    );
+  const renderGit = () => (
+    <GitOverviewSheet presentation="inspector" route={{ params: { environmentId, threadId } }} />
+  );
+  const renderPreview = () =>
+    previewTarget ? (
+      <ThreadInspectorPreviewWhileVisible
+        target={previewTarget}
+        renderThread={(screen) => <ThreadRouteScreen {...screen} />}
+        onClose={toggleAuxiliaryPane}
+        onOpen={(inspector) => {
+          if (
+            inspector.type === "thread" &&
+            inspector.environmentId === environmentId &&
+            inspector.threadId === threadId
+          ) {
+            toggleAuxiliaryPane();
+            return;
+          }
+          navigation.setParams({ inspector });
+        }}
+      />
+    ) : null;
+  const renderAgent = () => (
+    <AgentInspector
+      key={scopedThreadKey(environmentId, threadId)}
+      threadRef={scopeThreadRef(environmentId, threadId)}
+      projectPath={projectPath}
+      compactDisabled={compactDisabled}
+      onSendCommand={onSendCommand}
+    />
+  );
+  const content: InspectorContent = {
+    active: mode,
+    resetKeys: [routeThreadIdentity, cwd],
+    panes: [
+      ...(mode === "preview" ? [{ key: "preview", render: renderPreview }] : []),
+      ...(mode === "agent" ? [{ key: "agent", render: renderAgent }] : []),
+      { key: "files", render: renderFiles, prewarm: true },
+      { key: "git", render: renderGit, prewarm: true },
+      ...(renderInspector ? [{ key: "route", render: renderInspector }] : []),
+    ],
+  };
+  return (
+    <Inspector
+      // A route's own inspector (files) opens once per thread; going back keeps the user's choice.
+      revealKey={
+        renderInspector !== undefined && cwd !== null
+          ? (routeThreadIdentity ?? undefined)
+          : undefined
+      }
+      content={content}
+    />
+  );
+});
 
 export function FullscreenThreadRouteScreen(
   props: StaticScreenProps<{

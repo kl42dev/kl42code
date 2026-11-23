@@ -88,6 +88,8 @@ import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
 import { OrchestrationProjectShell } from "./orchestrationProject.ts";
 import { PROJECT_TRACKED_FOLDERS_MAX } from "./project.ts";
 import {
+  ThreadUsageTotals,
+  TurnCost,
   TurnTokenUsage,
   ToolActivitySurface,
   ToolActivityIcon,
@@ -290,6 +292,7 @@ export type OrchestrationV2SessionCapabilities = typeof OrchestrationV2SessionCa
 export const OrchestrationV2ThreadCapabilities = Schema.Struct({
   canCreateEmptyThread: Schema.Boolean,
   canReadThreadSnapshot: Schema.Boolean,
+  // Adapter opt-in for conversation rollback, including rollback by retaining and replaying history.
   canRollbackThread: Schema.Boolean,
   canForkThread: Schema.Boolean,
   canForkFromTurn: Schema.Boolean,
@@ -335,6 +338,7 @@ export const OrchestrationV2ToolCapabilities = Schema.Struct({
   emitsToolStarted: Schema.Boolean,
   emitsToolCompleted: Schema.Boolean,
   emitsToolOutput: Schema.Boolean,
+  // The adapter can deliver T3 MCP servers; a particular agent may require MCP negotiation.
   supportsMcpTools: Schema.Boolean,
   supportsDynamicToolCallbacks: Schema.Boolean,
   /** The agent can mark background work it resumes from, so the thread holds as waiting. */
@@ -387,6 +391,7 @@ export type OrchestrationV2ContextCapabilities = typeof OrchestrationV2ContextCa
 export const OrchestrationV2CheckpointCapabilities = Schema.Struct({
   appCanCheckpointFilesystem: Schema.Boolean,
   supportsNestedCheckpointScopes: Schema.Boolean,
+  // Native history truncation. Replay rollback instead needs the synthetic handoff channel.
   providerCanRollbackConversation: Schema.Boolean,
   providerRollbackReturnsSnapshot: Schema.Boolean,
   providerCanReadConversationSnapshot: Schema.Boolean,
@@ -1362,6 +1367,7 @@ export const OrchestrationV2ProviderTurn = Schema.Struct({
   completedAt: Schema.NullOr(Schema.DateTimeUtc),
   tokenUsage: Schema.optional(OrchestrationV2ProviderTurnTokenUsage),
   turnTokenUsage: Schema.optional(TurnTokenUsage),
+  cost: Schema.optionalKey(TurnCost),
   /** The model the provider reported running this turn's root agent, which can differ from the requested one. */
   model: Schema.optional(TrimmedNonEmptyString),
 });
@@ -2275,6 +2281,7 @@ export const OrchestrationV2DomainEvent = Schema.Union([
   Schema.Struct({
     ...OrchestrationV2EventBase.fields,
     type: Schema.Literal("provider-turn.updated"),
+    usageTotals: Schema.optionalKey(ThreadUsageTotals),
     payload: OrchestrationV2ProviderTurn,
   }),
   Schema.Struct({
@@ -2332,6 +2339,7 @@ export type OrchestrationV2DomainEvent = typeof OrchestrationV2DomainEvent.Type;
 
 export const OrchestrationV2ThreadProjection = Schema.Struct({
   thread: OrchestrationV2AppThread,
+  usageTotals: Schema.optionalKey(ThreadUsageTotals),
   runs: Schema.Array(OrchestrationV2Run),
   attempts: Schema.Array(OrchestrationV2RunAttempt),
   nodes: Schema.Array(OrchestrationV2ExecutionNode),
@@ -3232,6 +3240,7 @@ export const OrchestrationV2DomainEventJson = Schema.Union([
   Schema.Struct({
     ...OrchestrationV2JsonEventBaseFields,
     type: Schema.Literal("provider-turn.updated"),
+    usageTotals: Schema.optionalKey(ThreadUsageTotals),
     payload: OrchestrationV2ProviderTurnJson,
   }),
   Schema.Struct({

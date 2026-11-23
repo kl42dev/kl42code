@@ -25,7 +25,7 @@ type SkillRoot = {
   readonly followsLinks?: false;
 };
 
-const FX_WORKSPACE_ROOTS: ReadonlyArray<SkillRoot> = [
+export const FX_WORKSPACE_ROOTS: ReadonlyArray<SkillRoot> = [
   { relative: ".fx/skills", rank: 1 },
   { relative: "skills", rank: 1 },
   { relative: ".opencode/skills", rank: 2 },
@@ -34,7 +34,7 @@ const FX_WORKSPACE_ROOTS: ReadonlyArray<SkillRoot> = [
   { relative: ".agents/skills", rank: 2 },
   { relative: ".claw/skills", rank: 2 },
 ];
-const FX_HOME_ROOTS: ReadonlyArray<SkillRoot> = [
+export const FX_HOME_ROOTS: ReadonlyArray<SkillRoot> = [
   { relative: ".fx/skills", rank: 0, followsLinks: false },
   { relative: ".config/opencode/skills", rank: 2 },
   { relative: ".codex/skills", rank: 2 },
@@ -359,11 +359,30 @@ export const discoverFxSkills = Effect.fn("discoverFxSkills")(function* (input: 
   const configuredHome = input.environment.HOME?.trim();
   if (!configuredHome) return [];
   const fileSystem = yield* FileSystem.FileSystem;
-  const realPath = (target: string) =>
-    fileSystem.realPath(target).pipe(Effect.orElseSucceed(() => target));
-  const home = yield* realPath(configuredHome);
-  const cwd = yield* realPath(input.cwd);
   const path = yield* Path.Path;
+  // Canonicalize through the deepest existing ancestor so a missing cwd still matches HOME across symlinks.
+  const canonicalPath = Effect.fnUntraced(function* (target: string) {
+    const resolved = path.resolve(target);
+    const missing: Array<string> = [];
+    let current = resolved;
+    for (;;) {
+      const real = yield* fileSystem.realPath(current).pipe(Effect.option);
+      if (Option.isSome(real)) {
+        if (missing.length === 0) return real.value;
+        // Missing segments can only hang below a directory; a link to a file is not an ancestor.
+        const info = yield* fileSystem.stat(real.value).pipe(Effect.option);
+        if (Option.isSome(info) && info.value.type === "Directory") {
+          return path.join(real.value, ...missing);
+        }
+      }
+      const parent = path.dirname(current);
+      if (parent === current) return resolved;
+      missing.unshift(path.basename(current));
+      current = parent;
+    }
+  });
+  const home = yield* canonicalPath(configuredHome);
+  const cwd = yield* canonicalPath(input.cwd);
   const seenFolders = new Set<string>();
   // `$review` and `$Review` each load the skill whose name matches the typed
   // case, so only an exact repeat of a name is dropped.

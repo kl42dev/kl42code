@@ -62,20 +62,32 @@ See [images and videos](#images-and-videos-in-messages) for previewing and savin
 
 ## Send while the agent is working
 
-On web and desktop, choose **Settings → Chat → Follow-up behavior** to queue
-new messages for a later turn or steer the running turn immediately. The setting
-applies to this client; already queued messages keep their place. Queued messages
-are saved on the server and can be edited or removed before they send.
-When Enter sends, `Cmd+Enter` on macOS or `Ctrl+Enter` on Windows and Linux uses
-the opposite action: it steers when your default is Queue and queues when your
-default is Steer.
-A slash command such as `/compact` or `/context` waits for the current turn to
-finish, because a command steered into a turn would replace the agent's task.
-Sending a queued command now moves it to the front of the queue. [Goal](#goals)
-commands are the exception: some can stop the current turn.
-If your **Send shortcut** requires `Cmd+Enter` or `Ctrl+Enter`, that shortcut uses
-your default follow-up behavior; add **Shift** to use the opposite action. This
-applies only to multiline messages when you choose the multiline send option.
+On web and desktop, choose **Settings → Chat → Follow-up behavior** to set your default action
+while a turn is running. **Queue** sends after the current turn finishes, and **Steer** sends into
+the running turn. **Interrupt and send** stops the agent's current work, including work it runs in
+the background, and sends your message now. A delayed interrupt is queued if the run or its attempt
+has changed. Queued messages are saved on the server and can be edited or removed before they send.
+
+**Stop** stays beside the send control during a run. When more than one delivery mode is available,
+use the chevron or search for **Delivery mode** in the command palette. The choice applies to this
+thread on this client. Pick your default to return to the setting. You can assign a shortcut to
+**Composer: Delivery Mode** in **Settings → Keybindings** on a server that supports it.
+
+Use the alternate shortcut to queue one message when the active mode is Steer or Interrupt and send,
+or to steer one message from Queue when the running turn can take it. **Mod** is **Cmd** on macOS
+and **Ctrl** on Windows and Linux.
+
+| Send shortcut preference        | Send with the active mode                      | Alternate for one message                                |
+| ------------------------------- | ---------------------------------------------- | -------------------------------------------------------- |
+| Enter                           | Enter                                          | Mod+Enter                                                |
+| Mod+Enter for multiline prompts | Enter on one line, Mod+Enter on multiple lines | Mod+Enter on one line, Mod+Shift+Enter on multiple lines |
+| Mod+Enter                       | Mod+Enter                                      | Mod+Shift+Enter                                          |
+
+A pending approval owns the send control. Approve, decline, or use the displayed feedback or
+redirect action. Delivery choices and the alternate shortcut return when the request clears.
+Standalone `/compact` and `/logout` run after the current turn. A fresh session or a Build/Plan
+change also needs its own turn. Other slash commands such as `/context` can use Interrupt and send
+when that option is available.
 
 Use `Cmd+Shift+Enter` on macOS or `Ctrl+Shift+Enter` on Windows and Linux to send
 the oldest queued message as a steer. This leaves the current draft intact and
@@ -97,12 +109,12 @@ Press `Option+Up` on macOS or `Alt+Up` on Windows and Linux with the cursor at t
 start of the composer to edit the most recently queued message. Change
 `thread.editQueuedMessage` to use another shortcut.
 
-Mobile has the same choice under **Settings → Chat**. While a turn is
-running the send button shows which action it will take. Long-press it to use the
-other action for a single message. From a hardware keyboard, `Cmd+Return`
-(`Ctrl+Return` on Android) uses the other action, or `Cmd+Shift+Return`
-(`Ctrl+Shift+Return`) when Return inserts a new line. The button only offers
-Steer when the running agent supports it.
+Mobile has the same three choices under **Settings → Chat**. While a turn is
+running the send button shows which action it will take. A long-press choice applies to that
+message, and the next mobile send follows the global setting. From a hardware keyboard,
+`Cmd+Return` (`Ctrl+Return` on Android) alternates when Return sends. When Return inserts a new
+line, `Cmd+Return` (`Ctrl+Return`) sends and adding Shift alternates. The menu offers **Steer now**
+when the running turn can take the draft as steering input.
 
 ## Queue messages offline on mobile
 
@@ -266,12 +278,12 @@ cancellation. The transcript stays in your draft until you send the message to t
 
 ## Queued messages
 
-On web and desktop, the composer shows **Interrupt** while the agent is working and the draft is
-empty. Adding text or attachments replaces it with a send button that shows your
-[Follow-up behavior](#send-while-the-agent-is-working): a queue icon for Queue or a steer arrow for
-Steer. Click it or press your send shortcut to use that action. Hold `Cmd` on macOS or `Ctrl` on
-Windows and Linux to switch the button to the opposite action, then click, or use the opposite-action
-shortcut described above.
+On web and desktop, **Stop** stays visible beside the send button while the agent is working. The
+send button shows your active [Follow-up behavior](#send-while-the-agent-is-working) — a queue
+icon for Queue, a steer arrow for Steer, or a restart arrow for Interrupt and send — with a menu to
+switch the mode for this thread. Click it or press your send shortcut to use that action. Hold
+`Cmd` on macOS or `Ctrl` on Windows and Linux to switch the button for one message, then click, or
+use the alternate-action shortcut described above.
 
 On web and desktop, queued messages appear at the end of the thread as dashed messages that have
 not been sent yet. On mobile they appear above the composer. Each shows its text and any attached
@@ -327,6 +339,19 @@ once the provider reports usage.
 
 Claude instances can also compact idle threads for you. See
 [compact long conversations](./providers-claude.md#compact-long-conversations).
+
+## Inspect a thread's agent
+
+On web and desktop, choose **Agent** from the right panel's add menu or search for **Open agent
+panel** in the command palette. You can assign a shortcut in **Settings → Keybindings**. On mobile,
+choose **Open agent panel** from the thread header. The inspector opens beside the conversation on
+wide screens and in a sheet on narrower screens.
+
+**Session** shows the environment, provider account, model, and native session ID. **Context**
+shows the window and last compaction when the provider reports them. **Compact now** sends
+`/compact` to the current session and keeps your draft. **Stats** shows recorded totals and the
+last finished turn. Costs stay in their reported currencies, and T3 labels its own estimates.
+A total marked **At least** excludes finished turns whose costs are unknown.
 
 ## Active prompts
 

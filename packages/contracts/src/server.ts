@@ -273,6 +273,117 @@ export const ServerProviderUpdateState = Schema.Struct({
 });
 export type ServerProviderUpdateState = typeof ServerProviderUpdateState.Type;
 
+const ProviderSkillRoots = Schema.Union([
+  Schema.Array(TrimmedNonEmptyString),
+  Schema.Literals(["unknown", "agent-defined"]),
+]);
+
+const ProviderSkillsCapabilities = Schema.Struct({
+  // Folder names are relative to the project root or the provider's effective home.
+  projectRoots: Schema.optionalKey(ProviderSkillRoots),
+  personalRoots: Schema.optionalKey(ProviderSkillRoots),
+  extraRoots: Schema.optionalKey(
+    Schema.Union([
+      Schema.Array(
+        Schema.Struct({
+          mechanism: Schema.optionalKey(TrimmedNonEmptyString),
+          scope: Schema.optionalKey(
+            Schema.Literals(["session", "instance", "app-server", "configuration"]),
+          ),
+        }),
+      ),
+      Schema.Literals(["none", "unknown"]),
+    ]),
+  ),
+  nativeDisable: Schema.optionalKey(TrimmedNonEmptyString),
+  builtInRecognition: Schema.optionalKey(TrimmedNonEmptyString),
+  pluginRecognition: Schema.optionalKey(TrimmedNonEmptyString),
+  nameRules: Schema.optionalKey(TrimmedNonEmptyString),
+});
+
+/** Pre-session capabilities. Missing fields are unknown, including inside a present record. */
+export const ServerProviderCapabilities = Schema.Struct({
+  delivery: Schema.optionalKey(
+    Schema.Struct({
+      steer: Schema.optionalKey(Schema.Boolean),
+      // Restart with the new message in the replacement attempt.
+      restart: Schema.optionalKey(Schema.Boolean),
+      queue: Schema.optionalKey(Schema.Boolean),
+    }),
+  ),
+  context: Schema.optionalKey(
+    Schema.Struct({
+      usageReporting: Schema.optionalKey(
+        Schema.Literals(["live", "per-turn", "conditional", "none"]),
+      ),
+      manualCompaction: Schema.optionalKey(Schema.Boolean),
+      autoCompaction: Schema.optionalKey(
+        Schema.Struct({
+          mode: Schema.optionalKey(Schema.Literals(["native", "t3", "none"])),
+          scope: Schema.optionalKey(
+            Schema.Literals(["environment", "instance", "session", "turn"]),
+          ),
+        }),
+      ),
+    }),
+  ),
+  usage: Schema.optionalKey(
+    Schema.Struct({
+      // Billed per-turn counters, distinct from context occupancy and the Usage page's transcripts.
+      tokens: Schema.optionalKey(
+        Schema.Struct({
+          input: Schema.optionalKey(Schema.Boolean),
+          output: Schema.optionalKey(Schema.Boolean),
+          cacheRead: Schema.optionalKey(Schema.Boolean),
+          cacheWrite: Schema.optionalKey(Schema.Boolean),
+          reasoning: Schema.optionalKey(Schema.Boolean),
+        }),
+      ),
+      costSource: Schema.optionalKey(
+        Schema.Literals(["provider-reported", "model-priced", "none"]),
+      ),
+    }),
+  ),
+  instructions: Schema.optionalKey(
+    Schema.Struct({
+      channel: Schema.optionalKey(
+        Schema.Literals([
+          "system",
+          "developer",
+          "additional-context",
+          "prompt-prefix",
+          "prompt-suffix",
+        ]),
+      ),
+      userSections: Schema.optionalKey(Schema.Boolean),
+    }),
+  ),
+  contextFiles: Schema.optionalKey(
+    Schema.Struct({
+      names: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
+      reload: Schema.optionalKey(Schema.Literals(["live", "session", "none"])),
+    }),
+  ),
+  tools: Schema.optionalKey(
+    Schema.Struct({ introspection: Schema.optionalKey(Schema.Literals(["mcp", "all", "none"])) }),
+  ),
+  memory: Schema.optionalKey(
+    // Memory integration exposed through T3 for this provider.
+    Schema.Struct({ mode: Schema.optionalKey(Schema.Literals(["native", "t3", "none"])) }),
+  ),
+  durability: Schema.optionalKey(
+    Schema.Struct({
+      turnsSurviveRestart: Schema.optionalKey(Schema.Boolean),
+      // Reattach to the same in-flight turn; replaying history or starting a continuation is separate.
+      resumesInFlightTurns: Schema.optionalKey(Schema.Boolean),
+      pendingRequestsSurviveRestart: Schema.optionalKey(Schema.Boolean),
+    }),
+  ),
+  skills: Schema.optionalKey(ProviderSkillsCapabilities),
+  conversationRollback: Schema.optionalKey(Schema.Boolean),
+});
+export type ServerProviderCapabilities = typeof ServerProviderCapabilities.Type;
+
 export const ServerProvider = Schema.Struct({
   // Only instanceId is stable enough for provider routing.
   instanceId: ProviderInstanceId,
@@ -283,9 +394,10 @@ export const ServerProvider = Schema.Struct({
   iconUrl: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(2_048))),
   badgeLabel: Schema.optional(TrimmedNonEmptyString),
   continuation: Schema.optional(ServerProviderContinuation),
+  capabilities: Schema.optionalKey(ServerProviderCapabilities),
   showInteractionModeToggle: Schema.optional(Schema.Boolean),
-  reportsContextWindow: Schema.optional(Schema.Boolean),
   supportedRuntimeModes: Schema.optional(ForwardCompatibleArray(RuntimeMode)),
+  /** @deprecated Legacy client presentation. Use capabilities.conversationRollback for support. */
   supportsConversationRollback: Schema.optional(Schema.Boolean),
   supportsTextGeneration: Schema.optional(Schema.Boolean),
   setup: Schema.optional(
@@ -357,9 +469,11 @@ export const ServerProvider = Schema.Struct({
 });
 export type ServerProvider = typeof ServerProvider.Type;
 
-/** A provider without the lists that equal the ones its reader already holds. */
+/** A provider without the lists and capabilities its reader already holds. */
 export const ServerProviderDelta = ServerProvider.mapFields((fields) => ({
   ...fields,
+  // Absence keeps the reader's record. Null clears it.
+  capabilities: Schema.optionalKey(Schema.NullOr(ServerProviderCapabilities)),
   models: Schema.optionalKey(fields.models),
   // Declared again without the decoding default, which would read as a change to an empty list.
   slashCommands: Schema.optionalKey(Schema.Array(ServerProviderSlashCommand)),
@@ -370,7 +484,7 @@ export type ServerProviderDelta = typeof ServerProviderDelta.Type;
 const sameJson = (left: unknown, right: unknown) =>
   left === right || JSON.stringify(left) === JSON.stringify(right);
 
-/** Leaves each provider's models, slash commands, and skills out when `previous` has the same. */
+/** Leaves reusable provider fields out when `previous` already has the same value. */
 export function serverProviderDeltas(
   previous: ReadonlyArray<ServerProvider>,
   next: ReadonlyArray<ServerProvider>,
@@ -379,9 +493,10 @@ export function serverProviderDeltas(
   return next.map((provider) => {
     const base = held.get(provider.instanceId);
     if (base === undefined) return provider;
-    const { models, slashCommands, skills, ...rest } = provider;
+    const { models, slashCommands, skills, capabilities, ...rest } = provider;
     return {
       ...rest,
+      ...(sameJson(base.capabilities, capabilities) ? {} : { capabilities: capabilities ?? null }),
       ...(sameJson(base.models, models) ? {} : { models }),
       ...(sameJson(base.slashCommands, slashCommands) ? {} : { slashCommands }),
       ...(sameJson(base.skills, skills) ? {} : { skills }),
@@ -397,11 +512,16 @@ export function applyServerProviderDeltas(
   const held = new Map(previous.map((provider) => [provider.instanceId, provider]));
   return deltas.flatMap((delta) => {
     const base = held.get(delta.instanceId);
+    const { capabilities: deltaCapabilities, ...rest } = delta;
+    const capabilities =
+      deltaCapabilities === null ? undefined : (deltaCapabilities ?? base?.capabilities);
     const models = delta.models ?? base?.models;
     const slashCommands = delta.slashCommands ?? base?.slashCommands;
     const skills = delta.skills ?? base?.skills;
     // A list this reader never held cannot be rebuilt; drop the provider like an unreadable one.
-    return models && slashCommands && skills ? [{ ...delta, models, slashCommands, skills }] : [];
+    return models && slashCommands && skills
+      ? [{ ...rest, models, slashCommands, skills, ...(capabilities && { capabilities }) }]
+      : [];
   });
 }
 

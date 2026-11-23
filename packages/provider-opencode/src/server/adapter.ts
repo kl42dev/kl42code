@@ -75,6 +75,7 @@ import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
 import { providerMessageTextWithAttachmentPaths } from "@t3tools/provider-core/server/attachmentPrompt";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import { providerReportedTurnCost } from "@t3tools/provider-core/server/usage";
 import {
   ProviderAdapterDriverCreateError,
   type ProviderAdapterDriver,
@@ -209,6 +210,27 @@ const OpenCodeProviderCapabilitiesV2 = {
   },
 } satisfies OrchestrationV2ProviderCapabilities;
 
+// The driver selects v1 or v2 after probing; advertise the features both protocols deliver.
+export function getOpenCodeStaticCapabilities(settings: OpenCodeSettings | undefined) {
+  return ProviderAdapter.makeStaticProviderCapabilities(OpenCodeProviderCapabilitiesV2, {
+    context: { usageReporting: "per-turn", manualCompaction: true },
+    usage: {
+      tokens: { input: true, output: true, cacheRead: true, cacheWrite: true, reasoning: true },
+      costSource: "none",
+    },
+    instructions: { channel: "system" },
+    ...(settings?.serverUrl.trim() === ""
+      ? {}
+      : {
+          durability: {
+            resumesInFlightTurns: false,
+            pendingRequestsSurviveRestart:
+              OpenCodeProviderCapabilitiesV2.sessions.pendingRequestsSurviveRestart,
+          },
+        }),
+  });
+}
+
 type TerminalTurnStatus = Extract<
   OrchestrationV2ProviderTurn["status"],
   "completed" | "interrupted" | "failed" | "cancelled"
@@ -216,7 +238,7 @@ type TerminalTurnStatus = Extract<
 
 type OpenCodeStepUsage = Pick<
   Extract<OpenCodePart, { readonly type: "step-finish" }>,
-  "id" | "tokens"
+  "id" | "tokens" | "cost"
 >;
 
 interface OpenCodeTurnTokenUsageAccumulator {
@@ -229,6 +251,7 @@ interface OpenCodeTurnTokenUsageAccumulator {
   cacheCreationTokens: number;
   outputTokens: number;
   reasoningTokens: number;
+  costUsd: number | null;
   hasSubagents: boolean;
   complete: boolean;
   lastStep: OpenCodeStepUsage | null;
@@ -245,6 +268,7 @@ function makeOpenCodeTurnTokenUsageAccumulator(): OpenCodeTurnTokenUsageAccumula
     cacheCreationTokens: 0,
     outputTokens: 0,
     reasoningTokens: 0,
+    costUsd: 0,
     hasSubagents: false,
     complete: true,
     lastStep: null,
@@ -257,6 +281,9 @@ function accumulateOpenCodeStepUsage(
 ): void {
   if (accumulator.partIds.has(part.id)) return;
   accumulator.partIds.add(part.id);
+  const cost = providerReportedTurnCost(part.cost);
+  accumulator.costUsd =
+    accumulator.costUsd === null || cost === undefined ? null : accumulator.costUsd + cost.amount;
   accumulator.inputTokens += part.tokens.input + part.tokens.cache.read + part.tokens.cache.write;
   accumulator.cachedInputTokens += part.tokens.cache.read;
   accumulator.cacheCreationTokens += part.tokens.cache.write;
@@ -1270,14 +1297,21 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
           return ordinal;
         };
 
-        const emitProviderTurn = (
+        const emitProviderTurn = Effect.fn("OpenCodeAdapterV2.emitProviderTurn")((
           state: OpenCodeThreadState,
           turn: ActiveOpenCodeTurn,
           status: OrchestrationV2ProviderTurn["status"],
           completedAt: DateTime.Utc | null,
         ) => {
+          const hasAllSteps =
+            turn.usage.complete && turn.usage.unresolvedStepsByMessageId.size === 0;
+          const cost =
+            completedAt === null || turn.usage.partIds.size === 0 || !hasAllSteps
+              ? undefined
+              : providerReportedTurnCost(turn.usage.costUsd);
           const providerTurn: OrchestrationV2ProviderTurn = {
             ...turn.providerTurn,
+            ...(cost === undefined ? {} : { cost }),
             nativeTurnRef:
               turn.nativeUserMessageId === null
                 ? turn.providerTurn.nativeTurnRef
@@ -1297,9 +1331,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                       : {
                           usageScope: "main_agent" as const,
                           usageStatus:
-                            status === "completed" &&
-                            turn.usage.complete &&
-                            turn.usage.unresolvedStepsByMessageId.size === 0
+                            status === "completed" && hasAllSteps
                               ? ("complete" as const)
                               : ("partial" as const),
                           inputTokens: turn.usage.inputTokens,
@@ -1324,7 +1356,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             threadId: turn.threadId,
             providerTurn,
           });
-        };
+        });
 
         const emitTextPart = Effect.fnUntraced(function* (
           state: OpenCodeThreadState,
@@ -2749,7 +2781,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
               const steps =
                 usage.unresolvedStepsByMessageId.get(part.messageID) ??
                 new Map<string, OpenCodeStepUsage>();
-              steps.set(part.id, { id: part.id, tokens: part.tokens });
+              steps.set(part.id, { id: part.id, tokens: part.tokens, cost: part.cost });
               usage.unresolvedStepsByMessageId.set(part.messageID, steps);
             }
             return;

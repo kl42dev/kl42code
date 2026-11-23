@@ -45,6 +45,7 @@ export const DesktopConfig = Config.all({
   commitHashOverride: trimmedString("T3CODE_COMMIT_HASH"),
   desktopLanHostOverride: trimmedString("T3CODE_DESKTOP_LAN_HOST"),
   desktopHttpsEndpointUrls: commaSeparatedStrings("T3CODE_DESKTOP_HTTPS_ENDPOINTS"),
+  wsConnectUrl: trimmedString("T3CODE_WS_CONNECT_URL"),
   otlpTracesUrl: trimmedString("T3CODE_OTLP_TRACES_URL"),
   otlpMetricsUrl: trimmedString("T3CODE_OTLP_METRICS_URL"),
   otlpLogsUrl: trimmedString("T3CODE_OTLP_LOGS_URL"),

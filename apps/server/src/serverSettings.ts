@@ -32,6 +32,7 @@ import * as Cache from "effect/Cache";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
+import * as Config from "effect/Config";
 import * as Duration from "effect/Duration";
 import * as Equal from "effect/Equal";
 import * as Effect from "effect/Effect";
@@ -52,6 +53,8 @@ import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import { resolveSymlinkTarget } from "@t3tools/shared/symlink";
+import { normalizeWsConnectUrl } from "@t3tools/shared/relayUrl";
+import type { WsConnectClientConfig } from "@t3tools/contracts/wsConnectAuth";
 import * as ServerConfig from "./config.ts";
 import { type DeepPartial, deepMerge } from "@t3tools/shared/Struct";
 import { fromJsonStringPretty, fromLenientJson } from "@t3tools/shared/schemaJson";
@@ -476,6 +479,8 @@ export class ServerSettingsService extends Context.Service<
 
     readonly getSettings: Effect.Effect<ServerSettings, ServerSettingsError>;
 
+    readonly getWsConnectClientConfig: Effect.Effect<WsConnectClientConfig>;
+
     /** The precondition sees the same materialized, effective settings as getSettings. */
     readonly updateSettings: (
       patch: ServerSettingsPatch,
@@ -508,6 +513,22 @@ export class ServerSettingsService extends Context.Service<
     managedPolicy?: ManagedPolicySummary,
   ) => layerTest(overrides, managedPolicy);
 }
+
+const makeWsConnectClientConfig = Effect.fn("serverSettings.wsConnectClientConfig")(function* (
+  read: Effect.Effect<ServerSettings, ServerSettingsError>,
+) {
+  const env = yield* Config.option(Config.String("T3CODE_WS_CONNECT_URL")).pipe(
+    Effect.orElseSucceed(Option.none),
+  );
+  const runtimeDefault = normalizeWsConnectUrl(Option.getOrElse(env, () => ""));
+  return read.pipe(
+    Effect.map((settings) => normalizeWsConnectUrl(settings.wsConnectUrl ?? "")),
+    Effect.orElseSucceed(() => null),
+    Effect.map((configured): WsConnectClientConfig => ({
+      wsConnectUrl: configured ?? runtimeDefault,
+    })),
+  );
+});
 
 const makeTest = Effect.fn("serverSettings.makeTest")(function* (
   overrides: DeepPartial<ServerSettings> = {},
@@ -552,6 +573,7 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
     start: Effect.void,
     ready: Effect.void,
     getSettings,
+    getWsConnectClientConfig: yield* makeWsConnectClientConfig(getSettings),
     updateSettings: (patch, precondition) =>
       updateTestSettings((currentSettings) =>
         precondition && !precondition(currentSettings)
@@ -1674,6 +1696,9 @@ const make = Effect.gen(function* () {
     start,
     ready: Deferred.await(startedDeferred),
     getSettings: getMaterializedSettings,
+    getWsConnectClientConfig: yield* makeWsConnectClientConfig(
+      getSettingsFromCache.pipe(Effect.map(managed.applyLocks)),
+    ),
     updateSettings: (patch, precondition) =>
       updateAndPersistSettings(patch, (current) =>
         (precondition

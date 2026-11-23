@@ -22,7 +22,7 @@ import { useNativeColumnLayoutMetrics } from "../../native/native-layout-metrics
 import { deriveProjectGroupLabel } from "@t3tools/client-runtime/state/project-grouping";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
-import { hasCloudPublicConfig, hasWsConnectPublicConfig } from "../cloud/publicConfig";
+import { hasCloudPublicConfig, isWsConnectAvailable } from "../cloud/publicConfig";
 import { useAdaptiveWorkspaceLayout } from "../layout/adaptive-workspace-context";
 import { useSavedRemoteConnections } from "../../state/use-remote-environment-registry";
 import { SettingsRow } from "./components/SettingsRow";
@@ -60,7 +60,7 @@ function useSettingsListPlacement() {
   const selected = useNavigationState((state) => {
     const list = state.routes.findIndex((route) => route.name === "Settings");
     return list < 0
-      ? rememberedSettingsPage(currentWorkspaceSelections(), hasWsConnectPublicConfig())
+      ? rememberedSettingsPage(currentWorkspaceSelections(), isWsConnectAvailable())
       : (state.routes[list + 1]?.name ?? null);
   });
   return { sidebar, selected };
@@ -169,10 +169,9 @@ function environmentsRow(label: string, count: number): SettingsListRow {
   };
 }
 
-/** WS Connect appears only in builds configured for it; every checkout has a Library. */
 function accountServiceRows(wsConnectLabel: string, libraryLabel: string): SettingsListRow[] {
   return [
-    ...(hasWsConnectPublicConfig()
+    ...(isWsConnectAvailable()
       ? [
           {
             id: "SettingsWsConnect",

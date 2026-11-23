@@ -1,4 +1,4 @@
-import { assert, it, vi } from "@effect/vitest";
+import { assert, expect, it, vi } from "@effect/vitest";
 import {
   MessageId,
   NodeId,
@@ -25,6 +25,7 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderRuntimeRecovery from "./ProviderRuntimeRecoveryService.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { BUILT_IN_DRIVERS } from "../provider/builtInDrivers.ts";
 
 it.effect("expires orphaned runtime requests before command readiness", () => {
   const threadId = ThreadId.make("thread_recovery_requests");
@@ -802,9 +803,9 @@ it.effect.each([
   }).pipe(Effect.provide(layer));
 });
 
-it.effect(
-  "cancels the complete in-flight subtree and stops its persisted session without reopening it",
-  () => {
+it.effect.each(BUILT_IN_DRIVERS)(
+  "cancels the $driverKind in-flight subtree and stops its persisted session without reopening it",
+  (driver) => {
     const threadId = ThreadId.make("thread_recovery_cancel");
     const runId = RunId.make("run_recovery_cancel");
     const attemptId = RunAttemptId.make("attempt_recovery_cancel");
@@ -812,6 +813,7 @@ it.effect(
     const providerThreadId = ProviderThreadId.make("provider_thread_recovery_cancel");
     const providerTurnId = ProviderTurnId.make("provider_turn_recovery_cancel");
     const providerSessionId = ProviderSessionId.make("provider_session_recovery_cancel");
+    const instanceId = ProviderInstanceId.make(driver.driverKind);
     let committedInput: Parameters<EventSink.EventSinkV2["Service"]["commitCommand"]>[0] | null =
       null;
     const projection = {
@@ -820,8 +822,8 @@ it.effect(
       providerSessions: [
         {
           id: providerSessionId,
-          driver: ProviderDriverKind.make("codex"),
-          providerInstanceId: ProviderInstanceId.make("codex"),
+          driver: driver.driverKind,
+          providerInstanceId: instanceId,
           status: "ready",
           extensionStatuses: [{ key: "watch", text: "Watching" }],
         },
@@ -829,8 +831,8 @@ it.effect(
       providerThreads: [
         {
           id: providerThreadId,
-          driver: ProviderDriverKind.make("codex"),
-          providerInstanceId: ProviderInstanceId.make("codex"),
+          driver: driver.driverKind,
+          providerInstanceId: instanceId,
           status: "active",
         },
       ],
@@ -848,7 +850,7 @@ it.effect(
           status: "starting",
           activeAttemptId: attemptId,
           providerThreadId,
-          providerInstanceId: ProviderInstanceId.make("codex"),
+          providerInstanceId: instanceId,
         },
       ],
       attempts: [
@@ -943,12 +945,17 @@ it.effect(
       const messageEvent = events.find((event) => event.type === "message.updated");
       assert.isFalse(messageEvent?.type === "message.updated" && messageEvent.payload.streaming);
       const stoppedSession = events.find((event) => event.type === "provider-session.updated");
-      assert.deepEqual(
-        stoppedSession?.type === "provider-session.updated"
-          ? stoppedSession.payload.extensionStatuses
-          : undefined,
-        [],
-      );
+      const recoveredTurn = events.find((event) => event.type === "provider-turn.updated");
+      const durability = driver.getStaticCapabilities?.(driver.defaultConfig())?.durability;
+      assert(recoveredTurn?.type === "provider-turn.updated");
+      assert(stoppedSession?.type === "provider-session.updated");
+      expect
+        .soft(durability?.turnsSurviveRestart)
+        .toBe(recoveredTurn.payload.status !== "cancelled");
+      expect
+        .soft(durability?.resumesInFlightTurns)
+        .toBe(stoppedSession.payload.status !== "stopped");
+      assert.deepEqual(stoppedSession.payload.extensionStatuses, []);
       assert.deepEqual(
         events.flatMap((event) =>
           event.type === "turn-item.updated" && "streaming" in event.payload

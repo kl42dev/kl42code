@@ -14,7 +14,6 @@ import * as Layer from "effect/Layer";
 import { Atom } from "effect/reactivity";
 
 import { isGuestPage } from "../guestPage";
-import { resolveCloudPublicConfig } from "../cloud/publicConfig";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 
 import * as Runtime from "../lib/runtime";
@@ -24,9 +23,7 @@ import * as ConnectionPlatform from "./platform";
 const layerProvidedConnectionPlatform = ConnectionPlatform.layer.pipe(Layer.provide(Runtime.layer));
 const layerTeamHostPlatform = Layer.succeed(
   TeamHostPlatform,
-  teamHostPlatformFromAccount(resolveCloudPublicConfig(), appAtomRegistry, (input, init) =>
-    globalThis.fetch(input, init),
-  ),
+  teamHostPlatformFromAccount(appAtomRegistry, (input, init) => globalThis.fetch(input, init)),
 );
 
 const layerSnapshotLoader = Layer.mergeAll(

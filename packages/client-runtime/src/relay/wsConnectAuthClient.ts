@@ -13,7 +13,7 @@ import {
   WsConnectUserResponse,
   type WsConnectAccount,
 } from "@t3tools/contracts/wsConnectAuth";
-import { normalizeSecureRelayUrl } from "@t3tools/shared/relayUrl";
+import { normalizeWsConnectUrl } from "@t3tools/shared/relayUrl";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -65,7 +65,7 @@ function jsonResponse<A>(schema: Schema.Decoder<A>) {
 }
 
 export function createWsConnectAuthClient(origin: string, fetch: typeof globalThis.fetch) {
-  const baseUrl = normalizeSecureRelayUrl(origin);
+  const baseUrl = normalizeWsConnectUrl(origin);
   if (baseUrl === null) throw new WsConnectRequestError({ status: "invalidResponse" });
 
   function request<A>(

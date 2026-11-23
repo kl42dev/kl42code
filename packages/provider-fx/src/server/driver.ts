@@ -11,7 +11,11 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import type * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
-import { type FxAdapterV2DriverEnv, makeFxAdapterV2Driver } from "./adapter.ts";
+import {
+  fxStaticCapabilities,
+  type FxAdapterV2DriverEnv,
+  makeFxAdapterV2Driver,
+} from "./adapter.ts";
 import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
 import {
   buildInitialFxProviderSnapshot,
@@ -81,6 +85,7 @@ export const FxDriver: ProviderDriver<FxSettings, FxDriverEnv> = {
   },
   configSchema: FxSettings,
   defaultConfig: (): FxSettings => decodeFxSettings({}),
+  getStaticCapabilities: () => fxStaticCapabilities,
   create: Effect.fn("FxDriver.create")(function* ({
     instanceId,
     displayName,

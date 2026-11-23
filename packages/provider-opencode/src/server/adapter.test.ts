@@ -1,3 +1,4 @@
+import { observedTurnTokenFields } from "@t3tools/provider-testing/observedTurnTokenFields";
 // @effect-diagnostics-next-line nodeBuiltinImport:off - Exercise HTTP authentication with the real SDK.
 import * as NodeHttp from "node:http";
 import * as ChildProcess from "effect/process/ChildProcess";
@@ -54,6 +55,7 @@ import {
   openCodePermissionRules,
   makeOpenCodeProtocolLogger,
   makeOpenCodeAdapterV2,
+  getOpenCodeStaticCapabilities,
   OPENCODE_PROVIDER,
   reconcileOpenCodePromptAdmissionStatus,
 } from "./adapter.ts";
@@ -833,7 +835,7 @@ describe("OpenCodeAdapterV2", () => {
     }).pipe(Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer))),
   );
 
-  it.effect.each(["completed", "failed", "unavailable"] as const)(
+  it.effect.each(["completed", "failed", "unavailable", "reconnected", "unresolved"] as const)(
     "normalizes OpenCode step usage for %s turns",
     (ending) =>
       Effect.gen(function* () {
@@ -932,6 +934,17 @@ describe("OpenCodeAdapterV2", () => {
           );
           yield* Effect.promise(() => nativeEvents.push(step("old", "old-assistant")));
         }
+        if (ending === "reconnected") {
+          yield* Effect.promise(() =>
+            nativeEvents.push({ type: "server.connected", properties: {} }),
+          );
+          yield* Effect.promise(() =>
+            nativeEvents.push({ type: "server.connected", properties: {} }),
+          );
+        }
+        if (ending === "unresolved") {
+          yield* Effect.promise(() => nativeEvents.push(step("unowned", "unresolved-assistant")));
+        }
         if (ending === "failed") {
           yield* Effect.promise(() =>
             nativeEvents.push({
@@ -973,10 +986,35 @@ describe("OpenCodeAdapterV2", () => {
                 hasSubagents: false,
               },
         );
+        assert.deepEqual(
+          completed?.providerTurn.cost,
+          ending === "completed" || ending === "failed"
+            ? { amount: 0.02, currency: "USD", source: "providerReported" }
+            : undefined,
+        );
         // The thread's context window reads tokenUsage: the last step's context fill.
         if (ending === "completed") {
           assert.equal(completed?.providerTurn.tokenUsage?.usedTokens, 22);
           assert.equal(completed?.providerTurn.tokenUsage?.maxTokens, 200_000);
+          const capabilities = getOpenCodeStaticCapabilities(OPEN_CODE_TEST_SETTINGS);
+          assert.deepEqual(
+            capabilities.usage?.tokens,
+            observedTurnTokenFields(completed?.providerTurn.turnTokenUsage),
+          );
+          const reportsContextDuringTurn = events.some(
+            (event) =>
+              event.type === "provider_turn.updated" &&
+              event.providerTurn.completedAt === null &&
+              event.providerTurn.tokenUsage !== undefined,
+          );
+          assert.equal(
+            capabilities.context?.usageReporting,
+            reportsContextDuringTurn ? "live" : "per-turn",
+          );
+          assert.equal(
+            capabilities.tools?.introspection,
+            harness.runtime.mcpApps?.listTools ? "mcp" : "none",
+          );
         }
       }).pipe(Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer))),
   );
@@ -3576,6 +3614,10 @@ describe("OpenCodeAdapterV2", () => {
           auto: false,
         },
       ]);
+      assert.equal(
+        getOpenCodeStaticCapabilities(OPEN_CODE_TEST_SETTINGS).context?.manualCompaction,
+        summarizeCalls.length > 0,
+      );
       assert.equal(promptCalls, 0);
       assert.equal(
         events.filter(

@@ -73,6 +73,7 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as EffectWorker from "../EffectWorker.ts";
 import * as Orchestrator from "../Orchestrator.ts";
 import * as ProviderReplayHarness from "../testkit/ProviderReplayHarness.ts";
+import { observedTurnTokenFields } from "@t3tools/provider-testing/observedTurnTokenFields";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as ModelManifest from "../../provider/ModelManifest.ts";
@@ -1158,6 +1159,68 @@ function makeCodexReplayTurn(input: {
     startedAt: 1782622440,
     completedAt: terminal ? 1782622450 : null,
     durationMs: null,
+  };
+}
+
+function codexUsageUpdate(
+  threadId: string,
+  turnId: string,
+  requests: number,
+): CodexReplay.CodexAppServerReplayEntry {
+  const last = {
+    totalTokens: 15,
+    inputTokens: 10,
+    cachedInputTokens: 2,
+    outputTokens: 5,
+    reasoningOutputTokens: 1,
+  };
+  return {
+    type: "emit_inbound",
+    frame: {
+      method: "thread/tokenUsage/updated",
+      params: {
+        threadId,
+        turnId,
+        tokenUsage: {
+          total: {
+            totalTokens: last.totalTokens * requests,
+            inputTokens: last.inputTokens * requests,
+            cachedInputTokens: last.cachedInputTokens * requests,
+            outputTokens: last.outputTokens * requests,
+            reasoningOutputTokens: last.reasoningOutputTokens * requests,
+          },
+          last,
+          modelContextWindow: 200_000,
+        },
+      },
+    },
+  };
+}
+
+function codexSettingsUpdate(
+  threadId: string,
+  model: string,
+  serviceTier: string,
+): CodexReplay.CodexAppServerReplayEntry {
+  return {
+    type: "emit_inbound",
+    frame: {
+      method: "thread/settings/updated",
+      params: {
+        threadId,
+        threadSettings: {
+          model,
+          effort: "low",
+          serviceTier,
+          modelProvider: "openai",
+          cwd: "/workspace",
+          approvalPolicy: "never",
+          approvalsReviewer: "auto_review",
+          collaborationMode: { mode: "default", settings: { model } },
+          sandboxPolicy: { type: "dangerFullAccess" },
+        },
+      },
+    },
   };
 }
 
@@ -2381,11 +2444,17 @@ describe("CodexAdapterV2 post-settle continuation", () => {
   );
 
   it.effect.each([
-    { codex: "accepts", reply: { result: {} } },
-    { codex: "rejects", reply: { error: { code: -32601, message: "Method not found" } } },
+    { codex: "accepts", reply: { result: {} }, expectedSpeed: "fast" },
+    {
+      codex: "rejects",
+      reply: { error: { code: -32601, message: "Method not found" } },
+      expectedSpeed: "standard",
+    },
+    { codex: "reports another tier for", reply: { result: {} }, expectedSpeed: "ultrafast" },
+    { codex: "accepts after earlier work for", reply: { result: {} }, expectedSpeed: null },
   ] as const)(
     "a steer that changes the service tier still steers when Codex $codex the settings update",
-    ({ codex, reply }) =>
+    ({ codex, reply, expectedSpeed }) =>
       Effect.gen(function* () {
         const nativeThreadId = `steer-tier-thread-${codex}`;
         const nativeTurnId = `steer-tier-turn-${codex}`;
@@ -2394,6 +2463,9 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             scenario: `steer-service-tier-${codex}`,
             entries: [
               ...codexReplayPreamble({ nativeThreadId, nativeTurnId, prompt: "Work." }),
+              ...(expectedSpeed === null
+                ? [codexUsageUpdate(nativeThreadId, nativeTurnId, 1)]
+                : []),
               {
                 type: "expect_outbound",
                 label: "thread/settings/update",
@@ -2403,6 +2475,15 @@ describe("CodexAdapterV2 post-settle continuation", () => {
                   params: { threadId: nativeThreadId, serviceTier: "fast" },
                 },
               },
+              ...(expectedSpeed === "ultrafast"
+                ? [
+                    codexSettingsUpdate(
+                      nativeThreadId,
+                      CODEX_TEST_MODEL_SELECTION.model,
+                      "ultrafast",
+                    ),
+                  ]
+                : []),
               { type: "emit_inbound", frame: { id: 4, ...reply } },
               {
                 type: "expect_outbound",
@@ -2418,6 +2499,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
                 },
               },
               { type: "emit_inbound", frame: { id: 5, result: { turnId: nativeTurnId } } },
+              codexUsageUpdate(nativeThreadId, nativeTurnId, codex === "accepts" ? 1 : 2),
               {
                 type: "emit_inbound",
                 frame: {
@@ -2462,6 +2544,25 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         });
         yield* harness.firstTerminal;
         assert.equal(harness.terminalEvents()[0]?.status, "completed");
+        const billed = harness.events.findLast(
+          (event) =>
+            event.type === "provider_turn.updated" && event.providerTurn.status === "completed",
+        );
+        assert.strictEqual(
+          billed?.type === "provider_turn.updated" ? billed.usageSpeed : undefined,
+          expectedSpeed,
+        );
+        const request = {
+          uncachedInputTokens: 8,
+          cachedInputTokens: 2,
+          cacheCreationTokens: 0,
+          outputTokens: 5,
+          reasoningTokens: 1,
+        };
+        assert.deepEqual(
+          billed?.type === "provider_turn.updated" ? billed.requestTokenUsage : undefined,
+          codex === "accepts" ? [request] : expectedSpeed === null ? [request, request] : undefined,
+        );
       }).pipe(
         Effect.scoped,
         Effect.provide(
@@ -3584,6 +3685,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         totalTokens: 15,
         inputTokens: 10,
         cachedInputTokens: 2,
+        cacheWriteInputTokens: 1,
         outputTokens: 5,
         reasoningOutputTokens: 1,
       };
@@ -3687,6 +3789,10 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         assert.equal(contextReport.providerTurn.providerThreadId, harness.providerThread.id);
         assert.equal(contextReport.providerTurn.tokenUsage?.usedTokens, 15);
         assert.equal(contextReport.providerTurn.tokenUsage?.maxTokens, 200_000);
+        assert.equal(
+          CodexAdapterV2.codexStaticCapabilities.context?.usageReporting,
+          contextReport.providerTurn.completedAt === null ? "live" : "per-turn",
+        );
       }
       const completed = harness.events.find(
         (event) =>
@@ -3700,9 +3806,14 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           hasSubagents: false,
           inputTokens: 10,
           cachedInputTokens: 2,
+          cacheCreationTokens: 1,
           outputTokens: 5,
           reasoningTokens: 1,
         });
+        assert.deepEqual(
+          CodexAdapterV2.codexStaticCapabilities.usage?.tokens,
+          observedTurnTokenFields(completed.providerTurn.turnTokenUsage),
+        );
       }
       assert.isEmpty(assistantMessages(harness.events));
     }).pipe(
@@ -4602,6 +4713,10 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         ],
       });
       const harness = yield* makeCodexReplayHarness(transcript);
+      assert.equal(
+        CodexAdapterV2.codexStaticCapabilities.context?.manualCompaction,
+        harness.runtime.compactThread !== undefined,
+      );
       assert.isDefined(harness.runtime.compactThread);
       yield* harness.runtime.compactThread!(
         makeCodexTestTurnInput({
@@ -9483,6 +9598,10 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           }),
         );
         const mcpApps = harness.runtime.mcpApps;
+        assert.equal(
+          CodexAdapterV2.codexStaticCapabilities.tools?.introspection,
+          mcpApps?.listTools ? "mcp" : "none",
+        );
         assert.ok(mcpApps, "Codex runtime should expose MCP apps");
 
         const result = yield* mcpApps.readResource({
@@ -10686,34 +10805,20 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             },
           },
         };
-        const initialSettings: CodexReplay.CodexAppServerReplayEntry = {
-          type: "emit_inbound",
-          frame: {
-            method: "thread/settings/updated",
-            params: {
-              threadId: RESUME_CHILD_THREAD,
-              threadSettings: {
-                model: "gpt-6-astra",
-                effort: "low",
-                serviceTier: "ultrafast",
-                modelProvider: "openai",
-                cwd: "/workspace",
-                approvalPolicy: "never",
-                approvalsReviewer: "auto_review",
-                collaborationMode: { mode: "default", settings: { model: "gpt-6-astra" } },
-                sandboxPolicy: { type: "dangerFullAccess" },
-              },
-            },
-          },
-        };
         const harness = yield* makeCodexReplayHarness(
           {
             ...resumeSubagentTranscript,
-            entries: resumeSubagentTranscript.entries.flatMap((entry) =>
-              entry.type === "emit_inbound" && entry.label === "turn/completed/root"
-                ? [entry, initialSettings, notification]
-                : [entry],
-            ),
+            entries: resumeSubagentTranscript.entries.flatMap((entry) => {
+              if (entry.type !== "emit_inbound") return [entry];
+              if (entry.label === `turn/completed/${RESUME_CHILD_TURN_1}`) {
+                return [
+                  codexSettingsUpdate(RESUME_CHILD_THREAD, "gpt-6-astra", "ultrafast"),
+                  codexUsageUpdate(RESUME_CHILD_THREAD, RESUME_CHILD_TURN_1, 1),
+                  entry,
+                ];
+              }
+              return entry.label === "turn/completed/root" ? [entry, notification] : [entry];
+            }),
           },
           (event) =>
             event.type === "subagent.updated" && event.subagent.model === model
@@ -10744,6 +10849,16 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           { id: "reasoningEffort", value: "low" },
           { id: "serviceTier", value: "ultrafast" },
         ]);
+        const billed = harness.events.find(
+          (event) =>
+            event.type === "provider_turn.updated" &&
+            event.providerTurn.nativeTurnRef?.nativeId === RESUME_CHILD_TURN_1 &&
+            event.providerTurn.status === "completed",
+        );
+        assert.strictEqual(
+          billed?.type === "provider_turn.updated" ? billed.usageSpeed : undefined,
+          "ultrafast",
+        );
       }).pipe(
         Effect.provide(
           Layer.mergeAll(

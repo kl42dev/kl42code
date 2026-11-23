@@ -3,6 +3,10 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./observedTurnTokenFields": {
+      "types": "./src/observedTurnTokenFields.ts",
+      "import": "./src/observedTurnTokenFields.ts"
+    },
     "./fakeCli": {
       "types": "./src/fakeCli.ts",
       "import": "./src/fakeCli.ts"

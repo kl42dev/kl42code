@@ -269,7 +269,7 @@ beforeEach(() => {
   state.thread.latestRun = null;
   state.projection = null;
   state.serverConfig = {
-    providers: [{ instanceId: "codex", driver: "codex", enabled: true }],
+    providers: [{ instanceId: "codex", driver: "codex", enabled: true, models: [] }],
     environment: { capabilities: {} },
   } as unknown as ServerConfig;
   state.pendingRequests = {
@@ -295,10 +295,12 @@ describe("mobile task permissions", () => {
     const composer = useThreadComposerState(NO_SIDE_CHATS);
     const requests = useSelectedThreadRequests();
     const approval = { ...state.pendingRequests.approvals[0]!, supportsFeedback: true };
-    const messageId = await composer.onSendMessage(undefined, async (text) =>
-      (await sendApprovalFeedback(approval, text, requests.onRespondToApproval))
-        ? "responded"
-        : false,
+    const messageId = await composer.onSendMessage(
+      { mode: "auto", activeRunTarget: null, approvalIds: [approval.requestId] },
+      async (text) =>
+        (await sendApprovalFeedback(approval, text, requests.onRespondToApproval))
+          ? "responded"
+          : false,
     );
     expect(messageId).toBeNull();
     expect(state.approve).toHaveBeenCalledWith({
@@ -312,6 +314,16 @@ describe("mobile task permissions", () => {
     });
     expect(state.enqueue).not.toHaveBeenCalled();
     expect(state.clearDraft).toHaveBeenCalledOnce();
+  });
+
+  it("keeps the submitted Queue intent when the active run ends before enqueue", async () => {
+    state.grantedEnvironments.add("secondary");
+    const composer = useThreadComposerState(NO_SIDE_CHATS);
+    expect(
+      await composer.onSendMessage({ mode: "queue", activeRunTarget: null, approvalIds: [] }),
+    ).toBe("message");
+    expect(state.enqueue).toHaveBeenCalledWith(expect.objectContaining({ dispatchMode: "queue" }));
+    expect(state.approve).not.toHaveBeenCalled();
   });
 
   it("preserves a draft changed during an approval reply and never sends it to the parent", async () => {

@@ -4,6 +4,7 @@ import * as Layer from "effect/Layer";
 import * as Socket from "effect/socket/Socket";
 
 import { layerRemoteHttpClient } from "@t3tools/client-runtime/rpc";
+import { wsConnectOriginAtom } from "@t3tools/client-runtime/relay";
 import * as RelayTracing from "@t3tools/shared/relayTracing";
 import * as PrimaryEnvironmentHttpClient from "../environments/primary/httpClient";
 import * as PrimaryEnvironmentHttpLayer from "../environments/primary/httpLayer";
@@ -11,16 +12,18 @@ import * as PrimaryEnvironmentHttpLayer from "../environments/primary/httpLayer"
 import * as Dpop from "../cloud/dpop";
 import * as ManagedRelayLayer from "../cloud/managedRelayLayer";
 import {
+  isWsConnectAvailable,
   relayTelemetryEnabled,
   resolveCloudPublicConfig,
   resolveRelayTracingConfig,
 } from "../cloud/publicConfig";
 import * as ClientTracer from "../observability/clientTracer";
+import { appAtomRegistry } from "../rpc/atomRegistry";
 
 const layerHttpClient = layerRemoteHttpClient((input, init) => globalThis.fetch(input, init));
 const cloudConfig = resolveCloudPublicConfig();
-const layerManagedRelay = cloudConfig.wsConnect?.url
-  ? ManagedRelayLayer.layer(cloudConfig.wsConnect.url, "registry-only")
+const layerManagedRelay = isWsConnectAvailable()
+  ? ManagedRelayLayer.layerRegistryOnly(() => appAtomRegistry.get(wsConnectOriginAtom))
   : ManagedRelayLayer.layer(cloudConfig.relayUrl ?? "http://relay.invalid");
 const layerRelayTracing = RelayTracing.layer(
   resolveRelayTracingConfig(),

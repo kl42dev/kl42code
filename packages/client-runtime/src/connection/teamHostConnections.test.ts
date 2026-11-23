@@ -95,6 +95,7 @@ const makeHarness = Effect.fn("TestTeamHosts.make")(function* (options?: {
 }) {
   const account = newAccount("account-a");
   const accountChanges = yield* SubscriptionRef.make<TeamHostAccountSession | null>(account);
+  const originChanges = yield* SubscriptionRef.make<string | null>(ISSUER);
   const releases = yield* Queue.unbounded<PreparedConnection>();
   const keyRead = yield* Queue.unbounded<void>();
   const opened: Array<PreparedConnection> = [];
@@ -151,7 +152,8 @@ const makeHarness = Effect.fn("TestTeamHosts.make")(function* (options?: {
       Layer.mergeAll(
         FetchHttpClient.layer,
         Layer.succeed(TeamHostPlatform, {
-          origin: ISSUER,
+          currentOrigin: () => SubscriptionRef.getUnsafe(originChanges),
+          originChanges: SubscriptionRef.changes(originChanges),
           currentSession: () => SubscriptionRef.getUnsafe(accountChanges),
           sessionChanges: SubscriptionRef.changes(accountChanges),
           fetch,
@@ -220,6 +222,7 @@ const makeHarness = Effect.fn("TestTeamHosts.make")(function* (options?: {
   return {
     service,
     setAccount,
+    setOrigin: (origin: string | null) => SubscriptionRef.set(originChanges, origin),
     releases,
     keyRead,
     opened,
@@ -554,17 +557,19 @@ describe("team host connections", () => {
       }),
   );
 
-  it.effect(
-    "drops a late exchange and directory response on same-account session replacement",
-    () =>
+  it.effect.each(["session", "origin"] as const)(
+    "drops a late exchange and directory response on %s replacement",
+    (change) =>
       Effect.gen(function* () {
         const exchangeStarted = yield* Deferred.make<void>();
         const finishExchange = yield* Deferred.make<void>();
         const listingStarted = yield* Deferred.make<void>();
         const finishListing = yield* Deferred.make<void>();
+        const issuers: string[] = [];
         let lists = 0;
         const harness = yield* makeHarness({
-          list: Effect.fn("TestTeamHosts.delayedList")(function* () {
+          list: Effect.fn("TestTeamHosts.delayedList")(function* ({ issuer }) {
+            issuers.push(issuer);
             if (++lists === 2) {
               yield* Deferred.succeed(listingStarted, undefined);
               yield* Deferred.await(finishListing).pipe(Effect.uninterruptible);
@@ -586,13 +591,18 @@ describe("team host connections", () => {
         yield* Deferred.await(exchangeStarted);
         const oldList = yield* harness.service.list.pipe(Effect.result, Effect.forkChild);
         yield* Deferred.await(listingStarted);
-        yield* harness.setAccount(newAccount("account-a"));
-        yield* waitForState(connection, (state) => state.closed);
+        if (change === "origin") yield* harness.setOrigin(SECOND_ORIGIN);
+        else yield* harness.setAccount(newAccount("account-a"));
+        const afterSwitch = yield* harness.service.directory.pipe(Stream.runHead);
         yield* Deferred.succeed(finishExchange, undefined);
         yield* Deferred.succeed(finishListing, undefined);
+        expect(afterSwitch).toEqual(Option.some([]));
+        yield* waitForState(connection, (state) => state.closed);
         expect((yield* Fiber.join(oldList))._tag).toBe("Failure");
         expect(harness.tickets).toEqual([]);
         expect(yield* harness.service.directory.pipe(Stream.runHead)).toEqual(Option.some([]));
+        yield* harness.service.list;
+        expect(issuers).toEqual([ISSUER, ISSUER, change === "origin" ? SECOND_ORIGIN : ISSUER]);
       }),
   );
 });

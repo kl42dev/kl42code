@@ -1,7 +1,7 @@
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import {
-  ClientSettingsSchema,
   type ClientSettingsPatch,
+  DEFAULT_CLIENT_SETTINGS,
   type EnvironmentId,
   globalIdleCompaction,
   idleCompactionPatch,
@@ -44,7 +44,7 @@ interface ScopedSettingsEnvironment {
 }
 
 const SERVER_KEYS = new Set<string>(Object.keys(ServerSettings.fields));
-const CLIENT_KEYS = new Set<string>(Object.keys(ClientSettingsSchema.fields));
+const CLIENT_KEYS = new Set<string>(Object.keys(DEFAULT_CLIENT_SETTINGS));
 const PROJECT_SCOPED_KEYS = new Set<string>(PROJECT_SCOPED_SERVER_SETTING_KEYS);
 
 export function isProjectScopedSettingKey(key: string): key is ProjectScopedServerSettingKey {

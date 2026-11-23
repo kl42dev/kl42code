@@ -23,6 +23,7 @@ const SETTINGS_SEARCH_TERMS = {
     "tailscale",
   ],
   SettingsWsConnect: [
+    msg("relay address", { $context: "settings search keyword" }),
     msg("sign in", { $context: "settings search keyword" }),
     msg("sign out", { $context: "settings search keyword" }),
     msg("password", { $context: "settings search keyword" }),
@@ -142,6 +143,8 @@ const SETTINGS_SEARCH_TERMS = {
     msg("follow-ups", { $context: "settings search keyword" }),
     msg("queue", { $context: "settings search keyword" }),
     msg("steer", { $context: "settings search keyword" }),
+    msg("interrupt", { $context: "settings search keyword" }),
+    msg("restart", { $context: "settings search keyword" }),
     msg("while the agent is running", { $context: "settings search keyword" }),
   ],
   SettingsArchive: [

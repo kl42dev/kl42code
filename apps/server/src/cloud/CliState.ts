@@ -73,22 +73,27 @@ export const dropRevokedCloudLink = Effect.gen(function* () {
   return true;
 });
 
-export const clearPersistedCloudLink = Effect.gen(function* () {
+const removeCloudSecrets = Effect.fn("cloud.cli_state.clear_link")(function* (
+  names: ReadonlyArray<string>,
+) {
   const secrets = yield* ServerSecretStore.ServerSecretStore;
-  yield* Effect.all(
-    [
-      secrets.remove(CLOUD_CLI_DESIRED_LINK_SECRET),
-      secrets.remove(CLOUD_LINKED_USER_ID),
-      secrets.remove(RELAY_URL_SECRET),
-      secrets.remove(RELAY_ISSUER_SECRET),
-      secrets.remove(RELAY_ENVIRONMENT_CREDENTIAL_SECRET),
-      secrets.remove(CLOUD_MINT_PUBLIC_KEY),
-      secrets.remove(CLOUD_ENDPOINT_RUNTIME_CONFIG),
-      secrets.remove(CLOUD_ENDPOINT_CONFIRMED_ORIGIN),
-      secrets.remove(PUBLISH_AGENT_ACTIVITY_SECRET),
-      secrets.remove(HOLD_WEBHOOKS_WHILE_OFFLINE_SECRET),
-      secrets.remove(CLOUD_LINK_REVOKED),
-    ],
-    { concurrency: "unbounded" },
-  );
+  yield* Effect.forEach(names, secrets.remove, { concurrency: 16, discard: true });
 });
+
+export const clearPersistedCloudLink = removeCloudSecrets([
+  CLOUD_CLI_DESIRED_LINK_SECRET,
+  CLOUD_LINKED_USER_ID,
+  RELAY_URL_SECRET,
+  RELAY_ISSUER_SECRET,
+  RELAY_ENVIRONMENT_CREDENTIAL_SECRET,
+  CLOUD_MINT_PUBLIC_KEY,
+  CLOUD_ENDPOINT_RUNTIME_CONFIG,
+  CLOUD_ENDPOINT_CONFIRMED_ORIGIN,
+  PUBLISH_AGENT_ACTIVITY_SECRET,
+  HOLD_WEBHOOKS_WHILE_OFFLINE_SECRET,
+  CLOUD_LINK_REVOKED,
+]);
+
+// A clone also drops account authorization, replay markers, and tunnel fallback state.
+export const clearClonedCloudLink = (names: ReadonlyArray<string>) =>
+  removeCloudSecrets(names.filter((name) => name.toLowerCase().startsWith("cloud-")));

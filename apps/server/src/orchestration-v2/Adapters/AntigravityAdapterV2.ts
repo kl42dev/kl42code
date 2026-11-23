@@ -52,11 +52,13 @@ import { isAntigravitySignInRequiredError } from "../../provider/antigravityAuth
 import {
   AcpProviderCapabilitiesV2,
   makeAcpAdapterV2,
+  makeAcpStaticProviderCapabilities,
   type AcpAdapterV2Flavor,
   type AcpAdapterV2RuntimeInput,
 } from "@t3tools/provider-acp/server/adapter";
 
 const ANTIGRAVITY_PROVIDER = ProviderDriverKind.make("antigravity");
+const ANTIGRAVITY_REPORTS_PER_TURN_USAGE = true;
 
 const AntigravityProviderCapabilitiesV2 = {
   ...AcpProviderCapabilitiesV2,
@@ -65,15 +67,34 @@ const AntigravityProviderCapabilitiesV2 = {
     supportsModelSwitchInSession: true,
     supportsRuntimeModeSwitchInSession: true,
   },
-  tools: {
-    ...AcpProviderCapabilitiesV2.tools,
-    supportsMcpTools: true,
-  },
   subagents: {
     ...AcpProviderCapabilitiesV2.subagents,
     supportsSubagents: true,
   },
 } satisfies OrchestrationV2ProviderCapabilities;
+
+export const antigravityStaticCapabilities = makeAcpStaticProviderCapabilities(
+  AntigravityProviderCapabilitiesV2,
+  {
+    // Native steering and manual compaction are negotiated when agy opens an ACP session.
+    delivery: {
+      restart: AntigravityProviderCapabilitiesV2.turns.supportsSteeringByInterruptRestart,
+      queue: AntigravityProviderCapabilitiesV2.turns.supportsQueuedMessages,
+    },
+    reportsPerTurnPromptUsage: ANTIGRAVITY_REPORTS_PER_TURN_USAGE,
+    skills: {
+      projectRoots: [".agents/skills", ".agent/skills", ".gemini/skills"],
+      personalRoots: ["~/.gemini/config/skills", "~/.gemini/antigravity-cli/skills"],
+      extraRoots: [
+        { mechanism: "skills.json entries[].path", scope: "configuration" },
+        { mechanism: "GEMINI_HOME", scope: "instance" },
+      ],
+      nativeDisable: "skills.json exclude or include_only",
+      pluginRecognition: "reported as user scope without a prefix",
+      nameRules: "flat frontmatter name, one level per root",
+    },
+  },
+);
 
 /** Thread variables reach the driver here; `makeAntigravityAcpRuntime` never reads them. */
 export type AntigravityAdapterV2RuntimeInput = Omit<
@@ -292,7 +313,7 @@ export function makeAntigravityAcpAdapterFlavor(
     checksVersionAtHandshake: true,
     // Antigravity can leave a prompt open without updates; long tools and approvals pause this.
     promptInactivityTimeout: "15 minutes",
-    reportsPerTurnPromptUsage: true,
+    reportsPerTurnPromptUsage: ANTIGRAVITY_REPORTS_PER_TURN_USAGE,
     geminiPromptUsage: true,
     ...(profileDirectory === undefined
       ? {}

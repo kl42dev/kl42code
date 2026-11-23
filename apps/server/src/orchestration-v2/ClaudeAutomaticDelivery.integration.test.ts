@@ -1,6 +1,7 @@
 import type { SDKMessage, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { assert, it } from "@effect/vitest";
 import {
   ClaudeSettings,
@@ -47,6 +48,16 @@ import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
+
+const ClaudeTestNodeServicesLayer = Layer.mergeAll(
+  Layer.effect(
+    HostProcess.HomeDirectory,
+    FileSystem.FileSystem.use((fileSystem) =>
+      fileSystem.makeTempDirectoryScoped({ prefix: "t3-claude-test-home-" }),
+    ).pipe(Effect.orDie),
+  ),
+  Layer.succeed(HostProcess.Environment, {}),
+).pipe(Layer.provideMerge(NodeServices.layer));
 
 const sessionId = "automatic-delivery-session";
 const settings = Schema.decodeSync(ClaudeSettings)({});
@@ -186,6 +197,7 @@ it.effect.each(deliveries)(
           forkSession: () => Effect.die("unused"),
           subagentLaunchToolUseId: () => Effect.succeed(null),
           subagentModel: () => Effect.succeed(null),
+          resolveSettings: () => Promise.resolve({ effective: {}, provenance: {}, sources: [] }),
           assertComplete: Effect.void,
         },
       });
@@ -486,7 +498,7 @@ it.effect.each(deliveries)(
         Layer.mergeAll(
           IdAllocator.layer,
           McpProviderSessions.layer,
-          NodeServices.layer,
+          ClaudeTestNodeServicesLayer,
           NodeCrypto.layer,
         ),
       ),
@@ -535,6 +547,7 @@ it.effect("applies an effort change to the running Claude query without waiting 
         forkSession: () => Effect.die("unused"),
         subagentLaunchToolUseId: () => Effect.succeed(null),
         subagentModel: () => Effect.succeed(null),
+        resolveSettings: () => Promise.resolve({ effective: {}, provenance: {}, sources: [] }),
         assertComplete: Effect.void,
       },
     });
@@ -603,7 +616,7 @@ it.effect("applies an effort change to the running Claude query without waiting 
       Layer.mergeAll(
         IdAllocator.layer,
         McpProviderSessions.layer,
-        NodeServices.layer,
+        ClaudeTestNodeServicesLayer,
         NodeCrypto.layer,
       ),
     ),
@@ -654,6 +667,7 @@ const renamedClaudeSessionTitles = (options: { readonly renameDuringStartup: boo
         forkSession: () => Effect.die("unused"),
         subagentLaunchToolUseId: () => Effect.succeed(null),
         subagentModel: () => Effect.succeed(null),
+        resolveSettings: () => Promise.resolve({ effective: {}, provenance: {}, sources: [] }),
         assertComplete: Effect.void,
       },
     });
@@ -738,7 +752,7 @@ const renamedClaudeSessionTitles = (options: { readonly renameDuringStartup: boo
       Layer.mergeAll(
         IdAllocator.layer,
         McpProviderSessions.layer,
-        NodeServices.layer,
+        ClaudeTestNodeServicesLayer,
         NodeCrypto.layer,
       ),
     ),
@@ -883,6 +897,7 @@ it.effect("offers a continuation for a later wake after a queued continuation is
             forkSession: () => Effect.die("unused"),
             subagentLaunchToolUseId: () => Effect.succeed(null),
             subagentModel: () => Effect.succeed(null),
+            resolveSettings: () => Promise.resolve({ effective: {}, provenance: {}, sources: [] }),
             assertComplete: Effect.void,
           },
         }).pipe(Effect.provideContext(services));
@@ -1037,7 +1052,7 @@ it.effect("offers a continuation for a later wake after a queued continuation is
       Layer.mergeAll(
         IdAllocator.layer,
         McpProviderSessions.layer,
-        NodeServices.layer,
+        ClaudeTestNodeServicesLayer,
         NodeCrypto.layer,
       ),
     ),
@@ -1090,6 +1105,7 @@ it.effect.each([
         forkSession: () => Effect.die("unused"),
         subagentLaunchToolUseId: () => Effect.succeed(null),
         subagentModel: () => Effect.succeed(null),
+        resolveSettings: () => Promise.resolve({ effective: {}, provenance: {}, sources: [] }),
         assertComplete: Effect.void,
       },
     });
@@ -1344,7 +1360,7 @@ it.effect.each([
       Layer.mergeAll(
         IdAllocator.layer,
         McpProviderSessions.layer,
-        NodeServices.layer,
+        ClaudeTestNodeServicesLayer,
         NodeCrypto.layer,
       ),
     ),

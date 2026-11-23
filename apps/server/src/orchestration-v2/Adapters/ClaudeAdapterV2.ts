@@ -263,6 +263,7 @@ import {
 import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
 import { providerMessageTextWithAttachmentPaths } from "@t3tools/provider-core/server/attachmentPrompt";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import { providerReportedTurnCost } from "@t3tools/provider-core/server/usage";
 import {
   ProviderAdapterDriverCreateError,
   type ProviderAdapterDriverCreateInput,
@@ -672,6 +673,39 @@ export const ClaudeProviderCapabilitiesV2 = {
   },
 } satisfies OrchestrationV2ProviderCapabilities;
 
+export const claudeStaticCapabilities = ProviderAdapter.makeStaticProviderCapabilities(
+  ClaudeProviderCapabilitiesV2,
+  {
+    context: {
+      usageReporting: "live",
+      manualCompaction: true,
+      autoCompaction: { mode: "native", scope: "instance" },
+    },
+    usage: {
+      tokens: { input: true, output: true, cacheRead: true, cacheWrite: true, reasoning: true },
+      costSource: "none",
+    },
+    instructions: { channel: "system" },
+    // Claude Code memory documentation names CLAUDE.md as the harness default.
+    contextFiles: { names: ["CLAUDE.md"] },
+    tools: { introspection: "mcp" },
+    skills: {
+      projectRoots: [".claude/skills"],
+      personalRoots: ["~/.claude/skills"],
+      extraRoots: [
+        { mechanism: "SDK plugins", scope: "session" },
+        { mechanism: "--plugin-dir", scope: "session" },
+        { mechanism: "--add-dir", scope: "session" },
+        { mechanism: "CLAUDE_CODE_PLUGIN_DIRS", scope: "session" },
+      ],
+      nativeDisable: "skillOverrides for non-plugin skills",
+      builtInRecognition: "advertised as slash commands only",
+      pluginRecognition: "plugin:name",
+      nameRules: "folder name, one level per root, plugin:name for plugin skills",
+    },
+  },
+);
+
 const CLAUDE_CODE_PRESET_TOOLS = {
   type: "preset",
   preset: "claude_code",
@@ -907,6 +941,7 @@ export interface ClaudeAgentSdkQueryRunnerShape {
   readonly subagentModel: (
     input: ClaudeAgentSdkSubagentLookupInput,
   ) => Effect.Effect<string | null, ClaudeAgentSdkQueryRunnerError>;
+  readonly resolveSettings?: typeof resolveClaudeSettings;
   readonly assertComplete: Effect.Effect<void, ClaudeAgentSdkQueryRunnerError>;
 }
 
@@ -5484,6 +5519,7 @@ interface ActiveClaudeTurnContext {
   nativeSessionTitle: string | null;
   // Steers end segments whose usage is excluded from the final result; bill them too, oldest first.
   readonly steeredSegmentUsage: Array<SDKResultMessage["usage"]>;
+  readonly steeredSegmentCostsUsd: Array<number | undefined>;
   // Set as finalization starts: a steer admitted later would stay pending
   // forever, so it fails and the orchestrator follows up instead.
   steersClosed: boolean;
@@ -5581,6 +5617,8 @@ interface ClaudeLiveQueryContext {
   handedOffSubagents: ReadonlySet<ActiveClaudeSubagent>;
   // The SDK's per-process model ledger at the last result; a new process starts at zero.
   modelLedger: ClaudeModelLedger | undefined;
+  cumulativeCostUsd: number | undefined;
+  costResetPending: boolean;
   // Per process, not per session: a relative temp dir follows the cwd this CLI
   // was launched in, and a later turn's cwd can differ.
   readonly taskOutputRoot: string | undefined;
@@ -6059,8 +6097,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
   const continuationRequests = adapterOptions.continuationRequests ?? {
     offer: () => Effect.void,
   };
+  const homeDirectory = yield* HostProcess.HomeDirectory;
   const homePath = yield* resolveClaudeHomePath(adapterOptions.settings, environment).pipe(
     Effect.provideService(Path.Path, path),
+    Effect.provideService(HostProcess.HomeDirectory, homeDirectory),
   );
   const hostEnvironment = yield* HostProcess.Environment;
   const hostPlatform = yield* HostProcess.Platform;
@@ -6075,6 +6115,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         Effect.succeed({} as typeof ClaudeBypassSettings.Type),
       ),
     );
+  const resolveSettings = queryRunner.resolveSettings ?? resolveClaudeSettings;
   const resolveBypassAvailability = Effect.fn("ClaudeAdapterV2.resolveBypassAvailability")(
     function* (cwd: string | null) {
       // resolveSettings does not initialize remote-cache eligibility in the SDK host.
@@ -6085,7 +6126,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         : {};
       const resolved = yield* Effect.tryPromise({
         try: () =>
-          resolveClaudeSettings({
+          resolveSettings({
             ...(cwd === null ? {} : { cwd }),
             settingSources: customHome ? ["project", "local"] : ["user", "project", "local"],
             serverManagedSettings: claudeSdkBypassSettings(remote),
@@ -6097,7 +6138,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         cwd,
         fileSystem,
         path,
-      });
+      }).pipe(Effect.provideService(HostProcess.HomeDirectory, homeDirectory));
       const launch = yield* decodeClaudeLaunchArgBypassSettings(launchArgSettings ?? {});
       const sources = [resolved.effective, home, remote, launch].map(claudeBypassAvailability);
       return {
@@ -6118,7 +6159,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
       if (Option.isSome(fromEnvironment)) return fromEnvironment.value;
       const resolved = yield* Effect.tryPromise({
         try: () =>
-          resolveClaudeSettings({
+          resolveSettings({
             ...(cwd === null ? {} : { cwd }),
             settingSources: customHome ? ["project", "local"] : ["user", "project", "local"],
           }),
@@ -6151,6 +6192,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           : yield* claudeLocalSettingsDirectory(cwd).pipe(
               Effect.provideService(FileSystem.FileSystem, fileSystem),
               Effect.provideService(Path.Path, path),
+              Effect.provideService(HostProcess.HomeDirectory, homeDirectory),
+              Effect.provideService(HostProcess.Platform, hostPlatform),
             );
       return [
         ...(cwd === null || localDirectory === null
@@ -6374,6 +6417,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         const queryContext = yield* Ref.make<ClaudeLiveQueryContext | null>(null);
         // Wake buffers replay result frames, so ledger growth is measured once on arrival.
         const resultLedgerUsage = new WeakMap<SDKMessage, ClaudeLedgerUsage>();
+        const resultCostsUsd = new WeakMap<SDKResultMessage, number>();
         const resultsReportingNewContextWindow = new WeakSet<SDKMessage>();
         // A worktree handoff changes the project settings even within one session.
         let bypassCache: { cwd: string | null; availability: ClaudeBypassAvailability } | null =
@@ -6741,6 +6785,35 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         const clearedNativeSessions = new Map<string, string>();
         const runtimeContext = yield* Effect.context<never>();
         const runPromise = Effect.runPromiseWith(runtimeContext);
+
+        const recordResultCost = (query: ClaudeLiveQueryContext, result: SDKResultMessage) => {
+          const origin = result.origin?.kind;
+          if (
+            origin === "peer" ||
+            typeof Reflect.get(result, "parent_tool_use_id") === "string" ||
+            (result.session_id !== query.nativeThreadId &&
+              result.session_id !== clearedNativeSessions.get(query.nativeThreadId))
+          ) {
+            return;
+          }
+          const current =
+            origin === undefined || origin === "human" || origin === "task-notification"
+              ? providerReportedTurnCost(result.total_cost_usd)?.amount
+              : undefined;
+          const previous = query.cumulativeCostUsd;
+          const cleared =
+            result.subtype === "success" &&
+            !result.is_error &&
+            current === 0 &&
+            (query.costResetPending || result.local_command === "clear");
+          query.costResetPending = false;
+          if (current === undefined || (!cleared && previous !== undefined && current < previous)) {
+            query.cumulativeCostUsd = undefined;
+            return;
+          }
+          query.cumulativeCostUsd = current;
+          if (!cleared && previous !== undefined) resultCostsUsd.set(result, current - previous);
+        };
 
         // Overlays state the adapter owns per native session onto persisted provider metadata.
         const withAdapterNativeMetadata = (
@@ -8337,7 +8410,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           const configured = environment.CLAUDE_CONFIG_DIR?.trim();
           const configDir = configured ? path.resolve(cwd, configured) : undefined;
           const projectsDir = path.join(
-            configDir ?? path.join(yield* HostProcess.HomeDirectory, ".claude"),
+            configDir ?? path.join(homeDirectory, ".claude"),
             "projects",
           );
           // Claude names the project folder after the resolved, possibly hashed, cwd; find the session instead.
@@ -9787,6 +9860,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             assistant.fallbackText = "";
           }
           context.steeredSegmentUsage.push(context.heldResult.usage);
+          context.steeredSegmentCostsUsd.push(resultCostsUsd.get(context.heldResult));
           context.steeredLedgerUsage = addClaudeLedgerUsage(
             context.steeredLedgerUsage,
             resultLedgerUsage.get(context.heldResult),
@@ -10103,6 +10177,15 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   failure: null,
                   threadDisposition,
                 };
+          const finalCost =
+            input.result === undefined ? undefined : resultCostsUsd.get(input.result);
+          const segmentCosts = input.context.steeredSegmentCostsUsd;
+          const cost =
+            finalCost !== undefined && segmentCosts.every((amount) => amount !== undefined)
+              ? providerReportedTurnCost(
+                  segmentCosts.reduce((sum, amount) => sum + amount, finalCost),
+                )
+              : undefined;
           yield* Effect.all(
             [
               emitProviderEvent({
@@ -10114,6 +10197,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     status: input.status,
                     completedAt: input.completedAt,
                   }),
+                  ...(cost === undefined ? {} : { cost }),
                   turnTokenUsage: normalizeClaudeTurnTokenUsage(
                     input.result,
                     input.context.subagentsByTaskId.size > 0 ||
@@ -12300,6 +12384,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     }).pipe(
                       Effect.provideService(FileSystem.FileSystem, fileSystem),
                       Effect.provideService(Path.Path, path),
+                      Effect.provideService(HostProcess.HomeDirectory, homeDirectory),
                     )
                   : undefined;
               const taskList =
@@ -12472,6 +12557,17 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           }
 
           if (message.type === "result") {
+            if (
+              context.promptUuid !== null &&
+              isClaudeResultForOtherTurn({
+                message,
+                promptUuid: context.promptUuid,
+                steerUuids: context.steerUuids,
+                promptEchoMode: liveQuery.promptEchoMode,
+              })
+            ) {
+              resultCostsUsd.delete(message);
+            }
             if (context === (yield* Ref.get(activeTurn))) {
               yield* announceMcpSignIns(liveQuery, context);
             }
@@ -12498,6 +12594,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 });
               }
               context.steeredSegmentUsage.push(message.usage);
+              context.steeredSegmentCostsUsd.push(resultCostsUsd.get(message));
               context.steeredLedgerUsage = addClaudeLedgerUsage(
                 context.steeredLedgerUsage,
                 resultLedgerUsage.get(message),
@@ -12548,6 +12645,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                       ).pipe(
                         Effect.provideService(FileSystem.FileSystem, fileSystem),
                         Effect.provideService(Path.Path, path),
+                        Effect.provideService(HostProcess.HomeDirectory, homeDirectory),
                       )).ANTHROPIC_BASE_URL ??
                       environment.ANTHROPIC_BASE_URL,
                   );
@@ -13487,7 +13585,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             cwd: turnInput.runtimePolicy.cwd,
             fileSystem,
             path,
-          });
+          }).pipe(Effect.provideService(HostProcess.HomeDirectory, homeDirectory));
           let launchArgSettings = reuseLaunchSettings
             ? existing.launchArgSettings
             : yield* readLaunchSettings;
@@ -13567,7 +13665,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 cwd: turnInput.runtimePolicy.cwd,
                 fileSystem,
                 path,
-              }),
+              }).pipe(Effect.provideService(HostProcess.HomeDirectory, homeDirectory)),
               resolveToolSearchOverride(turnInput.runtimePolicy.cwd, launchArgSettings),
             ],
             { concurrency: "unbounded" },
@@ -13762,6 +13860,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               ),
             ),
             modelLedger: new Map(),
+            cumulativeCostUsd: shouldResume ? undefined : 0,
+            costResetPending: false,
             taskOutputRoot: claudeTaskOutputRoot(environment, path, resolvedTurnCwd, hostPlatform),
             activePrompts,
           };
@@ -13817,7 +13917,12 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   ) {
                     context.permissionMode = message.permissionMode;
                   }
+                  if (message.type === "conversation_reset" && message.trigger === "clear") {
+                    context.costResetPending = true;
+                  }
                   if (message.type === "result") {
+                    // A buffered wake can settle after newer results; account for it once on arrival.
+                    recordResultCost(context, message);
                     const ledger = claudeModelLedger(message.modelUsage);
                     const growth = claudeLedgerDelta(context.modelLedger, ledger);
                     if (growth !== undefined) resultLedgerUsage.set(message, growth);
@@ -14079,6 +14184,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               compactionFailure: null,
               nativeSessionTitle: null,
               steeredSegmentUsage: [],
+              steeredSegmentCostsUsd: [],
               steersClosed: false,
               steeredLedgerUsage: { inputTokens: 0, outputTokens: 0 },
               rootModels: new Set(),
@@ -14732,7 +14838,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           const projectsDir = path.join(
             configuredDir.length > 0
               ? path.resolve(session.cwd, configuredDir)
-              : path.join(yield* HostProcess.HomeDirectory, ".claude"),
+              : path.join(homeDirectory, ".claude"),
             "projects",
           );
           // Any message in any transcript copy means Claude may still resume it.

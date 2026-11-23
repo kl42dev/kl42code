@@ -45,6 +45,7 @@ import * as Stream from "effect/Stream";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+import { MessageTurnUsage } from "@t3tools/provider-core/server/usage";
 import { providerMessageTextWithAttachmentPaths } from "@t3tools/provider-core/server/attachmentPrompt";
 import { mcpToolPresentation } from "@t3tools/provider-core/server/mcpToolPresentation";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
@@ -199,6 +200,26 @@ const PiProviderCapabilitiesV2 = {
     nativeRequestIds: "strong",
   },
 } satisfies OrchestrationV2ProviderCapabilities;
+
+export const piStaticCapabilities = ProviderAdapter.makeStaticProviderCapabilities(
+  PiProviderCapabilitiesV2,
+  {
+    context: { usageReporting: "live", manualCompaction: true, autoCompaction: { mode: "native" } },
+    usage: {
+      tokens: {
+        input: false,
+        output: false,
+        cacheRead: false,
+        cacheWrite: false,
+        reasoning: false,
+      },
+      costSource: "none",
+    },
+    instructions: { channel: "system" },
+    // Pi's context-files documentation names AGENTS.md as a harness default.
+    contextFiles: { names: ["AGENTS.md"] },
+  },
+);
 
 export interface PiAdapterV2Options {
   readonly instanceId: ProviderInstanceId;
@@ -380,6 +401,7 @@ interface ActivePiTurn {
   promptMayBeCommandOnly: boolean;
   latestCompactionAfterTokens: number | null;
   lastLiveUsedTokens: number | null;
+  readonly messageUsage: MessageTurnUsage;
   settleProbeGeneration: number;
   /** An extension may start compaction immediately after Pi emits agent_settled. */
   settleWhenIdle: boolean;
@@ -2082,6 +2104,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           ? yield* readTokenUsage(turn.latestCompactionAfterTokens, completedAt)
           : undefined;
         const failure = interrupted ? null : (turn.rejectedPromptFailure ?? turn.failure);
+        const status = interrupted ? "interrupted" : failure !== null ? "failed" : "completed";
         yield* emit({
           type: "provider_turn.updated",
           driver: PI_PROVIDER,
@@ -2094,9 +2117,10 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             ...(state.providerThread.nativeThreadRef === null
               ? {}
               : { nativeThreadRef: state.providerThread.nativeThreadRef }),
-            status: interrupted ? "interrupted" : failure !== null ? "failed" : "completed",
+            status,
             completedAt,
             ...(tokenUsage === undefined ? {} : { tokenUsage }),
+            ...turn.messageUsage.finish(status, false),
             ...(turn.reportedModel === undefined ? {} : { model: turn.reportedModel }),
           },
         });
@@ -2374,6 +2398,11 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             yield* completeOpenStreamItems(turn);
             const reportedProvider = recordString(message, "provider");
             const reportedModelId = recordString(message, "model");
+            const billedModel = recordString(message, "responseModel") ?? reportedModelId;
+            turn.messageUsage.add(
+              recordField(message, "usage"),
+              reportedProvider && billedModel ? `${reportedProvider}/${billedModel}` : undefined,
+            );
             if (reportedProvider && reportedModelId) {
               turn.reportedModel = `${reportedProvider}/${reportedModelId}`;
             }
@@ -3477,6 +3506,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                 compactCommand !== null || (payload?.message.trimStart().startsWith("/") ?? false),
               latestCompactionAfterTokens: null,
               lastLiveUsedTokens: null,
+              messageUsage: new MessageTurnUsage(),
               settleProbeGeneration: 0,
               settleWhenIdle: false,
               compactionCancelled: false,

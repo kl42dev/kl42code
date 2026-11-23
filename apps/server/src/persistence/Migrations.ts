@@ -114,6 +114,7 @@ import Migration0109 from "./Migrations/109_ThreadItemCounts.ts";
 import Migration0110 from "./Migrations/110_IssueTrackerAdditionalScopes.ts";
 import Migration0111 from "./Migrations/111_ProjectionProjectsTrackedFolders.ts";
 import Migration0112 from "./Migrations/112_TaskFolders.ts";
+import Migration0113 from "./Migrations/113_ThreadUsageTotals.ts";
 
 const migrationEntries = [
   [1, "OrchestrationEvents", Migration0001],
@@ -224,6 +225,7 @@ const migrationEntries = [
   [110, "IssueTrackerAdditionalScopes", Migration0110],
   [111, "ProjectionProjectsTrackedFolders", Migration0111],
   [112, "TaskFolders", Migration0112],
+  [113, "ThreadUsageTotals", Migration0113],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);
@@ -239,10 +241,10 @@ const makeMigrationLoader = (throughId?: number) =>
 
 const FIRST_V2_MIGRATION_ID = 55;
 
-export function skippedV2Migrations(
+export function skippedV2MigrationEntries(
   recorded: ReadonlyArray<{ readonly id: number; readonly name: string }>,
   throughId?: number,
-): string[] {
+) {
   const latestRecordedId = Math.max(0, ...recorded.map((row) => row.id));
   const recordedNames = new Map(recorded.map((row) => [row.id, row.name]));
   return migrationManifest.flatMap(([id, name]) => {
@@ -253,8 +255,17 @@ export function skippedV2Migrations(
     )
       return [];
     const recordedName = recordedNames.get(id);
-    return recordedName === name ? [] : [`${id}_${name} (recorded: ${recordedName ?? "nothing"})`];
+    return recordedName === name ? [] : [{ id, name, recordedName }];
   });
+}
+
+export function skippedV2Migrations(
+  recorded: ReadonlyArray<{ readonly id: number; readonly name: string }>,
+  throughId?: number,
+): string[] {
+  return skippedV2MigrationEntries(recorded, throughId).map(
+    ({ id, name, recordedName }) => `${id}_${name} (recorded: ${recordedName ?? "nothing"})`,
+  );
 }
 
 // Migrators skip ids up to the highest recorded; reject collisions that would skip V2 schema.
