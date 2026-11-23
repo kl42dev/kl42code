@@ -5,6 +5,7 @@ import {
   type WsConnectSessionController,
   wsConnectAccountAtom,
   wsConnectAddressAtom,
+  wsConnectInstallationAdminAtom,
   wsConnectOriginAtom,
   wsConnectSettingsCapabilitiesAtom,
   wsConnectSettingsSessionAtom,
@@ -51,6 +52,7 @@ function AccountSection() {
   const address = useAtomValue(wsConnectAddressAtom);
   const origin = useAtomValue(wsConnectOriginAtom);
   const state = useAtomValue(wsConnectAccountAtom);
+  const isInstallationAdmin = useAtomValue(wsConnectInstallationAdminAtom);
   const capabilities = useAtomValue(wsConnectSettingsCapabilitiesAtom);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Discover relay settings when this screen opens.
   useEffect(() => {
@@ -90,7 +92,7 @@ function AccountSection() {
             />
           </View>
         ) : null}
-        {capabilities.legacyWriteBlocked && state.account?.role === "admin" ? (
+        {capabilities.legacyWriteBlocked && isInstallationAdmin ? (
           <Text accessibilityLiveRegion="polite" className="text-sm">
             {gt("Use an invitation to add a member or help them reset their password.")}
           </Text>
@@ -225,6 +227,7 @@ function AccountPanel({
     !account && detachOutcome?.origin === origin ? detachOutcome.outcome : null;
   const invitations = capabilities?.accountAdminV2 === true;
   const settings = useAtomValue(wsConnectSettingsSessionAtom);
+  const isInstallationAdmin = useAtomValue(wsConnectInstallationAdminAtom);
   const deviceLabel = Platform.OS === "ios" ? gt("iOS app") : gt("Android app");
   return (
     <>
@@ -263,12 +266,12 @@ function AccountPanel({
               key={settings.key}
               settings={settings}
               userId={account.userId}
-              installationAdmin={account.role === "admin"}
+              installationAdmin={isInstallationAdmin}
               auditAvailable={capabilities.auditV1 === true}
             />
           ) : null}
           {origin.startsWith("https:") ? <TeamHostMemberPanel /> : null}
-          {account.role === "admin" ? (
+          {isInstallationAdmin ? (
             <>
               {invitations && settings ? (
                 <View key={settings.key} className="gap-4">

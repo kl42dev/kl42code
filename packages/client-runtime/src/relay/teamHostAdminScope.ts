@@ -1,29 +1,32 @@
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { Atom, type AtomRegistry } from "effect/reactivity";
 
 import { managedRelaySessionAtom, type ManagedRelaySession } from "./managedRelayState.ts";
-import { wsConnectAccountAtom } from "./wsConnectSession.ts";
+import { wsConnectAccountAtom, wsConnectInstallationAdminAtom } from "./wsConnectSession.ts";
 
 type WsConnectSession = Extract<ManagedRelaySession, { readonly kind: "ws-connect" }>;
-
-const teamHostAdminSessionAtom = Atom.make((get) => {
-  const session = get(managedRelaySessionAtom);
-  const { account } = get(wsConnectAccountAtom);
-  return session?.kind === "ws-connect" &&
-    account?.role === "admin" &&
-    session.accountId === account.userId
-    ? session
-    : null;
-});
 
 export const teamHostScopeSessionAtom = Atom.make((get) => {
   const session = get(managedRelaySessionAtom);
   const { account } = get(wsConnectAccountAtom);
-  return session?.kind === "ws-connect" && account && session.accountId === account.userId
-    ? { session, account }
-    : null;
-});
+  if (session?.kind !== "ws-connect" || session.accountId !== account?.userId) return null;
+  const previous = Option.getOrNull(get.self<WsConnectSession | null>());
+  // A verified role change updates registry permissions without replacing the Team Host credential.
+  if (
+    session.registryLifetime !== undefined &&
+    previous?.registryLifetime === session.registryLifetime &&
+    previous.readAccessToken === session.readAccessToken
+  ) {
+    return previous;
+  }
+  return session;
+}).pipe(Atom.keepAlive);
+
+const teamHostAdminSessionAtom = Atom.make((get) =>
+  get(wsConnectInstallationAdminAtom) ? get(teamHostScopeSessionAtom) : null,
+);
 
 export function readTeamHostAdminSession(registry: AtomRegistry.AtomRegistry) {
   return registry.get(teamHostAdminSessionAtom);
@@ -48,7 +51,7 @@ export function createTeamHostAdminScope(
   const assertCurrent = () => {
     const active = requireInstallationAdmin
       ? readTeamHostAdminSession(registry)
-      : (readTeamHostScopeSession(registry)?.session ?? null);
+      : readTeamHostScopeSession(registry);
     if (active !== session || !isCurrentHost()) {
       throw new TeamHostAdminScopeError({ reason: "scopeChanged" });
     }

@@ -41,6 +41,7 @@ interface WsConnectManagedRelaySession {
   readonly registryLifetime?: symbol;
   readonly readAccessToken: () => Effect.Effect<string | null>;
   readonly onUnauthorized: (token: string) => void;
+  readonly onInstallationAdminRefused?: () => Promise<void> | undefined;
 }
 
 export type ManagedRelaySession = HostedManagedRelaySession | WsConnectManagedRelaySession;

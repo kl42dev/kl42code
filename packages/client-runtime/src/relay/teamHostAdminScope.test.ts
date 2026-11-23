@@ -80,7 +80,7 @@ describe("team host admin scope", () => {
     const { registry, session, setAccount } = setup();
     setAccount("member");
     expect(readTeamHostAdminSession(registry)).toBeNull();
-    expect(readTeamHostScopeSession(registry)?.session).toBe(session);
+    expect(readTeamHostScopeSession(registry)).toBe(session);
     const scope = createTeamHostAdminScope(registry, session, () => true, {
       requireInstallationAdmin: false,
     });

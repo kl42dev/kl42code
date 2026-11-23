@@ -58,6 +58,7 @@ type AccountError =
 
 export interface WsConnectAccountState {
   readonly account: WsConnectAccount | null;
+  readonly installationAdminRefused: boolean;
   readonly users: ReadonlyArray<WsConnectAdminUser> | null;
   readonly pending: PendingAction | null;
   readonly error: AccountError | null;
@@ -82,6 +83,7 @@ export interface WsConnectSessionStorage {
 
 const emptyState: WsConnectAccountState = {
   account: null,
+  installationAdminRefused: false,
   users: null,
   pending: null,
   error: null,
@@ -94,6 +96,11 @@ const emptyState: WsConnectAccountState = {
 export const wsConnectAccountAtom = Atom.make(emptyState).pipe(
   Atom.keepAlive,
   Atom.withLabel("ws-connect:account"),
+);
+
+export const wsConnectInstallationAdminAtom = Atom.map(
+  wsConnectAccountAtom,
+  ({ account, installationAdminRefused }) => account?.role === "admin" && !installationAdminRefused,
 );
 
 export const wsConnectOriginAtom = Atom.make<string | null>(null).pipe(
@@ -362,7 +369,7 @@ export function createWsConnectSessionController({
     active = { token, expiresAtMillis, lifetime };
     canRestore = false;
     if (changedToken) rejectedDuringChange = false;
-    if (changedToken || previousAccount?.role !== account.role) {
+    if (changedToken) {
       const issued = revision;
       registry.set(managedRelaySessionAtom, {
         kind: "ws-connect",
@@ -384,10 +391,20 @@ export function createWsConnectSessionController({
           if (issued !== revision || active?.token !== rejected || rejected !== token) return;
           void rejectSession();
         },
+        onInstallationAdminRefused: () => {
+          if (issued !== revision || active?.token !== token || rejectedDuringChange) return;
+          return refreshAfterAccessChange({ installationAdminRefused: true });
+        },
       });
+    } else if (previousAccount?.role !== account.role) {
+      const session = registry.get(managedRelaySessionAtom);
+      if (session?.kind === "ws-connect") {
+        registry.set(managedRelaySessionAtom, { ...session, registryRole: account.role });
+      }
     }
     update({
       account,
+      installationAdminRefused: false,
       restoreStatus: null,
       ...(previousAccount === null ? { error: null } : {}),
       ...(account.role === "member" ? { users: null } : {}),
@@ -481,7 +498,7 @@ export function createWsConnectSessionController({
           active?.token === token &&
           !rejectedDuringChange;
         if (!token || !current()) return wsConnectSettingsStale;
-        if (admin && state().account?.role !== "admin")
+        if (admin && !registry.get(wsConnectInstallationAdminAtom))
           return wsConnectSettingsFailed("accessDenied");
         if (capabilities().value?.[capability] !== true) {
           return wsConnectSettingsFailed("featureUnavailable");
@@ -547,13 +564,13 @@ export function createWsConnectSessionController({
   ) => {
     const token = active?.token;
     const client = binding?.client;
-    if (!client || token === undefined || state().account?.role !== "admin")
+    if (!client || token === undefined || !registry.get(wsConnectInstallationAdminAtom))
       return Promise.resolve();
     return run(action, (current) =>
       operation(
         client,
         token,
-        () => current() && active?.token === token && state().account?.role === "admin",
+        () => current() && active?.token === token && registry.get(wsConnectInstallationAdminAtom),
       ),
     );
   };
@@ -619,8 +636,8 @@ export function createWsConnectSessionController({
     return request;
   }
 
-  function refreshAfterAccessChange() {
-    update({ notice: "accessChanged", users: null });
+  function refreshAfterAccessChange(refusal?: { readonly installationAdminRefused: true }) {
+    update({ notice: "accessChanged", users: null, ...refusal });
     return refreshSession();
   }
 

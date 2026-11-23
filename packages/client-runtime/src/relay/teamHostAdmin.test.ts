@@ -42,7 +42,11 @@ import {
   type TeamHostRelayAdmin,
   type TeamHostTrustedAdmin,
 } from "./teamHostAdmin.ts";
-import { wsConnectAccountAtom } from "./wsConnectSession.ts";
+import {
+  createWsConnectSessionController,
+  wsConnectAccountAtom,
+  wsConnectInstallationAdminAtom,
+} from "./wsConnectSession.ts";
 
 async function makeEd25519TestSigner() {
   const keyPair = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
@@ -101,6 +105,12 @@ function setup(challengeAccountId: string = user.userId) {
     accountId: user.userId,
     readAccessToken: () => Effect.succeed("relay-session"),
     onUnauthorized: vi.fn(),
+    onInstallationAdminRefused: async () => {
+      registry.set(wsConnectAccountAtom, {
+        ...registry.get(wsConnectAccountAtom),
+        installationAdminRefused: true,
+      });
+    },
   } as const;
   registry.set(managedRelaySessionAtom, session);
   registry.set(wsConnectAccountAtom, {
@@ -203,6 +213,33 @@ function setup(challengeAccountId: string = user.userId) {
     await controller.begin(origins.join("\n"), "viewer");
   }
   return { controller, registry, session, relay, host, startReview };
+}
+
+const verifiedAccount = {
+  userId: "de77443d-b1c9-49a7-80cd-60a18e01c351",
+  username: "alice",
+  role: "admin",
+} as const;
+const verifiedExpiry = "2030-01-01T00:10:00.000Z";
+
+async function signInFixture(registry: AtomRegistry.AtomRegistry) {
+  const fetch = vi.fn<typeof globalThis.fetch>();
+  const accountController = createWsConnectSessionController({
+    origin: enrollment.relayIssuer,
+    registry,
+    fetch,
+  });
+  fetch.mockResolvedValueOnce(
+    Response.json({
+      account: verifiedAccount,
+      expiresAt: verifiedExpiry,
+      accessToken: "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG",
+    }),
+  );
+  await accountController.signIn({ username: verifiedAccount.username, password: "fixture" });
+  const session = registry.get(managedRelaySessionAtom);
+  if (session?.kind !== "ws-connect") throw new Error("Fixture sign-in failed");
+  return { fetch, accountController, session };
 }
 
 describe("team host administration", () => {
@@ -2110,6 +2147,10 @@ describe("team host administration", () => {
     });
 
     // 3. 401 team_host_auth_invalid ends the session via onUnauthorized.
+    registry.set(wsConnectAccountAtom, {
+      ...registry.get(wsConnectAccountAtom),
+      installationAdminRefused: false,
+    });
     await controller.refresh();
     expect(controller.getSnapshot().installationHosts?.[0]?.revision).toBe(3);
     disableGlobal.mockRejectedValueOnce({ code: "team_host_auth_invalid" });
@@ -2155,6 +2196,10 @@ describe("team host administration", () => {
     expect(listRefusalController.getSnapshot().installationHostsDenied).toBe(true);
     expect(listRefusalController.getSnapshot().teams?.map((t) => t.id)).toEqual([teamA]);
 
+    listRefusalFixture.registry.set(wsConnectAccountAtom, {
+      ...listRefusalFixture.registry.get(wsConnectAccountAtom),
+      installationAdminRefused: false,
+    });
     listFn.mockRejectedValueOnce({ code: "team_host_internal" });
     await listRefusalController.refresh();
     expect(listRefusalController.getSnapshot().installationHosts).toBeNull();
@@ -2181,6 +2226,144 @@ describe("team host administration", () => {
     expect(listFn.mock.calls[1]?.[1]).toEqual({});
     expect(listRefusalController.getSnapshot().installationHostsNextCursor).toBeNull();
   });
+
+  it.each(["list", "disable"] as const)(
+    "clears installation authority on a %s refusal and verifies the account once",
+    async (route) => {
+      vi.useFakeTimers();
+      vi.setSystemTime(Date.parse("2030-01-01T00:00:00.000Z"));
+      const { registry, relay, host } = setup();
+      registry.set(managedRelaySessionAtom, null);
+      registry.set(wsConnectAccountAtom, { ...registry.get(wsConnectAccountAtom), account: null });
+      try {
+        const { fetch, accountController, session } = await signInFixture(registry);
+        const entered = Promise.withResolvers<void>();
+        const verification = Promise.withResolvers<Response>();
+        fetch.mockImplementationOnce(() => {
+          entered.resolve();
+          return verification.promise;
+        });
+        const alpha = {
+          id: teamId,
+          name: "Alpha",
+          archivedAt: null,
+          legacyDefault: true,
+          role: "admin",
+        } as const;
+        const beta = { ...alpha, id: "team-2", name: "Beta", legacyDefault: false };
+        const link = {
+          teamId: beta.id,
+          environmentId,
+          enrollmentId,
+          approvalId: "approval-beta",
+          profile: "viewer",
+          permissions: TEAM_HOST_PERMISSIONS.viewer,
+        } as const;
+        const hostPage = {
+          hosts: [
+            {
+              environmentId,
+              enrollmentId,
+              revision: active.revision,
+              status: active.status,
+              anchorTeam: { teamId, name: alpha.name, archived: false },
+              links: [],
+            },
+          ],
+          nextCursor: null,
+        };
+        const listInstallationHosts = vi.fn<
+          NonNullable<TeamHostRelayAdmin["listInstallationHosts"]>
+        >(async () => hostPage);
+        const listScopedEnrollments = vi.fn<
+          NonNullable<TeamHostRelayAdmin["listScopedEnrollments"]>
+        >(async (_headers, selectedTeamId) => ({ teamId: selectedTeamId, enrollments: [active] }));
+        const disableGlobal = vi.fn<NonNullable<TeamHostRelayAdmin["disableGlobal"]>>();
+        const controller = createTeamHostAdminController({
+          registry,
+          session,
+          host: () => host,
+          relay: {
+            ...relay,
+            capabilities: async () => ({ teamHostLinksV1: true }),
+            listMyTeams: async () => [alpha, beta],
+            listTeamDirectory: async (_headers, selectedTeamId) => ({
+              teamId: selectedTeamId,
+              hosts: [],
+              links: selectedTeamId === beta.id ? [link] : [],
+            }),
+            listScopedEnrollments,
+            listInstallationHosts,
+            disableGlobal,
+          },
+        });
+        const unsubscribe = controller.subscribe(() => {});
+        await controller.refresh();
+        await controller.selectTeam(beta.id);
+        expect(controller.getSnapshot().enrollments).toEqual([active]);
+        const refusal = { code: "team_host_admin_required" };
+        if (route === "list") {
+          listInstallationHosts.mockRejectedValueOnce(refusal);
+          listScopedEnrollments.mockRejectedValueOnce(refusal);
+        } else {
+          disableGlobal.mockRejectedValueOnce(refusal);
+        }
+        const action =
+          route === "list"
+            ? controller.refresh()
+            : controller.disable(enrollmentId, active.revision);
+        await Promise.race([entered.promise, action]);
+        expect(controller.getSnapshot()).toMatchObject({
+          isInstallationAdmin: false,
+          installationHosts: null,
+          installationHostsDenied: true,
+          enrollments: null,
+          selectedTeamId: beta.id,
+        });
+        expect(registry.get(wsConnectAccountAtom).account).toEqual(verifiedAccount);
+        expect(registry.get(wsConnectInstallationAdminAtom)).toBe(false);
+        verification.resolve(
+          route === "list"
+            ? Response.json({
+                account: { ...verifiedAccount, role: "member" },
+                expiresAt: verifiedExpiry,
+              })
+            : Response.json({ code: "internal_error" }, { status: 500 }),
+        );
+        await action;
+        expect(controller.getSnapshot().teamLinks).toEqual([link]);
+        expect(registry.get(wsConnectAccountAtom).account?.role).toBe(
+          route === "list" ? "member" : "admin",
+        );
+        expect(controller.getSnapshot()).toMatchObject(
+          route === "list"
+            ? { relayError: "permissionDenied" }
+            : { disableResult: { status: "permissionDenied" } },
+        );
+        await controller.refresh();
+        expect(controller.getSnapshot().isInstallationAdmin).toBe(false);
+        expect(listInstallationHosts).toHaveBeenCalledTimes(route === "list" ? 2 : 1);
+        expect(fetch.mock.calls.slice(1).map(([url]) => new URL(String(url)).pathname)).toEqual([
+          "/v1/ws-connect/auth/session",
+        ]);
+        fetch.mockResolvedValueOnce(
+          Response.json({ account: verifiedAccount, expiresAt: verifiedExpiry }),
+        );
+        await accountController.refreshSession();
+        await controller.refresh();
+        expect(controller.getSnapshot()).toMatchObject({
+          isInstallationAdmin: true,
+          installationHosts: hostPage.hosts,
+          installationHostsDenied: false,
+          selectedTeamId: beta.id,
+        });
+        unsubscribe();
+      } finally {
+        registry.dispose();
+        vi.useRealTimers();
+      }
+    },
+  );
 
   it("never calls GET /v1/ws-connect/admin/hosts for a non-installation administrator or an older relay", async () => {
     const teamB = "22222222-2222-4222-8222-222222222222";

@@ -12,6 +12,7 @@ import {
   createWsConnectSessionController,
   type WsConnectSessionStorage,
   wsConnectAccountAtom,
+  wsConnectInstallationAdminAtom,
   wsConnectOriginAtom,
   wsConnectSettingsCapabilitiesAtom,
   wsConnectSettingsSessionAtom,
@@ -857,6 +858,7 @@ describe("WS Connect upgraded settings", () => {
     const settings = registry.get(wsConnectSettingsSessionAtom)!;
     await settings.listUsers();
     expect(state()).toMatchObject({ account: admin, notice: "accessChanged" });
+    expect(registry.get(wsConnectInstallationAdminAtom)).toBe(true);
     expect(fetch.mock.calls.slice(2).map(([url]) => new URL(String(url)).pathname)).toEqual([
       "/v1/ws-connect/admin/users",
       "/v1/ws-connect/auth/session",
