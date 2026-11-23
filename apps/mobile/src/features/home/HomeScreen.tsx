@@ -593,7 +593,7 @@ function HomeThreadList(props: HomeScreenProps) {
         pane={sidebarSurface ? "sidebar" : "screen"}
         selected={scopedThreadKey(thread.environmentId, thread.id) === selectedThreadKey}
         fullSwipeWidth={fullSwipeWidth}
-        onNewThreadOnBranch={props.onNewThreadOnBranch}
+        onNewThreadOnBranch={isChatMode ? undefined : props.onNewThreadOnBranch}
         thread={thread}
         variant={item.item.variant}
         hasQueuedMessages={item.hasQueuedMessages}

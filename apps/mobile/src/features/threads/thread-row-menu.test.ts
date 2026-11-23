@@ -8,6 +8,7 @@ const leafIds = (items: readonly MenuAction[]): string[] =>
 
 const base = {
   nested: false,
+  canStartThreadOnBranch: true,
   thread: {
     branch: "feature",
     pinnedAt: null,
@@ -54,6 +55,11 @@ describe("buildThreadRowMenuActions", () => {
     expect(leafIds(header)).toEqual(
       leafIds(row).filter((id) => !["arrange", "move-up", "move-down"].includes(id)),
     );
+  });
+
+  it.each([false, true])("omits branch creation for Chat (nested=%s)", (nested) => {
+    const input = { ...base, nested, reorder: null, canStartThreadOnBranch: false };
+    expect(leafIds(buildThreadRowMenuActions(input))).not.toContain("new-thread-on-branch");
   });
 
   it("follows the thread's shelf: settled rows un-settle, snoozed rows wake", () => {

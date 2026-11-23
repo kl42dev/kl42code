@@ -440,7 +440,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
         const scopeKey = scopedProjectKey(thread.environmentId, thread.projectId);
         return (
           <ThreadListV2Row
-            onNewThreadOnBranch={props.onNewThreadOnBranch}
+            onNewThreadOnBranch={isChatMode ? undefined : props.onNewThreadOnBranch}
             thread={thread}
             variant={item.item.variant}
             hasQueuedMessages={item.hasQueuedMessages}

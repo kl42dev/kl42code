@@ -1,4 +1,6 @@
-import { startMobileThread } from "../home/useChatMode";
+import { getMobileSidebarMode, startMobileThread, useMobileSidebarMode } from "../home/useChatMode";
+import { useProject, useServerConfigs } from "../../state/entities";
+import { isScratchProject } from "@t3tools/client-runtime/state/projects";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { threadEnvironment } from "../../state/threads";
 import { useAtomValue } from "@effect/atom-react";
@@ -146,6 +148,14 @@ export function useThreadHeaderTitle(input: {
   );
   const [customSnoozeOpen, setCustomSnoozeOpen] = useState(false);
 
+  const [sidebarMode] = useMobileSidebarMode();
+  const project = useProject(
+    thread ? { environmentId: thread.environmentId, projectId: thread.projectId } : null,
+  );
+  const serverConfigs = useServerConfigs();
+  const scratch =
+    project !== null &&
+    isScratchProject(project, serverConfigs.get(project.environmentId)?.scratchWorkspaceRoot);
   const environmentId = thread?.environmentId;
   const has = (ids: ReadonlySet<EnvironmentThreadShell["environmentId"]>) =>
     environmentId !== undefined && ids.has(environmentId);
@@ -181,6 +191,7 @@ export function useThreadHeaderTitle(input: {
       ? buildThreadRowMenuActions(
           {
             nested: Platform.OS === "ios",
+            canStartThreadOnBranch: sidebarMode === "code" && !scratch,
             thread,
             variant,
             snoozed,
@@ -209,9 +220,10 @@ export function useThreadHeaderTitle(input: {
       displayedSnoozePresets: snoozePresets,
       snoozePresets: snoozePresetSettings,
       handlers: {
-        newThreadOnBranch: () =>
+        newThreadOnBranch: () => {
+          if (scratch || !thread.branch) return;
           startMobileThread({
-            mode: "code",
+            mode: getMobileSidebarMode(),
             openThreadRoute: (params) => selectDetail({ name: "Thread", params }),
             code: {
               requestId: uuidv4(),
@@ -220,8 +232,8 @@ export function useThreadHeaderTitle(input: {
               branch: thread.branch,
               worktreePath: thread.worktreePath,
             },
-          }),
-
+          });
+        },
         settle: () => void actions.settleThread(thread),
         unsettle: () => void actions.unsettleThread(thread),
         snooze: (snoozedUntil) => void actions.snoozeThread(thread, snoozedUntil),
