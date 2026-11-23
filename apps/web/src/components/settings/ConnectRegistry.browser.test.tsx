@@ -419,8 +419,8 @@ it.effect(
 
           // Switch to Alpha (admin): management buttons stay enabled, publisher names and unknown render.
           await picker.click();
-          await page.getByRole("option", { name: "Team: Alpha · Team admin" }).click();
-          await expect.element(picker).toHaveTextContent("Team: Alpha · Team admin");
+          await page.getByRole("option", { name: "Team: Alpha · Team administrator" }).click();
+          await expect.element(picker).toHaveTextContent("Team: Alpha · Team administrator");
 
           await screen.getByRole("button", { name: "Show revisions" }).click();
           await expect.element(screen.getByText(/Published by alice/)).toBeVisible();
@@ -501,7 +501,7 @@ it.effect("carries the chosen team into ProjectRegistry and disables member proj
         await expect.element(picker).toBeVisible();
 
         await picker.click();
-        await page.getByRole("option", { name: "Team: Alpha · Team admin" }).click();
+        await page.getByRole("option", { name: "Team: Alpha · Team administrator" }).click();
         await expect
           .element(screen.getByText("Connect registry project in team Alpha"))
           .toBeVisible();
@@ -697,7 +697,7 @@ it.effect(
           await expect.element(picker).toHaveTextContent("Private Library · Only you");
           await picker.click();
           const firstOption = page.getByRole("option", {
-            name: "Team: Alpha · ID 111111 · Team admin",
+            name: "Team: Alpha · ID 111111 · Team administrator",
           });
           await expect.element(firstOption).toBeVisible();
           expect(
@@ -706,7 +706,7 @@ it.effect(
           await expect
             .element(
               page.getByRole("option", {
-                name: "Team: Alpha · ID 111111 · ID 333333 · Team admin",
+                name: "Team: Alpha · ID 111111 · ID 333333 · Team administrator",
               }),
             )
             .toBeVisible();
@@ -750,7 +750,7 @@ it.effect(
           await userEvent.keyboard("{Enter}");
           await userEvent.keyboard("{ArrowDown}{Enter}");
 
-          await expect.element(picker).toHaveTextContent("Team: Alpha · Team admin");
+          await expect.element(picker).toHaveTextContent("Team: Alpha · Team administrator");
           await expect.element(nameInput).toHaveValue("");
           expect(document.activeElement).toBe(picker.element());
         });

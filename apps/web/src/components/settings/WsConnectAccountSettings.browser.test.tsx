@@ -82,7 +82,9 @@ it.each([
     }
     expect(counts, role.label).toEqual({ capabilities: 1, teams: 1 });
     if (role.account === "admin") {
-      const installationHosts = screen.getByRole("heading", { name: "Hosts in this installation" });
+      const installationHosts = screen.getByRole("heading", {
+        name: "Team servers in this installation",
+      });
       await screen.getByRole("button", { name: "Load team server settings" }).click();
       await expect.element(installationHosts).toBeVisible();
       await screen.getByRole("button", { name: "Load accounts" }).click();

@@ -197,7 +197,7 @@ describe("TeamHostAdminPanel", () => {
       "Alpha · ID 111111 · ID 333333",
     ]) {
       await expect
-        .element(screen.getByRole("button", { name: `${name} · Team admin` }))
+        .element(screen.getByRole("button", { name: `${name} · Team administrator` }))
         .toBeVisible();
     }
   });
@@ -251,12 +251,14 @@ describe("TeamHostAdminPanel", () => {
       screen.getByRole("button", { name: "Beta · ID 222222 · Member" }).query(),
     ).not.toBeNull();
     expect(
-      screen.getByRole("heading", { name: "Hosts linked to \u2068Beta\u2069 · ID 222222" }).query(),
+      screen
+        .getByRole("heading", { name: "Team servers linked to \u2068Beta\u2069 · ID 222222" })
+        .query(),
     ).not.toBeNull();
     await expect
       .element(
         screen.getByText(
-          "You are a member of \u2068Beta\u2069 · ID 222222. Only team administrators can link hosts or manage grants for this team.",
+          "You are a member of team \u2068Beta\u2069 · ID 222222. Only team administrators can link team servers or manage grants for this team.",
         ),
       )
       .toBeVisible();
@@ -406,7 +408,7 @@ describe("TeamHostAdminPanel", () => {
       const copyChallenge = screen.getByRole("button", { name: "Copy link challenge" });
       await userEvent.fill(proof, "fixture-value");
       await copyChallenge.click();
-      await expect.element(screen.getByRole("button", { name: "Challenge copied" })).toBeVisible();
+      await expect.element(screen.getByRole("button", { name: "Copied" })).toBeVisible();
       expect(clipboard).toHaveBeenCalledTimes(1);
       await screen.getByRole("button", { name: "Cancel pending link" }).click();
       setState({ pendingLink: null });
@@ -465,7 +467,7 @@ describe("TeamHostAdminPanel", () => {
     using clipboard = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue(undefined);
     const copyProof = screen.getByRole("button", { name: "Copy host approval proof" });
     await copyProof.click();
-    const copied = screen.getByRole("button", { name: "Proof copied" });
+    const copied = screen.getByRole("button", { name: "Copied" });
     await expect.element(copied).toBeVisible();
     expect(clipboard).toHaveBeenCalledTimes(1);
     setState({
@@ -518,7 +520,7 @@ describe("TeamHostAdminPanel", () => {
 
     expect(screen.container.textContent).not.toContain("Linked teams on this host");
     expect(screen.container.textContent).not.toContain("Approve an additional team");
-    expect(screen.container.textContent).not.toContain("Link an additional host");
+    expect(screen.container.textContent).not.toContain("Link a team server");
 
     const toggle = screen.getByRole("button", { name: "Additional team links" });
     await expect.element(toggle).toBeVisible();
@@ -577,7 +579,7 @@ describe("TeamHostAdminPanel", () => {
       { router: false },
     );
 
-    await expect.element(screen.getByText("Hosts in this installation")).toBeVisible();
+    await expect.element(screen.getByText("Team servers in this installation")).toBeVisible();
     expect(screen.container.textContent).toContain("Alpha");
     expect(screen.container.textContent).toContain("ID 111111");
     expect(screen.container.textContent).toContain("Archived");
@@ -592,7 +594,7 @@ describe("TeamHostAdminPanel", () => {
     await userEvent.click(disableButton);
     expect(controller.disable).toHaveBeenCalledExactlyOnceWith(enrollmentId, 2);
 
-    const loadMoreButton = screen.getByRole("button", { name: "Load more hosts" });
+    const loadMoreButton = screen.getByRole("button", { name: "Load more team servers" });
     await userEvent.click(loadMoreButton);
     expect(controller.loadMoreInstallationHosts).toHaveBeenCalledOnce();
 
@@ -649,12 +651,14 @@ describe("TeamHostAdminPanel", () => {
       .toHaveTextContent(
         "Could not disable Lab Host because you no longer have installation administrator access.",
       );
-    await expect.element(screen.getByText("Hosts in this installation")).not.toBeInTheDocument();
+    await expect
+      .element(screen.getByText("Team servers in this installation"))
+      .not.toBeInTheDocument();
     await expect
       .element(screen.getByRole("button", { name: "Disable relay access" }))
       .not.toBeInTheDocument();
 
-    // Non-installation team admin and older relay never render Hosts in this installation.
+    // Non-installation team admin and older relay never render Team servers in this installation.
     setState({
       isInstallationAdmin: false,
       installationHostsDenied: false,
@@ -671,12 +675,16 @@ describe("TeamHostAdminPanel", () => {
       ],
     });
     await expect.element(screen.getByRole("alert")).not.toBeInTheDocument();
-    await expect.element(screen.getByText("Hosts in this installation")).not.toBeInTheDocument();
+    await expect
+      .element(screen.getByText("Team servers in this installation"))
+      .not.toBeInTheDocument();
 
     setState({
       isInstallationAdmin: true,
       multiTeamSupported: false,
     });
-    await expect.element(screen.getByText("Hosts in this installation")).not.toBeInTheDocument();
+    await expect
+      .element(screen.getByText("Team servers in this installation"))
+      .not.toBeInTheDocument();
   });
 });

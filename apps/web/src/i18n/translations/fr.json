@@ -8410,24 +8410,6 @@
       "v": "v"
     }
   ],
-  "fbc49789609c233c": [
-    "Team: ",
-    {
-      "i": 1,
-      "k": "_gt_value_1",
-      "v": "v"
-    },
-    " · Team admin"
-  ],
-  "95bb0475f5977625": [
-    "Team: ",
-    {
-      "i": 1,
-      "k": "_gt_value_1",
-      "v": "v"
-    },
-    " · Member"
-  ],
   "f087baa03750c98c": [
     "You are a member of team",
     " ",
@@ -11768,9 +11750,7 @@
   "d50be0f5df8c49b2": "Charger les paramètres des serveurs d’équipe",
   "0439028a4af0c73b": "Actualiser les paramètres des serveurs d’équipe",
   "0f2c6108750737d6": "Choose a team",
-  "623c890d5cb3aeb7": "Team admin",
   "7c199cc23479c21d": "Membre",
-  "b6247681c0deb1b7": "You are a member of {team}. Only team administrators can link hosts or manage grants for this team.",
   "8a4036bebbc2856a": "Pour inscrire un environnement, connectez-vous avec les autorisations de gestion des accès et du relais.",
   "ec54027d36931e30": "Choisir un environnement",
   "22cf65996d4c8ff8": "Hide additional team links",
@@ -11798,9 +11778,7 @@
   "7247b02aae11e3ee": "Désactiver l’accès de l’équipe sur le relais ?",
   "93cace20ef3fa95f": "Dissocier cet hôte et mettre fin à ses sessions d’équipe ?",
   "cdb8bf78a05a698f": "Dissocier sur l’hôte",
-  "b25eefc6dd3ed68d": "Hosts linked to {team}",
   "b7e39f61d8184fdd": "Manage grants",
-  "243bf6dc6da6fa96": "No hosts are linked to {team} yet.",
   "fe603eb36847e33e": "Waiting for host administrator approval",
   "b95af354ab631aa3": "ID de l’inscription",
   "18770b96751e58e9": "Expiration de la demande",
@@ -11808,11 +11786,9 @@
   "31e97db24ec4dc65": "Cancel pending link",
   "af5cfb255d50dc44": "Review and approve this team on the connected host below, then complete the link on the relay.",
   "e58ec3b79263fadc": "Approval must happen on the host machine by a host administrator with access and relay management permissions. Copy this challenge to the host administrator, then paste the signed proof they return.",
-  "d81c2bdf94c25530": "Challenge copied",
   "c45a97053f345521": "Copy link challenge",
   "f94b4ceffd798427": "The challenge and proof expire at the time shown above and each work once. Closing the review clears them from the app.",
   "5dcfe0d16de361ae": "Host approval proof",
-  "a40df20e4b9ca63d": "Link an additional host to {team}",
   "82a573ce74c67905": "Host enrollment ID",
   "41e7125f2d44bf8f": "This host does not support additional team links. Update the host before starting a link.",
   "ce63abd87c9756d0": "This host is not connected here, so its support for additional teams cannot be checked in advance. If it runs an older version, it will not be able to approve this link until updated.",
@@ -11821,7 +11797,6 @@
   "c66ba60a563d2918": "Start link",
   "2921910ef04a7d8d": "Approve additional team on this host",
   "4c0a5452add7b885": "Approval ID",
-  "419505e922a25aec": "Proof copied",
   "364d13a60cd9b39d": "Copy host approval proof",
   "a8e3bb4ec2f6ff5e": "Clear proof",
   "ca53f93af8ca627d": "Approve access",
@@ -11845,11 +11820,8 @@
   "df2a801e78b534e6": "Could not disable {host} because you no longer have installation administrator access.",
   "022bf6b435f69e88": "Could not disable {host} because that enrollment is no longer present. The host list has been reloaded.",
   "797fcdd1c39d8367": "Could not disable {host}. Check the current status before trying again.",
-  "4adb883e76c09862": "Hosts in this installation",
-  "6cfdce54b9c375dc": "No hosts are currently enrolled in this installation.",
   "90585f4150afc7b3": "Archived",
   "a3e1a833f534b461": "Linked teams",
-  "bb83f2a96ae97380": "Load more hosts",
   "00c866a964b6e852": "Origines HTTPS approuvées",
   "b4b617e4349971a2": "Saisissez jusqu’à huit origines HTTPS, une par ligne dans l’ordre de connexion. Utilisez l’origine exacte sans barre oblique finale.",
   "ccb5753966ff6bbb": "Créer une demande d’inscription",
@@ -11871,7 +11843,6 @@
   "ae5f637984e53737": "Les opérateurs de confiance peuvent exécuter des agents avec les droits du compte qui fait tourner l’hôte T3.",
   "fa80e9264c6b385c": "Le compte ou la connexion à l’hôte a changé. Actualisez l’état et lancez une nouvelle vérification.",
   "6935c445999b6961": "Pour consulter l’état de l’hôte, une session connectée avec les droits de gestion des accès et du relais est requise.",
-  "92789a8f8ab10043": "This environment does not support the requested team host feature.",
   "a19ba4d7b1f56c58": "Saisissez des origines HTTPS canoniques et distinctes.",
   "413b8f9f4f68cf7e": "The relay rejected the request format or timed out reading it. Check your input and try again.",
   "915f2e527bcefda3": "The link challenge is invalid or does not match this host. Start a new challenge.",
@@ -11880,7 +11851,6 @@
   "3ae11a57a43b0ebf": "L’inscription ou l’autorisation a changé, ou la demande a expiré. Vérifiez l’état actuel.",
   "5c1bb1c1f6d90347": "That access level exceeds the host ceiling. Choose an allowed level and try again.",
   "7193c7237d8938cb": "The requested team, host, or account is no longer available.",
-  "6f43314b7d8130c7": "Le serveur a refusé l’action demandée pour l’hôte d’équipe.",
   "c1556b2549df31c9": "Impossible de confirmer la demande. Vérifiez l’état actuel avant de réessayer.",
   "944ea45e96ce3164": "Serveurs d’équipe",
   "47f2124e007d2c56": "Actualiser les serveurs d’équipe",
@@ -12458,8 +12428,6 @@
   "04f3a7fba387cfcb": "Loading relay address…",
   "96c125c7a793296f": "Checking which settings this relay supports…",
   "97a8e6ff33dc9b5c": "Retry checking settings",
-  "172975dda76e95da": "Remove the WS Connect relay address {previous}? This signs you out and disconnects Team Hosts.",
-  "62cc9435c8a4f549": "Change the WS Connect relay from {previous} to {next}? This signs you out and disconnects Team Hosts.",
   "b232816704c22aa2": "Relay address",
   "1074ad2e900732bc": "No relay address is configured.",
   "0f8ed89f2e7af4f4": "Using the build default.",
@@ -12472,7 +12440,6 @@
   "b4af3995d8a7bcd8": "Could not save the relay address.",
   "e7f35f60e6229cf5": "App de bureau",
   "e2f4caee1044a2e6": "Web browser",
-  "edf44df5be41e0a0": "Administrateur",
   "a656dc69a38a3639": "Se déconnecter",
   "07c1162f1cfdff2f": "Modifier le mot de passe",
   "60148fb7e501a384": "Mot de passe actuel",
@@ -12490,7 +12457,6 @@
   "f214756c84afea3c": "Utilisez entre 3 et 64 caractères parmi les lettres minuscules, les chiffres, les points, les tirets bas et les traits d’union. Commencez par une lettre ou un chiffre.",
   "a724448f11bfceab": "Les nouveaux mots de passe doivent contenir au moins 12 caractères et occuper au plus 256 octets en UTF-8.",
   "f1a0eb99300bd78e": "Le mot de passe actuel est incorrect.",
-  "f2b3a40e4b0075fa": "Un compte administrateur est requis.",
   "00c3a028b191e439": "Vérifiez les exigences relatives au nom d’utilisateur et au mot de passe.",
   "8116741dc4d7d3bb": "Ce nom d’utilisateur est déjà utilisé.",
   "3cddce110ea84cb9": "Ce compte est protégé.",
@@ -13531,5 +13497,30 @@
       "v": "v"
     },
     "."
-  ]
+  ],
+  "73d1759082fe9dd3": [
+    "Team: ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " · ",
+    {
+      "i": 2,
+      "k": "_gt_value_2",
+      "v": "v"
+    }
+  ],
+  "d3b452ea91b8bd2e": "You are a member of team {team}. Only team administrators can link team servers or manage grants for this team.",
+  "f22defec1ff19eb2": "Team servers linked to {team}",
+  "79002a25db566474": "No team servers are linked to {team} yet.",
+  "d927d6fb5b764746": "Link a team server to {team}",
+  "6582176c64a617e0": "Team servers in this installation",
+  "2c6afc189ecb0e8b": "No team servers are enrolled in this installation.",
+  "2e47640e089a0188": "Load more team servers",
+  "ec65578956b6d82d": "This environment does not support the requested team server feature.",
+  "f51b742400afbd01": "This team server action was denied.",
+  "859fd79e72442b32": "Remove the WS Connect relay address {previous}? This signs you out and disconnects you from team servers.",
+  "bb5c3edc38e79e8e": "Change the WS Connect relay from {previous} to {next}? This signs you out and disconnects you from team servers."
 }

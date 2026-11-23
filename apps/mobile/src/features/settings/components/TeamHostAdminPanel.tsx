@@ -183,7 +183,7 @@ export function TeamHostAdminPanel({
                 key={team.id}
                 size="compact"
                 tone={team.id === selectedTeamId ? "primary" : "secondary"}
-                label={`${formatWsConnectTeamLabel(labelFor(team.id))} · ${team.role === "admin" ? gt("Team admin") : gt("Member")}`}
+                label={`${formatWsConnectTeamLabel(labelFor(team.id))} · ${team.role === "admin" ? gt("Team administrator") : gt("Member")}`}
                 disabled={busy}
                 onPress={() => void controller.selectTeam(team.id)}
               />
@@ -195,7 +195,7 @@ export function TeamHostAdminPanel({
       {multiTeamSupported && activeTeam && !isTeamAdmin ? (
         <Text className="text-xs text-foreground-muted">
           {gt(
-            "You are a member of {team}. Only team administrators can link hosts or manage grants for this team.",
+            "You are a member of team {team}. Only team administrators can link team servers or manage grants for this team.",
             { team: formatWsConnectTeamLabel(labelFor(activeTeam.id)) },
           )}
         </Text>
@@ -573,7 +573,7 @@ function TeamAdminLinkSection({
   return (
     <View className="gap-3 rounded-xl border border-border-subtle p-3">
       <Text className="text-sm font-t3-semibold text-foreground">
-        {gt("Hosts linked to {team}", { team: teamLabel })}
+        {gt("Team servers linked to {team}", { team: teamLabel })}
       </Text>
       {teamLinks.length > 0 ? (
         teamLinks.map((link) => (
@@ -617,7 +617,7 @@ function TeamAdminLinkSection({
         ))
       ) : (
         <Text className="text-xs text-foreground-muted">
-          {gt("No hosts are linked to {team} yet.", { team: teamLabel })}
+          {gt("No team servers are linked to {team} yet.", { team: teamLabel })}
         </Text>
       )}
 
@@ -680,7 +680,7 @@ function TeamAdminLinkSection({
       ) : (
         <View className="gap-2 border-t border-border-subtle pt-3">
           <Text className="text-sm font-t3-semibold text-foreground">
-            {gt("Link an additional host to {team}", { team: teamLabel })}
+            {gt("Link a team server to {team}", { team: teamLabel })}
           </Text>
           <Text className="text-sm text-foreground">{gt("Host enrollment ID")}</Text>
           <AppTextInput
@@ -780,7 +780,7 @@ function PendingLinkHandoff({
         <Button
           size="compact"
           disabled={busy}
-          label={copiedChallenge ? gt("Challenge copied") : gt("Copy link challenge")}
+          label={copiedChallenge ? gt("Copied") : gt("Copy link challenge")}
           onPress={copyChallenge}
         />
         <Button
@@ -910,7 +910,7 @@ function HostLinkApprovalSection({
                 <Button
                   size="compact"
                   disabled={busy}
-                  label={copiedProof ? gt("Proof copied") : gt("Copy host approval proof")}
+                  label={copiedProof ? gt("Copied") : gt("Copy host approval proof")}
                   onPress={copyProof}
                 />
               ) : null}
@@ -1141,13 +1141,13 @@ function InstallationHostsSection({
   return (
     <View className="gap-3 rounded-xl border border-border-subtle p-3">
       <Text className="text-sm font-t3-semibold text-foreground">
-        {gt("Hosts in this installation")}
+        {gt("Team servers in this installation")}
       </Text>
       <AdminError reason={error} />
       {hosts !== null ? (
         hosts.length === 0 ? (
           <Text className="text-xs text-foreground-muted">
-            {gt("No hosts are currently enrolled in this installation.")}
+            {gt("No team servers are enrolled in this installation.")}
           </Text>
         ) : (
           hosts.map((item) => {
@@ -1218,7 +1218,7 @@ function InstallationHostsSection({
           <Button
             size="compact"
             disabled={busy}
-            label={gt("Load more hosts")}
+            label={gt("Load more team servers")}
             onPress={() => void controller.loadMoreInstallationHosts()}
           />
         </View>
@@ -1470,7 +1470,7 @@ function AdminError({ reason }: { readonly reason: TeamHostAdminErrorReason | nu
     hostAdminRequired: gt(
       "Host status requires a connected session with access and relay management permissions.",
     ),
-    unsupportedHost: gt("This environment does not support the requested team host feature."),
+    unsupportedHost: gt("This environment does not support the requested team server feature."),
     invalidOrigins: gt("Enter distinct, canonical HTTPS origins."),
     invalidRequest: gt(
       "The relay rejected the request format or timed out reading it. Check your input and try again.",
@@ -1489,7 +1489,7 @@ function AdminError({ reason }: { readonly reason: TeamHostAdminErrorReason | nu
       "That access level exceeds the host ceiling. Choose an allowed level and try again.",
     ),
     notFound: gt("The requested team, host, or account is no longer available."),
-    permissionDenied: gt("The server denied the requested team host action."),
+    permissionDenied: gt("This team server action was denied."),
     unavailable: gt(
       "The request could not be confirmed. Check the current status before retrying.",
     ),

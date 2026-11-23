@@ -45,7 +45,9 @@ function useAvailabilityText() {
       case "incompatible":
         return gt("This Connect relay uses a different registry version. Update T3 Code.");
       case "unauthorized":
-        return gt("T3 Connect rejected this session. Sign in again.");
+        return isWsConnectAvailable()
+          ? gt("Your WS Connect session ended. Sign in again.")
+          : gt("T3 Connect rejected this session. Sign in again.");
       case "offline":
         return gt(
           "Connect registry unreachable. The local Library stays available; try again later.",
@@ -299,9 +301,10 @@ export function RegistrySpacePicker(props: {
   }
 
   const formatTeamOption = (choice: ConnectRegistryTeamChoice) =>
-    choice.team.role === "admin"
-      ? gt("Team: {team} · Team admin", { team: formatWsConnectTeamLabel(choice) })
-      : gt("Team: {team} · Member", { team: formatWsConnectTeamLabel(choice) });
+    gt("Team: {team} · {role}", {
+      team: formatWsConnectTeamLabel(choice),
+      role: choice.team.role === "admin" ? gt("Team administrator") : gt("Member"),
+    });
   const privateOptionLabel = gt("Private Library · Only you");
   const selectedDisplay = props.activeTeamChoice
     ? formatTeamOption(props.activeTeamChoice)

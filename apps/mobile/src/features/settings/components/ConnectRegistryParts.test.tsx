@@ -322,7 +322,7 @@ describe("Mobile ConnectRegistry team picker and settings", () => {
       { id: "private", title: "Private Library · Only you", state: "on" },
       {
         id: connectRegistryTeamScope(alphaTeam.id),
-        title: `Team: ${isolateBidiText("Alpha")} · Team admin`,
+        title: `Team: ${isolateBidiText("Alpha")} · Team administrator`,
         state: "off",
       },
       {
@@ -513,7 +513,7 @@ describe("Mobile ConnectRegistry team picker and settings", () => {
       { id: "private", title: "Private Library · Only you", state: "on" },
       {
         id: connectRegistryTeamScope(alphaTeam.id),
-        title: `Team: ${isolateBidiText("Alpha")} · ID 111111 · Team admin`,
+        title: `Team: ${isolateBidiText("Alpha")} · ID 111111 · Team administrator`,
         state: "off",
       },
       {
@@ -523,7 +523,7 @@ describe("Mobile ConnectRegistry team picker and settings", () => {
       },
       {
         id: connectRegistryTeamScope("33333333-3333-4333-8333-333333333333"),
-        title: `Team: ${isolateBidiText("Alpha · ID 111111")} · ID 333333 · Team admin`,
+        title: `Team: ${isolateBidiText("Alpha · ID 111111")} · ID 333333 · Team administrator`,
         state: "off",
       },
     ]);
@@ -549,7 +549,7 @@ describe("Mobile ConnectRegistry team picker and settings", () => {
 
     renderScope(connectRegistryTeamScope(alphaTeam.id));
     expect(captured.menu?.accessibilityLabel).toBe(
-      `Library space: Team: ${isolateBidiText("Alpha")} · Team admin`,
+      `Library space: Team: ${isolateBidiText("Alpha")} · Team administrator`,
     );
 
     renderScope(connectRegistryTeamScope(betaTeam.id));

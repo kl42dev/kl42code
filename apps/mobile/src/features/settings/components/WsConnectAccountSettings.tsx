@@ -128,11 +128,11 @@ function RelayAddressForm({ settings }: { readonly settings: WsConnectAddressSet
             message:
               next === null
                 ? gt(
-                    "Remove the WS Connect relay address {previous}? This signs you out and disconnects Team Hosts.",
+                    "Remove the WS Connect relay address {previous}? This signs you out and disconnects you from team servers.",
                     { previous },
                   )
                 : gt(
-                    "Change the WS Connect relay from {previous} to {next}? This signs you out and disconnects Team Hosts.",
+                    "Change the WS Connect relay from {previous} to {next}? This signs you out and disconnects you from team servers.",
                     { previous, next },
                   ),
             confirmText: next === null ? clearLabel : gt("Save address"),
@@ -247,7 +247,8 @@ function AccountPanel({
         <View key={account.userId} className="gap-4">
           <View className="flex-row flex-wrap items-center justify-between gap-2">
             <Text className="shrink text-sm font-t3-semibold text-foreground">
-              {account.username} · {account.role === "admin" ? gt("Admin") : gt("Member")}
+              {account.username} ·{" "}
+              {account.role === "admin" ? gt("Installation administrator") : gt("Member")}
             </Text>
             <Button
               size="compact"
@@ -375,7 +376,8 @@ function LegacyUsersPanel({
       {users?.map((user) => (
         <View key={user.userId} className="gap-2 border-b border-border-subtle pb-3">
           <Text className="text-sm text-foreground">
-            {user.username} · {user.role === "admin" ? gt("Admin") : gt("Member")} ·{" "}
+            {user.username} ·{" "}
+            {user.role === "admin" ? gt("Installation administrator") : gt("Member")} ·{" "}
             {user.enabled ? gt("Enabled") : gt("Disabled")}
           </Text>
           {user.userId !== account.userId ? (
@@ -509,7 +511,7 @@ function AccountStatus({
     invalidCredentials: gt("Check your username and password."),
     currentPasswordIncorrect: gt("The current password is incorrect."),
     sessionExpired: gt("Your WS Connect session ended. Sign in again."),
-    accessDenied: gt("An admin account is required."),
+    accessDenied: gt("An installation administrator is required."),
     invalidInput: gt("Check the username and password requirements."),
     usernameTaken: gt("This username is already in use."),
     accountProtected: gt("This account is protected."),

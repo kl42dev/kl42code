@@ -261,7 +261,7 @@ describe("mobile TeamHostAdminPanel and TeamHostRows", () => {
     expect(buttons.get("Start link")?.disabled).toBe(true);
     expect(buttons.get("Detach team")?.disabled).toBe(true);
     expect(buttons.has("\u2068Beta\u2069 · ID 222222 · Member")).toBe(true);
-    expect(container.textContent).toContain("Hosts linked to \u2068Beta\u2069 · ID 222222");
+    expect(container.textContent).toContain("Team servers linked to \u2068Beta\u2069 · ID 222222");
     expect(container.textContent).toContain("Partial detach for \u2068Beta\u2069 · ID 222222.");
     expect(container.textContent).toContain("Relay: stopped new access.");
     expect(container.textContent).toContain(
@@ -392,7 +392,7 @@ describe("mobile TeamHostAdminPanel and TeamHostRows", () => {
       ),
     );
 
-    expect(container.textContent).toContain("Hosts in this installation");
+    expect(container.textContent).toContain("Team servers in this installation");
     expect(container.textContent).toContain("\u2068Alpha\u2069");
     expect(container.textContent).toContain("ID 111111");
     expect(container.textContent).toContain("Archived");
@@ -406,7 +406,7 @@ describe("mobile TeamHostAdminPanel and TeamHostRows", () => {
     expect(Alert.alert).not.toHaveBeenCalled();
     expect(controller.disable).toHaveBeenCalledExactlyOnceWith(enrollmentId, 2);
 
-    act(() => buttons.get("Load more hosts")?.onPress?.());
+    act(() => buttons.get("Load more team servers")?.onPress?.());
     expect(controller.loadMoreInstallationHosts).toHaveBeenCalledOnce();
 
     // Role gone: list and disable control leave while refusal message stays visible.
@@ -440,7 +440,7 @@ describe("mobile TeamHostAdminPanel and TeamHostRows", () => {
       ),
     );
 
-    expect(container.textContent).not.toContain("Hosts in this installation");
+    expect(container.textContent).not.toContain("Team servers in this installation");
     expect(buttons.has("Disable relay access")).toBe(false);
     expect(container.textContent).toContain("no longer have installation administrator access");
   });
