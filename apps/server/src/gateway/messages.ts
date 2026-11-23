@@ -937,7 +937,7 @@ export const executeMessagesExchange = Effect.fn("GatewayMessages.executeExchang
     }
 
     const upstreamResult = yield* options
-      .upstream(parsed.success.route, options.apiKey, parsed.success.request)
+      .upstream(parsed.success.route.id, options.apiKey, parsed.success.request)
       .pipe(Effect.result);
 
     if (Result.isFailure(upstreamResult)) {

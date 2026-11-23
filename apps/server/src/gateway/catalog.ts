@@ -112,13 +112,38 @@ export const gatewayRoutes = [
 ] as const;
 
 export type GatewayRoute = (typeof gatewayRoutes)[number];
+export type GatewayRouteId = GatewayRoute["id"];
 export type GatewayVendor = GatewayRoute["vendor"];
+
+function deepFreeze<T>(value: T): T {
+  if (typeof value === "object" && value !== null) {
+    Object.freeze(value);
+    for (const child of Object.values(value)) {
+      deepFreeze(child);
+    }
+  }
+  return value;
+}
+
+deepFreeze(gatewayRoutes);
+
+const gatewayRoutesById: ReadonlyMap<string, GatewayRoute> = new Map(
+  gatewayRoutes.map((route) => [route.id, route]),
+);
 
 // Tests can substitute a loopback destination in the Effect context.
 export const GatewayUpstreamDestination = Context.Reference<(route: GatewayRoute) => URL>(
   "t3/gateway/GatewayUpstreamDestination",
   { defaultValue: () => (route) => new URL(route.path, route.origin) },
 );
+
+export function findGatewayRouteById(
+  id: string,
+): Result.Result<GatewayRoute, GatewayRouteUnavailable> {
+  if (typeof id !== "string") return Result.fail(new GatewayRouteUnavailable());
+  const route = gatewayRoutesById.get(id);
+  return route === undefined ? Result.fail(new GatewayRouteUnavailable()) : Result.succeed(route);
+}
 
 export function findGatewayRoute(
   preset: GatewayVendor,

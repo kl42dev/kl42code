@@ -3,7 +3,7 @@ import * as Result from "effect/Result";
 import type * as Schema from "effect/Schema";
 import type * as Sse from "effect/encoding/Sse";
 
-import type { GatewayRoute } from "./catalog.ts";
+import { findGatewayRouteById, type GatewayRouteId } from "./catalog.ts";
 import type {
   GatewayEvent,
   GatewayFailure,
@@ -67,9 +67,15 @@ interface UpstreamChatCompletionsRequestBody {
 }
 
 export function encodeUpstreamChatCompletionsBody(
-  route: Extract<GatewayRoute, { readonly wire: "chat-completions" }>,
+  routeId: GatewayRouteId,
   request: GatewayRequest,
 ): Result.Result<UpstreamChatCompletionsRequestBody, GatewayFailure> {
+  const routeResult = findGatewayRouteById(routeId);
+  if (Result.isFailure(routeResult) || routeResult.success.wire !== "chat-completions") {
+    return Result.fail({ code: "route-unavailable" });
+  }
+  const route = routeResult.success;
+
   if (request.maxOutputTokens !== undefined) {
     if (!Number.isInteger(request.maxOutputTokens) || request.maxOutputTokens <= 0) {
       return Result.fail({ code: "invalid-input" });
@@ -483,18 +489,21 @@ function createUpstreamChatCompletionsDecoder(): SseEventDecoder {
 
 export const callUpstreamChatCompletions: GatewayUpstream = Effect.fn(
   "GatewayUpstreamChatCompletions.call",
-)(function* (route, apiKey, request) {
-  if (route.wire !== "chat-completions") {
+)(function* (routeId, apiKey, request) {
+  const routeResult = findGatewayRouteById(routeId);
+  if (Result.isFailure(routeResult) || routeResult.success.wire !== "chat-completions") {
     return yield* Effect.fail<GatewayFailure>({ code: "route-unavailable" });
   }
+  const route = routeResult.success;
 
-  const encodedBody = encodeUpstreamChatCompletionsBody(route, request);
+  const encodedBody = encodeUpstreamChatCompletionsBody(route.id, request);
   if (Result.isFailure(encodedBody)) {
     return yield* Effect.fail(encodedBody.failure);
   }
 
   return yield* openUpstreamSseStream({
-    route,
+    routeId: route.id,
+    wire: "chat-completions",
     apiKey,
     body: encodedBody.success,
     decoder: createUpstreamChatCompletionsDecoder(),

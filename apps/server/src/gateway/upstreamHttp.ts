@@ -4,6 +4,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Sse from "effect/encoding/Sse";
 import * as Stream from "effect/Stream";
@@ -13,7 +14,7 @@ import * as NodeHttp from "node:http";
 import * as NodeHttps from "node:https";
 import * as NodeTls from "node:tls";
 
-import { GatewayUpstreamDestination, type GatewayRoute } from "./catalog.ts";
+import { findGatewayRouteById, type GatewayRoute, type GatewayRouteId } from "./catalog.ts";
 import type { GatewayEvent, GatewayFailure } from "./exchange.ts";
 
 interface GatewayUpstreamLimits {
@@ -38,6 +39,12 @@ export const DEFAULT_GATEWAY_UPSTREAM_LIMITS: GatewayUpstreamLimits = {
 export const GatewayUpstreamLimitsRef = Context.Reference<GatewayUpstreamLimits>(
   "t3/gateway/GatewayUpstreamLimits",
   { defaultValue: () => DEFAULT_GATEWAY_UPSTREAM_LIMITS },
+);
+
+// Explicit test-only seam that accepts loopback origins only; production always uses the frozen catalog origin.
+export const GatewayUpstreamTestLoopbackOrigin = Context.Reference<string | undefined>(
+  "t3/gateway/GatewayUpstreamTestLoopbackOrigin",
+  { defaultValue: () => undefined },
 );
 
 export interface SseEventDecoder {
@@ -114,10 +121,59 @@ function isLoopbackHost(hostname: string): boolean {
   );
 }
 
-function isAllowedDestination(destination: URL): boolean {
-  if (destination.protocol === "https:") return true;
-  if (destination.protocol === "http:") return isLoopbackHost(destination.hostname);
-  return false;
+function resolveUpstreamDestination(
+  route: GatewayRoute,
+  testLoopbackOrigin: string | undefined,
+): URL | undefined {
+  if (testLoopbackOrigin === undefined) {
+    try {
+      const url = new URL(route.path, route.origin);
+      if (url.protocol !== "https:" || url.origin !== route.origin || url.pathname !== route.path) {
+        return undefined;
+      }
+      return url;
+    } catch {
+      return undefined;
+    }
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(testLoopbackOrigin);
+  } catch {
+    return undefined;
+  }
+  if (
+    (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+    !isLoopbackHost(parsed.hostname) ||
+    parsed.username !== "" ||
+    parsed.password !== "" ||
+    parsed.pathname !== "/" ||
+    parsed.search !== "" ||
+    parsed.hash !== ""
+  ) {
+    return undefined;
+  }
+  return new URL(route.path, parsed.origin);
+}
+
+const RESERVED_HEADER_NAMES = new Set([
+  "host",
+  "content-length",
+  "content-type",
+  "accept",
+  "transfer-encoding",
+  "connection",
+]);
+
+function getAllowedExtraHeaders(route: GatewayRoute): ReadonlySet<string> {
+  if (route.wire === "messages") {
+    return new Set([
+      "anthropic-version",
+      ...("observedClientHeaderNames" in route ? route.observedClientHeaderNames : []),
+    ]);
+  }
+  return new Set();
 }
 
 function isEventStreamContentType(contentType: string | readonly string[] | undefined): boolean {
@@ -205,15 +261,39 @@ const readNextResponseChunk = Effect.fnUntraced(function* (
 
 export const openUpstreamSseStream = Effect.fn("GatewayUpstream.openSseStream")(
   function* (options: {
-    readonly route: GatewayRoute;
+    readonly routeId: GatewayRouteId;
+    readonly wire: GatewayRoute["wire"];
     readonly apiKey: Redacted.Redacted<string>;
     readonly body: unknown;
     readonly extraHeaders?: Readonly<Record<string, string>>;
     readonly decoder: SseEventDecoder;
   }) {
+    const routeResult = findGatewayRouteById(options.routeId);
+    if (Result.isFailure(routeResult) || routeResult.success.wire !== options.wire) {
+      return yield* Effect.fail<GatewayFailure>({ code: "route-unavailable" });
+    }
+    const route = routeResult.success;
+
     const key = Redacted.value(options.apiKey).trim();
     if (key.length === 0) {
       return yield* Effect.fail<GatewayFailure>({ code: "missing-credential" });
+    }
+
+    const allowedExtraHeaders = getAllowedExtraHeaders(route);
+    const authHeaderLower = route.authHeader.toLowerCase();
+    const sanitizedExtraHeaders: Record<string, string> = {};
+    if (options.extraHeaders !== undefined) {
+      for (const [rawName, value] of Object.entries(options.extraHeaders)) {
+        const lowerName = rawName.toLowerCase();
+        if (
+          RESERVED_HEADER_NAMES.has(lowerName) ||
+          lowerName === authHeaderLower ||
+          !allowedExtraHeaders.has(lowerName)
+        ) {
+          return yield* Effect.fail<GatewayFailure>({ code: "invalid-input" });
+        }
+        sanitizedExtraHeaders[lowerName] = value;
+      }
     }
 
     const limits = yield* GatewayUpstreamLimitsRef;
@@ -223,18 +303,18 @@ export const openUpstreamSseStream = Effect.fn("GatewayUpstream.openSseStream")(
       return yield* Effect.fail<GatewayFailure>({ code: "invalid-input" });
     }
 
-    const resolveDestination = yield* GatewayUpstreamDestination;
-    const destination = resolveDestination(options.route);
-    if (!isAllowedDestination(destination)) {
+    const testLoopbackOrigin = yield* GatewayUpstreamTestLoopbackOrigin;
+    const destination = resolveUpstreamDestination(route, testLoopbackOrigin);
+    if (destination === undefined) {
       return yield* Effect.fail<GatewayFailure>({ code: "upstream-unavailable" });
     }
 
     const headers: Record<string, string> = {
-      [options.route.authHeader]: `${options.route.authScheme} ${key}`,
+      ...sanitizedExtraHeaders,
       "content-type": "application/json",
       "content-length": String(bodyBytes.byteLength),
       accept: "text/event-stream",
-      ...options.extraHeaders,
+      [route.authHeader]: `${route.authScheme} ${key}`,
     };
 
     const swallowError = () => {};

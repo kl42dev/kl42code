@@ -8,7 +8,6 @@ import * as Stream from "effect/Stream";
 import * as NodeHttp from "node:http";
 import * as NodeStreamConsumers from "node:stream/consumers";
 
-import { GatewayUpstreamDestination } from "./catalog.ts";
 import type { GatewayEvent, GatewayFailure, GatewayUpstream } from "./exchange.ts";
 import chatFixture from "./fixtures/chat-completions.json" with { type: "json" };
 import messagesFixture from "./fixtures/messages.json" with { type: "json" };
@@ -22,7 +21,7 @@ import {
   type MessagesExchangeResult,
 } from "./messages.ts";
 import { callUpstreamChatCompletions } from "./upstreamChatCompletions.ts";
-import { decodeJsonValue } from "./upstreamHttp.ts";
+import { GatewayUpstreamTestLoopbackOrigin, decodeJsonValue } from "./upstreamHttp.ts";
 import { callUpstreamMessages } from "./upstreamMessages.ts";
 
 const FIXTURE_KEY = Redacted.make("fixture-only-frontend-key");
@@ -427,8 +426,8 @@ describe("messages frontend", () => {
           },
           apiKey: FIXTURE_KEY,
           messageId: "msg_kimi_json",
-          upstream: (route) => {
-            expect(route.upstreamModel).toBe("k3.1-pro");
+          upstream: (routeId) => {
+            expect(routeId).toBe("kimi-k3.1-pro");
             return Effect.succeed(
               Stream.fromArray<GatewayEvent>([
                 { type: "text-start", index: 0 },
@@ -551,12 +550,7 @@ describe("messages frontend", () => {
               const chunks = yield* Stream.runCollect(result.stream);
               return parseSseFrames(chunks);
             }),
-          ).pipe(
-            Effect.provideService(
-              GatewayUpstreamDestination,
-              (route) => new URL(route.path, origin),
-            ),
-          );
+          ).pipe(Effect.provideService(GatewayUpstreamTestLoopbackOrigin, origin));
 
         // 1. Same-wire Messages -> GLM-5.3 Messages upstream
         const msgRound1 = yield* runSse(

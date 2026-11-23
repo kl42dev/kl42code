@@ -86,4 +86,19 @@ describe("gateway route catalog", () => {
       "glm-5.3",
     ]);
   });
+
+  it("deeply freezes the catalog table and every route row at module load", () => {
+    expect(Object.isFrozen(gatewayRoutes)).toBe(true);
+    for (const route of gatewayRoutes) {
+      expect(Object.isFrozen(route)).toBe(true);
+      expect(Object.isFrozen(route.capabilities)).toBe(true);
+      expect(Object.isFrozen(route.unverified)).toBe(true);
+      if ("observedClientHeaderNames" in route) {
+        expect(Object.isFrozen(route.observedClientHeaderNames)).toBe(true);
+      }
+      expect(() => {
+        (route as { origin: string }).origin = "https://altered.invalid";
+      }).toThrow(TypeError);
+    }
+  });
 });

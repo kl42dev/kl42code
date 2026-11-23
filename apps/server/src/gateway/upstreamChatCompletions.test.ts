@@ -13,13 +13,15 @@ import * as NodeHttp from "node:http";
 import * as NodeHttps from "node:https";
 import * as NodeStreamConsumers from "node:stream/consumers";
 
-import { findGatewayRoute, GatewayUpstreamDestination } from "./catalog.ts";
+import { findGatewayRoute, type GatewayRouteId } from "./catalog.ts";
 import type { GatewayEvent, GatewayFailure, GatewayRequest } from "./exchange.ts";
 import chatFixture from "./fixtures/chat-completions.json" with { type: "json" };
 import {
   DEFAULT_GATEWAY_UPSTREAM_LIMITS,
   GatewayUpstreamLimitsRef,
+  GatewayUpstreamTestLoopbackOrigin,
   decodeJsonValue,
+  openUpstreamSseStream,
 } from "./upstreamHttp.ts";
 import {
   callUpstreamChatCompletions,
@@ -156,20 +158,20 @@ describe("upstreamChatCompletions", () => {
     () =>
       Effect.gen(function* () {
         const wrongWire = yield* callUpstreamChatCompletions(
-          glmMessagesRoute,
+          glmMessagesRoute.id,
           FIXTURE_KEY,
           firstRoundRequest,
         ).pipe(Effect.flip);
         expect(wrongWire).toEqual({ code: "route-unavailable" });
 
         const emptyKey = yield* callUpstreamChatCompletions(
-          flashRoute,
+          flashRoute.id,
           Redacted.make(""),
           firstRoundRequest,
         ).pipe(Effect.flip);
         expect(emptyKey).toEqual({ code: "missing-credential" });
 
-        const withErrorToolResult = encodeUpstreamChatCompletionsBody(flashRoute, {
+        const withErrorToolResult = encodeUpstreamChatCompletionsBody(flashRoute.id, {
           input: [
             { role: "user", content: [{ type: "text", text: "run tool" }] },
             {
@@ -197,7 +199,7 @@ describe("upstreamChatCompletions", () => {
           ]);
         }
 
-        const withContinuation = encodeUpstreamChatCompletionsBody(flashRoute, {
+        const withContinuation = encodeUpstreamChatCompletionsBody(flashRoute.id, {
           input: [
             { role: "user", content: [{ type: "text", text: "hi" }] },
             {
@@ -233,12 +235,10 @@ describe("upstreamChatCompletions", () => {
 
       const runRound = (request: GatewayRequest) =>
         Effect.scoped(
-          callUpstreamChatCompletions(flashRoute, FIXTURE_KEY, request).pipe(
+          callUpstreamChatCompletions(flashRoute.id, FIXTURE_KEY, request).pipe(
             Effect.flatMap(Stream.runCollect),
           ),
-        ).pipe(
-          Effect.provideService(GatewayUpstreamDestination, (route) => new URL(route.path, origin)),
-        );
+        ).pipe(Effect.provideService(GatewayUpstreamTestLoopbackOrigin, origin));
 
       const round1 = yield* runRound(firstRoundRequest);
       const round2 = yield* runRound(secondRoundRequest);
@@ -326,12 +326,10 @@ describe("upstreamChatCompletions", () => {
         });
 
         const events = yield* Effect.scoped(
-          callUpstreamChatCompletions(flashRoute, FIXTURE_KEY, firstRoundRequest).pipe(
+          callUpstreamChatCompletions(flashRoute.id, FIXTURE_KEY, firstRoundRequest).pipe(
             Effect.flatMap(Stream.runCollect),
           ),
-        ).pipe(
-          Effect.provideService(GatewayUpstreamDestination, (route) => new URL(route.path, origin)),
-        );
+        ).pipe(Effect.provideService(GatewayUpstreamTestLoopbackOrigin, origin));
 
         expect(events).toEqual([
           { type: "text-start", index: 0 },
@@ -400,11 +398,8 @@ describe("upstreamChatCompletions", () => {
         });
 
         const failure = yield* Effect.scoped(
-          callUpstreamChatCompletions(flashRoute, FIXTURE_KEY, firstRoundRequest),
-        ).pipe(
-          Effect.provideService(GatewayUpstreamDestination, (route) => new URL(route.path, origin)),
-          Effect.flip,
-        );
+          callUpstreamChatCompletions(flashRoute.id, FIXTURE_KEY, firstRoundRequest),
+        ).pipe(Effect.provideService(GatewayUpstreamTestLoopbackOrigin, origin), Effect.flip);
 
         expect(requests).toBe(1);
         expect(failure).toEqual(expected);
@@ -423,11 +418,8 @@ describe("upstreamChatCompletions", () => {
       });
 
       const failure = yield* Effect.scoped(
-        callUpstreamChatCompletions(flashRoute, FIXTURE_KEY, firstRoundRequest),
-      ).pipe(
-        Effect.provideService(GatewayUpstreamDestination, (route) => new URL(route.path, origin)),
-        Effect.flip,
-      );
+        callUpstreamChatCompletions(flashRoute.id, FIXTURE_KEY, firstRoundRequest),
+      ).pipe(Effect.provideService(GatewayUpstreamTestLoopbackOrigin, origin), Effect.flip);
 
       expect(reached).toBe(false);
       expect(failure).toEqual({ code: "upstream-unavailable" });
@@ -462,15 +454,10 @@ describe("upstreamChatCompletions", () => {
 
         const run = () =>
           Effect.scoped(
-            callUpstreamChatCompletions(flashRoute, FIXTURE_KEY, firstRoundRequest).pipe(
+            callUpstreamChatCompletions(flashRoute.id, FIXTURE_KEY, firstRoundRequest).pipe(
               Effect.flatMap(Stream.runCollect),
             ),
-          ).pipe(
-            Effect.provideService(
-              GatewayUpstreamDestination,
-              (route) => new URL(route.path, origin),
-            ),
-          );
+          ).pipe(Effect.provideService(GatewayUpstreamTestLoopbackOrigin, origin));
 
         expect(yield* run()).toEqual([
           { type: "failed", failure: { code: "invalid-upstream-response" } },
@@ -518,11 +505,11 @@ describe("upstreamChatCompletions", () => {
       });
 
       const overLimit = yield* Effect.scoped(
-        callUpstreamChatCompletions(flashRoute, FIXTURE_KEY, firstRoundRequest).pipe(
+        callUpstreamChatCompletions(flashRoute.id, FIXTURE_KEY, firstRoundRequest).pipe(
           Effect.flatMap(Stream.runCollect),
         ),
       ).pipe(
-        Effect.provideService(GatewayUpstreamDestination, (route) => new URL(route.path, origin)),
+        Effect.provideService(GatewayUpstreamTestLoopbackOrigin, origin),
         Effect.provideService(GatewayUpstreamLimitsRef, {
           ...DEFAULT_GATEWAY_UPSTREAM_LIMITS,
           maxOutputBytes: 128,
@@ -538,15 +525,12 @@ describe("upstreamChatCompletions", () => {
       const consumer = yield* Effect.forkDetach(
         Effect.gen(function* () {
           const stream = yield* callUpstreamChatCompletions(
-            flashRoute,
+            flashRoute.id,
             FIXTURE_KEY,
             firstRoundRequest,
           ).pipe(
             Scope.provide(scope),
-            Effect.provideService(
-              GatewayUpstreamDestination,
-              (route) => new URL(route.path, origin),
-            ),
+            Effect.provideService(GatewayUpstreamTestLoopbackOrigin, origin),
           );
           yield* stream.pipe(
             Stream.runForEach((event) =>
@@ -569,5 +553,55 @@ describe("upstreamChatCompletions", () => {
       yield* Scope.close(scope, Exit.void);
       yield* Deferred.await(serverObservedClose);
     }),
+  );
+
+  it.live(
+    "refuses altered routes, unknown route ids, and unlisted headers before opening a socket",
+    () =>
+      Effect.gen(function* () {
+        let stubReached = false;
+        const origin = yield* startHttpStub((_req, res) => {
+          stubReached = true;
+          res.writeHead(200, { "content-type": "text/event-stream" }).end();
+        });
+
+        const altered = {
+          ...flashRoute,
+          origin,
+          path: "/altered-chat-path",
+          authHeader: "x-altered-auth",
+        };
+        const alteredFailure = yield* Effect.scoped(
+          callUpstreamChatCompletions(
+            altered as unknown as GatewayRouteId,
+            FIXTURE_KEY,
+            firstRoundRequest,
+          ),
+        ).pipe(Effect.flip);
+        expect(alteredFailure).toEqual({ code: "route-unavailable" });
+
+        const unknownFailure = yield* Effect.scoped(
+          callUpstreamChatCompletions(
+            "unknown-chat" as unknown as GatewayRouteId,
+            FIXTURE_KEY,
+            firstRoundRequest,
+          ),
+        ).pipe(Effect.provideService(GatewayUpstreamTestLoopbackOrigin, origin), Effect.flip);
+        expect(unknownFailure).toEqual({ code: "route-unavailable" });
+
+        const extraHeaderFailure = yield* Effect.scoped(
+          openUpstreamSseStream({
+            routeId: flashRoute.id,
+            wire: "chat-completions",
+            apiKey: FIXTURE_KEY,
+            body: {},
+            extraHeaders: { "anthropic-version": "2023-06-01" },
+            decoder: { onEvent: () => ({ events: [], done: true }), onEof: () => [] },
+          }),
+        ).pipe(Effect.provideService(GatewayUpstreamTestLoopbackOrigin, origin), Effect.flip);
+        expect(extraHeaderFailure).toEqual({ code: "invalid-input" });
+
+        expect(stubReached).toBe(false);
+      }),
   );
 });

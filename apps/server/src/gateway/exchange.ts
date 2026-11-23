@@ -5,7 +5,7 @@ import type * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import type * as Stream from "effect/Stream";
 
-import type { GatewayRoute } from "./catalog.ts";
+import type { GatewayRouteId } from "./catalog.ts";
 
 export interface GatewayCapabilities {
   readonly text: boolean;
@@ -117,7 +117,7 @@ export type GatewayEvent =
 // The consumer drains the stream in the acquisition scope. Interruption releases the upstream.
 // Once acquired, a successful or failed exchange ends with one terminal event.
 export type GatewayUpstream = (
-  route: GatewayRoute,
+  routeId: GatewayRouteId,
   apiKey: Redacted.Redacted<string>,
   request: GatewayRequest,
 ) => Effect.Effect<Stream.Stream<GatewayEvent>, GatewayFailure, Scope.Scope>;
@@ -125,7 +125,7 @@ export type GatewayUpstream = (
 export interface GatewayContinuationBinding {
   readonly environmentId: EnvironmentId;
   readonly instanceId: ProviderInstanceId;
-  readonly routeId: GatewayRoute["id"];
+  readonly routeId: GatewayRouteId;
   readonly toolCallIds: readonly string[];
 }
 

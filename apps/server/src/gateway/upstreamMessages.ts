@@ -3,7 +3,7 @@ import * as Result from "effect/Result";
 import type * as Schema from "effect/Schema";
 import type * as Sse from "effect/encoding/Sse";
 
-import type { GatewayRoute } from "./catalog.ts";
+import { findGatewayRouteById, type GatewayRoute, type GatewayRouteId } from "./catalog.ts";
 import type {
   GatewayEvent,
   GatewayFailure,
@@ -23,15 +23,16 @@ type KimiRoute = Extract<GatewayRoute, { readonly vendor: "kimi" }>;
 type KimiObservedHeaderName = KimiRoute["observedClientHeaderNames"][number];
 
 // Fixed client header values for the Kimi coding route; unverified against the real service.
-export const KIMI_CODING_CLIENT_HEADERS: Readonly<Record<KimiObservedHeaderName, string>> = {
-  "user-agent": "KimiCLI/0.0.0",
-  "x-msh-platform": "kimi_cli",
-  "x-msh-version": "0.0.0",
-  "x-msh-device-name": "t3-gateway",
-  "x-msh-device-model": "t3-gateway",
-  "x-msh-os-version": "unknown",
-  "x-msh-device-id": "00000000000000000000000000000000",
-};
+export const KIMI_CODING_CLIENT_HEADERS: Readonly<Record<KimiObservedHeaderName, string>> =
+  Object.freeze({
+    "user-agent": "KimiCLI/0.0.0",
+    "x-msh-platform": "kimi_cli",
+    "x-msh-version": "0.0.0",
+    "x-msh-device-name": "t3-gateway",
+    "x-msh-device-model": "t3-gateway",
+    "x-msh-os-version": "unknown",
+    "x-msh-device-id": "00000000000000000000000000000000",
+  });
 
 type UpstreamMessagesContentBlock =
   | { readonly type: "text"; readonly text: string }
@@ -91,9 +92,15 @@ function appendMessage(
 }
 
 export function encodeUpstreamMessagesBody(
-  route: Extract<GatewayRoute, { readonly wire: "messages" }>,
+  routeId: GatewayRouteId,
   request: GatewayRequest,
 ): Result.Result<UpstreamMessagesRequestBody, GatewayFailure> {
+  const routeResult = findGatewayRouteById(routeId);
+  if (Result.isFailure(routeResult) || routeResult.success.wire !== "messages") {
+    return Result.fail({ code: "route-unavailable" });
+  }
+  const route = routeResult.success;
+
   let maxTokens: number = route.maxOutputTokens;
   if (request.maxOutputTokens !== undefined) {
     if (!Number.isInteger(request.maxOutputTokens) || request.maxOutputTokens <= 0) {
@@ -491,12 +498,14 @@ function createUpstreamMessagesDecoder(): SseEventDecoder {
 }
 
 export const callUpstreamMessages: GatewayUpstream = Effect.fn("GatewayUpstreamMessages.call")(
-  function* (route, apiKey, request) {
-    if (route.wire !== "messages") {
+  function* (routeId, apiKey, request) {
+    const routeResult = findGatewayRouteById(routeId);
+    if (Result.isFailure(routeResult) || routeResult.success.wire !== "messages") {
       return yield* Effect.fail<GatewayFailure>({ code: "route-unavailable" });
     }
+    const route = routeResult.success;
 
-    const encodedBody = encodeUpstreamMessagesBody(route, request);
+    const encodedBody = encodeUpstreamMessagesBody(route.id, request);
     if (Result.isFailure(encodedBody)) {
       return yield* Effect.fail(encodedBody.failure);
     }
@@ -507,7 +516,8 @@ export const callUpstreamMessages: GatewayUpstream = Effect.fn("GatewayUpstreamM
     };
 
     return yield* openUpstreamSseStream({
-      route,
+      routeId: route.id,
+      wire: "messages",
       apiKey,
       body: encodedBody.success,
       extraHeaders,

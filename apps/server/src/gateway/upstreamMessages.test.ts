@@ -9,21 +9,21 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Tests spawn child Node processes to observe process survival on pre-header abort and timeout.
 import * as NodeChildProcess from "node:child_process";
-import * as NodeEvents from "node:events";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Tests run loopback HTTP/TLS stubs to verify fixed-origin upstream behavior.
 import * as NodeHttp from "node:http";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Tests run a loopback HTTPS stub with a self-signed certificate to verify TLS refusal.
 import * as NodeHttps from "node:https";
-import * as NodePath from "node:path";
 import * as NodeStreamConsumers from "node:stream/consumers";
 
-import { findGatewayRoute, GatewayUpstreamDestination } from "./catalog.ts";
+import { findGatewayRoute, type GatewayRouteId } from "./catalog.ts";
 import type { GatewayEvent, GatewayFailure, GatewayRequest } from "./exchange.ts";
 import messagesFixture from "./fixtures/messages.json" with { type: "json" };
 import {
   DEFAULT_GATEWAY_UPSTREAM_LIMITS,
   GatewayUpstreamLimitsRef,
+  GatewayUpstreamTestLoopbackOrigin,
   decodeJsonValue,
+  openUpstreamSseStream,
   parseRetryAfterSeconds,
 } from "./upstreamHttp.ts";
 import {
@@ -157,24 +157,44 @@ function writeSsePayloads(
   response.end();
 }
 
+function spawnTestNodeChild(
+  script: string,
+  args: readonly string[],
+  extraEnv?: Readonly<Record<string, string>>,
+) {
+  const serverRoot = new URL("../..", import.meta.url);
+  return NodeChildProcess.spawn(process.execPath, ["--input-type=module", "-e", script, ...args], {
+    cwd: serverRoot,
+    env: { PATH: process.env.PATH, HOME: process.env.HOME, ...extraEnv },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+}
+
+function waitForChildClose(child: NodeChildProcess.ChildProcess): Promise<number | null> {
+  return new Promise((resolve, reject) => {
+    child.once("error", reject);
+    child.once("close", (code) => resolve(code));
+  });
+}
+
 describe("upstreamMessages", () => {
   it.effect("rejects non-messages routes and unsupported continuation input before I/O", () =>
     Effect.gen(function* () {
       const wrongWire = yield* callUpstreamMessages(
-        flashRoute,
+        flashRoute.id,
         FIXTURE_KEY,
         firstRoundRequest,
       ).pipe(Effect.flip);
       expect(wrongWire).toEqual({ code: "route-unavailable" });
 
       const emptyKey = yield* callUpstreamMessages(
-        glmRoute,
+        glmRoute.id,
         Redacted.make("   "),
         firstRoundRequest,
       ).pipe(Effect.flip);
       expect(emptyKey).toEqual({ code: "missing-credential" });
 
-      const overLimit = encodeUpstreamMessagesBody(glmRoute, {
+      const overLimit = encodeUpstreamMessagesBody(glmRoute.id, {
         ...firstRoundRequest,
         maxOutputTokens: glmRoute.maxOutputTokens + 1,
       });
@@ -182,7 +202,7 @@ describe("upstreamMessages", () => {
         code: "unsupported-input",
       });
 
-      const withContinuation = encodeUpstreamMessagesBody(glmRoute, {
+      const withContinuation = encodeUpstreamMessagesBody(glmRoute.id, {
         input: [
           { role: "user", content: [{ type: "text", text: "hi" }] },
           {
@@ -197,7 +217,7 @@ describe("upstreamMessages", () => {
       });
 
       const overBodyBytes = yield* callUpstreamMessages(
-        glmRoute,
+        glmRoute.id,
         FIXTURE_KEY,
         firstRoundRequest,
       ).pipe(
@@ -243,15 +263,10 @@ describe("upstreamMessages", () => {
 
         const runRound = (request: GatewayRequest) =>
           Effect.scoped(
-            callUpstreamMessages(glmRoute, FIXTURE_KEY, request).pipe(
+            callUpstreamMessages(glmRoute.id, FIXTURE_KEY, request).pipe(
               Effect.flatMap(Stream.runCollect),
             ),
-          ).pipe(
-            Effect.provideService(
-              GatewayUpstreamDestination,
-              (route) => new URL(route.path, origin),
-            ),
-          );
+          ).pipe(Effect.provideService(GatewayUpstreamTestLoopbackOrigin, origin));
 
         const round1 = yield* runRound(firstRoundRequest);
         const round2 = yield* runRound(secondRoundRequest);
@@ -347,13 +362,11 @@ describe("upstreamMessages", () => {
         });
 
         const events = yield* Effect.scoped(
-          callUpstreamMessages(kimiRoute, FIXTURE_KEY, {
+          callUpstreamMessages(kimiRoute.id, FIXTURE_KEY, {
             ...firstRoundRequest,
             stopSequences: ["END"],
           }).pipe(Effect.flatMap(Stream.runCollect)),
-        ).pipe(
-          Effect.provideService(GatewayUpstreamDestination, (route) => new URL(route.path, origin)),
-        );
+        ).pipe(Effect.provideService(GatewayUpstreamTestLoopbackOrigin, origin));
 
         expect(seenPath).toBe("/coding/v1/messages");
         expect(seenBody).toMatchObject({ model: "k3.1-pro", stop_sequences: ["END"] });
@@ -445,11 +458,8 @@ describe("upstreamMessages", () => {
       });
 
       const failure = yield* Effect.scoped(
-        callUpstreamMessages(glmRoute, FIXTURE_KEY, firstRoundRequest),
-      ).pipe(
-        Effect.provideService(GatewayUpstreamDestination, (route) => new URL(route.path, origin)),
-        Effect.flip,
-      );
+        callUpstreamMessages(glmRoute.id, FIXTURE_KEY, firstRoundRequest),
+      ).pipe(Effect.provideService(GatewayUpstreamTestLoopbackOrigin, origin), Effect.flip);
 
       expect(requestCount).toBe(1);
       expect(failure).toEqual(expected);
@@ -468,11 +478,8 @@ describe("upstreamMessages", () => {
       });
 
       const failure = yield* Effect.scoped(
-        callUpstreamMessages(glmRoute, FIXTURE_KEY, firstRoundRequest),
-      ).pipe(
-        Effect.provideService(GatewayUpstreamDestination, (route) => new URL(route.path, origin)),
-        Effect.flip,
-      );
+        callUpstreamMessages(glmRoute.id, FIXTURE_KEY, firstRoundRequest),
+      ).pipe(Effect.provideService(GatewayUpstreamTestLoopbackOrigin, origin), Effect.flip);
 
       expect(handlerCalled).toBe(false);
       expect(failure).toEqual({ code: "upstream-unavailable" });
@@ -513,15 +520,10 @@ describe("upstreamMessages", () => {
 
         const run = () =>
           Effect.scoped(
-            callUpstreamMessages(glmRoute, FIXTURE_KEY, firstRoundRequest).pipe(
+            callUpstreamMessages(glmRoute.id, FIXTURE_KEY, firstRoundRequest).pipe(
               Effect.flatMap(Stream.runCollect),
             ),
-          ).pipe(
-            Effect.provideService(
-              GatewayUpstreamDestination,
-              (route) => new URL(route.path, origin),
-            ),
-          );
+          ).pipe(Effect.provideService(GatewayUpstreamTestLoopbackOrigin, origin));
 
         const malformed = yield* run();
         expect(malformed).toEqual([
@@ -580,11 +582,11 @@ describe("upstreamMessages", () => {
         });
 
         const oversizedEvents = yield* Effect.scoped(
-          callUpstreamMessages(glmRoute, FIXTURE_KEY, firstRoundRequest).pipe(
+          callUpstreamMessages(glmRoute.id, FIXTURE_KEY, firstRoundRequest).pipe(
             Effect.flatMap(Stream.runCollect),
           ),
         ).pipe(
-          Effect.provideService(GatewayUpstreamDestination, (route) => new URL(route.path, origin)),
+          Effect.provideService(GatewayUpstreamTestLoopbackOrigin, origin),
           Effect.provideService(GatewayUpstreamLimitsRef, {
             ...DEFAULT_GATEWAY_UPSTREAM_LIMITS,
             maxSseEventBytes: 128,
@@ -600,15 +602,12 @@ describe("upstreamMessages", () => {
         const consumer = yield* Effect.forkDetach(
           Effect.gen(function* () {
             const stream = yield* callUpstreamMessages(
-              glmRoute,
+              glmRoute.id,
               FIXTURE_KEY,
               firstRoundRequest,
             ).pipe(
               Scope.provide(scope),
-              Effect.provideService(
-                GatewayUpstreamDestination,
-                (route) => new URL(route.path, origin),
-              ),
+              Effect.provideService(GatewayUpstreamTestLoopbackOrigin, origin),
             );
             yield* stream.pipe(
               Stream.runForEach((event) =>
@@ -634,23 +633,20 @@ describe("upstreamMessages", () => {
     "survives abort and connect timeout before response headers without unhandled errors",
     () =>
       Effect.gen(function* () {
-        const serverRoot = NodePath.resolve(import.meta.dirname, "../..");
         const childScript = [
           'import * as Effect from "effect/Effect";',
           'import * as Fiber from "effect/Fiber";',
           'import * as Redacted from "effect/Redacted";',
           'import * as Result from "effect/Result";',
-          'import { findGatewayRoute, GatewayUpstreamDestination } from "./src/gateway/catalog.ts";',
-          'import { DEFAULT_GATEWAY_UPSTREAM_LIMITS, GatewayUpstreamLimitsRef } from "./src/gateway/upstreamHttp.ts";',
+          'import { DEFAULT_GATEWAY_UPSTREAM_LIMITS, GatewayUpstreamLimitsRef, GatewayUpstreamTestLoopbackOrigin } from "./src/gateway/upstreamHttp.ts";',
           'import { callUpstreamMessages } from "./src/gateway/upstreamMessages.ts";',
           "const origin = process.argv[1];",
           "const mode = process.argv[2];",
-          'const route = Result.getOrThrow(findGatewayRoute("glm", "glm-5.3"));',
           'const credential = Redacted.make("fixture-only-preheader-key");',
           'const req = { input: [{ role: "user", content: [{ type: "text", text: "Hello" }] }], tools: [] };',
-          "const op = callUpstreamMessages(route, credential, req).pipe(",
+          'const op = callUpstreamMessages("glm-5.3", credential, req).pipe(',
           "  Effect.scoped,",
-          "  Effect.provideService(GatewayUpstreamDestination, (r) => new URL(r.path, origin)),",
+          "  Effect.provideService(GatewayUpstreamTestLoopbackOrigin, origin),",
           ");",
           'if (mode === "timeout") {',
           "  const res = await Effect.runPromise(",
@@ -682,15 +678,7 @@ describe("upstreamMessages", () => {
             Deferred.doneUnsafe(admitted, Exit.void);
           });
 
-          const child = NodeChildProcess.spawn(
-            process.execPath,
-            ["--input-type=module", "-e", childScript, origin, mode],
-            {
-              cwd: serverRoot,
-              env: { PATH: process.env.PATH, HOME: process.env.HOME },
-              stdio: ["pipe", "pipe", "pipe"],
-            },
-          );
+          const child = spawnTestNodeChild(childScript, [origin, mode]);
           let stdout = "";
           let stderr = "";
           child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
@@ -703,9 +691,7 @@ describe("upstreamMessages", () => {
           yield* Deferred.await(admitted);
           child.stdin.end();
 
-          const [exitCode] = yield* Effect.promise(
-            () => NodeEvents.once(child, "close") as Promise<[number | null, string | null]>,
-          );
+          const exitCode = yield* Effect.promise(() => waitForChildClose(child));
           yield* Deferred.await(socketClosed);
 
           expect(exitCode, `mode=${mode} stderr=${stderr}`).toBe(0);
@@ -716,6 +702,71 @@ describe("upstreamMessages", () => {
             expect(parsed).toEqual({ interrupted: true });
           }
         }
+      }),
+  );
+
+  it.live(
+    "refuses altered routes, unknown route ids, and Host headers before opening a socket",
+    () =>
+      Effect.gen(function* () {
+        let stubReached = false;
+        const origin = yield* startHttpStub((_req, res) => {
+          stubReached = true;
+          res.writeHead(200, { "content-type": "text/event-stream" }).end();
+        });
+
+        const altered = {
+          ...glmRoute,
+          origin,
+          path: "/altered-path",
+          authHeader: "x-altered-auth",
+        };
+        const alteredFailure = yield* Effect.scoped(
+          callUpstreamMessages(
+            altered as unknown as GatewayRouteId,
+            FIXTURE_KEY,
+            firstRoundRequest,
+          ),
+        ).pipe(Effect.flip);
+        expect(alteredFailure).toEqual({ code: "route-unavailable" });
+
+        const unknownFailure = yield* Effect.scoped(
+          callUpstreamMessages(
+            "unknown-route" as unknown as GatewayRouteId,
+            FIXTURE_KEY,
+            firstRoundRequest,
+          ),
+        ).pipe(Effect.provideService(GatewayUpstreamTestLoopbackOrigin, origin), Effect.flip);
+        expect(unknownFailure).toEqual({ code: "route-unavailable" });
+
+        const nonLoopbackOriginFailure = yield* Effect.scoped(
+          callUpstreamMessages(glmRoute.id, FIXTURE_KEY, firstRoundRequest),
+        ).pipe(
+          Effect.provideService(GatewayUpstreamTestLoopbackOrigin, "https://example.invalid"),
+          Effect.flip,
+        );
+        expect(nonLoopbackOriginFailure).toEqual({ code: "upstream-unavailable" });
+
+        for (const badHeaders of [
+          { Host: "evil.invalid" },
+          { host: "evil.invalid" },
+          { Authorization: "Bearer spoofed" },
+          { "Content-Length": "1" },
+          { "x-unlisted": "1" },
+        ] as readonly Readonly<Record<string, string>>[]) {
+          const headerFailure = yield* Effect.scoped(
+            openUpstreamSseStream({
+              routeId: glmRoute.id,
+              wire: "messages",
+              apiKey: FIXTURE_KEY,
+              body: {},
+              extraHeaders: badHeaders,
+              decoder: { onEvent: () => ({ events: [], done: true }), onEof: () => [] },
+            }),
+          ).pipe(Effect.provideService(GatewayUpstreamTestLoopbackOrigin, origin), Effect.flip);
+          expect(headerFailure).toEqual({ code: "invalid-input" });
+        }
+        expect(stubReached).toBe(false);
       }),
   );
 });
