@@ -369,12 +369,20 @@ export const layer = Layer.effect(
       if (cwd === null || launchCwd === null || path.resolve(cwd) === launchCwd) {
         return withoutProjectSkills(skills);
       }
+      const home = Option.getOrUndefined(homeDirectory);
+      const personalRoots =
+        home !== undefined && path.resolve(home) === launchCwd
+          ? [".config/opencode/skills", ".agents/skills", ".claude/skills"].map((folder) =>
+              path.join(launchCwd, folder),
+            )
+          : [];
       return skills.filter(
         (skill) =>
           !isActivePromptProjectScope(skill.scope) &&
           (skill.scope !== undefined ||
             !path.isAbsolute(skill.path) ||
-            !isWithinRoot(path, skill.path, launchCwd)),
+            !isWithinRoot(path, skill.path, launchCwd) ||
+            personalRoots.some((root) => isWithinRoot(path, skill.path, root))),
       );
     };
     const skillsWithMachineFallback = (

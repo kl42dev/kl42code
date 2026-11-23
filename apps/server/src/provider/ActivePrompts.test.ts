@@ -2843,65 +2843,80 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
     }),
   );
 
-  it.effect("keeps unscoped launch skills out of other pending project catalogs", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const root = yield* fs.realPath(
-        yield* fs.makeTempDirectoryScoped({ prefix: "t3-unscoped-launch-skills-" }),
-      );
-      const launchCwd = path.join(root, "launch");
-      const otherCwd = path.join(root, "other");
-      const home = path.join(root, "home");
-      yield* fs.makeDirectory(otherCwd);
-      const launch = yield* writeSkill(
-        path.join(launchCwd, ".opencode", "skills"),
-        "launch-oc",
-        "Launch project.",
-      );
-      const personal = yield* writeSkill(
-        path.join(home, ".config", "opencode", "skills"),
-        "personal-oc",
-        "Personal.",
-      );
-      const fixture = registryFixture({
-        discovering: ["opencode"],
-        providers: [
-          providerOf("opencode", {
-            skills: [
-              { name: "launch-oc", path: launch.file, enabled: true },
-              { name: "personal-oc", path: personal.file, enabled: true },
-            ],
-          }),
-        ],
-        inventory: () => ({ outcome: "scanning", snapshot: undefined }),
-      });
-      yield* Effect.gen(function* () {
-        const service = yield* ActivePrompts.ActivePrompts;
-        const rows = (catalog: ActivePromptListSkillsResult) =>
-          catalog.skills.map(({ name, copies }) => [name, copies[0]?.scope]);
-        const launchCatalog = yield* service.listSkills({ cwd: launchCwd });
-        const otherCatalog = yield* service.listSkills({ cwd: otherCwd });
-        assert.equal(launchCatalog.instances[0]?.status, "pending");
-        assert.equal(otherCatalog.instances[0]?.status, "pending");
-        assert.deepEqual(rows(launchCatalog), [
-          ["launch-oc", "project"],
-          ["personal-oc", "personal"],
-        ]);
-        assert.deepEqual(rows(otherCatalog), [["personal-oc", "personal"]]);
-      }).pipe(
-        Effect.provide(
-          layerFixture(
-            fixture,
-            Layer.mergeAll(
-              ServerConfig.layerTest(launchCwd, path.join(root, "t3-home")),
-              Layer.succeed(HostProcess.HomeDirectory, home),
-              Layer.succeed(HostProcess.Environment, { HOME: home }),
+  it.effect.each(["workspace", "home"] as const)(
+    "keeps personal skills in other catalogs when the server starts in %s",
+    (launch) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "t3-unscoped-launch-skills-" }),
+        );
+        const home = path.join(root, "home");
+        const launchCwd = launch === "home" ? home : path.join(root, "launch");
+        const otherCwd = path.join(home, "projects", "other");
+        const externalCwd = path.join(root, "external");
+        yield* fs.makeDirectory(otherCwd, { recursive: true });
+        yield* fs.makeDirectory(externalCwd);
+        const launchSkill = yield* writeSkill(
+          path.join(launchCwd, ".opencode", "skills"),
+          "launch-oc",
+          "Launch project.",
+        );
+        const personal = yield* Effect.forEach(
+          [
+            ["agents-oc", ".agents/skills"],
+            ["claude-oc", ".claude/skills"],
+            ["personal-oc", ".config/opencode/skills"],
+          ] as const,
+          ([name, directory]) =>
+            writeSkill(path.join(home, directory), name, "Personal.").pipe(
+              Effect.map(({ file }) => ({ name, path: file, enabled: true })),
+            ),
+        );
+        let outcome: "scanning" | "failed" = "scanning";
+        const fixture = registryFixture({
+          discovering: ["opencode"],
+          providers: [
+            providerOf("opencode", {
+              skills: [{ name: "launch-oc", path: launchSkill.file, enabled: true }, ...personal],
+            }),
+          ],
+          inventory: () => ({ outcome, snapshot: undefined }),
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* ActivePrompts.ActivePrompts;
+          const rows = (catalog: ActivePromptListSkillsResult) =>
+            catalog.skills.map(({ name, copies }) => [name, copies[0]?.scope]);
+          const launchCatalog = yield* service.listSkills({ cwd: launchCwd });
+          assert.equal(launchCatalog.instances[0]?.status, "pending");
+          assert.deepInclude(rows(launchCatalog), ["launch-oc", "project"]);
+          const expectedPersonal = [
+            ["agents-oc", "personal"],
+            ["claude-oc", "personal"],
+            ["personal-oc", "personal"],
+          ];
+          const pending = yield* service.listSkills({ cwd: otherCwd });
+          assert.equal(pending.instances[0]?.status, "pending");
+          assert.deepEqual(rows(pending), expectedPersonal);
+          assert.deepEqual(rows(yield* service.listSkills({ cwd: externalCwd })), expectedPersonal);
+          outcome = "failed";
+          const failed = yield* service.listSkills({ cwd: otherCwd });
+          assert.equal(failed.instances[0]?.status, "failed");
+          assert.deepEqual(rows(failed), expectedPersonal);
+        }).pipe(
+          Effect.provide(
+            layerFixture(
+              fixture,
+              Layer.mergeAll(
+                ServerConfig.layerTest(launchCwd, path.join(root, "t3-home")),
+                Layer.succeed(HostProcess.HomeDirectory, home),
+                Layer.succeed(HostProcess.Environment, { HOME: home }),
+              ),
             ),
           ),
-        ),
-      );
-    }),
+        );
+      }),
   );
 
   it.effect("merges every enabled instance by name and reports each list's inventory", () =>
