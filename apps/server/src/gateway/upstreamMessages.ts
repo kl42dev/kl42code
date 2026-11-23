@@ -123,8 +123,17 @@ export function encodeUpstreamMessagesBody(
 
   for (const message of request.input) {
     if (message.role === "system" || message.role === "developer") {
-      for (const part of message.content) {
-        systemBlocks.push({ type: "text", text: part.text });
+      if (message.inConversation) {
+        appendMessage(
+          messages,
+          "user",
+          message.content.map(({ text }) => ({
+            type: "text",
+            text: `[System context]\n${text}\n[/System context]`,
+          })),
+        );
+      } else {
+        for (const part of message.content) systemBlocks.push(part);
       }
       continue;
     }

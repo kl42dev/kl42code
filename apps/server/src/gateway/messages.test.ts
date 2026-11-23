@@ -22,11 +22,17 @@ import {
   parseMessagesRequest,
   type MessagesExchangeResult,
 } from "./messages.ts";
-import { callUpstreamChatCompletions } from "./upstreamChatCompletions.ts";
+import {
+  callUpstreamChatCompletions,
+  encodeUpstreamChatCompletionsBody,
+} from "./upstreamChatCompletions.ts";
 import { GatewayUpstreamTestLoopbackOrigin, decodeJsonValue } from "./upstreamHttp.ts";
-import { callUpstreamMessages } from "./upstreamMessages.ts";
+import { callUpstreamMessages, encodeUpstreamMessagesBody } from "./upstreamMessages.ts";
 
 const FIXTURE_KEY = Redacted.make("fixture-only-frontend-key");
+const nativeText = messagesFixture.nativeRequests.text;
+const nativeUser = nativeText.messages[0];
+if (!nativeUser) throw new Error("Expected a user message in the native Messages capture.");
 
 const startHttpStub = Effect.fn("MessagesFrontendTest.startHttpStub")(function* (
   handler: NodeHttp.RequestListener,
@@ -180,6 +186,124 @@ describe("messages frontend", () => {
     }
   });
 
+  it("drops the captured Claude effort hint without changing the request", () => {
+    const { output_config, ...request } = nativeText;
+    const baseline = { ...request, messages: [nativeUser] };
+    expect(parseMessagesRequest("glm", { ...baseline, output_config })).toEqual(
+      Result.succeed(Result.getOrThrow(parseMessagesRequest("glm", baseline))),
+    );
+  });
+
+  it("clamps a positive token limit to the selected route's maximum", () => {
+    const parsed = Result.getOrThrow(
+      parseMessagesRequest("glm", {
+        model: nativeText.model,
+        messages: [nativeUser],
+        max_tokens: 999_999,
+      }),
+    );
+    expect(parsed.request.maxOutputTokens).toBe(parsed.route.maxOutputTokens);
+  });
+
+  it("keeps the captured system message out of the Messages system prefix", () => {
+    const { output_config: _effort, ...body } = nativeText;
+    const { route, request } = Result.getOrThrow(parseMessagesRequest("glm", body));
+    const encoded = Result.getOrThrow(encodeUpstreamMessagesBody(route.id, request));
+    expect(encoded.system).toEqual(nativeText.system.map(({ text }) => ({ type: "text", text })));
+    expect(encoded.messages).toEqual([
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "<fixture context>" },
+          { type: "text", text: "<fixture context>" },
+          { type: "text", text: "<fixture prompt>" },
+          {
+            type: "text",
+            text: "[System context]\n<fixture mid-conversation instructions>\n[/System context]",
+          },
+        ],
+      },
+    ]);
+  });
+
+  it("keeps text-only system blocks in their original place on each vendor wire", () => {
+    const body = {
+      model: nativeText.model,
+      system: nativeText.system,
+      max_tokens: nativeText.max_tokens,
+      messages: [
+        { role: "user", content: "First question." },
+        { role: "assistant", content: "First answer." },
+        {
+          role: "system",
+          content: [
+            {
+              type: "text",
+              text: "<fixture mid-conversation instructions>",
+              cache_control: { type: "ephemeral" },
+            },
+          ],
+        },
+        { role: "user", content: "Second question." },
+      ],
+    };
+    const { request } = Result.getOrThrow(parseMessagesRequest("glm", body));
+    expect(Result.getOrThrow(encodeUpstreamMessagesBody("glm-5.3", request)).messages).toEqual([
+      { role: "user", content: [{ type: "text", text: "First question." }] },
+      { role: "assistant", content: [{ type: "text", text: "First answer." }] },
+      {
+        role: "user",
+        content: [
+          {
+            type: "text",
+            text: "[System context]\n<fixture mid-conversation instructions>\n[/System context]",
+          },
+          { type: "text", text: "Second question." },
+        ],
+      },
+    ]);
+    expect(
+      Result.getOrThrow(encodeUpstreamChatCompletionsBody("glm-5.3-flash", request)).messages,
+    ).toEqual([
+      { role: "system", content: nativeText.system.map(({ text }) => text).join("\n\n") },
+      { role: "user", content: "First question." },
+      { role: "assistant", content: "First answer." },
+      { role: "system", content: "<fixture mid-conversation instructions>" },
+      { role: "user", content: "Second question." },
+    ]);
+  });
+
+  it("translates the capture's Messages tool result and resumed assistant history", () => {
+    const { text, toolHistory, resumedHistory } = messagesFixture.nativeRequests;
+    const toolRound = Result.getOrThrow(
+      parseMessagesRequest("glm", { ...text, messages: [...text.messages, ...toolHistory] }),
+    );
+    expect(toolRound.request.input.slice(-2)).toEqual([
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "tool-call",
+            callId: "call_fixture",
+            name: "Bash",
+            argumentsJson: '{"command":"printf fixture-result-42","description":"<fixture>"}',
+          },
+        ],
+      },
+      {
+        role: "user",
+        content: [{ type: "tool-result", callId: "call_fixture", text: "fixture-result-42" }],
+      },
+    ]);
+    const resumed = Result.getOrThrow(
+      parseMessagesRequest("glm", { ...text, messages: [...text.messages, ...resumedHistory] }),
+    );
+    expect(resumed.request.input.slice(-2)).toEqual([
+      { role: "assistant", content: [{ type: "text", text: "Fixture result is 42." }] },
+      { role: "user", content: [{ type: "text", text: "<fixture prompt>" }] },
+    ]);
+  });
+
   it.each([
     {
       name: "unknown model alias",
@@ -205,10 +329,42 @@ describe("messages frontend", () => {
       body: {
         model: "glm-5.3",
         max_tokens: 64,
-        output_config: { effort: "high" },
+        output_config: { effort: "high", format: { type: "json_schema", schema: {} } },
         messages: [{ role: "user", content: "hi" }],
       },
       expected: { code: "unsupported-input" } satisfies GatewayFailure,
+    },
+    {
+      name: "unknown output_config key",
+      body: { ...nativeText, output_config: { effort: "high", verbosity: "low" } },
+      expected: { code: "unsupported-input" } satisfies GatewayFailure,
+    },
+    {
+      name: "unknown effort",
+      body: { ...nativeText, output_config: { effort: "arbitrary" } },
+      expected: { code: "unsupported-input" } satisfies GatewayFailure,
+    },
+    {
+      name: "a non-text system message block",
+      body: {
+        model: nativeText.model,
+        max_tokens: nativeText.max_tokens,
+        messages: [nativeUser, { role: "system", content: [{ type: "thinking" }] }],
+      },
+      expected: { code: "unsupported-input" } satisfies GatewayFailure,
+    },
+    {
+      name: "a system entry between a tool call and its result",
+      body: {
+        ...nativeText,
+        messages: [
+          ...nativeText.messages,
+          messagesFixture.nativeRequests.toolHistory[0],
+          { role: "system", content: "<fixture mid-conversation instructions>" },
+          messagesFixture.nativeRequests.toolHistory[1],
+        ],
+      },
+      expected: { code: "invalid-input" } satisfies GatewayFailure,
     },
     {
       name: "unknown top-level semantic field",
@@ -218,6 +374,11 @@ describe("messages frontend", () => {
         service_tier: "auto",
         messages: [{ role: "user", content: "hi" }],
       },
+      expected: { code: "unsupported-input" } satisfies GatewayFailure,
+    },
+    {
+      name: "deferred tool loading",
+      body: { ...nativeText, tools: [{ ...nativeText.tools[0], defer_loading: true }] },
       expected: { code: "unsupported-input" } satisfies GatewayFailure,
     },
     {
@@ -289,13 +450,13 @@ describe("messages frontend", () => {
       expected: { code: "unsupported-input" } satisfies GatewayFailure,
     },
     {
-      name: "max_tokens above route limit",
+      name: "non-positive max_tokens",
       body: {
         model: "glm-5.3",
-        max_tokens: 999_999,
+        max_tokens: 0,
         messages: [{ role: "user", content: "hi" }],
       },
-      expected: { code: "unsupported-input" } satisfies GatewayFailure,
+      expected: { code: "invalid-input" } satisfies GatewayFailure,
     },
     {
       name: "orphan tool_result without matching preceding tool_use",

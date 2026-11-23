@@ -9,6 +9,99 @@
     "path": "/v1/messages?beta=true",
     "headerNames": ["authorization", "content-type", "anthropic-version"]
   },
+  "nativeRequests": {
+    "text": {
+      "model": "glm-5.3",
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            { "type": "text", "text": "<fixture context>" },
+            { "type": "text", "text": "<fixture context>" },
+            {
+              "type": "text",
+              "text": "<fixture prompt>",
+              "cache_control": { "type": "ephemeral" }
+            }
+          ]
+        },
+        { "role": "system", "content": "<fixture mid-conversation instructions>" }
+      ],
+      "system": [
+        { "type": "text", "text": "<fixture instructions>" },
+        {
+          "type": "text",
+          "text": "<fixture instructions>",
+          "cache_control": { "type": "ephemeral" }
+        },
+        {
+          "type": "text",
+          "text": "<fixture instructions>",
+          "cache_control": { "type": "ephemeral" }
+        }
+      ],
+      "metadata": { "user_id": "<fixture>" },
+      "max_tokens": 32000,
+      "output_config": { "effort": "high" },
+      "stream": true,
+      "tools": [
+        {
+          "name": "Bash",
+          "description": "<fixture tool description>",
+          "input_schema": {
+            "$schema": "<fixture>",
+            "type": "object",
+            "properties": {
+              "command": { "type": "string", "description": "<fixture>" },
+              "timeout": { "type": "number", "description": "<fixture>" },
+              "description": { "type": "string", "description": "<fixture>" },
+              "run_in_background": { "type": "boolean", "description": "<fixture>" },
+              "dangerouslyDisableSandbox": { "type": "boolean", "description": "<fixture>" }
+            },
+            "required": ["command"],
+            "additionalProperties": false
+          }
+        }
+      ]
+    },
+    "toolHistory": [
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "tool_use",
+            "id": "call_fixture",
+            "name": "Bash",
+            "input": { "command": "printf fixture-result-42", "description": "<fixture>" }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "call_fixture",
+            "content": "fixture-result-42",
+            "is_error": false,
+            "cache_control": { "type": "ephemeral" }
+          }
+        ]
+      }
+    ],
+    "resumedHistory": [
+      {
+        "role": "assistant",
+        "content": [{ "type": "text", "text": "Fixture result is 42." }]
+      },
+      {
+        "role": "user",
+        "content": [
+          { "type": "text", "text": "<fixture prompt>", "cache_control": { "type": "ephemeral" } }
+        ]
+      }
+    ]
+  },
   "exchanges": [
     {
       "body": {

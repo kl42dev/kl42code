@@ -12,15 +12,20 @@ uses data-only events and the `[DONE]` sentinel.
 | [Messages](messages.json)                       | Claude Code `2.1.330`, Agent SDK `0.3.321`. The same spike recorded the native `?beta=true` POST and the bearer header after environment pruning, and the raw Messages tool round trip.                                                                                                                                                                              |
 | [Chat Completions](chat-completions.json)       | Synthetic GLM Flash upstream exchange shaped from OMP `5430519b0512`, including a final usage-only chunk after the stop chunk. [Source](../../../../../omp/packages/ai/src/providers/openai-completions.ts)                                                                                                                                                          |
 
-The spike's native logs pin the auxiliary requests, endpoint and stream flag. The full native
-request bodies and acceptance of this catalog template at the alpha pin still need a
-CLI replay. The tool rounds here model the raw protocol observations with gateway aliases.
-The app-server `model/list` result is a separate fixture under `modelList` in Responses.
-The alpha stock rows use a string for `apply_patch_tool_type`. The synthetic row keeps
-the explicit `null` used by the wrapper verified at `0.167.0` pending alpha qualification.
+The `nativeRequests` entries preserve sanitized shapes from loopback replays of the
+pinned CLIs. The text request keeps a representative tool schema. The tool and resume
+entries keep the history added to that request. The `exchanges` entries retain the
+synthetic stream and usage cases. The separate `modelList` entry covers the app-server
+response schema.
 
-For Codex, disable remote model discovery and Responses WebSocket in the gateway launch.
-The optional request pins record what the spike observed when those features were enabled.
-Responses compaction and Messages token counting remain unverified. The coding-plan
-key entitlement, required upstream headers, tool continuation with vendor thinking state,
-and the fidelity of real token reporting remain open for all vendor rows.
+The pinned Codex accepted the catalog's explicit `null` apply-patch type and requires
+instructions under `base_instructions` or `model_messages.instructions_template`. The
+runtime substitutes its coding instructions for the fixture placeholder. The Claude
+preset disables experimental betas and thinking before opening the SDK query. The
+captured turn retains advisory effort, cache and metadata fields and text-only
+system messages inside the conversation.
+
+The gateway launch disables Codex remote model discovery and Responses WebSocket.
+The optional request pins record the spike with those features enabled. Remaining
+qualification covers compaction, token counting, coding-plan entitlement, live upstream
+headers, tool continuation with vendor thinking state, and real token reporting.

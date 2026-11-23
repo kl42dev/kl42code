@@ -40,6 +40,7 @@ export type GatewayInputMessage =
   | {
       readonly role: "system" | "developer";
       readonly content: readonly GatewayText[];
+      readonly inConversation?: true;
     }
   | {
       readonly role: "user";
@@ -62,7 +63,7 @@ export interface GatewayRequest {
   readonly tools: readonly GatewayFunctionTool[];
   readonly toolChoice?: "auto" | "none" | "required" | { readonly name: string };
   readonly parallelToolCalls?: boolean;
-  // Frontends validate the requested limit against the selected route before opening a stream.
+  // Frontends normalize the requested limit against the selected route before opening a stream.
   readonly maxOutputTokens?: number;
   readonly stopSequences?: readonly string[];
 }

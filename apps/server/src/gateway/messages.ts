@@ -19,7 +19,6 @@ import type {
 import {
   DEFAULT_GATEWAY_UPSTREAM_LIMITS,
   encodeJsonValue,
-  isNonNegativeInteger,
   isPlainObject,
   jsonValueContainsCredential,
   parseToolArgumentsObject,
@@ -103,6 +102,7 @@ const ALLOWED_TOP_LEVEL_KEYS = new Set([
   "stop_sequences",
   "stream",
   "metadata",
+  "output_config",
 ]);
 
 const ALLOWED_MESSAGE_KEYS = new Set(["role", "content"]);
@@ -118,6 +118,8 @@ const ALLOWED_TOOL_RESULT_KEYS = new Set([
 const ALLOWED_TOOL_KEYS = new Set(["type", "name", "description", "input_schema", "cache_control"]);
 const ALLOWED_TOOL_CHOICE_KEYS = new Set(["type", "name", "disable_parallel_tool_use"]);
 const ALLOWED_METADATA_KEYS = new Set(["user_id"]);
+const ALLOWED_OUTPUT_CONFIG_KEYS = new Set(["effort"]);
+const ADVISORY_EFFORT_LEVELS = new Set(["low", "medium", "high", "xhigh", "max"]);
 const ALLOWED_CACHE_CONTROL_KEYS = new Set(["type", "ttl"]);
 
 export function isAcceptedMessagesPath(pathWithQuery: string): boolean {
@@ -300,6 +302,19 @@ export function parseMessagesRequest(
     return Result.fail({ code: "unsupported-input" });
   }
 
+  if (body.output_config !== undefined) {
+    const outputConfig = body.output_config;
+    if (!isPlainObject(outputConfig)) return Result.fail({ code: "invalid-input" });
+    if (
+      !hasOnlyAllowedKeys(outputConfig, ALLOWED_OUTPUT_CONFIG_KEYS) ||
+      (outputConfig.effort !== undefined &&
+        (typeof outputConfig.effort !== "string" ||
+          !ADVISORY_EFFORT_LEVELS.has(outputConfig.effort)))
+    ) {
+      return Result.fail({ code: "unsupported-input" });
+    }
+  }
+
   if (body.metadata !== undefined) {
     if (!isPlainObject(body.metadata)) return Result.fail({ code: "invalid-input" });
     if (!hasOnlyAllowedKeys(body.metadata, ALLOWED_METADATA_KEYS)) {
@@ -311,11 +326,8 @@ export function parseMessagesRequest(
   }
 
   const maxTokens = body.max_tokens;
-  if (!isNonNegativeInteger(maxTokens) || maxTokens <= 0) {
+  if (typeof maxTokens !== "number" || !Number.isSafeInteger(maxTokens) || maxTokens < 1) {
     return Result.fail({ code: "invalid-input" });
-  }
-  if (maxTokens > route.maxOutputTokens) {
-    return Result.fail({ code: "unsupported-input" });
   }
 
   let stream = false;
@@ -364,6 +376,18 @@ export function parseMessagesRequest(
     }
     const role = rawMessage.role;
     if (typeof role !== "string") return Result.fail({ code: "invalid-input" });
+
+    if (role === "system") {
+      if (pendingToolCallIds.size > 0 || rawMessage.content === undefined) {
+        return Result.fail({ code: "invalid-input" });
+      }
+      const content = parseSystemInput(rawMessage.content);
+      if (Result.isFailure(content)) return Result.fail(content.failure);
+      if (content.success.length > 0) {
+        input.push({ role: "system", content: content.success, inConversation: true });
+      }
+      continue;
+    }
 
     if (role === "user") {
       const content: Extract<GatewayInputMessage, { readonly role: "user" }>["content"][number][] =
@@ -500,7 +524,7 @@ export function parseMessagesRequest(
       ...(toolChoiceResult.success.parallelToolCalls !== undefined
         ? { parallelToolCalls: toolChoiceResult.success.parallelToolCalls }
         : {}),
-      maxOutputTokens: maxTokens,
+      maxOutputTokens: Math.min(maxTokens, route.maxOutputTokens),
       ...(stopSequences !== undefined ? { stopSequences } : {}),
     },
   });
