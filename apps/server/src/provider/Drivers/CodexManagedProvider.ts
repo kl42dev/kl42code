@@ -18,8 +18,8 @@ import { ProviderDriverError } from "../Errors.ts";
 import { createCodexAdapterV2 } from "../../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import {
   checkCodexProviderStatus,
+  makeCodexSkillsProbe,
   makePendingCodexProvider,
-  probeCodexSkillsForCwd,
 } from "../CodexProvider.ts";
 import { makeManagedServerProvider } from "@t3tools/provider-core/server/managedProvider";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
@@ -241,6 +241,7 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
     Effect.forkScoped,
   );
   const resolveRuntime = runtime.auth.controller.withAccess!(runtime.resolve);
+  const probeSkills = yield* makeCodexSkillsProbe(runtime.auth.controller.withAccess);
   // Launch settings bind the refresh command to the signed-in profile. The registry
   // already wraps openSession in withAccess, so resolve without re-entering it.
   const models = snapshot.getSnapshot.pipe(Effect.map((value) => value.models));
@@ -311,6 +312,7 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
     textGeneration,
     auth: runtime.auth.controller,
     machineSkillsFromWorkspace: true,
+    workspaceSkillChanges: probeSkills.changes,
     managedSkillRoots: () => Effect.succeed(codexManagedSkillRoots(path, runtime.homeLayout)),
     snapshotForCwd: (cwd: string) =>
       enabled
@@ -325,20 +327,28 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
                   ),
                 ),
               onSuccess: (effective) =>
-                probeCodexSkillsForCwd({
-                  binaryPath: effective.config.binaryPath,
-                  homePath: effective.config.homePath,
-                  launchArgs: effective.config.launchArgs,
-                  cwd,
-                  environment: effective.environment,
-                }).pipe(
-                  Effect.timeout(
-                    resolveProviderProbeTimeoutMs("codex", 20_000, effective.environment),
+                probeSkills
+                  .read({
+                    binaryPath: effective.config.binaryPath,
+                    homePath: effective.config.homePath,
+                    launchArgs: effective.config.launchArgs,
+                    cwd,
+                    environment: effective.environment,
+                  })
+                  .pipe(
+                    Effect.timeout(
+                      resolveProviderProbeTimeoutMs("codex", 20_000, effective.environment),
+                    ),
+                    Effect.flatMap(({ skills, startedAt }) =>
+                      snapshot.getSnapshot.pipe(
+                        Effect.map((draft) => ({
+                          ...draft,
+                          skills,
+                          workspaceSkillDiscoveryStartedAt: startedAt,
+                        })),
+                      ),
+                    ),
                   ),
-                  Effect.flatMap((skills) =>
-                    snapshot.getSnapshot.pipe(Effect.map((draft) => ({ ...draft, skills }))),
-                  ),
-                ),
             }),
             Effect.scoped,
             Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),

@@ -1128,6 +1128,95 @@ describe("environment skill catalog", () => {
     }
   });
 
+  it("keeps held rows and only rechecks a settling catalog while the manager is open", async () => {
+    vi.useFakeTimers();
+    const plugin = { name: "plugin", path: "/home/me/.codex/plugin/SKILL.md", enabled: true };
+    const claudeProvider = { ...provider, instanceId: claude, skills: [] };
+    const providers = Atom.make<ReadonlyArray<ServerProvider>>([
+      { ...provider, skills: [plugin] },
+      { ...claudeProvider, skills: [{ ...plugin, name: "removed" }] },
+    ]);
+    const partial = {
+      ...localActivePromptCatalog([provider, claudeProvider], null),
+      instances: [
+        { instanceId: codex, status: "pending" as const, retryAfterMs: 2_000 },
+        { instanceId: claude, status: "ready" as const },
+      ],
+    };
+    const ready = localActivePromptCatalog([provider, claudeProvider], null);
+    const answers = [
+      partial,
+      {
+        ...partial,
+        instances: [
+          { ...partial.instances[0]!, retryAfterMs: 5_000 },
+          ...partial.instances.slice(1),
+        ],
+      },
+      ready,
+      partial,
+    ];
+    const run = vi.fn(() => Effect.succeed(answers.shift()!));
+    const family = createActivePromptCatalogAtomFamily({
+      listSkills: { label: "list", run },
+      providers: () => providers,
+    });
+    const registry = AtomRegistry.make();
+    const atom = family({ environmentId: EnvironmentId.make("env"), cwd: null });
+    const close = registry.mount(atom);
+    try {
+      expect(registry.get(atom).catalog?.skills.map(({ name }) => name)).toEqual([
+        "plugin",
+        "removed",
+      ]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(registry.get(atom).catalog?.skills.map(({ name }) => name)).toEqual([
+        "global",
+        "plugin",
+      ]);
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(run).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(registry.get(atom).catalog).toEqual(ready);
+
+      registry.set(atom, ACTIVE_PROMPT_CATALOG_REFRESH);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(registry.get(atom).catalog?.instances[0]?.status).toBe("pending");
+      close();
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(run).toHaveBeenCalledTimes(4);
+    } finally {
+      close();
+      registry.dispose();
+    }
+  });
+
+  it("rereads a warm open catalog when the provider publishes a skill invalidation", async () => {
+    vi.useFakeTimers();
+    const providers = Atom.make<ReadonlyArray<ServerProvider>>([provider]);
+    const run = vi.fn(() => Effect.succeed(catalog(false)));
+    const family = createActivePromptCatalogAtomFamily({
+      listSkills: { label: "list", run },
+      providers: () => providers,
+    });
+    const registry = AtomRegistry.make();
+    const atom = family({ environmentId: EnvironmentId.make("env"), cwd: "/repo" });
+    const close = registry.mount(atom);
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      registry.set(providers, [{ ...provider, checkedAt: "2026-11-23T09:00:00Z" }]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(run).toHaveBeenCalledTimes(1);
+      registry.set(providers, [{ ...provider, workspaceRescannedAt: "2026-11-23T09:01:00Z" }]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(run).toHaveBeenCalledTimes(2);
+    } finally {
+      close();
+      registry.dispose();
+    }
+  });
+
   it("rereads every list once when asked to refresh, then reads as usual", async () => {
     vi.useFakeTimers();
     const run = vi.fn(

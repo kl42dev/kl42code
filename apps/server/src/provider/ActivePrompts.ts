@@ -18,6 +18,7 @@ import {
   type ActivePromptWriteSkillResult,
   DEFAULT_SERVER_SETTINGS,
   activePromptCatalogDeliveryOrder,
+  activePromptCatalogCopyScope,
   activePromptCopyListing,
   activePromptLexicalCopyId,
   activePromptManagedSkillKind,
@@ -45,6 +46,7 @@ import {
 } from "@t3tools/provider-core/server/activePrompts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
@@ -67,7 +69,11 @@ import { removeEmptyDirectory } from "../vcs/removeEmptyDirectory.ts";
 import { isWithinRoot, KnownWorkspaces } from "../workspace/KnownWorkspaces.ts";
 import { resolveClaudeConfigDirPath } from "./Drivers/ClaudeSkills.ts";
 import { ProviderInstanceRegistry } from "./ProviderInstanceRegistry.ts";
-import { ProviderRegistry, workspaceSnapshotScanDirectory } from "./ProviderRegistry.ts";
+import {
+  ProviderRegistry,
+  workspaceSnapshotScanDirectory,
+  workspaceSnapshotSkillsSettleAt,
+} from "./ProviderRegistry.ts";
 
 /** How long the manager's catalog waits for an instance's folder scan before answering without it. */
 const CATALOG_SCAN_WAIT = Duration.seconds(4);
@@ -324,7 +330,7 @@ export const layer = Layer.effect(
       const scanCwd = cwd === null ? undefined : (directory ?? (yield* scanDirectory(cwd)));
       const provider = yield* providerFor(instanceId, cwd, scanCwd);
       if (provider === undefined) return [] as ReadonlyArray<ServerProviderSkill>;
-      return heldSkills(provider, cwd, scanCwd);
+      return heldSkills(provider, cwd, scanCwd, yield* Clock.currentTimeMillis);
     });
 
     const heldSnapshot = (
@@ -337,8 +343,33 @@ export const layer = Layer.effect(
           snapshot.cwd === cwd &&
           (scanCwd === undefined || workspaceSnapshotScanDirectory(snapshot) === scanCwd),
       );
-    const heldSkills = (provider: ServerProvider, cwd: string | null, scanCwd?: string) =>
-      heldSnapshot(provider, cwd, scanCwd)?.skills ?? provider.skills;
+    const skillsWithMachineFallback = (
+      provider: ServerProvider,
+      snapshot: NonNullable<ReturnType<typeof heldSnapshot>>,
+      now: number,
+    ) => {
+      if ((workspaceSnapshotSkillsSettleAt(snapshot) ?? 0) <= now) return snapshot.skills;
+      const names = new Set(snapshot.skills.map(({ name }) => activePromptSkillKey(name)));
+      return [
+        ...snapshot.skills,
+        ...provider.skills.filter(
+          (skill) =>
+            !names.has(activePromptSkillKey(skill.name)) &&
+            activePromptCatalogCopyScope(skill, snapshot.cwd) !== "project",
+        ),
+      ];
+    };
+    const heldSkills = (
+      provider: ServerProvider,
+      cwd: string | null,
+      scanCwd: string | undefined,
+      now: number,
+    ) => {
+      const snapshot = heldSnapshot(provider, cwd, scanCwd);
+      return snapshot === undefined
+        ? provider.skills
+        : skillsWithMachineFallback(provider, snapshot, now);
+    };
 
     // The folder a driver scans: a cleaned-up T3 worktree is read through its project.
     const scanDirectory = (cwd: string) =>
@@ -384,7 +415,9 @@ export const layer = Layer.effect(
           if (inventory.outcome !== "unsupported") {
             const skills = inventory.machineSkills ?? provider.skills;
             const status =
-              inventory.outcome === "scanning" || inventory.outcome === "missing"
+              inventory.retryAfterMs !== undefined ||
+              inventory.outcome === "scanning" ||
+              inventory.outcome === "missing"
                 ? "pending"
                 : inventory.outcome === "stale" || inventory.outcome === "failed"
                   ? inventory.outcome
@@ -393,6 +426,9 @@ export const layer = Layer.effect(
               instanceId: provider.instanceId,
               status,
               skills,
+              ...(inventory.retryAfterMs === undefined
+                ? {}
+                : { retryAfterMs: inventory.retryAfterMs }),
             };
           }
         }
@@ -427,6 +463,12 @@ export const layer = Layer.effect(
         status: ActivePromptCatalogInstanceList["status"],
         skills: ReadonlyArray<ServerProviderSkill>,
       ) => ({ instanceId: provider.instanceId, status, skills });
+      if (inventory.outcome !== "unsupported" && inventory.retryAfterMs !== undefined) {
+        return {
+          ...list("pending", inventory.snapshot?.skills ?? held),
+          retryAfterMs: inventory.retryAfterMs,
+        };
+      }
       switch (inventory.outcome) {
         case "unsupported":
           return list(held.length === 0 ? "unsupported" : "ready", held);
@@ -574,16 +616,18 @@ export const layer = Layer.effect(
         });
       },
       Effect.catchCause((cause) =>
-        Effect.logWarning("Active prompt skills could not be listed.", { cause }).pipe(
-          Effect.andThen(
-            Effect.fail(
-              new ActivePromptSkillError({
-                code: "io_error",
-                detail: "The skills on this environment could not be listed.",
-              }),
+        Cause.hasInterruptsOnly(cause)
+          ? Effect.interrupt
+          : Effect.logWarning("Active prompt skills could not be listed.", { cause }).pipe(
+              Effect.andThen(
+                Effect.fail(
+                  new ActivePromptSkillError({
+                    code: "io_error",
+                    detail: "The skills on this environment could not be listed.",
+                  }),
+                ),
+              ),
             ),
-          ),
-        ),
       ),
     );
 
@@ -830,7 +874,7 @@ export const layer = Layer.effect(
             .map((provider) => ({
               instanceId: provider.instanceId,
               status: "ready" as const,
-              skills: heldSkills(provider, cwd, scanCwd ?? undefined).filter((skill) =>
+              skills: heldSkills(provider, cwd, scanCwd ?? undefined, now).filter((skill) =>
                 lookup.has(activePromptSkillKey(skill.name)),
               ),
             })),
@@ -849,13 +893,26 @@ export const layer = Layer.effect(
       });
       const finished = yield* resolveAll.pipe(Effect.timeoutOption(budget));
       const inventory = inventoryOf(providers, cwd);
+      const unsettled = providers.some((provider) => {
+        if (!provider.enabled) return false;
+        const snapshot = heldSnapshot(provider, cwd, scanCwd ?? undefined);
+        return snapshot === undefined
+          ? provider.driver === "codex" && provider.installed
+          : snapshot.skillsPending === true ||
+              (workspaceSnapshotSkillsSettleAt(snapshot) ?? 0) > now;
+      });
       for (const key of lookup) {
         const reason = reasons.get(key);
         if (reason === "missing or disabled") {
-          missingPins.set(missingKey(key), {
-            inventory,
-            until: now + PROVIDER_WORKSPACE_SNAPSHOT_TTL_MS,
-          });
+          if (unsettled) {
+            missingPins.delete(missingKey(key));
+            reasons.set(key, "provider still discovering skills");
+          } else {
+            missingPins.set(missingKey(key), {
+              inventory,
+              until: now + PROVIDER_WORKSPACE_SNAPSHOT_TTL_MS,
+            });
+          }
         } else if (reason === undefined && !resolved.has(key) && Option.isNone(finished)) {
           reasons.set(key, "not resolved in time");
         }
@@ -870,25 +927,32 @@ export const layer = Layer.effect(
       pinned: ReadonlyArray<string>,
       useWarmTurnSnapshot = false,
     ) {
-      let snapshot: ReturnType<typeof heldSnapshot>;
+      let warm:
+        | {
+            readonly provider: ServerProvider;
+            readonly snapshot: NonNullable<ReturnType<typeof heldSnapshot>>;
+            readonly now: number;
+          }
+        | undefined;
       if (useWarmTurnSnapshot && cwd !== null && Option.isSome(providerRegistry)) {
         const provider = (yield* providerRegistry.value.getProviders).find(
           (candidate) => candidate.enabled && candidate.instanceId === instanceId,
         );
         // Turn start has already restored its workspace; only a held checkout scan can bypass resolution.
-        snapshot = heldSnapshot(provider, cwd, cwd);
+        const snapshot = heldSnapshot(provider, cwd, cwd);
+        if (provider && snapshot && !isProviderWorkspaceSnapshotPending(snapshot)) {
+          const now = yield* Clock.currentTimeMillis;
+          if (isProviderWorkspaceSnapshotCurrent(snapshot, now)) warm = { provider, snapshot, now };
+        }
       }
-      const warm =
-        snapshot !== undefined &&
-        !isProviderWorkspaceSnapshotPending(snapshot) &&
-        isProviderWorkspaceSnapshotCurrent(snapshot, yield* Clock.currentTimeMillis)
-          ? snapshot
-          : undefined;
       const scanCwd =
         warm !== undefined || cwd === null || Option.isNone(providerRegistry)
           ? cwd
           : yield* scanDirectory(cwd);
-      const listed = warm?.skills ?? (yield* skillsFor(instanceId, cwd, scanCwd ?? undefined));
+      const listed =
+        warm === undefined
+          ? yield* skillsFor(instanceId, cwd, scanCwd ?? undefined)
+          : skillsWithMachineFallback(warm.provider, warm.snapshot, warm.now);
       const enabled = activePromptSkillsByName(listed);
       const listedKeys = new Set(listed.map((skill) => activePromptSkillKey(skill.name)));
       // A name the provider lists only disabled stays off, so it is never looked up elsewhere.
@@ -1286,7 +1350,7 @@ export const layer = Layer.effect(
             instance.instanceId === input.instanceId && instance.machineSkillsFromWorkspace,
         );
       if (machineRegistry !== undefined && usesFolderDiscovery) {
-        yield* machineRegistry.refreshMachineSkills(input.instanceId, false);
+        yield* machineRegistry.refreshMachineSkills(input.instanceId, false, false);
         const inventory = yield* machineRegistry.workspaceSkillInventory({
           instanceId: input.instanceId,
           cwd: null,
@@ -1470,6 +1534,7 @@ export const layer = Layer.effect(
       if (Option.isNone(providerRegistry)) return "unknown" as const;
       const registry = providerRegistry.value;
       const key = activePromptSkillKey(name);
+      const now = yield* Clock.currentTimeMillis;
       const machineFolderInstances =
         cwd === null && Option.isSome(instanceRegistry)
           ? new Set(
@@ -1489,16 +1554,22 @@ export const layer = Layer.effect(
           if (inventory.outcome === "unsupported") continue;
           if (activePromptSkillsByName(inventory.machineSkills ?? []).has(key))
             return "some" as const;
-          if (inventory.outcome !== "current") settled = false;
+          if (inventory.outcome !== "current" || inventory.retryAfterMs !== undefined)
+            settled = false;
           continue;
         }
-        if (activePromptSkillsByName(heldSkills(provider, cwd)).has(key)) return "some" as const;
+        if (activePromptSkillsByName(heldSkills(provider, cwd, undefined, now)).has(key))
+          return "some" as const;
         if (cwd === null) continue;
         const inventory = yield* registry.workspaceSkillInventory({
           instanceId: provider.instanceId,
           cwd,
         });
-        if (inventory.outcome !== "current" && inventory.outcome !== "unsupported") settled = false;
+        if (
+          inventory.outcome !== "unsupported" &&
+          (inventory.outcome !== "current" || inventory.retryAfterMs !== undefined)
+        )
+          settled = false;
       }
       return settled ? ("none" as const) : ("unknown" as const);
     });

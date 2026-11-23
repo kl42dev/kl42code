@@ -28,7 +28,7 @@ import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import * as Schema from "effect/Schema";
 import { Atom } from "effect/reactivity";
 
-import { deadlineStore } from "./clock.ts";
+import { deadlineAfter, deadlineStore } from "./clock.ts";
 import { type AtomCommand, runAtomCommand } from "./state/runtime.ts";
 
 export type ProviderSkillSourceKind = "app" | "repo" | "project" | "personal" | "system" | "other";
@@ -671,7 +671,10 @@ export function localActivePromptCatalog(
       .map((provider) => {
         const snapshot = cwd === null ? undefined : resolveProviderWorkspaceSnapshot(provider, cwd);
         const read =
-          cwd === null || (snapshot !== undefined && !isProviderWorkspaceSnapshotPending(snapshot));
+          cwd === null ||
+          (snapshot !== undefined &&
+            snapshot.skillsPending !== true &&
+            !isProviderWorkspaceSnapshotPending(snapshot));
         return {
           instanceId: provider.instanceId,
           status: read ? ("ready" as const) : ("pending" as const),
@@ -913,7 +916,7 @@ export function activePromptCatalogProblems(catalog: ActivePromptListSkillsResul
 }
 
 export interface ActivePromptCatalogState {
-  /** The last answer; null before the first arrives. */
+  /** The last answer or the catalog held by the client before the first read. */
   readonly catalog: ActivePromptListSkillsResult | null;
   readonly loading: boolean;
   /** The last request failed; `catalog` is the answer before it, if any. */
@@ -933,13 +936,69 @@ export const idleActivePromptCatalog: ActivePromptCatalogAtom = Atom.writable(
   () => {},
 ).pipe(Atom.withLabel("active-prompt-catalog:idle"));
 
+function keepUnconfirmedSkillRows(
+  held: ActivePromptListSkillsResult | null,
+  answer: ActivePromptListSkillsResult,
+  cwd: string | null,
+): ActivePromptListSkillsResult {
+  const unconfirmed = new Set(
+    answer.instances
+      .filter(({ status }) => status === "pending" || status === "stale" || status === "failed")
+      .map(({ instanceId }) => instanceId),
+  );
+  if (held === null || unconfirmed.size === 0) return answer;
+
+  type ListedSkill = ActivePromptCatalogCopy["listings"][number] & {
+    readonly id: string;
+    readonly scope: ActivePromptCatalogCopy["scope"];
+    readonly managed?: ActivePromptCatalogCopy["managed"];
+    readonly description?: string;
+  };
+  const lists = new Map(
+    answer.instances.map(({ instanceId }) => [instanceId, new Map<string, ListedSkill>()]),
+  );
+  const collect = (catalog: ActivePromptListSkillsResult, onlyUnconfirmed: boolean) => {
+    let added = false;
+    for (const { copies } of catalog.skills) {
+      for (const copy of copies) {
+        for (const listing of copy.listings) {
+          if (onlyUnconfirmed && !unconfirmed.has(listing.instanceId)) continue;
+          const list = lists.get(listing.instanceId);
+          const key = activePromptSkillKey(listing.name);
+          if (list === undefined || list.has(key)) continue;
+          list.set(key, {
+            ...listing,
+            id: copy.id,
+            scope: copy.scope,
+            ...(copy.managed === undefined ? {} : { managed: copy.managed }),
+            ...(copy.description === undefined ? {} : { description: copy.description }),
+          });
+          added = true;
+        }
+      }
+    }
+    return added;
+  };
+  collect(answer, false);
+  if (!collect(held, true)) return answer;
+  return mergeActivePromptCatalog(
+    answer.instances.map((instance) => ({
+      ...instance,
+      skills: Array.from(lists.get(instance.instanceId)?.values() ?? []),
+    })),
+    cwd,
+    (skill) => skill.id,
+  );
+}
+
 /**
- * The environment catalog for one folder while mounted. Refreshing the atom asks again; writing
- * `ACTIVE_PROMPT_CATALOG_REFRESH` asks the server to reread every list first. An answer with lists
- * still being read is followed by one more request, which waits for those scans on the server;
- * whatever is still unread after it stays shown as such, with a retry left to the user.
+ * The environment catalog for one folder while mounted. Only an open manager follows the server's
+ * retry times and invalidations; an older server still gets one follow-up for a pending scan.
  */
 export function createActivePromptCatalogAtomFamily(input: {
+  readonly providers?: (
+    environmentId: EnvironmentId,
+  ) => Atom.Atom<ReadonlyArray<ServerProvider> | null>;
   readonly listSkills: AtomCommand<
     {
       readonly environmentId: EnvironmentId;
@@ -949,6 +1008,22 @@ export function createActivePromptCatalogAtomFamily(input: {
     unknown
   >;
 }) {
+  const providersFor = input.providers;
+  const invalidation =
+    providersFor === undefined
+      ? undefined
+      : Atom.family((environmentId: EnvironmentId) =>
+          Atom.make((get) =>
+            JSON.stringify(
+              get(providersFor(environmentId))?.map((provider) => [
+                provider.instanceId,
+                provider.enabled,
+                provider.workspaceRescannedAt,
+                provider.catalogDigest,
+              ]),
+            ),
+          ).pipe(Atom.withLabel(`active-prompt-catalog-invalidation:${environmentId}`)),
+        );
   const family = Atom.family((key: string) => {
     const [environmentId, cwd] = JSON.parse(key) as [EnvironmentId, string | null];
     let latest = 0;
@@ -959,12 +1034,29 @@ export function createActivePromptCatalogAtomFamily(input: {
       Answer | typeof ACTIVE_PROMPT_CATALOG_REFRESH
     > = Atom.writable(
       (get): ActivePromptCatalogState => {
+        if (invalidation !== undefined) get(invalidation(environmentId));
         const previous = get.self<ActivePromptCatalogState>();
         const held = previous._tag === "Some" ? previous.value.catalog : null;
+        const providers =
+          held === null && providersFor !== undefined
+            ? get.once(providersFor(environmentId))
+            : null;
         const registry = get.registry;
         const request = ++latest;
         const refresh = refreshNext;
         refreshNext = false;
+        const abort = new AbortController();
+        let cancelRetry: (() => void) | undefined;
+        get.addFinalizer(() => {
+          abort.abort();
+          cancelRetry?.();
+        });
+        const isOpen = () => {
+          const node = registry.getNodes().get(atom);
+          return (
+            !abort.signal.aborted && node !== undefined && !node.canBeRemoved && request === latest
+          );
+        };
         const ask = (followUp: boolean) =>
           void runAtomCommand(
             registry,
@@ -977,27 +1069,42 @@ export function createActivePromptCatalogAtomFamily(input: {
                   ? { cwd, refresh }
                   : { cwd },
             },
-            { reportFailure: false },
+            { reportFailure: false, signal: abort.signal },
           ).then((result) => {
-            const node = registry.getNodes().get(atom);
-            if (node === undefined || node.canBeRemoved || request !== latest) return;
+            if (!isOpen()) return;
             const catalog = registry.get(atom).catalog;
             if (result._tag !== "Success") {
               registry.set(atom, { request, state: { catalog, loading: false, failed: true } });
               return;
             }
-            const pending = result.value.instances.some(
+            const pending = result.value.instances.filter(
               (instance) => instance.status === "pending",
             );
-            const again = pending && !followUp;
+            const delay = Math.min(...pending.map((instance) => instance.retryAfterMs ?? Infinity));
+            const retry = Number.isFinite(delay);
+            const again = !retry && pending.length > 0 && !followUp;
             registry.set(atom, {
               request,
-              state: { catalog: result.value, loading: again, failed: false },
+              state: {
+                catalog: keepUnconfirmedSkillRows(catalog, result.value, cwd),
+                loading: again,
+                failed: false,
+              },
             });
-            if (again) ask(true);
+            if (retry && isOpen()) {
+              cancelRetry = deadlineStore(deadlineAfter(delay)).subscribe(() => {
+                if (isOpen()) registry.refresh(atom);
+              });
+            } else if (again) {
+              ask(true);
+            }
           });
         ask(false);
-        return { catalog: held, loading: true, failed: false };
+        return {
+          catalog: held ?? (providers?.length ? localActivePromptCatalog(providers, cwd) : null),
+          loading: true,
+          failed: false,
+        };
       },
       (ctx, answer: Answer | typeof ACTIVE_PROMPT_CATALOG_REFRESH) => {
         if (answer === ACTIVE_PROMPT_CATALOG_REFRESH) {

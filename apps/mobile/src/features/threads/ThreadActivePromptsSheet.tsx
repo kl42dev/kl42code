@@ -317,10 +317,15 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
   const pendingCount = problems.pending.length;
   const staleCount = problems.stale.length;
   const failedCount = problems.failed.length;
-  // After the one follow-up, a list still unread is shown as such until the user retries.
+  const recheckingProviders = new Set(
+    catalog.instances
+      .filter(({ retryAfterMs }) => retryAfterMs !== undefined)
+      .map(({ instanceId }) => instanceId),
+  );
+  const catalogReading = catalogState.loading || recheckingProviders.size > 0;
   const catalogUnsettled =
     catalogCapability &&
-    !catalogState.loading &&
+    !catalogReading &&
     (catalogState.failed ||
       (catalogState.catalog !== null && pendingCount + staleCount + failedCount > 0));
 
@@ -698,7 +703,11 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
         </View>
         {catalogCapability && choice.instanceIds.length > 0 ? (
           <Text className="text-xs text-foreground-muted" numberOfLines={1}>
-            {[formatScopeLabel(choice.copy?.managed, gt), providersText(choice.instanceIds)]
+            {[
+              formatScopeLabel(choice.copy?.managed, gt),
+              providersText(choice.instanceIds),
+              choice.instanceIds.some((id) => recheckingProviders.has(id)) ? gt("Checking…") : null,
+            ]
               .filter(Boolean)
               .join(" · ")}
           </Text>
@@ -803,7 +812,7 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
                         : null,
                       pendingCount === 0
                         ? null
-                        : catalogState.loading || catalogState.catalog === null
+                        : catalogReading || catalogState.catalog === null
                           ? gt("{count} still loading", { count: pendingCount })
                           : gt("{count} did not answer in time", { count: pendingCount }),
                       staleCount > 0

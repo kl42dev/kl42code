@@ -302,6 +302,8 @@ export type ActivePromptCatalogInstanceStatus = typeof ActivePromptCatalogInstan
 export const ActivePromptCatalogInstance = Schema.Struct({
   instanceId: ProviderInstanceId,
   status: ActivePromptCatalogInstanceStatus,
+  /** Milliseconds until an open manager should ask again for a settling list. */
+  retryAfterMs: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThan(0))),
 });
 export type ActivePromptCatalogInstance = typeof ActivePromptCatalogInstance.Type;
 
@@ -403,6 +405,7 @@ export interface ActivePromptCatalogInstanceList<
   readonly instanceId: ProviderInstanceId;
   readonly status: ActivePromptCatalogInstanceStatus;
   readonly skills: ReadonlyArray<Skill>;
+  readonly retryAfterMs?: number;
 }
 
 /**
@@ -478,7 +481,7 @@ export function mergeActivePromptCatalog<Skill extends ActivePromptCatalogListed
     .sort((left, right) => left.name.localeCompare(right.name, "en", { sensitivity: "base" }));
   return {
     skills,
-    instances: lists.map((list) => ({ instanceId: list.instanceId, status: list.status })),
+    instances: lists.map(({ skills: _skills, ...instance }) => instance),
   };
 }
 

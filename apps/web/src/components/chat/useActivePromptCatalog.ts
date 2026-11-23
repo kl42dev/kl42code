@@ -10,6 +10,7 @@ import {
 import { serverEnvironment } from "../../state/server";
 
 const activePromptCatalog = createActivePromptCatalogAtomFamily({
+  providers: serverEnvironment.providersValueAtom,
   listSkills: serverEnvironment.listActivePromptSkills,
 });
 

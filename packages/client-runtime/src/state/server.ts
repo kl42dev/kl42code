@@ -2075,7 +2075,12 @@ export function createServerEnvironmentAtoms<R, E>(
         mode: "singleFlight",
         // A refresh rereads the lists, so it never joins a plain read already running.
         key: ({ environmentId, input }) =>
-          JSON.stringify([environmentId, input.cwd, input.refresh === true]),
+          JSON.stringify([
+            environmentId,
+            input.cwd,
+            input.refresh === true,
+            input.waitForPending === true,
+          ]),
       },
     }),
     readThreadInstructions: createEnvironmentRpcCommand(runtime, {

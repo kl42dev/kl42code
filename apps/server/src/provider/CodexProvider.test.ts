@@ -1,13 +1,15 @@
 import { assert, it } from "@effect/vitest";
+import * as Clock from "effect/Clock";
+import * as Option from "effect/Option";
 import * as Cause from "effect/Cause";
+import * as Queue from "effect/Queue";
+import * as Sink from "effect/Sink";
+import * as Stream from "effect/Stream";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
-import * as Queue from "effect/Queue";
 import * as Scope from "effect/Scope";
-import * as Sink from "effect/Sink";
-import * as Stream from "effect/Stream";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as TestClock from "effect/testing/TestClock";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -19,11 +21,11 @@ import {
   makeCodexSkillsProbe,
   mapCodexModelCapabilities,
 } from "./CodexProvider.ts";
-
 function makeFakeCodexAppServers(
   startup: {
     readonly processGroup: Effect.Effect<string>;
     readonly ready: Effect.Effect<boolean>;
+    readonly listSkills?: (cwd: string, ready: boolean) => ReadonlyArray<unknown>;
   } = {
     processGroup: Effect.succeed(""),
     ready: Effect.succeed(true),
@@ -32,6 +34,7 @@ function makeFakeCodexAppServers(
   const helpers: Array<{
     readonly codexHome: unknown;
     readonly crash: Effect.Effect<void>;
+    readonly skillsChanged: Effect.Effect<void>;
     readonly requests: Array<unknown>;
     closed: boolean;
   }> = [];
@@ -62,6 +65,10 @@ function makeFakeCodexAppServers(
       const helper = {
         codexHome: command._tag === "StandardCommand" ? command.options.env?.CODEX_HOME : undefined,
         crash,
+        skillsChanged: Queue.offer(
+          output,
+          new TextEncoder().encode('{"method":"skills/changed","params":{}}\n'),
+        ).pipe(Effect.asVoid),
         requests: [] as Array<unknown>,
         closed: false,
       };
@@ -95,6 +102,11 @@ function makeFakeCodexAppServers(
                   userAgent: "codex/0.0.0",
                 });
               }
+              if (frame.method !== "skills/list") {
+                return Effect.die(
+                  "The skill discovery peer only supports initialize and skills/list.",
+                );
+              }
               helper.requests.push(frame.params);
               return startup.ready.pipe(
                 Effect.flatMap((ready) =>
@@ -102,7 +114,7 @@ function makeFakeCodexAppServers(
                     data: (frame.params?.cwds ?? []).map((cwd) => ({
                       cwd,
                       errors: [],
-                      skills: [
+                      skills: startup.listSkills?.(cwd, ready) ?? [
                         {
                           name: ready ? `skill-in-${cwd}` : "early-skill",
                           path: `${cwd}/SKILL.md`,
@@ -145,18 +157,20 @@ it.effect("waits for a cold Codex helper's plugin startup before reading workspa
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
     );
     const read = yield* Effect.forkChild(
-      probe({ binaryPath: "codex", homePath: "/fixture-home", cwd: "/repo", environment: {} }),
+      probe.read({ binaryPath: "codex", homePath: "/fixture-home", cwd: "/repo", environment: {} }),
     );
     const first = yield* Effect.raceFirst(
       Deferred.await(checking).pipe(Effect.as("checking startup")),
-      Fiber.join(read).pipe(Effect.map((skills) => skills.map((skill) => skill.name).join(", "))),
+      Fiber.join(read).pipe(
+        Effect.map(({ skills }) => skills.map((skill) => skill.name).join(", ")),
+      ),
     );
     assert.equal(first, "checking startup");
     assert.deepEqual(helpers[0]?.requests, []);
     yield* Deferred.succeed(ready, undefined);
     yield* TestClock.adjust("500 millis");
     assert.deepEqual(
-      (yield* Fiber.join(read)).map((skill) => skill.name),
+      (yield* Fiber.join(read)).skills.map((skill) => skill.name),
       ["skill-in-/repo"],
     );
   }),
@@ -171,9 +185,9 @@ it.effect("reuses one Codex skills helper per launch until it idles out", () =>
       Scope.provide(providerScope),
     );
     const read = (cwd: string, homePath = "/home-a") =>
-      probe({ binaryPath: "codex", homePath, cwd, environment: {} }).pipe(
-        Effect.map((skills) => skills.map((skill) => skill.name)),
-      );
+      probe
+        .read({ binaryPath: "codex", homePath, cwd, environment: {} })
+        .pipe(Effect.map(({ skills }) => skills.map((skill) => skill.name)));
 
     assert.deepStrictEqual(yield* read("/alpha"), ["skill-in-/alpha"]);
     assert.deepStrictEqual(yield* read("/beta"), ["skill-in-/beta"]);
@@ -204,6 +218,73 @@ it.effect("reuses one Codex skills helper per launch until it idles out", () =>
     yield* Scope.close(providerScope, Exit.void);
     assert.strictEqual(helpers[3]!.closed, true);
   }).pipe(Effect.provideService(HostProcess.Platform, "linux")),
+);
+
+it.effect(
+  "reads a short Codex inventory before plugin discovery and relays a native skill change",
+  () =>
+    Effect.gen(function* () {
+      const { helpers, spawner } = makeFakeCodexAppServers({
+        processGroup: Effect.succeed(""),
+        ready: Clock.currentTimeMillis.pipe(Effect.map((now) => now >= 180_000)),
+        listSkills: (cwd, ready) => [
+          {
+            name: "local",
+            path: `${cwd}/local/SKILL.md`,
+            description: "",
+            scope: "repo",
+            enabled: true,
+          },
+          ...(ready
+            ? [
+                {
+                  name: "plugin:review",
+                  path: `${cwd}/plugin/SKILL.md`,
+                  description: "",
+                  scope: "user",
+                  pluginId: "fixture",
+                  enabled: true,
+                },
+              ]
+            : []),
+        ],
+      });
+      const probe = yield* makeCodexSkillsProbe().pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        Effect.provideService(HostProcess.HomeDirectory, "/fixture-home"),
+      );
+      const read = probe.read({
+        binaryPath: "codex",
+        homePath: "/fixture-home",
+        cwd: "/repo",
+        environment: {},
+      });
+      const first = yield* read;
+      assert.strictEqual(first.startedAt, 0);
+      assert.deepStrictEqual(
+        first.skills.map(({ name }) => name),
+        ["local"],
+      );
+      yield* TestClock.adjust("29 seconds");
+      assert.deepStrictEqual(yield* read, first);
+      assert.deepStrictEqual(helpers[0]?.requests, [
+        { cwds: ["/repo"], forceReload: true },
+        { cwds: ["/repo"], forceReload: true },
+      ]);
+
+      yield* TestClock.adjust("151 seconds");
+      const full = yield* read;
+      assert.strictEqual(full.startedAt, 180_000);
+      assert.deepStrictEqual(
+        full.skills.map(({ name }) => name),
+        ["local", "plugin:review"],
+      );
+      const changed = yield* Effect.forkChild(Stream.runHead(probe.changes), {
+        startImmediately: true,
+      });
+      yield* helpers[1]!.skillsChanged;
+      assert.isTrue(Option.isSome(yield* Fiber.join(changed)));
+    }),
 );
 
 it("maps current Codex model capability fields", () => {

@@ -337,15 +337,21 @@ export const CodexDriver: ProviderDriver<
         ? snapshot.getSnapshot
         : Effect.all([
             snapshot.getSnapshot,
-            probeSkills({
-              binaryPath: effectiveConfig.binaryPath,
-              homePath: effectiveConfig.homePath,
-              launchArgs: resolveCodexLaunchArgs(effectiveConfig.launchArgs, processEnv),
-              cwd,
-              environment: processEnv,
-            }).pipe(Effect.timeout(resolveProviderProbeTimeoutMs("codex", 20_000, processEnv))),
+            probeSkills
+              .read({
+                binaryPath: effectiveConfig.binaryPath,
+                homePath: effectiveConfig.homePath,
+                launchArgs: resolveCodexLaunchArgs(effectiveConfig.launchArgs, processEnv),
+                cwd,
+                environment: processEnv,
+              })
+              .pipe(Effect.timeout(resolveProviderProbeTimeoutMs("codex", 20_000, processEnv))),
           ]).pipe(
-            Effect.map(([machineSnapshot, skills]) => ({ ...machineSnapshot, skills })),
+            Effect.map(([machineSnapshot, { skills, startedAt }]) => ({
+              ...machineSnapshot,
+              skills,
+              workspaceSkillDiscoveryStartedAt: startedAt,
+            })),
             Effect.mapError(
               (cause) =>
                 new ProviderDriverError({
@@ -429,6 +435,7 @@ export const CodexDriver: ProviderDriver<
       enabled,
       snapshot,
       snapshotForCwd,
+      workspaceSkillChanges: probeSkills.changes,
       machineSkillsFromWorkspace: true,
       managedSkillRoots: () => Effect.succeed(codexManagedSkillRoots(pathService, homeLayout)),
       consumeResetCredit,

@@ -6,6 +6,7 @@ import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderL
 import { assert, it } from "@effect/vitest";
 import {
   DEFAULT_SERVER_SETTINGS,
+  type ActivePromptListSkillsResult,
   type OrchestrationV2AppThread,
   ProjectId,
   ProviderDriverKind,
@@ -16,6 +17,7 @@ import {
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Deferred from "effect/Deferred";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -1737,6 +1739,206 @@ const withSnapshot = (
 });
 
 it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
+  it.effect("rechecks a cold Codex catalog that lists only local skills for three minutes", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const home = yield* fs.makeTempDirectoryScoped({ prefix: "t3-codex-settling-" });
+      const folder = yield* fs.makeTempDirectoryScoped({ directory: home });
+      const localFile = yield* writeSkill(home, "local", "Local skill.");
+      const codexOnly = yield* writeSkill(home, "codex-only", "Read from Codex's file.");
+      const heldFile = yield* writeSkill(home, "held", "Read from a held machine listing.");
+      const pluginName = "fixture:review";
+      const plugin = yield* writeSkill(home, "review", "Read from Codex's plugin.");
+      const other = yield* writeSkill(home, "review-copy", "Read from the other provider.");
+      const early = { name: "local", enabled: true, path: localFile.file };
+      const base = providerOf("codex", {
+        skills: [
+          early,
+          { name: "held", enabled: true, path: heldFile.file, scope: "user", managed: "plugin" },
+        ],
+      });
+      const foreign = providerOf("claudeAgent", {
+        skills: [{ name: pluginName, enabled: true, path: other.file }],
+      });
+      const requests: Array<string> = [];
+      const nativeChanges = yield* PubSub.unbounded<void>();
+      const warnings: Array<unknown> = [];
+      const logger = Logger.make(({ message }) => {
+        if (
+          Array.isArray(message) &&
+          message[0] === "Active prompt skills are not available; skipping them."
+        ) {
+          warnings.push(message[1]);
+        }
+      });
+      const fixtureInstance = (provider: ServerProvider): ProviderInstance => ({
+        instanceId: provider.instanceId,
+        driverKind: provider.driver,
+        continuationIdentity: {
+          driverKind: provider.driver,
+          continuationKey: provider.instanceId,
+        },
+        displayName: undefined,
+        enabled: true,
+        snapshot: {
+          resolveMaintenance: () =>
+            Effect.succeed(
+              makeManualOnlyProviderMaintenanceCapabilities({
+                provider: provider.driver,
+                packageName: null,
+              }),
+            ),
+          getSnapshot: Effect.succeed(provider),
+          refresh: Effect.succeed(provider),
+          streamChanges: Stream.empty,
+          applyUsageLimits: () => Effect.void,
+        },
+        orchestrationAdapter: {} as ProviderInstance["orchestrationAdapter"],
+        textGeneration: {} as ProviderInstance["textGeneration"],
+      });
+      const instances: ReadonlyArray<ProviderInstance> = [
+        {
+          ...fixtureInstance(base),
+          machineSkillsFromWorkspace: true,
+          workspaceSkillChanges: Stream.fromPubSub(nativeChanges),
+          snapshotForCwd: (cwd) =>
+            Effect.gen(function* () {
+              requests.push(cwd);
+              const now = yield* Clock.currentTimeMillis;
+              return {
+                ...base,
+                workspaceSkillDiscoveryStartedAt: 0,
+                skills:
+                  now < 180_000
+                    ? [early]
+                    : [
+                        early,
+                        { name: pluginName, path: plugin.file, enabled: true, managed: "plugin" },
+                        {
+                          name: "codex-only",
+                          path: codexOnly.file,
+                          enabled: true,
+                          managed: "plugin",
+                        },
+                      ],
+              };
+            }),
+        },
+        fixtureInstance(foreign),
+      ];
+      const registryLayer = layerProviderRegistry.pipe(
+        Layer.provideMerge(
+          Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+            getInstance: (id) =>
+              Effect.succeed(instances.find(({ instanceId }) => instanceId === id)),
+            listInstances: Effect.succeed(instances),
+            listUnavailable: Effect.succeed([]),
+            subscribeChanges: Effect.flatMap(PubSub.unbounded<void>(), PubSub.subscribe),
+          }),
+        ),
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.mock(ProviderInstanceRegistryMutator.ProviderInstanceRegistryMutator)({}),
+            ServerConfig.layerTest(folder, path.join(home, "t3-home")),
+            ModelManifest.layerTest,
+            ProviderLatestVersions.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* ActivePrompts.ActivePrompts;
+        const registry = yield* ProviderRegistry;
+        const list = (refresh = false) => service.listSkills({ cwd: folder, refresh });
+        const codexStatus = (catalog: ActivePromptListSkillsResult) =>
+          catalog.instances.find(({ instanceId }) => instanceId === base.instanceId)?.status;
+        const turn = service.forTurn({
+          appThread: { id: threadId, activePromptSkills: [pluginName, "codex-only", "held"] },
+          instanceId: base.instanceId,
+          cwd: folder,
+          conversationHasEarlierTurns: false,
+        });
+        const first = yield* list();
+        assert.equal(requests.length, 1);
+        assert.equal(codexStatus(first), "pending");
+        assert.equal(
+          first.instances.find(({ instanceId }) => instanceId === base.instanceId)?.retryAfterMs,
+          2_000,
+        );
+
+        // No catalog consumer during this interval, and the turn starts at t=30s.
+        yield* TestClock.adjust("30 seconds");
+        assert.equal(requests.length, 1);
+        const earlyBlock = yield* turn;
+        assert.include(earlyBlock!, "Read from the other provider.");
+        assert.include(earlyBlock!, "Read from a held machine listing.");
+        assert.notInclude(earlyBlock!, "Read from Codex's plugin.");
+        assert.equal(requests.length, 1);
+        assert.deepInclude(warnings[0] as object, {
+          unavailable: [{ skill: "codex-only", reason: "provider still discovering skills" }],
+        });
+
+        const manual = yield* list(true);
+        assert.equal(codexStatus(manual), "pending");
+        assert.equal(requests.length, 2);
+        assert.deepEqual(yield* list(), manual);
+        assert.equal(requests.length, 2);
+
+        yield* TestClock.adjust("2 minutes");
+        const stillSmall = yield* list();
+        assert.equal(codexStatus(stillSmall), "pending");
+        assert.isFalse(stillSmall.skills.some(({ name }) => name === "codex-only"));
+        assert.equal(requests.length, 3);
+        yield* TestClock.adjust("35 seconds");
+        const grown = yield* list();
+        assert.equal(codexStatus(grown), "pending");
+        assert.isTrue(grown.skills.some(({ name }) => name === "codex-only"));
+
+        yield* TestClock.adjust("15 seconds");
+        const ready = yield* list();
+        assert.equal(codexStatus(ready), "ready");
+        assert.deepEqual(yield* list(), ready);
+        assert.equal(requests.length, 5);
+        assert.include((yield* turn)!, "Read from Codex's plugin.");
+        assert.include((yield* turn)!, "Read from Codex's file.");
+        assert.equal(requests.length, 5);
+
+        const stamp = (providers: ReadonlyArray<ServerProvider>) =>
+          providers.find(({ instanceId }) => instanceId === base.instanceId)?.workspaceRescannedAt;
+        const before = stamp(yield* registry.getProviders);
+        const invalidation = yield* Effect.forkChild(
+          registry.streamChanges.pipe(
+            Stream.filter((providers) => stamp(providers) !== before),
+            Stream.runHead,
+          ),
+          { startImmediately: true },
+        );
+        yield* PubSub.publish(nativeChanges, undefined);
+        assert.isTrue(Option.isSome(yield* Fiber.join(invalidation)));
+        assert.equal(requests.length, 5);
+        assert.equal(codexStatus(yield* list()), "ready");
+        assert.equal(requests.length, 6);
+      }).pipe(
+        Effect.provide(
+          Layer.merge(
+            ActivePrompts.layer.pipe(
+              Layer.provideMerge(registryLayer),
+              Layer.provide(
+                Layer.mergeAll(
+                  ServerSettings.layerTest({ activePromptsEnabled: true }),
+                  layerUnusedStores,
+                ),
+              ),
+            ),
+            Logger.layer([logger], { mergeWithExisting: false }),
+          ),
+        ),
+        Effect.provideService(HostProcess.HomeDirectory, home),
+      );
+    }),
+  );
+
   it.effect.each([
     { driver: "codex", directory: ".codex/plugins/cache", managed: "plugin", linked: false },
     { driver: "claudeAgent", directory: ".claude/plugins/synced", managed: "plugin", linked: true },
@@ -2063,7 +2265,7 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
     }),
   );
 
-  it.effect.each(["machine", "folder", "enrichment"] as const)(
+  it.effect.each(["machine", "folder", "enrichment", "unconfirmed OpenCode 2"] as const)(
     "completes a cold %s catalog automatically and reuses the finished skill list",
     (kind) =>
       Effect.gen(function* () {
@@ -2075,7 +2277,13 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
         const plugin = yield* writeSkill(root, "plugin", "Plugin skill.");
         const late = { name: "plugin", path: plugin.file, enabled: true };
         const driver =
-          kind === "folder" ? "antigravity" : kind === "machine" ? "codex" : "acpRegistry";
+          kind === "folder"
+            ? "antigravity"
+            : kind === "machine"
+              ? "codex"
+              : kind === "enrichment"
+                ? "acpRegistry"
+                : "opencode";
         const base = providerOf(driver, { skills: [early] });
         const provisional = {
           cwd: folder,
@@ -2122,6 +2330,9 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
                   Effect.gen(function* () {
                     scans++;
                     yield* Deferred.succeed(started, directory);
+                    if (kind === "unconfirmed OpenCode 2" && scans === 1) {
+                      return { ...base, skills: [early], workspaceSkillsUnread: true as const };
+                    }
                     yield* Deferred.await(release);
                     return {
                       ...base,
@@ -2154,11 +2365,14 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
         );
         yield* Effect.gen(function* () {
           const service = yield* ActivePrompts.ActivePrompts;
-          const cwd = kind === "folder" ? folder : null;
+          const cwd = kind === "folder" || kind === "unconfirmed OpenCode 2" ? folder : null;
           const first = yield* Effect.forkChild(service.listSkills({ cwd }));
           yield* TestClock.adjust("4 seconds");
           const pending = yield* Fiber.join(first);
           assert.equal(pending.instances[0]?.status, "pending");
+          if (kind === "unconfirmed OpenCode 2") {
+            assert.isAbove(pending.instances[0]?.retryAfterMs ?? 0, 0);
+          }
           assert.deepEqual(
             pending.skills.map((skill) => skill.name),
             ["early"],
@@ -2183,7 +2397,10 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
             ["early", "plugin"],
           );
           assert.deepEqual(yield* service.listSkills({ cwd }), completed);
-          assert.equal(scans, kind === "enrichment" ? 0 : 1);
+          assert.equal(
+            scans,
+            kind === "enrichment" ? 0 : kind === "unconfirmed OpenCode 2" ? 2 : 1,
+          );
           if (kind === "machine") {
             const preview = yield* service.readSkill({
               instanceId: base.instanceId,

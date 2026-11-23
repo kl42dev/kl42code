@@ -321,10 +321,15 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
   const staleProviders = problems.stale.map(labelOf);
   const failedProviders = problems.failed.map(labelOf);
   const unsupportedProviders = problems.unsupported.map(labelOf);
-  // After the one follow-up, a list still unread is shown as such until the user retries.
+  const recheckingProviders = new Set(
+    catalog.instances
+      .filter(({ retryAfterMs }) => retryAfterMs !== undefined)
+      .map(({ instanceId }) => instanceId),
+  );
+  const catalogReading = catalogState.loading || recheckingProviders.size > 0;
   const catalogUnsettled =
     catalogCapability &&
-    !catalogState.loading &&
+    !catalogReading &&
     (catalogState.failed ||
       (catalogState.catalog !== null &&
         (pendingProviders.length > 0 || staleProviders.length > 0 || failedProviders.length > 0)));
@@ -774,6 +779,8 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
           {catalogCapability && choice.instanceIds.length > 0 ? (
             <span className="truncate text-2xs text-muted-foreground">
               {providersText(choice.instanceIds)}
+              {choice.instanceIds.some((id) => recheckingProviders.has(id)) &&
+                ` · ${gt("Checking…")}`}
             </span>
           ) : null}
         </button>
@@ -875,7 +882,7 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
                     : null}
                   {pendingProviders.length > 0
                     ? ` · ${
-                        catalogState.loading || catalogState.catalog === null
+                        catalogReading || catalogState.catalog === null
                           ? gt("{count} still loading", { count: pendingProviders.length })
                           : gt("{count} did not answer in time", {
                               count: pendingProviders.length,

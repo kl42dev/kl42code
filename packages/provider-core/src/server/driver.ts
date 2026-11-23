@@ -45,6 +45,8 @@ export type ProviderWorkspaceSnapshot = ServerProvider &
     readonly workspaceModelsPending?: boolean;
     /** A skill list was available, but there was no confirmation that discovery completed. */
     readonly workspaceSkillsUnread?: true;
+    /** When a discovery process that can initially return a partial skill list started. */
+    readonly workspaceSkillDiscoveryStartedAt?: number;
   };
 
 export interface ProviderManagedSkillRoot {
@@ -71,6 +73,8 @@ export interface ProviderInstance {
    * requested. The stream must end when the instance is torn down.
    */
   readonly workspaceRescans?: Stream.Stream<string>;
+  /** Native invalidation for the instance's skill lists, without an associated cwd. */
+  readonly workspaceSkillChanges?: Stream.Stream<void>;
   readonly refreshModels?: () => Effect.Effect<void, ProviderDriverError>;
   readonly invalidateCaches?: Effect.Effect<void>;
   /**
