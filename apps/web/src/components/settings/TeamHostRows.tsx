@@ -1,5 +1,6 @@
+import { WsConnectTeamIdentity } from "./WsConnectTeamIdentity";
 import {
-  formatTeamHostTeamLabel,
+  teamHostRowTeamLabels,
   teamHostPhaseText,
   type TeamHostDirectoryView,
 } from "@t3tools/client-runtime/relay/team-host-settings";
@@ -10,14 +11,13 @@ import { Button } from "../ui/button";
 function groupRowsByTeam(rows: TeamHostDirectoryView["rows"]) {
   const groups: Array<{
     readonly teamId: string;
-    readonly teamName: string | null;
     readonly rows: Array<TeamHostDirectoryView["rows"][number]>;
   }> = [];
   const byTeam = new Map<string, (typeof groups)[number]>();
   for (const row of rows) {
     let group = byTeam.get(row.teamId);
     if (!group) {
-      group = { teamId: row.teamId, teamName: row.teamName, rows: [] };
+      group = { teamId: row.teamId, rows: [] };
       byTeam.set(row.teamId, group);
       groups.push(group);
     }
@@ -30,6 +30,7 @@ export function TeamHostRows({ view }: { readonly view: TeamHostDirectoryView })
   const gt = useGT();
   const { rows, status, multiTeam } = view;
   const groups = multiTeam ? groupRowsByTeam(rows) : null;
+  const labelFor = teamHostRowTeamLabels(rows);
   return (
     <div className="min-w-0 space-y-3 border-t border-border pt-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -60,7 +61,7 @@ export function TeamHostRows({ view }: { readonly view: TeamHostDirectoryView })
           {groups.map((group) => (
             <div key={group.teamId} className="space-y-1">
               <h4 className="break-all text-xs font-medium text-muted-foreground">
-                {formatTeamHostTeamLabel(group.teamId, group.teamName)}
+                <WsConnectTeamIdentity {...labelFor(group.teamId)} />
               </h4>
               <ul className="divide-y divide-border">
                 {group.rows.map((row) => (

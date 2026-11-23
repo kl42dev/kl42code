@@ -28,7 +28,7 @@ import {
 } from "../connection/teamHostConnections.ts";
 import { createRuntimeCommand, runAtomCommand } from "../state/runtime.ts";
 import { managedRelaySessionAtom, type ManagedRelaySession } from "./managedRelayState.ts";
-import { formatTeamHostTeamLabel } from "./teamHostLabels.ts";
+import { formatWsConnectTeamLabel, wsConnectTeamLabels } from "./wsConnectTeamLabels.ts";
 import {
   sendTeamHostMessage,
   teamHostShell,
@@ -38,7 +38,7 @@ import {
 } from "./teamHostWorkspace.ts";
 
 export type { TeamHostWorkspaceView } from "./teamHostWorkspace.ts";
-export { formatTeamHostTeamLabel, teamHostPhaseText } from "./teamHostLabels.ts";
+export { teamHostPhaseText } from "./teamHostLabels.ts";
 
 type AccountSession = Extract<ManagedRelaySession, { readonly kind: "ws-connect" }>;
 interface TeamHostDirectoryRow {
@@ -54,6 +54,15 @@ interface TeamHostDirectoryRow {
   readonly activeProfile: TeamHostProfile | null;
   readonly open: boolean;
   readonly phase: TeamHostWorkspacePhase;
+}
+
+export function teamHostRowTeamLabels(
+  rows: ReadonlyArray<{ readonly teamId: string; readonly teamName: string | null }>,
+) {
+  return wsConnectTeamLabels(
+    rows.map(({ teamId, teamName }) => ({ id: teamId, name: teamName })),
+    "always",
+  );
 }
 
 export interface TeamHostDirectoryView {
@@ -375,9 +384,12 @@ export function createTeamHostSettings<R, E>(
     workspace: (registry: AtomRegistry.AtomRegistry, row: Row): TeamHostWorkspaceView | null => {
       const { handle, phase, state, workspace } = row;
       if (!handle || !workspace) return null;
+      const labelFor = teamHostRowTeamLabels(registry.get(view)?.rows ?? []);
       return {
         label: row.label,
-        teamLabel: row.multiTeam ? formatTeamHostTeamLabel(row.teamId, row.teamName) : null,
+        teamLabel: row.multiTeam
+          ? formatWsConnectTeamLabel(labelFor(row.teamId, row.teamName))
+          : null,
         ...workspace,
         phase,
         canSend:

@@ -1,7 +1,8 @@
+import { WsConnectTeamIdentity } from "./WsConnectTeamIdentity";
+import { formatWsConnectTeamLabel } from "@t3tools/client-runtime/relay";
 import { useAtomValue } from "@effect/atom-react";
 import { Link } from "@tanstack/react-router";
 import {
-  formatConnectRegistryTeamLabel,
   registrySpaceLockedAtom,
   type ConnectRegistryAvailability,
   type ConnectRegistryFailure,
@@ -123,26 +124,6 @@ function useFailureText() {
   };
 }
 
-function TeamIdentity(props: { readonly name: string; readonly disambiguator: string | null }) {
-  const gt = useGT();
-  return (
-    <>
-      <bdi className="wrap-anywhere">{props.name}</bdi>
-      {props.disambiguator ? (
-        <>
-          {" · "}
-          <span
-            data-slot="team-id-badge"
-            className="inline-block shrink-0 rounded bg-muted px-1 py-0.5 font-mono text-2xs font-normal text-muted-foreground"
-          >
-            {gt("ID {id}", { id: props.disambiguator })}
-          </span>
-        </>
-      ) : null}
-    </>
-  );
-}
-
 function useRegistrySpaceLabel() {
   const gt = useGT();
   return (descriptor: ConnectRegistrySpaceDescriptor) => {
@@ -156,7 +137,10 @@ function useRegistrySpaceLabel() {
           <T>
             Team:{" "}
             <Var>
-              <TeamIdentity name={descriptor.name} disambiguator={descriptor.disambiguator} />
+              <WsConnectTeamIdentity
+                name={descriptor.name}
+                disambiguator={descriptor.disambiguator}
+              />
             </Var>
           </T>
         );
@@ -169,7 +153,7 @@ export function useRegistrySpaceText() {
   return (descriptor: ConnectRegistrySpaceDescriptor) => {
     const teamIdentity =
       descriptor.kind === "team" ? (
-        <TeamIdentity name={descriptor.name} disambiguator={descriptor.disambiguator} />
+        <WsConnectTeamIdentity name={descriptor.name} disambiguator={descriptor.disambiguator} />
       ) : null;
     return {
       publishHeading:
@@ -286,10 +270,7 @@ export function useTeamAdminReason() {
       return gt(
         "You are a member of team {team}. Only team administrators can change projects and placements or remove published revisions.",
         {
-          team: formatConnectRegistryTeamLabel(descriptor, {
-            idLabel: gt("ID"),
-            isolateName: true,
-          }),
+          team: formatWsConnectTeamLabel(descriptor),
         },
       );
     }
@@ -343,7 +324,10 @@ export function RegistrySpacePicker(props: {
         <T>
           Team:{" "}
           <Var>
-            <TeamIdentity name={onlyChoice.name} disambiguator={onlyChoice.disambiguator} />
+            <WsConnectTeamIdentity
+              name={onlyChoice.name}
+              disambiguator={onlyChoice.disambiguator}
+            />
           </Var>
         </T>
       ) : (
@@ -376,7 +360,9 @@ export function RegistrySpacePicker(props: {
   }
 
   const formatTeamOption = (choice: ConnectRegistryTeamChoice) => {
-    const identity = <TeamIdentity name={choice.name} disambiguator={choice.disambiguator} />;
+    const identity = (
+      <WsConnectTeamIdentity name={choice.name} disambiguator={choice.disambiguator} />
+    );
     return choice.team.role === "admin" ? (
       <T>
         Team: <Var>{identity}</Var> · Team admin
@@ -441,7 +427,7 @@ export function RegistryManagementNotice(props: {
         <T>
           You are a member of team{" "}
           <Var>
-            <TeamIdentity
+            <WsConnectTeamIdentity
               name={props.spaceDescriptor.name}
               disambiguator={props.spaceDescriptor.disambiguator}
             />

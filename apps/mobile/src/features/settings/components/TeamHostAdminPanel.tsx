@@ -1,9 +1,9 @@
+import { WsConnectTeamIdentity } from "./WsConnectTeamIdentity";
 import {
   canDisableInstallationHost,
   classifyLinkTargetSupport,
   deriveTeamHostLinkPanelVisibility,
-  formatTeamHostShortTeamId,
-  formatTeamHostTeamLabel,
+  teamHostAdminTeamLabels,
   shouldShowInstallationHostsSection,
   splitInstallationHostTeams,
   splitTeamHostVisibilitySummary,
@@ -17,7 +17,7 @@ import {
   type TeamHostDisableOutcome,
   type TeamHostGrantTarget,
 } from "@t3tools/client-runtime/relay/team-host-admin";
-import { isolateBidiText } from "@t3tools/client-runtime/state/connectRegistry";
+import { formatWsConnectTeamLabel, type WsConnectTeamLabel } from "@t3tools/client-runtime/relay";
 import type { EnvironmentId } from "@t3tools/contracts";
 import type { WsConnectAdminUser } from "@t3tools/contracts/wsConnectAuth";
 import { useGT } from "gt-react-native";
@@ -128,10 +128,7 @@ export function TeamHostAdminPanel({
       { text: label, style: "destructive", onPress: () => void action() },
     ]);
 
-  const teamNameForId = (teamId: string) =>
-    teams?.find((team) => team.id === teamId)?.name ??
-    installationHosts?.find((entry) => entry.anchorTeam.teamId === teamId)?.anchorTeam.name ??
-    teamId;
+  const labelFor = teamHostAdminTeamLabels(state);
 
   const showInstallationHosts = shouldShowInstallationHostsSection(state);
 
@@ -171,6 +168,7 @@ export function TeamHostAdminPanel({
           error={installationHostsError}
           isInstallationAdmin={state.isInstallationAdmin}
           installationHostsDenied={installationHostsDenied}
+          labelFor={labelFor}
           busy={busy}
           choices={choices}
         />
@@ -185,7 +183,7 @@ export function TeamHostAdminPanel({
                 key={team.id}
                 size="compact"
                 tone={team.id === selectedTeamId ? "primary" : "secondary"}
-                label={`${formatTeamHostTeamLabel(team.id, team.name)} · ${team.role === "admin" ? gt("Team admin") : gt("Member")}`}
+                label={`${formatWsConnectTeamLabel(labelFor(team.id))} · ${team.role === "admin" ? gt("Team admin") : gt("Member")}`}
                 disabled={busy}
                 onPress={() => void controller.selectTeam(team.id)}
               />
@@ -198,7 +196,7 @@ export function TeamHostAdminPanel({
         <Text className="text-xs text-foreground-muted">
           {gt(
             "You are a member of {team}. Only team administrators can link hosts or manage grants for this team.",
-            { team: formatTeamHostTeamLabel(activeTeam.id, activeTeam.name) },
+            { team: formatWsConnectTeamLabel(labelFor(activeTeam.id)) },
           )}
         </Text>
       ) : null}
@@ -244,8 +242,8 @@ export function TeamHostAdminPanel({
         <TeamAdminLinkSection
           key={activeTeam.id}
           controller={controller}
-          teamId={activeTeam.id}
           teamName={activeTeam.name}
+          label={labelFor(activeTeam.id)}
           isTeamAdmin={isTeamAdmin}
           busy={busy}
           selectionResetCount={state.selectionResetCount}
@@ -326,14 +324,14 @@ export function TeamHostAdminPanel({
               </Text>
               <View className="gap-1 border-b border-border-subtle pb-2">
                 <Text className="text-sm text-foreground">
-                  {formatTeamHostTeamLabel(installed.teamId, teamNameForId(installed.teamId))} ·{" "}
+                  <WsConnectTeamIdentity {...labelFor(installed.teamId)} /> ·{" "}
                   <ProfileLabel profile={installed.profile} /> · {gt("Primary team")}
                 </Text>
               </View>
               {hostLinks.map((link) => (
                 <View key={link.teamId} className="gap-2 border-b border-border-subtle pb-2">
                   <Text className="text-sm text-foreground">
-                    {formatTeamHostTeamLabel(link.teamId, link.teamName)} ·{" "}
+                    <WsConnectTeamIdentity {...labelFor(link.teamId, link.teamName)} /> ·{" "}
                     <ProfileLabel profile={link.profile} />
                   </Text>
                   <Text selectable className="text-xs text-foreground-muted">
@@ -365,6 +363,7 @@ export function TeamHostAdminPanel({
               key={hostLinkReview?.challengeId}
               controller={controller}
               review={hostLinkReview}
+              labelFor={labelFor}
               busy={busy}
               canApproveViewer={approved.canApproveViewer}
               canApproveOperator={approved.canApproveOperator}
@@ -506,8 +505,8 @@ export function TeamHostAdminPanel({
 
 function TeamAdminLinkSection({
   controller,
-  teamId,
   teamName,
+  label,
   isTeamAdmin,
   busy,
   selectionResetCount,
@@ -524,8 +523,8 @@ function TeamAdminLinkSection({
   hosts,
 }: {
   readonly controller: TeamHostAdminController;
-  readonly teamId: string;
   readonly teamName: string;
+  readonly label: WsConnectTeamLabel;
   readonly isTeamAdmin: boolean;
   readonly busy: boolean;
   readonly selectionResetCount: number;
@@ -542,7 +541,7 @@ function TeamAdminLinkSection({
   readonly hosts: ReadonlyMap<EnvironmentId, TeamHostAdminHostChoice>;
 }) {
   const gt = useGT();
-  const teamLabel = formatTeamHostTeamLabel(teamId, teamName);
+  const teamLabel = formatWsConnectTeamLabel(label);
   const [draftEnrollmentId, setDraftEnrollmentId] = useState<string | null>(null);
   const [profileSelection, setProfileSelection] = useState<{
     readonly reset: number;
@@ -628,7 +627,7 @@ function TeamAdminLinkSection({
             {gt("Waiting for host administrator approval")}
           </Text>
           <Text className="text-xs text-foreground-muted">
-            {gt("Team")}: {formatTeamHostTeamLabel(pendingLink.teamId, pendingLink.teamName)}
+            {gt("Team")}: <WsConnectTeamIdentity {...label} />
           </Text>
           <Text selectable className="text-xs text-foreground-muted">
             {gt("Enrollment ID")}: {pendingLink.enrollmentId}
@@ -826,12 +825,14 @@ function PendingLinkHandoff({
 function HostLinkApprovalSection({
   controller,
   review,
+  labelFor,
   busy,
   canApproveViewer,
   canApproveOperator,
 }: {
   readonly controller: TeamHostAdminController;
   readonly review: HostLinkApprovalReview | null;
+  readonly labelFor: ReturnType<typeof teamHostAdminTeamLabels>;
   readonly busy: boolean;
   readonly canApproveViewer: boolean;
   readonly canApproveOperator: boolean;
@@ -850,10 +851,10 @@ function HostLinkApprovalSection({
   if (review) {
     const blocked =
       !canApproveViewer || (review.profile === "trusted-operator" && !canApproveOperator);
-    const shortTeamId = formatTeamHostShortTeamId(review.teamId);
+    const label = labelFor(review.teamId, review.teamName);
     const summaryParts = splitTeamHostVisibilitySummary(review.visibility.summary, review.teamName);
     const summaryText = summaryParts
-      ? `${summaryParts.before}${isolateBidiText(summaryParts.name)}${summaryParts.after}`
+      ? `${summaryParts.before}${formatWsConnectTeamLabel(label)}${summaryParts.after}`
       : review.visibility.summary;
     return (
       <View className="gap-2 border-t border-border-subtle pt-3">
@@ -863,7 +864,7 @@ function HostLinkApprovalSection({
         <View className="gap-0.5">
           <Text className="text-xs text-foreground-muted">{gt("Team")}</Text>
           <Text className="text-sm font-t3-semibold text-foreground">
-            {formatTeamHostTeamLabel(review.teamId, review.teamName)}
+            <WsConnectTeamIdentity {...label} />
           </Text>
         </View>
         <View className="gap-0.5">
@@ -894,18 +895,13 @@ function HostLinkApprovalSection({
           <View className="gap-2">
             <Text accessibilityLiveRegion="polite" className="text-xs text-foreground-muted">
               {review.fromThisSession
-                ? gt(
-                    "Approved {team} ({teamId}) on this host. Complete the link on the relay above.",
-                    {
-                      team: isolateBidiText(review.teamName),
-                      teamId: shortTeamId,
-                    },
-                  )
+                ? gt("Approved {team} on this host. Complete the link on the relay above.", {
+                    team: formatWsConnectTeamLabel(label),
+                  })
                 : gt(
-                    "Approved {team} ({teamId}) on this host. Send this signed proof to the initiating team administrator to complete the link on the relay.",
+                    "Approved {team} on this host. Send this signed proof to the initiating team administrator to complete the link on the relay.",
                     {
-                      team: isolateBidiText(review.teamName),
-                      teamId: shortTeamId,
+                      team: formatWsConnectTeamLabel(label),
                     },
                   )}
             </Text>
@@ -1008,7 +1004,7 @@ export function DetachResultBanner({
   const bothFailed = result.relay === "failed" && result.host === "failed";
   const isAlert = !bothDetached;
 
-  const team = formatTeamHostTeamLabel(result.teamId, result.teamName);
+  const team = formatWsConnectTeamLabel(result.teamLabel);
   const summary = bothDetached
     ? gt("Detached {team} on both the relay and the host.", { team })
     : bothFailed
@@ -1127,6 +1123,7 @@ function InstallationHostsSection({
   error,
   isInstallationAdmin,
   installationHostsDenied,
+  labelFor,
   busy,
   choices,
 }: {
@@ -1136,6 +1133,7 @@ function InstallationHostsSection({
   readonly error: TeamHostAdminErrorReason | null;
   readonly isInstallationAdmin: boolean;
   readonly installationHostsDenied: boolean;
+  readonly labelFor: ReturnType<typeof teamHostAdminTeamLabels>;
   readonly busy: boolean;
   readonly choices: ReadonlyMap<EnvironmentId, string>;
 }) {
@@ -1178,7 +1176,8 @@ function InstallationHostsSection({
                     {item.enrollmentId}
                   </Text>
                   <Text className="text-xs text-foreground-muted">
-                    {gt("Primary team")}: {formatTeamHostTeamLabel(anchor.teamId, anchor.name)}
+                    {gt("Primary team")}:{" "}
+                    <WsConnectTeamIdentity {...labelFor(anchor.teamId, anchor.name)} />
                     {anchor.archived ? ` · ${gt("Archived")}` : ""}
                   </Text>
                   {extraLinks.length > 0 ? (
@@ -1187,7 +1186,7 @@ function InstallationHostsSection({
                       {extraLinks
                         .map(
                           (link) =>
-                            `${formatTeamHostTeamLabel(link.teamId, link.name)}${link.archived ? ` · ${gt("Archived")}` : ""}`,
+                            `${formatWsConnectTeamLabel(labelFor(link.teamId, link.name))}${link.archived ? ` · ${gt("Archived")}` : ""}`,
                         )
                         .join(", ")}
                     </Text>

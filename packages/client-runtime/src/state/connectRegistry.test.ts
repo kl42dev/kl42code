@@ -1,3 +1,8 @@
+import {
+  formatWsConnectTeamLabel,
+  isolateBidiText,
+  wsConnectTeamLabels,
+} from "../relay/wsConnectTeamLabels.ts";
 import { describe, expect, it } from "@effect/vitest";
 import { EnvironmentId, ProjectId } from "@t3tools/contracts";
 import {
@@ -43,9 +48,7 @@ import {
   describeConnectRegistrySpace,
   describePlacementObservation,
   formatConnectRegistryTeamChoices,
-  formatConnectRegistryTeamLabel,
   getConnectRegistryStore,
-  isolateBidiText,
   registryEntryPublication,
   registrySpaceLockedAtom,
   type ConnectRegistrySessionContext,
@@ -3526,6 +3529,22 @@ describe("formatConnectRegistryTeamChoices and describeConnectRegistrySpace", ()
     ]);
     expect(new Set(withSpoofGenerated.map((c) => c.displayName)).size).toBe(3);
 
+    const always = [
+      alphaOne,
+      { ...alphaTwo, name: "Alpha" },
+      spoofGenerated,
+      { ...beta, id: "44444444-4444-4444-8444-444444444444" },
+    ];
+    const alwaysLabel = wsConnectTeamLabels(always, "always");
+    expect(
+      always.map(({ id }) => formatWsConnectTeamLabel(alwaysLabel(id), { isolateName: false })),
+    ).toEqual([
+      "Alpha · ID 111111",
+      "Alpha · ID 222222",
+      "Alpha · ID 111111 · ID 333333",
+      "Beta · ID 444444",
+    ]);
+
     // Two teams named Alpha plus a third literally named "Alpha (111111)" cannot imitate the generated label.
     const spoofParens: WsConnectMyTeam = {
       id: "33333333-3333-4333-8333-333333333333",
@@ -3617,17 +3636,11 @@ describe("formatConnectRegistryTeamChoices and describeConnectRegistrySpace", ()
     expect(isolateBidiText("צוות 24")).toBe("\u2068צוות 24\u2069");
     expect(isolateBidiText("Alpha")).toBe("\u2068Alpha\u2069");
     expect(isolateBidiText("")).toBe("");
-    expect(
-      formatConnectRegistryTeamLabel(
-        { name: "צוות 24", disambiguator: null },
-        { idLabel: "ID", isolateName: true },
-      ),
-    ).toBe("\u2068צוות 24\u2069");
-    expect(
-      formatConnectRegistryTeamLabel(
-        { name: "צוות 24", disambiguator: "111111" },
-        { idLabel: "ID", isolateName: true },
-      ),
-    ).toBe("\u2068צוות 24\u2069 · ID 111111");
+    expect(formatWsConnectTeamLabel({ name: "צוות 24", disambiguator: null })).toBe(
+      "\u2068צוות 24\u2069",
+    );
+    expect(formatWsConnectTeamLabel({ name: "צוות 24", disambiguator: "111111" })).toBe(
+      "\u2068צוות 24\u2069 · ID 111111",
+    );
   });
 });

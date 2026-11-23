@@ -5530,7 +5530,6 @@
   "c12c84516b1d7284": "해당 환경은 이동 가능한 리비전을 내보내거나 가져올 수 없습니다. 서버를 업데이트하세요.",
   "a4f1a8cff936c1cc": "이 연결에는 해당 환경 작업에 대한 권한이 없습니다.",
   "851a9f8e0fc908bb": "환경이 리비전을 거부했습니다: {reason}.",
-  "aad80aa17d886ee0": "ID",
   "efdf15a25131483f": "비공개 라이브러리",
   "126eb66b7fc0e86d": "팀 라이브러리",
   "4dd2d7538700b0f4": "Team: {team}",
@@ -5868,7 +5867,6 @@
   "128e6b564bcfb0da": "팀 서버 관리",
   "d50be0f5df8c49b2": "팀 서버 설정 불러오기",
   "0439028a4af0c73b": "팀 서버 설정 새로고침",
-  "261ef4dd4b4d0788": "Team",
   "623c890d5cb3aeb7": "Team admin",
   "7c199cc23479c21d": "구성원",
   "b6247681c0deb1b7": "You are a member of {team}. Only team administrators can link hosts or manage grants for this team.",
@@ -5921,8 +5919,6 @@
   "c66ba60a563d2918": "Start link",
   "2921910ef04a7d8d": "Approve additional team on this host",
   "4c0a5452add7b885": "Approval ID",
-  "1e98a3542d5b8d4b": "Approved {team} ({teamId}) on this host. Complete the link on the relay above.",
-  "07a35af65921fc6b": "Approved {team} ({teamId}) on this host. Send this signed proof to the initiating team administrator to complete the link on the relay.",
   "419505e922a25aec": "Proof copied",
   "364d13a60cd9b39d": "Copy host approval proof",
   "a8e3bb4ec2f6ff5e": "Clear proof",
@@ -6157,7 +6153,6 @@
   "6a288813bf975280": "Preview transfer",
   "b4e7e295c6076b3d": "Transfer Library",
   "2be3c84eff0351ce": "Delete Library",
-  "f51ebbf3f45c0c30": "{team}’s {count} active members will be able to see this Library.",
   "f371bc70b72d8f7f": "This permanently deletes {revisions} revisions and {projects} projects. It cannot be undone.",
   "15e26116b84b82b2": "{count} project links will be removed. Copies on other devices are kept.",
   "cd00d00493da49dc": "{project} on {device} ({copy})",
@@ -6186,7 +6181,6 @@
   "7b77ca43ee578a6c": "Create team",
   "62a869aa16578f3a": "Create a team",
   "fd35db240b46b4d3": "Team name",
-  "90585f4150afc7b3": "Archived",
   "c4cdecb37028ab69": "Team administrator",
   "599246c52963d41c": "Hide roster",
   "bd8c12277c5b5ca1": "Manage roster",
@@ -6200,7 +6194,6 @@
   "e4520a444321e710": "Account ID",
   "84087368ec56d53f": "Ask the person for the account ID shown with their WS Connect sessions.",
   "fd6a68c2e5cccd64": "A team administrator can rename the team and manage its roster.",
-  "1a876e1a69abffe6": "{team} roster",
   "87d8ad91afb44e4b": "Refresh roster",
   "e65b893d11bce0a0": "Load roster",
   "f81ac6a7cad64430": "Add member",
@@ -6209,7 +6202,6 @@
   "2f2e9cfa77f3844a": "Make member",
   "8c36912200120ff1": "Make team administrator",
   "118ac617fe13e248": "Remove member",
-  "5de5872fbd939129": "Added {username} to {team}.",
   "5c08300bcce3e73f": "브랜치 및 워크트리",
   "6e49fb9933369238": "새 브랜치",
   "e6e9425b1ae82ccb": "새 브랜치 이름",
@@ -6329,5 +6321,46 @@
   "ad208e3e32c85029": "모두 숨기기",
   "3328503592789bed": "Zen",
   "856812e7e1fc445e": "채팅의 도구 호출",
-  "8d545d54c0a9e950": "에이전트가 실행하는 명령, 편집, 검색을 숨깁니다. 성공한 항목 숨기기는 실패를 남겨 둡니다. Zen은 최종 답변만 표시합니다. 승인, 질문, 오류는 항상 표시됩니다."
+  "8d545d54c0a9e950": "에이전트가 실행하는 명령, 편집, 검색을 숨깁니다. 성공한 항목 숨기기는 실패를 남겨 둡니다. Zen은 최종 답변만 표시합니다. 승인, 질문, 오류는 항상 표시됩니다.",
+  "55b12b5930b029e3": "Approved {team} on this host. Complete the link on the relay above.",
+  "24373f54044e8c47": "Approved {team} on this host. Send this signed proof to the initiating team administrator to complete the link on the relay.",
+  "68abb59a7468ba0d": [
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    "’s ",
+    {
+      "i": 2,
+      "k": "_gt_value_2",
+      "v": "v"
+    },
+    " active members will be able to see this Library."
+  ],
+  "0bd439d9805d72e5": [
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " ",
+    "roster"
+  ],
+  "1dfc4149be092682": [
+    "Added ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " to",
+    " ",
+    {
+      "i": 2,
+      "k": "_gt_value_2",
+      "v": "v"
+    },
+    "."
+  ]
 }

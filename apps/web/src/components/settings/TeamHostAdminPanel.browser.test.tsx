@@ -151,9 +151,11 @@ describe("TeamHostAdminPanel", () => {
       { router: false },
     );
 
-    await expect.element(screen.getByRole("note")).toHaveTextContent(visibility.summary);
+    await expect
+      .element(screen.getByRole("note"))
+      .toHaveTextContent(visibility.summary.replace(' "Beta"', ' "Beta · ID 222222"'));
     await expect.element(screen.getByText("Beta", { exact: true }).nth(1)).toBeVisible();
-    await expect.element(screen.getByText("(22222222)")).toBeVisible();
+    await expect.element(screen.getByText("ID 222222", { exact: true }).last()).toBeVisible();
     const approveButton = screen.getByRole("button", { name: "Approve access" });
     await expect.element(approveButton).toBeEnabled();
     await userEvent.click(approveButton);
@@ -161,6 +163,43 @@ describe("TeamHostAdminPanel", () => {
       approvalId: "approval-b-1",
       challengeId: "challenge-b-1",
     });
+  });
+
+  it("distinguishes same-name teams and a team named after a formatted label", async () => {
+    const alpha = {
+      id: teamA,
+      name: "Alpha",
+      archivedAt: null,
+      legacyDefault: false,
+      role: "admin",
+    } as const;
+    const { controller } = makeController({
+      teams: [
+        alpha,
+        { ...alpha, id: "111111bb-2222-4222-8222-222222222222" },
+        { ...alpha, id: "33333333-3333-4333-8333-333333333333", name: "Alpha · ID 111111" },
+      ],
+      selectedTeamId: teamA,
+    });
+    // The panel takes controller props and does not use route data.
+    await using screen = await render(
+      <TeamHostAdminPanel
+        controller={controller}
+        hosts={new Map()}
+        users={null}
+        onLoadUsers={() => {}}
+      />,
+      { router: false },
+    );
+    for (const name of [
+      "Alpha · ID 1111111",
+      "Alpha · ID 111111b",
+      "Alpha · ID 111111 · ID 333333",
+    ]) {
+      await expect
+        .element(screen.getByRole("button", { name: `${name} · Team admin` }))
+        .toBeVisible();
+    }
   });
 
   it("disables team-admin controls for a non-administrator and surfaces partial detach alerts", async () => {
@@ -178,7 +217,7 @@ describe("TeamHostAdminPanel", () => {
       ],
       detachResult: {
         teamId: teamB,
-        teamName: "Beta",
+        teamLabel: { name: "Beta", disambiguator: "222222" },
         enrollmentId,
         relay: "detached",
         host: "failed",
@@ -208,14 +247,16 @@ describe("TeamHostAdminPanel", () => {
       { router: false },
     );
 
-    expect(screen.getByRole("button", { name: "Beta (22222222) · Member" }).query()).not.toBeNull();
     expect(
-      screen.getByRole("heading", { name: "Hosts linked to \u2068Beta\u2069 (22222222)" }).query(),
+      screen.getByRole("button", { name: "Beta · ID 222222 · Member" }).query(),
+    ).not.toBeNull();
+    expect(
+      screen.getByRole("heading", { name: "Hosts linked to \u2068Beta\u2069 · ID 222222" }).query(),
     ).not.toBeNull();
     await expect
       .element(
         screen.getByText(
-          "You are a member of \u2068Beta\u2069 (22222222). Only team administrators can link hosts or manage grants for this team.",
+          "You are a member of \u2068Beta\u2069 · ID 222222. Only team administrators can link hosts or manage grants for this team.",
         ),
       )
       .toBeVisible();
@@ -224,7 +265,7 @@ describe("TeamHostAdminPanel", () => {
     await expect.element(screen.getByRole("button", { name: "Detach team" })).toBeDisabled();
     const alert = screen.getByRole("alert");
     await expect
-      .element(alert.getByText("Partial detach for \u2068Beta\u2069 (22222222)."))
+      .element(alert.getByText("Partial detach for \u2068Beta\u2069 · ID 222222."))
       .toBeVisible();
     await expect.element(alert.getByText("Relay: stopped new access.")).toBeVisible();
     await expect
@@ -303,11 +344,11 @@ describe("TeamHostAdminPanel", () => {
     const approveRect = approveButton.element().getBoundingClientRect();
     expect(approveRect.right).toBeLessThanOrEqual(360);
 
-    // Review shows isolated team name (<bdi>) and stable short team ID (22222222).
+    // Review shows isolated team name (<bdi>) and stable short team ID · ID 222222.
     const bdiElements = Array.from(screen.container.querySelectorAll("bdi"));
     expect(bdiElements.some((el) => el.textContent === longName)).toBe(true);
-    expect(screen.container.textContent).toContain("22222222");
-    expect(screen.container.textContent).toContain("11111111");
+    expect(screen.container.textContent).toContain("ID 222222");
+    expect(screen.container.textContent).toContain("ID 111111");
 
     expect(screen.container.textContent).toContain("expire at the time shown above");
     expect(screen.container.textContent).toContain("each work once");
@@ -538,10 +579,10 @@ describe("TeamHostAdminPanel", () => {
 
     await expect.element(screen.getByText("Hosts in this installation")).toBeVisible();
     expect(screen.container.textContent).toContain("Alpha");
-    expect(screen.container.textContent).toContain("11111111");
+    expect(screen.container.textContent).toContain("ID 111111");
     expect(screen.container.textContent).toContain("Archived");
     expect(screen.container.textContent).toContain("Beta");
-    expect(screen.container.textContent).toContain("22222222");
+    expect(screen.container.textContent).toContain("ID 222222");
     await expect
       .element(screen.getByText("Stops every team's access to this machine through the relay."))
       .toBeVisible();

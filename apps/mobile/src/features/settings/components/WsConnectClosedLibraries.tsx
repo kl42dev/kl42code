@@ -1,8 +1,10 @@
+import { WsConnectTeamIdentity } from "./WsConnectTeamIdentity";
 import {
   wsConnectLibraryDispositionText,
   wsConnectLibraryFilePreview,
   wsConnectLibraryLinkCount,
   wsConnectTime,
+  wsConnectTeamLabels,
   type WsConnectSettingsSession,
 } from "@t3tools/client-runtime/relay";
 import type {
@@ -16,7 +18,7 @@ import type {
 } from "@t3tools/contracts/connectRegistry";
 import type { LibraryPortableFile } from "@t3tools/contracts/libraryPortable";
 import type { WsConnectMyTeam } from "@t3tools/contracts/wsConnectAuth";
-import { useGT, useMessages } from "gt-react-native";
+import { T, Var, useGT, useMessages } from "gt-react-native";
 import { useState } from "react";
 import { View } from "react-native";
 
@@ -374,14 +376,22 @@ function LibraryDisposition({
 }) {
   const gt = useGT();
   const { busy, issue, run } = useWsConnectRequest();
-  const [destinations, setDestinations] = useState<readonly WsConnectMyTeam[] | null>(null);
+  const [teams, setTeams] = useState<readonly WsConnectMyTeam[] | null>(null);
+  const destinations = teams?.filter(({ role }) => role === "admin");
+  const labelFor = wsConnectTeamLabels(teams ?? []);
   const [review, setReview] = useState<Review | null>(null);
   const [changed, setChanged] = useState(false);
 
+  const visibility = review?.kind === "transfer" ? review.plan.visibility : null;
+  const transferLabel = visibility
+    ? wsConnectTeamLabels([{ id: visibility.teamId, name: visibility.name }, ...(teams ?? [])])(
+        visibility.teamId,
+      )
+    : null;
+
   async function loadTeams() {
     const result = await run(settings.listMyTeams);
-    if (result.status === "ok")
-      setDestinations(result.value.teams.filter(({ role }) => role === "admin"));
+    if (result.status === "ok") setTeams(result.value.teams);
   }
 
   async function preview(teamId?: string) {
@@ -461,7 +471,9 @@ function LibraryDisposition({
           items={destinations}
           renderItem={(team) => (
             <WsConnectRow key={team.id}>
-              <Text className="text-sm">{team.name}</Text>
+              <Text className="text-sm">
+                <WsConnectTeamIdentity {...labelFor(team.id)} />
+              </Text>
               <Button
                 size="compact"
                 label={gt("Preview transfer")}
@@ -480,15 +492,20 @@ function LibraryDisposition({
           }}
         >
           <Text className="text-sm">
-            {review.kind === "transfer"
-              ? gt("{team}’s {count} active members will be able to see this Library.", {
-                  team: review.plan.visibility.name,
-                  count: review.plan.visibility.memberCount,
-                })
-              : gt(
-                  "This permanently deletes {revisions} revisions and {projects} projects. It cannot be undone.",
-                  { revisions: review.plan.revisions, projects: review.plan.projects },
-                )}
+            {review.kind === "transfer" && transferLabel ? (
+              <T>
+                <Var>
+                  <WsConnectTeamIdentity {...transferLabel} />
+                </Var>
+                ’s <Var>{review.plan.visibility.memberCount}</Var> active members will be able to
+                see this Library.
+              </T>
+            ) : review.kind === "delete" ? (
+              gt(
+                "This permanently deletes {revisions} revisions and {projects} projects. It cannot be undone.",
+                { revisions: review.plan.revisions, projects: review.plan.projects },
+              )
+            ) : null}
           </Text>
           {changed ? (
             <Text accessibilityLiveRegion="polite" className="text-sm">

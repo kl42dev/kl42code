@@ -34,3 +34,4 @@ export {
   wsConnectCursorReset,
   wsConnectWaitSeconds,
 } from "./wsConnectSettingsRules.ts";
+export * from "./wsConnectTeamLabels.ts";

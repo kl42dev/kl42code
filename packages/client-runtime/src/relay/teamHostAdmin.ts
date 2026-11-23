@@ -1,3 +1,4 @@
+import { wsConnectTeamLabels, type WsConnectTeamLabel } from "./wsConnectTeamLabels.ts";
 import type { EnvironmentId } from "@t3tools/contracts";
 import {
   TeamHostEnrollment,
@@ -69,7 +70,6 @@ export {
   createTeamHostAdminEnvironmentAccess,
   createTeamHostTrustedAdmin,
 } from "./teamHostAdminEnvironment.ts";
-export { formatTeamHostShortTeamId, formatTeamHostTeamLabel } from "./teamHostLabels.ts";
 
 export type TeamHostAdminProfile = TeamHostRelayProfile;
 export type TeamHostScopedLink = NonNullable<TeamHostScopedDirectory["links"]>[number];
@@ -461,7 +461,7 @@ export interface HostLinkApprovalReview {
 
 export interface TeamHostDetachOutcome {
   readonly teamId: string;
-  readonly teamName: string;
+  readonly teamLabel: WsConnectTeamLabel;
   readonly enrollmentId: string;
   readonly relay: "detached" | "failed" | "skipped";
   readonly host: "detached" | "failed" | "skipped";
@@ -505,6 +505,23 @@ export interface TeamHostAdminState {
   readonly detachResult: TeamHostDetachOutcome | null;
   readonly disableResult: TeamHostDisableOutcome | null;
   readonly selectionResetCount: number;
+}
+
+export function teamHostAdminTeamLabels(state: TeamHostAdminState) {
+  const { installationHosts, host, teams, pendingLink, hostLinkReview } = state;
+  return wsConnectTeamLabels(
+    [
+      ...(teams ?? []),
+      ...(installationHosts ?? []).flatMap(({ anchorTeam, links }) =>
+        [anchorTeam, ...links].map(({ teamId, name }) => ({ id: teamId, name })),
+      ),
+      ...(host?.links ?? []).map(({ teamId, teamName }) => ({ id: teamId, name: teamName })),
+      ...[pendingLink, hostLinkReview].flatMap((link) =>
+        link ? [{ id: link.teamId, name: link.teamName }] : [],
+      ),
+    ],
+    "always",
+  );
 }
 
 export type TeamHostAdminController = ReturnType<typeof createTeamHostAdminController>;
@@ -2070,6 +2087,7 @@ export function createTeamHostAdminController(input: {
           relay.detachLink !== undefined &&
           (state.teams?.some((team) => team.id === teamId && team.role === "admin") ?? false);
 
+        const teamLabel = teamHostAdminTeamLabels(state)(teamId, teamName);
         const targetEnvironmentId = resolveEnvironmentIdForEnrollment(
           enrollmentId,
           explicitEnvironmentId,
@@ -2144,7 +2162,7 @@ export function createTeamHostAdminController(input: {
           relayError?: TeamHostAdminErrorReason,
         ): TeamHostDetachOutcome => ({
           teamId,
-          teamName,
+          teamLabel,
           enrollmentId,
           relay,
           host: hostStatus,

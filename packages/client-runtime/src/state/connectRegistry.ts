@@ -1,3 +1,4 @@
+import { formatWsConnectTeamLabel, wsConnectTeamLabels } from "../relay/wsConnectTeamLabels.ts";
 import {
   EnvironmentAuthorizationError,
   type EnvironmentId,
@@ -504,109 +505,19 @@ interface RegistrySelection {
 
 const EMPTY_TEAMS: ReadonlyArray<WsConnectMyTeam> = [];
 const EMPTY_TEAM_CHOICES: ReadonlyArray<ConnectRegistryTeamChoice> = [];
-const INITIAL_DISAMBIGUATOR_LENGTH = 6;
-const BIDI_FIRST_STRONG_ISOLATE = "\u2068";
-const BIDI_POP_DIRECTIONAL_ISOLATE = "\u2069";
-
-/**
- * Isolates user-supplied text from surrounding directional context in plain strings using Unicode
- * First Strong Isolate (U+2068) and Pop Directional Isolate (U+2069).
- */
-export function isolateBidiText(text: string): string {
-  if (text.length === 0) return text;
-  return `${BIDI_FIRST_STRONG_ISOLATE}${text}${BIDI_POP_DIRECTIONAL_ISOLATE}`;
-}
-
-function normalizeDestinationLabel(label: string): string {
-  return label.trim().replace(/\s+/g, " ").toLowerCase();
-}
-
-function teamDisambiguator(
-  team: WsConnectMyTeam,
-  compactId: string,
-  length: number,
-): string | null {
-  if (length <= 0) return null;
-  if (length > compactId.length) return team.id;
-  return compactId.slice(0, length) || team.id;
-}
-
-/**
- * Formats a team choice into its plain-text destination label, introducing a disambiguator with a
- * fixed catalog word only when needed so literal team names cannot imitate generated labels.
- */
-export function formatConnectRegistryTeamLabel(
-  choice: Pick<ConnectRegistryTeamChoice, "name" | "disambiguator">,
-  options?: { readonly idLabel?: string; readonly isolateName?: boolean },
-): string {
-  const name = options?.isolateName ? isolateBidiText(choice.name) : choice.name;
-  if (!choice.disambiguator) return name;
-  const idLabel = options?.idLabel ?? "ID";
-  return `${name} · ${idLabel} ${choice.disambiguator}`;
-}
-
-/**
- * Formats teams for display, checking uniqueness on the final formatted labels iteratively until
- * every destination is distinct. Unique destinations keep their plain name without an identifier.
- */
 export function formatConnectRegistryTeamChoices(
   teams: ReadonlyArray<WsConnectMyTeam>,
-  options?: { readonly idLabel?: string },
 ): ReadonlyArray<ConnectRegistryTeamChoice> {
   if (teams.length === 0) return EMPTY_TEAM_CHOICES;
-  const idLabel = options?.idLabel ?? "ID";
-  const compactById = new Map(teams.map((team) => [team.id, team.id.replaceAll("-", "")]));
-  const lengthById = new Map<string, number>(teams.map((team) => [team.id, 0]));
-
-  for (;;) {
-    const groups = new Map<string, Array<WsConnectMyTeam>>();
-    for (const team of teams) {
-      const compactId = compactById.get(team.id) ?? team.id;
-      const disambiguator = teamDisambiguator(team, compactId, lengthById.get(team.id) ?? 0);
-      const finalLabel = formatConnectRegistryTeamLabel(
-        { name: team.name, disambiguator },
-        { idLabel },
-      );
-      const key = normalizeDestinationLabel(finalLabel);
-      const bucket = groups.get(key);
-      if (bucket) bucket.push(team);
-      else groups.set(key, [team]);
-    }
-
-    let changed = false;
-    for (const group of groups.values()) {
-      if (group.length <= 1) continue;
-      const withoutId = group.filter((entry) => (lengthById.get(entry.id) ?? 0) === 0);
-      if (withoutId.length > 0) {
-        for (const entry of withoutId) {
-          lengthById.set(entry.id, INITIAL_DISAMBIGUATOR_LENGTH);
-          changed = true;
-        }
-      } else {
-        for (const entry of group) {
-          const current = lengthById.get(entry.id) ?? INITIAL_DISAMBIGUATOR_LENGTH;
-          const compactLength = (compactById.get(entry.id) ?? entry.id).length;
-          if (current < compactLength + 1) {
-            lengthById.set(entry.id, current + 1);
-            changed = true;
-          }
-        }
-      }
-    }
-    if (!changed) break;
-  }
-
-  const isSingleTeam = teams.length === 1;
+  const labelFor = wsConnectTeamLabels(teams);
   return teams.map((team) => {
-    const compactId = compactById.get(team.id) ?? team.id;
-    const disambiguator = teamDisambiguator(team, compactId, lengthById.get(team.id) ?? 0);
+    const label = labelFor(team.id);
     return {
       team,
       scope: connectRegistryTeamScope(team.id),
-      name: team.name,
-      disambiguator,
-      displayName: formatConnectRegistryTeamLabel({ name: team.name, disambiguator }, { idLabel }),
-      isUntouchedLegacyDefault: isSingleTeam && team.legacyDefault && team.name === "Team",
+      ...label,
+      displayName: formatWsConnectTeamLabel(label, { isolateName: false }),
+      isUntouchedLegacyDefault: teams.length === 1 && team.legacyDefault && team.name === "Team",
     };
   });
 }

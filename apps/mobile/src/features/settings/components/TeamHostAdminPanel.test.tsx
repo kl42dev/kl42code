@@ -204,7 +204,7 @@ describe("mobile TeamHostAdminPanel and TeamHostRows", () => {
       ),
     );
 
-    expect(container.textContent).toContain("22222222");
+    expect(container.textContent).toContain("ID 222222");
     expect(container.textContent).toContain("\u2068Beta\u2069");
     expect(buttons.get("Approve access")?.disabled).toBe(false);
     act(() => buttons.get("Approve access")?.onPress?.());
@@ -228,7 +228,7 @@ describe("mobile TeamHostAdminPanel and TeamHostRows", () => {
       ],
       detachResult: {
         teamId: teamB,
-        teamName: "Beta",
+        teamLabel: { name: "Beta", disambiguator: "222222" },
         enrollmentId,
         relay: "detached",
         host: "failed",
@@ -260,9 +260,9 @@ describe("mobile TeamHostAdminPanel and TeamHostRows", () => {
 
     expect(buttons.get("Start link")?.disabled).toBe(true);
     expect(buttons.get("Detach team")?.disabled).toBe(true);
-    expect(buttons.has("\u2068Beta\u2069 (22222222) · Member")).toBe(true);
-    expect(container.textContent).toContain("Hosts linked to \u2068Beta\u2069 (22222222)");
-    expect(container.textContent).toContain("Partial detach for \u2068Beta\u2069 (22222222).");
+    expect(buttons.has("\u2068Beta\u2069 · ID 222222 · Member")).toBe(true);
+    expect(container.textContent).toContain("Hosts linked to \u2068Beta\u2069 · ID 222222");
+    expect(container.textContent).toContain("Partial detach for \u2068Beta\u2069 · ID 222222.");
     expect(container.textContent).toContain("Relay: stopped new access.");
     expect(container.textContent).toContain(
       "Host: failed. Active sessions may continue until their lease expires.",
@@ -323,8 +323,8 @@ describe("mobile TeamHostAdminPanel and TeamHostRows", () => {
         record(nativeTranslations.mFallback(message, options)),
       );
     act(() => root.render(<TeamHostRows view={multiView} />));
-    expect(container.textContent).toContain("\u2068Alpha\u2069 (11111111)");
-    expect(container.textContent).toContain("\u2068Beta\u2069 (22222222)");
+    expect(container.textContent).toContain("\u2068Alpha\u2069 · ID 111111");
+    expect(container.textContent).toContain("\u2068Beta\u2069 · ID 222222");
     const proofInvalid =
       "Device proof was rejected. Refresh team servers and reconnect to try again.";
     const relayInternal =
@@ -394,10 +394,10 @@ describe("mobile TeamHostAdminPanel and TeamHostRows", () => {
 
     expect(container.textContent).toContain("Hosts in this installation");
     expect(container.textContent).toContain("\u2068Alpha\u2069");
-    expect(container.textContent).toContain("11111111");
+    expect(container.textContent).toContain("ID 111111");
     expect(container.textContent).toContain("Archived");
     expect(container.textContent).toContain("\u2068Beta\u2069");
-    expect(container.textContent).toContain("22222222");
+    expect(container.textContent).toContain("ID 222222");
     expect(container.textContent).toContain(
       "Stops every team's access to this machine through the relay.",
     );

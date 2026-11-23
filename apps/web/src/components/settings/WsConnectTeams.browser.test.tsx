@@ -92,6 +92,50 @@ it("protects the last enabled team administrator and leaves disabled administrat
   }
 });
 
+it("distinguishes same-name teams and their roster headings", async () => {
+  const settings = await fixture(({ pathname }) => {
+    if (pathname === teamsPath) {
+      return Response.json({
+        teams: [
+          { ...team, role: "admin" },
+          { ...team, id: "501b2509-bfdf-4a10-9634-3e897bc324f2", role: "admin" },
+          {
+            ...team,
+            id: "601b2509-bfdf-4a10-9634-3e897bc324f3",
+            name: "Research · ID 401b25",
+            role: "admin",
+          },
+        ],
+      });
+    }
+    return new Response(null, { status: 404 });
+  });
+  // The teams panel does not use route data.
+  await using screen = await render(
+    <WsConnectTeams
+      settings={settings}
+      userId={account.userId}
+      installationAdmin={false}
+      auditAvailable
+    />,
+    { router: false },
+  );
+  const first = screen
+    .getByRole("listitem")
+    .filter({ hasText: /^Research · ID 401b25 · Team administrator/u });
+  await expect.element(first).toBeVisible();
+  await expect
+    .element(screen.getByRole("listitem").filter({ hasText: "Research · ID 501b25" }))
+    .toBeVisible();
+  await expect
+    .element(screen.getByRole("listitem").filter({ hasText: "Research · ID 401b25 · ID 601b25" }))
+    .toBeVisible();
+  await first.getByRole("button", { name: "Manage roster" }).click();
+  await expect
+    .element(screen.getByRole("heading", { name: /Research · ID 401b25.* roster/u }))
+    .toBeVisible();
+});
+
 it.each([
   { action: "Load roster", route: "members", code: "team_admin_required", status: 403 },
   { action: "Show action record", route: "audit", code: "team_not_found", status: 404 },

@@ -463,7 +463,7 @@ describe("team host settings", () => {
         const connectedBeta = yield* when((view) => view.rows[1]?.handle !== undefined);
         expect(connectedBeta.rows[0]?.handle).toBeUndefined();
         expect(settings.workspace(registry, connectedBeta.rows[1]!)).toMatchObject({
-          teamLabel: "\u2068Beta\u2069 (22222222)",
+          teamLabel: "\u2068Beta\u2069 · ID 222222",
         });
 
         // Changing Beta's approvalId drops its cached handle without touching Alpha.

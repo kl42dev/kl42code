@@ -1,3 +1,4 @@
+import { isolateBidiText } from "@t3tools/client-runtime/relay";
 import { RegistryContext } from "@effect/atom-react";
 import { EnvironmentId, ProjectId } from "@t3tools/contracts";
 import type {
@@ -10,7 +11,6 @@ import {
   connectRegistryTeamScope,
   describeConnectRegistrySpace,
   formatConnectRegistryTeamChoices,
-  isolateBidiText,
   type ConnectRegistryState,
   type ConnectRegistryWorkflow,
 } from "@t3tools/client-runtime/state/connectRegistry";

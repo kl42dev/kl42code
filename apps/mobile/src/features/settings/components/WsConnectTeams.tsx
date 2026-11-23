@@ -1,10 +1,13 @@
 import {
+  formatWsConnectTeamLabel,
   isWsConnectAdminPromotionBlocked,
   isWsConnectEligibleAdmin,
   isWsConnectLastEligibleAdmin,
   isWsConnectTeamAccessLost,
   prependWsConnectTeamMember,
   wsConnectIssueText,
+  wsConnectTeamLabels,
+  type WsConnectTeamLabel,
   type WsConnectSettingsResult,
   type WsConnectSettingsSession,
 } from "@t3tools/client-runtime/relay";
@@ -13,13 +16,14 @@ import type {
   WsConnectTeam,
   WsConnectTeamMember,
 } from "@t3tools/contracts/wsConnectAuth";
-import { useGT, useMessages } from "gt-react-native";
+import { T, Var, useGT, useMessages } from "gt-react-native";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { View } from "react-native";
 
 import { AppText as Text } from "../../../components/ui/AppText";
 import { Button } from "../../../components/ui/Button";
 import { WsConnectAudit } from "./WsConnectAudit";
+import { WsConnectTeamIdentity } from "./WsConnectTeamIdentity";
 import {
   useWsConnectRequest,
   WsConnectActions,
@@ -70,6 +74,7 @@ export function WsConnectTeams({
 
   const myTeams = mine?.status === "ok" ? mine.value.teams : [];
   const visibleTeams = installationAdmin && all ? all : myTeams;
+  const labelFor = wsConnectTeamLabels([...myTeams, ...visibleTeams]);
   const administered = new Set(myTeams.filter(({ role }) => role === "admin").map(({ id }) => id));
   const selected = myTeams.find(({ id }) => id === selectedId && administered.has(id));
   const showSection = installationAdmin || myTeams.length > 1 || administered.size > 0;
@@ -148,6 +153,7 @@ export function WsConnectTeams({
           <TeamRow
             key={team.id}
             team={team}
+            label={labelFor(team.id)}
             settings={settings}
             canManage={administered.has(team.id)}
             installationAdmin={installationAdmin}
@@ -163,6 +169,7 @@ export function WsConnectTeams({
         <View key={selected.id} className="gap-3">
           <TeamRoster
             team={selected}
+            label={labelFor(selected.id)}
             settings={settings}
             userId={userId}
             onAccessLost={() => handleAccessLost(selected.id)}
@@ -174,7 +181,7 @@ export function WsConnectTeams({
           {auditAvailable ? (
             <WsConnectAudit
               settings={settings}
-              team={selected}
+              team={{ id: selected.id, label: labelFor(selected.id) }}
               onAccessLost={() => handleAccessLost(selected.id)}
             />
           ) : null}
@@ -186,6 +193,7 @@ export function WsConnectTeams({
 
 function TeamRow({
   team,
+  label,
   settings,
   canManage,
   installationAdmin,
@@ -196,6 +204,7 @@ function TeamRow({
   onAccessLost,
 }: {
   readonly team: WsConnectTeam;
+  readonly label: WsConnectTeamLabel;
   readonly settings: WsConnectSettingsSession;
   readonly canManage: boolean;
   readonly installationAdmin: boolean;
@@ -207,6 +216,7 @@ function TeamRow({
 }) {
   const gt = useGT();
   const [appointedUsername, setAppointedUsername] = useState<string | null>(null);
+  const teamText = formatWsConnectTeamLabel(label);
   const archived = team.archivedAt !== null;
   const request = useWsConnectRequest();
   const disabled = busy || request.busy;
@@ -219,7 +229,7 @@ function TeamRow({
   return (
     <WsConnectRow>
       <Text className="text-sm font-t3-semibold">
-        {team.name}
+        <WsConnectTeamIdentity {...label} />
         {archived ? (
           <> · {gt("Archived")}</>
         ) : canManage ? (
@@ -236,7 +246,7 @@ function TeamRow({
             />
             <WsConnectTextAction
               label={gt("Rename")}
-              title={gt("Rename {team}", { team: team.name })}
+              title={gt("Rename {team}", { team: teamText })}
               field={gt("Team name")}
               initialValue={team.name}
               maxLength={128}
@@ -261,7 +271,7 @@ function TeamRow({
           ) : (
             <WsConnectConfirmButton
               label={gt("Archive team")}
-              title={gt("Archive {team}?", { team: team.name })}
+              title={gt("Archive {team}?", { team: teamText })}
               description={gt(
                 "The team's shared servers are suspended and their access grants are revoked. The team's Library is kept. You can restore the team later.",
               )}
@@ -273,7 +283,7 @@ function TeamRow({
         {installationAdmin && (!canManage || archived) ? (
           <WsConnectTextAction
             label={gt("Appoint team administrator")}
-            title={gt("Appoint an administrator for {team}", { team: team.name })}
+            title={gt("Appoint an administrator for {team}", { team: teamText })}
             field={gt("Account ID")}
             maxLength={36}
             disabled={disabled}
@@ -301,7 +311,7 @@ function TeamRow({
       ) : null}
       {appointedUsername ? (
         <>
-          <TeamMemberAdded username={appointedUsername} team={team.name} />
+          <TeamMemberAdded username={appointedUsername} team={label} />
           <Text className="text-sm">
             {appointedUsername} · {gt("Team administrator")}
           </Text>
@@ -314,18 +324,21 @@ function TeamRow({
 
 function TeamRoster({
   team,
+  label,
   settings,
   userId,
   onSelfMembershipChanged,
   onAccessLost,
 }: {
   readonly team: WsConnectTeam;
+  readonly label: WsConnectTeamLabel;
   readonly settings: WsConnectSettingsSession;
   readonly userId: string;
   readonly onSelfMembershipChanged: () => void;
   readonly onAccessLost: () => void;
 }) {
   const gt = useGT();
+  const teamText = formatWsConnectTeamLabel(label);
   const m = useMessages();
   const [members, setMembers] = useState<readonly WsConnectTeamMember[] | null>(null);
   const [addedUsername, setAddedUsername] = useState<string | null>(null);
@@ -374,7 +387,12 @@ function TeamRoster({
   return (
     <View className="gap-3 rounded-xl border border-border-subtle p-3">
       <Text accessibilityRole="header" className="text-sm font-t3-semibold">
-        {gt("{team} roster", { team: team.name })}
+        <T>
+          <Var>
+            <WsConnectTeamIdentity {...label} />
+          </Var>{" "}
+          roster
+        </T>
       </Text>
       <WsConnectActions>
         <Button
@@ -386,7 +404,7 @@ function TeamRoster({
         {members ? (
           <WsConnectTextAction
             label={gt("Add member")}
-            title={gt("Add a member to {team}", { team: team.name })}
+            title={gt("Add a member to {team}", { team: teamText })}
             field={gt("Account ID")}
             maxLength={36}
             disabled={busy}
@@ -398,7 +416,7 @@ function TeamRoster({
         ) : null}
       </WsConnectActions>
       <WsConnectIssueMessage issue={issue} />
-      {addedUsername ? <TeamMemberAdded username={addedUsername} team={team.name} /> : null}
+      {addedUsername ? <TeamMemberAdded username={addedUsername} team={label} /> : null}
       {members ? (
         <WsConnectPagedList
           items={members}
@@ -450,11 +468,22 @@ function TeamRoster({
   );
 }
 
-function TeamMemberAdded({ username, team }: { readonly username: string; readonly team: string }) {
-  const gt = useGT();
+function TeamMemberAdded({
+  username,
+  team,
+}: {
+  readonly username: string;
+  readonly team: WsConnectTeamLabel;
+}) {
   return (
     <Text role="status" accessibilityLiveRegion="polite" className="text-sm text-foreground-muted">
-      {gt("Added {username} to {team}.", { username, team })}
+      <T>
+        Added <Var>{username}</Var> to{" "}
+        <Var>
+          <WsConnectTeamIdentity {...team} />
+        </Var>
+        .
+      </T>
     </Text>
   );
 }

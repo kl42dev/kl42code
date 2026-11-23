@@ -824,7 +824,7 @@ describe("team host administration", () => {
     await controller.detachLink(enrollmentId, teamB, "Beta");
     expect(controller.getSnapshot().detachResult).toEqual({
       teamId: teamB,
-      teamName: "Beta",
+      teamLabel: { name: "Beta", disambiguator: teamB.replaceAll("-", "").slice(0, 6) },
       enrollmentId,
       relay: "detached",
       host: "failed",
@@ -835,7 +835,7 @@ describe("team host administration", () => {
     await controller.detachLink(enrollmentId, teamB, "Beta");
     expect(controller.getSnapshot().detachResult).toEqual({
       teamId: teamB,
-      teamName: "Beta",
+      teamLabel: { name: "Beta", disambiguator: teamB.replaceAll("-", "").slice(0, 6) },
       enrollmentId,
       relay: "detached",
       host: "detached",
@@ -1091,7 +1091,7 @@ describe("team host administration", () => {
     expect(relayDetach).toHaveBeenCalledOnce();
     expect(controller.getSnapshot().detachResult).toEqual({
       teamId: teamB,
-      teamName: "Beta",
+      teamLabel: { name: "Beta", disambiguator: teamB.replaceAll("-", "").slice(0, 6) },
       enrollmentId,
       relay: "detached",
       host: "detached",

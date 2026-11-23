@@ -1,7 +1,7 @@
+import { formatWsConnectTeamLabel } from "@t3tools/client-runtime/relay";
 import { useAtomValue } from "@effect/atom-react";
 import { CommonActions, useNavigation } from "@react-navigation/native";
 import {
-  formatConnectRegistryTeamLabel,
   registrySpaceLockedAtom,
   type ConnectRegistryAvailability,
   type ConnectRegistryFailure,
@@ -126,15 +126,8 @@ function useFailureText() {
   };
 }
 
-function useRegistryTeamLabel() {
-  const gt = useGT();
-  return (choice: Pick<ConnectRegistryTeamChoice, "name" | "disambiguator">) =>
-    formatConnectRegistryTeamLabel(choice, { idLabel: gt("ID"), isolateName: true });
-}
-
 function useRegistrySpaceLabel() {
   const gt = useGT();
-  const teamLabel = useRegistryTeamLabel();
   return (descriptor: ConnectRegistrySpaceDescriptor) => {
     switch (descriptor.kind) {
       case "private":
@@ -142,16 +135,15 @@ function useRegistrySpaceLabel() {
       case "legacy-team":
         return gt("Team Library");
       case "team":
-        return gt("Team: {team}", { team: teamLabel(descriptor) });
+        return gt("Team: {team}", { team: formatWsConnectTeamLabel(descriptor) });
     }
   };
 }
 
 export function useRegistrySpaceText() {
   const gt = useGT();
-  const teamLabel = useRegistryTeamLabel();
   return (descriptor: ConnectRegistrySpaceDescriptor) => {
-    const team = descriptor.kind === "team" ? teamLabel(descriptor) : "";
+    const team = descriptor.kind === "team" ? formatWsConnectTeamLabel(descriptor) : "";
     return {
       publishHeading:
         descriptor.kind === "private"
@@ -226,13 +218,12 @@ export function useRevisionPublisherText() {
 
 export function useTeamAdminReason() {
   const gt = useGT();
-  const teamLabel = useRegistryTeamLabel();
   return (descriptor: ConnectRegistrySpaceDescriptor) => {
     if (descriptor.kind === "private") return undefined;
     if (descriptor.kind === "team") {
       return gt(
         "You are a member of team {team}. Only team administrators can change projects and placements or remove published revisions.",
-        { team: teamLabel(descriptor) },
+        { team: formatWsConnectTeamLabel(descriptor) },
       );
     }
     return gt(
@@ -252,7 +243,6 @@ export function RegistrySpacePicker(props: {
   readonly onRetryTeams?: () => void;
 }) {
   const gt = useGT();
-  const teamLabel = useRegistryTeamLabel();
   const spaceLocked = useAtomValue(registrySpaceLockedAtom);
   const teamsFailed = props.teamsStatus === "error";
   const teamsLoading = props.teamsStatus === "loading";
@@ -281,7 +271,7 @@ export function RegistrySpacePicker(props: {
     const teamValue: ConnectRegistryScope = onlyChoice ? onlyChoice.scope : "team";
     const teamOptionLabel =
       onlyChoice && !onlyChoice.isUntouchedLegacyDefault
-        ? gt("Team: {team}", { team: teamLabel(onlyChoice) })
+        ? gt("Team: {team}", { team: formatWsConnectTeamLabel(onlyChoice) })
         : gt("Team Library");
     const lockedLabel = props.space === "private" ? gt("Private Library") : teamOptionLabel;
     return (
@@ -310,8 +300,8 @@ export function RegistrySpacePicker(props: {
 
   const formatTeamOption = (choice: ConnectRegistryTeamChoice) =>
     choice.team.role === "admin"
-      ? gt("Team: {team} · Team admin", { team: teamLabel(choice) })
-      : gt("Team: {team} · Member", { team: teamLabel(choice) });
+      ? gt("Team: {team} · Team admin", { team: formatWsConnectTeamLabel(choice) })
+      : gt("Team: {team} · Member", { team: formatWsConnectTeamLabel(choice) });
   const privateOptionLabel = gt("Private Library · Only you");
   const selectedDisplay = props.activeTeamChoice
     ? formatTeamOption(props.activeTeamChoice)

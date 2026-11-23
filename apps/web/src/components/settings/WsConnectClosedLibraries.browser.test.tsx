@@ -19,6 +19,11 @@ const library = {
   disposition: "kept",
 };
 const listPath = "/v1/ws-connect/admin/closed-libraries";
+const destinations = [
+  { id: "11111111-1111-4111-8111-111111111111", name: "Alpha" },
+  { id: "22222222-2222-4222-8222-222222222222", name: "Alpha" },
+  { id: "33333333-3333-4333-8333-333333333333", name: "Alpha · ID 111111" },
+] as const;
 
 async function fixture() {
   const registry = AtomRegistry.make();
@@ -28,7 +33,8 @@ async function fixture() {
     origin: "https://relay.example.test",
     fetch: async (input) => {
       const path = new URL(String(input)).pathname;
-      if (path.endsWith("/capabilities")) return Response.json({ accountAdminV2: true });
+      if (path.endsWith("/capabilities"))
+        return Response.json({ accountAdminV2: true, teamsV1: true });
       if (path.endsWith("/login")) {
         return Response.json({
           account: {
@@ -44,6 +50,31 @@ async function fixture() {
       if (path === listPath) return Response.json({ libraries: [library], nextCursor: null });
       if (path === `${listPath}/${library.userId}/packages`) {
         return Response.json({ packages: [], nextCursor: null });
+      }
+      if (path.endsWith("/teams")) {
+        return Response.json({
+          teams: destinations.map((team) => ({
+            ...team,
+            role: "admin",
+            archivedAt: null,
+            legacyDefault: false,
+          })),
+        });
+      }
+      if (path === `${listPath}/${library.userId}/transfer/${destinations[0].id}/preview`) {
+        return Response.json({
+          library,
+          visibility: {
+            teamId: destinations[0].id,
+            name: destinations[0].name,
+            audience: "active_team_members",
+            memberCount: 3,
+          },
+          revisions: [],
+          projects: [],
+          placementsToUnlink: [],
+          confirmation: "C".repeat(43),
+        });
       }
       if (path === `${listPath}/${library.userId}/delete-preview`) {
         return Response.json({
@@ -110,4 +141,32 @@ it("records no inspection until the first explicit look and shows the notice onl
   await expect.element(screen.getByRole("button", { name: "Look at packages" })).toBeVisible();
   expect(requests).toHaveLength(3);
   await expect.element(notice).not.toBeInTheDocument();
+});
+
+it("distinguishes the destination teams in the transfer picker and confirmation", async () => {
+  const { requests, settings } = await fixture();
+  // This panel does not use route data.
+  await using screen = await render(
+    <WsConnectClosedLibraries settings={settings} teamsAvailable />,
+    { router: false },
+  );
+  await screen.getByRole("button", { name: "Show closed Libraries" }).click();
+  await screen.getByRole("button", { name: "Review the Library of river" }).click();
+  await screen.getByRole("button", { name: "Choose a team to transfer to" }).click();
+  const first = screen
+    .getByRole("listitem")
+    .filter({ hasText: /^Alpha · ID 111111Preview transfer$/u });
+  await expect.element(first).toBeVisible();
+  await expect
+    .element(screen.getByRole("listitem").filter({ hasText: "Alpha · ID 222222" }))
+    .toBeVisible();
+  await expect
+    .element(screen.getByRole("listitem").filter({ hasText: "Alpha · ID 111111 · ID 333333" }))
+    .toBeVisible();
+  await first.getByRole("button", { name: "Preview transfer" }).click();
+  const dialog = page.getByRole("dialog", { name: "Transfer Library" });
+  await expect.element(dialog.getByText(/Alpha · ID 111111’s 3 active members/u)).toBeVisible();
+  expect(requests.at(-1)).toBe(
+    `${listPath}/${library.userId}/transfer/${destinations[0].id}/preview`,
+  );
 });

@@ -1,4 +1,6 @@
 import {
+  formatWsConnectTeamLabel,
+  type WsConnectTeamLabel,
   isWsConnectTeamAccessLost,
   wsConnectAuditActionText,
   wsConnectAuditFilters,
@@ -27,7 +29,7 @@ export function WsConnectAudit({
   onAccessLost,
 }: {
   readonly settings: WsConnectSettingsSession;
-  readonly team?: { readonly id: string; readonly name: string };
+  readonly team?: { readonly id: string; readonly label: WsConnectTeamLabel };
   readonly onAccessLost?: () => void;
 }) {
   const gt = useGT();
@@ -75,7 +77,7 @@ export function WsConnectAudit({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h3 className="wrap-anywhere text-sm font-medium">
           {team
-            ? gt("{team} action record", { team: team.name })
+            ? gt("{team} action record", { team: formatWsConnectTeamLabel(team.label) })
             : gt("Installation action record")}
         </h3>
         <Button

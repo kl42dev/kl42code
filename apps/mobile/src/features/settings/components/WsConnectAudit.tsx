@@ -1,4 +1,6 @@
 import {
+  formatWsConnectTeamLabel,
+  type WsConnectTeamLabel,
   isWsConnectTeamAccessLost,
   wsConnectAuditActionText,
   wsConnectAuditFilters,
@@ -35,7 +37,7 @@ export function WsConnectAudit({
   onAccessLost,
 }: {
   readonly settings: WsConnectSettingsSession;
-  readonly team?: { readonly id: string; readonly name: string };
+  readonly team?: { readonly id: string; readonly label: WsConnectTeamLabel };
   readonly onAccessLost?: () => void;
 }) {
   const gt = useGT();
@@ -60,7 +62,9 @@ export function WsConnectAudit({
   return (
     <WsConnectSection
       title={
-        team ? gt("{team} action record", { team: team.name }) : gt("Installation action record")
+        team
+          ? gt("{team} action record", { team: formatWsConnectTeamLabel(team.label) })
+          : gt("Installation action record")
       }
       actions={
         <Button
