@@ -33,6 +33,8 @@ import {
 const PNG_BYTES = 3_000;
 const PNG_BASE64 = Buffer.alloc(PNG_BYTES, 7).toString("base64");
 const PADDED_BASE64 = Buffer.alloc(PNG_BYTES + 1, 9).toString("base64");
+const PNG_FIXTURE =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGNg+A8AAQIBAEK+vGgAAAAASUVORK5CYII=";
 
 const now = DateTime.makeUnsafe("2026-10-06T00:00:00.000Z");
 
@@ -162,32 +164,32 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
 
   // regression: #16652 stop storing tool image bytes no client reads
   it("strips a Cursor image part that names no mime type", () => {
-    const wrappedLf = `${PNG_BASE64.slice(0, 76)}\n${PNG_BASE64.slice(76)}`;
-    const wrappedCrlf = PNG_BASE64.match(/.{1,76}/g)!.join("\r\n");
-    const wrappedPemPadded = PADDED_BASE64.match(/.{1,64}/g)!.join("\n");
+    const wrappedLf = PNG_FIXTURE.match(/.{1,8}/g)!.join("\n");
+    const wrappedCrlf = PNG_FIXTURE.match(/.{1,76}/g)!.join("\r\n");
+    const wrappedPemPadded = PNG_FIXTURE.match(/.{1,64}/g)!.join("\n");
     const item = toolItem({
       content: [
         { text: { text: "captured" } },
-        { image: { data: PNG_BASE64 } },
+        { image: { data: PNG_FIXTURE } },
         { image: { data: wrappedLf } },
       ],
       nested: {
         crlf: { type: "image", data: wrappedCrlf },
         pem: { type: "image", data: wrappedPemPadded },
-        trailingNewline: { type: "image", data: `${PNG_BASE64}\n` },
+        trailingNewline: { type: "image", data: `${PNG_FIXTURE}\n` },
       },
     });
 
     expect(outputOf(stripUnservedProviderTurnItemImageBytes(item))).toEqual({
       content: [
         { text: { text: "captured" } },
-        { image: { sizeBytes: PNG_BYTES } },
-        { image: { sizeBytes: PNG_BYTES } },
+        { image: { sizeBytes: 68 } },
+        { image: { sizeBytes: 68 } },
       ],
       nested: {
-        crlf: { type: "image", sizeBytes: PNG_BYTES },
-        pem: { type: "image", sizeBytes: PNG_BYTES + 1 },
-        trailingNewline: { type: "image", sizeBytes: PNG_BYTES },
+        crlf: { type: "image", sizeBytes: 68 },
+        pem: { type: "image", sizeBytes: 68 },
+        trailingNewline: { type: "image", sizeBytes: 68 },
       },
     });
   });
@@ -280,6 +282,24 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
     expect(stripUnservedProviderTurnItemImageBytes(item)).toBe(item);
   });
 
+  it.each([
+    [
+      "a newline-terminated fingerprint",
+      "7cd59b8dbe0615db744fbf9bd7f2803c164a758fe63125e48baf2a3f230e4a51\n",
+    ],
+    [
+      "a wrapped base64 text file",
+      Buffer.from("This is an ordinary text file.\n".repeat(12))
+        .toString("base64")
+        .match(/.{1,76}/g)!
+        .join("\r\n"),
+    ],
+    ["an object in image data", { width: 8, height: 8 }],
+  ])("preserves %s in a record named image", (_name, data) => {
+    const item = toolItem({ image: { data } });
+    expect(stripUnservedProviderTurnItemImageBytes(item)).toBe(item);
+  });
+
   it("strips short typed image bodies and recognizable image URLs in strings", () => {
     const input = {
       image: { type: "image", data: "AA==", mimeType: "image/png" },
@@ -338,8 +358,38 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
     ],
     [
       "truncated unencoded SVG data URL",
-      'err: data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg"><rect',
-      "err: [image omitted]",
+      'err: data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg">\n<rect',
+      'err: data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg">\n<rect',
+    ],
+    [
+      "truncated SVG before a quote and an unrelated closing tag",
+      'const img="data:image/svg+xml,<svg>";const example="</svg>";',
+      'const img="data:image/svg+xml,<svg>";const example="</svg>";',
+    ],
+    [
+      "a self-closing SVG inside minified code",
+      'const img="data:image/svg+xml,<svg/>";console.log("keep me");',
+      'const img="[image omitted]";console.log("keep me");',
+    ],
+    [
+      "separate SVGs with unrelated text between them",
+      "first data:image/svg+xml,<svg/> normal text second data:image/svg+xml,<svg><circle/></svg> done",
+      "first [image omitted] normal text second [image omitted] done",
+    ],
+    [
+      "nested SVG, quoted delimiters and a comment",
+      'before data:image/svg+xml,<svg aria-label="a > b"><!-- </svg> --><svg/><svg><circle/></svg><desc>Icon</desc></svg > after',
+      "before [image omitted] after",
+    ],
+    [
+      "non-SVG XML with an SVG child",
+      "example data:image/svg+xml,<?xml version='1.0'?><text><svg/></text> after",
+      "example data:image/svg+xml,<?xml version='1.0'?><text><svg/></text> after",
+    ],
+    [
+      "an SVG whose root ends past the lookahead limit",
+      `before data:image/svg+xml,<svg><desc>${"x".repeat(65_536)}</desc></svg> after`,
+      `before data:image/svg+xml,<svg><desc>${"x".repeat(65_536)}</desc></svg> after`,
     ],
     ["shortest data URL stays within length", "data:image/a,b", "[image]"],
     [
@@ -348,7 +398,33 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
       "metadata:image/png;base64,S0VFUA==",
     ],
   ])("handles %s in stripProviderMediaText", (_label, input, expected) => {
-    expect(stripProviderMediaText(input)).toBe(expected);
+    expect(stripProviderMediaText(input) === expected).toBe(true);
+  });
+
+  it("shares the text budget across approval labels", () => {
+    const label = "label-text".repeat(262_144);
+    const uninspected = `${label} data:image/png;base64,U0tJUA==`;
+    const approval = {
+      ...itemBase,
+      type: "approval_request",
+      requestId: RuntimeRequestId.make("request:large-approval"),
+      requestKind: "command",
+      options: Array.from({ length: 8 }, (_, index) => ({
+        decision: "accept" as const,
+        label: index < 6 ? label : uninspected,
+      })),
+    } satisfies OrchestrationV2TurnItem;
+    const result = stripUnservedProviderTurnItemImageBytes(approval);
+
+    expect(result === approval).toBe(true);
+  });
+
+  it("shares one text budget across tool input and output", () => {
+    const input = "i".repeat(9 * 1024 * 1024);
+    const item = { ...toolItem("o".repeat(8 * 1024 * 1024)), input };
+    const result = stripUnservedProviderTurnItemImageBytes(item);
+
+    expect(outputOf(result) === "[data omitted]").toBe(true);
   });
 
   it("drops typed byte arrays and raw SVG bodies with their media metadata intact", () => {
