@@ -47,8 +47,8 @@ export const DEFAULT_TIMEOUT_MS = 4_000;
 export const AUTH_PROBE_TIMEOUT_MS = 10_000;
 
 export function sameProviderEndpoint(
-  previous: ServerProvider["endpointStatus"],
-  next: ServerProvider["endpointStatus"],
+  previous: ProviderSnapshot["endpointStatus"],
+  next: ProviderSnapshot["endpointStatus"],
 ): boolean {
   return (
     previous?.source === next?.source &&
