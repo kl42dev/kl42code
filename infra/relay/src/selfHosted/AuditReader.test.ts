@@ -1,5 +1,9 @@
 import { describe, expect, it } from "@effect/vitest";
-import { WsConnectAuditPage } from "@t3tools/contracts/wsConnectAudit";
+import {
+  WsConnectAuditAction,
+  WsConnectAuditPage,
+  type WsConnectAuditTargetType,
+} from "@t3tools/contracts/wsConnectAudit";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -385,6 +389,92 @@ describe("WS Connect audit reads", () => {
           expect(yield* read(response)).toEqual({ code: "invalid_input" });
         }
         expect((yield* send(`${teamPath(teamA)}?teamId=${teamB}`, adminA)).status).toBe(400);
+      }).pipe(withDatabase),
+  );
+
+  it.effect(
+    "strips non-allowlisted keys in before, after and top-level details for every contract action",
+    () =>
+      Effect.gen(function* () {
+        const { send, append } = yield* fixture();
+        const targetByAction: Record<WsConnectAuditAction, WsConnectAuditTargetType> = {
+          ...Object.fromEntries(installationActions),
+          ...Object.fromEntries(teamActions),
+          "library.transfer": "closed_library",
+        } as Record<WsConnectAuditAction, WsConnectAuditTargetType>;
+        expect(Object.keys(targetByAction).toSorted()).toEqual(
+          [...WsConnectAuditAction.literals].toSorted(),
+        );
+        const poisonedDetails = {
+          before: {
+            password: "SECRET_BEFORE_PASSWORD",
+            token: "SECRET_BEFORE_TOKEN",
+            hash: "SECRET_BEFORE_HASH",
+          },
+          after: {
+            password: "SECRET_AFTER_PASSWORD",
+            fileContent: "SECRET_AFTER_BYTES",
+            secret: "SECRET_AFTER_VALUE",
+          },
+          secret: "SECRET_TOP_VALUE",
+          token: "SECRET_TOP_TOKEN",
+          passwordHash: "SECRET_TOP_HASH",
+          confirmation: "SECRET_TOP_CONFIRMATION",
+        };
+        for (const action of WsConnectAuditAction.literals) {
+          yield* append(action, targetByAction[action], teamA, {
+            teamId: teamA,
+            details: poisonedDetails,
+          });
+        }
+        yield* append("future.unknown_action", "account", closed, {
+          teamId: teamA,
+          details: poisonedDetails,
+        });
+
+        const adminResponse = yield* send(`${installationPath}?limit=100`, installationAdmin);
+        const adminPage = yield* page(adminResponse);
+        expect(adminPage.events).toHaveLength(WsConnectAuditAction.literals.length + 1);
+        expect(JSON.stringify(adminPage)).not.toContain("SECRET_");
+        expect(
+          adminPage.events.find((event) => event.action === "future.unknown_action")?.details,
+        ).toEqual({});
+
+        const teamResponse = yield* send(`${teamPath(teamA)}?limit=100`, adminA);
+        const teamPage = yield* page(teamResponse);
+        expect(teamPage.events).toHaveLength(teamActions.length + 1);
+        expect(JSON.stringify(teamPage)).not.toContain("SECRET_");
+
+        yield* append("team.create", "team", teamA, {
+          teamId: teamA,
+          eventId: id(90),
+          details: {
+            before: null,
+            after: { name: "Clean team", archivedAt: null, password: "SECRET_AFTER_PASSWORD" },
+            token: "SECRET_TOP_TOKEN",
+          },
+        });
+        yield* append("membership.remove", "membership", memberA, {
+          teamId: teamA,
+          eventId: id(91),
+          details: {
+            before: { role: "member", password: "SECRET_BEFORE_PASSWORD" },
+            after: null,
+            grantsRevoked: 2,
+            secret: "SECRET_TOP_VALUE",
+          },
+        });
+        const cleanPage = yield* page(yield* send(`${teamPath(teamA)}?limit=100`, adminA));
+        expect(cleanPage.events.find((event) => event.id === id(90))?.details).toEqual({
+          before: null,
+          after: { name: "Clean team", archivedAt: null },
+        });
+        expect(cleanPage.events.find((event) => event.id === id(91))?.details).toEqual({
+          before: { role: "member" },
+          after: null,
+          grantsRevoked: 2,
+        });
+        expect(JSON.stringify(cleanPage)).not.toContain("SECRET_");
       }).pipe(withDatabase),
   );
 
