@@ -13,12 +13,17 @@ import type {
 import type { LibraryPortableRevision } from "@t3tools/contracts/libraryPortable";
 import type { LibraryInspectionView } from "@t3tools/contracts/libraryRpc";
 import { RelayApi } from "@t3tools/contracts/relay";
+import {
+  WS_CONNECT_TEAM_PATHS,
+  WsConnectListMyTeamsResponse,
+  type WsConnectMyTeam,
+} from "@t3tools/contracts/wsConnectAuth";
 import * as Effect from "effect/Effect";
 import * as FiberSet from "effect/FiberSet";
 import * as Layer from "effect/Layer";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientError from "effect/http/HttpClientError";
-import type * as HttpClientRequest from "effect/http/HttpClientRequest";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as HttpApiClient from "effect/http-api/HttpApiClient";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
@@ -32,6 +37,7 @@ import {
 } from "../relay/wsConnectSession.ts";
 import {
   connectRegistryStoreKey,
+  connectRegistryTeamScope,
   createConnectRegistryWorkflow,
   describePlacementObservation,
   getConnectRegistryStore,
@@ -155,6 +161,7 @@ const harness = Effect.fnUntraced(function* (
   const api = yield* HttpApiClient.make(RelayApi, { baseUrl: "https://relay.test" }).pipe(
     Effect.provideService(HttpClient.HttpClient, http),
   );
+  const decodeMyTeams = HttpClientResponse.schemaBodyJson(WsConnectListMyTeamsResponse);
   const relayLayer = reactive
     ? ManagedRelay.layerRegistryOnly(() => registry.get(wsConnectOriginAtom)).pipe(
         Layer.provide(Layer.succeed(HttpClient.HttpClient, http)),
@@ -162,6 +169,14 @@ const harness = Effect.fnUntraced(function* (
     : Layer.succeed(ManagedRelay.ManagedRelayClient, {
         registry: api.registry,
         relayUrl: "https://relay.test",
+        listMyTeams: ({ headers }) =>
+          http
+            .execute(
+              HttpClientRequest.get(`https://relay.test${WS_CONNECT_TEAM_PATHS.teams}`).pipe(
+                HttpClientRequest.setHeaders(headers),
+              ),
+            )
+            .pipe(Effect.flatMap(HttpClientResponse.filterStatusOk), Effect.flatMap(decodeMyTeams)),
       } as ManagedRelay.ManagedRelayClient["Service"]);
   const runPromise = yield* FiberSet.makeRuntimePromise<ManagedRelay.ManagedRelayClient>().pipe(
     Effect.provideContext(yield* Layer.build(relayLayer)),
@@ -557,36 +572,47 @@ describe("createConnectRegistryWorkflow", () => {
     ),
   );
 
-  it.effect("keeps a denied removal in Team when the typed HTTP client returns 403", () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const { workflow, signIn, requests } = yield* harness({
-          ...teamRoutes,
-          [`DELETE ${revisionRoute}`]: () =>
-            json(403, {
-              _tag: "ConnectRegistrySpaceForbiddenError",
-              code: "registry_space_forbidden",
-            }),
-        });
-        signIn("account-1", { registryRole: "admin" });
-        yield* Effect.promise(() => workflow.refresh(workflow.getSnapshot().scopeVersion));
-        yield* Effect.promise(() =>
-          workflow.selectSpace(workflow.getSnapshot().scopeVersion, "team"),
-        );
-        const { scopeVersion } = workflow.getSnapshot();
-        const removal = { kind: "revision", packageId, revisionId } as const;
-        workflow.requestRemoval(scopeVersion, removal);
-        yield* Effect.promise(() => workflow.confirmRemoval(scopeVersion, removal));
-        expect(workflow.getSnapshot()).toMatchObject({
-          space: "team",
-          removal,
-          error: { kind: "space-forbidden" },
-        });
-        expect(requests.filter(({ route }) => route.startsWith("DELETE "))).toMatchObject([
-          { route: `DELETE ${revisionRoute}`, space: "team" },
-        ]);
-      }),
-    ),
+  it.effect(
+    "clears the forbidden scope, returns to Private, and never replays a denied removal on 403",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { workflow, signIn, requests, registry } = yield* harness({
+            ...teamRoutes,
+            [`DELETE ${revisionRoute}`]: () =>
+              json(403, {
+                _tag: "ConnectRegistrySpaceForbiddenError",
+                code: "registry_space_forbidden",
+              }),
+          });
+          signIn("account-1", { registryRole: "admin" });
+          yield* Effect.promise(() => workflow.refresh(workflow.getSnapshot().scopeVersion));
+          yield* Effect.promise(() =>
+            workflow.selectSpace(workflow.getSnapshot().scopeVersion, "team"),
+          );
+          const { scopeVersion } = workflow.getSnapshot();
+          const removal = { kind: "revision", packageId, revisionId } as const;
+          workflow.requestRemoval(scopeVersion, removal);
+          yield* Effect.promise(() => workflow.confirmRemoval(scopeVersion, removal));
+          // Auto-load on return to Private keeps the one-time notice and does not replay the write.
+          yield* Effect.promise(() => workflow.ensureLoaded(workflow.getSnapshot().scopeVersion));
+          yield* Effect.promise(() => workflow.confirmRemoval(scopeVersion, removal));
+          expect(workflow.getSnapshot()).toMatchObject({
+            space: "private",
+            removal: null,
+            error: { kind: "space-forbidden" },
+          });
+          expect(workflow.getSnapshot().scopeVersion).not.toBe(scopeVersion);
+          expect(getConnectRegistryStore(registry).getSpaceSnapshot("team")).toMatchObject({
+            availability: { status: "unknown" },
+            packages: null,
+            projects: null,
+          });
+          expect(requests.filter(({ route }) => route.startsWith("DELETE "))).toMatchObject([
+            { route: `DELETE ${revisionRoute}`, space: "team" },
+          ]);
+        }),
+      ),
   );
 
   it.effect("drops a late Team page and requires new reviews after switching to Private", () =>
@@ -1857,7 +1883,7 @@ describe("createConnectRegistryWorkflow", () => {
       ),
   );
 
-  it.effect("clears the selected lists when the relay refuses access to that space", () =>
+  it.effect("clears the forbidden scope and returns to Private when a refresh gets 403", () =>
     Effect.scoped(
       Effect.gen(function* () {
         let denyTeam = false;
@@ -1882,15 +1908,442 @@ describe("createConnectRegistryWorkflow", () => {
         yield* Effect.promise(() => workflow.refresh(scopeVersion));
 
         expect(workflow.getSnapshot()).toMatchObject({
-          space: "team",
+          space: "private",
           refreshError: { kind: "space-forbidden" },
+          projects: { items: [project(1)] },
+        });
+        expect(workflow.getSnapshot().scopeVersion).not.toBe(scopeVersion);
+        expect(getConnectRegistryStore(registry).getSpaceSnapshot("team")).toMatchObject({
+          availability: { status: "unknown" },
           projects: null,
           packages: null,
         });
-        expect(workflow.getSnapshot().scopeVersion).not.toBe(scopeVersion);
-        expect(
-          getConnectRegistryStore(registry).getSpaceSnapshot("private").projects?.items,
-        ).toEqual([project(1)]);
+      }),
+    ),
+  );
+
+  it.effect(
+    "loads teams via GET /v1/ws-connect/teams, isolates scopes and cursors, and avoids refetching loaded scopes",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const alphaTeam: WsConnectMyTeam = {
+            id: "11111111-1111-4111-8111-111111111111",
+            name: "Alpha",
+            archivedAt: null,
+            legacyDefault: false,
+            role: "admin",
+          };
+          const betaTeam: WsConnectMyTeam = {
+            id: "22222222-2222-4222-8222-222222222222",
+            name: "Beta",
+            archivedAt: null,
+            legacyDefault: false,
+            role: "member",
+          };
+          const alphaScope = connectRegistryTeamScope(alphaTeam.id);
+          const betaScope = connectRegistryTeamScope(betaTeam.id);
+          const alphaPageStarted = Promise.withResolvers<void>();
+          const alphaPageReply = Promise.withResolvers<Response>();
+
+          const { workflow, signIn, requests } = yield* harness({
+            // Deliberately omit legacy teamLibrary to prove teamScopes works for non-legacy teams.
+            "GET /v1/registry": () =>
+              json(200, { ...capabilities, teamScopes: true, publisherAttribution: true }),
+            [`GET ${WS_CONNECT_TEAM_PATHS.teams}`]: () =>
+              json(200, { teams: [alphaTeam, betaTeam] }),
+            "GET /v1/registry/packages": (_, url, space) => {
+              if (url.searchParams.has("cursor") && space === alphaScope) {
+                alphaPageStarted.resolve();
+                return alphaPageReply.promise;
+              }
+              return json(200, {
+                packages: [
+                  {
+                    packageId: (space === alphaScope
+                      ? "alpha.pkg"
+                      : space === betaScope
+                        ? "beta.pkg"
+                        : "private.pkg") as LibraryPackageId,
+                    revisionCount: 1,
+                    latestPublishedAt: summary.publishedAt,
+                  },
+                ],
+                nextCursor: url.searchParams.has("cursor") ? null : `cursor:${space ?? "private"}`,
+              });
+            },
+            "GET /v1/registry/projects": (_, __, space) =>
+              json(200, {
+                projects: [project(1, { name: space ?? "private" })],
+                nextCursor: null,
+              }),
+          });
+
+          // Installation admin is still only a member in Beta (team role wins).
+          signIn("account-1", { registryRole: "admin" });
+          yield* Effect.promise(() => workflow.ensureLoaded(workflow.getSnapshot().scopeVersion));
+          expect(workflow.getSnapshot()).toMatchObject({
+            space: "private",
+            teamAvailable: true,
+            teamScopes: true,
+            canManage: true,
+            activeTeam: null,
+            teams: [alphaTeam, betaTeam],
+          });
+
+          // Bare "team" is rejected on a teamScopes relay.
+          yield* Effect.promise(() =>
+            workflow.selectSpace(workflow.getSnapshot().scopeVersion, "team"),
+          );
+          expect(workflow.getSnapshot().space).toBe("private");
+
+          // Select Alpha (admin) and start a paginated load, then switch to Beta before it finishes.
+          yield* Effect.promise(() =>
+            workflow.selectSpace(workflow.getSnapshot().scopeVersion, alphaScope),
+          );
+          const alphaVersion = workflow.getSnapshot().scopeVersion;
+          expect(workflow.getSnapshot()).toMatchObject({
+            space: alphaScope,
+            activeTeam: alphaTeam,
+            canManage: true,
+            packages: { items: [{ packageId: "alpha.pkg" }], nextCursor: `cursor:${alphaScope}` },
+          });
+
+          const lateAlphaPage = workflow.loadMorePackages(alphaVersion);
+          yield* Effect.promise(() => alphaPageStarted.promise);
+
+          yield* Effect.promise(() => workflow.selectSpace(alphaVersion, betaScope));
+          expect(workflow.getSnapshot()).toMatchObject({
+            space: betaScope,
+            activeTeam: betaTeam,
+            canManage: false,
+            packages: { items: [{ packageId: "beta.pkg" }], nextCursor: `cursor:${betaScope}` },
+          });
+
+          // Resolve late Alpha page after switching to Beta: must be dropped and never pollute Beta.
+          alphaPageReply.resolve(
+            json(200, {
+              packages: [
+                {
+                  packageId: "late.alpha.pkg" as LibraryPackageId,
+                  revisionCount: 1,
+                  latestPublishedAt: summary.publishedAt,
+                },
+              ],
+              nextCursor: null,
+            }),
+          );
+          yield* Effect.promise(() => lateAlphaPage);
+          expect(workflow.getSnapshot().packages?.items.map((p) => p.packageId)).toEqual([
+            "beta.pkg",
+          ]);
+
+          // Pagination in Beta sends Beta's cursor with Beta's scope, never Alpha's cursor.
+          yield* Effect.promise(() =>
+            workflow.loadMorePackages(workflow.getSnapshot().scopeVersion),
+          );
+          expect(
+            requests.filter(
+              ({ route, cursor }) => route === "GET /v1/registry/packages" && cursor !== null,
+            ),
+          ).toMatchObject([
+            { space: alphaScope, cursor: `cursor:${alphaScope}` },
+            { space: betaScope, cursor: `cursor:${betaScope}` },
+          ]);
+
+          // Switching back across already-loaded scopes performs zero network requests.
+          const countBeforeSwitches = requests.length;
+          yield* Effect.promise(() =>
+            workflow.selectSpace(workflow.getSnapshot().scopeVersion, alphaScope),
+          );
+          yield* Effect.promise(() =>
+            workflow.selectSpace(workflow.getSnapshot().scopeVersion, "private"),
+          );
+          yield* Effect.promise(() =>
+            workflow.selectSpace(workflow.getSnapshot().scopeVersion, betaScope),
+          );
+          expect(requests).toHaveLength(countBeforeSwitches);
+        }),
+      ),
+  );
+
+  it.effect(
+    "clears the view, returns to Private, and never replays a publish when a named team returns 403",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const alphaTeam: WsConnectMyTeam = {
+            id: "11111111-1111-4111-8111-111111111111",
+            name: "Alpha",
+            archivedAt: null,
+            legacyDefault: false,
+            role: "member",
+          };
+          const betaTeam: WsConnectMyTeam = {
+            id: "22222222-2222-4222-8222-222222222222",
+            name: "Beta",
+            archivedAt: null,
+            legacyDefault: false,
+            role: "admin",
+          };
+          const alphaScope = connectRegistryTeamScope(alphaTeam.id);
+          const betaScope = connectRegistryTeamScope(betaTeam.id);
+
+          const { workflow, signIn, requests, registry } = yield* harness({
+            "GET /v1/registry": () =>
+              json(200, { ...capabilities, teamScopes: true, publisherAttribution: true }),
+            [`GET ${WS_CONNECT_TEAM_PATHS.teams}`]: () =>
+              json(200, { teams: [alphaTeam, betaTeam] }),
+            "GET /v1/registry/packages": () => json(200, { packages: [], nextCursor: null }),
+            "GET /v1/registry/projects": () => json(200, { projects: [], nextCursor: null }),
+            [`POST ${publishRoute}`]: () =>
+              json(403, {
+                _tag: "ConnectRegistrySpaceForbiddenError",
+                code: "registry_space_forbidden",
+              }),
+          });
+
+          signIn("account-1");
+          yield* Effect.promise(() => workflow.ensureLoaded(workflow.getSnapshot().scopeVersion));
+          yield* Effect.promise(() =>
+            workflow.selectSpace(workflow.getSnapshot().scopeVersion, alphaScope),
+          );
+          const alphaVersion = workflow.getSnapshot().scopeVersion;
+          yield* Effect.promise(() =>
+            workflow.previewPublish(alphaVersion, {
+              environmentId: source,
+              packageId,
+              revisionId,
+            }),
+          );
+          const review = workflow.getSnapshot().publish!;
+          expect(review.totalBytes).toBe(2);
+
+          yield* Effect.promise(() => workflow.confirmPublish(alphaVersion, review));
+          expect(workflow.getSnapshot()).toMatchObject({
+            space: "private",
+            publish: null,
+            published: null,
+            error: { kind: "space-forbidden" },
+          });
+          expect(getConnectRegistryStore(registry).getSpaceSnapshot(alphaScope)).toMatchObject({
+            availability: { status: "unknown" },
+            packages: null,
+            projects: null,
+          });
+          // Exactly one publish attempt (in Alpha), never replayed in Private.
+          expect(requests.filter(({ route }) => route === `POST ${publishRoute}`)).toMatchObject([
+            { space: alphaScope },
+          ]);
+
+          // Switching to another team clears the one-time notice from Private.
+          yield* Effect.promise(() =>
+            workflow.selectSpace(workflow.getSnapshot().scopeVersion, betaScope),
+          );
+          yield* Effect.promise(() =>
+            workflow.selectSpace(workflow.getSnapshot().scopeVersion, "private"),
+          );
+          expect(workflow.getSnapshot().error).toBeNull();
+        }),
+      ),
+  );
+
+  it.effect(
+    "clears the view and returns to Private when the selected team disappears from GET /v1/ws-connect/teams",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const alphaTeam: WsConnectMyTeam = {
+            id: "11111111-1111-4111-8111-111111111111",
+            name: "Alpha",
+            archivedAt: null,
+            legacyDefault: false,
+            role: "admin",
+          };
+          const betaTeam: WsConnectMyTeam = {
+            id: "22222222-2222-4222-8222-222222222222",
+            name: "Beta",
+            archivedAt: null,
+            legacyDefault: false,
+            role: "member",
+          };
+          const alphaScope = connectRegistryTeamScope(alphaTeam.id);
+          let currentTeams: ReadonlyArray<WsConnectMyTeam> = [alphaTeam, betaTeam];
+
+          const { workflow, signIn, requests, registry } = yield* harness({
+            "GET /v1/registry": () =>
+              json(200, { ...capabilities, teamScopes: true, publisherAttribution: true }),
+            [`GET ${WS_CONNECT_TEAM_PATHS.teams}`]: () => json(200, { teams: currentTeams }),
+            "GET /v1/registry/packages": () => json(200, { packages: [], nextCursor: null }),
+            "GET /v1/registry/projects": (_, __, space) =>
+              json(200, {
+                projects: [project(1, { name: space ?? "private" })],
+                nextCursor: null,
+              }),
+          });
+
+          signIn("account-1");
+          yield* Effect.promise(() => workflow.ensureLoaded(workflow.getSnapshot().scopeVersion));
+          yield* Effect.promise(() =>
+            workflow.selectSpace(workflow.getSnapshot().scopeVersion, alphaScope),
+          );
+          const alphaVersion = workflow.getSnapshot().scopeVersion;
+          workflow.beginEdit(alphaVersion, project(1).projectId);
+          expect(workflow.getSnapshot().draft).not.toBeNull();
+
+          currentTeams = [betaTeam];
+          const before = requests.length;
+          yield* Effect.promise(() => workflow.refresh(alphaVersion));
+
+          expect(workflow.getSnapshot()).toMatchObject({
+            space: "private",
+            teamAvailable: true,
+            teams: [betaTeam],
+            activeTeam: null,
+            draft: null,
+            error: { kind: "team-unavailable" },
+            projects: { items: [project(1, { name: "private" })] },
+          });
+          // Never fetched Alpha's lists after discovering Alpha disappeared.
+          expect(requests.slice(before).map(({ route }) => route)).toEqual([
+            "GET /v1/registry",
+            `GET ${WS_CONNECT_TEAM_PATHS.teams}`,
+          ]);
+          expect(getConnectRegistryStore(registry).getSpaceSnapshot(alphaScope)).toMatchObject({
+            availability: { status: "unknown" },
+            projects: null,
+            packages: null,
+          });
+        }),
+      ),
+  );
+
+  it.effect(
+    "clears every scope's state on sign-out, sign-out everywhere (401), address change, and account switch",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const alphaTeam: WsConnectMyTeam = {
+            id: "11111111-1111-4111-8111-111111111111",
+            name: "Alpha",
+            archivedAt: null,
+            legacyDefault: false,
+            role: "admin",
+          };
+          const alphaScope = connectRegistryTeamScope(alphaTeam.id);
+          let revoked = false;
+          const { workflow, registry } = yield* harness(
+            {
+              "GET /v1/registry": () =>
+                revoked
+                  ? json(401, {
+                      _tag: "RelayAuthInvalidError",
+                      code: "auth_invalid",
+                      reason: "invalid_bearer",
+                      traceId: "t",
+                    })
+                  : json(200, { ...capabilities, teamScopes: true, publisherAttribution: true }),
+              [`GET ${WS_CONNECT_TEAM_PATHS.teams}`]: () => json(200, { teams: [alphaTeam] }),
+              "GET /v1/registry/packages": () => json(200, { packages: [], nextCursor: null }),
+              "GET /v1/registry/projects": (_, __, space) =>
+                json(200, {
+                  projects: [project(1, { name: space ?? "private" })],
+                  nextCursor: null,
+                }),
+            },
+            true,
+          );
+
+          const controller = createWsConnectSessionController({
+            registry,
+            origin: "https://relay.test",
+            fetch: async (input) => {
+              const url = new URL(String(input));
+              if (url.pathname.endsWith("/logout")) return new Response(null, { status: 204 });
+              return Response.json({
+                account: {
+                  userId: "de77443d-b1c9-49a7-80cd-60a18e01c351",
+                  username: "admin",
+                  role: "admin",
+                },
+                accessToken: "a".repeat(43),
+                expiresAt: "2099-01-01T00:00:00.000Z",
+              });
+            },
+          });
+          yield* Effect.addFinalizer(() => Effect.promise(controller.signOut));
+          const login = { username: "admin", password: "fixture-password" };
+
+          // 1. Sign-out clears Private and Alpha scopes plus teams list.
+          yield* Effect.promise(() => controller.signIn(login));
+          yield* Effect.promise(() => workflow.ensureLoaded(workflow.getSnapshot().scopeVersion));
+          yield* Effect.promise(() =>
+            workflow.selectSpace(workflow.getSnapshot().scopeVersion, alphaScope),
+          );
+          expect(workflow.getSnapshot().projects?.items[0]?.name).toBe(alphaScope);
+
+          yield* Effect.promise(() => controller.signOut());
+          expect(workflow.getSnapshot()).toMatchObject({
+            space: "private",
+            teams: [],
+            teamAvailable: false,
+            projects: null,
+            availability: { status: "signed-out" },
+          });
+          expect(
+            getConnectRegistryStore(registry).getSpaceSnapshot(alphaScope).projects,
+          ).toBeNull();
+
+          // 2. Sign-out everywhere (token revoked on relay -> 401) clears every scope's state.
+          yield* Effect.promise(() => controller.signIn(login));
+          yield* Effect.promise(() => workflow.ensureLoaded(workflow.getSnapshot().scopeVersion));
+          yield* Effect.promise(() =>
+            workflow.selectSpace(workflow.getSnapshot().scopeVersion, alphaScope),
+          );
+          revoked = true;
+          yield* Effect.promise(() => workflow.refresh(workflow.getSnapshot().scopeVersion));
+          expect(workflow.getSnapshot()).toMatchObject({
+            space: "private",
+            teams: [],
+            teamAvailable: false,
+            projects: null,
+            availability: { status: "signed-out" },
+          });
+          expect(
+            getConnectRegistryStore(registry).getSpaceSnapshot(alphaScope).projects,
+          ).toBeNull();
+        }),
+      ),
+  );
+
+  it.effect("keeps older-relay two-way fallback without calling GET /v1/ws-connect/teams", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { workflow, signIn, requests } = yield* harness(teamRoutes);
+        signIn("account-1", { registryRole: "admin" });
+        yield* Effect.promise(() => workflow.ensureLoaded(workflow.getSnapshot().scopeVersion));
+        expect(workflow.getSnapshot()).toMatchObject({
+          space: "private",
+          teamAvailable: true,
+          teamScopes: false,
+          teams: [],
+        });
+        // Named team UUID scope is rejected on an older relay.
+        yield* Effect.promise(() =>
+          workflow.selectSpace(
+            workflow.getSnapshot().scopeVersion,
+            connectRegistryTeamScope("11111111-1111-4111-8111-111111111111"),
+          ),
+        );
+        expect(workflow.getSnapshot().space).toBe("private");
+        // Bare "team" scope still works.
+        yield* Effect.promise(() =>
+          workflow.selectSpace(workflow.getSnapshot().scopeVersion, "team"),
+        );
+        expect(workflow.getSnapshot()).toMatchObject({ space: "team", canManage: true });
+        expect(requests.some(({ route }) => route.includes(WS_CONNECT_TEAM_PATHS.teams))).toBe(
+          false,
+        );
       }),
     ),
   );

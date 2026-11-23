@@ -45,11 +45,25 @@ describe("ManagedRelayClient", () => {
     () => {
       const requests: Array<{ url: string; auth: string | null; init?: RequestInit }> = [];
       const fetchFn: typeof globalThis.fetch = async (input, init) => {
+        const url = String(input);
         requests.push({
-          url: String(input),
+          url,
           auth: new Headers(init?.headers).get("authorization"),
           ...(init ? { init } : {}),
         });
+        if (url.endsWith("/v1/ws-connect/teams")) {
+          return Response.json({
+            teams: [
+              {
+                id: "11111111-1111-4111-8111-111111111111",
+                name: "Core",
+                archivedAt: null,
+                legacyDefault: true,
+                role: "admin",
+              },
+            ],
+          });
+        }
         return Response.json({ packages: [], nextCursor: null });
       };
       const relay = ManagedRelay.layerRegistryOnly(() => "https://connect.example.test").pipe(
@@ -63,15 +77,26 @@ describe("ManagedRelayClient", () => {
           headers: { authorization: "Bearer ws-fixture" },
           query: {},
         });
+        const listMyTeams = yield* Effect.fromNullishOr(client.listMyTeams);
+        const teams = yield* listMyTeams({
+          headers: { authorization: "Bearer ws-fixture" },
+        });
 
+        expect(teams.teams).toHaveLength(1);
         expect(requests).toMatchObject([
           {
             url: "https://connect.example.test/v1/registry/packages",
             auth: "Bearer ws-fixture",
             init: { credentials: "omit", redirect: "error", cache: "no-store" },
           },
+          {
+            url: "https://connect.example.test/v1/ws-connect/teams",
+            auth: "Bearer ws-fixture",
+            init: { credentials: "omit", redirect: "error", cache: "no-store" },
+          },
         ]);
         expect(new Headers(requests[0]?.init?.headers).get("traceparent")).toBeNull();
+        expect(new Headers(requests[1]?.init?.headers).get("traceparent")).toBeNull();
       }).pipe(Effect.provide(relay));
     },
   );

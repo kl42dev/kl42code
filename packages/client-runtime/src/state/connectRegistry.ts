@@ -24,7 +24,6 @@ import {
   type ConnectRegistryProject,
   type ConnectRegistryRevisionSummary,
   type ConnectRegistryScope,
-  type ConnectRegistrySpace,
 } from "@t3tools/contracts/connectRegistry";
 import type {
   LibraryPackageId,
@@ -39,6 +38,7 @@ import {
   type LibraryInspectionView,
 } from "@t3tools/contracts/libraryRpc";
 import { RelayAuthInvalidError, RelayInternalError } from "@t3tools/contracts/relay";
+import type { WsConnectMyTeam } from "@t3tools/contracts/wsConnectAuth";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -161,7 +161,11 @@ interface RegistryPagination {
   readonly isCurrent: () => boolean;
 }
 
-export type ConnectRegistrySpaceKey = ConnectRegistrySpace | `team:${string}`;
+export type ConnectRegistrySpaceKey = ConnectRegistryScope;
+
+export function connectRegistryTeamScope(teamId: string): ConnectRegistryScope {
+  return `team:${teamId}`;
+}
 
 export interface ConnectRegistryStoreKey {
   readonly accountId: string;
@@ -188,8 +192,11 @@ export interface ConnectRegistrySpaceSnapshot {
 export interface ConnectRegistryState {
   readonly accountId: string | null;
   readonly scopeVersion: number;
-  readonly space: ConnectRegistrySpace;
+  readonly space: ConnectRegistryScope;
   readonly teamAvailable: boolean;
+  readonly teamScopes: boolean;
+  readonly teams: ReadonlyArray<WsConnectMyTeam>;
+  readonly activeTeam: WsConnectMyTeam | null;
   readonly canManage: boolean;
   readonly availability: ConnectRegistryAvailability;
   readonly refreshing: boolean;
@@ -204,6 +211,7 @@ export interface ConnectRegistryState {
   readonly publish: {
     readonly environmentId: EnvironmentId;
     readonly view: LibraryInspectionView;
+    readonly totalBytes: number;
     readonly tooLarge: boolean;
   } | null;
   readonly published: {
@@ -460,9 +468,13 @@ interface RegistryAccount {
 interface RegistrySelection {
   readonly account: RegistryAccount | null;
   readonly origin: string | null;
-  readonly space: ConnectRegistrySpace;
+  readonly space: ConnectRegistryScope;
   readonly teamAvailable: boolean;
+  readonly teamScopes: boolean;
+  readonly teams: ReadonlyArray<WsConnectMyTeam>;
 }
+
+const EMPTY_TEAMS: ReadonlyArray<WsConnectMyTeam> = [];
 
 function sameAccountIdentity(left: RegistryAccount | null, right: RegistryAccount | null): boolean {
   return (
@@ -475,6 +487,49 @@ function sameAccountIdentity(left: RegistryAccount | null, right: RegistryAccoun
   );
 }
 
+function sameTeams(
+  left: ReadonlyArray<WsConnectMyTeam>,
+  right: ReadonlyArray<WsConnectMyTeam>,
+): boolean {
+  if (left === right) return true;
+  if (left.length !== right.length) return false;
+  return left.every((team, index) => {
+    const other = right[index];
+    return (
+      other !== undefined &&
+      team.id === other.id &&
+      team.name === other.name &&
+      team.archivedAt === other.archivedAt &&
+      team.legacyDefault === other.legacyDefault &&
+      team.role === other.role
+    );
+  });
+}
+
+function findTeamForScope(
+  teams: ReadonlyArray<WsConnectMyTeam>,
+  scope: ConnectRegistryScope,
+): WsConnectMyTeam | null {
+  if (!scope.startsWith("team:")) return null;
+  const teamId = scope.slice("team:".length);
+  return teams.find((team) => team.id === teamId) ?? null;
+}
+
+function effectiveCanManage(selection: RegistrySelection): boolean {
+  if (selection.space === "private") return true;
+  if (selection.space === "team") return selection.account?.teamAdmin === true;
+  return findTeamForScope(selection.teams, selection.space)?.role === "admin";
+}
+
+function isSelectableScope(selection: RegistrySelection, space: ConnectRegistryScope): boolean {
+  if (space === "private") return true;
+  if (!selection.teamAvailable) return false;
+  if (selection.teamScopes) {
+    return findTeamForScope(selection.teams, space) !== null;
+  }
+  return space === "team";
+}
+
 export function connectRegistryStoreKey(key: ConnectRegistryStoreKey): string {
   return JSON.stringify([key.accountId, key.origin ?? "", key.spaceKey]);
 }
@@ -483,8 +538,14 @@ function isTeamSpaceKey(spaceKey: ConnectRegistrySpaceKey): boolean {
   return spaceKey === "team" || spaceKey.startsWith("team:");
 }
 
-function headerSpaceForKey(spaceKey: ConnectRegistrySpaceKey): ConnectRegistrySpace {
-  return isTeamSpaceKey(spaceKey) ? "team" : "private";
+function headersForScope(
+  bearer: { readonly authorization: string },
+  scope?: ConnectRegistryScope,
+): RegistryHeaders {
+  // Older hosted relays omit this header from their CORS policy; missing header means private.
+  return scope !== undefined && scope !== "private"
+    ? { ...bearer, [CONNECT_REGISTRY_SPACE_HEADER]: scope }
+    : bearer;
 }
 
 const selectedRegistrySpaceAtom = Atom.make<RegistrySelection | null>(null).pipe(Atom.keepAlive);
@@ -507,7 +568,14 @@ const registrySelectionAtom = Atom.make((get): RegistrySelection => {
   if (selected && sameAccountIdentity(selected.account, account)) {
     return selected.account === account ? selected : { ...selected, account };
   }
-  return { account, origin: account?.origin ?? null, space: "private", teamAvailable: false };
+  return {
+    account,
+    origin: account?.origin ?? null,
+    space: "private",
+    teamAvailable: false,
+    teamScopes: false,
+    teams: EMPTY_TEAMS,
+  };
 }).pipe(Atom.keepAlive);
 
 const registryWritesAtom = Atom.make<ReadonlyMap<RegistryAccount["lifetime"], number>>(
@@ -567,6 +635,7 @@ class ConnectRegistrySharedStore {
   private latestProbe: {
     readonly sequence: number;
     readonly capabilities: ConnectRegistryCapabilities;
+    readonly teams: ReadonlyArray<WsConnectMyTeam>;
   } | null = null;
   private readonly entries = new Map<string, SpaceSlot>();
   private readonly listeners = new Set<() => void>();
@@ -618,6 +687,9 @@ class ConnectRegistrySharedStore {
       slot.inFlight = null;
     }
     this.entries.clear();
+    if (this.registry.get(selectedRegistrySpaceAtom) !== null) {
+      this.registry.set(selectedRegistrySpaceAtom, null);
+    }
   }
 
   get scopeVersion() {
@@ -633,7 +705,68 @@ class ConnectRegistrySharedStore {
       origin: account.origin,
       space: "private",
       teamAvailable: false,
+      teamScopes: false,
+      teams: EMPTY_TEAMS,
     });
+    this.emit();
+  }
+
+  clearOneTimeNotice(account: RegistryAccount, spaceKey: ConnectRegistrySpaceKey): void {
+    if (!sameAccountIdentity(this.account, account)) return;
+    const key = connectRegistryStoreKey({
+      accountId: account.id,
+      origin: account.origin,
+      spaceKey,
+    });
+    const slot = this.entries.get(key);
+    const kind = slot?.snapshot.refreshError?.kind;
+    if (!slot || (kind !== "space-forbidden" && kind !== "team-unavailable")) return;
+    slot.snapshot = { ...slot.snapshot, refreshError: null };
+    this.emit();
+  }
+
+  applySpaceForbidden(
+    account: RegistryAccount,
+    forbiddenSpace: ConnectRegistryScope,
+    failure: ConnectRegistryFailure = { kind: "space-forbidden" },
+  ): void {
+    if (!sameAccountIdentity(this.account, account)) return;
+    const selection = this.registry.get(registrySelectionAtom);
+    if (forbiddenSpace === "private") {
+      this.version += 1;
+      const slot = this.getOrCreateSlot(account, "private");
+      slot.generation += 1;
+      slot.inFlight = null;
+      slot.snapshot = { ...emptySpaceSnapshot, refreshError: failure };
+      this.emit();
+      return;
+    }
+    const key = connectRegistryStoreKey({
+      accountId: account.id,
+      origin: account.origin,
+      spaceKey: forbiddenSpace,
+    });
+    const evicted = this.entries.get(key);
+    if (evicted) {
+      evicted.generation += 1;
+      evicted.inFlight = null;
+      this.entries.delete(key);
+    }
+    if (selection.space === forbiddenSpace) {
+      this.version += 1;
+      const privateSlot = this.getOrCreateSlot(account, "private");
+      privateSlot.snapshot = {
+        ...privateSlot.snapshot,
+        ...(privateSlot.snapshot.availability.status === "unknown" && this.latestProbe
+          ? { availability: { status: "ready", capabilities: this.latestProbe.capabilities } }
+          : {}),
+        refreshError: failure,
+      };
+      this.registry.set(selectedRegistrySpaceAtom, {
+        ...selection,
+        space: "private",
+      });
+    }
     this.emit();
   }
 
@@ -699,7 +832,7 @@ class ConnectRegistrySharedStore {
 
   async loadPage(
     account: RegistryAccount,
-    space: ConnectRegistrySpace,
+    space: ConnectRegistryScope,
     list: PaginatedRegistryList,
     load: (pagination: RegistryPagination) => Promise<void>,
   ): Promise<void> {
@@ -727,7 +860,8 @@ class ConnectRegistrySharedStore {
     failure: ConnectRegistryFailure,
   ): void {
     const selection = this.registry.get(registrySelectionAtom);
-    const space = selection.teamAvailable ? "private" : selection.space;
+    const space: ConnectRegistryScope =
+      selection.teamAvailable || selection.space !== "private" ? "private" : selection.space;
     this.invalidateAll();
     const slot = this.getOrCreateSlot(account, space);
     slot.snapshot = {
@@ -735,8 +869,14 @@ class ConnectRegistrySharedStore {
       availability: { status },
       refreshError: failure,
     };
-    if (selection.teamAvailable) {
-      this.registry.set(selectedRegistrySpaceAtom, { ...selection, space, teamAvailable: false });
+    if (selection.teamAvailable || selection.teamScopes || selection.space !== "private") {
+      this.registry.set(selectedRegistrySpaceAtom, {
+        ...selection,
+        space,
+        teamAvailable: false,
+        teamScopes: false,
+        teams: EMPTY_TEAMS,
+      });
     }
     this.emit();
   }
@@ -787,7 +927,6 @@ class ConnectRegistrySharedStore {
 
     const generation = slot.generation;
     const wasReady = slot.snapshot.availability.status === "ready";
-    const headerSpace = headerSpaceForKey(spaceKey);
     const inFlight: InFlightSpaceLoad = {
       promise: Promise.resolve(),
       needPackages,
@@ -818,23 +957,25 @@ class ConnectRegistrySharedStore {
     const registry = this.registry;
     const isCurrentSlot = () => this.isSlotCurrent(slot, generation);
     const withRegistry = <A, E>(
-      request: (api: RegistryApi, headers: RegistryHeaders) => Effect.Effect<A, E>,
-      scopedSpace?: ConnectRegistrySpace,
+      request: (
+        api: RegistryApi,
+        headers: RegistryHeaders,
+        relay: ManagedRelay.ManagedRelayClient["Service"],
+      ) => Effect.Effect<A, E>,
+      scopedSpace?: ConnectRegistryScope,
     ) =>
       runEffect(
         Effect.gen(function* () {
           const relay = yield* currentRelay;
           const origin = relay.relayUrl;
-          const value = yield* withConnectRegistry(registry, account.id, (api, bearer) =>
-            Effect.suspend((): Effect.Effect<A, E | typeof STALE> => {
-              if (!isCurrentSlot()) return Effect.fail(STALE);
-              // Older hosted relays omit this header from their CORS policy.
-              const headers: RegistryHeaders =
-                scopedSpace === "team"
-                  ? { ...bearer, [CONNECT_REGISTRY_SPACE_HEADER]: scopedSpace }
-                  : bearer;
-              return request(api, headers);
-            }),
+          const value = yield* withConnectRegistry(
+            registry,
+            account.id,
+            (api, bearer, relayService) =>
+              Effect.suspend((): Effect.Effect<A, E | typeof STALE> => {
+                if (!isCurrentSlot()) return Effect.fail(STALE);
+                return request(api, headersForScope(bearer, scopedSpace), relayService);
+              }),
           );
           return { origin, value };
         }),
@@ -855,18 +996,53 @@ class ConnectRegistrySharedStore {
           guard();
           probed = true;
           expectedOrigin = origin;
+
+          let teams: ReadonlyArray<WsConnectMyTeam> = EMPTY_TEAMS;
+          if (capabilities.teamScopes === true) {
+            const { value: response } = await withRegistry((_api, headers, relayService) =>
+              Effect.gen(function* () {
+                if (!relayService.listMyTeams) return yield* Effect.fail(CLIENT_MISSING);
+                return yield* relayService.listMyTeams({ headers });
+              }),
+            );
+            guard();
+            teams = response.teams.filter((team) => team.archivedAt === null);
+          }
+
           const latest = this.latestProbe;
           const isLatest = latest === null || sequence > latest.sequence;
           if (isLatest) {
-            this.latestProbe = { sequence, capabilities };
+            this.latestProbe = { sequence, capabilities, teams };
             const selection = registry.get(registrySelectionAtom);
-            const teamAvailable = capabilities.teamLibrary === true;
-            const lostTeam = !teamAvailable && (selection.teamAvailable || headerSpace === "team");
-            const space = lostTeam ? "private" : selection.space;
-            if (lostTeam) {
-              for (const [key, entry] of this.entries) {
-                if (isTeamSpaceKey(entry.spaceKey)) this.entries.delete(key);
+            const teamScopes = capabilities.teamScopes === true;
+            const teamAvailable = teamScopes ? teams.length > 0 : capabilities.teamLibrary === true;
+            const validTeamScopes = new Set<ConnectRegistryScope>(
+              teamScopes
+                ? teams.map((team) => connectRegistryTeamScope(team.id))
+                : teamAvailable
+                  ? ["team"]
+                  : [],
+            );
+
+            let evictedSelected = false;
+            for (const [key, entry] of this.entries) {
+              if (isTeamSpaceKey(entry.spaceKey) && !validTeamScopes.has(entry.spaceKey)) {
+                entry.generation += 1;
+                entry.inFlight = null;
+                this.entries.delete(key);
+                if (entry.spaceKey === selection.space) evictedSelected = true;
               }
+            }
+
+            const selectedLost =
+              selection.space !== "private" && !validTeamScopes.has(selection.space);
+            const requestedLost = spaceKey !== "private" && !validTeamScopes.has(spaceKey);
+            const lostTeam =
+              selectedLost || requestedLost || (!teamAvailable && selection.teamAvailable);
+            const nextSpace: ConnectRegistryScope = selectedLost ? "private" : selection.space;
+
+            if (lostTeam) {
+              if (selectedLost || evictedSelected) this.version += 1;
               const privateSlot = this.getOrCreateSlot(account, "private");
               privateSlot.snapshot = {
                 ...privateSlot.snapshot,
@@ -877,16 +1053,20 @@ class ConnectRegistrySharedStore {
             if (
               selection.origin !== origin ||
               selection.teamAvailable !== teamAvailable ||
-              selection.space !== space
+              selection.teamScopes !== teamScopes ||
+              selection.space !== nextSpace ||
+              !sameTeams(selection.teams, teams)
             ) {
               registry.set(selectedRegistrySpaceAtom, {
                 ...selection,
                 origin,
                 teamAvailable,
-                space,
+                teamScopes,
+                teams,
+                space: nextSpace,
               });
             }
-            if (lostTeam && headerSpace === "team") {
+            if (requestedLost) {
               this.emit();
               return;
             }
@@ -904,14 +1084,14 @@ class ConnectRegistrySharedStore {
           if (inFlight.needPackages && !packages) {
             const { value: page } = await withRegistry(
               (api, headers) => api.listPackages({ headers, query: {} }),
-              headerSpace,
+              spaceKey,
             );
             packages = { items: page.packages, nextCursor: page.nextCursor };
           }
           if (inFlight.needProjects && !projects) {
             const { value: page } = await withRegistry(
               (api, headers) => api.listProjects({ headers, query: {} }),
-              headerSpace,
+              spaceKey,
             );
             projects = { items: page.projects, nextCursor: page.nextCursor };
           }
@@ -934,12 +1114,7 @@ class ConnectRegistrySharedStore {
           return;
         }
         if (probed && failure.kind === "space-forbidden") {
-          if (registry.get(registrySelectionAtom).space === headerSpace) this.version += 1;
-          this.updateSlot(slot, generation, {
-            ...emptySpaceSnapshot,
-            refreshing: true,
-            refreshError: failure,
-          });
+          this.applySpaceForbidden(account, spaceKey, failure);
           return;
         }
         this.updateSlot(slot, generation, {
@@ -1009,7 +1184,7 @@ function scopeChanged(previous: RegistrySelection, next: RegistrySelection): boo
   if ((previous.account === null) !== (next.account === null)) return true;
   if (previous.account && next.account) {
     if (!sameAccountIdentity(previous.account, next.account)) return true;
-    if (previous.account.teamAdmin !== next.account.teamAdmin) return true;
+    if (effectiveCanManage(previous) !== effectiveCanManage(next)) return true;
   }
   if (previous.space !== next.space) return true;
   if (previous.origin !== null && previous.origin !== next.origin) return true;
@@ -1023,12 +1198,16 @@ function combineState(
 ): ConnectRegistryState {
   const { account, space } = selection;
   const signedIn = account !== null;
+  const activeTeam = signedIn ? findTeamForScope(selection.teams, space) : null;
   return {
     accountId: account?.id ?? null,
     scopeVersion: panel.scopeVersion,
     space,
     teamAvailable: selection.teamAvailable,
-    canManage: space === "private" || account?.teamAdmin === true,
+    teamScopes: selection.teamScopes,
+    teams: signedIn ? selection.teams : EMPTY_TEAMS,
+    activeTeam,
+    canManage: effectiveCanManage(selection),
     availability: signedIn ? shared.availability : { status: "signed-out" },
     refreshing: signedIn ? shared.refreshing : false,
     refreshError: signedIn ? shared.refreshError : null,
@@ -1162,7 +1341,8 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
 
   const run = async <A>(scopeVersion: number, operation: (context: Context) => Promise<A>) => {
     if (!isCurrent(scopeVersion) || state.busy) return;
-    const { account: owner, space, origin: expectedOrigin, teamAvailable } = selection;
+    const activeSelection = selection;
+    const { account: owner, space, origin: expectedOrigin } = activeSelection;
     if (!owner) {
       updatePanel({ error: { kind: "signed-out" } });
       return;
@@ -1204,7 +1384,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
     };
     const withRegistry = <A, E>(
       request: (api: RegistryApi, headers: RegistryHeaders) => Effect.Effect<A, E>,
-      scopedSpace?: ConnectRegistrySpace,
+      scopedSpace?: ConnectRegistryScope,
       mode?: "write",
     ) =>
       runEffect(
@@ -1214,11 +1394,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
           const value = yield* withConnectRegistry(registry, owner.id, (api, bearer) =>
             Effect.suspend((): Effect.Effect<A, E | typeof STALE> => {
               if (!isCurrent(scopeVersion)) return Effect.fail(STALE);
-              // Older hosted relays omit this header from their CORS policy.
-              const headers: RegistryHeaders =
-                scopedSpace === "team"
-                  ? { ...bearer, [CONNECT_REGISTRY_SPACE_HEADER]: scopedSpace }
-                  : bearer;
+              const headers = headersForScope(bearer, scopedSpace);
               if (mode === "write") startWrite();
               return request(api, headers);
             }),
@@ -1230,7 +1406,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
       request: (api: RegistryApi, headers: RegistryHeaders) => Effect.Effect<A, E>,
       mode?: "write",
     ) => {
-      if (!ready() || (space === "team" && !teamAvailable)) throw STALE;
+      if (!ready() || !isSelectableScope(activeSelection, space)) throw STALE;
       return (await withRegistry(request, space, mode)).value;
     };
     const context: Context = {
@@ -1258,6 +1434,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
         updateShared(patch);
       },
     };
+    sharedStore.clearOneTimeNotice(owner, space);
     updatePanel({ busy: true, error: null });
     try {
       guard();
@@ -1276,6 +1453,9 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
         (status === "unsupported" && error === CLIENT_MISSING)
       ) {
         sharedStore.applyTerminalFailure(owner, status, failure);
+        sync();
+      } else if (failure.kind === "space-forbidden") {
+        sharedStore.applySpaceForbidden(owner, space, failure);
         sync();
       } else {
         updatePanel({ error: failure });
@@ -1390,7 +1570,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
     refresh,
     selectSpace: async (
       scopeVersion: number,
-      space: ConnectRegistrySpace,
+      space: ConnectRegistryScope,
       include?: ConnectRegistryListOptions,
     ) => {
       if (
@@ -1398,9 +1578,12 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
         !selection.account ||
         registry.get(registrySpaceLockedAtom) ||
         space === selection.space ||
-        (space === "team" && !state.teamAvailable)
+        !isSelectableScope(selection, space)
       )
         return;
+      if (selection.space === "private") {
+        sharedStore.clearOneTimeNotice(selection.account, "private");
+      }
       const next = { ...selection, space };
       setSelection(next);
       if (selection.space === space && sameAccountIdentity(selection.account, next.account)) {
@@ -1471,6 +1654,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
           publish: {
             environmentId: input.environmentId,
             view,
+            totalBytes,
             tooLarge:
               totalBytes > limits.revisionDecodedBytes || view.files.length > limits.revisionFiles,
           },

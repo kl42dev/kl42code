@@ -257,6 +257,7 @@ export const withConnectRegistry = Effect.fn("clientRuntime.connectRegistry.with
     request: (
       client: NonNullable<ManagedRelay.ManagedRelayClient["Service"]["registry"]>,
       headers: { readonly authorization: string },
+      relay: ManagedRelay.ManagedRelayClient["Service"],
     ) => Effect.Effect<A, E, R>,
   ) {
     const session = registry.get(managedRelaySessionAtom);
@@ -281,7 +282,7 @@ export const withConnectRegistry = Effect.fn("clientRuntime.connectRegistry.with
         : Effect.fail(new ManagedRelaySessionError({ message: "The T3 Connect account changed." }));
     const token = yield* requireSessionToken(session);
     yield* requireCurrentSession();
-    const value = yield* request(registryClient, { authorization: `Bearer ${token}` }).pipe(
+    const value = yield* request(registryClient, { authorization: `Bearer ${token}` }, relay).pipe(
       Effect.tapError((error) =>
         session.kind === "ws-connect" &&
         (isRelayAuthInvalid(error) ||
