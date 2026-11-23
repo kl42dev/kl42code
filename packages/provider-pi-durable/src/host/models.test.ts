@@ -15,6 +15,7 @@ import * as Effect from "effect/Effect";
 import { hostSupported, resolveHostPaths } from "../paths.ts";
 import { negotiateVersions } from "../protocol/management.ts";
 import {
+  BOUND_STOP_ACK_FEATURE,
   NATIVE_SESSION_OFFER,
   PI_DURABLE_CODING_OFFER,
   TURN_DELIVERY_FEATURE,
@@ -226,7 +227,7 @@ function stageFixtureInstructions(
 const instructionRevision = "65ec3842-90ca-4eea-9731-dff4d64a1b83";
 
 it.live.skipIf(!hostSupported)(
-  "refuses both older native offers while retaining management v1",
+  "refuses older native offers including coding v1.6 while retaining management v1",
   () =>
     Effect.promise(async () => {
       using home = nativeHome();
@@ -237,14 +238,22 @@ it.live.skipIf(!hostSupported)(
       });
       try {
         const current = PI_DURABLE_CODING_OFFER.data[0]!;
-        expect(current.minor).toBe(6);
-        const features = current.features.filter((feature) => feature !== TURN_DELIVERY_FEATURE);
+        expect(current.minor).toBe(7);
+        const priorFeatures = current.features.filter(
+          (feature) => feature !== BOUND_STOP_ACK_FEATURE,
+        );
+        const features = priorFeatures.filter((feature) => feature !== TURN_DELIVERY_FEATURE);
         const olderCoding = {
           management: [1],
           data: [{ major: 1, minor: 5, features }],
           requiredFeatures: features,
         };
-        for (const oldOffer of [NATIVE_SESSION_OFFER, olderCoding]) {
+        const beforeBoundStop = {
+          management: [1],
+          data: [{ major: 1, minor: 6, features: priorFeatures }],
+          requiredFeatures: priorFeatures,
+        };
+        for (const oldOffer of [NATIVE_SESSION_OFFER, olderCoding, beforeBoundStop]) {
           expect(negotiateVersions(PI_DURABLE_CODING_OFFER, oldOffer)).toEqual({
             management: 1,
             data: { state: "incompatible", reason: "missing-required-feature" },

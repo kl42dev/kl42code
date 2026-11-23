@@ -76,7 +76,6 @@ interface ProjectionInput {
 
 interface Tool {
   key: string;
-  index: number;
   name: string;
   args?: string;
   exitCode?: number;
@@ -100,9 +99,9 @@ interface Conversation {
   attempt?: number | undefined;
   currentCalls: Map<string, Tool>;
   callsByTask: Map<number, Tool>;
-  toolKeysByTask: Map<number, { key: string; index: number }>;
+  toolKeysByTask: Map<number, string>;
   pendingNestedResults: Map<number, PiDurableTaskOutcome[]>;
-  compactions: Map<number, { index: number; status: OrchestrationV2TurnItem["status"] }>;
+  compactions: Map<number, OrchestrationV2TurnItem["status"]>;
   summaries: Map<number, PiDurableHistoryEntry>;
   active: boolean;
   appThread: OrchestrationV2AppThread;
@@ -240,20 +239,27 @@ export function makeNativeStateProjector(
   let reasoningKnown = false;
   let usageKnown = false;
   let retry:
-    | { retry: OrchestrationV2ProviderRetry; at: DateTime.Utc; ordinal: number; waiting: boolean }
+    | { retry: OrchestrationV2ProviderRetry; at: DateTime.Utc; waiting: boolean }
     | undefined;
   let failureReason: { taskId: number; reason: string } | undefined;
   let lastRunTask: number | undefined;
 
   const key = (conversation: Conversation, ...parts: ReadonlyArray<string | number>) =>
     nativeItemKey(nativeTurnId, conversation.id, ...parts);
-  const ordinal = (position: number, index: number) =>
-    input.providerTurnOrdinal * 100 + position * 32 + index;
+  // The event sink assigns persisted thread-wide positions. These ordinals belong to this turn.
+  const ordinals = new Map<string, number>();
+  function itemOrdinal(nativeItemId: string) {
+    const existing = ordinals.get(nativeItemId);
+    if (existing !== undefined) return existing;
+    const ordinal = ordinals.size + 1;
+    ordinals.set(nativeItemId, ordinal);
+    return ordinal;
+  }
+  const failureOrdinal = itemOrdinal("terminal-failure");
 
   function itemBase(
     conversation: Conversation,
     nativeItemId: string,
-    itemOrdinal: number,
     status: OrchestrationV2TurnItem["status"],
     now: DateTime.Utc,
   ) {
@@ -266,7 +272,7 @@ export function makeNativeStateProjector(
       providerTurnId: conversation.turn.id,
       nativeItemRef: nativeRef(nativeItemId),
       parentItemId: null,
-      ordinal: itemOrdinal,
+      ordinal: itemOrdinal(nativeItemId),
       status,
       title: null,
       startedAt,
@@ -284,13 +290,11 @@ export function makeNativeStateProjector(
     now: DateTime.Utc,
   ): Event[] {
     const nativeItemId = key(conversation, "assistant", conversation.position, channel);
-    const base = itemBase(
-      conversation,
-      nativeItemId,
-      ordinal(conversation.position, channel === "thinking" ? 1 : 2),
-      status,
-      now,
-    );
+    if (!ordinals.has(nativeItemId)) {
+      itemOrdinal(key(conversation, "assistant", conversation.position, "thinking"));
+      itemOrdinal(key(conversation, "assistant", conversation.position, "text"));
+    }
+    const base = itemBase(conversation, nativeItemId, status, now);
     const streaming = status === "running";
     if (channel === "thinking") {
       return [
@@ -366,9 +370,9 @@ export function makeNativeStateProjector(
     const parentKey =
       tool.parentTaskId === undefined
         ? undefined
-        : conversation.toolKeysByTask.get(tool.parentTaskId)?.key;
+        : conversation.toolKeysByTask.get(tool.parentTaskId);
     const base = {
-      ...itemBase(conversation, tool.key, tool.index, tool.status, now),
+      ...itemBase(conversation, tool.key, tool.status, now),
       title: tool.name || null,
       parentItemId:
         parentKey === undefined
@@ -418,11 +422,9 @@ export function makeNativeStateProjector(
   function registerCall(
     conversation: Conversation,
     block: Extract<PiDurableHistoryEntry["blocks"][number], { type: "tool-call" }>,
-    index: number,
   ) {
     const tool: Tool = {
       key: key(conversation, "call", conversation.position, block.id),
-      index: ordinal(conversation.position, index + 3),
       name: block.name,
       ...(block.arguments === undefined ? {} : { args: block.arguments }),
       status: "pending",
@@ -443,14 +445,9 @@ export function makeNativeStateProjector(
         : slot.status === "waiting" || slot.status === "sleeping"
           ? "waiting"
           : "running";
-    const parent =
-      slot.parentTaskId === undefined
-        ? undefined
-        : conversation.toolKeysByTask.get(slot.parentTaskId);
     const next: Tool = {
       ...(found ?? {
         key: key(conversation, "nested-tool", slot.parentTaskId!, slot.taskId!),
-        index: parent === undefined ? ordinal(conversation.position, 20) : parent.index + 1,
         name: slot.name,
       }),
       status,
@@ -461,7 +458,7 @@ export function makeNativeStateProjector(
     };
     if (slot.taskId !== undefined) {
       conversation.callsByTask.set(slot.taskId, next);
-      conversation.toolKeysByTask.set(slot.taskId, { key: next.key, index: next.index });
+      conversation.toolKeysByTask.set(slot.taskId, next.key);
     }
     if (!nested) conversation.currentCalls.set(slot.callId, next);
     if (found?.output === next.output && found?.status === status && found?.args === next.args)
@@ -587,12 +584,11 @@ export function makeNativeStateProjector(
   ) {
     const previous = task === undefined ? undefined : conversation.compactions.get(task);
     if (
-      previous?.status === status ||
-      (status === "running" && previous !== undefined && previous.status !== "running")
+      previous === status ||
+      (status === "running" && previous !== undefined && previous !== "running")
     )
       return [];
-    const index = previous?.index ?? ordinal(conversation.position, 22);
-    if (task !== undefined) conversation.compactions.set(task, { index, status });
+    if (task !== undefined) conversation.compactions.set(task, status);
     const events: Event[] = [
       {
         type: "turn_item.updated",
@@ -606,7 +602,6 @@ export function makeNativeStateProjector(
               task === undefined ? "entry" : "task",
               task ?? summary!.id,
             ),
-            index,
             status,
             now,
           ),
@@ -653,7 +648,7 @@ export function makeNativeStateProjector(
           nodeId: root.turn.nodeId,
           providerThreadId: root.thread.id,
           providerTurnId: root.turn.id,
-          itemOrdinal: retry.ordinal,
+          itemOrdinal: failureOrdinal,
           failure: makeProviderFailure({ class: "provider_error", code }),
           retry: retry.retry,
           status,
@@ -681,9 +676,9 @@ export function makeNativeStateProjector(
           if (!discarded) {
             const text = textOf(entry.blocks);
             if (text !== "") conversation.committedText = text;
-            for (const [index, block] of entry.blocks.entries()) {
+            for (const block of entry.blocks) {
               if (block.type === "tool-call") {
-                events.push(toolEvent(conversation, registerCall(conversation, block, index), now));
+                events.push(toolEvent(conversation, registerCall(conversation, block), now));
               }
             }
           }
@@ -706,7 +701,6 @@ export function makeNativeStateProjector(
           const settled: Tool = {
             ...(tool ?? {
               key: key(conversation, "result", entry.id),
-              index: ordinal(conversation.position, 20),
               name: result.name,
             }),
             status: result.diagnostics.includes("interrupted")
@@ -720,7 +714,7 @@ export function makeNativeStateProjector(
           };
           const taskId = entry.taskId ?? tool?.taskId;
           if (taskId !== undefined) {
-            conversation.toolKeysByTask.set(taskId, { key: settled.key, index: settled.index });
+            conversation.toolKeysByTask.set(taskId, settled.key);
             events.push(...drainNestedResults(conversation, taskId, now));
           }
           events.push(toolEvent(conversation, settled, now, result, images?.get(entry.id)));
@@ -757,7 +751,6 @@ export function makeNativeStateProjector(
           retry = {
             retry: { attempt: generation.attempt, maxAttempts: null, retryDelayMs: delay },
             at: now,
-            ordinal: ordinal(root.position, 23),
             waiting: true,
           };
           events.push(...showRetry("running", now));
@@ -995,18 +988,16 @@ export function makeNativeStateProjector(
     const tool: Tool = {
       ...(running ?? {
         key: key(conversation, "nested-tool", observed.parentTaskId, task.id),
-        index: parent === undefined ? ordinal(conversation.position, 20) : parent.index + 1,
         name: observed.name,
         parentTaskId: observed.parentTaskId,
         taskId: task.id,
       }),
-      ...(parent === undefined ? {} : { index: parent.index + 1 }),
       status,
       ...(observed.arguments === undefined ? {} : { args: observed.arguments }),
       ...(observed.output === undefined ? {} : { output: observed.output }),
     };
     conversation.callsByTask.delete(task.id);
-    conversation.toolKeysByTask.set(task.id, { key: tool.key, index: tool.index });
+    conversation.toolKeysByTask.set(task.id, tool.key);
     return [
       toolEvent(conversation, tool, now, {
         id: observed.callId,
@@ -1358,7 +1349,7 @@ export function makeNativeStateProjector(
               class: reason === "no_model" ? "validation_error" : "provider_error",
               ...(reason === undefined ? {} : { code: reason }),
             }),
-            failureItemOrdinal: retry?.ordinal ?? ordinal(root.position, 24),
+            failureItemOrdinal: failureOrdinal,
             ...(retry === undefined ? {} : { retry: retry.retry, retryStartedAt: retry.at }),
             ...(pendingChildren === 0 ? {} : { childTurnsContinue: true }),
           },

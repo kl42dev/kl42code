@@ -511,3 +511,61 @@ live("keeps a dead host's paused storage from blocking a fresh binding", () =>
     expect(Option.getOrThrow(yield* terminal(1))).toMatchObject({ status: "completed" });
   }).pipe(Effect.provide(NodeServices.layer)),
 );
+
+live("acknowledges a bound Stop while a sibling finishes on the same peer", () =>
+  Effect.gen(function* () {
+    const { connect, sessionOptions, entered, finish } = yield* makeNativeTestHost(true);
+    const root = yield* openFixtureSession(connect, sessionOptions);
+    const providerThread = yield* root.runtime.ensureThread(root.input);
+    const first = root.turn(providerThread);
+    yield* root.runtime.startTurn(first);
+    yield* Effect.promise(() => entered);
+    const peer = yield* connect();
+    const nativeId = providerThread.nativeThreadRef?.nativeId;
+    const binding = nativeId == null ? undefined : parseNativeBindingId(nativeId);
+    if (binding === undefined) throw new Error("Missing fixture binding");
+
+    const acknowledgement = yield* Effect.promise(async () => {
+      const abortMarked = Promise.withResolvers<void>();
+      const unlisten = peer.onFeed((frame) => {
+        if (
+          frame.kind === "feed" &&
+          frame.binding.storageId === binding.storageId &&
+          frame.body.type === "tasks" &&
+          frame.body.graph.tasks.some(({ abortRequested }) => abortRequested)
+        )
+          abortMarked.resolve();
+      });
+      try {
+        const deadline = new AbortController();
+        using _rpcDeadline = vi
+          .spyOn(AbortSignal, "timeout")
+          .mockImplementationOnce(() => deadline.signal);
+        const reply = peer
+          .request({
+            method: "abort",
+            body: { binding, deliveryId: first.deliveryRequestId!, background: true },
+          })
+          .catch((cause: unknown) => cause);
+        await abortMarked.promise;
+        deadline.abort();
+        return await reply;
+      } finally {
+        unlisten();
+      }
+    });
+    expect(acknowledgement).toMatchObject({ method: "abort", confirmed: true });
+    expect(peer.isClosed()).toBe(false);
+
+    const sibling = yield* openFixtureSession(connect, {
+      ...sessionOptions,
+      threadId: ThreadId.make("stop-sibling"),
+    });
+    const siblingThread = yield* sibling.runtime.ensureThread(sibling.input);
+    yield* sibling.runtime.startTurn(sibling.turn(siblingThread));
+    expect(Option.getOrThrow(yield* sibling.terminal(1))).toMatchObject({ status: "completed" });
+    expect(yield* connect()).toBe(peer);
+    finish();
+    expect(Option.getOrThrow(yield* root.terminal(1))).toMatchObject({ status: "interrupted" });
+  }).pipe(Effect.provide(NodeServices.layer)),
+);

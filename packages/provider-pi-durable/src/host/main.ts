@@ -38,6 +38,7 @@ import {
   type JsonlPeer,
 } from "../protocol/peer.ts";
 import {
+  BOUND_STOP_ACK_FEATURE,
   INSTANCE_MODELS_FEATURE,
   NATIVE_SESSIONS_FEATURE,
   NATIVE_SESSION_OFFER,
@@ -251,7 +252,10 @@ export async function serveHost(
           generation: ++generation,
           admission,
           data: features.includes(NATIVE_SESSIONS_FEATURE)
-            ? nativeProtocol?.controller(peer, features.includes(INSTANCE_MODELS_FEATURE))
+            ? nativeProtocol?.controller(peer, {
+                instanceModels: features.includes(INSTANCE_MODELS_FEATURE),
+                acknowledgeBoundStop: features.includes(BOUND_STOP_ACK_FEATURE),
+              })
             : undefined,
         };
         refreshIdle();

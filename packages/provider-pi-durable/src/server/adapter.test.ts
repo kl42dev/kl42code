@@ -10,10 +10,13 @@ import type {
   PiDurableTaskView,
 } from "@t3tools/contracts/piDurableHost";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as TestClock from "effect/testing/TestClock";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 
 import { HostError } from "../protocol/management.ts";
+import { MANAGEMENT_TIMEOUT_MS } from "../protocol/peer.ts";
 import { NATIVE_SESSION_OFFER } from "../protocol/session.ts";
 import { openFixtureSession } from "../testkit/adapterFixture.ts";
 import { nativeFixtureInstanceId } from "../testkit/nativeFixture.ts";
@@ -77,7 +80,7 @@ function fixture(
           afterEntry: rows.at(-1)?.id ?? 0,
           status: "placed",
         };
-        receipts.set(receipt.deliveryId, receipt);
+        receipts.set(receipt.identity.deliveryId, receipt);
         return { method: "submit", receipt };
       }
       case "lookup-admission":
@@ -187,7 +190,7 @@ function fixture(
       answer,
       status: "done" as const,
     }));
-    for (const receipt of done) receipts.set(receipt.deliveryId, receipt);
+    for (const receipt of done) receipts.set(receipt.identity.deliveryId, receipt);
     if (send) {
       publish({ type: "entries", entries: rows.slice(start) });
       publish({ type: "commit", receipts: done, tasks: [], children: [] });
@@ -494,5 +497,53 @@ it.effect.each(["resync", "reconnect"] as const)(
           (command) => command.method === "subscribe" && command.body.binding.conversationId === 2,
         ),
       ).toHaveLength(path === "reconnect" ? 2 : 1);
+    }),
+);
+
+it.effect.each(["interrupt", "force stop"] as const)(
+  "bounds %s by the receipt deadline after a host acknowledgement",
+  (action) =>
+    Effect.gen(function* () {
+      const acknowledged = Promise.withResolvers<void>();
+      const { connect, complete } = fixture((command) => {
+        if (command.method !== "abort") return;
+        acknowledged.resolve();
+        return { method: "abort", confirmed: true };
+      });
+      const { runtime, input, turn, terminal } = yield* openFixtureSession(connect);
+      const providerThread = yield* runtime.ensureThread(input);
+      const root = turn(providerThread);
+      yield* runtime.startTurn(root);
+      const accepted = Option.getOrThrow(
+        yield* runtime.events.pipe(
+          Stream.filter((event) => event.type === "provider_turn.updated"),
+          Stream.runHead,
+        ),
+      );
+      const stopping =
+        action === "interrupt"
+          ? runtime.interruptTurn({ providerThread, providerTurnId: accepted.providerTurn.id })
+          : runtime.forceStopTurn!(root).pipe(Effect.asVoid);
+      const task = yield* stopping.pipe(
+        Effect.result,
+        Effect.forkChild({ startImmediately: true }),
+      );
+      yield* Effect.promise(() => acknowledged.promise);
+      yield* TestClock.adjust(MANAGEMENT_TIMEOUT_MS);
+      expect(yield* Fiber.join(task)).toMatchObject({
+        _tag: "Failure",
+        failure: { _tag: "ProviderAdapterInterruptTimeoutError", timeoutMs: MANAGEMENT_TIMEOUT_MS },
+      });
+      expect((yield* connect()).isClosed()).toBe(false);
+      expect(yield* Effect.flip(runtime.startTurn(turn(providerThread, 2)))).toMatchObject({
+        _tag: "ProviderAdapterTurnStartError",
+        cause: { code: "session-busy" },
+      });
+      const retry = yield* runtime.forceStopTurn!(root).pipe(
+        Effect.forkChild({ startImmediately: true }),
+      );
+      complete(root.deliveryRequestId!);
+      expect(yield* Fiber.join(retry)).toBe(true);
+      expect(Option.getOrThrow(yield* terminal(1))).toMatchObject({ status: "completed" });
     }),
 );

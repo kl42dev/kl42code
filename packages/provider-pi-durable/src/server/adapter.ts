@@ -26,6 +26,7 @@ import {
 } from "@t3tools/contracts/piDurableHost";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
@@ -148,6 +149,8 @@ type PendingTurn = {
   readonly input: PiDurableInput;
   readonly turn: Core.ProviderAdapterV2TurnInput;
   readonly compact: boolean;
+  readonly settled: Deferred.Deferred<void>;
+  readonly drained: Deferred.Deferred<void>;
   readonly admissionPolicy?: AdmissionPolicy;
   uncertain: boolean;
   unresolvedSteerId?: string;
@@ -441,7 +444,12 @@ export const makePiDurableSessionRuntime = Object.assign(
         method: "inspect",
         body: { binding: feed.binding },
       });
-      if (isIdle(inspection)) emit(turn.projector.settle(now));
+      if (!isIdle(inspection)) return;
+      emit(turn.projector.settle(now));
+      if (turn.projector.terminal) {
+        Deferred.doneUnsafe(turn.settled, Effect.void);
+        if (!turn.projector.pendingChildren) Deferred.doneUnsafe(turn.drained, Effect.void);
+      }
     }
 
     async function followOwnedChildren(turn: PendingTurn, now: DateTime.Utc) {
@@ -504,6 +512,9 @@ export const makePiDurableSessionRuntime = Object.assign(
         );
         await closeFeed(feed);
         await peer.request({ method: "release", body: { binding: childBinding } });
+      }
+      if (turn.projector.terminal && !turn.projector.pendingChildren) {
+        Deferred.doneUnsafe(turn.drained, Effect.void);
       }
     }
 
@@ -1042,54 +1053,63 @@ export const makePiDurableSessionRuntime = Object.assign(
       providerTurnId: ProviderTurnId,
       background: boolean,
     ) {
-      const resource = current;
-      if (
-        resource === undefined ||
-        resource.thread.id !== thread.id ||
-        resource.thread.nativeThreadRef?.nativeId !== thread.nativeThreadRef?.nativeId
-      )
-        return false;
-      const { binding, peer } = resource;
       const target = { driver, providerThreadId: thread.id, providerTurnId };
-      return yield* hostRequest(() =>
-        peer.request({
-          method: "abort",
-          body: { binding, deliveryId: turn.input.identity.deliveryId, background },
-        }),
-      ).pipe(
-        Effect.map((reply) => reply.confirmed === true),
-        Effect.mapError((cause) =>
-          cause.code === "timeout"
-            ? new core.ProviderAdapterInterruptTimeoutError({
-                ...target,
-                timeoutMs: MANAGEMENT_TIMEOUT_MS,
-              })
-            : new core.ProviderAdapterInterruptError({ ...target, cause }),
-        ),
-      );
+      const timeout = () =>
+        new core.ProviderAdapterInterruptTimeoutError({
+          ...target,
+          timeoutMs: MANAGEMENT_TIMEOUT_MS,
+        });
+      return yield* lane
+        .withPermits(1)(
+          Effect.gen(function* () {
+            const resource = current;
+            if (
+              active !== turn ||
+              resource === undefined ||
+              resource.thread.id !== thread.id ||
+              resource.thread.nativeThreadRef?.nativeId !== thread.nativeThreadRef?.nativeId
+            )
+              return false;
+            const { binding, peer } = resource;
+            const reply = yield* hostRequest(() =>
+              peer.request({
+                method: "abort",
+                body: { binding, deliveryId: turn.input.identity.deliveryId, background },
+              }),
+            );
+            return reply.confirmed === true;
+          }),
+        )
+        .pipe(
+          Effect.mapError((cause) =>
+            cause.code === "timeout"
+              ? timeout()
+              : new core.ProviderAdapterInterruptError({ ...target, cause }),
+          ),
+          Effect.flatMap((confirmed) =>
+            confirmed
+              ? Deferred.await(background ? turn.drained : turn.settled).pipe(Effect.as(true))
+              : Effect.succeed(false),
+          ),
+          Effect.timeoutOrElse({ duration: MANAGEMENT_TIMEOUT_MS, orElse: timeout }),
+        );
     });
 
     const interruptTurn: Core.ProviderAdapterV2SessionRuntime["interruptTurn"] = Effect.fn(
       "PiDurable.interruptTurn",
-    )(
-      function* ({ providerThread, providerTurnId, requestRuntimeRestart }) {
-        const turn = active;
-        if (turn === undefined || turn.projector.turnId !== providerTurnId) return;
-        yield* abort(turn, providerThread, providerTurnId, requestRuntimeRestart === true);
-      },
-      (operation) => lane.withPermits(1)(operation),
-    );
+    )(function* ({ providerThread, providerTurnId, requestRuntimeRestart }) {
+      const turn = active;
+      if (turn === undefined || turn.projector.turnId !== providerTurnId) return;
+      yield* abort(turn, providerThread, providerTurnId, requestRuntimeRestart === true);
+    });
 
     const forceStopTurn: NonNullable<Core.ProviderAdapterV2SessionRuntime["forceStopTurn"]> =
-      Effect.fn("PiDurable.forceStopTurn")(
-        function* ({ providerThread, runId, attemptId }) {
-          const turn = active;
-          if (turn === undefined || turn.turn.runId !== runId || turn.turn.attemptId !== attemptId)
-            return false;
-          return yield* abort(turn, providerThread, turn.projector.turnId, true);
-        },
-        (operation) => lane.withPermits(1)(operation),
-      );
+      Effect.fn("PiDurable.forceStopTurn")(function* ({ providerThread, runId, attemptId }) {
+        const turn = active;
+        if (turn === undefined || turn.turn.runId !== runId || turn.turn.attemptId !== attemptId)
+          return false;
+        return yield* abort(turn, providerThread, turn.projector.turnId, true);
+      });
 
     const start = Effect.fn("PiDurable.startTurn")(
       function* (turn: Core.ProviderAdapterV2TurnInput, compact: boolean) {
@@ -1220,6 +1240,8 @@ export const makePiDurableSessionRuntime = Object.assign(
             input,
             turn,
             compact,
+            settled: yield* Deferred.make<void>(),
+            drained: yield* Deferred.make<void>(),
             ...(admissionPolicy === undefined ? {} : { admissionPolicy }),
             uncertain: false,
             projector: makeNativeStateProjector(

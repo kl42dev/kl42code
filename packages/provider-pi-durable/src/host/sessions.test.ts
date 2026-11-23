@@ -606,8 +606,12 @@ live("does not abort a replacement turn when Stop names a settled delivery", () 
         identity: { ...fixtureInput.identity, deliveryId: "next-delivery", runId: "next-run" },
       });
       await entered.promise;
-      const stale = await sessions.abortBound(binding, fixtureInput.identity.deliveryId, true);
-      expect(stale).toBe(false);
+      const stale = await sessions.prepareBoundAbort(
+        binding,
+        fixtureInput.identity.deliveryId,
+        true,
+      );
+      expect(stale).toBeUndefined();
       answer.resolve("Replacement fixture answer.");
       expect(
         await sessions.withSession(binding, (session) => waitForAnswer(session, next.id)),

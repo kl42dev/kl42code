@@ -27,7 +27,13 @@ export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
   const { configuration } = runtime;
   const clearRevokedConfig = () => configuration?.clearIfIdle(sessions.isIdle);
 
-  function controller(peer: JsonlPeer, instanceModels: boolean) {
+  function controller(
+    peer: JsonlPeer,
+    {
+      instanceModels,
+      acknowledgeBoundStop,
+    }: { instanceModels: boolean; acknowledgeBoundStop: boolean },
+  ) {
     const subscriptions = new Map<string, Subscription>();
     const instructions = makeInstructionStaging();
     const authority = new AbortController();
@@ -90,6 +96,7 @@ export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
     ) {
       const command = decodeFrame(Command, request);
       let start: (() => void) | undefined;
+      let startAbort: (() => void) | undefined;
       let pendingSubscriptionId: string | undefined;
       try {
         const result = await run();
@@ -99,6 +106,8 @@ export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
       } catch (cause) {
         if (pendingSubscriptionId !== undefined) await unsubscribe(pendingSubscriptionId);
         throw cause;
+      } finally {
+        startAbort?.();
       }
 
       async function run(): Promise<PiDurableSessionResult> {
@@ -214,15 +223,19 @@ export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
           case "abort": {
             const { binding, background, deliveryId } = command.body;
             if (deliveryId !== undefined) {
-              return {
-                method: command.method,
-                confirmed: await sessions.abortBound(
-                  binding,
-                  deliveryId,
-                  background ?? false,
-                  guard,
-                ),
-              };
+              const abort = await sessions.prepareBoundAbort(
+                binding,
+                deliveryId,
+                background ?? false,
+                guard,
+              );
+              if (abort === undefined) return { method: command.method, confirmed: false };
+              if (acknowledgeBoundStop) startAbort = abort.start;
+              else {
+                abort.start();
+                await abort.finished;
+              }
+              return { method: command.method, confirmed: true };
             }
             await sessions.abort(binding, background, guard);
             return { method: command.method };

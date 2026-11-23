@@ -572,22 +572,20 @@ it("associates a folded nested result with its parent when the parent result arr
       type: "commit",
       receipts: [],
       children: [],
-      tasks: [
-        {
-          id: 19,
-          kind: "pi.tool",
-          status: "completed",
-          nestedTool: {
-            parentTaskId: 12,
-            callId: "fixture-nested",
-            name: "fixture_nested",
-            arguments: '{"value":"fixture"}',
-            output: "Fixture nested output.",
-            isError: false,
-            diagnostics: [],
-          },
+      tasks: [19, 20].map((id) => ({
+        id,
+        kind: "pi.tool",
+        status: "completed",
+        nestedTool: {
+          parentTaskId: 12,
+          callId: `fixture-nested-${id}`,
+          name: "fixture_nested",
+          arguments: '{"value":"fixture"}',
+          output: "Fixture nested output.",
+          isError: false,
+          diagnostics: [],
         },
-      ],
+      })),
     }),
     at,
   );
@@ -609,6 +607,13 @@ it("associates a folded nested result with its parent when the parent result arr
     at,
   );
   if (call?.type !== "turn_item.updated") throw new Error("Expected the parent tool call");
+  const nestedOrdinals = final.flatMap((event) =>
+    event.type === "turn_item.updated" && event.turnItem.parentItemId === call.turnItem.id
+      ? [event.turnItem.ordinal]
+      : [],
+  );
+  expect(nestedOrdinals).toHaveLength(2);
+  expect(new Set(nestedOrdinals).size).toBe(2);
   expect(final).toEqual(
     expect.arrayContaining([
       expect.objectContaining({

@@ -102,7 +102,15 @@ live("reports both library versions when the host rejects an unlisted upgrade", 
 live("allows retry and explicit resume while an existing-work controller drains the host", () =>
   Effect.promise(async () => {
     using home = nativeHome();
-    const runtime = await offlineRuntime(["A settled fixture answer."]);
+    const entered = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<string>();
+    const runtime = await offlineRuntime([
+      "A settled fixture answer.",
+      () => {
+        entered.resolve();
+        return finish.promise;
+      },
+    ]);
     const owner = acquireHostOwnership(home.input, V1_OFFER);
     const sessions = makeNativeSessions(owner, runtime);
     let binding;
@@ -143,6 +151,15 @@ live("allows retry and explicit resume while an existing-work controller drains 
         expect(await current.request("inspect", { binding })).toMatchObject({
           inspection: { scheduling: "paused" },
         });
+        const sibling = await current.request("create", {
+          storageId: "01234567-89ab-4def-8123-456789abcdee",
+        });
+        if (sibling.method !== "create") throw new Error("Missing sibling binding");
+        await current.request("submit", {
+          binding: sibling.binding,
+          input: { ...fixtureInput, model: runtime.model },
+        });
+        await entered.promise;
         await current.detach();
       }
       await using draining = await attach(paths, host.record, "existing-work");
@@ -176,6 +193,7 @@ live("allows retry and explicit resume while an existing-work controller drains 
         resumed: true,
       });
     } finally {
+      finish.resolve("The sibling finished.");
       host.stop();
       await host.finished;
     }

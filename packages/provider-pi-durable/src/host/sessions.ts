@@ -94,6 +94,13 @@ interface ObservedFeed {
   subscribers: number;
 }
 
+interface BoundAbort {
+  readonly deliveryId: string;
+  readonly background: boolean;
+  readonly start: () => void;
+  readonly finished: Promise<void>;
+}
+
 interface Storage {
   readonly harness: Harness;
   readonly db: NativeStorage;
@@ -101,6 +108,7 @@ interface Storage {
   readonly graphListeners: Set<(value: TaskGraph) => void>;
   readonly feeds: Map<number, ObservedFeed>;
   readonly bound: Set<number>;
+  readonly aborts: Map<number, BoundAbort>;
   readonly execution: ReturnType<CodingExecutionFactory> | undefined;
   requiresResume: boolean;
 }
@@ -226,7 +234,7 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
   }
 
   async function closeIfIdle(slot: Slot, storage: Storage) {
-    if (slot.storage !== storage || storage.bound.size) return;
+    if (slot.storage !== storage || storage.bound.size || storage.aborts.size) return;
     if (!storage.requiresResume) {
       const { tasks, submissions } = await storage.harness.inspect(context);
       if (tasks.length || submissions.length) return;
@@ -285,6 +293,7 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
         graphListeners: new Set<(graph: TaskGraph) => void>(),
         feeds: new Map<number, ObservedFeed>(),
         bound: new Set<number>(),
+        aborts: new Map<number, BoundAbort>(),
         execution,
         requiresResume: tasks.length > 0 || submissions.length > 0,
       };
@@ -401,6 +410,11 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
 
   function assertReady(storage: Storage) {
     if (storage.requiresResume) throw new HostError({ code: "resume-required" });
+  }
+
+  function assertAdmitting(storage: Storage, conversationId: number) {
+    assertReady(storage);
+    if (storage.aborts.has(conversationId)) throw new HostError({ code: "session-busy" });
   }
 
   async function observe(session: NativeSession, storage: Storage) {
@@ -574,7 +588,7 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
               return;
             if (resolveModel(model) === undefined)
               throw new HostError({ code: "model-unavailable" });
-            assertReady(storage);
+            assertAdmitting(storage, binding.conversationId);
             const live = await tx.doc(LiveDoc, conversation.id);
             if (live.run || live.compactions?.length) throw new HostError({ code: "session-busy" });
             guard();
@@ -607,7 +621,7 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
             ) {
               throw new HostError({ code: "instruction-unavailable" });
             }
-            assertReady(storage);
+            assertAdmitting(storage, binding.conversationId);
             if (input.mode === "steer" && input.model !== undefined) {
               throw new HostError({ code: "session-busy" });
             }
@@ -699,7 +713,7 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
         },
         guard,
       ),
-    abortBound: (
+    prepareBoundAbort: (
       binding: PiDurableBinding,
       deliveryId: string,
       background: boolean,
@@ -709,15 +723,49 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
         binding,
         async ({ conversation }, storage) => {
           assertReady(storage);
+          const previous = storage.aborts.get(binding.conversationId);
+          if (previous?.deliveryId === deliveryId && (!background || previous.background))
+            return previous;
           const owned = await conversation.commit(
             (tx) => ownsNativeWork(tx, conversation, deliveryId, background),
             context,
           );
-          if (!owned) return false;
+          if (!owned) return undefined;
           guard();
-          // The storage lane stays held until abort drains. No later admission can replace the target.
-          await conversation.abort(context, { background });
-          return true;
+          const finished = Promise.withResolvers<void>();
+          let started = false;
+          const abort: BoundAbort = {
+            deliveryId,
+            background,
+            finished: finished.promise,
+            start() {
+              if (started) return;
+              started = true;
+              void (async () => {
+                try {
+                  await conversation.abort(context, { background });
+                  await previous?.finished;
+                  finished.resolve();
+                } catch (cause) {
+                  await previous?.finished.catch(unguarded);
+                  finished.reject(cause);
+                }
+              })();
+            },
+          };
+          storage.aborts.set(binding.conversationId, abort);
+          const releaseFence = () => {
+            if (storage.aborts.get(binding.conversationId) !== abort) return;
+            storage.aborts.delete(binding.conversationId);
+            const slot = slots.get(binding.storageId);
+            if (slot !== undefined && closing === undefined && !storage.bound.size) {
+              void enqueue(binding.storageId, slot, () => closeIfIdle(slot, storage)).catch(
+                unguarded,
+              );
+            }
+          };
+          void finished.promise.then(releaseFence, releaseFence);
+          return abort;
         },
         guard,
       ),
@@ -738,7 +786,7 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
               if (admission !== "open") throw new HostError({ code: "replacement-blocked" });
               authorize();
               storage.execution?.authorize(binding.conversationId, policy);
-              assertReady(storage);
+              assertAdmitting(storage, binding.conversationId);
               if (resolveModel(input.model) === undefined)
                 throw new HostError({ code: "model-unavailable" });
             });
@@ -759,7 +807,7 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
       use(
         binding,
         async ({ conversation, harness }, storage) => {
-          assertReady(storage);
+          assertAdmitting(storage, binding.conversationId);
           storage.execution?.authorize(binding.conversationId, policy);
           const live = await harness.snapshot(LiveDoc, conversation.id, context);
           if (live?.run || live?.compactions?.length) throw new HostError({ code: "session-busy" });
